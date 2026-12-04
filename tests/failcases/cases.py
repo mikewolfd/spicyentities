@@ -140,6 +140,21 @@ def wrong_column(rows: Rows, ledger: Ledger) -> None:
     row["org_id"] = ledger.id_for("organization", "fec_committee", "C99999991")
 
 
+@case("one-system-keys-both-kinds", "guard:system-single-kind")
+def system_both_kinds(rows: Rows, ledger: Ledger) -> None:
+    # An org's SAM UEI lands on a person row too: the same (system, identifier)
+    # now names two entities of different kinds, and a consumer joining on the
+    # identifier with a source_system filter would match both.
+    template = _row(rows, "linked/entity-identifiers", source_system="sam")
+    rows["linked/entity-identifiers"].append({
+        **template,
+        "entity_kind": "person",
+        "person_id": ledger.id_for("person", "bioguide", "X999991"),
+        "org_id": None,
+        "is_primary": False,
+    })
+
+
 @case("identifier-names-a-missing-person", "guard:identity-targets-resolve")
 def missing_target(rows: Rows, ledger: Ledger) -> None:
     _row(rows, "linked/entity-identifiers", source_system="fjc", source_identifier="999999992")["person_id"] = ROGUE_PERSON

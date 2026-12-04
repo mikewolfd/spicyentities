@@ -644,6 +644,13 @@
           "mustBe": 0
         },
         {
+          "name": "guard:system-single-kind",
+          "description": "Every source system keys exactly one entity kind across entity_identifiers.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM (\n  SELECT source_system FROM entity_identifiers\n  GROUP BY source_system HAVING COUNT(DISTINCT entity_kind) > 1\n)",
+          "mustBe": 0
+        },
+        {
           "name": "guard:entity-kind-id-column",
           "description": "Person identifiers fill person_id only and organization identifiers org_id only; every entity_id carries its kind's prefix.",
           "type": "sql",

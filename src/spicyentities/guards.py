@@ -283,6 +283,20 @@ WHERE j.retracted_at IS NULL AND j.judgement = 'positive'
         f"SELECT COUNT(*) AS violations FROM entity_judgements WHERE NOT regexp_like(method_version, '{METHOD_VERSION_PATTERN}')",
     ))
 
+    # (3b) one source system names one entity kind across the index: a system
+    # keying both people and organizations would let one identifier answer twice
+    # behind the consumers' filtered (non-key-complete) cross-catalog links.
+    rules.append(_rule(
+        "guard:system-single-kind",
+        "Every source system keys exactly one entity kind across entity_identifiers.",
+        """
+SELECT COUNT(*) AS violations FROM (
+  SELECT source_system FROM entity_identifiers
+  GROUP BY source_system HAVING COUNT(DISTINCT entity_kind) > 1
+)
+""",
+    ))
+
     # (3) entity_kind agrees with the populated id column and the id prefix.
     rules.append(_rule(
         "guard:entity-kind-id-column",

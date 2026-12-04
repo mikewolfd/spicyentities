@@ -7,7 +7,7 @@
   "status": "active",
   "type": "aggregate",
   "description": {
-    "purpose": "Reconciled cross-stack people, organizations, affiliations, identifier index, match ledger, and human override evidence."
+    "purpose": "Person and organization spines with opaque issued IDs, the identifier index, judgement ledger, redirects, labels, lifecycle events, affiliations, matches and human override evidence."
   },
   "outputPorts": [
     {
@@ -37,6 +37,26 @@
     },
     {
       "name": "entity-overrides",
+      "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
+    },
+    {
+      "name": "entity-judgements",
+      "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
+    },
+    {
+      "name": "entity-redirects",
+      "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
+    },
+    {
+      "name": "entity-labels",
+      "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
+    },
+    {
+      "name": "entity-lifecycle-events",
       "contractId": "urn:spicyentities:linked",
       "version": "0.1.0"
     }

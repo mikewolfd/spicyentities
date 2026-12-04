@@ -34,6 +34,7 @@ from spicyentities.build import (
     write_catalog_declarations,
 )
 from spicyentities.ddk_backend import DdkSeedCatalogBackend
+from spicyentities.ledger import load_ledger
 from spicyentities.paths import CATALOG_PROJECT_PATH, DATAMAP_ROOT, FIXTURES_DIR, REPO_ROOT
 
 _PREVIEW_ENV = os.environ.get("DDK_PREVIEW_SPICYENTITIES_DIR", "").strip()
@@ -69,9 +70,14 @@ EXPECTED_DATASETS = {
     "linked/entity-identifiers",
     "linked/entity-matches",
     "linked/entity-overrides",
+    "linked/entity-judgements",
+    "linked/entity-redirects",
+    "linked/entity-labels",
+    "linked/entity-lifecycle-events",
     # L4 answers
     "answers/person-crosswalk",
     "answers/organization-crosswalk",
+    "answers/entity-resolution",
 }
 
 
@@ -181,9 +187,9 @@ def test_catalog_structure_pks_zero_isolated_nodes_and_docspec_recipe_gate(
         "end_date",
     } <= agency_cols
 
-    # Verify all 3 SQL recipes passed DocSpec's native recipe gate
+    # Verify all 4 SQL recipes passed DocSpec's native recipe gate
     recipe_checks = [c for c in report["checks"] if c["group"] == "catalog.recipes"]
-    assert len(recipe_checks) == 3
+    assert len(recipe_checks) == 4
     assert all(c["status"] == "passed" and c["evidence"] == "executed" for c in recipe_checks)
 
     # Verify all 13 `when`-discriminated relationships on linked/entity-matches compiled cleanly
@@ -227,7 +233,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert release.catalog_selector.resolve(strict=True) == cat_dir
     assert release.data_selector.resolve(strict=True) == data_dir
     assert release.report["decision"] == "passed"
-    assert len(release.bindings) == 22
+    assert len(release.bindings) == 27
     metadata = json.loads((data_dir / "metadata.json").read_bytes())
     assert metadata["illustrative"] is True
     assert metadata["runs"][0]["inputCoverage"]["status"] == "partial"
@@ -285,7 +291,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
         assert digest == version_pins[path.as_uri()]
         if binding in job["inputs"]:
             assert digest == pinned_inputs[str(path)]
-    assert len(cat["versions"]) == 22
+    assert len(cat["versions"]) == 27
     assert len(cat["releases"]) == 1
     assert cat["releases"][0]["id"] == release.release_id
     assert release.release_id.startswith(f"{SEED_RELEASE_ID}:")
@@ -294,7 +300,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert len(membership["membershipSha256"]) == 64
     assert release.release_id.endswith(membership["membershipSha256"][:12])
     assert cat["releases"][0]["membership"] == "partial"
-    assert len(cat["releases"][0]["members"]) == 22
+    assert len(cat["releases"][0]["members"]) == 27
     assert len(cat["selections"]) == 1
     assert cat["selections"][0]["purpose"] == "illustrative"
     assert cat["selections"][0]["release"] == release.release_id
@@ -352,8 +358,9 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
         fec_comm_rows,
     )
     assert [m["targetRow"]["committee_id"] for m in fec_comm_matches] == ["C99999993"]
-    pac = "org:example-medical-association-pac"
-    sponsor = "org:example-medical-association"
+    ledger = load_ledger()
+    pac = ledger.id_for("organization", "fec_committee", "C99999993")
+    sponsor = ledger.id_for("organization", "ein", "999999902")
     assert fec_comm_matches[0]["sourceRow"]["entity_id"] == pac
     assert fec_comm_matches[0]["sourceRow"]["override_id"] is None
     identifiers = pq.read_table(data_dir / "tables/linked/entity-identifiers.parquet").to_pylist()
@@ -404,12 +411,19 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     )
     assert person_ans["status"] == "succeeded", person_ans.get("reason", person_ans)
     by_person = {row["person_id"]: row for row in person_ans["rows"]}
-    assert by_person["person:avery-example"]["bioguide_id"] == "X999991"
-    assert by_person["person:avery-example"]["fec_candidate_id"] == "H8CA99991"
-    assert by_person["person:avery-example"]["identifier_count"] == 2
-    assert by_person["person:avery-example"]["affiliation_count"] == 1
-    assert by_person["person:quinn-lee-example"]["fjc_nid"] == "999999992"
-    assert by_person["person:sage-taylor-example"]["npi"] == "1999999919"
+    avery = ledger.id_for("person", "bioguide", "X999991")
+    assert by_person[avery]["bioguide_id"] == "X999991"
+    assert by_person[avery]["fec_candidate_id"] == "H8CA99991"
+    assert by_person[avery]["identifier_count"] == 2
+    assert by_person[avery]["affiliation_count"] == 1
+    assert by_person[ledger.id_for("person", "fjc", "999999992")]["fjc_nid"] == "999999992"
+    assert by_person[ledger.id_for("person", "nppes", "1999999919")]["npi"] == "1999999919"
+    # Two people named Avery Example stay two entities: identity is never name-derived.
+    namesakes = sorted(row["person_id"] for row in person_ans["rows"] if row["canonical_name"] == "Avery Example")
+    assert namesakes == sorted([avery, ledger.id_for("person", "nppes", "1999999927")])
+    # The FEC-issued duplicate of Morgan answers through its redirect.
+    duplicate = ledger.id_for("person", "fec_candidate", "S8NY99992")
+    assert (by_person[duplicate]["status"], by_person[duplicate]["identifier_count"]) == ("duplicate", 0)
 
     org_sql = (DATAMAP_ROOT / "answers/sql/organization_crosswalk.sql").read_text(encoding="utf-8") + " ORDER BY org_id"
     org_ans = execute_catalog_sql(
@@ -428,17 +442,39 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     )
     assert org_ans["status"] == "succeeded", org_ans
     by_org = {row["org_id"]: row for row in org_ans["rows"]}
-    assert by_org["org:3m-company"]["uei"] == "YLQMY5SGNE55"
-    assert by_org["org:3m-company"]["sec_cik"] is None
-    assert by_org["org:3m-company"]["ein"] is None
-    assert by_org["org:3m-company"]["identifier_count"] == 1
-    assert by_org["org:example-manufacturing"]["sec_cik"] == "9999999901"
-    assert by_org["org:example-manufacturing"]["identifier_count"] == 4
-    assert by_org["org:example-medical-association"]["fec_committee_id"] is None
-    assert by_org["org:example-medical-association-pac"]["fec_committee_id"] == "C99999993"
-    assert by_org["org:example-medical-association"]["lda_registrant_id"] == "999999901"
-    assert by_org["org:federal-aviation-administration"]["agency_code"] is None
-    assert by_org["org:federal-aviation-administration"]["parent_org_id"] == "org:transportation-department"
+    three_m = ledger.id_for("organization", "sam", "YLQMY5SGNE55")
+    manufacturing = ledger.id_for("organization", "sec", "9999999901")
+    assert by_org[three_m]["uei"] == "YLQMY5SGNE55"
+    assert by_org[three_m]["sec_cik"] is None
+    assert by_org[three_m]["ein"] is None
+    assert by_org[three_m]["identifier_count"] == 1
+    assert by_org[manufacturing]["sec_cik"] == "9999999901"
+    assert by_org[manufacturing]["identifier_count"] == 4
+    # Sponsor and PAC stay distinct; the EIN belongs to the sponsor only.
+    assert by_org[sponsor]["fec_committee_id"] is None
+    assert (by_org[sponsor]["ein"], by_org[pac]["ein"]) == ("999999902", None)
+    assert by_org[pac]["fec_committee_id"] == "C99999993"
+    assert by_org[sponsor]["lda_registrant_id"] == "999999901"
+    faa = ledger.id_for("organization", "federal_agencies", "federal-aviation-administration")
+    assert by_org[faa]["agency_code"] == "FAA"
+    assert by_org[faa]["parent_org_id"] == ledger.id_for("organization", "federal_agencies", "transportation-department")
+    # HCFA's rename to CMS is one entity: a former label and a lifecycle event, not a second organization.
+    cms = ledger.id_for("organization", "federal_agencies", "centers-for-medicare-medicaid-services")
+    assert (by_org[cms]["agency_id"], by_org[cms]["agency_code"]) == ("centers-for-medicare-medicaid-services", "CMS")
+    assert not any(row["canonical_name"] == "Health Care Finance Administration" for row in org_ans["rows"])
+    labels = pq.read_table(data_dir / "tables/linked/entity-labels.parquet").to_pylist()
+    assert {(row["label_kind"], row["label"], row["valid_through"]) for row in labels if row["entity_id"] == cms} == {
+        ("canonical", "Centers for Medicare & Medicaid Services", None), ("short", "CMS", None),
+        ("former", "Health Care Finance Administration", date(2001, 6, 29)), ("former", "HCFA", date(2001, 6, 29)),
+    }
+    event, = (row for row in pq.read_table(data_dir / "tables/linked/entity-lifecycle-events.parquet").to_pylist()
+              if row["entity_id"] == cms)
+    assert (event["event_kind"], event["effective_on"]) == ("renamed", date(2001, 6, 29))
+    assert event["evidence"].endswith("#event:fr559")
+    resolution = {row["entity_id"]: row for row in pq.read_table(
+        data_dir / "tables/answers/entity-resolution.parquet").to_pylist()}
+    assert resolution[duplicate]["current_entity_id"] == ledger.id_for("person", "bioguide", "X999992")
+    assert all(row["current_entity_id"] == entity_id for entity_id, row in resolution.items() if entity_id != duplicate)
 
     manifest_record = versions[release.bindings["linked/entity-matches"]]["record"]
     manifest_path = Path(unquote(urlsplit(manifest_record["uri"]).path))
@@ -487,8 +523,8 @@ SELECT r.short_name, a.fr_numeric_id, p.short_name AS parent_code, p.fr_numeric_
        CASE WHEN x.org_id IS NULL THEN 'unresolved' ELSE 'resolved' END AS status
 FROM requested AS r
 LEFT JOIN agencies a ON r.short_name = a.short_name
-LEFT JOIN organizations o ON a.agency_id = o.agency_id
-LEFT JOIN crosswalk x ON o.org_id = x.org_id
+LEFT JOIN crosswalk x ON a.agency_id = x.agency_id
+LEFT JOIN organizations o ON x.org_id = o.org_id
 LEFT JOIN agencies p ON a.parent_agency_id = p.agency_id
 ORDER BY r.short_name
 """,
@@ -502,8 +538,10 @@ ORDER BY r.short_name
          row["org_id"], row["source_sha256"], row["status"])
         for row in agency_lookup["rows"]
     ] == [
-        ("ACF", 49, "HHS", 221, "org:administration-for-children-and-families", agency_sha, "resolved"),
-        ("ATF", 19, "DOJ", 268, "org:alcohol-tobacco-firearms-and-explosives-bureau", agency_sha, "resolved"),
+        ("ACF", 49, "HHS", 221, ledger.id_for("organization", "federal_agencies", "children-and-families-administration"),
+         agency_sha, "resolved"),
+        ("ATF", 19, "DOJ", 268, ledger.id_for("organization", "federal_agencies", "alcohol-tobacco-firearms-and-explosives-bureau"),
+         agency_sha, "resolved"),
         ("USDA", None, None, None, None, None, "unresolved"),
     ]
 
@@ -838,8 +876,8 @@ def test_precompiled_preview_peer_artifact_is_valid() -> None:
     frozen = export_frozen_catalog_release(PREVIEW_PEER_DIR, expected_lock_sha256=PREVIEW_PEER_PIN, audience="local")
     assert frozen.lock_sha256 == PREVIEW_PEER_PIN
     assert frozen.catalog["id"] == CATALOG_URN
-    assert len(frozen.catalog["datasets"]) == 22
-    assert len(frozen.catalog["versions"]) == 22
+    assert len(frozen.catalog["datasets"]) == 27
+    assert len(frozen.catalog["versions"]) == 27
     assert len(frozen.catalog["releases"]) == 1
     assert len(frozen.catalog["selections"]) == 1
 
@@ -904,7 +942,7 @@ def test_catalog_declarations_are_deterministic_and_structurally_complete(tmp_pa
 
 
 @pytest.mark.parametrize("relative", [
-    ".", "answers", "answers/sql", "vocab/civic.ttl", "answers/sql/person_crosswalk.sql",
+    ".", "answers", "answers/sql", "linked/linked.odcs.json", "answers/sql/person_crosswalk.sql",
     "project.ddk.json", "definitions/org-id.json",
 ])
 def test_catalog_declaration_writer_preflights_symlinks(tmp_path: Path, relative: str) -> None:
@@ -1067,7 +1105,7 @@ def test_seed_release_refuses_mismatched_project_before_staging(tmp_path, fake_d
     declarations["catalog"]["recipes"].pop()
     answers.write_text(json.dumps(declarations), encoding="utf-8")
     before = _snapshot(tmp_path)
-    with pytest.raises(ValueError, match="Missing seed recipes.*organization-crosswalk"):
+    with pytest.raises(ValueError, match="Missing seed recipes.*entity-resolution"):
         build_seed_release(tmp_path / "catalog", project_path=project, backend=_SeedBackend(), docspec=fake_docspec)
     assert _snapshot(tmp_path) == before
 

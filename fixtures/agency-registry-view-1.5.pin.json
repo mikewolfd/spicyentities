@@ -11,6 +11,12 @@
   },
   "members": [
     {
+      "path": "tables/agency-registry-events.parquet",
+      "sha256": "sha256:fce2b80a184fd0de98e2d15ba2d3a68d47f84eb9b9ba1c2678bc8787af3e0c07",
+      "byteLength": 22251,
+      "rowCount": 15
+    },
+    {
       "path": "tables/agency-registry-organizations.parquet",
       "sha256": "sha256:426f3082277f07f8b75d3e154d3065d6f478f09de789393ecdcd647116d76177",
       "byteLength": 21892,

@@ -7,7 +7,7 @@
   "status": "active",
   "type": "consumer-aligned",
   "description": {
-    "purpose": "Executable DataFusion SQL crosswalks for the identifiers represented in this example."
+    "purpose": "Executable DataFusion SQL crosswalks projected from the identifier index, the ID resolution map, and the identity guards they carry."
   },
   "outputPorts": [
     {
@@ -17,6 +17,11 @@
     },
     {
       "name": "organization-crosswalk",
+      "contractId": "urn:spicyentities:answers",
+      "version": "0.1.0"
+    },
+    {
+      "name": "entity-resolution",
       "contractId": "urn:spicyentities:answers",
       "version": "0.1.0"
     }
@@ -40,6 +45,31 @@
     {
       "name": "person-organization-affiliations",
       "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
+    },
+    {
+      "name": "entity-redirects",
+      "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
+    },
+    {
+      "name": "entity-judgements",
+      "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
+    },
+    {
+      "name": "entity-labels",
+      "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
+    },
+    {
+      "name": "entity-lifecycle-events",
+      "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
+    },
+    {
+      "name": "federal-agencies",
+      "contractId": "urn:spicyentities:source",
       "version": "0.1.0"
     }
   ]

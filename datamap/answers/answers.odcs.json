@@ -6,7 +6,7 @@
   "name": "SpicyEntities Cross-Domain Entity Crosswalks (L4)",
   "status": "active",
   "description": {
-    "purpose": "Executable DataFusion SQL crosswalks for the identifiers represented in this example."
+    "purpose": "Executable DataFusion SQL crosswalks projected from the identifier index, the ID resolution map, and the identity guards they carry."
   },
   "schema": [
     {
@@ -14,14 +14,14 @@
       "name": "person_crosswalk",
       "logicalType": "object",
       "physicalType": "table",
-      "dataGranularityDescription": "One canonical person row with aligned cross-domain authority identifiers and link counts.",
-      "description": "Ready-to-join person crosswalk mapping person_id across Bioguide, FJC, FEC candidate, and CMS NPI.",
+      "dataGranularityDescription": "One person entity with its current identifiers projected from linked/entity-identifiers.",
+      "description": "Ready-to-join person crosswalk; every identifier column agrees with the identifier index (an ODCS gate checks it).",
       "properties": [
         {
           "name": "person_id",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Canonical person identifier.",
+          "description": "Person entity identifier.",
           "required": true,
           "primaryKey": true,
           "primaryKeyPosition": 1,
@@ -36,7 +36,7 @@
           "name": "canonical_name",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Authoritative display name.",
+          "description": "Display name.",
           "required": true
         },
         {
@@ -51,6 +51,20 @@
           "logicalType": "integer",
           "physicalType": "BIGINT",
           "description": "Four-digit birth year."
+        },
+        {
+          "name": "status",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Lifecycle status.",
+          "required": true
+        },
+        {
+          "name": "audience",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Publication tier.",
+          "required": true
         },
         {
           "name": "bioguide_id",
@@ -80,7 +94,7 @@
           "name": "fec_candidate_id",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Primary FEC candidate ID.",
+          "description": "FEC candidate ID; the smallest when several are current.",
           "authoritativeDefinitions": [
             {
               "type": "definition",
@@ -104,7 +118,7 @@
           "name": "identifier_count",
           "logicalType": "integer",
           "physicalType": "BIGINT",
-          "description": "Count of distinct external identifiers linked to this person.",
+          "description": "Count of current external identifiers held by this person.",
           "required": true
         },
         {
@@ -114,6 +128,36 @@
           "description": "Count of recorded organization affiliations for this person.",
           "required": true
         }
+      ],
+      "quality": [
+        {
+          "name": "guard:crosswalk-agrees:bioguide_id",
+          "description": "bioguide_id is a current bioguide identifier of the row's entity in linked/entity-identifiers, and is filled whenever one exists.",
+          "type": "sql",
+          "query": "SELECT\n  (SELECT COUNT(*) FROM ${object} AS x\n   LEFT JOIN entity_identifiers AS i ON i.person_id = x.person_id AND i.source_system = 'bioguide'\n     AND i.source_identifier = x.bioguide_id AND i.valid_through IS NULL\n   WHERE x.bioguide_id IS NOT NULL AND i.source_identifier IS NULL)\n  + (SELECT COUNT(*) FROM ${object} AS x\n     JOIN entity_identifiers AS i ON i.person_id = x.person_id AND i.source_system = 'bioguide'\n       AND i.valid_through IS NULL\n     WHERE x.bioguide_id IS NULL)\n  AS violations",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:crosswalk-agrees:fjc_nid",
+          "description": "fjc_nid is a current fjc identifier of the row's entity in linked/entity-identifiers, and is filled whenever one exists.",
+          "type": "sql",
+          "query": "SELECT\n  (SELECT COUNT(*) FROM ${object} AS x\n   LEFT JOIN entity_identifiers AS i ON i.person_id = x.person_id AND i.source_system = 'fjc'\n     AND i.source_identifier = x.fjc_nid AND i.valid_through IS NULL\n   WHERE x.fjc_nid IS NOT NULL AND i.source_identifier IS NULL)\n  + (SELECT COUNT(*) FROM ${object} AS x\n     JOIN entity_identifiers AS i ON i.person_id = x.person_id AND i.source_system = 'fjc'\n       AND i.valid_through IS NULL\n     WHERE x.fjc_nid IS NULL)\n  AS violations",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:crosswalk-agrees:fec_candidate_id",
+          "description": "fec_candidate_id is a current fec_candidate identifier of the row's entity in linked/entity-identifiers, and is filled whenever one exists.",
+          "type": "sql",
+          "query": "SELECT\n  (SELECT COUNT(*) FROM ${object} AS x\n   LEFT JOIN entity_identifiers AS i ON i.person_id = x.person_id AND i.source_system = 'fec_candidate'\n     AND i.source_identifier = x.fec_candidate_id AND i.valid_through IS NULL\n   WHERE x.fec_candidate_id IS NOT NULL AND i.source_identifier IS NULL)\n  + (SELECT COUNT(*) FROM ${object} AS x\n     JOIN entity_identifiers AS i ON i.person_id = x.person_id AND i.source_system = 'fec_candidate'\n       AND i.valid_through IS NULL\n     WHERE x.fec_candidate_id IS NULL)\n  AS violations",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:crosswalk-agrees:npi",
+          "description": "npi is a current nppes identifier of the row's entity in linked/entity-identifiers, and is filled whenever one exists.",
+          "type": "sql",
+          "query": "SELECT\n  (SELECT COUNT(*) FROM ${object} AS x\n   LEFT JOIN entity_identifiers AS i ON i.person_id = x.person_id AND i.source_system = 'nppes'\n     AND i.source_identifier = x.npi AND i.valid_through IS NULL\n   WHERE x.npi IS NOT NULL AND i.source_identifier IS NULL)\n  + (SELECT COUNT(*) FROM ${object} AS x\n     JOIN entity_identifiers AS i ON i.person_id = x.person_id AND i.source_system = 'nppes'\n       AND i.valid_through IS NULL\n     WHERE x.npi IS NULL)\n  AS violations",
+          "mustBe": 0
+        }
       ]
     },
     {
@@ -121,14 +165,14 @@
       "name": "organization_crosswalk",
       "logicalType": "object",
       "physicalType": "table",
-      "dataGranularityDescription": "One canonical organization row with aligned federal, corporate, tax, campaign, and lobbying identifiers.",
-      "description": "Ready-to-join organization crosswalk mapping org_id across UEI, EIN, SEC CIK, FEC Committee, LDA, and Agency Code.",
+      "dataGranularityDescription": "One organization entity with its current identifiers projected from linked/entity-identifiers.",
+      "description": "Ready-to-join organization crosswalk; every identifier column agrees with the identifier index (an ODCS gate checks it).",
       "properties": [
         {
           "name": "org_id",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Canonical organization identifier.",
+          "description": "Organization entity identifier.",
           "required": true,
           "primaryKey": true,
           "primaryKeyPosition": 1,
@@ -143,7 +187,7 @@
           "name": "canonical_name",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Authoritative display name.",
+          "description": "Display name.",
           "required": true
         },
         {
@@ -157,7 +201,7 @@
           "name": "parent_org_id",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Parent canonical org_id.",
+          "description": "Parent org_id.",
           "authoritativeDefinitions": [
             {
               "type": "definition",
@@ -166,10 +210,33 @@
           ]
         },
         {
+          "name": "status",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Lifecycle status.",
+          "required": true
+        },
+        {
+          "name": "audience",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Publication tier.",
+          "required": true
+        },
+        {
+          "name": "agency_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Current Federal Register agency slug.",
+          "logicalTypeOptions": {
+            "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+          }
+        },
+        {
           "name": "agency_code",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Regulations.gov / sub-tier agency code.",
+          "description": "Regulations.gov agency code.",
           "authoritativeDefinitions": [
             {
               "type": "definition",
@@ -193,7 +260,7 @@
           "name": "ein",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "IRS Employer Identification Number.",
+          "description": "IRS Employer Identification Number (a crosswalk attribute, never a merge key).",
           "authoritativeDefinitions": [
             {
               "type": "definition",
@@ -241,7 +308,7 @@
           "name": "lda_client_id",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Senate OPR LDA client identifier.",
+          "description": "Senate OPR LDA client identifier; the smallest when several are current.",
           "authoritativeDefinitions": [
             {
               "type": "definition",
@@ -265,7 +332,7 @@
           "name": "identifier_count",
           "logicalType": "integer",
           "physicalType": "BIGINT",
-          "description": "Count of distinct external identifiers linked to this organization.",
+          "description": "Count of current external identifiers held by this organization.",
           "required": true
         },
         {
@@ -274,6 +341,407 @@
           "physicalType": "BIGINT",
           "description": "Count of distinct people affiliated with this organization.",
           "required": true
+        }
+      ],
+      "quality": [
+        {
+          "name": "guard:crosswalk-agrees:agency_id",
+          "description": "agency_id is a current federal_agencies identifier of the row's entity in linked/entity-identifiers, and is filled whenever one exists.",
+          "type": "sql",
+          "query": "SELECT\n  (SELECT COUNT(*) FROM ${object} AS x\n   LEFT JOIN entity_identifiers AS i ON i.org_id = x.org_id AND i.source_system = 'federal_agencies'\n     AND i.source_identifier = x.agency_id AND i.valid_through IS NULL\n   WHERE x.agency_id IS NOT NULL AND i.source_identifier IS NULL)\n  + (SELECT COUNT(*) FROM ${object} AS x\n     JOIN entity_identifiers AS i ON i.org_id = x.org_id AND i.source_system = 'federal_agencies'\n       AND i.valid_through IS NULL\n     WHERE x.agency_id IS NULL)\n  AS violations",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:crosswalk-agrees:agency_code",
+          "description": "agency_code is a current regulations_gov_agency identifier of the row's entity in linked/entity-identifiers, and is filled whenever one exists.",
+          "type": "sql",
+          "query": "SELECT\n  (SELECT COUNT(*) FROM ${object} AS x\n   LEFT JOIN entity_identifiers AS i ON i.org_id = x.org_id AND i.source_system = 'regulations_gov_agency'\n     AND i.source_identifier = x.agency_code AND i.valid_through IS NULL\n   WHERE x.agency_code IS NOT NULL AND i.source_identifier IS NULL)\n  + (SELECT COUNT(*) FROM ${object} AS x\n     JOIN entity_identifiers AS i ON i.org_id = x.org_id AND i.source_system = 'regulations_gov_agency'\n       AND i.valid_through IS NULL\n     WHERE x.agency_code IS NULL)\n  AS violations",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:crosswalk-agrees:uei",
+          "description": "uei is a current sam identifier of the row's entity in linked/entity-identifiers, and is filled whenever one exists.",
+          "type": "sql",
+          "query": "SELECT\n  (SELECT COUNT(*) FROM ${object} AS x\n   LEFT JOIN entity_identifiers AS i ON i.org_id = x.org_id AND i.source_system = 'sam'\n     AND i.source_identifier = x.uei AND i.valid_through IS NULL\n   WHERE x.uei IS NOT NULL AND i.source_identifier IS NULL)\n  + (SELECT COUNT(*) FROM ${object} AS x\n     JOIN entity_identifiers AS i ON i.org_id = x.org_id AND i.source_system = 'sam'\n       AND i.valid_through IS NULL\n     WHERE x.uei IS NULL)\n  AS violations",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:crosswalk-agrees:ein",
+          "description": "ein is a current ein identifier of the row's entity in linked/entity-identifiers, and is filled whenever one exists.",
+          "type": "sql",
+          "query": "SELECT\n  (SELECT COUNT(*) FROM ${object} AS x\n   LEFT JOIN entity_identifiers AS i ON i.org_id = x.org_id AND i.source_system = 'ein'\n     AND i.source_identifier = x.ein AND i.valid_through IS NULL\n   WHERE x.ein IS NOT NULL AND i.source_identifier IS NULL)\n  + (SELECT COUNT(*) FROM ${object} AS x\n     JOIN entity_identifiers AS i ON i.org_id = x.org_id AND i.source_system = 'ein'\n       AND i.valid_through IS NULL\n     WHERE x.ein IS NULL)\n  AS violations",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:crosswalk-agrees:sec_cik",
+          "description": "sec_cik is a current sec identifier of the row's entity in linked/entity-identifiers, and is filled whenever one exists.",
+          "type": "sql",
+          "query": "SELECT\n  (SELECT COUNT(*) FROM ${object} AS x\n   LEFT JOIN entity_identifiers AS i ON i.org_id = x.org_id AND i.source_system = 'sec'\n     AND i.source_identifier = x.sec_cik AND i.valid_through IS NULL\n   WHERE x.sec_cik IS NOT NULL AND i.source_identifier IS NULL)\n  + (SELECT COUNT(*) FROM ${object} AS x\n     JOIN entity_identifiers AS i ON i.org_id = x.org_id AND i.source_system = 'sec'\n       AND i.valid_through IS NULL\n     WHERE x.sec_cik IS NULL)\n  AS violations",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:crosswalk-agrees:fec_committee_id",
+          "description": "fec_committee_id is a current fec_committee identifier of the row's entity in linked/entity-identifiers, and is filled whenever one exists.",
+          "type": "sql",
+          "query": "SELECT\n  (SELECT COUNT(*) FROM ${object} AS x\n   LEFT JOIN entity_identifiers AS i ON i.org_id = x.org_id AND i.source_system = 'fec_committee'\n     AND i.source_identifier = x.fec_committee_id AND i.valid_through IS NULL\n   WHERE x.fec_committee_id IS NOT NULL AND i.source_identifier IS NULL)\n  + (SELECT COUNT(*) FROM ${object} AS x\n     JOIN entity_identifiers AS i ON i.org_id = x.org_id AND i.source_system = 'fec_committee'\n       AND i.valid_through IS NULL\n     WHERE x.fec_committee_id IS NULL)\n  AS violations",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:crosswalk-agrees:lda_registrant_id",
+          "description": "lda_registrant_id is a current lda_registrant identifier of the row's entity in linked/entity-identifiers, and is filled whenever one exists.",
+          "type": "sql",
+          "query": "SELECT\n  (SELECT COUNT(*) FROM ${object} AS x\n   LEFT JOIN entity_identifiers AS i ON i.org_id = x.org_id AND i.source_system = 'lda_registrant'\n     AND i.source_identifier = x.lda_registrant_id AND i.valid_through IS NULL\n   WHERE x.lda_registrant_id IS NOT NULL AND i.source_identifier IS NULL)\n  + (SELECT COUNT(*) FROM ${object} AS x\n     JOIN entity_identifiers AS i ON i.org_id = x.org_id AND i.source_system = 'lda_registrant'\n       AND i.valid_through IS NULL\n     WHERE x.lda_registrant_id IS NULL)\n  AS violations",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:crosswalk-agrees:lda_client_id",
+          "description": "lda_client_id is a current lda_client identifier of the row's entity in linked/entity-identifiers, and is filled whenever one exists.",
+          "type": "sql",
+          "query": "SELECT\n  (SELECT COUNT(*) FROM ${object} AS x\n   LEFT JOIN entity_identifiers AS i ON i.org_id = x.org_id AND i.source_system = 'lda_client'\n     AND i.source_identifier = x.lda_client_id AND i.valid_through IS NULL\n   WHERE x.lda_client_id IS NOT NULL AND i.source_identifier IS NULL)\n  + (SELECT COUNT(*) FROM ${object} AS x\n     JOIN entity_identifiers AS i ON i.org_id = x.org_id AND i.source_system = 'lda_client'\n       AND i.valid_through IS NULL\n     WHERE x.lda_client_id IS NULL)\n  AS violations",
+          "mustBe": 0
+        }
+      ]
+    },
+    {
+      "id": "entity_resolution",
+      "name": "entity_resolution",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One issued entity ID and the current entity that answers for it.",
+      "description": "Read-only ID-to-current-entity mapping: current entities map to themselves, superseded IDs follow their one-hop redirect. Carries the identity guards as ODCS quality rules.",
+      "properties": [
+        {
+          "name": "entity_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Any issued entity ID (person:\u2026 or org:\u2026).",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1
+        },
+        {
+          "name": "entity_kind",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Entity kind.",
+          "required": true
+        },
+        {
+          "name": "status",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Lifecycle status of entity_id.",
+          "required": true
+        },
+        {
+          "name": "current_entity_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Entity that answers for entity_id.",
+          "required": true
+        },
+        {
+          "name": "audience",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Publication tier of the current entity.",
+          "required": true
+        }
+      ],
+      "quality": [
+        {
+          "name": "guard:merge-across-negative-judgement",
+          "description": "No current negative judgement may join two identifiers that positive judgements, redirects or the index place in one entity.",
+          "type": "sql",
+          "query": "WITH RECURSIVE\nidx AS (\n  SELECT entity_kind, source_system, source_identifier, COALESCE(person_id, org_id) AS entity_id\n  FROM entity_identifiers\n),\ncur AS (SELECT * FROM entity_judgements WHERE retracted_at IS NULL),\npos AS (\n  SELECT l.entity_id AS a, r.entity_id AS b\n  FROM cur AS j\n  JOIN idx AS l ON l.entity_kind = j.entity_kind AND l.source_system = j.left_source_system\n    AND l.source_identifier = j.left_source_identifier\n  JOIN idx AS r ON r.entity_kind = j.entity_kind AND r.source_system = j.right_source_system\n    AND r.source_identifier = j.right_source_identifier\n  WHERE j.judgement = 'positive' AND l.entity_id <> r.entity_id\n  UNION ALL\n  SELECT superseded_id AS a, current_id AS b FROM entity_redirects\n),\nedge AS (SELECT a, b FROM pos UNION SELECT b AS a, a AS b FROM pos),\nreach(a, b) AS (\n  SELECT a, b FROM edge\n  UNION\n  SELECT reach.a, edge.b FROM reach JOIN edge ON reach.b = edge.a\n),\ncomp AS (SELECT a AS entity_id, MIN(b) AS rep FROM reach GROUP BY a),\nnode AS (\n  SELECT idx.entity_kind, idx.source_system, idx.source_identifier,\n    CASE WHEN comp.rep IS NULL OR idx.entity_id < comp.rep THEN idx.entity_id ELSE comp.rep END AS rep\n  FROM idx LEFT JOIN comp ON comp.entity_id = idx.entity_id\n)\n\nSELECT COUNT(*) AS violations\nFROM cur AS j\nJOIN node AS l ON l.entity_kind = j.entity_kind AND l.source_system = j.left_source_system\n  AND l.source_identifier = j.left_source_identifier\nJOIN node AS r ON r.entity_kind = j.entity_kind AND r.source_system = j.right_source_system\n  AND r.source_identifier = j.right_source_identifier\nWHERE j.judgement = 'negative' AND l.rep = r.rep",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:merge-gives-two-once-per-entity-values",
+          "description": "No entity, after merges, may hold two values of a once_per_entity scheme (bioguide, fec_committee, fjc, lda_registrant, nppes, regulations_gov_agency, sam, sec; read from the RefSpec definitions' multiplicity).",
+          "type": "sql",
+          "query": "WITH RECURSIVE\nidx AS (\n  SELECT entity_kind, source_system, source_identifier, COALESCE(person_id, org_id) AS entity_id\n  FROM entity_identifiers\n),\ncur AS (SELECT * FROM entity_judgements WHERE retracted_at IS NULL),\npos AS (\n  SELECT l.entity_id AS a, r.entity_id AS b\n  FROM cur AS j\n  JOIN idx AS l ON l.entity_kind = j.entity_kind AND l.source_system = j.left_source_system\n    AND l.source_identifier = j.left_source_identifier\n  JOIN idx AS r ON r.entity_kind = j.entity_kind AND r.source_system = j.right_source_system\n    AND r.source_identifier = j.right_source_identifier\n  WHERE j.judgement = 'positive' AND l.entity_id <> r.entity_id\n  UNION ALL\n  SELECT superseded_id AS a, current_id AS b FROM entity_redirects\n),\nedge AS (SELECT a, b FROM pos UNION SELECT b AS a, a AS b FROM pos),\nreach(a, b) AS (\n  SELECT a, b FROM edge\n  UNION\n  SELECT reach.a, edge.b FROM reach JOIN edge ON reach.b = edge.a\n),\ncomp AS (SELECT a AS entity_id, MIN(b) AS rep FROM reach GROUP BY a),\nnode AS (\n  SELECT idx.entity_kind, idx.source_system, idx.source_identifier,\n    CASE WHEN comp.rep IS NULL OR idx.entity_id < comp.rep THEN idx.entity_id ELSE comp.rep END AS rep\n  FROM idx LEFT JOIN comp ON comp.entity_id = idx.entity_id\n)\n\nSELECT COUNT(*) AS violations FROM (\n  SELECT rep, entity_kind, source_system FROM node\n  WHERE source_system IN ('bioguide', 'fec_committee', 'fjc', 'lda_registrant', 'nppes', 'regulations_gov_agency', 'sam', 'sec')\n  GROUP BY rep, entity_kind, source_system\n  HAVING COUNT(DISTINCT source_identifier) > 1\n) AS clash",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:non-merge-key-positive",
+          "description": "No current positive judgement may equate an identifier of a non-merge-key system (ein).",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_judgements\nWHERE retracted_at IS NULL AND judgement = 'positive'\n  AND (left_source_system IN ('ein') OR right_source_system IN ('ein'))",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:positive-judgement-applied",
+          "description": "Both sides of a current positive judgement resolve, after one redirect hop, to the same current entity.",
+          "type": "sql",
+          "query": "WITH idx AS (\n  SELECT i.entity_kind, i.source_system, i.source_identifier,\n    COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id\n  FROM entity_identifiers AS i\n  LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)\n)\nSELECT COUNT(*) AS violations\nFROM entity_judgements AS j\nLEFT JOIN idx AS l ON l.entity_kind = j.entity_kind AND l.source_system = j.left_source_system\n  AND l.source_identifier = j.left_source_identifier\nLEFT JOIN idx AS r ON r.entity_kind = j.entity_kind AND r.source_system = j.right_source_system\n  AND r.source_identifier = j.right_source_identifier\nWHERE j.retracted_at IS NULL AND j.judgement = 'positive'\n  AND (l.entity_id IS NULL OR r.entity_id IS NULL OR l.entity_id <> r.entity_id)",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:closed-list:people.status",
+          "description": "people.status takes only active, merged, split, duplicate, withdrawn, inactive.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM people WHERE status IS NULL OR status NOT IN ('active', 'merged', 'split', 'duplicate', 'withdrawn', 'inactive')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:closed-list:people.audience",
+          "description": "people.audience takes only publishable, internal_evidence_only.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM people WHERE audience IS NULL OR audience NOT IN ('publishable', 'internal_evidence_only')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:closed-list:organizations.status",
+          "description": "organizations.status takes only active, merged, split, duplicate, withdrawn, inactive.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM organizations WHERE status IS NULL OR status NOT IN ('active', 'merged', 'split', 'duplicate', 'withdrawn', 'inactive')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:closed-list:organizations.audience",
+          "description": "organizations.audience takes only publishable, internal_evidence_only.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM organizations WHERE audience IS NULL OR audience NOT IN ('publishable', 'internal_evidence_only')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:closed-list:entity_identifiers.entity_kind",
+          "description": "entity_identifiers.entity_kind takes only person, organization.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_identifiers WHERE entity_kind IS NULL OR entity_kind NOT IN ('person', 'organization')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:closed-list:entity_identifiers.source_system",
+          "description": "entity_identifiers.source_system takes only bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_identifiers WHERE source_system IS NULL OR source_system NOT IN ('bioguide', 'fjc', 'fec_candidate', 'nppes', 'sam', 'sec', 'ein', 'fec_committee', 'lda_registrant', 'lda_client', 'regulations_gov_agency', 'federal_agencies')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:closed-list:entity_judgements.entity_kind",
+          "description": "entity_judgements.entity_kind takes only person, organization.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_judgements WHERE entity_kind IS NULL OR entity_kind NOT IN ('person', 'organization')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:closed-list:entity_judgements.judgement",
+          "description": "entity_judgements.judgement takes only positive, negative, unsure.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_judgements WHERE judgement IS NULL OR judgement NOT IN ('positive', 'negative', 'unsure')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:closed-list:entity_judgements.evidence_grade",
+          "description": "entity_judgements.evidence_grade takes only E1, E2, E3, E4, E5.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_judgements WHERE evidence_grade IS NULL OR evidence_grade NOT IN ('E1', 'E2', 'E3', 'E4', 'E5')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:closed-list:entity_judgements.audience",
+          "description": "entity_judgements.audience takes only publishable, internal_evidence_only.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_judgements WHERE audience IS NULL OR audience NOT IN ('publishable', 'internal_evidence_only')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:closed-list:entity_judgements.left_source_system",
+          "description": "entity_judgements.left_source_system takes only bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_judgements WHERE left_source_system IS NULL OR left_source_system NOT IN ('bioguide', 'fjc', 'fec_candidate', 'nppes', 'sam', 'sec', 'ein', 'fec_committee', 'lda_registrant', 'lda_client', 'regulations_gov_agency', 'federal_agencies')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:closed-list:entity_judgements.right_source_system",
+          "description": "entity_judgements.right_source_system takes only bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_judgements WHERE right_source_system IS NULL OR right_source_system NOT IN ('bioguide', 'fjc', 'fec_candidate', 'nppes', 'sam', 'sec', 'ein', 'fec_committee', 'lda_registrant', 'lda_client', 'regulations_gov_agency', 'federal_agencies')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:closed-list:entity_redirects.entity_kind",
+          "description": "entity_redirects.entity_kind takes only person, organization.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_redirects WHERE entity_kind IS NULL OR entity_kind NOT IN ('person', 'organization')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:closed-list:entity_redirects.reason",
+          "description": "entity_redirects.reason takes only merged, duplicate.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_redirects WHERE reason IS NULL OR reason NOT IN ('merged', 'duplicate')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:closed-list:entity_labels.entity_kind",
+          "description": "entity_labels.entity_kind takes only person, organization.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_labels WHERE entity_kind IS NULL OR entity_kind NOT IN ('person', 'organization')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:closed-list:entity_labels.label_kind",
+          "description": "entity_labels.label_kind takes only canonical, dba, former, short.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_labels WHERE label_kind IS NULL OR label_kind NOT IN ('canonical', 'dba', 'former', 'short')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:closed-list:entity_lifecycle_events.entity_kind",
+          "description": "entity_lifecycle_events.entity_kind takes only person, organization.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_lifecycle_events WHERE entity_kind IS NULL OR entity_kind NOT IN ('person', 'organization')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:closed-list:entity_lifecycle_events.event_kind",
+          "description": "entity_lifecycle_events.event_kind takes only renamed, merged, split, duplicate, withdrawn, deactivated, reactivated.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_lifecycle_events WHERE event_kind IS NULL OR event_kind NOT IN ('renamed', 'merged', 'split', 'duplicate', 'withdrawn', 'deactivated', 'reactivated')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:method-version-shape",
+          "description": "entity_judgements.method_version is method@version.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_judgements WHERE NOT regexp_like(method_version, '^[a-z0-9][a-z0-9_.:-]*@[0-9A-Za-z][0-9A-Za-z_.+-]*$')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:entity-kind-id-column",
+          "description": "Person identifiers fill person_id only and organization identifiers org_id only; every entity_id carries its kind's prefix.",
+          "type": "sql",
+          "query": "SELECT\n  (SELECT COUNT(*) FROM entity_identifiers\n   WHERE (entity_kind = 'person' AND (person_id IS NULL OR org_id IS NOT NULL))\n      OR (entity_kind = 'organization' AND (org_id IS NULL OR person_id IS NOT NULL)))\n  + (SELECT COUNT(*) FROM (\n       SELECT entity_kind, entity_id FROM entity_labels\n       UNION ALL SELECT entity_kind, entity_id FROM entity_lifecycle_events\n       UNION ALL SELECT entity_kind, related_entity_id FROM entity_lifecycle_events WHERE related_entity_id IS NOT NULL\n       UNION ALL SELECT entity_kind, superseded_id FROM entity_redirects\n       UNION ALL SELECT entity_kind, current_id FROM entity_redirects\n     ) AS ids\n     WHERE NOT ((entity_kind = 'person' AND starts_with(entity_id, 'person:'))\n             OR (entity_kind = 'organization' AND starts_with(entity_id, 'org:'))))\n  AS violations",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:date-order",
+          "description": "valid_from <= valid_through on identifiers and labels; created_at <= retracted_at on judgements.",
+          "type": "sql",
+          "query": "SELECT\n  (SELECT COUNT(*) FROM entity_identifiers WHERE valid_from > valid_through)\n  + (SELECT COUNT(*) FROM entity_labels WHERE valid_from > valid_through)\n  + (SELECT COUNT(*) FROM entity_judgements WHERE created_at > retracted_at)\n  AS violations",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:parent-cycle",
+          "description": "No organization is its own ancestor through parent_org_id.",
+          "type": "sql",
+          "query": "WITH RECURSIVE up(org_id, ancestor) AS (\n  SELECT org_id, parent_org_id FROM organizations WHERE parent_org_id IS NOT NULL\n  UNION\n  SELECT up.org_id, o.parent_org_id FROM up JOIN organizations AS o ON o.org_id = up.ancestor\n  WHERE o.parent_org_id IS NOT NULL\n)\nSELECT COUNT(DISTINCT org_id) AS violations FROM up WHERE org_id = ancestor",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:identity-targets-resolve",
+          "description": "Identifiers, labels, events, redirects and both judgement sides name existing entities or indexed identifiers.",
+          "type": "sql",
+          "query": "WITH spine AS (\n  SELECT 'person' AS entity_kind, person_id AS entity_id, status, canonical_name FROM people\n  UNION ALL\n  SELECT 'organization' AS entity_kind, org_id AS entity_id, status, canonical_name FROM organizations\n)\nSELECT\n  (SELECT COUNT(*) FROM entity_identifiers AS i LEFT JOIN spine AS s\n     ON s.entity_kind = i.entity_kind AND s.entity_id = COALESCE(i.person_id, i.org_id) WHERE s.entity_id IS NULL)\n  + (SELECT COUNT(*) FROM (\n       SELECT entity_kind, entity_id FROM entity_labels\n       UNION ALL SELECT entity_kind, entity_id FROM entity_lifecycle_events\n       UNION ALL SELECT entity_kind, related_entity_id FROM entity_lifecycle_events WHERE related_entity_id IS NOT NULL\n       UNION ALL SELECT entity_kind, superseded_id FROM entity_redirects\n       UNION ALL SELECT entity_kind, current_id FROM entity_redirects\n     ) AS ref LEFT JOIN spine AS s ON s.entity_kind = ref.entity_kind AND s.entity_id = ref.entity_id\n     WHERE s.entity_id IS NULL)\n  + (SELECT COUNT(*) FROM (\n       SELECT entity_kind, left_source_system AS source_system, left_source_identifier AS source_identifier\n       FROM entity_judgements\n       UNION ALL\n       SELECT entity_kind, right_source_system, right_source_identifier FROM entity_judgements\n     ) AS side LEFT JOIN entity_identifiers AS i ON i.entity_kind = side.entity_kind\n       AND i.source_system = side.source_system AND i.source_identifier = side.source_identifier\n     WHERE i.source_identifier IS NULL)\n  AS violations",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:index-names-current-entities",
+          "description": "Identifiers resolve only to active or inactive entities; superseded entities answer through redirects.",
+          "type": "sql",
+          "query": "WITH spine AS (\n  SELECT 'person' AS entity_kind, person_id AS entity_id, status, canonical_name FROM people\n  UNION ALL\n  SELECT 'organization' AS entity_kind, org_id AS entity_id, status, canonical_name FROM organizations\n)\nSELECT COUNT(*) AS violations FROM entity_identifiers AS i\nJOIN spine AS s ON s.entity_kind = i.entity_kind AND s.entity_id = COALESCE(i.person_id, i.org_id)\nWHERE s.status NOT IN ('active', 'inactive')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:one-current-judgement-per-pair",
+          "description": "At most one unretracted judgement per source-identifier pair.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM (\n  SELECT entity_kind, left_source_system, left_source_identifier, right_source_system, right_source_identifier FROM entity_judgements WHERE retracted_at IS NULL\n  GROUP BY entity_kind, left_source_system, left_source_identifier, right_source_system, right_source_identifier HAVING COUNT(*) > 1\n) AS dup",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:judgement-pair-order",
+          "description": "A pair is stored once, left side ordered before right by (source_system, source_identifier).",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_judgements\nWHERE NOT (left_source_system < right_source_system\n  OR (left_source_system = right_source_system AND left_source_identifier < right_source_identifier))",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:redirect-one-hop",
+          "description": "Every redirect lands on an active or inactive entity that is not itself redirected.",
+          "type": "sql",
+          "query": "WITH spine AS (\n  SELECT 'person' AS entity_kind, person_id AS entity_id, status, canonical_name FROM people\n  UNION ALL\n  SELECT 'organization' AS entity_kind, org_id AS entity_id, status, canonical_name FROM organizations\n)\nSELECT COUNT(*) AS violations FROM entity_redirects AS r\nLEFT JOIN spine AS s ON s.entity_kind = r.entity_kind AND s.entity_id = r.current_id\nLEFT JOIN entity_redirects AS again ON again.superseded_id = r.current_id\nWHERE again.superseded_id IS NOT NULL OR s.status IS NULL OR s.status NOT IN ('active', 'inactive')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:status-redirect-agreement",
+          "description": "Merged and duplicate entities have exactly one redirect, whose reason is their status; no other entity has one.",
+          "type": "sql",
+          "query": "WITH spine AS (\n  SELECT 'person' AS entity_kind, person_id AS entity_id, status, canonical_name FROM people\n  UNION ALL\n  SELECT 'organization' AS entity_kind, org_id AS entity_id, status, canonical_name FROM organizations\n)\nSELECT COUNT(*) AS violations FROM spine AS s\nLEFT JOIN (SELECT superseded_id, MIN(reason) AS reason, COUNT(*) AS n FROM entity_redirects GROUP BY superseded_id) AS r\n  ON r.superseded_id = s.entity_id\nWHERE (s.status IN ('merged', 'duplicate') AND (r.n IS NULL OR r.n <> 1 OR r.reason <> s.status))\n   OR (s.status NOT IN ('merged', 'duplicate') AND r.n IS NOT NULL)",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:primary-key:people",
+          "description": "people holds one row per (person_id); for entity_identifiers this means each identifier has one owner.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM (SELECT person_id FROM people GROUP BY person_id HAVING COUNT(*) > 1) AS dup",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:primary-key:organizations",
+          "description": "organizations holds one row per (org_id); for entity_identifiers this means each identifier has one owner.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM (SELECT org_id FROM organizations GROUP BY org_id HAVING COUNT(*) > 1) AS dup",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:primary-key:entity_identifiers",
+          "description": "entity_identifiers holds one row per (entity_kind, source_system, source_identifier); for entity_identifiers this means each identifier has one owner.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM (SELECT entity_kind, source_system, source_identifier FROM entity_identifiers GROUP BY entity_kind, source_system, source_identifier HAVING COUNT(*) > 1) AS dup",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:primary-key:entity_judgements",
+          "description": "entity_judgements holds one row per (judgement_id); for entity_identifiers this means each identifier has one owner.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM (SELECT judgement_id FROM entity_judgements GROUP BY judgement_id HAVING COUNT(*) > 1) AS dup",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:primary-key:entity_redirects",
+          "description": "entity_redirects holds one row per (superseded_id); for entity_identifiers this means each identifier has one owner.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM (SELECT superseded_id FROM entity_redirects GROUP BY superseded_id HAVING COUNT(*) > 1) AS dup",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:primary-key:entity_labels",
+          "description": "entity_labels holds one row per (entity_id, label_kind, label); for entity_identifiers this means each identifier has one owner.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM (SELECT entity_id, label_kind, label FROM entity_labels GROUP BY entity_id, label_kind, label HAVING COUNT(*) > 1) AS dup",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:primary-key:entity_lifecycle_events",
+          "description": "entity_lifecycle_events holds one row per (event_id); for entity_identifiers this means each identifier has one owner.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM (SELECT event_id FROM entity_lifecycle_events GROUP BY event_id HAVING COUNT(*) > 1) AS dup",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:canonical-label-agrees",
+          "description": "Each entity has exactly one current canonical label, equal to its canonical_name.",
+          "type": "sql",
+          "query": "WITH spine AS (\n  SELECT 'person' AS entity_kind, person_id AS entity_id, status, canonical_name FROM people\n  UNION ALL\n  SELECT 'organization' AS entity_kind, org_id AS entity_id, status, canonical_name FROM organizations\n)\nSELECT COUNT(*) AS violations FROM spine AS s\nLEFT JOIN (\n  SELECT entity_kind, entity_id, MIN(label) AS label, COUNT(*) AS n FROM entity_labels\n  WHERE label_kind = 'canonical' AND valid_through IS NULL GROUP BY entity_kind, entity_id\n) AS l ON l.entity_kind = s.entity_kind AND l.entity_id = s.entity_id\nWHERE l.n IS NULL OR l.n <> 1 OR l.label <> s.canonical_name",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:one-primary-anchor",
+          "description": "Each active or inactive entity has exactly one current primary identifier, its external anchor.",
+          "type": "sql",
+          "query": "WITH spine AS (\n  SELECT 'person' AS entity_kind, person_id AS entity_id, status, canonical_name FROM people\n  UNION ALL\n  SELECT 'organization' AS entity_kind, org_id AS entity_id, status, canonical_name FROM organizations\n)\nSELECT COUNT(*) AS violations FROM spine AS s\nLEFT JOIN (\n  SELECT COALESCE(person_id, org_id) AS entity_id, COUNT(*) AS n FROM entity_identifiers\n  WHERE is_primary AND valid_through IS NULL GROUP BY COALESCE(person_id, org_id)\n) AS p ON p.entity_id = s.entity_id\nWHERE s.status IN ('active', 'inactive') AND (p.n IS NULL OR p.n <> 1)",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:agency-succession-same-entity",
+          "description": "A Federal Register agency and its REF-072 successor resolve, after one redirect hop, to one entity: a rename is a label and a lifecycle event, never a new entity.",
+          "type": "sql",
+          "query": "WITH slug AS (\n  SELECT i.source_identifier AS agency_id, COALESCE(r.current_id, i.org_id) AS entity_id\n  FROM entity_identifiers AS i\n  LEFT JOIN entity_redirects AS r ON r.superseded_id = i.org_id\n  WHERE i.entity_kind = 'organization' AND i.source_system = 'federal_agencies'\n)\nSELECT COUNT(*) AS violations FROM federal_agencies AS a\nLEFT JOIN slug AS p ON p.agency_id = a.agency_id\nLEFT JOIN slug AS s ON s.agency_id = a.successor_agency_id\nWHERE a.successor_agency_id IS NOT NULL\n  AND (p.entity_id IS NULL OR s.entity_id IS NULL OR p.entity_id <> s.entity_id)",
+          "mustBe": 0
         }
       ]
     }

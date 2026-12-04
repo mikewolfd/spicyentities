@@ -3,10 +3,38 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import date
+from datetime import UTC, date, datetime
+from hashlib import sha256
 from typing import Any
 
+from spicyentities.guards import (
+    AUDIENCES,
+    EVIDENCE_GRADES,
+    JUDGEMENTS,
+    LABEL_KINDS,
+    LIFECYCLE_EVENT_KINDS,
+    METHOD_VERSION_PATTERN,
+    REDIRECT_REASONS,
+    STATUSES,
+    SYSTEM_DEFINITIONS,
+    SYSTEM_SOURCES,
+    crosswalk_agreement_rules,
+    entity_resolution_guards,
+)
+from spicyentities.ledger import Ledger
+
 PROJECT_URN = "urn:spicyentities"
+
+
+# Crosswalk columns projected from linked/entity-identifiers, by identifier system.
+PERSON_PROJECTIONS: dict[str, str] = {
+    "bioguide_id": "bioguide", "fjc_nid": "fjc", "fec_candidate_id": "fec_candidate", "npi": "nppes",
+}
+ORGANIZATION_PROJECTIONS: dict[str, str] = {
+    "agency_id": "federal_agencies", "agency_code": "regulations_gov_agency", "uei": "sam", "ein": "ein",
+    "sec_cik": "sec", "fec_committee_id": "fec_committee", "lda_registrant_id": "lda_registrant",
+    "lda_client_id": "lda_client",
+}
 
 
 def _col(
@@ -204,10 +232,12 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("treasury_cgac", "string", "Three-digit Treasury Common Governmentwide Accounting Classification code.", pattern=r"^\d{3}$"),
                 _col("sam_fhorg_id", "string", "SAM.gov Federal Hierarchy fhorgid.", pattern=r"^[1-9]\d{5,9}$"),
                 _col("fpds_agency_code", "string", "FPDS / SAM 4-character awarding agency/office code.", pattern=r"^[0-9A-Z]{2,6}$"),
+                _col("agency_code", "string", "Regulations.gov agency code the registry view records as reviewed for this agency, when it records one.", defn="regulations-gov-agency-code"),
+                _col("successor_agency_id", "string", "agency_id of the single current successor the registry view records, dated by its REF-072 event.", pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$"),
                 _col("ecfr_slug", "string", "eCFR agency slug. seed-v3 emits null: the pinned Agency Registry View records no eCFR identity for these agencies. Values return when the registry view carries an eCFR identity."),
-                _col("status", "string", "Operational status (ACTIVE or INACTIVE), when known."),
-                _col("start_date", "date", "Statutory establishment or reorganization start date."),
-                _col("end_date", "date", "Termination or succession end date when inactive."),
+                _col("status", "string", "Operational status (ACTIVE or INACTIVE), when known. seed-v4 sets INACTIVE only on an agency the registry view gives a dated successor."),
+                _col("start_date", "date", "Statutory establishment or reorganization start date. seed-v4 fills it only from a REF-072 succession event that results in this agency."),
+                _col("end_date", "date", "Termination or succession end date when inactive. seed-v4 fills it only from a REF-072 succession event."),
                 sha_col,
             ],
         ),
@@ -377,58 +407,52 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         ),
     ]
 
+    status_col = _col("status", "string", f"Lifecycle status, one of {', '.join(STATUSES)}. Merged and duplicate entities answer through linked/entity-redirects; split successors are lifecycle events.", required=True)
+    audience_col = _col("audience", "string", f"Publication tier, one of {', '.join(AUDIENCES)}. Private individuals (witnesses, commenters, mention-only people) default to internal_evidence_only; person-level publication needs an affirmative rule in the decision record.", required=True)
     l3_tables = [
         _table(
             "people",
             role="derived",
             origin="rule",
-            granularity="One canonical person across legislative, judicial, campaign finance, and healthcare registries.",
-            description="Illustrative people for testing joins in SpicyCongress and SpicyGov.",
+            granularity="One person entity, keyed by an opaque ID issued once from the repository ledger.",
+            description="Person spine. Identity joins go through linked/entity-identifiers; external identifier columns are answers-layer projections.",
             properties=[
-                _col("person_id", "string", "Canonical person identifier (person:<slug/uuid>).", pk_pos=1, defn="person-id"),
-                _col("canonical_name", "string", "Authoritative display name.", required=True),
-                _col("normalized_name", "string", "Normalized person name key.", required=True),
-                _col("bioguide_id", "string", "Congressional Bioguide identifier when Member of Congress.", defn="bioguide-id"),
-                _col("fjc_nid", "string", "Federal Judicial Center judge NID when Article III judge.", defn="fjc-nid"),
-                _col("fec_candidate_id", "string", "Primary FEC candidate identifier when federal candidate.", defn="fec-candidate-id"),
-                _col("npi", "string", "CMS 10-digit individual NPI when enumerated clinician.", defn="npi"),
+                _col("person_id", "string", "Opaque person identifier (person:<16 hex>) issued once from ledger/entity-ids.jsonl; never name-derived, never reused.", pk_pos=1, defn="person-id"),
+                _col("canonical_name", "string", "Display name; equals the entity's current canonical label.", required=True),
+                _col("normalized_name", "string", "Normalized person name key. Not an identity key: same-name people stay distinct.", required=True),
                 _col("birth_year", "integer", "Four-digit birth year when published in public authority records."),
                 _col("primary_role", "string", "Primary civic role (legislator, judge, candidate, clinician, official).", required=True),
+                status_col,
+                audience_col,
             ],
         ),
         _table(
             "organizations",
             role="derived",
             origin="rule",
-            granularity="One canonical organization across federal agencies, corporations, nonprofits, PACs, and LDA entities.",
-            description="Illustrative organizations for testing joins in SpicyCongress and SpicyGov.",
+            granularity="One organization entity, keyed by an opaque ID issued once from the repository ledger.",
+            description="Organization spine. Identity joins go through linked/entity-identifiers; external identifier columns are answers-layer projections.",
             properties=[
-                _col("org_id", "string", "Canonical organization identifier (org:<slug/uuid>).", pk_pos=1, defn="org-id"),
-                _col("canonical_name", "string", "Authoritative display name.", required=True),
+                _col("org_id", "string", "Opaque organization identifier (org:<16 hex>) issued once from ledger/entity-ids.jsonl; never name-derived, never reused.", pk_pos=1, defn="org-id"),
+                _col("canonical_name", "string", "Display name; equals the entity's current canonical label.", required=True),
                 _col("org_kind", "string", "Organization classification (federal_agency, sam_registrant, public_company, nonprofit, pac, lobbying_firm, healthcare_organization).", required=True),
-                _col("parent_org_id", "string", "Parent canonical org_id in federal or corporate hierarchy.", defn="org-id"),
-                _col("connected_sponsor_org_id", "string", "Separate organization listed as the committee’s connected sponsor.", defn="org-id"),
-                _col("agency_id", "string", "Federal Register agency_id slug when federal agency.", pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$"),
-                _col("agency_code", "string", "Regulations.gov agency code when supported by mapping evidence.", defn="regulations-gov-agency-code"),
-                _col("uei", "string", "SAM.gov 12-character Unique Entity Identifier.", defn="uei"),
-                _col("ein", "string", "IRS 9-digit Employer Identification Number.", defn="ein"),
-                _col("sec_cik", "string", "SEC 10-digit zero-padded Central Index Key.", defn="sec-cik"),
-                _col("fec_committee_id", "string", "FEC 9-character committee identifier.", defn="fec-committee-id"),
-                _col("lda_registrant_id", "string", "Senate OPR LDA registrant identifier.", defn="lda-registrant-id"),
-                _col("lda_client_id", "string", "Senate OPR LDA client identifier.", defn="lda-client-id"),
+                _col("parent_org_id", "string", "Parent org_id in the federal or corporate hierarchy; acyclic.", defn="org-id"),
+                _col("connected_sponsor_org_id", "string", "Separate organization listed as the committee's connected sponsor.", defn="org-id"),
                 _col("state", "string", "Two-letter state or jurisdiction code."),
                 _col("country", "string", "Country code when known."),
+                status_col,
+                audience_col,
             ],
         ),
         _table(
             "person-organization-affiliations",
             role="derived",
             origin="rule",
-            granularity="One time-bounded role linking a canonical person to a canonical organization.",
+            granularity="One time-bounded role linking a person entity to an organization entity.",
             description="Cross-stack affiliations uniting congressional service, judicial commissions, campaign committees, and organizational leadership.",
             properties=[
-                _col("person_id", "string", "Canonical person identifier.", pk_pos=1, defn="person-id"),
-                _col("org_id", "string", "Canonical organization identifier.", pk_pos=2, defn="org-id"),
+                _col("person_id", "string", "Person entity identifier.", pk_pos=1, defn="person-id"),
+                _col("org_id", "string", "Organization entity identifier.", pk_pos=2, defn="org-id"),
                 _col("role_kind", "string", "Normalized affiliation role kind.", pk_pos=3),
                 _col("start_date", "date", "Effective start date of the affiliation.", pk_pos=4),
                 _col("end_date", "date", "Effective end date when concluded."),
@@ -440,26 +464,28 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             "entity-identifiers",
             role="derived",
             origin="rule",
-            granularity="One external authority identifier mapped to its canonical person_id or org_id.",
-            description="Long-form identifier index resolving any (entity_kind, source_system, source_identifier) tuple to canonical entity keys.",
+            granularity="One external identifier and the entity that holds it.",
+            description="The one identity join surface: each (entity_kind, source_system, source_identifier) has one owner. EIN is the single system label ein and a crosswalk attribute, never a merge key.",
             properties=[
                 _col("entity_kind", "string", "Entity kind ('person' or 'organization').", pk_pos=1),
-                _col("source_system", "string", "External authority registry system.", pk_pos=2),
-                _col("source_identifier", "string", "Normalized identifier in that source system.", pk_pos=3),
-                _col("person_id", "string", "Resolved canonical person_id when entity_kind = 'person'.", defn="person-id"),
-                _col("org_id", "string", "Resolved canonical org_id when entity_kind = 'organization'.", defn="org-id"),
-                _col("is_primary", "boolean", "Whether this is the primary identifier for that source_system on the entity.", required=True),
+                _col("source_system", "string", f"Identifier system, one of {', '.join(SYSTEM_DEFINITIONS)}.", pk_pos=2),
+                _col("source_identifier", "string", "Identifier value in that system, normalized per its RefSpec definition.", pk_pos=3),
+                _col("person_id", "string", "Holding person when entity_kind = 'person'; null otherwise.", defn="person-id"),
+                _col("org_id", "string", "Holding organization when entity_kind = 'organization'; null otherwise.", defn="org-id"),
+                _col("is_primary", "boolean", "Whether this identifier is the entity's primary external anchor (a public canonical ID where one exists); one current anchor per current entity.", required=True),
+                _col("valid_from", "date", "First date the identifier denotes the entity, when known."),
+                _col("valid_through", "date", "Last date the identifier denotes the entity, when it no longer does (for example a predecessor agency's slug)."),
             ],
         ),
         _table(
             "entity-matches",
             role="derived",
             origin="rule",
-            granularity="One deterministic or human-adjudicated resolution decision linking a source record to a canonical entity.",
+            granularity="One deterministic or human-adjudicated resolution decision linking a source record to an entity.",
             description="Auditable entity resolution ledger recording match_method, confidence, and optional human override provenance.",
             properties=[
                 _col("match_id", "string", "Deterministic match decision identifier.", pk_pos=1),
-                _col("entity_id", "string", "Resolved canonical person_id or org_id.", required=True),
+                _col("entity_id", "string", "Resolved person_id or org_id.", required=True),
                 _col("entity_kind", "string", "Entity kind ('person' or 'organization').", required=True),
                 _col("source_system", "string", "Originating L1 registry name.", required=True),
                 _col("source_key", "string", "Originating L1 primary key.", required=True),
@@ -473,17 +499,85 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             role="evidence",
             origin="human",
             granularity="One human-reviewed split, merge, or pin decision overriding or confirming automated entity linkage.",
-            description="Curated human adjudication ledger for ambiguous names, homonyms, and cross-registry reorganizations.",
+            description="Curated human adjudication ledger for ambiguous names and homonyms; the only home of overrides.",
             properties=[
                 _col("override_id", "string", "Stable human override identifier.", pk_pos=1),
                 _col("action", "string", "Adjudicated action (merge, split, or pin).", required=True),
                 _col("entity_kind", "string", "Entity kind ('person' or 'organization').", required=True),
                 _col("source_system", "string", "Target L1 registry name.", required=True),
                 _col("source_key", "string", "Target L1 primary key.", required=True),
-                _col("target_entity_id", "string", "Canonical person_id or org_id assigned by reviewer.", required=True),
+                _col("target_entity_id", "string", "person_id or org_id assigned by reviewer.", required=True),
                 _col("reviewer", "string", "Identity of reviewer or curation team.", required=True),
                 _col("reviewed_at", "timestamp", "UTC timestamp of review decision.", required=True),
                 _col("rationale", "string", "Documented evidentiary rationale citing raw authority records.", required=True),
+            ],
+        ),
+        _table(
+            "entity-judgements",
+            role="evidence",
+            origin="human",
+            granularity="One judgement on whether two source identifiers denote the same entity; rows are appended, never edited.",
+            description="Append-only judgement ledger keyed on source-identifier pairs. A row is retracted by setting retracted_at, never deleted; at most one unretracted row per pair. Merges come only from current positives; unsure never connects; a current negative refuses any merge that would join its sides.",
+            properties=[
+                _col("judgement_id", "string", "Row identifier: jdg- and the first 16 hex of SHA-256 over the pair and created_at.", pk_pos=1, pattern=r"^jdg-[0-9a-f]{16}$"),
+                _col("entity_kind", "string", "Entity kind of both sides ('person' or 'organization').", required=True),
+                _col("left_source_system", "string", "Identifier system of the left side; the pair is stored with left ordered before right.", required=True),
+                _col("left_source_identifier", "string", "Identifier value of the left side.", required=True),
+                _col("right_source_system", "string", "Identifier system of the right side.", required=True),
+                _col("right_source_identifier", "string", "Identifier value of the right side.", required=True),
+                _col("judgement", "string", f"One of {', '.join(JUDGEMENTS)}.", required=True),
+                _col("evidence_grade", "string", f"RefSpec REF-035 evidence tier, one of {', '.join(EVIDENCE_GRADES)}; not a score.", required=True),
+                _col("method_version", "string", "Method that produced the judgement, as method@version.", required=True, pattern=METHOD_VERSION_PATTERN),
+                _col("actor", "string", "Who recorded the judgement (a reviewer, or an agent proposing for review).", required=True),
+                _col("created_at", "timestamp", "UTC time the judgement was recorded.", required=True),
+                _col("retracted_at", "timestamp", "UTC time the judgement was retracted or superseded; null while current."),
+                _col("rationale", "string", "Evidence the judgement rests on, citing source records."),
+                audience_col,
+            ],
+        ),
+        _table(
+            "entity-redirects",
+            role="derived",
+            origin="rule",
+            granularity="One superseded entity ID and the current entity that answers for it.",
+            description="Shipped redirects, never expired: a merged or duplicate entity points to its successor in one hop.",
+            properties=[
+                _col("superseded_id", "string", "Entity ID that no longer stands for an entity of its own (person:… or org:…).", pk_pos=1),
+                _col("entity_kind", "string", "Entity kind of both IDs.", required=True),
+                _col("current_id", "string", "Active or inactive entity that answers for the superseded ID; never itself redirected.", required=True),
+                _col("reason", "string", f"Why the ID was superseded, one of {', '.join(REDIRECT_REASONS)}; equals the superseded entity's status.", required=True),
+                _col("since", "date", "Date the redirect took effect.", required=True),
+            ],
+        ),
+        _table(
+            "entity-labels",
+            role="derived",
+            origin="rule",
+            granularity="One name an entity is known by, with its kind and validity.",
+            description="Canonical, doing-business-as, former and short names; renames add labels rather than entities.",
+            properties=[
+                _col("entity_id", "string", "Entity the label names (person:… or org:…).", pk_pos=1),
+                _col("label_kind", "string", f"One of {', '.join(LABEL_KINDS)}.", pk_pos=2),
+                _col("label", "string", "The name as published.", pk_pos=3),
+                _col("entity_kind", "string", "Entity kind of entity_id.", required=True),
+                _col("valid_from", "date", "First date the label applied, when known."),
+                _col("valid_through", "date", "Last date the label applied; null while current."),
+            ],
+        ),
+        _table(
+            "entity-lifecycle-events",
+            role="derived",
+            origin="rule",
+            granularity="One dated change in an entity's life: rename, merge, split, duplicate, withdrawal, deactivation.",
+            description="Dated lifecycle events with their evidence; status is the current projection, redirects the successor links for merges and duplicates.",
+            properties=[
+                _col("event_id", "string", "Event identifier: entity_id/event_kind/effective_on, plus /related_entity_id when one is named.", pk_pos=1),
+                _col("entity_id", "string", "Entity the event happened to.", required=True),
+                _col("entity_kind", "string", "Entity kind of entity_id.", required=True),
+                _col("event_kind", "string", f"One of {', '.join(LIFECYCLE_EVENT_KINDS)}.", required=True),
+                _col("effective_on", "date", "Date the event took effect.", required=True),
+                _col("related_entity_id", "string", "Successor or counterpart entity, when the event names one."),
+                _col("evidence", "string", "Citation of the record the event rests on.", required=True),
             ],
         ),
     ]
@@ -493,18 +587,20 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             "person-crosswalk",
             role="application",
             origin="rule",
-            granularity="One canonical person row with aligned cross-domain authority identifiers and link counts.",
-            description="Ready-to-join person crosswalk mapping person_id across Bioguide, FJC, FEC candidate, and CMS NPI.",
+            granularity="One person entity with its current identifiers projected from linked/entity-identifiers.",
+            description="Ready-to-join person crosswalk; every identifier column agrees with the identifier index (an ODCS gate checks it).",
             properties=[
-                _col("person_id", "string", "Canonical person identifier.", pk_pos=1, defn="person-id"),
-                _col("canonical_name", "string", "Authoritative display name.", required=True),
+                _col("person_id", "string", "Person entity identifier.", pk_pos=1, defn="person-id"),
+                _col("canonical_name", "string", "Display name.", required=True),
                 _col("primary_role", "string", "Primary civic role.", required=True),
                 _col("birth_year", "integer", "Four-digit birth year."),
+                _col("status", "string", "Lifecycle status.", required=True),
+                _col("audience", "string", "Publication tier.", required=True),
                 _col("bioguide_id", "string", "Congressional Bioguide ID.", defn="bioguide-id"),
                 _col("fjc_nid", "string", "Federal Judicial Center judge NID.", defn="fjc-nid"),
-                _col("fec_candidate_id", "string", "Primary FEC candidate ID.", defn="fec-candidate-id"),
+                _col("fec_candidate_id", "string", "FEC candidate ID; the smallest when several are current.", defn="fec-candidate-id"),
                 _col("npi", "string", "CMS 10-digit clinician NPI.", defn="npi"),
-                _col("identifier_count", "integer", "Count of distinct external identifiers linked to this person.", required=True),
+                _col("identifier_count", "integer", "Count of current external identifiers held by this person.", required=True),
                 _col("affiliation_count", "integer", "Count of recorded organization affiliations for this person.", required=True),
             ],
         ),
@@ -512,27 +608,47 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             "organization-crosswalk",
             role="application",
             origin="rule",
-            granularity="One canonical organization row with aligned federal, corporate, tax, campaign, and lobbying identifiers.",
-            description="Ready-to-join organization crosswalk mapping org_id across UEI, EIN, SEC CIK, FEC Committee, LDA, and Agency Code.",
+            granularity="One organization entity with its current identifiers projected from linked/entity-identifiers.",
+            description="Ready-to-join organization crosswalk; every identifier column agrees with the identifier index (an ODCS gate checks it).",
             properties=[
-                _col("org_id", "string", "Canonical organization identifier.", pk_pos=1, defn="org-id"),
-                _col("canonical_name", "string", "Authoritative display name.", required=True),
+                _col("org_id", "string", "Organization entity identifier.", pk_pos=1, defn="org-id"),
+                _col("canonical_name", "string", "Display name.", required=True),
                 _col("org_kind", "string", "Organization classification.", required=True),
-                _col("parent_org_id", "string", "Parent canonical org_id.", defn="org-id"),
-                _col("agency_code", "string", "Regulations.gov / sub-tier agency code.", defn="regulations-gov-agency-code"),
+                _col("parent_org_id", "string", "Parent org_id.", defn="org-id"),
+                _col("status", "string", "Lifecycle status.", required=True),
+                _col("audience", "string", "Publication tier.", required=True),
+                _col("agency_id", "string", "Current Federal Register agency slug.", pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$"),
+                _col("agency_code", "string", "Regulations.gov agency code.", defn="regulations-gov-agency-code"),
                 _col("uei", "string", "SAM.gov Unique Entity Identifier.", defn="uei"),
-                _col("ein", "string", "IRS Employer Identification Number.", defn="ein"),
+                _col("ein", "string", "IRS Employer Identification Number (a crosswalk attribute, never a merge key).", defn="ein"),
                 _col("sec_cik", "string", "SEC 10-digit Central Index Key.", defn="sec-cik"),
                 _col("fec_committee_id", "string", "FEC committee identifier.", defn="fec-committee-id"),
                 _col("lda_registrant_id", "string", "Senate OPR LDA registrant identifier.", defn="lda-registrant-id"),
-                _col("lda_client_id", "string", "Senate OPR LDA client identifier.", defn="lda-client-id"),
+                _col("lda_client_id", "string", "Senate OPR LDA client identifier; the smallest when several are current.", defn="lda-client-id"),
                 _col("state", "string", "Two-letter state or jurisdiction code."),
                 _col("country", "string", "Country code when known."),
-                _col("identifier_count", "integer", "Count of distinct external identifiers linked to this organization.", required=True),
+                _col("identifier_count", "integer", "Count of current external identifiers held by this organization.", required=True),
                 _col("affiliated_person_count", "integer", "Count of distinct people affiliated with this organization.", required=True),
             ],
         ),
+        _table(
+            "entity-resolution",
+            role="application",
+            origin="rule",
+            granularity="One issued entity ID and the current entity that answers for it.",
+            description="Read-only ID-to-current-entity mapping: current entities map to themselves, superseded IDs follow their one-hop redirect. Carries the identity guards as ODCS quality rules.",
+            properties=[
+                _col("entity_id", "string", "Any issued entity ID (person:… or org:…).", pk_pos=1),
+                _col("entity_kind", "string", "Entity kind.", required=True),
+                _col("status", "string", "Lifecycle status of entity_id.", required=True),
+                _col("current_entity_id", "string", "Entity that answers for entity_id.", required=True),
+                _col("audience", "string", "Publication tier of the current entity.", required=True),
+            ],
+        ),
     ]
+    l4_tables[0]["odcs"]["quality"] = crosswalk_agreement_rules("person_id", PERSON_PROJECTIONS)
+    l4_tables[1]["odcs"]["quality"] = crosswalk_agreement_rules("org_id", ORGANIZATION_PROJECTIONS)
+    l4_tables[2]["odcs"]["quality"] = entity_resolution_guards()
 
     l0_rels = [
         _rel(
@@ -598,28 +714,47 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         ),
     ]
 
+    def _by_kind(slug: str, source_ds: str, field: str, meaning: str, *, kind_field: str = "entity_kind",
+                 nulls: str = "reject") -> list[dict[str, Any]]:
+        return [
+            _rel(f"{slug}-{kind}", source_ds, [field], target, [key],
+                 source_when={"field": kind_field, "equals": kind_value}, nulls=nulls, resolution="required",
+                 meaning=f"{meaning} ({kind_value})")
+            for kind, kind_value, target, key in (("person", "person", "people", "person_id"),
+                                                  ("org", "organization", "organizations", "org_id"))
+        ]
+
     l3_rels = [
-        _rel("people-bioguide", "people", ["bioguide_id"], "/source/bioguide-members-ref", ["bioguide_id"], meaning="Links canonical person to Bioguide member authority record."),
-        _rel("people-fjc", "people", ["fjc_nid"], "/source/fjc-judges-ref", ["fjc_nid"], meaning="Links canonical person to FJC Article III judge authority record."),
-        _rel("people-fec-candidate", "people", ["fec_candidate_id"], "/source/fec-candidates-ref", ["candidate_id"], meaning="Links canonical person to primary FEC candidate registration."),
-        _rel("people-npi", "people", ["npi"], "/source/nppes-providers-ref", ["npi"], meaning="Links canonical person to NPPES individual clinician NPI record."),
         _rel("organizations-parent", "organizations", ["parent_org_id"], "organizations", ["org_id"], meaning="Links a subagency or subsidiary to its parent organization."),
         _rel("organizations-connected-sponsor", "organizations", ["connected_sponsor_org_id"], "organizations", ["org_id"], meaning="Links a political committee to its distinct connected sponsor."),
-        _rel("organizations-federal-agency", "organizations", ["agency_id"], "/source/federal-agencies", ["agency_id"], meaning="Links canonical federal agency organization to grounded RefSpec agency authority."),
-        _rel("organizations-sam-uei", "organizations", ["uei"], "/source/sam-entities-ref", ["uei"], meaning="Links canonical organization to SAM.gov UEI registration."),
-        _rel("organizations-irs-ein", "organizations", ["ein"], "/source/irs-exempt-organizations-ref", ["ein"], meaning="Links canonical organization to IRS Exempt Organizations BMF record."),
-        _rel("organizations-sec-cik", "organizations", ["sec_cik"], "/source/sec-issuers-ref", ["cik"], meaning="Links canonical organization to SEC EDGAR registrant CIK."),
-        _rel("organizations-fec-committee", "organizations", ["fec_committee_id"], "/source/fec-committees-ref", ["committee_id"], meaning="Links canonical organization to FEC committee registration."),
-        _rel("organizations-lda-registrant", "organizations", ["lda_registrant_id"], "/source/lda-registrants-ref", ["registrant_id"], meaning="Links canonical organization to Senate OPR LDA registrant."),
-        _rel("organizations-lda-client", "organizations", ["lda_client_id"], "/source/lda-clients-ref", ["client_id"], meaning="Links canonical organization to Senate OPR LDA client."),
-        _rel("affiliations-person", "person-organization-affiliations", ["person_id"], "people", ["person_id"], nulls="reject", resolution="required", meaning="Every affiliation references a valid canonical person_id."),
-        _rel("affiliations-org", "person-organization-affiliations", ["org_id"], "organizations", ["org_id"], nulls="reject", resolution="required", meaning="Every affiliation references a valid canonical org_id."),
-        _rel("entity-identifiers-person", "entity-identifiers", ["person_id"], "people", ["person_id"], meaning="Resolves person authority identifiers to canonical people."),
-        _rel("entity-identifiers-org", "entity-identifiers", ["org_id"], "organizations", ["org_id"], meaning="Resolves organization authority identifiers to canonical organizations."),
+        _rel("affiliations-person", "person-organization-affiliations", ["person_id"], "people", ["person_id"], nulls="reject", resolution="required", meaning="Every affiliation references a valid person_id."),
+        _rel("affiliations-org", "person-organization-affiliations", ["org_id"], "organizations", ["org_id"], nulls="reject", resolution="required", meaning="Every affiliation references a valid org_id."),
+        _rel("entity-identifiers-person", "entity-identifiers", ["person_id"], "people", ["person_id"], source_when={"field": "entity_kind", "equals": "person"}, nulls="reject", resolution="required", meaning="Each person identifier resolves to its holding person."),
+        _rel("entity-identifiers-org", "entity-identifiers", ["org_id"], "organizations", ["org_id"], source_when={"field": "entity_kind", "equals": "organization"}, nulls="reject", resolution="required", meaning="Each organization identifier resolves to its holding organization."),
+        *(
+            _rel(f"entity-identifiers-{system.replace('_', '-')}", "entity-identifiers", ["source_identifier"],
+                 f"/source/{target}", [field], source_when={"field": "source_system", "equals": system},
+                 nulls="reject", meaning=f"Discriminated {system} identifier join to its L1 record in source/{target}.",
+                 # agency_code is not federal-agencies' key, so that join cannot be declared many-to-one.
+                 cardinality="many_to_one" if system != "regulations_gov_agency" else "many_to_many")
+            for system, (target, field) in SYSTEM_SOURCES.items()
+        ),
+        *(
+            _rel(f"entity-judgements-{side}", "entity-judgements",
+                 ["entity_kind", f"{side}_source_system", f"{side}_source_identifier"], "entity-identifiers",
+                 ["entity_kind", "source_system", "source_identifier"], nulls="reject", resolution="required",
+                 meaning=f"The {side} side of each judgement names an indexed identifier.")
+            for side in ("left", "right")
+        ),
+        *_by_kind("entity-redirects-superseded", "entity-redirects", "superseded_id", "Each superseded ID remains an issued entity"),
+        *_by_kind("entity-redirects-current", "entity-redirects", "current_id", "Each redirect lands on an entity"),
+        *_by_kind("entity-labels", "entity-labels", "entity_id", "Each label names an entity"),
+        *_by_kind("entity-lifecycle-events", "entity-lifecycle-events", "entity_id", "Each lifecycle event happens to an entity"),
+        *_by_kind("entity-lifecycle-events-related", "entity-lifecycle-events", "related_entity_id", "A lifecycle event's related entity exists", nulls="skip"),
         _rel("entity-matches-normalized-names", "entity-matches", ["source_system", "source_key"], "/extracted/normalized-entity-names", ["source_system", "source_key"], nulls="reject", resolution="required", meaning="Every entity match decision resolves one normalized L2 entity name record."),
         _rel("entity-matches-overrides", "entity-matches", ["override_id"], "entity-overrides", ["override_id"], meaning="Links human-adjudicated match decisions to their evidence override record."),
-        _rel("entity-matches-person-target", "entity-matches", ["entity_id"], "people", ["person_id"], source_when={"field": "entity_kind", "equals": "person"}, nulls="reject", resolution="required", meaning="Discriminated person entity_id join to canonical linked/people."),
-        _rel("entity-matches-org-target", "entity-matches", ["entity_id"], "organizations", ["org_id"], source_when={"field": "entity_kind", "equals": "organization"}, nulls="reject", resolution="required", meaning="Discriminated organization entity_id join to canonical linked/organizations."),
+        _rel("entity-matches-person-target", "entity-matches", ["entity_id"], "people", ["person_id"], source_when={"field": "entity_kind", "equals": "person"}, nulls="reject", resolution="required", meaning="Discriminated person entity_id join to linked/people."),
+        _rel("entity-matches-org-target", "entity-matches", ["entity_id"], "organizations", ["org_id"], source_when={"field": "entity_kind", "equals": "organization"}, nulls="reject", resolution="required", meaning="Discriminated organization entity_id join to linked/organizations."),
         _rel("entity-matches-bioguide", "entity-matches", ["source_key"], "/source/bioguide-members-ref", ["bioguide_id"], source_when={"field": "source_system", "equals": "bioguide"}, nulls="reject", meaning="Discriminated entity-matches source_key join to Bioguide members."),
         _rel("entity-matches-fjc", "entity-matches", ["source_key"], "/source/fjc-judges-ref", ["fjc_nid"], source_when={"field": "source_system", "equals": "fjc"}, nulls="reject", meaning="Discriminated entity-matches source_key join to FJC Article III judges."),
         _rel("entity-matches-federal-agencies", "entity-matches", ["source_key"], "/source/federal-agencies", ["agency_id"], source_when={"field": "source_system", "equals": "federal_agencies"}, nulls="reject", meaning="Discriminated entity-matches source_key join to federal agencies."),
@@ -637,6 +772,10 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
     l4_rels = [
         _rel("person-crosswalk-people", "person-crosswalk", ["person_id"], "/linked/people", ["person_id"], cardinality="one_to_one", nulls="reject", resolution="required", meaning="Each person crosswalk row projects one canonical linked/people entity."),
         _rel("organization-crosswalk-organizations", "organization-crosswalk", ["org_id"], "/linked/organizations", ["org_id"], cardinality="one_to_one", nulls="reject", resolution="required", meaning="Each organization crosswalk row projects one canonical linked/organizations entity."),
+        _rel("entity-resolution-person", "entity-resolution", ["entity_id"], "/linked/people", ["person_id"], source_when={"field": "entity_kind", "equals": "person"}, cardinality="one_to_one", nulls="reject", resolution="required", meaning="Each person resolution row maps one issued person ID."),
+        _rel("entity-resolution-org", "entity-resolution", ["entity_id"], "/linked/organizations", ["org_id"], source_when={"field": "entity_kind", "equals": "organization"}, cardinality="one_to_one", nulls="reject", resolution="required", meaning="Each organization resolution row maps one issued organization ID."),
+        _rel("entity-resolution-current-person", "entity-resolution", ["current_entity_id"], "/linked/people", ["person_id"], source_when={"field": "entity_kind", "equals": "person"}, nulls="reject", resolution="required", meaning="Each person resolution lands on a current person."),
+        _rel("entity-resolution-current-org", "entity-resolution", ["current_entity_id"], "/linked/organizations", ["org_id"], source_when={"field": "entity_kind", "equals": "organization"}, nulls="reject", resolution="required", meaning="Each organization resolution lands on a current organization."),
     ]
 
     l2_recipes = [
@@ -687,6 +826,29 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
             "resultDataset": "organization-crosswalk",
         },
+        {
+            "id": f"{PROJECT_URN}:recipe:entity-resolution",
+            "sql": "sql/entity_resolution.sql",
+            "dialect": "datafusion",
+            # The resolution itself reads the spine and redirects; the other inputs
+            # feed the identity guards carried as this dataset's ODCS quality rules.
+            "inputs": {
+                "people": "/linked/people",
+                "organizations": "/linked/organizations",
+                "entity_redirects": "/linked/entity-redirects",
+                "entity_identifiers": "/linked/entity-identifiers",
+                "entity_judgements": "/linked/entity-judgements",
+                "entity_labels": "/linked/entity-labels",
+                "entity_lifecycle_events": "/linked/entity-lifecycle-events",
+                "federal_agencies": "/source/federal-agencies",
+            },
+            "relationships": [
+                f"{PROJECT_URN}:relationship:entity-redirects-current-person",
+                f"{PROJECT_URN}:relationship:entity-redirects-current-org",
+            ],
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+            "resultDataset": "entity-resolution",
+        },
     ]
 
     return {
@@ -723,7 +885,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         "linked": {
             "contract_file": "linked.odcs.json",
             "title": "SpicyEntities Canonical Entity Graph (L3)",
-            "purpose": "Reconciled cross-stack people, organizations, affiliations, identifier index, match ledger, and human override evidence.",
+            "purpose": "Person and organization spines with opaque issued IDs, the identifier index, judgement ledger, redirects, labels, lifecycle events, affiliations, matches and human override evidence.",
             "product_type": "aggregate",
             "tables": l3_tables,
             "input_ports": [
@@ -736,7 +898,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         "answers": {
             "contract_file": "answers.odcs.json",
             "title": "SpicyEntities Cross-Domain Entity Crosswalks (L4)",
-            "purpose": "Executable DataFusion SQL crosswalks for the identifiers represented in this example.",
+            "purpose": "Executable DataFusion SQL crosswalks projected from the identifier index, the ID resolution map, and the identity guards they carry.",
             "product_type": "consumer-aligned",
             "tables": l4_tables,
             "input_ports": [
@@ -744,6 +906,11 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 ("organizations", f"{PROJECT_URN}:linked", "/linked/organizations"),
                 ("entity-identifiers", f"{PROJECT_URN}:linked", "/linked/entity-identifiers"),
                 ("person-organization-affiliations", f"{PROJECT_URN}:linked", "/linked/person-organization-affiliations"),
+                ("entity-redirects", f"{PROJECT_URN}:linked", "/linked/entity-redirects"),
+                ("entity-judgements", f"{PROJECT_URN}:linked", "/linked/entity-judgements"),
+                ("entity-labels", f"{PROJECT_URN}:linked", "/linked/entity-labels"),
+                ("entity-lifecycle-events", f"{PROJECT_URN}:linked", "/linked/entity-lifecycle-events"),
+                ("federal-agencies", f"{PROJECT_URN}:source", "/source/federal-agencies"),
             ],
             "relationships": l4_rels,
             "recipes": l4_recipes,
@@ -843,6 +1010,17 @@ def _seed_source_payloads() -> dict[str, tuple[str, list[dict[str, Any]]]]:
                 "practice_state": "MA",
                 "practice_country": "US",
                 "enumeration_date": date(2006, 8, 12),
+            },
+            {
+                "npi": "1999999927",
+                "entity_type_code": "1",
+                "provider_name": "Avery Example",
+                "given_name": "Avery",
+                "family_name": "Example",
+                "credential_text": "D.O.",
+                "practice_state": "OR",
+                "practice_country": "US",
+                "enumeration_date": date(2012, 3, 5),
             },
         ]),
         "fec_candidate": ("source/fec-candidates-ref", [
@@ -944,6 +1122,7 @@ def _agency_rows(
     agencies: Sequence[Mapping[str, Any]], source_sha256: str
 ) -> list[dict[str, Any]]:
     slugs = {row["id"]: row["slug"] for row in agencies}
+    started = {row["successor_id"]: row["succession_date"] for row in agencies if row["successor_id"] is not None}
     return [
         {
             "agency_id": row["slug"],
@@ -951,11 +1130,147 @@ def _agency_rows(
             "canonical_name": row["name"],
             "short_name": row["short_name"],
             "parent_agency_id": slugs[row["parent_id"]] if row["parent_id"] is not None else None,
+            "agency_code": row["regulations_gov_code"],
+            "successor_agency_id": slugs[row["successor_id"]] if row["successor_id"] is not None else None,
             # The agency registry view records no eCFR slug for these agencies.
             "ecfr_slug": None,
+            "status": "INACTIVE" if row["successor_id"] is not None else None,
+            "start_date": date.fromisoformat(started[row["id"]]) if row["id"] in started else None,
+            "end_date": date.fromisoformat(row["succession_date"]) if row["succession_date"] else None,
             "source_sha256": source_sha256,
         }
         for row in agencies
+    ]
+
+
+Anchor = tuple[str, str]  # (source_system, source_identifier) an entity's ID was issued for
+SEED_ACTOR = "seed:constructed"
+SEED_METHOD = "seed-fixture@4"
+
+
+def _person(anchor: Anchor, name: str, normalized: str, role: str, *, birth_year: int | None,
+            identifiers: Sequence[Anchor], audience: str = "publishable", status: str = "active") -> dict[str, Any]:
+    return {
+        "kind": "person", "anchor": anchor,
+        "row": {"canonical_name": name, "normalized_name": normalized, "birth_year": birth_year,
+                "primary_role": role, "status": status, "audience": audience},
+        "identifiers": [(system, value, (system, value) == anchor, None, None) for system, value in identifiers],
+        "labels": [("canonical", name, None, None)],
+    }
+
+
+def _org(anchor: Anchor, name: str, kind: str, *, identifiers: Sequence[Anchor], state: str | None = None,
+         country: str | None = "US", parent: Anchor | None = None, sponsor: Anchor | None = None) -> dict[str, Any]:
+    return {
+        "kind": "organization", "anchor": anchor,
+        "row": {"canonical_name": name, "org_kind": kind, "state": state, "country": country,
+                "status": "active", "audience": "publishable"},
+        "identifiers": [(system, value, (system, value) == anchor, None, None) for system, value in identifiers],
+        "labels": [("canonical", name, None, None)],
+        "parent": parent, "sponsor": sponsor,
+    }
+
+
+def _entity_specs(agencies: Sequence[Mapping[str, Any]], uei: str, legal_business_name: str) -> list[dict[str, Any]]:
+    """Seed entities keyed by issuance anchor; IDs come from the ledger, never from names."""
+    by_fr = {row["id"]: row for row in agencies}
+    predecessors = {row["successor_id"]: row for row in agencies if row["successor_id"] is not None}
+    specs: list[dict[str, Any]] = []
+    for row in agencies:
+        if row["successor_id"] is not None:
+            continue  # a renamed agency's records belong to its successor's entity
+        anchor = ("federal_agencies", row["slug"])
+        parent = by_fr[row["parent_id"]] if row["parent_id"] is not None else None
+        spec = _org(anchor, row["name"], "federal_agency",
+                    identifiers=[anchor, *([("regulations_gov_agency", row["regulations_gov_code"])]
+                                           if row["regulations_gov_code"] else [])],
+                    parent=("federal_agencies", parent["slug"]) if parent else None)
+        if row["short_name"]:
+            spec["labels"].append(("short", row["short_name"], None, None))
+        if (old := predecessors.get(row["id"])) is not None:
+            renamed = date.fromisoformat(old["succession_date"])
+            spec["identifiers"] = [
+                (system, value, primary, renamed if system == "federal_agencies" else None, None)
+                for system, value, primary, _, _ in spec["identifiers"]
+            ] + [("federal_agencies", old["slug"], False, None, renamed)]
+            spec["labels"] += [("former", old["name"], None, renamed),
+                               *([("former", old["short_name"], None, renamed)] if old["short_name"] else [])]
+            spec["events"] = [("renamed", renamed, None, old["succession_event_id"])]
+        specs.append(spec)
+    morgan = ("bioguide", "X999992")
+    specs += [
+        _person(("bioguide", "X999991"), "Avery Example", "avery example", "legislator", birth_year=1940,
+                identifiers=[("bioguide", "X999991"), ("fec_candidate", "H8CA99991")]),
+        _person(morgan, "Morgan E. Example", "morgan e example", "legislator", birth_year=1950,
+                identifiers=[morgan, ("fec_candidate", "S8NY99992")]),
+        # Issued for the FEC record before the Bioguide match; a duplicate redirected to Morgan.
+        {**_person(("fec_candidate", "S8NY99992"), "Morgan E. Example", "morgan e example", "candidate",
+                   birth_year=None, identifiers=[], status="duplicate"),
+         "redirect": (morgan, "duplicate", date(2026, 11, 15)),
+         "events": [("duplicate", date(2026, 11, 15), morgan, "seed judgement bioguide:X999992 = fec_candidate:S8NY99992")]},
+        _person(("fjc", "999999991"), "Rowan E. Example Jr.", "rowan ellis example jr", "judge", birth_year=1955,
+                identifiers=[("fjc", "999999991")]),
+        _person(("fjc", "999999992"), "Quinn Lee Example", "quinn lee example", "judge", birth_year=1970,
+                identifiers=[("fjc", "999999992")]),
+        # Clinicians are private individuals; no affirmative publication rule exists yet.
+        _person(("nppes", "1999999919"), "Sage T. Example", "sage taylor example", "clinician", birth_year=1969,
+                identifiers=[("nppes", "1999999919")], audience="internal_evidence_only"),
+        # Same name as the legislator; a different person who must stay distinct.
+        _person(("nppes", "1999999927"), "Avery Example", "avery example", "clinician", birth_year=1982,
+                identifiers=[("nppes", "1999999927")], audience="internal_evidence_only"),
+        _org(("sam", uei), legal_business_name, "sam_registrant", identifiers=[("sam", uei)], country=None),
+        _org(("sec", "9999999901"), "Example Manufacturing Company", "public_company", state="MN",
+             identifiers=[("sec", "9999999901"), ("ein", "999999901"), ("lda_registrant", "999999902"),
+                          ("lda_client", "999999904")]),
+        _org(("ein", "999999902"), "Example Medical Association", "nonprofit", state="IL",
+             identifiers=[("ein", "999999902"), ("lda_registrant", "999999901"), ("lda_client", "999999903")]),
+        # The PAC shares its sponsor's EIN in practice; EIN stays with the sponsor and never merges them.
+        _org(("fec_committee", "C99999993"), "EXAMPLE MEDICAL ASSOCIATION POLITICAL ACTION COMMITTEE", "pac",
+             identifiers=[("fec_committee", "C99999993")], sponsor=("ein", "999999902")),
+        _org(("fec_committee", "C99999991"), "Avery Example for Congress", "pac", state="CA",
+             identifiers=[("fec_committee", "C99999991")]),
+        _org(("fec_committee", "C99999992"), "Friends of Morgan Example", "pac", state="NY",
+             identifiers=[("fec_committee", "C99999992")]),
+    ]
+    return specs
+
+
+def seed_anchors(agencies: Sequence[Mapping[str, Any]], uei: str, legal_business_name: str) -> list[tuple[str, str, str]]:
+    """Every (entity_kind, source_system, source_identifier) the seed needs an issued ID for."""
+    return [(spec["kind"], *spec["anchor"]) for spec in _entity_specs(agencies, uei, legal_business_name)]
+
+
+def _judgement(kind: str, left: Anchor, right: Anchor, judgement: str, grade: str, *, created_at: datetime,
+               retracted_at: datetime | None = None, actor: str = SEED_ACTOR, method: str = SEED_METHOD,
+               rationale: str | None = None) -> dict[str, Any]:
+    (ls, li), (rs, ri) = sorted((left, right))
+    key = "|".join((kind, ls, li, rs, ri, created_at.isoformat()))
+    return {
+        "judgement_id": f"jdg-{sha256(key.encode('utf-8')).hexdigest()[:16]}",
+        "entity_kind": kind,
+        "left_source_system": ls, "left_source_identifier": li,
+        "right_source_system": rs, "right_source_identifier": ri,
+        "judgement": judgement, "evidence_grade": grade, "method_version": method, "actor": actor,
+        "created_at": created_at, "retracted_at": retracted_at, "rationale": rationale,
+        "audience": "publishable",
+    }
+
+
+def _seed_judgements() -> list[dict[str, Any]]:
+    at = lambda *ymd: datetime(*ymd, tzinfo=UTC)  # noqa: E731
+    pac = ("fec_committee", "C99999993")
+    sponsor_ein = ("ein", "999999902")
+    return [
+        _judgement("person", ("bioguide", "X999991"), ("fec_candidate", "H8CA99991"), "positive", "E4",
+                   created_at=at(2026, 11, 15), rationale="Bioguide and FEC records name the same member and district."),
+        _judgement("person", ("bioguide", "X999992"), ("fec_candidate", "S8NY99992"), "positive", "E4",
+                   created_at=at(2026, 11, 15), rationale="Bioguide and FEC records name the same senator; merges the FEC-issued duplicate."),
+        # An EIN-overlap proposal, retracted and superseded by a reviewer's negative.
+        _judgement("organization", sponsor_ein, pac, "positive", "E5", created_at=at(2026, 11, 1),
+                   retracted_at=at(2026, 11, 20), actor="matcher:ein-overlap", method="ein-overlap@0",
+                   rationale="Shared EIN."),
+        _judgement("organization", sponsor_ein, pac, "negative", "E4", created_at=at(2026, 11, 20),
+                   actor="reviewer:seed", rationale="The PAC is the association's separate segregated fund: a shared EIN is not identity."),
     ]
 
 
@@ -963,232 +1278,88 @@ def _seed_rows_by_dataset(
     sha_by_system: Mapping[str, str],
     agencies: Sequence[Mapping[str, Any]],
     sam_row: dict[str, Any],
+    ledger: Ledger,
 ) -> dict[str, list[dict[str, Any]]]:
     agency_rows = _agency_rows(agencies, sha_by_system["federal_agencies"])
-    agency_org_ids = {
-        row["agency_id"]: (
-            # Preserve the existing organization key while correcting the publisher slug.
-            "org:administration-for-children-and-families"
-            if row["fr_numeric_id"] == 49 else f"org:{row['agency_id']}"
-        )
-        for row in agency_rows
+    specs = _entity_specs(agencies, sam_row["uei"], sam_row["legal_business_name"])
+    ids = {spec["anchor"]: ledger.id_for(spec["kind"], *spec["anchor"]) for spec in specs}
+
+    people, organizations, identifiers, labels, redirects, events = [], [], [], [], [], []
+    for spec in specs:
+        entity_id, kind = ids[spec["anchor"]], spec["kind"]
+        if kind == "person":
+            people.append({"person_id": entity_id, **spec["row"]})
+        else:
+            organizations.append({
+                "org_id": entity_id, **spec["row"],
+                "parent_org_id": ids[spec["parent"]] if spec.get("parent") else None,
+                "connected_sponsor_org_id": ids[spec["sponsor"]] if spec.get("sponsor") else None,
+            })
+        for system, value, primary, valid_from, valid_through in spec["identifiers"]:
+            identifiers.append({
+                "entity_kind": kind, "source_system": system, "source_identifier": value,
+                "person_id": entity_id if kind == "person" else None,
+                "org_id": entity_id if kind == "organization" else None,
+                "is_primary": primary, "valid_from": valid_from, "valid_through": valid_through,
+            })
+        for label_kind, label, valid_from, valid_through in spec["labels"]:
+            labels.append({"entity_id": entity_id, "label_kind": label_kind, "label": label, "entity_kind": kind,
+                           "valid_from": valid_from, "valid_through": valid_through})
+        if (redirect := spec.get("redirect")) is not None:
+            target, reason, since = redirect
+            redirects.append({"superseded_id": entity_id, "entity_kind": kind, "current_id": ids[target],
+                              "reason": reason, "since": since})
+        for event_kind, effective_on, related, evidence in spec.get("events", ()):
+            related_id = ids[related] if related else None
+            event_id = "/".join(filter(None, (entity_id, event_kind, effective_on.isoformat(), related_id)))
+            events.append({"event_id": event_id, "entity_id": entity_id, "entity_kind": kind,
+                           "event_kind": event_kind, "effective_on": effective_on,
+                           "related_entity_id": related_id, "evidence": evidence})
+
+    def pid(system: str, value: str) -> str:
+        return ids[(system, value)]
+
+    avery, morgan = pid("bioguide", "X999991"), pid("bioguide", "X999992")
+    sage = pid("nppes", "1999999919")
+    match_targets = {
+        ("irs_eo", "999999902"): ("organization", pid("ein", "999999902")),
+        ("bioguide", "X999991"): ("person", avery),
+        ("fec_candidate", "H8CA99991"): ("person", avery),
+        ("bioguide", "X999992"): ("person", morgan),
+        ("fec_candidate", "S8NY99992"): ("person", morgan),
+        ("fjc", "999999991"): ("person", pid("fjc", "999999991")),
+        ("fjc", "999999992"): ("person", pid("fjc", "999999992")),
+        ("nppes", "1999999919"): ("person", sage),
+        ("sam", sam_row["uei"]): ("organization", pid("sam", sam_row["uei"])),
+        ("sec", "9999999901"): ("organization", pid("sec", "9999999901")),
+        ("fec_committee", "C99999993"): ("organization", pid("fec_committee", "C99999993")),
     }
+    match_prefix = {"irs_eo": "irs", "bioguide": "bio", "fec_candidate": "fec", "fjc": "fjc", "nppes": "npi",
+                    "sam": "sam", "sec": "sec", "fec_committee": "fec"}
     return {
         "source/federal-agencies": agency_rows,
         "source/sam-entities-ref": [sam_row],
-        "linked/people": [
-            {
-                "person_id": "person:avery-example",
-                "canonical_name": "Avery Example",
-                "normalized_name": "avery example",
-                "bioguide_id": "X999991",
-                "fjc_nid": None,
-                "fec_candidate_id": "H8CA99991",
-                "npi": None,
-                "birth_year": 1940,
-                "primary_role": "legislator",
-            },
-            {
-                "person_id": "person:morgan-e-example",
-                "canonical_name": "Morgan E. Example",
-                "normalized_name": "morgan e example",
-                "bioguide_id": "X999992",
-                "fjc_nid": None,
-                "fec_candidate_id": "S8NY99992",
-                "npi": None,
-                "birth_year": 1950,
-                "primary_role": "legislator",
-            },
-            {
-                "person_id": "person:rowan-ellis-example-jr",
-                "canonical_name": "Rowan E. Example Jr.",
-                "normalized_name": "rowan ellis example jr",
-                "bioguide_id": None,
-                "fjc_nid": "999999991",
-                "fec_candidate_id": None,
-                "npi": None,
-                "birth_year": 1955,
-                "primary_role": "judge",
-            },
-            {
-                "person_id": "person:quinn-lee-example",
-                "canonical_name": "Quinn Lee Example",
-                "normalized_name": "quinn lee example",
-                "bioguide_id": None,
-                "fjc_nid": "999999992",
-                "fec_candidate_id": None,
-                "npi": None,
-                "birth_year": 1970,
-                "primary_role": "judge",
-            },
-            {
-                "person_id": "person:sage-taylor-example",
-                "canonical_name": "Sage T. Example",
-                "normalized_name": "sage taylor example",
-                "bioguide_id": None,
-                "fjc_nid": None,
-                "fec_candidate_id": None,
-                "npi": "1999999919",
-                "birth_year": 1969,
-                "primary_role": "clinician",
-            },
-        ],
-        "linked/organizations": [
-            *(
-                {
-                    "org_id": agency_org_ids[row["agency_id"]],
-                    "canonical_name": row["canonical_name"],
-                    "org_kind": "federal_agency",
-                    "parent_org_id": agency_org_ids.get(row["parent_agency_id"]),
-                    "agency_id": row["agency_id"],
-                    "country": "US",
-                }
-                for row in agency_rows
-            ),
-            {
-                "org_id": "org:3m-company",
-                "canonical_name": sam_row["legal_business_name"],
-                "org_kind": "sam_registrant",
-                "uei": sam_row["uei"],
-            },
-            {
-                "org_id": "org:example-manufacturing",
-                "canonical_name": "Example Manufacturing Company",
-                "org_kind": "public_company",
-                "sec_cik": "9999999901",
-                "ein": "999999901",
-                "lda_registrant_id": "999999902",
-                "lda_client_id": "999999904",
-                "state": "MN",
-                "country": "US",
-            },
-            {
-                "org_id": "org:example-medical-association",
-                "canonical_name": "Example Medical Association",
-                "org_kind": "nonprofit",
-                "parent_org_id": None,
-                "agency_id": None,
-                "agency_code": None,
-                "ein": "999999902",
-                "sec_cik": None,
-                "fec_committee_id": None,
-                "lda_registrant_id": "999999901",
-                "lda_client_id": "999999903",
-                "state": "IL",
-                "country": "US",
-            },
-            {
-                "org_id": "org:example-medical-association-pac",
-                "canonical_name": "EXAMPLE MEDICAL ASSOCIATION POLITICAL ACTION COMMITTEE",
-                "org_kind": "pac",
-                "connected_sponsor_org_id": "org:example-medical-association",
-                "fec_committee_id": "C99999993",
-                "country": "US",
-            },
-            {
-                "org_id": "org:avery-example-for-congress",
-                "canonical_name": "Avery Example for Congress",
-                "org_kind": "pac",
-                "parent_org_id": None,
-                "agency_id": None,
-                "agency_code": None,
-                "uei": None,
-                "ein": None,
-                "sec_cik": None,
-                "fec_committee_id": "C99999991",
-                "lda_registrant_id": None,
-                "lda_client_id": None,
-                "state": "CA",
-                "country": "US",
-            },
-            {
-                "org_id": "org:friends-of-morgan-example",
-                "canonical_name": "Friends of Morgan Example",
-                "org_kind": "pac",
-                "parent_org_id": None,
-                "agency_id": None,
-                "agency_code": None,
-                "uei": None,
-                "ein": None,
-                "sec_cik": None,
-                "fec_committee_id": "C99999992",
-                "lda_registrant_id": None,
-                "lda_client_id": None,
-                "state": "NY",
-                "country": "US",
-            },
-        ],
+        "linked/people": people,
+        "linked/organizations": organizations,
         "linked/person-organization-affiliations": [
-            {
-                "person_id": "person:avery-example",
-                "org_id": "org:avery-example-for-congress",
-                "role_kind": "principal_campaign_committee",
-                "start_date": date(1987, 6, 2),
-                "end_date": None,
-                "title": "Candidate",
-                "source_system": "fec_candidate",
-            },
-            {
-                "person_id": "person:morgan-e-example",
-                "org_id": "org:friends-of-morgan-example",
-                "role_kind": "principal_campaign_committee",
-                "start_date": date(1998, 1, 1),
-                "end_date": None,
-                "title": "Candidate",
-                "source_system": "fec_candidate",
-            },
-            {
-                "person_id": "person:sage-taylor-example",
-                "org_id": "org:example-medical-association",
-                "role_kind": "clinical_advisory",
-                "start_date": date(2021, 1, 20),
-                "end_date": date(2023, 6, 30),
-                "title": "Clinical Adviser",
-                "source_system": "nppes",
-            },
+            {"person_id": avery, "org_id": pid("fec_committee", "C99999991"), "role_kind": "principal_campaign_committee",
+             "start_date": date(1987, 6, 2), "end_date": None, "title": "Candidate", "source_system": "fec_candidate"},
+            {"person_id": morgan, "org_id": pid("fec_committee", "C99999992"), "role_kind": "principal_campaign_committee",
+             "start_date": date(1998, 1, 1), "end_date": None, "title": "Candidate", "source_system": "fec_candidate"},
+            {"person_id": sage, "org_id": pid("ein", "999999902"), "role_kind": "clinical_advisory",
+             "start_date": date(2021, 1, 20), "end_date": date(2023, 6, 30), "title": "Clinical Adviser",
+             "source_system": "nppes"},
         ],
-        "linked/entity-identifiers": [
-            *(
-                {
-                    "entity_kind": "organization",
-                    "source_system": "federal_agencies",
-                    "source_identifier": slug,
-                    "org_id": org_id,
-                    "is_primary": True,
-                }
-                for slug, org_id in agency_org_ids.items()
-            ),
-            {"entity_kind": "person", "source_system": "bioguide", "source_identifier": "X999991", "person_id": "person:avery-example", "org_id": None, "is_primary": True},
-            {"entity_kind": "person", "source_system": "fec_candidate", "source_identifier": "H8CA99991", "person_id": "person:avery-example", "org_id": None, "is_primary": True},
-            {"entity_kind": "person", "source_system": "bioguide", "source_identifier": "X999992", "person_id": "person:morgan-e-example", "org_id": None, "is_primary": True},
-            {"entity_kind": "person", "source_system": "fec_candidate", "source_identifier": "S8NY99992", "person_id": "person:morgan-e-example", "org_id": None, "is_primary": True},
-            {"entity_kind": "person", "source_system": "fjc", "source_identifier": "999999991", "person_id": "person:rowan-ellis-example-jr", "org_id": None, "is_primary": True},
-            {"entity_kind": "person", "source_system": "fjc", "source_identifier": "999999992", "person_id": "person:quinn-lee-example", "org_id": None, "is_primary": True},
-            {"entity_kind": "person", "source_system": "nppes", "source_identifier": "1999999919", "person_id": "person:sage-taylor-example", "org_id": None, "is_primary": True},
-            {"entity_kind": "organization", "source_system": "sam", "source_identifier": sam_row["uei"], "person_id": None, "org_id": "org:3m-company", "is_primary": True},
-            {"entity_kind": "organization", "source_system": "sec", "source_identifier": "9999999901", "person_id": None, "org_id": "org:example-manufacturing", "is_primary": True},
-            {"entity_kind": "organization", "source_system": "irs_ein", "source_identifier": "999999901", "person_id": None, "org_id": "org:example-manufacturing", "is_primary": True},
-            {"entity_kind": "organization", "source_system": "lda_registrant", "source_identifier": "999999902", "person_id": None, "org_id": "org:example-manufacturing", "is_primary": True},
-            {"entity_kind": "organization", "source_system": "lda_client", "source_identifier": "999999904", "person_id": None, "org_id": "org:example-manufacturing", "is_primary": True},
-            {"entity_kind": "organization", "source_system": "irs_eo", "source_identifier": "999999902", "person_id": None, "org_id": "org:example-medical-association", "is_primary": True},
-            {"entity_kind": "organization", "source_system": "fec_committee", "source_identifier": "C99999993", "person_id": None, "org_id": "org:example-medical-association-pac", "is_primary": True},
-            {"entity_kind": "organization", "source_system": "lda_registrant", "source_identifier": "999999901", "person_id": None, "org_id": "org:example-medical-association", "is_primary": True},
-            {"entity_kind": "organization", "source_system": "lda_client", "source_identifier": "999999903", "person_id": None, "org_id": "org:example-medical-association", "is_primary": True},
-            {"entity_kind": "organization", "source_system": "fec_committee", "source_identifier": "C99999991", "person_id": None, "org_id": "org:avery-example-for-congress", "is_primary": True},
-            {"entity_kind": "organization", "source_system": "fec_committee", "source_identifier": "C99999992", "person_id": None, "org_id": "org:friends-of-morgan-example", "is_primary": True},
-        ],
+        "linked/entity-identifiers": identifiers,
+        "linked/entity-judgements": _seed_judgements(),
+        "linked/entity-redirects": redirects,
+        "linked/entity-labels": labels,
+        "linked/entity-lifecycle-events": events,
         "linked/entity-overrides": [],
         "linked/entity-matches": [
-            {"match_id": "m-irs-999999902", "entity_id": "org:example-medical-association", "entity_kind": "organization", "source_system": "irs_eo", "source_key": "999999902", "match_method": "exact_authority_key", "confidence": 1.0, "override_id": None},
-            {"match_id": "m-bio-X999991", "entity_id": "person:avery-example", "entity_kind": "person", "source_system": "bioguide", "source_key": "X999991", "match_method": "exact_authority_key", "confidence": 1.0, "override_id": None},
-            {"match_id": "m-fec-H8CA99991", "entity_id": "person:avery-example", "entity_kind": "person", "source_system": "fec_candidate", "source_key": "H8CA99991", "match_method": "exact_authority_key", "confidence": 1.0, "override_id": None},
-            {"match_id": "m-bio-X999992", "entity_id": "person:morgan-e-example", "entity_kind": "person", "source_system": "bioguide", "source_key": "X999992", "match_method": "exact_authority_key", "confidence": 1.0, "override_id": None},
-            {"match_id": "m-fec-S8NY99992", "entity_id": "person:morgan-e-example", "entity_kind": "person", "source_system": "fec_candidate", "source_key": "S8NY99992", "match_method": "exact_authority_key", "confidence": 1.0, "override_id": None},
-            {"match_id": "m-fjc-999999991", "entity_id": "person:rowan-ellis-example-jr", "entity_kind": "person", "source_system": "fjc", "source_key": "999999991", "match_method": "exact_authority_key", "confidence": 1.0, "override_id": None},
-            {"match_id": "m-fjc-999999992", "entity_id": "person:quinn-lee-example", "entity_kind": "person", "source_system": "fjc", "source_key": "999999992", "match_method": "exact_authority_key", "confidence": 1.0, "override_id": None},
-            {"match_id": "m-npi-1999999919", "entity_id": "person:sage-taylor-example", "entity_kind": "person", "source_system": "nppes", "source_key": "1999999919", "match_method": "exact_authority_key", "confidence": 1.0, "override_id": None},
-            {"match_id": f'm-sam-{sam_row["uei"]}', "entity_id": "org:3m-company", "entity_kind": "organization", "source_system": "sam", "source_key": sam_row["uei"], "match_method": "exact_authority_key", "confidence": 1.0, "override_id": None},
-            {"match_id": "m-sec-9999999901", "entity_id": "org:example-manufacturing", "entity_kind": "organization", "source_system": "sec", "source_key": "9999999901", "match_method": "exact_authority_key", "confidence": 1.0, "override_id": None},
-            {"match_id": "m-fec-C99999993", "entity_id": "org:example-medical-association-pac", "entity_kind": "organization", "source_system": "fec_committee", "source_key": "C99999993", "match_method": "exact_authority_key", "confidence": 1.0, "override_id": None},
+            {"match_id": f"m-{match_prefix[system]}-{key}", "entity_id": entity_id, "entity_kind": kind,
+             "source_system": system, "source_key": key, "match_method": "exact_authority_key",
+             "confidence": 1.0, "override_id": None}
+            for (system, key), (kind, entity_id) in match_targets.items()
         ],
     }

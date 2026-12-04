@@ -285,6 +285,27 @@
           }
         },
         {
+          "name": "agency_code",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Regulations.gov agency code the registry view records as reviewed for this agency, when it records one.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/regulations-gov-agency-code.json"
+            }
+          ]
+        },
+        {
+          "name": "successor_agency_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "agency_id of the single current successor the registry view records, dated by its REF-072 event.",
+          "logicalTypeOptions": {
+            "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+          }
+        },
+        {
           "name": "ecfr_slug",
           "logicalType": "string",
           "physicalType": "VARCHAR",
@@ -294,19 +315,19 @@
           "name": "status",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Operational status (ACTIVE or INACTIVE), when known."
+          "description": "Operational status (ACTIVE or INACTIVE), when known. seed-v4 sets INACTIVE only on an agency the registry view gives a dated successor."
         },
         {
           "name": "start_date",
           "logicalType": "date",
           "physicalType": "DATE",
-          "description": "Statutory establishment or reorganization start date."
+          "description": "Statutory establishment or reorganization start date. seed-v4 fills it only from a REF-072 succession event that results in this agency."
         },
         {
           "name": "end_date",
           "logicalType": "date",
           "physicalType": "DATE",
-          "description": "Termination or succession end date when inactive."
+          "description": "Termination or succession end date when inactive. seed-v4 fills it only from a REF-072 succession event."
         },
         {
           "name": "source_sha256",

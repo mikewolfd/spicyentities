@@ -2,7 +2,7 @@
 
 RefSpec docs/decisions.md REF-082 places the entity catalog here, outside
 RefSpec: this repository consumes refspec as an installed package (shared
-identifier definitions, the civic vocabulary, registry pins) and binds
+identifier definitions, registry pins) and binds
 consumers through a compiled, digest-pinned catalog directory.
 """
 
@@ -19,7 +19,6 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from hashlib import sha256
-from importlib.resources import files
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import unquote, urlsplit
@@ -28,17 +27,22 @@ from uuid import uuid4
 from refspec.registry.uei_cage_identifiers import SAM_ENTITY_3M_PUBLIC_PIN, parse_sam_entity_public_response
 from refspec.spicyentities.definitions import definition_path
 
-from spicyentities._seed_data import _layer_definitions, _seed_rows_by_dataset, _seed_source_payloads
+from spicyentities._seed_data import _layer_definitions, _seed_rows_by_dataset, _seed_source_payloads, seed_anchors
 from spicyentities._tree import write_tree
 from spicyentities.agencies import load_agency_view, seed_agencies
+from spicyentities.guards import SYSTEM_SOURCES
+from spicyentities.ledger import load_ledger
 from spicyentities.paths import CATALOG_PROJECT_PATH, DATAMAP_ROOT, FIXTURES_DIR, REPO_ROOT
 
 CATALOG_URN = "urn:spicyentities:catalog"
 PROJECT_URN = "urn:spicyentities"
 CATALOG_VERSION = "0.1.0"
 # seed-v2 named different agency and committee identities than seed-v1; seed-v3
-# reads agencies from RefSpec's Agency Registry View 1.5 instead of a roster extract.
-SEED_VERSION = "seed-v3"
+# reads agencies from RefSpec's Agency Registry View 1.5 instead of a roster extract;
+# seed-v4 replaces name-slug entity IDs with opaque ledger-issued IDs, moves identity
+# joins to entity-identifiers, adds judgements, redirects, labels, lifecycle events,
+# publication tiers, the HCFA-to-CMS rename and a same-name clinician.
+SEED_VERSION = "seed-v4"
 # Prefix for release IDs that also identify exact version membership.
 SEED_RELEASE_ID = f"urn:spicyentities:release:{SEED_VERSION}"
 SEED_AUTHORITY = "urn:spicyentities"
@@ -217,16 +221,24 @@ def _write_json(path: Path, payload: Any) -> None:
     path.write_bytes(_json_bytes(payload))
 
 
-def civic_vocabulary_bytes() -> bytes:
-    """The civic vocabulary shipped in the installed refspec package."""
-    return files("refspec").joinpath("resources", "vocab", "civic.ttl").read_bytes()
+def _sam_entity() -> tuple[bytes, Any]:
+    raw = (FIXTURES_DIR / "sam-entity-3m-public.json").read_bytes()
+    return raw, parse_sam_entity_public_response(raw, pin=SAM_ENTITY_3M_PUBLIC_PIN)
+
+
+def seed_entity_anchors() -> list[tuple[str, str, str]]:
+    """The issuance anchors the seed needs ledger IDs for."""
+    _, sam = _sam_entity()
+    uei, = sam.ueis
+    return seed_anchors(seed_agencies(load_agency_view()), uei.identifier.value, uei.legal_business_name)
 
 
 def write_catalog_declarations(root: Path | str = DATAMAP_ROOT) -> Path:
     """Deterministically emit `policy.ddk.json`, `project.ddk.json`, and all 5 layer subprojects.
 
-    Definitions and the civic vocabulary are copied byte for byte from the
-    installed refspec package; recipe SQL is copied from this repository's datamap.
+    Definitions are copied byte for byte from the installed refspec package;
+    recipe SQL is copied from this repository's datamap. RefSpec's civic
+    vocabulary is not copied: no declaration here references it.
     """
     root_path = Path(root).absolute()
     layers_spec = _layer_definitions()
@@ -234,7 +246,6 @@ def write_catalog_declarations(root: Path | str = DATAMAP_ROOT) -> Path:
         Path("definitions") / f"{stem}.json": definition_path(stem).read_bytes()
         for stem in CATALOG_USED_DEFINITIONS
     }
-    outputs[Path("vocab/civic.ttl")] = civic_vocabulary_bytes()
     outputs.update({
         Path(layer) / recipe["sql"]: (DATAMAP_ROOT / layer / recipe["sql"]).read_bytes()
         for layer, spec in layers_spec.items() for recipe in spec["recipes"]
@@ -662,12 +673,14 @@ def _check_seed_quality_counters(
         query["name"]: query.get("data")
         for query in queries if isinstance(query, Mapping) and isinstance(query.get("name"), str)
     } if isinstance(queries, (list, tuple)) else {}
+    failures = []
     for alias, rules in rules_by_alias.items():
         for rule in rules:
             rule_id = rule["id"]
             data = results.get(rule["query"])
             if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], Mapping):
-                raise ValueError(f"Quality counter {rule_id} for {alias} requires a single result row")
+                failures.append(f"Quality counter {rule_id} for {alias} requires a single result row")
+                continue
             row = data[0]
             column = rule["column"]
             if column is None and rule_id not in row and len(row) == 1:
@@ -676,7 +689,9 @@ def _check_seed_quality_counters(
                 value = row.get(rule_id if column is None else column)
             expected = rule.get("mustBe", 0)
             if type(value) is not int or value != expected:
-                raise ValueError(f"Quality counter {rule_id} for {alias} failed. Expected {expected}, got {value!r}")
+                failures.append(f"Quality counter {rule_id} for {alias} failed. Expected {expected}, got {value!r}")
+    if failures:
+        raise ValueError("; ".join(failures))
 
 
 def _materialize_seed(
@@ -706,9 +721,8 @@ def _materialize_seed(
     acquisitions_rows: list[dict[str, Any]] = []
     source_specs: list[dict[str, Any]] = []
 
-    sam_raw = (FIXTURES_DIR / "sam-entity-3m-public.json").read_bytes()
+    sam_raw, sam = _sam_entity()
     sam_pin = SAM_ENTITY_3M_PUBLIC_PIN
-    sam = parse_sam_entity_public_response(sam_raw, pin=sam_pin)
     sam_captured_at = datetime.fromisoformat(sam.captured_at).astimezone(UTC)
     uei, = sam.ueis
     cage, = sam.cages
@@ -774,7 +788,7 @@ def _materialize_seed(
         "registration_status": uei.registration_status,
         "source_sha256": sha_by_system["sam"],
     }
-    rows_by_alias = _seed_rows_by_dataset(sha_by_system, agencies, sam_row)
+    rows_by_alias = _seed_rows_by_dataset(sha_by_system, agencies, sam_row, load_ledger())
     rows_by_alias.update({
         alias: [{**row, "source_sha256": sha_by_system[system]} for row in rows]
         for system, (alias, rows) in constructed.items()
@@ -946,21 +960,35 @@ def _materialize_seed(
                 if (digest := row.get("source_sha256", row.get("sha256"))) in source_ids}
         for alias, rows in rows_by_alias.items()
     }
-    source_by_system = {spec["system"]: source_ids[spec["sha256"]] for spec in source_specs}
-    # The illustrative manufacturing EIN is read from the SEC-format fixture.
-    source_by_system["irs_ein"] = source_by_system["sec"]
+    # An identifier's provenance is the L1 record that carries its value.
+    holders: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for system, (target, field) in (*SYSTEM_SOURCES.items(), ("ein", ("sec-issuers-ref", "ein"))):
+        for row in rows_by_alias[f"source/{target}"]:
+            if row.get(field) is not None:
+                holders[(system, row[field])].add(source_ids[row["source_sha256"]])
     entity_sources: dict[str, set[str]] = defaultdict(set)
     for row in rows_by_alias["linked/entity-identifiers"]:
-        source = source_by_system[row["source_system"]]
-        entity_sources[row.get("person_id") or row["org_id"]].add(source)
-        alias_sources["linked/entity-identifiers"].add(source)
-    for alias, key in (("linked/people", "person_id"), ("linked/organizations", "org_id")):
+        sources = holders[(row["source_system"], row["source_identifier"])]
+        if not sources:
+            raise ValueError(f"Identifier {row['source_system']}:{row['source_identifier']} has no L1 record")
+        entity_sources[row.get("person_id") or row["org_id"]] |= sources
+        alias_sources["linked/entity-identifiers"] |= sources
+    for row in rows_by_alias["linked/entity-redirects"]:
+        entity_sources[row["superseded_id"]] |= entity_sources[row["current_id"]]
+    for alias, key in (("linked/people", "person_id"), ("linked/organizations", "org_id"),
+                       ("linked/entity-labels", "entity_id"), ("linked/entity-lifecycle-events", "entity_id"),
+                       ("linked/entity-redirects", "superseded_id")):
         for row in rows_by_alias[alias]:
             alias_sources[alias].update(entity_sources[row[key]])
+    for row in rows_by_alias["linked/entity-judgements"]:
+        for side in ("left", "right"):
+            alias_sources["linked/entity-judgements"] |= holders[
+                (row[f"{side}_source_system"], row[f"{side}_source_identifier"])]
     for row in rows_by_alias["linked/person-organization-affiliations"]:
         alias_sources["linked/person-organization-affiliations"].update(
             entity_sources[row["person_id"]], entity_sources[row["org_id"]],
         )
+    source_by_system = {spec["system"]: source_ids[spec["sha256"]] for spec in source_specs}
     for row in rows_by_alias["linked/entity-matches"]:
         alias_sources["linked/entity-matches"].add(source_by_system[row["source_system"]])
     for alias, recipe in recipes.items():

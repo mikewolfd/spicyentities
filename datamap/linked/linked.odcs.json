@@ -6,7 +6,7 @@
   "name": "SpicyEntities Canonical Entity Graph (L3)",
   "status": "active",
   "description": {
-    "purpose": "Reconciled cross-stack people, organizations, affiliations, identifier index, match ledger, and human override evidence."
+    "purpose": "Person and organization spines with opaque issued IDs, the identifier index, judgement ledger, redirects, labels, lifecycle events, affiliations, matches and human override evidence."
   },
   "schema": [
     {
@@ -14,14 +14,14 @@
       "name": "people",
       "logicalType": "object",
       "physicalType": "table",
-      "dataGranularityDescription": "One canonical person across legislative, judicial, campaign finance, and healthcare registries.",
-      "description": "Illustrative people for testing joins in SpicyCongress and SpicyGov.",
+      "dataGranularityDescription": "One person entity, keyed by an opaque ID issued once from the repository ledger.",
+      "description": "Person spine. Identity joins go through linked/entity-identifiers; external identifier columns are answers-layer projections.",
       "properties": [
         {
           "name": "person_id",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Canonical person identifier (person:<slug/uuid>).",
+          "description": "Opaque person identifier (person:<16 hex>) issued once from ledger/entity-ids.jsonl; never name-derived, never reused.",
           "required": true,
           "primaryKey": true,
           "primaryKeyPosition": 1,
@@ -36,63 +36,15 @@
           "name": "canonical_name",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Authoritative display name.",
+          "description": "Display name; equals the entity's current canonical label.",
           "required": true
         },
         {
           "name": "normalized_name",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Normalized person name key.",
+          "description": "Normalized person name key. Not an identity key: same-name people stay distinct.",
           "required": true
-        },
-        {
-          "name": "bioguide_id",
-          "logicalType": "string",
-          "physicalType": "VARCHAR",
-          "description": "Congressional Bioguide identifier when Member of Congress.",
-          "authoritativeDefinitions": [
-            {
-              "type": "definition",
-              "url": "../definitions/bioguide-id.json"
-            }
-          ]
-        },
-        {
-          "name": "fjc_nid",
-          "logicalType": "string",
-          "physicalType": "VARCHAR",
-          "description": "Federal Judicial Center judge NID when Article III judge.",
-          "authoritativeDefinitions": [
-            {
-              "type": "definition",
-              "url": "../definitions/fjc-nid.json"
-            }
-          ]
-        },
-        {
-          "name": "fec_candidate_id",
-          "logicalType": "string",
-          "physicalType": "VARCHAR",
-          "description": "Primary FEC candidate identifier when federal candidate.",
-          "authoritativeDefinitions": [
-            {
-              "type": "definition",
-              "url": "../definitions/fec-candidate-id.json"
-            }
-          ]
-        },
-        {
-          "name": "npi",
-          "logicalType": "string",
-          "physicalType": "VARCHAR",
-          "description": "CMS 10-digit individual NPI when enumerated clinician.",
-          "authoritativeDefinitions": [
-            {
-              "type": "definition",
-              "url": "../definitions/npi.json"
-            }
-          ]
         },
         {
           "name": "birth_year",
@@ -106,6 +58,20 @@
           "physicalType": "VARCHAR",
           "description": "Primary civic role (legislator, judge, candidate, clinician, official).",
           "required": true
+        },
+        {
+          "name": "status",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Lifecycle status, one of active, merged, split, duplicate, withdrawn, inactive. Merged and duplicate entities answer through linked/entity-redirects; split successors are lifecycle events.",
+          "required": true
+        },
+        {
+          "name": "audience",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Publication tier, one of publishable, internal_evidence_only. Private individuals (witnesses, commenters, mention-only people) default to internal_evidence_only; person-level publication needs an affirmative rule in the decision record.",
+          "required": true
         }
       ]
     },
@@ -114,14 +80,14 @@
       "name": "organizations",
       "logicalType": "object",
       "physicalType": "table",
-      "dataGranularityDescription": "One canonical organization across federal agencies, corporations, nonprofits, PACs, and LDA entities.",
-      "description": "Illustrative organizations for testing joins in SpicyCongress and SpicyGov.",
+      "dataGranularityDescription": "One organization entity, keyed by an opaque ID issued once from the repository ledger.",
+      "description": "Organization spine. Identity joins go through linked/entity-identifiers; external identifier columns are answers-layer projections.",
       "properties": [
         {
           "name": "org_id",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Canonical organization identifier (org:<slug/uuid>).",
+          "description": "Opaque organization identifier (org:<16 hex>) issued once from ledger/entity-ids.jsonl; never name-derived, never reused.",
           "required": true,
           "primaryKey": true,
           "primaryKeyPosition": 1,
@@ -136,7 +102,7 @@
           "name": "canonical_name",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Authoritative display name.",
+          "description": "Display name; equals the entity's current canonical label.",
           "required": true
         },
         {
@@ -150,7 +116,7 @@
           "name": "parent_org_id",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Parent canonical org_id in federal or corporate hierarchy.",
+          "description": "Parent org_id in the federal or corporate hierarchy; acyclic.",
           "authoritativeDefinitions": [
             {
               "type": "definition",
@@ -162,104 +128,11 @@
           "name": "connected_sponsor_org_id",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Separate organization listed as the committee\u2019s connected sponsor.",
+          "description": "Separate organization listed as the committee's connected sponsor.",
           "authoritativeDefinitions": [
             {
               "type": "definition",
               "url": "../definitions/org-id.json"
-            }
-          ]
-        },
-        {
-          "name": "agency_id",
-          "logicalType": "string",
-          "physicalType": "VARCHAR",
-          "description": "Federal Register agency_id slug when federal agency.",
-          "logicalTypeOptions": {
-            "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
-          }
-        },
-        {
-          "name": "agency_code",
-          "logicalType": "string",
-          "physicalType": "VARCHAR",
-          "description": "Regulations.gov agency code when supported by mapping evidence.",
-          "authoritativeDefinitions": [
-            {
-              "type": "definition",
-              "url": "../definitions/regulations-gov-agency-code.json"
-            }
-          ]
-        },
-        {
-          "name": "uei",
-          "logicalType": "string",
-          "physicalType": "VARCHAR",
-          "description": "SAM.gov 12-character Unique Entity Identifier.",
-          "authoritativeDefinitions": [
-            {
-              "type": "definition",
-              "url": "../definitions/uei.json"
-            }
-          ]
-        },
-        {
-          "name": "ein",
-          "logicalType": "string",
-          "physicalType": "VARCHAR",
-          "description": "IRS 9-digit Employer Identification Number.",
-          "authoritativeDefinitions": [
-            {
-              "type": "definition",
-              "url": "../definitions/ein.json"
-            }
-          ]
-        },
-        {
-          "name": "sec_cik",
-          "logicalType": "string",
-          "physicalType": "VARCHAR",
-          "description": "SEC 10-digit zero-padded Central Index Key.",
-          "authoritativeDefinitions": [
-            {
-              "type": "definition",
-              "url": "../definitions/sec-cik.json"
-            }
-          ]
-        },
-        {
-          "name": "fec_committee_id",
-          "logicalType": "string",
-          "physicalType": "VARCHAR",
-          "description": "FEC 9-character committee identifier.",
-          "authoritativeDefinitions": [
-            {
-              "type": "definition",
-              "url": "../definitions/fec-committee-id.json"
-            }
-          ]
-        },
-        {
-          "name": "lda_registrant_id",
-          "logicalType": "string",
-          "physicalType": "VARCHAR",
-          "description": "Senate OPR LDA registrant identifier.",
-          "authoritativeDefinitions": [
-            {
-              "type": "definition",
-              "url": "../definitions/lda-registrant-id.json"
-            }
-          ]
-        },
-        {
-          "name": "lda_client_id",
-          "logicalType": "string",
-          "physicalType": "VARCHAR",
-          "description": "Senate OPR LDA client identifier.",
-          "authoritativeDefinitions": [
-            {
-              "type": "definition",
-              "url": "../definitions/lda-client-id.json"
             }
           ]
         },
@@ -274,6 +147,20 @@
           "logicalType": "string",
           "physicalType": "VARCHAR",
           "description": "Country code when known."
+        },
+        {
+          "name": "status",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Lifecycle status, one of active, merged, split, duplicate, withdrawn, inactive. Merged and duplicate entities answer through linked/entity-redirects; split successors are lifecycle events.",
+          "required": true
+        },
+        {
+          "name": "audience",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Publication tier, one of publishable, internal_evidence_only. Private individuals (witnesses, commenters, mention-only people) default to internal_evidence_only; person-level publication needs an affirmative rule in the decision record.",
+          "required": true
         }
       ]
     },
@@ -282,14 +169,14 @@
       "name": "person_organization_affiliations",
       "logicalType": "object",
       "physicalType": "table",
-      "dataGranularityDescription": "One time-bounded role linking a canonical person to a canonical organization.",
+      "dataGranularityDescription": "One time-bounded role linking a person entity to an organization entity.",
       "description": "Cross-stack affiliations uniting congressional service, judicial commissions, campaign committees, and organizational leadership.",
       "properties": [
         {
           "name": "person_id",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Canonical person identifier.",
+          "description": "Person entity identifier.",
           "required": true,
           "primaryKey": true,
           "primaryKeyPosition": 1,
@@ -304,7 +191,7 @@
           "name": "org_id",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Canonical organization identifier.",
+          "description": "Organization entity identifier.",
           "required": true,
           "primaryKey": true,
           "primaryKeyPosition": 2,
@@ -359,8 +246,8 @@
       "name": "entity_identifiers",
       "logicalType": "object",
       "physicalType": "table",
-      "dataGranularityDescription": "One external authority identifier mapped to its canonical person_id or org_id.",
-      "description": "Long-form identifier index resolving any (entity_kind, source_system, source_identifier) tuple to canonical entity keys.",
+      "dataGranularityDescription": "One external identifier and the entity that holds it.",
+      "description": "The one identity join surface: each (entity_kind, source_system, source_identifier) has one owner. EIN is the single system label ein and a crosswalk attribute, never a merge key.",
       "properties": [
         {
           "name": "entity_kind",
@@ -375,7 +262,7 @@
           "name": "source_system",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "External authority registry system.",
+          "description": "Identifier system, one of bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies.",
           "required": true,
           "primaryKey": true,
           "primaryKeyPosition": 2
@@ -384,7 +271,7 @@
           "name": "source_identifier",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Normalized identifier in that source system.",
+          "description": "Identifier value in that system, normalized per its RefSpec definition.",
           "required": true,
           "primaryKey": true,
           "primaryKeyPosition": 3
@@ -393,7 +280,7 @@
           "name": "person_id",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Resolved canonical person_id when entity_kind = 'person'.",
+          "description": "Holding person when entity_kind = 'person'; null otherwise.",
           "authoritativeDefinitions": [
             {
               "type": "definition",
@@ -405,7 +292,7 @@
           "name": "org_id",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Resolved canonical org_id when entity_kind = 'organization'.",
+          "description": "Holding organization when entity_kind = 'organization'; null otherwise.",
           "authoritativeDefinitions": [
             {
               "type": "definition",
@@ -417,8 +304,20 @@
           "name": "is_primary",
           "logicalType": "boolean",
           "physicalType": "BOOLEAN",
-          "description": "Whether this is the primary identifier for that source_system on the entity.",
+          "description": "Whether this identifier is the entity's primary external anchor (a public canonical ID where one exists); one current anchor per current entity.",
           "required": true
+        },
+        {
+          "name": "valid_from",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "First date the identifier denotes the entity, when known."
+        },
+        {
+          "name": "valid_through",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "Last date the identifier denotes the entity, when it no longer does (for example a predecessor agency's slug)."
         }
       ]
     },
@@ -427,7 +326,7 @@
       "name": "entity_matches",
       "logicalType": "object",
       "physicalType": "table",
-      "dataGranularityDescription": "One deterministic or human-adjudicated resolution decision linking a source record to a canonical entity.",
+      "dataGranularityDescription": "One deterministic or human-adjudicated resolution decision linking a source record to an entity.",
       "description": "Auditable entity resolution ledger recording match_method, confidence, and optional human override provenance.",
       "properties": [
         {
@@ -443,7 +342,7 @@
           "name": "entity_id",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Resolved canonical person_id or org_id.",
+          "description": "Resolved person_id or org_id.",
           "required": true
         },
         {
@@ -495,7 +394,7 @@
       "logicalType": "object",
       "physicalType": "table",
       "dataGranularityDescription": "One human-reviewed split, merge, or pin decision overriding or confirming automated entity linkage.",
-      "description": "Curated human adjudication ledger for ambiguous names, homonyms, and cross-registry reorganizations.",
+      "description": "Curated human adjudication ledger for ambiguous names and homonyms; the only home of overrides.",
       "properties": [
         {
           "name": "override_id",
@@ -538,7 +437,7 @@
           "name": "target_entity_id",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Canonical person_id or org_id assigned by reviewer.",
+          "description": "person_id or org_id assigned by reviewer.",
           "required": true
         },
         {
@@ -560,6 +459,283 @@
           "logicalType": "string",
           "physicalType": "VARCHAR",
           "description": "Documented evidentiary rationale citing raw authority records.",
+          "required": true
+        }
+      ]
+    },
+    {
+      "id": "entity_judgements",
+      "name": "entity_judgements",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One judgement on whether two source identifiers denote the same entity; rows are appended, never edited.",
+      "description": "Append-only judgement ledger keyed on source-identifier pairs. A row is retracted by setting retracted_at, never deleted; at most one unretracted row per pair. Merges come only from current positives; unsure never connects; a current negative refuses any merge that would join its sides.",
+      "properties": [
+        {
+          "name": "judgement_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Row identifier: jdg- and the first 16 hex of SHA-256 over the pair and created_at.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1,
+          "logicalTypeOptions": {
+            "pattern": "^jdg-[0-9a-f]{16}$"
+          }
+        },
+        {
+          "name": "entity_kind",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Entity kind of both sides ('person' or 'organization').",
+          "required": true
+        },
+        {
+          "name": "left_source_system",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Identifier system of the left side; the pair is stored with left ordered before right.",
+          "required": true
+        },
+        {
+          "name": "left_source_identifier",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Identifier value of the left side.",
+          "required": true
+        },
+        {
+          "name": "right_source_system",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Identifier system of the right side.",
+          "required": true
+        },
+        {
+          "name": "right_source_identifier",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Identifier value of the right side.",
+          "required": true
+        },
+        {
+          "name": "judgement",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "One of positive, negative, unsure.",
+          "required": true
+        },
+        {
+          "name": "evidence_grade",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "RefSpec REF-035 evidence tier, one of E1, E2, E3, E4, E5; not a score.",
+          "required": true
+        },
+        {
+          "name": "method_version",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Method that produced the judgement, as method@version.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[a-z0-9][a-z0-9_.:-]*@[0-9A-Za-z][0-9A-Za-z_.+-]*$"
+          }
+        },
+        {
+          "name": "actor",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Who recorded the judgement (a reviewer, or an agent proposing for review).",
+          "required": true
+        },
+        {
+          "name": "created_at",
+          "logicalType": "timestamp",
+          "physicalType": "TIMESTAMP WITH TIME ZONE",
+          "description": "UTC time the judgement was recorded.",
+          "required": true
+        },
+        {
+          "name": "retracted_at",
+          "logicalType": "timestamp",
+          "physicalType": "TIMESTAMP WITH TIME ZONE",
+          "description": "UTC time the judgement was retracted or superseded; null while current."
+        },
+        {
+          "name": "rationale",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Evidence the judgement rests on, citing source records."
+        },
+        {
+          "name": "audience",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Publication tier, one of publishable, internal_evidence_only. Private individuals (witnesses, commenters, mention-only people) default to internal_evidence_only; person-level publication needs an affirmative rule in the decision record.",
+          "required": true
+        }
+      ]
+    },
+    {
+      "id": "entity_redirects",
+      "name": "entity_redirects",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One superseded entity ID and the current entity that answers for it.",
+      "description": "Shipped redirects, never expired: a merged or duplicate entity points to its successor in one hop.",
+      "properties": [
+        {
+          "name": "superseded_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Entity ID that no longer stands for an entity of its own (person:\u2026 or org:\u2026).",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1
+        },
+        {
+          "name": "entity_kind",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Entity kind of both IDs.",
+          "required": true
+        },
+        {
+          "name": "current_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Active or inactive entity that answers for the superseded ID; never itself redirected.",
+          "required": true
+        },
+        {
+          "name": "reason",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Why the ID was superseded, one of merged, duplicate; equals the superseded entity's status.",
+          "required": true
+        },
+        {
+          "name": "since",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "Date the redirect took effect.",
+          "required": true
+        }
+      ]
+    },
+    {
+      "id": "entity_labels",
+      "name": "entity_labels",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One name an entity is known by, with its kind and validity.",
+      "description": "Canonical, doing-business-as, former and short names; renames add labels rather than entities.",
+      "properties": [
+        {
+          "name": "entity_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Entity the label names (person:\u2026 or org:\u2026).",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1
+        },
+        {
+          "name": "label_kind",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "One of canonical, dba, former, short.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 2
+        },
+        {
+          "name": "label",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "The name as published.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 3
+        },
+        {
+          "name": "entity_kind",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Entity kind of entity_id.",
+          "required": true
+        },
+        {
+          "name": "valid_from",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "First date the label applied, when known."
+        },
+        {
+          "name": "valid_through",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "Last date the label applied; null while current."
+        }
+      ]
+    },
+    {
+      "id": "entity_lifecycle_events",
+      "name": "entity_lifecycle_events",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One dated change in an entity's life: rename, merge, split, duplicate, withdrawal, deactivation.",
+      "description": "Dated lifecycle events with their evidence; status is the current projection, redirects the successor links for merges and duplicates.",
+      "properties": [
+        {
+          "name": "event_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Event identifier: entity_id/event_kind/effective_on, plus /related_entity_id when one is named.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1
+        },
+        {
+          "name": "entity_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Entity the event happened to.",
+          "required": true
+        },
+        {
+          "name": "entity_kind",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Entity kind of entity_id.",
+          "required": true
+        },
+        {
+          "name": "event_kind",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "One of renamed, merged, split, duplicate, withdrawn, deactivated, reactivated.",
+          "required": true
+        },
+        {
+          "name": "effective_on",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "Date the event took effect.",
+          "required": true
+        },
+        {
+          "name": "related_entity_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Successor or counterpart entity, when the event names one."
+        },
+        {
+          "name": "evidence",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Citation of the record the event rests on.",
           "required": true
         }
       ]

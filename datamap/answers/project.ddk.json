@@ -14,6 +14,14 @@
       "kind": "product",
       "path": "product.odps.json"
     },
+    "entity-resolution": {
+      "kind": "dataset",
+      "path": "answers.odcs.json",
+      "object": "entity_resolution",
+      "catalogId": "urn:spicyentities:dataset:entity-resolution",
+      "role": "application",
+      "origin": "rule"
+    },
     "organization-crosswalk": {
       "kind": "dataset",
       "path": "answers.odcs.json",
@@ -71,6 +79,41 @@
       },
       {
         "product": "answers-product",
+        "direction": "input",
+        "port": "entity-redirects",
+        "version": "0.1.0",
+        "dataset": "/linked/entity-redirects"
+      },
+      {
+        "product": "answers-product",
+        "direction": "input",
+        "port": "entity-judgements",
+        "version": "0.1.0",
+        "dataset": "/linked/entity-judgements"
+      },
+      {
+        "product": "answers-product",
+        "direction": "input",
+        "port": "entity-labels",
+        "version": "0.1.0",
+        "dataset": "/linked/entity-labels"
+      },
+      {
+        "product": "answers-product",
+        "direction": "input",
+        "port": "entity-lifecycle-events",
+        "version": "0.1.0",
+        "dataset": "/linked/entity-lifecycle-events"
+      },
+      {
+        "product": "answers-product",
+        "direction": "input",
+        "port": "federal-agencies",
+        "version": "0.1.0",
+        "dataset": "/source/federal-agencies"
+      },
+      {
+        "product": "answers-product",
         "direction": "output",
         "port": "person-crosswalk",
         "version": "0.1.0",
@@ -82,6 +125,13 @@
         "port": "organization-crosswalk",
         "version": "0.1.0",
         "dataset": "organization-crosswalk"
+      },
+      {
+        "product": "answers-product",
+        "direction": "output",
+        "port": "entity-resolution",
+        "version": "0.1.0",
+        "dataset": "entity-resolution"
       }
     ],
     "relationships": [
@@ -142,6 +192,138 @@
         "resolution": "required",
         "nulls": "reject",
         "meaning": "Each organization crosswalk row projects one canonical linked/organizations entity."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-resolution-person",
+        "source": {
+          "dataset": "entity-resolution",
+          "paths": [
+            [
+              {
+                "field": "entity_id"
+              }
+            ]
+          ],
+          "when": {
+            "field": "entity_kind",
+            "equals": "person"
+          }
+        },
+        "target": {
+          "dataset": "/linked/people",
+          "paths": [
+            [
+              {
+                "field": "person_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "one_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Each person resolution row maps one issued person ID."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-resolution-org",
+        "source": {
+          "dataset": "entity-resolution",
+          "paths": [
+            [
+              {
+                "field": "entity_id"
+              }
+            ]
+          ],
+          "when": {
+            "field": "entity_kind",
+            "equals": "organization"
+          }
+        },
+        "target": {
+          "dataset": "/linked/organizations",
+          "paths": [
+            [
+              {
+                "field": "org_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "one_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Each organization resolution row maps one issued organization ID."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-resolution-current-person",
+        "source": {
+          "dataset": "entity-resolution",
+          "paths": [
+            [
+              {
+                "field": "current_entity_id"
+              }
+            ]
+          ],
+          "when": {
+            "field": "entity_kind",
+            "equals": "person"
+          }
+        },
+        "target": {
+          "dataset": "/linked/people",
+          "paths": [
+            [
+              {
+                "field": "person_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Each person resolution lands on a current person."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-resolution-current-org",
+        "source": {
+          "dataset": "entity-resolution",
+          "paths": [
+            [
+              {
+                "field": "current_entity_id"
+              }
+            ]
+          ],
+          "when": {
+            "field": "entity_kind",
+            "equals": "organization"
+          }
+        },
+        "target": {
+          "dataset": "/linked/organizations",
+          "paths": [
+            [
+              {
+                "field": "org_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Each organization resolution lands on a current organization."
       }
     ],
     "recipes": [
@@ -184,6 +366,31 @@
           "additionalProperties": false
         },
         "resultDataset": "organization-crosswalk"
+      },
+      {
+        "id": "urn:spicyentities:recipe:entity-resolution",
+        "sql": "sql/entity_resolution.sql",
+        "dialect": "datafusion",
+        "inputs": {
+          "people": "/linked/people",
+          "organizations": "/linked/organizations",
+          "entity_redirects": "/linked/entity-redirects",
+          "entity_identifiers": "/linked/entity-identifiers",
+          "entity_judgements": "/linked/entity-judgements",
+          "entity_labels": "/linked/entity-labels",
+          "entity_lifecycle_events": "/linked/entity-lifecycle-events",
+          "federal_agencies": "/source/federal-agencies"
+        },
+        "relationships": [
+          "urn:spicyentities:relationship:entity-redirects-current-person",
+          "urn:spicyentities:relationship:entity-redirects-current-org"
+        ],
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "resultDataset": "entity-resolution"
       }
     ]
   }

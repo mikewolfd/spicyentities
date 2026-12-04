@@ -117,7 +117,7 @@ def test_rewriting_a_prior_release_judgement_is_refused(tmp_path, monkeypatch) -
         rows["linked/entity-judgements"][0]["retracted_at"] = datetime(2026, 11, 21, tzinfo=UTC)
         rows["linked/entity-judgements"].append(_judgement(
             "person", ("bioguide", "X999991"), ("fec_candidate", "H8CA99991"), "positive", "E3",
-            created_at=datetime(2026, 11, 21, tzinfo=UTC), audience="publishable"))
+            created_at=datetime(2026, 11, 21, tzinfo=UTC)))
 
     monkeypatch.undo()
     _mutate(monkeypatch, retract_and_append)
@@ -245,6 +245,14 @@ def test_privacy_correction_path_and_its_refusals(tmp_path, monkeypatch) -> None
 
     def with_internal(rows, ledger):
         rows["linked/entity-judgements"].append(dict(internal_pair))
+        # The dispute path needs an accepted PUBLIC person and judgement to correct; the fixtures default
+        # to internal (ss-kssi R3), so the accepted release publishes Avery explicitly.
+        for row in rows["linked/people"]:
+            if row["person_id"] == avery:
+                row["audience"] = "publishable"
+        for row in rows["linked/entity-judgements"]:
+            if "X999991" in (row["left_source_identifier"], row["right_source_identifier"]):
+                row["audience"] = "publishable"
 
     _mutate(monkeypatch, with_internal)
     build_seed_release(catalog, backend=DdkSeedCatalogBackend())
@@ -323,7 +331,7 @@ def test_new_registrant_sharing_an_ein_gets_a_new_id(tmp_path, monkeypatch) -> N
         rows["linked/organizations"].append({
             "org_id": registrant, "canonical_name": "EXAMPLE MEDICAL HOLDINGS", "org_kind": "public_company",
             "parent_org_id": None, "connected_sponsor_org_id": None, "state": "IL", "country": "US",
-            "status": "active", "audience": "publishable"})
+            "status": "active", "audience": "internal_evidence_only"})
         rows["linked/entity-labels"].append({
             "entity_id": registrant, "label_kind": "canonical", "label": "EXAMPLE MEDICAL HOLDINGS",
             "entity_kind": "organization", "valid_from": None, "valid_through": None})

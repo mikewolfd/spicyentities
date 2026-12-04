@@ -465,9 +465,9 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     # The FEC-issued duplicate of Morgan answers through its redirect.
     duplicate = ledger.id_for("person", "fec_candidate", "S8NY99992")
     assert (by_person[duplicate]["status"], by_person[duplicate]["identifier_count"]) == ("duplicate", 0)
-    # Private individuals stay internal; officials are published explicitly.
-    assert {row["audience"] for row in person_ans["rows"] if row["primary_role"] == "clinician"} == {"internal_evidence_only"}
-    assert {row["audience"] for row in person_ans["rows"] if row["primary_role"] != "clinician"} == {"publishable"}
+    # The constructed fixture people test guards, not publication: all internal (ss-kssi R3). Real officials
+    # from the Phase 2 bundles are published explicitly (checked on the landing, not here).
+    assert {row["audience"] for row in person_ans["rows"]} == {"internal_evidence_only"}
 
     org_sql = fixtures_only((DATAMAP_ROOT / "answers/sql/organization_crosswalk.sql").read_text(encoding="utf-8").replace(
         "$as_of", as_of), "org_id")

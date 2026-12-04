@@ -78,7 +78,7 @@ def renamed_agency(rows: Rows, ledger: Ledger) -> None:
     rows["linked/organizations"].append({
         "org_id": ROGUE_ORG, "canonical_name": "Health Care Finance Administration", "org_kind": "federal_agency",
         "parent_org_id": ledger.id_for("organization", "federal_agencies", "health-and-human-services-department"),
-        "connected_sponsor_org_id": None, "state": None, "country": "US", "status": "active", "audience": "publishable",
+        "connected_sponsor_org_id": None, "state": None, "country": "US", "status": "active", "audience": "internal_evidence_only",
     })
     rows["linked/entity-labels"].append({
         "entity_id": ROGUE_ORG, "label_kind": "canonical", "label": "Health Care Finance Administration",
@@ -122,7 +122,7 @@ def two_hops(rows: Rows, ledger: Ledger) -> None:
     duplicate = ledger.id_for("person", "fec_candidate", "S8NY99992")
     rows["linked/people"].append({
         "person_id": ROGUE_PERSON, "canonical_name": "Morgan E. Example", "normalized_name": "morgan e example",
-        "birth_year": None, "primary_role": "candidate", "status": "duplicate", "audience": "publishable",
+        "birth_year": None, "primary_role": "candidate", "status": "duplicate", "audience": "internal_evidence_only",
     })
     rows["linked/entity-labels"].append({
         "entity_id": ROGUE_PERSON, "label_kind": "canonical", "label": "Morgan E. Example",
@@ -275,5 +275,9 @@ def unindexed_match(rows: Rows, ledger: Ledger) -> None:
 
 @case("publishable-judgement-naming-a-person-made-private", "guard:judgement-audience-within-participants")
 def made_private(rows: Rows, ledger: Ledger) -> None:
-    # A privacy correction on the person without retracting the public judgement naming them.
-    _row(rows, "linked/people", person_id=ledger.id_for("person", "bioguide", "X999991"))["audience"] = "internal_evidence_only"
+    # A privacy correction on the person without retracting the public judgement naming them. The fixture
+    # people are internal (they test guards, not publication), so the stale public judgement is the mutation.
+    assert _row(rows, "linked/people", person_id=ledger.id_for("person", "bioguide", "X999991"))["audience"] == (
+        "internal_evidence_only")
+    row, = (row for row in rows["linked/entity-judgements"] if row["left_source_identifier"] == "X999991")
+    row["audience"] = "publishable"

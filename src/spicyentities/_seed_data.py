@@ -1234,11 +1234,13 @@ def _person(anchor: Anchor, name: str, normalized: str, role: str, *, birth_year
 
 
 def _org(anchor: Anchor, name: str, kind: str, *, identifiers: Sequence[Anchor], state: str | None = None,
-         country: str | None = "US", parent: Anchor | None = None, sponsor: Anchor | None = None) -> dict[str, Any]:
+         country: str | None = "US", parent: Anchor | None = None, sponsor: Anchor | None = None,
+         audience: str = "internal_evidence_only") -> dict[str, Any]:
+    """An organization spec; publishing one needs an explicit audience, as for people."""
     return {
         "kind": "organization", "anchor": anchor,
         "row": {"canonical_name": name, "org_kind": kind, "state": state, "country": country,
-                "status": "active", "audience": "publishable"},
+                "status": "active", "audience": audience},
         "identifiers": [(system, value, (system, value) == anchor, None, None) for system, value in identifiers],
         "labels": [("canonical", name, None, None)],
         "parent": parent, "sponsor": sponsor,
@@ -1253,8 +1255,9 @@ def _agency_spec(row: Mapping[str, Any], by_fr: Mapping[int, Mapping[str, Any]],
         chain.append(old)
     anchor = ("federal_agencies", row["slug"])
     parent = by_fr[row["parent_id"]] if row["parent_id"] is not None else None
+    # Federal agencies come from RefSpec's sealed registry view: real public bodies, published.
     spec = _org(anchor, row["name"], "federal_agency", identifiers=[],
-                parent=("federal_agencies", parent["slug"]) if parent else None)
+                parent=("federal_agencies", parent["slug"]) if parent else None, audience="publishable")
     spec["events"] = []
     for member in chain:
         ended = date.fromisoformat(member["succession_date"]) if member["succession_date"] else None
@@ -1280,29 +1283,32 @@ def _entity_specs(agencies: Sequence[Mapping[str, Any]], uei: str, legal_busines
     # A renamed agency's records belong to its successor's entity.
     specs = [_agency_spec(row, by_fr, predecessors) for row in agencies if row["successor_id"] is None]
     morgan = ("bioguide", "X999992")
-    # Members of Congress, federal judges and candidates are public officials: published explicitly.
-    public = "publishable"
+    # The constructed fixtures below (fictional people and organizations, X99999*/9999999*) exist to
+    # exercise the guards, not to be published: they stay internal_evidence_only (ss-kssi R3). The
+    # real people and schools of the Phase 2 landing carry their own audience.
     specs += [
         _person(("bioguide", "X999991"), "Avery Example", "avery example", "legislator", birth_year=1940,
-                identifiers=[("bioguide", "X999991"), ("fec_candidate", "H8CA99991")], audience=public),
+                identifiers=[("bioguide", "X999991"), ("fec_candidate", "H8CA99991")]),
         _person(morgan, "Morgan E. Example", "morgan e example", "legislator", birth_year=1950,
-                identifiers=[morgan, ("fec_candidate", "S8NY99992")], audience=public),
+                identifiers=[morgan, ("fec_candidate", "S8NY99992")]),
         # Issued for the FEC record before the Bioguide match; a duplicate redirected to Morgan.
         {**_person(("fec_candidate", "S8NY99992"), "Morgan E. Example", "morgan e example", "candidate",
-                   birth_year=None, identifiers=[], status="duplicate", audience=public),
+                   birth_year=None, identifiers=[], status="duplicate"),
          "redirect": (morgan, "duplicate", date(2026, 11, 15)),
          "events": [("duplicate", date(2026, 11, 15), morgan, "seed judgement bioguide:X999992 = fec_candidate:S8NY99992")]},
         _person(("fjc", "999999991"), "Rowan E. Example Jr.", "rowan ellis example jr", "judge", birth_year=1955,
-                identifiers=[("fjc", "999999991")], audience=public),
+                identifiers=[("fjc", "999999991")]),
         _person(("fjc", "999999992"), "Quinn Lee Example", "quinn lee example", "judge", birth_year=1970,
-                identifiers=[("fjc", "999999992")], audience=public),
+                identifiers=[("fjc", "999999992")]),
         # Clinicians are private individuals; no affirmative publication rule exists, so the default holds.
         _person(("nppes", "1999999919"), "Sage T. Example", "sage taylor example", "clinician", birth_year=1969,
                 identifiers=[("nppes", "1999999919")]),
         # Same name as the legislator; a different person who must stay distinct.
         _person(("nppes", "1999999927"), "Avery Example", "avery example", "clinician", birth_year=1982,
                 identifiers=[("nppes", "1999999927")]),
-        _org(("sam", uei), legal_business_name, "sam_registrant", identifiers=[("sam", uei)], country=None),
+        # 3M is real: RefSpec's pinned SAM public response, published as the registry publishes it.
+        _org(("sam", uei), legal_business_name, "sam_registrant", identifiers=[("sam", uei)], country=None,
+             audience="publishable"),
         _org(("sec", "9999999901"), "Example Manufacturing Company", "public_company", state="MN",
              identifiers=[("sec", "9999999901"), ("ein", "999999901"), ("lda_registrant", "999999902"),
                           ("lda_client", "999999904")]),
@@ -1355,22 +1361,18 @@ def _seed_judgements() -> list[dict[str, Any]]:
     at = lambda *ymd: datetime(*ymd, tzinfo=UTC)  # noqa: E731
     pac = ("fec_committee", "C99999993")
     sponsor_ein = ("ein", "999999902")
-    # Every participant below is publishable (officials, committees, organizations).
-    public = "publishable"
+    # Every participant below is a constructed fixture, so every judgement stays internal (the default).
     return [
         _judgement("person", ("bioguide", "X999991"), ("fec_candidate", "H8CA99991"), "positive", "E4",
-                   created_at=at(2026, 11, 15), rationale="Bioguide and FEC records name the same member and district.",
-                   audience=public),
+                   created_at=at(2026, 11, 15), rationale="Bioguide and FEC records name the same member and district."),
         _judgement("person", ("bioguide", "X999992"), ("fec_candidate", "S8NY99992"), "positive", "E4",
-                   created_at=at(2026, 11, 15), rationale="Bioguide and FEC records name the same senator; merges the FEC-issued duplicate.",
-                   audience=public),
+                   created_at=at(2026, 11, 15), rationale="Bioguide and FEC records name the same senator; merges the FEC-issued duplicate."),
         # An EIN-overlap proposal, retracted and superseded by a reviewer's negative.
         _judgement("organization", sponsor_ein, pac, "positive", "E5", created_at=at(2026, 11, 1),
                    retracted_at=at(2026, 11, 20), actor="matcher:ein-overlap", method="ein-overlap@0",
-                   rationale="Shared EIN.", audience=public),
+                   rationale="Shared EIN."),
         _judgement("organization", sponsor_ein, pac, "negative", "E4", created_at=at(2026, 11, 20),
-                   actor="reviewer:seed", rationale="The PAC is the association's separate segregated fund: a shared EIN is not identity.",
-                   audience=public),
+                   actor="reviewer:seed", rationale="The PAC is the association's separate segregated fund: a shared EIN is not identity."),
     ]
 
 

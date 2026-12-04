@@ -43,8 +43,9 @@ CATALOG_VERSION = "0.1.0"
 # joins to entity-identifiers, adds judgements, redirects, labels, lifecycle events,
 # publication tiers, the HCFA-to-CMS rename and a same-name clinician; seed-v5 retains
 # the agency events file as an original, dates answers by as_of, answers split and
-# withdrawn IDs with no current entity, and carries the prior release's judgements.
-SEED_VERSION = "seed-v5"
+# withdrawn IDs with no current entity, and carries the prior release's judgements;
+# seed-v6 dates CMS's regulations.gov code from its tenure start (2001-06-29).
+SEED_VERSION = "seed-v6"
 # Prefix for release IDs that also identify exact version membership.
 SEED_RELEASE_ID = f"urn:spicyentities:release:{SEED_VERSION}"
 SEED_AUTHORITY = "urn:spicyentities"

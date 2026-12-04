@@ -1,0 +1,106 @@
+{
+  "apiVersion": "v1.1.0",
+  "kind": "DataProduct",
+  "id": "urn:spicyentities:linked:product",
+  "version": "0.1.0",
+  "name": "SpicyEntities Canonical Entity Graph (L3)",
+  "status": "active",
+  "type": "aggregate",
+  "description": {
+    "purpose": "Reconciled cross-stack people, organizations, affiliations, identifier index, match ledger, and human override evidence."
+  },
+  "outputPorts": [
+    {
+      "name": "people",
+      "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
+    },
+    {
+      "name": "organizations",
+      "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
+    },
+    {
+      "name": "person-organization-affiliations",
+      "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
+    },
+    {
+      "name": "entity-identifiers",
+      "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
+    },
+    {
+      "name": "entity-matches",
+      "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
+    },
+    {
+      "name": "entity-overrides",
+      "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
+    }
+  ],
+  "inputPorts": [
+    {
+      "name": "normalized-entity-names",
+      "contractId": "urn:spicyentities:extracted",
+      "version": "0.1.0"
+    },
+    {
+      "name": "bioguide-members-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "fjc-judges-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "federal-agencies",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "sam-entities-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "sec-issuers-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "irs-exempt-organizations-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "nppes-providers-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "fec-candidates-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "fec-committees-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "lda-registrants-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "lda-clients-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    }
+  ]
+}

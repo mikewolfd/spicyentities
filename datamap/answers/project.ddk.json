@@ -1,0 +1,190 @@
+{
+  "specVersion": "0.1",
+  "kind": "project",
+  "id": "urn:spicyentities:answers-project",
+  "version": "0.1.0",
+  "extensions": {
+    "urn:spicy-regs:map": {
+      "schemaVersion": 1,
+      "layer": "answers"
+    }
+  },
+  "artifacts": {
+    "answers-product": {
+      "kind": "product",
+      "path": "product.odps.json"
+    },
+    "organization-crosswalk": {
+      "kind": "dataset",
+      "path": "answers.odcs.json",
+      "object": "organization_crosswalk",
+      "catalogId": "urn:spicyentities:dataset:organization-crosswalk",
+      "role": "application",
+      "origin": "rule"
+    },
+    "person-crosswalk": {
+      "kind": "dataset",
+      "path": "answers.odcs.json",
+      "object": "person_crosswalk",
+      "catalogId": "urn:spicyentities:dataset:person-crosswalk",
+      "role": "application",
+      "origin": "rule"
+    }
+  },
+  "imports": {},
+  "requiredChecks": [
+    "core.documents",
+    "core.references",
+    "core.datasets",
+    "core.policies"
+  ],
+  "catalog": {
+    "id": "urn:spicyentities:catalog:answers",
+    "ports": [
+      {
+        "product": "answers-product",
+        "direction": "input",
+        "port": "people",
+        "version": "0.1.0",
+        "dataset": "/linked/people"
+      },
+      {
+        "product": "answers-product",
+        "direction": "input",
+        "port": "organizations",
+        "version": "0.1.0",
+        "dataset": "/linked/organizations"
+      },
+      {
+        "product": "answers-product",
+        "direction": "input",
+        "port": "entity-identifiers",
+        "version": "0.1.0",
+        "dataset": "/linked/entity-identifiers"
+      },
+      {
+        "product": "answers-product",
+        "direction": "input",
+        "port": "person-organization-affiliations",
+        "version": "0.1.0",
+        "dataset": "/linked/person-organization-affiliations"
+      },
+      {
+        "product": "answers-product",
+        "direction": "output",
+        "port": "person-crosswalk",
+        "version": "0.1.0",
+        "dataset": "person-crosswalk"
+      },
+      {
+        "product": "answers-product",
+        "direction": "output",
+        "port": "organization-crosswalk",
+        "version": "0.1.0",
+        "dataset": "organization-crosswalk"
+      }
+    ],
+    "relationships": [
+      {
+        "id": "urn:spicyentities:relationship:person-crosswalk-people",
+        "source": {
+          "dataset": "person-crosswalk",
+          "paths": [
+            [
+              {
+                "field": "person_id"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/linked/people",
+          "paths": [
+            [
+              {
+                "field": "person_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "one_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Each person crosswalk row projects one canonical linked/people entity."
+      },
+      {
+        "id": "urn:spicyentities:relationship:organization-crosswalk-organizations",
+        "source": {
+          "dataset": "organization-crosswalk",
+          "paths": [
+            [
+              {
+                "field": "org_id"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/linked/organizations",
+          "paths": [
+            [
+              {
+                "field": "org_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "one_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Each organization crosswalk row projects one canonical linked/organizations entity."
+      }
+    ],
+    "recipes": [
+      {
+        "id": "urn:spicyentities:recipe:person-crosswalk",
+        "sql": "sql/person_crosswalk.sql",
+        "dialect": "datafusion",
+        "inputs": {
+          "people": "/linked/people",
+          "entity_identifiers": "/linked/entity-identifiers",
+          "person_organization_affiliations": "/linked/person-organization-affiliations"
+        },
+        "relationships": [
+          "urn:spicyentities:relationship:entity-identifiers-person",
+          "urn:spicyentities:relationship:affiliations-person"
+        ],
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "resultDataset": "person-crosswalk"
+      },
+      {
+        "id": "urn:spicyentities:recipe:organization-crosswalk",
+        "sql": "sql/organization_crosswalk.sql",
+        "dialect": "datafusion",
+        "inputs": {
+          "organizations": "/linked/organizations",
+          "entity_identifiers": "/linked/entity-identifiers",
+          "person_organization_affiliations": "/linked/person-organization-affiliations"
+        },
+        "relationships": [
+          "urn:spicyentities:relationship:entity-identifiers-org",
+          "urn:spicyentities:relationship:affiliations-org"
+        ],
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "resultDataset": "organization-crosswalk"
+      }
+    ]
+  }
+}

@@ -1,0 +1,76 @@
+{
+  "apiVersion": "v1.1.0",
+  "kind": "DataProduct",
+  "id": "urn:spicyentities:source:product",
+  "version": "0.1.0",
+  "name": "SpicyEntities Publisher Authority Registries (L1)",
+  "status": "active",
+  "type": "source-aligned",
+  "description": {
+    "purpose": "Sample rows for legislative, judicial, agency, procurement, corporate, tax, healthcare, campaign finance, and lobbying registry joins."
+  },
+  "outputPorts": [
+    {
+      "name": "bioguide-members-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "fjc-judges-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "federal-agencies",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "sam-entities-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "sec-issuers-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "irs-exempt-organizations-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "nppes-providers-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "fec-candidates-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "fec-committees-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "lda-registrants-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "lda-clients-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    }
+  ],
+  "inputPorts": [
+    {
+      "name": "originals",
+      "contractId": "urn:spicyentities:original",
+      "version": "0.1.0"
+    }
+  ]
+}

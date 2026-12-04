@@ -1,0 +1,180 @@
+{
+  "specVersion": "0.1",
+  "kind": "project",
+  "id": "urn:spicyentities:extracted-project",
+  "version": "0.1.0",
+  "extensions": {
+    "urn:spicy-regs:map": {
+      "schemaVersion": 1,
+      "layer": "extracted"
+    }
+  },
+  "artifacts": {
+    "extracted-product": {
+      "kind": "product",
+      "path": "product.odps.json"
+    },
+    "normalized-entity-names": {
+      "kind": "dataset",
+      "path": "extracted.odcs.json",
+      "object": "normalized_entity_names",
+      "catalogId": "urn:spicyentities:dataset:normalized-entity-names",
+      "role": "derived",
+      "origin": "rule"
+    }
+  },
+  "imports": {},
+  "requiredChecks": [
+    "core.documents",
+    "core.references",
+    "core.datasets",
+    "core.policies"
+  ],
+  "catalog": {
+    "id": "urn:spicyentities:catalog:extracted",
+    "ports": [
+      {
+        "product": "extracted-product",
+        "direction": "input",
+        "port": "bioguide-members-ref",
+        "version": "0.1.0",
+        "dataset": "/source/bioguide-members-ref"
+      },
+      {
+        "product": "extracted-product",
+        "direction": "input",
+        "port": "fjc-judges-ref",
+        "version": "0.1.0",
+        "dataset": "/source/fjc-judges-ref"
+      },
+      {
+        "product": "extracted-product",
+        "direction": "input",
+        "port": "federal-agencies",
+        "version": "0.1.0",
+        "dataset": "/source/federal-agencies"
+      },
+      {
+        "product": "extracted-product",
+        "direction": "input",
+        "port": "sam-entities-ref",
+        "version": "0.1.0",
+        "dataset": "/source/sam-entities-ref"
+      },
+      {
+        "product": "extracted-product",
+        "direction": "input",
+        "port": "sec-issuers-ref",
+        "version": "0.1.0",
+        "dataset": "/source/sec-issuers-ref"
+      },
+      {
+        "product": "extracted-product",
+        "direction": "input",
+        "port": "irs-exempt-organizations-ref",
+        "version": "0.1.0",
+        "dataset": "/source/irs-exempt-organizations-ref"
+      },
+      {
+        "product": "extracted-product",
+        "direction": "input",
+        "port": "nppes-providers-ref",
+        "version": "0.1.0",
+        "dataset": "/source/nppes-providers-ref"
+      },
+      {
+        "product": "extracted-product",
+        "direction": "input",
+        "port": "fec-candidates-ref",
+        "version": "0.1.0",
+        "dataset": "/source/fec-candidates-ref"
+      },
+      {
+        "product": "extracted-product",
+        "direction": "input",
+        "port": "fec-committees-ref",
+        "version": "0.1.0",
+        "dataset": "/source/fec-committees-ref"
+      },
+      {
+        "product": "extracted-product",
+        "direction": "input",
+        "port": "lda-registrants-ref",
+        "version": "0.1.0",
+        "dataset": "/source/lda-registrants-ref"
+      },
+      {
+        "product": "extracted-product",
+        "direction": "input",
+        "port": "lda-clients-ref",
+        "version": "0.1.0",
+        "dataset": "/source/lda-clients-ref"
+      },
+      {
+        "product": "extracted-product",
+        "direction": "output",
+        "port": "normalized-entity-names",
+        "version": "0.1.0",
+        "dataset": "normalized-entity-names"
+      }
+    ],
+    "relationships": [
+      {
+        "id": "urn:spicyentities:relationship:normalized-entity-names-originals",
+        "source": {
+          "dataset": "normalized-entity-names",
+          "paths": [
+            [
+              {
+                "field": "source_sha256"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/original/originals",
+          "paths": [
+            [
+              {
+                "field": "sha256"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Traces normalized names to the illustrative input record (retained extract, pinned public response, or complete constructed fixture)."
+      }
+    ],
+    "recipes": [
+      {
+        "id": "urn:spicyentities:recipe:normalized-entity-names",
+        "sql": "sql/normalized_entity_names.sql",
+        "dialect": "datafusion",
+        "inputs": {
+          "bioguide_members_ref": "/source/bioguide-members-ref",
+          "fjc_judges_ref": "/source/fjc-judges-ref",
+          "federal_agencies": "/source/federal-agencies",
+          "sam_entities_ref": "/source/sam-entities-ref",
+          "sec_issuers_ref": "/source/sec-issuers-ref",
+          "irs_exempt_organizations_ref": "/source/irs-exempt-organizations-ref",
+          "nppes_providers_ref": "/source/nppes-providers-ref",
+          "fec_candidates_ref": "/source/fec-candidates-ref",
+          "fec_committees_ref": "/source/fec-committees-ref",
+          "lda_registrants_ref": "/source/lda-registrants-ref",
+          "lda_clients_ref": "/source/lda-clients-ref"
+        },
+        "relationships": [],
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "resultDataset": "normalized-entity-names"
+      }
+    ]
+  }
+}

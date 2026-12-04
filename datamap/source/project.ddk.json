@@ -1,0 +1,610 @@
+{
+  "specVersion": "0.1",
+  "kind": "project",
+  "id": "urn:spicyentities:source-project",
+  "version": "0.1.0",
+  "extensions": {
+    "urn:spicy-regs:map": {
+      "schemaVersion": 1,
+      "layer": "source"
+    }
+  },
+  "artifacts": {
+    "bioguide-members-ref": {
+      "kind": "dataset",
+      "path": "registries.odcs.json",
+      "object": "bioguide_members_ref",
+      "catalogId": "urn:spicyentities:dataset:bioguide-members-ref",
+      "role": "source_record",
+      "origin": "human"
+    },
+    "fec-candidates-ref": {
+      "kind": "dataset",
+      "path": "registries.odcs.json",
+      "object": "fec_candidates_ref",
+      "catalogId": "urn:spicyentities:dataset:fec-candidates-ref",
+      "role": "source_record",
+      "origin": "human"
+    },
+    "fec-committees-ref": {
+      "kind": "dataset",
+      "path": "registries.odcs.json",
+      "object": "fec_committees_ref",
+      "catalogId": "urn:spicyentities:dataset:fec-committees-ref",
+      "role": "source_record",
+      "origin": "human"
+    },
+    "federal-agencies": {
+      "kind": "dataset",
+      "path": "registries.odcs.json",
+      "object": "federal_agencies",
+      "catalogId": "urn:spicyentities:dataset:federal-agencies",
+      "role": "source_record",
+      "origin": "rule"
+    },
+    "fjc-judges-ref": {
+      "kind": "dataset",
+      "path": "registries.odcs.json",
+      "object": "fjc_judges_ref",
+      "catalogId": "urn:spicyentities:dataset:fjc-judges-ref",
+      "role": "source_record",
+      "origin": "human"
+    },
+    "irs-exempt-organizations-ref": {
+      "kind": "dataset",
+      "path": "registries.odcs.json",
+      "object": "irs_exempt_organizations_ref",
+      "catalogId": "urn:spicyentities:dataset:irs-exempt-organizations-ref",
+      "role": "source_record",
+      "origin": "human"
+    },
+    "lda-clients-ref": {
+      "kind": "dataset",
+      "path": "registries.odcs.json",
+      "object": "lda_clients_ref",
+      "catalogId": "urn:spicyentities:dataset:lda-clients-ref",
+      "role": "source_record",
+      "origin": "human"
+    },
+    "lda-registrants-ref": {
+      "kind": "dataset",
+      "path": "registries.odcs.json",
+      "object": "lda_registrants_ref",
+      "catalogId": "urn:spicyentities:dataset:lda-registrants-ref",
+      "role": "source_record",
+      "origin": "human"
+    },
+    "nppes-providers-ref": {
+      "kind": "dataset",
+      "path": "registries.odcs.json",
+      "object": "nppes_providers_ref",
+      "catalogId": "urn:spicyentities:dataset:nppes-providers-ref",
+      "role": "source_record",
+      "origin": "human"
+    },
+    "sam-entities-ref": {
+      "kind": "dataset",
+      "path": "registries.odcs.json",
+      "object": "sam_entities_ref",
+      "catalogId": "urn:spicyentities:dataset:sam-entities-ref",
+      "role": "source_record",
+      "origin": "human"
+    },
+    "sec-issuers-ref": {
+      "kind": "dataset",
+      "path": "registries.odcs.json",
+      "object": "sec_issuers_ref",
+      "catalogId": "urn:spicyentities:dataset:sec-issuers-ref",
+      "role": "source_record",
+      "origin": "human"
+    },
+    "source-product": {
+      "kind": "product",
+      "path": "product.odps.json"
+    }
+  },
+  "imports": {},
+  "requiredChecks": [
+    "core.documents",
+    "core.references",
+    "core.datasets",
+    "core.policies"
+  ],
+  "catalog": {
+    "id": "urn:spicyentities:catalog:source",
+    "ports": [
+      {
+        "product": "source-product",
+        "direction": "input",
+        "port": "originals",
+        "version": "0.1.0",
+        "dataset": "/original/originals"
+      },
+      {
+        "product": "source-product",
+        "direction": "output",
+        "port": "bioguide-members-ref",
+        "version": "0.1.0",
+        "dataset": "bioguide-members-ref"
+      },
+      {
+        "product": "source-product",
+        "direction": "output",
+        "port": "fjc-judges-ref",
+        "version": "0.1.0",
+        "dataset": "fjc-judges-ref"
+      },
+      {
+        "product": "source-product",
+        "direction": "output",
+        "port": "federal-agencies",
+        "version": "0.1.0",
+        "dataset": "federal-agencies"
+      },
+      {
+        "product": "source-product",
+        "direction": "output",
+        "port": "sam-entities-ref",
+        "version": "0.1.0",
+        "dataset": "sam-entities-ref"
+      },
+      {
+        "product": "source-product",
+        "direction": "output",
+        "port": "sec-issuers-ref",
+        "version": "0.1.0",
+        "dataset": "sec-issuers-ref"
+      },
+      {
+        "product": "source-product",
+        "direction": "output",
+        "port": "irs-exempt-organizations-ref",
+        "version": "0.1.0",
+        "dataset": "irs-exempt-organizations-ref"
+      },
+      {
+        "product": "source-product",
+        "direction": "output",
+        "port": "nppes-providers-ref",
+        "version": "0.1.0",
+        "dataset": "nppes-providers-ref"
+      },
+      {
+        "product": "source-product",
+        "direction": "output",
+        "port": "fec-candidates-ref",
+        "version": "0.1.0",
+        "dataset": "fec-candidates-ref"
+      },
+      {
+        "product": "source-product",
+        "direction": "output",
+        "port": "fec-committees-ref",
+        "version": "0.1.0",
+        "dataset": "fec-committees-ref"
+      },
+      {
+        "product": "source-product",
+        "direction": "output",
+        "port": "lda-registrants-ref",
+        "version": "0.1.0",
+        "dataset": "lda-registrants-ref"
+      },
+      {
+        "product": "source-product",
+        "direction": "output",
+        "port": "lda-clients-ref",
+        "version": "0.1.0",
+        "dataset": "lda-clients-ref"
+      }
+    ],
+    "relationships": [
+      {
+        "id": "urn:spicyentities:relationship:bioguide-members-ref-originals",
+        "source": {
+          "dataset": "bioguide-members-ref",
+          "paths": [
+            [
+              {
+                "field": "source_sha256"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/original/originals",
+          "paths": [
+            [
+              {
+                "field": "sha256"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Traces bioguide-members-ref rows to the illustrative input record (retained extract, pinned public response, or complete constructed fixture)."
+      },
+      {
+        "id": "urn:spicyentities:relationship:fjc-judges-ref-originals",
+        "source": {
+          "dataset": "fjc-judges-ref",
+          "paths": [
+            [
+              {
+                "field": "source_sha256"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/original/originals",
+          "paths": [
+            [
+              {
+                "field": "sha256"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Traces fjc-judges-ref rows to the illustrative input record (retained extract, pinned public response, or complete constructed fixture)."
+      },
+      {
+        "id": "urn:spicyentities:relationship:federal-agencies-originals",
+        "source": {
+          "dataset": "federal-agencies",
+          "paths": [
+            [
+              {
+                "field": "source_sha256"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/original/originals",
+          "paths": [
+            [
+              {
+                "field": "sha256"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Traces federal-agencies rows to the illustrative input record (retained extract, pinned public response, or complete constructed fixture)."
+      },
+      {
+        "id": "urn:spicyentities:relationship:sam-entities-ref-originals",
+        "source": {
+          "dataset": "sam-entities-ref",
+          "paths": [
+            [
+              {
+                "field": "source_sha256"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/original/originals",
+          "paths": [
+            [
+              {
+                "field": "sha256"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Traces sam-entities-ref rows to the illustrative input record (retained extract, pinned public response, or complete constructed fixture)."
+      },
+      {
+        "id": "urn:spicyentities:relationship:sec-issuers-ref-originals",
+        "source": {
+          "dataset": "sec-issuers-ref",
+          "paths": [
+            [
+              {
+                "field": "source_sha256"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/original/originals",
+          "paths": [
+            [
+              {
+                "field": "sha256"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Traces sec-issuers-ref rows to the illustrative input record (retained extract, pinned public response, or complete constructed fixture)."
+      },
+      {
+        "id": "urn:spicyentities:relationship:irs-exempt-organizations-ref-originals",
+        "source": {
+          "dataset": "irs-exempt-organizations-ref",
+          "paths": [
+            [
+              {
+                "field": "source_sha256"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/original/originals",
+          "paths": [
+            [
+              {
+                "field": "sha256"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Traces irs-exempt-organizations-ref rows to the illustrative input record (retained extract, pinned public response, or complete constructed fixture)."
+      },
+      {
+        "id": "urn:spicyentities:relationship:nppes-providers-ref-originals",
+        "source": {
+          "dataset": "nppes-providers-ref",
+          "paths": [
+            [
+              {
+                "field": "source_sha256"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/original/originals",
+          "paths": [
+            [
+              {
+                "field": "sha256"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Traces nppes-providers-ref rows to the illustrative input record (retained extract, pinned public response, or complete constructed fixture)."
+      },
+      {
+        "id": "urn:spicyentities:relationship:fec-candidates-ref-originals",
+        "source": {
+          "dataset": "fec-candidates-ref",
+          "paths": [
+            [
+              {
+                "field": "source_sha256"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/original/originals",
+          "paths": [
+            [
+              {
+                "field": "sha256"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Traces fec-candidates-ref rows to the illustrative input record (retained extract, pinned public response, or complete constructed fixture)."
+      },
+      {
+        "id": "urn:spicyentities:relationship:fec-committees-ref-originals",
+        "source": {
+          "dataset": "fec-committees-ref",
+          "paths": [
+            [
+              {
+                "field": "source_sha256"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/original/originals",
+          "paths": [
+            [
+              {
+                "field": "sha256"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Traces fec-committees-ref rows to the illustrative input record (retained extract, pinned public response, or complete constructed fixture)."
+      },
+      {
+        "id": "urn:spicyentities:relationship:lda-registrants-ref-originals",
+        "source": {
+          "dataset": "lda-registrants-ref",
+          "paths": [
+            [
+              {
+                "field": "source_sha256"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/original/originals",
+          "paths": [
+            [
+              {
+                "field": "sha256"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Traces lda-registrants-ref rows to the illustrative input record (retained extract, pinned public response, or complete constructed fixture)."
+      },
+      {
+        "id": "urn:spicyentities:relationship:lda-clients-ref-originals",
+        "source": {
+          "dataset": "lda-clients-ref",
+          "paths": [
+            [
+              {
+                "field": "source_sha256"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/original/originals",
+          "paths": [
+            [
+              {
+                "field": "sha256"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Traces lda-clients-ref rows to the illustrative input record (retained extract, pinned public response, or complete constructed fixture)."
+      },
+      {
+        "id": "urn:spicyentities:relationship:federal-agencies-parent",
+        "source": {
+          "dataset": "federal-agencies",
+          "paths": [
+            [
+              {
+                "field": "parent_agency_id"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "federal-agencies",
+          "paths": [
+            [
+              {
+                "field": "agency_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "skip",
+        "meaning": "Links sub-tier federal agencies to their parent Cabinet department or independent agency."
+      },
+      {
+        "id": "urn:spicyentities:relationship:fec-candidates-principal-committee",
+        "source": {
+          "dataset": "fec-candidates-ref",
+          "paths": [
+            [
+              {
+                "field": "principal_committee_id"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "fec-committees-ref",
+          "paths": [
+            [
+              {
+                "field": "committee_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "skip",
+        "meaning": "Links FEC candidates to their designated principal campaign committee."
+      },
+      {
+        "id": "urn:spicyentities:relationship:lda-clients-registrant",
+        "source": {
+          "dataset": "lda-clients-ref",
+          "paths": [
+            [
+              {
+                "field": "registrant_id"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "lda-registrants-ref",
+          "paths": [
+            [
+              {
+                "field": "registrant_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Links each LDA lobbying client record to its filing registrant."
+      }
+    ]
+  }
+}

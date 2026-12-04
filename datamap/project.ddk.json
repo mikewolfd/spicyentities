@@ -1,0 +1,110 @@
+{
+  "specVersion": "0.1",
+  "kind": "project",
+  "id": "urn:spicyentities:project",
+  "version": "0.1.0",
+  "extensions": {
+    "urn:spicy-regs:map": {
+      "schemaVersion": 1,
+      "layers": [
+        "original",
+        "source",
+        "extracted",
+        "linked",
+        "answers"
+      ]
+    }
+  },
+  "artifacts": {
+    "map-policy": {
+      "kind": "policy",
+      "path": "policy.ddk.json"
+    },
+    "bioguide-id": {
+      "kind": "definition",
+      "path": "definitions/bioguide-id.json"
+    },
+    "courtlistener-court-id": {
+      "kind": "definition",
+      "path": "definitions/courtlistener-court-id.json"
+    },
+    "ein": {
+      "kind": "definition",
+      "path": "definitions/ein.json"
+    },
+    "fec-candidate-id": {
+      "kind": "definition",
+      "path": "definitions/fec-candidate-id.json"
+    },
+    "fec-committee-id": {
+      "kind": "definition",
+      "path": "definitions/fec-committee-id.json"
+    },
+    "fjc-nid": {
+      "kind": "definition",
+      "path": "definitions/fjc-nid.json"
+    },
+    "lda-client-id": {
+      "kind": "definition",
+      "path": "definitions/lda-client-id.json"
+    },
+    "lda-registrant-id": {
+      "kind": "definition",
+      "path": "definitions/lda-registrant-id.json"
+    },
+    "npi": {
+      "kind": "definition",
+      "path": "definitions/npi.json"
+    },
+    "org-id": {
+      "kind": "definition",
+      "path": "definitions/org-id.json"
+    },
+    "person-id": {
+      "kind": "definition",
+      "path": "definitions/person-id.json"
+    },
+    "publisher-date-text": {
+      "kind": "definition",
+      "path": "definitions/publisher-date-text.json"
+    },
+    "regulations-gov-agency-code": {
+      "kind": "definition",
+      "path": "definitions/regulations-gov-agency-code.json"
+    },
+    "sec-cik": {
+      "kind": "definition",
+      "path": "definitions/sec-cik.json"
+    },
+    "uei": {
+      "kind": "definition",
+      "path": "definitions/uei.json"
+    }
+  },
+  "imports": {
+    "original": {
+      "path": "original/project.ddk.json"
+    },
+    "source": {
+      "path": "source/project.ddk.json"
+    },
+    "extracted": {
+      "path": "extracted/project.ddk.json"
+    },
+    "linked": {
+      "path": "linked/project.ddk.json"
+    },
+    "answers": {
+      "path": "answers/project.ddk.json"
+    }
+  },
+  "requiredChecks": [
+    "core.documents",
+    "core.references",
+    "core.datasets",
+    "core.policies"
+  ],
+  "catalog": {
+    "id": "urn:spicyentities:catalog"
+  }
+}

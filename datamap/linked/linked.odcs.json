@@ -1,0 +1,568 @@
+{
+  "apiVersion": "v3.2.0",
+  "kind": "DataContract",
+  "id": "urn:spicyentities:linked",
+  "version": "0.1.0",
+  "name": "SpicyEntities Canonical Entity Graph (L3)",
+  "status": "active",
+  "description": {
+    "purpose": "Reconciled cross-stack people, organizations, affiliations, identifier index, match ledger, and human override evidence."
+  },
+  "schema": [
+    {
+      "id": "people",
+      "name": "people",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One canonical person across legislative, judicial, campaign finance, and healthcare registries.",
+      "description": "Illustrative people for testing joins in SpicyCongress and SpicyGov.",
+      "properties": [
+        {
+          "name": "person_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Canonical person identifier (person:<slug/uuid>).",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1,
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/person-id.json"
+            }
+          ]
+        },
+        {
+          "name": "canonical_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Authoritative display name.",
+          "required": true
+        },
+        {
+          "name": "normalized_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Normalized person name key.",
+          "required": true
+        },
+        {
+          "name": "bioguide_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Congressional Bioguide identifier when Member of Congress.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/bioguide-id.json"
+            }
+          ]
+        },
+        {
+          "name": "fjc_nid",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Federal Judicial Center judge NID when Article III judge.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/fjc-nid.json"
+            }
+          ]
+        },
+        {
+          "name": "fec_candidate_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Primary FEC candidate identifier when federal candidate.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/fec-candidate-id.json"
+            }
+          ]
+        },
+        {
+          "name": "npi",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "CMS 10-digit individual NPI when enumerated clinician.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/npi.json"
+            }
+          ]
+        },
+        {
+          "name": "birth_year",
+          "logicalType": "integer",
+          "physicalType": "BIGINT",
+          "description": "Four-digit birth year when published in public authority records."
+        },
+        {
+          "name": "primary_role",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Primary civic role (legislator, judge, candidate, clinician, official).",
+          "required": true
+        }
+      ]
+    },
+    {
+      "id": "organizations",
+      "name": "organizations",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One canonical organization across federal agencies, corporations, nonprofits, PACs, and LDA entities.",
+      "description": "Illustrative organizations for testing joins in SpicyCongress and SpicyGov.",
+      "properties": [
+        {
+          "name": "org_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Canonical organization identifier (org:<slug/uuid>).",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1,
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/org-id.json"
+            }
+          ]
+        },
+        {
+          "name": "canonical_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Authoritative display name.",
+          "required": true
+        },
+        {
+          "name": "org_kind",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Organization classification (federal_agency, sam_registrant, public_company, nonprofit, pac, lobbying_firm, healthcare_organization).",
+          "required": true
+        },
+        {
+          "name": "parent_org_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Parent canonical org_id in federal or corporate hierarchy.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/org-id.json"
+            }
+          ]
+        },
+        {
+          "name": "connected_sponsor_org_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Separate organization listed as the committee\u2019s connected sponsor.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/org-id.json"
+            }
+          ]
+        },
+        {
+          "name": "agency_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Federal Register agency_id slug when federal agency.",
+          "logicalTypeOptions": {
+            "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+          }
+        },
+        {
+          "name": "agency_code",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Regulations.gov agency code when supported by mapping evidence.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/regulations-gov-agency-code.json"
+            }
+          ]
+        },
+        {
+          "name": "uei",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SAM.gov 12-character Unique Entity Identifier.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/uei.json"
+            }
+          ]
+        },
+        {
+          "name": "ein",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "IRS 9-digit Employer Identification Number.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/ein.json"
+            }
+          ]
+        },
+        {
+          "name": "sec_cik",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SEC 10-digit zero-padded Central Index Key.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/sec-cik.json"
+            }
+          ]
+        },
+        {
+          "name": "fec_committee_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "FEC 9-character committee identifier.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/fec-committee-id.json"
+            }
+          ]
+        },
+        {
+          "name": "lda_registrant_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Senate OPR LDA registrant identifier.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/lda-registrant-id.json"
+            }
+          ]
+        },
+        {
+          "name": "lda_client_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Senate OPR LDA client identifier.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/lda-client-id.json"
+            }
+          ]
+        },
+        {
+          "name": "state",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Two-letter state or jurisdiction code."
+        },
+        {
+          "name": "country",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Country code when known."
+        }
+      ]
+    },
+    {
+      "id": "person_organization_affiliations",
+      "name": "person_organization_affiliations",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One time-bounded role linking a canonical person to a canonical organization.",
+      "description": "Cross-stack affiliations uniting congressional service, judicial commissions, campaign committees, and organizational leadership.",
+      "properties": [
+        {
+          "name": "person_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Canonical person identifier.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1,
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/person-id.json"
+            }
+          ]
+        },
+        {
+          "name": "org_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Canonical organization identifier.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 2,
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/org-id.json"
+            }
+          ]
+        },
+        {
+          "name": "role_kind",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Normalized affiliation role kind.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 3
+        },
+        {
+          "name": "start_date",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "Effective start date of the affiliation.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 4
+        },
+        {
+          "name": "end_date",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "Effective end date when concluded."
+        },
+        {
+          "name": "title",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Published title or office held."
+        },
+        {
+          "name": "source_system",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Registry system used in the constructed affiliation example.",
+          "required": true
+        }
+      ]
+    },
+    {
+      "id": "entity_identifiers",
+      "name": "entity_identifiers",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One external authority identifier mapped to its canonical person_id or org_id.",
+      "description": "Long-form identifier index resolving any (entity_kind, source_system, source_identifier) tuple to canonical entity keys.",
+      "properties": [
+        {
+          "name": "entity_kind",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Entity kind ('person' or 'organization').",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1
+        },
+        {
+          "name": "source_system",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "External authority registry system.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 2
+        },
+        {
+          "name": "source_identifier",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Normalized identifier in that source system.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 3
+        },
+        {
+          "name": "person_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Resolved canonical person_id when entity_kind = 'person'.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/person-id.json"
+            }
+          ]
+        },
+        {
+          "name": "org_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Resolved canonical org_id when entity_kind = 'organization'.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/org-id.json"
+            }
+          ]
+        },
+        {
+          "name": "is_primary",
+          "logicalType": "boolean",
+          "physicalType": "BOOLEAN",
+          "description": "Whether this is the primary identifier for that source_system on the entity.",
+          "required": true
+        }
+      ]
+    },
+    {
+      "id": "entity_matches",
+      "name": "entity_matches",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One deterministic or human-adjudicated resolution decision linking a source record to a canonical entity.",
+      "description": "Auditable entity resolution ledger recording match_method, confidence, and optional human override provenance.",
+      "properties": [
+        {
+          "name": "match_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Deterministic match decision identifier.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1
+        },
+        {
+          "name": "entity_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Resolved canonical person_id or org_id.",
+          "required": true
+        },
+        {
+          "name": "entity_kind",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Entity kind ('person' or 'organization').",
+          "required": true
+        },
+        {
+          "name": "source_system",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Originating L1 registry name.",
+          "required": true
+        },
+        {
+          "name": "source_key",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Originating L1 primary key.",
+          "required": true
+        },
+        {
+          "name": "match_method",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Deterministic match method or human_override.",
+          "required": true
+        },
+        {
+          "name": "confidence",
+          "logicalType": "number",
+          "physicalType": "DOUBLE",
+          "description": "Match confidence in [0.0, 1.0].",
+          "required": true
+        },
+        {
+          "name": "override_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Reference to entity-overrides.override_id when adjudicated by human review."
+        }
+      ]
+    },
+    {
+      "id": "entity_overrides",
+      "name": "entity_overrides",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One human-reviewed split, merge, or pin decision overriding or confirming automated entity linkage.",
+      "description": "Curated human adjudication ledger for ambiguous names, homonyms, and cross-registry reorganizations.",
+      "properties": [
+        {
+          "name": "override_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Stable human override identifier.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1
+        },
+        {
+          "name": "action",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Adjudicated action (merge, split, or pin).",
+          "required": true
+        },
+        {
+          "name": "entity_kind",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Entity kind ('person' or 'organization').",
+          "required": true
+        },
+        {
+          "name": "source_system",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Target L1 registry name.",
+          "required": true
+        },
+        {
+          "name": "source_key",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Target L1 primary key.",
+          "required": true
+        },
+        {
+          "name": "target_entity_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Canonical person_id or org_id assigned by reviewer.",
+          "required": true
+        },
+        {
+          "name": "reviewer",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Identity of reviewer or curation team.",
+          "required": true
+        },
+        {
+          "name": "reviewed_at",
+          "logicalType": "timestamp",
+          "physicalType": "TIMESTAMP WITH TIME ZONE",
+          "description": "UTC timestamp of review decision.",
+          "required": true
+        },
+        {
+          "name": "rationale",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Documented evidentiary rationale citing raw authority records.",
+          "required": true
+        }
+      ]
+    }
+  ]
+}

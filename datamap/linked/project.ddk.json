@@ -1,0 +1,1235 @@
+{
+  "specVersion": "0.1",
+  "kind": "project",
+  "id": "urn:spicyentities:linked-project",
+  "version": "0.1.0",
+  "extensions": {
+    "urn:spicy-regs:map": {
+      "schemaVersion": 1,
+      "layer": "linked"
+    }
+  },
+  "artifacts": {
+    "entity-identifiers": {
+      "kind": "dataset",
+      "path": "linked.odcs.json",
+      "object": "entity_identifiers",
+      "catalogId": "urn:spicyentities:dataset:entity-identifiers",
+      "role": "derived",
+      "origin": "rule"
+    },
+    "entity-matches": {
+      "kind": "dataset",
+      "path": "linked.odcs.json",
+      "object": "entity_matches",
+      "catalogId": "urn:spicyentities:dataset:entity-matches",
+      "role": "derived",
+      "origin": "rule"
+    },
+    "entity-overrides": {
+      "kind": "dataset",
+      "path": "linked.odcs.json",
+      "object": "entity_overrides",
+      "catalogId": "urn:spicyentities:dataset:entity-overrides",
+      "role": "evidence",
+      "origin": "human"
+    },
+    "linked-product": {
+      "kind": "product",
+      "path": "product.odps.json"
+    },
+    "organizations": {
+      "kind": "dataset",
+      "path": "linked.odcs.json",
+      "object": "organizations",
+      "catalogId": "urn:spicyentities:dataset:organizations",
+      "role": "derived",
+      "origin": "rule"
+    },
+    "people": {
+      "kind": "dataset",
+      "path": "linked.odcs.json",
+      "object": "people",
+      "catalogId": "urn:spicyentities:dataset:people",
+      "role": "derived",
+      "origin": "rule"
+    },
+    "person-organization-affiliations": {
+      "kind": "dataset",
+      "path": "linked.odcs.json",
+      "object": "person_organization_affiliations",
+      "catalogId": "urn:spicyentities:dataset:person-organization-affiliations",
+      "role": "derived",
+      "origin": "rule"
+    }
+  },
+  "imports": {},
+  "requiredChecks": [
+    "core.documents",
+    "core.references",
+    "core.datasets",
+    "core.policies"
+  ],
+  "catalog": {
+    "id": "urn:spicyentities:catalog:linked",
+    "ports": [
+      {
+        "product": "linked-product",
+        "direction": "input",
+        "port": "normalized-entity-names",
+        "version": "0.1.0",
+        "dataset": "/extracted/normalized-entity-names"
+      },
+      {
+        "product": "linked-product",
+        "direction": "input",
+        "port": "bioguide-members-ref",
+        "version": "0.1.0",
+        "dataset": "/source/bioguide-members-ref"
+      },
+      {
+        "product": "linked-product",
+        "direction": "input",
+        "port": "fjc-judges-ref",
+        "version": "0.1.0",
+        "dataset": "/source/fjc-judges-ref"
+      },
+      {
+        "product": "linked-product",
+        "direction": "input",
+        "port": "federal-agencies",
+        "version": "0.1.0",
+        "dataset": "/source/federal-agencies"
+      },
+      {
+        "product": "linked-product",
+        "direction": "input",
+        "port": "sam-entities-ref",
+        "version": "0.1.0",
+        "dataset": "/source/sam-entities-ref"
+      },
+      {
+        "product": "linked-product",
+        "direction": "input",
+        "port": "sec-issuers-ref",
+        "version": "0.1.0",
+        "dataset": "/source/sec-issuers-ref"
+      },
+      {
+        "product": "linked-product",
+        "direction": "input",
+        "port": "irs-exempt-organizations-ref",
+        "version": "0.1.0",
+        "dataset": "/source/irs-exempt-organizations-ref"
+      },
+      {
+        "product": "linked-product",
+        "direction": "input",
+        "port": "nppes-providers-ref",
+        "version": "0.1.0",
+        "dataset": "/source/nppes-providers-ref"
+      },
+      {
+        "product": "linked-product",
+        "direction": "input",
+        "port": "fec-candidates-ref",
+        "version": "0.1.0",
+        "dataset": "/source/fec-candidates-ref"
+      },
+      {
+        "product": "linked-product",
+        "direction": "input",
+        "port": "fec-committees-ref",
+        "version": "0.1.0",
+        "dataset": "/source/fec-committees-ref"
+      },
+      {
+        "product": "linked-product",
+        "direction": "input",
+        "port": "lda-registrants-ref",
+        "version": "0.1.0",
+        "dataset": "/source/lda-registrants-ref"
+      },
+      {
+        "product": "linked-product",
+        "direction": "input",
+        "port": "lda-clients-ref",
+        "version": "0.1.0",
+        "dataset": "/source/lda-clients-ref"
+      },
+      {
+        "product": "linked-product",
+        "direction": "output",
+        "port": "people",
+        "version": "0.1.0",
+        "dataset": "people"
+      },
+      {
+        "product": "linked-product",
+        "direction": "output",
+        "port": "organizations",
+        "version": "0.1.0",
+        "dataset": "organizations"
+      },
+      {
+        "product": "linked-product",
+        "direction": "output",
+        "port": "person-organization-affiliations",
+        "version": "0.1.0",
+        "dataset": "person-organization-affiliations"
+      },
+      {
+        "product": "linked-product",
+        "direction": "output",
+        "port": "entity-identifiers",
+        "version": "0.1.0",
+        "dataset": "entity-identifiers"
+      },
+      {
+        "product": "linked-product",
+        "direction": "output",
+        "port": "entity-matches",
+        "version": "0.1.0",
+        "dataset": "entity-matches"
+      },
+      {
+        "product": "linked-product",
+        "direction": "output",
+        "port": "entity-overrides",
+        "version": "0.1.0",
+        "dataset": "entity-overrides"
+      }
+    ],
+    "relationships": [
+      {
+        "id": "urn:spicyentities:relationship:people-bioguide",
+        "source": {
+          "dataset": "people",
+          "paths": [
+            [
+              {
+                "field": "bioguide_id"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/source/bioguide-members-ref",
+          "paths": [
+            [
+              {
+                "field": "bioguide_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "skip",
+        "meaning": "Links canonical person to Bioguide member authority record."
+      },
+      {
+        "id": "urn:spicyentities:relationship:people-fjc",
+        "source": {
+          "dataset": "people",
+          "paths": [
+            [
+              {
+                "field": "fjc_nid"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/source/fjc-judges-ref",
+          "paths": [
+            [
+              {
+                "field": "fjc_nid"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "skip",
+        "meaning": "Links canonical person to FJC Article III judge authority record."
+      },
+      {
+        "id": "urn:spicyentities:relationship:people-fec-candidate",
+        "source": {
+          "dataset": "people",
+          "paths": [
+            [
+              {
+                "field": "fec_candidate_id"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/source/fec-candidates-ref",
+          "paths": [
+            [
+              {
+                "field": "candidate_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "skip",
+        "meaning": "Links canonical person to primary FEC candidate registration."
+      },
+      {
+        "id": "urn:spicyentities:relationship:people-npi",
+        "source": {
+          "dataset": "people",
+          "paths": [
+            [
+              {
+                "field": "npi"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/source/nppes-providers-ref",
+          "paths": [
+            [
+              {
+                "field": "npi"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "skip",
+        "meaning": "Links canonical person to NPPES individual clinician NPI record."
+      },
+      {
+        "id": "urn:spicyentities:relationship:organizations-parent",
+        "source": {
+          "dataset": "organizations",
+          "paths": [
+            [
+              {
+                "field": "parent_org_id"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "organizations",
+          "paths": [
+            [
+              {
+                "field": "org_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "skip",
+        "meaning": "Links a subagency or subsidiary to its parent organization."
+      },
+      {
+        "id": "urn:spicyentities:relationship:organizations-connected-sponsor",
+        "source": {
+          "dataset": "organizations",
+          "paths": [
+            [
+              {
+                "field": "connected_sponsor_org_id"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "organizations",
+          "paths": [
+            [
+              {
+                "field": "org_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "skip",
+        "meaning": "Links a political committee to its distinct connected sponsor."
+      },
+      {
+        "id": "urn:spicyentities:relationship:organizations-federal-agency",
+        "source": {
+          "dataset": "organizations",
+          "paths": [
+            [
+              {
+                "field": "agency_id"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/source/federal-agencies",
+          "paths": [
+            [
+              {
+                "field": "agency_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "skip",
+        "meaning": "Links canonical federal agency organization to grounded RefSpec agency authority."
+      },
+      {
+        "id": "urn:spicyentities:relationship:organizations-sam-uei",
+        "source": {
+          "dataset": "organizations",
+          "paths": [
+            [
+              {
+                "field": "uei"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/source/sam-entities-ref",
+          "paths": [
+            [
+              {
+                "field": "uei"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "skip",
+        "meaning": "Links canonical organization to SAM.gov UEI registration."
+      },
+      {
+        "id": "urn:spicyentities:relationship:organizations-irs-ein",
+        "source": {
+          "dataset": "organizations",
+          "paths": [
+            [
+              {
+                "field": "ein"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/source/irs-exempt-organizations-ref",
+          "paths": [
+            [
+              {
+                "field": "ein"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "skip",
+        "meaning": "Links canonical organization to IRS Exempt Organizations BMF record."
+      },
+      {
+        "id": "urn:spicyentities:relationship:organizations-sec-cik",
+        "source": {
+          "dataset": "organizations",
+          "paths": [
+            [
+              {
+                "field": "sec_cik"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/source/sec-issuers-ref",
+          "paths": [
+            [
+              {
+                "field": "cik"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "skip",
+        "meaning": "Links canonical organization to SEC EDGAR registrant CIK."
+      },
+      {
+        "id": "urn:spicyentities:relationship:organizations-fec-committee",
+        "source": {
+          "dataset": "organizations",
+          "paths": [
+            [
+              {
+                "field": "fec_committee_id"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/source/fec-committees-ref",
+          "paths": [
+            [
+              {
+                "field": "committee_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "skip",
+        "meaning": "Links canonical organization to FEC committee registration."
+      },
+      {
+        "id": "urn:spicyentities:relationship:organizations-lda-registrant",
+        "source": {
+          "dataset": "organizations",
+          "paths": [
+            [
+              {
+                "field": "lda_registrant_id"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/source/lda-registrants-ref",
+          "paths": [
+            [
+              {
+                "field": "registrant_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "skip",
+        "meaning": "Links canonical organization to Senate OPR LDA registrant."
+      },
+      {
+        "id": "urn:spicyentities:relationship:organizations-lda-client",
+        "source": {
+          "dataset": "organizations",
+          "paths": [
+            [
+              {
+                "field": "lda_client_id"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/source/lda-clients-ref",
+          "paths": [
+            [
+              {
+                "field": "client_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "skip",
+        "meaning": "Links canonical organization to Senate OPR LDA client."
+      },
+      {
+        "id": "urn:spicyentities:relationship:affiliations-person",
+        "source": {
+          "dataset": "person-organization-affiliations",
+          "paths": [
+            [
+              {
+                "field": "person_id"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "people",
+          "paths": [
+            [
+              {
+                "field": "person_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Every affiliation references a valid canonical person_id."
+      },
+      {
+        "id": "urn:spicyentities:relationship:affiliations-org",
+        "source": {
+          "dataset": "person-organization-affiliations",
+          "paths": [
+            [
+              {
+                "field": "org_id"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "organizations",
+          "paths": [
+            [
+              {
+                "field": "org_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Every affiliation references a valid canonical org_id."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-person",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "person_id"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "people",
+          "paths": [
+            [
+              {
+                "field": "person_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "skip",
+        "meaning": "Resolves person authority identifiers to canonical people."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-org",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "org_id"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "organizations",
+          "paths": [
+            [
+              {
+                "field": "org_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "skip",
+        "meaning": "Resolves organization authority identifiers to canonical organizations."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-matches-normalized-names",
+        "source": {
+          "dataset": "entity-matches",
+          "paths": [
+            [
+              {
+                "field": "source_system"
+              }
+            ],
+            [
+              {
+                "field": "source_key"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/extracted/normalized-entity-names",
+          "paths": [
+            [
+              {
+                "field": "source_system"
+              }
+            ],
+            [
+              {
+                "field": "source_key"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Every entity match decision resolves one normalized L2 entity name record."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-matches-overrides",
+        "source": {
+          "dataset": "entity-matches",
+          "paths": [
+            [
+              {
+                "field": "override_id"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "entity-overrides",
+          "paths": [
+            [
+              {
+                "field": "override_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "skip",
+        "meaning": "Links human-adjudicated match decisions to their evidence override record."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-matches-person-target",
+        "source": {
+          "dataset": "entity-matches",
+          "paths": [
+            [
+              {
+                "field": "entity_id"
+              }
+            ]
+          ],
+          "when": {
+            "field": "entity_kind",
+            "equals": "person"
+          }
+        },
+        "target": {
+          "dataset": "people",
+          "paths": [
+            [
+              {
+                "field": "person_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Discriminated person entity_id join to canonical linked/people."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-matches-org-target",
+        "source": {
+          "dataset": "entity-matches",
+          "paths": [
+            [
+              {
+                "field": "entity_id"
+              }
+            ]
+          ],
+          "when": {
+            "field": "entity_kind",
+            "equals": "organization"
+          }
+        },
+        "target": {
+          "dataset": "organizations",
+          "paths": [
+            [
+              {
+                "field": "org_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Discriminated organization entity_id join to canonical linked/organizations."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-matches-bioguide",
+        "source": {
+          "dataset": "entity-matches",
+          "paths": [
+            [
+              {
+                "field": "source_key"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "bioguide"
+          }
+        },
+        "target": {
+          "dataset": "/source/bioguide-members-ref",
+          "paths": [
+            [
+              {
+                "field": "bioguide_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated entity-matches source_key join to Bioguide members."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-matches-fjc",
+        "source": {
+          "dataset": "entity-matches",
+          "paths": [
+            [
+              {
+                "field": "source_key"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "fjc"
+          }
+        },
+        "target": {
+          "dataset": "/source/fjc-judges-ref",
+          "paths": [
+            [
+              {
+                "field": "fjc_nid"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated entity-matches source_key join to FJC Article III judges."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-matches-federal-agencies",
+        "source": {
+          "dataset": "entity-matches",
+          "paths": [
+            [
+              {
+                "field": "source_key"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "federal_agencies"
+          }
+        },
+        "target": {
+          "dataset": "/source/federal-agencies",
+          "paths": [
+            [
+              {
+                "field": "agency_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated entity-matches source_key join to federal agencies."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-matches-sam",
+        "source": {
+          "dataset": "entity-matches",
+          "paths": [
+            [
+              {
+                "field": "source_key"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "sam"
+          }
+        },
+        "target": {
+          "dataset": "/source/sam-entities-ref",
+          "paths": [
+            [
+              {
+                "field": "uei"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated entity-matches source_key join to SAM.gov UEI registrations."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-matches-sec",
+        "source": {
+          "dataset": "entity-matches",
+          "paths": [
+            [
+              {
+                "field": "source_key"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "sec"
+          }
+        },
+        "target": {
+          "dataset": "/source/sec-issuers-ref",
+          "paths": [
+            [
+              {
+                "field": "cik"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated entity-matches source_key join to SEC EDGAR issuers."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-matches-irs-eo",
+        "source": {
+          "dataset": "entity-matches",
+          "paths": [
+            [
+              {
+                "field": "source_key"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "irs_eo"
+          }
+        },
+        "target": {
+          "dataset": "/source/irs-exempt-organizations-ref",
+          "paths": [
+            [
+              {
+                "field": "ein"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated entity-matches source_key join to IRS exempt organizations."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-matches-nppes",
+        "source": {
+          "dataset": "entity-matches",
+          "paths": [
+            [
+              {
+                "field": "source_key"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "nppes"
+          }
+        },
+        "target": {
+          "dataset": "/source/nppes-providers-ref",
+          "paths": [
+            [
+              {
+                "field": "npi"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated entity-matches source_key join to NPPES providers."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-matches-fec-candidate",
+        "source": {
+          "dataset": "entity-matches",
+          "paths": [
+            [
+              {
+                "field": "source_key"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "fec_candidate"
+          }
+        },
+        "target": {
+          "dataset": "/source/fec-candidates-ref",
+          "paths": [
+            [
+              {
+                "field": "candidate_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated entity-matches source_key join to FEC candidates."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-matches-fec-committee",
+        "source": {
+          "dataset": "entity-matches",
+          "paths": [
+            [
+              {
+                "field": "source_key"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "fec_committee"
+          }
+        },
+        "target": {
+          "dataset": "/source/fec-committees-ref",
+          "paths": [
+            [
+              {
+                "field": "committee_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated entity-matches source_key join to FEC committees."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-matches-lda-registrant",
+        "source": {
+          "dataset": "entity-matches",
+          "paths": [
+            [
+              {
+                "field": "source_key"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "lda_registrant"
+          }
+        },
+        "target": {
+          "dataset": "/source/lda-registrants-ref",
+          "paths": [
+            [
+              {
+                "field": "registrant_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated entity-matches source_key join to Senate OPR LDA registrants."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-matches-lda-client",
+        "source": {
+          "dataset": "entity-matches",
+          "paths": [
+            [
+              {
+                "field": "source_key"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "lda_client"
+          }
+        },
+        "target": {
+          "dataset": "/source/lda-clients-ref",
+          "paths": [
+            [
+              {
+                "field": "client_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated entity-matches source_key join to Senate OPR LDA clients."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-overrides-normalized-names",
+        "source": {
+          "dataset": "entity-overrides",
+          "paths": [
+            [
+              {
+                "field": "source_system"
+              }
+            ],
+            [
+              {
+                "field": "source_key"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/extracted/normalized-entity-names",
+          "paths": [
+            [
+              {
+                "field": "source_system"
+              }
+            ],
+            [
+              {
+                "field": "source_key"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Every human override targets an extracted L2 source entity record."
+      }
+    ]
+  }
+}

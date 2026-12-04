@@ -1,0 +1,984 @@
+{
+  "apiVersion": "v3.2.0",
+  "kind": "DataContract",
+  "id": "urn:spicyentities:source",
+  "version": "0.1.0",
+  "name": "SpicyEntities Publisher Authority Registries (L1)",
+  "status": "active",
+  "description": {
+    "purpose": "Sample rows for legislative, judicial, agency, procurement, corporate, tax, healthcare, campaign finance, and lobbying registry joins."
+  },
+  "schema": [
+    {
+      "id": "bioguide_members_ref",
+      "name": "bioguide_members_ref",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One Member of Congress in the Biographical Directory of the United States Congress.",
+      "description": "Constructed Bioguide-format examples keyed by bioguide_id.",
+      "properties": [
+        {
+          "name": "bioguide_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Bioguide member identifier.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1,
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/bioguide-id.json"
+            }
+          ]
+        },
+        {
+          "name": "full_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Official display name in Bioguide.",
+          "required": true
+        },
+        {
+          "name": "given_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Given name as published.",
+          "required": true
+        },
+        {
+          "name": "family_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Family name as published.",
+          "required": true
+        },
+        {
+          "name": "honorific_prefix",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Published honorific prefix when present."
+        },
+        {
+          "name": "birth_year",
+          "logicalType": "integer",
+          "physicalType": "BIGINT",
+          "description": "Four-digit birth year."
+        },
+        {
+          "name": "death_year",
+          "logicalType": "integer",
+          "physicalType": "BIGINT",
+          "description": "Four-digit death year if deceased."
+        },
+        {
+          "name": "latest_chamber",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Most recent chamber served (house or senate).",
+          "required": true
+        },
+        {
+          "name": "latest_state",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Two-letter state or territory postal code.",
+          "required": true
+        },
+        {
+          "name": "latest_party",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Most recent party affiliation.",
+          "required": true
+        },
+        {
+          "name": "source_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SHA-256 digest of the input bytes in original/originals.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fjc_judges_ref",
+      "name": "fjc_judges_ref",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One federal judge in the Federal Judicial Center Biographical Directory.",
+      "description": "Constructed Federal Judicial Center examples keyed by fjc_nid.",
+      "properties": [
+        {
+          "name": "fjc_nid",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "FJC Biographical Directory numeric judge identifier.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1,
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/fjc-nid.json"
+            }
+          ]
+        },
+        {
+          "name": "full_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Published full judicial name.",
+          "required": true
+        },
+        {
+          "name": "given_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Given name.",
+          "required": true
+        },
+        {
+          "name": "middle_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Middle name or initial."
+        },
+        {
+          "name": "family_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Family name.",
+          "required": true
+        },
+        {
+          "name": "suffix",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Generational suffix."
+        },
+        {
+          "name": "birth_year",
+          "logicalType": "integer",
+          "physicalType": "BIGINT",
+          "description": "Four-digit birth year."
+        },
+        {
+          "name": "death_year",
+          "logicalType": "integer",
+          "physicalType": "BIGINT",
+          "description": "Four-digit death year if deceased."
+        },
+        {
+          "name": "primary_court_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "CourtListener court slug for primary commission.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/courtlistener-court-id.json"
+            }
+          ]
+        },
+        {
+          "name": "appointing_president",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Name of appointing President for primary commission."
+        },
+        {
+          "name": "commission_date",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "Commission date for primary judicial appointment."
+        },
+        {
+          "name": "source_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SHA-256 digest of the input bytes in original/originals.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      ]
+    },
+    {
+      "id": "federal_agencies",
+      "name": "federal_agencies",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One federal department, independent agency, or sub-tier unit in the selected extract.",
+      "description": "Selected Federal Register roster records with agency identifiers and parent links.",
+      "properties": [
+        {
+          "name": "agency_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Canonical Federal Register agency slug.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1,
+          "logicalTypeOptions": {
+            "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+          }
+        },
+        {
+          "name": "fr_numeric_id",
+          "logicalType": "integer",
+          "physicalType": "BIGINT",
+          "description": "Federal Register API numeric agency identifier.",
+          "required": true
+        },
+        {
+          "name": "canonical_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Official published agency name.",
+          "required": true
+        },
+        {
+          "name": "short_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Federal Register roster short name."
+        },
+        {
+          "name": "parent_agency_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Parent agency_id slug in the federal hierarchy.",
+          "logicalTypeOptions": {
+            "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+          }
+        },
+        {
+          "name": "treasury_cgac",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Three-digit Treasury Common Governmentwide Accounting Classification code.",
+          "logicalTypeOptions": {
+            "pattern": "^\\d{3}$"
+          }
+        },
+        {
+          "name": "sam_fhorg_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SAM.gov Federal Hierarchy fhorgid.",
+          "logicalTypeOptions": {
+            "pattern": "^[1-9]\\d{5,9}$"
+          }
+        },
+        {
+          "name": "fpds_agency_code",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "FPDS / SAM 4-character awarding agency/office code.",
+          "logicalTypeOptions": {
+            "pattern": "^[0-9A-Z]{2,6}$"
+          }
+        },
+        {
+          "name": "ecfr_slug",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "eCFR agency slug when present in Code of Federal Regulations."
+        },
+        {
+          "name": "status",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Operational status (ACTIVE or INACTIVE), when known."
+        },
+        {
+          "name": "start_date",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "Statutory establishment or reorganization start date."
+        },
+        {
+          "name": "end_date",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "Termination or succession end date when inactive."
+        },
+        {
+          "name": "source_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SHA-256 digest of the input bytes in original/originals.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      ]
+    },
+    {
+      "id": "sam_entities_ref",
+      "name": "sam_entities_ref",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One public SAM.gov entity registration keyed by 12-character UEI.",
+      "description": "SAM.gov Unique Entity Identifier registration reference records.",
+      "properties": [
+        {
+          "name": "uei",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SAM.gov 12-character Unique Entity Identifier.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1,
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/uei.json"
+            }
+          ]
+        },
+        {
+          "name": "legal_business_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Registered legal business name.",
+          "required": true
+        },
+        {
+          "name": "dba_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Doing-business-as name when stated."
+        },
+        {
+          "name": "cage_code",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Five-character DLA CAGE code when observed.",
+          "logicalTypeOptions": {
+            "pattern": "^[A-HJ-NP-Z0-9]{5}$"
+          }
+        },
+        {
+          "name": "ein",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Nine-digit IRS Employer Identification Number when cross-referenced.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/ein.json"
+            }
+          ]
+        },
+        {
+          "name": "entity_structure",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Published legal structure code or label."
+        },
+        {
+          "name": "state_or_province",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "State or province code."
+        },
+        {
+          "name": "country_code",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "ISO 3166 alpha-2/alpha-3 country code when published."
+        },
+        {
+          "name": "registration_status",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SAM registration status (active or inactive).",
+          "required": true
+        },
+        {
+          "name": "source_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SHA-256 digest of the input bytes in original/originals.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      ]
+    },
+    {
+      "id": "sec_issuers_ref",
+      "name": "sec_issuers_ref",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One SEC EDGAR registrant/issuer keyed by 10-digit zero-padded CIK.",
+      "description": "Constructed SEC EDGAR registrant example.",
+      "properties": [
+        {
+          "name": "cik",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SEC 10-digit zero-padded Central Index Key.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1,
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/sec-cik.json"
+            }
+          ]
+        },
+        {
+          "name": "company_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SEC registrant conformed name.",
+          "required": true
+        },
+        {
+          "name": "ticker",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Primary exchange ticker symbol when listed."
+        },
+        {
+          "name": "sic_code",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Four-digit Standard Industrial Classification code."
+        },
+        {
+          "name": "ein",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "IRS Employer Identification Number reported in EDGAR.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/ein.json"
+            }
+          ]
+        },
+        {
+          "name": "state_of_incorporation",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Two-character EDGAR state/jurisdiction of incorporation."
+        },
+        {
+          "name": "business_state",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Principal business address state code."
+        },
+        {
+          "name": "country_code",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Country code of business address.",
+          "required": true
+        },
+        {
+          "name": "source_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SHA-256 digest of the input bytes in original/originals.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      ]
+    },
+    {
+      "id": "irs_exempt_organizations_ref",
+      "name": "irs_exempt_organizations_ref",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One tax-exempt organization in the IRS Exempt Organizations Business Master File.",
+      "description": "IRS EO BMF / Form 990 authority roster keyed by 9-digit EIN.",
+      "properties": [
+        {
+          "name": "ein",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Nine-digit IRS Employer Identification Number.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1,
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/ein.json"
+            }
+          ]
+        },
+        {
+          "name": "organization_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Official exempt organization name on file with IRS.",
+          "required": true
+        },
+        {
+          "name": "subsection_code",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Internal Revenue Code 501(c) subsection code.",
+          "required": true
+        },
+        {
+          "name": "ruling_year",
+          "logicalType": "integer",
+          "physicalType": "BIGINT",
+          "description": "Four-digit IRS exemption ruling year."
+        },
+        {
+          "name": "city",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Mailing address city."
+        },
+        {
+          "name": "state",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Two-letter state code."
+        },
+        {
+          "name": "ntee_code",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "National Taxonomy of Exempt Entities classification code."
+        },
+        {
+          "name": "exempt_status",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "IRS exempt status code.",
+          "required": true
+        },
+        {
+          "name": "source_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SHA-256 digest of the input bytes in original/originals.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      ]
+    },
+    {
+      "id": "nppes_providers_ref",
+      "name": "nppes_providers_ref",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One CMS National Plan and Provider Enumeration System record keyed by 10-digit NPI.",
+      "description": "NPPES individual clinician (NPI-1) and healthcare organization (NPI-2) authority reference.",
+      "properties": [
+        {
+          "name": "npi",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "CMS 10-digit National Provider Identifier.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1,
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/npi.json"
+            }
+          ]
+        },
+        {
+          "name": "entity_type_code",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "NPPES Entity Type Code ('1' individual, '2' organization).",
+          "required": true
+        },
+        {
+          "name": "provider_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Published provider individual or organization name.",
+          "required": true
+        },
+        {
+          "name": "given_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Individual provider given name when entity_type_code = '1'."
+        },
+        {
+          "name": "family_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Individual provider family name when entity_type_code = '1'."
+        },
+        {
+          "name": "credential_text",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Published clinical credential text (e.g. M.D., MPH)."
+        },
+        {
+          "name": "practice_state",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Primary practice location state."
+        },
+        {
+          "name": "practice_country",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Primary practice location country code.",
+          "required": true
+        },
+        {
+          "name": "enumeration_date",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "NPI enumeration date."
+        },
+        {
+          "name": "source_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SHA-256 digest of the input bytes in original/originals.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fec_candidates_ref",
+      "name": "fec_candidates_ref",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One Federal Election Commission candidate registration keyed by candidate_id.",
+      "description": "FEC federal candidate master authority records across House, Senate, and Presidential cycles.",
+      "properties": [
+        {
+          "name": "candidate_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "FEC nine-character candidate identifier.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1,
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/fec-candidate-id.json"
+            }
+          ]
+        },
+        {
+          "name": "candidate_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Published candidate name in FEC master file.",
+          "required": true
+        },
+        {
+          "name": "office",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Office sought code (H, S, or P).",
+          "required": true
+        },
+        {
+          "name": "state",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Two-letter state code (US for President).",
+          "required": true
+        },
+        {
+          "name": "district",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Two-digit congressional district when House."
+        },
+        {
+          "name": "party_affiliation",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "FEC three-letter party code."
+        },
+        {
+          "name": "principal_committee_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Designated principal campaign committee ID.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/fec-committee-id.json"
+            }
+          ]
+        },
+        {
+          "name": "election_year",
+          "logicalType": "integer",
+          "physicalType": "BIGINT",
+          "description": "Principal election year.",
+          "required": true
+        },
+        {
+          "name": "source_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SHA-256 digest of the input bytes in original/originals.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fec_committees_ref",
+      "name": "fec_committees_ref",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One Federal Election Commission registered political committee keyed by committee_id.",
+      "description": "FEC committee master authority records covering campaign committees, PACs, and party committees.",
+      "properties": [
+        {
+          "name": "committee_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "FEC nine-character committee identifier.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1,
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/fec-committee-id.json"
+            }
+          ]
+        },
+        {
+          "name": "committee_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Registered committee name.",
+          "required": true
+        },
+        {
+          "name": "committee_type",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Single-letter FEC committee type code.",
+          "required": true
+        },
+        {
+          "name": "designation",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "FEC committee designation code (P, A, J, U, B, D).",
+          "required": true
+        },
+        {
+          "name": "organization_type",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Connected organization type code (C, L, M, T, V, W) when applicable."
+        },
+        {
+          "name": "connected_organization_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Connected sponsoring organization name when stated."
+        },
+        {
+          "name": "treasurer_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Registered committee treasurer name."
+        },
+        {
+          "name": "state",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Committee mailing state code."
+        },
+        {
+          "name": "source_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SHA-256 digest of the input bytes in original/originals.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      ]
+    },
+    {
+      "id": "lda_registrants_ref",
+      "name": "lda_registrants_ref",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One Lobbying Disclosure Act registrant in Senate Office of Public Records filings.",
+      "description": "Senate OPR LDA lobbying firms and self-filing in-house registrants.",
+      "properties": [
+        {
+          "name": "registrant_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Senate OPR LDA registrant identifier.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1,
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/lda-registrant-id.json"
+            }
+          ]
+        },
+        {
+          "name": "registrant_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Official registrant name.",
+          "required": true
+        },
+        {
+          "name": "description",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "General business description from LD-1/LD-2."
+        },
+        {
+          "name": "address_state",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Registrant state or territory code."
+        },
+        {
+          "name": "country",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Registrant country code.",
+          "required": true
+        },
+        {
+          "name": "contact_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Designated lobbying contact name."
+        },
+        {
+          "name": "source_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SHA-256 digest of the input bytes in original/originals.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      ]
+    },
+    {
+      "id": "lda_clients_ref",
+      "name": "lda_clients_ref",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One Lobbying Disclosure Act client record in Senate Office of Public Records filings.",
+      "description": "Senate OPR LDA lobbying clients linked to their filing registrant.",
+      "properties": [
+        {
+          "name": "client_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Senate OPR LDA client identifier.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1,
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/lda-client-id.json"
+            }
+          ]
+        },
+        {
+          "name": "client_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Published client organization name.",
+          "required": true
+        },
+        {
+          "name": "registrant_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Filing LDA registrant identifier.",
+          "required": true,
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/lda-registrant-id.json"
+            }
+          ]
+        },
+        {
+          "name": "general_description",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "General description of client business."
+        },
+        {
+          "name": "client_state",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Client state code."
+        },
+        {
+          "name": "client_country",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Client country code.",
+          "required": true
+        },
+        {
+          "name": "is_government_entity",
+          "logicalType": "boolean",
+          "physicalType": "BOOLEAN",
+          "description": "Whether client is a state/local/public government entity.",
+          "required": true
+        },
+        {
+          "name": "source_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SHA-256 digest of the input bytes in original/originals.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "totalRecords": 1,
+  "entityData": [
+    {
+      "entityRegistration": {
+        "samRegistered": "Yes",
+        "ueiSAM": "YLQMY5SGNE55",
+        "entityEFTIndicator": null,
+        "cageCode": "76381",
+        "dodaac": null,
+        "legalBusinessName": "3M COMPANY",
+        "dbaName": null,
+        "purposeOfRegistrationCode": "Z2",
+        "purposeOfRegistrationDesc": "All Awards",
+        "registrationStatus": "Active",
+        "evsSource": "E&Y",
+        "registrationDate": "2002-01-15",
+        "lastUpdateDate": "2026-07-23",
+        "registrationExpirationDate": "2027-07-07",
+        "activationDate": "2026-07-23",
+        "ueiStatus": "Active",
+        "ueiExpirationDate": null,
+        "ueiCreationDate": "2020-05-01",
+        "publicDisplayFlag": "Y",
+        "exclusionStatusFlag": "N",
+        "exclusionURL": null,
+        "dnbOpenData": null
+      }
+    }
+  ],
+  "links": {
+    "selfLink": "https://api.sam.gov/entity-information/v4/entities?api_key=REPLACE_WITH_API_KEY&ueiSAM=YLQMY5SGNE55&includeSections=entityRegistration&page=0&size=10"
+  }
+}

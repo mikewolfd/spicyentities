@@ -1,0 +1,76 @@
+{
+  "apiVersion": "v1.1.0",
+  "kind": "DataProduct",
+  "id": "urn:spicyentities:extracted:product",
+  "version": "0.1.0",
+  "name": "SpicyEntities Deterministic Name Extractions (L2)",
+  "status": "active",
+  "type": "aggregate",
+  "description": {
+    "purpose": "Rule-derived normalized entity names, honorifics, and legal corporate suffixes over L1 registries."
+  },
+  "outputPorts": [
+    {
+      "name": "normalized-entity-names",
+      "contractId": "urn:spicyentities:extracted",
+      "version": "0.1.0"
+    }
+  ],
+  "inputPorts": [
+    {
+      "name": "bioguide-members-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "fjc-judges-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "federal-agencies",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "sam-entities-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "sec-issuers-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "irs-exempt-organizations-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "nppes-providers-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "fec-candidates-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "fec-committees-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "lda-registrants-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "lda-clients-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    }
+  ]
+}

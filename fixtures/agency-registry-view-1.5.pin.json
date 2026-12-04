@@ -1,0 +1,20 @@
+{
+  "view": "RefSpec Agency Registry View 1.5",
+  "decision": "RefSpec docs/decisions.md#ref-081",
+  "viewId": "urn:ref:agency-registry-view:a4bc7a858f1dad823ff72f0cd35e5917649282d8e5986037359636fbbc0f47be",
+  "schemaVersion": "1.5",
+  "builtWith": "RefSpec tools/build_agency_registry_view.py at feat/spicyentities-shared-keys e0c0148a; reproduces VIEW_MANIFEST_SHA256",
+  "manifest": {
+    "path": "view-manifest.json",
+    "sha256": "sha256:af8fefebc786f04c33ac4b19229e64be74cbb35f8331297790013e4be700b823",
+    "byteLength": 4700
+  },
+  "members": [
+    {
+      "path": "tables/agency-registry-organizations.parquet",
+      "sha256": "sha256:426f3082277f07f8b75d3e154d3065d6f478f09de789393ecdcd647116d76177",
+      "byteLength": 21892,
+      "rowCount": 472
+    }
+  ]
+}

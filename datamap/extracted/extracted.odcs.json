@@ -1,0 +1,91 @@
+{
+  "apiVersion": "v3.2.0",
+  "kind": "DataContract",
+  "id": "urn:spicyentities:extracted",
+  "version": "0.1.0",
+  "name": "SpicyEntities Deterministic Name Extractions (L2)",
+  "status": "active",
+  "description": {
+    "purpose": "Rule-derived normalized entity names, honorifics, and legal corporate suffixes over L1 registries."
+  },
+  "schema": [
+    {
+      "id": "normalized_entity_names",
+      "name": "normalized_entity_names",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One deterministic normalized name projection per (source_system, source_key) in L1.",
+      "description": "Deterministic corporate suffix, punctuation, and honorific normalization over L1 authority registries.",
+      "properties": [
+        {
+          "name": "source_system",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Originating L1 registry key.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1
+        },
+        {
+          "name": "source_key",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Publisher primary key in that L1 registry.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 2
+        },
+        {
+          "name": "entity_kind",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Entity domain ('person' or 'organization').",
+          "required": true
+        },
+        {
+          "name": "raw_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Verbatim publisher display name.",
+          "required": true
+        },
+        {
+          "name": "normalized_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Deterministic lowercase normalized match key.",
+          "required": true
+        },
+        {
+          "name": "legal_suffix",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Extracted corporate suffix (inc, corp, co, llc, llp, pac) when present."
+        },
+        {
+          "name": "honorific",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Extracted personal honorific (hon, dr, rep, sen) when present."
+        },
+        {
+          "name": "rule_version",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Deterministic normalization rule version.",
+          "required": true
+        },
+        {
+          "name": "source_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SHA-256 digest of the input bytes in original/originals.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      ]
+    }
+  ]
+}

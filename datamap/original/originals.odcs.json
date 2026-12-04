@@ -1,0 +1,136 @@
+{
+  "apiVersion": "v3.2.0",
+  "kind": "DataContract",
+  "id": "urn:spicyentities:original",
+  "version": "0.1.0",
+  "name": "SpicyEntities Raw Custody Originals (L0)",
+  "status": "active",
+  "description": {
+    "purpose": "Content-addressed seed inputs and their provenance."
+  },
+  "schema": [
+    {
+      "id": "originals",
+      "name": "originals",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One content-addressed seed input.",
+      "description": "Exact bytes of the inputs used in this illustrative release.",
+      "properties": [
+        {
+          "name": "sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Lowercase SHA-256 digest of the illustrative input bytes.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1,
+          "logicalTypeOptions": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        {
+          "name": "byte_size",
+          "logicalType": "integer",
+          "physicalType": "BIGINT",
+          "description": "Exact byte length of the retained payload.",
+          "required": true
+        },
+        {
+          "name": "media_type",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "IANA media type observed at capture.",
+          "required": true
+        },
+        {
+          "name": "first_seen_at",
+          "logicalType": "timestamp",
+          "physicalType": "TIMESTAMP WITH TIME ZONE",
+          "description": "UTC timestamp when this payload was first retained.",
+          "required": true
+        },
+        {
+          "name": "storage_locator",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Immutable content-addressed object path.",
+          "required": true
+        }
+      ]
+    },
+    {
+      "id": "acquisitions",
+      "name": "acquisitions",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One record of the origin of a seed input.",
+      "description": "Provenance for constructed fixtures and retained extracts.",
+      "properties": [
+        {
+          "name": "acquisition_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Unique input provenance identifier.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1
+        },
+        {
+          "name": "sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SHA-256 digest referencing original/originals.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        {
+          "name": "publisher_system",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Publisher registry identifier.",
+          "required": true
+        },
+        {
+          "name": "source_url",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Publisher endpoint for retained input, when known."
+        },
+        {
+          "name": "http_status",
+          "logicalType": "integer",
+          "physicalType": "BIGINT",
+          "description": "HTTP status recorded by a fetch receipt, when available."
+        },
+        {
+          "name": "provenance",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Origin of the input bytes, such as constructed fixture or retained extract.",
+          "required": true
+        },
+        {
+          "name": "publisher_date_text",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Verbatim Last-Modified or publication date printed by publisher.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/publisher-date-text.json"
+            }
+          ]
+        },
+        {
+          "name": "fetched_at",
+          "logicalType": "timestamp",
+          "physicalType": "TIMESTAMP WITH TIME ZONE",
+          "description": "UTC timestamp recorded by a fetch receipt, when available."
+        }
+      ]
+    }
+  ]
+}

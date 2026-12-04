@@ -1,0 +1,53 @@
+{
+  "specVersion": "0.1",
+  "kind": "policy",
+  "id": "urn:spicyentities:policy",
+  "version": "0.1.0",
+  "rules": [
+    {
+      "id": "spicyentities-five-layer-order",
+      "check": "layer-order",
+      "layers": [
+        {
+          "name": "original",
+          "namespaces": [
+            "/original"
+          ]
+        },
+        {
+          "name": "source",
+          "namespaces": [
+            "/source"
+          ]
+        },
+        {
+          "name": "extracted",
+          "namespaces": [
+            "/extracted"
+          ]
+        },
+        {
+          "name": "linked",
+          "namespaces": [
+            "/linked"
+          ]
+        },
+        {
+          "name": "answers",
+          "namespaces": [
+            "/answers"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "spicyentities-status-vocabulary",
+      "check": "status-vocabulary",
+      "allowAbsent": false
+    },
+    {
+      "id": "spicyentities-prose-no-decaying-facts",
+      "check": "prose-no-decaying-facts"
+    }
+  ]
+}

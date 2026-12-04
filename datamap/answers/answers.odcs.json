@@ -1,0 +1,281 @@
+{
+  "apiVersion": "v3.2.0",
+  "kind": "DataContract",
+  "id": "urn:spicyentities:answers",
+  "version": "0.1.0",
+  "name": "SpicyEntities Cross-Domain Entity Crosswalks (L4)",
+  "status": "active",
+  "description": {
+    "purpose": "Executable DataFusion SQL crosswalks for the identifiers represented in this example."
+  },
+  "schema": [
+    {
+      "id": "person_crosswalk",
+      "name": "person_crosswalk",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One canonical person row with aligned cross-domain authority identifiers and link counts.",
+      "description": "Ready-to-join person crosswalk mapping person_id across Bioguide, FJC, FEC candidate, and CMS NPI.",
+      "properties": [
+        {
+          "name": "person_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Canonical person identifier.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1,
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/person-id.json"
+            }
+          ]
+        },
+        {
+          "name": "canonical_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Authoritative display name.",
+          "required": true
+        },
+        {
+          "name": "primary_role",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Primary civic role.",
+          "required": true
+        },
+        {
+          "name": "birth_year",
+          "logicalType": "integer",
+          "physicalType": "BIGINT",
+          "description": "Four-digit birth year."
+        },
+        {
+          "name": "bioguide_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Congressional Bioguide ID.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/bioguide-id.json"
+            }
+          ]
+        },
+        {
+          "name": "fjc_nid",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Federal Judicial Center judge NID.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/fjc-nid.json"
+            }
+          ]
+        },
+        {
+          "name": "fec_candidate_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Primary FEC candidate ID.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/fec-candidate-id.json"
+            }
+          ]
+        },
+        {
+          "name": "npi",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "CMS 10-digit clinician NPI.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/npi.json"
+            }
+          ]
+        },
+        {
+          "name": "identifier_count",
+          "logicalType": "integer",
+          "physicalType": "BIGINT",
+          "description": "Count of distinct external identifiers linked to this person.",
+          "required": true
+        },
+        {
+          "name": "affiliation_count",
+          "logicalType": "integer",
+          "physicalType": "BIGINT",
+          "description": "Count of recorded organization affiliations for this person.",
+          "required": true
+        }
+      ]
+    },
+    {
+      "id": "organization_crosswalk",
+      "name": "organization_crosswalk",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One canonical organization row with aligned federal, corporate, tax, campaign, and lobbying identifiers.",
+      "description": "Ready-to-join organization crosswalk mapping org_id across UEI, EIN, SEC CIK, FEC Committee, LDA, and Agency Code.",
+      "properties": [
+        {
+          "name": "org_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Canonical organization identifier.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1,
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/org-id.json"
+            }
+          ]
+        },
+        {
+          "name": "canonical_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Authoritative display name.",
+          "required": true
+        },
+        {
+          "name": "org_kind",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Organization classification.",
+          "required": true
+        },
+        {
+          "name": "parent_org_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Parent canonical org_id.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/org-id.json"
+            }
+          ]
+        },
+        {
+          "name": "agency_code",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Regulations.gov / sub-tier agency code.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/regulations-gov-agency-code.json"
+            }
+          ]
+        },
+        {
+          "name": "uei",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SAM.gov Unique Entity Identifier.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/uei.json"
+            }
+          ]
+        },
+        {
+          "name": "ein",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "IRS Employer Identification Number.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/ein.json"
+            }
+          ]
+        },
+        {
+          "name": "sec_cik",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SEC 10-digit Central Index Key.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/sec-cik.json"
+            }
+          ]
+        },
+        {
+          "name": "fec_committee_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "FEC committee identifier.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/fec-committee-id.json"
+            }
+          ]
+        },
+        {
+          "name": "lda_registrant_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Senate OPR LDA registrant identifier.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/lda-registrant-id.json"
+            }
+          ]
+        },
+        {
+          "name": "lda_client_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Senate OPR LDA client identifier.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/lda-client-id.json"
+            }
+          ]
+        },
+        {
+          "name": "state",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Two-letter state or jurisdiction code."
+        },
+        {
+          "name": "country",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Country code when known."
+        },
+        {
+          "name": "identifier_count",
+          "logicalType": "integer",
+          "physicalType": "BIGINT",
+          "description": "Count of distinct external identifiers linked to this organization.",
+          "required": true
+        },
+        {
+          "name": "affiliated_person_count",
+          "logicalType": "integer",
+          "physicalType": "BIGINT",
+          "description": "Count of distinct people affiliated with this organization.",
+          "required": true
+        }
+      ]
+    }
+  ]
+}

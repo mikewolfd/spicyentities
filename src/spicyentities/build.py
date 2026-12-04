@@ -1,0 +1,1107 @@
+"""Emit the DDK declarations and build the illustrative SpicyEntities release.
+
+See docs/decisions.md (REF-024 and REF-048) for RefSpec's reference resource
+ownership and the installed-package and immutable-release exchange boundary.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import shutil
+from collections import defaultdict
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, replace
+from datetime import UTC, date, datetime
+from hashlib import sha256
+from pathlib import Path
+from typing import Any, Protocol
+from urllib.parse import unquote, urlsplit
+from uuid import uuid4
+
+from refspec.registry.uei_cage_identifiers import SAM_ENTITY_3M_PUBLIC_PIN, parse_sam_entity_public_response
+from refspec.spicyentities._seed_data import _layer_definitions, _seed_rows_by_dataset, _seed_source_payloads
+from refspec.spicyentities.definitions import CATALOG_PROJECT_PATH, SPICYENTITIES_ROOT, _definition_outputs, _write_tree
+
+CATALOG_URN = "urn:spicyentities:catalog"
+PROJECT_URN = "urn:spicyentities"
+CATALOG_VERSION = "0.1.0"
+# The earlier seed names different agency and committee identities.
+SEED_VERSION = "seed-v2"
+# Prefix for release IDs that also identify exact version membership.
+SEED_RELEASE_ID = f"urn:spicyentities:release:{SEED_VERSION}"
+SEED_AUTHORITY = "urn:spicyentities"
+SEED_OBSERVED_AT = "2026-11-22T00:00:00Z"
+
+LAYERS: tuple[str, ...] = ("original", "source", "extracted", "linked", "answers")
+REQUIRED_CHECKS: list[str] = ["core.documents", "core.references", "core.datasets", "core.policies"]
+
+DEFAULT_DOCSPEC_LIMITS: dict[str, int] = {
+    "compute_threads": 2,
+    "memory_bytes": 256 << 20,
+    "scratch_bytes": 64 << 20,
+    "batch_rows": 8192,
+    "max_batch_bytes": 8 << 20,
+    "max_metadata_bytes": 4 << 20,
+}
+
+# Definitions registered in spicyentities/project.ddk.json (all consumed by spicyentities datasets)
+CATALOG_USED_DEFINITIONS: tuple[str, ...] = (
+    "bioguide-id",
+    "courtlistener-court-id",
+    "ein",
+    "fec-candidate-id",
+    "fec-committee-id",
+    "fjc-nid",
+    "lda-client-id",
+    "lda-registrant-id",
+    "npi",
+    "org-id",
+    "person-id",
+    "publisher-date-text",
+    "regulations-gov-agency-code",
+    "sec-cik",
+    "uei",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class SeedReleaseResult:
+    """Local illustrative artifacts and exact version bindings."""
+
+    catalog_dir: Path
+    data_dir: Path
+    lock_sha256: str
+    catalog_sha256: str
+    release_id: str
+    bindings: Mapping[str, str]
+    row_counts: Mapping[str, int]
+    report: Mapping[str, Any]
+    catalog_selector: Path | None = None
+    data_selector: Path | None = None
+
+
+class SeedCatalogBackend(Protocol):
+    """Dependency-injection boundary for external DDK catalog & DocSpec execution."""
+
+    def check_project(self, project_path: Path, *, permitted_roots: tuple[Path, ...]) -> Mapping[str, Any]: ...
+
+    def load_project(self, project_path: Path, *, permitted_roots: tuple[Path, ...]) -> Any: ...
+
+    def odcs_schema_to_pyarrow(self, schema: Mapping[str, Any], pa_module: Any) -> Any: ...
+
+    def compile_quality_counters(self, schema: Mapping[str, Any], table_name: str) -> Mapping[str, Any]: ...
+
+    def execute_job(
+        self,
+        docspec_bin: str,
+        limits: Mapping[str, int],
+        *,
+        evidence_dir: Path,
+        timeout: int,
+        job_spec: Mapping[str, Any],
+        input_digests: Mapping[str, str],
+        spec_path: Path,
+    ) -> Mapping[str, Any]: ...
+
+    def build_catalog(
+        self,
+        project_path: Path,
+        *,
+        metadata: Path,
+        metadata_adapter: str,
+        required_groups: tuple[str, ...],
+        exports: tuple[str, ...],
+        output: Path,
+        current_selection: tuple[str, str],
+        permitted_roots: tuple[Path, ...],
+        docspec: str,
+        docspec_limits: Mapping[str, int],
+        docspec_evidence_dir: Path,
+    ) -> Mapping[str, Any]: ...
+
+    def export_frozen_catalog_release(
+        self,
+        catalog_dir: Path,
+        *,
+        expected_lock_sha256: str,
+        audience: str,
+    ) -> Any: ...
+
+
+def resolve_docspec_binary(explicit: Path | str | None = None) -> str:
+    """Resolve the DocSpec runtime executable from explicit argument, environment, or PATH."""
+    if explicit is not None:
+        candidates = [str(explicit)]
+    else:
+        candidates = [
+            os.environ.get("DDK_DOCSPEC_BINARY", ""),
+            os.environ.get("DDK_DOCSPEC_BIN", ""),
+            shutil.which("docspec") or "",
+        ]
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return str(Path(candidate).resolve(strict=True))
+    if explicit is not None:
+        raise FileNotFoundError(f"DocSpec executable is missing or not executable: {explicit}")
+    raise FileNotFoundError(
+        "Set DDK_DOCSPEC_BINARY or pass docspec=... with the path to the executable."
+    )
+
+
+def read_seed_match_coverage(
+    catalog_dir: Path | str, *, expected_lock_sha256: str, backend: SeedCatalogBackend,
+) -> Mapping[str, str]:
+    """Read match coverage from the manifest pinned by a local DDK catalog."""
+    if not expected_lock_sha256:
+        raise ValueError("Match coverage requires an external catalog lock SHA-256")
+    captured = backend.export_frozen_catalog_release(
+        Path(catalog_dir), expected_lock_sha256=expected_lock_sha256, audience="local",
+    )
+    if captured.catalog["id"] != CATALOG_URN:
+        raise ValueError("Match coverage requires a SpicyEntities catalog")
+    records = [version["record"] for version in captured.catalog["versions"]
+               if version["dataset"] == "linked/entity-matches"]
+    if len(records) != 1:
+        raise ValueError("Match coverage requires one exact entity-matches version")
+    record, = records
+    uri = urlsplit(record["uri"])
+    manifest = Path(unquote(uri.path))
+    if (uri.scheme != "file" or uri.netloc or uri.query or uri.fragment
+            or not manifest.is_absolute() or manifest.name != "seed-manifest.json"):
+        raise ValueError("Match coverage requires a local seed-manifest.json record")
+    body = manifest.read_bytes()
+    if sha256(body).hexdigest() != record["sha256"]:
+        raise ValueError("Seed manifest differs from its locked SHA-256")
+    coverage = json.loads(body).get("matchCoverage")
+    if not isinstance(coverage, dict) or any(
+        not isinstance(status, str) or status not in {"complete", "illustrative", "uncovered"}
+        for status in coverage.values()
+    ):
+        raise ValueError("Seed manifest has invalid matchCoverage")
+    return coverage
+
+
+def require_complete_match_coverage(coverage: Mapping[str, str], source_system: str) -> None:
+    """Require complete match coverage before admitting a count for a source."""
+    status = coverage.get(source_system, "uncovered")
+    if status != "complete":
+        raise ValueError(f"Match coverage for {source_system} is {status}; a verified count requires complete coverage")
+
+
+def _json_bytes(payload: Any) -> bytes:
+    return (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+
+
+def _write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(_json_bytes(payload))
+
+
+def write_catalog_declarations(root: Path | str = SPICYENTITIES_ROOT) -> Path:
+    """Deterministically emit `policy.ddk.json`, `project.ddk.json`, and all 5 layer subprojects."""
+    root_path = Path(root).absolute()
+    layers_spec = _layer_definitions()
+    outputs = {Path("definitions") / name: body for name, body in _definition_outputs().items()}
+    assets = [
+        "vocab/civic.ttl", "fixtures/fr-agencies-extract.json", "fixtures/sam-entity-3m-public.json",
+    ]
+    assets.extend(f"{layer}/{recipe['sql']}" for layer, spec in layers_spec.items() for recipe in spec["recipes"])
+    outputs.update({Path(rel): (SPICYENTITIES_ROOT / rel).read_bytes() for rel in assets})
+
+    def plan_json(path: Path, payload: Any) -> None:
+        outputs[path] = _json_bytes(payload)
+
+    for layer, spec in layers_spec.items():
+        ldir = Path(layer)
+        contract_id = f"{PROJECT_URN}:{layer}"
+        contract_file = spec["contract_file"]
+        tables = spec["tables"]
+
+        plan_json(
+            ldir / contract_file,
+            {
+                "apiVersion": "v3.2.0",
+                "kind": "DataContract",
+                "id": contract_id,
+                "version": CATALOG_VERSION,
+                "name": spec["title"],
+                "status": "active",
+                "description": {"purpose": spec["purpose"]},
+                "schema": [t["odcs"] for t in tables],
+            },
+        )
+
+        prod_alias = f"{layer}-product"
+        odps_payload: dict[str, Any] = {
+            "apiVersion": "v1.1.0",
+            "kind": "DataProduct",
+            "id": f"{contract_id}:product",
+            "version": CATALOG_VERSION,
+            "name": spec["title"],
+            "status": "active",
+            "type": spec["product_type"],
+            "description": {"purpose": spec["purpose"]},
+            "outputPorts": [
+                {"name": t["alias"], "contractId": contract_id, "version": CATALOG_VERSION}
+                for t in tables
+            ],
+        }
+        if spec["input_ports"]:
+            odps_payload["inputPorts"] = [
+                {"name": port_name, "contractId": port_cid, "version": CATALOG_VERSION}
+                for port_name, port_cid, _ in spec["input_ports"]
+            ]
+        plan_json(ldir / "product.odps.json", odps_payload)
+
+        artifacts: dict[str, Any] = {
+            prod_alias: {"kind": "product", "path": "product.odps.json"},
+        }
+        ports: list[dict[str, Any]] = [
+            {
+                "product": prod_alias,
+                "direction": "input",
+                "port": port_name,
+                "version": CATALOG_VERSION,
+                "dataset": ds_ref,
+            }
+            for port_name, _, ds_ref in spec["input_ports"]
+        ]
+        for t in tables:
+            artifacts[t["alias"]] = {
+                "kind": "dataset",
+                "path": contract_file,
+                "object": t["odcs"]["id"],
+                "catalogId": f"{PROJECT_URN}:dataset:{t['alias']}",
+                "role": t["role"],
+                "origin": t["origin"],
+            }
+            ports.append(
+                {
+                    "product": prod_alias,
+                    "direction": "output",
+                    "port": t["alias"],
+                    "version": CATALOG_VERSION,
+                    "dataset": t["alias"],
+                }
+            )
+
+        catalog_section: dict[str, Any] = {
+            "id": f"{CATALOG_URN}:{layer}",
+            "ports": ports,
+            "relationships": spec["relationships"],
+        }
+        if spec["recipes"]:
+            catalog_section["recipes"] = spec["recipes"]
+
+        plan_json(
+            ldir / "project.ddk.json",
+            {
+                "specVersion": "0.1",
+                "kind": "project",
+                "id": f"{PROJECT_URN}:{layer}-project",
+                "version": CATALOG_VERSION,
+                "extensions": {"urn:spicy-regs:map": {"schemaVersion": 1, "layer": layer}},
+                "artifacts": dict(sorted(artifacts.items())),
+                "imports": {},
+                "requiredChecks": REQUIRED_CHECKS,
+                "catalog": catalog_section,
+            },
+        )
+
+    plan_json(
+        Path("policy.ddk.json"),
+        {
+            "specVersion": "0.1",
+            "kind": "policy",
+            "id": f"{PROJECT_URN}:policy",
+            "version": CATALOG_VERSION,
+            "rules": [
+                {
+                    "id": "spicyentities-five-layer-order",
+                    "check": "layer-order",
+                    "layers": [{"name": layer, "namespaces": [f"/{layer}"]} for layer in LAYERS],
+                },
+                {
+                    "id": "spicyentities-status-vocabulary",
+                    "check": "status-vocabulary",
+                    "allowAbsent": False,
+                },
+                {
+                    "id": "spicyentities-prose-no-decaying-facts",
+                    "check": "prose-no-decaying-facts",
+                },
+            ],
+        },
+    )
+
+    root_artifacts: dict[str, Any] = {
+        "map-policy": {"kind": "policy", "path": "policy.ddk.json"},
+    }
+    for defn_stem in sorted(CATALOG_USED_DEFINITIONS):
+        root_artifacts[defn_stem] = {"kind": "definition", "path": f"definitions/{defn_stem}.json"}
+
+    project_file = Path("project.ddk.json")
+    plan_json(
+        project_file,
+        {
+            "specVersion": "0.1",
+            "kind": "project",
+            "id": f"{PROJECT_URN}:project",
+            "version": CATALOG_VERSION,
+            "extensions": {
+                "urn:spicy-regs:map": {
+                    "schemaVersion": 1,
+                    "layers": list(LAYERS),
+                }
+            },
+            "artifacts": root_artifacts,
+            "imports": {layer: {"path": f"{layer}/project.ddk.json"} for layer in LAYERS},
+            "requiredChecks": REQUIRED_CHECKS,
+            "catalog": {"id": CATALOG_URN},
+        },
+    )
+    _write_tree(root_path, outputs)
+    return root_path / project_file
+
+
+def _resolve_without_symlinks(path: Path | str, *, strict: bool = False) -> Path:
+    candidate = Path(path).absolute()
+    if any(part.is_symlink() for part in (candidate, *candidate.parents)):
+        raise ValueError(f"Path crosses a symlink: {candidate}")
+    return candidate.resolve(strict=strict)
+
+
+def _destination(path: Path | str) -> Path:
+    candidate = Path(path).absolute()
+    resolved = _resolve_without_symlinks(candidate.parent) / candidate.name
+    if resolved == resolved.parent:
+        raise ValueError(f"Output path is a filesystem root: {resolved}")
+    return resolved
+
+
+def _overlap(left: Path, right: Path) -> bool:
+    return left.is_relative_to(right) or right.is_relative_to(left)
+
+
+def _check_replacement(catalog_dir: Path, backing_dir: Path, selector: Path, *, overwrite: bool) -> bool:
+    """Return whether a complete builder-owned pair is already selected."""
+    outputs = ((catalog_dir, "catalog"), (backing_dir, "data"))
+    if not overwrite:
+        for target, _ in outputs:
+            if target.exists() or target.is_symlink():
+                raise FileExistsError(f"Output already exists (pass overwrite=True to replace): {target}")
+
+    try:
+        if not selector.exists() and not selector.is_symlink():
+            for target, name in outputs:
+                if target.is_symlink():
+                    if target.readlink() != _output_link(target, selector, name):
+                        raise ValueError(f"Unexpected output symlink at {target}")
+                elif target.exists() and (not target.is_dir() or any(target.iterdir())):
+                    raise ValueError(f"Output must be empty before first publication: {target}")
+            return False
+
+        for target, name in outputs:
+            if not target.is_symlink() or target.readlink() != _output_link(target, selector, name):
+                raise ValueError(f"Unexpected output symlink at {target}")
+        generation = selector.resolve(strict=True)
+        if (not selector.is_symlink() or generation.parent != selector.parent
+                or selector.readlink() != Path(generation.name)):
+            raise ValueError("Unexpected generation selector")
+        catalog, backing = (_resolve_without_symlinks(generation / name, strict=True) for name in ("catalog", "data"))
+        lock = _resolve_without_symlinks(catalog / "catalog.lock.json", strict=True)
+        summary_path = _resolve_without_symlinks(backing / "release-summary.json", strict=True)
+        summary = json.loads(summary_path.read_bytes())
+        expected = {
+            "catalogId": CATALOG_URN,
+            "catalogDir": str(catalog_dir),
+            "dataDir": str(backing_dir),
+            "generationCatalogDir": str(catalog),
+            "generationDataDir": str(backing),
+            "lockSha256": sha256(lock.read_bytes()).hexdigest(),
+        }
+        if any(summary[key] != value for key, value in expected.items()):
+            raise ValueError("Builder release summary differs from the selected pair")
+    except (OSError, ValueError, KeyError, RuntimeError, TypeError) as exc:
+        raise ValueError("Refusing to replace outputs without matching paired builder ownership") from exc
+    return True
+
+
+def _output_link(target: Path, selector: Path, name: str) -> Path:
+    return Path(os.path.relpath(selector / name, start=target.parent))
+
+
+@contextmanager
+def _locked_output_parents(*targets: Path) -> Iterator[None]:
+    # Serialize overlapping replacements without adding files to either output.
+    with ExitStack() as stack:
+        for parent in sorted({target.parent for target in targets}):
+            parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(parent, os.O_RDONLY)
+            stack.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+
+
+def _select_generation(
+    generation: Path, selector: Path, catalog_dir: Path, backing_dir: Path, *, replacing: bool,
+) -> None:
+    # Both public paths follow one pointer. Replacing it switches the pair in
+    # one rename, while readers with resolved paths retain the previous pair.
+    pointer = selector.with_name(f".{generation.name}.selecting")
+    outputs = ((catalog_dir, "catalog"), (backing_dir, "data"))
+    empty_dirs: dict[Path, int] = {}
+    installed_links: dict[Path, Path] = {}
+    try:
+        if not replacing:
+            for target, name in outputs:
+                link = _output_link(target, selector, name)
+                if target.is_symlink() and target.readlink() == link:
+                    continue
+                if target.is_dir() and not target.is_symlink():
+                    mode = target.stat().st_mode & 0o7777
+                    target.rmdir()
+                    empty_dirs[target] = mode
+                target.symlink_to(link, target_is_directory=True)
+                installed_links[target] = link
+        pointer.symlink_to(generation.name, target_is_directory=True)
+        os.replace(pointer, selector)
+    except BaseException:
+        if not replacing and not selector.is_symlink():
+            for target, link in installed_links.items():
+                if target.is_symlink() and target.readlink() == link:
+                    target.unlink()
+            for target, mode in empty_dirs.items():
+                if not target.exists():
+                    target.mkdir()
+                    target.chmod(mode)
+        raise
+    finally:
+        pointer.unlink(missing_ok=True)
+
+
+@dataclass(frozen=True, slots=True)
+class _SeedRecipe:
+    id: str
+    sql: str
+    inputs: Mapping[str, str]
+    order_by: tuple[str, ...]
+
+
+def _seed_recipes(inventory: Any, proj_root: Path, schemas: Mapping[str, tuple[dict[str, Any], Any]]) -> dict[str, _SeedRecipe]:
+    expected = {f"{layer}/{table['alias']}": table
+                for layer, spec in _layer_definitions().items() for table in spec["tables"]}
+    if schemas.keys() != expected.keys():
+        raise ValueError("Project datasets differ from the seed datasets")
+    for alias, table in expected.items():
+        if inventory.artifacts[alias].selected["properties"] != table["odcs"]["properties"]:
+            raise ValueError(f"Project dataset schema differs from the seed schema: {alias}")
+
+    derived = {alias for alias in expected if alias.split("/", 1)[0] in {"extracted", "answers"}}
+    recipes: dict[str, _SeedRecipe] = {}
+    bound_inputs: dict[str, str] = {}
+    for namespace, document in sorted(inventory.projects.items()):
+        for declaration in document.value.get("catalog", {}).get("recipes", ()):
+            result = declaration.get("resultDataset")
+            if result is None:
+                raise ValueError(f"Seed recipe has no result dataset: {declaration['id']}")
+            alias = inventory.resolve(result, namespace, "dataset").alias
+            if alias not in derived or alias in recipes:
+                raise ValueError(f"Unexpected or duplicate seed recipe output: {alias}")
+            inputs: dict[str, str] = {}
+            for name, ref in declaration["inputs"].items():
+                if not isinstance(ref, str):
+                    raise ValueError(f"Seed recipe requires a local dataset input: {ref}")
+                input_alias = inventory.resolve(ref, namespace, "dataset").alias
+                if input_alias in derived or input_alias not in schemas:
+                    raise ValueError(f"Seed recipe requires a supplied input dataset: {input_alias}")
+                if bound_inputs.setdefault(name, input_alias) != input_alias:
+                    raise ValueError(f"Seed recipes bind {name!r} to different inputs")
+                inputs[name] = input_alias
+
+            sql_path = _resolve_without_symlinks(document.path.parent / declaration["sql"], strict=True)
+            if not sql_path.is_relative_to(proj_root) or not sql_path.is_file():
+                raise ValueError(f"Seed recipe SQL must be a file inside the project: {sql_path}")
+            columns = schemas[alias][0]["properties"]
+            key = sorted((col["primaryKeyPosition"], col["name"]) for col in columns if col.get("primaryKey"))
+            recipes[alias] = _SeedRecipe(declaration["id"], sql_path.read_bytes().decode("utf-8"),
+                                         inputs, tuple(name for _, name in key))
+    if recipes.keys() != derived:
+        raise ValueError(f"Missing seed recipes for {sorted(derived - recipes.keys())}")
+    return recipes
+
+
+def build_seed_release(
+    output_dir: Path | str,
+    *,
+    backend: SeedCatalogBackend | None = None,
+    data_dir: Path | str | None = None,
+    docspec: Path | str | None = None,
+    project_path: Path | str = CATALOG_PROJECT_PATH,
+    overwrite: bool = False,
+) -> SeedReleaseResult:
+    """Build and validate an illustrative release before selecting its generation.
+
+    The result pins the catalog and data directories to this generation.
+    The separate selectors follow the latest successful build. The data
+    directory holds inputs, Parquet files, metadata, and execution evidence.
+    Supply a backend to use DDK and DocSpec.
+    """
+    import pyarrow as pa
+
+    proj_file = _resolve_without_symlinks(project_path, strict=True)
+    proj_root = proj_file.parent
+    packaged_root = _resolve_without_symlinks(SPICYENTITIES_ROOT, strict=True)
+    catalog_dir = _destination(output_dir)
+    backing_dir = _destination(
+        data_dir if data_dir is not None else catalog_dir.with_name(catalog_dir.name + "-data")
+    )
+    generations = catalog_dir.with_name(f".{catalog_dir.name}.generations")
+    selector = generations / "current"
+    outputs = (catalog_dir, backing_dir, generations)
+    if any(_overlap(left, right) for index, left in enumerate(outputs) for right in outputs[index + 1:]):
+        raise ValueError("Catalog, backing, and generation directories must not overlap")
+    for target in outputs:
+        if any(_overlap(target, root) for root in (proj_root, packaged_root)):
+            raise ValueError(f"Output overlaps the catalog input tree: {target}")
+
+    if backend is None:
+        raise ValueError("Supply a SeedCatalogBackend to build the illustrative release")
+
+    _resolve_without_symlinks(generations)
+    _check_replacement(catalog_dir, backing_dir, selector, overwrite=overwrite)
+    docspec_bin = resolve_docspec_binary(docspec)
+    core_report = backend.check_project(proj_file, permitted_roots=(proj_root,))
+    if core_report["decision"] != "passed":
+        failures = [check for check in core_report.get("checks", ()) if check["status"] == "failed"]
+        raise ValueError(f"Project check failed for {proj_file}: {failures or core_report.get('operationalErrors')}")
+    inventory = backend.load_project(proj_file, permitted_roots=(proj_root,))
+    if inventory.projects[""].value.get("catalog", {}).get("id") != CATALOG_URN:
+        raise ValueError(f"Seed project catalog.id must be {CATALOG_URN}")
+    schemas_by_alias = {
+        alias: (artifact.effective, backend.odcs_schema_to_pyarrow(artifact.effective, pa))
+        for alias, artifact in sorted(inventory.artifacts.items())
+        if artifact.kind == "dataset"
+    }
+
+    recipes = _seed_recipes(inventory, proj_root, schemas_by_alias)
+    with _locked_output_parents(catalog_dir, backing_dir):
+        _resolve_without_symlinks(generations)
+        replacing = _check_replacement(catalog_dir, backing_dir, selector, overwrite=overwrite)
+        generation = generations / uuid4().hex
+        generation.mkdir(parents=True)
+        catalog, backing = generation / "catalog", generation / "data"
+        try:
+            release_id, bindings, row_counts = _materialize_seed(backing, schemas_by_alias, recipes, backend, docspec_bin)
+            result = _finish_seed_release(catalog, backing, proj_file, backend, docspec_bin,
+                                          recipes, release_id, bindings, row_counts)
+            _write_json(
+                backing / "release-summary.json",
+                {
+                    "catalogId": CATALOG_URN,
+                    "illustrative": True,
+                    "catalogDir": str(catalog_dir),
+                    "dataDir": str(backing_dir),
+                    "generationCatalogDir": str(catalog),
+                    "generationDataDir": str(backing),
+                    "lockSha256": result.lock_sha256,
+                    "catalogSha256": result.catalog_sha256,
+                    "releaseId": result.release_id,
+                    "bindings": bindings,
+                    "rowCounts": dict(sorted(row_counts.items())),
+                },
+            )
+            _select_generation(generation, selector, catalog_dir, backing_dir, replacing=replacing)
+        except BaseException:
+            if not selector.is_symlink() or selector.readlink() != Path(generation.name):
+                shutil.rmtree(generation)
+            raise
+        return replace(result, catalog_selector=catalog_dir, data_selector=backing_dir)
+
+
+def _check_seed_quality_counters(
+    rules_by_alias: Mapping[str, Sequence[Mapping[str, Any]]], exec_res: Mapping[str, Any],
+) -> None:
+    result = exec_res.get("result")
+    queries = exec_res.get("queries", ())
+    if isinstance(result, Mapping):
+        queries = result.get("queries", queries)
+    results = {
+        query["name"]: query.get("data")
+        for query in queries if isinstance(query, Mapping) and isinstance(query.get("name"), str)
+    } if isinstance(queries, (list, tuple)) else {}
+    for alias, rules in rules_by_alias.items():
+        for rule in rules:
+            rule_id = rule["id"]
+            data = results.get(rule["query"])
+            if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], Mapping):
+                raise ValueError(f"Quality counter {rule_id} for {alias} requires a single result row")
+            row = data[0]
+            column = rule["column"]
+            if column is None and rule_id not in row and len(row) == 1:
+                value = next(iter(row.values()))
+            else:
+                value = row.get(rule_id if column is None else column)
+            expected = rule.get("mustBe", 0)
+            if type(value) is not int or value != expected:
+                raise ValueError(f"Quality counter {rule_id} for {alias} failed. Expected {expected}, got {value!r}")
+
+
+def _materialize_seed(
+    backing_dir: Path,
+    schemas_by_alias: Mapping[str, tuple[dict[str, Any], Any]],
+    recipes: Mapping[str, _SeedRecipe],
+    backend: SeedCatalogBackend,
+    docspec_bin: str,
+) -> tuple[str, dict[str, str], dict[str, int]]:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    backing_dir.mkdir(parents=True)
+    sources_dir = backing_dir / "sources"
+    tables_dir = backing_dir / "tables"
+    evidence_dir = backing_dir / "evidence"
+    sources_dir.mkdir(parents=True)
+    tables_dir.mkdir(parents=True)
+    evidence_dir.mkdir(parents=True)
+
+    # Retain the packaged extract bytes and give constructed inputs their own provenance.
+    agency_extract = (SPICYENTITIES_ROOT / "fixtures/fr-agencies-extract.json").read_bytes()
+    agencies = json.loads(agency_extract)["agencies"]
+    recorded_at = datetime.fromisoformat(SEED_OBSERVED_AT).astimezone(UTC)
+    sha_by_system: dict[str, str] = {}
+    originals_rows: list[dict[str, Any]] = []
+    acquisitions_rows: list[dict[str, Any]] = []
+    source_specs: list[dict[str, Any]] = []
+
+    sam_raw = (SPICYENTITIES_ROOT / "fixtures/sam-entity-3m-public.json").read_bytes()
+    sam_pin = SAM_ENTITY_3M_PUBLIC_PIN
+    sam = parse_sam_entity_public_response(sam_raw, pin=sam_pin)
+    sam_captured_at = datetime.fromisoformat(sam.captured_at).astimezone(UTC)
+    uei, = sam.ueis
+    cage, = sam.cages
+    constructed = _seed_source_payloads()
+    sources = {
+        "federal_agencies": (agency_extract, "retained_roster_extract", "https://www.federalregister.gov/api/v1/agencies.json"),
+        "sam": (sam_raw, "retained_sam_public_pin", sam_pin.url),
+        **{
+            system: ((json.dumps({"records": rows}, sort_keys=True, default=date.isoformat) + "\n").encode("utf-8"),
+                     "constructed_fixture", None)
+            for system, (_, rows) in constructed.items()
+        },
+    }
+
+    for idx, (system, (raw_bytes, provenance, url)) in enumerate(sorted(sources.items()), 1):
+        fetched_at = sam_captured_at if system == "sam" else None
+        digest = sha256(raw_bytes).hexdigest()
+        src_file = sources_dir / f"{system}-{digest[:12]}.json"
+        src_file.write_bytes(raw_bytes)
+        sha_by_system[system] = digest
+        originals_rows.append(
+            {
+                "sha256": digest,
+                "byte_size": len(raw_bytes),
+                "media_type": "application/json",
+                "first_seen_at": fetched_at or recorded_at,
+                "storage_locator": src_file.relative_to(backing_dir).as_posix(),
+            }
+        )
+        acquisitions_rows.append(
+            {
+                "acquisition_id": f"acq-seed-{idx:03d}-{system}",
+                "sha256": digest,
+                "publisher_system": system,
+                "source_url": url,
+                "http_status": None,
+                "provenance": provenance,
+                "publisher_date_text": None,
+                "fetched_at": fetched_at,
+            }
+        )
+        source_specs.append(
+            {
+                "system": system,
+                "provenance": provenance,
+                "path": src_file,
+                "sha256": digest,
+                **({"observedAt": sam.captured_at} if fetched_at is not None else {}),
+            }
+        )
+
+    sam_row = {
+        "uei": uei.identifier.value,
+        "legal_business_name": uei.legal_business_name,
+        "cage_code": cage.identifier.value,
+        "ein": None,
+        "registration_status": uei.registration_status,
+        "source_sha256": sha_by_system["sam"],
+    }
+    rows_by_alias = _seed_rows_by_dataset(sha_by_system, agencies, sam_row)
+    rows_by_alias.update({
+        alias: [{**row, "source_sha256": sha_by_system[system]} for row in rows]
+        for system, (alias, rows) in constructed.items()
+    })
+    rows_by_alias["original/originals"] = originals_rows
+    rows_by_alias["original/acquisitions"] = acquisitions_rows
+
+    # 2. Write L0, L1, and L3 Parquet files
+    parquet_paths: dict[str, Path] = {}
+    input_digests: dict[str, str] = {}
+    row_counts: dict[str, int] = {}
+
+    for alias, rows in sorted(rows_by_alias.items()):
+        _, pa_schema = schemas_by_alias[alias]
+        out_pq = tables_dir / f"{alias}.parquet"
+        out_pq.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.Table.from_pylist(rows, schema=pa_schema), out_pq)
+        parquet_paths[alias] = out_pq
+        input_digests[str(out_pq)] = sha256(out_pq.read_bytes()).hexdigest()
+        row_counts[alias] = len(rows)
+
+    job_inputs_map: dict[str, dict[str, str]] = {}
+    job_steps: list[dict[str, Any]] = []
+    job_outputs: list[dict[str, Any]] = []
+    job_queries: list[dict[str, Any]] = []
+    rules_by_alias: dict[str, Sequence[Mapping[str, Any]]] = {}
+    input_aliases: set[str] = set()
+
+    for ds_alias, recipe in recipes.items():
+        step_name = ds_alias.rsplit("/", 1)[1].replace("-", "_")
+        for sql_table_name, input_alias in recipe.inputs.items():
+            input_aliases.add(input_alias)
+            job_inputs_map[sql_table_name] = {
+                "kind": "parquet",
+                "name": sql_table_name,
+                "path": str(parquet_paths[input_alias]),
+            }
+        out_pq = tables_dir / f"{ds_alias}.parquet"
+        out_pq.parent.mkdir(parents=True, exist_ok=True)
+        eff_odcs, _ = schemas_by_alias[ds_alias]
+        counters = backend.compile_quality_counters(eff_odcs, step_name)
+        job_queries.extend(counters["queries"])
+        rules_by_alias[ds_alias] = counters["rules"]
+        job_steps.append({"name": step_name, "sql": recipe.sql, "materialize": False})
+        # DocSpec requires unique export ordering keys. Keep the primary-key
+        # order and break ties with a column omitted from the Parquet output,
+        # so the ODCS counters can inspect duplicate keys.
+        sort_fields = (*recipe.order_by, "_seed_row_number")
+        job_outputs.append(
+            {
+                "name": step_name,
+                "path": str(out_pq),
+                "sql": f"SELECT *, ROW_NUMBER() OVER () AS _seed_row_number FROM {step_name}",
+                "settings": {
+                    "profile": "whole",
+                    "row_group_rows": 8192,
+                    "order_by": [{"field": col, "direction": "asc", "nulls": "nulls_last"} for col in sort_fields],
+                    "columns": [p["name"] for p in eff_odcs["properties"]],
+                    "dictionary_columns": [],
+                    "delta_columns": [],
+                    "key_column": None,
+                    "created_by": "spicyentities",
+                    "footer_limit": 1 << 20,
+                },
+            }
+        )
+        parquet_paths[ds_alias] = out_pq
+
+    scratch = backing_dir / "scratch"
+    scratch.mkdir()
+    job_spec = {
+        "id": "urn:spicyentities:job:seed-materialize",
+        "scratch": str(scratch),
+        "inputs": [job_inputs_map[k] for k in sorted(job_inputs_map)],
+        "steps": job_steps,
+        "outputs": job_outputs,
+        "queries": job_queries,
+    }
+    spec_path = backing_dir / "seed-materialize.job.json"
+    _write_json(spec_path, job_spec)
+
+    bound_input_digests = {item["path"]: input_digests[item["path"]] for item in job_spec["inputs"]}
+    run_started = datetime.now(UTC)
+    exec_res = backend.execute_job(
+        docspec_bin,
+        DEFAULT_DOCSPEC_LIMITS,
+        evidence_dir=evidence_dir / "job",
+        timeout=60,
+        job_spec=job_spec,
+        input_digests=bound_input_digests,
+        spec_path=spec_path,
+    )
+    run_ended = datetime.now(UTC)
+    if exec_res.get("status") != "succeeded":
+        raise RuntimeError(f"DocSpec seed materialization failed: {exec_res}")
+    _check_seed_quality_counters(rules_by_alias, exec_res)
+
+    for ds_alias in recipes:
+        out_pq = parquet_paths[ds_alias]
+        row_counts[ds_alias] = pq.read_metadata(out_pq).num_rows
+
+    table_digests = {alias: input_digests.get(str(path)) or sha256(path.read_bytes()).hexdigest()
+                     for alias, path in sorted(parquet_paths.items())}
+    bindings = {alias: f"{PROJECT_URN}:version:{alias.replace('/', ':')}:{digest[:16]}"
+                for alias, digest in table_digests.items()}
+    members = sorted(bindings.values())
+    membership = {"seedRevision": SEED_VERSION,
+                  "membershipSha256": sha256(_json_bytes(members)).hexdigest()}
+    release_id = f"{SEED_RELEASE_ID}:{membership['membershipSha256'][:12]}"
+
+    # Coverage refers to match rows, independently of whether source samples exist.
+    match_systems = {row["source_system"] for row in rows_by_alias["linked/entity-matches"]}
+    source_systems = {*sha_by_system, "regulations_gov_comment", "regulations_gov_agency"}
+    match_coverage = {system: "illustrative" if system in match_systems else "uncovered"
+                      for system in sorted(source_systems | match_systems)}
+    manifest_path = backing_dir / "seed-manifest.json"
+    _write_json(
+        manifest_path,
+        {
+            "releaseId": release_id,
+            "illustrative": True,
+            "scope": "Selected example rows. Unlisted match systems are uncovered.",
+            "matchCoverage": match_coverage,
+            "sources": [
+                {**src, "path": src["path"].relative_to(backing_dir).as_posix()}
+                for src in source_specs
+            ],
+            "datasets": sorted(parquet_paths),
+            "rowCounts": dict(sorted(row_counts.items())),
+        },
+    )
+    owner_record = {
+        "uri": manifest_path.as_uri(),
+        "sha256": sha256(manifest_path.read_bytes()).hexdigest(),
+    }
+
+    source_occurrences = [
+        {
+            "id": f"{PROJECT_URN}:source:{s['system']}:{s['sha256'][:16]}",
+            "reference": {
+                "scheme": f"{PROJECT_URN}:seed-input",
+                "authority": SEED_AUTHORITY,
+                "value": {
+                    "system": s["system"],
+                    "provenance": s["provenance"],
+                    # DDK source occurrences carry publisher-specific facts in the reference value.
+                    **({"observedAt": s["observedAt"]} if "observedAt" in s else {}),
+                },
+            },
+            "content": {
+                "scheme": "urn:ddk:version:local-file-sha256",
+                "authority": "urn:ddk:local-file",
+                "value": {"location": s["path"].as_uri(), "sha256": s["sha256"]},
+            },
+            **(
+                {"outcome": "retained", "scope": "Pinned SAM public response."}
+                if "observedAt" in s else
+                {"outcome": "unknown", "scope": f"Illustrative input for {s['system']}. No acquisition receipt supplied."}
+            ),
+            "record": owner_record,
+        }
+        for s in source_specs
+    ]
+    source_ids = {spec["sha256"]: occurrence["id"]
+                  for spec, occurrence in zip(source_specs, source_occurrences, strict=True)}
+    alias_sources = {
+        alias: {source_ids[digest] for row in rows
+                if (digest := row.get("source_sha256", row.get("sha256"))) in source_ids}
+        for alias, rows in rows_by_alias.items()
+    }
+    source_by_system = {spec["system"]: source_ids[spec["sha256"]] for spec in source_specs}
+    # The illustrative manufacturing EIN is read from the SEC-format fixture.
+    source_by_system["irs_ein"] = source_by_system["sec"]
+    entity_sources: dict[str, set[str]] = defaultdict(set)
+    for row in rows_by_alias["linked/entity-identifiers"]:
+        source = source_by_system[row["source_system"]]
+        entity_sources[row.get("person_id") or row["org_id"]].add(source)
+        alias_sources["linked/entity-identifiers"].add(source)
+    for alias, key in (("linked/people", "person_id"), ("linked/organizations", "org_id")):
+        for row in rows_by_alias[alias]:
+            alias_sources[alias].update(entity_sources[row[key]])
+    for row in rows_by_alias["linked/person-organization-affiliations"]:
+        alias_sources["linked/person-organization-affiliations"].update(
+            entity_sources[row["person_id"]], entity_sources[row["org_id"]],
+        )
+    for row in rows_by_alias["linked/entity-matches"]:
+        alias_sources["linked/entity-matches"].add(source_by_system[row["source_system"]])
+    for alias, recipe in recipes.items():
+        alias_sources[alias] = set().union(*(alias_sources[path] for path in recipe.inputs.values()))
+
+    versions: list[dict[str, Any]] = []
+    representations: list[dict[str, Any]] = []
+    for alias, pq_sha in table_digests.items():
+        pq_path = parquet_paths[alias]
+        pq_size = pq_path.stat().st_size
+        pq_rows = row_counts[alias]
+        ver_id = bindings[alias]
+        rep_id = f"{PROJECT_URN}:representation:{alias.replace('/', ':')}:{pq_sha[:16]}"
+        versions.append(
+            {
+                "id": ver_id,
+                "dataset": alias,
+                "reference": {
+                    "scheme": "urn:ddk:version:local-file-sha256",
+                    "authority": "urn:ddk:local-file",
+                    "value": {"location": pq_path.as_uri(), "sha256": pq_sha},
+                },
+                "retention": "present",
+                "scope": f"Illustrative Parquet version for {alias}.",
+                "record": owner_record,
+                "sources": sorted(alias_sources[alias]),
+            }
+        )
+        representations.append(
+            {
+                "id": rep_id,
+                "version": ver_id,
+                "kind": "file",
+                "availability": "available",
+                "location": pq_path.as_uri(),
+                "mediaType": "application/vnd.apache.parquet",
+                "byteSize": pq_size,
+                "rowCount": pq_rows,
+                "record": owner_record,
+            }
+        )
+
+    input_version_ids = [bindings[alias] for alias in sorted(input_aliases)]
+    output_version_ids = [bindings[alias] for alias in sorted(recipes)]
+    started_at = run_started.isoformat().replace("+00:00", "Z")
+    ended_at = run_ended.isoformat().replace("+00:00", "Z")
+    run_reference = {"requestSha256": sha256(spec_path.read_bytes()).hexdigest(), "startedAt": started_at}
+    run_digest = sha256(_json_bytes(run_reference)).hexdigest()
+
+    metadata_path = backing_dir / "metadata.json"
+    _write_json(
+        metadata_path,
+        {
+            "illustrative": True,
+            "sources": source_occurrences,
+            "versions": versions,
+            "representations": representations,
+            "runs": [
+                {
+                    "id": f"{PROJECT_URN}:run:{run_digest}",
+                    "reference": {
+                        "scheme": f"{PROJECT_URN}:seed-run",
+                        "authority": SEED_AUTHORITY,
+                        "value": run_reference,
+                    },
+                    "inputs": input_version_ids,
+                    "inputCoverage": {
+                        "status": "partial",
+                        "scope": "Selected illustrative rows for derived entity tables.",
+                    },
+                    "outputs": output_version_ids,
+                    "outcome": "succeeded",
+                    "observedAt": ended_at,
+                    "startedAt": started_at,
+                    "endedAt": ended_at,
+                    "record": owner_record,
+                }
+            ],
+            "releases": [
+                {
+                    "id": release_id,
+                    "reference": {
+                        "scheme": f"{PROJECT_URN}:release",
+                        "authority": SEED_AUTHORITY,
+                        "value": membership,
+                    },
+                    "members": members,
+                    "membership": "partial",
+                    "record": owner_record,
+                }
+            ],
+            "selections": [
+                {
+                    "authority": SEED_AUTHORITY,
+                    "purpose": "illustrative",
+                    "release": release_id,
+                    "observedAt": SEED_OBSERVED_AT,
+                    "record": owner_record,
+                }
+            ],
+        },
+    )
+
+    return release_id, bindings, row_counts
+
+
+def _finish_seed_release(
+    catalog_dir: Path,
+    backing_dir: Path,
+    proj_file: Path,
+    backend: SeedCatalogBackend,
+    docspec_bin: str,
+    recipes: Mapping[str, _SeedRecipe],
+    release_id: str,
+    bindings: Mapping[str, str],
+    row_counts: Mapping[str, int],
+) -> SeedReleaseResult:
+    report = backend.build_catalog(
+        proj_file,
+        metadata=backing_dir / "metadata.json",
+        metadata_adapter="example",
+        required_groups=("catalog.recipes",),
+        exports=("dcat", "graph"),
+        output=catalog_dir,
+        current_selection=(SEED_AUTHORITY, "illustrative"),
+        permitted_roots=(proj_file.parent, backing_dir, catalog_dir.parent),
+        docspec=docspec_bin,
+        docspec_limits=DEFAULT_DOCSPEC_LIMITS,
+        docspec_evidence_dir=backing_dir / "evidence/catalog-gates",
+    )
+    if report["decision"] != "passed":
+        raise RuntimeError(f"build_catalog failed for spicyentities: {json.dumps(report, indent=2)}")
+
+    lock_sha = sha256((catalog_dir / "catalog.lock.json").read_bytes()).hexdigest()
+    frozen = backend.export_frozen_catalog_release(catalog_dir, expected_lock_sha256=lock_sha, audience="local")
+    if frozen.catalog.get("id") != CATALOG_URN:
+        raise ValueError(f"Frozen catalog.id must be {CATALOG_URN}")
+
+    published = {recipe["id"]: recipe for recipe in frozen.catalog["recipes"]}
+    if published.keys() != {recipe.id for recipe in recipes.values()}:
+        raise ValueError("Catalog recipes differ from the materialized recipe set")
+    pinned_files = {entry["path"]: entry["sha256"] for entry in frozen.catalog["files"]}
+    for alias, recipe in recipes.items():
+        row = published.get(recipe.id)
+        if (row is None or row.get("resultDataset") != alias or row["inputs"] != recipe.inputs
+                or pinned_files.get(row["sql"]) != sha256(recipe.sql.encode("utf-8")).hexdigest()):
+            raise ValueError(f"Catalog recipe differs from materialized recipe: {recipe.id}")
+
+    return SeedReleaseResult(
+        catalog_dir=catalog_dir,
+        data_dir=backing_dir,
+        lock_sha256=frozen.lock_sha256,
+        catalog_sha256=frozen.catalog_sha256,
+        release_id=release_id,
+        bindings=bindings,
+        row_counts=row_counts,
+        report=report,
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--write-declarations", action="store_true", help="Regenerate packaged SpicyEntities declarations")
+    parser.add_argument("--output", type=Path, help="Requires DDK; use tools/build_spicyentities_seed.py --output")
+    args = parser.parse_args(argv)
+
+    if args.write_declarations:
+        proj = write_catalog_declarations()
+        print(f"Wrote declarations to {proj}")
+
+    if args.output is not None:
+        parser.error(
+            "--output requires Data Design Kit (ddk); run `python tools/build_spicyentities_seed.py --output ...` instead."
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

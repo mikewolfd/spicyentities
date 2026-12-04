@@ -1,0 +1,24 @@
+{
+  "apiVersion": "v1.1.0",
+  "kind": "DataProduct",
+  "id": "urn:spicyentities:original:product",
+  "version": "0.1.0",
+  "name": "SpicyEntities Raw Custody Originals (L0)",
+  "status": "active",
+  "type": "source-aligned",
+  "description": {
+    "purpose": "Content-addressed seed inputs and their provenance."
+  },
+  "outputPorts": [
+    {
+      "name": "originals",
+      "contractId": "urn:spicyentities:original",
+      "version": "0.1.0"
+    },
+    {
+      "name": "acquisitions",
+      "contractId": "urn:spicyentities:original",
+      "version": "0.1.0"
+    }
+  ]
+}

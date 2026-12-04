@@ -1,0 +1,91 @@
+{
+  "specVersion": "0.1",
+  "kind": "project",
+  "id": "urn:spicyentities:original-project",
+  "version": "0.1.0",
+  "extensions": {
+    "urn:spicy-regs:map": {
+      "schemaVersion": 1,
+      "layer": "original"
+    }
+  },
+  "artifacts": {
+    "acquisitions": {
+      "kind": "dataset",
+      "path": "originals.odcs.json",
+      "object": "acquisitions",
+      "catalogId": "urn:spicyentities:dataset:acquisitions",
+      "role": "original",
+      "origin": "third_party"
+    },
+    "original-product": {
+      "kind": "product",
+      "path": "product.odps.json"
+    },
+    "originals": {
+      "kind": "dataset",
+      "path": "originals.odcs.json",
+      "object": "originals",
+      "catalogId": "urn:spicyentities:dataset:originals",
+      "role": "original",
+      "origin": "third_party"
+    }
+  },
+  "imports": {},
+  "requiredChecks": [
+    "core.documents",
+    "core.references",
+    "core.datasets",
+    "core.policies"
+  ],
+  "catalog": {
+    "id": "urn:spicyentities:catalog:original",
+    "ports": [
+      {
+        "product": "original-product",
+        "direction": "output",
+        "port": "originals",
+        "version": "0.1.0",
+        "dataset": "originals"
+      },
+      {
+        "product": "original-product",
+        "direction": "output",
+        "port": "acquisitions",
+        "version": "0.1.0",
+        "dataset": "acquisitions"
+      }
+    ],
+    "relationships": [
+      {
+        "id": "urn:spicyentities:relationship:acquisitions-originals",
+        "source": {
+          "dataset": "acquisitions",
+          "paths": [
+            [
+              {
+                "field": "sha256"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "originals",
+          "paths": [
+            [
+              {
+                "field": "sha256"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Every provenance record resolves to its input bytes in originals."
+      }
+    ]
+  }
+}

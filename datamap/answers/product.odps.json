@@ -1,0 +1,46 @@
+{
+  "apiVersion": "v1.1.0",
+  "kind": "DataProduct",
+  "id": "urn:spicyentities:answers:product",
+  "version": "0.1.0",
+  "name": "SpicyEntities Cross-Domain Entity Crosswalks (L4)",
+  "status": "active",
+  "type": "consumer-aligned",
+  "description": {
+    "purpose": "Executable DataFusion SQL crosswalks for the identifiers represented in this example."
+  },
+  "outputPorts": [
+    {
+      "name": "person-crosswalk",
+      "contractId": "urn:spicyentities:answers",
+      "version": "0.1.0"
+    },
+    {
+      "name": "organization-crosswalk",
+      "contractId": "urn:spicyentities:answers",
+      "version": "0.1.0"
+    }
+  ],
+  "inputPorts": [
+    {
+      "name": "people",
+      "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
+    },
+    {
+      "name": "organizations",
+      "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
+    },
+    {
+      "name": "entity-identifiers",
+      "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
+    },
+    {
+      "name": "person-organization-affiliations",
+      "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
+    }
+  ]
+}

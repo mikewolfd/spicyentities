@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -19,14 +18,21 @@ from spicyentities.guards import (
     definition_multiplicity,
     once_per_entity_systems,
 )
-from spicyentities.ledger import ID_PATTERN, LEDGER_PATH, EntityClaim, head_path_for, issue, load_ledger
+from spicyentities.ledger import (
+    ID_PATTERN,
+    LEDGER_PATH,
+    EntityClaim,
+    copy_ledger,
+    head_path_for,
+    issue,
+    load_ledger,
+    manifest_path_for,
+    read_manifest,
+)
 
 
 def _copy_ledger(tmp_path: Path) -> Path:
-    path = tmp_path / "ids.jsonl"
-    shutil.copy(LEDGER_PATH, path)
-    shutil.copy(head_path_for(LEDGER_PATH), head_path_for(path))
-    return path
+    return copy_ledger(tmp_path / "ledger")
 
 
 def _seed_claims(agencies=None):
@@ -56,21 +62,23 @@ def test_issue_appends_once_and_the_chain_refuses_edits(tmp_path: Path) -> None:
     assert load_ledger(path).id_for("person", "bioguide", "X999993") == new
 
     lines = path.read_bytes().splitlines(keepends=True)
+    first = json.loads(lines[0])["seq"]  # the active tail continues the sealed shards
     record = json.loads(lines[0])
-    record["entity_id"] = "org:" + "0" * 16
+    record["entity_id"] = record["entity_id"].split(":")[0] + ":" + "0" * 16
     path.write_bytes((json.dumps(record, sort_keys=True) + "\n").encode() + b"".join(lines[1:]))
-    with pytest.raises(ValueError, match="chain broken at line 2"):
+    with pytest.raises(ValueError, match=f"chain broken at line {first + 1} "):
         load_ledger(path)
     path.write_bytes(b"".join(lines[:3] + lines[4:]))
-    with pytest.raises(ValueError, match="chain broken at line 4"):
+    with pytest.raises(ValueError, match=f"chain broken at line {first + 3} "):
         load_ledger(path)
 
 
 def test_shortened_ledger_is_refused_against_its_pinned_head(tmp_path: Path) -> None:
     path = _copy_ledger(tmp_path)
     lines = path.read_bytes().splitlines(keepends=True)
+    total = json.loads(head_path_for(path).read_bytes())["seq"]
     path.write_bytes(b"".join(lines[:-1]))
-    with pytest.raises(ValueError, match=f"pinned head is line {len(lines)} "):
+    with pytest.raises(ValueError, match=f"pinned head is line {total} "):
         load_ledger(path)
     with pytest.raises(ValueError, match="pinned head"):
         issue([("person", "bioguide", "X999993")], path)
@@ -143,3 +151,112 @@ def test_interrupted_issuance_recovers_one_line_and_refuses_two(tmp_path: Path, 
         load_ledger(path)
     with pytest.raises(ValueError, match=f"pinned head is line {n} "):
         issue([("person", "bioguide", "X999995")], path)
+
+
+def _fresh(tmp_path: Path, n: int, shard_lines: int) -> tuple[Path, list[str]]:
+    path = tmp_path / "ledger" / "entity-ids.jsonl"
+    ids = issue([("person", "bioguide", f"X{i:06d}") for i in range(n)], path, shard_lines=shard_lines,
+                store=tmp_path / "store", now=datetime(2026, 12, 4, tzinfo=UTC))
+    return path, ids
+
+
+def test_the_tail_rotates_into_shards_and_the_chain_spans_them(tmp_path: Path) -> None:
+    path, ids = _fresh(tmp_path, 23, shard_lines=10)
+    manifest = read_manifest(path)
+    assert [(s.first, s.last) for s in manifest.shards] == [(1, 10), (11, 20)]
+    assert len(path.read_bytes().splitlines()) == 3  # the active tail keeps < shard_lines lines
+    shard_files = sorted((tmp_path / "store/shards").iterdir())
+    assert [f.name for f in shard_files] == [s.file_name for s in manifest.shards]
+    for shard, shard_file in zip(manifest.shards, shard_files, strict=True):
+        body = shard_file.read_bytes()
+        assert shard.sha256 in shard_file.name and len(body) == shard.byte_size
+    # Each shard's first line chains to the prior shard's last line.
+    second_first = json.loads(shard_files[1].read_bytes().splitlines()[0])
+    assert second_first["prev_sha256"] == manifest.shards[0].head_sha256
+    assert json.loads(path.read_bytes().splitlines()[0])["prev_sha256"] == manifest.shards[1].head_sha256
+    ledger = load_ledger(path)
+    assert [ledger.id_for("person", "bioguide", f"X{i:06d}") for i in range(23)] == ids
+    more = issue([("person", "bioguide", f"X{i:06d}") for i in range(23, 31)], path)
+    assert len(more) == 8 and read_manifest(path).sealed == 30 and len(path.read_bytes().splitlines()) == 1
+    assert len(load_ledger(path).by_anchor) == 31
+
+
+def test_a_missing_or_tampered_shard_refuses(tmp_path: Path) -> None:
+    path, _ = _fresh(tmp_path, 23, shard_lines=10)
+    shard = read_manifest(path).shards[0]
+    shard_file = tmp_path / "store/shards" / shard.file_name
+    body = shard_file.read_bytes()
+    shard_file.write_bytes(body.replace(b"X000003", b"X000009"))
+    with pytest.raises(ValueError, match="differs from its manifest digest"):
+        load_ledger(path)
+    with pytest.raises(ValueError, match="differs from its manifest digest"):
+        issue([("person", "bioguide", "X999999")], path)
+    shard_file.unlink()
+    with pytest.raises(ValueError, match="is missing"):
+        load_ledger(path)
+    shard_file.write_bytes(body)
+    # A manifest edited to match a substituted shard still breaks the chain into the next shard.
+    lines = body.splitlines(keepends=True)
+    record = json.loads(lines[-1])
+    record["entity_id"] = "person:" + "0" * 16
+    forged = b"".join(lines[:-1]) + (json.dumps(record, sort_keys=True) + "\n").encode()
+    manifest = json.loads(manifest_path_for(path).read_bytes())
+    from hashlib import sha256
+
+    forged_name = shard.file_name.replace(shard.sha256, sha256(forged).hexdigest())
+    (tmp_path / "store/shards" / forged_name).write_bytes(forged)
+    manifest["shards"][0].update(sha256=sha256(forged).hexdigest(), bytes=len(forged),
+                                 headSha256=sha256(forged.splitlines(keepends=True)[-1]).hexdigest(),
+                                 file=forged_name)
+    manifest_path_for(path).write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="chain broken at line 11 "):
+        load_ledger(path)
+
+
+def test_an_interrupted_rotation_is_repaired_once_and_logged(tmp_path: Path, caplog) -> None:
+    path, _ = _fresh(tmp_path, 9, shard_lines=10)
+    issue([("person", "bioguide", "X000009"), ("person", "bioguide", "X000010")], path)
+    assert read_manifest(path).sealed == 10
+    # Crash window: the manifest names the new shard, the tail was not yet rewritten.
+    sealed = (tmp_path / "store/shards" / read_manifest(path).shards[0].file_name).read_bytes()
+    path.write_bytes(sealed + path.read_bytes())
+    with caplog.at_level("WARNING"):
+        assert len(load_ledger(path).by_anchor) == 11
+    assert "dropped 10 tail lines shard-sealed before an interrupted rotation" in caplog.text
+    assert len(path.read_bytes().splitlines()) == 1
+    # A tail that disagrees with a sealed line refuses.
+    path.write_bytes(sealed.replace(b"X000002", b"X000099") + path.read_bytes())
+    with pytest.raises(ValueError, match="rewrites lines the shards sealed"):
+        load_ledger(path)
+
+
+def test_the_committed_ledger_is_sharded_from_the_accepted_history() -> None:
+    """Shard 0 is the ledger as committed before sharding (2936054), byte for byte."""
+    manifest = read_manifest(LEDGER_PATH)
+    assert manifest.shard_lines == 100_000
+    assert manifest.shards[0].first == 1
+    assert manifest.shards[0].sha256 == "35e5625199381d357db74c789787067c0c990f79b58083e85603a7c5e822d4c9"
+    assert all(s.last - s.first < manifest.shard_lines for s in manifest.shards)
+    assert len(LEDGER_PATH.read_bytes().splitlines()) < manifest.shard_lines
+
+
+def test_upload_shards_keys_by_digest_and_verifies_by_listing(tmp_path: Path) -> None:
+    boto3 = pytest.importorskip("boto3")
+    moto = pytest.importorskip("moto")
+    from spicyentities.ledger import upload_shards
+
+    path, _ = _fresh(tmp_path, 23, shard_lines=10)
+    with moto.mock_aws():
+        client = boto3.client("s3", region_name="us-east-1")
+        client.create_bucket(Bucket="private-backup")
+        keys = upload_shards(path, client=client, bucket="private-backup")
+        manifest = read_manifest(path)
+        assert keys == [f"spicyentities-ledger/sha256/{s.sha256}" for s in manifest.shards]
+        assert upload_shards(path, client=client, bucket="private-backup") == []  # idempotent
+        stored = client.get_object(Bucket="private-backup", Key=keys[0])["Body"].read()
+        assert stored == (tmp_path / "store/shards" / manifest.shards[0].file_name).read_bytes()
+        # A changed local shard refuses before anything is sent.
+        shard_file = tmp_path / "store/shards" / manifest.shards[1].file_name
+        shard_file.write_bytes(shard_file.read_bytes().replace(b"X000013", b"X000099"))
+        with pytest.raises(ValueError, match="differs from its manifest digest"):
+            upload_shards(path, client=client, bucket="private-backup")

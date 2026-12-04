@@ -16,6 +16,11 @@ dependencies = [
 [dependency-groups]
 dev = [
     "pytest>=8.0",
+    "moto[s3]>=5.0",
+]
+# `python -m spicyentities.ledger upload-shards` (the R2 backup of the sealed ledger shards).
+backup = [
+    "boto3>=1.34",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -28,6 +33,7 @@ markers = [
 ]
 
 [tool.uv]
+default-groups = ["dev", "backup"]
 environments = ["python_version >= '3.12' and python_version < '3.13'"]
 override-dependencies = [
     "spicy-docs[acquisition,pdf-pypdf]",

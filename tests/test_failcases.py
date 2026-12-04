@@ -303,12 +303,8 @@ def test_a_later_cms_rename_releases_green_with_the_same_entity(tmp_path, monkey
 
 @pytest.mark.ddk_integration
 def test_new_registrant_sharing_an_ein_gets_a_new_id(tmp_path, monkeypatch) -> None:
-    import shutil
-
-    from spicyentities.ledger import LEDGER_PATH, head_path_for, issue
-    ledger_copy = tmp_path / "ids.jsonl"
-    shutil.copy(LEDGER_PATH, ledger_copy)
-    shutil.copy(head_path_for(LEDGER_PATH), head_path_for(ledger_copy))
+    from spicyentities.ledger import copy_ledger, issue
+    ledger_copy = copy_ledger(tmp_path / "ledger")
     registrant, = issue([("organization", "sec", "9999999977")], ledger_copy)
     sponsor = load_ledger().id_for("organization", "ein", "999999902")
     assert registrant != sponsor

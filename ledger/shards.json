@@ -1,0 +1,14 @@
+{
+ "store": "../../artifacts/spicyentities-ledger",
+ "shardLines": 100000,
+ "shards": [
+  {
+   "first": 1,
+   "last": 34184,
+   "bytes": 9672775,
+   "sha256": "35e5625199381d357db74c789787067c0c990f79b58083e85603a7c5e822d4c9",
+   "headSha256": "eaa27696bc27e85fadd764c2b9ff1eb0841fd4466adcee5bd1c8cafa52cec96e",
+   "file": "entity-ids.000000001-000034184.35e5625199381d357db74c789787067c0c990f79b58083e85603a7c5e822d4c9.jsonl"
+  }
+ ]
+}

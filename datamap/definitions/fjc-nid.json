@@ -2,7 +2,7 @@
   "description": "Federal Judicial Center Biographical Directory of Article III Federal Judges numeric identifier, e.g. 1389096.",
   "logicalType": "string",
   "logicalTypeOptions": {
-    "pattern": "^[0-9]{5,10}$"
+    "pattern": "^[0-9]{4,10}$"
   },
   "examples": [
     "1389096",

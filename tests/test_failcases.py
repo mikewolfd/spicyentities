@@ -5,13 +5,18 @@ Set SPICYENTITIES_GATE_REJECTIONS_LOG to append each verbatim refusal to a log.
 
 from __future__ import annotations
 
+import io
+import json
 import os
 from pathlib import Path
 
 import pytest
 
 from spicyentities import build as seed_build
-from spicyentities.build import build_seed_release, write_catalog_declarations
+from functools import partial
+
+from spicyentities.build import build_seed_release as strict_build_seed_release
+from spicyentities.build import write_catalog_declarations
 from spicyentities.ddk_backend import DdkSeedCatalogBackend
 from datetime import date, timedelta
 
@@ -20,6 +25,9 @@ import pyarrow.parquet as pq
 from failcases.cases import CASES, retire_epa_as_split, withdraw_quinn
 from spicyentities.build import SEED_PARAMETERS
 from spicyentities.ledger import load_ledger
+
+# Fresh test outputs bootstrap judgement history; an accepted release's history is always verified.
+build_seed_release = partial(strict_build_seed_release, first_release=True)
 
 
 def _log(case_id: str, guards: tuple[str, ...], message: str) -> None:
@@ -160,6 +168,8 @@ def _future_fec(rows, ledger) -> None:
     for row in rows["linked/entity-identifiers"]:
         if row["source_identifier"] == "H8CA99991":
             row["valid_from"] = starts
+    # Matches name only identifiers current at as_of.
+    rows["linked/entity-matches"][:] = [row for row in rows["linked/entity-matches"] if row["source_key"] != "H8CA99991"]
 
 
 @pytest.mark.ddk_integration
@@ -179,3 +189,151 @@ def test_crosswalk_ignoring_valid_from_is_refused(tmp_path, monkeypatch) -> None
     message = _refusal(tmp_path, monkeypatch, project_path=project)
     _log("identifier-valid-next-month-projected-as-current", ("guard:crosswalk-agrees:fec_candidate_id",), message)
     assert "Quality counter guard:crosswalk-agrees:fec_candidate_id for answers/person-crosswalk failed" in message, message
+
+
+@pytest.mark.ddk_integration
+def test_first_release_needs_the_explicit_flag(tmp_path) -> None:
+    with pytest.raises(ValueError, match="first_release=True"):
+        strict_build_seed_release(tmp_path / "catalog", backend=DdkSeedCatalogBackend())
+    release = build_seed_release(tmp_path / "catalog", backend=DdkSeedCatalogBackend())
+    manifest = json.loads((release.data_dir / "seed-manifest.json").read_bytes())
+    assert manifest["priorJudgements"]["firstRelease"] is True
+    assert manifest["priorJudgements"]["path"] == "prior/entity-judgements.first-release.parquet"
+    receipt_path, = (release.data_dir / "evidence/job").glob("job-*/receipt.json")
+    assert "entity-judgements.first-release.parquet" in receipt_path.read_text(encoding="utf-8")
+
+
+def _accepted_judgements_file(release) -> Path:
+    return release.data_dir / "tables/linked/entity-judgements.parquet"
+
+
+@pytest.mark.ddk_integration
+def test_missing_or_substituted_prior_judgements_refuse(tmp_path, monkeypatch) -> None:
+    catalog = tmp_path / "catalog"
+    accepted = build_seed_release(catalog, backend=DdkSeedCatalogBackend())
+    accepted_file = _accepted_judgements_file(accepted)
+    body = accepted_file.read_bytes()
+    try:
+        accepted_file.unlink()
+        with pytest.raises(ValueError, match="judgements are missing") as refused:
+            build_seed_release(catalog, backend=DdkSeedCatalogBackend(), overwrite=True)
+        _log("accepted-judgements-file-deleted", ("prior judgements missing",), str(refused.value))
+
+        # Other judgements, internally consistent but not the bytes the accepted lock pins.
+        original = pq.read_table(io.BytesIO(body))
+        pq.write_table(original.slice(0, original.num_rows - 1), accepted_file)
+        with pytest.raises(ValueError, match="differ from the digest its lock pins") as refused:
+            build_seed_release(catalog, backend=DdkSeedCatalogBackend(), overwrite=True)
+        _log("accepted-judgements-file-substituted", ("prior judgements digest",), str(refused.value))
+    finally:
+        accepted_file.write_bytes(body)
+    assert catalog.resolve(strict=True) == accepted.catalog_dir
+
+
+@pytest.mark.ddk_integration
+def test_privacy_correction_path_and_its_refusals(tmp_path, monkeypatch) -> None:
+    from datetime import UTC, datetime
+
+    from spicyentities._seed_data import _judgement
+    catalog = tmp_path / "catalog"
+    ledger = load_ledger()
+    avery = ledger.id_for("person", "bioguide", "X999991")
+    internal_pair = _judgement("person", ("fjc", "999999991"), ("fjc", "999999992"), "negative", "E4",
+                               created_at=datetime(2026, 11, 16, tzinfo=UTC))
+
+    def with_internal(rows, ledger):
+        rows["linked/entity-judgements"].append(dict(internal_pair))
+
+    _mutate(monkeypatch, with_internal)
+    build_seed_release(catalog, backend=DdkSeedCatalogBackend())
+    monkeypatch.undo()
+
+    def publish_internal(rows, ledger):
+        rows["linked/entity-judgements"].append({**internal_pair, "audience": "publishable"})
+
+    message = _refusal(tmp_path, monkeypatch, publish_internal, catalog=catalog, overwrite=True)
+    _log("prior-judgement-audience-made-public", ("guard:judgement-history-preserved",), message)
+    assert "guard:judgement-history-preserved" in message, message
+    monkeypatch.undo()
+
+    def correct(rows, ledger):
+        with_internal(rows, ledger)
+        for row in rows["linked/people"]:
+            if row["person_id"] == avery:
+                row["audience"] = "internal_evidence_only"
+        for row in rows["linked/entity-judgements"]:
+            if "X999991" in (row["left_source_identifier"], row["right_source_identifier"]):
+                row.update(retracted_at=datetime(2026, 11, 21, tzinfo=UTC), audience="internal_evidence_only")
+
+    _mutate(monkeypatch, correct)
+    corrected = build_seed_release(catalog, backend=DdkSeedCatalogBackend(), overwrite=True)
+    rows = pq.read_table(_accepted_judgements_file(corrected)).to_pylist()
+    avery_row, = (row for row in rows if row["left_source_identifier"] == "X999991")
+    assert (avery_row["audience"], avery_row["retracted_at"] is not None) == ("internal_evidence_only", True)
+
+
+@pytest.mark.ddk_integration
+def test_a_later_cms_rename_releases_green_with_the_same_entity(tmp_path, monkeypatch) -> None:
+    ledger = load_ledger()
+    cms_id = ledger.id_for("organization", "federal_agencies", "centers-for-medicare-medicaid-services")
+    agencies_of = seed_build.seed_agencies
+
+    def renamed(view):
+        agencies = agencies_of(view)
+        cms = next(row for row in agencies if row["short_name"] == "CMS")
+        cms.update(successor_id=9045, succession_event_id="test#event:cms-rename", succession_date="2026-01-01")
+        return [*agencies, {**cms, "id": 9045, "slug": "medicare-and-medicaid-administration",
+                            "name": "Medicare and Medicaid Administration", "short_name": "MMA",
+                            "regulations_gov_code": "MMA", "successor_id": None, "succession_event_id": None,
+                            "succession_date": None}]
+
+    monkeypatch.setattr(seed_build, "seed_agencies", renamed)
+    release = build_seed_release(tmp_path / "catalog", backend=DdkSeedCatalogBackend())
+    identifiers = pq.read_table(release.data_dir / "tables/linked/entity-identifiers.parquet").to_pylist()
+    owners = {row["source_identifier"]: row["org_id"] for row in identifiers if row["entity_kind"] == "organization"}
+    assert owners["medicare-and-medicaid-administration"] == owners["centers-for-medicare-medicaid-services"] == cms_id
+    assert owners["health-care-finance-administration"] == owners["MMA"] == owners["CMS"] == cms_id
+    row, = (row for row in pq.read_table(release.data_dir / "tables/answers/organization-crosswalk.parquet").to_pylist()
+            if row["org_id"] == cms_id)
+    assert (row["agency_id"], row["agency_code"], row["canonical_name"]) == (
+        "medicare-and-medicaid-administration", "MMA", "Medicare and Medicaid Administration")
+
+
+@pytest.mark.ddk_integration
+def test_new_registrant_sharing_an_ein_gets_a_new_id(tmp_path, monkeypatch) -> None:
+    import shutil
+
+    from spicyentities.ledger import LEDGER_PATH, head_path_for, issue
+    ledger_copy = tmp_path / "ids.jsonl"
+    shutil.copy(LEDGER_PATH, ledger_copy)
+    shutil.copy(head_path_for(LEDGER_PATH), head_path_for(ledger_copy))
+    registrant, = issue([("organization", "sec", "9999999977")], ledger_copy)
+    sponsor = load_ledger().id_for("organization", "ein", "999999902")
+    assert registrant != sponsor
+    monkeypatch.setattr(seed_build, "load_ledger", lambda: load_ledger(ledger_copy))
+    payloads = seed_build._seed_source_payloads
+
+    def with_registrant():
+        found = payloads()
+        found["sec"][1].append({
+            "cik": "9999999977", "company_name": "EXAMPLE MEDICAL HOLDINGS", "ticker": None, "sic_code": "8011",
+            "ein": "999999902", "state_of_incorporation": "IL", "business_state": "IL", "country_code": "US",
+        })
+        return found
+
+    def add(rows, ledger):
+        rows["linked/organizations"].append({
+            "org_id": registrant, "canonical_name": "EXAMPLE MEDICAL HOLDINGS", "org_kind": "public_company",
+            "parent_org_id": None, "connected_sponsor_org_id": None, "state": "IL", "country": "US",
+            "status": "active", "audience": "publishable"})
+        rows["linked/entity-labels"].append({
+            "entity_id": registrant, "label_kind": "canonical", "label": "EXAMPLE MEDICAL HOLDINGS",
+            "entity_kind": "organization", "valid_from": None, "valid_through": None})
+        rows["linked/entity-identifiers"].append({
+            "entity_kind": "organization", "source_system": "sec", "source_identifier": "9999999977",
+            "person_id": None, "org_id": registrant, "is_primary": True, "valid_from": None, "valid_through": None})
+
+    monkeypatch.setattr(seed_build, "_seed_source_payloads", with_registrant)
+    release = _build_with(tmp_path, monkeypatch, add)
+    identifiers = pq.read_table(release.data_dir / "tables/linked/entity-identifiers.parquet").to_pylist()
+    assert {row["org_id"] for row in identifiers if (row["source_system"], row["source_identifier"]) == ("ein", "999999902")} == {sponsor}

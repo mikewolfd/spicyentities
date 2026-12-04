@@ -20,6 +20,8 @@ from refspec.registry.uei_cage_identifiers import SAM_ENTITY_3M_PUBLIC_PIN
 from spicyentities import build as seed_build
 from spicyentities._seed_data import _seed_source_payloads
 from spicyentities.agencies import load_agency_view
+from functools import partial
+
 from spicyentities.build import (
     CATALOG_URN,
     DEFAULT_DOCSPEC_LIMITS,
@@ -27,7 +29,7 @@ from spicyentities.build import (
     SEED_OBSERVED_AT,
     SEED_RELEASE_ID,
     SEED_VERSION,
-    build_seed_release,
+    build_seed_release as _build_seed_release,
     read_seed_match_coverage,
     require_complete_match_coverage,
     resolve_docspec_binary,
@@ -36,6 +38,10 @@ from spicyentities.build import (
 from spicyentities.ddk_backend import DdkSeedCatalogBackend
 from spicyentities.ledger import load_ledger
 from spicyentities.paths import CATALOG_PROJECT_PATH, DATAMAP_ROOT, FIXTURES_DIR, REPO_ROOT
+
+# These tests bootstrap judgement history where no accepted release carries one;
+# an accepted release's history is still verified when one exists.
+build_seed_release = partial(_build_seed_release, first_release=True)
 
 _PREVIEW_ENV = os.environ.get("DDK_PREVIEW_SPICYENTITIES_DIR", "").strip()
 PREVIEW_PEER_DIR: Path | None = Path(_PREVIEW_ENV) if _PREVIEW_ENV else None
@@ -474,6 +480,19 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     cms = ledger.id_for("organization", "federal_agencies", "centers-for-medicare-medicaid-services")
     assert (by_org[cms]["agency_id"], by_org[cms]["agency_code"]) == ("centers-for-medicare-medicaid-services", "CMS")
     assert not any(row["canonical_name"] == "Health Care Finance Administration" for row in org_ans["rows"])
+    # Dated answers: before the 2001-06-29 rename the entity answers with HCFA's slug and no CMS code.
+    early = execute_catalog_sql(
+        cat_dir, expected_lock_sha256=release.lock_sha256,
+        bindings={"organizations": release.bindings["linked/organizations"],
+                  "entity_identifiers": release.bindings["linked/entity-identifiers"],
+                  "person_organization_affiliations": release.bindings["linked/person-organization-affiliations"]},
+        sql=(DATAMAP_ROOT / "answers/sql/organization_crosswalk.sql").read_text(encoding="utf-8").replace(
+            "$as_of", "'2001-06-01'") + " ORDER BY org_id",
+        adapter=adapter, scratch=tmp_path / "scratch_org_2001", permitted_roots=permitted, max_rows=50,
+    )
+    assert early["status"] == "succeeded", early
+    hcfa_era, = (row for row in early["rows"] if row["org_id"] == cms)
+    assert (hcfa_era["agency_id"], hcfa_era["agency_code"]) == ("health-care-finance-administration", None)
     labels = pq.read_table(data_dir / "tables/linked/entity-labels.parquet").to_pylist()
     assert {(row["label_kind"], row["label"], row["valid_through"]) for row in labels if row["entity_id"] == cms} == {
         ("canonical", "Centers for Medicare & Medicaid Services", None), ("short", "CMS", None),

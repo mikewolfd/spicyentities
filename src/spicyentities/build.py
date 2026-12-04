@@ -30,7 +30,7 @@ from refspec.spicyentities.definitions import definition_path
 from spicyentities._seed_data import _layer_definitions, _seed_rows_by_dataset, _seed_source_payloads, seed_claims
 from spicyentities._tree import write_tree
 from spicyentities.agencies import load_agency_view, seed_agencies
-from spicyentities.guards import SYSTEM_SOURCES
+from spicyentities.guards import SYSTEM_SOURCES, anchor_recovery_systems
 from spicyentities.ledger import load_ledger
 from spicyentities.paths import CATALOG_PROJECT_PATH, DATAMAP_ROOT, FIXTURES_DIR, REPO_ROOT
 
@@ -235,7 +235,8 @@ def seed_entity_anchors(ledger_path: Path | None = None) -> list[tuple[str, str,
     _, sam = _sam_entity()
     uei, = sam.ueis
     claims = seed_claims(seed_agencies(load_agency_view()), uei.identifier.value, uei.legal_business_name)
-    _, missing = (load_ledger(ledger_path) if ledger_path else load_ledger()).resolve(claims)
+    ledger = load_ledger(ledger_path) if ledger_path else load_ledger()
+    _, missing = ledger.resolve(claims, recovery_systems=anchor_recovery_systems())
     return [(claim.kind, *claim.anchor) for claim in missing]
 
 
@@ -530,6 +531,48 @@ def _select_generation(
 
 
 @dataclass(frozen=True, slots=True)
+class _PriorJudgements:
+    """The accepted release's judgements, verified against that release's own lock; body None bootstraps."""
+
+    body: bytes | None
+    lock_sha256: str | None
+    version: str | None
+
+
+def _accepted_judgements(
+    selector: Path, backend: SeedCatalogBackend, *, replacing: bool, first_release: bool,
+) -> _PriorJudgements:
+    """Read the accepted release's entity-judgements bytes and check them against its pinned digest.
+
+    A missing or changed file refuses; it never stands in as an empty history.
+    """
+    if replacing:
+        accepted = selector.resolve(strict=True)
+        lock_sha = json.loads((accepted / "data/release-summary.json").read_bytes())["lockSha256"]
+        frozen = backend.export_frozen_catalog_release(accepted / "catalog", expected_lock_sha256=lock_sha,
+                                                       audience="local")
+        versions = [version for version in frozen.catalog.get("versions", ())
+                    if version["dataset"] == "linked/entity-judgements"]
+        if len(versions) > 1:
+            raise ValueError("The accepted release pins several entity-judgements versions")
+        if versions:
+            version, = versions
+            pinned = version["reference"]["value"]
+            location = urlsplit(pinned["location"])
+            try:
+                body = Path(unquote(location.path)).read_bytes()
+            except OSError as exc:
+                raise ValueError(f"The accepted release's judgements are missing: {pinned['location']}") from exc
+            if sha256(body).hexdigest() != pinned["sha256"]:
+                raise ValueError("The accepted release's judgements differ from the digest its lock pins")
+            return _PriorJudgements(body, lock_sha, version["id"])
+    if not first_release:
+        raise ValueError("No accepted release carries judgement history; pass first_release=True "
+                         "(--first-release) to bootstrap one")
+    return _PriorJudgements(None, None, None)
+
+
+@dataclass(frozen=True, slots=True)
 class _SeedRecipe:
     id: str
     sql: str
@@ -592,8 +635,13 @@ def build_seed_release(
     docspec: Path | str | None = None,
     project_path: Path | str = CATALOG_PROJECT_PATH,
     overwrite: bool = False,
+    first_release: bool = False,
 ) -> SeedReleaseResult:
     """Build and validate an illustrative release before selecting its generation.
+
+    Judgement history is checked against the accepted release this build
+    replaces. When no accepted release carries judgements, the build refuses
+    unless `first_release` bootstraps the history, which the release records.
 
     The result pins the catalog and data directories to this generation.
     The separate selectors follow the latest successful build. The data
@@ -642,14 +690,13 @@ def build_seed_release(
         _resolve_without_symlinks(generations)
         replacing = _check_replacement(catalog_dir, backing_dir, selector, overwrite=overwrite)
         # The previously accepted release's judgements: the history guard compares against them.
-        prior_judgements = (selector.resolve(strict=True) / "data/tables/linked/entity-judgements.parquet"
-                            if replacing else None)
+        prior = _accepted_judgements(selector, backend, replacing=replacing, first_release=first_release)
         generation = generations / uuid4().hex
         generation.mkdir(parents=True)
         catalog, backing = generation / "catalog", generation / "data"
         try:
             release_id, bindings, row_counts = _materialize_seed(backing, schemas_by_alias, recipes, backend, docspec_bin,
-                                                                 prior_judgements=prior_judgements)
+                                                                 prior=prior)
             result = _finish_seed_release(catalog, backing, proj_file, backend, docspec_bin,
                                           recipes, release_id, bindings, row_counts)
             _write_json(
@@ -715,7 +762,7 @@ def _materialize_seed(
     backend: SeedCatalogBackend,
     docspec_bin: str,
     *,
-    prior_judgements: Path | None = None,
+    prior: _PriorJudgements,
 ) -> tuple[str, dict[str, str], dict[str, int]]:
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -880,10 +927,12 @@ def _materialize_seed(
 
     # Retain the previously accepted judgements (or an empty table on a first release)
     # as the history guard's comparand, beside this release's own data.
-    prior_path = backing_dir / "prior/entity-judgements.parquet"
+    # A bootstrap is named in the input path, so the DocSpec receipt records it too.
+    prior_path = backing_dir / ("prior/entity-judgements.first-release.parquet" if prior.body is None
+                                else "prior/entity-judgements.parquet")
     prior_path.parent.mkdir()
-    if prior_judgements is not None and prior_judgements.is_file():
-        shutil.copyfile(prior_judgements, prior_path)
+    if prior.body is not None:
+        prior_path.write_bytes(prior.body)
     else:
         pq.write_table(schemas_by_alias["linked/entity-judgements"][1].empty_table(), prior_path)
     input_digests[str(prior_path)] = sha256(prior_path.read_bytes()).hexdigest()
@@ -954,7 +1003,9 @@ def _materialize_seed(
             "priorJudgements": {
                 "path": prior_path.relative_to(backing_dir).as_posix(),
                 "sha256": input_digests[str(prior_path)],
-                "acceptedSource": str(prior_judgements) if prior_judgements is not None and prior_judgements.is_file() else None,
+                "firstRelease": prior.body is None,
+                "acceptedLockSha256": prior.lock_sha256,
+                "acceptedVersion": prior.version,
             },
             "rowCounts": dict(sorted(row_counts.items())),
         },
@@ -1203,6 +1254,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--docspec", type=Path, help="Explicit path to the DocSpec runtime binary")
     parser.add_argument("--overwrite", action="store_true", help="Replace a builder-owned release after staging and validation")
+    parser.add_argument("--first-release", action="store_true",
+                        help="Bootstrap judgement history when no accepted release carries one (recorded in the release)")
     args = parser.parse_args(argv)
 
     if args.write_declarations:
@@ -1218,6 +1271,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             data_dir=args.data_dir,
             docspec=args.docspec,
             overwrite=args.overwrite,
+            first_release=args.first_release,
         )
         print(
             json.dumps(

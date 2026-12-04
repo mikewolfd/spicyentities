@@ -102,6 +102,16 @@ def once_per_entity_systems() -> tuple[str, ...]:
                         if stem is not None and definition_multiplicity(stem) == "once_per_entity"))
 
 
+def anchor_recovery_systems() -> tuple[str, ...]:
+    """Identifier systems an entity may recover its issued ID through after its anchor changes.
+
+    Only schemes whose values name one entity each: the once_per_entity schemes,
+    plus the Federal Register agency slug (one agency per slug; it has no RefSpec
+    definition). Never EIN or any `multiple` scheme, whose values can be shared.
+    """
+    return (*once_per_entity_systems(), "federal_agencies")
+
+
 def _in(values: Sequence[str]) -> str:
     return ", ".join("'" + value.replace("'", "''") + "'" for value in values)
 
@@ -125,7 +135,8 @@ def _rule(name: str, description: str, query: str) -> dict[str, Any]:
 _COMPONENTS = f"""
 WITH RECURSIVE
 idx AS (
-  SELECT entity_kind, source_system, source_identifier, COALESCE(person_id, org_id) AS entity_id
+  SELECT entity_kind, source_system, source_identifier, COALESCE(person_id, org_id) AS entity_id,
+    valid_from, valid_through
   FROM entity_identifiers
 ),
 cur AS (SELECT * FROM entity_judgements WHERE retracted_at IS NULL),
@@ -148,7 +159,7 @@ reach(a, b) AS (
 ),
 comp AS (SELECT a AS entity_id, MIN(b) AS rep FROM reach GROUP BY a),
 node AS (
-  SELECT idx.entity_kind, idx.source_system, idx.source_identifier,
+  SELECT idx.entity_kind, idx.source_system, idx.source_identifier, idx.valid_from, idx.valid_through,
     CASE WHEN comp.rep IS NULL OR idx.entity_id < comp.rep THEN idx.entity_id ELSE comp.rep END AS rep
   FROM idx LEFT JOIN comp ON comp.entity_id = idx.entity_id
 )
@@ -219,11 +230,11 @@ WHERE j.judgement = 'negative' AND l.rep = r.rep
     ))
     rules.append(_rule(
         "guard:merge-gives-two-once-per-entity-values",
-        f"No entity, after merges, may hold two values of a once_per_entity scheme ({', '.join(once)}; read from the RefSpec definitions' multiplicity).",
+        f"No entity, after merges, may hold two values current at as_of of a once_per_entity scheme ({', '.join(once)}; read from the RefSpec definitions' multiplicity). An end-dated value (a predecessor's code) does not count.",
         _COMPONENTS + f"""
 SELECT COUNT(*) AS violations FROM (
   SELECT rep, entity_kind, source_system FROM node
-  WHERE source_system IN ({_in(once)})
+  WHERE source_system IN ({_in(once)}) AND {_valid_at("node", _AS_OF)}
   GROUP BY rep, entity_kind, source_system
   HAVING COUNT(DISTINCT source_identifier) > 1
 ) AS clash
@@ -351,11 +362,11 @@ SELECT
     ))
     rules.append(_rule(
         "guard:index-names-current-entities",
-        "Identifiers resolve only to active or inactive entities; superseded entities answer through redirects.",
+        "Identifiers current at as_of resolve only to active or inactive entities; a withdrawn or superseded entity keeps its identifiers end-dated, never deleted.",
         "WITH " + _SPINE.strip() + f"""
 SELECT COUNT(*) AS violations FROM entity_identifiers AS i
 JOIN spine AS s ON s.entity_kind = i.entity_kind AND s.entity_id = COALESCE(i.person_id, i.org_id)
-WHERE s.status NOT IN ({_in(CURRENT_STATUSES)})
+WHERE s.status NOT IN ({_in(CURRENT_STATUSES)}) AND {_valid_at("i", _AS_OF)}
 """,
     ))
 
@@ -453,29 +464,31 @@ WHERE a.successor_agency_id IS NOT NULL
 """,
     ))
     # Judgement history: the previously accepted release's rows survive unchanged.
-    same = " AND ".join(f"(c.{col} IS NOT DISTINCT FROM p.{col})" for col in JUDGEMENT_COLUMNS if col != "retracted_at")
+    same = " AND ".join(f"(c.{col} IS NOT DISTINCT FROM p.{col})" for col in JUDGEMENT_COLUMNS
+                        if col not in {"retracted_at", "audience"})
     rules.append(_rule(
         "guard:judgement-history-preserved",
-        "Every judgement of the previously accepted release reappears unchanged; only a first retracted_at may be added. New rows append.",
+        "Every judgement of the previously accepted release reappears unchanged except for two moves: a first retracted_at, and audience from publishable to internal_evidence_only. New rows append.",
         f"""
 SELECT COUNT(*) AS violations FROM prior_entity_judgements AS p
 LEFT JOIN entity_judgements AS c ON c.judgement_id = p.judgement_id
 WHERE c.judgement_id IS NULL OR NOT ({same})
    OR NOT (p.retracted_at IS NULL OR (c.retracted_at IS NOT DISTINCT FROM p.retracted_at))
+   OR NOT (c.audience = p.audience OR (p.audience = 'publishable' AND c.audience = 'internal_evidence_only'))
 """,
     ))
 
     # Publication: a judgement is never more public than the entities it names.
     rules.append(_rule(
         "guard:judgement-audience-within-participants",
-        "A publishable judgement names only publishable entities; private participants keep it internal.",
+        "A current (unretracted) publishable judgement names only publishable entities; private participants keep it internal.",
         "WITH " + _SPINE.strip() + """,
 side AS (
   SELECT judgement_id, entity_kind, left_source_system AS source_system, left_source_identifier AS source_identifier
-  FROM entity_judgements WHERE audience = 'publishable'
+  FROM entity_judgements WHERE audience = 'publishable' AND retracted_at IS NULL
   UNION ALL
   SELECT judgement_id, entity_kind, right_source_system, right_source_identifier
-  FROM entity_judgements WHERE audience = 'publishable'
+  FROM entity_judgements WHERE audience = 'publishable' AND retracted_at IS NULL
 ),
 aud AS (
   SELECT entity_id, audience FROM (
@@ -496,13 +509,21 @@ WHERE aud.audience IS NULL OR aud.audience <> 'publishable'
     ) + " ELSE m.source_system END"
     rules.append(_rule(
         "guard:match-agrees-with-index",
-        "Every entity-matches row whose source key is an indexed identifier targets the entity the index resolves it to (after one redirect hop).",
-        f"""
+        "Every entity-matches row names an identifier current at as_of in the index and targets the current entity the index resolves it to (after one redirect hop). A match whose key is absent or retired, or whose entity no longer answers, refuses.",
+        "WITH " + _SPINE.strip() + f""",
+idx AS (
+  SELECT i.entity_kind, i.source_system, i.source_identifier,
+    COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id
+  FROM entity_identifiers AS i
+  LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)
+  WHERE {_valid_at("i", _AS_OF)}
+)
 SELECT COUNT(*) AS violations FROM entity_matches AS m
-JOIN entity_identifiers AS i ON i.entity_kind = m.entity_kind AND i.source_system = {match_system}
-  AND i.source_identifier = m.source_key
-LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)
-WHERE m.entity_id <> COALESCE(r.current_id, COALESCE(i.person_id, i.org_id))
+LEFT JOIN idx ON idx.entity_kind = m.entity_kind AND idx.source_system = {match_system}
+  AND idx.source_identifier = m.source_key
+LEFT JOIN spine AS s ON s.entity_kind = idx.entity_kind AND s.entity_id = idx.entity_id
+WHERE idx.entity_id IS NULL OR m.entity_id <> idx.entity_id
+   OR s.status IS NULL OR s.status NOT IN ({_in(CURRENT_STATUSES)})
 """,
     ))
 

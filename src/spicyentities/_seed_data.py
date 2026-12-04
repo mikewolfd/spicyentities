@@ -19,6 +19,7 @@ from spicyentities.guards import (
     SYSTEM_DEFINITIONS,
     RESOLUTION_STATUSES,
     SYSTEM_SOURCES,
+    anchor_recovery_systems,
     crosswalk_agreement_rules,
     entity_resolution_guards,
 )
@@ -1207,7 +1208,7 @@ def _agency_spec(row: Mapping[str, Any], by_fr: Mapping[int, Mapping[str, Any]],
                  if member["id"] in predecessors else None)
         spec["identifiers"].append(("federal_agencies", member["slug"], member is row, began, ended))
         if member["regulations_gov_code"]:
-            spec["identifiers"].append(("regulations_gov_agency", member["regulations_gov_code"], False, None, ended))
+            spec["identifiers"].append(("regulations_gov_agency", member["regulations_gov_code"], False, began, ended))
         if member is not row:
             spec["labels"].append(("former", member["name"], began, ended))
             if member["short_name"]:
@@ -1322,7 +1323,7 @@ def _seed_rows_by_dataset(
 ) -> dict[str, list[dict[str, Any]]]:
     agency_rows = _agency_rows(agencies, sha_by_system["federal_agencies"])
     specs = _entity_specs(agencies, sam_row["uei"], sam_row["legal_business_name"])
-    ids, missing = ledger.resolve(_claims(specs))
+    ids, missing = ledger.resolve(_claims(specs), recovery_systems=anchor_recovery_systems())
     if missing:
         raise KeyError(f"No entity ID issued for {[claim.anchor for claim in missing]}; "
                        "run `python -m spicyentities.ledger issue-seed`")

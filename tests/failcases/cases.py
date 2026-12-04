@@ -190,30 +190,44 @@ def match_disagrees(rows: Rows, ledger: Ledger) -> None:
     _row(rows, "linked/entity-matches", match_id="m-bio-X999991")["entity_id"] = ledger.id_for("person", "fjc", "999999992")
 
 
+RETIRED_ON = datetime(2026, 11, 1).date()
+
+
+def _end_date(rows: Rows, column: str, entity_id: str) -> None:
+    """Retirement end-dates an entity's identifiers; it never deletes them."""
+    for row in rows["linked/entity-identifiers"]:
+        if row[column] == entity_id:
+            row["valid_through"] = RETIRED_ON
+
+
 def retire_epa_as_split(rows: Rows, ledger: Ledger, successors: tuple[str, ...]) -> str:
-    """EPA split into the given agencies (by slug): status, split events, identifiers withdrawn from the index."""
+    """EPA split into the given agencies (by slug): status, split events, identifiers end-dated."""
     epa = ledger.id_for("organization", "federal_agencies", "environmental-protection-agency")
     _row(rows, "linked/organizations", org_id=epa)["status"] = "split"
-    rows["linked/entity-identifiers"][:] = [row for row in rows["linked/entity-identifiers"] if row["org_id"] != epa]
+    _end_date(rows, "org_id", epa)
     for slug in successors:
         successor = ledger.id_for("organization", "federal_agencies", slug)
         rows["linked/entity-lifecycle-events"].append({
-            "event_id": f"{epa}/split/2026-11-01/{successor}", "entity_id": epa, "entity_kind": "organization",
-            "event_kind": "split", "effective_on": datetime(2026, 11, 1).date(), "related_entity_id": successor,
+            "event_id": f"{epa}/split/{RETIRED_ON}/{successor}", "entity_id": epa, "entity_kind": "organization",
+            "event_kind": "split", "effective_on": RETIRED_ON, "related_entity_id": successor,
             "evidence": "failcase: constructed split",
         })
     return epa
 
 
-def withdraw_quinn(rows: Rows, ledger: Ledger, *, with_event: bool = True, keep_identifiers: bool = False) -> str:
+def withdraw_quinn(rows: Rows, ledger: Ledger, *, with_event: bool = True, retire_identifiers: bool = True,
+                   retire_matches: bool = True) -> str:
+    """Quinn withdrawn: status, identifiers end-dated (kept indexed), matches to Quinn removed, an event."""
     quinn = ledger.id_for("person", "fjc", "999999992")
     _row(rows, "linked/people", person_id=quinn)["status"] = "withdrawn"
-    if not keep_identifiers:
-        rows["linked/entity-identifiers"][:] = [row for row in rows["linked/entity-identifiers"] if row["person_id"] != quinn]
+    if retire_identifiers:
+        _end_date(rows, "person_id", quinn)
+    if retire_matches:
+        rows["linked/entity-matches"][:] = [row for row in rows["linked/entity-matches"] if row["entity_id"] != quinn]
     if with_event:
         rows["linked/entity-lifecycle-events"].append({
-            "event_id": f"{quinn}/withdrawn/2026-11-01", "entity_id": quinn, "entity_kind": "person",
-            "event_kind": "withdrawn", "effective_on": datetime(2026, 11, 1).date(), "related_entity_id": None,
+            "event_id": f"{quinn}/withdrawn/{RETIRED_ON}", "entity_id": quinn, "entity_kind": "person",
+            "event_kind": "withdrawn", "effective_on": RETIRED_ON, "related_entity_id": None,
             "evidence": "failcase: issued in error",
         })
     return quinn
@@ -226,4 +240,25 @@ def one_successor(rows: Rows, ledger: Ledger) -> None:
 
 @case("withdrawn-entity-still-indexed-without-its-event", "guard:retired-status-has-event", "guard:index-names-current-entities")
 def withdrawn_indexed(rows: Rows, ledger: Ledger) -> None:
-    withdraw_quinn(rows, ledger, with_event=False, keep_identifiers=True)
+    withdraw_quinn(rows, ledger, with_event=False, retire_identifiers=False)
+
+
+@case("match-names-a-withdrawn-entity", "guard:match-agrees-with-index")
+def match_to_withdrawn(rows: Rows, ledger: Ledger) -> None:
+    # The identifier is end-dated with the withdrawal, but the match to Quinn stays behind.
+    withdraw_quinn(rows, ledger, retire_matches=False)
+
+
+@case("match-key-absent-from-the-index", "guard:match-agrees-with-index")
+def unindexed_match(rows: Rows, ledger: Ledger) -> None:
+    rows["linked/entity-matches"].append({
+        "match_id": "m-npi-1999999935", "entity_id": ledger.id_for("person", "nppes", "1999999919"),
+        "entity_kind": "person", "source_system": "nppes", "source_key": "1999999935",
+        "match_method": "exact_authority_key", "confidence": 1.0, "override_id": None,
+    })
+
+
+@case("publishable-judgement-naming-a-person-made-private", "guard:judgement-audience-within-participants")
+def made_private(rows: Rows, ledger: Ledger) -> None:
+    # A privacy correction on the person without retracting the public judgement naming them.
+    _row(rows, "linked/people", person_id=ledger.id_for("person", "bioguide", "X999991"))["audience"] = "internal_evidence_only"

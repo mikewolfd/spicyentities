@@ -12,8 +12,14 @@ import pytest
 from spicyentities._seed_data import seed_claims
 from spicyentities.agencies import load_agency_view, seed_agencies
 from spicyentities.build import seed_entity_anchors
-from spicyentities.guards import NON_MERGE_KEY_SYSTEMS, SYSTEM_DEFINITIONS, definition_multiplicity, once_per_entity_systems
-from spicyentities.ledger import ID_PATTERN, LEDGER_PATH, head_path_for, issue, load_ledger
+from spicyentities.guards import (
+    NON_MERGE_KEY_SYSTEMS,
+    SYSTEM_DEFINITIONS,
+    anchor_recovery_systems,
+    definition_multiplicity,
+    once_per_entity_systems,
+)
+from spicyentities.ledger import ID_PATTERN, LEDGER_PATH, EntityClaim, head_path_for, issue, load_ledger
 
 
 def _copy_ledger(tmp_path: Path) -> Path:
@@ -80,7 +86,7 @@ def test_a_later_rename_keeps_the_issued_entity_id(tmp_path: Path) -> None:
                "name": "Medicare and Medicaid Administration", "short_name": "MMA", "regulations_gov_code": "MMA"}
     cms.update(successor_id=9045, succession_event_id="test#event:cms-rename", succession_date="2030-01-01")
     claims = _seed_claims([*agencies, renamed])
-    resolved, missing = ledger.resolve(claims)
+    resolved, missing = ledger.resolve(claims, recovery_systems=anchor_recovery_systems())
     assert missing == []
     assert resolved[("federal_agencies", "medicare-and-medicaid-administration")] == cms_id
     assert ("federal_agencies", "centers-for-medicare-medicaid-services") not in resolved
@@ -102,3 +108,31 @@ def test_once_per_entity_systems_follow_the_refspec_multiplicity() -> None:
     assert NON_MERGE_KEY_SYSTEMS == ("ein",)
     assert "never a merge key" in json.dumps(json.loads(
         (Path(__file__).parents[1] / "datamap/definitions/ein.json").read_bytes()))
+
+
+def test_a_shared_ein_never_recovers_another_entitys_id() -> None:
+    """A new SEC registrant carrying the sponsor's EIN, with the sponsor absent: it needs a new ID."""
+    claim = EntityClaim("organization", ("sec", "9999999977"), (("sec", "9999999977"), ("ein", "999999902")))
+    resolved, missing = load_ledger().resolve([claim], recovery_systems=anchor_recovery_systems())
+    assert (resolved, missing) == ({}, [claim])
+    assert "ein" not in anchor_recovery_systems() and "fec_candidate" not in anchor_recovery_systems()
+
+
+def test_interrupted_issuance_recovers_one_line_and_refuses_two(tmp_path: Path, caplog) -> None:
+    path = _copy_ledger(tmp_path)
+    head = head_path_for(path)
+    pinned = head.read_bytes()
+    issue([("person", "bioguide", "X999993")], path)
+    head.write_bytes(pinned)  # crash window: the line is synced, the pin was not replaced
+    with caplog.at_level("WARNING"):
+        assert load_ledger(path).id_for("person", "bioguide", "X999993")
+    assert "repaired head pin from line 21 to 22" in caplog.text
+    assert json.loads(head.read_bytes())["seq"] == 22
+    head.write_bytes(pinned)
+    issue([("person", "bioguide", "X999994")], path)  # issuance repairs, then appends
+    assert json.loads(head.read_bytes())["seq"] == 23
+    head.write_bytes(pinned)  # now stale by two
+    with pytest.raises(ValueError, match="pinned head is line 21"):
+        load_ledger(path)
+    with pytest.raises(ValueError, match="pinned head is line 21"):
+        issue([("person", "bioguide", "X999995")], path)

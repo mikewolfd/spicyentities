@@ -70,7 +70,7 @@ def test_shortened_ledger_is_refused_against_its_pinned_head(tmp_path: Path) -> 
     path = _copy_ledger(tmp_path)
     lines = path.read_bytes().splitlines(keepends=True)
     path.write_bytes(b"".join(lines[:-1]))
-    with pytest.raises(ValueError, match="pinned head is line 21"):
+    with pytest.raises(ValueError, match=f"pinned head is line {len(lines)} "):
         load_ledger(path)
     with pytest.raises(ValueError, match="pinned head"):
         issue([("person", "bioguide", "X999993")], path)
@@ -128,17 +128,18 @@ def test_interrupted_issuance_recovers_one_line_and_refuses_two(tmp_path: Path, 
     path = _copy_ledger(tmp_path)
     head = head_path_for(path)
     pinned = head.read_bytes()
+    n = json.loads(pinned)["seq"]
     issue([("person", "bioguide", "X999993")], path)
     head.write_bytes(pinned)  # crash window: the line is synced, the pin was not replaced
     with caplog.at_level("WARNING"):
         assert load_ledger(path).id_for("person", "bioguide", "X999993")
-    assert "repaired head pin from line 21 to 22" in caplog.text
-    assert json.loads(head.read_bytes())["seq"] == 22
+    assert f"repaired head pin from line {n} to {n + 1}" in caplog.text
+    assert json.loads(head.read_bytes())["seq"] == n + 1
     head.write_bytes(pinned)
     issue([("person", "bioguide", "X999994")], path)  # issuance repairs, then appends
-    assert json.loads(head.read_bytes())["seq"] == 23
+    assert json.loads(head.read_bytes())["seq"] == n + 2
     head.write_bytes(pinned)  # now stale by two
-    with pytest.raises(ValueError, match="pinned head is line 21"):
+    with pytest.raises(ValueError, match=f"pinned head is line {n} "):
         load_ledger(path)
-    with pytest.raises(ValueError, match="pinned head is line 21"):
+    with pytest.raises(ValueError, match=f"pinned head is line {n} "):
         issue([("person", "bioguide", "X999995")], path)

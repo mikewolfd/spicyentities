@@ -1,0 +1,204 @@
+{
+  "root": "../artifacts/spicyentities-phase2-20261204/acquisitions",
+  "ticket": "ss-kssi",
+  "files": [
+    {
+      "name": "p1-receipts",
+      "bundle": "P1",
+      "path": "P1/RECEIPTS.json",
+      "bytes": 2455,
+      "sha256": "0918861d38f18cd7c519a00f433c2865ed289837ed7defca397f80be6befaeb2",
+      "sourceUrl": "https://raw.githubusercontent.com/unitedstates/congress-legislators/feb08e19f01fbdb257645874b700e6f5ed24ccec/",
+      "fetchedAt": "2026-12-04T19:29:43Z"
+    },
+    {
+      "name": "p1-people",
+      "bundle": "P1",
+      "path": "P1/bundle/people.parquet",
+      "bytes": 387489,
+      "sha256": "a6a1a1c9144a9b4e20d47f473e3c070ef3a4ae427990218a64e8c6bc2592c5f7",
+      "sourceUrl": "https://raw.githubusercontent.com/unitedstates/congress-legislators/feb08e19f01fbdb257645874b700e6f5ed24ccec/",
+      "fetchedAt": "2026-12-04T19:29:43Z"
+    },
+    {
+      "name": "p1-identifiers",
+      "bundle": "P1",
+      "path": "P1/bundle/entity_identifiers.parquet",
+      "bytes": 953703,
+      "sha256": "aed18134f65e6360ba44231cf13c00f54fc657935fe26095ea89a5e14cab60a4",
+      "sourceUrl": "https://raw.githubusercontent.com/unitedstates/congress-legislators/feb08e19f01fbdb257645874b700e6f5ed24ccec/",
+      "fetchedAt": "2026-12-04T19:29:43Z"
+    },
+    {
+      "name": "p1-judgements",
+      "bundle": "P1",
+      "path": "P1/bundle/crosswalk_judgements.parquet",
+      "bytes": 1949177,
+      "sha256": "37f725314c19acbbc01f8e8daa3822a3cdac613f456bcdc70c3d5b2191c818d5",
+      "sourceUrl": "https://raw.githubusercontent.com/unitedstates/congress-legislators/feb08e19f01fbdb257645874b700e6f5ed24ccec/",
+      "fetchedAt": "2026-12-04T19:29:43Z"
+    },
+    {
+      "name": "p1-judgements-held",
+      "bundle": "P1",
+      "path": "P1/bundle/crosswalk_judgements_held.parquet",
+      "bytes": 8906,
+      "sha256": "d7cf62f95d38a8b72f315b09bfbcc0173130e0f7e38e91e59829477330bc388d",
+      "sourceUrl": "https://raw.githubusercontent.com/unitedstates/congress-legislators/feb08e19f01fbdb257645874b700e6f5ed24ccec/",
+      "fetchedAt": "2026-12-04T19:29:43Z"
+    },
+    {
+      "name": "p2-receipts",
+      "bundle": "P2",
+      "path": "P2/RECEIPTS.json",
+      "bytes": 2828,
+      "sha256": "4d44c1d1f0341c4ac96b6cb380cb56958dac61b1b2472b3fb1ec2cbd11bfbaf5",
+      "sourceUrl": "https://voteview.com/static/data/out/members/HSall_members.csv",
+      "fetchedAt": "2026-12-04T19:29:44Z"
+    },
+    {
+      "name": "p2-identifiers",
+      "bundle": "P2",
+      "path": "P2/out/entity_identifiers_candidates.parquet",
+      "bytes": 3352403,
+      "sha256": "c56e0f8bce282c4b3a66b6ce95939459c322736f515b51da78900c5c278a1b9c",
+      "sourceUrl": "https://voteview.com/static/data/out/members/HSall_members.csv",
+      "fetchedAt": "2026-12-04T19:29:44Z"
+    },
+    {
+      "name": "p2-judgements",
+      "bundle": "P2",
+      "path": "P2/out/judgement_candidates.parquet",
+      "bytes": 3952989,
+      "sha256": "b5f7840db46028a0546e36f4928d7145a6b27cf99da777b563c9c9ca73addb8f",
+      "sourceUrl": "https://voteview.com/static/data/out/members/HSall_members.csv",
+      "fetchedAt": "2026-12-04T19:29:44Z"
+    },
+    {
+      "name": "p3-receipts",
+      "bundle": "P3",
+      "path": "P3/RECEIPTS.json",
+      "bytes": 34830,
+      "sha256": "c99246a1fad519c8eabe3a0e292e8a66a50e7f9d3faae0f94177aaf99a9c7588",
+      "sourceUrl": "https://query.wikidata.org/sparql",
+      "fetchedAt": "2026-12-04T19:35:44Z"
+    },
+    {
+      "name": "p3-identifiers",
+      "bundle": "P3",
+      "path": "P3/bundle/entity_identifiers.parquet",
+      "bytes": 1900086,
+      "sha256": "50a675a5f6147866325485b38cc7e5e31cb1c505750a847fc036519483971105",
+      "sourceUrl": "https://query.wikidata.org/sparql",
+      "fetchedAt": "2026-12-04T19:35:44Z"
+    },
+    {
+      "name": "p3-identifiers-held",
+      "bundle": "P3",
+      "path": "P3/bundle/entity_identifiers_held.parquet",
+      "bytes": 8021,
+      "sha256": "2c665ba3693c477e724fb1c7c7399df5c17f8c9f3b5fb933b163854aca5f7865",
+      "sourceUrl": "https://query.wikidata.org/sparql",
+      "fetchedAt": "2026-12-04T19:35:44Z"
+    },
+    {
+      "name": "p3-judgements",
+      "bundle": "P3",
+      "path": "P3/bundle/crosswalk_judgements.parquet",
+      "bytes": 2885082,
+      "sha256": "c02cf78eb7e66eaffbb7d8f298cac9a86eb3d54608b93a55ece7ca39c6939c00",
+      "sourceUrl": "https://query.wikidata.org/sparql",
+      "fetchedAt": "2026-12-04T19:35:44Z"
+    },
+    {
+      "name": "p3-judgements-held",
+      "bundle": "P3",
+      "path": "P3/bundle/crosswalk_judgements_held.parquet",
+      "bytes": 9946,
+      "sha256": "84bfe8fd8b46a277bef247e729e56f2c81e0f2672b75c3d290983dd932ee9c35",
+      "sourceUrl": "https://query.wikidata.org/sparql",
+      "fetchedAt": "2026-12-04T19:35:44Z"
+    },
+    {
+      "name": "p5-receipts",
+      "bundle": "P5",
+      "path": "P5/receipts.jsonl",
+      "bytes": 36671,
+      "sha256": "be816772ff4c03fde4c0f5cf82087f89107b04b785f49b0355afc36eb29afb07",
+      "sourceUrl": "https://nces.ed.gov/ipeds/datacenter/data/",
+      "fetchedAt": "2026-12-04T19:30:12Z"
+    },
+    {
+      "name": "p5-institutions",
+      "bundle": "P5",
+      "path": "P5/tables/institutions.parquet",
+      "bytes": 1691300,
+      "sha256": "9bdcf9d4a5ce43d4ab582edcd8f0022112fdf8926df77453f25fd42181b62143",
+      "sourceUrl": "https://nces.ed.gov/ipeds/datacenter/data/",
+      "fetchedAt": "2026-12-04T19:30:12Z"
+    },
+    {
+      "name": "p5-identifiers",
+      "bundle": "P5",
+      "path": "P5/tables/identifiers.parquet",
+      "bytes": 1758285,
+      "sha256": "46488ad16cfd604f651e13a758b7949b87870941d85eb8c57ecc3375dde6a878",
+      "sourceUrl": "https://nces.ed.gov/ipeds/datacenter/data/",
+      "fetchedAt": "2026-12-04T19:30:12Z"
+    },
+    {
+      "name": "p5-aliases",
+      "bundle": "P5",
+      "path": "P5/tables/aliases.parquet",
+      "bytes": 2262055,
+      "sha256": "a62e03b763041ba3e2ceeb66d7d18fd3184d7e43fbc32b73be74412e7ac22a40",
+      "sourceUrl": "https://nces.ed.gov/ipeds/datacenter/data/",
+      "fetchedAt": "2026-12-04T19:30:12Z"
+    },
+    {
+      "name": "p5-edges",
+      "bundle": "P5",
+      "path": "P5/tables/edges.parquet",
+      "bytes": 645815,
+      "sha256": "712b3333022dfed8978069458bac03b9a97a690c4be96c09693f8f01a2b11284",
+      "sourceUrl": "https://nces.ed.gov/ipeds/datacenter/data/",
+      "fetchedAt": "2026-12-04T19:30:12Z"
+    },
+    {
+      "name": "p5-lifecycle",
+      "bundle": "P5",
+      "path": "P5/tables/lifecycle.parquet",
+      "bytes": 309650,
+      "sha256": "ab8769f10d631101a04d8d80f6bc72f309b0a6f103494bd78e43f71a01829868",
+      "sourceUrl": "https://nces.ed.gov/ipeds/datacenter/data/",
+      "fetchedAt": "2026-12-04T19:30:12Z"
+    },
+    {
+      "name": "p5-judgements",
+      "bundle": "P5",
+      "path": "P5/tables/crosswalk_judgements.parquet",
+      "bytes": 1754553,
+      "sha256": "71218a9ca5abc00de0862fd84722346ce1f80c478a43550fd6cb0478879c70d4",
+      "sourceUrl": "https://nces.ed.gov/ipeds/datacenter/data/",
+      "fetchedAt": "2026-12-04T19:30:12Z"
+    },
+    {
+      "name": "p5-transitive",
+      "bundle": "P5",
+      "path": "P5/tables/transitive_ror_ipeds_via_wikidata.parquet",
+      "bytes": 115983,
+      "sha256": "6b156e44c484dafc8c73add339e666c55d261b9a51eb641e7ad44ebd52b0ba1f",
+      "sourceUrl": "https://nces.ed.gov/ipeds/datacenter/data/",
+      "fetchedAt": "2026-12-04T19:30:12Z"
+    },
+    {
+      "name": "p5-reuse",
+      "bundle": "P5",
+      "path": "P5/tables/ipeds_unitid_reuse_candidates.parquet",
+      "bytes": 157214,
+      "sha256": "f0dd3c380b9453d3eb576a8a4dc09b4d3ae4194b2cae3393f27cf2930b7fc5df",
+      "sourceUrl": "https://nces.ed.gov/ipeds/datacenter/data/",
+      "fetchedAt": "2026-12-04T19:30:12Z"
+    }
+  ]
+}

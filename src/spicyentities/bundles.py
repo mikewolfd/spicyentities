@@ -1,0 +1,136 @@
+"""Digest-pinned Phase 2 acquisition bundles: the inputs the landing reads.
+
+`bundles/phase2.pin.json` names each consumed bundle file (a normalized
+parquet table or a bundle's receipts file) by path, byte size and SHA-256,
+with the upstream URL and capture time its receipts record. The bundles live
+outside the repository, under the acquisition folder the pin names
+(relative to the repository root; `SPICYENTITIES_BUNDLES_ROOT` overrides it).
+Reading a file checks its bytes against the pin: a missing or changed file
+refuses, as the RefSpec registry pins do. Replace a bundle file only together
+with its pin (`python -m spicyentities.bundles pin`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from functools import cache
+from hashlib import sha256
+from pathlib import Path
+from typing import Any
+
+from spicyentities.paths import REPO_ROOT
+
+PIN_PATH = REPO_ROOT / "bundles/phase2.pin.json"
+DEFAULT_ROOT = "../artifacts/spicyentities-phase2-20261204/acquisitions"
+
+# name -> (bundle, path under the root, upstream URL, earliest capture its receipts record)
+_P1_URL = "https://raw.githubusercontent.com/unitedstates/congress-legislators/feb08e19f01fbdb257645874b700e6f5ed24ccec/"
+_P2_URL = "https://voteview.com/static/data/out/members/HSall_members.csv"
+_P3_URL = "https://query.wikidata.org/sparql"
+_P5_URL = "https://nces.ed.gov/ipeds/datacenter/data/"
+BUNDLE_FILES: Mapping[str, tuple[str, str, str, str]] = {
+    "p1-receipts": ("P1", "P1/RECEIPTS.json", _P1_URL, "2026-12-04T19:29:43Z"),
+    "p1-people": ("P1", "P1/bundle/people.parquet", _P1_URL, "2026-12-04T19:29:43Z"),
+    "p1-identifiers": ("P1", "P1/bundle/entity_identifiers.parquet", _P1_URL, "2026-12-04T19:29:43Z"),
+    "p1-judgements": ("P1", "P1/bundle/crosswalk_judgements.parquet", _P1_URL, "2026-12-04T19:29:43Z"),
+    "p1-judgements-held": ("P1", "P1/bundle/crosswalk_judgements_held.parquet", _P1_URL, "2026-12-04T19:29:43Z"),
+    "p2-receipts": ("P2", "P2/RECEIPTS.json", _P2_URL, "2026-12-04T19:29:44Z"),
+    "p2-identifiers": ("P2", "P2/out/entity_identifiers_candidates.parquet", _P2_URL, "2026-12-04T19:29:44Z"),
+    "p2-judgements": ("P2", "P2/out/judgement_candidates.parquet", _P2_URL, "2026-12-04T19:29:44Z"),
+    "p3-receipts": ("P3", "P3/RECEIPTS.json", _P3_URL, "2026-12-04T19:35:44Z"),
+    "p3-identifiers": ("P3", "P3/bundle/entity_identifiers.parquet", _P3_URL, "2026-12-04T19:35:44Z"),
+    "p3-identifiers-held": ("P3", "P3/bundle/entity_identifiers_held.parquet", _P3_URL, "2026-12-04T19:35:44Z"),
+    "p3-judgements": ("P3", "P3/bundle/crosswalk_judgements.parquet", _P3_URL, "2026-12-04T19:35:44Z"),
+    "p3-judgements-held": ("P3", "P3/bundle/crosswalk_judgements_held.parquet", _P3_URL, "2026-12-04T19:35:44Z"),
+    "p5-receipts": ("P5", "P5/receipts.jsonl", _P5_URL, "2026-12-04T19:30:12Z"),
+    "p5-institutions": ("P5", "P5/tables/institutions.parquet", _P5_URL, "2026-12-04T19:30:12Z"),
+    "p5-identifiers": ("P5", "P5/tables/identifiers.parquet", _P5_URL, "2026-12-04T19:30:12Z"),
+    "p5-aliases": ("P5", "P5/tables/aliases.parquet", _P5_URL, "2026-12-04T19:30:12Z"),
+    "p5-edges": ("P5", "P5/tables/edges.parquet", _P5_URL, "2026-12-04T19:30:12Z"),
+    "p5-lifecycle": ("P5", "P5/tables/lifecycle.parquet", _P5_URL, "2026-12-04T19:30:12Z"),
+    "p5-judgements": ("P5", "P5/tables/crosswalk_judgements.parquet", _P5_URL, "2026-12-04T19:30:12Z"),
+    "p5-transitive": ("P5", "P5/tables/transitive_ror_ipeds_via_wikidata.parquet", _P5_URL, "2026-12-04T19:30:12Z"),
+    "p5-reuse": ("P5", "P5/tables/ipeds_unitid_reuse_candidates.parquet", _P5_URL, "2026-12-04T19:30:12Z"),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class BundleFile:
+    """One pinned bundle file and the receipt facts the release carries for it."""
+
+    name: str
+    bundle: str
+    path: Path
+    sha256: str
+    byte_size: int
+    source_url: str
+    fetched_at: str
+
+    def read_bytes(self) -> bytes:
+        try:
+            body = self.path.read_bytes()
+        except OSError as exc:
+            raise ValueError(f"Pinned bundle file {self.name} is missing: {self.path}") from exc
+        if len(body) != self.byte_size or sha256(body).hexdigest() != self.sha256:
+            raise ValueError(f"Bundle file {self.name} differs from its pin: {self.path}")
+        return body
+
+
+def _root(pin: Mapping[str, Any]) -> Path:
+    return Path(os.environ.get("SPICYENTITIES_BUNDLES_ROOT") or (REPO_ROOT / pin["root"])).resolve()
+
+
+def load_pins(path: Path = PIN_PATH) -> dict[str, BundleFile]:
+    """The pinned bundle files by name (no bytes read yet)."""
+    pin = json.loads(path.read_bytes())
+    root = _root(pin)
+    return {entry["name"]: BundleFile(entry["name"], entry["bundle"], root / entry["path"], entry["sha256"],
+                                      entry["bytes"], entry["sourceUrl"], entry["fetchedAt"])
+            for entry in pin["files"]}
+
+
+@cache
+def bundle_bytes(name: str) -> bytes:
+    """A pinned bundle file's verified bytes, read once per process."""
+    return load_pins()[name].read_bytes()
+
+
+def bundle_rows(name: str, columns: Sequence[str] | None = None) -> list[dict[str, Any]]:
+    """A pinned parquet table's rows, read from its verified bytes."""
+    import pyarrow.parquet as pq
+
+    return pq.read_table(io.BytesIO(bundle_bytes(name)), columns=list(columns) if columns else None).to_pylist()
+
+
+def write_pin(root: str = DEFAULT_ROOT, path: Path = PIN_PATH) -> Path:
+    """Pin every bundle file in BUNDLE_FILES at its current bytes."""
+    base = (REPO_ROOT / root).resolve()
+    files = []
+    for name, (bundle, rel, url, fetched_at) in BUNDLE_FILES.items():
+        body = (base / rel).read_bytes()
+        files.append({"name": name, "bundle": bundle, "path": rel, "bytes": len(body),
+                      "sha256": sha256(body).hexdigest(), "sourceUrl": url, "fetchedAt": fetched_at})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"root": root, "ticket": "ss-kssi", "files": files}, indent=2) + "\n")
+    return path
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["pin", "verify"])
+    args = parser.parse_args(argv)
+    if args.command == "pin":
+        print(write_pin())
+    for name, pinned in load_pins().items():
+        pinned.read_bytes()
+        print(f"{name}: {pinned.sha256[:16]} {pinned.byte_size}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

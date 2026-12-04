@@ -1,0 +1,884 @@
+"""Land the Phase 2 acquisition bundles (ss-kssi) as catalog entities, identifiers and judgements.
+
+The owner-approved ADJUDICATION sheet (2026-12-04) rules every choice here:
+systems and multiplicity (A), evidence grades (B: E4 maintained community
+crosswalks, E3 Wikidata, E2 a publisher mapping its own IDs), holds (C: nothing
+flagged lands as a guess) and modeling (D). The bundles are read through their
+digest pins (`bundles.py`); nothing here fetches.
+
+Admission is one rule applied to every source: an identifier lands on an entity
+only if no other entity owns the value and, for a once_per_entity system, the
+entity holds no other current value; a judgement lands only when both its sides
+landed on one entity. Everything a bundle asserted that fails the rule, and
+every bundle's own hold, goes to `linked/review-queue` with its reason, except
+the assertions the sheet already rejected or that name nothing in the spine,
+which the coverage report counts.
+
+The landing is a pure function of the pinned bytes: entity specs in the seed's
+shape (`_seed_data._entity_specs`), judgement specs, L1 claims and queue rows.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
+from functools import cache
+from hashlib import sha256
+from typing import Any
+from urllib.parse import unquote
+
+from refspec.spicyentities.definitions import definition_path
+
+from spicyentities.bundles import bundle_rows, load_pins
+from spicyentities.guards import SYSTEM_DEFINITIONS, definition_multiplicity
+
+# REF-035 tiers per source (ADJUDICATION B); a lower tier is the stronger claim.
+GRADE_P1 = "E4"  # congress-legislators: maintained community crosswalk
+GRADE_P2 = "E4"  # Voteview and DIME: maintained crosswalks
+GRADE_WIKIDATA = "E3"
+GRADE_PUBLISHER = "E2"
+ACTOR = "reconciler:ss-kssi"
+PUBLIC = "publishable"
+INTERNAL = "internal_evidence_only"
+# P1 upstream keys that land under another system (sheet A).
+P1_SYSTEM_ALIASES = {"house_history_alternate": "house_history"}
+# P5 scheme spellings: Wikidata QIDs on organizations are wikidata_org (guard:system-single-kind).
+P5_SCHEMES = {"ipeds_unitid": "ipeds_unitid", "opeid": "opeid", "ror": "ror", "wikidata_qid": "wikidata_org",
+              "ein": "ein"}
+P5_RECORD_SYSTEMS = {"ipeds": "ipeds_unitid", "ipeds_system": "ipeds_system", "ror": "ror",
+                     "wikidata": "wikidata_org"}
+HD_LATEST_YEAR = 2024  # HD2024 is the latest published IPEDS directory (HD2025 404s)
+# A re-issued UnitID split by era (sheet D4): the earlier holder is its own entity,
+# keyed by its Wikidata item, holding the value as ipeds_unitid_previous.
+UNITID_ERA_SPLITS: Mapping[str, tuple[int, str, str]] = {
+    "118888": (2022, "Q638859", "Mills College"),
+}
+
+
+def _sha16(*parts: object) -> str:
+    return sha256("|".join("" if p is None else str(p) for p in parts).encode("utf-8")).hexdigest()[:16]
+
+
+def _timestamp(text: str) -> datetime:
+    return datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(UTC)
+
+
+def _year_start(year: str | int | None) -> date | None:
+    return date(int(year), 1, 1) if year not in (None, "") else None
+
+
+def _year_end(year: str | int | None) -> date | None:
+    """The last day a directory year shows a value; None while the latest directory still shows it."""
+    if year in (None, "") or int(year) >= HD_LATEST_YEAR:
+        return None
+    return date(int(year), 12, 31)
+
+
+@cache
+def _pattern(system: str) -> re.Pattern[str] | None:
+    stem = SYSTEM_DEFINITIONS[system]
+    if stem is None:
+        return None
+    import json
+
+    options = json.loads(definition_path(stem).read_bytes()).get("logicalTypeOptions") or {}
+    return re.compile(options["pattern"]) if "pattern" in options else None
+
+
+@cache
+def once_per_entity(system: str) -> bool:
+    stem = SYSTEM_DEFINITIONS[system]
+    return stem is not None and definition_multiplicity(stem) == "once_per_entity"
+
+
+def normalize(system: str, raw: str) -> str:
+    """A value in its system's canonical form (ADJUDICATION D5: Ballotpedia titles take spaces)."""
+    value = raw.strip()
+    if system in ("ballotpedia", "wikipedia"):
+        value = unquote(value).replace("_", " ").strip()
+    elif system == "ror" and not value.startswith("https://"):
+        value = f"https://ror.org/{value}"
+    elif system == "opeid" and value.isdigit():
+        value = value.zfill(8)
+    return value
+
+
+def grammar_ok(system: str, value: str) -> bool:
+    pattern = _pattern(system)
+    return pattern is None or pattern.fullmatch(value) is not None
+
+
+def _normalized_name(name: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^0-9a-z]+", " ", name.lower())).strip()
+
+
+Node = tuple[str, str]  # (source_system, source_identifier)
+
+
+@dataclass(slots=True)
+class Assertion:
+    """One bundle's claim that two identifiers denote one entity."""
+
+    kind: str
+    left: Node
+    right: Node
+    grade: str
+    method: str
+    created_at: datetime
+    rationale: str
+    locator: str | None
+    source: str  # pinned bundle file name
+    corroborated_by: list[str] = field(default_factory=list)
+
+    @property
+    def pair(self) -> tuple[str, Node, Node]:
+        left, right = sorted((self.left, self.right))
+        return self.kind, left, right
+
+
+@dataclass(slots=True)
+class Landing:
+    specs: list[dict[str, Any]] = field(default_factory=list)
+    judgements: list[dict[str, Any]] = field(default_factory=list)
+    queue: list[dict[str, Any]] = field(default_factory=list)
+    claims: list[dict[str, Any]] = field(default_factory=list)
+    stats: dict[str, Counter[str]] = field(default_factory=lambda: defaultdict(Counter))
+
+
+class Index:
+    """Entities under construction: each value has one owner, each once_per_entity system one current value."""
+
+    def __init__(self, landing: Landing, queue: Callable[..., None]) -> None:
+        self.landing = landing
+        self.queue = queue
+        self.specs: dict[Node, dict[str, Any]] = {}
+        self.owner: dict[tuple[str, Node], Node] = {}  # (kind, node) -> entity anchor
+        self.current: dict[tuple[Node, str], str] = {}  # (anchor, system) -> current once_per_entity value
+
+    def add_entity(self, spec: dict[str, Any]) -> None:
+        anchor = spec["anchor"]
+        if not grammar_ok(*anchor):
+            raise ValueError(f"Anchor {anchor} fails its system's pattern; check grammar before minting")
+        self.specs[anchor] = spec
+        self.landing.specs.append(spec)
+        for system, value, _, _, valid_through in list(spec["identifiers"]):
+            self.owner[(spec["kind"], (system, value))] = anchor
+            if valid_through is None and once_per_entity(system):
+                self.current[(anchor, system)] = value
+
+    def entity_of(self, kind: str, node: Node) -> Node | None:
+        return self.owner.get((kind, node))
+
+    def attach(self, kind: str, anchor: Node, node: Node, *, source: str, method: str, locator: str | None,
+               valid_from: date | None = None, valid_through: date | None = None, category: str = "identifier-conflict",
+               quiet: bool = False) -> bool:
+        """Land `node` on the entity, or queue it; True when it is (now) the entity's."""
+        system, value = node
+        held = self.owner.get((kind, node))
+        if held == anchor:
+            return True
+        if not grammar_ok(system, value):
+            if not quiet:
+                self.queue("grammar-misfit", f"value fails the {system} definition's pattern", kind, node, None,
+                           "identifier", None, method, locator, f"proposed holder {anchor[0]}:{anchor[1]}", source)
+            return False
+        if held is not None:
+            if not quiet:
+                self.queue(category, f"{system} {value} already belongs to the entity anchored at {held[0]}:{held[1]}",
+                           kind, node, None, "identifier", None, method, locator, f"proposed holder {anchor[0]}:{anchor[1]}",
+                           source)
+            return False
+        if valid_through is None and once_per_entity(system):
+            other = self.current.get((anchor, system))
+            if other is not None and other != value:
+                if not quiet:
+                    self.queue(category, f"the entity already holds {system} {other}; {system} is once_per_entity",
+                               kind, node, None, "identifier", None, method, locator,
+                               f"entity anchored at {anchor[0]}:{anchor[1]}", source)
+                return False
+            self.current[(anchor, system)] = value
+        self.owner[(kind, node)] = anchor
+        self.specs[anchor]["identifiers"].append((system, value, False, valid_from, valid_through))
+        return True
+
+
+class _Lander:
+    def __init__(self) -> None:
+        self.landing = Landing()
+        self.pins = load_pins()
+        self.index = Index(self.landing, self.queue)
+        self.assertions: dict[tuple[str, Node, Node], Assertion] = {}
+        self.queued: set[str] = set()
+
+    # -- shared plumbing -------------------------------------------------
+    def sha(self, source: str) -> str:
+        return self.pins[source].sha256
+
+    def queue(self, category: str, reason: str, kind: str, left: Node, right: Node | None, proposed: str,
+              grade: str | None, method: str, locator: str | None, detail: str | None, source: str) -> None:
+        if right is not None:
+            left, right = sorted((left, right))
+        queue_id = f"rq-{_sha16(category, kind, *left, *(right or (None, None)), method, locator)}"
+        if queue_id in self.queued:
+            return
+        self.queued.add(queue_id)
+        self.landing.stats[f"queue:{category}"][source] += 1
+        self.landing.queue.append({
+            "queue_id": queue_id, "category": category, "reason": reason, "entity_kind": kind,
+            "left_source_system": left[0], "left_source_identifier": left[1],
+            "right_source_system": right[0] if right else None, "right_source_identifier": right[1] if right else None,
+            "proposed": proposed, "evidence_grade": grade, "method_version": method, "locator": locator,
+            "detail": detail, "source_sha256": self.sha(source),
+        })
+
+    def claim(self, source: str, system: str, raw: str, kind: str, method: str, locator: str, *,
+              holder: Node | None = None, status: str | None = None, valid_from: date | None = None,
+              valid_through: date | None = None) -> None:
+        value = normalize(system, raw)
+        if not grammar_ok(system, value):
+            status = "; ".join(filter(None, (status, "grammar misfit")))
+        self.landing.claims.append({
+            "claim_id": f"clm-{_sha16(source, locator, system, raw, *(holder or (None, None)), valid_from)}",
+            "source_system": system, "source_identifier": value, "raw_value": raw, "entity_kind": kind,
+            "holder_system": holder[0] if holder else None, "holder_identifier": holder[1] if holder else None,
+            "claim_source": method, "upstream_status": status, "valid_from": valid_from,
+            "valid_through": valid_through, "locator": locator, "source_sha256": self.sha(source),
+        })
+
+    def assert_pair(self, assertion: Assertion) -> None:
+        """Collect one assertion; a pair asserted twice keeps the stronger tier and cites the other."""
+        key = assertion.pair
+        held = self.assertions.get(key)
+        if held is None:
+            self.assertions[key] = assertion
+            return
+        if (assertion.grade, assertion.method) < (held.grade, held.method):
+            assertion.corroborated_by = [*held.corroborated_by, held.method]
+            self.assertions[key] = assertion
+        elif assertion.method != held.method and assertion.method not in held.corroborated_by:
+            held.corroborated_by.append(assertion.method)
+
+    def settle_judgements(self, audience_of: Callable[[Node], str], *, quiet_methods: Iterable[str] = (),
+                          aggregate_methods: Iterable[str] = ()) -> None:
+        """Admit each collected assertion whose sides landed on one entity; queue the rest.
+
+        A quiet method's pair with a side outside the spine is counted, not queued; an
+        aggregate method (Scorecard maps a branch campus's OPEID to its main UnitID) is
+        never a conflict, since it does not assert identity of two landed entities.
+        """
+        quiet, aggregate = set(quiet_methods), set(aggregate_methods)
+        for key in sorted(self.assertions, key=lambda k: (k[0], k[1], k[2])):
+            a = self.assertions[key]
+            kind, left, right = key
+            owners = {self.index.entity_of(kind, left), self.index.entity_of(kind, right)}
+            if len(owners) == 1 and None not in owners:
+                anchor = owners.pop()
+                rationale = a.rationale + (f" Also asserted by {', '.join(sorted(set(a.corroborated_by)))}."
+                                           if a.corroborated_by else "")
+                self.landing.judgements.append({
+                    "kind": kind, "left": left, "right": right, "grade": a.grade, "method": a.method,
+                    "created_at": a.created_at, "rationale": rationale, "audience": audience_of(anchor),
+                })
+                self.landing.stats["judgements:landed"][a.method] += 1
+            elif a.method in quiet and None in owners:
+                self.landing.stats["judgements:not-in-spine"][a.method] += 1
+            elif a.method in aggregate:
+                self.landing.stats["judgements:aggregate-pairing"][a.method] += 1
+            else:
+                where = "; ".join(f"{s}:{v} -> {self.index.entity_of(kind, (s, v)) or 'not landed'}"
+                                  for s, v in (left, right))
+                self.queue("judgement-unapplied", "its two sides did not land on one entity", kind, left, right,
+                           "positive", a.grade, a.method, a.locator, where, a.source)
+
+    # -- people (P1, P2, P3) ---------------------------------------------
+    def people(self) -> None:
+        idx = self.index
+        p1_method = "congress-legislators@feb08e19f01fbdb257645874b700e6f5ed24ccec"
+
+        def person(anchor: Node, name: str, role: str, birth_year: int | None) -> None:
+            idx.add_entity({
+                "kind": "person", "anchor": anchor,
+                "row": {"canonical_name": name, "normalized_name": _normalized_name(name), "birth_year": birth_year,
+                        "primary_role": role, "status": "active", "audience": PUBLIC},
+                "identifiers": [(*anchor, True, None, None)],
+                "labels": [("canonical", name, None, None)],
+            })
+
+        # P1: one person per bioguide; Members of Congress are public officials.
+        for row in bundle_rows("p1-people"):
+            name = row["name_official_full"] or " ".join(filter(None, (
+                row["name_first"], row["name_middle"], row["name_last"], row["name_suffix"])))
+            birth = int(row["birth_date"][:4]) if row["birth_date"] else None
+            person(("bioguide", row["source_identifier"]), name, "legislator", birth)
+        self.landing.stats["entities:person"]["congress-legislators"] = len(idx.specs)
+
+        # P3 Wikidata: the withdrawn bioguide claims congress-legislators still asserts (sheet C).
+        p3_ids = bundle_rows("p3-identifiers")
+        # (bioguide, QID) pairs P3's crosscheck found deprecated on Wikidata as withdrawn values.
+        withdrawn = {("B000552", "Q7104081"), ("S000446", "Q2423319")}
+
+        # P3-only bioguides (Continental Congress delegates and others congress-legislators lacks).
+        before = len(idx.specs)
+        for row in p3_ids:
+            if row["source_system"] == "bioguide" and ("bioguide", row["source_identifier"]) not in idx.specs:
+                person(("bioguide", row["source_identifier"]), row["label_en"] or row["source_identifier"],
+                       "legislator", None)
+        self.landing.stats["entities:person"]["wikidata-only-bioguide"] = len(idx.specs) - before
+        # Judges: FJC items without a bioguide are their own people, anchored on the FJC nid.
+        before = len(idx.specs)
+        for row in p3_ids:
+            if row["source_system"] == "fjc" and row["hub_bioguide"] is None:
+                if not grammar_ok("fjc", row["source_identifier"]):
+                    self.queue("grammar-misfit", "value fails the fjc definition's pattern (RefSpec fjc-nid wants "
+                               "5-10 digits; Wikidata P12000 allows any)", "person", ("fjc", row["source_identifier"]),
+                               None, "identifier", None, "wikidata@2026-12-04", row["source_locator"],
+                               f"judge {row['qid']} {row['label_en']}", "p3-identifiers")
+                    continue
+                person(("fjc", row["source_identifier"]), row["label_en"] or f"FJC judge {row['source_identifier']}",
+                       "judge", None)
+        self.landing.stats["entities:person"]["fjc-judge"] = len(idx.specs) - before
+        judge_by_qid = {row["qid"]: ("fjc", row["source_identifier"]) for row in p3_ids
+                        if row["source_system"] == "fjc" and ("fjc", row["source_identifier"]) in idx.specs}
+
+        # P1 identifiers and judgements.
+        for row in bundle_rows("p1-identifiers"):
+            system = P1_SYSTEM_ALIASES.get(row["source_system"], row["source_system"])
+            hub = ("bioguide", row["hub_bioguide"])
+            self.claim("p1-identifiers", system, row["source_identifier"], "person", p1_method, row["source_locator"],
+                       holder=None if (system, row["source_identifier"]) == hub else hub)
+            node = (system, normalize(system, row["source_identifier"]))
+            if node == hub:
+                continue
+            if system == "wikidata" and (hub[1], node[1]) in withdrawn:
+                self.queue("wikidata-withdrawn", "Wikidata deprecated this bioguide claim as a withdrawn identifier "
+                           "value; congress-legislators still asserts it", "person", hub, node, "positive", GRADE_P1,
+                           p1_method, row["source_locator"], "sheet C: Wikidata is probably right; do not guess",
+                           "p1-identifiers")
+                continue
+            if not grammar_ok(*node):
+                self.queue("grammar-misfit", f"value fails the {system} definition's pattern", "person", node, None,
+                           "identifier", None, p1_method, row["source_locator"], None, "p1-identifiers")
+                continue
+            idx.attach("person", hub, node, source="p1-identifiers", method=p1_method, locator=row["source_locator"])
+        for name, held in (("p1-judgements", False), ("p1-judgements-held", True)):
+            for row in bundle_rows(name):
+                left = (P1_SYSTEM_ALIASES.get(row["left_source_system"], row["left_source_system"]),
+                        normalize(row["left_source_system"], row["left_source_identifier"]))
+                right = (P1_SYSTEM_ALIASES.get(row["right_source_system"], row["right_source_system"]),
+                         normalize(row["right_source_system"], row["right_source_identifier"]))
+                if held:
+                    self.queue("upstream-hold", row["hold_reason"], "person", left, right, "positive", GRADE_P1,
+                               row["method_version"], row["source_locator"], row["rationale"], name)
+                    continue
+                if (left[1], right[1]) in withdrawn:
+                    continue  # queued above as wikidata-withdrawn
+                self.assert_pair(Assertion("person", left, right, GRADE_P1, row["method_version"],
+                                           _timestamp(row["fetched_at"]), row["rationale"], row["source_locator"], name))
+
+        # P2 Voteview: icpsr is many per person (party switches, re-entry; sheet A).
+        p2 = bundle_rows("p2-judgements")
+        p2_ids = bundle_rows("p2-identifiers")
+        for row in p2_ids:
+            holder = ((row["anchor_source_system"], row["anchor_source_identifier"])
+                      if row["anchor_source_identifier"] else None)
+            if holder == (row["source_system"], row["source_identifier"]):
+                holder = None
+            self.claim("p2-identifiers", row["source_system"], row["source_identifier"], "person",
+                       row["method_version"], row["source_locator"], holder=holder,
+                       status=None if row["grammar_ok"] else "grammar misfit")
+        for row in p2:
+            if row["method_version"].startswith("voteview@"):
+                bio = ("bioguide", row["left_source_identifier"])
+                icpsr = ("icpsr", row["right_source_identifier"])
+                if bio not in idx.specs:
+                    self.landing.stats["not-in-spine"]["voteview bioguide outside the spine"] += 1
+                    continue
+                if not grammar_ok(*icpsr):
+                    self.queue("grammar-misfit", "value fails the icpsr definition's pattern", "person", icpsr, None,
+                               "identifier", None, row["method_version"], row["source_locator"], None, "p2-judgements")
+                    continue
+                if idx.attach("person", bio, icpsr, source="p2-judgements", method=row["method_version"],
+                              locator=row["source_locator"]):
+                    self.assert_pair(Assertion("person", bio, icpsr, GRADE_P2, row["method_version"],
+                                               _timestamp(row["created_at"]), row["rationale"], row["source_locator"],
+                                               "p2-judgements"))
+
+        # P2 DIME: a rid reaches the spine only through an ICPSR that Voteview (or P1) placed there.
+        rid_rows = [r for r in p2 if r["method_version"].startswith("dime-")]
+        reach: dict[str, set[Node]] = defaultdict(set)
+        for row in rid_rows:
+            if row["right_source_system"] != "icpsr":
+                continue
+            flag = row["p2_flag"] or ""
+            rid, icpsr = ("bonica_rid", row["left_source_identifier"]), ("icpsr", row["right_source_identifier"])
+            if flag.startswith("conflicts_with_voteview:different_person"):
+                self.landing.stats["rejected-by-sheet"]["DIME wrong-person ICPSR (sheet C: never lands)"] += 1
+                continue
+            if flag == "icpsr_under_multiple_rids":
+                self.queue("dime-shared-icpsr", "DIME puts this ICPSR under several rids", "person", rid, icpsr,
+                           "positive", GRADE_P2, row["method_version"], row["source_locator"], row["rationale"],
+                           "p2-judgements")
+                continue
+            owner = idx.entity_of("person", icpsr)
+            if owner is None:
+                self.landing.stats["not-in-spine"]["DIME icpsr with no spine owner"] += 1
+                continue
+            reach[rid[1]].add(owner)
+        by_person: dict[Node, set[str]] = defaultdict(set)
+        for rid, owners in reach.items():
+            if len(owners) == 1:
+                by_person[next(iter(owners))].add(rid)
+        landed_rids: set[str] = set()
+        for row in rid_rows:
+            rid = ("bonica_rid", row["left_source_identifier"])
+            owners = reach.get(rid[1])
+            if not owners:
+                continue
+            other = (row["right_source_system"], row["right_source_identifier"])
+            target = next(iter(owners))
+            if len(owners) > 1 or len(by_person[target]) > 1:
+                self.queue("dime-rid-conflict", "the rid reaches several people, or its person has several rids "
+                           "(bonica_rid is once_per_entity)", "person", rid, other, "positive", GRADE_P2,
+                           row["method_version"], row["source_locator"],
+                           f"people {sorted(f'{s}:{v}' for s, v in owners)}; rids of {target[1]}: "
+                           f"{sorted(by_person[target])}", "p2-judgements")
+                continue
+            flag = row["p2_flag"] or ""
+            if flag == "fec_id_under_multiple_rids":
+                self.queue("dime-shared-fec", "DIME puts this FEC id under several rids (split person or a shared "
+                           "ticket id)", "person", rid, other, "positive", GRADE_P2, row["method_version"],
+                           row["source_locator"], row["rationale"], "p2-judgements")
+                continue
+            if flag.startswith("conflicts_with_voteview:different_person"):
+                continue
+            if not idx.attach("person", target, rid, source="p2-judgements", method=row["method_version"],
+                              locator=row["source_locator"]):
+                continue
+            landed_rids.add(rid[1])
+            if other[0] == "fec_candidate" and not idx.attach(
+                    "person", target, other, source="p2-judgements", method=row["method_version"],
+                    locator=row["source_locator"]):
+                continue
+            self.assert_pair(Assertion("person", rid, other, GRADE_P2, row["method_version"],
+                                       _timestamp(row["created_at"]), row["rationale"], row["source_locator"],
+                                       "p2-judgements"))
+        # DIME rows that name nobody in the spine (never-elected candidates) and the sheet's own rejections.
+        for row in rid_rows:
+            flag = row["p2_flag"] or ""
+            if row["left_source_identifier"] in reach:
+                continue
+            if flag == "fec_id_under_multiple_rids":
+                self.queue("dime-shared-fec", "DIME puts this FEC id under several rids (split person or a shared "
+                           "ticket id)", "person", ("bonica_rid", row["left_source_identifier"]),
+                           (row["right_source_system"], row["right_source_identifier"]), "positive", GRADE_P2,
+                           row["method_version"], row["source_locator"], row["rationale"], "p2-judgements")
+            elif row["right_source_system"] == "fec_candidate":
+                self.landing.stats["not-in-spine"]["DIME rid-fec pairs outside the spine"] += 1
+        self.landing.stats["dime"]["rids landed"] = len(landed_rids)
+
+        # P3 Wikidata identifiers and judgements (hub bioguide, or the judge's own entity by its QID).
+        for name, held in (("p3-identifiers", False), ("p3-identifiers-held", True)):
+            for row in bundle_rows(name):
+                system = row["source_system"]
+                hub = (("bioguide", row["hub_bioguide"]) if row["hub_bioguide"]
+                       else judge_by_qid.get(row["qid"]))
+                self.claim(name, system, row["source_identifier"], "person", "wikidata@2026-12-04",
+                           row["source_locator"], holder=None if hub == (system, row["source_identifier"]) else hub,
+                           status=row["hold_reason"] or (None if row["wikidata_rank"] == "normal" else
+                                                         f"rank {row['wikidata_rank']}"))
+                node = (system, normalize(system, row["source_identifier"]))
+                if held:
+                    self.queue("upstream-hold", row["hold_reason"], "person", node, None, "identifier", None,
+                               "wikidata@2026-12-04", row["source_locator"], f"on {row['qid']} {row['label_en']}",
+                               name)
+                    continue
+                if hub is None or node == hub:
+                    continue
+                if system == "wikidata" and (hub[1], node[1]) in withdrawn:
+                    continue
+                if not grammar_ok(*node):
+                    self.queue("grammar-misfit", f"value fails the {system} definition's pattern", "person", node,
+                               None, "identifier", None, "wikidata@2026-12-04", row["source_locator"], None, name)
+                    continue
+                idx.attach("person", hub, node, source=name, method="wikidata@2026-12-04",
+                           locator=row["source_locator"])
+        for name, held in (("p3-judgements", False), ("p3-judgements-held", True)):
+            for row in bundle_rows(name):
+                left = (row["left_source_system"], normalize(row["left_source_system"], row["left_source_identifier"]))
+                right = (row["right_source_system"],
+                         normalize(row["right_source_system"], row["right_source_identifier"]))
+                if held:
+                    self.queue("upstream-hold", row["hold_reason"], "person", left, right, "positive", GRADE_WIKIDATA,
+                               row["method_version"], row["source_locator"], row["rationale"], name)
+                    continue
+                self.assert_pair(Assertion("person", left, right, GRADE_WIKIDATA, row["method_version"],
+                                           _timestamp(row["fetched_at"]), row["rationale"], row["source_locator"],
+                                           name))
+
+
+    # -- schools (P5) -----------------------------------------------------
+    def schools(self) -> None:  # noqa: C901 - one pass per P5 table, in dependency order
+        idx, stats = self.index, self.landing.stats["schools"]
+        kind = "organization"
+        methods = {"ipeds": "ipeds-hd@2002-2024", "ipeds_system": "ipeds-hd@2024", "ror": "ror@v2.16",
+                   "wikidata": "wikidata@2026-12-04"}
+        inst = bundle_rows("p5-institutions")
+        record = {(r["source_system"], r["source_identifier"]): r for r in inst}
+        ror_status = {r["source_identifier"]: r["status"] for r in inst if r["source_system"] == "ror"}
+        school_level = {r["child_id"] for r in bundle_rows("p5-edges") if r["sub_unit_class"] == "school_level"}
+        other_subunits = {r["source_identifier"] for r in inst
+                          if r["source_system"] == "wikidata" and r["record_kind"] == "sub_unit"} - school_level
+
+        # Claims: every registered identifier P5 carries, on its record.
+        ids = bundle_rows("p5-identifiers")
+        for r in ids:
+            system = P5_SCHEMES.get(r["id_scheme"])
+            if system is None:
+                stats[f"claims skipped: unregistered scheme {r['id_scheme']}"] += 1
+                continue
+            holder = (P5_RECORD_SYSTEMS[r["source_system"]], r["source_identifier"])
+            own = holder == (system, normalize(system, r["id_value"]))
+            self.claim("p5-identifiers", system, r["id_value"], kind, methods[r["source_system"]], r["locator"] or
+                       r["source_file"], holder=None if own else holder,
+                       status=ror_status.get(r["id_value"]) if system == "ror" and ror_status.get(r["id_value"])
+                       not in (None, "active") else None,
+                       valid_from=_year_start(r["valid_from"]), valid_through=_year_end(r["valid_to"]))
+        for r in inst:
+            if r["source_system"] == "ipeds_system":
+                self.claim("p5-institutions", "ipeds_system", r["source_identifier"], kind, methods["ipeds_system"],
+                           r["locator"] or f"F1SYSCOD {r['source_identifier']}")
+
+        def org(anchor: Node, name: str, org_kind: str, *, status: str = "active", audience: str = PUBLIC,
+                state: str | None = None, country: str | None = "US",
+                identifier: tuple[date | None, date | None] = (None, None)) -> dict[str, Any]:
+            spec = {"kind": kind, "anchor": anchor,
+                    "row": {"canonical_name": name, "org_kind": org_kind, "state": state or None,
+                            "country": country or None, "status": status, "audience": audience},
+                    "identifiers": [(*anchor, True, *identifier)], "labels": [("canonical", name, None, None)],
+                    "parent": None, "events": []}
+            idx.add_entity(spec)
+            return spec
+
+        # IPEDS institutions: one entity per UnitID; re-issued UnitIDs split by era (D4).
+        life = bundle_rows("p5-lifecycle")
+        merged_into: dict[str, tuple[str, date, str]] = {}
+        closed_on: dict[str, tuple[date, str]] = {}
+        for r in life:
+            if r["source_system"] != "ipeds":
+                stats[f"lifecycle notes kept in the bundle: {r['source_system']} {r['event']}"] += 1
+                continue
+            when = _event_date(r["date"], r["year"])
+            evidence = f"{r['source_version']} {r['locator']} ({r['detail']})"
+            if r["event"] == "combined" and r["target_id"]:
+                merged_into[r["source_identifier"]] = (r["target_id"], when, evidence)
+            elif r["event"] in ("closed_this_year", "deleted_out_of_business"):
+                closed_on.setdefault(r["source_identifier"], (when, evidence))
+        for r in inst:
+            if r["source_system"] != "ipeds":
+                continue
+            unitid, split = r["source_identifier"], UNITID_ERA_SPLITS.get(r["source_identifier"])
+            # Closed, or marked merged with no NEWID to follow: no longer operating as itself.
+            status = "inactive" if r["status"] in ("closed", "merged") else "active"
+            spec = org(("ipeds_unitid", unitid), r["display_name"], "postsecondary_institution", status=status,
+                       state=r["state"], identifier=(_year_start(split[0]) if split else None, None))
+            if status == "inactive" and unitid in closed_on:
+                when, evidence = closed_on[unitid]
+                spec["events"].append(("deactivated", when, None, evidence))
+            if split:
+                year, qid, name = split
+                mills = org(("wikidata_org", qid), name, "postsecondary_institution", state=r["state"])
+                self.claim("p5-institutions", "ipeds_unitid_previous", unitid, kind, methods["ipeds"], r["locator"],
+                           holder=mills["anchor"], status=f"UnitID re-issued in {year} (ADJUDICATION D4)",
+                           valid_from=_year_start(r["first_seen"]), valid_through=date(year - 1, 12, 31))
+                idx.attach(kind, mills["anchor"], ("ipeds_unitid_previous", unitid), source="p5-identifiers",
+                           method=methods["ipeds"], locator=r["locator"], valid_from=_year_start(r["first_seen"]),
+                           valid_through=date(year - 1, 12, 31))
+        self.landing.stats["entities:organization"]["ipeds-unitid"] = sum(
+            1 for a in idx.specs if a[0] == "ipeds_unitid")
+
+        def era_owner(unitid: str, valid_from: str | None) -> Node:
+            """The entity a dated IPEDS value of `unitid` belongs to (the earlier era's for a split UnitID)."""
+            split = UNITID_ERA_SPLITS.get(unitid)
+            if split and valid_from and int(valid_from) < split[0]:
+                return ("wikidata_org", split[1])
+            return ("ipeds_unitid", unitid)
+
+        # IPEDS systems (D2): entities, parents of their current member campuses.
+        for r in inst:
+            if r["source_system"] == "ipeds_system":
+                org(("ipeds_system", r["source_identifier"]), r["display_name"] or f"IPEDS system {r['source_identifier']}",
+                    "postsecondary_system", state=r["state"])
+        # School-level sub-units from Wikidata (D3): provisional, internal until reviewed.
+        for qid in sorted(school_level):
+            r = record.get(("wikidata", qid))
+            if r is None:
+                continue
+            org(("wikidata_org", qid), r["display_name"] or qid, "school_unit_provisional",
+                status="inactive" if r["status"] == "dissolved" else "active", audience=INTERNAL,
+                state=r["state"], country=r["country"])
+        self.landing.stats["entities:organization"]["ipeds-system"] = sum(1 for a in idx.specs if a[0] == "ipeds_system")
+        self.landing.stats["entities:organization"]["wikidata-school-unit"] = len(school_level & {
+            a[1] for a in idx.specs if a[0] == "wikidata_org"})
+
+        # OPEID (once_per_entity, dated) and EIN (multiple, never a merge key) from IPEDS HD's own fields.
+        holders: dict[tuple[str, str], set[Node]] = defaultdict(set)
+        for r in ids:
+            if r["source_system"] == "ipeds" and r["id_scheme"] in ("opeid", "ein"):
+                holders[(P5_SCHEMES[r["id_scheme"]], normalize(P5_SCHEMES[r["id_scheme"]], r["id_value"]))].add(
+                    era_owner(r["source_identifier"], r["valid_from"]))
+        for r in ids:
+            if r["source_system"] != "ipeds" or r["id_scheme"] not in ("opeid", "ein"):
+                continue
+            node = (P5_SCHEMES[r["id_scheme"]], normalize(P5_SCHEMES[r["id_scheme"]], r["id_value"]))
+            owners = holders[node]
+            if len(owners) > 1:
+                if node[0] == "opeid":
+                    self.queue("opeid-shared", "IPEDS HD gives this OPEID to several UnitIDs (opeid is "
+                               "once_per_entity; the index keeps one owner per value)", kind, node, None,
+                               "identifier", None, methods["ipeds"], None,
+                               f"UnitIDs {sorted(v for _, v in owners)}", "p5-identifiers")
+                else:
+                    stats["EIN shared by several UnitIDs (not landed; EIN never merges)"] += 1
+                continue
+            if not grammar_ok(*node):
+                self.queue("grammar-misfit", f"value fails the {node[0]} definition's pattern", kind, node, None,
+                           "identifier", None, methods["ipeds"], r["locator"], None, "p5-identifiers")
+                continue
+            idx.attach(kind, era_owner(r["source_identifier"], r["valid_from"]), node, source="p5-identifiers",
+                       method=methods["ipeds"], locator=r["locator"], valid_from=_year_start(r["valid_from"]),
+                       valid_through=_year_end(r["valid_to"]))
+
+        # Asserted crosswalks. Double-assigned UnitIDs and ROR-vs-Wikidata disagreements go to the queue whole.
+        judg = bundle_rows("p5-judgements")
+
+        def nodes(r: Mapping[str, Any]) -> tuple[Node, Node]:
+            ls, rs = P5_SCHEMES[r["left_scheme"]], P5_SCHEMES[r["right_scheme"]]
+            return (ls, normalize(ls, r["left_value"])), (rs, normalize(rs, r["right_value"]))
+
+        def grade(method: str) -> str:
+            return GRADE_WIKIDATA if "wikidata-sparql" in method else GRADE_PUBLISHER
+
+        p1771 = [(nodes(r), r) for r in judg if r["method"].endswith("-P1771")]
+        items_of, units_of = defaultdict(set), defaultdict(set)
+        for (qid, unit), _ in p1771:
+            items_of[unit].add(qid)
+            units_of[qid].add(unit)
+        doubtful_units = {u[1] for u, q in items_of.items() if len(q) > 1} | {
+            u[1] for q, us in units_of.items() if len(us) > 1 for u in us}
+        p6782 = {qid: ror for (qid, ror), r in ((nodes(r), r) for r in judg if r["method"].endswith("-P6782"))}
+        ror_ext_conflicts = {(ror, qid) for (ror, qid), r in ((nodes(r), r) for r in judg
+                                                              if "ror-v2.16-external_ids" in r["method"])
+                             if qid in p6782 and p6782[qid] != ror}
+
+        def held(r: Mapping[str, Any], left: Node, right: Node, category: str, reason: str, detail: str) -> None:
+            self.queue(category, reason, kind, left, right, "positive", grade(r["method"]), r["method"],
+                       r["locator"], detail, "p5-judgements")
+
+        def link(left: Node, right: Node, r: Mapping[str, Any], *, may_attach_qid: bool) -> None:
+            """Collect the assertion; attach an unowned side to the owned one when admissible."""
+            self.assert_pair(Assertion(kind, left, right, grade(r["method"]), r["method"],
+                                       _timestamp(r["fetched_at"]),
+                                       f"{r['asserted_by_system']} record {r['asserted_by_record']} asserts "
+                                       f"{left[0]} {left[1]} = {right[0]} {right[1]} ({r['detail'] or r['method']}).",
+                                       r["locator"], "p5-judgements"))
+            owners = (idx.entity_of(kind, left), idx.entity_of(kind, right))
+            if (owners[0] is None) == (owners[1] is None):
+                return  # both unowned (maybe later), or both owned (settled as a judgement or a conflict)
+            owner, free = (owners[0], right) if owners[0] else (owners[1], left)
+            if free[0] == "ror" and ror_status.get(free[1]) == "withdrawn":
+                stats["ROR withdrawn: not attached (D6: a ROR lifecycle note)"] += 1
+                return
+            if free[0] == "wikidata_org" and (not may_attach_qid or free[1] in other_subunits):
+                return
+            idx.attach(kind, owner, free, source="p5-judgements", method=r["method"], locator=r["locator"])
+
+        for (qid, unit), r in p1771:
+            if unit[1] in doubtful_units:
+                held(r, qid, unit, "wikidata-double-unitid", "Wikidata gives this UnitID to several items, or this "
+                     "item several UnitIDs", f"items of {unit[1]}: {sorted(q for _, q in items_of[unit])}")
+                continue
+            link(qid, unit, r, may_attach_qid=True)
+
+        def rest(final: bool) -> None:
+            for r in judg:
+                m = r["method"]
+                if m.endswith("-P1771") or "upstream-crosswalk@scorecard" in m or m.endswith("ipeds-hd2002-2024"):
+                    continue
+                left, right = nodes(r)
+                if "ror-v2.16-external_ids" in m and (left, right) in ror_ext_conflicts:
+                    if final:
+                        held(r, left, right, "ror-wikidata-conflict", "ROR's own Wikidata id names an item whose "
+                             "P6782 names another ROR", f"{right[1]} P6782 = {p6782[right][1]}")
+                    continue
+                if m.endswith("coclaim-P1771-P6782") and right[1] in doubtful_units:
+                    continue  # rides on a held P1771 statement
+                link(left, right, r, may_attach_qid="ror-v2.16-external_ids" in m)
+            for r in bundle_rows("p5-transitive"):
+                ror, unit = ("ror", normalize("ror", r["ror"])), ("ipeds_unitid", r["ipeds_unitid"])
+                if r["also_direct_coclaim"] == "True" or unit[1] in doubtful_units or any(
+                        a == ror for a, _ in ror_ext_conflicts):
+                    continue
+                link(ror, unit, {"method": "upstream-crosswalk@ror-wikidata-p1771-transitive",
+                                 "fetched_at": "2026-12-04T19:30:25+00:00", "asserted_by_system": "ror+wikidata",
+                                 "asserted_by_record": r["via_qid"], "locator": f"ror {r['ror']} via {r['via_qid']}",
+                                 "detail": "transitive only: ROR external id -> item -> P1771 (sheet C: E3, flagged)"},
+                     may_attach_qid=False)
+
+        rest(final=False)
+        # ROR-only education records (no UnitID by any route) become entities of their own.
+        before = len(idx.specs)
+        for r in inst:
+            if (r["source_system"] == "ror" and r["status"] in ("active", "inactive") and r["country"] == "US"
+                    and "education" in (r["types"] or "") and idx.entity_of(kind, ("ror", r["source_identifier"])) is None):
+                org(("ror", r["source_identifier"]), r["display_name"], "education_organization",
+                    status=r["status"], state=r["state"])
+        self.landing.stats["entities:organization"]["ror-only"] = len(idx.specs) - before
+        rest(final=True)
+
+        # Scorecard and IPEDS OPEID<->UnitID pairs land where the OPEID landed on that UnitID.
+        for r in judg:
+            m = r["method"]
+            if "upstream-crosswalk@scorecard" in m or m.endswith("ipeds-hd2002-2024"):
+                opeid, unit = nodes(r)
+                self.assert_pair(Assertion(kind, opeid, unit, GRADE_PUBLISHER, m, _timestamp(r["fetched_at"]),
+                                           f"{r['asserted_by_system']} pairs OPEID {opeid[1]} with UnitID {unit[1]} "
+                                           f"({r['detail'] or m}).", r["locator"], "p5-judgements"))
+
+        # UnitID re-use candidates beyond the one adjudicated split (D4) wait for review.
+        reuse = bundle_rows("p5-reuse")
+        strong = [r for r in reuse if "|" in (r["opeid6_values"] or "") and "|" in (r["ein_values"] or "")
+                  and (r["n_names"] or 0) > 1 and r["unitid"] not in UNITID_ERA_SPLITS]
+        for r in strong:
+            self.queue("unitid-reuse-candidate", "OPEID6, EIN and name all changed under one UnitID: possibly a "
+                       "re-issued UnitID (D4 splits only adjudicated cases)", kind, ("ipeds_unitid", r["unitid"]), None,
+                       "identifier", None, methods["ipeds"], None,
+                       f"opeid6 {r['opeid6_values']}; ein {r['ein_values']}; {r['name_history']}", "p5-reuse")
+        stats["reuse table rows (UnitIDs with >1 OPEID6 or EIN)"] = len(reuse)
+        recount = defaultdict(lambda: (set(), set()))
+        for r in ids:
+            if r["source_system"] == "ipeds" and r["id_scheme"] in ("opeid6", "ein"):
+                recount[r["source_identifier"]][r["id_scheme"] == "ein"].add(r["id_value"])
+        stats["reuse recount from identifiers (>1 OPEID6 or >1 EIN)"] = sum(
+            1 for o6, ein in recount.values() if len(o6) > 1 or len(ein) > 1)
+
+        # Merges (IPEDS NEWID): the merged entity redirects to the live end of its chain; its identifiers end.
+        latest = {r["source_identifier"]: r["status"] for r in inst if r["source_system"] == "ipeds"}
+        for unitid, (target, since, evidence) in sorted(merged_into.items()):
+            spec = idx.specs.get(("ipeds_unitid", unitid))
+            if spec is None or latest.get(unitid) != "merged":
+                # A combine event on a UnitID the latest directory still lists as operating (118888) is not a merge.
+                stats["IPEDS combine events on UnitIDs still operating (not merged)"] += spec is not None
+                continue
+            seen, end = {unitid}, target
+            while end in merged_into and end not in seen:
+                seen.add(end)
+                end = merged_into[end][0]
+            target_spec = idx.specs.get(("ipeds_unitid", end))
+            if target_spec is None or end in seen:
+                self.queue("merge-target-missing", "IPEDS marks the UnitID combined into a UnitID the directory "
+                           "does not carry (or a cycle)", kind, ("ipeds_unitid", unitid), ("ipeds_unitid", target),
+                           "merged", None, methods["ipeds"], None, evidence, "p5-lifecycle")
+                continue
+            spec["row"]["status"] = "merged"
+            spec["redirect"] = (target_spec["anchor"], "merged", since)
+            spec["events"] = [e for e in spec["events"] if e[0] != "deactivated"]
+            spec["events"].append(("merged", since, target_spec["anchor"], evidence))
+        for spec in idx.specs.values():
+            if spec["row"]["status"] == "merged":
+                since = spec["redirect"][2]
+                spec["identifiers"] = [
+                    (s, v, p, vf if vf is None or vf <= since else None, vt if vt is not None and vt <= since else since)
+                    for s, v, p, vf, vt in spec["identifiers"]]
+        self.landing.stats["entities:organization"]["merged (redirected)"] = sum(
+            1 for s in idx.specs.values() if s["row"]["status"] == "merged")
+
+        # Parents: a campus's current IPEDS system; a school unit's institution.
+        edges = bundle_rows("p5-edges")
+        system_of: dict[str, tuple[str, str]] = {}
+        for r in edges:
+            if r["relation"] == "member_of_system" and r["valid_to"] == str(HD_LATEST_YEAR):
+                best = system_of.get(r["child_id"])
+                if best is None or (r["valid_from"], r["parent_id"]) > best:
+                    system_of[r["child_id"]] = (r["valid_from"], r["parent_id"])
+        for unitid, (_, code) in system_of.items():
+            spec = idx.specs.get(("ipeds_unitid", unitid))
+            if spec is not None and spec["row"]["status"] != "merged" and ("ipeds_system", code) in idx.specs:
+                spec["parent"] = ("ipeds_system", code)
+        rank = {"wikidata:P749": 0, "wikidata:P361": 1, "wikidata:P355_rev": 2, "wikidata:P527_rev": 3}
+        candidates: dict[str, list[tuple[int, Node]]] = defaultdict(list)
+        for r in edges:
+            if r["child_system"] == "wikidata" and r["child_id"] in school_level and r["parent_system"] == "wikidata":
+                owner = idx.entity_of(kind, ("wikidata_org", r["parent_id"]))
+                if owner is not None and owner != ("wikidata_org", r["child_id"]):
+                    candidates[r["child_id"]].append((rank.get(r["asserted_by"], 9), owner))
+        for qid, options in candidates.items():
+            spec = idx.specs.get(("wikidata_org", qid))
+            if spec is not None:
+                spec["parent"] = min(options)[1]
+        stats["sub-unit parents set"] = sum(1 for q in candidates if ("wikidata_org", q) in idx.specs)
+
+        # Labels: former IPEDS names (dated), aliases, matching-only alias tokens (D6), ROR acronyms.
+        label_kinds = {"former_name": "former", "ialias_raw": "alias", "ialias_token": "matching_alias",
+                       "label": "alias", "alias": "alias", "official_name": "alias", "ror_display": "alias",
+                       "acronym": "short"}
+        seen_labels = {(a, "canonical", s["row"]["canonical_name"]) for a, s in idx.specs.items()}
+        split_owners = {("wikidata_org", qid) for _, qid, _ in UNITID_ERA_SPLITS.values()}
+        later_era_names = {r["name"].strip() for r in bundle_rows("p5-aliases")
+                           if r["source_identifier"] in UNITID_ERA_SPLITS and r["source_system"] == "ipeds"
+                           and r["valid_from"] and int(r["valid_from"]) >= UNITID_ERA_SPLITS[r["source_identifier"]][0]}
+        for r in bundle_rows("p5-aliases"):
+            label_kind = label_kinds.get(r["kind"])
+            system = P5_RECORD_SYSTEMS.get(r["source_system"])
+            if label_kind is None or system is None or not (r["name"] or "").strip():
+                continue
+            owner = (era_owner(r["source_identifier"], r["valid_from"]) if system == "ipeds_unitid"
+                     else idx.entity_of(kind, (system, normalize(system, r["source_identifier"]))))
+            if owner is None or owner not in idx.specs:
+                continue
+            name = r["name"].strip()
+            spec = idx.specs[owner]
+            if owner in split_owners and name in later_era_names:
+                continue  # Wikidata and ROR label the earlier holder with the later holder's names
+            if name == spec["row"]["canonical_name"] and label_kind != "former":
+                continue
+            if (owner, label_kind, name) in seen_labels:
+                continue
+            seen_labels.add((owner, label_kind, name))
+            dated = label_kind == "former"
+            spec["labels"].append((label_kind, name, _year_start(r["valid_from"]) if dated else None,
+                                   _year_end(r["valid_to"]) if dated else None))
+
+
+def _event_date(text: str | None, year: str | None) -> date:
+    """An IPEDS event date: CLOSEDAT as mm/dd/yyyy when whole, else January 1 of the directory year."""
+    match = re.fullmatch(r"(\d{1,2})/(\d{1,2})/(\d{4})", (text or "").strip())
+    if match:
+        month, day, yyyy = (int(g) for g in match.groups())
+        try:
+            return date(yyyy, month, day)
+        except ValueError:
+            pass
+    return date(int(year), 1, 1)
+
+
+def land() -> Landing:
+    """Land every pinned bundle; deterministic for fixed pins."""
+    lander = _Lander()
+    lander.people()
+    lander.schools()
+    audience = {anchor: spec["row"]["audience"] for anchor, spec in lander.index.specs.items()}
+    # A P5 pair with a side outside the spine (a branch OPEID, a department's ROR) is counted, not queued.
+    p5_methods = {a.method for a in lander.assertions.values() if a.source.startswith("p5-")}
+    lander.settle_judgements(lambda anchor: audience[anchor], quiet_methods=p5_methods,
+                             aggregate_methods={m for m in p5_methods if "@scorecard-" in m})
+    lander.landing.queue.sort(key=lambda row: row["queue_id"])
+    lander.landing.claims.sort(key=lambda row: row["claim_id"])
+    return lander.landing
+
+
+@cache
+def landed() -> Landing:
+    return land()

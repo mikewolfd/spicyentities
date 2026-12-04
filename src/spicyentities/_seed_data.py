@@ -25,6 +25,8 @@ from spicyentities.guards import (
     crosswalk_agreement_rules,
     entity_resolution_guards,
 )
+from spicyentities.landing import ACTOR as LANDING_ACTOR
+from spicyentities.landing import landed
 from spicyentities.ledger import EntityClaim, Ledger
 
 PROJECT_URN = "urn:spicyentities"
@@ -1314,7 +1316,8 @@ def _entity_specs(agencies: Sequence[Mapping[str, Any]], uei: str, legal_busines
         _org(("fec_committee", "C99999992"), "Friends of Morgan Example", "pac", state="NY",
              identifiers=[("fec_committee", "C99999992")]),
     ]
-    return specs
+    # The Phase 2 bundles' entities (ss-kssi), beside the constructed fixtures above.
+    return specs + landed().specs
 
 
 def _claims(specs: Sequence[Mapping[str, Any]]) -> list[EntityClaim]:
@@ -1378,6 +1381,7 @@ def _seed_rows_by_dataset(
     ledger: Ledger,
 ) -> dict[str, list[dict[str, Any]]]:
     agency_rows = _agency_rows(agencies, sha_by_system["federal_agencies"])
+    landing = landed()
     specs = _entity_specs(agencies, sam_row["uei"], sam_row["legal_business_name"])
     ids, missing = ledger.resolve(_claims(specs), recovery_systems=anchor_recovery_systems())
     if missing:
@@ -1451,13 +1455,17 @@ def _seed_rows_by_dataset(
              "source_system": "nppes"},
         ],
         "linked/entity-identifiers": identifiers,
-        "linked/entity-judgements": _seed_judgements(),
+        "linked/entity-judgements": _seed_judgements() + [
+            _judgement(j["kind"], j["left"], j["right"], "positive", j["grade"], created_at=j["created_at"],
+                       actor=LANDING_ACTOR, method=j["method"], rationale=j["rationale"], audience=j["audience"])
+            for j in landing.judgements
+        ],
         "linked/entity-redirects": redirects,
         "linked/entity-labels": labels,
         "linked/entity-lifecycle-events": events,
         "linked/entity-overrides": [],
-        "linked/review-queue": [],
-        "source/bundle-identifier-claims": [],
+        "linked/review-queue": landing.queue,
+        "source/bundle-identifier-claims": landing.claims,
         "linked/entity-matches": [
             {"match_id": f"m-{match_prefix[system]}-{key}", "entity_id": entity_id, "entity_kind": kind,
              "source_system": system, "source_key": key, "match_method": "exact_authority_key",

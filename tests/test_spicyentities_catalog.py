@@ -22,6 +22,8 @@ from spicyentities._seed_data import _seed_source_payloads
 from spicyentities.agencies import load_agency_view
 from functools import partial
 
+from spicyentities.bundles import load_pins
+from spicyentities.landing import landed
 from spicyentities.build import (
     CATALOG_URN,
     DEFAULT_DOCSPEC_LIMITS,
@@ -248,6 +250,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     for rep in metadata["representations"]:
         assert rep["location"].startswith(data_dir.resolve().as_uri() + "/")
     acquisitions = pq.read_table(data_dir / "tables/original/acquisitions.parquet").to_pylist()
+    bundle_pins = load_pins()
     sam_capture = datetime(2026, 8, 3, 22, 19, 50, tzinfo=UTC)
     originals = pq.read_table(data_dir / "tables/original/originals.parquet").to_pylist()
     first_seen = {row["sha256"]: row["first_seen_at"] for row in originals}
@@ -259,12 +262,20 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
         if system == "sam":
             assert row["fetched_at"] == first_seen[row["sha256"]] == sam_capture
             assert row["source_url"] == SAM_ENTITY_3M_PUBLIC_PIN.url
+        elif system in bundle_pins:
+            # A Phase 2 bundle file: its pinned bytes, with the capture time and URL its receipts record.
+            pinned = bundle_pins[system]
+            assert row["sha256"] == pinned.sha256
+            assert row["fetched_at"] == first_seen[row["sha256"]] == datetime.fromisoformat(
+                pinned.fetched_at.replace("Z", "+00:00"))
+            assert row["source_url"] == pinned.source_url
         else:
             assert row["fetched_at"] is None
             assert first_seen[row["sha256"]] == datetime.fromisoformat(SEED_OBSERVED_AT)
     assert provenance.pop("federal_agencies") == "retained_refspec_agency_registry_view"
     assert provenance.pop("federal_agency_events") == "retained_refspec_agency_registry_view"
     assert provenance.pop("sam") == "retained_sam_public_pin"
+    assert {provenance.pop(name) for name in bundle_pins} == {"retained_phase2_bundle"}
     assert set(provenance.values()) == {"constructed_fixture"}
 
     # Verify releases[] and selections[] in catalog.ddk.json
@@ -274,8 +285,11 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     sam_source = next(row for row in metadata["sources"] if row["reference"]["value"]["system"] == "sam")
     assert sam_source["reference"]["value"]["observedAt"] == "2026-08-03T22:19:50Z"
     assert sam_source["outcome"] == "retained"
+    bundle_sources = [src for src in metadata["sources"] if src["reference"]["value"]["system"] in bundle_pins]
+    assert len(bundle_sources) == len(bundle_pins)
+    assert all(src["outcome"] == "retained" and src["reference"]["value"]["observedAt"] for src in bundle_sources)
     assert all(src["outcome"] == "unknown" and "observedAt" not in src["reference"]["value"]
-               for src in metadata["sources"] if src != sam_source)
+               for src in metadata["sources"] if src != sam_source and src not in bundle_sources)
     agency_source = next(row for row in metadata["sources"] if row["reference"]["value"]["system"] == "federal_agencies")
     assert {agency_source["id"], sam_source["id"]} <= set(versions[release.bindings["linked/organizations"]]["sources"])
     assert {agency_source["id"], sam_source["id"]} <= set(versions[release.bindings["answers/organization-crosswalk"]]["sources"])
@@ -381,7 +395,10 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert {row["org_id"] for row in identifiers if row["source_identifier"] == "C99999993"} == {pac}
     assert {row["entity_id"] for row in em_rows if row["source_key"] == "999999902"} == {sponsor}
     sponsor_links = match_relationship_rows(
-        rels_by_id["urn:spicyentities:relationship:organizations-connected-sponsor"], org_rows, org_rows,
+        # Only rows naming a sponsor can match (nulls skip); DDK's row matcher compares every pair, so
+        # the source side is narrowed before it meets the landed organizations.
+        rels_by_id["urn:spicyentities:relationship:organizations-connected-sponsor"],
+        [row for row in org_rows if row["connected_sponsor_org_id"] is not None], org_rows,
     )
     assert [(pair["sourceRow"]["org_id"], pair["targetRow"]["org_id"]) for pair in sponsor_links] == [(pac, sponsor)]
 
@@ -409,8 +426,16 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     permitted = (cat_dir, data_dir, tmp_path)
 
     as_of = f"'{SEED_OBSERVED_AT[:10]}'"
-    person_sql = (DATAMAP_ROOT / "answers/sql/person_crosswalk.sql").read_text(encoding="utf-8").replace(
-        "$as_of", as_of) + " ORDER BY person_id"
+    # The constructed fixtures are the subject here; the landed Phase 2 entities are checked by their guards.
+    landed_anchors = {(spec["kind"], *spec["anchor"]) for spec in landed().specs}
+    fixture_ids = sorted(entity_id for anchor, entity_id in ledger.by_anchor.items() if anchor not in landed_anchors)
+
+    def fixtures_only(sql: str, key: str) -> str:
+        ids = ", ".join(f"'{entity_id}'" for entity_id in fixture_ids)
+        return f"SELECT * FROM ({sql}) AS answer WHERE {key} IN ({ids}) ORDER BY {key}"
+
+    person_sql = fixtures_only((DATAMAP_ROOT / "answers/sql/person_crosswalk.sql").read_text(encoding="utf-8").replace(
+        "$as_of", as_of), "person_id")
     person_ans = execute_catalog_sql(
         cat_dir,
         expected_lock_sha256=release.lock_sha256,
@@ -444,8 +469,8 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert {row["audience"] for row in person_ans["rows"] if row["primary_role"] == "clinician"} == {"internal_evidence_only"}
     assert {row["audience"] for row in person_ans["rows"] if row["primary_role"] != "clinician"} == {"publishable"}
 
-    org_sql = (DATAMAP_ROOT / "answers/sql/organization_crosswalk.sql").read_text(encoding="utf-8").replace(
-        "$as_of", as_of) + " ORDER BY org_id"
+    org_sql = fixtures_only((DATAMAP_ROOT / "answers/sql/organization_crosswalk.sql").read_text(encoding="utf-8").replace(
+        "$as_of", as_of), "org_id")
     org_ans = execute_catalog_sql(
         cat_dir,
         expected_lock_sha256=release.lock_sha256,
@@ -488,8 +513,8 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
         bindings={"organizations": release.bindings["linked/organizations"],
                   "entity_identifiers": release.bindings["linked/entity-identifiers"],
                   "person_organization_affiliations": release.bindings["linked/person-organization-affiliations"]},
-        sql=(DATAMAP_ROOT / "answers/sql/organization_crosswalk.sql").read_text(encoding="utf-8").replace(
-            "$as_of", "'2001-06-01'") + " ORDER BY org_id",
+        sql=fixtures_only((DATAMAP_ROOT / "answers/sql/organization_crosswalk.sql").read_text(encoding="utf-8").replace(
+            "$as_of", "'2001-06-01'"), "org_id"),
         adapter=adapter, scratch=tmp_path / "scratch_org_2001", permitted_roots=permitted, max_rows=50,
     )
     assert early["status"] == "succeeded", early
@@ -509,7 +534,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert resolution[duplicate]["current_entity_id"] == ledger.id_for("person", "bioguide", "X999992")
     assert resolution[duplicate]["resolution_status"] == "redirected"
     assert all((row["resolution_status"], row["current_entity_id"]) == ("current", entity_id)
-               for entity_id, row in resolution.items() if entity_id != duplicate)
+               for entity_id, row in resolution.items() if entity_id != duplicate and entity_id in fixture_ids)
 
     manifest_record = versions[release.bindings["linked/entity-matches"]]["record"]
     manifest_path = Path(unquote(urlsplit(manifest_record["uri"]).path))

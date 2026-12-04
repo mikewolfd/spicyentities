@@ -30,6 +30,7 @@ from refspec.spicyentities.definitions import definition_path
 from spicyentities._seed_data import _layer_definitions, _seed_rows_by_dataset, _seed_source_payloads, seed_claims
 from spicyentities._tree import write_tree
 from spicyentities.agencies import load_agency_view, seed_agencies
+from spicyentities.bundles import bundle_bytes, load_pins
 from spicyentities.guards import DISCRIMINATED_SOURCES, SYSTEM_SOURCES, anchor_recovery_systems
 from spicyentities.ledger import load_ledger
 from spicyentities.paths import CATALOG_PROJECT_PATH, DATAMAP_ROOT, FIXTURES_DIR, REPO_ROOT
@@ -44,8 +45,10 @@ CATALOG_VERSION = "0.1.0"
 # publication tiers, the HCFA-to-CMS rename and a same-name clinician; seed-v5 retains
 # the agency events file as an original, dates answers by as_of, answers split and
 # withdrawn IDs with no current entity, and carries the prior release's judgements;
-# seed-v6 dates CMS's regulations.gov code from its tenure start (2001-06-29).
-SEED_VERSION = "seed-v6"
+# seed-v6 dates CMS's regulations.gov code from its tenure start (2001-06-29);
+# seed-v7 lands the Phase 2 acquisition bundles (ss-kssi): real people and schools
+# beside the constructed fixtures, the bundle claims and the review queue.
+SEED_VERSION = "seed-v7"
 # Prefix for release IDs that also identify exact version membership.
 SEED_RELEASE_ID = f"urn:spicyentities:release:{SEED_VERSION}"
 SEED_AUTHORITY = "urn:spicyentities"
@@ -150,6 +153,15 @@ class SeedCatalogBackend(Protocol):
         expected_lock_sha256: str,
         audience: str,
     ) -> Any: ...
+
+
+# The materialization job runs the identity guards over the whole landed index.
+# At the landed Phase 2 volume (ss-kssi: ~17K people, ~110K identifiers, ~95K
+# judgements) the closure guards exhaust the 128 MB pool the default limits
+# give DataFusion, so the job takes its own, larger budget; the catalog gates
+# keep the defaults. SCALE-CHECKPOINT.md records the measured need.
+SEED_JOB_LIMITS: dict[str, int] = {**DEFAULT_DOCSPEC_LIMITS, "memory_bytes": 1 << 30, "scratch_bytes": 1 << 30}
+SEED_JOB_TIMEOUT = 600
 
 
 # The runtime the sibling catalogs (spicygov, spicycongress) also fall back to.
@@ -809,9 +821,20 @@ def _materialize_seed(
             for system, (_, rows) in constructed.items()
         },
     }
+    # The Phase 2 acquisition bundles, each file read through its digest pin; the
+    # receipts file of each bundle rides along as an original of its own.
+    observed = {"sam": (sam_captured_at, sam.captured_at, "Pinned SAM public response.")}
+    for name, pinned in sorted(load_pins().items()):
+        suffix = Path(pinned.path).suffix
+        media = {".parquet": "application/vnd.apache.parquet", ".jsonl": "application/jsonl"}.get(
+            suffix, "application/json")
+        sources[name] = (bundle_bytes(name), "retained_phase2_bundle", pinned.source_url, (media, suffix))
+        observed[name] = (datetime.fromisoformat(pinned.fetched_at.replace("Z", "+00:00")).astimezone(UTC),
+                          pinned.fetched_at, f"Pinned Phase 2 bundle file {name} ({pinned.bundle}); "
+                          "bundles/phase2.pin.json pins its bytes and the bundle's receipts file its captures.")
 
     for idx, (system, (raw_bytes, provenance, url, (media_type, suffix))) in enumerate(sorted(sources.items()), 1):
-        fetched_at = sam_captured_at if system == "sam" else None
+        fetched_at = observed[system][0] if system in observed else None
         digest = sha256(raw_bytes).hexdigest()
         src_file = sources_dir / f"{system}-{digest[:12]}{suffix}"
         src_file.write_bytes(raw_bytes)
@@ -843,7 +866,7 @@ def _materialize_seed(
                 "provenance": provenance,
                 "path": src_file,
                 "sha256": digest,
-                **({"observedAt": sam.captured_at} if fetched_at is not None else {}),
+                **({"observedAt": observed[system][1], "scope": observed[system][2]} if system in observed else {}),
                 # Name the sealed registry release, so an unchanged table from a new view stays distinct.
                 **({"registryView": {"viewId": agency_view.view_id, "manifestSha256": agency_view.manifest_sha256}}
                    if system in {"federal_agencies", "federal_agency_events"} else {}),
@@ -960,9 +983,9 @@ def _materialize_seed(
     run_started = datetime.now(UTC)
     exec_res = backend.execute_job(
         docspec_bin,
-        DEFAULT_DOCSPEC_LIMITS,
+        SEED_JOB_LIMITS,
         evidence_dir=evidence_dir / "job",
-        timeout=60,
+        timeout=SEED_JOB_TIMEOUT,
         job_spec=job_spec,
         input_digests=bound_input_digests,
         spec_path=spec_path,
@@ -1039,7 +1062,7 @@ def _materialize_seed(
                 "value": {"location": s["path"].as_uri(), "sha256": s["sha256"]},
             },
             **(
-                {"outcome": "retained", "scope": "Pinned SAM public response."}
+                {"outcome": "retained", "scope": s["scope"]}
                 if "observedAt" in s else
                 {"outcome": "unknown", "scope": f"Illustrative input for {s['system']}. No acquisition receipt supplied."}
             ),

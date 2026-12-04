@@ -24,6 +24,7 @@ import pyarrow.parquet as pq
 
 from failcases.cases import CASES, retire_epa_as_split, withdraw_quinn
 from spicyentities.build import SEED_PARAMETERS
+from spicyentities.landing import ACTOR as LANDING_ACTOR
 from spicyentities.ledger import load_ledger
 
 # Fresh test outputs bootstrap judgement history; an accepted release's history is always verified.
@@ -122,6 +123,7 @@ def test_rewriting_a_prior_release_judgement_is_refused(tmp_path, monkeypatch) -
     _mutate(monkeypatch, retract_and_append)
     retracted = build_seed_release(catalog, backend=DdkSeedCatalogBackend(), overwrite=True)
     rows = pq.read_table(retracted.data_dir / "tables/linked/entity-judgements.parquet").to_pylist()
+    rows = [row for row in rows if row["actor"] != LANDING_ACTOR]  # the constructed fixtures' judgements
     assert len(rows) == 5 and sum(row["retracted_at"] is None for row in rows) == 3
 
 

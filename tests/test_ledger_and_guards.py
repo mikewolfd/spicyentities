@@ -101,10 +101,16 @@ def test_missing_anchor_points_at_issuance() -> None:
 
 def test_once_per_entity_systems_follow_the_refspec_multiplicity() -> None:
     assert once_per_entity_systems() == (
-        "bioguide", "fec_committee", "fjc", "lda_registrant", "nppes", "regulations_gov_agency", "sam", "sec",
+        "bioguide", "bonica_rid", "cspan", "fdic_cert", "fec_committee", "fjc", "google_entity_id", "govtrack",
+        "ipeds_unitid", "lei", "lis", "maplight", "nppes", "opeid", "opensecrets", "pictorial",
+        "regulations_gov_agency", "ror", "sam", "sec", "thomas", "votesmart", "wikidata", "wikidata_org",
     )
-    assert {system: definition_multiplicity(SYSTEM_DEFINITIONS[system])
-            for system in ("ein", "fec_candidate", "lda_client")} == dict.fromkeys(("ein", "fec_candidate", "lda_client"), "multiple")
+    # lda_registrant is multiple since RefSpec 10b0cf84 (ss-cx8b: upstream collisions); page titles,
+    # re-issued bioguides, ICPSR codes and fund series never merge.
+    multiple = ("ballotpedia", "bioguide_previous", "ein", "fec_candidate", "house_history", "icpsr", "lda_client",
+                "lda_registrant", "sec_series", "wikipedia")
+    assert {system: definition_multiplicity(SYSTEM_DEFINITIONS[system]) for system in multiple} == dict.fromkeys(
+        multiple, "multiple")
     assert NON_MERGE_KEY_SYSTEMS == ("ein",)
     assert "never a merge key" in json.dumps(json.loads(
         (Path(__file__).parents[1] / "datamap/definitions/ein.json").read_bytes()))

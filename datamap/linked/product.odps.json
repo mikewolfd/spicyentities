@@ -59,9 +59,19 @@
       "name": "entity-lifecycle-events",
       "contractId": "urn:spicyentities:linked",
       "version": "0.1.0"
+    },
+    {
+      "name": "review-queue",
+      "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
     }
   ],
   "inputPorts": [
+    {
+      "name": "originals",
+      "contractId": "urn:spicyentities:original",
+      "version": "0.1.0"
+    },
     {
       "name": "normalized-entity-names",
       "contractId": "urn:spicyentities:extracted",
@@ -119,6 +129,11 @@
     },
     {
       "name": "lda-clients-ref",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "bundle-identifier-claims",
       "contractId": "urn:spicyentities:source",
       "version": "0.1.0"
     }

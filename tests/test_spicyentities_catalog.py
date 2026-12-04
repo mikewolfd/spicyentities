@@ -67,6 +67,7 @@ EXPECTED_DATASETS = {
     "source/fec-committees-ref",
     "source/lda-registrants-ref",
     "source/lda-clients-ref",
+    "source/bundle-identifier-claims",
     # L2 extracted
     "extracted/normalized-entity-names",
     # L3 linked
@@ -76,6 +77,7 @@ EXPECTED_DATASETS = {
     "linked/entity-identifiers",
     "linked/entity-matches",
     "linked/entity-overrides",
+    "linked/review-queue",
     "linked/entity-judgements",
     "linked/entity-redirects",
     "linked/entity-labels",
@@ -239,7 +241,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert release.catalog_selector.resolve(strict=True) == cat_dir
     assert release.data_selector.resolve(strict=True) == data_dir
     assert release.report["decision"] == "passed"
-    assert len(release.bindings) == 27
+    assert len(release.bindings) == 29
     metadata = json.loads((data_dir / "metadata.json").read_bytes())
     assert metadata["illustrative"] is True
     assert metadata["runs"][0]["inputCoverage"]["status"] == "partial"
@@ -303,7 +305,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
         assert digest == version_pins[path.as_uri()]
         if binding in job["inputs"]:
             assert digest == pinned_inputs[str(path)]
-    assert len(cat["versions"]) == 27
+    assert len(cat["versions"]) == 29
     assert len(cat["releases"]) == 1
     assert cat["releases"][0]["id"] == release.release_id
     assert release.release_id.startswith(f"{SEED_RELEASE_ID}:")
@@ -312,7 +314,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert len(membership["membershipSha256"]) == 64
     assert release.release_id.endswith(membership["membershipSha256"][:12])
     assert cat["releases"][0]["membership"] == "partial"
-    assert len(cat["releases"][0]["members"]) == 27
+    assert len(cat["releases"][0]["members"]) == 29
     assert len(cat["selections"]) == 1
     assert cat["selections"][0]["purpose"] == "illustrative"
     assert cat["selections"][0]["release"] == release.release_id
@@ -909,8 +911,8 @@ def test_precompiled_preview_peer_artifact_is_valid() -> None:
     frozen = export_frozen_catalog_release(PREVIEW_PEER_DIR, expected_lock_sha256=PREVIEW_PEER_PIN, audience="local")
     assert frozen.lock_sha256 == PREVIEW_PEER_PIN
     assert frozen.catalog["id"] == CATALOG_URN
-    assert len(frozen.catalog["datasets"]) == 27
-    assert len(frozen.catalog["versions"]) == 27
+    assert len(frozen.catalog["datasets"]) == 29
+    assert len(frozen.catalog["versions"]) == 29
     assert len(frozen.catalog["releases"]) == 1
     assert len(frozen.catalog["selections"]) == 1
 

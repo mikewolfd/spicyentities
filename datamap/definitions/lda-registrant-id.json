@@ -22,7 +22,12 @@
     {
       "vendor": "refspec",
       "property": "multiplicity",
-      "value": "once_per_entity"
+      "value": "multiple"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "House-era IDs collide upstream (e.g. 37155 names two registrants); identify together with the registration context."
     }
   ],
   "authoritativeDefinitions": [

@@ -30,7 +30,7 @@ from refspec.spicyentities.definitions import definition_path
 from spicyentities._seed_data import _layer_definitions, _seed_rows_by_dataset, _seed_source_payloads, seed_claims
 from spicyentities._tree import write_tree
 from spicyentities.agencies import load_agency_view, seed_agencies
-from spicyentities.guards import SYSTEM_SOURCES, anchor_recovery_systems
+from spicyentities.guards import DISCRIMINATED_SOURCES, SYSTEM_SOURCES, anchor_recovery_systems
 from spicyentities.ledger import load_ledger
 from spicyentities.paths import CATALOG_PROJECT_PATH, DATAMAP_ROOT, FIXTURES_DIR, REPO_ROOT
 
@@ -65,7 +65,10 @@ DEFAULT_DOCSPEC_LIMITS: dict[str, int] = {
     "max_metadata_bytes": 4 << 20,
 }
 
-# Definitions registered in spicyentities/project.ddk.json (all consumed by spicyentities datasets)
+# Definitions registered in spicyentities/project.ddk.json: exactly those a dataset
+# column references. The other identifier systems' definitions govern through the
+# installed refspec package (guards read multiplicity there; the landing checks
+# grammar there) and are not copied, since no column of this catalog cites them.
 CATALOG_USED_DEFINITIONS: tuple[str, ...] = (
     "bioguide-id",
     "courtlistener-court-id",
@@ -1055,8 +1058,9 @@ def _materialize_seed(
     holders: dict[tuple[str, str], set[str]] = defaultdict(set)
     for system, sources_of_system in SYSTEM_SOURCES.items():
         for target, field, _ in sources_of_system:
+            discriminator = DISCRIMINATED_SOURCES.get(target)
             for row in rows_by_alias[f"source/{target}"]:
-                if row.get(field) is not None:
+                if row.get(field) is not None and (discriminator is None or row[discriminator] == system):
                     holders[(system, row[field])].add(source_ids[row["source_sha256"]])
     entity_sources: dict[str, set[str]] = defaultdict(set)
     for row in rows_by_alias["linked/entity-identifiers"]:

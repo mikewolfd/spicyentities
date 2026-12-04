@@ -32,13 +32,18 @@ JUDGEMENTS = ("positive", "negative", "unsure")
 # RefSpec docs/decisions.md REF-035 evidence tiers, E1 (publisher owns both
 # vocabularies) through E5 (graph closure).
 EVIDENCE_GRADES = ("E1", "E2", "E3", "E4", "E5")
-LABEL_KINDS = ("canonical", "dba", "former", "short")
+# alias: another published name; matching_alias: a free-text token kept for matching, never displayed (P5 D6).
+LABEL_KINDS = ("canonical", "dba", "former", "short", "alias", "matching_alias")
 LIFECYCLE_EVENT_KINDS = ("renamed", "merged", "split", "duplicate", "withdrawn", "deactivated", "reactivated")
 METHOD_VERSION_PATTERN = r"^[a-z0-9][a-z0-9_.:-]*@[0-9A-Za-z][0-9A-Za-z_.+-]*$"
 
 # Identifier systems in linked/entity-identifiers, with the RefSpec definition
-# that governs each value (federal_agencies is the Federal Register slug, which
-# has no shared definition) and the L1 record each value resolves to.
+# that governs each value and the L1 record each value resolves to. Systems
+# with no shared definition: federal_agencies (the Federal Register slug),
+# ipeds_system (IPEDS F1SYSCOD system codes) and ipeds_unitid_previous (a
+# re-issued UnitID's earlier tenure, the bioguide_previous pattern; ss-kssi).
+# A system keys one entity kind (guard:system-single-kind), so Wikidata QIDs
+# are `wikidata` on people and `wikidata_org` on organizations.
 SYSTEM_DEFINITIONS: Mapping[str, str | None] = {
     "bioguide": "bioguide-id",
     "fjc": "fjc-nid",
@@ -52,23 +57,62 @@ SYSTEM_DEFINITIONS: Mapping[str, str | None] = {
     "lda_client": "lda-client-id",
     "regulations_gov_agency": "regulations-gov-agency-code",
     "federal_agencies": None,
+    # Phase 2 people (ADJUDICATION sheet A; RefSpec 10b0cf84).
+    "bioguide_previous": "bioguide-previous-id",
+    "ballotpedia": "ballotpedia-title",
+    "bonica_rid": "bonica-rid",
+    "cspan": "cspan-id",
+    "google_entity_id": "google-entity-id",
+    "govtrack": "govtrack-id",
+    "house_history": "house-history-id",
+    "icpsr": "icpsr-id",
+    "lis": "lis-id",
+    "maplight": "maplight-id",
+    "opensecrets": "opensecrets-id",
+    "pictorial": "pictorial-id",
+    "thomas": "thomas-id",
+    "votesmart": "votesmart-id",
+    "wikidata": "wikidata-qid",
+    "wikipedia": "wikipedia-title",
+    # Phase 2 organizations.
+    "fdic_cert": "fdic-cert",
+    "ipeds_system": None,
+    "ipeds_unitid": "ipeds-unitid",
+    "ipeds_unitid_previous": None,
+    "lei": "lei",
+    "opeid": "opeid",
+    "ror": "ror-id",
+    "sec_series": "sec-series-id",
+    "wikidata_org": "wikidata-qid",
 }
-# One owner for "which L1 records can carry this identifier": the catalog's
-# identifier-to-source relationships and the build's provenance both read it.
-# (target dataset, column, whether the column is the target's key)
-SYSTEM_SOURCES: Mapping[str, tuple[tuple[str, str, bool], ...]] = {
-    "bioguide": (("bioguide-members-ref", "bioguide_id", True),),
-    "fjc": (("fjc-judges-ref", "fjc_nid", True),),
-    "fec_candidate": (("fec-candidates-ref", "candidate_id", True),),
+# Systems whose values are re-issued to a different entity over time: they are
+# once_per_entity only among values current at as_of, and an entity recovers its
+# ledger ID only through a value it still holds (an end-dated value never does).
+TIME_SCOPED_SYSTEMS = ("bioguide", "ipeds_unitid")
+# L1 datasets that carry identifiers of many systems, one system per row in a
+# discriminator column: an identifier joins only the rows of its own system.
+DISCRIMINATED_SOURCES: Mapping[str, str] = {"bundle-identifier-claims": "source_system"}
+_CLAIMS = ("bundle-identifier-claims", "source_identifier", False)
+_LEGACY_SOURCES: Mapping[str, tuple[tuple[str, str, bool], ...]] = {
+    "bioguide": (("bioguide-members-ref", "bioguide_id", True), _CLAIMS),
+    "fjc": (("fjc-judges-ref", "fjc_nid", True), _CLAIMS),
+    "fec_candidate": (("fec-candidates-ref", "candidate_id", True), _CLAIMS),
     "nppes": (("nppes-providers-ref", "npi", True),),
     "sam": (("sam-entities-ref", "uei", True),),
     "sec": (("sec-issuers-ref", "cik", True),),
-    "ein": (("irs-exempt-organizations-ref", "ein", True), ("sec-issuers-ref", "ein", False)),
+    "ein": (("irs-exempt-organizations-ref", "ein", True), ("sec-issuers-ref", "ein", False), _CLAIMS),
     "fec_committee": (("fec-committees-ref", "committee_id", True),),
     "lda_registrant": (("lda-registrants-ref", "registrant_id", True),),
     "lda_client": (("lda-clients-ref", "client_id", True),),
     "regulations_gov_agency": (("federal-agencies", "agency_code", False),),
     "federal_agencies": (("federal-agencies", "agency_id", True),),
+}
+# One owner for "which L1 records can carry this identifier": the catalog's
+# identifier-to-source relationships and the build's provenance both read it.
+# (target dataset, column, whether the column is the target's key); every
+# Phase 2 system resolves to the bundle claims that carry it.
+SYSTEM_SOURCES: Mapping[str, tuple[tuple[str, str, bool], ...]] = {
+    system: _LEGACY_SOURCES.get(system, (_CLAIMS,)) for system in SYSTEM_DEFINITIONS
 }
 # entity-matches names L1 registries; where a registry's key is an indexed
 # identifier under another system label, this maps it.

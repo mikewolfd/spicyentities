@@ -491,9 +491,9 @@
         },
         {
           "name": "guard:merge-gives-two-once-per-entity-values",
-          "description": "No entity, after merges, may hold two values current at as_of of a once_per_entity scheme (bioguide, fec_committee, fjc, lda_registrant, nppes, regulations_gov_agency, sam, sec; read from the RefSpec definitions' multiplicity). An end-dated value (a predecessor's code) does not count.",
+          "description": "No entity, after merges, may hold two values current at as_of of a once_per_entity scheme (bioguide, bonica_rid, cspan, fdic_cert, fec_committee, fjc, google_entity_id, govtrack, ipeds_unitid, lei, lis, maplight, nppes, opeid, opensecrets, pictorial, regulations_gov_agency, ror, sam, sec, thomas, votesmart, wikidata, wikidata_org; read from the RefSpec definitions' multiplicity). An end-dated value (a predecessor's code) does not count.",
           "type": "sql",
-          "query": "WITH RECURSIVE\nidx AS (\n  SELECT entity_kind, source_system, source_identifier, COALESCE(person_id, org_id) AS entity_id,\n    valid_from, valid_through\n  FROM entity_identifiers\n),\ncur AS (SELECT * FROM entity_judgements WHERE retracted_at IS NULL),\npos AS (\n  SELECT l.entity_id AS a, r.entity_id AS b\n  FROM cur AS j\n  JOIN idx AS l ON l.entity_kind = j.entity_kind AND l.source_system = j.left_source_system\n    AND l.source_identifier = j.left_source_identifier\n  JOIN idx AS r ON r.entity_kind = j.entity_kind AND r.source_system = j.right_source_system\n    AND r.source_identifier = j.right_source_identifier\n  WHERE j.judgement = 'positive' AND l.entity_id <> r.entity_id\n  UNION ALL\n  SELECT superseded_id AS a, current_id AS b FROM entity_redirects\n),\nedge AS (SELECT a, b FROM pos UNION SELECT b AS a, a AS b FROM pos),\nreach(a, b) AS (\n  SELECT a, b FROM edge\n  UNION\n  SELECT reach.a, edge.b FROM reach JOIN edge ON reach.b = edge.a\n),\ncomp AS (SELECT a AS entity_id, MIN(b) AS rep FROM reach GROUP BY a),\nnode AS (\n  SELECT idx.entity_kind, idx.source_system, idx.source_identifier, idx.valid_from, idx.valid_through,\n    CASE WHEN comp.rep IS NULL OR idx.entity_id < comp.rep THEN idx.entity_id ELSE comp.rep END AS rep\n  FROM idx LEFT JOIN comp ON comp.entity_id = idx.entity_id\n)\n\nSELECT COUNT(*) AS violations FROM (\n  SELECT rep, entity_kind, source_system FROM node\n  WHERE source_system IN ('bioguide', 'fec_committee', 'fjc', 'lda_registrant', 'nppes', 'regulations_gov_agency', 'sam', 'sec') AND (node.valid_from IS NULL OR node.valid_from <= (SELECT MAX(as_of) FROM ${object})) AND (node.valid_through IS NULL OR node.valid_through >= (SELECT MAX(as_of) FROM ${object}))\n  GROUP BY rep, entity_kind, source_system\n  HAVING COUNT(DISTINCT source_identifier) > 1\n) AS clash",
+          "query": "WITH RECURSIVE\nidx AS (\n  SELECT entity_kind, source_system, source_identifier, COALESCE(person_id, org_id) AS entity_id,\n    valid_from, valid_through\n  FROM entity_identifiers\n),\ncur AS (SELECT * FROM entity_judgements WHERE retracted_at IS NULL),\npos AS (\n  SELECT l.entity_id AS a, r.entity_id AS b\n  FROM cur AS j\n  JOIN idx AS l ON l.entity_kind = j.entity_kind AND l.source_system = j.left_source_system\n    AND l.source_identifier = j.left_source_identifier\n  JOIN idx AS r ON r.entity_kind = j.entity_kind AND r.source_system = j.right_source_system\n    AND r.source_identifier = j.right_source_identifier\n  WHERE j.judgement = 'positive' AND l.entity_id <> r.entity_id\n  UNION ALL\n  SELECT superseded_id AS a, current_id AS b FROM entity_redirects\n),\nedge AS (SELECT a, b FROM pos UNION SELECT b AS a, a AS b FROM pos),\nreach(a, b) AS (\n  SELECT a, b FROM edge\n  UNION\n  SELECT reach.a, edge.b FROM reach JOIN edge ON reach.b = edge.a\n),\ncomp AS (SELECT a AS entity_id, MIN(b) AS rep FROM reach GROUP BY a),\nnode AS (\n  SELECT idx.entity_kind, idx.source_system, idx.source_identifier, idx.valid_from, idx.valid_through,\n    CASE WHEN comp.rep IS NULL OR idx.entity_id < comp.rep THEN idx.entity_id ELSE comp.rep END AS rep\n  FROM idx LEFT JOIN comp ON comp.entity_id = idx.entity_id\n)\n\nSELECT COUNT(*) AS violations FROM (\n  SELECT rep, entity_kind, source_system FROM node\n  WHERE source_system IN ('bioguide', 'bonica_rid', 'cspan', 'fdic_cert', 'fec_committee', 'fjc', 'google_entity_id', 'govtrack', 'ipeds_unitid', 'lei', 'lis', 'maplight', 'nppes', 'opeid', 'opensecrets', 'pictorial', 'regulations_gov_agency', 'ror', 'sam', 'sec', 'thomas', 'votesmart', 'wikidata', 'wikidata_org') AND (node.valid_from IS NULL OR node.valid_from <= (SELECT MAX(as_of) FROM ${object})) AND (node.valid_through IS NULL OR node.valid_through >= (SELECT MAX(as_of) FROM ${object}))\n  GROUP BY rep, entity_kind, source_system\n  HAVING COUNT(DISTINCT source_identifier) > 1\n) AS clash",
           "mustBe": 0
         },
         {
@@ -547,9 +547,9 @@
         },
         {
           "name": "guard:closed-list:entity_identifiers.source_system",
-          "description": "entity_identifiers.source_system takes only bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies.",
+          "description": "entity_identifiers.source_system takes only bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies, bioguide_previous, ballotpedia, bonica_rid, cspan, google_entity_id, govtrack, house_history, icpsr, lis, maplight, opensecrets, pictorial, thomas, votesmart, wikidata, wikipedia, fdic_cert, ipeds_system, ipeds_unitid, ipeds_unitid_previous, lei, opeid, ror, sec_series, wikidata_org.",
           "type": "sql",
-          "query": "SELECT COUNT(*) AS violations FROM entity_identifiers WHERE source_system IS NULL OR source_system NOT IN ('bioguide', 'fjc', 'fec_candidate', 'nppes', 'sam', 'sec', 'ein', 'fec_committee', 'lda_registrant', 'lda_client', 'regulations_gov_agency', 'federal_agencies')",
+          "query": "SELECT COUNT(*) AS violations FROM entity_identifiers WHERE source_system IS NULL OR source_system NOT IN ('bioguide', 'fjc', 'fec_candidate', 'nppes', 'sam', 'sec', 'ein', 'fec_committee', 'lda_registrant', 'lda_client', 'regulations_gov_agency', 'federal_agencies', 'bioguide_previous', 'ballotpedia', 'bonica_rid', 'cspan', 'google_entity_id', 'govtrack', 'house_history', 'icpsr', 'lis', 'maplight', 'opensecrets', 'pictorial', 'thomas', 'votesmart', 'wikidata', 'wikipedia', 'fdic_cert', 'ipeds_system', 'ipeds_unitid', 'ipeds_unitid_previous', 'lei', 'opeid', 'ror', 'sec_series', 'wikidata_org')",
           "mustBe": 0
         },
         {
@@ -582,16 +582,16 @@
         },
         {
           "name": "guard:closed-list:entity_judgements.left_source_system",
-          "description": "entity_judgements.left_source_system takes only bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies.",
+          "description": "entity_judgements.left_source_system takes only bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies, bioguide_previous, ballotpedia, bonica_rid, cspan, google_entity_id, govtrack, house_history, icpsr, lis, maplight, opensecrets, pictorial, thomas, votesmart, wikidata, wikipedia, fdic_cert, ipeds_system, ipeds_unitid, ipeds_unitid_previous, lei, opeid, ror, sec_series, wikidata_org.",
           "type": "sql",
-          "query": "SELECT COUNT(*) AS violations FROM entity_judgements WHERE left_source_system IS NULL OR left_source_system NOT IN ('bioguide', 'fjc', 'fec_candidate', 'nppes', 'sam', 'sec', 'ein', 'fec_committee', 'lda_registrant', 'lda_client', 'regulations_gov_agency', 'federal_agencies')",
+          "query": "SELECT COUNT(*) AS violations FROM entity_judgements WHERE left_source_system IS NULL OR left_source_system NOT IN ('bioguide', 'fjc', 'fec_candidate', 'nppes', 'sam', 'sec', 'ein', 'fec_committee', 'lda_registrant', 'lda_client', 'regulations_gov_agency', 'federal_agencies', 'bioguide_previous', 'ballotpedia', 'bonica_rid', 'cspan', 'google_entity_id', 'govtrack', 'house_history', 'icpsr', 'lis', 'maplight', 'opensecrets', 'pictorial', 'thomas', 'votesmart', 'wikidata', 'wikipedia', 'fdic_cert', 'ipeds_system', 'ipeds_unitid', 'ipeds_unitid_previous', 'lei', 'opeid', 'ror', 'sec_series', 'wikidata_org')",
           "mustBe": 0
         },
         {
           "name": "guard:closed-list:entity_judgements.right_source_system",
-          "description": "entity_judgements.right_source_system takes only bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies.",
+          "description": "entity_judgements.right_source_system takes only bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies, bioguide_previous, ballotpedia, bonica_rid, cspan, google_entity_id, govtrack, house_history, icpsr, lis, maplight, opensecrets, pictorial, thomas, votesmart, wikidata, wikipedia, fdic_cert, ipeds_system, ipeds_unitid, ipeds_unitid_previous, lei, opeid, ror, sec_series, wikidata_org.",
           "type": "sql",
-          "query": "SELECT COUNT(*) AS violations FROM entity_judgements WHERE right_source_system IS NULL OR right_source_system NOT IN ('bioguide', 'fjc', 'fec_candidate', 'nppes', 'sam', 'sec', 'ein', 'fec_committee', 'lda_registrant', 'lda_client', 'regulations_gov_agency', 'federal_agencies')",
+          "query": "SELECT COUNT(*) AS violations FROM entity_judgements WHERE right_source_system IS NULL OR right_source_system NOT IN ('bioguide', 'fjc', 'fec_candidate', 'nppes', 'sam', 'sec', 'ein', 'fec_committee', 'lda_registrant', 'lda_client', 'regulations_gov_agency', 'federal_agencies', 'bioguide_previous', 'ballotpedia', 'bonica_rid', 'cspan', 'google_entity_id', 'govtrack', 'house_history', 'icpsr', 'lis', 'maplight', 'opensecrets', 'pictorial', 'thomas', 'votesmart', 'wikidata', 'wikipedia', 'fdic_cert', 'ipeds_system', 'ipeds_unitid', 'ipeds_unitid_previous', 'lei', 'opeid', 'ror', 'sec_series', 'wikidata_org')",
           "mustBe": 0
         },
         {
@@ -617,9 +617,9 @@
         },
         {
           "name": "guard:closed-list:entity_labels.label_kind",
-          "description": "entity_labels.label_kind takes only canonical, dba, former, short.",
+          "description": "entity_labels.label_kind takes only canonical, dba, former, short, alias, matching_alias.",
           "type": "sql",
-          "query": "SELECT COUNT(*) AS violations FROM entity_labels WHERE label_kind IS NULL OR label_kind NOT IN ('canonical', 'dba', 'former', 'short')",
+          "query": "SELECT COUNT(*) AS violations FROM entity_labels WHERE label_kind IS NULL OR label_kind NOT IN ('canonical', 'dba', 'former', 'short', 'alias', 'matching_alias')",
           "mustBe": 0
         },
         {

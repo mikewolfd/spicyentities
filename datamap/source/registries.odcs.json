@@ -1000,6 +1000,110 @@
           }
         }
       ]
+    },
+    {
+      "id": "bundle_identifier_claims",
+      "name": "bundle_identifier_claims",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One identifier value one acquisition bundle asserts, on the record that carries it.",
+      "description": "Identifier claims from the digest-pinned Phase 2 acquisition bundles (bundles/phase2.pin.json), in the canonical system spelling with the verbatim value kept. Every claim is here, landed or not; linked/entity-identifiers holds what landed and linked/review-queue what was held.",
+      "properties": [
+        {
+          "name": "claim_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "clm- and the first 16 hex of SHA-256 over the claim's bundle file, locator, system and value.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1,
+          "logicalTypeOptions": {
+            "pattern": "^clm-[0-9a-f]{16}$"
+          }
+        },
+        {
+          "name": "source_system",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Canonical identifier system, one of bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies, bioguide_previous, ballotpedia, bonica_rid, cspan, google_entity_id, govtrack, house_history, icpsr, lis, maplight, opensecrets, pictorial, thomas, votesmart, wikidata, wikipedia, fdic_cert, ipeds_system, ipeds_unitid, ipeds_unitid_previous, lei, opeid, ror, sec_series, wikidata_org.",
+          "required": true
+        },
+        {
+          "name": "source_identifier",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Value normalized per the system's RefSpec definition (ballotpedia titles take spaces; percent-escapes decode).",
+          "required": true
+        },
+        {
+          "name": "raw_value",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "The value exactly as the bundle carries it.",
+          "required": true
+        },
+        {
+          "name": "entity_kind",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Entity kind the claim is about ('person' or 'organization').",
+          "required": true
+        },
+        {
+          "name": "holder_system",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "System of the record the claim sits on, when it is not the record's own key."
+        },
+        {
+          "name": "holder_identifier",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Key of the record the claim sits on, when it is not the record's own key."
+        },
+        {
+          "name": "claim_source",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Upstream release that asserts the claim, as method@version.",
+          "required": true
+        },
+        {
+          "name": "upstream_status",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Upstream status of the claim or its record when not plainly current (deprecated rank, withdrawn, inactive, grammar misfit)."
+        },
+        {
+          "name": "valid_from",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "First date the source shows the value on the record, when it dates it."
+        },
+        {
+          "name": "valid_through",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "Last date the source shows the value on the record, when it has ended."
+        },
+        {
+          "name": "locator",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Record locator in the upstream capture (file:line, record ordinal, statement GUID).",
+          "required": true
+        },
+        {
+          "name": "source_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SHA-256 digest of the input bytes in original/originals.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      ]
     }
   ]
 }

@@ -262,7 +262,7 @@
           "name": "source_system",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Identifier system, one of bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies.",
+          "description": "Identifier system, one of bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies, bioguide_previous, ballotpedia, bonica_rid, cspan, google_entity_id, govtrack, house_history, icpsr, lis, maplight, opensecrets, pictorial, thomas, votesmart, wikidata, wikipedia, fdic_cert, ipeds_system, ipeds_unitid, ipeds_unitid_previous, lei, opeid, ror, sec_series, wikidata_org.",
           "required": true,
           "primaryKey": true,
           "primaryKeyPosition": 2
@@ -645,7 +645,7 @@
           "name": "label_kind",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "One of canonical, dba, former, short.",
+          "description": "One of canonical, dba, former, short, alias, matching_alias.",
           "required": true,
           "primaryKey": true,
           "primaryKeyPosition": 2
@@ -737,6 +737,117 @@
           "physicalType": "VARCHAR",
           "description": "Citation of the record the event rests on.",
           "required": true
+        }
+      ]
+    },
+    {
+      "id": "review_queue",
+      "name": "review_queue",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One bundle assertion the landing held back for owner adjudication, with its reason.",
+      "description": "The owner's review queue: identifiers and judgements a bundle asserted but the landing did not admit (upstream holds, cross-source conflicts, re-issued keys, would-be merges of two once_per_entity values). Nothing here is indexed; an adjudicated row lands as a judgement or override.",
+      "properties": [
+        {
+          "name": "queue_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "rq- and the first 16 hex of SHA-256 over the category and the held assertion.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1,
+          "logicalTypeOptions": {
+            "pattern": "^rq-[0-9a-f]{16}$"
+          }
+        },
+        {
+          "name": "category",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Queue category, the adjudication bucket the row waits in.",
+          "required": true
+        },
+        {
+          "name": "reason",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Why the landing held the assertion.",
+          "required": true
+        },
+        {
+          "name": "entity_kind",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Entity kind ('person' or 'organization').",
+          "required": true
+        },
+        {
+          "name": "left_source_system",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "System of the held identifier, or of a judgement's left side.",
+          "required": true
+        },
+        {
+          "name": "left_source_identifier",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Value of the held identifier, or of a judgement's left side.",
+          "required": true
+        },
+        {
+          "name": "right_source_system",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "System of a held judgement's right side; null for an identifier hold."
+        },
+        {
+          "name": "right_source_identifier",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Value of a held judgement's right side; null for an identifier hold."
+        },
+        {
+          "name": "proposed",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "What the bundle proposed: positive, negative or unsure for a judgement, identifier for an identifier.",
+          "required": true
+        },
+        {
+          "name": "evidence_grade",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Proposed REF-035 tier, one of E1, E2, E3, E4, E5, when the assertion is a judgement."
+        },
+        {
+          "name": "method_version",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Upstream release that asserts it, as method@version.",
+          "required": true
+        },
+        {
+          "name": "locator",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Record locator in the upstream capture."
+        },
+        {
+          "name": "detail",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Evidence for the reviewer: the competing holder, the upstream flag, the name history."
+        },
+        {
+          "name": "source_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SHA-256 digest of the input bytes in original/originals.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
         }
       ]
     }

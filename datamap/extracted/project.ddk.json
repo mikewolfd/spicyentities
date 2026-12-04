@@ -112,6 +112,13 @@
       },
       {
         "product": "extracted-product",
+        "direction": "input",
+        "port": "bundle-identifier-claims",
+        "version": "0.1.0",
+        "dataset": "/source/bundle-identifier-claims"
+      },
+      {
+        "product": "extracted-product",
         "direction": "output",
         "port": "normalized-entity-names",
         "version": "0.1.0",
@@ -165,7 +172,8 @@
           "fec_candidates_ref": "/source/fec-candidates-ref",
           "fec_committees_ref": "/source/fec-committees-ref",
           "lda_registrants_ref": "/source/lda-registrants-ref",
-          "lda_clients_ref": "/source/lda-clients-ref"
+          "lda_clients_ref": "/source/lda-clients-ref",
+          "bundle_identifier_claims": "/source/bundle-identifier-claims"
         },
         "relationships": [],
         "parameters": {

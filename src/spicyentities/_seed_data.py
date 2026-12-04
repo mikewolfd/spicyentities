@@ -9,6 +9,7 @@ from typing import Any
 
 from spicyentities.guards import (
     AUDIENCES,
+    DISCRIMINATED_SOURCES,
     EVIDENCE_GRADES,
     JUDGEMENTS,
     LABEL_KINDS,
@@ -19,6 +20,7 @@ from spicyentities.guards import (
     SYSTEM_DEFINITIONS,
     RESOLUTION_STATUSES,
     SYSTEM_SOURCES,
+    TIME_SCOPED_SYSTEMS,
     anchor_recovery_systems,
     crosswalk_agreement_rules,
     entity_resolution_guards,
@@ -394,6 +396,28 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 sha_col,
             ],
         ),
+        _table(
+            "bundle-identifier-claims",
+            role="source_record",
+            origin="third_party",
+            granularity="One identifier value one acquisition bundle asserts, on the record that carries it.",
+            description="Identifier claims from the digest-pinned Phase 2 acquisition bundles (bundles/phase2.pin.json), in the canonical system spelling with the verbatim value kept. Every claim is here, landed or not; linked/entity-identifiers holds what landed and linked/review-queue what was held.",
+            properties=[
+                _col("claim_id", "string", "clm- and the first 16 hex of SHA-256 over the claim's bundle file, locator, system and value.", pk_pos=1, pattern=r"^clm-[0-9a-f]{16}$"),
+                _col("source_system", "string", f"Canonical identifier system, one of {', '.join(SYSTEM_DEFINITIONS)}.", required=True),
+                _col("source_identifier", "string", "Value normalized per the system's RefSpec definition (ballotpedia titles take spaces; percent-escapes decode).", required=True),
+                _col("raw_value", "string", "The value exactly as the bundle carries it.", required=True),
+                _col("entity_kind", "string", "Entity kind the claim is about ('person' or 'organization').", required=True),
+                _col("holder_system", "string", "System of the record the claim sits on, when it is not the record's own key."),
+                _col("holder_identifier", "string", "Key of the record the claim sits on, when it is not the record's own key."),
+                _col("claim_source", "string", "Upstream release that asserts the claim, as method@version.", required=True),
+                _col("upstream_status", "string", "Upstream status of the claim or its record when not plainly current (deprecated rank, withdrawn, inactive, grammar misfit)."),
+                _col("valid_from", "date", "First date the source shows the value on the record, when it dates it."),
+                _col("valid_through", "date", "Last date the source shows the value on the record, when it has ended."),
+                _col("locator", "string", "Record locator in the upstream capture (file:line, record ordinal, statement GUID).", required=True),
+                sha_col,
+            ],
+        ),
     ]
 
     l2_tables = [
@@ -590,6 +614,29 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("evidence", "string", "Citation of the record the event rests on.", required=True),
             ],
         ),
+        _table(
+            "review-queue",
+            role="evidence",
+            origin="rule",
+            granularity="One bundle assertion the landing held back for owner adjudication, with its reason.",
+            description="The owner's review queue: identifiers and judgements a bundle asserted but the landing did not admit (upstream holds, cross-source conflicts, re-issued keys, would-be merges of two once_per_entity values). Nothing here is indexed; an adjudicated row lands as a judgement or override.",
+            properties=[
+                _col("queue_id", "string", "rq- and the first 16 hex of SHA-256 over the category and the held assertion.", pk_pos=1, pattern=r"^rq-[0-9a-f]{16}$"),
+                _col("category", "string", "Queue category, the adjudication bucket the row waits in.", required=True),
+                _col("reason", "string", "Why the landing held the assertion.", required=True),
+                _col("entity_kind", "string", "Entity kind ('person' or 'organization').", required=True),
+                _col("left_source_system", "string", "System of the held identifier, or of a judgement's left side.", required=True),
+                _col("left_source_identifier", "string", "Value of the held identifier, or of a judgement's left side.", required=True),
+                _col("right_source_system", "string", "System of a held judgement's right side; null for an identifier hold."),
+                _col("right_source_identifier", "string", "Value of a held judgement's right side; null for an identifier hold."),
+                _col("proposed", "string", "What the bundle proposed: positive, negative or unsure for a judgement, identifier for an identifier.", required=True),
+                _col("evidence_grade", "string", f"Proposed REF-035 tier, one of {', '.join(EVIDENCE_GRADES)}, when the assertion is a judgement."),
+                _col("method_version", "string", "Upstream release that asserts it, as method@version.", required=True),
+                _col("locator", "string", "Record locator in the upstream capture."),
+                _col("detail", "string", "Evidence for the reviewer: the competing holder, the upstream flag, the name history."),
+                sha_col,
+            ],
+        ),
     ]
 
     l4_tables = [
@@ -750,6 +797,8 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             _rel(f"entity-identifiers-{system.replace('_', '-')}" + (f"-{target}" if len(sources) > 1 else ""),
                  "entity-identifiers", ["source_identifier"],
                  f"/source/{target}", [field], source_when={"field": "source_system", "equals": system},
+                 target_when=({"field": DISCRIMINATED_SOURCES[target], "equals": system}
+                              if target in DISCRIMINATED_SOURCES else None),
                  nulls="reject", meaning=f"Discriminated {system} identifier join to an L1 record in source/{target} that carries it.",
                  # DDK declares many-to-one only onto a target's key.
                  cardinality="many_to_one" if keyed else "many_to_many")
@@ -782,6 +831,8 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         _rel("entity-matches-fec-committee", "entity-matches", ["source_key"], "/source/fec-committees-ref", ["committee_id"], source_when={"field": "source_system", "equals": "fec_committee"}, nulls="reject", meaning="Discriminated entity-matches source_key join to FEC committees."),
         _rel("entity-matches-lda-registrant", "entity-matches", ["source_key"], "/source/lda-registrants-ref", ["registrant_id"], source_when={"field": "source_system", "equals": "lda_registrant"}, nulls="reject", meaning="Discriminated entity-matches source_key join to Senate OPR LDA registrants."),
         _rel("entity-matches-lda-client", "entity-matches", ["source_key"], "/source/lda-clients-ref", ["client_id"], source_when={"field": "source_system", "equals": "lda_client"}, nulls="reject", meaning="Discriminated entity-matches source_key join to Senate OPR LDA clients."),
+        _rel("review-queue-originals", "review-queue", ["source_sha256"], "/original/originals", ["sha256"],
+             nulls="reject", meaning="Traces each held assertion to the pinned bundle file that carries it."),
         _rel("entity-overrides-normalized-names", "entity-overrides", ["source_system", "source_key"], "/extracted/normalized-entity-names", ["source_system", "source_key"], nulls="reject", resolution="required", meaning="Every human override targets an extracted L2 source entity record."),
     ]
 
@@ -906,6 +957,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             "product_type": "aggregate",
             "tables": l3_tables,
             "input_ports": [
+                ("originals", f"{PROJECT_URN}:original", "/original/originals"),
                 ("normalized-entity-names", f"{PROJECT_URN}:extracted", "/extracted/normalized-entity-names"),
                 *((t["alias"], f"{PROJECT_URN}:source", f"/source/{t['alias']}") for t in l1_tables),
             ],
@@ -1266,7 +1318,11 @@ def _entity_specs(agencies: Sequence[Mapping[str, Any]], uei: str, legal_busines
 
 
 def _claims(specs: Sequence[Mapping[str, Any]]) -> list[EntityClaim]:
-    return [EntityClaim(spec["kind"], spec["anchor"], tuple((system, value) for system, value, *_ in spec["identifiers"]))
+    """Ledger claims: an entity recovers its ID through any identifier it has held,
+    except an ended value of a time-scoped system, which may now name another entity."""
+    return [EntityClaim(spec["kind"], spec["anchor"], tuple(
+        (system, value) for system, value, _, _, valid_through in spec["identifiers"]
+        if valid_through is None or system not in TIME_SCOPED_SYSTEMS))
             for spec in specs]
 
 
@@ -1400,6 +1456,8 @@ def _seed_rows_by_dataset(
         "linked/entity-labels": labels,
         "linked/entity-lifecycle-events": events,
         "linked/entity-overrides": [],
+        "linked/review-queue": [],
+        "source/bundle-identifier-claims": [],
         "linked/entity-matches": [
             {"match_id": f"m-{match_prefix[system]}-{key}", "entity_id": entity_id, "entity_kind": kind,
              "source_system": system, "source_key": key, "match_method": "exact_authority_key",

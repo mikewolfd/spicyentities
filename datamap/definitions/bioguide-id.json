@@ -34,6 +34,11 @@
     },
     {
       "vendor": "refspec",
+      "property": "usageNote",
+      "value": "Retired IDs are re-issued to new members (e.g. W000790 Enid Greene Waldholtz, then Raphael Warnock); identify together with an era."
+    },
+    {
+      "vendor": "refspec",
       "property": "resolver",
       "value": "https://bioguide.congress.gov/search/bio/$1"
     }

@@ -9,14 +9,28 @@ from pathlib import Path
 
 import pytest
 
+from spicyentities._seed_data import seed_claims
+from spicyentities.agencies import load_agency_view, seed_agencies
 from spicyentities.build import seed_entity_anchors
 from spicyentities.guards import NON_MERGE_KEY_SYSTEMS, SYSTEM_DEFINITIONS, definition_multiplicity, once_per_entity_systems
-from spicyentities.ledger import ID_PATTERN, LEDGER_PATH, issue, load_ledger
+from spicyentities.ledger import ID_PATTERN, LEDGER_PATH, head_path_for, issue, load_ledger
+
+
+def _copy_ledger(tmp_path: Path) -> Path:
+    path = tmp_path / "ids.jsonl"
+    shutil.copy(LEDGER_PATH, path)
+    shutil.copy(head_path_for(LEDGER_PATH), head_path_for(path))
+    return path
+
+
+def _seed_claims(agencies=None):
+    return seed_claims(agencies or seed_agencies(load_agency_view()), "YLQMY5SGNE55", "3M COMPANY")
 
 
 def test_committed_ledger_issues_every_seed_anchor_an_opaque_id() -> None:
     ledger = load_ledger()
-    anchors = seed_entity_anchors()
+    assert seed_entity_anchors() == []
+    anchors = [(claim.kind, *claim.anchor) for claim in _seed_claims()]
     ids = [ledger.id_for(*anchor) for anchor in anchors]
     assert len(set(ids)) == len(ids) == len(ledger.by_anchor)
     assert all(ID_PATTERN.fullmatch(entity_id) for entity_id in ids)
@@ -26,8 +40,7 @@ def test_committed_ledger_issues_every_seed_anchor_an_opaque_id() -> None:
 
 
 def test_issue_appends_once_and_the_chain_refuses_edits(tmp_path: Path) -> None:
-    path = tmp_path / "ids.jsonl"
-    shutil.copy(LEDGER_PATH, path)
+    path = _copy_ledger(tmp_path)
     before = path.read_bytes()
     existing = next(iter(load_ledger(path).by_anchor))
     assert issue([existing], path) == []
@@ -45,6 +58,34 @@ def test_issue_appends_once_and_the_chain_refuses_edits(tmp_path: Path) -> None:
     path.write_bytes(b"".join(lines[:3] + lines[4:]))
     with pytest.raises(ValueError, match="chain broken at line 4"):
         load_ledger(path)
+
+
+def test_shortened_ledger_is_refused_against_its_pinned_head(tmp_path: Path) -> None:
+    path = _copy_ledger(tmp_path)
+    lines = path.read_bytes().splitlines(keepends=True)
+    path.write_bytes(b"".join(lines[:-1]))
+    with pytest.raises(ValueError, match="pinned head is line 21"):
+        load_ledger(path)
+    with pytest.raises(ValueError, match="pinned head"):
+        issue([("person", "bioguide", "X999993")], path)
+
+
+def test_a_later_rename_keeps_the_issued_entity_id(tmp_path: Path) -> None:
+    """Simulate CMS renamed after the seed: the new slug resolves to CMS's issued ID, nothing is minted."""
+    ledger = load_ledger()
+    agencies = seed_agencies(load_agency_view())
+    cms_id = ledger.id_for("organization", "federal_agencies", "centers-for-medicare-medicaid-services")
+    cms = next(row for row in agencies if row["short_name"] == "CMS")
+    renamed = {**cms, "id": 9045, "slug": "medicare-and-medicaid-administration",
+               "name": "Medicare and Medicaid Administration", "short_name": "MMA", "regulations_gov_code": "MMA"}
+    cms.update(successor_id=9045, succession_event_id="test#event:cms-rename", succession_date="2030-01-01")
+    claims = _seed_claims([*agencies, renamed])
+    resolved, missing = ledger.resolve(claims)
+    assert missing == []
+    assert resolved[("federal_agencies", "medicare-and-medicaid-administration")] == cms_id
+    assert ("federal_agencies", "centers-for-medicare-medicaid-services") not in resolved
+    path = _copy_ledger(tmp_path)
+    assert issue([(claim.kind, *claim.anchor) for claim in missing], path) == []
 
 
 def test_missing_anchor_points_at_issuance() -> None:

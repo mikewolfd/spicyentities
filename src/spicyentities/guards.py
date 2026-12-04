@@ -53,20 +53,36 @@ SYSTEM_DEFINITIONS: Mapping[str, str | None] = {
     "regulations_gov_agency": "regulations-gov-agency-code",
     "federal_agencies": None,
 }
-SYSTEM_SOURCES: Mapping[str, tuple[str, str]] = {
-    "bioguide": ("bioguide-members-ref", "bioguide_id"),
-    "fjc": ("fjc-judges-ref", "fjc_nid"),
-    "fec_candidate": ("fec-candidates-ref", "candidate_id"),
-    "nppes": ("nppes-providers-ref", "npi"),
-    "sam": ("sam-entities-ref", "uei"),
-    "sec": ("sec-issuers-ref", "cik"),
-    "ein": ("irs-exempt-organizations-ref", "ein"),
-    "fec_committee": ("fec-committees-ref", "committee_id"),
-    "lda_registrant": ("lda-registrants-ref", "registrant_id"),
-    "lda_client": ("lda-clients-ref", "client_id"),
-    "regulations_gov_agency": ("federal-agencies", "agency_code"),
-    "federal_agencies": ("federal-agencies", "agency_id"),
+# One owner for "which L1 records can carry this identifier": the catalog's
+# identifier-to-source relationships and the build's provenance both read it.
+# (target dataset, column, whether the column is the target's key)
+SYSTEM_SOURCES: Mapping[str, tuple[tuple[str, str, bool], ...]] = {
+    "bioguide": (("bioguide-members-ref", "bioguide_id", True),),
+    "fjc": (("fjc-judges-ref", "fjc_nid", True),),
+    "fec_candidate": (("fec-candidates-ref", "candidate_id", True),),
+    "nppes": (("nppes-providers-ref", "npi", True),),
+    "sam": (("sam-entities-ref", "uei", True),),
+    "sec": (("sec-issuers-ref", "cik", True),),
+    "ein": (("irs-exempt-organizations-ref", "ein", True), ("sec-issuers-ref", "ein", False)),
+    "fec_committee": (("fec-committees-ref", "committee_id", True),),
+    "lda_registrant": (("lda-registrants-ref", "registrant_id", True),),
+    "lda_client": (("lda-clients-ref", "client_id", True),),
+    "regulations_gov_agency": (("federal-agencies", "agency_code", False),),
+    "federal_agencies": (("federal-agencies", "agency_id", True),),
 }
+# entity-matches names L1 registries; where a registry's key is an indexed
+# identifier under another system label, this maps it.
+MATCH_IDENTIFIER_SYSTEMS: Mapping[str, str] = {"irs_eo": "ein"}
+# answers/entity-resolution: how each status answers.
+RESOLUTION_STATUSES: Mapping[str, str] = {
+    "active": "current", "inactive": "current", "merged": "redirected", "duplicate": "redirected",
+    "split": "split", "withdrawn": "withdrawn",
+}
+JUDGEMENT_COLUMNS = (
+    "judgement_id", "entity_kind", "left_source_system", "left_source_identifier", "right_source_system",
+    "right_source_identifier", "judgement", "evidence_grade", "method_version", "actor", "created_at",
+    "retracted_at", "rationale", "audience",
+)
 # The EIN definition's usageNote: shared across related filers (a sponsor and its
 # PAC); a crosswalk attribute, never a merge key.
 NON_MERGE_KEY_SYSTEMS = ("ein",)
@@ -88,6 +104,16 @@ def once_per_entity_systems() -> tuple[str, ...]:
 
 def _in(values: Sequence[str]) -> str:
     return ", ".join("'" + value.replace("'", "''") + "'" for value in values)
+
+
+def _valid_at(alias: str, as_of: str) -> str:
+    """An identifier or label is current at as_of when as_of falls inside both bounds."""
+    return (f"({alias}.valid_from IS NULL OR {alias}.valid_from <= {as_of}) "
+            f"AND ({alias}.valid_through IS NULL OR {alias}.valid_through >= {as_of})")
+
+
+# The release's effective date, carried on every answers/entity-resolution row.
+_AS_OF = "(SELECT MAX(as_of) FROM ${object})"
 
 
 def _rule(name: str, description: str, query: str) -> dict[str, Any]:
@@ -387,24 +413,24 @@ WHERE (s.status IN ({_in(REDIRECT_REASONS)}) AND (r.n IS NULL OR r.n <> 1 OR r.r
         ))
     rules.append(_rule(
         "guard:canonical-label-agrees",
-        "Each entity has exactly one current canonical label, equal to its canonical_name.",
-        "WITH " + _SPINE.strip() + """
+        "Each entity has exactly one canonical label current at the release's as_of date, equal to its canonical_name.",
+        "WITH " + _SPINE.strip() + f"""
 SELECT COUNT(*) AS violations FROM spine AS s
 LEFT JOIN (
-  SELECT entity_kind, entity_id, MIN(label) AS label, COUNT(*) AS n FROM entity_labels
-  WHERE label_kind = 'canonical' AND valid_through IS NULL GROUP BY entity_kind, entity_id
+  SELECT entity_kind, entity_id, MIN(label) AS label, COUNT(*) AS n FROM entity_labels AS lab
+  WHERE label_kind = 'canonical' AND {_valid_at("lab", _AS_OF)} GROUP BY entity_kind, entity_id
 ) AS l ON l.entity_kind = s.entity_kind AND l.entity_id = s.entity_id
 WHERE l.n IS NULL OR l.n <> 1 OR l.label <> s.canonical_name
 """,
     ))
     rules.append(_rule(
         "guard:one-primary-anchor",
-        "Each active or inactive entity has exactly one current primary identifier, its external anchor.",
+        "Each active or inactive entity has exactly one primary identifier current at as_of, its external anchor.",
         "WITH " + _SPINE.strip() + f"""
 SELECT COUNT(*) AS violations FROM spine AS s
 LEFT JOIN (
-  SELECT COALESCE(person_id, org_id) AS entity_id, COUNT(*) AS n FROM entity_identifiers
-  WHERE is_primary AND valid_through IS NULL GROUP BY COALESCE(person_id, org_id)
+  SELECT COALESCE(person_id, org_id) AS entity_id, COUNT(*) AS n FROM entity_identifiers AS i
+  WHERE is_primary AND {_valid_at("i", _AS_OF)} GROUP BY COALESCE(person_id, org_id)
 ) AS p ON p.entity_id = s.entity_id
 WHERE s.status IN ({_in(CURRENT_STATUSES)}) AND (p.n IS NULL OR p.n <> 1)
 """,
@@ -426,6 +452,98 @@ WHERE a.successor_agency_id IS NOT NULL
   AND (p.entity_id IS NULL OR s.entity_id IS NULL OR p.entity_id <> s.entity_id)
 """,
     ))
+    # Judgement history: the previously accepted release's rows survive unchanged.
+    same = " AND ".join(f"(c.{col} IS NOT DISTINCT FROM p.{col})" for col in JUDGEMENT_COLUMNS if col != "retracted_at")
+    rules.append(_rule(
+        "guard:judgement-history-preserved",
+        "Every judgement of the previously accepted release reappears unchanged; only a first retracted_at may be added. New rows append.",
+        f"""
+SELECT COUNT(*) AS violations FROM prior_entity_judgements AS p
+LEFT JOIN entity_judgements AS c ON c.judgement_id = p.judgement_id
+WHERE c.judgement_id IS NULL OR NOT ({same})
+   OR NOT (p.retracted_at IS NULL OR (c.retracted_at IS NOT DISTINCT FROM p.retracted_at))
+""",
+    ))
+
+    # Publication: a judgement is never more public than the entities it names.
+    rules.append(_rule(
+        "guard:judgement-audience-within-participants",
+        "A publishable judgement names only publishable entities; private participants keep it internal.",
+        "WITH " + _SPINE.strip() + """,
+side AS (
+  SELECT judgement_id, entity_kind, left_source_system AS source_system, left_source_identifier AS source_identifier
+  FROM entity_judgements WHERE audience = 'publishable'
+  UNION ALL
+  SELECT judgement_id, entity_kind, right_source_system, right_source_identifier
+  FROM entity_judgements WHERE audience = 'publishable'
+),
+aud AS (
+  SELECT entity_id, audience FROM (
+    SELECT person_id AS entity_id, audience FROM people UNION ALL SELECT org_id, audience FROM organizations
+  ) AS a
+)
+SELECT COUNT(DISTINCT side.judgement_id) AS violations FROM side
+LEFT JOIN entity_identifiers AS i ON i.entity_kind = side.entity_kind AND i.source_system = side.source_system
+  AND i.source_identifier = side.source_identifier
+LEFT JOIN aud ON aud.entity_id = COALESCE(i.person_id, i.org_id)
+WHERE aud.audience IS NULL OR aud.audience <> 'publishable'
+""",
+    ))
+
+    # entity-matches is a second identity answer: where its key is indexed, it must agree.
+    match_system = "CASE m.source_system " + " ".join(
+        f"WHEN '{registry}' THEN '{system}'" for registry, system in MATCH_IDENTIFIER_SYSTEMS.items()
+    ) + " ELSE m.source_system END"
+    rules.append(_rule(
+        "guard:match-agrees-with-index",
+        "Every entity-matches row whose source key is an indexed identifier targets the entity the index resolves it to (after one redirect hop).",
+        f"""
+SELECT COUNT(*) AS violations FROM entity_matches AS m
+JOIN entity_identifiers AS i ON i.entity_kind = m.entity_kind AND i.source_system = {match_system}
+  AND i.source_identifier = m.source_key
+LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)
+WHERE m.entity_id <> COALESCE(r.current_id, COALESCE(i.person_id, i.org_id))
+""",
+    ))
+
+    # Retired entities without one successor: split has successors, withdrawn has none.
+    rules.append(_rule(
+        "guard:split-successors",
+        "A split entity names at least two successors through split lifecycle events, each a current entity; no other entity has split events.",
+        "WITH " + _SPINE.strip() + f""",
+succ AS (
+  SELECT e.entity_id, COUNT(DISTINCT e.related_entity_id) AS n,
+    COUNT(CASE WHEN t.status IS NULL OR t.status NOT IN ({_in(CURRENT_STATUSES)}) THEN 1 END) AS bad
+  FROM entity_lifecycle_events AS e
+  LEFT JOIN spine AS t ON t.entity_kind = e.entity_kind AND t.entity_id = e.related_entity_id
+  WHERE e.event_kind = 'split' GROUP BY e.entity_id
+)
+SELECT COUNT(*) AS violations FROM spine AS s LEFT JOIN succ ON succ.entity_id = s.entity_id
+WHERE (s.status = 'split' AND (succ.n IS NULL OR succ.n < 2 OR succ.bad > 0))
+   OR (s.status <> 'split' AND succ.n IS NOT NULL)
+""",
+    ))
+    rules.append(_rule(
+        "guard:retired-status-has-event",
+        "Split, withdrawn, merged and duplicate entities each carry a lifecycle event of that kind.",
+        "WITH " + _SPINE.strip() + """
+SELECT COUNT(*) AS violations FROM spine AS s
+LEFT JOIN (SELECT DISTINCT entity_id, event_kind FROM entity_lifecycle_events) AS e
+  ON e.entity_id = s.entity_id AND e.event_kind = s.status
+WHERE s.status IN ('split', 'withdrawn', 'merged', 'duplicate') AND e.entity_id IS NULL
+""",
+    ))
+    rules.append(_rule(
+        "guard:resolution-answers",
+        "Only current and redirected IDs answer with a current_entity_id; split and withdrawn IDs answer NULL with their resolution_status, never themselves.",
+        """
+SELECT COUNT(*) AS violations FROM ${object}
+WHERE (resolution_status IN ('split', 'withdrawn') AND current_entity_id IS NOT NULL)
+   OR (resolution_status IN ('current', 'redirected') AND current_entity_id IS NULL)
+   OR (resolution_status = 'redirected' AND current_entity_id = entity_id)
+   OR (resolution_status = 'split' AND successor_entity_ids IS NULL)
+""",
+    ))
     return rules
 
 
@@ -435,16 +553,16 @@ def crosswalk_agreement_rules(id_column: str, projections: Mapping[str, str]) ->
     for column, system in projections.items():
         rules.append(_rule(
             f"guard:crosswalk-agrees:{column}",
-            f"{column} is a current {system} identifier of the row's entity in linked/entity-identifiers, and is filled whenever one exists.",
+            f"{column} is a {system} identifier of the row's entity current at the row's as_of date, and is filled whenever one exists.",
             f"""
 SELECT
   (SELECT COUNT(*) FROM ${{object}} AS x
    LEFT JOIN entity_identifiers AS i ON i.{id_column} = x.{id_column} AND i.source_system = '{system}'
-     AND i.source_identifier = x.{column} AND i.valid_through IS NULL
+     AND i.source_identifier = x.{column} AND {_valid_at("i", "x.as_of")}
    WHERE x.{column} IS NOT NULL AND i.source_identifier IS NULL)
   + (SELECT COUNT(*) FROM ${{object}} AS x
      JOIN entity_identifiers AS i ON i.{id_column} = x.{id_column} AND i.source_system = '{system}'
-       AND i.valid_through IS NULL
+       AND {_valid_at("i", "x.as_of")}
      WHERE x.{column} IS NULL)
   AS violations
 """,

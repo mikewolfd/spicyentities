@@ -17,14 +17,23 @@ from spicyentities.guards import (
     REDIRECT_REASONS,
     STATUSES,
     SYSTEM_DEFINITIONS,
+    RESOLUTION_STATUSES,
     SYSTEM_SOURCES,
     crosswalk_agreement_rules,
     entity_resolution_guards,
 )
-from spicyentities.ledger import Ledger
+from spicyentities.ledger import EntityClaim, Ledger
 
 PROJECT_URN = "urn:spicyentities"
 
+
+# The answers recipes take the release's effective date as $as_of (ISO date).
+AS_OF_PARAMETERS: dict[str, Any] = {
+    "type": "object",
+    "properties": {"as_of": {"type": "string", "format": "date"}},
+    "required": ["as_of"],
+    "additionalProperties": False,
+}
 
 # Crosswalk columns projected from linked/entity-identifiers, by identifier system.
 PERSON_PROJECTIONS: dict[str, str] = {
@@ -591,6 +600,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             description="Ready-to-join person crosswalk; every identifier column agrees with the identifier index (an ODCS gate checks it).",
             properties=[
                 _col("person_id", "string", "Person entity identifier.", pk_pos=1, defn="person-id"),
+                _col("as_of", "date", "Release effective date the projection describes: identifiers count when as_of falls within valid_from..valid_through.", required=True),
                 _col("canonical_name", "string", "Display name.", required=True),
                 _col("primary_role", "string", "Primary civic role.", required=True),
                 _col("birth_year", "integer", "Four-digit birth year."),
@@ -612,6 +622,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             description="Ready-to-join organization crosswalk; every identifier column agrees with the identifier index (an ODCS gate checks it).",
             properties=[
                 _col("org_id", "string", "Organization entity identifier.", pk_pos=1, defn="org-id"),
+                _col("as_of", "date", "Release effective date the projection describes: identifiers count when as_of falls within valid_from..valid_through.", required=True),
                 _col("canonical_name", "string", "Display name.", required=True),
                 _col("org_kind", "string", "Organization classification.", required=True),
                 _col("parent_org_id", "string", "Parent org_id.", defn="org-id"),
@@ -635,14 +646,17 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             "entity-resolution",
             role="application",
             origin="rule",
-            granularity="One issued entity ID and the current entity that answers for it.",
-            description="Read-only ID-to-current-entity mapping: current entities map to themselves, superseded IDs follow their one-hop redirect. Carries the identity guards as ODCS quality rules.",
+            granularity="One issued entity ID and how it answers.",
+            description="Read-only ID-to-current-entity mapping: current entities answer as themselves, merged and duplicate IDs follow their one-hop redirect, split and withdrawn IDs answer with no current entity. Carries the identity guards as ODCS quality rules.",
             properties=[
                 _col("entity_id", "string", "Any issued entity ID (person:… or org:…).", pk_pos=1),
                 _col("entity_kind", "string", "Entity kind.", required=True),
                 _col("status", "string", "Lifecycle status of entity_id.", required=True),
-                _col("current_entity_id", "string", "Entity that answers for entity_id.", required=True),
-                _col("audience", "string", "Publication tier of the current entity.", required=True),
+                _col("resolution_status", "string", f"How entity_id answers: {', '.join(sorted(set(RESOLUTION_STATUSES.values())))}.", required=True),
+                _col("current_entity_id", "string", "Entity that answers for entity_id; null for split and withdrawn IDs."),
+                _col("successor_entity_ids", "string", "Space-separated successors named by split lifecycle events, in order; null otherwise."),
+                _col("audience", "string", "Publication tier of the answering entity (of entity_id itself when none answers).", required=True),
+                _col("as_of", "date", "Release effective date.", required=True),
             ],
         ),
     ]
@@ -732,12 +746,13 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         _rel("entity-identifiers-person", "entity-identifiers", ["person_id"], "people", ["person_id"], source_when={"field": "entity_kind", "equals": "person"}, nulls="reject", resolution="required", meaning="Each person identifier resolves to its holding person."),
         _rel("entity-identifiers-org", "entity-identifiers", ["org_id"], "organizations", ["org_id"], source_when={"field": "entity_kind", "equals": "organization"}, nulls="reject", resolution="required", meaning="Each organization identifier resolves to its holding organization."),
         *(
-            _rel(f"entity-identifiers-{system.replace('_', '-')}", "entity-identifiers", ["source_identifier"],
+            _rel(f"entity-identifiers-{system.replace('_', '-')}" + (f"-{target}" if len(sources) > 1 else ""),
+                 "entity-identifiers", ["source_identifier"],
                  f"/source/{target}", [field], source_when={"field": "source_system", "equals": system},
-                 nulls="reject", meaning=f"Discriminated {system} identifier join to its L1 record in source/{target}.",
-                 # agency_code is not federal-agencies' key, so that join cannot be declared many-to-one.
-                 cardinality="many_to_one" if system != "regulations_gov_agency" else "many_to_many")
-            for system, (target, field) in SYSTEM_SOURCES.items()
+                 nulls="reject", meaning=f"Discriminated {system} identifier join to an L1 record in source/{target} that carries it.",
+                 # DDK declares many-to-one only onto a target's key.
+                 cardinality="many_to_one" if keyed else "many_to_many")
+            for system, sources in SYSTEM_SOURCES.items() for target, field, keyed in sources
         ),
         *(
             _rel(f"entity-judgements-{side}", "entity-judgements",
@@ -774,8 +789,8 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         _rel("organization-crosswalk-organizations", "organization-crosswalk", ["org_id"], "/linked/organizations", ["org_id"], cardinality="one_to_one", nulls="reject", resolution="required", meaning="Each organization crosswalk row projects one canonical linked/organizations entity."),
         _rel("entity-resolution-person", "entity-resolution", ["entity_id"], "/linked/people", ["person_id"], source_when={"field": "entity_kind", "equals": "person"}, cardinality="one_to_one", nulls="reject", resolution="required", meaning="Each person resolution row maps one issued person ID."),
         _rel("entity-resolution-org", "entity-resolution", ["entity_id"], "/linked/organizations", ["org_id"], source_when={"field": "entity_kind", "equals": "organization"}, cardinality="one_to_one", nulls="reject", resolution="required", meaning="Each organization resolution row maps one issued organization ID."),
-        _rel("entity-resolution-current-person", "entity-resolution", ["current_entity_id"], "/linked/people", ["person_id"], source_when={"field": "entity_kind", "equals": "person"}, nulls="reject", resolution="required", meaning="Each person resolution lands on a current person."),
-        _rel("entity-resolution-current-org", "entity-resolution", ["current_entity_id"], "/linked/organizations", ["org_id"], source_when={"field": "entity_kind", "equals": "organization"}, nulls="reject", resolution="required", meaning="Each organization resolution lands on a current organization."),
+        _rel("entity-resolution-current-person", "entity-resolution", ["current_entity_id"], "/linked/people", ["person_id"], source_when={"field": "entity_kind", "equals": "person"}, resolution="required", meaning="Each answering person resolution lands on a current person."),
+        _rel("entity-resolution-current-org", "entity-resolution", ["current_entity_id"], "/linked/organizations", ["org_id"], source_when={"field": "entity_kind", "equals": "organization"}, resolution="required", meaning="Each answering organization resolution lands on a current organization."),
     ]
 
     l2_recipes = [
@@ -807,7 +822,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 f"{PROJECT_URN}:relationship:entity-identifiers-person",
                 f"{PROJECT_URN}:relationship:affiliations-person",
             ],
-            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+            "parameters": AS_OF_PARAMETERS,
             "resultDataset": "person-crosswalk",
         },
         {
@@ -823,7 +838,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 f"{PROJECT_URN}:relationship:entity-identifiers-org",
                 f"{PROJECT_URN}:relationship:affiliations-org",
             ],
-            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+            "parameters": AS_OF_PARAMETERS,
             "resultDataset": "organization-crosswalk",
         },
         {
@@ -840,13 +855,14 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 "entity_judgements": "/linked/entity-judgements",
                 "entity_labels": "/linked/entity-labels",
                 "entity_lifecycle_events": "/linked/entity-lifecycle-events",
+                "entity_matches": "/linked/entity-matches",
                 "federal_agencies": "/source/federal-agencies",
             },
             "relationships": [
                 f"{PROJECT_URN}:relationship:entity-redirects-current-person",
                 f"{PROJECT_URN}:relationship:entity-redirects-current-org",
             ],
-            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+            "parameters": AS_OF_PARAMETERS,
             "resultDataset": "entity-resolution",
         },
     ]
@@ -910,6 +926,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 ("entity-judgements", f"{PROJECT_URN}:linked", "/linked/entity-judgements"),
                 ("entity-labels", f"{PROJECT_URN}:linked", "/linked/entity-labels"),
                 ("entity-lifecycle-events", f"{PROJECT_URN}:linked", "/linked/entity-lifecycle-events"),
+                ("entity-matches", f"{PROJECT_URN}:linked", "/linked/entity-matches"),
                 ("federal-agencies", f"{PROJECT_URN}:source", "/source/federal-agencies"),
             ],
             "relationships": l4_rels,
@@ -1149,7 +1166,9 @@ SEED_METHOD = "seed-fixture@4"
 
 
 def _person(anchor: Anchor, name: str, normalized: str, role: str, *, birth_year: int | None,
-            identifiers: Sequence[Anchor], audience: str = "publishable", status: str = "active") -> dict[str, Any]:
+            identifiers: Sequence[Anchor], audience: str = "internal_evidence_only",
+            status: str = "active") -> dict[str, Any]:
+    """A person spec. People default to internal_evidence_only: publishing a person needs an explicit audience."""
     return {
         "kind": "person", "anchor": anchor,
         "row": {"canonical_name": name, "normalized_name": normalized, "birth_year": birth_year,
@@ -1171,53 +1190,63 @@ def _org(anchor: Anchor, name: str, kind: str, *, identifiers: Sequence[Anchor],
     }
 
 
+def _agency_spec(row: Mapping[str, Any], by_fr: Mapping[int, Mapping[str, Any]],
+                 predecessors: Mapping[int, Mapping[str, Any]]) -> dict[str, Any]:
+    """One entity for an agency and every predecessor it was renamed from (REF-072 whole-agency renames)."""
+    chain = [row]
+    while (old := predecessors.get(chain[-1]["id"])) is not None:
+        chain.append(old)
+    anchor = ("federal_agencies", row["slug"])
+    parent = by_fr[row["parent_id"]] if row["parent_id"] is not None else None
+    spec = _org(anchor, row["name"], "federal_agency", identifiers=[],
+                parent=("federal_agencies", parent["slug"]) if parent else None)
+    spec["events"] = []
+    for member in chain:
+        ended = date.fromisoformat(member["succession_date"]) if member["succession_date"] else None
+        began = (date.fromisoformat(predecessors[member["id"]]["succession_date"])
+                 if member["id"] in predecessors else None)
+        spec["identifiers"].append(("federal_agencies", member["slug"], member is row, began, ended))
+        if member["regulations_gov_code"]:
+            spec["identifiers"].append(("regulations_gov_agency", member["regulations_gov_code"], False, None, ended))
+        if member is not row:
+            spec["labels"].append(("former", member["name"], began, ended))
+            if member["short_name"]:
+                spec["labels"].append(("former", member["short_name"], began, ended))
+            spec["events"].append(("renamed", ended, None, member["succession_event_id"]))
+    if row["short_name"]:
+        spec["labels"].append(("short", row["short_name"], None, None))
+    return spec
+
+
 def _entity_specs(agencies: Sequence[Mapping[str, Any]], uei: str, legal_business_name: str) -> list[dict[str, Any]]:
     """Seed entities keyed by issuance anchor; IDs come from the ledger, never from names."""
     by_fr = {row["id"]: row for row in agencies}
     predecessors = {row["successor_id"]: row for row in agencies if row["successor_id"] is not None}
-    specs: list[dict[str, Any]] = []
-    for row in agencies:
-        if row["successor_id"] is not None:
-            continue  # a renamed agency's records belong to its successor's entity
-        anchor = ("federal_agencies", row["slug"])
-        parent = by_fr[row["parent_id"]] if row["parent_id"] is not None else None
-        spec = _org(anchor, row["name"], "federal_agency",
-                    identifiers=[anchor, *([("regulations_gov_agency", row["regulations_gov_code"])]
-                                           if row["regulations_gov_code"] else [])],
-                    parent=("federal_agencies", parent["slug"]) if parent else None)
-        if row["short_name"]:
-            spec["labels"].append(("short", row["short_name"], None, None))
-        if (old := predecessors.get(row["id"])) is not None:
-            renamed = date.fromisoformat(old["succession_date"])
-            spec["identifiers"] = [
-                (system, value, primary, renamed if system == "federal_agencies" else None, None)
-                for system, value, primary, _, _ in spec["identifiers"]
-            ] + [("federal_agencies", old["slug"], False, None, renamed)]
-            spec["labels"] += [("former", old["name"], None, renamed),
-                               *([("former", old["short_name"], None, renamed)] if old["short_name"] else [])]
-            spec["events"] = [("renamed", renamed, None, old["succession_event_id"])]
-        specs.append(spec)
+    # A renamed agency's records belong to its successor's entity.
+    specs = [_agency_spec(row, by_fr, predecessors) for row in agencies if row["successor_id"] is None]
     morgan = ("bioguide", "X999992")
+    # Members of Congress, federal judges and candidates are public officials: published explicitly.
+    public = "publishable"
     specs += [
         _person(("bioguide", "X999991"), "Avery Example", "avery example", "legislator", birth_year=1940,
-                identifiers=[("bioguide", "X999991"), ("fec_candidate", "H8CA99991")]),
+                identifiers=[("bioguide", "X999991"), ("fec_candidate", "H8CA99991")], audience=public),
         _person(morgan, "Morgan E. Example", "morgan e example", "legislator", birth_year=1950,
-                identifiers=[morgan, ("fec_candidate", "S8NY99992")]),
+                identifiers=[morgan, ("fec_candidate", "S8NY99992")], audience=public),
         # Issued for the FEC record before the Bioguide match; a duplicate redirected to Morgan.
         {**_person(("fec_candidate", "S8NY99992"), "Morgan E. Example", "morgan e example", "candidate",
-                   birth_year=None, identifiers=[], status="duplicate"),
+                   birth_year=None, identifiers=[], status="duplicate", audience=public),
          "redirect": (morgan, "duplicate", date(2026, 11, 15)),
          "events": [("duplicate", date(2026, 11, 15), morgan, "seed judgement bioguide:X999992 = fec_candidate:S8NY99992")]},
         _person(("fjc", "999999991"), "Rowan E. Example Jr.", "rowan ellis example jr", "judge", birth_year=1955,
-                identifiers=[("fjc", "999999991")]),
+                identifiers=[("fjc", "999999991")], audience=public),
         _person(("fjc", "999999992"), "Quinn Lee Example", "quinn lee example", "judge", birth_year=1970,
-                identifiers=[("fjc", "999999992")]),
-        # Clinicians are private individuals; no affirmative publication rule exists yet.
+                identifiers=[("fjc", "999999992")], audience=public),
+        # Clinicians are private individuals; no affirmative publication rule exists, so the default holds.
         _person(("nppes", "1999999919"), "Sage T. Example", "sage taylor example", "clinician", birth_year=1969,
-                identifiers=[("nppes", "1999999919")], audience="internal_evidence_only"),
+                identifiers=[("nppes", "1999999919")]),
         # Same name as the legislator; a different person who must stay distinct.
         _person(("nppes", "1999999927"), "Avery Example", "avery example", "clinician", birth_year=1982,
-                identifiers=[("nppes", "1999999927")], audience="internal_evidence_only"),
+                identifiers=[("nppes", "1999999927")]),
         _org(("sam", uei), legal_business_name, "sam_registrant", identifiers=[("sam", uei)], country=None),
         _org(("sec", "9999999901"), "Example Manufacturing Company", "public_company", state="MN",
              identifiers=[("sec", "9999999901"), ("ein", "999999901"), ("lda_registrant", "999999902"),
@@ -1235,14 +1264,20 @@ def _entity_specs(agencies: Sequence[Mapping[str, Any]], uei: str, legal_busines
     return specs
 
 
-def seed_anchors(agencies: Sequence[Mapping[str, Any]], uei: str, legal_business_name: str) -> list[tuple[str, str, str]]:
-    """Every (entity_kind, source_system, source_identifier) the seed needs an issued ID for."""
-    return [(spec["kind"], *spec["anchor"]) for spec in _entity_specs(agencies, uei, legal_business_name)]
+def _claims(specs: Sequence[Mapping[str, Any]]) -> list[EntityClaim]:
+    return [EntityClaim(spec["kind"], spec["anchor"], tuple((system, value) for system, value, *_ in spec["identifiers"]))
+            for spec in specs]
+
+
+def seed_claims(agencies: Sequence[Mapping[str, Any]], uei: str, legal_business_name: str) -> list[EntityClaim]:
+    """The seed entities, as ledger claims: issuance anchor plus every identifier each has held."""
+    return _claims(_entity_specs(agencies, uei, legal_business_name))
 
 
 def _judgement(kind: str, left: Anchor, right: Anchor, judgement: str, grade: str, *, created_at: datetime,
                retracted_at: datetime | None = None, actor: str = SEED_ACTOR, method: str = SEED_METHOD,
-               rationale: str | None = None) -> dict[str, Any]:
+               rationale: str | None = None, audience: str = "internal_evidence_only") -> dict[str, Any]:
+    """A judgement row. Claims default to internal_evidence_only; publishing one needs an explicit audience."""
     (ls, li), (rs, ri) = sorted((left, right))
     key = "|".join((kind, ls, li, rs, ri, created_at.isoformat()))
     return {
@@ -1252,7 +1287,7 @@ def _judgement(kind: str, left: Anchor, right: Anchor, judgement: str, grade: st
         "right_source_system": rs, "right_source_identifier": ri,
         "judgement": judgement, "evidence_grade": grade, "method_version": method, "actor": actor,
         "created_at": created_at, "retracted_at": retracted_at, "rationale": rationale,
-        "audience": "publishable",
+        "audience": audience,
     }
 
 
@@ -1260,17 +1295,22 @@ def _seed_judgements() -> list[dict[str, Any]]:
     at = lambda *ymd: datetime(*ymd, tzinfo=UTC)  # noqa: E731
     pac = ("fec_committee", "C99999993")
     sponsor_ein = ("ein", "999999902")
+    # Every participant below is publishable (officials, committees, organizations).
+    public = "publishable"
     return [
         _judgement("person", ("bioguide", "X999991"), ("fec_candidate", "H8CA99991"), "positive", "E4",
-                   created_at=at(2026, 11, 15), rationale="Bioguide and FEC records name the same member and district."),
+                   created_at=at(2026, 11, 15), rationale="Bioguide and FEC records name the same member and district.",
+                   audience=public),
         _judgement("person", ("bioguide", "X999992"), ("fec_candidate", "S8NY99992"), "positive", "E4",
-                   created_at=at(2026, 11, 15), rationale="Bioguide and FEC records name the same senator; merges the FEC-issued duplicate."),
+                   created_at=at(2026, 11, 15), rationale="Bioguide and FEC records name the same senator; merges the FEC-issued duplicate.",
+                   audience=public),
         # An EIN-overlap proposal, retracted and superseded by a reviewer's negative.
         _judgement("organization", sponsor_ein, pac, "positive", "E5", created_at=at(2026, 11, 1),
                    retracted_at=at(2026, 11, 20), actor="matcher:ein-overlap", method="ein-overlap@0",
-                   rationale="Shared EIN."),
+                   rationale="Shared EIN.", audience=public),
         _judgement("organization", sponsor_ein, pac, "negative", "E4", created_at=at(2026, 11, 20),
-                   actor="reviewer:seed", rationale="The PAC is the association's separate segregated fund: a shared EIN is not identity."),
+                   actor="reviewer:seed", rationale="The PAC is the association's separate segregated fund: a shared EIN is not identity.",
+                   audience=public),
     ]
 
 
@@ -1282,7 +1322,10 @@ def _seed_rows_by_dataset(
 ) -> dict[str, list[dict[str, Any]]]:
     agency_rows = _agency_rows(agencies, sha_by_system["federal_agencies"])
     specs = _entity_specs(agencies, sam_row["uei"], sam_row["legal_business_name"])
-    ids = {spec["anchor"]: ledger.id_for(spec["kind"], *spec["anchor"]) for spec in specs}
+    ids, missing = ledger.resolve(_claims(specs))
+    if missing:
+        raise KeyError(f"No entity ID issued for {[claim.anchor for claim in missing]}; "
+                       "run `python -m spicyentities.ledger issue-seed`")
 
     people, organizations, identifiers, labels, redirects, events = [], [], [], [], [], []
     for spec in specs:

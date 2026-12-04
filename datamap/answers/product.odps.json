@@ -68,6 +68,11 @@
       "version": "0.1.0"
     },
     {
+      "name": "entity-matches",
+      "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
+    },
+    {
       "name": "federal-agencies",
       "contractId": "urn:spicyentities:source",
       "version": "0.1.0"

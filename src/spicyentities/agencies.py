@@ -43,6 +43,7 @@ class AgencyView:
     organizations_bytes: bytes
     organizations_sha256: str
     rows: tuple[dict[str, Any], ...]
+    events_bytes: bytes
     events: tuple[dict[str, Any], ...]
 
 
@@ -81,6 +82,7 @@ def load_agency_view(view_dir: Path = AGENCY_VIEW_DIR, pin_path: Path = AGENCY_V
         organizations_bytes=body,
         organizations_sha256=sha256(body).hexdigest(),
         rows=tuple(rows),
+        events_bytes=tables[EVENTS_MEMBER][0],
         events=tuple(tables[EVENTS_MEMBER][1]),
     )
 
@@ -123,6 +125,8 @@ def seed_agencies(view: AgencyView, fr_ids: tuple[int, ...] = SEED_FR_AGENCY_IDS
             raise ValueError(f"Agency {fr_id} has several regulations.gov codes {codes}")
         successors = [_fr_id(iri) for iri in row["current_successors"]]
         successor_id = event = None
+        if len(successors) > 1:
+            raise ValueError(f"Agency {fr_id} has {len(successors)} current successors; the seed models whole-agency renames only")
         if len(successors) == 1:
             successor_id, = successors
             if successor_id not in fr_ids:

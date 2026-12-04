@@ -108,6 +108,13 @@
       {
         "product": "answers-product",
         "direction": "input",
+        "port": "entity-matches",
+        "version": "0.1.0",
+        "dataset": "/linked/entity-matches"
+      },
+      {
+        "product": "answers-product",
+        "direction": "input",
         "port": "federal-agencies",
         "version": "0.1.0",
         "dataset": "/source/federal-agencies"
@@ -289,8 +296,8 @@
         "cardinality": "many_to_one",
         "scope": "version_pair",
         "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Each person resolution lands on a current person."
+        "nulls": "skip",
+        "meaning": "Each answering person resolution lands on a current person."
       },
       {
         "id": "urn:spicyentities:relationship:entity-resolution-current-org",
@@ -322,8 +329,8 @@
         "cardinality": "many_to_one",
         "scope": "version_pair",
         "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Each organization resolution lands on a current organization."
+        "nulls": "skip",
+        "meaning": "Each answering organization resolution lands on a current organization."
       }
     ],
     "recipes": [
@@ -342,7 +349,15 @@
         ],
         "parameters": {
           "type": "object",
-          "properties": {},
+          "properties": {
+            "as_of": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          "required": [
+            "as_of"
+          ],
           "additionalProperties": false
         },
         "resultDataset": "person-crosswalk"
@@ -362,7 +377,15 @@
         ],
         "parameters": {
           "type": "object",
-          "properties": {},
+          "properties": {
+            "as_of": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          "required": [
+            "as_of"
+          ],
           "additionalProperties": false
         },
         "resultDataset": "organization-crosswalk"
@@ -379,6 +402,7 @@
           "entity_judgements": "/linked/entity-judgements",
           "entity_labels": "/linked/entity-labels",
           "entity_lifecycle_events": "/linked/entity-lifecycle-events",
+          "entity_matches": "/linked/entity-matches",
           "federal_agencies": "/source/federal-agencies"
         },
         "relationships": [
@@ -387,7 +411,15 @@
         ],
         "parameters": {
           "type": "object",
-          "properties": {},
+          "properties": {
+            "as_of": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          "required": [
+            "as_of"
+          ],
           "additionalProperties": false
         },
         "resultDataset": "entity-resolution"

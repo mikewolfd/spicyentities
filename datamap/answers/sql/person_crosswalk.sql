@@ -1,8 +1,10 @@
--- Person crosswalk: each person with its current identifiers projected from the identifier index.
+-- Person crosswalk: each person with the identifiers current at $as_of (both validity bounds) projected from the identifier index.
 WITH current_ids AS (
   SELECT person_id, source_system, source_identifier
   FROM entity_identifiers
-  WHERE entity_kind = 'person' AND valid_through IS NULL
+  WHERE entity_kind = 'person'
+    AND (valid_from IS NULL OR valid_from <= CAST($as_of AS DATE))
+    AND (valid_through IS NULL OR valid_through >= CAST($as_of AS DATE))
 ),
 projected AS (
   SELECT
@@ -24,6 +26,7 @@ affil_counts AS (
 )
 SELECT
   p.person_id,
+  CAST($as_of AS DATE) AS as_of,
   p.canonical_name,
   p.primary_role,
   p.birth_year,

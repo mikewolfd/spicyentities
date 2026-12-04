@@ -1,8 +1,10 @@
--- Organization crosswalk: each organization with its current identifiers projected from the identifier index.
+-- Organization crosswalk: each organization with the identifiers current at $as_of (both validity bounds) projected from the identifier index.
 WITH current_ids AS (
   SELECT org_id, source_system, source_identifier
   FROM entity_identifiers
-  WHERE entity_kind = 'organization' AND valid_through IS NULL
+  WHERE entity_kind = 'organization'
+    AND (valid_from IS NULL OR valid_from <= CAST($as_of AS DATE))
+    AND (valid_through IS NULL OR valid_through >= CAST($as_of AS DATE))
 ),
 projected AS (
   SELECT
@@ -35,6 +37,7 @@ people_counts AS (
 )
 SELECT
   o.org_id,
+  CAST($as_of AS DATE) AS as_of,
   o.canonical_name,
   o.org_kind,
   o.parent_org_id,

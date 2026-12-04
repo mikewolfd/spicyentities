@@ -255,6 +255,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
             assert row["fetched_at"] is None
             assert first_seen[row["sha256"]] == datetime.fromisoformat(SEED_OBSERVED_AT)
     assert provenance.pop("federal_agencies") == "retained_refspec_agency_registry_view"
+    assert provenance.pop("federal_agency_events") == "retained_refspec_agency_registry_view"
     assert provenance.pop("sam") == "retained_sam_public_pin"
     assert set(provenance.values()) == {"constructed_fixture"}
 
@@ -288,6 +289,11 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
         path = Path(binding["path"])
         assert path.is_relative_to(data_dir.resolve())
         digest = sha256(path.read_bytes()).hexdigest()
+        if binding.get("name") == "prior_entity_judgements":
+            # The history guard's comparand is retained and pinned in the manifest, not a catalog version.
+            assert digest == pinned_inputs[str(path)] == json.loads(
+                (data_dir / "seed-manifest.json").read_bytes())["priorJudgements"]["sha256"]
+            continue
         assert digest == version_pins[path.as_uri()]
         if binding in job["inputs"]:
             assert digest == pinned_inputs[str(path)]
@@ -394,7 +400,9 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     # The query evidence root is separate from the generation and its data.
     permitted = (cat_dir, data_dir, tmp_path)
 
-    person_sql = (DATAMAP_ROOT / "answers/sql/person_crosswalk.sql").read_text(encoding="utf-8") + " ORDER BY person_id"
+    as_of = f"'{SEED_OBSERVED_AT[:10]}'"
+    person_sql = (DATAMAP_ROOT / "answers/sql/person_crosswalk.sql").read_text(encoding="utf-8").replace(
+        "$as_of", as_of) + " ORDER BY person_id"
     person_ans = execute_catalog_sql(
         cat_dir,
         expected_lock_sha256=release.lock_sha256,
@@ -424,8 +432,12 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     # The FEC-issued duplicate of Morgan answers through its redirect.
     duplicate = ledger.id_for("person", "fec_candidate", "S8NY99992")
     assert (by_person[duplicate]["status"], by_person[duplicate]["identifier_count"]) == ("duplicate", 0)
+    # Private individuals stay internal; officials are published explicitly.
+    assert {row["audience"] for row in person_ans["rows"] if row["primary_role"] == "clinician"} == {"internal_evidence_only"}
+    assert {row["audience"] for row in person_ans["rows"] if row["primary_role"] != "clinician"} == {"publishable"}
 
-    org_sql = (DATAMAP_ROOT / "answers/sql/organization_crosswalk.sql").read_text(encoding="utf-8") + " ORDER BY org_id"
+    org_sql = (DATAMAP_ROOT / "answers/sql/organization_crosswalk.sql").read_text(encoding="utf-8").replace(
+        "$as_of", as_of) + " ORDER BY org_id"
     org_ans = execute_catalog_sql(
         cat_dir,
         expected_lock_sha256=release.lock_sha256,
@@ -474,7 +486,9 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     resolution = {row["entity_id"]: row for row in pq.read_table(
         data_dir / "tables/answers/entity-resolution.parquet").to_pylist()}
     assert resolution[duplicate]["current_entity_id"] == ledger.id_for("person", "bioguide", "X999992")
-    assert all(row["current_entity_id"] == entity_id for entity_id, row in resolution.items() if entity_id != duplicate)
+    assert resolution[duplicate]["resolution_status"] == "redirected"
+    assert all((row["resolution_status"], row["current_entity_id"]) == ("current", entity_id)
+               for entity_id, row in resolution.items() if entity_id != duplicate)
 
     manifest_record = versions[release.bindings["linked/entity-matches"]]["record"]
     manifest_path = Path(unquote(urlsplit(manifest_record["uri"]).path))

@@ -175,3 +175,55 @@ def backwards(rows: Rows, ledger: Ledger) -> None:
     row = rows["linked/entity-judgements"][0]
     for field in ("source_system", "source_identifier"):
         row[f"left_{field}"], row[f"right_{field}"] = row[f"right_{field}"], row[f"left_{field}"]
+
+
+@case("publishable-judgement-naming-a-private-clinician", "guard:judgement-audience-within-participants")
+def private_participant(rows: Rows, ledger: Ledger) -> None:
+    rows["linked/entity-judgements"].append(
+        _judgement("person", ("nppes", "1999999919"), ("nppes", "1999999927"), "unsure", "E5",
+                   created_at=_at(2026, 11, 26), actor="matcher:same-surname", method="name-exact@0",
+                   audience="publishable"))
+
+
+@case("match-disagrees-with-the-index", "guard:match-agrees-with-index")
+def match_disagrees(rows: Rows, ledger: Ledger) -> None:
+    _row(rows, "linked/entity-matches", match_id="m-bio-X999991")["entity_id"] = ledger.id_for("person", "fjc", "999999992")
+
+
+def retire_epa_as_split(rows: Rows, ledger: Ledger, successors: tuple[str, ...]) -> str:
+    """EPA split into the given agencies (by slug): status, split events, identifiers withdrawn from the index."""
+    epa = ledger.id_for("organization", "federal_agencies", "environmental-protection-agency")
+    _row(rows, "linked/organizations", org_id=epa)["status"] = "split"
+    rows["linked/entity-identifiers"][:] = [row for row in rows["linked/entity-identifiers"] if row["org_id"] != epa]
+    for slug in successors:
+        successor = ledger.id_for("organization", "federal_agencies", slug)
+        rows["linked/entity-lifecycle-events"].append({
+            "event_id": f"{epa}/split/2026-11-01/{successor}", "entity_id": epa, "entity_kind": "organization",
+            "event_kind": "split", "effective_on": datetime(2026, 11, 1).date(), "related_entity_id": successor,
+            "evidence": "failcase: constructed split",
+        })
+    return epa
+
+
+def withdraw_quinn(rows: Rows, ledger: Ledger, *, with_event: bool = True, keep_identifiers: bool = False) -> str:
+    quinn = ledger.id_for("person", "fjc", "999999992")
+    _row(rows, "linked/people", person_id=quinn)["status"] = "withdrawn"
+    if not keep_identifiers:
+        rows["linked/entity-identifiers"][:] = [row for row in rows["linked/entity-identifiers"] if row["person_id"] != quinn]
+    if with_event:
+        rows["linked/entity-lifecycle-events"].append({
+            "event_id": f"{quinn}/withdrawn/2026-11-01", "entity_id": quinn, "entity_kind": "person",
+            "event_kind": "withdrawn", "effective_on": datetime(2026, 11, 1).date(), "related_entity_id": None,
+            "evidence": "failcase: issued in error",
+        })
+    return quinn
+
+
+@case("split-with-one-successor", "guard:split-successors")
+def one_successor(rows: Rows, ledger: Ledger) -> None:
+    retire_epa_as_split(rows, ledger, ("transportation-department",))
+
+
+@case("withdrawn-entity-still-indexed-without-its-event", "guard:retired-status-has-event", "guard:index-names-current-entities")
+def withdrawn_indexed(rows: Rows, ledger: Ledger) -> None:
+    withdraw_quinn(rows, ledger, with_event=False, keep_identifiers=True)

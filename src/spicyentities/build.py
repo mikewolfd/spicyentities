@@ -27,7 +27,7 @@ from uuid import uuid4
 from refspec.registry.uei_cage_identifiers import SAM_ENTITY_3M_PUBLIC_PIN, parse_sam_entity_public_response
 from refspec.spicyentities.definitions import definition_path
 
-from spicyentities._seed_data import _layer_definitions, _seed_rows_by_dataset, _seed_source_payloads, seed_anchors
+from spicyentities._seed_data import _layer_definitions, _seed_rows_by_dataset, _seed_source_payloads, seed_claims
 from spicyentities._tree import write_tree
 from spicyentities.agencies import load_agency_view, seed_agencies
 from spicyentities.guards import SYSTEM_SOURCES
@@ -41,12 +41,16 @@ CATALOG_VERSION = "0.1.0"
 # reads agencies from RefSpec's Agency Registry View 1.5 instead of a roster extract;
 # seed-v4 replaces name-slug entity IDs with opaque ledger-issued IDs, moves identity
 # joins to entity-identifiers, adds judgements, redirects, labels, lifecycle events,
-# publication tiers, the HCFA-to-CMS rename and a same-name clinician.
-SEED_VERSION = "seed-v4"
+# publication tiers, the HCFA-to-CMS rename and a same-name clinician; seed-v5 retains
+# the agency events file as an original, dates answers by as_of, answers split and
+# withdrawn IDs with no current entity, and carries the prior release's judgements.
+SEED_VERSION = "seed-v5"
 # Prefix for release IDs that also identify exact version membership.
 SEED_RELEASE_ID = f"urn:spicyentities:release:{SEED_VERSION}"
 SEED_AUTHORITY = "urn:spicyentities"
 SEED_OBSERVED_AT = "2026-11-22T00:00:00Z"
+# Recipe parameters the seed build binds: the release's effective date.
+SEED_PARAMETERS: dict[str, str] = {"as_of": SEED_OBSERVED_AT[:10]}
 
 LAYERS: tuple[str, ...] = ("original", "source", "extracted", "linked", "answers")
 REQUIRED_CHECKS: list[str] = ["core.documents", "core.references", "core.datasets", "core.policies"]
@@ -226,11 +230,13 @@ def _sam_entity() -> tuple[bytes, Any]:
     return raw, parse_sam_entity_public_response(raw, pin=SAM_ENTITY_3M_PUBLIC_PIN)
 
 
-def seed_entity_anchors() -> list[tuple[str, str, str]]:
-    """The issuance anchors the seed needs ledger IDs for."""
+def seed_entity_anchors(ledger_path: Path | None = None) -> list[tuple[str, str, str]]:
+    """Anchors of seed entities that resolve to no issued ID, through their anchor or any identifier they held."""
     _, sam = _sam_entity()
     uei, = sam.ueis
-    return seed_anchors(seed_agencies(load_agency_view()), uei.identifier.value, uei.legal_business_name)
+    claims = seed_claims(seed_agencies(load_agency_view()), uei.identifier.value, uei.legal_business_name)
+    _, missing = (load_ledger(ledger_path) if ledger_path else load_ledger()).resolve(claims)
+    return [(claim.kind, *claim.anchor) for claim in missing]
 
 
 def write_catalog_declarations(root: Path | str = DATAMAP_ROOT) -> Path:
@@ -529,6 +535,7 @@ class _SeedRecipe:
     sql: str
     inputs: Mapping[str, str]
     order_by: tuple[str, ...]
+    parameters: tuple[str, ...] = ()
 
 
 def _seed_recipes(inventory: Any, proj_root: Path, schemas: Mapping[str, tuple[dict[str, Any], Any]]) -> dict[str, _SeedRecipe]:
@@ -567,8 +574,11 @@ def _seed_recipes(inventory: Any, proj_root: Path, schemas: Mapping[str, tuple[d
                 raise ValueError(f"Seed recipe SQL must be a file inside the project: {sql_path}")
             columns = schemas[alias][0]["properties"]
             key = sorted((col["primaryKeyPosition"], col["name"]) for col in columns if col.get("primaryKey"))
+            declared = tuple(sorted(declaration.get("parameters", {}).get("properties", {})))
+            if not set(declared) <= set(SEED_PARAMETERS):
+                raise ValueError(f"Seed recipe {declaration['id']} declares unsupported parameters {declared}")
             recipes[alias] = _SeedRecipe(declaration["id"], sql_path.read_bytes().decode("utf-8"),
-                                         inputs, tuple(name for _, name in key))
+                                         inputs, tuple(name for _, name in key), declared)
     if recipes.keys() != derived:
         raise ValueError(f"Missing seed recipes for {sorted(derived - recipes.keys())}")
     return recipes
@@ -631,11 +641,15 @@ def build_seed_release(
     with _locked_output_parents(catalog_dir, backing_dir):
         _resolve_without_symlinks(generations)
         replacing = _check_replacement(catalog_dir, backing_dir, selector, overwrite=overwrite)
+        # The previously accepted release's judgements: the history guard compares against them.
+        prior_judgements = (selector.resolve(strict=True) / "data/tables/linked/entity-judgements.parquet"
+                            if replacing else None)
         generation = generations / uuid4().hex
         generation.mkdir(parents=True)
         catalog, backing = generation / "catalog", generation / "data"
         try:
-            release_id, bindings, row_counts = _materialize_seed(backing, schemas_by_alias, recipes, backend, docspec_bin)
+            release_id, bindings, row_counts = _materialize_seed(backing, schemas_by_alias, recipes, backend, docspec_bin,
+                                                                 prior_judgements=prior_judgements)
             result = _finish_seed_release(catalog, backing, proj_file, backend, docspec_bin,
                                           recipes, release_id, bindings, row_counts)
             _write_json(
@@ -700,6 +714,8 @@ def _materialize_seed(
     recipes: Mapping[str, _SeedRecipe],
     backend: SeedCatalogBackend,
     docspec_bin: str,
+    *,
+    prior_judgements: Path | None = None,
 ) -> tuple[str, dict[str, str], dict[str, int]]:
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -732,6 +748,9 @@ def _materialize_seed(
         # The view is a sealed RefSpec artifact, not a publisher endpoint.
         "federal_agencies": (agency_view.organizations_bytes, "retained_refspec_agency_registry_view", None,
                              ("application/vnd.apache.parquet", ".parquet")),
+        # The REF-072 events the loader dates successions from; retained beside the organizations.
+        "federal_agency_events": (agency_view.events_bytes, "retained_refspec_agency_registry_view", None,
+                                  ("application/vnd.apache.parquet", ".parquet")),
         "sam": (sam_raw, "retained_sam_public_pin", sam_pin.url, json_input),
         **{
             system: ((json.dumps({"records": rows}, sort_keys=True, default=date.isoformat) + "\n").encode("utf-8"),
@@ -776,7 +795,7 @@ def _materialize_seed(
                 **({"observedAt": sam.captured_at} if fetched_at is not None else {}),
                 # Name the sealed registry release, so an unchanged table from a new view stays distinct.
                 **({"registryView": {"viewId": agency_view.view_id, "manifestSha256": agency_view.manifest_sha256}}
-                   if system == "federal_agencies" else {}),
+                   if system in {"federal_agencies", "federal_agency_events"} else {}),
             }
         )
 
@@ -832,7 +851,9 @@ def _materialize_seed(
         counters = backend.compile_quality_counters(eff_odcs, step_name)
         job_queries.extend(counters["queries"])
         rules_by_alias[ds_alias] = counters["rules"]
-        job_steps.append({"name": step_name, "sql": recipe.sql, "materialize": False})
+        job_steps.append({"name": step_name, "sql": recipe.sql, "materialize": False,
+                          **({"parameters": {name: SEED_PARAMETERS[name] for name in recipe.parameters}}
+                             if recipe.parameters else {})})
         # DocSpec requires unique export ordering keys. Keep the primary-key
         # order and break ties with a column omitted from the Parquet output,
         # so the ODCS counters can inspect duplicate keys.
@@ -856,6 +877,18 @@ def _materialize_seed(
             }
         )
         parquet_paths[ds_alias] = out_pq
+
+    # Retain the previously accepted judgements (or an empty table on a first release)
+    # as the history guard's comparand, beside this release's own data.
+    prior_path = backing_dir / "prior/entity-judgements.parquet"
+    prior_path.parent.mkdir()
+    if prior_judgements is not None and prior_judgements.is_file():
+        shutil.copyfile(prior_judgements, prior_path)
+    else:
+        pq.write_table(schemas_by_alias["linked/entity-judgements"][1].empty_table(), prior_path)
+    input_digests[str(prior_path)] = sha256(prior_path.read_bytes()).hexdigest()
+    job_inputs_map["prior_entity_judgements"] = {"kind": "parquet", "name": "prior_entity_judgements",
+                                                 "path": str(prior_path)}
 
     scratch = backing_dir / "scratch"
     scratch.mkdir()
@@ -917,6 +950,12 @@ def _materialize_seed(
                 for src in source_specs
             ],
             "datasets": sorted(parquet_paths),
+            # The history guard's comparand: the previously accepted release's judgements.
+            "priorJudgements": {
+                "path": prior_path.relative_to(backing_dir).as_posix(),
+                "sha256": input_digests[str(prior_path)],
+                "acceptedSource": str(prior_judgements) if prior_judgements is not None and prior_judgements.is_file() else None,
+            },
             "rowCounts": dict(sorted(row_counts.items())),
         },
     )
@@ -962,10 +1001,11 @@ def _materialize_seed(
     }
     # An identifier's provenance is the L1 record that carries its value.
     holders: dict[tuple[str, str], set[str]] = defaultdict(set)
-    for system, (target, field) in (*SYSTEM_SOURCES.items(), ("ein", ("sec-issuers-ref", "ein"))):
-        for row in rows_by_alias[f"source/{target}"]:
-            if row.get(field) is not None:
-                holders[(system, row[field])].add(source_ids[row["source_sha256"]])
+    for system, sources_of_system in SYSTEM_SOURCES.items():
+        for target, field, _ in sources_of_system:
+            for row in rows_by_alias[f"source/{target}"]:
+                if row.get(field) is not None:
+                    holders[(system, row[field])].add(source_ids[row["source_sha256"]])
     entity_sources: dict[str, set[str]] = defaultdict(set)
     for row in rows_by_alias["linked/entity-identifiers"]:
         sources = holders[(row["source_system"], row["source_identifier"])]
@@ -989,6 +1029,10 @@ def _materialize_seed(
             entity_sources[row["person_id"]], entity_sources[row["org_id"]],
         )
     source_by_system = {spec["system"]: source_ids[spec["sha256"]] for spec in source_specs}
+    # Succession dates on agency records and rename events come from the retained events table.
+    alias_sources["source/federal-agencies"].add(source_by_system["federal_agency_events"])
+    if any(row["event_kind"] == "renamed" for row in rows_by_alias["linked/entity-lifecycle-events"]):
+        alias_sources["linked/entity-lifecycle-events"].add(source_by_system["federal_agency_events"])
     for row in rows_by_alias["linked/entity-matches"]:
         alias_sources["linked/entity-matches"].add(source_by_system[row["source_system"]])
     for alias, recipe in recipes.items():

@@ -98,6 +98,12 @@ def test_seed_agencies_refuses_a_parent_outside_the_selection() -> None:
         seed_agencies(load_agency_view(), (19,))
 
 
+def test_seed_agencies_refuses_an_agency_with_several_successors() -> None:
+    # The ICC (543) was succeeded by the Surface Transportation Board (481) and DOT (492).
+    with pytest.raises(ValueError, match="543 has 2 current successors"):
+        seed_agencies(load_agency_view(), (481, 492, 543))
+
+
 def test_seed_agencies_refuses_a_successor_outside_the_selection() -> None:
     with pytest.raises(ValueError, match="successor 45 outside the seed selection"):
         seed_agencies(load_agency_view(), (221, 559))

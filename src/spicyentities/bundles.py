@@ -33,6 +33,8 @@ _P1_URL = "https://raw.githubusercontent.com/unitedstates/congress-legislators/f
 _P2_URL = "https://voteview.com/static/data/out/members/HSall_members.csv"
 _P3_URL = "https://query.wikidata.org/sparql"
 _P5_URL = "https://nces.ed.gov/ipeds/datacenter/data/"
+_P4_GLEIF_URL = "https://api.gleif.org/api/v1/lei-records"
+_P4_STACK_URL = "https://data.spicygov.ai/generations/"
 BUNDLE_FILES: Mapping[str, tuple[str, str, str, str]] = {
     "p1-receipts": ("P1", "P1/RECEIPTS.json", _P1_URL, "2026-12-04T19:29:43Z"),
     "p1-people": ("P1", "P1/bundle/people.parquet", _P1_URL, "2026-12-04T19:29:43Z"),
@@ -56,6 +58,16 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str, str]] = {
     "p5-judgements": ("P5", "P5/tables/crosswalk_judgements.parquet", _P5_URL, "2026-12-04T19:30:12Z"),
     "p5-transitive": ("P5", "P5/tables/transitive_ror_ipeds_via_wikidata.parquet", _P5_URL, "2026-12-04T19:30:12Z"),
     "p5-reuse": ("P5", "P5/tables/ipeds_unitid_reuse_candidates.parquet", _P5_URL, "2026-12-04T19:30:12Z"),
+    "p4-receipts-edgar": ("P4", "P4/raw/gleif-RA000665-edgar-20261204/receipts.jsonl", _P4_GLEIF_URL,
+                          "2026-12-04T19:31:38Z"),
+    "p4-receipts-fdic": ("P4", "P4/raw/gleif-RA000744-fdic-20261204/receipts.jsonl", _P4_GLEIF_URL,
+                         "2026-12-04T19:31:03Z"),
+    "p4-receipts-stack": ("P4", "P4/raw/spicyregs-parquet-20261204/receipts.jsonl", _P4_STACK_URL,
+                          "2026-12-04T19:32:29Z"),
+    "p4-identifiers": ("P4", "P4/out/entity_identifiers_candidates.parquet", _P4_STACK_URL, "2026-12-04T19:31:03Z"),
+    "p4-judgements": ("P4", "P4/out/crosswalk_judgement_candidates.parquet", _P4_GLEIF_URL, "2026-12-04T19:31:03Z"),
+    "p4-gleif": ("P4", "P4/out/gleif_records_flat.parquet", _P4_GLEIF_URL, "2026-12-04T19:31:03Z"),
+    "p4-ein-irs527": ("P4", "P4/out/ein_entity_identifiers_irs527.parquet", _P4_STACK_URL, "2026-12-04T19:32:29Z"),
 }
 
 
@@ -100,11 +112,17 @@ def bundle_bytes(name: str) -> bytes:
     return load_pins()[name].read_bytes()
 
 
-def bundle_rows(name: str, columns: Sequence[str] | None = None) -> list[dict[str, Any]]:
-    """A pinned parquet table's rows, read from its verified bytes."""
+def bundle_table(name: str, columns: Sequence[str] | None = None, *, systems: Sequence[str] | None = None) -> Any:
+    """A pinned parquet table as Arrow, read from its verified bytes (optionally only some `source_system`s)."""
     import pyarrow.parquet as pq
 
-    return pq.read_table(io.BytesIO(bundle_bytes(name)), columns=list(columns) if columns else None).to_pylist()
+    return pq.read_table(io.BytesIO(bundle_bytes(name)), columns=list(columns) if columns else None,
+                         filters=[("source_system", "in", list(systems))] if systems else None)
+
+
+def bundle_rows(name: str, columns: Sequence[str] | None = None) -> list[dict[str, Any]]:
+    """A pinned parquet table's rows, read from its verified bytes."""
+    return bundle_table(name, columns).to_pylist()
 
 
 def write_pin(root: str = DEFAULT_ROOT, path: Path = PIN_PATH) -> Path:

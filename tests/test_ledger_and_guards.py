@@ -46,9 +46,10 @@ def test_committed_ledger_issues_every_seed_anchor_an_opaque_id() -> None:
     ids = [ledger.id_for(*anchor) for anchor in anchors]
     assert len(set(ids)) == len(ids) == len(ledger.by_anchor)
     assert all(ID_PATTERN.fullmatch(entity_id) for entity_id in ids)
-    # Opaque: no ID carries any part of a name or identifier it was issued for.
+    # Opaque: no ID carries an identifier it was issued for. (Short values such as a 2-digit FDIC cert
+    # turn up in 16 random hex digits by chance across ~0.9M IDs; from 8 characters that is < 1%.)
     for (_, _, identifier), entity_id in zip(anchors, ids, strict=True):
-        assert identifier.lower() not in entity_id
+        assert len(identifier) < 8 or identifier.lower() not in entity_id
 
 
 def test_issue_appends_once_and_the_chain_refuses_edits(tmp_path: Path) -> None:

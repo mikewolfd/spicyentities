@@ -47,8 +47,11 @@ CATALOG_VERSION = "0.1.0"
 # withdrawn IDs with no current entity, and carries the prior release's judgements;
 # seed-v6 dates CMS's regulations.gov code from its tenure start (2001-06-29);
 # seed-v7 lands the Phase 2 acquisition bundles (ss-kssi): real people and schools
-# beside the constructed fixtures, the bundle claims and the review queue.
-SEED_VERSION = "seed-v7"
+# beside the constructed fixtures, the bundle claims and the review queue; seed-v8
+# lands the P4 organizations (SAM UEIs, FEC committees, GLEIF-mapped SEC filers and
+# FDIC banks) column-wise, the IRS 527 EIN attribute table, and makes the
+# constructed fixtures internal.
+SEED_VERSION = "seed-v8"
 # Prefix for release IDs that also identify exact version membership.
 SEED_RELEASE_ID = f"urn:spicyentities:release:{SEED_VERSION}"
 SEED_AUTHORITY = "urn:spicyentities"
@@ -922,10 +925,16 @@ def _materialize_seed(
         _, pa_schema = schemas_by_alias[alias]
         out_pq = tables_dir / f"{alias}.parquet"
         out_pq.parent.mkdir(parents=True, exist_ok=True)
-        pq.write_table(pa.Table.from_pylist(rows, schema=pa_schema), out_pq)
+        table = pa.Table.from_pylist(rows, schema=pa_schema)
+        if (bulk := getattr(rows, "bulk", None)) is not None:  # the column-wise landing (BulkRows)
+            table = pa.concat_tables([table, pa.table(
+                [bulk[f.name].cast(f.type) if f.name in bulk.column_names else pa.nulls(bulk.num_rows, f.type)
+                 for f in pa_schema], schema=pa_schema)])
+        pq.write_table(table, out_pq)
         parquet_paths[alias] = out_pq
         input_digests[str(out_pq)] = sha256(out_pq.read_bytes()).hexdigest()
-        row_counts[alias] = len(rows)
+        row_counts[alias] = table.num_rows
+        del table
 
     job_inputs_map: dict[str, dict[str, str]] = {}
     job_steps: list[dict[str, Any]] = []
@@ -963,7 +972,9 @@ def _materialize_seed(
                 "sql": f"SELECT *, ROW_NUMBER() OVER () AS _seed_row_number FROM {step_name}",
                 "settings": {
                     "profile": "whole",
-                    "row_group_rows": 8192,
+                    # 64Ki-row groups: at 8Ki the ~0.9M-row organization answers wrote ~110 row
+                    # groups, whose footer exceeded DocSpec's metadata allowance (ss-kssi P4).
+                    "row_group_rows": 1 << 16,
                     "order_by": [{"field": col, "direction": "asc", "nulls": "nulls_last"} for col in sort_fields],
                     "columns": [p["name"] for p in eff_odcs["properties"]],
                     "dictionary_columns": [],
@@ -1101,13 +1112,28 @@ def _materialize_seed(
                 if (digest := row.get("source_sha256", row.get("sha256"))) in source_ids}
         for alias, rows in rows_by_alias.items()
     }
+    # A column-wise bulk names its sources wholesale: its rows' own digests, and the files it derives from.
+    for alias, rows in rows_by_alias.items():
+        if (bulk := getattr(rows, "bulk", None)) is not None:
+            digests = set(getattr(rows, "sources", ()))
+            if "source_sha256" in bulk.column_names:
+                digests.update(bulk["source_sha256"].unique().to_pylist())
+            alias_sources[alias] |= {source_ids[digest] for digest in digests}
     # An identifier's provenance is the L1 record that carries its value.
+    # One pass per L1 dataset (a discriminated dataset serves many systems; ss-9vzn).
     holders: dict[tuple[str, str], set[str]] = defaultdict(set)
+    readers: dict[tuple[str, str], list[str]] = defaultdict(list)  # (target, field) -> systems
     for system, sources_of_system in SYSTEM_SOURCES.items():
         for target, field, _ in sources_of_system:
-            discriminator = DISCRIMINATED_SOURCES.get(target)
-            for row in rows_by_alias[f"source/{target}"]:
-                if row.get(field) is not None and (discriminator is None or row[discriminator] == system):
+            readers[(target, field)].append(system)
+    for (target, field), systems in readers.items():
+        discriminator = DISCRIMINATED_SOURCES.get(target)
+        wanted = set(systems)
+        for row in rows_by_alias[f"source/{target}"]:
+            if row.get(field) is None:
+                continue
+            for system in ((row[discriminator],) if discriminator else systems):
+                if system in wanted:
                     holders[(system, row[field])].add(source_ids[row["source_sha256"]])
     entity_sources: dict[str, set[str]] = defaultdict(set)
     for row in rows_by_alias["linked/entity-identifiers"]:

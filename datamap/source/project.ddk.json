@@ -66,6 +66,14 @@
       "role": "source_record",
       "origin": "human"
     },
+    "irs527-ein-attributes": {
+      "kind": "dataset",
+      "path": "registries.odcs.json",
+      "object": "irs527_ein_attributes",
+      "catalogId": "urn:spicyentities:dataset:irs527-ein-attributes",
+      "role": "source_record",
+      "origin": "third_party"
+    },
     "lda-clients-ref": {
       "kind": "dataset",
       "path": "registries.odcs.json",
@@ -211,6 +219,13 @@
         "port": "bundle-identifier-claims",
         "version": "0.1.0",
         "dataset": "bundle-identifier-claims"
+      },
+      {
+        "product": "source-product",
+        "direction": "output",
+        "port": "irs527-ein-attributes",
+        "version": "0.1.0",
+        "dataset": "irs527-ein-attributes"
       }
     ],
     "relationships": [
@@ -561,6 +576,35 @@
         "resolution": "unresolved_allowed",
         "nulls": "reject",
         "meaning": "Traces bundle-identifier-claims rows to the illustrative input record (retained extract, pinned public response, or complete constructed fixture)."
+      },
+      {
+        "id": "urn:spicyentities:relationship:irs527-ein-attributes-originals",
+        "source": {
+          "dataset": "irs527-ein-attributes",
+          "paths": [
+            [
+              {
+                "field": "source_sha256"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/original/originals",
+          "paths": [
+            [
+              {
+                "field": "sha256"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Traces irs527-ein-attributes rows to the illustrative input record (retained extract, pinned public response, or complete constructed fixture)."
       },
       {
         "id": "urn:spicyentities:relationship:federal-agencies-parent",

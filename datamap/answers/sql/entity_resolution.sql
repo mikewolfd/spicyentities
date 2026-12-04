@@ -26,9 +26,12 @@ SELECT
     WHEN s.status IN ('merged', 'duplicate') THEN r.current_id
   END AS current_entity_id,
   CASE WHEN s.status = 'split' THEN x.successor_entity_ids END AS successor_entity_ids,
-  COALESCE(c.audience, s.audience) AS audience,
+  COALESCE(r.current_audience, s.audience) AS audience,
   CAST($as_of AS DATE) AS as_of
 FROM spine AS s
-LEFT JOIN entity_redirects AS r ON r.superseded_id = s.entity_id
-LEFT JOIN spine AS c ON c.entity_id = r.current_id
+-- Redirect targets are resolved over the (small) redirect table, never by a second pass over the spine.
+LEFT JOIN (
+  SELECT d.superseded_id, d.current_id, c.audience AS current_audience
+  FROM entity_redirects AS d LEFT JOIN spine AS c ON c.entity_id = d.current_id
+) AS r ON r.superseded_id = s.entity_id
 LEFT JOIN successors AS x ON x.entity_id = s.entity_id

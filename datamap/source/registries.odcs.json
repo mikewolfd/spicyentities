@@ -1104,6 +1104,79 @@
           }
         }
       ]
+    },
+    {
+      "id": "irs527_ein_attributes",
+      "name": "irs527_ein_attributes",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One EIN filed on IRS Form 8871 by a political organization (section 527).",
+      "description": "IRS 527 EINs from the digest-pinned P4 bundle (ADJUDICATION D7): a source attribute table, not identifiers. No 527 anchor system exists yet and EIN is never a merge key; EINs filed under several organization names (a sponsor and its committees, or renames) are flagged for the sponsor-pattern evidence.",
+      "properties": [
+        {
+          "name": "ein",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Nine-digit EIN as filed.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1,
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/ein.json"
+            }
+          ]
+        },
+        {
+          "name": "org_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "The organization name P4 kept for the EIN (latest filing)."
+        },
+        {
+          "name": "form8871_filings",
+          "logicalType": "integer",
+          "physicalType": "BIGINT",
+          "description": "Form 8871 filings carrying the EIN."
+        },
+        {
+          "name": "distinct_names",
+          "logicalType": "integer",
+          "physicalType": "BIGINT",
+          "description": "Distinct organization names filed under the EIN."
+        },
+        {
+          "name": "names",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Every organization name filed under the EIN, joined by ' | '."
+        },
+        {
+          "name": "shared_ein_multiple_names",
+          "logicalType": "boolean",
+          "physicalType": "BOOLEAN",
+          "description": "Whether several organization names share the EIN (the sponsor pattern).",
+          "required": true
+        },
+        {
+          "name": "locator",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Record locator in the spicy-regs irs527_form8871 generation.",
+          "required": true
+        },
+        {
+          "name": "source_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SHA-256 digest of the input bytes in original/originals.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      ]
     }
   ]
 }

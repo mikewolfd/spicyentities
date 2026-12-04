@@ -199,6 +199,69 @@
       "sha256": "f0dd3c380b9453d3eb576a8a4dc09b4d3ae4194b2cae3393f27cf2930b7fc5df",
       "sourceUrl": "https://nces.ed.gov/ipeds/datacenter/data/",
       "fetchedAt": "2026-12-04T19:30:12Z"
+    },
+    {
+      "name": "p4-receipts-edgar",
+      "bundle": "P4",
+      "path": "P4/raw/gleif-RA000665-edgar-20261204/receipts.jsonl",
+      "bytes": 70741,
+      "sha256": "340956247a97225314aa7df02f3516838ffcb2df9929a9c041926e05b2ce1d1c",
+      "sourceUrl": "https://api.gleif.org/api/v1/lei-records",
+      "fetchedAt": "2026-12-04T19:31:38Z"
+    },
+    {
+      "name": "p4-receipts-fdic",
+      "bundle": "P4",
+      "path": "P4/raw/gleif-RA000744-fdic-20261204/receipts.jsonl",
+      "bytes": 9275,
+      "sha256": "f7cd2c139bdf25fa196e0126c11718aa7ab380a4dade6d04be43480d0ba86eaa",
+      "sourceUrl": "https://api.gleif.org/api/v1/lei-records",
+      "fetchedAt": "2026-12-04T19:31:03Z"
+    },
+    {
+      "name": "p4-receipts-stack",
+      "bundle": "P4",
+      "path": "P4/raw/spicyregs-parquet-20261204/receipts.jsonl",
+      "bytes": 2579,
+      "sha256": "c206bfe43737365aa77fe5333f939dea1cd2f999712f94501a531f955032ba94",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-04T19:32:29Z"
+    },
+    {
+      "name": "p4-identifiers",
+      "bundle": "P4",
+      "path": "P4/out/entity_identifiers_candidates.parquet",
+      "bytes": 79585012,
+      "sha256": "feb1b7d1dc9c7bcc2047abb2e32193ec3bbe80e2b983f94f0a23f3fb1e5eeaf6",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-04T19:31:03Z"
+    },
+    {
+      "name": "p4-judgements",
+      "bundle": "P4",
+      "path": "P4/out/crosswalk_judgement_candidates.parquet",
+      "bytes": 2704947,
+      "sha256": "05ccf51bba4838380d98707b0b529462534d4c57ccf708cb7c3df28410a1865b",
+      "sourceUrl": "https://api.gleif.org/api/v1/lei-records",
+      "fetchedAt": "2026-12-04T19:31:03Z"
+    },
+    {
+      "name": "p4-gleif",
+      "bundle": "P4",
+      "path": "P4/out/gleif_records_flat.parquet",
+      "bytes": 2085964,
+      "sha256": "8b9e28e7da2dc0096a6d3bcdb18dc7f06ec0048f1695bff8b2554f5ecf24f983",
+      "sourceUrl": "https://api.gleif.org/api/v1/lei-records",
+      "fetchedAt": "2026-12-04T19:31:03Z"
+    },
+    {
+      "name": "p4-ein-irs527",
+      "bundle": "P4",
+      "path": "P4/out/ein_entity_identifiers_irs527.parquet",
+      "bytes": 4154105,
+      "sha256": "abbb1095f146e65a0a438d2b1c355af3030e0b9396b456a28b719ed006dcac2d",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-04T19:32:29Z"
     }
   ]
 }

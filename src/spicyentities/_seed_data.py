@@ -7,6 +7,9 @@ from datetime import UTC, date, datetime
 from hashlib import sha256
 from typing import Any
 
+import pyarrow as pa
+import pyarrow.compute as pc
+
 from spicyentities.guards import (
     AUDIENCES,
     DISCRIMINATED_SOURCES,
@@ -26,8 +29,22 @@ from spicyentities.guards import (
     entity_resolution_guards,
 )
 from spicyentities.landing import ACTOR as LANDING_ACTOR
-from spicyentities.landing import landed
+from spicyentities.landing import _pattern, landed
+from spicyentities.landing_registrants import BULK_SYSTEMS, RegistrantLanding, landed_registrants
 from spicyentities.ledger import EntityClaim, Ledger
+
+
+class BulkRows(list):
+    """Python rows (which failure cases mutate) plus a column-wise bulk the writer appends (ss-9vzn).
+
+    `sources` names the pinned bundle digests the bulk derives from, for provenance.
+    """
+
+    def __init__(self, rows: Sequence[dict[str, Any]] = (), bulk: pa.Table | None = None,
+                 sources: frozenset[str] = frozenset()) -> None:
+        super().__init__(rows)
+        self.bulk = bulk
+        self.sources = sources
 
 PROJECT_URN = "urn:spicyentities"
 
@@ -417,6 +434,23 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("valid_from", "date", "First date the source shows the value on the record, when it dates it."),
                 _col("valid_through", "date", "Last date the source shows the value on the record, when it has ended."),
                 _col("locator", "string", "Record locator in the upstream capture (file:line, record ordinal, statement GUID).", required=True),
+                sha_col,
+            ],
+        ),
+        _table(
+            "irs527-ein-attributes",
+            role="source_record",
+            origin="third_party",
+            granularity="One EIN filed on IRS Form 8871 by a political organization (section 527).",
+            description="IRS 527 EINs from the digest-pinned P4 bundle (ADJUDICATION D7): a source attribute table, not identifiers. No 527 anchor system exists yet and EIN is never a merge key; EINs filed under several organization names (a sponsor and its committees, or renames) are flagged for the sponsor-pattern evidence.",
+            properties=[
+                _col("ein", "string", "Nine-digit EIN as filed.", pk_pos=1, defn="ein"),
+                _col("org_name", "string", "The organization name P4 kept for the EIN (latest filing)."),
+                _col("form8871_filings", "integer", "Form 8871 filings carrying the EIN."),
+                _col("distinct_names", "integer", "Distinct organization names filed under the EIN."),
+                _col("names", "string", "Every organization name filed under the EIN, joined by ' | '."),
+                _col("shared_ein_multiple_names", "boolean", "Whether several organization names share the EIN (the sponsor pattern).", required=True),
+                _col("locator", "string", "Record locator in the spicy-regs irs527_form8871 generation.", required=True),
                 sha_col,
             ],
         ),
@@ -1326,13 +1360,25 @@ def _entity_specs(agencies: Sequence[Mapping[str, Any]], uei: str, legal_busines
     return specs + landed().specs
 
 
+def _registrants(specs: Sequence[Mapping[str, Any]]) -> RegistrantLanding:
+    """The column-wise SAM/FEC/LDA landing, skipping every value an entity in `specs` already owns."""
+    reserved = frozenset((system, value) for spec in specs for system, value, *_ in spec["identifiers"]
+                         if system in BULK_SYSTEMS)
+    return landed_registrants(tuple((system, _pattern(system).pattern) for system in BULK_SYSTEMS), reserved)
+
+
 def _claims(specs: Sequence[Mapping[str, Any]]) -> list[EntityClaim]:
     """Ledger claims: an entity recovers its ID through any identifier it has held,
-    except an ended value of a time-scoped system, which may now name another entity."""
-    return [EntityClaim(spec["kind"], spec["anchor"], tuple(
+    except an ended value of a time-scoped system, which may now name another entity.
+    The column-wise registrants hold only their anchor, so it is their whole claim."""
+    claims = [EntityClaim(spec["kind"], spec["anchor"], tuple(
         (system, value) for system, value, _, _, valid_through in spec["identifiers"]
         if valid_through is None or system not in TIME_SCOPED_SYSTEMS))
-            for spec in specs]
+              for spec in specs]
+    reg = _registrants(specs)
+    claims += [EntityClaim("organization", anchor, (anchor,)) for anchor in zip(
+        reg.entities["anchor_system"].to_pylist(), reg.entities["anchor_identifier"].to_pylist(), strict=True)]
+    return claims
 
 
 def seed_claims(agencies: Sequence[Mapping[str, Any]], uei: str, legal_business_name: str) -> list[EntityClaim]:
@@ -1425,6 +1471,37 @@ def _seed_rows_by_dataset(
     def pid(system: str, value: str) -> str:
         return ids[(system, value)]
 
+    reg = _registrants(specs)
+    org_ids = pa.array([ids[anchor] for anchor in zip(reg.entities["anchor_system"].to_pylist(),
+                                                      reg.entities["anchor_identifier"].to_pylist(), strict=True)],
+                       pa.string())
+    n = reg.entities.num_rows
+    nulls = pa.nulls(n, pa.string())
+    bulk_orgs = pa.table({"org_id": org_ids, **{c: reg.entities[c] for c in (
+        "canonical_name", "org_kind", "state", "country", "status", "audience")},
+        "parent_org_id": nulls, "connected_sponsor_org_id": nulls})
+    bulk_ids = pa.table({
+        "entity_kind": pa.array(["organization"] * n), "source_system": reg.entities["anchor_system"],
+        "source_identifier": reg.entities["anchor_identifier"], "person_id": nulls, "org_id": org_ids,
+        "is_primary": pa.array([True] * n), "valid_from": pa.nulls(n, pa.date32()),
+        "valid_through": pa.nulls(n, pa.date32())})
+    # Every bulk identifier is carried by its own L1 claim.
+    claimed = pc.binary_join_element_wise(reg.claims["source_system"], reg.claims["source_identifier"], "\x1f")
+    held = pc.binary_join_element_wise(bulk_ids["source_system"], bulk_ids["source_identifier"], "\x1f")
+    if not pc.all(pc.is_in(held, claimed)).as_py():
+        raise ValueError("A bulk identifier has no L1 claim")
+    by_anchor = dict(zip(zip(reg.entities["anchor_system"].to_pylist(), reg.entities["anchor_identifier"].to_pylist(),
+                             strict=True), org_ids.to_pylist(), strict=True))
+    m = reg.labels.num_rows
+    bulk_labels = pa.table({
+        "entity_id": pa.array([by_anchor[a] for a in zip(reg.labels["anchor_system"].to_pylist(),
+                                                          reg.labels["anchor_identifier"].to_pylist(), strict=True)],
+                              pa.string()),
+        "label_kind": reg.labels["label_kind"], "label": reg.labels["label"],
+        "entity_kind": pa.array(["organization"] * m), "valid_from": pa.nulls(m, pa.date32()),
+        "valid_through": pa.nulls(m, pa.date32())})
+    bulk_sources = frozenset(reg.sources)
+
     avery, morgan = pid("bioguide", "X999991"), pid("bioguide", "X999992")
     sage = pid("nppes", "1999999919")
     match_targets = {
@@ -1446,7 +1523,7 @@ def _seed_rows_by_dataset(
         "source/federal-agencies": agency_rows,
         "source/sam-entities-ref": [sam_row],
         "linked/people": people,
-        "linked/organizations": organizations,
+        "linked/organizations": BulkRows(organizations, bulk_orgs, bulk_sources),
         "linked/person-organization-affiliations": [
             {"person_id": avery, "org_id": pid("fec_committee", "C99999991"), "role_kind": "principal_campaign_committee",
              "start_date": date(1987, 6, 2), "end_date": None, "title": "Candidate", "source_system": "fec_candidate"},
@@ -1456,18 +1533,19 @@ def _seed_rows_by_dataset(
              "start_date": date(2021, 1, 20), "end_date": date(2023, 6, 30), "title": "Clinical Adviser",
              "source_system": "nppes"},
         ],
-        "linked/entity-identifiers": identifiers,
+        "linked/entity-identifiers": BulkRows(identifiers, bulk_ids, bulk_sources),
         "linked/entity-judgements": _seed_judgements() + [
             _judgement(j["kind"], j["left"], j["right"], "positive", j["grade"], created_at=j["created_at"],
                        actor=LANDING_ACTOR, method=j["method"], rationale=j["rationale"], audience=j["audience"])
             for j in landing.judgements
         ],
         "linked/entity-redirects": redirects,
-        "linked/entity-labels": labels,
+        "linked/entity-labels": BulkRows(labels, bulk_labels, bulk_sources),
         "linked/entity-lifecycle-events": events,
         "linked/entity-overrides": [],
-        "linked/review-queue": landing.queue,
-        "source/bundle-identifier-claims": landing.claims,
+        "linked/review-queue": sorted([*landing.queue, *reg.queue], key=lambda row: row["queue_id"]),
+        "source/bundle-identifier-claims": BulkRows(landing.claims, reg.claims),
+        "source/irs527-ein-attributes": BulkRows([], reg.ein_attributes),
         "linked/entity-matches": [
             {"match_id": f"m-{match_prefix[system]}-{key}", "entity_id": entity_id, "entity_kind": kind,
              "source_system": system, "source_key": key, "match_method": "exact_authority_key",

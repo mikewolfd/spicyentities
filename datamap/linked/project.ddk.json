@@ -213,6 +213,13 @@
       },
       {
         "product": "linked-product",
+        "direction": "input",
+        "port": "irs527-ein-attributes",
+        "version": "0.1.0",
+        "dataset": "/source/irs527-ein-attributes"
+      },
+      {
+        "product": "linked-product",
         "direction": "output",
         "port": "people",
         "version": "0.1.0",
@@ -716,7 +723,7 @@
         "meaning": "Discriminated nppes identifier join to an L1 record in source/nppes-providers-ref that carries it."
       },
       {
-        "id": "urn:spicyentities:relationship:entity-identifiers-sam",
+        "id": "urn:spicyentities:relationship:entity-identifiers-sam-sam-entities-ref",
         "source": {
           "dataset": "entity-identifiers",
           "paths": [
@@ -749,7 +756,44 @@
         "meaning": "Discriminated sam identifier join to an L1 record in source/sam-entities-ref that carries it."
       },
       {
-        "id": "urn:spicyentities:relationship:entity-identifiers-sec",
+        "id": "urn:spicyentities:relationship:entity-identifiers-sam-bundle-identifier-claims",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "sam"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "sam"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated sam identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-sec-sec-issuers-ref",
         "source": {
           "dataset": "entity-identifiers",
           "paths": [
@@ -780,6 +824,43 @@
         "resolution": "unresolved_allowed",
         "nulls": "reject",
         "meaning": "Discriminated sec identifier join to an L1 record in source/sec-issuers-ref that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-sec-bundle-identifier-claims",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "sec"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "sec"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated sec identifier join to an L1 record in source/bundle-identifier-claims that carries it."
       },
       {
         "id": "urn:spicyentities:relationship:entity-identifiers-ein-irs-exempt-organizations-ref",
@@ -885,7 +966,7 @@
         "meaning": "Discriminated ein identifier join to an L1 record in source/bundle-identifier-claims that carries it."
       },
       {
-        "id": "urn:spicyentities:relationship:entity-identifiers-fec-committee",
+        "id": "urn:spicyentities:relationship:entity-identifiers-fec-committee-fec-committees-ref",
         "source": {
           "dataset": "entity-identifiers",
           "paths": [
@@ -916,6 +997,43 @@
         "resolution": "unresolved_allowed",
         "nulls": "reject",
         "meaning": "Discriminated fec_committee identifier join to an L1 record in source/fec-committees-ref that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-fec-committee-bundle-identifier-claims",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "fec_committee"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "fec_committee"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated fec_committee identifier join to an L1 record in source/bundle-identifier-claims that carries it."
       },
       {
         "id": "urn:spicyentities:relationship:entity-identifiers-lda-registrant",

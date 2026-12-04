@@ -32,7 +32,9 @@ from urllib.parse import unquote
 
 from refspec.spicyentities.definitions import definition_path
 
-from spicyentities.bundles import bundle_rows, load_pins
+import pyarrow as pa
+
+from spicyentities.bundles import bundle_rows, bundle_table, load_pins
 from spicyentities.guards import SYSTEM_DEFINITIONS, definition_multiplicity
 
 # REF-035 tiers per source (ADJUDICATION B); a lower tier is the stronger claim.
@@ -50,6 +52,10 @@ P5_SCHEMES = {"ipeds_unitid": "ipeds_unitid", "opeid": "opeid", "ror": "ror", "w
               "ein": "ein"}
 P5_RECORD_SYSTEMS = {"ipeds": "ipeds_unitid", "ipeds_system": "ipeds_system", "ror": "ror",
                      "wikidata": "wikidata_org"}
+# P4 (GLEIF): a publisher (GLEIF) mapping its own LEIs onto the registration authority's IDs is E2.
+GLEIF_METHOD = "gleif-edgar@2026-12-04"
+FDIC_METHOD = "gleif-fdic@2026-12-04"
+FDIC_CREATED = datetime(2026, 12, 4, 8, 0, tzinfo=UTC)  # the GLEIF golden copy the FDIC pages were read from
 HD_LATEST_YEAR = 2024  # HD2024 is the latest published IPEDS directory (HD2025 404s)
 # A re-issued UnitID split by era (sheet D4): the earlier holder is its own entity,
 # keyed by its Wikidata item, holding the value as ipeds_unitid_previous.
@@ -103,6 +109,8 @@ def normalize(system: str, raw: str) -> str:
         value = f"https://ror.org/{value}"
     elif system == "opeid" and value.isdigit():
         value = value.zfill(8)
+    elif system == "sec" and value.isdigit():
+        value = value.zfill(10)  # a CIK is canonical 10-digit zero-padded (sec-cik); GLEIF carries 5 unpadded
     return value
 
 
@@ -519,6 +527,127 @@ class _Lander:
                                            name))
 
 
+    # -- organizations (P4: GLEIF filers and banks) ------------------------
+    def gleif(self) -> None:  # noqa: C901 - one pass per GLEIF registration authority
+        """SEC filers (CIK) and FDIC banks (cert) GLEIF maps LEIs onto, under sheet C.
+
+        A CIK or cert becomes an entity when at least one credible GLEIF record
+        registers it (not ANNULLED or DUPLICATE, not a sole proprietor, no
+        validatedAs disagreement). Its LEI attaches and the E2 judgement lands
+        only for a record with no flag, or one RETIRED (end-dated at GLEIF's last
+        update); a value two live LEIs share, after GLEIF duplicates follow their
+        successor link, and every other flag (lapsed, null entity status, ...)
+        goes to the queue. Fund series stay held (D1).
+        """
+        import pyarrow.compute as pc
+
+        idx, stats, kind = self.index, self.landing.stats["gleif"], "organization"
+        records = {r["lei"]: r for r in bundle_rows("p4-gleif")}
+        cand = bundle_table("p4-identifiers")
+        lei_rows = cand.filter(pc.is_in(cand["source_system"], pa.array(["lei", "sec"]))).to_pylist()
+        name_of = {(r["source_system"], r["source_identifier"]): r["name"] for r in lei_rows}
+        for r in lei_rows:
+            if r["source_system"] == "lei":
+                self.claim("p4-identifiers", "lei", r["source_identifier_raw"], kind, GLEIF_METHOD, r["locator"],
+                           status=r["flags"] or None)
+
+        def end_of(record: Mapping[str, Any]) -> date | None:
+            retired = record["registration_status"] == "RETIRED"
+            return date.fromisoformat(record["last_update"][:10]) if retired else None
+
+        # (registration authority, system, method, pairs as (lei, value, locator, created_at, rationale, flags))
+        edgar = [(r["left_source_identifier"], r["right_source_identifier"], r["rationale"].rsplit("; ", 1)[-1],
+                  _timestamp(r["created_at"]), r["rationale"], set(filter(None, (r["flags"] or "").split(";"))))
+                 for r in bundle_rows("p4-judgements") if r["right_source_system"] == "sec"]
+        stats["sec_series proposals held (D1: fund series are attributes of the trust)"] = sum(
+            1 for r in bundle_rows("p4-judgements") if r["right_source_system"] == "sec_series")
+        for r in bundle_rows("p4-judgements"):
+            if r["right_source_system"] == "sec_series":
+                self.claim("p4-judgements", "sec_series", r["right_source_identifier"], kind, GLEIF_METHOD,
+                           r["rationale"].rsplit("; ", 1)[-1], holder=("lei", r["left_source_identifier"]),
+                           status="held: ADJUDICATION D1 (fund series are attributes of the trust)")
+        fdic = [(lei, r["registered_as_norm"], f"{r['page_file']}:lei={lei}", FDIC_CREATED,
+                 f"GLEIF LEI record {lei} ({r['legal_name']}) states registeredAt RA000744 (FDIC) registeredAs "
+                 f"{r['registered_as_raw']}; {r['page_file']}:lei={lei}", set())
+                for lei, r in records.items() if r["registered_at"] == "RA000744" and r["registered_as_norm"]]
+        stats["fdic_cert: GLEIF records with no registeredAs (not landed)"] = sum(
+            1 for r in records.values() if r["registered_at"] == "RA000744" and not r["registered_as_norm"])
+        stats["805- private-fund registrations (no system; not landed)"] = sum(
+            1 for r in records.values() if r["registered_as_kind"] == "sec_private_fund_id")
+
+        for system, method, pairs, org_kind in (("sec", GLEIF_METHOD, edgar, "sec_registrant"),
+                                                ("fdic_cert", FDIC_METHOD, fdic, "fdic_insured_institution")):
+            source = "p4-judgements" if system == "sec" else "p4-gleif"
+            live: dict[str, list[str]] = defaultdict(list)
+            credible: dict[str, list[str]] = defaultdict(list)
+            duplicates: dict[str, list[str]] = defaultdict(list)
+            for lei, value, locator, _, _, flags in pairs:
+                record = records[lei]
+                self.claim(source, system, record["registered_as_raw"], kind, method, locator, holder=("lei", lei),
+                           status=record["registration_status"] if record["registration_status"] != "ISSUED" else None)
+                status = record["registration_status"]
+                if status in ("ANNULLED", "DUPLICATE"):
+                    stats[f"{system}: {status.lower()} LEI excluded (sheet C)"] += 1
+                    if status == "DUPLICATE":
+                        duplicates[value].append(lei)
+                    continue
+                if record["category"] == "SOLE_PROPRIETOR":
+                    stats[f"{system}: sole-proprietor LEI excluded (a natural person; P4 item 5)"] += 1
+                    continue
+                if "validated_as_disagrees" in flags:
+                    self.queue("gleif-flagged", "GLEIF's validatedAs disagrees with its registeredAs", kind,
+                               ("lei", lei), (system, value), "positive", GRADE_PUBLISHER, method, locator,
+                               f"validatedAs {record['validated_as']}", source)
+                    continue
+                credible[value].append(lei)
+                live[value].append(lei)
+            for value, leis in sorted(credible.items()):
+                if not grammar_ok(system, value):
+                    for lei in leis:
+                        self.queue("grammar-misfit", f"value fails the {system} definition's pattern", kind,
+                                   (system, value), ("lei", lei), "identifier", None, method, None,
+                                   f"registeredAs {records[lei]['registered_as_raw']}", source)
+                    continue
+                statuses = {records[lei]["entity_status"] for lei in leis}
+                name = name_of.get((system, value)) or records[leis[0]]["legal_name"]
+                idx.add_entity({"kind": kind, "anchor": (system, value),
+                                "row": {"canonical_name": name, "org_kind": org_kind, "state": None,
+                                        "country": records[leis[0]]["jurisdiction"] or None,
+                                        "status": "inactive" if statuses == {"INACTIVE"} else "active",
+                                        "audience": PUBLIC},
+                                "identifiers": [(system, value, True, None, None)],
+                                "labels": [("canonical", name, None, None)], "parent": None, "events": []})
+                stats[f"{system}: entities minted"] += 1
+            for lei, value, locator, created_at, rationale, flags in pairs:
+                if lei not in live.get(value, ()) or not grammar_ok(system, value):
+                    continue
+                record = records[lei]
+                others = [o for o in live[value] if o != lei]
+                if others:
+                    self.queue("gleif-shared-value", f"{len(live[value])} live LEIs register this {system}",
+                               kind, ("lei", lei), (system, value), "positive", GRADE_PUBLISHER, method, locator,
+                               f"other LEIs {others}", source)
+                    continue
+                if duplicates.get(value) and all(records[d]["successor_lei"] == lei for d in duplicates[value]):
+                    flags = flags - {"registered_as_shared_by_2_leis"}  # the other is this LEI's GLEIF duplicate
+                    stats[f"{system}: shared with a GLEIF duplicate whose successor is this LEI"] += 1
+                status = record["registration_status"]
+                if status == "LAPSED" or (flags - {"lei_registration_retired", "entity_status_inactive"}) or (
+                        record["entity_status"] is None):
+                    self.queue("gleif-flagged", "sheet C lands only unflagged (or retired) lei records",
+                               kind, ("lei", lei), (system, value), "positive", GRADE_PUBLISHER, method, locator,
+                               f"registration {status}; entity {record['entity_status']}; flags "
+                               f"{sorted(flags) or '-'}", source)
+                    continue
+                ended = end_of(record)
+                if idx.attach(kind, (system, value), ("lei", lei), source=source, method=method, locator=locator,
+                              valid_through=ended):
+                    self.assert_pair(Assertion(kind, ("lei", lei), (system, value), GRADE_PUBLISHER, method,
+                                               created_at, rationale + (f" Retired; end-dated at GLEIF's last "
+                                                                        f"update {ended}." if ended else ""),
+                                               locator, source))
+                    stats[f"{system}: lei attached ({'end-dated, retired' if ended else 'current'})"] += 1
+
     # -- schools (P5) -----------------------------------------------------
     def schools(self) -> None:  # noqa: C901 - one pass per P5 table, in dependency order
         idx, stats = self.index, self.landing.stats["schools"]
@@ -869,6 +998,7 @@ def land() -> Landing:
     lander = _Lander()
     lander.people()
     lander.schools()
+    lander.gleif()
     audience = {anchor: spec["row"]["audience"] for anchor, spec in lander.index.specs.items()}
     # A P5 pair with a side outside the spine (a branch OPEID, a department's ROR) is counted, not queued.
     p5_methods = {a.method for a in lander.assertions.values() if a.source.startswith("p5-")}

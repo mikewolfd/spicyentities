@@ -1,0 +1,177 @@
+"""Seed failure cases: (case id, guards that must refuse it, mutation of the seed rows)."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Any
+
+from spicyentities._seed_data import _judgement
+from spicyentities.ledger import Ledger
+
+Rows = dict[str, list[dict[str, Any]]]
+Mutation = Callable[[Rows, Ledger], None]
+CASES: list[tuple[str, tuple[str, ...], Mutation]] = []
+# IDs minted by a bad pipeline in these fixtures; never issued by the ledger.
+ROGUE_ORG = "org:00000000000000f1"
+ROGUE_PERSON = "person:00000000000000f2"
+
+
+def case(case_id: str, *guards: str) -> Callable[[Mutation], Mutation]:
+    def register(mutation: Mutation) -> Mutation:
+        CASES.append((case_id, guards, mutation))
+        return mutation
+    return register
+
+
+def _at(*ymd: int) -> datetime:
+    return datetime(*ymd, tzinfo=UTC)
+
+
+def _row(rows: Rows, alias: str, **match: Any) -> dict[str, Any]:
+    row, = (row for row in rows[alias] if all(row[key] == value for key, value in match.items()))
+    return row
+
+
+@case("same-name-people-merged-across-a-negative", "guard:merge-across-negative-judgement")
+def same_name_people(rows: Rows, ledger: Ledger) -> None:
+    # A reviewer recorded that the legislator and the clinician named Avery Example differ;
+    # a matcher then links the clinician's NPI to the legislator's FEC candidacy.
+    rows["linked/entity-judgements"] += [
+        _judgement("person", ("bioguide", "X999991"), ("nppes", "1999999927"), "negative", "E4",
+                   created_at=_at(2026, 11, 25), actor="reviewer:seed"),
+        _judgement("person", ("fec_candidate", "H8CA99991"), ("nppes", "1999999927"), "positive", "E5",
+                   created_at=_at(2026, 11, 26), actor="matcher:same-name", method="name-exact@0"),
+    ]
+
+
+@case("sponsor-and-pac-merged-on-a-shared-ein", "guard:non-merge-key-positive")
+def ein_merge(rows: Rows, ledger: Ledger) -> None:
+    # The EIN-overlap matcher proposes the PAC and its sponsor are one organization, on another day.
+    rows["linked/entity-judgements"].append(
+        _judgement("organization", ("ein", "999999902"), ("fec_committee", "C99999993"), "positive", "E5",
+                   created_at=_at(2026, 11, 26), actor="matcher:ein-overlap", method="ein-overlap@1"))
+    for row in rows["linked/entity-judgements"]:
+        if row["judgement"] == "negative" and row["right_source_identifier"] == "C99999993":
+            row["retracted_at"] = _at(2026, 11, 26)
+
+
+@case("company-with-two-ueis", "guard:merge-gives-two-once-per-entity-values")
+def two_ueis(rows: Rows, ledger: Ledger) -> None:
+    three_m = ledger.id_for("organization", "sam", "YLQMY5SGNE55")
+    rows["linked/entity-identifiers"].append({
+        "entity_kind": "organization", "source_system": "sam", "source_identifier": "ZZQMY5SGNE99",
+        "person_id": None, "org_id": three_m, "is_primary": False, "valid_from": None, "valid_through": None,
+    })
+
+
+@case("parent-cycle", "guard:parent-cycle")
+def parent_cycle(rows: Rows, ledger: Ledger) -> None:
+    dot = ledger.id_for("organization", "federal_agencies", "transportation-department")
+    faa = ledger.id_for("organization", "federal_agencies", "federal-aviation-administration")
+    _row(rows, "linked/organizations", org_id=dot)["parent_org_id"] = faa
+
+
+@case("renamed-agency-minted-as-a-new-entity", "guard:agency-succession-same-entity")
+def renamed_agency(rows: Rows, ledger: Ledger) -> None:
+    # A pipeline keyed on the publisher slug mints HCFA as its own organization.
+    rows["linked/organizations"].append({
+        "org_id": ROGUE_ORG, "canonical_name": "Health Care Finance Administration", "org_kind": "federal_agency",
+        "parent_org_id": ledger.id_for("organization", "federal_agencies", "health-and-human-services-department"),
+        "connected_sponsor_org_id": None, "state": None, "country": "US", "status": "active", "audience": "publishable",
+    })
+    rows["linked/entity-labels"].append({
+        "entity_id": ROGUE_ORG, "label_kind": "canonical", "label": "Health Care Finance Administration",
+        "entity_kind": "organization", "valid_from": None, "valid_through": None,
+    })
+    slug = _row(rows, "linked/entity-identifiers", source_system="federal_agencies",
+                source_identifier="health-care-finance-administration")
+    slug.update(org_id=ROGUE_ORG, is_primary=True, valid_through=None)
+
+
+@case("judgement-outside-the-closed-list", "guard:closed-list:entity_judgements.judgement")
+def bad_judgement(rows: Rows, ledger: Ledger) -> None:
+    rows["linked/entity-judgements"][0]["judgement"] = "probable"
+
+
+@case("evidence-grade-as-a-score", "guard:closed-list:entity_judgements.evidence_grade")
+def float_grade(rows: Rows, ledger: Ledger) -> None:
+    rows["linked/entity-judgements"][0]["evidence_grade"] = "0.97"
+
+
+@case("method-without-version", "guard:method-version-shape")
+def bare_method(rows: Rows, ledger: Ledger) -> None:
+    rows["linked/entity-judgements"][0]["method_version"] = "name-exact"
+
+
+@case("retracted-before-created", "guard:date-order")
+def retracted_early(rows: Rows, ledger: Ledger) -> None:
+    row = rows["linked/entity-judgements"][0]
+    row["retracted_at"] = datetime(2020, 1, 1, tzinfo=UTC)
+
+
+@case("two-current-judgements-for-one-pair", "guard:one-current-judgement-per-pair")
+def two_current(rows: Rows, ledger: Ledger) -> None:
+    rows["linked/entity-judgements"].append(
+        _judgement("person", ("fec_candidate", "H8CA99991"), ("bioguide", "X999991"), "unsure", "E5",
+                   created_at=_at(2026, 11, 30), actor="matcher:same-name", method="name-exact@0"))
+
+
+@case("redirect-chain-of-two-hops", "guard:redirect-one-hop")
+def two_hops(rows: Rows, ledger: Ledger) -> None:
+    duplicate = ledger.id_for("person", "fec_candidate", "S8NY99992")
+    rows["linked/people"].append({
+        "person_id": ROGUE_PERSON, "canonical_name": "Morgan E. Example", "normalized_name": "morgan e example",
+        "birth_year": None, "primary_role": "candidate", "status": "duplicate", "audience": "publishable",
+    })
+    rows["linked/entity-labels"].append({
+        "entity_id": ROGUE_PERSON, "label_kind": "canonical", "label": "Morgan E. Example",
+        "entity_kind": "person", "valid_from": None, "valid_through": None,
+    })
+    rows["linked/entity-redirects"].append({
+        "superseded_id": ROGUE_PERSON, "entity_kind": "person", "current_id": duplicate,
+        "reason": "duplicate", "since": datetime(2026, 11, 30).date(),
+    })
+
+
+@case("identifier-in-the-wrong-id-column", "guard:entity-kind-id-column")
+def wrong_column(rows: Rows, ledger: Ledger) -> None:
+    row = _row(rows, "linked/entity-identifiers", source_system="bioguide", source_identifier="X999991")
+    row["org_id"] = ledger.id_for("organization", "fec_committee", "C99999991")
+
+
+@case("identifier-names-a-missing-person", "guard:identity-targets-resolve")
+def missing_target(rows: Rows, ledger: Ledger) -> None:
+    _row(rows, "linked/entity-identifiers", source_system="fjc", source_identifier="999999992")["person_id"] = ROGUE_PERSON
+
+
+@case("identifier-owned-twice", "guard:primary-key:entity_identifiers")
+def owned_twice(rows: Rows, ledger: Ledger) -> None:
+    rows["linked/entity-identifiers"].append({
+        **_row(rows, "linked/entity-identifiers", source_system="ein", source_identifier="999999902"),
+        "org_id": ledger.id_for("organization", "fec_committee", "C99999993"), "is_primary": False,
+    })
+
+
+@case("duplicate-without-its-redirect", "guard:status-redirect-agreement")
+def lost_redirect(rows: Rows, ledger: Ledger) -> None:
+    rows["linked/entity-redirects"].clear()
+
+
+@case("identifier-names-a-superseded-entity", "guard:index-names-current-entities")
+def superseded_target(rows: Rows, ledger: Ledger) -> None:
+    row = _row(rows, "linked/entity-identifiers", source_system="fec_candidate", source_identifier="S8NY99992")
+    row["person_id"] = ledger.id_for("person", "fec_candidate", "S8NY99992")
+
+
+@case("canonical-name-without-its-label", "guard:canonical-label-agrees")
+def label_drift(rows: Rows, ledger: Ledger) -> None:
+    avery = ledger.id_for("person", "bioguide", "X999991")
+    _row(rows, "linked/people", person_id=avery)["canonical_name"] = "Rep. Avery Example"
+
+
+@case("judgement-pair-stored-backwards", "guard:judgement-pair-order")
+def backwards(rows: Rows, ledger: Ledger) -> None:
+    row = rows["linked/entity-judgements"][0]
+    for field in ("source_system", "source_identifier"):
+        row[f"left_{field}"], row[f"right_{field}"] = row[f"right_{field}"], row[f"left_{field}"]

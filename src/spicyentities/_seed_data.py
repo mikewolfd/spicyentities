@@ -204,7 +204,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("treasury_cgac", "string", "Three-digit Treasury Common Governmentwide Accounting Classification code.", pattern=r"^\d{3}$"),
                 _col("sam_fhorg_id", "string", "SAM.gov Federal Hierarchy fhorgid.", pattern=r"^[1-9]\d{5,9}$"),
                 _col("fpds_agency_code", "string", "FPDS / SAM 4-character awarding agency/office code.", pattern=r"^[0-9A-Z]{2,6}$"),
-                _col("ecfr_slug", "string", "eCFR agency slug when present in Code of Federal Regulations."),
+                _col("ecfr_slug", "string", "eCFR agency slug. seed-v3 emits null: the pinned Agency Registry View records no eCFR identity for these agencies. Values return when the registry view carries an eCFR identity."),
                 _col("status", "string", "Operational status (ACTIVE or INACTIVE), when known."),
                 _col("start_date", "date", "Statutory establishment or reorganization start date."),
                 _col("end_date", "date", "Termination or succession end date when inactive."),

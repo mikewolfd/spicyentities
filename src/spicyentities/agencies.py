@@ -35,6 +35,7 @@ class AgencyView:
     """The pinned organizations member and the rows the seed selects from it."""
 
     view_id: str
+    manifest_sha256: str
     organizations_bytes: bytes
     organizations_sha256: str
     rows: tuple[dict[str, Any], ...]
@@ -53,7 +54,8 @@ def load_agency_view(view_dir: Path = AGENCY_VIEW_DIR, pin_path: Path = AGENCY_V
     import pyarrow.parquet as pq
 
     pin = json.loads(pin_path.read_bytes())
-    manifest = json.loads(_verified(view_dir / pin["manifest"]["path"], pin["manifest"]))
+    manifest_bytes = _verified(view_dir / pin["manifest"]["path"], pin["manifest"])
+    manifest = json.loads(manifest_bytes)
     if manifest.get("viewId") != pin["viewId"] or manifest.get("schemaVersion") != pin["schemaVersion"]:
         raise ValueError("Agency registry view manifest names a different view")
     pinned, = (member for member in pin["members"] if member["path"] == ORGANIZATIONS_MEMBER)
@@ -66,6 +68,7 @@ def load_agency_view(view_dir: Path = AGENCY_VIEW_DIR, pin_path: Path = AGENCY_V
         raise ValueError("Agency registry organizations row count differs from the pin")
     return AgencyView(
         view_id=pin["viewId"],
+        manifest_sha256=f"sha256:{sha256(manifest_bytes).hexdigest()}",
         organizations_bytes=body,
         organizations_sha256=sha256(body).hexdigest(),
         rows=tuple(table.to_pylist()),

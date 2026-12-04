@@ -465,6 +465,10 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     agency_input = next(src for src in manifest["sources"] if src["system"] == "federal_agencies")
     agency_bytes = (data_dir / agency_input["path"]).read_bytes()
     assert agency_bytes == load_agency_view().organizations_bytes
+    view = load_agency_view()
+    registry_view = {"viewId": view.view_id, "manifestSha256": view.manifest_sha256}
+    assert agency_input["registryView"] == registry_view
+    assert agency_source["reference"]["value"]["registryView"] == registry_view
     agency_sha = sha256(agency_bytes).hexdigest()
     assert agency_input["sha256"] == agency_sha
 

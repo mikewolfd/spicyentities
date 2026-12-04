@@ -760,6 +760,9 @@ def _materialize_seed(
                 "path": src_file,
                 "sha256": digest,
                 **({"observedAt": sam.captured_at} if fetched_at is not None else {}),
+                # Name the sealed registry release, so an unchanged table from a new view stays distinct.
+                **({"registryView": {"viewId": agency_view.view_id, "manifestSha256": agency_view.manifest_sha256}}
+                   if system == "federal_agencies" else {}),
             }
         )
 
@@ -919,6 +922,7 @@ def _materialize_seed(
                     "provenance": s["provenance"],
                     # DDK source occurrences carry publisher-specific facts in the reference value.
                     **({"observedAt": s["observedAt"]} if "observedAt" in s else {}),
+                    **({"registryView": s["registryView"]} if "registryView" in s else {}),
                 },
             },
             "content": {

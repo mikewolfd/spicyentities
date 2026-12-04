@@ -288,7 +288,7 @@
           "name": "ecfr_slug",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "eCFR agency slug when present in Code of Federal Regulations."
+          "description": "eCFR agency slug. seed-v3 emits null: the pinned Agency Registry View records no eCFR identity for these agencies. Values return when the registry view carries an eCFR identity."
         },
         {
           "name": "status",

@@ -50,6 +50,8 @@ def test_civic_vocabulary_is_the_installed_refspec_copy() -> None:
 def test_agency_view_pin_loads_the_seven_seed_agencies() -> None:
     view = load_agency_view()
     assert len(view.rows) == 472
+    # RefSpec tools/build_agency_registry_view.py VIEW_MANIFEST_SHA256 (REF-081).
+    assert view.manifest_sha256 == "sha256:af8fefebc786f04c33ac4b19229e64be74cbb35f8331297790013e4be700b823"
     agencies = {row["short_name"]: row for row in seed_agencies(view)}
     assert sorted(agencies) == ["ACF", "ATF", "DOJ", "DOT", "EPA", "FAA", "HHS"]
     assert (agencies["ACF"]["id"], agencies["ACF"]["parent_id"]) == (49, agencies["HHS"]["id"])

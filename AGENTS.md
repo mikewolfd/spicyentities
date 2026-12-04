@@ -16,8 +16,14 @@ Put `/opt/homebrew/bin` first on `PATH`; an older `uv` shim may shadow it.
 ```sh
 uv sync --frozen && uv run pytest -q
 uv run python -m ddk check datamap/project.ddk.json --permit-root datamap
-DDK_DOCSPEC_BINARY=<docspec> uv run pytest -q --ddk-integration
+DDK_DOCSPEC_BINARY=../artifacts/docspec-runtime/darwin-arm64/b7db534f6e2b73afff6c066e3c133cdb212e71f889c76da9e2ee6afa7365bcc2/docspec \
+DDK_SPICYGOV_DOCKET_COMMENTS_SQL=../spicygov/datamap/answers/sql/docket-comments.sql \
+DDK_PREVIEW_SPICYENTITIES_DIR=<dir>/spicyentities-cat \
+DDK_PREVIEW_SPICYENTITIES_LOCK_SHA256=<its lockSha256> \
+uv run pytest -q -rA --ddk-integration
 ```
+
+An integration test whose marker names an environment variable is deselected, not failed, when that variable is unset: without the last three variables the spicygov docket test and the precompiled-peer test do not run. Read the `-rA` summary to confirm all of them passed.
 
 Build the compiled catalog outside this repository with `uv run python -m spicyentities.build --output <dir>/spicyentities-cat`, then record the printed `lockSha256` where consumers pin it.
 
@@ -25,4 +31,4 @@ Build the compiled catalog outside this repository with `uv run python -m spicye
 
 - Commit locally; do not push or publish without the owner's approval.
 - Keep catalog and project IDs stable. Bump `SEED_VERSION` in `build.py` when seed content changes, and say why.
-- Keep environments, compiled catalogs and execution evidence outside this repository.
+- Keep compiled catalogs and execution evidence outside this repository. The uv environment is the git-ignored `.venv`, as in the sibling catalogs.

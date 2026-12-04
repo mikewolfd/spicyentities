@@ -194,7 +194,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             role="source_record",
             origin="rule",
             granularity="One federal department, independent agency, or sub-tier unit in the selected extract.",
-            description="Selected Federal Register roster records with agency identifiers and parent links.",
+            description="Selected Federal Register agencies from RefSpec's Agency Registry View 1.5 with identifiers and parent links.",
             properties=[
                 _col("agency_id", "string", "Canonical Federal Register agency slug.", pk_pos=1, pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$"),
                 _col("fr_numeric_id", "integer", "Federal Register API numeric agency identifier.", required=True),
@@ -951,8 +951,8 @@ def _agency_rows(
             "canonical_name": row["name"],
             "short_name": row["short_name"],
             "parent_agency_id": slugs[row["parent_id"]] if row["parent_id"] is not None else None,
-            # These selected roster slugs agree with the retained eCFR roster.
-            "ecfr_slug": row["slug"],
+            # The agency registry view records no eCFR slug for these agencies.
+            "ecfr_slug": None,
             "source_sha256": source_sha256,
         }
         for row in agencies

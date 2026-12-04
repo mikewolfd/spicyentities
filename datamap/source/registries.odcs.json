@@ -214,7 +214,7 @@
       "logicalType": "object",
       "physicalType": "table",
       "dataGranularityDescription": "One federal department, independent agency, or sub-tier unit in the selected extract.",
-      "description": "Selected Federal Register roster records with agency identifiers and parent links.",
+      "description": "Selected Federal Register agencies from RefSpec's Agency Registry View 1.5 with identifiers and parent links.",
       "properties": [
         {
           "name": "agency_id",

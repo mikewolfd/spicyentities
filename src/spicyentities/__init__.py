@@ -1,1 +1,1 @@
-"""SpicyEntities: the civic entity catalog peer."""
+"""SpicyEntities: the civic entity catalog (`urn:spicyentities:catalog`) bound by peer catalogs."""

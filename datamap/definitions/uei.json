@@ -1,0 +1,39 @@
+{
+  "description": "SAM.gov twelve-character Unique Entity Identifier, e.g. V7K5K6LMN1P2.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^[A-Z0-9]{12}$"
+  },
+  "examples": [
+    "V7K5K6LMN1P2",
+    "YLQMY5SGNE55"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:entity:concept:uei"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "once_per_entity"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "Issued by SAM.gov since April 2022, replacing the DUNS number."
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://sam.gov/"
+    }
+  ]
+}

@@ -1,0 +1,39 @@
+{
+  "description": "IRS 9-digit Employer Identification Number bridging IRS Form 990, SEC EDGAR, SAM, and FEC/LDA organizations.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^[0-9]{9}$"
+  },
+  "examples": [
+    "410417775",
+    "360727175"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:entity:concept:ein"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "multiple"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "Shared across related filers (e.g. a sponsor and its PAC); a crosswalk attribute, never a merge key."
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://www.irs.gov/charities-non-profits/tax-exempt-organization-search"
+    }
+  ]
+}

@@ -1,24 +1,10 @@
-#!/usr/bin/env python3
-"""Developer CLI and DDK backend adapter for building the illustrative `urn:spicyentities:catalog` release.
-
-Bridges `refspec.spicyentities.build` to an optional local Data Design Kit (`ddk`)
-installation and `docspec` runtime without coupling RefSpec's core package to `ddk`.
-"""
+"""`SeedCatalogBackend` backed by Data Design Kit (`ddk`) and the DocSpec runtime."""
 
 from __future__ import annotations
 
-import argparse
-import json
-import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
-
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT / "src") not in sys.path:
-    sys.path.insert(0, str(ROOT / "src"))
-
-from refspec.spicyentities.build import build_seed_release, write_catalog_declarations
 
 
 class DdkSeedCatalogBackend:
@@ -105,49 +91,3 @@ class DdkSeedCatalogBackend:
             expected_lock_sha256=expected_lock_sha256,
             audience=audience,
         )
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--write-declarations", action="store_true", help="Regenerate packaged SpicyEntities declarations")
-    parser.add_argument("--output", type=Path, help="Output directory for compiled peer catalog artifact")
-    parser.add_argument(
-        "--data-dir", type=Path,
-        help="Create or update a symlink to the retained generation's data directory beside the catalog",
-    )
-    parser.add_argument("--docspec", type=Path, help="Explicit path to docspec runtime binary")
-    parser.add_argument("--overwrite", action="store_true", help="Replace a builder-owned release after staging and validation")
-    args = parser.parse_args(argv)
-
-    if args.write_declarations:
-        proj = write_catalog_declarations()
-        print(f"Wrote declarations to {proj}")
-
-    if args.output is not None:
-        res = build_seed_release(
-            args.output,
-            backend=DdkSeedCatalogBackend(),
-            data_dir=args.data_dir,
-            docspec=args.docspec,
-            overwrite=args.overwrite,
-        )
-        print(
-            json.dumps(
-                {
-                    "catalogDir": str(res.catalog_dir),
-                    "dataDir": str(res.data_dir),
-                    "catalogSelector": str(res.catalog_selector),
-                    "dataSelector": str(res.data_selector),
-                    "lockSha256": res.lock_sha256,
-                    "catalogSha256": res.catalog_sha256,
-                    "releaseId": res.release_id,
-                    "datasets": len(res.bindings),
-                },
-                indent=2,
-            )
-        )
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

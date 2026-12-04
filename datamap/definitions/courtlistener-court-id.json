@@ -1,0 +1,36 @@
+{
+  "description": "CourtListener court identifier, e.g. scotus, ca9, dcd.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+  },
+  "examples": [
+    "scotus",
+    "ca9",
+    "dcd",
+    "cadc"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:judicial:concept:courtlistener-court-id"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "once_per_entity"
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://www.courtlistener.com/"
+    }
+  ]
+}

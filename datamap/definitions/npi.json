@@ -1,0 +1,39 @@
+{
+  "description": "CMS 10-digit National Provider Identifier bridging NPPES, Medicare, Medicaid, HCRIS, Open Payments, and SAM Exclusions.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^[0-9]{10}$"
+  },
+  "examples": [
+    "1245319599",
+    "1992708422"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:healthcare:concept:npi"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "once_per_entity"
+    },
+    {
+      "vendor": "refspec",
+      "property": "resolver",
+      "value": "https://npiregistry.cms.hhs.gov/provider-view/$1"
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://nppes.cms.hhs.gov/"
+    }
+  ]
+}

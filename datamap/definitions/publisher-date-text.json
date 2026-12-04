@@ -1,0 +1,24 @@
+{
+  "description": "Date string as printed verbatim by a publisher.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^\\S(.*\\S)?$"
+  },
+  "examples": [
+    "2026-03-15",
+    "March 15, 2026, 04:15 PM",
+    "24-Mar-1999"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:common:concept:publisher-date-text"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "attribute"
+    }
+  ]
+}

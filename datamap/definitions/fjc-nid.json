@@ -1,0 +1,40 @@
+{
+  "description": "Federal Judicial Center Biographical Directory of Article III Federal Judges numeric identifier, e.g. 1389096.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^[0-9]{5,10}$"
+  },
+  "examples": [
+    "1389096",
+    "1394646",
+    "1388081"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:judicial:concept:fjc-nid"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "once_per_entity"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "The current FJC key; the legacy jid stopped being issued in July 2016 and survives in third-party fjc_id fields."
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://www.fjc.gov/history/judges"
+    }
+  ]
+}

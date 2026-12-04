@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 from datetime import UTC, date, datetime
@@ -16,24 +15,26 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from refspec.registry.agency_crosswalk import AGENCY_CROSSWALK_CANDIDATES
 from refspec.registry.uei_cage_identifiers import SAM_ENTITY_3M_PUBLIC_PIN
-from refspec.spicyentities import (
-    CATALOG_PROJECT_PATH,
+
+from spicyentities import build as seed_build
+from spicyentities._seed_data import _seed_source_payloads
+from spicyentities.agencies import load_agency_view
+from spicyentities.build import (
     CATALOG_URN,
+    DEFAULT_DOCSPEC_LIMITS,
+    LAYERS,
+    SEED_OBSERVED_AT,
     SEED_RELEASE_ID,
-    SPICYENTITIES_ROOT,
-    FederalRegisterDocKey,
-    KeyErrorDiagnostic,
+    SEED_VERSION,
     build_seed_release,
     read_seed_match_coverage,
     require_complete_match_coverage,
     resolve_docspec_binary,
     write_catalog_declarations,
 )
-from refspec.spicyentities import build as seed_build
-from refspec.spicyentities._seed_data import _agency_rows, _seed_source_payloads
-from refspec.spicyentities.build import DEFAULT_DOCSPEC_LIMITS, LAYERS, SEED_OBSERVED_AT, SEED_VERSION
+from spicyentities.ddk_backend import DdkSeedCatalogBackend
+from spicyentities.paths import CATALOG_PROJECT_PATH, DATAMAP_ROOT, FIXTURES_DIR, REPO_ROOT
 
 _PREVIEW_ENV = os.environ.get("DDK_PREVIEW_SPICYENTITIES_DIR", "").strip()
 PREVIEW_PEER_DIR: Path | None = Path(_PREVIEW_ENV) if _PREVIEW_ENV else None
@@ -41,13 +42,7 @@ PREVIEW_PEER_PIN = os.environ.get("DDK_PREVIEW_SPICYENTITIES_LOCK_SHA256", "")
 
 
 def _load_ddk_seed_backend() -> Any:
-    root = Path(__file__).resolve().parents[2]
-    tool_path = root / "tools" / "build_spicyentities_seed.py"
-    spec = importlib.util.spec_from_file_location("_build_spicyentities_seed", tool_path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.DdkSeedCatalogBackend()
+    return DdkSeedCatalogBackend()
 
 EXPECTED_DATASETS = {
     # L0 original
@@ -89,7 +84,7 @@ def docspec_bin() -> str:
 def test_offline_check_project_passes_with_zero_errors_or_warnings() -> None:
     from ddk.core import check_project
 
-    report = check_project(CATALOG_PROJECT_PATH, permitted_roots=(SPICYENTITIES_ROOT,))
+    report = check_project(CATALOG_PROJECT_PATH, permitted_roots=(DATAMAP_ROOT,))
     assert report["decision"] == "passed", json.dumps(report, indent=2)
     assert report.get("operationalErrors", []) == []
 
@@ -116,7 +111,7 @@ def test_catalog_structure_pks_zero_isolated_nodes_and_docspec_recipe_gate(
         CATALOG_PROJECT_PATH,
         output=out_dir,
         required_groups=("catalog.recipes",),
-        permitted_roots=(SPICYENTITIES_ROOT, tmp_path),
+        permitted_roots=(DATAMAP_ROOT, tmp_path),
         docspec=docspec_bin,
         docspec_limits=DEFAULT_DOCSPEC_LIMITS,
         docspec_evidence_dir=evidence_dir,
@@ -253,7 +248,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
         else:
             assert row["fetched_at"] is None
             assert first_seen[row["sha256"]] == datetime.fromisoformat(SEED_OBSERVED_AT)
-    assert provenance.pop("federal_agencies") == "retained_roster_extract"
+    assert provenance.pop("federal_agencies") == "retained_refspec_agency_registry_view"
     assert provenance.pop("sam") == "retained_sam_public_pin"
     assert set(provenance.values()) == {"constructed_fixture"}
 
@@ -392,7 +387,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     # The query evidence root is separate from the generation and its data.
     permitted = (cat_dir, data_dir, tmp_path)
 
-    person_sql = (SPICYENTITIES_ROOT / "answers/sql/person_crosswalk.sql").read_text(encoding="utf-8") + " ORDER BY person_id"
+    person_sql = (DATAMAP_ROOT / "answers/sql/person_crosswalk.sql").read_text(encoding="utf-8") + " ORDER BY person_id"
     person_ans = execute_catalog_sql(
         cat_dir,
         expected_lock_sha256=release.lock_sha256,
@@ -416,7 +411,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert by_person["person:quinn-lee-example"]["fjc_nid"] == "999999992"
     assert by_person["person:sage-taylor-example"]["npi"] == "1999999919"
 
-    org_sql = (SPICYENTITIES_ROOT / "answers/sql/organization_crosswalk.sql").read_text(encoding="utf-8") + " ORDER BY org_id"
+    org_sql = (DATAMAP_ROOT / "answers/sql/organization_crosswalk.sql").read_text(encoding="utf-8") + " ORDER BY org_id"
     org_ans = execute_catalog_sql(
         cat_dir,
         expected_lock_sha256=release.lock_sha256,
@@ -454,7 +449,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert manifest["matchCoverage"]["regulations_gov_comment"] == "uncovered"
     sam_input = next(src for src in manifest["sources"] if src["system"] == "sam")
     sam_bytes = (data_dir / sam_input["path"]).read_bytes()
-    assert sam_bytes == (SPICYENTITIES_ROOT / "fixtures/sam-entity-3m-public.json").read_bytes()
+    assert sam_bytes == (FIXTURES_DIR / "sam-entity-3m-public.json").read_bytes()
     assert sha256(sam_bytes).hexdigest() == sam_input["sha256"] == sam_digest
 
     constructed = _seed_source_payloads()
@@ -469,7 +464,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
 
     agency_input = next(src for src in manifest["sources"] if src["system"] == "federal_agencies")
     agency_bytes = (data_dir / agency_input["path"]).read_bytes()
-    assert agency_bytes == (SPICYENTITIES_ROOT / "fixtures/fr-agencies-extract.json").read_bytes()
+    assert agency_bytes == load_agency_view().organizations_bytes
     agency_sha = sha256(agency_bytes).hexdigest()
     assert agency_input["sha256"] == agency_sha
 
@@ -529,7 +524,7 @@ ORDER BY r.short_name
     consumer = tmp_path / "consumer_stack"
     (consumer / "definitions").mkdir(parents=True)
     for stem in ("person-id", "org-id"):
-        (consumer / "definitions" / f"{stem}.json").write_bytes((SPICYENTITIES_ROOT / "definitions" / f"{stem}.json").read_bytes())
+        (consumer / "definitions" / f"{stem}.json").write_bytes((DATAMAP_ROOT / "definitions" / f"{stem}.json").read_bytes())
     (consumer / "appearances.odcs.json").write_text(
         json.dumps(
             {
@@ -846,32 +841,28 @@ def test_precompiled_preview_peer_artifact_is_valid() -> None:
 
 
 def test_catalog_declarations_are_deterministic_and_structurally_complete(tmp_path: Path) -> None:
-    """Verify emitted declarations match committed `spicyentities/` bytes and satisfy structural invariants offline."""
+    """Verify emitted declarations match the committed `datamap/` byte for byte and satisfy structural invariants."""
     emitted_root = tmp_path / "spicyentities_decl"
     project_file = write_catalog_declarations(emitted_root)
     assert project_file == emitted_root / "project.ddk.json"
 
-    emitted_json_files = sorted(path.relative_to(emitted_root) for path in emitted_root.rglob("*.json")
-                                if path.relative_to(emitted_root).parts[0] not in {"definitions", "fixtures"})
-    assert emitted_json_files, "write_catalog_declarations emitted no JSON files"
-    committed_non_def_jsons = sorted(
-        path.relative_to(SPICYENTITIES_ROOT)
-        for path in SPICYENTITIES_ROOT.rglob("*.json")
-        if path.relative_to(SPICYENTITIES_ROOT).parts[0] not in {"definitions", "fixtures"}
-    )
-    assert committed_non_def_jsons == emitted_json_files
-    for rel in emitted_json_files:
-        committed = SPICYENTITIES_ROOT / rel
-        assert committed.is_file(), f"Missing committed declaration: {rel}"
-        assert committed.read_bytes() == (emitted_root / rel).read_bytes(), f"Declaration drift in {rel}"
+    def tree(root: Path) -> dict[Path, bytes]:
+        return {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+    emitted = tree(emitted_root)
+    assert any(rel.suffix == ".json" for rel in emitted), "write_catalog_declarations emitted no JSON files"
+    committed = tree(DATAMAP_ROOT)
+    assert sorted(committed) == sorted(emitted)
+    drift = sorted(str(rel) for rel in emitted if committed[rel] != emitted[rel])
+    assert drift == [], f"Declaration drift in {drift}"
 
     declared_datasets: set[str] = set()
     connected_datasets: set[str] = set()
     for layer in LAYERS:
-        layer_project = json.loads((SPICYENTITIES_ROOT / layer / "project.ddk.json").read_text(encoding="utf-8"))
+        layer_project = json.loads((DATAMAP_ROOT / layer / "project.ddk.json").read_text(encoding="utf-8"))
         layer_artifacts = layer_project["artifacts"]
         contract_files = {
-            art["path"]: json.loads((SPICYENTITIES_ROOT / layer / art["path"]).read_text(encoding="utf-8"))
+            art["path"]: json.loads((DATAMAP_ROOT / layer / art["path"]).read_text(encoding="utf-8"))
             for art in layer_artifacts.values()
             if art["kind"] == "dataset"
         }
@@ -891,7 +882,7 @@ def test_catalog_declarations_are_deterministic_and_structurally_complete(tmp_pa
             for prop in tbl["properties"]:
                 for auth in prop.get("authoritativeDefinitions", ()):
                     if auth.get("type") == "definition":
-                        target_def = (SPICYENTITIES_ROOT / layer / auth["url"]).resolve()
+                        target_def = (DATAMAP_ROOT / layer / auth["url"]).resolve()
                         assert target_def.is_file(), f"Missing definition {auth['url']} referenced by {full_alias}"
 
         for rel in layer_project["catalog"].get("relationships", ()):
@@ -901,7 +892,7 @@ def test_catalog_declarations_are_deterministic_and_structurally_complete(tmp_pa
                 connected_datasets.add(qualified)
 
         for recipe in layer_project["catalog"].get("recipes", ()):
-            sql_path = SPICYENTITIES_ROOT / layer / recipe["sql"]
+            sql_path = DATAMAP_ROOT / layer / recipe["sql"]
             assert sql_path.is_file() and sql_path.read_text(encoding="utf-8").strip(), f"Missing SQL {sql_path}"
 
     assert declared_datasets == EXPECTED_DATASETS
@@ -916,7 +907,7 @@ def test_catalog_declaration_writer_preflights_symlinks(tmp_path: Path, relative
     dest = tmp_path / "declarations"
     write_catalog_declarations(dest)
     # Changed sibling bytes reveal any early replacements before a later refusal.
-    sibling = dest / "definitions/bill-id.json"
+    sibling = dest / "definitions/uei.json"
     sibling.write_bytes(b"keep this sibling")
     entry = dest / relative
     outside = tmp_path / "outside"
@@ -960,82 +951,6 @@ def test_build_seed_release_requires_backend_without_clobbering_existing_output(
         build_seed_release(existing_cat, docspec=fake_runtime, overwrite=True)
 
     assert sentinel.read_text(encoding="utf-8") == "keep"
-
-
-def test_packaged_agency_extract_matches_retained_rosters() -> None:
-    fixtures = Path(__file__).resolve().parents[1] / "fixtures"
-    extract_path = SPICYENTITIES_ROOT / "fixtures/fr-agencies-extract.json"
-    extract = json.loads(extract_path.read_bytes())
-    raw = (fixtures / "federal_register_native_controls/fr-agencies-2026-08-15.json").read_bytes()
-    assert sha256(raw).hexdigest() == extract["roster_sha256"]
-    by_id = {row["id"]: row for row in json.loads(raw)}
-    fields = ("id", "name", "short_name", "parent_id", "slug")
-    selected = {19, 49, 145, 159, 221, 268, 492}
-    assert {row["id"] for row in extract["agencies"]} == selected
-    for row in extract["agencies"]:
-        assert row == {key: by_id[row["id"]][key] for key in fields}
-
-    rows = {row["short_name"]: row for row in _agency_rows(extract["agencies"], extract["roster_sha256"])}
-    assert (rows["ACF"]["fr_numeric_id"], rows["ACF"]["parent_agency_id"]) == (49, rows["HHS"]["agency_id"])
-    assert (rows["ATF"]["fr_numeric_id"], rows["ATF"]["parent_agency_id"]) == (19, rows["DOJ"]["agency_id"])
-
-    ecfr = json.loads((fixtures / "cfr_list_of_subjects/ecfr-agencies-2026-08-15.json").read_bytes())
-    ecfr_agencies = [*ecfr["agencies"], *(child for area in ecfr["agencies"] for child in area.get("children", ()))]
-    ecfr_slugs = {row["short_name"]: row["slug"] for row in ecfr_agencies}
-    assert {code: row["ecfr_slug"] for code, row in rows.items()} == {code: ecfr_slugs[code] for code in rows}
-
-
-    acf_candidates = [row for row in AGENCY_CROSSWALK_CANDIDATES if row.agency_code == "ACF"]
-    assert [(row.rank, row.agency_slug) for row in acf_candidates] == [
-        (1, rows["HHS"]["agency_id"]),
-        (2, rows["ACF"]["agency_id"]),
-    ]
-
-
-def test_retained_1996_federal_register_document_field() -> None:
-    roster = (Path(__file__).resolve().parents[2]
-              / "research/evidence/investigations-2026-08-23/inv-frvol/raw/fr_1996.json")
-    record, = (row for row in json.loads(roster.read_bytes())["results"] if row["document_number"] == "96-32865")
-    assert record["publication_date"] == "1996-12-27"
-    retained = os.environ.get("REFSPEC_FR_DOCUMENT_96_32865_PATH")
-    if retained and Path(retained).is_file():
-        raw = Path(retained).read_bytes()
-        assert len(raw) == 2928
-        assert sha256(raw).hexdigest() == "da1d4e6af2e7e5680c382400034c900630048dc9f980b8b24de86c2cb88364e8"
-        full_record = json.loads(raw)
-        assert (full_record["document_number"], full_record["publication_date"]) == (
-            record["document_number"], record["publication_date"],
-        )
-        record = full_record
-    number = record["document_number"]
-    assert FederalRegisterDocKey.parse(number).canonical_id == "96-32865"
-    key = FederalRegisterDocKey.parse(number, publication_date=record["publication_date"])
-    assert key.uri == "urn:rkaf:us:frdoc-legacy:96-32865:1996-12-27"
-    assert key.product_uri == "urn:federalregister:document:96-32865:1996-12-27"
-    ordinary = FederalRegisterDocKey.parse("2026-16134")
-    assert ordinary.uri == "urn:rkaf:us:frdoc:2026-16134"
-    assert ordinary.product_uri == "urn:federalregister:document:2026-16134"
-    with pytest.raises(KeyErrorDiagnostic, match="KEY-FRDOC-FORMAT"):
-        FederalRegisterDocKey.parse_prose(number)
-
-
-def test_retained_federal_register_collision_preserves_both_publisher_records() -> None:
-    evidence = Path(__file__).resolve().parents[2] / "research/evidence/fr-collision-census-2026-09-02"
-    report = json.loads((evidence / "api/seven-numbers.correction_of.json").read_bytes())
-    records = [row for row in report["results"] if row["document_number"] == "2010-31094"]
-    assert {(row["publication_date"], row["title"]) for row in records} == {
-        ("2010-01-06", "Exposure Modeling Public Meeting"),
-        ("2010-12-10", "Safety Management System for Certificated Airports; Extension of Comment Period"),
-    }
-    for record in records:
-        key = FederalRegisterDocKey.parse(record["document_number"], publication_date=record["publication_date"])
-        assert (key.canonical_id, key.publication_date) == (record["document_number"], record["publication_date"])
-        assert key.is_refused_collision is True
-        assert key.minted_uri is None
-        for accessor in ("uri", "product_uri"):
-            with pytest.raises(KeyErrorDiagnostic) as exc:
-                getattr(key, accessor)
-            assert exc.value.code == "KEY-FRDOC-COLLISION"
 
 
 class _SeedBackend:
@@ -1196,7 +1111,7 @@ def test_seed_release_rejects_overlap_without_touching_inputs(tmp_path, overlap)
     catalog = {
         "project": project_dir,
         "project-parent": tmp_path,
-        "packaged": SPICYENTITIES_ROOT / "linked",
+        "packaged": DATAMAP_ROOT / "linked",
     }.get(overlap, tmp_path / "catalog")
     backing = {
         "backing-child": catalog / "data",
@@ -1360,14 +1275,16 @@ def test_seed_release_switches_both_selectors_and_retains_previous_files(tmp_pat
 
 
 def test_zero_developer_paths_in_spicyentities() -> None:
-    root = Path(__file__).resolve().parents[2]
+    # uv.lock is generated and names public dependency URLs; the authored tree is scanned.
     forbidden_tokens = ("/Use" + "rs/", "mike" + "wolfd")
     hits: list[str] = []
     targets = (
-        SPICYENTITIES_ROOT,
-        root / "src" / "refspec" / "spicyentities",
-        root / "tests" / "spicyentities",
-        root / "tools" / "build_spicyentities_seed.py",
+        REPO_ROOT / "datamap",
+        REPO_ROOT / "fixtures",
+        REPO_ROOT / "src",
+        REPO_ROOT / "tests",
+        REPO_ROOT / "AGENTS.md",
+        REPO_ROOT / "pyproject.toml",
     )
     for target in targets:
         paths = [target] if target.is_file() else sorted(target.rglob("*"))
@@ -1377,5 +1294,5 @@ def test_zero_developer_paths_in_spicyentities() -> None:
             text = path.read_text(encoding="utf-8", errors="ignore")
             for idx, line in enumerate(text.splitlines(), 1):
                 if any(tok in line for tok in forbidden_tokens):
-                    hits.append(f"{path.relative_to(root)}:{idx}: {line.strip()}")
+                    hits.append(f"{path.relative_to(REPO_ROOT)}:{idx}: {line.strip()}")
     assert hits == [], "Found hardcoded developer path(s):\n" + "\n".join(hits)

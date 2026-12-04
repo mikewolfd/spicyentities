@@ -1,0 +1,45 @@
+{
+  "description": "FEC nine-character candidate identifier, e.g. P80001571, H8NY14149.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^[HSP][0-9][A-Z0-9]{2}[0-9]{5}$"
+  },
+  "examples": [
+    "P80001571",
+    "H8NY14149",
+    "H8CA05035"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:fec:concept:candidate-id"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "multiple"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "A person holds one ID per office sought; group a person's candidate IDs through a crosswalk, never by name."
+    },
+    {
+      "vendor": "refspec",
+      "property": "resolver",
+      "value": "https://www.fec.gov/data/candidate/$1/"
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://www.fec.gov/data/browse-data/?tab=candidates"
+    }
+  ]
+}

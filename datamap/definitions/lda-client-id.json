@@ -1,0 +1,39 @@
+{
+  "description": "Lobbying Disclosure Act client identifier reported to the Senate Office of Public Records.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+  },
+  "examples": [
+    "1001980",
+    "205412"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:lobbying:concept:lda-client-id"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "multiple"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "Scoped to the filing registrant; the same client holds different IDs under different registrants."
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://lda.senate.gov/"
+    }
+  ]
+}

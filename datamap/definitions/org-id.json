@@ -1,0 +1,29 @@
+{
+  "description": "Unified cross-stack organization identifier across federal agencies, corporations, nonprofits, healthcare providers, committees, and registrants (org:<slug/uuid>).",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^org:[a-z0-9]+(-[a-z0-9]+)*$"
+  },
+  "examples": [
+    "org:environmental-protection-agency",
+    "org:3m-company",
+    "org:550e8400-e29b-41d4-a716-446655440000"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:entity:concept:org-id"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "once_per_entity"
+    }
+  ]
+}

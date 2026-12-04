@@ -1,7 +1,9 @@
 """Emit the DDK declarations and build the illustrative SpicyEntities release.
 
-See docs/decisions.md (REF-024 and REF-048) for RefSpec's reference resource
-ownership and the installed-package and immutable-release exchange boundary.
+RefSpec docs/decisions.md REF-082 places the entity catalog here, outside
+RefSpec: this repository consumes refspec as an installed package (shared
+identifier definitions, the civic vocabulary, registry pins) and binds
+consumers through a compiled, digest-pinned catalog directory.
 """
 
 from __future__ import annotations
@@ -17,20 +19,26 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from hashlib import sha256
+from importlib.resources import files
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 from refspec.registry.uei_cage_identifiers import SAM_ENTITY_3M_PUBLIC_PIN, parse_sam_entity_public_response
-from refspec.spicyentities._seed_data import _layer_definitions, _seed_rows_by_dataset, _seed_source_payloads
-from refspec.spicyentities.definitions import CATALOG_PROJECT_PATH, SPICYENTITIES_ROOT, _definition_outputs, _write_tree
+from refspec.spicyentities.definitions import definition_path
+
+from spicyentities._seed_data import _layer_definitions, _seed_rows_by_dataset, _seed_source_payloads
+from spicyentities._tree import write_tree
+from spicyentities.agencies import load_agency_view, seed_agencies
+from spicyentities.paths import CATALOG_PROJECT_PATH, DATAMAP_ROOT, FIXTURES_DIR, REPO_ROOT
 
 CATALOG_URN = "urn:spicyentities:catalog"
 PROJECT_URN = "urn:spicyentities"
 CATALOG_VERSION = "0.1.0"
-# The earlier seed names different agency and committee identities.
-SEED_VERSION = "seed-v2"
+# seed-v2 named different agency and committee identities than seed-v1; seed-v3
+# reads agencies from RefSpec's Agency Registry View 1.5 instead of a roster extract.
+SEED_VERSION = "seed-v3"
 # Prefix for release IDs that also identify exact version membership.
 SEED_RELEASE_ID = f"urn:spicyentities:release:{SEED_VERSION}"
 SEED_AUTHORITY = "urn:spicyentities"
@@ -132,6 +140,13 @@ class SeedCatalogBackend(Protocol):
     ) -> Any: ...
 
 
+# The runtime the sibling catalogs (spicygov, spicycongress) also fall back to.
+DOCSPEC_FALLBACK = (
+    REPO_ROOT.parent / "artifacts/docspec-runtime/darwin-arm64"
+    / "b7db534f6e2b73afff6c066e3c133cdb212e71f889c76da9e2ee6afa7365bcc2/docspec"
+)
+
+
 def resolve_docspec_binary(explicit: Path | str | None = None) -> str:
     """Resolve the DocSpec runtime executable from explicit argument, environment, or PATH."""
     if explicit is not None:
@@ -141,6 +156,7 @@ def resolve_docspec_binary(explicit: Path | str | None = None) -> str:
             os.environ.get("DDK_DOCSPEC_BINARY", ""),
             os.environ.get("DDK_DOCSPEC_BIN", ""),
             shutil.which("docspec") or "",
+            str(DOCSPEC_FALLBACK),
         ]
     for candidate in candidates:
         if candidate and Path(candidate).is_file() and os.access(candidate, os.X_OK):
@@ -148,7 +164,7 @@ def resolve_docspec_binary(explicit: Path | str | None = None) -> str:
     if explicit is not None:
         raise FileNotFoundError(f"DocSpec executable is missing or not executable: {explicit}")
     raise FileNotFoundError(
-        "Set DDK_DOCSPEC_BINARY or pass docspec=... with the path to the executable."
+        f"Set DDK_DOCSPEC_BINARY or pass docspec=... with the path to the executable (fallback {DOCSPEC_FALLBACK} is absent)."
     )
 
 
@@ -201,16 +217,28 @@ def _write_json(path: Path, payload: Any) -> None:
     path.write_bytes(_json_bytes(payload))
 
 
-def write_catalog_declarations(root: Path | str = SPICYENTITIES_ROOT) -> Path:
-    """Deterministically emit `policy.ddk.json`, `project.ddk.json`, and all 5 layer subprojects."""
+def civic_vocabulary_bytes() -> bytes:
+    """The civic vocabulary shipped in the installed refspec package."""
+    return files("refspec").joinpath("resources", "vocab", "civic.ttl").read_bytes()
+
+
+def write_catalog_declarations(root: Path | str = DATAMAP_ROOT) -> Path:
+    """Deterministically emit `policy.ddk.json`, `project.ddk.json`, and all 5 layer subprojects.
+
+    Definitions and the civic vocabulary are copied byte for byte from the
+    installed refspec package; recipe SQL is copied from this repository's datamap.
+    """
     root_path = Path(root).absolute()
     layers_spec = _layer_definitions()
-    outputs = {Path("definitions") / name: body for name, body in _definition_outputs().items()}
-    assets = [
-        "vocab/civic.ttl", "fixtures/fr-agencies-extract.json", "fixtures/sam-entity-3m-public.json",
-    ]
-    assets.extend(f"{layer}/{recipe['sql']}" for layer, spec in layers_spec.items() for recipe in spec["recipes"])
-    outputs.update({Path(rel): (SPICYENTITIES_ROOT / rel).read_bytes() for rel in assets})
+    outputs = {
+        Path("definitions") / f"{stem}.json": definition_path(stem).read_bytes()
+        for stem in CATALOG_USED_DEFINITIONS
+    }
+    outputs[Path("vocab/civic.ttl")] = civic_vocabulary_bytes()
+    outputs.update({
+        Path(layer) / recipe["sql"]: (DATAMAP_ROOT / layer / recipe["sql"]).read_bytes()
+        for layer, spec in layers_spec.items() for recipe in spec["recipes"]
+    })
 
     def plan_json(path: Path, payload: Any) -> None:
         outputs[path] = _json_bytes(payload)
@@ -364,7 +392,7 @@ def write_catalog_declarations(root: Path | str = SPICYENTITIES_ROOT) -> Path:
             "catalog": {"id": CATALOG_URN},
         },
     )
-    _write_tree(root_path, outputs)
+    write_tree(root_path, outputs)
     return root_path / project_file
 
 
@@ -555,7 +583,7 @@ def build_seed_release(
 
     proj_file = _resolve_without_symlinks(project_path, strict=True)
     proj_root = proj_file.parent
-    packaged_root = _resolve_without_symlinks(SPICYENTITIES_ROOT, strict=True)
+    input_roots = tuple(_resolve_without_symlinks(root, strict=True) for root in (DATAMAP_ROOT, FIXTURES_DIR))
     catalog_dir = _destination(output_dir)
     backing_dir = _destination(
         data_dir if data_dir is not None else catalog_dir.with_name(catalog_dir.name + "-data")
@@ -566,7 +594,7 @@ def build_seed_release(
     if any(_overlap(left, right) for index, left in enumerate(outputs) for right in outputs[index + 1:]):
         raise ValueError("Catalog, backing, and generation directories must not overlap")
     for target in outputs:
-        if any(_overlap(target, root) for root in (proj_root, packaged_root)):
+        if any(_overlap(target, root) for root in (proj_root, *input_roots)):
             raise ValueError(f"Output overlaps the catalog input tree: {target}")
 
     if backend is None:
@@ -669,43 +697,46 @@ def _materialize_seed(
     tables_dir.mkdir(parents=True)
     evidence_dir.mkdir(parents=True)
 
-    # Retain the packaged extract bytes and give constructed inputs their own provenance.
-    agency_extract = (SPICYENTITIES_ROOT / "fixtures/fr-agencies-extract.json").read_bytes()
-    agencies = json.loads(agency_extract)["agencies"]
+    # Retain the pinned input bytes and give constructed inputs their own provenance.
+    agency_view = load_agency_view()
+    agencies = seed_agencies(agency_view)
     recorded_at = datetime.fromisoformat(SEED_OBSERVED_AT).astimezone(UTC)
     sha_by_system: dict[str, str] = {}
     originals_rows: list[dict[str, Any]] = []
     acquisitions_rows: list[dict[str, Any]] = []
     source_specs: list[dict[str, Any]] = []
 
-    sam_raw = (SPICYENTITIES_ROOT / "fixtures/sam-entity-3m-public.json").read_bytes()
+    sam_raw = (FIXTURES_DIR / "sam-entity-3m-public.json").read_bytes()
     sam_pin = SAM_ENTITY_3M_PUBLIC_PIN
     sam = parse_sam_entity_public_response(sam_raw, pin=sam_pin)
     sam_captured_at = datetime.fromisoformat(sam.captured_at).astimezone(UTC)
     uei, = sam.ueis
     cage, = sam.cages
     constructed = _seed_source_payloads()
+    json_input = ("application/json", ".json")
     sources = {
-        "federal_agencies": (agency_extract, "retained_roster_extract", "https://www.federalregister.gov/api/v1/agencies.json"),
-        "sam": (sam_raw, "retained_sam_public_pin", sam_pin.url),
+        # The view is a sealed RefSpec artifact, not a publisher endpoint.
+        "federal_agencies": (agency_view.organizations_bytes, "retained_refspec_agency_registry_view", None,
+                             ("application/vnd.apache.parquet", ".parquet")),
+        "sam": (sam_raw, "retained_sam_public_pin", sam_pin.url, json_input),
         **{
             system: ((json.dumps({"records": rows}, sort_keys=True, default=date.isoformat) + "\n").encode("utf-8"),
-                     "constructed_fixture", None)
+                     "constructed_fixture", None, json_input)
             for system, (_, rows) in constructed.items()
         },
     }
 
-    for idx, (system, (raw_bytes, provenance, url)) in enumerate(sorted(sources.items()), 1):
+    for idx, (system, (raw_bytes, provenance, url, (media_type, suffix))) in enumerate(sorted(sources.items()), 1):
         fetched_at = sam_captured_at if system == "sam" else None
         digest = sha256(raw_bytes).hexdigest()
-        src_file = sources_dir / f"{system}-{digest[:12]}.json"
+        src_file = sources_dir / f"{system}-{digest[:12]}{suffix}"
         src_file.write_bytes(raw_bytes)
         sha_by_system[system] = digest
         originals_rows.append(
             {
                 "sha256": digest,
                 "byte_size": len(raw_bytes),
-                "media_type": "application/json",
+                "media_type": media_type,
                 "first_seen_at": fetched_at or recorded_at,
                 "storage_locator": src_file.relative_to(backing_dir).as_posix(),
             }
@@ -1088,8 +1119,14 @@ def _finish_seed_release(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--write-declarations", action="store_true", help="Regenerate packaged SpicyEntities declarations")
-    parser.add_argument("--output", type=Path, help="Requires DDK; use tools/build_spicyentities_seed.py --output")
+    parser.add_argument("--write-declarations", action="store_true", help="Regenerate datamap/ declarations")
+    parser.add_argument("--output", type=Path, help="Output directory for the compiled peer catalog")
+    parser.add_argument(
+        "--data-dir", type=Path,
+        help="Create or update a symlink to the retained generation's data directory beside the catalog",
+    )
+    parser.add_argument("--docspec", type=Path, help="Explicit path to the DocSpec runtime binary")
+    parser.add_argument("--overwrite", action="store_true", help="Replace a builder-owned release after staging and validation")
     args = parser.parse_args(argv)
 
     if args.write_declarations:
@@ -1097,8 +1134,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Wrote declarations to {proj}")
 
     if args.output is not None:
-        parser.error(
-            "--output requires Data Design Kit (ddk); run `python tools/build_spicyentities_seed.py --output ...` instead."
+        from spicyentities.ddk_backend import DdkSeedCatalogBackend
+
+        res = build_seed_release(
+            args.output,
+            backend=DdkSeedCatalogBackend(),
+            data_dir=args.data_dir,
+            docspec=args.docspec,
+            overwrite=args.overwrite,
+        )
+        print(
+            json.dumps(
+                {
+                    "catalogDir": str(res.catalog_dir),
+                    "dataDir": str(res.data_dir),
+                    "catalogSelector": str(res.catalog_selector),
+                    "dataSelector": str(res.data_selector),
+                    "lockSha256": res.lock_sha256,
+                    "catalogSha256": res.catalog_sha256,
+                    "releaseId": res.release_id,
+                    "datasets": len(res.bindings),
+                },
+                indent=2,
+            )
         )
     return 0
 

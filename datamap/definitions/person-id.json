@@ -1,0 +1,29 @@
+{
+  "description": "Unified cross-stack person identifier across legislative, judicial, executive, healthcare, and campaign finance records (person:<slug/uuid>).",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^person:[a-z0-9]+(-[a-z0-9]+)*$"
+  },
+  "examples": [
+    "person:nancy-pelosi",
+    "person:ketanji-brown-jackson",
+    "person:550e8400-e29b-41d4-a716-446655440000"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:entity:concept:person-id"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "once_per_entity"
+    }
+  ]
+}

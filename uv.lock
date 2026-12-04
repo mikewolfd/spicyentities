@@ -1013,7 +1013,7 @@ dependencies = [
     { name = "refspec" },
 ]
 
-[package.optional-dependencies]
+[package.dev-dependencies]
 dev = [
     { name = "pytest" },
 ]
@@ -1022,10 +1022,11 @@ dev = [
 requires-dist = [
     { name = "data-design-kit", editable = "../data-design-kit" },
     { name = "pyarrow", specifier = ">=18.0" },
-    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "refspec", editable = "../spicy-stack/RefSpec" },
 ]
-provides-extras = ["dev"]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8.0" }]
 
 [[package]]
 name = "sse-starlette"

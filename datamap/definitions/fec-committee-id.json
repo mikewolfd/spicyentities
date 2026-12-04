@@ -1,0 +1,39 @@
+{
+  "description": "FEC nine-character committee identifier, e.g. C00003418.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^C[0-9]{8}$"
+  },
+  "examples": [
+    "C00003418",
+    "C00213512"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:fec:concept:committee-id"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "once_per_entity"
+    },
+    {
+      "vendor": "refspec",
+      "property": "resolver",
+      "value": "https://www.fec.gov/data/committee/$1/"
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://www.fec.gov/data/browse-data/?tab=committees"
+    }
+  ]
+}

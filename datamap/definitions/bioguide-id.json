@@ -1,0 +1,51 @@
+{
+  "description": "Biographical Directory of the United States Congress member identifier, e.g. P000197.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^[A-Z][0-9]{6}$"
+  },
+  "examples": [
+    "P000197",
+    "S000148",
+    "C001098"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:legislative:concept:bioguide-id"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "ddk",
+      "property": "exactMatch",
+      "value": [
+        "https://www.wikidata.org/entity/P1157"
+      ]
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "once_per_entity"
+    },
+    {
+      "vendor": "refspec",
+      "property": "resolver",
+      "value": "https://bioguide.congress.gov/search/bio/$1"
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://www.wikidata.org/entity/P1157"
+    },
+    {
+      "type": "canonicalUrl",
+      "url": "https://bioguide.congress.gov/"
+    }
+  ]
+}

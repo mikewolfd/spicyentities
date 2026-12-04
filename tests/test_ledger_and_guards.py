@@ -260,3 +260,22 @@ def test_upload_shards_keys_by_digest_and_verifies_by_listing(tmp_path: Path) ->
         shard_file.write_bytes(shard_file.read_bytes().replace(b"X000013", b"X000099"))
         with pytest.raises(ValueError, match="differs from its manifest digest"):
             upload_shards(path, client=client, bucket="private-backup")
+
+
+def test_generation_pruning_keeps_the_newest_three_and_the_selected_one(tmp_path: Path) -> None:
+    import os
+
+    from spicyentities.build import GENERATIONS_KEPT, _prune_generations
+
+    generations = tmp_path / ".cat.generations"
+    names = [f"gen{i}" for i in range(6)]
+    for age, name in enumerate(reversed(names)):  # gen5 newest
+        (generations / name / "data").mkdir(parents=True)
+        os.utime(generations / name, ns=(10**9 * (100 - age), 10**9 * (100 - age)))
+    selector = generations / "current"
+    selector.symlink_to("gen1", target_is_directory=True)  # an older generation stays selected
+    (generations / ".gen9.selecting").symlink_to("gen0", target_is_directory=True)
+    pruned = _prune_generations(generations, selector)
+    assert GENERATIONS_KEPT == 3
+    assert sorted(p.name for p in pruned) == ["gen0", "gen2"]
+    assert sorted(p.name for p in generations.iterdir()) == [".gen9.selecting", "current", "gen1", "gen3", "gen4", "gen5"]

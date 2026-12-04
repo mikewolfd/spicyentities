@@ -546,6 +546,28 @@ def _select_generation(
         pointer.unlink(missing_ok=True)
 
 
+# Generations kept after a successful build (ss-9vzn: twelve unpruned generations
+# had grown to 180 MB before the organization bulk): the newest few, so readers
+# holding a resolved path keep it across a couple of rebuilds, plus whichever
+# one the selector names.
+GENERATIONS_KEPT = 3
+
+
+def _prune_generations(generations: Path, selector: Path, *, keep: int = GENERATIONS_KEPT) -> list[Path]:
+    """Delete builder generations beyond the newest `keep` and the selected one; return the deleted paths.
+
+    Only real directories directly under `generations` count; the selector and
+    any in-flight `.selecting` pointer are symlinks and are never touched.
+    """
+    selected = selector.resolve(strict=True) if selector.is_symlink() else None
+    candidates = [path for path in generations.iterdir() if path.is_dir() and not path.is_symlink()]
+    candidates.sort(key=lambda path: (path.stat().st_mtime_ns, path.name), reverse=True)
+    pruned = [path for path in candidates[keep:] if path.resolve() != selected]
+    for path in pruned:
+        shutil.rmtree(path)
+    return pruned
+
+
 @dataclass(frozen=True, slots=True)
 class _PriorJudgements:
     """The accepted release's judgements, verified against that release's own lock; body None bootstraps."""
@@ -732,6 +754,8 @@ def build_seed_release(
                 },
             )
             _select_generation(generation, selector, catalog_dir, backing_dir, replacing=replacing)
+            os.utime(generation)  # its mtime orders the generations by selection
+            _prune_generations(generations, selector)
         except BaseException:
             if not selector.is_symlink() or selector.readlink() != Path(generation.name):
                 shutil.rmtree(generation)

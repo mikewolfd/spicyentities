@@ -174,39 +174,34 @@ def _rule(name: str, description: str, query: str) -> dict[str, Any]:
     return {"name": name, "description": description, "type": "sql", "query": query.strip(), "mustBe": 0}
 
 
-# Each identifier resolves to one entity; positive judgements and redirects join
-# entities into closure components; `rep` names a node's component.
-_COMPONENTS = f"""
+# Merge edges for the two closure guards (ss-9vzn): only current positive
+# judgements whose sides the index places on DIFFERENT entities, plus redirects.
+# Nearly every positive is intra-entity and never enters the closure, so the
+# walk runs over a few hundred edges instead of every judgement. DataFusion
+# inlines CTEs, so `edge` reads `merge` once (both directions from one scan)
+# and each closure walks from its own few start points.
+_MERGE_EDGES = """
 WITH RECURSIVE
 idx AS (
   SELECT entity_kind, source_system, source_identifier, COALESCE(person_id, org_id) AS entity_id,
     valid_from, valid_through
   FROM entity_identifiers
 ),
-cur AS (SELECT * FROM entity_judgements WHERE retracted_at IS NULL),
-pos AS (
+merge AS (
   SELECT l.entity_id AS a, r.entity_id AS b
-  FROM cur AS j
+  FROM entity_judgements AS j
   JOIN idx AS l ON l.entity_kind = j.entity_kind AND l.source_system = j.left_source_system
     AND l.source_identifier = j.left_source_identifier
   JOIN idx AS r ON r.entity_kind = j.entity_kind AND r.source_system = j.right_source_system
     AND r.source_identifier = j.right_source_identifier
-  WHERE j.judgement = 'positive' AND l.entity_id <> r.entity_id
+  WHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND l.entity_id <> r.entity_id
   UNION ALL
   SELECT superseded_id AS a, current_id AS b FROM entity_redirects
 ),
-edge AS (SELECT a, b FROM pos UNION SELECT b AS a, a AS b FROM pos),
-reach(a, b) AS (
-  SELECT a, b FROM edge
-  UNION
-  SELECT reach.a, edge.b FROM reach JOIN edge ON reach.b = edge.a
+edge AS (
+  SELECT CASE WHEN d.forward THEN a ELSE b END AS a, CASE WHEN d.forward THEN b ELSE a END AS b
+  FROM merge CROSS JOIN (VALUES (TRUE), (FALSE)) AS d(forward)
 ),
-comp AS (SELECT a AS entity_id, MIN(b) AS rep FROM reach GROUP BY a),
-node AS (
-  SELECT idx.entity_kind, idx.source_system, idx.source_identifier, idx.valid_from, idx.valid_through,
-    CASE WHEN comp.rep IS NULL OR idx.entity_id < comp.rep THEN idx.entity_id ELSE comp.rep END AS rep
-  FROM idx LEFT JOIN comp ON comp.entity_id = idx.entity_id
-)
 """
 
 _SPINE = """
@@ -262,25 +257,40 @@ def entity_resolution_guards() -> list[dict[str, Any]]:
     rules.append(_rule(
         "guard:merge-across-negative-judgement",
         "No current negative judgement may join two identifiers that positive judgements, redirects or the index place in one entity.",
-        _COMPONENTS + """
-SELECT COUNT(*) AS violations
-FROM cur AS j
-JOIN node AS l ON l.entity_kind = j.entity_kind AND l.source_system = j.left_source_system
-  AND l.source_identifier = j.left_source_identifier
-JOIN node AS r ON r.entity_kind = j.entity_kind AND r.source_system = j.right_source_system
-  AND r.source_identifier = j.right_source_identifier
-WHERE j.judgement = 'negative' AND l.rep = r.rep
+        _MERGE_EDGES + """
+neg AS (
+  SELECT l.entity_id AS a, r.entity_id AS b
+  FROM entity_judgements AS j
+  JOIN idx AS l ON l.entity_kind = j.entity_kind AND l.source_system = j.left_source_system
+    AND l.source_identifier = j.left_source_identifier
+  JOIN idx AS r ON r.entity_kind = j.entity_kind AND r.source_system = j.right_source_system
+    AND r.source_identifier = j.right_source_identifier
+  WHERE j.retracted_at IS NULL AND j.judgement = 'negative'
+),
+reach(origin, entity_id) AS (
+  SELECT a AS origin, a AS entity_id FROM neg
+  UNION
+  SELECT reach.origin, edge.b FROM reach JOIN edge ON edge.a = reach.entity_id
+)
+SELECT COUNT(*) AS violations FROM neg JOIN reach ON reach.origin = neg.a AND reach.entity_id = neg.b
 """,
     ))
     rules.append(_rule(
         "guard:merge-gives-two-once-per-entity-values",
         f"No entity, after merges, may hold two values current at as_of of a once_per_entity scheme ({', '.join(once)}; read from the RefSpec definitions' multiplicity). An end-dated value (a predecessor's code) does not count.",
-        _COMPONENTS + f"""
+        _MERGE_EDGES + f"""
+reach(origin, entity_id) AS (
+  SELECT a AS origin, a AS entity_id FROM edge
+  UNION
+  SELECT reach.origin, edge.b FROM reach JOIN edge ON edge.a = reach.entity_id
+),
+comp AS (SELECT origin AS entity_id, MIN(entity_id) AS rep FROM reach GROUP BY origin)
 SELECT COUNT(*) AS violations FROM (
-  SELECT rep, entity_kind, source_system FROM node
-  WHERE source_system IN ({_in(once)}) AND {_valid_at("node", _AS_OF)}
-  GROUP BY rep, entity_kind, source_system
-  HAVING COUNT(DISTINCT source_identifier) > 1
+  SELECT COALESCE(comp.rep, idx.entity_id) AS rep, idx.entity_kind, idx.source_system
+  FROM idx LEFT JOIN comp ON comp.entity_id = idx.entity_id
+  WHERE idx.source_system IN ({_in(once)}) AND {_valid_at("idx", _AS_OF)}
+  GROUP BY COALESCE(comp.rep, idx.entity_id), idx.entity_kind, idx.source_system
+  HAVING MIN(idx.source_identifier) <> MAX(idx.source_identifier)
 ) AS clash
 """,
     ))

@@ -1265,6 +1265,43 @@
         "meaning": "Discriminated federal_agencies identifier join to an L1 record in source/federal-agencies that carries it."
       },
       {
+        "id": "urn:spicyentities:relationship:entity-identifiers-federal-register-agency",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "federal_register_agency"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "federal_register_agency"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated federal_register_agency identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
         "id": "urn:spicyentities:relationship:entity-identifiers-bioguide-previous",
         "source": {
           "dataset": "entity-identifiers",

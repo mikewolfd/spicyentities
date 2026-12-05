@@ -24,7 +24,7 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from functools import cache
 from hashlib import sha256
 from typing import Any
@@ -35,6 +35,7 @@ import pyarrow as pa
 
 from spicyentities.bundles import bundle_csv_rows, bundle_rows, bundle_table, load_pins
 from spicyentities.guards import SYSTEM_DEFINITIONS, definition_multiplicity, system_pattern
+from spicyentities.ledger import load_ledger
 from spicyentities.relationships import RL4_METHOD, landed_insiders
 
 # REF-035 tiers per source (ADJUDICATION B); a lower tier is the stronger claim.
@@ -65,6 +66,51 @@ HD_LATEST_YEAR = 2024  # HD2024 is the latest published IPEDS directory (HD2025 
 # keyed by its Wikidata item, holding the value as ipeds_unitid_previous.
 UNITID_ERA_SPLITS: Mapping[str, tuple[int, str, str]] = {
     "118888": (2022, "Q638859", "Mills College"),
+}
+# R5: organization markers the RL4 issuance rule (relationships.ORG_TOKENS) does not settle; a person owner whose
+# name carries one is reviewed before minting (corporate suffixes in several languages, "Holding", "Securities").
+REVIEW_ORG_MARKERS = re.compile(
+    r"(?i)\b(trust|trustee|fund|funds|l\.?l\.?c\.?|l\.?p\.?|inc\.?|corp|corporation|company|co\.|partners|"
+    r"partnership|capital|holdings?|group|bank|associates|foundation|estate|plc|limited|ltd|n\.v\.|s\.a\.|gmbh|ag|"
+    r"llp|advisors?|advisers?|management|ventures?|investments?|securities|financial|equity|insurance|assets?)\b")
+# R14: owner adjudications of Category A (2026-12-05, after the re-verification in EST/A-REVERIFY.md, pinned as
+# est-a-reverify). Owner-grade rows: each replaces the bundle's own judgement on the pair, which is kept and
+# retracted (append-only history). (kind, left, right, judgement, section of the evidence file, rationale)
+OWNER_ACTOR = "owner:adjudication"
+OWNER_METHOD = "owner-adjudication@2026-12-05"
+OWNER_AT = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
+OWNER_EVIDENCE = "est-a-reverify"
+OWNER_VERDICTS: tuple[tuple[str, Node, Node, str, str, str], ...] = (
+    ("organization", ("ipeds_unitid", "241377"), ("wikidata_org", "Q5039438"), "positive", "section 1",
+     "Caribbean University is one FSA institution (OPEID6 012525): its main location 01252500, the OPEID IPEDS "
+     "gives 241377, is named Caribbean University, with three additional locations; IPEDS has no whole-institution "
+     "UNITID and no F1SYSCOD system (-2), so the main-location UNITID is the university's IPEDS record."),
+    ("person", ("bonica_rid", "cand181237"), ("icpsr", "14100"), "positive", "section 2",
+     "The rid's only federal row (fd1980) carries FEC S8OK00019, Dewey F. Bartlett's 1978 Senate candidacy with his "
+     "senator's office account, and supplies ICPSR 14100: the link is scoped to that record. Its 2004-2016 rows "
+     "are Dewey F. Bartlett Jr. (queued as mixed-upstream-record)."),
+    ("organization", ("ipeds_unitid", "251242"), ("opeid", "02608500"), "positive", "section 3",
+     "IPEDS HD2002 251242 and FSA PEPS 02608500 share DUNS 859183113, president Ken (Kenneth A.) Webb and phone "
+     "409-833-6161: one institution (Delta Career Institute, Beaumont TX, closed 2000-05-31). The Poway CA address "
+     "in HD2002 is an upstream IPEDS error."),
+    ("organization", ("ipeds_unitid", "157465"), ("wikidata_org", "Q5243247"), "positive", "section 4",
+     "IPEDS named 157465 plain DAYMAR COLLEGE in 2002-2006 and FSA names its main location 00931300 the same; every "
+     "identifier on Q5243247 (P1771, ROR 006hpkx89, GRID, ISNI) is the Owensboro institution."),
+    ("organization", ("ror", "https://ror.org/036554539"), ("wikidata_org", "Q7895038"), "negative", "section 5",
+     "ROR 036554539 is UAB Medicine, the health system (type healthcare, parent University of Alabama System, no "
+     "Wikidata id); ROR withdrew the School of Medicine's own record 012d2pf35 into UAB 008s83205. The Wikidata "
+     "P6782 on the school item is one-directional."),
+)
+# R14 attribute corrections the owner adjudicated (append-safe: the entity keeps its ID).
+OWNER_CORRECTIONS: Mapping[str, dict[str, Any]] = {
+    "251242": {"state": "TX", "status": "inactive", "closed": date(2000, 5, 31),
+               "evidence": "owner adjudication 2026-12-05 (EST/A-REVERIFY.md section 3): FSA PEPS OPEID 02608500 "
+                           "closed 2000-05-31, Beaumont TX; the IPEDS HD2002 address (Poway, CA) is an upstream "
+                           "IPEDS error, not a campus location"},
+}
+# R14: ROR records the owner split from the item they were attached to, minted as their own organization.
+OWNER_SPLIT_RORS: Mapping[str, tuple[str, str, str]] = {
+    "https://ror.org/036554539": ("UAB Medicine", "healthcare_organization", "https://ror.org/051fvmk98"),
 }
 # The constructed seed fixture's CIK (_seed_data): not real, never joined to a bundle (ACQ-RL4 BUNDLE.md).
 SEED_FIXTURE_CIKS = frozenset({"9999999901"})
@@ -230,6 +276,8 @@ class _Lander:
         self.assertions: dict[tuple[str, Node, Node], Assertion] = {}
         self.queued: set[str] = set()
         self.negated: set[tuple[str, Node, Node]] = set()
+        self.owner = {(kind, *sorted((left, right))): (verdict, section, rationale)
+                      for kind, left, right, verdict, section, rationale in OWNER_VERDICTS}
 
     # -- shared plumbing -------------------------------------------------
     def sha(self, source: str) -> str:
@@ -290,6 +338,17 @@ class _Lander:
         })
         self.landing.stats["judgements:negative"][method] += 1
 
+    def owner_negatives(self) -> None:
+        """R14: the owner's negatives, recorded before any landing so no later attachment merges their sides."""
+        for (kind, left, right), (verdict, section, rationale) in sorted(self.owner.items()):
+            if verdict == "negative":
+                self.negated.add((kind, left, right))
+                self.landing.judgements.append({
+                    "kind": kind, "left": left, "right": right, "judgement": "negative", "grade": "E4",
+                    "method": OWNER_METHOD, "created_at": OWNER_AT, "audience": INTERNAL, "actor": OWNER_ACTOR,
+                    "rationale": f"{rationale} Owner adjudication; evidence EST/A-REVERIFY.md {section}.",
+                })
+
     def settle_judgements(self, audience_of: Callable[[Node], str], *, quiet_methods: Iterable[str] = (),
                           aggregate_methods: Iterable[str] = ()) -> None:
         """Admit each collected assertion whose sides landed on one entity; queue the rest.
@@ -302,6 +361,9 @@ class _Lander:
         for key in sorted(self.assertions, key=lambda k: (k[0], k[1], k[2])):
             a = self.assertions[key]
             kind, left, right = key
+            if key in self.owner:
+                self.settle_owned(key, a, audience_of)
+                continue
             if key in self.negated:
                 self.queue("contradicts-negative", "a current negative judgement says these are different entities",
                            kind, left, right, "positive", a.grade, a.method, a.locator, a.rationale, a.source)
@@ -326,6 +388,50 @@ class _Lander:
                                   for s, v in (left, right))
                 self.queue("judgement-unapplied", "its two sides did not land on one entity", kind, left, right,
                            "positive", a.grade, a.method, a.locator, where, a.source)
+
+    def settle_owned(self, key: tuple[str, Node, Node], a: Assertion, audience_of: Callable[[Node], str]) -> None:
+        """R14: the bundle's judgement on an owner-adjudicated pair is kept, retracted at the owner's ruling; the
+        owner's positive appends beside it (both sides must sit on one entity, or the landing refuses)."""
+        kind, left, right = key
+        verdict, section, rationale = self.owner[key]
+        owners = {self.index.entity_of(kind, left), self.index.entity_of(kind, right)}
+        one = owners.pop() if len(owners) == 1 and None not in owners else None
+        self.landing.judgements.append({
+            "kind": kind, "left": left, "right": right, "judgement": "positive", "grade": a.grade,
+            "method": a.method, "created_at": a.created_at,
+            "rationale": a.rationale + (f" Also asserted by {', '.join(sorted(set(a.corroborated_by)))}."
+                                        if a.corroborated_by else ""),
+            "audience": audience_of(one) if one is not None else INTERNAL, "actor": ACTOR, "retracted_at": OWNER_AT,
+        })
+        if verdict == "positive":
+            if one is None:
+                raise ValueError(f"Owner positive {key} does not land on one entity")
+            self.landing.judgements.append({
+                "kind": kind, "left": left, "right": right, "judgement": "positive", "grade": "E4",
+                "method": OWNER_METHOD, "created_at": OWNER_AT, "audience": audience_of(one), "actor": OWNER_ACTOR,
+                "rationale": f"{rationale} Owner adjudication; evidence EST/A-REVERIFY.md {section}.",
+            })
+        self.landing.stats["judgements:owner"][verdict] += 1
+
+    def owner_notes(self) -> None:
+        """R14 queue rows: the DIME record that mixes two Bartletts, and Wikidata merge artifacts on Daymar."""
+        for row, seat, name in (("OK2004", "state:upper OK-33", "bartlett jr, dewey f"),
+                                ("OK2008", "state:upper", "bartlett, dewey f jr"),
+                                ("OK2012", "local:mayor", "bartlett, dewey follett"),
+                                ("OK2014", "local:mayor", "bartlett, dewey follett"),
+                                ("OK2016", "local:mayor", "bartlett, dewey follett")):
+            self.queue("mixed-upstream-record", "the DIME rid mixes two people: this row is Dewey F. Bartlett Jr., not "
+                       "the senator the rid's ICPSR and FEC rows name; merges through this rid stay guarded",
+                       "person", ("bonica_rid", "cand181237"), None, "identifier", None, OWNER_METHOD,
+                       f"P2 raw-dime/dime_recipients_all_1979_2024.csv.gz bonica.rid=cand181237 row {row}",
+                       f"{row}: {seat}, {name!r} (EST/A-REVERIFY.md section 2); rid-level CFscore and totals are "
+                       "mostly this person's", OWNER_EVIDENCE)
+        self.queue("wikidata-merge-artifact", "Wikidata attributes on the item belong to another school; never "
+                   "import them as attributes", "organization", ("wikidata_org", "Q5243247"), None, "identifier", None,
+                   OWNER_METHOD, "Q5243247 EntityData lastrevid 2534669369",
+                   "the Nashville address and ZIP 37214, the 1879 inception and the Clarksville TN description are "
+                   "IPEDS 220002 / Q5243248 (Tennessee) values merged into the Owensboro item (EST/A-REVERIFY.md "
+                   "section 4)", OWNER_EVIDENCE)
 
     # -- people (P1, P2, P3) ---------------------------------------------
     def people(self) -> None:
@@ -752,7 +858,11 @@ class _Lander:
             status = "inactive" if r["status"] in ("closed", "merged") else "active"
             spec = org(("ipeds_unitid", unitid), r["display_name"], "postsecondary_institution", status=status,
                        state=r["state"], identifier=(_year_start(split[0]) if split else None, None))
-            if status == "inactive" and unitid in closed_on:
+            if (fix := OWNER_CORRECTIONS.get(unitid)) is not None:
+                spec["row"].update(state=fix["state"], status=fix["status"])
+                status = fix["status"]
+                spec["events"].append(("deactivated", fix["closed"], None, fix["evidence"]))
+            elif status == "inactive" and unitid in closed_on:
                 when, evidence = closed_on[unitid]
                 spec["events"].append(("deactivated", when, None, evidence))
             if split:
@@ -895,6 +1005,10 @@ class _Lander:
                                  "detail": "transitive only: ROR external id -> item -> P1771 (sheet C: E3, flagged)"},
                      may_attach_qid=False)
 
+        # R14: a ROR record the owner split from the item it was attached to is its own organization.
+        for ror_id, (name, org_kind_, _) in OWNER_SPLIT_RORS.items():
+            r = record[("ror", ror_id)]
+            org(("ror", ror_id), r["display_name"] or name, org_kind_, status=r["status"], state=r["state"])
         rest(final=False)
         # ROR-only education records (no UnitID by any route) become entities of their own.
         before = len(idx.specs)
@@ -905,6 +1019,9 @@ class _Lander:
                     status=r["status"], state=r["state"])
         self.landing.stats["entities:organization"]["ror-only"] = len(idx.specs) - before
         rest(final=True)
+        for ror_id, (_, _, parent_ror) in OWNER_SPLIT_RORS.items():
+            if (parent := idx.entity_of(kind, ("ror", parent_ror))) is not None:
+                idx.specs[("ror", ror_id)]["parent"] = parent
 
         # Scorecard and IPEDS OPEID<->UnitID pairs land where the OPEID landed on that UnitID.
         for r in judg:
@@ -1057,24 +1174,48 @@ class _Lander:
                 "events": [],
             })
         stats["entities"] = len(entities)
-        # Era-dated labels (one per name per kind; repeated eras widen to the outer dates).
-        spans: dict[tuple[Node, str, str], list[date | None]] = {}
+        # Per-tenure labels (R2): every history entry keeps its own interval, so a name used in two
+        # tenures (A -> B -> A) is two rows, never one widened span. The publisher's current name is the
+        # canonical label from the last tenure's start; earlier tenures' names are former labels; the last
+        # tenure's official and Library of Congress names are aliases over that tenure. A tenure ends the
+        # day before the next begins when congress.gov stamps both on one date.
+        eras: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for r in bundle_rows("gb-committee-labels"):
-            anchor = ("house_committee", r["system_code"])
-            spec = idx.specs[anchor]
-            start, end = _iso_date(r["start_date"]), _iso_date(r["end_date"])
-            for label in {(r["official_name"] or "").strip(), (r["loc_name"] or "").strip()} - {""}:
-                if label == spec["row"]["canonical_name"]:
-                    continue
-                label_kind = "former" if end is not None else "alias"
-                key = (anchor, label_kind, label)
-                held = spans.get(key)
-                spans[key] = [start, end] if held is None else [
-                    None if held[0] is None or start is None else min(held[0], start),
-                    None if held[1] is None or end is None else max(held[1], end)]
-        for (anchor, label_kind, label), (start, end) in sorted(spans.items(), key=lambda kv: kv[0]):
-            idx.specs[anchor]["labels"].append((label_kind, label, start, end))
-        stats["dated labels"] = len(spans)
+            eras[r["system_code"]].append(r)
+        rows_added = 0
+        for code, rows in sorted(eras.items()):
+            spec = idx.specs[("house_committee", code)]
+            rows.sort(key=lambda r: (r["start_date"], r["era_index"]))
+            starts = {_iso_date(r["start_date"]) for r in rows}
+            spans: dict[tuple[str, str], list[list[date | None]]] = defaultdict(list)
+            for position, r in enumerate(rows):
+                begin, finish = _iso_date(r["start_date"]), _iso_date(r["end_date"])
+                if finish is not None and finish in starts and finish > begin:
+                    finish -= timedelta(days=1)
+                last = position == len(rows) - 1
+                for label in sorted({(r["official_name"] or "").strip(), (r["loc_name"] or "").strip()} - {""}):
+                    kind_ = "alias" if last else "former"
+                    if last and label == spec["row"]["canonical_name"]:
+                        continue  # the canonical row below carries it over this tenure
+                    spans[(kind_, label)].append([begin, finish])
+            # Overlapping history entries of one name (congress.gov sometimes overlaps eras: ssaf14) are one
+            # tenure; separated ones stay separate rows.
+            for (kind_, label), intervals in sorted(spans.items()):
+                intervals.sort(key=lambda iv: iv[0])
+                merged: list[list[date | None]] = []
+                for begin, finish in intervals:
+                    if merged and (merged[-1][1] is None or merged[-1][1] >= begin):
+                        merged[-1][1] = None if merged[-1][1] is None or finish is None else max(merged[-1][1], finish)
+                    else:
+                        merged.append([begin, finish])
+                for begin, finish in merged:
+                    spec["labels"].append((kind_, label, begin, finish))
+                    rows_added += 1
+            last_start = _iso_date(rows[-1]["start_date"])
+            spec["labels"] = [("canonical", label, last_start, None) if kind_ == "canonical" else (kind_, label, vf, vt)
+                              for kind_, label, vf, vt in spec["labels"]]
+        stats["tenure labels"] = rows_added
+        stats["committees with a dated canonical"] = len(eras)
 
         # THOMAS ids and LCNAF ids attach through the bundle's code pairs, then land as its judgements.
         held_ids = {r["key"] for r in bundle_rows("gb-committee-queue") if r["kind"] == "lcnaf-id-on-two-codes"}
@@ -1224,10 +1365,31 @@ class _Lander:
             minted += 1
         stats["issuers already landed"], stats["issuers minted"] = landed_before, minted
         owners = insiders.owners.to_pylist()
+        issued = load_ledger().by_anchor
         for row in owners:
             if row["kind"] == "person":
                 anchor = ("sec_person", row["cik"])
-                name = (row["name"] or "").strip() or f"SEC reporting owner {row['cik']}"
+                name = (row["name"] or "").strip()
+                # R5: a person needs affirmative evidence. A CIK a landed organization already holds, a blank
+                # name, or an organization marker the issuance rule missed is held for review. A person the
+                # ledger already issued stays (the ledger is append-only; review decides by judgement).
+                doubts = [why for why, hit in (
+                    ("a landed sec organization holds the CIK", idx.entity_of("organization", ("sec", row["cik"]))
+                     is not None),
+                    ("blank name", not name),
+                    ("organization marker in the name", REVIEW_ORG_MARKERS.search(name) is not None)) if hit]
+                if doubts:
+                    minted_before = ("person", *anchor) in issued
+                    self.queue("sec-person-review", "an SEC reporting owner the token rule made a person, without "
+                               "affirmative person evidence", "person", anchor, None, "identifier", None, method,
+                               f"rl4_standing_role_edges.parquet owner_cik={row['cik']}",
+                               f"{row['name']!r}: {'; '.join(doubts)}; "
+                               f"{'already issued, kept pending review' if minted_before else 'not minted'}",
+                               "rl4-standing-edges")
+                    stats["people held for review"] += 1
+                    if not minted_before:
+                        continue
+                name = name or f"SEC reporting owner {row['cik']}"
                 self.claim("rl4-standing-edges", "sec_person", row["cik"], "person", method,
                            f"rl4_standing_role_edges.parquet owner_cik={row['cik']}")
                 idx.add_entity({"kind": "person", "anchor": anchor,
@@ -1281,6 +1443,8 @@ def _event_date(text: str | None, year: str | None) -> date:
 def land() -> Landing:
     """Land every pinned bundle; deterministic for fixed pins."""
     lander = _Lander()
+    lander.owner_negatives()
+    lander.owner_notes()
     lander.people()
     lander.schools()
     lander.gleif()

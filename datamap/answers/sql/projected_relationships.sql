@@ -30,8 +30,9 @@ mention_judgement AS (
   FROM entity_judgements AS j
   WHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND j.left_source_system IN ('org_mention', 'person_mention')
 ),
+-- One row per (mention, entity): two judgements naming two identifiers of one entity must not double its episodes (R4).
 mention AS (
-  SELECT m.source_system, m.source_identifier,
+  SELECT DISTINCT m.source_system, m.source_identifier,
     COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id
   FROM mention_judgement AS m
   JOIN entity_identifiers AS i ON i.source_system = m.other_system AND i.source_identifier = m.other_identifier
@@ -63,6 +64,11 @@ per_asserter AS (
     MAX(COALESCE(valid_through, DATE '9999-12-31')) AS span_through,
     MAX(CASE WHEN valid_from <= CAST($as_of AS DATE)
               AND (valid_through IS NULL OR valid_through >= CAST($as_of AS DATE)) THEN 1 ELSE 0 END) AS current_flag,
+    -- Owner rule E5 (R12): a standing role whose source states no end (SEC Forms 3/4/5) stays current for ten
+    -- years past its last-seen filing; such keys say so (assumed_open). The asserter list is guards.OPEN_ENDED_ROLES.
+    MAX(CASE WHEN asserted_by IN ('sec:forms345') AND valid_from <= CAST($as_of AS DATE)
+              AND COALESCE(last_observed_on, valid_through) >= CAST($as_of AS DATE) - INTERVAL '10 years'
+             THEN 1 ELSE 0 END) AS assumed_flag,
     COUNT(*) AS episodes,
     MAX(role_detail) AS role_detail,
     MIN(audience) AS edge_audience
@@ -79,7 +85,8 @@ per_key AS (
     MAX(role_detail) AS role_detail,
     MIN(span_from) AS valid_from,
     CASE WHEN MAX(span_through) < DATE '9999-12-31' THEN MAX(span_through) END AS valid_through,
-    MAX(current_flag) = 1 AS is_current,
+    MAX(current_flag) = 1 OR MAX(assumed_flag) = 1 AS is_current,
+    MAX(current_flag) = 0 AND MAX(assumed_flag) = 1 AS assumed_open,
     array_to_string(array_sort(array_agg(asserted_by)), '; ') AS asserted_by,
     SUM(episodes) AS episode_count,
     COUNT(*) > 1 AND (MIN(span_from) <> MAX(span_from) OR MIN(span_through) <> MAX(span_through)) AS conflict,
@@ -108,6 +115,7 @@ SELECT
   k.valid_from,
   k.valid_through,
   k.is_current,
+  k.assumed_open,
   k.asserted_by,
   k.episode_count,
   k.conflict,

@@ -102,6 +102,9 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str, str]] = {
     "gb-court-judgements": ("GOV-B", "GOV-B/bundle/courts/crosswalk_judgements.parquet", _GB_COURTS_URL, "2026-12-05T01:44:00Z"),
     "gb-court-fjc-labels": ("GOV-B", "GOV-B/bundle/courts/fjc_label_mapping.parquet", _GB_COURTS_URL, "2026-12-05T01:44:00Z"),
     "gb-court-queue": ("GOV-B", "GOV-B/bundle/courts/review_queue.parquet", _GB_COURTS_URL, "2026-12-05T01:44:00Z"),
+    # R14: the owner's Category A re-verification, the evidence its adjudicated rows cite.
+    "est-a-reverify": ("EST", "EST/A-REVERIFY.md", "https://www.fec.gov/data/candidate/S8OK00019/",
+                       "2026-12-05T12:00:00Z"),
     # RL4: SEC Forms 3/4/5 standing roles, four quarters 2025q4-2026q3 (ACQ-RL4).
     "rl4-receipts": ("ACQ-RL4", "ACQ-RL4/RECEIPTS.json", _SEC_INSIDER_URL, "2026-12-05T04:21:55Z"),
     "rl4-standing-edges": ("ACQ-RL4", "ACQ-RL4/out/rl4_standing_role_edges.parquet", _SEC_INSIDER_URL,

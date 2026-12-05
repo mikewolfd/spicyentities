@@ -291,7 +291,26 @@ def agency_records(view: AgencyView, agencies: list[dict[str, Any]]) -> dict[str
                "fpds_agency": FISCAL_CODES_MEMBER, "lcnaf": LCNAF_MEMBER}
     claims, judgements, queue, fiscal = [], [], [], []
     seen: dict[tuple[str, str], int] = {}
+    org_sha = view.sha(ORGANIZATIONS_MEMBER)
     for row in agencies:
+        # R1: the numeric FR id the view keys every agency by, on the record that carries it (E1: one
+        # publisher record states both the id and the slug).
+        claims.append({
+            "claim_id": f"clm-{_sha16(ORGANIZATIONS_MEMBER, row['id'], 'federal_register_agency', row['slug'])}",
+            "source_system": "federal_register_agency", "source_identifier": str(row["id"]),
+            "raw_value": f"{FR_AGENCY_IRI_PREFIX}{row['id']}", "entity_kind": "organization",
+            "holder_system": "federal_agencies", "holder_identifier": row["slug"], "claim_source": VIEW_METHOD,
+            "upstream_status": None, "valid_from": None, "valid_through": None,
+            "locator": f"{view.view_id}#{FR_AGENCY_IRI_PREFIX}{row['id']}", "source_sha256": org_sha,
+        })
+        judgements.append({
+            "kind": "organization", "left": ("federal_agencies", row["slug"]),
+            "right": ("federal_register_agency", str(row["id"])), "judgement": "positive", "grade": "E1",
+            "method": VIEW_METHOD, "created_at": datetime(2026, 12, 5, tzinfo=UTC), "actor": GOV_ACTOR,
+            "audience": "publishable",
+            "rationale": f"The Federal Register agency roster record {FR_AGENCY_IRI_PREFIX}{row['id']} states the "
+                         f"slug {row['slug']} ({view.view_id}).",
+        })
         for system, values in row["extras"].items():
             for value, locator, basis in values:
                 if system == "regulations_gov_agency":

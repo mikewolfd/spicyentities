@@ -141,13 +141,79 @@ def _planted_raw(tmp_path: Path, receipt_file: str) -> Path:
     return raw
 
 
+def _index_sha(raw: Path) -> str:
+    return sha256((raw / "publication.v2.json").read_bytes()).hexdigest()
+
+
+def test_a_consistent_but_stale_receipt_and_index_pair_is_refused(tmp_path) -> None:
+    """R3: the receipts cannot choose their own index. A receipt/index pair that agrees with itself but is not the
+    repository's pinned publication index refuses, and so does an index path outside the raw folder."""
+    stale = _planted_raw(tmp_path, "committee_assignments.parquet")
+    receipt = json.loads((stale / "receipts.jsonl").read_text())
+    verify_receipts(stale, [receipt], expected_index_sha256=_index_sha(stale))  # self-consistent
+    with pytest.raises(ValueError, match="not the repository's pinned") as refused:
+        extract(stale, tmp_path / "out")  # bound to bundles/phase2.pin.json rl-publication-index by default
+    _log("stale-receipt-index-pair", "R3 verify_receipts (repository pin)", str(refused.value))
+    assert not (tmp_path / "out").exists()
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (outside / "publication.v2.json").write_bytes((stale / "publication.v2.json").read_bytes())
+    with pytest.raises(ValueError, match="index path leaves the raw folder") as refused:
+        verify_receipts(stale, [{**receipt, "index": "../elsewhere/publication.v2.json"}],
+                        expected_index_sha256=_index_sha(stale))
+    _log("publication-index-path-leaves-raw", "R3 verify_receipts", str(refused.value))
+
+
+def _planted_tables(tmp_path: Path, tables: dict[str, tuple[str, str]]) -> Path:
+    """A raw folder holding `tables` ({table: (family, SELECT)}), its index and receipts."""
+    raw = tmp_path / "raw"
+    raw.mkdir(parents=True)
+    con = duckdb.connect()
+    families: dict[str, dict] = {}
+    receipts = []
+    for table, (family, select) in tables.items():
+        path = raw / f"{table}.parquet"
+        con.execute(f"COPY ({select}) TO '{path}' (FORMAT parquet)")
+        digest = sha256(path.read_bytes()).hexdigest()
+        prefix = f"generations/{family}/" + "b" * 64
+        families.setdefault(family, {"prefix": prefix, "tables": {}})["tables"][path.name] = {
+            "sha256": f"sha256:{digest}", "byteSize": path.stat().st_size}
+        receipts.append({"file": path.name, "family": family, "sha256": digest, "generation_prefix": prefix,
+                         "index": "publication.v2.json"})
+    (raw / "publication.v2.json").write_text(json.dumps({"families": families}))
+    index = _index_sha(raw)
+    (raw / "receipts.jsonl").write_text("".join(json.dumps({**r, "index_sha256": index}) + "\n" for r in receipts))
+    return raw
+
+
+@pytest.mark.parametrize("asserter", ["fec:committee-master", "lda:affiliated-organizations"])
+def test_a_single_asserter_extraction_completes(tmp_path, asserter) -> None:
+    """R9: each selectable asserter's review queries own their column names (the principal-committee and
+    unnormalizable-name unions used to borrow them from the first-sorted FEC branch)."""
+    raw = _planted_tables(tmp_path, {
+        "fec_committee_history": ("fec-committee-history", """SELECT 'C00000001' AS committee_id,
+            'H0CA00001' AS candidate_id, 'P' AS designation, 2024 AS cycle, '!!!' AS connected_organization_name"""),
+        "lobbying_filings": ("lobbying-filings", """SELECT 'f-1' AS filing_uuid, '100' AS registrant_id,
+            '200' AS client_id, NULL::DATE AS termination_date, TIMESTAMP '2024-02-01' AS dt_posted,
+            'first_quarter' AS filing_period, 2024 AS filing_year"""),
+        "lobbying_affiliated_organizations": ("lobbying-filings", "SELECT 'f-1' AS filing_uuid, '???' AS name"),
+    })
+    summary = extract(raw, tmp_path / "out", asserters=[asserter], expected_index_sha256=_index_sha(raw))
+    assert summary["review_by_category"].get("mention-unnormalizable") == 1
+    for name in ("relationship_edges.parquet", "relationship_mentions.parquet", "relationship_review.parquet"):
+        assert (tmp_path / "out" / name).exists()
+    with pytest.raises(ValueError, match="No extraction SQL"):
+        extract(raw, tmp_path / "out2", asserters=["sec:forms345"], expected_index_sha256=_index_sha(raw))
+
+
 def test_extraction_reads_the_file_its_receipt_verified_not_the_basename(tmp_path) -> None:
     """B3: a receipt naming generation-a/committee_assignments.parquet is read from that path; a decoy at the
     basename-derived root path (raw/committee_assignments.parquet) never reaches an edge."""
     raw = _planted_raw(tmp_path, "generation-a/committee_assignments.parquet")
-    paths, _ = verify_receipts(raw, [json.loads(raw.joinpath("receipts.jsonl").read_text())])
+    paths, _ = verify_receipts(raw, [json.loads(raw.joinpath("receipts.jsonl").read_text())],
+                               expected_index_sha256=_index_sha(raw))
     assert paths["committee_assignments"] == (raw / "generation-a/committee_assignments.parquet").resolve()
-    extract(raw, tmp_path / "out", asserters=["congress:committee-assignments"])
+    extract(raw, tmp_path / "out", asserters=["congress:committee-assignments"], expected_index_sha256=_index_sha(raw))
     mentions = duckdb.sql(f"SELECT mention_text FROM '{tmp_path / 'out/relationship_mentions.parquet'}'").fetchall()
     assert mentions == [("hsag15",)]  # the verified file's code, not the decoy's ssju00
 
@@ -160,15 +226,17 @@ def test_a_file_the_pinned_index_does_not_publish_is_refused(tmp_path) -> None:
     receipt["sha256"] = sha256((raw / "committee_assignments.parquet").read_bytes()).hexdigest()
     (raw / "receipts.jsonl").write_text(json.dumps(receipt) + "\n")
     with pytest.raises(ValueError, match="not the file the pinned publication index publishes") as refused:
-        extract(raw, tmp_path / "out")
+        extract(raw, tmp_path / "out", expected_index_sha256=_index_sha(raw))
     _log("receipt-digest-not-in-the-publication-index", "B3 verify_receipts", str(refused.value))
     raw2 = _planted_raw(tmp_path / "two", "generation-a/committee_assignments.parquet")
     doubled = json.loads((raw2 / "receipts.jsonl").read_text())
     with pytest.raises(ValueError, match="Two receipts name table") as refused:
-        verify_receipts(raw2, [doubled, {**doubled, "file": "committee_assignments.parquet"}])
+        verify_receipts(raw2, [doubled, {**doubled, "file": "committee_assignments.parquet"}],
+                        expected_index_sha256=_index_sha(raw2))
     _log("two-receipts-for-one-table", "B3 verify_receipts", str(refused.value))
     with pytest.raises(ValueError, match="leaves the raw folder") as refused:
-        verify_receipts(raw2, [{**doubled, "file": "../escape/committee_assignments.parquet"}])
+        verify_receipts(raw2, [{**doubled, "file": "../escape/committee_assignments.parquet"}],
+                        expected_index_sha256=_index_sha(raw2))
     _log("receipt-path-leaves-raw", "B3 verify_receipts", str(refused.value))
 
 
@@ -278,9 +346,10 @@ def test_a_mention_judged_to_a_non_edge_system_identifier_projects() -> None:
     con.execute(f"""CREATE TABLE entity_relationships AS SELECT * FROM (VALUES
         ('bioguide:X000001|committee_member|org_mention:{mention}', 'committee_member', 'person', 'bioguide', 'X000001',
          'organization', 'org_mention', '{mention}', DATE '2025-01-03', DATE '2027-01-02', NULL,
-         'congress:committee-assignments', 'internal_evidence_only'))
+         'congress:committee-assignments', 'internal_evidence_only', NULL::DATE))
         AS t(relationship_key, relationship_type, subject_kind, subject_system, subject_identifier, object_kind,
-             object_system, object_identifier, valid_from, valid_through, role_detail, asserted_by, audience)""")
+             object_system, object_identifier, valid_from, valid_through, role_detail, asserted_by, audience,
+             last_observed_on)""")
     con.execute("CREATE TABLE people AS SELECT 'person:aaaaaaaaaaaaaaaa' AS person_id, 'publishable' AS audience")
     con.execute("CREATE TABLE organizations AS SELECT 'org:bbbbbbbbbbbbbbbb' AS org_id, 'publishable' AS audience")
     rows = con.execute(_projection_sql("2026-11-22")).fetchall()
@@ -289,6 +358,15 @@ def test_a_mention_judged_to_a_non_edge_system_identifier_projects() -> None:
     assert (row["subject_entity_id"], row["object_entity_id"], row["is_current"]) == (
         "person:aaaaaaaaaaaaaaaa", "org:bbbbbbbbbbbbbbbb", True)
     assert row["audience"] == "internal_evidence_only"
+    # R4: a second, corroborating judgement to another identifier of the same committee resolves the mention to
+    # the same entity once: the episode is counted once, not once per judgement.
+    con.execute("""INSERT INTO entity_identifiers VALUES
+        ('organization', 'thomas_committee', 'HSBU', NULL, 'org:bbbbbbbbbbbbbbbb', NULL, NULL)""")
+    con.execute(f"""INSERT INTO entity_judgements VALUES
+        ('organization', 'org_mention', '{mention}', 'thomas_committee', 'HSBU', 'positive', NULL)""")
+    rows = con.execute(_projection_sql("2026-11-22")).fetchall()
+    row, = (dict(zip(cols, r, strict=True)) for r in rows)
+    assert (row["object_entity_id"], row["episode_count"]) == ("org:bbbbbbbbbbbbbbbb", 1)
 
 
 def test_committee_seat_mentions_judge_to_the_landed_committees() -> None:
@@ -345,3 +423,72 @@ def test_the_seed_fixture_cik_is_never_an_insider_issuer() -> None:
     from spicyentities.relationships import landed_insiders
 
     assert not SEED_FIXTURE_CIKS & set(landed_insiders().issuers["cik"].to_pylist())
+
+
+def test_committee_names_keep_each_tenure() -> None:
+    """R2: hsgo00's history keeps every tenure's interval, and an as-of read in one tenure shows only its name
+    (Oversight and Government Reform 2007-2019 and again from 2025; Oversight and Reform in between)."""
+    from spicyentities.landing import landed
+
+    spec, = (s for s in landed().specs if s["anchor"] == ("house_committee", "hsgo00"))
+
+    def names_at(day: date) -> set[str]:
+        return {label for kind, label, vf, vt in spec["labels"] if kind != "canonical" or True
+                if (vf is None or vf <= day) and (vt is None or vt >= day)}
+
+    assert names_at(date(2020, 6, 1)) == {"Committee on Oversight and Reform", "Oversight and Reform"}
+    assert "Committee on Oversight and Government Reform" in names_at(date(2010, 6, 1))
+    assert "Committee on Oversight and Government Reform" not in names_at(date(2024, 6, 1))
+    assert names_at(date(2026, 1, 1)) >= {"Oversight and Government Reform Committee",
+                                          "Committee on Oversight and Government Reform"}
+    tenures = sorted((vf, vt) for kind, label, vf, vt in spec["labels"]
+                     if label == "Committee on Oversight and Government Reform")
+    assert tenures == [(date(2007, 1, 3), date(2019, 1, 2)), (date(2025, 1, 3), None)]
+
+
+def test_insider_people_without_affirmative_evidence_are_reviewed() -> None:
+    """R5: the 29 organization-marker names and the CIK a GLEIF organization also holds go to review; the
+    already-issued people stay (append-only ledger), and nothing new is minted for them."""
+    from spicyentities.landing import landed
+
+    review = [q for q in landed().queue if q["category"] == "sec-person-review"]
+    assert len(review) == 30
+    dual, = (q for q in review if q["left_source_identifier"] == "0001268476")
+    assert "a landed sec organization holds the CIK" in dual["detail"]
+    assert all("already issued, kept pending review" in q["detail"] for q in review)
+
+
+def test_insider_roles_with_no_stated_end_stay_current_ten_years_and_say_so() -> None:
+    """R12 (owner E5): a Forms 3/4/5 role last seen within ten years of as_of is current with assumed_open; one
+    last seen earlier is not; a role whose window covers as_of is current without the inference."""
+    from spicyentities.guards import OPEN_ENDED_ROLES
+
+    assert OPEN_ENDED_ROLES == {"sec:forms345": 10}
+    assert "asserted_by IN ('sec:forms345')" in _projection_sql("2026-11-22")
+    assert "INTERVAL '10 years'" in _projection_sql("2026-11-22")
+    con = duckdb.connect()
+    con.execute("""CREATE TABLE entity_identifiers AS SELECT * FROM (VALUES
+        ('person', 'sec_person', '0000000001', 'person:aaaaaaaaaaaaaaaa', NULL, NULL::DATE, NULL::DATE),
+        ('person', 'sec_person', '0000000002', 'person:cccccccccccccccc', NULL, NULL::DATE, NULL::DATE),
+        ('person', 'sec_person', '0000000003', 'person:dddddddddddddddd', NULL, NULL::DATE, NULL::DATE),
+        ('organization', 'sec', '0000000009', NULL, 'org:bbbbbbbbbbbbbbbb', NULL::DATE, NULL::DATE))
+        AS t(entity_kind, source_system, source_identifier, person_id, org_id, valid_from, valid_through)""")
+    con.execute("CREATE TABLE entity_redirects (superseded_id VARCHAR, current_id VARCHAR)")
+    con.execute("""CREATE TABLE entity_judgements (entity_kind VARCHAR, left_source_system VARCHAR,
+        left_source_identifier VARCHAR, right_source_system VARCHAR, right_source_identifier VARCHAR,
+        judgement VARCHAR, retracted_at TIMESTAMP)""")
+    rows = [("0000000001", "2025-10-01", "2026-03-31", "2026-04-02"),   # last seen this year: assumed open
+            ("0000000002", "2010-01-01", "2016-06-30", "2016-07-01"),   # last seen > 10 years back: not current
+            ("0000000003", "2026-01-01", "2026-12-31", "2026-02-01")]   # stated window covers as_of
+    values = ", ".join(f"('sec_person:{c}|director_of|sec:0000000009', 'director_of', 'person', 'sec_person', '{c}', "
+                       f"'organization', 'sec', '0000000009', DATE '{vf}', DATE '{vt}', NULL, 'sec:forms345', "
+                       f"'internal_evidence_only', DATE '{seen}')" for c, vf, vt, seen in rows)
+    con.execute(f"""CREATE TABLE entity_relationships AS SELECT * FROM (VALUES {values})
+        AS t(relationship_key, relationship_type, subject_kind, subject_system, subject_identifier, object_kind,
+             object_system, object_identifier, valid_from, valid_through, role_detail, asserted_by, audience,
+             last_observed_on)""")
+    con.execute("CREATE TABLE people AS SELECT 'x' AS person_id, 'internal_evidence_only' AS audience")
+    con.execute("CREATE TABLE organizations AS SELECT 'y' AS org_id, 'publishable' AS audience")
+    got = {r[0]: (r[1], r[2]) for r in con.execute(
+        f"SELECT subject_identifier, is_current, assumed_open FROM ({_projection_sql('2026-11-22')})").fetchall()}
+    assert got == {"0000000001": (True, True), "0000000002": (False, False), "0000000003": (True, False)}

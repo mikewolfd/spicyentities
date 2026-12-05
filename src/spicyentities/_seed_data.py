@@ -281,12 +281,12 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("parent_agency_id", "string", "Parent agency_id slug in the federal hierarchy.", pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$"),
                 _col("treasury_cgac", "string", "Three-digit Treasury Common Governmentwide Accounting Classification code. Null since seed-v14: CGAC is a department-level attribute, never stored bare or as a merge key; source/agency-fiscal-codes carries it as a namespaced URN.", pattern=r"^\d{3}$"),
                 _col("sam_fhorg_id", "string", "SAM.gov Federal Hierarchy fhorgid, when the registry view bridges exactly one Federal Hierarchy record to the agency.", pattern=r"^[1-9]\d{5,9}$"),
-                _col("fpds_agency_code", "string", "FPDS / SAM 4-character awarding agency/office code, when the agency's bridged Federal Hierarchy record carries exactly one.", pattern=r"^[0-9A-Z]{2,6}$"),
+                _col("fpds_agency_code", "string", "FPDS / SAM 4-character awarding agency/office code, when the agency's bridged Federal Hierarchy record carries exactly one. A typed single-family column: the native code its definition's grammar requires; source/agency-fiscal-codes keeps the namespaced URN.", pattern=r"^[0-9A-Z]{2,6}$"),
                 _col("agency_code", "string", "Regulations.gov agency code the registry view records as reviewed for this agency, when it records one.", defn="regulations-gov-agency-code"),
                 _col("successor_agency_id", "string", "agency_id of the agency's rename successor (a one-to-one REF-072 event with no partial functions), dated by that event; merges, splits and transfers are lifecycle events.", pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$"),
                 _col("ecfr_slug", "string", "eCFR agency slug, when the registry view bridges exactly one eCFR agency to the agency (View 1.6 bridges 18)."),
                 _col("status", "string", "Operational status (ACTIVE or INACTIVE), when known. INACTIVE marks an agency that ended in a dated REF-072 rename, merge, split or transfer the seed applies."),
-                _col("start_date", "date", "Statutory establishment or reorganization start date. seed-v4 fills it only from a REF-072 succession event that results in this agency."),
+                _col("start_date", "date", "Statutory establishment or reorganization start date. Filled only from a REF-072 rename (successor_id) succession that results in this agency; receiving another agency's functions in a merge, split or transfer does not start an agency."),
                 _col("end_date", "date", "Termination or succession end date when inactive. seed-v4 fills it only from a REF-072 succession event."),
                 sha_col,
             ],
@@ -699,8 +699,9 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("entity_id", "string", "Entity the label names (person:… or org:…).", pk_pos=1),
                 _col("label_kind", "string", f"One of {', '.join(LABEL_KINDS)}.", pk_pos=2),
                 _col("label", "string", "The name as published.", pk_pos=3),
+                _col("tenure", "integer", "Ordinal of this interval among the entity's labels of one kind and name, by start (0 for the first or only): a name used in two separate tenures is two rows.", pk_pos=4),
                 _col("entity_kind", "string", "Entity kind of entity_id.", required=True),
-                _col("valid_from", "date", "First date the label applied, when known."),
+                _col("valid_from", "date", "First date the label applied, when known; with the kind and name it identifies one tenure of a name."),
                 _col("valid_through", "date", "Last date the label applied; null while current."),
             ],
         ),
@@ -765,7 +766,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("fec_candidate_id", "string", "FEC candidate ID; the smallest when several are current.", defn="fec-candidate-id"),
                 _col("npi", "string", "CMS 10-digit clinician NPI.", defn="npi"),
                 _col("identifier_count", "integer", "Count of current external identifiers held by this person.", required=True),
-                _col("affiliation_count", "integer", "Count of distinct standing relationships (linked/entity-relationships keys) joining this person to an organization endpoint, the person resolved through an identifier current at as_of.", required=True),
+                _col("affiliation_count", "integer", "Count of distinct standing relationships (linked/entity-relationships keys) joining this person to an organization endpoint, the person resolved through an identifier current at as_of. DIRECT IDENTIFIERS ONLY: the person side is never resolved through a mention judgement here; answers/projected-relationships is the resolved view (owner B6 spike: reading it within the build exceeded the 512 MB pool).", required=True),
             ],
         ),
         _table(
@@ -793,7 +794,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("state", "string", "Two-letter state or jurisdiction code."),
                 _col("country", "string", "Country code when known."),
                 _col("identifier_count", "integer", "Count of current external identifiers held by this organization.", required=True),
-                _col("affiliated_person_count", "integer", "Count of distinct people joined to this organization by a standing relationship, both ends resolved through identifiers current at as_of.", required=True),
+                _col("affiliated_person_count", "integer", "Count of distinct people joined to this organization by a standing relationship, both ends resolved through identifiers current at as_of. DIRECT IDENTIFIERS ONLY: an organization named by a mention (committee seats, connected organizations) is not counted; answers/projected-relationships resolves mentions (owner B6 spike: reading it within the build exceeded the 512 MB pool).", required=True),
             ],
         ),
         _table(
@@ -836,7 +837,8 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             _col("role_detail", "string", "Published title, rank or designation (the greatest across episodes)."),
             _col("valid_from", "date", "Earliest episode start.", required=True),
             _col("valid_through", "date", "Latest episode end; null when any episode is open."),
-            _col("is_current", "boolean", "Whether as_of falls inside some episode.", required=True),
+            _col("is_current", "boolean", "Whether as_of falls inside some episode, or (owner rule E5) a role whose source states no end was last seen within ten years of as_of.", required=True),
+            _col("assumed_open", "boolean", "Whether is_current rests only on the E5 inference: a standing role with no stated end, current for ten years past its last-seen filing (guards.OPEN_ENDED_ROLES).", required=True),
             _col("asserted_by", "string", "Every asserter, sorted and joined by '; '.", required=True),
             _col("episode_count", "integer", "Assertion episodes behind the key.", required=True),
             _col("conflict", "boolean", "Whether two asserters state different overall intervals.", required=True),
@@ -1373,13 +1375,10 @@ def _agency_rows(
     agencies: Sequence[Mapping[str, Any]], source_sha256: str
 ) -> list[dict[str, Any]]:
     slugs = {row["id"]: row["slug"] for row in agencies}
-    started: dict[int, str] = {}
-    for row in agencies:
-        if row["successor_id"] is not None:
-            started[row["successor_id"]] = row["succession_date"]
-        elif row["fate"] is not None:
-            for result in row["fate"]["results"]:
-                started.setdefault(result, row["fate"]["date"])
+    # A start date only where a rename creates the record (its successor_id succession). Receiving a merged,
+    # split or transferred agency's functions dates the transfer, not the recipient's start (R7): that stays a
+    # lifecycle event on the predecessor.
+    started = {row["successor_id"]: row["succession_date"] for row in agencies if row["successor_id"] is not None}
 
     def one(row: Mapping[str, Any], system: str) -> str | None:
         values = row["extras"].get(system, ())
@@ -1473,6 +1472,7 @@ def _agency_spec(row: Mapping[str, Any], by_fr: Mapping[int, Mapping[str, Any]],
         ended = date.fromisoformat(member["succession_date"]) if member["succession_date"] else None
         began = date.fromisoformat(member["_renamed_on"]) if member.get("_renamed_on") else None
         spec["identifiers"].append(("federal_agencies", member["slug"], member is row, began, ended))
+        spec["identifiers"].append(("federal_register_agency", str(member["id"]), False, began, ended))
         if member["regulations_gov_code"]:
             spec["identifiers"].append(("regulations_gov_agency", member["regulations_gov_code"], False, began, ended))
         for system in AGENCY_EXTRA_SYSTEMS:
@@ -1708,9 +1708,13 @@ def _seed_rows_by_dataset(
                 "org_id": entity_id if kind == "organization" else None,
                 "is_primary": primary, "valid_from": valid_from, "valid_through": valid_through,
             })
-        for label_kind, label, valid_from, valid_through in spec["labels"]:
-            labels.append({"entity_id": entity_id, "label_kind": label_kind, "label": label, "entity_kind": kind,
-                           "valid_from": valid_from, "valid_through": valid_through})
+        # tenure numbers the separate intervals of one (kind, name) on an entity by start (R2: A -> B -> A).
+        tenure: dict[tuple[str, str], int] = {}
+        for label_kind, label, valid_from, valid_through in sorted(
+                spec["labels"], key=lambda lab: (lab[0], lab[1], lab[2] is not None, lab[2] or date.min)):
+            ordinal = tenure[(label_kind, label)] = tenure.get((label_kind, label), -1) + 1
+            labels.append({"entity_id": entity_id, "label_kind": label_kind, "label": label, "tenure": ordinal,
+                           "entity_kind": kind, "valid_from": valid_from, "valid_through": valid_through})
         if (redirect := spec.get("redirect")) is not None:
             target, reason, since = redirect
             redirects.append({"superseded_id": entity_id, "entity_kind": kind, "current_id": ids[target],
@@ -1751,7 +1755,7 @@ def _seed_rows_by_dataset(
         "entity_id": pa.array([by_anchor[a] for a in zip(reg.labels["anchor_system"].to_pylist(),
                                                           reg.labels["anchor_identifier"].to_pylist(), strict=True)],
                               pa.string()),
-        "label_kind": reg.labels["label_kind"], "label": reg.labels["label"],
+        "label_kind": reg.labels["label_kind"], "label": reg.labels["label"], "tenure": pa.array([0] * m, pa.int64()),
         "entity_kind": pa.array(["organization"] * m), "valid_from": pa.nulls(m, pa.date32()),
         "valid_through": pa.nulls(m, pa.date32())})
     bulk_sources = frozenset(reg.sources)
@@ -1802,7 +1806,8 @@ def _seed_rows_by_dataset(
         "linked/entity-identifiers": BulkRows(identifiers, bulk_ids, bulk_sources),
         "linked/entity-judgements": _seed_judgements() + [
             _judgement(j["kind"], j["left"], j["right"], j["judgement"], j["grade"], created_at=j["created_at"],
-                       actor=j["actor"], method=j["method"], rationale=j["rationale"], audience=j["audience"])
+                       retracted_at=j.get("retracted_at"), actor=j["actor"], method=j["method"],
+                       rationale=j["rationale"], audience=j["audience"])
             for j in (*gov["judgements"], *landing.judgements, *committee_judgements)
         ],
         "linked/entity-redirects": redirects,

@@ -38,7 +38,6 @@ from spicyentities.names import NAME_RULE, normalize_name, normalized_sql
 from spicyentities.guards import (
     CONTRIBUTION_TABLE_PATTERNS,
     DISCLOSURE_TABLE_PATTERNS,
-    RELATIONSHIP_ASSERTERS,
     SYSTEM_KINDS,
     system_pattern,
 )
@@ -410,7 +409,7 @@ def _review_sql(sha: Mapping[str, str], chosen: Sequence[str]) -> list[str]:
         }
         union = " UNION ALL ".join(claims[a] for a in sorted(principal))
         out.append(f"""
-WITH c AS (SELECT DISTINCT * FROM ({union})),
+WITH c AS (SELECT DISTINCT * FROM ({union}) AS u(asserted_by, cand, cycle, cmte, locator)),
 d AS (SELECT cand, cycle FROM c GROUP BY cand, cycle HAVING COUNT(DISTINCT cmte) > 1)
 SELECT 'relationship-source-conflict',
   'Sources name different principal campaign committees for one candidate and cycle; every claim is listed with its locator.',
@@ -447,8 +446,10 @@ WHERE terminated IS NOT NULL AND (terminated < first_start OR last_start > termi
     if names:
         out.append(f"""
 SELECT 'mention-unnormalizable', 'A nonblank publisher name normalizes to nothing under ' || {_sql_str(NAME_RULE)} || '; no mention was minted.',
-  'organization', MIN(sys), MIN(id), NULL, NULL, 'unsure', MIN(locator), family || ': ' || name || ' (' || COUNT(*) || ' rows)'
-FROM ({' UNION ALL '.join(names)})
+  'organization', MIN(held).sys, MIN(held).id, NULL, NULL, 'unsure', MIN(held).locator,
+  family || ': ' || name || ' (' || COUNT(*) || ' rows)'
+FROM (SELECT *, struct_pack(locator := locator, sys := sys, id := id) AS held
+      FROM ({' UNION ALL '.join(names)}) AS n(family, sys, id, name, locator))
 WHERE NULLIF(TRIM(name), '') IS NOT NULL AND {normalized_sql('name')} = ''
 GROUP BY family, name""")
     return out
@@ -468,20 +469,29 @@ _FEC_READS = {  # FEC table -> (party columns, id columns) layer 2 filters on
 }
 
 
-def verify_receipts(raw: Path, receipts: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Path], dict[str, str]]:
+def verify_receipts(raw: Path, receipts: Sequence[Mapping[str, Any]], *, expected_index_sha256: str
+                    ) -> tuple[dict[str, Path], dict[str, str]]:
     """Each table's exact verified file and digest: the receipt's own path (inside `raw`), its bytes equal to the
-    receipt digest AND to the pinned publication index's entry for that family, generation and file.
+    receipt digest AND to the publication index's entry for that family, generation and file.
 
-    One receipt per table; a path outside `raw`, a second receipt for a table, an index the receipts do not
-    pin, or a digest the index does not publish refuses."""
+    The index is the one the repository pins (`expected_index_sha256`, from bundles/phase2.pin.json's
+    rl-publication-index), supplied independently of the receipts, so a stale receipt/index pair that agrees
+    with itself still refuses (R3). One receipt per table; a table or index path outside `raw`, a second
+    receipt for a table, an index other than the pinned one, or a digest the index does not publish refuses."""
     root = raw.resolve()
     index_names = {row.get("index") for row in receipts}
     index_digests = {row.get("index_sha256") for row in receipts}
     if len(index_names) != 1 or len(index_digests) != 1 or None in index_names | index_digests:
         raise ValueError("The receipts must name one pinned publication index and its digest")
-    index_bytes = (root / index_names.pop()).read_bytes()
-    if sha256(index_bytes).hexdigest() != index_digests.pop():
-        raise ValueError("The publication index differs from the digest the receipts pin")
+    if index_digests != {expected_index_sha256}:
+        raise ValueError(f"The receipts name publication index {index_digests.pop()}, not the repository's pinned "
+                         f"{expected_index_sha256}")
+    index_path = (root / index_names.pop()).resolve()
+    if not index_path.is_relative_to(root):
+        raise ValueError("The publication index path leaves the raw folder")
+    index_bytes = index_path.read_bytes()
+    if sha256(index_bytes).hexdigest() != expected_index_sha256:
+        raise ValueError("The publication index differs from the repository's pinned digest")
     families = json.loads(index_bytes)["families"]
     paths: dict[str, Path] = {}
     sha: dict[str, str] = {}
@@ -504,6 +514,11 @@ def verify_receipts(raw: Path, receipts: Sequence[Mapping[str, Any]]) -> tuple[d
     return paths, sha
 
 
+def _extraction_sql(sha: Mapping[str, str]) -> dict[str, str]:
+    """Each extraction asserter's SELECT, keyed by asserter."""
+    return {**_fec_sql(sha), **_lda_sql(sha), **_committee_sql(sha)}
+
+
 def _bind(sql: str, views: Mapping[str, str]) -> str:
     """Point each `{table}` placeholder at its verified (and for FEC, individual-free) view."""
     for table, view in views.items():
@@ -513,13 +528,23 @@ def _bind(sql: str, views: Mapping[str, str]) -> str:
     return sql
 
 
-def extract(raw: Path, out: Path, *, asserters: Sequence[str] | None = None) -> dict[str, Any]:
-    """Build the relationship bundle files from the digest-verified spicy-regs parquet in `raw`."""
+def pinned_publication_index_sha256() -> str:
+    """The publication index digest the repository pins (bundles/phase2.pin.json rl-publication-index)."""
+    from spicyentities.bundles import load_pins
+
+    return load_pins()["rl-publication-index"].sha256
+
+
+def extract(raw: Path, out: Path, *, asserters: Sequence[str] | None = None,
+            expected_index_sha256: str | None = None) -> dict[str, Any]:
+    """Build the relationship bundle files from the digest-verified spicy-regs parquet in `raw`, bound to the
+    repository's pinned publication index unless `expected_index_sha256` names another (tests plant one)."""
     import duckdb
 
     receipts = [json.loads(line) for line in (raw / "receipts.jsonl").read_text().splitlines() if line.strip()]
     check_receipts(receipts)
-    paths, sha = verify_receipts(raw, receipts)
+    paths, sha = verify_receipts(raw, receipts,
+                                 expected_index_sha256=expected_index_sha256 or pinned_publication_index_sha256())
     con = duckdb.connect()
     con.execute("SET preserve_insertion_order = false")
     views: dict[str, str] = {}
@@ -530,7 +555,10 @@ def extract(raw: Path, out: Path, *, asserters: Sequence[str] | None = None) -> 
         views[table] = individual_free(con, table, *_FEC_READS[table]) if table in _FEC_READS else table
     # Every asserter's SQL is written; only the chosen ones run, and _bind refuses one whose table is absent.
     texts = defaultdict(str, sha)
-    sql = {**_fec_sql(texts), **_lda_sql(texts), **_committee_sql(texts)}
+    sql = _extraction_sql(texts)
+    unknown = sorted(set(asserters or ()) - set(sql))
+    if unknown:
+        raise ValueError(f"No extraction SQL for asserters {unknown}")
     chosen = asserters or tuple(sql)
     union = " UNION ALL ".join(f"SELECT * FROM ({_bind(sql[a], views)})" for a in chosen)
     con.execute(f"CREATE TEMP TABLE e AS SELECT * FROM ({union}) AS u({', '.join(EDGE_COLUMNS)})")
@@ -561,17 +589,12 @@ FROM (
     dupes = con.execute("SELECT COUNT(*) - COUNT(DISTINCT relationship_id) FROM edges").fetchone()[0]
     if dupes:
         raise ValueError(f"{dupes} duplicate relationship episodes")
-    out.mkdir(parents=True, exist_ok=True)
-    edges_path, mentions_path = out / "relationship_edges.parquet", out / "relationship_mentions.parquet"
-    con.execute(f"""COPY (SELECT * EXCLUDE (mention_text) FROM edges ORDER BY relationship_id)
-        TO {_sql_str(str(edges_path))} (FORMAT parquet, COMPRESSION zstd)""")
-    con.execute(f"""COPY (
-  SELECT 'org_mention' AS mention_system, object_identifier AS mention_identifier,
-    split_part(object_identifier, ':', 1) AS mention_family, MIN(mention_text) AS mention_text,
-    {normalized_sql('MIN(mention_text)')} AS normalized_text, {_sql_str(NAME_RULE)} AS rule_version,
-    COUNT(*) AS edge_count, MIN(evidence_locator) AS locator
-  FROM edges WHERE object_system = 'org_mention' GROUP BY object_identifier ORDER BY mention_identifier
-) TO {_sql_str(str(mentions_path))} (FORMAT parquet, COMPRESSION zstd)""")
+    # Every query runs before any output is replaced: a failing review query leaves the previous outputs (R9).
+    reviews = _review_sql(texts, chosen)
+    review_union = " UNION ALL ".join(f"SELECT * FROM ({_bind(q, views)})" for q in reviews) or (
+        "SELECT " + ", ".join(f"NULL::VARCHAR AS {c}" for c in REVIEW_COLUMNS) + " WHERE FALSE")
+    con.execute(f"""CREATE TEMP TABLE review AS SELECT *, {_sql_str(METHOD_VERSION)} AS method_version
+        FROM ({review_union}) AS r({', '.join(REVIEW_COLUMNS)})""")
     counts = dict(con.execute("SELECT relationship_type, COUNT(*) FROM edges GROUP BY 1 ORDER BY 1").fetchall())
     summary = {
         "method_version": METHOD_VERSION, "mention_rule": NAME_RULE,
@@ -581,17 +604,25 @@ FROM (
         "distinct_keys": con.execute("SELECT COUNT(DISTINCT relationship_key) FROM edges").fetchone()[0],
         "mentions": dict(con.execute("SELECT split_part(object_identifier, ':', 1), COUNT(DISTINCT object_identifier) "
                                      "FROM edges WHERE object_system = 'org_mention' GROUP BY 1 ORDER BY 1").fetchall()),
+        "review_by_category": dict(con.execute("SELECT category, COUNT(*) FROM review GROUP BY 1 ORDER BY 1").fetchall()),
     }
-    reviews = _review_sql(texts, chosen)
-    review_path = out / "relationship_review.parquet"
-    review_union = " UNION ALL ".join(f"SELECT * FROM ({_bind(q, views)})" for q in reviews) or (
-        "SELECT " + ", ".join(f"NULL::VARCHAR AS {c}" for c in REVIEW_COLUMNS) + " WHERE FALSE")
-    con.execute(f"""CREATE TEMP TABLE review AS SELECT *, {_sql_str(METHOD_VERSION)} AS method_version
-        FROM ({review_union}) AS r({', '.join(REVIEW_COLUMNS)})""")
-    con.execute(f"""COPY (SELECT * FROM review ORDER BY ALL)
-        TO {_sql_str(str(review_path))} (FORMAT parquet, COMPRESSION zstd)""")
-    summary["review_by_category"] = dict(con.execute("SELECT category, COUNT(*) FROM review GROUP BY 1 ORDER BY 1").fetchall())
     summary["held_lobbies_for_pairs"] = summary["review_by_category"].get("lda-termination-before-first-period", 0)
+    out.mkdir(parents=True, exist_ok=True)
+    staged = {name: out / f".{name}.partial" for name in (
+        "relationship_edges.parquet", "relationship_mentions.parquet", "relationship_review.parquet")}
+    con.execute(f"""COPY (SELECT * EXCLUDE (mention_text) FROM edges ORDER BY relationship_id)
+        TO {_sql_str(str(staged['relationship_edges.parquet']))} (FORMAT parquet, COMPRESSION zstd)""")
+    con.execute(f"""COPY (
+  SELECT 'org_mention' AS mention_system, object_identifier AS mention_identifier,
+    split_part(object_identifier, ':', 1) AS mention_family, MIN(mention_text) AS mention_text,
+    {normalized_sql('MIN(mention_text)')} AS normalized_text, {_sql_str(NAME_RULE)} AS rule_version,
+    COUNT(*) AS edge_count, MIN(evidence_locator) AS locator
+  FROM edges WHERE object_system = 'org_mention' GROUP BY object_identifier ORDER BY mention_identifier
+) TO {_sql_str(str(staged['relationship_mentions.parquet']))} (FORMAT parquet, COMPRESSION zstd)""")
+    con.execute(f"""COPY (SELECT * FROM review ORDER BY ALL)
+        TO {_sql_str(str(staged['relationship_review.parquet']))} (FORMAT parquet, COMPRESSION zstd)""")
+    for name, path in staged.items():
+        path.replace(out / name)
     (out / "SUMMARY.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     return summary
 
@@ -854,13 +885,17 @@ FROM (
         held=held, sources=frozenset({edges_sha, pins[RL4_ISSUERS].sha256}), counts=counts)
 
 
+EXTRACTION_ASSERTERS = tuple(sorted(_extraction_sql(defaultdict(str))))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     ex = sub.add_parser("extract", help="Build the relationship bundle files from verified spicy-regs parquet")
     ex.add_argument("--raw", type=Path, required=True)
     ex.add_argument("--out", type=Path, required=True)
-    ex.add_argument("--asserter", action="append", choices=sorted(a for a, t in RELATIONSHIP_ASSERTERS.items() if t))
+    # Only asserters this extraction has SQL for (sec:forms345 lands from its own ACQ-RL4 bundle, R9).
+    ex.add_argument("--asserter", action="append", choices=EXTRACTION_ASSERTERS)
     args = parser.parse_args(argv)
     print(json.dumps(extract(args.raw, args.out, asserters=args.asserter), indent=2, sort_keys=True))
     return 0

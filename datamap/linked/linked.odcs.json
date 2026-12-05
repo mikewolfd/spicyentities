@@ -344,7 +344,7 @@
           "name": "source_system",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Identifier system, one of bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies, bioguide_previous, ballotpedia, bonica_rid, cspan, google_entity_id, govtrack, house_history, icpsr, lis, maplight, opensecrets, pictorial, thomas, votesmart, wikidata, wikipedia, fdic_cert, ipeds_system, ipeds_unitid, ipeds_unitid_previous, lei, opeid, ror, sec_series, wikidata_org, lda_lobbyist, federal_hierarchy_org, fpds_agency, ecfr_agency, opm_subelement, lcnaf, house_committee, thomas_committee, courtlistener_court, pacer_pcl_court, fjc_court_label, sec_person.",
+          "description": "Identifier system, one of bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies, federal_register_agency, bioguide_previous, ballotpedia, bonica_rid, cspan, google_entity_id, govtrack, house_history, icpsr, lis, maplight, opensecrets, pictorial, thomas, votesmart, wikidata, wikipedia, fdic_cert, ipeds_system, ipeds_unitid, ipeds_unitid_previous, lei, opeid, ror, sec_series, wikidata_org, lda_lobbyist, federal_hierarchy_org, fpds_agency, ecfr_agency, opm_subelement, lcnaf, house_committee, thomas_committee, courtlistener_court, pacer_pcl_court, fjc_court_label, sec_person.",
           "required": true,
           "primaryKey": true,
           "primaryKeyPosition": 2
@@ -742,6 +742,15 @@
           "primaryKeyPosition": 3
         },
         {
+          "name": "tenure",
+          "logicalType": "integer",
+          "physicalType": "BIGINT",
+          "description": "Ordinal of this interval among the entity's labels of one kind and name, by start (0 for the first or only): a name used in two separate tenures is two rows.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 4
+        },
+        {
           "name": "entity_kind",
           "logicalType": "string",
           "physicalType": "VARCHAR",
@@ -752,7 +761,7 @@
           "name": "valid_from",
           "logicalType": "date",
           "physicalType": "DATE",
-          "description": "First date the label applied, when known."
+          "description": "First date the label applied, when known; with the kind and name it identifies one tenure of a name."
         },
         {
           "name": "valid_through",

@@ -84,8 +84,19 @@ CATALOG_VERSION = "0.1.0"
 # RL0 blind-review fix round (ss-wjng): the relationship bundle re-extracted from reads bound to the
 # verified files (rl-extract@2), stated LDA terminations kept and their anomalies queued, cross-key
 # principal-committee conflicts queued, name-normalize@2 for mention keys, committee title and rank
-# kept apart, and three new guards (audience-rule, identifier grammar, relationship_id digest).
-SEED_VERSION = "seed-v18"
+# kept apart, and three new guards (audience-rule, identifier grammar, relationship_id digest);
+# seed-v19 is LAND-2 fix round 2: every agency carries its numeric FR id (federal_register_agency;
+# IDs stay slug-anchored), committee labels keep each tenure (entity_labels.tenure joins the key),
+# agency start dates come only from renames, insider people without affirmative evidence are
+# reviewed, mention resolutions count once per entity in the projection, and SEC roles with no
+# stated end stay current ten years past their last filing (assumed_open, owner E5).
+SEED_VERSION = "seed-v19"
+# Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
+DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
+    "linked/entity-labels": ("gb-committee-labels", "gb-court-fjc-labels"),
+    "linked/entity-judgements": ("gb-committee-era",),
+    "linked/entity-relationships": ("rl4-filing-edges", "rl4-receipts", "rl-receipts", "rl-publication-index"),
+}
 # The View 1.6 members retained as originals beside the organizations and events.
 AGENCY_VIEW_SOURCES = {"federal_agency_bridges": BRIDGES_MEMBER, "federal_agency_fiscal_codes": FISCAL_CODES_MEMBER,
                        "federal_agency_lcnaf_links": LCNAF_MEMBER}
@@ -894,7 +905,7 @@ def _materialize_seed(
     observed = {"sam": (sam_captured_at, sam.captured_at, "Pinned SAM public response.")}
     for name, pinned in sorted(load_pins().items()):
         suffix = Path(pinned.path).suffix
-        media = {".parquet": "application/vnd.apache.parquet", ".jsonl": "application/jsonl"}.get(
+        media = {".parquet": "application/vnd.apache.parquet", ".jsonl": "application/jsonl", ".md": "text/markdown"}.get(
             suffix, "application/json")
         sources[name] = (bundle_bytes(name), "retained_phase2_bundle", pinned.source_url, (media, suffix))
         observed[name] = (datetime.fromisoformat(pinned.fetched_at.replace("Z", "+00:00")).astimezone(UTC),
@@ -1204,6 +1215,11 @@ def _materialize_seed(
         alias_sources["linked/entity-lifecycle-events"].add(source_by_system["federal_agency_events"])
     for row in rows_by_alias["linked/entity-matches"]:
         alias_sources["linked/entity-matches"].add(source_by_system[row["source_system"]])
+    # Inputs that decide a row without carrying an identifier (R8): committee tenure names and FJC court names
+    # (labels), GOV-B's era corroboration (committee-mention grades), and the filing evidence and receipts behind
+    # the RL4 standing-role file (a sec-dera locator's digest names the derived file, not the publisher records).
+    for alias, systems in DECIDING_INPUTS.items():
+        alias_sources[alias] |= {source_by_system[system] for system in systems if system in source_by_system}
     for alias, recipe in recipes.items():
         alias_sources[alias] = set().union(*(alias_sources[path] for path in recipe.inputs.values()))
 

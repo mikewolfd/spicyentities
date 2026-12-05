@@ -57,6 +57,9 @@ SYSTEM_DEFINITIONS: Mapping[str, str | None] = {
     "lda_client": "lda-client-id",
     "regulations_gov_agency": "regulations-gov-agency-code",
     "federal_agencies": None,
+    # The Federal Register API's numeric agency id (View 1.6 keys agencies by it). Agency entities stay
+    # anchored on the slug their IDs were issued for; the numeric id is a value on the same entity (R1).
+    "federal_register_agency": None,
     # Phase 2 people (ADJUDICATION sheet A; RefSpec 10b0cf84).
     "bioguide_previous": "bioguide-previous-id",
     "ballotpedia": "ballotpedia-title",
@@ -107,6 +110,7 @@ SYSTEM_DEFINITIONS: Mapping[str, str | None] = {
 # the relationship extraction and guard:relationship-endpoint-registered read them with the definitions'.
 LOCAL_GRAMMARS: Mapping[str, str] = {
     "lda_lobbyist": r"^[0-9]{1,10}$",
+    "federal_register_agency": r"^[1-9][0-9]{0,4}$",
     "ecfr_agency": r"^[a-z0-9]+(-[a-z0-9]+)*$",
     "opm_subelement": r"^[A-Z0-9]{2,4}$",
     "fjc_court_label": r"^[0-9a-f]{64}$",
@@ -202,6 +206,13 @@ def anchor_recovery_systems() -> tuple[str, ...]:
     Only schemes whose values name one entity each: the once_per_entity schemes,
     plus the Federal Register agency slug (one agency per slug; it has no RefSpec
     definition). Never EIN or any `multiple` scheme, whose values can be shared.
+
+    Anchor policy (R1): agency IDs were issued for the FR slug and stay anchored
+    there; the numeric FR id is an identifier on the same entity, not an anchor.
+    The ledger recovers only through issued anchors, so a corrected slug keeps its
+    ID only when the agency still holds the earlier slug (as a rename does). Moving
+    agency anchors to the numeric id would need the ledger to recover through
+    non-anchor identifiers: an owner decision, not made here.
     """
     return (*once_per_entity_systems(), "federal_agencies")
 
@@ -272,7 +283,8 @@ LINKED_PRIMARY_KEYS: Mapping[str, tuple[str, ...]] = {
     "entity_identifiers": ("entity_kind", "source_system", "source_identifier"),
     "entity_judgements": ("judgement_id",),
     "entity_redirects": ("superseded_id",),
-    "entity_labels": ("entity_id", "label_kind", "label"),
+    # A name used in two tenures is two rows (R2), numbered by tenure.
+    "entity_labels": ("entity_id", "label_kind", "label", "tenure"),
     "entity_lifecycle_events": ("event_id",),
 }
 
@@ -566,6 +578,22 @@ WHERE l.n IS NULL OR l.n <> 1 OR l.label <> s.canonical_name
 """,
     ))
     rules.append(_rule(
+        "guard:label-tenures-disjoint",
+        "Two intervals of one name of one kind on one entity never overlap: separate tenures stay separate rows (A -> B -> A never shows A during B).",
+        """
+WITH rep AS (
+  SELECT l.* FROM entity_labels AS l
+  JOIN (SELECT entity_id, label_kind, label FROM entity_labels GROUP BY entity_id, label_kind, label
+        HAVING COUNT(*) > 1) AS r ON r.entity_id = l.entity_id AND r.label_kind = l.label_kind AND r.label = l.label
+)
+SELECT COUNT(*) AS violations FROM rep AS a
+JOIN rep AS b ON b.entity_id = a.entity_id AND b.label_kind = a.label_kind AND b.label = a.label
+  AND b.tenure > a.tenure
+WHERE COALESCE(a.valid_through, DATE '9999-12-31') >= COALESCE(b.valid_from, DATE '0001-01-01')
+  AND COALESCE(b.valid_through, DATE '9999-12-31') >= COALESCE(a.valid_from, DATE '0001-01-01')
+""",
+    ))
+    rules.append(_rule(
         "guard:one-primary-anchor",
         "Each active or inactive entity has exactly one primary identifier current at as_of, its external anchor.",
         "WITH " + _SPINE.strip() + f"""
@@ -779,6 +807,9 @@ RELATIONSHIP_ASSERTERS: Mapping[str, str | None] = {
     "sec:forms345": "insider_transactions_form345",
     "seed:constructed": None,  # the constructed fixtures; locator `seed:<dataset>#<key>`
 }
+# Owner rule E5 (R12): asserters whose standing roles carry no stated end, and the years past the last-seen filing
+# such a role counts as current (answers/projected-relationships.assumed_open). The projection SQL lists them literally.
+OPEN_ENDED_ROLES: Mapping[str, int] = {"sec:forms345": 10}
 # The publisher namespace an asserter's evidence locator names its table in (`<namespace>:<table>@sha256:...`);
 # every other asserter's evidence is a digest-verified spicy-regs table.
 LOCATOR_NAMESPACES: Mapping[str, str] = {"sec:forms345": "sec-dera"}

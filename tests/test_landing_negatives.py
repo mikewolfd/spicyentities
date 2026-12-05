@@ -19,8 +19,12 @@ from spicyentities.landing import (
 
 def test_the_19_wrong_person_dime_pairs_land_as_internal_negatives() -> None:
     landing = landed()
-    negatives = [j for j in landing.judgements if j["judgement"] == "negative"]
+    negatives = [j for j in landing.judgements if j["judgement"] == "negative" and j["actor"] != "owner:adjudication"]
     assert len(negatives) == 19
+    # Beside them, the owner's one Category A negative (R14: UAB Medicine's ROR vs the School of Medicine item).
+    owner, = (j for j in landing.judgements if j["judgement"] == "negative" and j["actor"] == "owner:adjudication")
+    assert (owner["left"], owner["right"], owner["audience"]) == (
+        ("ror", "https://ror.org/036554539"), ("wikidata_org", "Q7895038"), INTERNAL)
     assert {(j["actor"], j["method"], j["grade"], j["audience"]) for j in negatives} == {
         (NEGATIVE_ACTOR, P2_NEGATIVE_METHOD, GRADE_P2, INTERNAL)}
     assert re.fullmatch(METHOD_VERSION_PATTERN, P2_NEGATIVE_METHOD)

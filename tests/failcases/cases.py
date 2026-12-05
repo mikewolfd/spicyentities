@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 from spicyentities._seed_data import SEED_SPONSOR_MENTION, _edge, _judgement
+from spicyentities.guards import relationship_id, relationship_key
 from spicyentities.ledger import Ledger
 
 Rows = dict[str, list[dict[str, Any]]]
@@ -92,7 +93,7 @@ def renamed_agency(rows: Rows, ledger: Ledger) -> None:
         "state": None, "country": "US", "status": "active", "audience": "internal_evidence_only",
     })
     rows["linked/entity-labels"].append({
-        "entity_id": ROGUE_ORG, "label_kind": "canonical", "label": "Health Care Finance Administration",
+        "entity_id": ROGUE_ORG, "label_kind": "canonical", "label": "Health Care Finance Administration", "tenure": 0,
         "entity_kind": "organization", "valid_from": None, "valid_through": None,
     })
     slug = _row(rows, "linked/entity-identifiers", source_system="federal_agencies",
@@ -136,7 +137,7 @@ def two_hops(rows: Rows, ledger: Ledger) -> None:
         "birth_year": None, "primary_role": "candidate", "status": "duplicate", "audience": "internal_evidence_only",
     })
     rows["linked/entity-labels"].append({
-        "entity_id": ROGUE_PERSON, "label_kind": "canonical", "label": "Morgan E. Example",
+        "entity_id": ROGUE_PERSON, "label_kind": "canonical", "label": "Morgan E. Example", "tenure": 0,
         "entity_kind": "person", "valid_from": None, "valid_through": None,
     })
     rows["linked/entity-redirects"].append({
@@ -433,10 +434,21 @@ def cgac_identifier(rows: Rows, ledger: Ledger) -> None:
 
 @case("insider-edge-citing-a-spicy-regs-table", "guard:relationship-evidence")
 def insider_wrong_namespace(rows: Rows, ledger: Ledger) -> None:
-    # SEC Forms 3/4/5 roles cite the DERA data set (sec-dera namespace), never a spicy-regs table.
-    edge = _seed_edge(rows, "lobbies_for")
-    edge.update(asserted_by="sec:forms345",
-                evidence_locator="spicy-regs:insider_transactions_form345@sha256:" + "0" * 64 + "#{}")
+    # R11, isolated: a valid insider episode (key, id and signature canonical; sec-dera locator), then ONLY its
+    # locator's namespace changed to spicy-regs. The id hashes key, asserter and start, so it stays canonical.
+    key = relationship_key("sec_person", "0009999991", "director_of", "sec", "0009999992")
+    valid = {
+        "relationship_id": relationship_id(key, "sec:forms345", "2026-01-01"), "relationship_key": key,
+        "relationship_type": "director_of", "subject_kind": "person", "subject_system": "sec_person",
+        "subject_identifier": "0009999991", "object_kind": "organization", "object_system": "sec",
+        "object_identifier": "0009999992", "valid_from": date(2026, 1, 1), "valid_through": date(2026, 6, 30),
+        "validity_basis": "observed_span", "first_observed_on": date(2026, 1, 5), "last_observed_on": date(2026, 7, 2),
+        "observation_count": 2, "role_detail": None, "asserted_by": "sec:forms345", "method_version": "rl4-standing@1",
+        "evidence_locator": "sec-dera:insider_transactions_form345@sha256:" + "0" * 64 + '#{"owner_cik":"0009999991"}',
+        "assertion_basis": "publisher_stated", "audience": "internal_evidence_only", "source_sha256": "0" * 64,
+    }
+    rows["linked/entity-relationships"].append({
+        **valid, "evidence_locator": valid["evidence_locator"].replace("sec-dera:", "spicy-regs:", 1)})
 
 
 # --- Fix round (blind-review dispositions I4, I8) -----------------------------------------------------

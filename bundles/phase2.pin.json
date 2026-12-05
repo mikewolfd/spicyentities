@@ -444,6 +444,15 @@
       "fetchedAt": "2026-12-05T01:44:00Z"
     },
     {
+      "name": "est-a-reverify",
+      "bundle": "EST",
+      "path": "EST/A-REVERIFY.md",
+      "bytes": 21726,
+      "sha256": "6bec607308ad8551e3b9e644725962468b1871a9b058f284e36fcb27b0451895",
+      "sourceUrl": "https://www.fec.gov/data/candidate/S8OK00019/",
+      "fetchedAt": "2026-12-05T12:00:00Z"
+    },
+    {
       "name": "rl4-receipts",
       "bundle": "ACQ-RL4",
       "path": "ACQ-RL4/RECEIPTS.json",

@@ -94,7 +94,7 @@ def test_agency_fiscal_codes_are_namespaced_and_cgac_never_an_identifier() -> No
     assert {row["namespace"] for row in records["fiscal"] if row["kind"] == "attribute"} == {"cgac", "frec"}
     # Only FPDS codes of bridged Federal Hierarchy records become entity identifiers.
     assert {claim["source_system"] for claim in records["claims"]} == {
-        "federal_hierarchy_org", "ecfr_agency", "opm_subelement", "fpds_agency", "lcnaf"}
+        "federal_hierarchy_org", "ecfr_agency", "opm_subelement", "fpds_agency", "lcnaf", "federal_register_agency"}
     assert sum(claim["source_system"] == "lcnaf" for claim in records["claims"]) == 79
 
 
@@ -150,3 +150,33 @@ def test_seed_agencies_refuses_a_split_successor_outside_the_selection() -> None
 def test_seed_agencies_refuses_a_successor_outside_the_selection() -> None:
     with pytest.raises(ValueError, match="successor 45 outside the seed selection"):
         seed_agencies(load_agency_view(), (221, 559))
+
+
+def test_every_agency_carries_its_numeric_fr_id_on_its_issued_entity() -> None:
+    """R1: a consumer holding FR 12 joins through linked/entity-identifiers; IDs stay anchored on the slug."""
+    from spicyentities._seed_data import _entity_specs
+    from spicyentities.ledger import load_ledger
+
+    agencies = seed_agencies(load_agency_view())
+    specs = {spec["anchor"]: spec for spec in _entity_specs(agencies, "YLQMY5SGNE55", "3M COMPANY")
+             if spec["anchor"][0] == "federal_agencies"}
+    held = {(value, vt is None) for spec in specs.values()
+            for system, value, _, _, vt in spec["identifiers"] if system == "federal_register_agency"}
+    assert len(held) == 473 and {value for value, _ in held} == {str(row["id"]) for row in agencies}
+    usda, = (spec for spec in specs.values() if ("federal_register_agency", "12", False, None, None)
+             in spec["identifiers"])
+    assert usda["anchor"] == ("federal_agencies", "agriculture-department")
+    assert load_ledger().id_for("organization", *usda["anchor"])  # the issued ID, never re-issued
+
+
+def test_receiving_functions_does_not_start_an_agency() -> None:
+    """R7: only a rename (successor_id) starts an agency; State, DOT and FDIC keep no derived start. (USGS keeps
+    1996-10-01: the view gives NBS -> USGS as a whole-agency succession, which the seed models as a rename.)"""
+    from spicyentities._seed_data import _agency_rows
+
+    agencies = seed_agencies(load_agency_view())
+    rows = {row["fr_numeric_id"]: row for row in _agency_rows(agencies, "0" * 64)}
+    for recipient in (476, 492, 164):  # State (ACDA, USIA), DOT (ICC), FDIC (RTC)
+        assert rows[recipient]["start_date"] is None
+    renamed_into = {row["successor_id"] for row in agencies if row["successor_id"] is not None}
+    assert {fr for fr, row in rows.items() if row["start_date"] is not None} == renamed_into

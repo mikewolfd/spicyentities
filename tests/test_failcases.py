@@ -126,7 +126,7 @@ def test_rewriting_a_prior_release_judgement_is_refused(tmp_path, monkeypatch) -
     _mutate(monkeypatch, retract_and_append)
     retracted = build_seed_release(catalog, backend=DdkSeedCatalogBackend(), overwrite=True)
     rows = pq.read_table(retracted.data_dir / "tables/linked/entity-judgements.parquet").to_pylist()
-    rows = [row for row in rows if not row["actor"].startswith("reconciler:")]  # the constructed fixtures' judgements
+    rows = [row for row in rows if not row["actor"].startswith(("reconciler:", "owner:"))]  # the constructed fixtures' judgements
     assert len(rows) == 6 and sum(row["retracted_at"] is None for row in rows) == 4
 
 
@@ -338,7 +338,7 @@ def test_new_registrant_sharing_an_ein_gets_a_new_id(tmp_path, monkeypatch) -> N
             "parent_org_id": None, "state": "IL", "country": "US",
             "status": "active", "audience": "internal_evidence_only"})
         rows["linked/entity-labels"].append({
-            "entity_id": registrant, "label_kind": "canonical", "label": "EXAMPLE MEDICAL HOLDINGS",
+            "entity_id": registrant, "label_kind": "canonical", "label": "EXAMPLE MEDICAL HOLDINGS", "tenure": 0,
             "entity_kind": "organization", "valid_from": None, "valid_through": None})
         rows["linked/entity-identifiers"].append({
             "entity_kind": "organization", "source_system": "sec", "source_identifier": "9999999977",

@@ -279,7 +279,7 @@
           "name": "fpds_agency_code",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "FPDS / SAM 4-character awarding agency/office code, when the agency's bridged Federal Hierarchy record carries exactly one.",
+          "description": "FPDS / SAM 4-character awarding agency/office code, when the agency's bridged Federal Hierarchy record carries exactly one. A typed single-family column: the native code its definition's grammar requires; source/agency-fiscal-codes keeps the namespaced URN.",
           "logicalTypeOptions": {
             "pattern": "^[0-9A-Z]{2,6}$"
           }
@@ -321,7 +321,7 @@
           "name": "start_date",
           "logicalType": "date",
           "physicalType": "DATE",
-          "description": "Statutory establishment or reorganization start date. seed-v4 fills it only from a REF-072 succession event that results in this agency."
+          "description": "Statutory establishment or reorganization start date. Filled only from a REF-072 rename (successor_id) succession that results in this agency; receiving another agency's functions in a merge, split or transfer does not start an agency."
         },
         {
           "name": "end_date",
@@ -1025,7 +1025,7 @@
           "name": "source_system",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Canonical identifier system, one of bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies, bioguide_previous, ballotpedia, bonica_rid, cspan, google_entity_id, govtrack, house_history, icpsr, lis, maplight, opensecrets, pictorial, thomas, votesmart, wikidata, wikipedia, fdic_cert, ipeds_system, ipeds_unitid, ipeds_unitid_previous, lei, opeid, ror, sec_series, wikidata_org, lda_lobbyist, federal_hierarchy_org, fpds_agency, ecfr_agency, opm_subelement, lcnaf, house_committee, thomas_committee, courtlistener_court, pacer_pcl_court, fjc_court_label, sec_person.",
+          "description": "Canonical identifier system, one of bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies, federal_register_agency, bioguide_previous, ballotpedia, bonica_rid, cspan, google_entity_id, govtrack, house_history, icpsr, lis, maplight, opensecrets, pictorial, thomas, votesmart, wikidata, wikipedia, fdic_cert, ipeds_system, ipeds_unitid, ipeds_unitid_previous, lei, opeid, ror, sec_series, wikidata_org, lda_lobbyist, federal_hierarchy_org, fpds_agency, ecfr_agency, opm_subelement, lcnaf, house_committee, thomas_committee, courtlistener_court, pacer_pcl_court, fjc_court_label, sec_person.",
           "required": true
         },
         {

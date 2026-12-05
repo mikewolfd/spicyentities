@@ -72,10 +72,10 @@ def receipt_captures() -> list[dict[str, Any]]:
         if isinstance(doc, list):  # P2
             for r in doc:
                 add(pinned.bundle, r)
-        elif "files" in doc:  # P1: one git commit
+        elif "files" in doc:  # P1: one git commit; GOV-B and ACQ-RL4 date each file
             for r in doc["files"]:
-                add(pinned.bundle, r, upstream_version=doc["upstream_commit"],
-                    commit_date=doc["upstream_commit_date"])
+                add(pinned.bundle, r, upstream_version=doc.get("upstream_commit") or r.get("upstream_commit")
+                    or r.get("upstream_version"), commit_date=doc.get("upstream_commit_date"))
         else:  # P3
             for r in doc.get("captures", []) + doc.get("property_entitydata", []):
                 add(pinned.bundle, r)

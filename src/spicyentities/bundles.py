@@ -36,7 +36,10 @@ _P5_URL = "https://nces.ed.gov/ipeds/datacenter/data/"
 _P4_GLEIF_URL = "https://api.gleif.org/api/v1/lei-records"
 _P4_STACK_URL = "https://data.spicygov.ai/generations/"
 _RL_INDEX_URL = "https://data.spicygov.ai/publication.v2.json"
-_RL_OUT = "out-rl3"  # the relationship bundle of the latest landed package (each package keeps its own folder)
+_RL_OUT = "out-rl3"
+_GB_WIKIDATA_URL = "https://qlever.dev/api/wikidata"
+_GB_CONGRESS_URL = "https://data.spicygov.ai/generations/committee-rosters/"
+_GB_COURTS_URL = "https://raw.githubusercontent.com/freelawproject/courts-db/152dd09f55a920c8a176d2c092765521698a228a/"  # the relationship bundle of the latest landed package (each package keeps its own folder)
 BUNDLE_FILES: Mapping[str, tuple[str, str, str, str]] = {
     "p1-receipts": ("P1", "P1/RECEIPTS.json", _P1_URL, "2026-12-04T19:29:43Z"),
     "p1-people": ("P1", "P1/bundle/people.parquet", _P1_URL, "2026-12-04T19:29:43Z"),
@@ -79,6 +82,10 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str, str]] = {
     "rl-receipts": ("RL0", "RL0/raw/spicyregs-parquet-20261204/receipts.jsonl", _P4_STACK_URL, "2026-12-05T04:11:22Z"),
     "rl-edges": ("RL0", f"RL0/{_RL_OUT}/relationship_edges.parquet", _P4_STACK_URL, "2026-12-05T04:11:22Z"),
     "rl-mentions": ("RL0", f"RL0/{_RL_OUT}/relationship_mentions.parquet", _P4_STACK_URL, "2026-12-05T04:11:22Z"),
+    # Government bodies (GOV-B, plans/gov-bodies.md GB3/GB4): the agency LCNAF batch the view seals 79 of.
+    "gb-receipts": ("GOV-B", "GOV-B/RECEIPTS.json", _GB_WIKIDATA_URL, "2026-12-05T01:44:00Z"),
+    "gb-agency-lcnaf-batch1": ("GOV-B", "GOV-B/bundle/agency-lcnaf/agency_lcnaf_batch1_top100.parquet",
+                               _GB_WIKIDATA_URL, "2026-12-05T01:44:00Z"),
 }
 
 

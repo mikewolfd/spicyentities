@@ -143,6 +143,11 @@
       "version": "0.1.0"
     },
     {
+      "name": "agency-fiscal-codes",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
       "name": "relationship-mentions",
       "contractId": "urn:spicyentities:source",
       "version": "0.1.0"

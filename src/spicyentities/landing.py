@@ -30,12 +30,11 @@ from hashlib import sha256
 from typing import Any
 from urllib.parse import unquote
 
-from refspec.spicyentities.definitions import definition_path
 
 import pyarrow as pa
 
 from spicyentities.bundles import bundle_csv_rows, bundle_rows, bundle_table, load_pins
-from spicyentities.guards import SYSTEM_DEFINITIONS, definition_multiplicity
+from spicyentities.guards import SYSTEM_DEFINITIONS, definition_multiplicity, system_pattern
 
 # REF-035 tiers per source (ADJUDICATION B); a lower tier is the stronger claim.
 GRADE_P1 = "E4"  # congress-legislators: maintained community crosswalk
@@ -89,13 +88,8 @@ def _year_end(year: str | int | None) -> date | None:
 
 @cache
 def _pattern(system: str) -> re.Pattern[str] | None:
-    stem = SYSTEM_DEFINITIONS[system]
-    if stem is None:
-        return None
-    import json
-
-    options = json.loads(definition_path(stem).read_bytes()).get("logicalTypeOptions") or {}
-    return re.compile(options["pattern"]) if "pattern" in options else None
+    pattern = system_pattern(system)
+    return re.compile(pattern) if pattern else None
 
 
 @cache

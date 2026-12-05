@@ -71,6 +71,7 @@ EXPECTED_DATASETS = {
     "source/lda-clients-ref",
     "source/bundle-identifier-claims",
     "source/irs527-ein-attributes",
+    "source/agency-fiscal-codes",
     "source/relationship-mentions",
     # L2 extracted
     "extracted/normalized-entity-names",
@@ -242,7 +243,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert release.catalog_selector.resolve(strict=True) == cat_dir
     assert release.data_selector.resolve(strict=True) == data_dir
     assert release.report["decision"] == "passed"
-    assert len(release.bindings) == 32
+    assert len(release.bindings) == 33
     metadata = json.loads((data_dir / "metadata.json").read_bytes())
     assert metadata["illustrative"] is True
     assert metadata["runs"][0]["inputCoverage"]["status"] == "partial"
@@ -273,6 +274,8 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
             assert first_seen[row["sha256"]] == datetime.fromisoformat(SEED_OBSERVED_AT)
     assert provenance.pop("federal_agencies") == "retained_refspec_agency_registry_view"
     assert provenance.pop("federal_agency_events") == "retained_refspec_agency_registry_view"
+    for member in ("federal_agency_bridges", "federal_agency_fiscal_codes", "federal_agency_lcnaf_links"):
+        assert provenance.pop(member) == "retained_refspec_agency_registry_view"
     assert provenance.pop("sam") == "retained_sam_public_pin"
     assert {provenance.pop(name) for name in bundle_pins} == {"retained_phase2_bundle"}
     assert set(provenance.values()) == {"constructed_fixture"}
@@ -318,7 +321,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
         assert digest == version_pins[path.as_uri()]
         if binding in job["inputs"]:
             assert digest == pinned_inputs[str(path)]
-    assert len(cat["versions"]) == 32
+    assert len(cat["versions"]) == 33
     assert len(cat["releases"]) == 1
     assert cat["releases"][0]["id"] == release.release_id
     assert release.release_id.startswith(f"{SEED_RELEASE_ID}:")
@@ -327,7 +330,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert len(membership["membershipSha256"]) == 64
     assert release.release_id.endswith(membership["membershipSha256"][:12])
     assert cat["releases"][0]["membership"] == "partial"
-    assert len(cat["releases"][0]["members"]) == 32
+    assert len(cat["releases"][0]["members"]) == 33
     assert len(cat["selections"]) == 1
     assert cat["selections"][0]["purpose"] == "illustrative"
     assert cat["selections"][0]["release"] == release.release_id
@@ -440,6 +443,11 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     bulk = _registrants(_entity_specs(seed_agencies(load_agency_view()), "YLQMY5SGNE55", "3M COMPANY")).entities
     landed_anchors |= {("organization", *anchor) for anchor in zip(
         bulk["anchor_system"].to_pylist(), bulk["anchor_identifier"].to_pylist(), strict=True)}
+    # Of the 473 View 1.6 agencies, the subject is the illustrative seed's eight (the HCFA/CMS rename and two
+    # parent/child pairs); the rest are checked by their guards.
+    view_agencies = {row["slug"]: row["id"] for row in seed_agencies(load_agency_view())}
+    landed_anchors |= {("organization", "federal_agencies", slug) for slug, fr in view_agencies.items()
+                       if fr not in (19, 45, 49, 145, 159, 221, 268, 492, 559)}
     fixture_ids = sorted(entity_id for anchor, entity_id in ledger.by_anchor.items() if anchor not in landed_anchors)
 
     def fixtures_only(sql: str, key: str) -> str:
@@ -589,7 +597,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
             "crosswalk": release.bindings["answers/organization-crosswalk"],
         },
         sql="""
-WITH requested(short_name) AS (VALUES ('ACF'), ('ATF'), ('USDA'))
+WITH requested(short_name) AS (VALUES ('ACF'), ('ATF'), ('USDA'), ('ZZNONE'))
 SELECT r.short_name, a.fr_numeric_id, p.short_name AS parent_code, p.fr_numeric_id AS parent_id,
        x.org_id, a.source_sha256,
        CASE WHEN x.org_id IS NULL THEN 'unresolved' ELSE 'resolved' END AS status
@@ -614,7 +622,10 @@ ORDER BY r.short_name
          agency_sha, "resolved"),
         ("ATF", 19, "DOJ", 268, ledger.id_for("organization", "federal_agencies", "alcohol-tobacco-firearms-and-explosives-bureau"),
          agency_sha, "resolved"),
-        ("USDA", None, None, None, None, None, "unresolved"),
+        # Every View 1.6 agency lands since seed-v14 (USDA was outside the nine-agency seed before).
+        ("USDA", 12, None, None, ledger.id_for("organization", "federal_agencies", "agriculture-department"),
+         agency_sha, "resolved"),
+        ("ZZNONE", None, None, None, None, None, "unresolved"),
     ]
 
     # Inject a job failure against the actual release, after project and schema preflight.
@@ -948,8 +959,8 @@ def test_precompiled_preview_peer_artifact_is_valid() -> None:
     frozen = export_frozen_catalog_release(PREVIEW_PEER_DIR, expected_lock_sha256=PREVIEW_PEER_PIN, audience="local")
     assert frozen.lock_sha256 == PREVIEW_PEER_PIN
     assert frozen.catalog["id"] == CATALOG_URN
-    assert len(frozen.catalog["datasets"]) == 32
-    assert len(frozen.catalog["versions"]) == 32
+    assert len(frozen.catalog["datasets"]) == 33
+    assert len(frozen.catalog["versions"]) == 33
     assert len(frozen.catalog["releases"]) == 1
     assert len(frozen.catalog["selections"]) == 1
 

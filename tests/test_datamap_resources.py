@@ -48,13 +48,16 @@ def test_no_vocabulary_is_emitted_without_a_consumer() -> None:
     assert not (DATAMAP_ROOT / "vocab").exists()
 
 
-def test_agency_view_pin_loads_the_seed_agencies_with_codes_and_the_hcfa_rename() -> None:
+def test_agency_view_pin_loads_every_agency_with_codes_and_the_hcfa_rename() -> None:
     view = load_agency_view()
-    assert len(view.rows) == 472
-    assert len(view.events) == 15
-    # RefSpec tools/build_agency_registry_view.py VIEW_MANIFEST_SHA256 (REF-081).
-    assert view.manifest_sha256 == "sha256:af8fefebc786f04c33ac4b19229e64be74cbb35f8331297790013e4be700b823"
-    agencies = {row["short_name"]: row for row in seed_agencies(view)}
+    assert len(view.rows) == 473
+    assert len(view.events) == 33
+    # RefSpec tools/build_agency_registry_view.py VIEW_MANIFEST_SHA256 (REF-083, View 1.6).
+    assert view.manifest_sha256 == "sha256:82fc41f5fec7527d7c8a2e60909f69fd7030d049643623035c184268f300e40e"
+    every = seed_agencies(view)
+    assert len(every) == 473
+    by_id = {row["id"]: row for row in every}
+    agencies = {by_id[fr]["short_name"]: by_id[fr] for fr in (19, 45, 49, 145, 159, 221, 268, 492, 559)}
     assert sorted(agencies) == ["ACF", "ATF", "CMS", "DOJ", "DOT", "EPA", "FAA", "HCFA", "HHS"]
     assert {name: row["regulations_gov_code"] for name, row in agencies.items()} == {
         **{name: name for name in agencies}, "HCFA": None,
@@ -67,10 +70,50 @@ def test_agency_view_pin_loads_the_seed_agencies_with_codes_and_the_hcfa_rename(
     assert (agencies["ATF"]["id"], agencies["ATF"]["parent_id"]) == (19, agencies["DOJ"]["id"])
     assert (agencies["FAA"]["id"], agencies["FAA"]["parent_id"]) == (159, agencies["DOT"]["id"])
     assert agencies["EPA"]["parent_id"] is None
+    # Successions follow the events: 13 renames, the ICC split, MedPAC's merger, ACDA's transfer to State.
+    assert sum(row["successor_id"] is not None for row in every) == 13
+    assert (by_id[543]["fate"]["kind"], by_id[543]["fate"]["results"]) == ("split", [481, 492])
+    assert {by_id[fr]["fate"]["kind"] for fr in (407, 440)} == {"merged"}
+    assert (by_id[31]["fate"]["kind"], by_id[31]["fate"]["results"]) == ("transfer", [476])
+    # SO 3451's merger of BOEM and BSEE into MMA is held: both stay open (REF-083; G2 transition rule pending).
+    for fr in (575, 576):
+        assert by_id[fr]["fate"] is None and by_id[fr]["successor_id"] is None
+        assert by_id[fr]["held_event"]["results"] == [627]
+    # Batch 3 bridges: OA on FR 2, MMA on FR 627; an agency with two regulations.gov codes holds neither.
+    assert (by_id[2]["regulations_gov_code"], by_id[627]["regulations_gov_code"]) == ("OA", "MMA")
+    assert by_id[78]["regulations_gov_codes"] == ["CDFI", "CDFIF"] and by_id[78]["regulations_gov_code"] is None
+
+
+def test_agency_fiscal_codes_are_namespaced_and_cgac_never_an_identifier() -> None:
+    from spicyentities.agencies import agency_records
+
+    view = load_agency_view()
+    records = agency_records(view, seed_agencies(view))
+    assert len(records["fiscal"]) == 2161
+    assert all(row["value"].startswith(f"urn:ref:{row['namespace']}:") for row in records["fiscal"])
+    assert {row["namespace"] for row in records["fiscal"] if row["kind"] == "attribute"} == {"cgac", "frec"}
+    # Only FPDS codes of bridged Federal Hierarchy records become entity identifiers.
+    assert {claim["source_system"] for claim in records["claims"]} == {
+        "federal_hierarchy_org", "ecfr_agency", "opm_subelement", "fpds_agency", "lcnaf"}
+    assert sum(claim["source_system"] == "lcnaf" for claim in records["claims"]) == 79
+
+
+def test_agency_fiscal_codes_refuse_a_bare_code() -> None:
+    from dataclasses import replace
+
+    from spicyentities.agencies import FISCAL_CODES_MEMBER, agency_records
+
+    view = load_agency_view()
+    body, rows = view.members[FISCAL_CODES_MEMBER]
+    bare = ({**rows[0], "value": rows[0]["value"].rsplit(":", 1)[1]}, *rows[1:])
+    planted = replace(view, members={**view.members, FISCAL_CODES_MEMBER: (body, bare)})
+    with pytest.raises(ValueError, match="not a namespaced"):
+        agency_records(planted, seed_agencies(planted))
 
 
 @pytest.mark.parametrize("member", [
     "view-manifest.json", "tables/agency-registry-organizations.parquet", "tables/agency-registry-events.parquet",
+    "tables/agency-registry-fiscal-codes.parquet",
 ])
 def test_agency_view_refuses_changed_bytes(tmp_path: Path, member: str) -> None:
     copy = tmp_path / "view"
@@ -98,10 +141,10 @@ def test_seed_agencies_refuses_a_parent_outside_the_selection() -> None:
         seed_agencies(load_agency_view(), (19,))
 
 
-def test_seed_agencies_refuses_an_agency_with_several_successors() -> None:
-    # The ICC (543) was succeeded by the Surface Transportation Board (481) and DOT (492).
-    with pytest.raises(ValueError, match="543 has 2 current successors"):
-        seed_agencies(load_agency_view(), (481, 492, 543))
+def test_seed_agencies_refuses_a_split_successor_outside_the_selection() -> None:
+    # The ICC (543) was split between the Surface Transportation Board (481) and DOT (492).
+    with pytest.raises(ValueError, match="543 names successor 492 outside the seed selection"):
+        seed_agencies(load_agency_view(), (481, 543))
 
 
 def test_seed_agencies_refuses_a_successor_outside_the_selection() -> None:

@@ -39,6 +39,7 @@ from spicyentities.guards import (
     relationship_id,
     relationship_key,
 )
+from spicyentities.agencies import agency_records, load_agency_view
 from spicyentities.landing import _pattern, landed
 from spicyentities.landing_registrants import BULK_SYSTEMS, RegistrantLanding, landed_registrants
 from spicyentities.ledger import EntityClaim, Ledger
@@ -263,21 +264,21 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             "federal-agencies",
             role="source_record",
             origin="rule",
-            granularity="One federal department, independent agency, or sub-tier unit in the selected extract.",
-            description="Selected Federal Register agencies from RefSpec's Agency Registry View 1.5 with identifiers and parent links.",
+            granularity="One federal department, independent agency, or sub-tier unit on the Federal Register agency roster.",
+            description="All Federal Register agencies of RefSpec's Agency Registry View 1.6 with identifiers, bridged roster identifiers and parent links.",
             properties=[
                 _col("agency_id", "string", "Canonical Federal Register agency slug.", pk_pos=1, pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$"),
                 _col("fr_numeric_id", "integer", "Federal Register API numeric agency identifier.", required=True),
                 _col("canonical_name", "string", "Official published agency name.", required=True),
                 _col("short_name", "string", "Federal Register roster short name."),
                 _col("parent_agency_id", "string", "Parent agency_id slug in the federal hierarchy.", pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$"),
-                _col("treasury_cgac", "string", "Three-digit Treasury Common Governmentwide Accounting Classification code.", pattern=r"^\d{3}$"),
-                _col("sam_fhorg_id", "string", "SAM.gov Federal Hierarchy fhorgid.", pattern=r"^[1-9]\d{5,9}$"),
-                _col("fpds_agency_code", "string", "FPDS / SAM 4-character awarding agency/office code.", pattern=r"^[0-9A-Z]{2,6}$"),
+                _col("treasury_cgac", "string", "Three-digit Treasury Common Governmentwide Accounting Classification code. Null since seed-v14: CGAC is a department-level attribute, never stored bare or as a merge key; source/agency-fiscal-codes carries it as a namespaced URN.", pattern=r"^\d{3}$"),
+                _col("sam_fhorg_id", "string", "SAM.gov Federal Hierarchy fhorgid, when the registry view bridges exactly one Federal Hierarchy record to the agency.", pattern=r"^[1-9]\d{5,9}$"),
+                _col("fpds_agency_code", "string", "FPDS / SAM 4-character awarding agency/office code, when the agency's bridged Federal Hierarchy record carries exactly one.", pattern=r"^[0-9A-Z]{2,6}$"),
                 _col("agency_code", "string", "Regulations.gov agency code the registry view records as reviewed for this agency, when it records one.", defn="regulations-gov-agency-code"),
-                _col("successor_agency_id", "string", "agency_id of the single current successor the registry view records, dated by its REF-072 event.", pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$"),
-                _col("ecfr_slug", "string", "eCFR agency slug. seed-v3 emits null: the pinned Agency Registry View records no eCFR identity for these agencies. Values return when the registry view carries an eCFR identity."),
-                _col("status", "string", "Operational status (ACTIVE or INACTIVE), when known. seed-v4 sets INACTIVE only on an agency the registry view gives a dated successor."),
+                _col("successor_agency_id", "string", "agency_id of the agency's rename successor (a one-to-one REF-072 event with no partial functions), dated by that event; merges, splits and transfers are lifecycle events.", pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$"),
+                _col("ecfr_slug", "string", "eCFR agency slug, when the registry view bridges exactly one eCFR agency to the agency (View 1.6 bridges 18)."),
+                _col("status", "string", "Operational status (ACTIVE or INACTIVE), when known. INACTIVE marks an agency that ended in a dated REF-072 rename, merge, split or transfer the seed applies."),
                 _col("start_date", "date", "Statutory establishment or reorganization start date. seed-v4 fills it only from a REF-072 succession event that results in this agency."),
                 _col("end_date", "date", "Termination or succession end date when inactive. seed-v4 fills it only from a REF-072 succession event."),
                 sha_col,
@@ -462,6 +463,25 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("names", "string", "Every organization name filed under the EIN, joined by ' | '."),
                 _col("shared_ein_multiple_names", "boolean", "Whether several organization names share the EIN (the sponsor pattern).", required=True),
                 _col("locator", "string", "Record locator in the spicy-regs irs527_form8871 generation.", required=True),
+                sha_col,
+            ],
+        ),
+        _table(
+            "agency-fiscal-codes",
+            role="source_record",
+            origin="third_party",
+            granularity="One USAspending fiscal code RefSpec's Agency Registry View 1.6 attaches to a Federal Hierarchy record.",
+            description="The view's agencyRegistryFiscalCodes member (REF-083): FPDS agency codes (identifiers) and CGAC/FREC codes (attributes, never merge keys), every value a namespaced URN from REF-083's closed list. agency_id names the Federal Register agency when the view bridges the holder to one; only those FPDS codes are entity identifiers (fpds_agency).",
+            properties=[
+                _col("holder", "string", "Federal Hierarchy record IRI the code is attached to (urn:ref:federal-hierarchy-org:<id>).", pk_pos=1),
+                _col("holder_publisher_name", "string", "The Federal Hierarchy record's published name."),
+                _col("namespace", "string", "Code namespace: cgac, frec or fpds-agency-code.", required=True),
+                _col("kind", "string", "identifier (FPDS) or attribute (CGAC, FREC; never a merge key).", required=True),
+                _col("value", "string", "Namespaced URN, never a bare code (urn:ref:<namespace>:<code>).", pk_pos=2, pattern=r"^urn:ref:(cgac|frec|fpds-agency-code):[0-9A-Z]{3,4}$"),
+                _col("agency_id", "string", "Federal Register agency slug the view bridges the holder to, when it bridges one.", pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$"),
+                _col("source_release", "string", "USAspending code release the row comes from.", required=True),
+                _col("row_locator", "string", "Row of the source release.", required=True),
+                _col("attach_rule", "string", "How the code attached: exactSingle or levelDisambiguated (TOPTIER_FLAG).", required=True),
                 sha_col,
             ],
         ),
@@ -1346,7 +1366,18 @@ def _agency_rows(
     agencies: Sequence[Mapping[str, Any]], source_sha256: str
 ) -> list[dict[str, Any]]:
     slugs = {row["id"]: row["slug"] for row in agencies}
-    started = {row["successor_id"]: row["succession_date"] for row in agencies if row["successor_id"] is not None}
+    started: dict[int, str] = {}
+    for row in agencies:
+        if row["successor_id"] is not None:
+            started[row["successor_id"]] = row["succession_date"]
+        elif row["fate"] is not None:
+            for result in row["fate"]["results"]:
+                started.setdefault(result, row["fate"]["date"])
+
+    def one(row: Mapping[str, Any], system: str) -> str | None:
+        values = row["extras"].get(system, ())
+        return values[0][0] if len(values) == 1 else None
+
     return [
         {
             "agency_id": row["slug"],
@@ -1354,13 +1385,18 @@ def _agency_rows(
             "canonical_name": row["name"],
             "short_name": row["short_name"],
             "parent_agency_id": slugs[row["parent_id"]] if row["parent_id"] is not None else None,
+            # The column holds a value only where the view bridges exactly one; CGAC is never stored bare
+            # (source/agency-fiscal-codes carries it as a namespaced attribute).
+            "treasury_cgac": None,
+            "sam_fhorg_id": one(row, "federal_hierarchy_org"),
+            "fpds_agency_code": one(row, "fpds_agency"),
             "agency_code": row["regulations_gov_code"],
             "successor_agency_id": slugs[row["successor_id"]] if row["successor_id"] is not None else None,
-            # The agency registry view records no eCFR slug for these agencies.
-            "ecfr_slug": None,
-            "status": "INACTIVE" if row["successor_id"] is not None else None,
+            "ecfr_slug": one(row, "ecfr_agency"),
+            "status": "INACTIVE" if row["successor_id"] is not None or row["fate"] is not None else None,
             "start_date": date.fromisoformat(started[row["id"]]) if row["id"] in started else None,
-            "end_date": date.fromisoformat(row["succession_date"]) if row["succession_date"] else None,
+            "end_date": (date.fromisoformat(row["succession_date"]) if row["succession_date"] else
+                         date.fromisoformat(row["fate"]["date"]) if row["fate"] else None),
             "source_sha256": source_sha256,
         }
         for row in agencies
@@ -1399,41 +1435,79 @@ def _org(anchor: Anchor, name: str, kind: str, *, identifiers: Sequence[Anchor],
     }
 
 
+# Identifier systems the view bridges onto an agency record besides its slug and regulations.gov code.
+AGENCY_EXTRA_SYSTEMS = ("federal_hierarchy_org", "ecfr_agency", "opm_subelement", "fpds_agency", "lcnaf")
+
+
+def _agency_root(fr_id: int, by_fr: Mapping[int, Mapping[str, Any]]) -> Mapping[str, Any]:
+    """The agency whose entity carries `fr_id`: the end of its rename chain."""
+    row = by_fr[fr_id]
+    while row["successor_id"] is not None:
+        row = by_fr[row["successor_id"]]
+    return row
+
+
 def _agency_spec(row: Mapping[str, Any], by_fr: Mapping[int, Mapping[str, Any]],
-                 predecessors: Mapping[int, Mapping[str, Any]]) -> dict[str, Any]:
-    """One entity for an agency and every predecessor it was renamed from (REF-072 whole-agency renames)."""
-    chain = [row]
-    while (old := predecessors.get(chain[-1]["id"])) is not None:
-        chain.append(old)
+                 predecessors: Mapping[int, Sequence[Mapping[str, Any]]]) -> dict[str, Any]:
+    """One entity for an agency and every predecessor it was renamed from (REF-072 renames); a merge,
+    split or transfer the agency ended in sets its status, events and redirect (agencies.seed_agencies)."""
+    chain, todo = [], [row]
+    while todo:
+        member = todo.pop()
+        chain.append(member)
+        todo.extend(predecessors.get(member["id"], ()))
     anchor = ("federal_agencies", row["slug"])
-    parent = by_fr[row["parent_id"]] if row["parent_id"] is not None else None
+    parent = _agency_root(row["parent_id"], by_fr) if row["parent_id"] is not None else None
     # Federal agencies come from RefSpec's sealed registry view: real public bodies, published.
     spec = _org(anchor, row["name"], "federal_agency", identifiers=[],
                 parent=("federal_agencies", parent["slug"]) if parent else None, audience="publishable")
     spec["events"] = []
     for member in chain:
         ended = date.fromisoformat(member["succession_date"]) if member["succession_date"] else None
-        began = (date.fromisoformat(predecessors[member["id"]]["succession_date"])
-                 if member["id"] in predecessors else None)
+        began = date.fromisoformat(member["_renamed_on"]) if member.get("_renamed_on") else None
         spec["identifiers"].append(("federal_agencies", member["slug"], member is row, began, ended))
         if member["regulations_gov_code"]:
             spec["identifiers"].append(("regulations_gov_agency", member["regulations_gov_code"], False, began, ended))
+        for system in AGENCY_EXTRA_SYSTEMS:
+            for value, _, _ in member["extras"].get(system, ()):
+                spec["identifiers"].append((system, value, False, began, ended))
         if member is not row:
             spec["labels"].append(("former", member["name"], began, ended))
-            if member["short_name"]:
+            if member["short_name"] and member["short_name"] != member["name"]:  # ACTION's short name is its name
                 spec["labels"].append(("former", member["short_name"], began, ended))
             spec["events"].append(("renamed", ended, None, member["succession_event_id"]))
     if row["short_name"]:
         spec["labels"].append(("short", row["short_name"], None, None))
+    fate = row["fate"]
+    if fate is not None:
+        when = date.fromisoformat(fate["date"])
+        targets = [("federal_agencies", _agency_root(result, by_fr)["slug"]) for result in fate["results"]]
+        if fate["kind"] == "transfer":
+            # Named functions passed to another agency and this one ended: inactive, its records still answer.
+            spec["row"]["status"] = "inactive"
+            spec["events"].append(("deactivated", when, targets[0], fate["evidence"]))
+        else:
+            spec["row"]["status"] = fate["kind"]  # merged or split
+            spec["events"] += [(fate["kind"], when, target, fate["evidence"]) for target in targets]
+            if fate["kind"] == "merged":
+                spec["redirect"] = (targets[0], "merged", when)
+            # A retired entity's identifiers end with it (guard:index-names-current-entities).
+            spec["identifiers"] = [(s, v, p, vf, vt if vt is not None and vt <= when else when)
+                                   for s, v, p, vf, vt in spec["identifiers"]]
     return spec
 
 
 def _entity_specs(agencies: Sequence[Mapping[str, Any]], uei: str, legal_business_name: str) -> list[dict[str, Any]]:
     """Seed entities keyed by issuance anchor; IDs come from the ledger, never from names."""
-    by_fr = {row["id"]: row for row in agencies}
-    predecessors = {row["successor_id"]: row for row in agencies if row["successor_id"] is not None}
+    by_fr = {row["id"]: dict(row) for row in agencies}
+    predecessors: dict[int, list[Mapping[str, Any]]] = {}
+    for row in by_fr.values():
+        if row["successor_id"] is not None:
+            predecessors.setdefault(row["successor_id"], []).append(row)
+            if by_fr[row["successor_id"]].setdefault("_renamed_on", row["succession_date"]) != row["succession_date"]:
+                raise ValueError(f"Agency {row['successor_id']} takes renames on two dates")
     # A renamed agency's records belong to its successor's entity.
-    specs = [_agency_spec(row, by_fr, predecessors) for row in agencies if row["successor_id"] is None]
+    specs = [_agency_spec(row, by_fr, predecessors) for row in by_fr.values() if row["successor_id"] is None]
     morgan = ("bioguide", "X999992")
     # The constructed fixtures below (fictional people and organizations, X99999*/9999999*) exist to
     # exercise the guards, not to be published: they stay internal_evidence_only (ss-kssi R3). The
@@ -1593,6 +1667,7 @@ def _seed_rows_by_dataset(
     ledger: Ledger,
 ) -> dict[str, list[dict[str, Any]]]:
     agency_rows = _agency_rows(agencies, sha_by_system["federal_agencies"])
+    gov = agency_records(load_agency_view(), list(agencies))
     landing = landed()
     specs = _entity_specs(agencies, sam_row["uei"], sam_row["legal_business_name"])
     ids, missing = ledger.resolve(_claims(specs), recovery_systems=anchor_recovery_systems())
@@ -1708,14 +1783,16 @@ def _seed_rows_by_dataset(
         "linked/entity-judgements": _seed_judgements() + [
             _judgement(j["kind"], j["left"], j["right"], j["judgement"], j["grade"], created_at=j["created_at"],
                        actor=j["actor"], method=j["method"], rationale=j["rationale"], audience=j["audience"])
-            for j in landing.judgements
+            for j in (*gov["judgements"], *landing.judgements)
         ],
         "linked/entity-redirects": redirects,
         "linked/entity-labels": BulkRows(labels, bulk_labels, bulk_sources),
         "linked/entity-lifecycle-events": events,
         "linked/entity-overrides": [],
-        "linked/review-queue": sorted([*landing.queue, *reg.queue, *proposals], key=lambda row: row["queue_id"]),
-        "source/bundle-identifier-claims": BulkRows(landing.claims, reg.claims),
+        "linked/review-queue": sorted([*gov["queue"], *landing.queue, *reg.queue, *proposals],
+                                      key=lambda row: row["queue_id"]),
+        "source/bundle-identifier-claims": BulkRows([*gov["claims"], *landing.claims], reg.claims),
+        "source/agency-fiscal-codes": gov["fiscal"],
         "source/irs527-ein-attributes": BulkRows([], reg.ein_attributes),
         "linked/entity-matches": [
             {"match_id": f"m-{match_prefix[system]}-{key}", "entity_id": entity_id, "entity_kind": kind,

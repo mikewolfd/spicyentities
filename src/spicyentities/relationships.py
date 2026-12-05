@@ -37,8 +37,8 @@ from spicyentities.guards import (
     CONTRIBUTION_TABLE_PATTERNS,
     DISCLOSURE_TABLE_PATTERNS,
     RELATIONSHIP_ASSERTERS,
-    SYSTEM_DEFINITIONS,
     SYSTEM_KINDS,
+    system_pattern,
 )
 
 # Statutory wall, layer 1: the only spicy-regs tables a relationship extraction may read, by family.
@@ -97,12 +97,10 @@ def individual_free(con: Any, view: str, party_columns: Sequence[str], id_column
 
 
 def _pattern(system: str) -> str:
-    stem = SYSTEM_DEFINITIONS[system]
-    if stem is None:
-        return {"lda_lobbyist": r"^[0-9]{1,10}$"}[system]
-    from refspec.spicyentities.definitions import definition_path
-
-    return json.loads(definition_path(stem).read_bytes())["logicalTypeOptions"]["pattern"]
+    pattern = system_pattern(system)
+    if pattern is None:
+        raise KeyError(f"{system} has no grammar")
+    return pattern
 
 
 def _sql_str(value: str) -> str:

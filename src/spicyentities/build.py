@@ -29,7 +29,13 @@ from refspec.spicyentities.definitions import definition_path
 
 from spicyentities._seed_data import _layer_definitions, _seed_rows_by_dataset, _seed_source_payloads, seed_claims
 from spicyentities._tree import write_tree
-from spicyentities.agencies import load_agency_view, seed_agencies
+from spicyentities.agencies import (
+    BRIDGES_MEMBER,
+    FISCAL_CODES_MEMBER,
+    LCNAF_MEMBER,
+    load_agency_view,
+    seed_agencies,
+)
 from spicyentities.bundles import bundle_bytes, load_pins
 from spicyentities.guards import DISCRIMINATED_SOURCES, SYSTEM_SOURCES, anchor_recovery_systems
 from spicyentities.ledger import load_ledger
@@ -61,8 +67,15 @@ CATALOG_VERSION = "0.1.0"
 # seed-v12 lands RL2, LDA representation and employment (registrant -> client,
 # lobbyist -> registrant, lobbyist -> client spans) and affiliated/foreign mentions;
 # seed-v13 lands RL3, committee seats of the 113th-119th Congresses (bioguide ->
-# congress.gov systemCode mention, one episode per Congress).
-SEED_VERSION = "seed-v13"
+# congress.gov systemCode mention, one episode per Congress); seed-v14 reads RefSpec's
+# Agency Registry View 1.6 (REF-083) and lands all 473 Federal Register agencies instead of 9,
+# with the view's successions (renames, merges, splits, transfers; the MMA merger held), its
+# bridged roster identifiers, FPDS codes of bridged Federal Hierarchy records, the 79 agency
+# LCNAF links and the fiscal-code attribute table (plans/gov-bodies.md GB4).
+SEED_VERSION = "seed-v14"
+# The View 1.6 members retained as originals beside the organizations and events.
+AGENCY_VIEW_SOURCES = {"federal_agency_bridges": BRIDGES_MEMBER, "federal_agency_fiscal_codes": FISCAL_CODES_MEMBER,
+                       "federal_agency_lcnaf_links": LCNAF_MEMBER}
 # Prefix for release IDs that also identify exact version membership.
 SEED_RELEASE_ID = f"urn:spicyentities:release:{SEED_VERSION}"
 SEED_AUTHORITY = "urn:spicyentities"
@@ -852,6 +865,10 @@ def _materialize_seed(
         # The REF-072 events the loader dates successions from; retained beside the organizations.
         "federal_agency_events": (agency_view.events_bytes, "retained_refspec_agency_registry_view", None,
                                   ("application/vnd.apache.parquet", ".parquet")),
+        # The bridges, fiscal codes and LCNAF links the agency identifiers and judgements rest on.
+        **{system: (agency_view.members[member][0], "retained_refspec_agency_registry_view", None,
+                    ("application/vnd.apache.parquet", ".parquet"))
+           for system, member in AGENCY_VIEW_SOURCES.items()},
         "sam": (sam_raw, "retained_sam_public_pin", sam_pin.url, json_input),
         **{
             system: ((json.dumps({"records": rows}, sort_keys=True, default=date.isoformat) + "\n").encode("utf-8"),
@@ -907,7 +924,7 @@ def _materialize_seed(
                 **({"observedAt": observed[system][1], "scope": observed[system][2]} if system in observed else {}),
                 # Name the sealed registry release, so an unchanged table from a new view stays distinct.
                 **({"registryView": {"viewId": agency_view.view_id, "manifestSha256": agency_view.manifest_sha256}}
-                   if system in {"federal_agencies", "federal_agency_events"} else {}),
+                   if system in {"federal_agencies", "federal_agency_events", *AGENCY_VIEW_SOURCES} else {}),
             }
         )
 
@@ -1165,9 +1182,12 @@ def _materialize_seed(
             alias_sources["linked/entity-judgements"] |= holders[
                 (row[f"{side}_source_system"], row[f"{side}_source_identifier"])]
     source_by_system = {spec["system"]: source_ids[spec["sha256"]] for spec in source_specs}
-    # Succession dates on agency records and rename events come from the retained events table.
-    alias_sources["source/federal-agencies"].add(source_by_system["federal_agency_events"])
-    if any(row["event_kind"] == "renamed" for row in rows_by_alias["linked/entity-lifecycle-events"]):
+    # Succession dates on agency records and agency succession events come from the retained events table;
+    # the agency columns filled from bridges and fiscal codes come from those members.
+    alias_sources["source/federal-agencies"] |= {source_by_system[system] for system in (
+        "federal_agency_events", "federal_agency_bridges", "federal_agency_fiscal_codes")}
+    if any(str(row["evidence"]).startswith(agency_view.view_id)
+           for row in rows_by_alias["linked/entity-lifecycle-events"]):
         alias_sources["linked/entity-lifecycle-events"].add(source_by_system["federal_agency_events"])
     for row in rows_by_alias["linked/entity-matches"]:
         alias_sources["linked/entity-matches"].add(source_by_system[row["source_system"]])

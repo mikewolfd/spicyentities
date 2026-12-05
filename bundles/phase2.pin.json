@@ -307,6 +307,24 @@
       "sha256": "59ecd83e931adf61185e4d9b2bcbadd359950c143384f8672e430f061dec2c7d",
       "sourceUrl": "https://data.spicygov.ai/generations/",
       "fetchedAt": "2026-12-05T04:11:22Z"
+    },
+    {
+      "name": "gb-receipts",
+      "bundle": "GOV-B",
+      "path": "GOV-B/RECEIPTS.json",
+      "bytes": 148157,
+      "sha256": "5ce3d37874ac2256f0f5269ff5b991f645ef066452ce5e955917d63720db557f",
+      "sourceUrl": "https://qlever.dev/api/wikidata",
+      "fetchedAt": "2026-12-05T01:44:00Z"
+    },
+    {
+      "name": "gb-agency-lcnaf-batch1",
+      "bundle": "GOV-B",
+      "path": "GOV-B/bundle/agency-lcnaf/agency_lcnaf_batch1_top100.parquet",
+      "bytes": 21397,
+      "sha256": "e717c7f59bfa5479c7fae1acc2c54aa7d292af5e776698b4b325c52976b5f088",
+      "sourceUrl": "https://qlever.dev/api/wikidata",
+      "fetchedAt": "2026-12-05T01:44:00Z"
     }
   ]
 }

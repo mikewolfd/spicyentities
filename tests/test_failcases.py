@@ -296,20 +296,22 @@ def test_a_later_cms_rename_releases_green_with_the_same_entity(tmp_path, monkey
         cms = next(row for row in agencies if row["short_name"] == "CMS")
         cms.update(successor_id=9045, succession_event_id="test#event:cms-rename", succession_date="2026-01-01")
         return [*agencies, {**cms, "id": 9045, "slug": "medicare-and-medicaid-administration",
-                            "name": "Medicare and Medicaid Administration", "short_name": "MMA",
-                            "regulations_gov_code": "MMA", "successor_id": None, "succession_event_id": None,
-                            "succession_date": None}]
+                            "name": "Medicare and Medicaid Administration", "short_name": "MMADM",
+                            # View 1.6 gives MMA to the Marine Minerals Administration (FR 627); the fiction takes
+                            # an unused code and no bridged identifiers of its own.
+                            "regulations_gov_code": "MMADM", "regulations_gov_codes": ["MMADM"], "extras": {},
+                            "successor_id": None, "succession_event_id": None, "succession_date": None}]
 
     monkeypatch.setattr(seed_build, "seed_agencies", renamed)
     release = build_seed_release(tmp_path / "catalog", backend=DdkSeedCatalogBackend())
     identifiers = pq.read_table(release.data_dir / "tables/linked/entity-identifiers.parquet").to_pylist()
     owners = {row["source_identifier"]: row["org_id"] for row in identifiers if row["entity_kind"] == "organization"}
     assert owners["medicare-and-medicaid-administration"] == owners["centers-for-medicare-medicaid-services"] == cms_id
-    assert owners["health-care-finance-administration"] == owners["MMA"] == owners["CMS"] == cms_id
+    assert owners["health-care-finance-administration"] == owners["MMADM"] == owners["CMS"] == cms_id
     row, = (row for row in pq.read_table(release.data_dir / "tables/answers/organization-crosswalk.parquet").to_pylist()
             if row["org_id"] == cms_id)
     assert (row["agency_id"], row["agency_code"], row["canonical_name"]) == (
-        "medicare-and-medicaid-administration", "MMA", "Medicare and Medicaid Administration")
+        "medicare-and-medicaid-administration", "MMADM", "Medicare and Medicaid Administration")
 
 
 @pytest.mark.ddk_integration

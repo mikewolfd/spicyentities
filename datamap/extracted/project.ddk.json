@@ -127,6 +127,13 @@
       {
         "product": "extracted-product",
         "direction": "input",
+        "port": "agency-fiscal-codes",
+        "version": "0.1.0",
+        "dataset": "/source/agency-fiscal-codes"
+      },
+      {
+        "product": "extracted-product",
+        "direction": "input",
         "port": "relationship-mentions",
         "version": "0.1.0",
         "dataset": "/source/relationship-mentions"
@@ -189,6 +196,7 @@
           "lda_clients_ref": "/source/lda-clients-ref",
           "bundle_identifier_claims": "/source/bundle-identifier-claims",
           "irs527_ein_attributes": "/source/irs527-ein-attributes",
+          "agency_fiscal_codes": "/source/agency-fiscal-codes",
           "relationship_mentions": "/source/relationship-mentions"
         },
         "relationships": [],

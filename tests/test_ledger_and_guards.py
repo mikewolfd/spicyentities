@@ -110,9 +110,10 @@ def test_missing_anchor_points_at_issuance() -> None:
 
 def test_once_per_entity_systems_follow_the_refspec_multiplicity() -> None:
     assert once_per_entity_systems() == (
-        "bioguide", "bonica_rid", "cspan", "fdic_cert", "fec_committee", "fjc", "google_entity_id", "govtrack",
-        "ipeds_unitid", "lei", "lis", "maplight", "nppes", "opeid", "opensecrets", "pictorial",
-        "regulations_gov_agency", "ror", "sam", "sec", "thomas", "votesmart", "wikidata", "wikidata_org",
+        "bioguide", "bonica_rid", "courtlistener_court", "cspan", "fdic_cert", "fec_committee", "fjc",
+        "google_entity_id", "govtrack", "ipeds_unitid", "lei", "lis", "maplight", "nppes", "opeid", "opensecrets",
+        "pacer_pcl_court", "pictorial", "regulations_gov_agency", "ror", "sam", "sec", "sec_person", "thomas",
+        "thomas_committee", "votesmart", "wikidata", "wikidata_org",
     )
     # lda_registrant is multiple since RefSpec 10b0cf84 (ss-cx8b: upstream collisions); page titles,
     # re-issued bioguides, ICPSR codes and fund series never merge.

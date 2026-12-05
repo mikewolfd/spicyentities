@@ -87,12 +87,35 @@ SYSTEM_DEFINITIONS: Mapping[str, str | None] = {
     # Relationship endpoints no entity holds yet (plans/relationships.md: edges land on any
     # registered system). RefSpec has no lda-lobbyist-id definition yet (RL0c deferral).
     "lda_lobbyist": None,
+    # Government bodies (plans/gov-bodies.md GB3/GB4; RefSpec 8b48132b GB1 definitions). eCFR agency
+    # slugs, OPM EHRI subelement codes and FJC court labels have no RefSpec definition: local grammars.
+    "federal_hierarchy_org": "federal-hierarchy-org-id",
+    "fpds_agency": "fpds-agency-code",
+    "ecfr_agency": None,
+    "opm_subelement": None,
+    "lcnaf": "lcnaf-id",
+    "house_committee": "house-committee-code",
+    "thomas_committee": "thomas-committee-id",
+    "courtlistener_court": "courtlistener-court-id",
+    "pacer_pcl_court": "pacer-pcl-court-id",
+    "fjc_court_label": None,
+    # SEC Section 16 reporting owners who are people (plans/relationships.md D4: a person CIK anchor);
+    # the same CIK grammar as `sec`, which keys organizations (guard:system-single-kind).
+    "sec_person": "sec-cik",
+}
+# Grammars for registered systems with no RefSpec definition (the RL0 lda_lobbyist precedent); the landing,
+# the relationship extraction and guard:relationship-endpoint-registered read them with the definitions'.
+LOCAL_GRAMMARS: Mapping[str, str] = {
+    "lda_lobbyist": r"^[0-9]{1,10}$",
+    "ecfr_agency": r"^[a-z0-9]+(-[a-z0-9]+)*$",
+    "opm_subelement": r"^[A-Z0-9]{2,4}$",
+    "fjc_court_label": r"^[0-9a-f]{64}$",
 }
 # The entity kind each system keys (guard:system-single-kind holds the index to one kind).
 PERSON_SYSTEMS = (
     "bioguide", "fjc", "fec_candidate", "nppes", "bioguide_previous", "ballotpedia", "bonica_rid", "cspan",
     "google_entity_id", "govtrack", "house_history", "icpsr", "lis", "maplight", "opensecrets", "pictorial",
-    "thomas", "votesmart", "wikidata", "wikipedia", "lda_lobbyist",
+    "thomas", "votesmart", "wikidata", "wikipedia", "lda_lobbyist", "sec_person",
 )
 # Name-only relationship endpoints (plans/relationships.md "mention keys"): `<family>:<sha16 of the
 # normalized text>`. Never anchors, never merge keys, never in the identifier index; a mention resolves
@@ -156,6 +179,15 @@ def definition_multiplicity(stem: str) -> str | None:
     values = [prop["value"] for prop in definition.get("customProperties", ())
               if prop.get("vendor") == "refspec" and prop.get("property") == "multiplicity"]
     return values[0] if values else None
+
+
+def system_pattern(system: str) -> str | None:
+    """The value grammar of a registered system: its RefSpec definition's pattern, else its local grammar."""
+    stem = SYSTEM_DEFINITIONS[system]
+    if stem is None:
+        return LOCAL_GRAMMARS.get(system)
+    options = json.loads(definition_path(stem).read_bytes()).get("logicalTypeOptions") or {}
+    return options.get("pattern")
 
 
 def once_per_entity_systems() -> tuple[str, ...]:
@@ -790,11 +822,8 @@ def relationship_guards() -> list[dict[str, Any]]:
         ))
     # Endpoint systems are registered, each kind is its system's, each identifier fits its system's grammar.
     grammar = []
-    for system, stem in SYSTEM_DEFINITIONS.items():
-        pattern = None
-        if stem is not None:
-            options = json.loads(definition_path(stem).read_bytes()).get("logicalTypeOptions") or {}
-            pattern = options.get("pattern")
+    for system in SYSTEM_DEFINITIONS:
+        pattern = system_pattern(system)
         if pattern:
             for role in ("subject", "object"):
                 grammar.append(f"({role}_system = '{system}' AND NOT regexp_like({role}_identifier, '{pattern.replace(chr(39), chr(39) * 2)}'))")
@@ -920,6 +949,8 @@ WHERE {_like_any('asserted_by', ('%contribut%', '%receipt%', '%itcont%', '%indiv
         f"SELECT COUNT(*) AS violations FROM entity_relationships WHERE {_like_any(_LOCATOR_TABLE, DISCLOSURE_TABLE_PATTERNS)}",
     ))
     # Publication: an edge is never more public than either endpoint, in the linked table and the projection.
+    # Resolve from the publishable edges (few) into the index: the counterfactual LEFT JOIN of every edge
+    # to every identifier hashed the whole index and exhausted the 512 MB pool at RL3 volume (LAND-2).
     rules.append(_rule(
         "guard:relationship-audience",
         "A publishable edge, and a publishable projected edge, names only publishable entities at as_of.",
@@ -927,18 +958,20 @@ WHERE {_like_any('asserted_by', ('%contribut%', '%receipt%', '%itcont%', '%indiv
 WITH aud AS (
   SELECT person_id AS entity_id, audience FROM people UNION ALL SELECT org_id, audience FROM organizations
 ),
-idx AS (
-  SELECT source_system, source_identifier, COALESCE(person_id, org_id) AS entity_id FROM entity_identifiers AS i
-  WHERE {_valid_at("i", _AS_OF)}
+pub AS (
+  SELECT relationship_id, subject_system, subject_identifier, object_system, object_identifier
+  FROM entity_relationships WHERE audience = 'publishable'
+),
+ok AS (
+  SELECT DISTINCT e.relationship_id FROM pub AS e
+  JOIN entity_identifiers AS s ON s.source_system = e.subject_system AND s.source_identifier = e.subject_identifier
+  JOIN entity_identifiers AS o ON o.source_system = e.object_system AND o.source_identifier = e.object_identifier
+  JOIN aud AS sa ON sa.entity_id = COALESCE(s.person_id, s.org_id) AND sa.audience = 'publishable'
+  JOIN aud AS oa ON oa.entity_id = COALESCE(o.person_id, o.org_id) AND oa.audience = 'publishable'
+  WHERE {_valid_at("s", _AS_OF)} AND {_valid_at("o", _AS_OF)}
 )
 SELECT
-  (SELECT COUNT(*) FROM entity_relationships AS e
-   LEFT JOIN idx AS s ON s.source_system = e.subject_system AND s.source_identifier = e.subject_identifier
-   LEFT JOIN idx AS o ON o.source_system = e.object_system AND o.source_identifier = e.object_identifier
-   LEFT JOIN aud AS sa ON sa.entity_id = s.entity_id
-   LEFT JOIN aud AS oa ON oa.entity_id = o.entity_id
-   WHERE e.audience = 'publishable'
-     AND (COALESCE(sa.audience, '') <> 'publishable' OR COALESCE(oa.audience, '') <> 'publishable'))
+  (SELECT COUNT(*) FROM pub) - (SELECT COUNT(*) FROM ok)
   + (SELECT COUNT(*) FROM ${{object}} AS x
      LEFT JOIN aud AS sa ON sa.entity_id = x.subject_entity_id
      LEFT JOIN aud AS oa ON oa.entity_id = x.object_entity_id

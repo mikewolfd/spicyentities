@@ -213,8 +213,8 @@
       "name": "federal_agencies",
       "logicalType": "object",
       "physicalType": "table",
-      "dataGranularityDescription": "One federal department, independent agency, or sub-tier unit in the selected extract.",
-      "description": "Selected Federal Register agencies from RefSpec's Agency Registry View 1.5 with identifiers and parent links.",
+      "dataGranularityDescription": "One federal department, independent agency, or sub-tier unit on the Federal Register agency roster.",
+      "description": "All Federal Register agencies of RefSpec's Agency Registry View 1.6 with identifiers, bridged roster identifiers and parent links.",
       "properties": [
         {
           "name": "agency_id",
@@ -261,7 +261,7 @@
           "name": "treasury_cgac",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Three-digit Treasury Common Governmentwide Accounting Classification code.",
+          "description": "Three-digit Treasury Common Governmentwide Accounting Classification code. Null since seed-v14: CGAC is a department-level attribute, never stored bare or as a merge key; source/agency-fiscal-codes carries it as a namespaced URN.",
           "logicalTypeOptions": {
             "pattern": "^\\d{3}$"
           }
@@ -270,7 +270,7 @@
           "name": "sam_fhorg_id",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "SAM.gov Federal Hierarchy fhorgid.",
+          "description": "SAM.gov Federal Hierarchy fhorgid, when the registry view bridges exactly one Federal Hierarchy record to the agency.",
           "logicalTypeOptions": {
             "pattern": "^[1-9]\\d{5,9}$"
           }
@@ -279,7 +279,7 @@
           "name": "fpds_agency_code",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "FPDS / SAM 4-character awarding agency/office code.",
+          "description": "FPDS / SAM 4-character awarding agency/office code, when the agency's bridged Federal Hierarchy record carries exactly one.",
           "logicalTypeOptions": {
             "pattern": "^[0-9A-Z]{2,6}$"
           }
@@ -300,7 +300,7 @@
           "name": "successor_agency_id",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "agency_id of the single current successor the registry view records, dated by its REF-072 event.",
+          "description": "agency_id of the agency's rename successor (a one-to-one REF-072 event with no partial functions), dated by that event; merges, splits and transfers are lifecycle events.",
           "logicalTypeOptions": {
             "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
           }
@@ -309,13 +309,13 @@
           "name": "ecfr_slug",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "eCFR agency slug. seed-v3 emits null: the pinned Agency Registry View records no eCFR identity for these agencies. Values return when the registry view carries an eCFR identity."
+          "description": "eCFR agency slug, when the registry view bridges exactly one eCFR agency to the agency (View 1.6 bridges 18)."
         },
         {
           "name": "status",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Operational status (ACTIVE or INACTIVE), when known. seed-v4 sets INACTIVE only on an agency the registry view gives a dated successor."
+          "description": "Operational status (ACTIVE or INACTIVE), when known. INACTIVE marks an agency that ended in a dated REF-072 rename, merge, split or transfer the seed applies."
         },
         {
           "name": "start_date",
@@ -1025,7 +1025,7 @@
           "name": "source_system",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Canonical identifier system, one of bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies, bioguide_previous, ballotpedia, bonica_rid, cspan, google_entity_id, govtrack, house_history, icpsr, lis, maplight, opensecrets, pictorial, thomas, votesmart, wikidata, wikipedia, fdic_cert, ipeds_system, ipeds_unitid, ipeds_unitid_previous, lei, opeid, ror, sec_series, wikidata_org, lda_lobbyist.",
+          "description": "Canonical identifier system, one of bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies, bioguide_previous, ballotpedia, bonica_rid, cspan, google_entity_id, govtrack, house_history, icpsr, lis, maplight, opensecrets, pictorial, thomas, votesmart, wikidata, wikipedia, fdic_cert, ipeds_system, ipeds_unitid, ipeds_unitid_previous, lei, opeid, ror, sec_series, wikidata_org, lda_lobbyist, federal_hierarchy_org, fpds_agency, ecfr_agency, opm_subelement, lcnaf, house_committee, thomas_committee, courtlistener_court, pacer_pcl_court, fjc_court_label, sec_person.",
           "required": true
         },
         {
@@ -1164,6 +1164,97 @@
           "logicalType": "string",
           "physicalType": "VARCHAR",
           "description": "Record locator in the spicy-regs irs527_form8871 generation.",
+          "required": true
+        },
+        {
+          "name": "source_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SHA-256 digest of the input bytes in original/originals.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      ]
+    },
+    {
+      "id": "agency_fiscal_codes",
+      "name": "agency_fiscal_codes",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One USAspending fiscal code RefSpec's Agency Registry View 1.6 attaches to a Federal Hierarchy record.",
+      "description": "The view's agencyRegistryFiscalCodes member (REF-083): FPDS agency codes (identifiers) and CGAC/FREC codes (attributes, never merge keys), every value a namespaced URN from REF-083's closed list. agency_id names the Federal Register agency when the view bridges the holder to one; only those FPDS codes are entity identifiers (fpds_agency).",
+      "properties": [
+        {
+          "name": "holder",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Federal Hierarchy record IRI the code is attached to (urn:ref:federal-hierarchy-org:<id>).",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1
+        },
+        {
+          "name": "holder_publisher_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "The Federal Hierarchy record's published name."
+        },
+        {
+          "name": "namespace",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Code namespace: cgac, frec or fpds-agency-code.",
+          "required": true
+        },
+        {
+          "name": "kind",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "identifier (FPDS) or attribute (CGAC, FREC; never a merge key).",
+          "required": true
+        },
+        {
+          "name": "value",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Namespaced URN, never a bare code (urn:ref:<namespace>:<code>).",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 2,
+          "logicalTypeOptions": {
+            "pattern": "^urn:ref:(cgac|frec|fpds-agency-code):[0-9A-Z]{3,4}$"
+          }
+        },
+        {
+          "name": "agency_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Federal Register agency slug the view bridges the holder to, when it bridges one.",
+          "logicalTypeOptions": {
+            "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+          }
+        },
+        {
+          "name": "source_release",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "USAspending code release the row comes from.",
+          "required": true
+        },
+        {
+          "name": "row_locator",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Row of the source release.",
+          "required": true
+        },
+        {
+          "name": "attach_rule",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "How the code attached: exactSingle or levelDisambiguated (TOPTIER_FLAG).",
           "required": true
         },
         {

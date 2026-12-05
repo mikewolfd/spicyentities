@@ -15,6 +15,7 @@ from spicyentities.landing import (
     INTERNAL,
     NEGATIVE_ACTOR,
     P2_NEGATIVE_METHOD,
+    PUBLIC,
     Assertion,
     _Lander,
     _repository_ledger,
@@ -68,34 +69,104 @@ def test_only_the_superseded_rows_are_retracted_at_the_owner_ruling() -> None:
 
     retracted = {judgement_id(j["kind"], j["left"], j["right"], j["created_at"]): j
                  for j in landed().judgements if j.get("retracted_at")}
-    assert set(retracted) == set(OWNER_SUPERSEDED.values())
+    assert set(retracted) == {s.judgement_id for s in OWNER_SUPERSEDED.values()}
     assert all(j["retracted_at"] == OWNER_AT >= j["created_at"] for j in retracted.values())
 
 
-def test_a_later_assertion_of_an_owner_pair_goes_to_review_never_retracted() -> None:
-    """F3: a later bundle assertion of the UAB pair contradicts the owner's negative and goes to review
-    (contradicts-negative); a later one of an owner-positive pair waits beside the owner's row. Neither is
-    retracted on the ruling's date, which would date a retraction before its row."""
+# G1: the five superseded rows as the live catalog recorded them (seed-v21, linked/entity-judgements): pair, grade,
+# method, created_at, rationale and audience. Each is rebuilt from its own bundle assertion (and, for 251242, the
+# Scorecard corroboration its rationale cites).
+_P1771, _P6782 = "upstream-crosswalk@wikidata-sparql-20261204-P1771", "upstream-crosswalk@wikidata-sparql-20261204-P6782"
+_RECORDED = (
+    ("organization", ("ipeds_unitid", "241377"), ("wikidata_org", "Q5039438"), "E3", _P1771,
+     datetime(2026, 12, 4, 19, 33, 32, 747443, tzinfo=UTC),
+     "wikidata record Q5039438 asserts wikidata_org Q5039438 = ipeds_unitid 241377 (" + _P1771 + ").", PUBLIC),
+    ("person", ("bonica_rid", "cand181237"), ("icpsr", "14100"), "E4", "dime-v4@4.0", datetime(2026, 12, 4, tzinfo=UTC),
+     "DIME v4 recipients_all carries ICPSR2=14100 on bonica.rid cand181237 (bartlett, dewey follett, cycles "
+     "1980-2016, 6 rows; first at record 1463)", PUBLIC),
+    ("organization", ("ipeds_unitid", "251242"), ("opeid", "02608500"), "E2", "upstream-crosswalk@ipeds-hd2002-2024",
+     datetime(2026, 12, 4, 19, 31, 44, tzinfo=UTC), "ipeds pairs OPEID 02608500 with UnitID 251242 (years=2002-2002).",
+     PUBLIC),
+    ("organization", ("ipeds_unitid", "157465"), ("wikidata_org", "Q5243247"), "E3", _P1771,
+     datetime(2026, 12, 4, 19, 33, 32, 747443, tzinfo=UTC),
+     "wikidata record Q5243247 asserts wikidata_org Q5243247 = ipeds_unitid 157465 (" + _P1771 + ").", PUBLIC),
+    ("organization", ("ror", "https://ror.org/036554539"), ("wikidata_org", "Q7895038"), "E3", _P6782,
+     datetime(2026, 12, 4, 19, 33, 35, 395213, tzinfo=UTC),
+     "wikidata record Q7895038 asserts wikidata_org Q7895038 = ror https://ror.org/036554539 (" + _P6782 + ").",
+     INTERNAL),
+)
+_SCORECARD = "upstream-crosswalk@scorecard-11022026-CW"
+_ALSO = {"jdg-429a6fa420676c4d": f" Also asserted by {_SCORECARD}."}
+
+
+def _owner_lander() -> tuple[_Lander, list[Assertion]]:
+    """A lander whose index holds each owner-positive pair on one entity, and the recorded assertions."""
+    from spicyentities.landing import OWNER_VERDICTS
+
     lander = _Lander(frozenset())
     lander.owner_negatives()
-    later = datetime(2027, 1, 15, tzinfo=UTC)
-    uab = (("ror", "https://ror.org/036554539"), ("wikidata_org", "Q7895038"))
-    caribbean = (("ipeds_unitid", "241377"), ("wikidata_org", "Q5039438"))
-    for left, right in (uab, caribbean):
-        lander.assert_pair(Assertion("organization", right, left, "E3", "upstream-crosswalk@wikidata-sparql-20270115",
-                                     later, "Wikidata again", "later record", "p5-judgements"))
-    lander.settle_judgements(lambda anchor: INTERNAL)
-    assert [(j["judgement"], j.get("retracted_at")) for j in lander.landing.judgements] == [("negative", None)]
-    assert {(q["right_source_identifier"], q["category"]) for q in lander.landing.queue} == {
-        ("Q7895038", "contradicts-negative"), ("Q5039438", "owner-adjudicated-pair")}
-    assert lander.superseded_settled == set()
+    for kind, left, right, verdict, *_ in OWNER_VERDICTS:
+        if verdict == "positive":
+            lander.index.add_entity({"kind": kind, "anchor": left, "row": {"audience": PUBLIC}, "labels": [],
+                                     "identifiers": [(*left, True, None, None), (*right, False, None, None)]})
+    historical = [Assertion(kind, right, left, grade, method, at, rationale, "recorded", "p5-judgements")
+                  for kind, left, right, grade, method, at, rationale, _ in _RECORDED]
+    historical.append(Assertion("organization", ("opeid", "02608500"), ("ipeds_unitid", "251242"), "E2", _SCORECARD,
+                                datetime(2026, 12, 4, 22, 35, 17, tzinfo=UTC), "Scorecard crosswalk", "Crosswalk row 20506",
+                                "p5-judgements"))
+    return lander, historical
+
+
+@pytest.mark.parametrize("later_first", [False, True])
+@pytest.mark.parametrize("grade", ["E1", "E5"])  # stronger and weaker than every recorded row
+@pytest.mark.parametrize("same_method", [False, True])
+def test_a_later_assertion_of_an_owner_pair_goes_to_review_and_leaves_history_unchanged(
+        later_first: bool, grade: str, same_method: bool) -> None:
+    """G1 (closes ss-96tv): historical and later assertions of each owner pair, together, in both orders and both
+    strength orders, through the production completeness check. The five recorded rows come back byte for byte
+    (retracted at the ruling), and each later assertion is exactly one review row: contradicts-negative against
+    the owner negative, owner-adjudicated-pair beside an owner positive. None is dropped, merged or retracted."""
+    from spicyentities.guards import judgement_id
+    from spicyentities.landing import OWNER_AT
+
+    lander, historical = _owner_lander()
+    later = [Assertion(kind, left, right, grade, method if same_method else "upstream-crosswalk@later-20270115",
+                       datetime(2027, 1, 15, tzinfo=UTC), "asserted again", f"later {left[1]}", "p5-judgements")
+             for kind, left, right, _, method, *_ in _RECORDED]
+    for a in (*later, *historical) if later_first else (*historical, *later):
+        lander.assert_pair(a)
+    lander.settle_judgements(lambda anchor: PUBLIC)
+    lander.superseded_rows_asserted()  # the check land() runs: passes
+    rows = {judgement_id(j["kind"], j["left"], j["right"], j["created_at"]): j
+            for j in lander.landing.judgements if j["actor"] == "reconciler:ss-kssi"}
+    assert {jid: (j["grade"], j["method"], j["created_at"], j["rationale"], j["audience"], j["retracted_at"])
+            for jid, j in rows.items()} == {
+        judgement_id(kind, left, right, at): (g, m, at, rationale + _ALSO.get(judgement_id(kind, left, right, at), ""),
+                                              audience, OWNER_AT)
+        for kind, left, right, g, m, at, rationale, audience in _RECORDED}
+    assert sorted((q["right_source_identifier"], q["category"], q["evidence_grade"]) for q in lander.landing.queue) == \
+        sorted([("14100", "owner-adjudicated-pair", grade), ("Q5039438", "owner-adjudicated-pair", grade),
+                ("02608500", "owner-adjudicated-pair", grade), ("Q5243247", "owner-adjudicated-pair", grade),
+                ("Q7895038", "contradicts-negative", grade)])
+
+
+def test_a_superseded_row_missing_a_recorded_corroboration_refuses() -> None:
+    """G1: the 251242 row cites Scorecard; without that assertion its bytes would change, so the landing refuses."""
+    lander, historical = _owner_lander()
+    for a in historical:
+        if a.method != _SCORECARD:
+            lander.assert_pair(a)
+    with pytest.raises(ValueError, match="jdg-429a6fa420676c4d"):
+        lander.superseded_rows_asserted()
 
 
 @pytest.mark.parametrize("name", ["Acme S.A.", "Prosus N.V.", "Acme S.A. de C.V.", "Next Alt S.a.r.l.",
-                                  "Bpifrance Investissement S.A.S.", "Delta & Co.", "Gamma L.L.C."])
+                                  "Bpifrance Investissement S.A.S.", "Delta & Co.", "Gamma L.L.C.",
+                                  "Acme S.A.B. de C.V.", "TotalEnergies Gestion USA SARL"])
 def test_an_unseen_dotted_suffix_owner_is_reviewed_not_minted(name: str) -> None:
-    """F1: a dotted corporate suffix at the end of the name (or before a space) is an organization marker; an
-    owner the ledger never issued is held, one it issued is kept pending review (append-only)."""
+    """F1/G2: a dotted corporate suffix is an organization marker whether it ends the name, precedes a space
+    (F1) or continues as an acronym (G2: "S.A.B. de C.V.", matched by the earlier `\\b` closure); an owner the
+    ledger never issued is held, one it issued is kept pending review (append-only)."""
     assert person_issuance(name, org_holds_cik=False, issued=False) == (["organization marker in the name"], False)
     assert person_issuance(name, org_holds_cik=False, issued=True) == (["organization marker in the name"], True)
 
@@ -123,6 +194,10 @@ def test_the_landing_decides_issuance_against_the_callers_ledger(tmp_path: Path)
     missing = seed_entity_anchors(tmp_path / "ledger" / "entity-ids.jsonl")
     assert missing  # every seed anchor is new to an empty ledger ...
     assert not {anchor for anchor in missing if anchor[1] == "sec_person" and anchor[2] in held}  # ... but these
+    # G6: the landing cache holds the latest verified head only (here the empty ledger's), never one per head.
+    from spicyentities.landing import _LANDING
+
+    assert len(_LANDING) == 1 and next(iter(_LANDING))[0] == str(tmp_path / "ledger" / "entity-ids.jsonl")
 
 
 def test_the_owner_memo_is_an_adjudication_file_that_decides_its_datasets() -> None:

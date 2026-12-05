@@ -69,14 +69,16 @@ UNITID_ERA_SPLITS: Mapping[str, tuple[int, str, str]] = {
 }
 # R5: organization markers the RL4 issuance rule (relationships.ORG_TOKENS) does not settle; a person owner whose
 # name carries one is reviewed before minting (corporate suffixes in several languages, "Holding", "Securities").
-# The closing boundary is "no word character follows", not `\b`: after a dotted suffix's final period `\b` needs a
-# word character next, so "Acme S.A." at the end of a name (or before a space) never matched, and "S.a.r.l." and
-# "S.A.S." matched only by that accident; they are named markers now (F1).
+# The closing boundary accepts both closures (G2): `\b` or "no word character follows". For a marker ending in a
+# letter the two agree. After a dotted suffix's final period `\b` needs a letter next (an acronym continuing: "Acme
+# S.A.B. de C.V.", "S.a.r.l."), and `(?!\w)` needs anything else ("Acme S.A." at the end or before a space; F1); a
+# match under either is a hit, so the set is a superset of both. SARL undotted is its own marker.
 REVIEW_ORG_MARKERS = re.compile(
     r"(?i)\b(trust|trustee|fund|funds|l\.?l\.?c\.?|l\.?p\.?|inc\.?|corp|corporation|company|co\.|partners|"
     r"partnership|capital|holdings?|group|bank|associates|foundation|estate|plc|limited|ltd|n\.v\.|s\.a\.|"
-    r"s\.?a\.?r\.?l\.?|s\.a\.s\.|gmbh|ag|"
-    r"llp|advisors?|advisers?|management|ventures?|investments?|securities|financial|equity|insurance|assets?)(?!\w)")
+    r"s\.?a\.?r\.?l\.?|gmbh|ag|"
+    r"llp|advisors?|advisers?|management|ventures?|investments?|securities|financial|equity|insurance|assets?)"
+    r"(?:\b|(?!\w))")
 # R14: owner adjudications of Category A (2026-12-05, after the re-verification in EST/A-REVERIFY.md, pinned as
 # est-a-reverify). Owner-grade rows: each replaces the bundle's own judgement on the pair, which is kept and
 # retracted (append-only history). (kind, left, right, judgement, section of the evidence file, rationale)
@@ -105,14 +107,28 @@ OWNER_VERDICTS: tuple[tuple[str, Node, Node, str, str, str], ...] = (
      "Wikidata id); ROR withdrew the School of Medicine's own record 012d2pf35 into UAB 008s83205. The Wikidata "
      "P6782 on the school item is one-directional."),
 )
-# F3: the bundle judgement row each owner verdict superseded (retracted at OWNER_AT since seed-v19), by its row id.
-# Only that row is retracted at the ruling; any other assertion of an owner pair goes to review, never retracted.
-OWNER_SUPERSEDED: Mapping[tuple[str, Node, Node], str] = {
-    ("organization", ("ipeds_unitid", "241377"), ("wikidata_org", "Q5039438")): "jdg-f845d4539da64e8e",
-    ("person", ("bonica_rid", "cand181237"), ("icpsr", "14100")): "jdg-08fa598e66ed38ef",
-    ("organization", ("ipeds_unitid", "251242"), ("opeid", "02608500")): "jdg-429a6fa420676c4d",
-    ("organization", ("ipeds_unitid", "157465"), ("wikidata_org", "Q5243247")): "jdg-626480b6e621f6fa",
-    ("organization", ("ror", "https://ror.org/036554539"), ("wikidata_org", "Q7895038")): "jdg-f0e63fe10847593f",
+@dataclass(frozen=True, slots=True)
+class Superseded:
+    """F3/G1: the bundle judgement row an owner verdict superseded (retracted at OWNER_AT since seed-v19): its row
+    id, the method that asserted it and the corroborating methods its recorded rationale cites ("Also asserted
+    by ..."). Those assertions are recognized at intake and rebuild the row byte for byte; nothing else touches it."""
+
+    judgement_id: str
+    method: str
+    also_asserted_by: tuple[str, ...] = ()
+
+
+OWNER_SUPERSEDED: Mapping[tuple[str, Node, Node], Superseded] = {
+    ("organization", ("ipeds_unitid", "241377"), ("wikidata_org", "Q5039438")):
+        Superseded("jdg-f845d4539da64e8e", "upstream-crosswalk@wikidata-sparql-20261204-P1771"),
+    ("person", ("bonica_rid", "cand181237"), ("icpsr", "14100")): Superseded("jdg-08fa598e66ed38ef", "dime-v4@4.0"),
+    ("organization", ("ipeds_unitid", "251242"), ("opeid", "02608500")):
+        Superseded("jdg-429a6fa420676c4d", "upstream-crosswalk@ipeds-hd2002-2024",
+                   ("upstream-crosswalk@scorecard-11022026-CW",)),
+    ("organization", ("ipeds_unitid", "157465"), ("wikidata_org", "Q5243247")):
+        Superseded("jdg-626480b6e621f6fa", "upstream-crosswalk@wikidata-sparql-20261204-P1771"),
+    ("organization", ("ror", "https://ror.org/036554539"), ("wikidata_org", "Q7895038")):
+        Superseded("jdg-f0e63fe10847593f", "upstream-crosswalk@wikidata-sparql-20261204-P6782"),
 }
 # R14 attribute corrections the owner adjudicated (append-safe: the entity keeps its ID).
 OWNER_CORRECTIONS: Mapping[str, dict[str, Any]] = {
@@ -310,7 +326,9 @@ class _Lander:
                       for kind, left, right, verdict, section, rationale in OWNER_VERDICTS}
         if set(self.owner) != set(OWNER_SUPERSEDED):
             raise ValueError("Every owner verdict names the one bundle judgement it superseded (OWNER_SUPERSEDED)")
-        self.superseded_settled: set[tuple[str, Node, Node]] = set()
+        # G1: the superseded row's own assertion and the corroborations its rationale cites, recognized at intake.
+        self.superseded: dict[tuple[str, Node, Node], Assertion] = {}
+        self.superseded_also: defaultdict[tuple[str, Node, Node], set[str]] = defaultdict(set)
 
     # -- shared plumbing -------------------------------------------------
     def sha(self, source: str) -> str:
@@ -348,8 +366,14 @@ class _Lander:
         })
 
     def assert_pair(self, assertion: Assertion) -> None:
-        """Collect one assertion; a pair asserted twice keeps the stronger tier and cites the other."""
+        """Collect one assertion; a pair asserted twice keeps the stronger tier and cites the other.
+
+        G1: an owner-ruled pair never enters that collector, where a later assertion could vanish, rewrite the
+        superseded row's rationale or displace it. It is recognized here, at intake (`intake_owned`)."""
         key = assertion.pair
+        if key in self.owner:
+            self.intake_owned(key, assertion)
+            return
         held = self.assertions.get(key)
         if held is None:
             self.assertions[key] = assertion
@@ -359,6 +383,38 @@ class _Lander:
             self.assertions[key] = assertion
         elif assertion.method != held.method and assertion.method not in held.corroborated_by:
             held.corroborated_by.append(assertion.method)
+
+    def intake_owned(self, key: tuple[str, Node, Node], a: Assertion) -> None:
+        """G1: an assertion of an owner-ruled pair is either part of the superseded row's record (its own
+        assertion, or a corroboration its rationale cites) or a later assertion, which goes to review at once:
+        contradicts-negative against an owner negative, owner-adjudicated-pair beside an owner positive. Never
+        retracted on the ruling's date (that would date a retraction before its row). Independent of order and
+        strength: no assertion displaces, drops or rewrites another."""
+        kind, left, right = key
+        pinned = OWNER_SUPERSEDED[key]
+        if a.method == pinned.method and judgement_id(kind, left, right, a.created_at) == pinned.judgement_id:
+            held = self.superseded.get(key)
+            if held is not None and (held.grade, held.rationale) != (a.grade, a.rationale):
+                raise ValueError(f"Superseded judgement {pinned.judgement_id} is asserted twice with different "
+                                 "content; the recorded row cannot be told apart")
+            self.superseded.setdefault(key, a)
+        elif a.method in pinned.also_asserted_by:
+            self.superseded_also[key].add(a.method)
+        elif self.owner[key][0] == "negative":
+            self.queue("contradicts-negative", "a current negative judgement says these are different entities",
+                       kind, left, right, "positive", a.grade, a.method, a.locator, a.rationale, a.source)
+        else:
+            self.queue("owner-adjudicated-pair", "the owner already ruled this pair; a later assertion waits for "
+                       "review beside the owner's positive", kind, left, right, "positive", a.grade, a.method,
+                       a.locator, a.rationale, a.source)
+
+    def superseded_rows_asserted(self) -> None:
+        """F3/G1: each superseded row is still asserted exactly as recorded (its own assertion and every
+        corroboration it cites), or its retracted history row would change; refuse otherwise."""
+        unsettled = sorted(pinned.judgement_id for key, pinned in OWNER_SUPERSEDED.items()
+                           if key not in self.superseded or self.superseded_also[key] != set(pinned.also_asserted_by))
+        if unsettled:
+            raise ValueError(f"Superseded judgements {unsettled} are no longer asserted as recorded")
 
     def negative(self, kind: str, left: Node, right: Node, grade: str, method: str, created_at: datetime,
                  rationale: str) -> None:
@@ -391,12 +447,12 @@ class _Lander:
         never a conflict, since it does not assert identity of two landed entities.
         """
         quiet, aggregate = set(quiet_methods), set(aggregate_methods)
-        for key in sorted(self.assertions, key=lambda k: (k[0], k[1], k[2])):
-            a = self.assertions[key]
+        for key in sorted({*self.assertions, *self.superseded}, key=lambda k: (k[0], k[1], k[2])):
             kind, left, right = key
-            if key in self.owner:
-                self.settle_owned(key, a, audience_of)
+            if key in self.superseded:
+                self.settle_owned(key, audience_of)
                 continue
+            a = self.assertions[key]
             if key in self.negated:
                 self.queue("contradicts-negative", "a current negative judgement says these are different entities",
                            kind, left, right, "positive", a.grade, a.method, a.locator, a.rationale, a.source)
@@ -422,30 +478,19 @@ class _Lander:
                 self.queue("judgement-unapplied", "its two sides did not land on one entity", kind, left, right,
                            "positive", a.grade, a.method, a.locator, where, a.source)
 
-    def settle_owned(self, key: tuple[str, Node, Node], a: Assertion, audience_of: Callable[[Node], str]) -> None:
-        """R14: the bundle judgement the owner's ruling superseded (OWNER_SUPERSEDED, by row id) is kept, retracted
-        at the ruling; the owner's positive appends beside it (both sides must sit on one entity, or the landing
-        refuses). F3: any other assertion of the pair is never retracted on the ruling's date (that would date a
-        retraction before its row): it goes to review, as contradicts-negative against an owner negative."""
+    def settle_owned(self, key: tuple[str, Node, Node], audience_of: Callable[[Node], str]) -> None:
+        """R14: the bundle judgement the owner's ruling superseded (OWNER_SUPERSEDED) is kept, retracted at the
+        ruling; the owner's positive appends beside it (both sides must sit on one entity, or the landing refuses).
+        G1: the row is rebuilt from its own assertion and the corroborations it recorded, nothing else."""
         kind, left, right = key
         verdict, section, rationale = self.owner[key]
-        if judgement_id(kind, left, right, a.created_at) != OWNER_SUPERSEDED[key]:
-            if verdict == "negative":
-                self.queue("contradicts-negative", "a current negative judgement says these are different entities",
-                           kind, left, right, "positive", a.grade, a.method, a.locator, a.rationale, a.source)
-            else:
-                self.queue("owner-adjudicated-pair", "the owner already ruled this pair; a later assertion waits for "
-                           "review beside the owner's positive", kind, left, right, "positive", a.grade, a.method,
-                           a.locator, a.rationale, a.source)
-            return
-        self.superseded_settled.add(key)
+        a, also = self.superseded[key], OWNER_SUPERSEDED[key].also_asserted_by
         owners = {self.index.entity_of(kind, left), self.index.entity_of(kind, right)}
         one = owners.pop() if len(owners) == 1 and None not in owners else None
         self.landing.judgements.append({
             "kind": kind, "left": left, "right": right, "judgement": "positive", "grade": a.grade,
             "method": a.method, "created_at": a.created_at,
-            "rationale": a.rationale + (f" Also asserted by {', '.join(sorted(set(a.corroborated_by)))}."
-                                        if a.corroborated_by else ""),
+            "rationale": a.rationale + (f" Also asserted by {', '.join(sorted(also))}." if also else ""),
             "audience": audience_of(one) if one is not None else INTERNAL, "actor": ACTOR, "retracted_at": OWNER_AT,
         })
         if verdict == "positive":
@@ -1497,9 +1542,7 @@ def land(ledger: Ledger) -> Landing:
     p5_methods = {a.method for a in lander.assertions.values() if a.source.startswith("p5-")}
     lander.settle_judgements(lambda anchor: audience[anchor], quiet_methods=p5_methods,
                              aggregate_methods={m for m in p5_methods if "@scorecard-" in m})
-    # F3: each superseded row is still asserted exactly as recorded, or its retracted history row would change.
-    if unsettled := sorted(OWNER_SUPERSEDED[key] for key in set(OWNER_SUPERSEDED) - lander.superseded_settled):
-        raise ValueError(f"Superseded judgements {unsettled} are no longer asserted as recorded")
+    lander.superseded_rows_asserted()
     lander.landing.queue.sort(key=lambda row: row["queue_id"])
     lander.landing.claims.sort(key=lambda row: row["claim_id"])
     return lander.landing
@@ -1511,11 +1554,13 @@ def _repository_ledger() -> Ledger:
     return load_ledger()
 
 
-_LANDINGS: dict[tuple[str, str], Landing] = {}
+# G6: one slot, the landing of the latest verified ledger head; a new head replaces it, so a process that builds
+# successive heads holds one landing, not one per generation.
+_LANDING: dict[tuple[str, str], Landing] = {}
 
 
 def landed(ledger: Ledger | None = None) -> Landing:
-    """The landing decided against `ledger` (default: the repository ledger), one per verified ledger head.
+    """The landing decided against `ledger` (default: the repository ledger), cached for the latest verified head.
 
     F2: a caller resolves IDs against the same ledger the landing's issuance decisions read, so pass the one
     ledger it verified; a landing never consults a second ledger of its own.
@@ -1523,6 +1568,7 @@ def landed(ledger: Ledger | None = None) -> Landing:
     if ledger is None:
         ledger = _repository_ledger()
     key = (str(ledger.path), ledger.head_sha256)
-    if key not in _LANDINGS:
-        _LANDINGS[key] = land(ledger)
-    return _LANDINGS[key]
+    if key not in _LANDING:
+        _LANDING.clear()  # before landing: never two landings alive at once
+        _LANDING[key] = land(ledger)
+    return _LANDING[key]

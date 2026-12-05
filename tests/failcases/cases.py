@@ -382,6 +382,19 @@ def mention_twice(rows: Rows, ledger: Ledger) -> None:
                    created_at=_at(2026, 12, 6), actor="matcher:name-exact", method="name-exact@0"))
 
 
+@case("org-mention-resolved-to-a-person", "guard:identity-targets-resolve")
+def mention_wrong_kind(rows: Rows, ledger: Ledger) -> None:
+    # G5: a positive judgement declared `person` pairs the sponsor's org_mention with an indexed person. Its one
+    # current resolution (the seed's own is retracted), so the merge guard (mentions excluded) and resolves-once
+    # (one target) both pass; projected, the organization endpoint would carry a person: ID.
+    for row in rows["linked/entity-judgements"]:
+        if SEED_SPONSOR_MENTION[1] in (row["left_source_identifier"], row["right_source_identifier"]):
+            row["retracted_at"] = _at(2026, 12, 6)
+    rows["linked/entity-judgements"].append(
+        _judgement("person", ("bioguide", "X999991"), SEED_SPONSOR_MENTION, "positive", "E5",
+                   created_at=_at(2026, 12, 6), actor="matcher:name-exact", method="name-exact@0"))
+
+
 @case("mention-without-its-record", "guard:relationship-mentions-recorded")
 def unrecorded_mention(rows: Rows, ledger: Ledger) -> None:
     rows["source/relationship-mentions"].clear()

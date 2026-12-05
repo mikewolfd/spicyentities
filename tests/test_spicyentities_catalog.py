@@ -22,7 +22,7 @@ from spicyentities._seed_data import _seed_source_payloads
 from spicyentities.agencies import load_agency_view
 from functools import partial
 
-from spicyentities.bundles import load_pins
+from spicyentities.bundles import OWNER_FILES, load_pins
 from spicyentities.landing import landed
 from spicyentities.build import (
     CATALOG_URN,
@@ -263,11 +263,13 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
             assert row["fetched_at"] == first_seen[row["sha256"]] == sam_capture
             assert row["source_url"] == SAM_ENTITY_3M_PUBLIC_PIN.url
         elif system in bundle_pins:
-            # A Phase 2 bundle file: its pinned bytes, with the capture time and URL its receipts record.
+            # A Phase 2 bundle file: its pinned bytes, with the capture time and URL its receipts record. G7: the
+            # owner memo was never fetched: no fetched_at; its adjudication/retention time is when it was first seen.
             pinned = bundle_pins[system]
             assert row["sha256"] == pinned.sha256
-            assert row["fetched_at"] == first_seen[row["sha256"]] == datetime.fromisoformat(
-                pinned.fetched_at.replace("Z", "+00:00"))
+            pinned_at = datetime.fromisoformat(pinned.fetched_at.replace("Z", "+00:00"))
+            assert first_seen[row["sha256"]] == pinned_at
+            assert row["fetched_at"] == (None if system in OWNER_FILES else pinned_at)
             assert row["source_url"] == pinned.source_url
         else:
             assert row["fetched_at"] is None
@@ -300,7 +302,12 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert {agency_source["id"], sam_source["id"]} <= set(versions[release.bindings["answers/organization-crosswalk"]]["sources"])
     assert versions[release.bindings["answers/person-crosswalk"]]["sources"]
     # F5: the owner memo reaches every dataset version whose rows it decides.
-    memo = next(src["id"] for src in metadata["sources"] if src["reference"]["value"]["system"] == "est-a-reverify")
+    memo_source = next(src for src in metadata["sources"] if src["reference"]["value"]["system"] == "est-a-reverify")
+    memo = memo_source["id"]
+    # G7: observed at the adjudication, described as the owner's memo, not as a fetched capture.
+    assert memo_source["reference"]["value"]["observedAt"] == "2026-12-05T12:00:00Z"
+    assert memo_source["scope"].startswith("Owner adjudication memo est-a-reverify (EST/A-REVERIFY.md)")
+    assert "receipts" not in memo_source["scope"]
     for alias in ("linked/entity-judgements", "linked/organizations", "linked/entity-lifecycle-events"):
         assert memo in versions[release.bindings[alias]]["sources"], alias
 

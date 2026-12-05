@@ -95,8 +95,10 @@ CATALOG_VERSION = "0.1.0"
 # round 3: dotted corporate suffixes at the end of an insider's name are review markers (+10 reviewed, nothing
 # minted), ended final committee tenures keep their dated row beside the canonical label, the owner memo is an
 # adjudication file (no URL) in the sources of the versions it decides, and the assumed_open window is bounded
-# at as_of.
-SEED_VERSION = "seed-v21"
+# at as_of; seed-v22 is LAND-2 fix round 4: the owner memo's acquisition row has no fetched_at (never fetched; its
+# adjudication time is the observed date), assumed_open qualifies on the most recent filing on or before as_of,
+# and the contract text says both (row content otherwise unchanged at the 2026-11-22 as_of).
+SEED_VERSION = "seed-v22"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/entity-labels": ("gb-committee-labels", "gb-court-fjc-labels"),
@@ -921,12 +923,19 @@ def _materialize_seed(
             suffix, "application/json")
         sources[name] = (bundle_bytes(name), OWNER_FILES.get(name, "retained_phase2_bundle"), pinned.source_url,
                          (media, suffix))
+        # G7: an owner adjudication file was never fetched: its pinned time is when the owner adjudicated and the
+        # memo was retained, carried as the observed date and first_seen_at, never as a fetch receipt's fetched_at.
         observed[name] = (datetime.fromisoformat(pinned.fetched_at.replace("Z", "+00:00")).astimezone(UTC),
-                          pinned.fetched_at, f"Pinned Phase 2 bundle file {name} ({pinned.bundle}); "
+                          pinned.fetched_at,
+                          f"Owner adjudication memo {name} ({pinned.bundle}/{pinned.path.name}), adjudicated and retained at the observed "
+                          "time; not fetched (no publisher endpoint). bundles/phase2.pin.json pins its bytes."
+                          if name in OWNER_FILES else
+                          f"Pinned Phase 2 bundle file {name} ({pinned.bundle}); "
                           "bundles/phase2.pin.json pins its bytes and the bundle's receipts file its captures.")
 
     for idx, (system, (raw_bytes, provenance, url, (media_type, suffix))) in enumerate(sorted(sources.items()), 1):
-        fetched_at = observed[system][0] if system in observed else None
+        seen_at = observed[system][0] if system in observed else None
+        fetched_at = None if system in OWNER_FILES else seen_at
         digest = sha256(raw_bytes).hexdigest()
         src_file = sources_dir / f"{system}-{digest[:12]}{suffix}"
         src_file.write_bytes(raw_bytes)
@@ -936,7 +945,7 @@ def _materialize_seed(
                 "sha256": digest,
                 "byte_size": len(raw_bytes),
                 "media_type": media_type,
-                "first_seen_at": fetched_at or recorded_at,
+                "first_seen_at": seen_at or recorded_at,
                 "storage_locator": src_file.relative_to(backing_dir).as_posix(),
             }
         )

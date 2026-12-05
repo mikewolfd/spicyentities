@@ -348,10 +348,10 @@ def test_a_mention_judged_to_a_non_edge_system_identifier_projects() -> None:
         ('{relationship_id(key, "congress:committee-assignments", "2025-01-03")}', '{key}', 'committee_member',
          'person', 'bioguide', 'X000001',
          'organization', 'org_mention', '{mention}', DATE '2025-01-03', DATE '2027-01-02', NULL,
-         'congress:committee-assignments', 'internal_evidence_only', NULL::DATE))
+         'congress:committee-assignments', 'internal_evidence_only', NULL::DATE, NULL::DATE))
         AS t(relationship_id, relationship_key, relationship_type, subject_kind, subject_system, subject_identifier,
              object_kind, object_system, object_identifier, valid_from, valid_through, role_detail, asserted_by,
-             audience, last_observed_on)""")
+             audience, first_observed_on, last_observed_on)""")
     con.execute("CREATE TABLE people AS SELECT 'person:aaaaaaaaaaaaaaaa' AS person_id, 'publishable' AS audience")
     con.execute("CREATE TABLE organizations AS SELECT 'org:bbbbbbbbbbbbbbbb' AS org_id, 'publishable' AS audience")
     rows = con.execute(_projection_sql("2026-11-22")).fetchall()
@@ -497,34 +497,41 @@ def test_insider_roles_with_no_stated_end_stay_current_ten_years_and_say_so() ->
         ('person', 'sec_person', '0000000001', 'person:aaaaaaaaaaaaaaaa', NULL, NULL::DATE, NULL::DATE),
         ('person', 'sec_person', '0000000002', 'person:cccccccccccccccc', NULL, NULL::DATE, NULL::DATE),
         ('person', 'sec_person', '0000000003', 'person:dddddddddddddddd', NULL, NULL::DATE, NULL::DATE),
+        ('person', 'sec_person', '0000000004', 'person:eeeeeeeeeeeeeeee', NULL, NULL::DATE, NULL::DATE),
         ('organization', 'sec', '0000000009', NULL, 'org:bbbbbbbbbbbbbbbb', NULL::DATE, NULL::DATE))
         AS t(entity_kind, source_system, source_identifier, person_id, org_id, valid_from, valid_through)""")
     con.execute("CREATE TABLE entity_redirects (superseded_id VARCHAR, current_id VARCHAR)")
     con.execute("""CREATE TABLE entity_judgements (entity_kind VARCHAR, left_source_system VARCHAR,
         left_source_identifier VARCHAR, right_source_system VARCHAR, right_source_identifier VARCHAR,
         judgement VARCHAR, retracted_at TIMESTAMP)""")
-    rows = [("0000000001", "2025-10-01", "2026-03-31", "2026-04-02"),   # last seen this year: assumed open
-            ("0000000002", "2010-01-01", "2016-06-30", "2016-07-01"),   # last seen > 10 years back: not current
-            ("0000000003", "2026-01-01", "2026-12-31", "2026-02-01")]   # stated window covers as_of
+    # (owner, valid_from, valid_through, first filing, last filing)
+    rows = [("0000000001", "2025-10-01", "2026-03-31", "2026-04-02", "2026-04-02"),  # one filing this year: assumed open
+            ("0000000002", "2010-01-01", "2016-06-30", "2016-07-01", "2016-07-01"),  # > 10 years back: not current
+            ("0000000003", "2026-01-01", "2026-12-31", "2026-02-01", "2026-02-01"),  # stated window covers as_of
+            ("0000000004", "2025-10-01", "2026-03-31", "2026-03-10", "2026-04-02")]  # G4: filings Mar 10 + Apr 2
     values = ", ".join(f"('{relationship_id(f'sec_person:{c}|director_of|sec:0000000009', 'sec:forms345', vf)}', "
                        f"'sec_person:{c}|director_of|sec:0000000009', 'director_of', 'person', 'sec_person', '{c}', "
                        f"'organization', 'sec', '0000000009', DATE '{vf}', DATE '{vt}', NULL, 'sec:forms345', "
-                       f"'internal_evidence_only', DATE '{seen}')" for c, vf, vt, seen in rows)
+                       f"'internal_evidence_only', DATE '{first}', DATE '{last}')" for c, vf, vt, first, last in rows)
     con.execute(f"""CREATE TABLE entity_relationships AS SELECT * FROM (VALUES {values})
         AS t(relationship_id, relationship_key, relationship_type, subject_kind, subject_system, subject_identifier,
              object_kind, object_system, object_identifier, valid_from, valid_through, role_detail, asserted_by,
-             audience, last_observed_on)""")
+             audience, first_observed_on, last_observed_on)""")
     con.execute("CREATE TABLE people AS SELECT 'x' AS person_id, 'internal_evidence_only' AS audience")
     con.execute("CREATE TABLE organizations AS SELECT 'y' AS org_id, 'publishable' AS audience")
     got = {r[0]: (r[1], r[2]) for r in con.execute(
         f"SELECT subject_identifier, is_current, assumed_open FROM ({_projection_sql('2026-11-22')})").fetchall()}
-    assert got == {"0000000001": (True, True), "0000000002": (False, False), "0000000003": (True, False)}
-    # F4: the qualifying filing is bounded at as_of. Role 1's period ends Mar 31 and its filing lands Apr 2, so an
-    # Apr 1 read has not seen that filing: not current (the unbounded predicate said current, assumed open). Role 2,
+    assert got == {"0000000001": (True, True), "0000000002": (False, False), "0000000003": (True, False),
+                   "0000000004": (True, True)}
+    # F4: the qualifying filing is bounded at as_of. Role 1's period ends Mar 31 and its only filing lands Apr 2, so
+    # an Apr 1 read has not seen that filing: not current (the unbounded predicate said current, assumed open).
+    # G4: role 4 has the same period and the same Apr 2 filing, but also a Mar 10 filing: the most recent filing on
+    # or before Apr 1 qualifies it, current and assumed open (the last-filing predicate said not current). Role 2,
     # last seen 2016-07-01, is within ten years of this earlier as_of.
     got = {r[0]: (r[1], r[2]) for r in con.execute(
         f"SELECT subject_identifier, is_current, assumed_open FROM ({_projection_sql('2026-04-01')})").fetchall()}
-    assert got == {"0000000001": (False, False), "0000000002": (True, True), "0000000003": (True, False)}
+    assert got == {"0000000001": (False, False), "0000000002": (True, True), "0000000003": (True, False),
+                   "0000000004": (True, True)}
 
 
 def test_ultimate_parents_reconcile_with_the_bundle() -> None:
@@ -546,3 +553,87 @@ def test_ultimate_parents_reconcile_with_the_bundle() -> None:
                                row["object_system"], row["object_identifier"])
         assert key == row["relationship_key"]
         assert relationship_id(key, row["asserted_by"], row["valid_from"].isoformat()) == row["relationship_id"]
+
+
+def _rl5_receipts() -> dict:
+    import json
+
+    from spicyentities.bundles import bundle_bytes
+    from spicyentities.relationships import RL5_RECEIPTS
+
+    return json.loads(bundle_bytes(RL5_RECEIPTS))
+
+
+def test_the_pinned_rl5_receipts_pass_the_provenance_check() -> None:
+    from spicyentities.bundles import load_pins
+    from spicyentities.relationships import check_rl5_receipts, pinned_publication_index_sha256, rl5_pins_complete
+
+    pins = load_pins()
+    assert rl5_pins_complete(pins)
+    check_rl5_receipts(pins, _rl5_receipts(), pinned_publication_index_sha256())
+    assert not rl5_pins_complete({k: v for k, v in pins.items() if not k.startswith("rl5-")})  # none: no landing
+
+
+@pytest.mark.parametrize("omitted", ["rl5-receipts", "rl5-edges", "rl5-held", "rl5-review", "rl5-endpoints",
+                                     "rl5-summary"])
+def test_a_partial_rl5_pin_set_refuses(omitted: str) -> None:
+    """G3: any one ACQ-RL5 pin missing beside the others refuses; it never skips the landing."""
+    from spicyentities.bundles import load_pins
+    from spicyentities.relationships import rl5_pins_complete
+
+    with pytest.raises(ValueError, match=f"ACQ-RL5 pins \\['{omitted}'\\] are missing"):
+        rl5_pins_complete({k: v for k, v in load_pins().items() if k != omitted})
+
+
+def _seed_input(receipts: dict) -> dict:
+    seed, = (i for i in receipts["inputs"] if i.get("family") == "usaspending-recipients")
+    return seed
+
+
+@pytest.mark.parametrize("omission", ["empty inputs", "missing inputs", "missing index_sha256", "other index",
+                                      "no seed input"])
+def test_incomplete_rl5_receipts_refuse(omission: str) -> None:
+    """G3: empty or missing inputs, a seed input without an explicit index_sha256 (no default stands in for it), one
+    naming another index, or no designated seed input at all: each refuses."""
+    from spicyentities.bundles import load_pins
+    from spicyentities.relationships import check_rl5_receipts, pinned_publication_index_sha256
+
+    receipts = _rl5_receipts()
+    if omission == "empty inputs":
+        receipts["inputs"] = []
+    elif omission == "missing inputs":
+        del receipts["inputs"]
+    elif omission == "missing index_sha256":
+        del _seed_input(receipts)["index_sha256"]
+    elif omission == "other index":
+        _seed_input(receipts)["index_sha256"] = "0" * 64
+    else:
+        _seed_input(receipts)["family"] = "something-else"
+    with pytest.raises(ValueError, match="ACQ-RL5 receipts"):
+        check_rl5_receipts(load_pins(), receipts, pinned_publication_index_sha256())
+
+
+def _windows(filings: list[tuple[str, str]], first: str, last: str, count: int) -> str | None:
+    """open_window_refusal over one standing role and its filings (accession, filing date)."""
+    from spicyentities.relationships import open_window_refusal
+
+    con = duckdb.connect()
+    con.execute(f"""CREATE TABLE s AS SELECT '1' AS subject_identifier, '9' AS object_identifier,
+        'director_of' AS relationship_type, DATE '{first}' AS first_filed, DATE '{last}' AS last_filed,
+        {count} AS observation_count""")
+    con.execute("CREATE TABLE f AS SELECT '1' AS subject_identifier, '9' AS object_identifier, "
+                "'director_of' AS relationship_type, accession AS evidence_locator, CAST(day AS DATE) AS filing_date "
+                f"FROM (VALUES {', '.join(f'({a!r}, {d!r})' for a, d in filings)}) AS t(accession, day)")
+    return open_window_refusal(con, 10)
+
+
+def test_first_and_last_filing_decide_the_open_window_only_without_a_wider_gap() -> None:
+    """G4: first/last filing date decide "most recent filing on or before as_of within ten years" exactly when no
+    two consecutive filings lie more than ten years apart; the landing refuses a role where they do, and one whose
+    first/last/count disagree with its filings."""
+    assert _windows([("a", "2026-03-10"), ("b", "2026-04-02")], "2026-03-10", "2026-04-02", 2) is None
+    assert _windows([("a", "2006-01-01"), ("b", "2015-12-31"), ("c", "2025-12-30")], "2006-01-01", "2025-12-30", 3) is None
+    assert "more than 10 years apart" in _windows([("a", "2006-01-01"), ("b", "2016-01-02")], "2006-01-01",
+                                                   "2016-01-02", 2)
+    assert "do not reconcile" in _windows([("a", "2026-03-10"), ("b", "2026-04-02")], "2026-03-10", "2026-04-02", 3)
+    assert "do not reconcile" in _windows([("a", "2026-03-10")], "2026-03-01", "2026-03-10", 1)

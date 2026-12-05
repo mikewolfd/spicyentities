@@ -126,6 +126,10 @@ PERSON_SYSTEMS = (
 # to an entity only through a current positive judgement whose other side the index holds.
 MENTION_SYSTEMS: Mapping[str, str] = {"org_mention": "organization", "person_mention": "person"}
 MENTION_IDENTIFIER_PATTERN = r"^[a-z0-9][a-z0-9-]*:[0-9a-f]{16}$"
+# G5: a judgement side naming a mention system whose kind is not the judgement's entity_kind (SQL over `j`).
+_MENTION_KIND_MISMATCH = "(" + " OR ".join(
+    f"(j.{side}_source_system = '{system}' AND j.entity_kind <> '{kind}')"
+    for side in ("left", "right") for system, kind in MENTION_SYSTEMS.items()) + ")"
 SYSTEM_KINDS: Mapping[str, str] = {
     **{system: "person" if system in PERSON_SYSTEMS else "organization" for system in SYSTEM_DEFINITIONS},
     **MENTION_SYSTEMS,
@@ -478,7 +482,7 @@ SELECT COUNT(DISTINCT org_id) AS violations FROM up WHERE org_id = ancestor
     # (6) Every identity reference resolves.
     rules.append(_rule(
         "guard:identity-targets-resolve",
-        "Identifiers, labels, events and redirects name existing entities; both sides of a judgement name indexed identifiers, except that a negative may name one side the index does not hold yet (a verified wrong pair stays recorded before its other side lands) and a mention resolution names a relationship mention key opposite an indexed identifier.",
+        "Identifiers, labels, events and redirects name existing entities; both sides of a judgement name indexed identifiers, except that a negative may name one side the index does not hold yet (a verified wrong pair stays recorded before its other side lands) and a mention resolution names a relationship mention key opposite an indexed identifier. A judgement naming a mention key is of that mention system's kind (org_mention organization, person_mention person), so a mention never resolves to an entity of the other kind.",
         "WITH " + _SPINE.strip() + f"""
 SELECT
   (SELECT COUNT(*) FROM entity_identifiers AS i LEFT JOIN spine AS s
@@ -496,10 +500,11 @@ SELECT
        AND l.source_system = j.left_source_system AND l.source_identifier = j.left_source_identifier
      LEFT JOIN entity_identifiers AS r ON r.entity_kind = j.entity_kind
        AND r.source_system = j.right_source_system AND r.source_identifier = j.right_source_identifier
-     WHERE (l.source_identifier IS NULL OR r.source_identifier IS NULL)
+     WHERE ((l.source_identifier IS NULL OR r.source_identifier IS NULL)
        AND NOT (j.judgement = 'negative' AND (l.source_identifier IS NOT NULL OR r.source_identifier IS NOT NULL))
        AND NOT (l.source_identifier IS NOT NULL AND j.right_source_system IN ({_in(tuple(MENTION_SYSTEMS))}))
        AND NOT (r.source_identifier IS NOT NULL AND j.left_source_system IN ({_in(tuple(MENTION_SYSTEMS))})))
+       OR {_MENTION_KIND_MISMATCH})
   AS violations
 """,
     ))

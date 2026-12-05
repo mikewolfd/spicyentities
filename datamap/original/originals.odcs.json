@@ -128,7 +128,7 @@
           "name": "fetched_at",
           "logicalType": "timestamp",
           "physicalType": "TIMESTAMP WITH TIME ZONE",
-          "description": "UTC timestamp recorded by a fetch receipt, when available."
+          "description": "UTC timestamp recorded by a fetch receipt, when available; null for an input never fetched (a constructed fixture, an owner adjudication file, whose adjudication time is the source's observed date and original/originals.first_seen_at)."
         }
       ]
     }

@@ -252,13 +252,13 @@
           "name": "first_observed_on",
           "logicalType": "date",
           "physicalType": "DATE",
-          "description": "Earliest publisher observation of the episode, when the source dates one."
+          "description": "Earliest publisher observation of the episode, when the source dates one (SEC Forms 3/4/5: first filing date)."
         },
         {
           "name": "last_observed_on",
           "logicalType": "date",
           "physicalType": "DATE",
-          "description": "Latest publisher observation of the episode, when the source dates one."
+          "description": "Latest publisher observation of the episode, when the source dates one (SEC Forms 3/4/5: last filing date; no two consecutive filings of a role lie more than ten years apart, so first and last decide answers/projected-relationships.assumed_open)."
         },
         {
           "name": "observation_count",

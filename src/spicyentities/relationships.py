@@ -38,6 +38,7 @@ from spicyentities.names import NAME_RULE, normalize_name, normalized_sql
 from spicyentities.guards import (
     CONTRIBUTION_TABLE_PATTERNS,
     DISCLOSURE_TABLE_PATTERNS,
+    OPEN_ENDED_ROLES,
     SYSTEM_KINDS,
     system_pattern,
 )
@@ -785,7 +786,8 @@ def committee_mention_judgements(mentions: Any, committee_codes: frozenset[str],
 
 # --- RL4: SEC Forms 3/4/5 insider standing roles ---------------------------------------------------
 
-RL4_EDGES, RL4_ISSUERS, RL4_RECEIPTS = "rl4-standing-edges", "rl4-issuer-ciks", "rl4-receipts"
+RL4_EDGES, RL4_ISSUERS, RL4_RECEIPTS, RL4_FILINGS = ("rl4-standing-edges", "rl4-issuer-ciks", "rl4-receipts",
+                                                     "rl4-filing-edges")
 RL4_ASSERTER = "sec:forms345"
 RL4_METHOD = "rl4-standing@1"
 # The owner-kind rule (ss-wjng D-RL4-b, applied to every flag): the bundle's strong organization tokens make
@@ -797,6 +799,34 @@ WEAK_ORG_MARKERS = (r"(\b(CAPITAL|GROUP|ADVISORS|ADVISERS|VENTURES|BANK|PLC|COMP
 RL4_TYPES = ("director_of", "officer_of", "ten_percent_owner_of")
 # BUNDLE.md counts the landing reconciles against before it lands anything.
 RL4_EXPECTED = {"edges": 87_302, "other": 2_901, "self": 29, "issuers": 6_606}
+
+
+def open_window_refusal(con: Any, years: int) -> str | None:
+    """G4: why the standing roles `s` cannot carry the open-ended predicate exactly, or None.
+
+    An as-of read qualifies a role on its most recent filing on or before as_of, within `years`. Over the role's
+    filing dates d1 < ... < dn that holds exactly for as_of in the union of [d_i, d_i + years]; when no two
+    consecutive filings lie more than `years` apart the union is one interval, [first_filed, last_filed + years],
+    so first_observed_on and last_observed_on decide it with no per-filing column. Refuses unless every standing
+    role's first/last filing dates and filing count reconcile with its filings `f`, and no gap exceeds the window.
+    """
+    unreconciled, gapped = con.execute(f"""
+WITH g AS (
+  SELECT subject_identifier, object_identifier, relationship_type, MIN(filing_date) AS mn, MAX(filing_date) AS mx,
+    COUNT(DISTINCT evidence_locator) AS n, COALESCE(bool_or(wide), FALSE) AS wide
+  FROM (SELECT *, filing_date > LAG(filing_date) OVER (PARTITION BY subject_identifier, object_identifier,
+          relationship_type ORDER BY filing_date) + INTERVAL '{years} years' AS wide FROM f)
+  GROUP BY ALL)
+SELECT COUNT(*) FILTER (g.mn IS DISTINCT FROM s.first_filed OR g.mx IS DISTINCT FROM s.last_filed
+                        OR g.n IS DISTINCT FROM s.observation_count),
+  COUNT(*) FILTER (g.wide)
+FROM s LEFT JOIN g USING (subject_identifier, object_identifier, relationship_type)""").fetchone()
+    if unreconciled:
+        return f"{unreconciled} RL4 standing roles do not reconcile with their filings (first/last filed, count)"
+    if gapped:
+        return (f"{gapped} RL4 standing roles have consecutive filings more than {years} years apart: first and "
+                "last filing no longer decide the open-ended predicate; land their filing dates first")
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -833,6 +863,9 @@ def landed_insiders() -> InsiderLanding | None:
                       ).fetchone()[0]
     if bad:
         raise ValueError(f"{bad} RL4 edges fall outside the owner->issuer role shapes")
+    con.register("f", bundle_table(RL4_FILINGS))
+    if refusal := open_window_refusal(con, OPEN_ENDED_ROLES[RL4_ASSERTER]):
+        raise ValueError(refusal)
     cik = _sql_str(_pattern("sec"))
     con.execute(f"""
 CREATE TEMP TABLE owners AS
@@ -903,6 +936,40 @@ RL5_EXPECTED = {"edges": 16_035, "usaspending:recipient-profile": 8_814, "usaspe
                 "keys": 12_096, "held": 13_698, "route-gov-bodies": 4_641, "held-same-name": 9_057, "queue": 5_747}
 
 
+RL5_PINS = (RL5_RECEIPTS, RL5_EDGES, RL5_HELD, RL5_REVIEW, "rl5-endpoints", "rl5-summary")
+RL5_SEED_FAMILY = "usaspending-recipients"  # the seed input ACQ-RL5 read through the spicy-regs publication index
+
+
+def rl5_pins_complete(pins: Mapping[str, Any]) -> bool:
+    """G3: False when the manifest pins no ACQ-RL5 file; True when it pins all of them; refuses a partial set (an
+    incomplete manifest never silently skips the landing)."""
+    present = {name for name in pins if name.startswith("rl5-")}
+    if missing := sorted(set(RL5_PINS) - present):
+        if present:
+            raise ValueError(f"ACQ-RL5 pins {missing} are missing beside {sorted(present)}: the bundle lands whole")
+        return False
+    return True
+
+
+def check_rl5_receipts(pins: Mapping[str, Any], receipts: Mapping[str, Any], index: str) -> None:
+    """G3: the receipts name every pinned output's exact digest, list their inputs, and the designated seed input
+    names, explicitly, the publication index the repository pins (no default stands in for a missing field);
+    any other input that names an index names that one."""
+    outputs = {Path(o["path"]).name: o["sha256"] for o in receipts.get("outputs") or ()}
+    for name in RL5_PINS[1:]:
+        if outputs.get(pins[name].path.name) != pins[name].sha256:
+            raise ValueError(f"ACQ-RL5 receipts do not name the pinned {name} bytes")
+    inputs = receipts.get("inputs") or []
+    if not inputs:
+        raise ValueError("ACQ-RL5 receipts list no inputs")
+    seeds = [i for i in inputs if i.get("family") == RL5_SEED_FAMILY]
+    if len(seeds) != 1 or seeds[0].get("index_sha256") != index:
+        raise ValueError(f"ACQ-RL5 receipts must name one {RL5_SEED_FAMILY} seed input whose index_sha256 is the "
+                         "repository's publication index pin")
+    if any("index_sha256" in i and i["index_sha256"] != index for i in inputs):
+        raise ValueError("An ACQ-RL5 input was read through a publication index other than the repository's pin")
+
+
 @dataclass(frozen=True, slots=True)
 class ParentLanding:
     edges: Any  # pyarrow.Table in the rl-edges column order, source_sha256 appended
@@ -922,16 +989,9 @@ def landed_ultimate_parents() -> ParentLanding | None:
     from spicyentities.bundles import bundle_bytes, bundle_table, load_pins
 
     pins = load_pins()
-    if RL5_EDGES not in pins:
+    if not rl5_pins_complete(pins):
         return None
-    receipts = json.loads(bundle_bytes(RL5_RECEIPTS))
-    outputs = {Path(o["path"]).name: o["sha256"] for o in receipts["outputs"]}
-    for name in (RL5_EDGES, RL5_HELD, RL5_REVIEW, "rl5-endpoints", "rl5-summary"):
-        if outputs.get(pins[name].path.name) != pins[name].sha256:
-            raise ValueError(f"ACQ-RL5 receipts do not name the pinned {name} bytes")
-    index = pinned_publication_index_sha256()
-    if any(i.get("index_sha256", index) != index for i in receipts["inputs"]):
-        raise ValueError("An ACQ-RL5 input was read through a publication index other than the repository's pin")
+    check_rl5_receipts(pins, json.loads(bundle_bytes(RL5_RECEIPTS)), pinned_publication_index_sha256())
     con = duckdb.connect()
     edges = bundle_table(RL5_EDGES)
     con.register("e", edges)

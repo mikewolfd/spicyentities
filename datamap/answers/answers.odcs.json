@@ -6,7 +6,7 @@
   "name": "SpicyEntities Cross-Domain Entity Crosswalks (L4)",
   "status": "active",
   "description": {
-    "purpose": "Executable DataFusion SQL crosswalks projected from the identifier index, the ID resolution map, and the identity guards they carry."
+    "purpose": "Executable DataFusion SQL crosswalks projected from the identifier index, the ID resolution map, standing relationships projected to current entities, and the identity and relationship guards they carry."
   },
   "schema": [
     {
@@ -132,7 +132,7 @@
           "name": "affiliation_count",
           "logicalType": "integer",
           "physicalType": "BIGINT",
-          "description": "Count of recorded organization affiliations for this person.",
+          "description": "Count of distinct standing relationships (linked/entity-relationships keys) joining this person to an organization endpoint, the person resolved through an identifier current at as_of.",
           "required": true
         }
       ],
@@ -353,7 +353,7 @@
           "name": "affiliated_person_count",
           "logicalType": "integer",
           "physicalType": "BIGINT",
-          "description": "Count of distinct people affiliated with this organization.",
+          "description": "Count of distinct people joined to this organization by a standing relationship, both ends resolved through identifiers current at as_of.",
           "required": true
         }
       ],
@@ -505,9 +505,9 @@
         },
         {
           "name": "guard:positive-judgement-applied",
-          "description": "Both sides of a current positive judgement resolve, after one redirect hop, to the same current entity.",
+          "description": "Both sides of a current positive judgement resolve, after one redirect hop, to the same current entity (a mention resolution has one indexed side; guard:relationship-mention-resolves-once covers it).",
           "type": "sql",
-          "query": "WITH idx AS (\n  SELECT i.entity_kind, i.source_system, i.source_identifier,\n    COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id\n  FROM entity_identifiers AS i\n  LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)\n)\nSELECT COUNT(*) AS violations\nFROM entity_judgements AS j\nLEFT JOIN idx AS l ON l.entity_kind = j.entity_kind AND l.source_system = j.left_source_system\n  AND l.source_identifier = j.left_source_identifier\nLEFT JOIN idx AS r ON r.entity_kind = j.entity_kind AND r.source_system = j.right_source_system\n  AND r.source_identifier = j.right_source_identifier\nWHERE j.retracted_at IS NULL AND j.judgement = 'positive'\n  AND (l.entity_id IS NULL OR r.entity_id IS NULL OR l.entity_id <> r.entity_id)",
+          "query": "WITH idx AS (\n  SELECT i.entity_kind, i.source_system, i.source_identifier,\n    COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id\n  FROM entity_identifiers AS i\n  LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)\n)\nSELECT COUNT(*) AS violations\nFROM entity_judgements AS j\nLEFT JOIN idx AS l ON l.entity_kind = j.entity_kind AND l.source_system = j.left_source_system\n  AND l.source_identifier = j.left_source_identifier\nLEFT JOIN idx AS r ON r.entity_kind = j.entity_kind AND r.source_system = j.right_source_system\n  AND r.source_identifier = j.right_source_identifier\nWHERE j.retracted_at IS NULL AND j.judgement = 'positive'\n  AND (l.entity_id IS NULL OR r.entity_id IS NULL OR l.entity_id <> r.entity_id)\n  AND j.left_source_system NOT IN ('org_mention', 'person_mention') AND j.right_source_system NOT IN ('org_mention', 'person_mention')",
           "mustBe": 0
         },
         {
@@ -547,9 +547,9 @@
         },
         {
           "name": "guard:closed-list:entity_identifiers.source_system",
-          "description": "entity_identifiers.source_system takes only bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies, bioguide_previous, ballotpedia, bonica_rid, cspan, google_entity_id, govtrack, house_history, icpsr, lis, maplight, opensecrets, pictorial, thomas, votesmart, wikidata, wikipedia, fdic_cert, ipeds_system, ipeds_unitid, ipeds_unitid_previous, lei, opeid, ror, sec_series, wikidata_org.",
+          "description": "entity_identifiers.source_system takes only bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies, bioguide_previous, ballotpedia, bonica_rid, cspan, google_entity_id, govtrack, house_history, icpsr, lis, maplight, opensecrets, pictorial, thomas, votesmart, wikidata, wikipedia, fdic_cert, ipeds_system, ipeds_unitid, ipeds_unitid_previous, lei, opeid, ror, sec_series, wikidata_org, lda_lobbyist.",
           "type": "sql",
-          "query": "SELECT COUNT(*) AS violations FROM entity_identifiers WHERE source_system IS NULL OR source_system NOT IN ('bioguide', 'fjc', 'fec_candidate', 'nppes', 'sam', 'sec', 'ein', 'fec_committee', 'lda_registrant', 'lda_client', 'regulations_gov_agency', 'federal_agencies', 'bioguide_previous', 'ballotpedia', 'bonica_rid', 'cspan', 'google_entity_id', 'govtrack', 'house_history', 'icpsr', 'lis', 'maplight', 'opensecrets', 'pictorial', 'thomas', 'votesmart', 'wikidata', 'wikipedia', 'fdic_cert', 'ipeds_system', 'ipeds_unitid', 'ipeds_unitid_previous', 'lei', 'opeid', 'ror', 'sec_series', 'wikidata_org')",
+          "query": "SELECT COUNT(*) AS violations FROM entity_identifiers WHERE source_system IS NULL OR source_system NOT IN ('bioguide', 'fjc', 'fec_candidate', 'nppes', 'sam', 'sec', 'ein', 'fec_committee', 'lda_registrant', 'lda_client', 'regulations_gov_agency', 'federal_agencies', 'bioguide_previous', 'ballotpedia', 'bonica_rid', 'cspan', 'google_entity_id', 'govtrack', 'house_history', 'icpsr', 'lis', 'maplight', 'opensecrets', 'pictorial', 'thomas', 'votesmart', 'wikidata', 'wikipedia', 'fdic_cert', 'ipeds_system', 'ipeds_unitid', 'ipeds_unitid_previous', 'lei', 'opeid', 'ror', 'sec_series', 'wikidata_org', 'lda_lobbyist')",
           "mustBe": 0
         },
         {
@@ -582,16 +582,16 @@
         },
         {
           "name": "guard:closed-list:entity_judgements.left_source_system",
-          "description": "entity_judgements.left_source_system takes only bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies, bioguide_previous, ballotpedia, bonica_rid, cspan, google_entity_id, govtrack, house_history, icpsr, lis, maplight, opensecrets, pictorial, thomas, votesmart, wikidata, wikipedia, fdic_cert, ipeds_system, ipeds_unitid, ipeds_unitid_previous, lei, opeid, ror, sec_series, wikidata_org.",
+          "description": "entity_judgements.left_source_system takes only bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies, bioguide_previous, ballotpedia, bonica_rid, cspan, google_entity_id, govtrack, house_history, icpsr, lis, maplight, opensecrets, pictorial, thomas, votesmart, wikidata, wikipedia, fdic_cert, ipeds_system, ipeds_unitid, ipeds_unitid_previous, lei, opeid, ror, sec_series, wikidata_org, lda_lobbyist, org_mention, person_mention.",
           "type": "sql",
-          "query": "SELECT COUNT(*) AS violations FROM entity_judgements WHERE left_source_system IS NULL OR left_source_system NOT IN ('bioguide', 'fjc', 'fec_candidate', 'nppes', 'sam', 'sec', 'ein', 'fec_committee', 'lda_registrant', 'lda_client', 'regulations_gov_agency', 'federal_agencies', 'bioguide_previous', 'ballotpedia', 'bonica_rid', 'cspan', 'google_entity_id', 'govtrack', 'house_history', 'icpsr', 'lis', 'maplight', 'opensecrets', 'pictorial', 'thomas', 'votesmart', 'wikidata', 'wikipedia', 'fdic_cert', 'ipeds_system', 'ipeds_unitid', 'ipeds_unitid_previous', 'lei', 'opeid', 'ror', 'sec_series', 'wikidata_org')",
+          "query": "SELECT COUNT(*) AS violations FROM entity_judgements WHERE left_source_system IS NULL OR left_source_system NOT IN ('bioguide', 'fjc', 'fec_candidate', 'nppes', 'sam', 'sec', 'ein', 'fec_committee', 'lda_registrant', 'lda_client', 'regulations_gov_agency', 'federal_agencies', 'bioguide_previous', 'ballotpedia', 'bonica_rid', 'cspan', 'google_entity_id', 'govtrack', 'house_history', 'icpsr', 'lis', 'maplight', 'opensecrets', 'pictorial', 'thomas', 'votesmart', 'wikidata', 'wikipedia', 'fdic_cert', 'ipeds_system', 'ipeds_unitid', 'ipeds_unitid_previous', 'lei', 'opeid', 'ror', 'sec_series', 'wikidata_org', 'lda_lobbyist', 'org_mention', 'person_mention')",
           "mustBe": 0
         },
         {
           "name": "guard:closed-list:entity_judgements.right_source_system",
-          "description": "entity_judgements.right_source_system takes only bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies, bioguide_previous, ballotpedia, bonica_rid, cspan, google_entity_id, govtrack, house_history, icpsr, lis, maplight, opensecrets, pictorial, thomas, votesmart, wikidata, wikipedia, fdic_cert, ipeds_system, ipeds_unitid, ipeds_unitid_previous, lei, opeid, ror, sec_series, wikidata_org.",
+          "description": "entity_judgements.right_source_system takes only bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies, bioguide_previous, ballotpedia, bonica_rid, cspan, google_entity_id, govtrack, house_history, icpsr, lis, maplight, opensecrets, pictorial, thomas, votesmart, wikidata, wikipedia, fdic_cert, ipeds_system, ipeds_unitid, ipeds_unitid_previous, lei, opeid, ror, sec_series, wikidata_org, lda_lobbyist, org_mention, person_mention.",
           "type": "sql",
-          "query": "SELECT COUNT(*) AS violations FROM entity_judgements WHERE right_source_system IS NULL OR right_source_system NOT IN ('bioguide', 'fjc', 'fec_candidate', 'nppes', 'sam', 'sec', 'ein', 'fec_committee', 'lda_registrant', 'lda_client', 'regulations_gov_agency', 'federal_agencies', 'bioguide_previous', 'ballotpedia', 'bonica_rid', 'cspan', 'google_entity_id', 'govtrack', 'house_history', 'icpsr', 'lis', 'maplight', 'opensecrets', 'pictorial', 'thomas', 'votesmart', 'wikidata', 'wikipedia', 'fdic_cert', 'ipeds_system', 'ipeds_unitid', 'ipeds_unitid_previous', 'lei', 'opeid', 'ror', 'sec_series', 'wikidata_org')",
+          "query": "SELECT COUNT(*) AS violations FROM entity_judgements WHERE right_source_system IS NULL OR right_source_system NOT IN ('bioguide', 'fjc', 'fec_candidate', 'nppes', 'sam', 'sec', 'ein', 'fec_committee', 'lda_registrant', 'lda_client', 'regulations_gov_agency', 'federal_agencies', 'bioguide_previous', 'ballotpedia', 'bonica_rid', 'cspan', 'google_entity_id', 'govtrack', 'house_history', 'icpsr', 'lis', 'maplight', 'opensecrets', 'pictorial', 'thomas', 'votesmart', 'wikidata', 'wikipedia', 'fdic_cert', 'ipeds_system', 'ipeds_unitid', 'ipeds_unitid_previous', 'lei', 'opeid', 'ror', 'sec_series', 'wikidata_org', 'lda_lobbyist', 'org_mention', 'person_mention')",
           "mustBe": 0
         },
         {
@@ -673,9 +673,9 @@
         },
         {
           "name": "guard:identity-targets-resolve",
-          "description": "Identifiers, labels, events and redirects name existing entities; both sides of a judgement name indexed identifiers, except that a negative may name one side the index does not hold yet (a verified wrong pair stays recorded before its other side lands).",
+          "description": "Identifiers, labels, events and redirects name existing entities; both sides of a judgement name indexed identifiers, except that a negative may name one side the index does not hold yet (a verified wrong pair stays recorded before its other side lands) and a mention resolution names a relationship mention key opposite an indexed identifier.",
           "type": "sql",
-          "query": "WITH spine AS (\n  SELECT 'person' AS entity_kind, person_id AS entity_id, status, canonical_name FROM people\n  UNION ALL\n  SELECT 'organization' AS entity_kind, org_id AS entity_id, status, canonical_name FROM organizations\n)\nSELECT\n  (SELECT COUNT(*) FROM entity_identifiers AS i LEFT JOIN spine AS s\n     ON s.entity_kind = i.entity_kind AND s.entity_id = COALESCE(i.person_id, i.org_id) WHERE s.entity_id IS NULL)\n  + (SELECT COUNT(*) FROM (\n       SELECT entity_kind, entity_id FROM entity_labels\n       UNION ALL SELECT entity_kind, entity_id FROM entity_lifecycle_events\n       UNION ALL SELECT entity_kind, related_entity_id FROM entity_lifecycle_events WHERE related_entity_id IS NOT NULL\n       UNION ALL SELECT entity_kind, superseded_id FROM entity_redirects\n       UNION ALL SELECT entity_kind, current_id FROM entity_redirects\n     ) AS ref LEFT JOIN spine AS s ON s.entity_kind = ref.entity_kind AND s.entity_id = ref.entity_id\n     WHERE s.entity_id IS NULL)\n  + (SELECT COUNT(*) FROM entity_judgements AS j\n     LEFT JOIN entity_identifiers AS l ON l.entity_kind = j.entity_kind\n       AND l.source_system = j.left_source_system AND l.source_identifier = j.left_source_identifier\n     LEFT JOIN entity_identifiers AS r ON r.entity_kind = j.entity_kind\n       AND r.source_system = j.right_source_system AND r.source_identifier = j.right_source_identifier\n     WHERE (l.source_identifier IS NULL OR r.source_identifier IS NULL)\n       AND NOT (j.judgement = 'negative' AND (l.source_identifier IS NOT NULL OR r.source_identifier IS NOT NULL)))\n  AS violations",
+          "query": "WITH spine AS (\n  SELECT 'person' AS entity_kind, person_id AS entity_id, status, canonical_name FROM people\n  UNION ALL\n  SELECT 'organization' AS entity_kind, org_id AS entity_id, status, canonical_name FROM organizations\n)\nSELECT\n  (SELECT COUNT(*) FROM entity_identifiers AS i LEFT JOIN spine AS s\n     ON s.entity_kind = i.entity_kind AND s.entity_id = COALESCE(i.person_id, i.org_id) WHERE s.entity_id IS NULL)\n  + (SELECT COUNT(*) FROM (\n       SELECT entity_kind, entity_id FROM entity_labels\n       UNION ALL SELECT entity_kind, entity_id FROM entity_lifecycle_events\n       UNION ALL SELECT entity_kind, related_entity_id FROM entity_lifecycle_events WHERE related_entity_id IS NOT NULL\n       UNION ALL SELECT entity_kind, superseded_id FROM entity_redirects\n       UNION ALL SELECT entity_kind, current_id FROM entity_redirects\n     ) AS ref LEFT JOIN spine AS s ON s.entity_kind = ref.entity_kind AND s.entity_id = ref.entity_id\n     WHERE s.entity_id IS NULL)\n  + (SELECT COUNT(*) FROM entity_judgements AS j\n     LEFT JOIN entity_identifiers AS l ON l.entity_kind = j.entity_kind\n       AND l.source_system = j.left_source_system AND l.source_identifier = j.left_source_identifier\n     LEFT JOIN entity_identifiers AS r ON r.entity_kind = j.entity_kind\n       AND r.source_system = j.right_source_system AND r.source_identifier = j.right_source_identifier\n     WHERE (l.source_identifier IS NULL OR r.source_identifier IS NULL)\n       AND NOT (j.judgement = 'negative' AND (l.source_identifier IS NOT NULL OR r.source_identifier IS NOT NULL))\n       AND NOT (l.source_identifier IS NOT NULL AND j.right_source_system IN ('org_mention', 'person_mention'))\n       AND NOT (r.source_identifier IS NOT NULL AND j.left_source_system IN ('org_mention', 'person_mention')))\n  AS violations",
           "mustBe": 0
         },
         {
@@ -823,6 +823,277 @@
           "description": "Only current and redirected IDs answer with a current_entity_id; split and withdrawn IDs answer NULL with their resolution_status, never themselves.",
           "type": "sql",
           "query": "SELECT COUNT(*) AS violations FROM ${object}\nWHERE (resolution_status IN ('split', 'withdrawn') AND current_entity_id IS NOT NULL)\n   OR (resolution_status IN ('current', 'redirected') AND current_entity_id IS NULL)\n   OR (resolution_status = 'redirected' AND current_entity_id = entity_id)\n   OR (resolution_status = 'split' AND successor_entity_ids IS NULL)",
+          "mustBe": 0
+        }
+      ]
+    },
+    {
+      "id": "projected_relationships",
+      "name": "projected_relationships",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One standing relationship key whose two endpoints resolve to current entities at as_of.",
+      "description": "Standing relationships projected to current entity IDs: each endpoint resolves through an identifier current at as_of (one redirect hop) or, for a mention, through a current positive judgement. Carries the union interval of all episodes, every asserter, and a conflict flag when asserters disagree on the interval; carries the relationship guards as ODCS quality rules.",
+      "properties": [
+        {
+          "name": "relationship_key",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Canonical edge key (linked/entity-relationships).",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1
+        },
+        {
+          "name": "as_of",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "Release effective date of the projection.",
+          "required": true
+        },
+        {
+          "name": "relationship_type",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Relationship type.",
+          "required": true
+        },
+        {
+          "name": "subject_kind",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Entity kind of the subject.",
+          "required": true
+        },
+        {
+          "name": "subject_system",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Subject identifier system.",
+          "required": true
+        },
+        {
+          "name": "subject_identifier",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Subject identifier.",
+          "required": true
+        },
+        {
+          "name": "subject_entity_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Current entity the subject resolves to.",
+          "required": true
+        },
+        {
+          "name": "object_kind",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Entity kind of the object.",
+          "required": true
+        },
+        {
+          "name": "object_system",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Object identifier system.",
+          "required": true
+        },
+        {
+          "name": "object_identifier",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Object identifier.",
+          "required": true
+        },
+        {
+          "name": "object_entity_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Current entity the object resolves to.",
+          "required": true
+        },
+        {
+          "name": "role_detail",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Published title, rank or designation (the greatest across episodes)."
+        },
+        {
+          "name": "valid_from",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "Earliest episode start.",
+          "required": true
+        },
+        {
+          "name": "valid_through",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "Latest episode end; null when any episode is open."
+        },
+        {
+          "name": "is_current",
+          "logicalType": "boolean",
+          "physicalType": "BOOLEAN",
+          "description": "Whether as_of falls inside some episode.",
+          "required": true
+        },
+        {
+          "name": "asserted_by",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Every asserter, sorted and joined by '; '.",
+          "required": true
+        },
+        {
+          "name": "episode_count",
+          "logicalType": "integer",
+          "physicalType": "BIGINT",
+          "description": "Assertion episodes behind the key.",
+          "required": true
+        },
+        {
+          "name": "conflict",
+          "logicalType": "boolean",
+          "physicalType": "BOOLEAN",
+          "description": "Whether two asserters state different overall intervals.",
+          "required": true
+        },
+        {
+          "name": "audience",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Publication tier: publishable only when every episode and both endpoints are.",
+          "required": true
+        }
+      ],
+      "quality": [
+        {
+          "name": "guard:closed-list:entity_relationships.relationship_type",
+          "description": "entity_relationships.relationship_type takes only principal_campaign_committee, authorized_committee, joint_fundraising_participant, leadership_pac_sponsor, linked_candidate_committee, connected_organization, lobbies_for, lobbyist_at, lobbied_for, affiliated_organization, foreign_entity_interest, committee_member.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_relationships WHERE relationship_type IS NULL OR relationship_type NOT IN ('principal_campaign_committee', 'authorized_committee', 'joint_fundraising_participant', 'leadership_pac_sponsor', 'linked_candidate_committee', 'connected_organization', 'lobbies_for', 'lobbyist_at', 'lobbied_for', 'affiliated_organization', 'foreign_entity_interest', 'committee_member')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:closed-list:entity_relationships.validity_basis",
+          "description": "entity_relationships.validity_basis takes only stated, observed_span, cycle, congress, filing_period, tax_year, snapshot.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_relationships WHERE validity_basis IS NULL OR validity_basis NOT IN ('stated', 'observed_span', 'cycle', 'congress', 'filing_period', 'tax_year', 'snapshot')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:closed-list:entity_relationships.assertion_basis",
+          "description": "entity_relationships.assertion_basis takes only publisher_stated, publisher_stated_name_endpoint, derived.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_relationships WHERE assertion_basis IS NULL OR assertion_basis NOT IN ('publisher_stated', 'publisher_stated_name_endpoint', 'derived')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:closed-list:entity_relationships.audience",
+          "description": "entity_relationships.audience takes only publishable, internal_evidence_only.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_relationships WHERE audience IS NULL OR audience NOT IN ('publishable', 'internal_evidence_only')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:closed-list:entity_relationships.asserted_by",
+          "description": "entity_relationships.asserted_by takes only fec:candidate-master, fec:committee-master, fec:ccl-linkage, fec:leadership-pac, lda:filing, lda:filing-lobbyists, lda:affiliated-organizations, lda:foreign-entities, congress:committee-assignments, seed:constructed.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_relationships WHERE asserted_by IS NULL OR asserted_by NOT IN ('fec:candidate-master', 'fec:committee-master', 'fec:ccl-linkage', 'fec:leadership-pac', 'lda:filing', 'lda:filing-lobbyists', 'lda:affiliated-organizations', 'lda:foreign-entities', 'congress:committee-assignments', 'seed:constructed')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:closed-list:entity_relationships.subject_kind",
+          "description": "entity_relationships.subject_kind takes only person, organization.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_relationships WHERE subject_kind IS NULL OR subject_kind NOT IN ('person', 'organization')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:closed-list:entity_relationships.object_kind",
+          "description": "entity_relationships.object_kind takes only person, organization.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_relationships WHERE object_kind IS NULL OR object_kind NOT IN ('person', 'organization')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:relationship-endpoint-registered",
+          "description": "Both endpoints name a registered identifier or mention system, carry that system's entity kind, and fit its grammar.",
+          "type": "sql",
+          "query": "WITH kinds(system, kind) AS (VALUES ('bioguide', 'person'), ('fjc', 'person'), ('fec_candidate', 'person'), ('nppes', 'person'), ('sam', 'organization'), ('sec', 'organization'), ('ein', 'organization'), ('fec_committee', 'organization'), ('lda_registrant', 'organization'), ('lda_client', 'organization'), ('regulations_gov_agency', 'organization'), ('federal_agencies', 'organization'), ('bioguide_previous', 'person'), ('ballotpedia', 'person'), ('bonica_rid', 'person'), ('cspan', 'person'), ('google_entity_id', 'person'), ('govtrack', 'person'), ('house_history', 'person'), ('icpsr', 'person'), ('lis', 'person'), ('maplight', 'person'), ('opensecrets', 'person'), ('pictorial', 'person'), ('thomas', 'person'), ('votesmart', 'person'), ('wikidata', 'person'), ('wikipedia', 'person'), ('fdic_cert', 'organization'), ('ipeds_system', 'organization'), ('ipeds_unitid', 'organization'), ('ipeds_unitid_previous', 'organization'), ('lei', 'organization'), ('opeid', 'organization'), ('ror', 'organization'), ('sec_series', 'organization'), ('wikidata_org', 'organization'), ('lda_lobbyist', 'person'), ('org_mention', 'organization'), ('person_mention', 'person'))\nSELECT\n  (SELECT COUNT(*) FROM entity_relationships AS e\n   LEFT JOIN kinds AS s ON s.system = e.subject_system AND s.kind = e.subject_kind\n   LEFT JOIN kinds AS o ON o.system = e.object_system AND o.kind = e.object_kind\n   WHERE s.system IS NULL OR o.system IS NULL)\n  + (SELECT COUNT(*) FROM entity_relationships WHERE (subject_system = 'bioguide' AND NOT regexp_like(subject_identifier, '^[A-Z][0-9]{6}$')) OR (object_system = 'bioguide' AND NOT regexp_like(object_identifier, '^[A-Z][0-9]{6}$')) OR (subject_system = 'fjc' AND NOT regexp_like(subject_identifier, '^[0-9]{4,10}$')) OR (object_system = 'fjc' AND NOT regexp_like(object_identifier, '^[0-9]{4,10}$')) OR (subject_system = 'fec_candidate' AND NOT regexp_like(subject_identifier, '^[HSP][0-9][A-Z0-9]{2}[0-9]{5}$')) OR (object_system = 'fec_candidate' AND NOT regexp_like(object_identifier, '^[HSP][0-9][A-Z0-9]{2}[0-9]{5}$')) OR (subject_system = 'nppes' AND NOT regexp_like(subject_identifier, '^[0-9]{10}$')) OR (object_system = 'nppes' AND NOT regexp_like(object_identifier, '^[0-9]{10}$')) OR (subject_system = 'sam' AND NOT regexp_like(subject_identifier, '^[A-Z0-9]{12}$')) OR (object_system = 'sam' AND NOT regexp_like(object_identifier, '^[A-Z0-9]{12}$')) OR (subject_system = 'sec' AND NOT regexp_like(subject_identifier, '^[0-9]{10}$')) OR (object_system = 'sec' AND NOT regexp_like(object_identifier, '^[0-9]{10}$')) OR (subject_system = 'ein' AND NOT regexp_like(subject_identifier, '^[0-9]{9}$')) OR (object_system = 'ein' AND NOT regexp_like(object_identifier, '^[0-9]{9}$')) OR (subject_system = 'fec_committee' AND NOT regexp_like(subject_identifier, '^C[0-9]{8}$')) OR (object_system = 'fec_committee' AND NOT regexp_like(object_identifier, '^C[0-9]{8}$')) OR (subject_system = 'lda_registrant' AND NOT regexp_like(subject_identifier, '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')) OR (object_system = 'lda_registrant' AND NOT regexp_like(object_identifier, '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')) OR (subject_system = 'lda_client' AND NOT regexp_like(subject_identifier, '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')) OR (object_system = 'lda_client' AND NOT regexp_like(object_identifier, '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')) OR (subject_system = 'regulations_gov_agency' AND NOT regexp_like(subject_identifier, '^[A-Z][A-Z0-9_-]{1,15}$')) OR (object_system = 'regulations_gov_agency' AND NOT regexp_like(object_identifier, '^[A-Z][A-Z0-9_-]{1,15}$')) OR (subject_system = 'bioguide_previous' AND NOT regexp_like(subject_identifier, '^[A-Z][0-9]{6}$')) OR (object_system = 'bioguide_previous' AND NOT regexp_like(object_identifier, '^[A-Z][0-9]{6}$')) OR (subject_system = 'ballotpedia' AND NOT regexp_like(subject_identifier, '^[^\\s_](?:[^_\\t\\n\\r]*[^\\s_])?$')) OR (object_system = 'ballotpedia' AND NOT regexp_like(object_identifier, '^[^\\s_](?:[^_\\t\\n\\r]*[^\\s_])?$')) OR (subject_system = 'bonica_rid' AND NOT regexp_like(subject_identifier, '^(cand|comm|lobb)[0-9]+$')) OR (object_system = 'bonica_rid' AND NOT regexp_like(object_identifier, '^(cand|comm|lobb)[0-9]+$')) OR (subject_system = 'cspan' AND NOT regexp_like(subject_identifier, '^[1-9][0-9]*$')) OR (object_system = 'cspan' AND NOT regexp_like(object_identifier, '^[1-9][0-9]*$')) OR (subject_system = 'google_entity_id' AND NOT regexp_like(subject_identifier, '^kg:/[mg]/[0-9a-z_]+$')) OR (object_system = 'google_entity_id' AND NOT regexp_like(object_identifier, '^kg:/[mg]/[0-9a-z_]+$')) OR (subject_system = 'govtrack' AND NOT regexp_like(subject_identifier, '^[1-9][0-9]*$')) OR (object_system = 'govtrack' AND NOT regexp_like(object_identifier, '^[1-9][0-9]*$')) OR (subject_system = 'house_history' AND NOT regexp_like(subject_identifier, '^[1-9][0-9]*$')) OR (object_system = 'house_history' AND NOT regexp_like(object_identifier, '^[1-9][0-9]*$')) OR (subject_system = 'icpsr' AND NOT regexp_like(subject_identifier, '^[1-9][0-9]{0,4}$')) OR (object_system = 'icpsr' AND NOT regexp_like(object_identifier, '^[1-9][0-9]{0,4}$')) OR (subject_system = 'lis' AND NOT regexp_like(subject_identifier, '^S[0-9]{3}$')) OR (object_system = 'lis' AND NOT regexp_like(object_identifier, '^S[0-9]{3}$')) OR (subject_system = 'maplight' AND NOT regexp_like(subject_identifier, '^[1-9][0-9]*$')) OR (object_system = 'maplight' AND NOT regexp_like(object_identifier, '^[1-9][0-9]*$')) OR (subject_system = 'opensecrets' AND NOT regexp_like(subject_identifier, '^N[0-9]{8}$')) OR (object_system = 'opensecrets' AND NOT regexp_like(object_identifier, '^N[0-9]{8}$')) OR (subject_system = 'pictorial' AND NOT regexp_like(subject_identifier, '^[1-9][0-9]*$')) OR (object_system = 'pictorial' AND NOT regexp_like(object_identifier, '^[1-9][0-9]*$')) OR (subject_system = 'thomas' AND NOT regexp_like(subject_identifier, '^[0-9]{5}$')) OR (object_system = 'thomas' AND NOT regexp_like(object_identifier, '^[0-9]{5}$')) OR (subject_system = 'votesmart' AND NOT regexp_like(subject_identifier, '^[1-9][0-9]*$')) OR (object_system = 'votesmart' AND NOT regexp_like(object_identifier, '^[1-9][0-9]*$')) OR (subject_system = 'wikidata' AND NOT regexp_like(subject_identifier, '^Q[1-9][0-9]*$')) OR (object_system = 'wikidata' AND NOT regexp_like(object_identifier, '^Q[1-9][0-9]*$')) OR (subject_system = 'wikipedia' AND NOT regexp_like(subject_identifier, '^[^\\s_](?:[^_\\t\\n\\r]*[^\\s_])?$')) OR (object_system = 'wikipedia' AND NOT regexp_like(object_identifier, '^[^\\s_](?:[^_\\t\\n\\r]*[^\\s_])?$')) OR (subject_system = 'fdic_cert' AND NOT regexp_like(subject_identifier, '^[1-9][0-9]{0,5}$')) OR (object_system = 'fdic_cert' AND NOT regexp_like(object_identifier, '^[1-9][0-9]{0,5}$')) OR (subject_system = 'ipeds_unitid' AND NOT regexp_like(subject_identifier, '^[1-9][0-9]{5}$')) OR (object_system = 'ipeds_unitid' AND NOT regexp_like(object_identifier, '^[1-9][0-9]{5}$')) OR (subject_system = 'lei' AND NOT regexp_like(subject_identifier, '^[A-Z0-9]{18}[0-9]{2}$')) OR (object_system = 'lei' AND NOT regexp_like(object_identifier, '^[A-Z0-9]{18}[0-9]{2}$')) OR (subject_system = 'opeid' AND NOT regexp_like(subject_identifier, '^[0-9]{8}$')) OR (object_system = 'opeid' AND NOT regexp_like(object_identifier, '^[0-9]{8}$')) OR (subject_system = 'ror' AND NOT regexp_like(subject_identifier, '^https://ror\\.org/0[a-hj-km-np-tv-z0-9]{6}[0-9]{2}$')) OR (object_system = 'ror' AND NOT regexp_like(object_identifier, '^https://ror\\.org/0[a-hj-km-np-tv-z0-9]{6}[0-9]{2}$')) OR (subject_system = 'sec_series' AND NOT regexp_like(subject_identifier, '^S[0-9]{9}$')) OR (object_system = 'sec_series' AND NOT regexp_like(object_identifier, '^S[0-9]{9}$')) OR (subject_system = 'wikidata_org' AND NOT regexp_like(subject_identifier, '^Q[1-9][0-9]*$')) OR (object_system = 'wikidata_org' AND NOT regexp_like(object_identifier, '^Q[1-9][0-9]*$')) OR (subject_system = 'org_mention' AND NOT regexp_like(subject_identifier, '^[a-z0-9][a-z0-9-]*:[0-9a-f]{16}$')) OR (object_system = 'org_mention' AND NOT regexp_like(object_identifier, '^[a-z0-9][a-z0-9-]*:[0-9a-f]{16}$')) OR (subject_system = 'person_mention' AND NOT regexp_like(subject_identifier, '^[a-z0-9][a-z0-9-]*:[0-9a-f]{16}$')) OR (object_system = 'person_mention' AND NOT regexp_like(object_identifier, '^[a-z0-9][a-z0-9-]*:[0-9a-f]{16}$')))\n  AS violations",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:relationship-signature",
+          "description": "Each edge's (type, subject system, object system) is one its type's signature allows; no judicial subject has a type outside official positions.",
+          "type": "sql",
+          "query": "WITH sig(relationship_type, subject_system, object_system) AS (VALUES ('principal_campaign_committee', 'fec_candidate', 'fec_committee'), ('authorized_committee', 'fec_candidate', 'fec_committee'), ('joint_fundraising_participant', 'fec_candidate', 'fec_committee'), ('leadership_pac_sponsor', 'fec_candidate', 'fec_committee'), ('linked_candidate_committee', 'fec_candidate', 'fec_committee'), ('connected_organization', 'fec_committee', 'org_mention'), ('lobbies_for', 'lda_registrant', 'lda_client'), ('lobbyist_at', 'lda_lobbyist', 'lda_registrant'), ('lobbied_for', 'lda_lobbyist', 'lda_client'), ('affiliated_organization', 'lda_client', 'org_mention'), ('foreign_entity_interest', 'lda_client', 'org_mention'), ('committee_member', 'bioguide', 'org_mention'))\nSELECT COUNT(*) AS violations FROM entity_relationships AS e\nLEFT JOIN sig ON sig.relationship_type = e.relationship_type AND sig.subject_system = e.subject_system\n  AND sig.object_system = e.object_system\nWHERE sig.relationship_type IS NULL",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:relationship-evidence",
+          "description": "Every edge carries its asserter, source digest and an evidence locator naming the asserter's own spicy-regs table (or a seed fixture); method_version is method@version; the key and ID are their canonical forms.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_relationships\nWHERE asserted_by IS NULL OR source_sha256 IS NULL OR evidence_locator IS NULL OR TRIM(evidence_locator) = ''\n   OR method_version IS NULL OR NOT regexp_like(method_version, '^[a-z0-9][a-z0-9_.:-]*@[0-9A-Za-z][0-9A-Za-z_.+-]*$')\n   OR NOT regexp_like(relationship_id, '^rel-[0-9a-f]{16}$')\n   OR relationship_key IS NULL OR relationship_key <> subject_system || ':' || replace(replace(subject_identifier, '%', '%25'), '|', '%7C') || '|' || relationship_type || '|' || object_system || ':' || replace(replace(object_identifier, '%', '%25'), '|', '%7C')\n   OR (asserted_by = 'seed:constructed' AND NOT starts_with(evidence_locator, 'seed:'))\n   OR (asserted_by <> 'seed:constructed' AND (NOT regexp_like(evidence_locator, '^spicy-regs:[a-z0-9_]+@sha256:[0-9a-f]{64}#.+$')\n       OR regexp_replace(evidence_locator, '^spicy-regs:([a-z0-9_]+)@.*$', '\\1') <> CASE asserted_by WHEN 'fec:candidate-master' THEN 'fec_candidate_history' WHEN 'fec:committee-master' THEN 'fec_committee_history' WHEN 'fec:ccl-linkage' THEN 'fec_relationships' WHEN 'fec:leadership-pac' THEN 'fec_relationships' WHEN 'lda:filing' THEN 'lobbying_filings' WHEN 'lda:filing-lobbyists' THEN 'lobbying_activity_lobbyists' WHEN 'lda:affiliated-organizations' THEN 'lobbying_affiliated_organizations' WHEN 'lda:foreign-entities' THEN 'lobbying_foreign_entities' WHEN 'congress:committee-assignments' THEN 'committee_assignments' END))",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:relationship-dates",
+          "description": "valid_from <= valid_through, first_observed_on <= last_observed_on, and observation_count >= 1 on every edge.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_relationships\nWHERE valid_from IS NULL OR valid_from > valid_through OR first_observed_on > last_observed_on\n   OR observation_count IS NULL OR observation_count < 1",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:primary-key:entity_relationships",
+          "description": "entity_relationships holds one row per assertion episode (relationship_key, asserted_by, valid_from).",
+          "type": "sql",
+          "query": "SELECT\n  (SELECT COUNT(*) FROM (SELECT relationship_id FROM entity_relationships GROUP BY relationship_id HAVING COUNT(*) > 1) AS d)\n  + (SELECT COUNT(*) FROM (SELECT relationship_key, asserted_by, valid_from FROM entity_relationships\n       GROUP BY relationship_key, asserted_by, valid_from HAVING COUNT(*) > 1) AS d)\n  AS violations",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:relationship-mentions-recorded",
+          "description": "Every mention endpoint is recorded in source/relationship-mentions with its text; no mention is indexed as an entity identifier.",
+          "type": "sql",
+          "query": "SELECT\n  (SELECT COUNT(*) FROM (\n     SELECT subject_system AS system, subject_identifier AS identifier FROM entity_relationships\n     WHERE subject_system IN ('org_mention', 'person_mention')\n     UNION ALL\n     SELECT object_system, object_identifier FROM entity_relationships WHERE object_system IN ('org_mention', 'person_mention')\n   ) AS m LEFT JOIN relationship_mentions AS r ON r.mention_system = m.system AND r.mention_identifier = m.identifier\n   WHERE r.mention_identifier IS NULL)\n  + (SELECT COUNT(*) FROM entity_identifiers WHERE source_system IN ('org_mention', 'person_mention'))\n  AS violations",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:relationship-mention-resolves-once",
+          "description": "A mention key resolves through current positive judgements to at most one entity.",
+          "type": "sql",
+          "query": "WITH res AS (\n  SELECT j.left_source_system AS system, j.left_source_identifier AS identifier, COALESCE(i.person_id, i.org_id) AS entity_id\n  FROM entity_judgements AS j JOIN entity_identifiers AS i ON i.entity_kind = j.entity_kind\n    AND i.source_system = j.right_source_system AND i.source_identifier = j.right_source_identifier\n  WHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND j.left_source_system IN ('org_mention', 'person_mention')\n  UNION ALL\n  SELECT j.right_source_system, j.right_source_identifier, COALESCE(i.person_id, i.org_id)\n  FROM entity_judgements AS j JOIN entity_identifiers AS i ON i.entity_kind = j.entity_kind\n    AND i.source_system = j.left_source_system AND i.source_identifier = j.left_source_identifier\n  WHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND j.right_source_system IN ('org_mention', 'person_mention')\n)\nSELECT COUNT(*) AS violations FROM (\n  SELECT system, identifier FROM res GROUP BY system, identifier HAVING COUNT(DISTINCT entity_id) > 1\n) AS clash",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:no-contributor-edges",
+          "description": "No edge is asserted from a contribution record (52 U.S.C. 30111(a)(4)): no contribution asserter or locator table, and no FEC edge with a person-mention endpoint.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_relationships\nWHERE (asserted_by LIKE '%contribut%' OR asserted_by LIKE '%receipt%' OR asserted_by LIKE '%itcont%' OR asserted_by LIKE '%indiv%' OR asserted_by LIKE '%donor%' OR asserted_by LIKE '%donation%' OR asserted_by LIKE 'dime%')\n   OR (regexp_replace(evidence_locator, '^spicy-regs:([a-z0-9_]+)@.*$', '\\1') LIKE 'fec_receipts%' OR regexp_replace(evidence_locator, '^spicy-regs:([a-z0-9_]+)@.*$', '\\1') LIKE 'fec_contribution%' OR regexp_replace(evidence_locator, '^spicy-regs:([a-z0-9_]+)@.*$', '\\1') LIKE 'fec_individual%' OR regexp_replace(evidence_locator, '^spicy-regs:([a-z0-9_]+)@.*$', '\\1') LIKE 'fec_intercommittee_transactions%' OR regexp_replace(evidence_locator, '^spicy-regs:([a-z0-9_]+)@.*$', '\\1') LIKE 'fec_inaugural_donations%' OR regexp_replace(evidence_locator, '^spicy-regs:([a-z0-9_]+)@.*$', '\\1') LIKE 'fec_independent_expenditure%' OR regexp_replace(evidence_locator, '^spicy-regs:([a-z0-9_]+)@.*$', '\\1') LIKE 'itcont%' OR regexp_replace(evidence_locator, '^spicy-regs:([a-z0-9_]+)@.*$', '\\1') LIKE 'indiv%' OR regexp_replace(evidence_locator, '^spicy-regs:([a-z0-9_]+)@.*$', '\\1') LIKE 'org_committee_links%' OR regexp_replace(evidence_locator, '^spicy-regs:([a-z0-9_]+)@.*$', '\\1') LIKE 'comments%' OR regexp_replace(evidence_locator, '^spicy-regs:([a-z0-9_]+)@.*$', '\\1') LIKE 'dime%')\n   OR (asserted_by LIKE 'fec:%' AND (subject_system = 'person_mention' OR object_system = 'person_mention'))",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:no-financial-disclosure-edges",
+          "description": "No edge is asserted from a financial disclosure (5 U.S.C. 13107): no locator names a disclosure table.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_relationships WHERE (regexp_replace(evidence_locator, '^spicy-regs:([a-z0-9_]+)@.*$', '\\1') LIKE '%financial_disclosure%' OR regexp_replace(evidence_locator, '^spicy-regs:([a-z0-9_]+)@.*$', '\\1') LIKE '%ptr%' OR regexp_replace(evidence_locator, '^spicy-regs:([a-z0-9_]+)@.*$', '\\1') LIKE 'oge%' OR regexp_replace(evidence_locator, '^spicy-regs:([a-z0-9_]+)@.*$', '\\1') LIKE 'house_disclosure%' OR regexp_replace(evidence_locator, '^spicy-regs:([a-z0-9_]+)@.*$', '\\1') LIKE 'senate_disclosure%')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:relationship-audience",
+          "description": "A publishable edge, and a publishable projected edge, names only publishable entities at as_of.",
+          "type": "sql",
+          "query": "WITH aud AS (\n  SELECT person_id AS entity_id, audience FROM people UNION ALL SELECT org_id, audience FROM organizations\n),\nidx AS (\n  SELECT source_system, source_identifier, COALESCE(person_id, org_id) AS entity_id FROM entity_identifiers AS i\n  WHERE (i.valid_from IS NULL OR i.valid_from <= (SELECT MAX(as_of) FROM ${object})) AND (i.valid_through IS NULL OR i.valid_through >= (SELECT MAX(as_of) FROM ${object}))\n)\nSELECT\n  (SELECT COUNT(*) FROM entity_relationships AS e\n   LEFT JOIN idx AS s ON s.source_system = e.subject_system AND s.source_identifier = e.subject_identifier\n   LEFT JOIN idx AS o ON o.source_system = e.object_system AND o.source_identifier = e.object_identifier\n   LEFT JOIN aud AS sa ON sa.entity_id = s.entity_id\n   LEFT JOIN aud AS oa ON oa.entity_id = o.entity_id\n   WHERE e.audience = 'publishable'\n     AND (COALESCE(sa.audience, '') <> 'publishable' OR COALESCE(oa.audience, '') <> 'publishable'))\n  + (SELECT COUNT(*) FROM ${object} AS x\n     LEFT JOIN aud AS sa ON sa.entity_id = x.subject_entity_id\n     LEFT JOIN aud AS oa ON oa.entity_id = x.object_entity_id\n     WHERE x.audience = 'publishable'\n       AND (COALESCE(sa.audience, '') <> 'publishable' OR COALESCE(oa.audience, '') <> 'publishable'))\n  AS violations",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:relationship-self-loop",
+          "description": "No edge joins an endpoint, or after projection an entity, to itself, except an LDA self-filer (lobbies_for, role_detail in_house).",
+          "type": "sql",
+          "query": "SELECT\n  (SELECT COUNT(*) FROM entity_relationships\n   WHERE subject_system = object_system AND subject_identifier = object_identifier)\n  + (SELECT COUNT(*) FROM ${object}\n     WHERE subject_entity_id = object_entity_id\n       AND NOT (relationship_type = 'lobbies_for' AND COALESCE(role_detail, '') = 'in_house'))\n  AS violations",
           "mustBe": 0
         }
       ]

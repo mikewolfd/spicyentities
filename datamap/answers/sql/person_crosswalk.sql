@@ -17,11 +17,21 @@ projected AS (
   FROM current_ids
   GROUP BY person_id
 ),
+-- Standing relationships to organizations, the person resolved through a current identifier (distinct keys).
+affil AS (
+  SELECT c.person_id, e.relationship_key
+  FROM entity_relationships AS e
+  JOIN current_ids AS c ON c.source_system = e.subject_system AND c.source_identifier = e.subject_identifier
+  WHERE e.object_kind = 'organization'
+  UNION
+  SELECT c.person_id, e.relationship_key
+  FROM entity_relationships AS e
+  JOIN current_ids AS c ON c.source_system = e.object_system AND c.source_identifier = e.object_identifier
+  WHERE e.subject_kind = 'organization'
+),
 affil_counts AS (
-  SELECT
-    person_id,
-    COUNT(org_id) AS affiliation_count
-  FROM person_organization_affiliations
+  SELECT person_id, COUNT(relationship_key) AS affiliation_count
+  FROM affil
   GROUP BY person_id
 )
 SELECT

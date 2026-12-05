@@ -71,12 +71,13 @@ EXPECTED_DATASETS = {
     "source/lda-clients-ref",
     "source/bundle-identifier-claims",
     "source/irs527-ein-attributes",
+    "source/relationship-mentions",
     # L2 extracted
     "extracted/normalized-entity-names",
     # L3 linked
     "linked/people",
     "linked/organizations",
-    "linked/person-organization-affiliations",
+    "linked/entity-relationships",
     "linked/entity-identifiers",
     "linked/entity-matches",
     "linked/entity-overrides",
@@ -89,6 +90,7 @@ EXPECTED_DATASETS = {
     "answers/person-crosswalk",
     "answers/organization-crosswalk",
     "answers/entity-resolution",
+    "answers/projected-relationships",
 }
 
 
@@ -160,12 +162,8 @@ def test_catalog_structure_pks_zero_isolated_nodes_and_docspec_recipe_gate(
     }
     missing_pks = sorted(EXPECTED_DATASETS - set(key_identities))
     assert missing_pks == [], f"Datasets missing primary keys: {missing_pks}"
-    assert key_identities["linked/person-organization-affiliations"] == [
-        "person_id",
-        "org_id",
-        "role_kind",
-        "start_date",
-    ]
+    assert key_identities["linked/entity-relationships"] == ["relationship_id"]
+    assert key_identities["answers/projected-relationships"] == ["relationship_key"]
     assert key_identities["linked/entity-identifiers"] == [
         "entity_kind",
         "source_system",
@@ -198,9 +196,9 @@ def test_catalog_structure_pks_zero_isolated_nodes_and_docspec_recipe_gate(
         "end_date",
     } <= agency_cols
 
-    # Verify all 4 SQL recipes passed DocSpec's native recipe gate
+    # Verify all 5 SQL recipes passed DocSpec's native recipe gate
     recipe_checks = [c for c in report["checks"] if c["group"] == "catalog.recipes"]
-    assert len(recipe_checks) == 4
+    assert len(recipe_checks) == 5
     assert all(c["status"] == "passed" and c["evidence"] == "executed" for c in recipe_checks)
 
     # Verify all 13 `when`-discriminated relationships on linked/entity-matches compiled cleanly
@@ -244,7 +242,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert release.catalog_selector.resolve(strict=True) == cat_dir
     assert release.data_selector.resolve(strict=True) == data_dir
     assert release.report["decision"] == "passed"
-    assert len(release.bindings) == 30
+    assert len(release.bindings) == 32
     metadata = json.loads((data_dir / "metadata.json").read_bytes())
     assert metadata["illustrative"] is True
     assert metadata["runs"][0]["inputCoverage"]["status"] == "partial"
@@ -320,7 +318,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
         assert digest == version_pins[path.as_uri()]
         if binding in job["inputs"]:
             assert digest == pinned_inputs[str(path)]
-    assert len(cat["versions"]) == 30
+    assert len(cat["versions"]) == 32
     assert len(cat["releases"]) == 1
     assert cat["releases"][0]["id"] == release.release_id
     assert release.release_id.startswith(f"{SEED_RELEASE_ID}:")
@@ -329,7 +327,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert len(membership["membershipSha256"]) == 64
     assert release.release_id.endswith(membership["membershipSha256"][:12])
     assert cat["releases"][0]["membership"] == "partial"
-    assert len(cat["releases"][0]["members"]) == 30
+    assert len(cat["releases"][0]["members"]) == 32
     assert len(cat["selections"]) == 1
     assert cat["selections"][0]["purpose"] == "illustrative"
     assert cat["selections"][0]["release"] == release.release_id
@@ -395,13 +393,19 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     identifiers = pq.read_table(data_dir / "tables/linked/entity-identifiers.parquet").to_pylist()
     assert {row["org_id"] for row in identifiers if row["source_identifier"] == "C99999993"} == {pac}
     assert {row["entity_id"] for row in em_rows if row["source_key"] == "999999902"} == {sponsor}
-    sponsor_links = match_relationship_rows(
-        # Only rows naming a sponsor can match (nulls skip); DDK's row matcher compares every pair, so
-        # the source side is narrowed before it meets the landed organizations.
-        rels_by_id["urn:spicyentities:relationship:organizations-connected-sponsor"],
-        [row for row in org_rows if row["connected_sponsor_org_id"] is not None], org_rows,
-    )
-    assert [(pair["sourceRow"]["org_id"], pair["targetRow"]["org_id"]) for pair in sponsor_links] == [(pac, sponsor)]
+    # The sponsor is an edge, not a column: FEC names the PAC's connected organization by name only, and
+    # that mention resolves to the association only through the seed's positive judgement (no name matching).
+    projected = pq.read_table(data_dir / "tables/answers/projected-relationships.parquet").to_pylist()
+    sponsor_edge, = (row for row in projected if row["relationship_type"] == "connected_organization"
+                     and row["subject_identifier"] == "C99999993")
+    assert (sponsor_edge["subject_entity_id"], sponsor_edge["object_entity_id"]) == (pac, sponsor)
+    assert sponsor_edge["object_system"] == "org_mention" and sponsor_edge["audience"] == "internal_evidence_only"
+    # The LDA self-filer's representation edge joins one entity to itself, the self-loop guard's one exception.
+    self_filer, = (row for row in projected if row["relationship_type"] == "lobbies_for"
+                   and row["subject_identifier"] == "999999901")
+    assert (self_filer["subject_entity_id"], self_filer["object_entity_id"], self_filer["role_detail"]) == (
+        sponsor, sponsor, "in_house")
+    assert "org_mention" not in {row["source_system"] for row in identifiers}
 
     person_target_matches = match_relationship_rows(
         rels_by_id["urn:spicyentities:relationship:entity-matches-person-target"],
@@ -450,7 +454,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
         bindings={
             "people": release.bindings["linked/people"],
             "entity_identifiers": release.bindings["linked/entity-identifiers"],
-            "person_organization_affiliations": release.bindings["linked/person-organization-affiliations"],
+            "entity_relationships": release.bindings["linked/entity-relationships"],
         },
         sql=person_sql,
         adapter=adapter,
@@ -485,7 +489,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
         bindings={
             "organizations": release.bindings["linked/organizations"],
             "entity_identifiers": release.bindings["linked/entity-identifiers"],
-            "person_organization_affiliations": release.bindings["linked/person-organization-affiliations"],
+            "entity_relationships": release.bindings["linked/entity-relationships"],
         },
         sql=org_sql,
         adapter=adapter,
@@ -520,7 +524,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
         cat_dir, expected_lock_sha256=release.lock_sha256,
         bindings={"organizations": release.bindings["linked/organizations"],
                   "entity_identifiers": release.bindings["linked/entity-identifiers"],
-                  "person_organization_affiliations": release.bindings["linked/person-organization-affiliations"]},
+                  "entity_relationships": release.bindings["linked/entity-relationships"]},
         sql=fixtures_only((DATAMAP_ROOT / "answers/sql/organization_crosswalk.sql").read_text(encoding="utf-8").replace(
             "$as_of", "'2001-06-01'"), "org_id"),
         adapter=adapter, scratch=tmp_path / "scratch_org_2001", permitted_roots=permitted, max_rows=50,
@@ -944,8 +948,8 @@ def test_precompiled_preview_peer_artifact_is_valid() -> None:
     frozen = export_frozen_catalog_release(PREVIEW_PEER_DIR, expected_lock_sha256=PREVIEW_PEER_PIN, audience="local")
     assert frozen.lock_sha256 == PREVIEW_PEER_PIN
     assert frozen.catalog["id"] == CATALOG_URN
-    assert len(frozen.catalog["datasets"]) == 30
-    assert len(frozen.catalog["versions"]) == 30
+    assert len(frozen.catalog["datasets"]) == 32
+    assert len(frozen.catalog["versions"]) == 32
     assert len(frozen.catalog["releases"]) == 1
     assert len(frozen.catalog["selections"]) == 1
 
@@ -1173,7 +1177,7 @@ def test_seed_release_refuses_mismatched_project_before_staging(tmp_path, fake_d
     declarations["catalog"]["recipes"].pop()
     answers.write_text(json.dumps(declarations), encoding="utf-8")
     before = _snapshot(tmp_path)
-    with pytest.raises(ValueError, match="Missing seed recipes.*entity-resolution"):
+    with pytest.raises(ValueError, match="Missing seed recipes.*projected-relationships"):
         build_seed_release(tmp_path / "catalog", project_path=project, backend=_SeedBackend(), docspec=fake_docspec)
     assert _snapshot(tmp_path) == before
 

@@ -11,26 +11,38 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from spicyentities.guards import (
+    ASSERTION_BASES,
     AUDIENCES,
     DISCRIMINATED_SOURCES,
     EVIDENCE_GRADES,
     JUDGEMENTS,
     LABEL_KINDS,
     LIFECYCLE_EVENT_KINDS,
+    MENTION_IDENTIFIER_PATTERN,
+    MENTION_SYSTEMS,
     METHOD_VERSION_PATTERN,
     REDIRECT_REASONS,
+    RELATIONSHIP_ASSERTERS,
+    RELATIONSHIP_ID_PATTERN,
+    RELATIONSHIP_TYPES,
     STATUSES,
     SYSTEM_DEFINITIONS,
+    SYSTEM_KINDS,
     RESOLUTION_STATUSES,
     SYSTEM_SOURCES,
     TIME_SCOPED_SYSTEMS,
+    VALIDITY_BASES,
     anchor_recovery_systems,
     crosswalk_agreement_rules,
     entity_resolution_guards,
+    relationship_guards,
+    relationship_id,
+    relationship_key,
 )
 from spicyentities.landing import _pattern, landed
 from spicyentities.landing_registrants import BULK_SYSTEMS, RegistrantLanding, landed_registrants
 from spicyentities.ledger import EntityClaim, Ledger
+from spicyentities.relationships import landed_relationships, mention_proposals
 
 
 class BulkRows(list):
@@ -453,6 +465,24 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 sha_col,
             ],
         ),
+        _table(
+            "relationship-mentions",
+            role="source_record",
+            origin="third_party",
+            granularity="One name a publisher wrote as a relationship endpoint, keyed by its mention key.",
+            description="Name-only relationship endpoints (an FEC connected organization, an LDA affiliated or foreign entity, a committee code before committee entities land): observations, never anchors or merge keys. A mention resolves to an entity only through a current positive judgement whose other side the identifier index holds.",
+            properties=[
+                _col("mention_system", "string", f"Mention system, one of {', '.join(MENTION_SYSTEMS)}.", pk_pos=1),
+                _col("mention_identifier", "string", "Mention key: the family and the first 16 hex of SHA-256 over the normalized text.", pk_pos=2, pattern=MENTION_IDENTIFIER_PATTERN),
+                _col("mention_family", "string", "Publisher field the name comes from (fec-connected-org, lda-affiliated-org, lda-foreign-entity, house-committee-code).", required=True),
+                _col("mention_text", "string", "The name as the publisher wrote it (one spelling of the normalized form).", required=True),
+                _col("normalized_text", "string", "Normalized text the key hashes: lower case, punctuation to spaces, whitespace collapsed.", required=True),
+                _col("rule_version", "string", "Normalization rule, as method@version.", required=True, pattern=METHOD_VERSION_PATTERN),
+                _col("edge_count", "integer", "Relationship episodes naming this mention.", required=True),
+                _col("locator", "string", "Evidence locator of one edge naming it.", required=True),
+                sha_col,
+            ],
+        ),
     ]
 
     l2_tables = [
@@ -506,7 +536,6 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("canonical_name", "string", "Display name; equals the entity's current canonical label.", required=True),
                 _col("org_kind", "string", "Organization classification (federal_agency, sam_registrant, public_company, nonprofit, pac, lobbying_firm, healthcare_organization).", required=True),
                 _col("parent_org_id", "string", "Parent org_id in the federal or corporate hierarchy; acyclic.", defn="org-id"),
-                _col("connected_sponsor_org_id", "string", "Separate organization listed as the committee's connected sponsor.", defn="org-id"),
                 _col("state", "string", "Two-letter state or jurisdiction code."),
                 _col("country", "string", "Country code when known."),
                 status_col,
@@ -514,19 +543,34 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             ],
         ),
         _table(
-            "person-organization-affiliations",
+            "entity-relationships",
             role="derived",
             origin="rule",
-            granularity="One time-bounded role linking a person entity to an organization entity.",
-            description="Cross-stack affiliations uniting congressional service, judicial commissions, campaign committees, and organizational leadership.",
+            granularity="One assertion episode of a standing relationship (role, membership, representation, sponsorship) between two source-identified endpoints.",
+            description="Standing relationships keyed on source identifiers, never entity IDs: identity is (subject, relationship_type, object); asserted_by and evidence_locator are required but outside the identity, so merges and redirects never rewrite an edge. Endpoints need no entity yet; answers/projected-relationships projects those that resolve at as_of. Money flows stay in spicy-regs; contribution and disclosure records never assert an edge (guard:no-contributor-edges).",
             properties=[
-                _col("person_id", "string", "Person entity identifier.", pk_pos=1, defn="person-id"),
-                _col("org_id", "string", "Organization entity identifier.", pk_pos=2, defn="org-id"),
-                _col("role_kind", "string", "Normalized affiliation role kind.", pk_pos=3),
-                _col("start_date", "date", "Effective start date of the affiliation.", pk_pos=4),
-                _col("end_date", "date", "Effective end date when concluded."),
-                _col("title", "string", "Published title or office held."),
-                _col("source_system", "string", "Registry system used in the constructed affiliation example.", required=True),
+                _col("relationship_id", "string", "rel- and the first 16 hex of SHA-256 over relationship_key, asserted_by and valid_from (the episode grain).", pk_pos=1, pattern=RELATIONSHIP_ID_PATTERN),
+                _col("relationship_key", "string", "Canonical key subject_system:subject_identifier|relationship_type|object_system:object_identifier, with % and | percent-encoded inside identifiers.", required=True),
+                _col("relationship_type", "string", f"One of {', '.join(RELATIONSHIP_TYPES)}; each type fixes its subject and object systems.", required=True),
+                _col("subject_kind", "string", "Entity kind of the subject's system.", required=True),
+                _col("subject_system", "string", "Identifier or mention system of the subject.", required=True),
+                _col("subject_identifier", "string", "Subject identifier in that system.", required=True),
+                _col("object_kind", "string", "Entity kind of the object's system.", required=True),
+                _col("object_system", "string", "Identifier or mention system of the object.", required=True),
+                _col("object_identifier", "string", "Object identifier in that system.", required=True),
+                _col("valid_from", "date", "First day of the episode (inclusive).", required=True),
+                _col("valid_through", "date", "Last day of the episode (inclusive); null while open."),
+                _col("validity_basis", "string", f"How the interval is known, one of {', '.join(VALIDITY_BASES)}.", required=True),
+                _col("first_observed_on", "date", "Earliest publisher observation of the episode, when the source dates one."),
+                _col("last_observed_on", "date", "Latest publisher observation of the episode, when the source dates one."),
+                _col("observation_count", "integer", "Source records behind the episode.", required=True),
+                _col("role_detail", "string", "Published title, rank or designation code as the source writes it."),
+                _col("asserted_by", "string", f"Publisher record family asserting the edge, one of {', '.join(RELATIONSHIP_ASSERTERS)}.", required=True),
+                _col("method_version", "string", "Extraction method, as method@version.", required=True, pattern=METHOD_VERSION_PATTERN),
+                _col("evidence_locator", "string", "spicy-regs:<table>@sha256:<file digest>#<native key JSON> (or seed:<dataset>#<key>).", required=True),
+                _col("assertion_basis", "string", f"One of {', '.join(ASSERTION_BASES)}.", required=True),
+                _col("audience", "string", f"Publication tier, one of {', '.join(AUDIENCES)}; never wider than either endpoint (guard:relationship-audience).", required=True),
+                sha_col,
             ],
         ),
         _table(
@@ -694,7 +738,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("fec_candidate_id", "string", "FEC candidate ID; the smallest when several are current.", defn="fec-candidate-id"),
                 _col("npi", "string", "CMS 10-digit clinician NPI.", defn="npi"),
                 _col("identifier_count", "integer", "Count of current external identifiers held by this person.", required=True),
-                _col("affiliation_count", "integer", "Count of recorded organization affiliations for this person.", required=True),
+                _col("affiliation_count", "integer", "Count of distinct standing relationships (linked/entity-relationships keys) joining this person to an organization endpoint, the person resolved through an identifier current at as_of.", required=True),
             ],
         ),
         _table(
@@ -722,7 +766,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("state", "string", "Two-letter state or jurisdiction code."),
                 _col("country", "string", "Country code when known."),
                 _col("identifier_count", "integer", "Count of current external identifiers held by this organization.", required=True),
-                _col("affiliated_person_count", "integer", "Count of distinct people affiliated with this organization.", required=True),
+                _col("affiliated_person_count", "integer", "Count of distinct people joined to this organization by a standing relationship, both ends resolved through identifiers current at as_of.", required=True),
             ],
         ),
         _table(
@@ -743,9 +787,39 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             ],
         ),
     ]
+    # DDK catalog IDs drop the layer, so the projection cannot share linked/entity-relationships' name.
+    l4_tables.append(_table(
+        "projected-relationships",
+        role="application",
+        origin="rule",
+        granularity="One standing relationship key whose two endpoints resolve to current entities at as_of.",
+        description="Standing relationships projected to current entity IDs: each endpoint resolves through an identifier current at as_of (one redirect hop) or, for a mention, through a current positive judgement. Carries the union interval of all episodes, every asserter, and a conflict flag when asserters disagree on the interval; carries the relationship guards as ODCS quality rules.",
+        properties=[
+            _col("relationship_key", "string", "Canonical edge key (linked/entity-relationships).", pk_pos=1),
+            _col("as_of", "date", "Release effective date of the projection.", required=True),
+            _col("relationship_type", "string", "Relationship type.", required=True),
+            _col("subject_kind", "string", "Entity kind of the subject.", required=True),
+            _col("subject_system", "string", "Subject identifier system.", required=True),
+            _col("subject_identifier", "string", "Subject identifier.", required=True),
+            _col("subject_entity_id", "string", "Current entity the subject resolves to.", required=True),
+            _col("object_kind", "string", "Entity kind of the object.", required=True),
+            _col("object_system", "string", "Object identifier system.", required=True),
+            _col("object_identifier", "string", "Object identifier.", required=True),
+            _col("object_entity_id", "string", "Current entity the object resolves to.", required=True),
+            _col("role_detail", "string", "Published title, rank or designation (the greatest across episodes)."),
+            _col("valid_from", "date", "Earliest episode start.", required=True),
+            _col("valid_through", "date", "Latest episode end; null when any episode is open."),
+            _col("is_current", "boolean", "Whether as_of falls inside some episode.", required=True),
+            _col("asserted_by", "string", "Every asserter, sorted and joined by '; '.", required=True),
+            _col("episode_count", "integer", "Assertion episodes behind the key.", required=True),
+            _col("conflict", "boolean", "Whether two asserters state different overall intervals.", required=True),
+            _col("audience", "string", "Publication tier: publishable only when every episode and both endpoints are.", required=True),
+        ],
+    ))
     l4_tables[0]["odcs"]["quality"] = crosswalk_agreement_rules("person_id", PERSON_PROJECTIONS)
     l4_tables[1]["odcs"]["quality"] = crosswalk_agreement_rules("org_id", ORGANIZATION_PROJECTIONS)
     l4_tables[2]["odcs"]["quality"] = entity_resolution_guards()
+    l4_tables[3]["odcs"]["quality"] = relationship_guards()
 
     l0_rels = [
         _rel(
@@ -823,9 +897,19 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
 
     l3_rels = [
         _rel("organizations-parent", "organizations", ["parent_org_id"], "organizations", ["org_id"], meaning="Links a subagency or subsidiary to its parent organization."),
-        _rel("organizations-connected-sponsor", "organizations", ["connected_sponsor_org_id"], "organizations", ["org_id"], meaning="Links a political committee to its distinct connected sponsor."),
-        _rel("affiliations-person", "person-organization-affiliations", ["person_id"], "people", ["person_id"], nulls="reject", resolution="required", meaning="Every affiliation references a valid person_id."),
-        _rel("affiliations-org", "person-organization-affiliations", ["org_id"], "organizations", ["org_id"], nulls="reject", resolution="required", meaning="Every affiliation references a valid org_id."),
+        # Edge endpoints join the index by key, unresolved allowed: an edge lands before its endpoint's entity.
+        *(
+            _rel(f"entity-relationships-{role}", "entity-relationships", [f"{role}_kind", f"{role}_system", f"{role}_identifier"],
+                 "entity-identifiers", ["entity_kind", "source_system", "source_identifier"],
+                 meaning=f"The {role} endpoint names an identifier the index may hold (resolved at as_of in answers/projected-relationships).")
+            for role in ("subject", "object")
+        ),
+        _rel("entity-relationships-object-mention", "entity-relationships", ["object_system", "object_identifier"],
+             "/source/relationship-mentions", ["mention_system", "mention_identifier"],
+             source_when={"field": "object_system", "equals": "org_mention"}, nulls="reject", resolution="required",
+             meaning="A mention object is recorded with its publisher text."),
+        _rel("entity-relationships-originals", "entity-relationships", ["source_sha256"], "/original/originals", ["sha256"],
+             nulls="reject", meaning="Traces each edge to the pinned bundle file that carries it."),
         _rel("entity-identifiers-person", "entity-identifiers", ["person_id"], "people", ["person_id"], source_when={"field": "entity_kind", "equals": "person"}, nulls="reject", resolution="required", meaning="Each person identifier resolves to its holding person."),
         _rel("entity-identifiers-org", "entity-identifiers", ["org_id"], "organizations", ["org_id"], source_when={"field": "entity_kind", "equals": "organization"}, nulls="reject", resolution="required", meaning="Each organization identifier resolves to its holding organization."),
         *(
@@ -878,6 +962,15 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         _rel("entity-resolution-org", "entity-resolution", ["entity_id"], "/linked/organizations", ["org_id"], source_when={"field": "entity_kind", "equals": "organization"}, cardinality="one_to_one", nulls="reject", resolution="required", meaning="Each organization resolution row maps one issued organization ID."),
         _rel("entity-resolution-current-person", "entity-resolution", ["current_entity_id"], "/linked/people", ["person_id"], source_when={"field": "entity_kind", "equals": "person"}, resolution="required", meaning="Each answering person resolution lands on a current person."),
         _rel("entity-resolution-current-org", "entity-resolution", ["current_entity_id"], "/linked/organizations", ["org_id"], source_when={"field": "entity_kind", "equals": "organization"}, resolution="required", meaning="Each answering organization resolution lands on a current organization."),
+        _rel("projected-relationships-edges", "projected-relationships", ["relationship_key"], "/linked/entity-relationships", ["relationship_key"],
+             cardinality="many_to_many", nulls="reject", resolution="required", meaning="Each projected relationship summarizes the episodes of one key."),
+        *(
+            _rel(f"projected-relationships-{role}-{tag}", "projected-relationships", [f"{role}_entity_id"], f"/linked/{target}", [key],
+                 source_when={"field": f"{role}_kind", "equals": kind}, nulls="reject", resolution="required",
+                 meaning=f"Each projected {role} lands on a current {kind}.")
+            for role in ("subject", "object")
+            for tag, kind, target, key in (("person", "person", "people", "person_id"), ("org", "organization", "organizations", "org_id"))
+        ),
     ]
 
     l2_recipes = [
@@ -903,11 +996,12 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             "inputs": {
                 "people": "/linked/people",
                 "entity_identifiers": "/linked/entity-identifiers",
-                "person_organization_affiliations": "/linked/person-organization-affiliations",
+                "entity_relationships": "/linked/entity-relationships",
             },
             "relationships": [
                 f"{PROJECT_URN}:relationship:entity-identifiers-person",
-                f"{PROJECT_URN}:relationship:affiliations-person",
+                f"{PROJECT_URN}:relationship:entity-relationships-subject",
+                f"{PROJECT_URN}:relationship:entity-relationships-object",
             ],
             "parameters": AS_OF_PARAMETERS,
             "resultDataset": "person-crosswalk",
@@ -919,11 +1013,12 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             "inputs": {
                 "organizations": "/linked/organizations",
                 "entity_identifiers": "/linked/entity-identifiers",
-                "person_organization_affiliations": "/linked/person-organization-affiliations",
+                "entity_relationships": "/linked/entity-relationships",
             },
             "relationships": [
                 f"{PROJECT_URN}:relationship:entity-identifiers-org",
-                f"{PROJECT_URN}:relationship:affiliations-org",
+                f"{PROJECT_URN}:relationship:entity-relationships-subject",
+                f"{PROJECT_URN}:relationship:entity-relationships-object",
             ],
             "parameters": AS_OF_PARAMETERS,
             "resultDataset": "organization-crosswalk",
@@ -951,6 +1046,29 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             ],
             "parameters": AS_OF_PARAMETERS,
             "resultDataset": "entity-resolution",
+        },
+        {
+            "id": f"{PROJECT_URN}:recipe:projected-relationships",
+            "sql": "sql/projected_relationships.sql",
+            "dialect": "datafusion",
+            # The projection reads the edges, the index, redirects and judgements (mention resolution);
+            # the spine and mentions feed the relationship guards carried as ODCS quality rules.
+            "inputs": {
+                "entity_relationships": "/linked/entity-relationships",
+                "relationship_mentions": "/source/relationship-mentions",
+                "entity_identifiers": "/linked/entity-identifiers",
+                "entity_redirects": "/linked/entity-redirects",
+                "entity_judgements": "/linked/entity-judgements",
+                "people": "/linked/people",
+                "organizations": "/linked/organizations",
+            },
+            "relationships": [
+                f"{PROJECT_URN}:relationship:entity-relationships-subject",
+                f"{PROJECT_URN}:relationship:entity-relationships-object",
+                f"{PROJECT_URN}:relationship:entity-relationships-object-mention",
+            ],
+            "parameters": AS_OF_PARAMETERS,
+            "resultDataset": "projected-relationships",
         },
     ]
 
@@ -988,7 +1106,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         "linked": {
             "contract_file": "linked.odcs.json",
             "title": "SpicyEntities Canonical Entity Graph (L3)",
-            "purpose": "Person and organization spines with opaque issued IDs, the identifier index, judgement ledger, redirects, labels, lifecycle events, affiliations, matches and human override evidence.",
+            "purpose": "Person and organization spines with opaque issued IDs, the identifier index, judgement ledger, redirects, labels, lifecycle events, standing relationships, matches and human override evidence.",
             "product_type": "aggregate",
             "tables": l3_tables,
             "input_ports": [
@@ -1002,14 +1120,15 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         "answers": {
             "contract_file": "answers.odcs.json",
             "title": "SpicyEntities Cross-Domain Entity Crosswalks (L4)",
-            "purpose": "Executable DataFusion SQL crosswalks projected from the identifier index, the ID resolution map, and the identity guards they carry.",
+            "purpose": "Executable DataFusion SQL crosswalks projected from the identifier index, the ID resolution map, standing relationships projected to current entities, and the identity and relationship guards they carry.",
             "product_type": "consumer-aligned",
             "tables": l4_tables,
             "input_ports": [
                 ("people", f"{PROJECT_URN}:linked", "/linked/people"),
                 ("organizations", f"{PROJECT_URN}:linked", "/linked/organizations"),
                 ("entity-identifiers", f"{PROJECT_URN}:linked", "/linked/entity-identifiers"),
-                ("person-organization-affiliations", f"{PROJECT_URN}:linked", "/linked/person-organization-affiliations"),
+                ("entity-relationships", f"{PROJECT_URN}:linked", "/linked/entity-relationships"),
+                ("relationship-mentions", f"{PROJECT_URN}:source", "/source/relationship-mentions"),
                 ("entity-redirects", f"{PROJECT_URN}:linked", "/linked/entity-redirects"),
                 ("entity-judgements", f"{PROJECT_URN}:linked", "/linked/entity-judgements"),
                 ("entity-labels", f"{PROJECT_URN}:linked", "/linked/entity-labels"),
@@ -1267,7 +1386,7 @@ def _person(anchor: Anchor, name: str, normalized: str, role: str, *, birth_year
 
 
 def _org(anchor: Anchor, name: str, kind: str, *, identifiers: Sequence[Anchor], state: str | None = None,
-         country: str | None = "US", parent: Anchor | None = None, sponsor: Anchor | None = None,
+         country: str | None = "US", parent: Anchor | None = None,
          audience: str = "internal_evidence_only") -> dict[str, Any]:
     """An organization spec; publishing one needs an explicit audience, as for people."""
     return {
@@ -1276,7 +1395,7 @@ def _org(anchor: Anchor, name: str, kind: str, *, identifiers: Sequence[Anchor],
                 "status": "active", "audience": audience},
         "identifiers": [(system, value, (system, value) == anchor, None, None) for system, value in identifiers],
         "labels": [("canonical", name, None, None)],
-        "parent": parent, "sponsor": sponsor,
+        "parent": parent,
     }
 
 
@@ -1348,8 +1467,9 @@ def _entity_specs(agencies: Sequence[Mapping[str, Any]], uei: str, legal_busines
         _org(("ein", "999999902"), "Example Medical Association", "nonprofit", state="IL",
              identifiers=[("ein", "999999902"), ("lda_registrant", "999999901"), ("lda_client", "999999903")]),
         # The PAC shares its sponsor's EIN in practice; EIN stays with the sponsor and never merges them.
+        # The sponsor is a connected-organization edge (seed_relationships), not a column.
         _org(("fec_committee", "C99999993"), "EXAMPLE MEDICAL ASSOCIATION POLITICAL ACTION COMMITTEE", "pac",
-             identifiers=[("fec_committee", "C99999993")], sponsor=("ein", "999999902")),
+             identifiers=[("fec_committee", "C99999993")]),
         _org(("fec_committee", "C99999991"), "Avery Example for Congress", "pac", state="CA",
              identifiers=[("fec_committee", "C99999991")]),
         _org(("fec_committee", "C99999992"), "Friends of Morgan Example", "pac", state="NY",
@@ -1418,6 +1538,51 @@ def _seed_judgements() -> list[dict[str, Any]]:
                    rationale="Shared EIN."),
         _judgement("organization", sponsor_ein, pac, "negative", "E4", created_at=at(2026, 11, 20),
                    actor="reviewer:seed", rationale="The PAC is the association's separate segregated fund: a shared EIN is not identity."),
+        # The PAC's connected-organization mention resolves to the association through its LDA registrant ID.
+        _judgement("organization", ("lda_registrant", "999999901"), SEED_SPONSOR_MENTION, "positive", "E4",
+                   created_at=at(2026, 12, 5), actor="reviewer:seed",
+                   rationale="FEC names EXAMPLE MEDICAL ASSOCIATION as the PAC's connected organization; the LDA registrant is that association."),
+    ]
+
+
+# The sponsor the PAC names, as FEC writes it; a mention until a judgement resolves it.
+SEED_SPONSOR_MENTION = ("org_mention", "fec-connected-org:" + sha256(b"example medical association").hexdigest()[:16])
+
+
+def _edge(rtype: str, subject: Anchor, obj: Anchor, valid_from: date, source: str, locator: str, *,
+          valid_through: date | None = None, role_detail: str | None = None, basis: str = "publisher_stated",
+          validity: str = "stated") -> dict[str, Any]:
+    """A constructed edge row asserted by a seed fixture (source: its constructed system)."""
+    key = relationship_key(subject[0], subject[1], rtype, obj[0], obj[1])
+    kinds = SYSTEM_KINDS
+    return {
+        "relationship_id": relationship_id(key, "seed:constructed", valid_from.isoformat()),
+        "relationship_key": key, "relationship_type": rtype,
+        "subject_kind": kinds[subject[0]], "subject_system": subject[0], "subject_identifier": subject[1],
+        "object_kind": kinds[obj[0]], "object_system": obj[0], "object_identifier": obj[1],
+        "valid_from": valid_from, "valid_through": valid_through, "validity_basis": validity,
+        "first_observed_on": None, "last_observed_on": None, "observation_count": 1, "role_detail": role_detail,
+        "asserted_by": "seed:constructed", "method_version": SEED_METHOD, "evidence_locator": f"seed:{locator}",
+        "assertion_basis": basis, "audience": "internal_evidence_only", "source": source,
+    }
+
+
+def seed_relationships() -> list[dict[str, Any]]:
+    """Constructed edges over the fixtures: two principal committees, a connected sponsor (a mention the
+    seed judgement resolves) and an LDA self-filer (lobbies_for in_house, the self-loop exception)."""
+    return [
+        _edge("principal_campaign_committee", ("fec_candidate", "H8CA99991"), ("fec_committee", "C99999991"),
+              date(2023, 1, 1), "fec_candidate", 'fec-candidates-ref#{"candidate_id":"H8CA99991"}',
+              valid_through=date(2024, 12, 31), validity="cycle"),
+        _edge("principal_campaign_committee", ("fec_candidate", "S8NY99992"), ("fec_committee", "C99999992"),
+              date(2027, 1, 1), "fec_candidate", 'fec-candidates-ref#{"candidate_id":"S8NY99992"}',
+              valid_through=date(2028, 12, 31), validity="cycle"),
+        _edge("connected_organization", ("fec_committee", "C99999993"), SEED_SPONSOR_MENTION, date(2021, 1, 1),
+              "fec_committee", 'fec-committees-ref#{"committee_id":"C99999993"}',
+              basis="publisher_stated_name_endpoint"),
+        _edge("lobbies_for", ("lda_registrant", "999999901"), ("lda_client", "999999903"), date(2020, 1, 1),
+              "lda_client", 'lda-clients-ref#{"client_id":"999999903"}', role_detail="in_house",
+              validity="filing_period"),
     ]
 
 
@@ -1444,7 +1609,6 @@ def _seed_rows_by_dataset(
             organizations.append({
                 "org_id": entity_id, **spec["row"],
                 "parent_org_id": ids[spec["parent"]] if spec.get("parent") else None,
-                "connected_sponsor_org_id": ids[spec["sponsor"]] if spec.get("sponsor") else None,
             })
         for system, value, primary, valid_from, valid_through in spec["identifiers"]:
             identifiers.append({
@@ -1478,7 +1642,7 @@ def _seed_rows_by_dataset(
     nulls = pa.nulls(n, pa.string())
     bulk_orgs = pa.table({"org_id": org_ids, **{c: reg.entities[c] for c in (
         "canonical_name", "org_kind", "state", "country", "status", "audience")},
-        "parent_org_id": nulls, "connected_sponsor_org_id": nulls})
+        "parent_org_id": nulls})
     bulk_ids = pa.table({
         "entity_kind": pa.array(["organization"] * n), "source_system": reg.entities["anchor_system"],
         "source_identifier": reg.entities["anchor_identifier"], "person_id": nulls, "org_id": org_ids,
@@ -1503,6 +1667,13 @@ def _seed_rows_by_dataset(
 
     avery, morgan = pid("bioguide", "X999991"), pid("bioguide", "X999992")
     sage = pid("nppes", "1999999919")
+    rels = landed_relationships()
+    # D7: exact-unique-name proposals for FEC connected organizations (queued, never applied).
+    proposals = mention_proposals(
+        rels.mentions,
+        pa.concat_tables([pa.Table.from_pylist(labels, schema=bulk_labels.schema), bulk_labels]),
+        pa.concat_tables([pa.Table.from_pylist(identifiers, schema=bulk_ids.schema), bulk_ids]),
+    ) if rels.mentions is not None else []
     match_targets = {
         ("irs_eo", "999999902"): ("organization", pid("ein", "999999902")),
         ("bioguide", "X999991"): ("person", avery),
@@ -1523,15 +1694,16 @@ def _seed_rows_by_dataset(
         "source/sam-entities-ref": [sam_row],
         "linked/people": people,
         "linked/organizations": BulkRows(organizations, bulk_orgs, bulk_sources),
-        "linked/person-organization-affiliations": [
-            {"person_id": avery, "org_id": pid("fec_committee", "C99999991"), "role_kind": "principal_campaign_committee",
-             "start_date": date(1987, 6, 2), "end_date": None, "title": "Candidate", "source_system": "fec_candidate"},
-            {"person_id": morgan, "org_id": pid("fec_committee", "C99999992"), "role_kind": "principal_campaign_committee",
-             "start_date": date(1998, 1, 1), "end_date": None, "title": "Candidate", "source_system": "fec_candidate"},
-            {"person_id": sage, "org_id": pid("ein", "999999902"), "role_kind": "clinical_advisory",
-             "start_date": date(2021, 1, 20), "end_date": date(2023, 6, 30), "title": "Clinical Adviser",
-             "source_system": "nppes"},
-        ],
+        "linked/entity-relationships": BulkRows(
+            [{**{k: v for k, v in edge.items() if k != "source"}, "source_sha256": sha_by_system[edge["source"]]}
+             for edge in seed_relationships()], rels.edges, rels.sources),
+        "source/relationship-mentions": BulkRows([{
+            "mention_system": SEED_SPONSOR_MENTION[0], "mention_identifier": SEED_SPONSOR_MENTION[1],
+            "mention_family": "fec-connected-org", "mention_text": "EXAMPLE MEDICAL ASSOCIATION",
+            "normalized_text": "example medical association", "rule_version": "mention-normalize@1", "edge_count": 1,
+            "locator": 'seed:fec-committees-ref#{"committee_id":"C99999993"}',
+            "source_sha256": sha_by_system["fec_committee"],
+        }], rels.mentions, rels.sources),
         "linked/entity-identifiers": BulkRows(identifiers, bulk_ids, bulk_sources),
         "linked/entity-judgements": _seed_judgements() + [
             _judgement(j["kind"], j["left"], j["right"], j["judgement"], j["grade"], created_at=j["created_at"],
@@ -1542,7 +1714,7 @@ def _seed_rows_by_dataset(
         "linked/entity-labels": BulkRows(labels, bulk_labels, bulk_sources),
         "linked/entity-lifecycle-events": events,
         "linked/entity-overrides": [],
-        "linked/review-queue": sorted([*landing.queue, *reg.queue], key=lambda row: row["queue_id"]),
+        "linked/review-queue": sorted([*landing.queue, *reg.queue, *proposals], key=lambda row: row["queue_id"]),
         "source/bundle-identifier-claims": BulkRows(landing.claims, reg.claims),
         "source/irs527-ein-attributes": BulkRows([], reg.ein_attributes),
         "linked/entity-matches": [

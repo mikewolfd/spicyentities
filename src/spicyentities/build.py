@@ -51,8 +51,12 @@ CATALOG_VERSION = "0.1.0"
 # lands the P4 organizations (SAM UEIs, FEC committees, GLEIF-mapped SEC filers and
 # FDIC banks) column-wise, the IRS 527 EIN attribute table, and makes the
 # constructed fixtures internal; seed-v9 lands P2's 19 hand-verified wrong-person
-# DIME rid/ICPSR pairs as negative judgements, so the merge guard protects them.
-SEED_VERSION = "seed-v9"
+# DIME rid/ICPSR pairs as negative judgements, so the merge guard protects them;
+# seed-v10 adds standing relationships (linked/entity-relationships, the mention
+# records and the answers projection; plans/relationships.md RL0) and retires the
+# person-organization-affiliations table and organizations.connected_sponsor_org_id,
+# whose content becomes edges (no consumer binds either).
+SEED_VERSION = "seed-v10"
 # Prefix for release IDs that also identify exact version membership.
 SEED_RELEASE_ID = f"urn:spicyentities:release:{SEED_VERSION}"
 SEED_AUTHORITY = "urn:spicyentities"
@@ -1154,10 +1158,6 @@ def _materialize_seed(
         for side in ("left", "right"):
             alias_sources["linked/entity-judgements"] |= holders[
                 (row[f"{side}_source_system"], row[f"{side}_source_identifier"])]
-    for row in rows_by_alias["linked/person-organization-affiliations"]:
-        alias_sources["linked/person-organization-affiliations"].update(
-            entity_sources[row["person_id"]], entity_sources[row["org_id"]],
-        )
     source_by_system = {spec["system"]: source_ids[spec["sha256"]] for spec in source_specs}
     # Succession dates on agency records and rename events come from the retained events table.
     alias_sources["source/federal-agencies"].add(source_by_system["federal_agency_events"])

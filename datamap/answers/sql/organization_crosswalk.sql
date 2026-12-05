@@ -21,12 +21,26 @@ projected AS (
   FROM current_ids
   GROUP BY org_id
 ),
+-- People joined to the organization by a standing relationship, both ends through current identifiers.
+person_ids AS (
+  SELECT person_id, source_system, source_identifier
+  FROM entity_identifiers
+  WHERE entity_kind = 'person'
+    AND (valid_from IS NULL OR valid_from <= CAST($as_of AS DATE))
+    AND (valid_through IS NULL OR valid_through >= CAST($as_of AS DATE))
+),
 distinct_org_people AS (
-  SELECT
-    org_id,
-    person_id
-  FROM person_organization_affiliations
-  GROUP BY org_id, person_id
+  SELECT c.org_id, p.person_id
+  FROM entity_relationships AS e
+  JOIN current_ids AS c ON c.source_system = e.object_system AND c.source_identifier = e.object_identifier
+  JOIN person_ids AS p ON p.source_system = e.subject_system AND p.source_identifier = e.subject_identifier
+  WHERE e.subject_kind = 'person' AND e.object_kind = 'organization'
+  UNION
+  SELECT c.org_id, p.person_id
+  FROM entity_relationships AS e
+  JOIN current_ids AS c ON c.source_system = e.subject_system AND c.source_identifier = e.subject_identifier
+  JOIN person_ids AS p ON p.source_system = e.object_system AND p.source_identifier = e.object_identifier
+  WHERE e.subject_kind = 'organization' AND e.object_kind = 'person'
 ),
 people_counts AS (
   SELECT

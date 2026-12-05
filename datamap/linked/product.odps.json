@@ -7,7 +7,7 @@
   "status": "active",
   "type": "aggregate",
   "description": {
-    "purpose": "Person and organization spines with opaque issued IDs, the identifier index, judgement ledger, redirects, labels, lifecycle events, affiliations, matches and human override evidence."
+    "purpose": "Person and organization spines with opaque issued IDs, the identifier index, judgement ledger, redirects, labels, lifecycle events, standing relationships, matches and human override evidence."
   },
   "outputPorts": [
     {
@@ -21,7 +21,7 @@
       "version": "0.1.0"
     },
     {
-      "name": "person-organization-affiliations",
+      "name": "entity-relationships",
       "contractId": "urn:spicyentities:linked",
       "version": "0.1.0"
     },
@@ -139,6 +139,11 @@
     },
     {
       "name": "irs527-ein-attributes",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "relationship-mentions",
       "contractId": "urn:spicyentities:source",
       "version": "0.1.0"
     }

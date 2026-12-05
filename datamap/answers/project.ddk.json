@@ -37,6 +37,14 @@
       "catalogId": "urn:spicyentities:dataset:person-crosswalk",
       "role": "application",
       "origin": "rule"
+    },
+    "projected-relationships": {
+      "kind": "dataset",
+      "path": "answers.odcs.json",
+      "object": "projected_relationships",
+      "catalogId": "urn:spicyentities:dataset:projected-relationships",
+      "role": "application",
+      "origin": "rule"
     }
   },
   "imports": {},
@@ -73,9 +81,16 @@
       {
         "product": "answers-product",
         "direction": "input",
-        "port": "person-organization-affiliations",
+        "port": "entity-relationships",
         "version": "0.1.0",
-        "dataset": "/linked/person-organization-affiliations"
+        "dataset": "/linked/entity-relationships"
+      },
+      {
+        "product": "answers-product",
+        "direction": "input",
+        "port": "relationship-mentions",
+        "version": "0.1.0",
+        "dataset": "/source/relationship-mentions"
       },
       {
         "product": "answers-product",
@@ -139,6 +154,13 @@
         "port": "entity-resolution",
         "version": "0.1.0",
         "dataset": "entity-resolution"
+      },
+      {
+        "product": "answers-product",
+        "direction": "output",
+        "port": "projected-relationships",
+        "version": "0.1.0",
+        "dataset": "projected-relationships"
       }
     ],
     "relationships": [
@@ -331,6 +353,167 @@
         "resolution": "required",
         "nulls": "skip",
         "meaning": "Each answering organization resolution lands on a current organization."
+      },
+      {
+        "id": "urn:spicyentities:relationship:projected-relationships-edges",
+        "source": {
+          "dataset": "projected-relationships",
+          "paths": [
+            [
+              {
+                "field": "relationship_key"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/linked/entity-relationships",
+          "paths": [
+            [
+              {
+                "field": "relationship_key"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Each projected relationship summarizes the episodes of one key."
+      },
+      {
+        "id": "urn:spicyentities:relationship:projected-relationships-subject-person",
+        "source": {
+          "dataset": "projected-relationships",
+          "paths": [
+            [
+              {
+                "field": "subject_entity_id"
+              }
+            ]
+          ],
+          "when": {
+            "field": "subject_kind",
+            "equals": "person"
+          }
+        },
+        "target": {
+          "dataset": "/linked/people",
+          "paths": [
+            [
+              {
+                "field": "person_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Each projected subject lands on a current person."
+      },
+      {
+        "id": "urn:spicyentities:relationship:projected-relationships-subject-org",
+        "source": {
+          "dataset": "projected-relationships",
+          "paths": [
+            [
+              {
+                "field": "subject_entity_id"
+              }
+            ]
+          ],
+          "when": {
+            "field": "subject_kind",
+            "equals": "organization"
+          }
+        },
+        "target": {
+          "dataset": "/linked/organizations",
+          "paths": [
+            [
+              {
+                "field": "org_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Each projected subject lands on a current organization."
+      },
+      {
+        "id": "urn:spicyentities:relationship:projected-relationships-object-person",
+        "source": {
+          "dataset": "projected-relationships",
+          "paths": [
+            [
+              {
+                "field": "object_entity_id"
+              }
+            ]
+          ],
+          "when": {
+            "field": "object_kind",
+            "equals": "person"
+          }
+        },
+        "target": {
+          "dataset": "/linked/people",
+          "paths": [
+            [
+              {
+                "field": "person_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Each projected object lands on a current person."
+      },
+      {
+        "id": "urn:spicyentities:relationship:projected-relationships-object-org",
+        "source": {
+          "dataset": "projected-relationships",
+          "paths": [
+            [
+              {
+                "field": "object_entity_id"
+              }
+            ]
+          ],
+          "when": {
+            "field": "object_kind",
+            "equals": "organization"
+          }
+        },
+        "target": {
+          "dataset": "/linked/organizations",
+          "paths": [
+            [
+              {
+                "field": "org_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Each projected object lands on a current organization."
       }
     ],
     "recipes": [
@@ -341,11 +524,12 @@
         "inputs": {
           "people": "/linked/people",
           "entity_identifiers": "/linked/entity-identifiers",
-          "person_organization_affiliations": "/linked/person-organization-affiliations"
+          "entity_relationships": "/linked/entity-relationships"
         },
         "relationships": [
           "urn:spicyentities:relationship:entity-identifiers-person",
-          "urn:spicyentities:relationship:affiliations-person"
+          "urn:spicyentities:relationship:entity-relationships-subject",
+          "urn:spicyentities:relationship:entity-relationships-object"
         ],
         "parameters": {
           "type": "object",
@@ -369,11 +553,12 @@
         "inputs": {
           "organizations": "/linked/organizations",
           "entity_identifiers": "/linked/entity-identifiers",
-          "person_organization_affiliations": "/linked/person-organization-affiliations"
+          "entity_relationships": "/linked/entity-relationships"
         },
         "relationships": [
           "urn:spicyentities:relationship:entity-identifiers-org",
-          "urn:spicyentities:relationship:affiliations-org"
+          "urn:spicyentities:relationship:entity-relationships-subject",
+          "urn:spicyentities:relationship:entity-relationships-object"
         ],
         "parameters": {
           "type": "object",
@@ -423,6 +608,39 @@
           "additionalProperties": false
         },
         "resultDataset": "entity-resolution"
+      },
+      {
+        "id": "urn:spicyentities:recipe:projected-relationships",
+        "sql": "sql/projected_relationships.sql",
+        "dialect": "datafusion",
+        "inputs": {
+          "entity_relationships": "/linked/entity-relationships",
+          "relationship_mentions": "/source/relationship-mentions",
+          "entity_identifiers": "/linked/entity-identifiers",
+          "entity_redirects": "/linked/entity-redirects",
+          "entity_judgements": "/linked/entity-judgements",
+          "people": "/linked/people",
+          "organizations": "/linked/organizations"
+        },
+        "relationships": [
+          "urn:spicyentities:relationship:entity-relationships-subject",
+          "urn:spicyentities:relationship:entity-relationships-object",
+          "urn:spicyentities:relationship:entity-relationships-object-mention"
+        ],
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "as_of": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          "required": [
+            "as_of"
+          ],
+          "additionalProperties": false
+        },
+        "resultDataset": "projected-relationships"
       }
     ]
   }

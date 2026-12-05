@@ -81,6 +81,11 @@
       "name": "irs527-ein-attributes",
       "contractId": "urn:spicyentities:source",
       "version": "0.1.0"
+    },
+    {
+      "name": "relationship-mentions",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
     }
   ]
 }

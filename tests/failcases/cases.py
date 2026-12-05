@@ -6,7 +6,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
-from spicyentities._seed_data import _judgement
+from spicyentities._seed_data import SEED_SPONSOR_MENTION, _edge, _judgement
 from spicyentities.ledger import Ledger
 
 Rows = dict[str, list[dict[str, Any]]]
@@ -89,7 +89,7 @@ def renamed_agency(rows: Rows, ledger: Ledger) -> None:
     rows["linked/organizations"].append({
         "org_id": ROGUE_ORG, "canonical_name": "Health Care Finance Administration", "org_kind": "federal_agency",
         "parent_org_id": ledger.id_for("organization", "federal_agencies", "health-and-human-services-department"),
-        "connected_sponsor_org_id": None, "state": None, "country": "US", "status": "active", "audience": "internal_evidence_only",
+        "state": None, "country": "US", "status": "active", "audience": "internal_evidence_only",
     })
     rows["linked/entity-labels"].append({
         "entity_id": ROGUE_ORG, "label_kind": "canonical", "label": "Health Care Finance Administration",
@@ -300,3 +300,104 @@ def made_private(rows: Rows, ledger: Ledger) -> None:
         "internal_evidence_only")
     row, = (row for row in rows["linked/entity-judgements"] if row["left_source_identifier"] == "X999991")
     row["audience"] = "publishable"
+
+
+# --- Standing relationships (plans/relationships.md RL0b) -------------------------------------------
+
+def _seed_edge(rows: Rows, rtype: str) -> dict[str, Any]:
+    edge, = (row for row in rows["linked/entity-relationships"]
+             if row["asserted_by"] == "seed:constructed" and row["relationship_type"] == rtype
+             and row["subject_identifier"] in ("H8CA99991", "C99999993", "999999901"))
+    return edge
+
+
+def _add_edge(rows: Rows, edge: dict[str, Any], **overrides: Any) -> dict[str, Any]:
+    edge.pop("source")
+    row = {**edge, "source_sha256": rows["linked/entity-relationships"][0]["source_sha256"], **overrides}
+    rows["linked/entity-relationships"].append(row)
+    return row
+
+
+@case("judge-given-a-lobbying-edge", "guard:relationship-signature")
+def judge_lobbying(rows: Rows, ledger: Ledger) -> None:
+    # Daniel Anderl Act: a judge carries official-position edges only; no type admits an fjc subject yet.
+    _add_edge(rows, _edge("lobbied_for", ("fjc", "999999991"), ("lda_client", "999999903"), datetime(2020, 1, 1).date(),
+                          "fec_committee", "lda-clients-ref#{}"))
+
+
+@case("edge-without-an-evidence-locator", "guard:relationship-evidence")
+def missing_locator(rows: Rows, ledger: Ledger) -> None:
+    _seed_edge(rows, "principal_campaign_committee")["evidence_locator"] = ""
+
+
+@case("edge-key-not-canonical", "guard:relationship-evidence")
+def bad_key(rows: Rows, ledger: Ledger) -> None:
+    # A pipeline keys the edge on the committee's entity ID instead of its FEC ID.
+    edge = _seed_edge(rows, "principal_campaign_committee")
+    edge["relationship_key"] = edge["relationship_key"].replace("C99999991", ledger.id_for("organization", "fec_committee", "C99999991"))
+
+
+@case("edge-ends-before-it-starts", "guard:relationship-dates")
+def inverted_dates(rows: Rows, ledger: Ledger) -> None:
+    edge = _seed_edge(rows, "principal_campaign_committee")
+    edge["valid_through"] = datetime(2020, 12, 31).date()
+
+
+@case("public-edge-naming-a-private-person", "guard:relationship-audience")
+def edge_wider_than_endpoint(rows: Rows, ledger: Ledger) -> None:
+    # Avery is internal (a constructed fixture): an edge naming Avery may not be publishable.
+    _seed_edge(rows, "principal_campaign_committee")["audience"] = "publishable"
+
+
+@case("individual-contribution-asserted-as-an-edge", "guard:no-contributor-edges")
+def contributor_edge(rows: Rows, ledger: Ledger) -> None:
+    # The statutory wall (52 U.S.C. 30111(a)(4)): an itemized individual receipt becomes "donor -> committee".
+    edge = _edge("connected_organization", ("fec_committee", "C99999991"), SEED_SPONSOR_MENTION,
+                 datetime(2024, 1, 1).date(), "fec_committee", "x")
+    _add_edge(rows, edge, asserted_by="fec:committee-master", relationship_id="rel-00000000000000c1",
+              evidence_locator="spicy-regs:fec_receipts@sha256:" + "0" * 64 + '#{"sub_id":"4123"}')
+
+
+@case("financial-disclosure-asserted-as-an-edge", "guard:no-financial-disclosure-edges")
+def disclosure_edge(rows: Rows, ledger: Ledger) -> None:
+    # 5 U.S.C. 13107: a periodic transaction report never asserts a holding or outside position.
+    edge = _edge("connected_organization", ("fec_committee", "C99999991"), SEED_SPONSOR_MENTION,
+                 datetime(2024, 1, 1).date(), "fec_committee", "x")
+    _add_edge(rows, edge, asserted_by="fec:committee-master", relationship_id="rel-00000000000000d1",
+              evidence_locator="spicy-regs:house_financial_disclosures@sha256:" + "0" * 64 + '#{"doc_id":"1"}')
+
+
+@case("committee-edge-landing-on-itself", "guard:relationship-self-loop")
+def self_loop(rows: Rows, ledger: Ledger) -> None:
+    # Example Manufacturing Company holds both LDA IDs; only a self-filer marked in_house may loop.
+    _add_edge(rows, _edge("lobbies_for", ("lda_registrant", "999999902"), ("lda_client", "999999904"),
+                          datetime(2020, 1, 1).date(), "fec_committee", "lda-clients-ref#{}"))
+
+
+@case("mention-resolved-to-two-organizations", "guard:relationship-mention-resolves-once")
+def mention_twice(rows: Rows, ledger: Ledger) -> None:
+    rows["linked/entity-judgements"].append(
+        _judgement("organization", ("lda_registrant", "999999902"), SEED_SPONSOR_MENTION, "positive", "E5",
+                   created_at=_at(2026, 12, 6), actor="matcher:name-exact", method="name-exact@0"))
+
+
+@case("mention-without-its-record", "guard:relationship-mentions-recorded")
+def unrecorded_mention(rows: Rows, ledger: Ledger) -> None:
+    rows["source/relationship-mentions"].clear()
+
+
+@case("endpoint-system-unregistered", "guard:relationship-endpoint-registered")
+def unregistered(rows: Rows, ledger: Ledger) -> None:
+    edge = _seed_edge(rows, "principal_campaign_committee")
+    edge["subject_kind"] = "organization"  # an FEC candidate ID keys people, never organizations
+
+
+@case("one-episode-asserted-twice", "guard:primary-key:entity_relationships")
+def duplicate_episode(rows: Rows, ledger: Ledger) -> None:
+    edge = _seed_edge(rows, "principal_campaign_committee")
+    rows["linked/entity-relationships"].append({**edge, "relationship_id": "rel-00000000000000e1"})
+
+
+@case("asserter-outside-the-closed-list", "guard:closed-list:entity_relationships.asserted_by")
+def unknown_asserter(rows: Rows, ledger: Ledger) -> None:
+    _seed_edge(rows, "lobbies_for")["asserted_by"] = "scraper:opensecrets"

@@ -84,6 +84,24 @@ SYSTEM_DEFINITIONS: Mapping[str, str | None] = {
     "ror": "ror-id",
     "sec_series": "sec-series-id",
     "wikidata_org": "wikidata-qid",
+    # Relationship endpoints no entity holds yet (plans/relationships.md: edges land on any
+    # registered system). RefSpec has no lda-lobbyist-id definition yet (RL0c deferral).
+    "lda_lobbyist": None,
+}
+# The entity kind each system keys (guard:system-single-kind holds the index to one kind).
+PERSON_SYSTEMS = (
+    "bioguide", "fjc", "fec_candidate", "nppes", "bioguide_previous", "ballotpedia", "bonica_rid", "cspan",
+    "google_entity_id", "govtrack", "house_history", "icpsr", "lis", "maplight", "opensecrets", "pictorial",
+    "thomas", "votesmart", "wikidata", "wikipedia", "lda_lobbyist",
+)
+# Name-only relationship endpoints (plans/relationships.md "mention keys"): `<family>:<sha16 of the
+# normalized text>`. Never anchors, never merge keys, never in the identifier index; a mention resolves
+# to an entity only through a current positive judgement whose other side the index holds.
+MENTION_SYSTEMS: Mapping[str, str] = {"org_mention": "organization", "person_mention": "person"}
+MENTION_IDENTIFIER_PATTERN = r"^[a-z0-9][a-z0-9-]*:[0-9a-f]{16}$"
+SYSTEM_KINDS: Mapping[str, str] = {
+    **{system: "person" if system in PERSON_SYSTEMS else "organization" for system in SYSTEM_DEFINITIONS},
+    **MENTION_SYSTEMS,
 }
 # Systems whose values are re-issued to a different entity over time: they are
 # once_per_entity only among values current at as_of, and an entity recovers its
@@ -237,8 +255,8 @@ CLOSED_LISTS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("entity_judgements", "judgement", JUDGEMENTS),
     ("entity_judgements", "evidence_grade", EVIDENCE_GRADES),
     ("entity_judgements", "audience", AUDIENCES),
-    ("entity_judgements", "left_source_system", tuple(SYSTEM_DEFINITIONS)),
-    ("entity_judgements", "right_source_system", tuple(SYSTEM_DEFINITIONS)),
+    ("entity_judgements", "left_source_system", (*SYSTEM_DEFINITIONS, *MENTION_SYSTEMS)),
+    ("entity_judgements", "right_source_system", (*SYSTEM_DEFINITIONS, *MENTION_SYSTEMS)),
     ("entity_redirects", "entity_kind", ENTITY_KINDS),
     ("entity_redirects", "reason", REDIRECT_REASONS),
     ("entity_labels", "entity_kind", ENTITY_KINDS),
@@ -305,8 +323,8 @@ WHERE retracted_at IS NULL AND judgement = 'positive'
     ))
     rules.append(_rule(
         "guard:positive-judgement-applied",
-        "Both sides of a current positive judgement resolve, after one redirect hop, to the same current entity.",
-        """
+        "Both sides of a current positive judgement resolve, after one redirect hop, to the same current entity (a mention resolution has one indexed side; guard:relationship-mention-resolves-once covers it).",
+        f"""
 WITH idx AS (
   SELECT i.entity_kind, i.source_system, i.source_identifier,
     COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id
@@ -321,6 +339,7 @@ LEFT JOIN idx AS r ON r.entity_kind = j.entity_kind AND r.source_system = j.righ
   AND r.source_identifier = j.right_source_identifier
 WHERE j.retracted_at IS NULL AND j.judgement = 'positive'
   AND (l.entity_id IS NULL OR r.entity_id IS NULL OR l.entity_id <> r.entity_id)
+  AND j.left_source_system NOT IN ({_in(tuple(MENTION_SYSTEMS))}) AND j.right_source_system NOT IN ({_in(tuple(MENTION_SYSTEMS))})
 """,
     ))
 
@@ -404,8 +423,8 @@ SELECT COUNT(DISTINCT org_id) AS violations FROM up WHERE org_id = ancestor
     # (6) Every identity reference resolves.
     rules.append(_rule(
         "guard:identity-targets-resolve",
-        "Identifiers, labels, events and redirects name existing entities; both sides of a judgement name indexed identifiers, except that a negative may name one side the index does not hold yet (a verified wrong pair stays recorded before its other side lands).",
-        "WITH " + _SPINE.strip() + """
+        "Identifiers, labels, events and redirects name existing entities; both sides of a judgement name indexed identifiers, except that a negative may name one side the index does not hold yet (a verified wrong pair stays recorded before its other side lands) and a mention resolution names a relationship mention key opposite an indexed identifier.",
+        "WITH " + _SPINE.strip() + f"""
 SELECT
   (SELECT COUNT(*) FROM entity_identifiers AS i LEFT JOIN spine AS s
      ON s.entity_kind = i.entity_kind AND s.entity_id = COALESCE(i.person_id, i.org_id) WHERE s.entity_id IS NULL)
@@ -423,7 +442,9 @@ SELECT
      LEFT JOIN entity_identifiers AS r ON r.entity_kind = j.entity_kind
        AND r.source_system = j.right_source_system AND r.source_identifier = j.right_source_identifier
      WHERE (l.source_identifier IS NULL OR r.source_identifier IS NULL)
-       AND NOT (j.judgement = 'negative' AND (l.source_identifier IS NOT NULL OR r.source_identifier IS NOT NULL)))
+       AND NOT (j.judgement = 'negative' AND (l.source_identifier IS NOT NULL OR r.source_identifier IS NOT NULL))
+       AND NOT (l.source_identifier IS NOT NULL AND j.right_source_system IN ({_in(tuple(MENTION_SYSTEMS))}))
+       AND NOT (r.source_identifier IS NOT NULL AND j.left_source_system IN ({_in(tuple(MENTION_SYSTEMS))})))
   AS violations
 """,
     ))
@@ -655,4 +676,288 @@ SELECT
   AS violations
 """,
         ))
+    return rules
+
+
+# --- Standing relationships (plans/relationships.md RL0; PHASE2-DECISIONS s2) ---------------------
+#
+# An edge is keyed on source identifiers, never entity IDs: identity is (subject, type, object), each
+# endpoint a registered (system, identifier) pair. `asserted_by` and `evidence_locator` are required
+# attributes outside the identity, so a merge, redirect or later LDA grouping never rewrites an edge;
+# answers/projected-relationships projects edges to entity IDs at as_of.
+
+# The closed relationship vocabulary: type -> (subject systems, object systems). Subject and object
+# kinds follow from SYSTEM_KINDS. No judicial type exists yet: the signature guard refuses any edge
+# with an `fjc` subject (Daniel Anderl Act: judges get official-position edges only, added with the
+# courts lane), and no type carries a disclosed asset or outside position (5 U.S.C. 13107).
+_CAND, _CMTE = ("fec_candidate",), ("fec_committee",)
+RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    # FEC-declared candidate/committee links (cn CAND_PCC; cm CMTE_DSGN; ccl), candidate -> committee.
+    "principal_campaign_committee": (_CAND, _CMTE),  # CAND_PCC; designation P
+    "authorized_committee": (_CAND, _CMTE),  # designation A
+    "joint_fundraising_participant": (_CAND, _CMTE),  # designation J
+    "leadership_pac_sponsor": (_CAND, _CMTE),  # designation D; FEC leadership-PAC sponsor lists
+    "linked_candidate_committee": (_CAND, _CMTE),  # U, B, blank: stated without authorization
+    "connected_organization": (_CMTE, ("org_mention",)),  # CONNECTED_ORG_NM, a name only
+    # LDA representation and employment.
+    "lobbies_for": (("lda_registrant",), ("lda_client",)),
+    "lobbyist_at": (("lda_lobbyist",), ("lda_registrant",)),
+    "lobbied_for": (("lda_lobbyist",), ("lda_client",)),
+    "affiliated_organization": (("lda_client",), ("org_mention",)),
+    "foreign_entity_interest": (("lda_client",), ("org_mention",)),
+    # Congressional committee seats; the committee side is a mention until committee entities land.
+    "committee_member": (("bioguide",), ("org_mention",)),
+}
+VALIDITY_BASES = ("stated", "observed_span", "cycle", "congress", "filing_period", "tax_year", "snapshot")
+ASSERTION_BASES = ("publisher_stated", "publisher_stated_name_endpoint", "derived")
+# The closed list of asserters: a stable publisher record family, and the one spicy-regs table its
+# evidence_locator must name. Statutory wall layer 3 rides on it: an asserter outside this list, or a
+# locator naming another table, refuses the release.
+RELATIONSHIP_ASSERTERS: Mapping[str, str | None] = {
+    "fec:candidate-master": "fec_candidate_history",
+    "fec:committee-master": "fec_committee_history",
+    "fec:ccl-linkage": "fec_relationships",
+    "fec:leadership-pac": "fec_relationships",
+    "lda:filing": "lobbying_filings",
+    "lda:filing-lobbyists": "lobbying_activity_lobbyists",
+    "lda:affiliated-organizations": "lobbying_affiliated_organizations",
+    "lda:foreign-entities": "lobbying_foreign_entities",
+    "congress:committee-assignments": "committee_assignments",
+    "seed:constructed": None,  # the constructed fixtures; locator `seed:<dataset>#<key>`
+}
+# Statutory walls (plans/relationships.md "Statutory enforcement points"). Contribution records
+# (52 U.S.C. 30111(a)(4); ss-39zl "never link commenters or small donors") and financial disclosures
+# (5 U.S.C. 13107) are never relationship sources: the source allowlist refuses these tables, the
+# extraction filter drops individual-contributor rows, and the guards below refuse any edge that
+# names them. SQL LIKE patterns over spicy-regs table names.
+CONTRIBUTION_TABLE_PATTERNS = (
+    "fec_receipts%", "fec_contribution%", "fec_individual%", "fec_intercommittee_transactions%",
+    "fec_inaugural_donations%", "fec_independent_expenditure%", "itcont%", "indiv%", "org_committee_links%",
+    "comments%", "dime%",
+)
+DISCLOSURE_TABLE_PATTERNS = (
+    "%financial_disclosure%", "%ptr%", "oge%", "house_disclosure%", "senate_disclosure%",
+)
+RELATIONSHIP_ID_PATTERN = r"^rel-[0-9a-f]{16}$"
+_LOCATOR_TABLE = "regexp_replace(evidence_locator, '^spicy-regs:([a-z0-9_]+)@.*$', '\\1')"
+
+
+def relationship_key(subject_system: str, subject_identifier: str, relationship_type: str,
+                     object_system: str, object_identifier: str) -> str:
+    """The canonical edge key: `system:identifier|type|system:identifier`.
+
+    Injective: systems and types are closed lists without `:` or `|`, and `%` and `|` inside an
+    identifier are percent-encoded (the RefSpec bridge-key rule, generalized; RL0c keeps the shape
+    for RefSpec's EntityRelationshipKey).
+    """
+    def side(system: str, identifier: str) -> str:
+        return f"{system}:{identifier.replace('%', '%25').replace('|', '%7C')}"
+    return f"{side(subject_system, subject_identifier)}|{relationship_type}|{side(object_system, object_identifier)}"
+
+
+def relationship_id(key: str, asserted_by: str, valid_from: str) -> str:
+    """rel- and the first 16 hex of SHA-256 over the episode grain (key, asserter, valid_from)."""
+    from hashlib import sha256
+    return "rel-" + sha256("\x1f".join((key, asserted_by, valid_from)).encode("utf-8")).hexdigest()[:16]
+
+
+def _sql_key(prefix: str = "") -> str:
+    def side(role: str) -> str:
+        return (f"{prefix}{role}_system || ':' || replace(replace({prefix}{role}_identifier, '%', '%25'), '|', '%7C')")
+    return f"{side('subject')} || '|' || {prefix}relationship_type || '|' || {side('object')}"
+
+
+def _like_any(column: str, patterns: Sequence[str]) -> str:
+    return "(" + " OR ".join(f"{column} LIKE '{pattern}'" for pattern in patterns) + ")"
+
+
+def relationship_guards() -> list[dict[str, Any]]:
+    """The edge guards, as ODCS SQL quality rules on answers/projected-relationships.
+
+    Each is linear or one hash join; none recurses. They read the recipe inputs
+    entity_relationships, relationship_mentions, entity_identifiers, entity_judgements, people and
+    organizations, and the projection itself (${object}).
+    """
+    rules: list[dict[str, Any]] = []
+    for column, values in (("relationship_type", tuple(RELATIONSHIP_TYPES)), ("validity_basis", VALIDITY_BASES),
+                           ("assertion_basis", ASSERTION_BASES), ("audience", AUDIENCES),
+                           ("asserted_by", tuple(RELATIONSHIP_ASSERTERS)),
+                           ("subject_kind", ENTITY_KINDS), ("object_kind", ENTITY_KINDS)):
+        rules.append(_rule(
+            f"guard:closed-list:entity_relationships.{column}",
+            f"entity_relationships.{column} takes only {', '.join(values)}.",
+            f"SELECT COUNT(*) AS violations FROM entity_relationships WHERE {column} IS NULL OR {column} NOT IN ({_in(values)})",
+        ))
+    # Endpoint systems are registered, each kind is its system's, each identifier fits its system's grammar.
+    grammar = []
+    for system, stem in SYSTEM_DEFINITIONS.items():
+        pattern = None
+        if stem is not None:
+            options = json.loads(definition_path(stem).read_bytes()).get("logicalTypeOptions") or {}
+            pattern = options.get("pattern")
+        if pattern:
+            for role in ("subject", "object"):
+                grammar.append(f"({role}_system = '{system}' AND NOT regexp_like({role}_identifier, '{pattern.replace(chr(39), chr(39) * 2)}'))")
+    for system in MENTION_SYSTEMS:
+        for role in ("subject", "object"):
+            grammar.append(f"({role}_system = '{system}' AND NOT regexp_like({role}_identifier, '{MENTION_IDENTIFIER_PATTERN}'))")
+    kinds = ", ".join(f"('{system}', '{kind}')" for system, kind in SYSTEM_KINDS.items())
+    rules.append(_rule(
+        "guard:relationship-endpoint-registered",
+        "Both endpoints name a registered identifier or mention system, carry that system's entity kind, and fit its grammar.",
+        f"""
+WITH kinds(system, kind) AS (VALUES {kinds})
+SELECT
+  (SELECT COUNT(*) FROM entity_relationships AS e
+   LEFT JOIN kinds AS s ON s.system = e.subject_system AND s.kind = e.subject_kind
+   LEFT JOIN kinds AS o ON o.system = e.object_system AND o.kind = e.object_kind
+   WHERE s.system IS NULL OR o.system IS NULL)
+  + (SELECT COUNT(*) FROM entity_relationships WHERE {' OR '.join(grammar)})
+  AS violations
+""",
+    ))
+    signatures = ", ".join(f"('{rtype}', '{subject}', '{obj}')" for rtype, (subjects, objects) in RELATIONSHIP_TYPES.items()
+                           for subject in subjects for obj in objects)
+    rules.append(_rule(
+        "guard:relationship-signature",
+        "Each edge's (type, subject system, object system) is one its type's signature allows; no judicial subject has a type outside official positions.",
+        f"""
+WITH sig(relationship_type, subject_system, object_system) AS (VALUES {signatures})
+SELECT COUNT(*) AS violations FROM entity_relationships AS e
+LEFT JOIN sig ON sig.relationship_type = e.relationship_type AND sig.subject_system = e.subject_system
+  AND sig.object_system = e.object_system
+WHERE sig.relationship_type IS NULL
+""",
+    ))
+    asserter_tables = " ".join(f"WHEN '{asserter}' THEN '{table}'" for asserter, table in RELATIONSHIP_ASSERTERS.items()
+                               if table is not None)
+    rules.append(_rule(
+        "guard:relationship-evidence",
+        "Every edge carries its asserter, source digest and an evidence locator naming the asserter's own spicy-regs table (or a seed fixture); method_version is method@version; the key and ID are their canonical forms.",
+        f"""
+SELECT COUNT(*) AS violations FROM entity_relationships
+WHERE asserted_by IS NULL OR source_sha256 IS NULL OR evidence_locator IS NULL OR TRIM(evidence_locator) = ''
+   OR method_version IS NULL OR NOT regexp_like(method_version, '{METHOD_VERSION_PATTERN}')
+   OR NOT regexp_like(relationship_id, '{RELATIONSHIP_ID_PATTERN}')
+   OR relationship_key IS NULL OR relationship_key <> {_sql_key()}
+   OR (asserted_by = 'seed:constructed' AND NOT starts_with(evidence_locator, 'seed:'))
+   OR (asserted_by <> 'seed:constructed' AND (NOT regexp_like(evidence_locator, '^spicy-regs:[a-z0-9_]+@sha256:[0-9a-f]{{64}}#.+$')
+       OR {_LOCATOR_TABLE} <> CASE asserted_by {asserter_tables} END))
+""",
+    ))
+    rules.append(_rule(
+        "guard:relationship-dates",
+        "valid_from <= valid_through, first_observed_on <= last_observed_on, and observation_count >= 1 on every edge.",
+        """
+SELECT COUNT(*) AS violations FROM entity_relationships
+WHERE valid_from IS NULL OR valid_from > valid_through OR first_observed_on > last_observed_on
+   OR observation_count IS NULL OR observation_count < 1
+""",
+    ))
+    rules.append(_rule(
+        "guard:primary-key:entity_relationships",
+        "entity_relationships holds one row per assertion episode (relationship_key, asserted_by, valid_from).",
+        """
+SELECT
+  (SELECT COUNT(*) FROM (SELECT relationship_id FROM entity_relationships GROUP BY relationship_id HAVING COUNT(*) > 1) AS d)
+  + (SELECT COUNT(*) FROM (SELECT relationship_key, asserted_by, valid_from FROM entity_relationships
+       GROUP BY relationship_key, asserted_by, valid_from HAVING COUNT(*) > 1) AS d)
+  AS violations
+""",
+    ))
+    rules.append(_rule(
+        "guard:relationship-mentions-recorded",
+        "Every mention endpoint is recorded in source/relationship-mentions with its text; no mention is indexed as an entity identifier.",
+        """
+SELECT
+  (SELECT COUNT(*) FROM (
+     SELECT subject_system AS system, subject_identifier AS identifier FROM entity_relationships
+     WHERE subject_system IN ('org_mention', 'person_mention')
+     UNION ALL
+     SELECT object_system, object_identifier FROM entity_relationships WHERE object_system IN ('org_mention', 'person_mention')
+   ) AS m LEFT JOIN relationship_mentions AS r ON r.mention_system = m.system AND r.mention_identifier = m.identifier
+   WHERE r.mention_identifier IS NULL)
+  + (SELECT COUNT(*) FROM entity_identifiers WHERE source_system IN ('org_mention', 'person_mention'))
+  AS violations
+""",
+    ))
+    rules.append(_rule(
+        "guard:relationship-mention-resolves-once",
+        "A mention key resolves through current positive judgements to at most one entity.",
+        f"""
+WITH res AS (
+  SELECT j.left_source_system AS system, j.left_source_identifier AS identifier, COALESCE(i.person_id, i.org_id) AS entity_id
+  FROM entity_judgements AS j JOIN entity_identifiers AS i ON i.entity_kind = j.entity_kind
+    AND i.source_system = j.right_source_system AND i.source_identifier = j.right_source_identifier
+  WHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND j.left_source_system IN ({_in(tuple(MENTION_SYSTEMS))})
+  UNION ALL
+  SELECT j.right_source_system, j.right_source_identifier, COALESCE(i.person_id, i.org_id)
+  FROM entity_judgements AS j JOIN entity_identifiers AS i ON i.entity_kind = j.entity_kind
+    AND i.source_system = j.left_source_system AND i.source_identifier = j.left_source_identifier
+  WHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND j.right_source_system IN ({_in(tuple(MENTION_SYSTEMS))})
+)
+SELECT COUNT(*) AS violations FROM (
+  SELECT system, identifier FROM res GROUP BY system, identifier HAVING COUNT(DISTINCT entity_id) > 1
+) AS clash
+""",
+    ))
+    # Statutory wall, layer 3 (layers 1 and 2 are the source allowlist and the extraction filter in
+    # spicyentities.relationships): no edge comes from a contribution record, and no FEC edge names a
+    # private person by name.
+    rules.append(_rule(
+        "guard:no-contributor-edges",
+        "No edge is asserted from a contribution record (52 U.S.C. 30111(a)(4)): no contribution asserter or locator table, and no FEC edge with a person-mention endpoint.",
+        f"""
+SELECT COUNT(*) AS violations FROM entity_relationships
+WHERE {_like_any('asserted_by', ('%contribut%', '%receipt%', '%itcont%', '%indiv%', '%donor%', '%donation%', 'dime%'))}
+   OR {_like_any(_LOCATOR_TABLE, CONTRIBUTION_TABLE_PATTERNS)}
+   OR (asserted_by LIKE 'fec:%' AND (subject_system = 'person_mention' OR object_system = 'person_mention'))
+""",
+    ))
+    rules.append(_rule(
+        "guard:no-financial-disclosure-edges",
+        "No edge is asserted from a financial disclosure (5 U.S.C. 13107): no locator names a disclosure table.",
+        f"SELECT COUNT(*) AS violations FROM entity_relationships WHERE {_like_any(_LOCATOR_TABLE, DISCLOSURE_TABLE_PATTERNS)}",
+    ))
+    # Publication: an edge is never more public than either endpoint, in the linked table and the projection.
+    rules.append(_rule(
+        "guard:relationship-audience",
+        "A publishable edge, and a publishable projected edge, names only publishable entities at as_of.",
+        f"""
+WITH aud AS (
+  SELECT person_id AS entity_id, audience FROM people UNION ALL SELECT org_id, audience FROM organizations
+),
+idx AS (
+  SELECT source_system, source_identifier, COALESCE(person_id, org_id) AS entity_id FROM entity_identifiers AS i
+  WHERE {_valid_at("i", _AS_OF)}
+)
+SELECT
+  (SELECT COUNT(*) FROM entity_relationships AS e
+   LEFT JOIN idx AS s ON s.source_system = e.subject_system AND s.source_identifier = e.subject_identifier
+   LEFT JOIN idx AS o ON o.source_system = e.object_system AND o.source_identifier = e.object_identifier
+   LEFT JOIN aud AS sa ON sa.entity_id = s.entity_id
+   LEFT JOIN aud AS oa ON oa.entity_id = o.entity_id
+   WHERE e.audience = 'publishable'
+     AND (COALESCE(sa.audience, '') <> 'publishable' OR COALESCE(oa.audience, '') <> 'publishable'))
+  + (SELECT COUNT(*) FROM ${{object}} AS x
+     LEFT JOIN aud AS sa ON sa.entity_id = x.subject_entity_id
+     LEFT JOIN aud AS oa ON oa.entity_id = x.object_entity_id
+     WHERE x.audience = 'publishable'
+       AND (COALESCE(sa.audience, '') <> 'publishable' OR COALESCE(oa.audience, '') <> 'publishable'))
+  AS violations
+""",
+    ))
+    rules.append(_rule(
+        "guard:relationship-self-loop",
+        "No edge joins an endpoint, or after projection an entity, to itself, except an LDA self-filer (lobbies_for, role_detail in_house).",
+        """
+SELECT
+  (SELECT COUNT(*) FROM entity_relationships
+   WHERE subject_system = object_system AND subject_identifier = object_identifier)
+  + (SELECT COUNT(*) FROM ${object}
+     WHERE subject_entity_id = object_entity_id
+       AND NOT (relationship_type = 'lobbies_for' AND COALESCE(role_detail, '') = 'in_house'))
+  AS violations
+""",
+    ))
     return rules

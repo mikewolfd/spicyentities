@@ -98,6 +98,14 @@
       "role": "source_record",
       "origin": "human"
     },
+    "relationship-mentions": {
+      "kind": "dataset",
+      "path": "registries.odcs.json",
+      "object": "relationship_mentions",
+      "catalogId": "urn:spicyentities:dataset:relationship-mentions",
+      "role": "source_record",
+      "origin": "third_party"
+    },
     "sam-entities-ref": {
       "kind": "dataset",
       "path": "registries.odcs.json",
@@ -226,6 +234,13 @@
         "port": "irs527-ein-attributes",
         "version": "0.1.0",
         "dataset": "irs527-ein-attributes"
+      },
+      {
+        "product": "source-product",
+        "direction": "output",
+        "port": "relationship-mentions",
+        "version": "0.1.0",
+        "dataset": "relationship-mentions"
       }
     ],
     "relationships": [
@@ -605,6 +620,35 @@
         "resolution": "unresolved_allowed",
         "nulls": "reject",
         "meaning": "Traces irs527-ein-attributes rows to the illustrative input record (retained extract, pinned public response, or complete constructed fixture)."
+      },
+      {
+        "id": "urn:spicyentities:relationship:relationship-mentions-originals",
+        "source": {
+          "dataset": "relationship-mentions",
+          "paths": [
+            [
+              {
+                "field": "source_sha256"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/original/originals",
+          "paths": [
+            [
+              {
+                "field": "sha256"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Traces relationship-mentions rows to the illustrative input record (retained extract, pinned public response, or complete constructed fixture)."
       },
       {
         "id": "urn:spicyentities:relationship:federal-agencies-parent",

@@ -1025,7 +1025,7 @@
           "name": "source_system",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Canonical identifier system, one of bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies, bioguide_previous, ballotpedia, bonica_rid, cspan, google_entity_id, govtrack, house_history, icpsr, lis, maplight, opensecrets, pictorial, thomas, votesmart, wikidata, wikipedia, fdic_cert, ipeds_system, ipeds_unitid, ipeds_unitid_previous, lei, opeid, ror, sec_series, wikidata_org.",
+          "description": "Canonical identifier system, one of bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies, bioguide_previous, ballotpedia, bonica_rid, cspan, google_entity_id, govtrack, house_history, icpsr, lis, maplight, opensecrets, pictorial, thomas, votesmart, wikidata, wikipedia, fdic_cert, ipeds_system, ipeds_unitid, ipeds_unitid_previous, lei, opeid, ror, sec_series, wikidata_org, lda_lobbyist.",
           "required": true
         },
         {
@@ -1164,6 +1164,92 @@
           "logicalType": "string",
           "physicalType": "VARCHAR",
           "description": "Record locator in the spicy-regs irs527_form8871 generation.",
+          "required": true
+        },
+        {
+          "name": "source_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SHA-256 digest of the input bytes in original/originals.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      ]
+    },
+    {
+      "id": "relationship_mentions",
+      "name": "relationship_mentions",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One name a publisher wrote as a relationship endpoint, keyed by its mention key.",
+      "description": "Name-only relationship endpoints (an FEC connected organization, an LDA affiliated or foreign entity, a committee code before committee entities land): observations, never anchors or merge keys. A mention resolves to an entity only through a current positive judgement whose other side the identifier index holds.",
+      "properties": [
+        {
+          "name": "mention_system",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Mention system, one of org_mention, person_mention.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1
+        },
+        {
+          "name": "mention_identifier",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Mention key: the family and the first 16 hex of SHA-256 over the normalized text.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 2,
+          "logicalTypeOptions": {
+            "pattern": "^[a-z0-9][a-z0-9-]*:[0-9a-f]{16}$"
+          }
+        },
+        {
+          "name": "mention_family",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Publisher field the name comes from (fec-connected-org, lda-affiliated-org, lda-foreign-entity, house-committee-code).",
+          "required": true
+        },
+        {
+          "name": "mention_text",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "The name as the publisher wrote it (one spelling of the normalized form).",
+          "required": true
+        },
+        {
+          "name": "normalized_text",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Normalized text the key hashes: lower case, punctuation to spaces, whitespace collapsed.",
+          "required": true
+        },
+        {
+          "name": "rule_version",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Normalization rule, as method@version.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[a-z0-9][a-z0-9_.:-]*@[0-9A-Za-z][0-9A-Za-z_.+-]*$"
+          }
+        },
+        {
+          "name": "edge_count",
+          "logicalType": "integer",
+          "physicalType": "BIGINT",
+          "description": "Relationship episodes naming this mention.",
+          "required": true
+        },
+        {
+          "name": "locator",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Evidence locator of one edge naming it.",
           "required": true
         },
         {

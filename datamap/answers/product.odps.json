@@ -7,7 +7,7 @@
   "status": "active",
   "type": "consumer-aligned",
   "description": {
-    "purpose": "Executable DataFusion SQL crosswalks projected from the identifier index, the ID resolution map, and the identity guards they carry."
+    "purpose": "Executable DataFusion SQL crosswalks projected from the identifier index, the ID resolution map, standing relationships projected to current entities, and the identity and relationship guards they carry."
   },
   "outputPorts": [
     {
@@ -22,6 +22,11 @@
     },
     {
       "name": "entity-resolution",
+      "contractId": "urn:spicyentities:answers",
+      "version": "0.1.0"
+    },
+    {
+      "name": "projected-relationships",
       "contractId": "urn:spicyentities:answers",
       "version": "0.1.0"
     }
@@ -43,8 +48,13 @@
       "version": "0.1.0"
     },
     {
-      "name": "person-organization-affiliations",
+      "name": "entity-relationships",
       "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
+    },
+    {
+      "name": "relationship-mentions",
+      "contractId": "urn:spicyentities:source",
       "version": "0.1.0"
     },
     {

@@ -126,6 +126,13 @@
       },
       {
         "product": "extracted-product",
+        "direction": "input",
+        "port": "relationship-mentions",
+        "version": "0.1.0",
+        "dataset": "/source/relationship-mentions"
+      },
+      {
+        "product": "extracted-product",
         "direction": "output",
         "port": "normalized-entity-names",
         "version": "0.1.0",
@@ -181,7 +188,8 @@
           "lda_registrants_ref": "/source/lda-registrants-ref",
           "lda_clients_ref": "/source/lda-clients-ref",
           "bundle_identifier_claims": "/source/bundle-identifier-claims",
-          "irs527_ein_attributes": "/source/irs527-ein-attributes"
+          "irs527_ein_attributes": "/source/irs527-ein-attributes",
+          "relationship_mentions": "/source/relationship-mentions"
         },
         "relationships": [],
         "parameters": {

@@ -23,6 +23,10 @@ from datetime import date, timedelta
 import pyarrow.parquet as pq
 
 from failcases.cases import CASES, retire_epa_as_split, withdraw_quinn
+from spicyentities.guards import relationship_guards
+
+# Guards ride on the recipe output whose inputs they read; the relationship guards on the projection.
+GUARD_HOMES = {rule["name"]: "answers/projected-relationships" for rule in relationship_guards()}
 from spicyentities.build import SEED_PARAMETERS
 from spicyentities.ledger import load_ledger
 
@@ -75,7 +79,7 @@ def test_seed_failure_case_is_refused_by_its_guard(tmp_path, monkeypatch, case_i
     message = _refusal(tmp_path, monkeypatch, mutation)
     _log(case_id, guards, message)
     for guard in guards:
-        assert f"Quality counter {guard} for answers/entity-resolution failed" in message, message
+        assert f"Quality counter {guard} for {GUARD_HOMES.get(guard, 'answers/entity-resolution')} failed" in message, message
 
 
 @pytest.mark.ddk_integration
@@ -123,7 +127,7 @@ def test_rewriting_a_prior_release_judgement_is_refused(tmp_path, monkeypatch) -
     retracted = build_seed_release(catalog, backend=DdkSeedCatalogBackend(), overwrite=True)
     rows = pq.read_table(retracted.data_dir / "tables/linked/entity-judgements.parquet").to_pylist()
     rows = [row for row in rows if not row["actor"].startswith("reconciler:")]  # the constructed fixtures' judgements
-    assert len(rows) == 5 and sum(row["retracted_at"] is None for row in rows) == 3
+    assert len(rows) == 6 and sum(row["retracted_at"] is None for row in rows) == 4
 
 
 def _build_with(tmp_path, monkeypatch, mutation, project_path=None):
@@ -329,7 +333,7 @@ def test_new_registrant_sharing_an_ein_gets_a_new_id(tmp_path, monkeypatch) -> N
     def add(rows, ledger):
         rows["linked/organizations"].append({
             "org_id": registrant, "canonical_name": "EXAMPLE MEDICAL HOLDINGS", "org_kind": "public_company",
-            "parent_org_id": None, "connected_sponsor_org_id": None, "state": "IL", "country": "US",
+            "parent_org_id": None, "state": "IL", "country": "US",
             "status": "active", "audience": "internal_evidence_only"})
         rows["linked/entity-labels"].append({
             "entity_id": registrant, "label_kind": "canonical", "label": "EXAMPLE MEDICAL HOLDINGS",

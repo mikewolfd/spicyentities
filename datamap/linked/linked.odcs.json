@@ -6,7 +6,7 @@
   "name": "SpicyEntities Canonical Entity Graph (L3)",
   "status": "active",
   "description": {
-    "purpose": "Person and organization spines with opaque issued IDs, the identifier index, judgement ledger, redirects, labels, lifecycle events, affiliations, matches and human override evidence."
+    "purpose": "Person and organization spines with opaque issued IDs, the identifier index, judgement ledger, redirects, labels, lifecycle events, standing relationships, matches and human override evidence."
   },
   "schema": [
     {
@@ -125,18 +125,6 @@
           ]
         },
         {
-          "name": "connected_sponsor_org_id",
-          "logicalType": "string",
-          "physicalType": "VARCHAR",
-          "description": "Separate organization listed as the committee's connected sponsor.",
-          "authoritativeDefinitions": [
-            {
-              "type": "definition",
-              "url": "../definitions/org-id.json"
-            }
-          ]
-        },
-        {
           "name": "state",
           "logicalType": "string",
           "physicalType": "VARCHAR",
@@ -165,79 +153,173 @@
       ]
     },
     {
-      "id": "person_organization_affiliations",
-      "name": "person_organization_affiliations",
+      "id": "entity_relationships",
+      "name": "entity_relationships",
       "logicalType": "object",
       "physicalType": "table",
-      "dataGranularityDescription": "One time-bounded role linking a person entity to an organization entity.",
-      "description": "Cross-stack affiliations uniting congressional service, judicial commissions, campaign committees, and organizational leadership.",
+      "dataGranularityDescription": "One assertion episode of a standing relationship (role, membership, representation, sponsorship) between two source-identified endpoints.",
+      "description": "Standing relationships keyed on source identifiers, never entity IDs: identity is (subject, relationship_type, object); asserted_by and evidence_locator are required but outside the identity, so merges and redirects never rewrite an edge. Endpoints need no entity yet; answers/projected-relationships projects those that resolve at as_of. Money flows stay in spicy-regs; contribution and disclosure records never assert an edge (guard:no-contributor-edges).",
       "properties": [
         {
-          "name": "person_id",
+          "name": "relationship_id",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Person entity identifier.",
+          "description": "rel- and the first 16 hex of SHA-256 over relationship_key, asserted_by and valid_from (the episode grain).",
           "required": true,
           "primaryKey": true,
           "primaryKeyPosition": 1,
-          "authoritativeDefinitions": [
-            {
-              "type": "definition",
-              "url": "../definitions/person-id.json"
-            }
-          ]
+          "logicalTypeOptions": {
+            "pattern": "^rel-[0-9a-f]{16}$"
+          }
         },
         {
-          "name": "org_id",
+          "name": "relationship_key",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Organization entity identifier.",
-          "required": true,
-          "primaryKey": true,
-          "primaryKeyPosition": 2,
-          "authoritativeDefinitions": [
-            {
-              "type": "definition",
-              "url": "../definitions/org-id.json"
-            }
-          ]
-        },
-        {
-          "name": "role_kind",
-          "logicalType": "string",
-          "physicalType": "VARCHAR",
-          "description": "Normalized affiliation role kind.",
-          "required": true,
-          "primaryKey": true,
-          "primaryKeyPosition": 3
-        },
-        {
-          "name": "start_date",
-          "logicalType": "date",
-          "physicalType": "DATE",
-          "description": "Effective start date of the affiliation.",
-          "required": true,
-          "primaryKey": true,
-          "primaryKeyPosition": 4
-        },
-        {
-          "name": "end_date",
-          "logicalType": "date",
-          "physicalType": "DATE",
-          "description": "Effective end date when concluded."
-        },
-        {
-          "name": "title",
-          "logicalType": "string",
-          "physicalType": "VARCHAR",
-          "description": "Published title or office held."
-        },
-        {
-          "name": "source_system",
-          "logicalType": "string",
-          "physicalType": "VARCHAR",
-          "description": "Registry system used in the constructed affiliation example.",
+          "description": "Canonical key subject_system:subject_identifier|relationship_type|object_system:object_identifier, with % and | percent-encoded inside identifiers.",
           "required": true
+        },
+        {
+          "name": "relationship_type",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "One of principal_campaign_committee, authorized_committee, joint_fundraising_participant, leadership_pac_sponsor, linked_candidate_committee, connected_organization, lobbies_for, lobbyist_at, lobbied_for, affiliated_organization, foreign_entity_interest, committee_member; each type fixes its subject and object systems.",
+          "required": true
+        },
+        {
+          "name": "subject_kind",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Entity kind of the subject's system.",
+          "required": true
+        },
+        {
+          "name": "subject_system",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Identifier or mention system of the subject.",
+          "required": true
+        },
+        {
+          "name": "subject_identifier",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Subject identifier in that system.",
+          "required": true
+        },
+        {
+          "name": "object_kind",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Entity kind of the object's system.",
+          "required": true
+        },
+        {
+          "name": "object_system",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Identifier or mention system of the object.",
+          "required": true
+        },
+        {
+          "name": "object_identifier",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Object identifier in that system.",
+          "required": true
+        },
+        {
+          "name": "valid_from",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "First day of the episode (inclusive).",
+          "required": true
+        },
+        {
+          "name": "valid_through",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "Last day of the episode (inclusive); null while open."
+        },
+        {
+          "name": "validity_basis",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "How the interval is known, one of stated, observed_span, cycle, congress, filing_period, tax_year, snapshot.",
+          "required": true
+        },
+        {
+          "name": "first_observed_on",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "Earliest publisher observation of the episode, when the source dates one."
+        },
+        {
+          "name": "last_observed_on",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "Latest publisher observation of the episode, when the source dates one."
+        },
+        {
+          "name": "observation_count",
+          "logicalType": "integer",
+          "physicalType": "BIGINT",
+          "description": "Source records behind the episode.",
+          "required": true
+        },
+        {
+          "name": "role_detail",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Published title, rank or designation code as the source writes it."
+        },
+        {
+          "name": "asserted_by",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Publisher record family asserting the edge, one of fec:candidate-master, fec:committee-master, fec:ccl-linkage, fec:leadership-pac, lda:filing, lda:filing-lobbyists, lda:affiliated-organizations, lda:foreign-entities, congress:committee-assignments, seed:constructed.",
+          "required": true
+        },
+        {
+          "name": "method_version",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Extraction method, as method@version.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[a-z0-9][a-z0-9_.:-]*@[0-9A-Za-z][0-9A-Za-z_.+-]*$"
+          }
+        },
+        {
+          "name": "evidence_locator",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "spicy-regs:<table>@sha256:<file digest>#<native key JSON> (or seed:<dataset>#<key>).",
+          "required": true
+        },
+        {
+          "name": "assertion_basis",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "One of publisher_stated, publisher_stated_name_endpoint, derived.",
+          "required": true
+        },
+        {
+          "name": "audience",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Publication tier, one of publishable, internal_evidence_only; never wider than either endpoint (guard:relationship-audience).",
+          "required": true
+        },
+        {
+          "name": "source_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SHA-256 digest of the input bytes in original/originals.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
         }
       ]
     },
@@ -262,7 +344,7 @@
           "name": "source_system",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Identifier system, one of bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies, bioguide_previous, ballotpedia, bonica_rid, cspan, google_entity_id, govtrack, house_history, icpsr, lis, maplight, opensecrets, pictorial, thomas, votesmart, wikidata, wikipedia, fdic_cert, ipeds_system, ipeds_unitid, ipeds_unitid_previous, lei, opeid, ror, sec_series, wikidata_org.",
+          "description": "Identifier system, one of bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies, bioguide_previous, ballotpedia, bonica_rid, cspan, google_entity_id, govtrack, house_history, icpsr, lis, maplight, opensecrets, pictorial, thomas, votesmart, wikidata, wikipedia, fdic_cert, ipeds_system, ipeds_unitid, ipeds_unitid_previous, lei, opeid, ror, sec_series, wikidata_org, lda_lobbyist.",
           "required": true,
           "primaryKey": true,
           "primaryKeyPosition": 2

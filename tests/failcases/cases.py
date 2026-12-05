@@ -437,3 +437,37 @@ def insider_wrong_namespace(rows: Rows, ledger: Ledger) -> None:
     edge = _seed_edge(rows, "lobbies_for")
     edge.update(asserted_by="sec:forms345",
                 evidence_locator="spicy-regs:insider_transactions_form345@sha256:" + "0" * 64 + "#{}")
+
+
+# --- Fix round (blind-review dispositions I4, I8) -----------------------------------------------------
+
+@case("public-edge-between-two-public-entities", "guard:relationship-audience-rule")
+def all_public_edge(rows: Rows, ledger: Ledger) -> None:
+    # Both ends publishable (a spine legislator's FEC candidacy and a landed FEC committee): the endpoint audience
+    # guard passes, but no owner audience rule exists yet (OWNER-BATCH E4), so the edge must stay internal.
+    _add_edge(rows, _edge("principal_campaign_committee", ("fec_candidate", "H0AL01055"), ("fec_committee", "C00697789"),
+                          datetime(2019, 1, 1).date(), "fec_committee", "fec-candidates-ref#{}"),
+              audience="publishable")
+
+
+@case("malformed-lobbyist-id-on-an-edge", "guard:relationship-endpoint-registered")
+def malformed_lobbyist(rows: Rows, ledger: Ledger) -> None:
+    # lda_lobbyist has a local grammar only (LOCAL_GRAMMARS, no RefSpec definition yet); the release boundary checks it.
+    _add_edge(rows, _edge("lobbyist_at", ("lda_lobbyist", "L-0042"), ("lda_registrant", "999999901"),
+                          datetime(2020, 1, 1).date(), "fec_committee", "lda-filings#{}"))
+
+
+@case("malformed-local-identifier-in-the-index", "guard:identifier-grammar")
+def malformed_local_identifier(rows: Rows, ledger: Ledger) -> None:
+    # An eCFR agency slug (local grammar) written with spaces and capitals after the landing's checks.
+    rows["linked/entity-identifiers"].append({
+        "entity_kind": "organization", "source_system": "ecfr_agency", "source_identifier": "Agriculture Department",
+        "person_id": None, "org_id": ledger.id_for("organization", "sam", "YLQMY5SGNE55"), "is_primary": False,
+        "valid_from": None, "valid_through": None,
+    })
+
+
+@case("edge-id-not-its-digest", "guard:relationship-evidence")
+def id_not_digest(rows: Rows, ledger: Ledger) -> None:
+    # Well formed (rel- and 16 hex) but not the digest of its key, asserter and valid_from.
+    _seed_edge(rows, "principal_campaign_committee")["relationship_id"] = "rel-0123456789abcdef"

@@ -36,7 +36,7 @@ _P5_URL = "https://nces.ed.gov/ipeds/datacenter/data/"
 _P4_GLEIF_URL = "https://api.gleif.org/api/v1/lei-records"
 _P4_STACK_URL = "https://data.spicygov.ai/generations/"
 _RL_INDEX_URL = "https://data.spicygov.ai/publication.v2.json"
-_RL_OUT = "out-rl3"
+_RL_OUT = "out-fix1"
 _GB_WIKIDATA_URL = "https://qlever.dev/api/wikidata"
 _SEC_INSIDER_URL = "https://www.sec.gov/data-research/sec-markets-data/insider-transactions-data-sets"
 _GB_CONGRESS_URL = "https://data.spicygov.ai/generations/committee-rosters/"
@@ -83,6 +83,8 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str, str]] = {
     "rl-receipts": ("RL0", "RL0/raw/spicyregs-parquet-20261204/receipts.jsonl", _P4_STACK_URL, "2026-12-05T04:11:22Z"),
     "rl-edges": ("RL0", f"RL0/{_RL_OUT}/relationship_edges.parquet", _P4_STACK_URL, "2026-12-05T04:11:22Z"),
     "rl-mentions": ("RL0", f"RL0/{_RL_OUT}/relationship_mentions.parquet", _P4_STACK_URL, "2026-12-05T04:11:22Z"),
+    # Pre-resolution review rows (principal-committee conflicts, LDA termination anomalies, unnormalizable names).
+    "rl-review": ("RL0", f"RL0/{_RL_OUT}/relationship_review.parquet", _P4_STACK_URL, "2026-12-05T04:11:22Z"),
     # Government bodies (GOV-B, plans/gov-bodies.md GB3/GB4): the agency LCNAF batch the view seals 79 of.
     "gb-receipts": ("GOV-B", "GOV-B/RECEIPTS.json", _GB_WIKIDATA_URL, "2026-12-05T01:44:00Z"),
     "gb-agency-lcnaf-batch1": ("GOV-B", "GOV-B/bundle/agency-lcnaf/agency_lcnaf_batch1_top100.parquet",

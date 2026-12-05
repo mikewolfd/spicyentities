@@ -19,15 +19,17 @@ from spicyentities.bundles import bundle_table, load_pins
 from spicyentities.guards import RELATIONSHIP_ASSERTERS, RELATIONSHIP_TYPES, relationship_id, relationship_key
 from spicyentities.relationships import (
     EDGE_BUNDLE,
+    MENTION_BUNDLE,
     RECEIPT_BUNDLE,
-    _normalized,
+    REVIEW_BUNDLE,
     check_receipts,
     extract,
     individual_free,
     mention_identifier,
-    normalize_mention,
     require_allowed,
+    verify_receipts,
 )
+from spicyentities.names import NAME_RULE, normalize_name, normalized_sql
 
 
 def _log(case_id: str, layer: str, message: str) -> None:
@@ -79,18 +81,124 @@ def test_layer2_drops_individual_parties_and_rows_without_ids() -> None:
     assert con.execute(f"SELECT COUNT(*) FROM {view} WHERE lower(object_type) IN ('ind', 'individual')").fetchone()[0] == 0
 
 
+NON_LATIN = ["Москва Холдинг", "北京有限公司", "شركة النفط", "ΣΟΦΙΑ Α.Ε.", "Ångström AB", "ODAŞ ELEKTRİK A.Ş.",
+             "Nguyễn Văn", "ＡＢＣ　Corp", "Straße GmbH", "x² ½"]
+
+
 def test_mention_normalization_and_keys_agree_between_python_and_sql() -> None:
-    texts = ["TEAMSTERS; INT'L BROTHERHOOD OF", "  American Medical   Ass'n ", "AFL-CIO", "Café Société"]
+    """I9: one versioned rule (names.NAME_RULE) in both engines; letters of every script survive."""
+    texts = ["TEAMSTERS; INT'L BROTHERHOOD OF", "  American Medical   Ass'n ", "AFL-CIO", "Café Société", *NON_LATIN,
+             "  --!!  ", ""]
     con = duckdb.connect()
     for text in texts:
-        sql_norm, sql_sha = con.execute(f"SELECT {_normalized('?')}, sha256({_normalized('?')})[:16]",
+        sql_norm, sql_sha = con.execute(f"SELECT {normalized_sql('?')}, sha256({normalized_sql('?')})[:16]",
                                         [text, text]).fetchone()
-        assert sql_norm == normalize_mention(text)
+        assert sql_norm == normalize_name(text), text
         assert mention_identifier("fec-connected-org", sql_norm) == f"fec-connected-org:{sql_sha}"
+    assert all(normalize_name(text) for text in NON_LATIN)  # mention-normalize@1 emptied the first four
+    assert normalize_name("  --!!  ") == ""  # the caller reports it (mention-unnormalizable), never drops it silently
     # The key is injective: separators inside identifiers are percent-encoded.
     assert relationship_key("org_mention", "a|b", "connected_organization", "org_mention", "c") != relationship_key(
         "org_mention", "a", "connected_organization", "org_mention", "b|c")
     assert relationship_key("x", "50%|", "t", "y", "z") == "x:50%25%7C|t|y:z"
+
+
+@pytest.mark.skipif(MENTION_BUNDLE not in load_pins(), reason="no relationship bundle pinned")
+def test_every_landed_mention_normalizes_identically_in_python_and_sql() -> None:
+    mentions = bundle_table(MENTION_BUNDLE).to_pylist()
+    assert {row["rule_version"] for row in mentions} == {NAME_RULE}
+    con = duckdb.connect()
+    con.register("m", bundle_table(MENTION_BUNDLE))
+    sql = dict(con.execute(f"SELECT mention_identifier, {normalized_sql('mention_text')} FROM m").fetchall())
+    for row in mentions:
+        assert normalize_name(row["mention_text"]) == sql[row["mention_identifier"]] == row["normalized_text"]
+        assert mention_identifier(row["mention_family"], row["normalized_text"]) == row["mention_identifier"]
+
+
+def _committee_parquet(path: Path, system_code: str) -> None:
+    con = duckdb.connect()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con.execute(f"""COPY (SELECT '119' AS congress, 'W000001' AS bioguide_id, '{system_code}' AS system_code,
+        NULL::VARCHAR AS position, NULL::VARCHAR AS position_basis, '1' AS rank, '2025-02-01' AS edition_date)
+        TO '{path}' (FORMAT parquet)""")
+
+
+def _planted_raw(tmp_path: Path, receipt_file: str) -> Path:
+    """A raw folder whose receipt names `receipt_file`, plus a decoy at the basename-derived root path."""
+    raw = tmp_path / "raw"
+    _committee_parquet(raw / receipt_file, "hsag15")
+    if receipt_file != "committee_assignments.parquet":
+        _committee_parquet(raw / "committee_assignments.parquet", "ssju00")  # the decoy: other bytes
+    body = (raw / receipt_file).read_bytes()
+    digest = sha256(body).hexdigest()
+    prefix = "generations/committee-rosters/" + "a" * 64
+    index = {"families": {"committee-rosters": {"prefix": prefix, "tables": {
+        "committee_assignments.parquet": {"sha256": f"sha256:{digest}", "byteSize": len(body)}}}}}
+    (raw / "publication.v2.json").write_text(json.dumps(index))
+    receipt = {"file": receipt_file, "family": "committee-rosters", "sha256": digest, "generation_prefix": prefix,
+               "index": "publication.v2.json", "index_sha256": sha256((raw / "publication.v2.json").read_bytes()).hexdigest()}
+    (raw / "receipts.jsonl").write_text(json.dumps(receipt) + "\n")
+    return raw
+
+
+def test_extraction_reads_the_file_its_receipt_verified_not_the_basename(tmp_path) -> None:
+    """B3: a receipt naming generation-a/committee_assignments.parquet is read from that path; a decoy at the
+    basename-derived root path (raw/committee_assignments.parquet) never reaches an edge."""
+    raw = _planted_raw(tmp_path, "generation-a/committee_assignments.parquet")
+    paths, _ = verify_receipts(raw, [json.loads(raw.joinpath("receipts.jsonl").read_text())])
+    assert paths["committee_assignments"] == (raw / "generation-a/committee_assignments.parquet").resolve()
+    extract(raw, tmp_path / "out", asserters=["congress:committee-assignments"])
+    mentions = duckdb.sql(f"SELECT mention_text FROM '{tmp_path / 'out/relationship_mentions.parquet'}'").fetchall()
+    assert mentions == [("hsag15",)]  # the verified file's code, not the decoy's ssju00
+
+
+def test_a_file_the_pinned_index_does_not_publish_is_refused(tmp_path) -> None:
+    """B3: the receipt digest must also be the publication index's digest for that family and file."""
+    raw = _planted_raw(tmp_path, "committee_assignments.parquet")
+    _committee_parquet(raw / "committee_assignments.parquet", "ssju00")  # bytes changed after the index was pinned
+    receipt = json.loads((raw / "receipts.jsonl").read_text())
+    receipt["sha256"] = sha256((raw / "committee_assignments.parquet").read_bytes()).hexdigest()
+    (raw / "receipts.jsonl").write_text(json.dumps(receipt) + "\n")
+    with pytest.raises(ValueError, match="not the file the pinned publication index publishes") as refused:
+        extract(raw, tmp_path / "out")
+    _log("receipt-digest-not-in-the-publication-index", "B3 verify_receipts", str(refused.value))
+    raw2 = _planted_raw(tmp_path / "two", "generation-a/committee_assignments.parquet")
+    doubled = json.loads((raw2 / "receipts.jsonl").read_text())
+    with pytest.raises(ValueError, match="Two receipts name table") as refused:
+        verify_receipts(raw2, [doubled, {**doubled, "file": "committee_assignments.parquet"}])
+    _log("two-receipts-for-one-table", "B3 verify_receipts", str(refused.value))
+    with pytest.raises(ValueError, match="leaves the raw folder") as refused:
+        verify_receipts(raw2, [{**doubled, "file": "../escape/committee_assignments.parquet"}])
+    _log("receipt-path-leaves-raw", "B3 verify_receipts", str(refused.value))
+
+
+@pytest.mark.skipif(REVIEW_BUNDLE not in load_pins(), reason="no relationship review bundle pinned")
+def test_review_routes_conflicts_and_termination_anomalies_with_their_locators() -> None:
+    """I5, I6, I9 on the pinned bundle: principal-committee conflicts carry every claim's locator; a stated LDA
+    termination is the episode's end even when a later filing exists; unnormalizable names are kept."""
+    review = bundle_table(REVIEW_BUNDLE).to_pylist()
+    by = {}
+    for row in review:
+        by.setdefault(row["category"], []).append(row)
+    conflicts = by["relationship-source-conflict"]
+    assert conflicts and all(len(row["locator"].split(" | ")) >= 2 for row in conflicts)
+    assert all(row["left_source_system"] == "fec_candidate" for row in conflicts)
+    edges = duckdb.connect()
+    edges.register("e", bundle_table(EDGE_BUNDLE))
+    later = by["lda-filing-after-termination"]
+    sample = later[:: max(1, len(later) // 50)]
+    for row in sample:
+        stated = row["detail"].split(";")[0].removeprefix("terminated ")
+        got = edges.execute("""SELECT CAST(valid_through AS VARCHAR) FROM e WHERE relationship_type = 'lobbies_for'
+            AND subject_identifier = ? AND object_identifier = ?""",
+                            [row["right_source_identifier"], row["left_source_identifier"]]).fetchall()
+        assert got == [(stated,)], row
+    for row in by.get("lda-termination-before-first-period", []):
+        assert not edges.execute("SELECT 1 FROM e WHERE relationship_type = 'lobbies_for' AND subject_identifier = ? "
+                                 "AND object_identifier = ?", [row["right_source_identifier"],
+                                                               row["left_source_identifier"]]).fetchall()
+    assert all(normalize_name(row["detail"].split(": ", 1)[1].rsplit(" (", 1)[0]) == ""
+               for row in by.get("mention-unnormalizable", []))
 
 
 @pytest.mark.skipif(EDGE_BUNDLE not in load_pins(), reason="no relationship bundle pinned")

@@ -402,6 +402,17 @@ SELECT COUNT(*) AS violations FROM (
 """,
     ))
 
+    # (3c) every indexed value fits its system's grammar: the RefSpec definition's pattern, else the local grammar
+    # (LOCAL_GRAMMARS: lda_lobbyist, eCFR slugs, OPM codes, FJC court labels until RefSpec defines them). The landing
+    # queues misfits; this re-checks at the release boundary, so a value written after landing cannot slip by.
+    branches = " ".join(f"WHEN '{system}' THEN NOT regexp_like(source_identifier, '{pattern.replace(chr(39), chr(39) * 2)}')"
+                        for system in SYSTEM_DEFINITIONS if (pattern := system_pattern(system)))
+    rules.append(_rule(
+        "guard:identifier-grammar",
+        "Every entity_identifiers value fits its system's grammar (RefSpec definition, else guards.LOCAL_GRAMMARS).",
+        f"SELECT COUNT(*) AS violations FROM entity_identifiers WHERE CASE source_system {branches} ELSE FALSE END",
+    ))
+
     # (3) entity_kind agrees with the populated id column and the id prefix.
     rules.append(_rule(
         "guard:entity-kind-id-column",
@@ -745,6 +756,10 @@ RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "officer_of": (("sec_person", "sec"), ("sec",)),
     "ten_percent_owner_of": (("sec_person", "sec"), ("sec",)),
 }
+# Owner audience-rule records: relationship_type -> the owner decision that lets edges of that type be
+# publishable between publishable entities. Empty until the owner rules (OWNER-BATCH E4): every edge stays
+# internal_evidence_only (guard:relationship-audience-rule).
+RELATIONSHIP_AUDIENCE_RULES: Mapping[str, str] = {}
 VALIDITY_BASES = ("stated", "observed_span", "cycle", "congress", "filing_period", "tax_year", "snapshot")
 ASSERTION_BASES = ("publisher_stated", "publisher_stated_name_endpoint", "derived")
 # The closed list of asserters: a stable publisher record family, and the one spicy-regs table its
@@ -873,12 +888,13 @@ WHERE sig.relationship_type IS NULL
     namespaces = " ".join(f"WHEN '{asserter}' THEN '{ns}'" for asserter, ns in LOCATOR_NAMESPACES.items())
     rules.append(_rule(
         "guard:relationship-evidence",
-        "Every edge carries its asserter, source digest and an evidence locator naming the asserter's own table in its publisher namespace (spicy-regs unless LOCATOR_NAMESPACES says otherwise; or a seed fixture); method_version is method@version; the key and ID are their canonical forms.",
+        "Every edge carries its asserter, source digest and an evidence locator naming the asserter's own table in its publisher namespace (spicy-regs unless LOCATOR_NAMESPACES says otherwise; or a seed fixture); method_version is method@version; the key and ID are their canonical forms (the ID re-derived from key, asserter and valid_from).",
         f"""
 SELECT COUNT(*) AS violations FROM entity_relationships
 WHERE asserted_by IS NULL OR source_sha256 IS NULL OR evidence_locator IS NULL OR TRIM(evidence_locator) = ''
    OR method_version IS NULL OR NOT regexp_like(method_version, '{METHOD_VERSION_PATTERN}')
    OR NOT regexp_like(relationship_id, '{RELATIONSHIP_ID_PATTERN}')
+   OR relationship_id <> 'rel-' || substr(encode(sha256(relationship_key || chr(31) || asserted_by || chr(31) || to_char(valid_from, '%Y-%m-%d')), 'hex'), 1, 16)
    OR relationship_key IS NULL OR relationship_key <> {_sql_key()}
    OR (asserted_by = 'seed:constructed' AND NOT starts_with(evidence_locator, 'seed:'))
    OR (asserted_by <> 'seed:constructed' AND (NOT regexp_like(evidence_locator, '^' || CASE asserted_by {namespaces}
@@ -989,6 +1005,21 @@ SELECT
      LEFT JOIN aud AS oa ON oa.entity_id = x.object_entity_id
      WHERE x.audience = 'publishable'
        AND (COALESCE(sa.audience, '') <> 'publishable' OR COALESCE(oa.audience, '') <> 'publishable'))
+  AS violations
+""",
+    ))
+    # Publication waits for the owner (OWNER-BATCH E4): an edge, or a projected edge, is publishable only for a
+    # type the owner's audience rule names (RELATIONSHIP_AUDIENCE_RULES; empty today, so every edge stays
+    # internal_evidence_only even between two publishable entities).
+    allowed = (f"relationship_type NOT IN ({_in(tuple(RELATIONSHIP_AUDIENCE_RULES))})" if RELATIONSHIP_AUDIENCE_RULES
+               else "TRUE")
+    rules.append(_rule(
+        "guard:relationship-audience-rule",
+        "No edge or projected edge is publishable unless an owner audience-rule record names its type (guards.RELATIONSHIP_AUDIENCE_RULES; none exists yet).",
+        f"""
+SELECT
+  (SELECT COUNT(*) FROM entity_relationships WHERE audience <> 'internal_evidence_only' AND {allowed})
+  + (SELECT COUNT(*) FROM ${{object}} WHERE audience <> 'internal_evidence_only' AND {allowed})
   AS violations
 """,
     ))

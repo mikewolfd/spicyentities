@@ -24,6 +24,7 @@ identifiers, asserted_by and evidence_locator required but outside the identity.
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 import fnmatch
 import json
 from collections.abc import Mapping, Sequence
@@ -33,6 +34,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
+from spicyentities.names import NAME_RULE, normalize_name, normalized_sql
 from spicyentities.guards import (
     CONTRIBUTION_TABLE_PATTERNS,
     DISCLOSURE_TABLE_PATTERNS,
@@ -53,8 +55,9 @@ SOURCE_TABLES: Mapping[str, str] = {
     "lobbying_foreign_entities": "lobbying-filings",
     "committee_assignments": "committee-rosters",
 }
-METHOD_VERSION = "rl-extract@1"
-MENTION_RULE = "mention-normalize@1"
+# rl-extract@2 (fix round): reads bound to the verified receipt path, LDA terminations kept as stated,
+# committee title and rank kept apart, the shared name rule (names.NAME_RULE) and the review file.
+METHOD_VERSION = "rl-extract@2"
 # FEC "no value" spellings of a connected organization (fec_relationships value_status reported_none).
 NO_VALUE_NAMES = ("", "none", "blank", "n a", "na", "null", "not applicable", "unknown", "no", "same")
 # FEC fec_relationships party types that may stand on an edge; anything else (an individual, an
@@ -107,18 +110,6 @@ def _sql_str(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-# Normalized mention text: lower case, punctuation to spaces, whitespace collapsed (MENTION_RULE).
-def _normalized(expr: str) -> str:
-    return f"trim(regexp_replace(regexp_replace(lower(COALESCE({expr}, '')), '[^a-z0-9]+', ' ', 'g'), '\\s+', ' ', 'g'))"
-
-
-def normalize_mention(text: str) -> str:
-    """Python twin of the extraction's normalization (tests pin them equal)."""
-    import re
-
-    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", text.lower())).strip()
-
-
 def mention_identifier(family: str, normalized_text: str) -> str:
     return f"{family}:{sha256(normalized_text.encode('utf-8')).hexdigest()[:16]}"
 
@@ -167,7 +158,6 @@ GROUP BY {cols}, island
 def _quarter_islands(source: str, keys: Sequence[str], carry: Mapping[str, str] = {}) -> str:  # noqa: B006
     """Coalesce filing periods per key into contiguous quarter spans (a gap of one quarter or more splits)."""
     cols = ", ".join(keys)
-    carried = "".join(f", {c}" for c in carry)
     return f"""
 WITH q AS (
   SELECT {cols}, q_from, MAX(q_to) AS q_to, COUNT(*) AS n,
@@ -239,9 +229,9 @@ SELECT 'connected_organization', 'fec_committee', committee_id, 'org_mention', {
   {loc('fec_committee_history')} || json_object('committee_id', committee_id, 'connected_organization_name',
     mention_text, 'cycles', [cycle_from, cycle_through])::VARCHAR, mention_text
 FROM ({_cycle_islands("(SELECT committee_id, connected_organization_name AS mention_text, "
-                      f"{_normalized('connected_organization_name')} AS normalized_text, cycle "
+                      f"{normalized_sql('connected_organization_name')} AS normalized_text, cycle "
                       "FROM {fec_committee_history} "
-                      f"WHERE regexp_full_match(committee_id, {cmte}) AND {_normalized('connected_organization_name')} "
+                      f"WHERE regexp_full_match(committee_id, {cmte}) AND {normalized_sql('connected_organization_name')} "
                       f"NOT IN ({no_value}))", ("committee_id", "normalized_text"), {"mention_text": "min"})})
 """,
         # ccl: FEC's candidate/committee linkage file (sampled cycles; spicy-regs ticket to hold every cycle).
@@ -275,27 +265,47 @@ GROUP BY subject_id, object_id
     }
 
 
-def _lda_sql(sha: Mapping[str, str]) -> dict[str, str]:
-    reg, client, lobbyist = (_sql_str(_pattern(s)) for s in ("lda_registrant", "lda_client", "lda_lobbyist"))
+def _lda_pairs(filings: str) -> str:
+    """One row per (registrant, client): first and last period, the latest stated termination, posting dates."""
+    return f"""
+SELECT registrant_id, client_id, {_Q_START.replace('q_from', 'MIN(q_from)')} AS first_start,
+  {_Q_START.replace('q_from', 'MAX(q_from)')} AS last_start, {_Q_END.replace('q_to', 'MAX(q_to)')} AS last_end,
+  MAX(termination_date) AS terminated, MIN(posted) AS first_posted, MAX(posted) AS last_posted,
+  COUNT(*) AS observation_count, CASE WHEN bool_or(COALESCE(self_select, FALSE)) THEN 'in_house' END AS role_detail,
+  -- ties broken by filing_uuid, so the cited filings are deterministic
+  arg_max(filing_uuid, CAST(termination_date AS VARCHAR) || filing_uuid) AS termination_filing,
+  arg_max(filing_uuid, lpad(CAST(q_from AS VARCHAR), 8, '0') || filing_uuid) AS last_filing
+FROM (SELECT f.*, c.client_self_select AS self_select FROM {filings} AS f
+      LEFT JOIN {{lobbying_clients}} AS c USING (client_id))
+GROUP BY registrant_id, client_id
+"""
+
+
+def _lda_filings(reg: str, client: str) -> str:
     periods = " ".join(f"WHEN '{name}' THEN {first}" for name, (first, _) in _PERIODS.items())
     period_ends = " ".join(f"WHEN '{name}' THEN {last}" for name, (_, last) in _PERIODS.items())
-    loc = lambda table: f"'spicy-regs:{table}@sha256:{sha[table]}#'"  # noqa: E731
-    span = f"{_Q_START}, {_Q_END}, 'filing_period', first_posted, last_posted, observation_count"
     # One row per filing with its quarter span (quarter index = year * 4 + quarter - 1).
-    filings = f"""(SELECT filing_uuid, registrant_id, client_id, termination_date, CAST(dt_posted AS DATE) AS posted,
+    return f"""(SELECT filing_uuid, registrant_id, client_id, termination_date, CAST(dt_posted AS DATE) AS posted,
         filing_year * 4 + (CASE filing_period {periods} END) - 1 AS q_from,
         filing_year * 4 + (CASE filing_period {period_ends} END) - 1 AS q_to
       FROM {{lobbying_filings}}
       WHERE filing_period IN ({', '.join(repr(p) for p in _PERIODS)}) AND filing_year IS NOT NULL
         AND regexp_full_match(registrant_id, {reg}) AND regexp_full_match(client_id, {client}))"""
+
+
+def _lda_sql(sha: Mapping[str, str]) -> dict[str, str]:
+    reg, client, lobbyist = (_sql_str(_pattern(s)) for s in ("lda_registrant", "lda_client", "lda_lobbyist"))
+    loc = lambda table: f"'spicy-regs:{table}@sha256:{sha[table]}#'"  # noqa: E731
+    span = f"{_Q_START}, {_Q_END}, 'filing_period', first_posted, last_posted, observation_count"
+    filings = _lda_filings(reg, client)
     lobbyists = f"""(SELECT l.lobbyist_id, f.registrant_id, f.client_id, f.posted, f.q_from, f.q_to
       FROM {{lobbying_activity_lobbyists}} AS l JOIN {filings} AS f USING (filing_uuid)
       WHERE regexp_full_match(l.lobbyist_id, {lobbyist}))"""
 
     def named(table: str) -> str:
-        return f"""(SELECT f.client_id, t.name AS mention_text, {_normalized('t.name')} AS normalized_text,
+        return f"""(SELECT f.client_id, t.name AS mention_text, {normalized_sql('t.name')} AS normalized_text,
         f.posted, f.q_from, f.q_to
-      FROM {{{table}}} AS t JOIN {filings} AS f USING (filing_uuid) WHERE {_normalized('t.name')} <> '')"""
+      FROM {{{table}}} AS t JOIN {filings} AS f USING (filing_uuid) WHERE {normalized_sql('t.name')} <> '')"""
 
     def mentions(rtype: str, asserter: str, table: str, family: str) -> str:
         return f"""
@@ -306,18 +316,16 @@ SELECT '{rtype}', 'lda_client', client_id, 'org_mention', {_mention(family)}, {s
 FROM ({_quarter_islands(named(table), ("client_id", "normalized_text"), {"mention_text": "min"})})
 """
     return {
-        # Registrant -> client: first period start to the stated termination, else the last period end.
+        # Registrant -> client: first period start to the stated termination (kept as stated even when a later
+        # filing exists; that pair goes to review, `lda_termination_review`), else the last period end. A pair
+        # whose stated termination precedes its first filing period cannot form an episode: held, reviewed.
         "lda:filing": f"""
-SELECT 'lobbies_for', 'lda_registrant', registrant_id, 'lda_client', client_id,
-  {_Q_START.replace('q_from', 'MIN(q_from)')},
-  CASE WHEN MAX(termination_date) >= {_Q_START.replace('q_from', 'MAX(q_from)')} THEN MAX(termination_date)
-       ELSE {_Q_END.replace('q_to', 'MAX(q_to)')} END,
-  'filing_period', MIN(posted), MAX(posted), COUNT(*),
-  CASE WHEN bool_or(COALESCE(self_select, FALSE)) THEN 'in_house' END, 'lda:filing', 'publisher_stated',
+SELECT 'lobbies_for', 'lda_registrant', registrant_id, 'lda_client', client_id, first_start,
+  COALESCE(terminated, last_end), 'filing_period', first_posted, last_posted, observation_count,
+  role_detail, 'lda:filing', 'publisher_stated',
   {loc('lobbying_filings')} || json_object('registrant_id', registrant_id, 'client_id', client_id)::VARCHAR, NULL
-FROM (SELECT f.*, c.client_self_select AS self_select FROM {filings} AS f
-      LEFT JOIN {{lobbying_clients}} AS c USING (client_id))
-GROUP BY registrant_id, client_id
+FROM ({_lda_pairs(filings)})
+WHERE terminated IS NULL OR terminated >= first_start
 """,
         "lda:filing-lobbyists": f"""
 SELECT 'lobbyist_at', 'lda_lobbyist', lobbyist_id, 'lda_registrant', registrant_id, {span},
@@ -343,23 +351,107 @@ def _committee_sql(sha: Mapping[str, str]) -> dict[str, str]:
     bioguide = _sql_str(_pattern("bioguide"))
     # Congress n sits from January 3 of 1789 + 2(n - 1) until the next Congress convenes.
     start = "make_date(1789 + 2 * (congress - 1), 1, 3)"
-    role = "NULLIF(concat_ws(' ', position, CASE WHEN rank IS NOT NULL THEN 'rank ' || rank END), '')"
+    # Title and rank stay distinct and labelled ("title Chair; rank 1"); a title spicy-regs inferred rather
+    # than read from the printed entry says so ("title (inferred) Ranking Member").
+    role = ("NULLIF(concat_ws('; ', CASE WHEN NULLIF(TRIM(position), '') IS NOT NULL THEN 'title '"
+            " || CASE WHEN position_basis = 'inferred' THEN '(inferred) ' ELSE '' END || TRIM(position) END,"
+            " CASE WHEN NULLIF(TRIM(rank), '') IS NOT NULL THEN 'rank ' || TRIM(rank) END), '')")
     return {
         # The committee side is a mention of the congress.gov systemCode until committee entities land.
         "congress:committee-assignments": f"""
 SELECT 'committee_member', 'bioguide', bioguide_id, 'org_mention', {_mention('house-committee-code')},
   {start}, ({start.replace('congress - 1', 'congress')} - INTERVAL 1 DAY)::DATE, 'congress',
-  MIN(observed_on), MAX(observed_on), COUNT(*), string_agg(DISTINCT role, '; ' ORDER BY role),
+  MIN(observed_on), MAX(observed_on), COUNT(*), string_agg(DISTINCT role, ' | ' ORDER BY role),
   'congress:committee-assignments', 'publisher_stated',
   'spicy-regs:committee_assignments@sha256:{sha['committee_assignments']}#'
     || json_object('bioguide_id', bioguide_id, 'system_code', MIN(mention_text), 'congress', congress)::VARCHAR,
   MIN(mention_text)
-FROM (SELECT bioguide_id, system_code AS mention_text, {_normalized('system_code')} AS normalized_text,
+FROM (SELECT bioguide_id, system_code AS mention_text, {normalized_sql('system_code')} AS normalized_text,
         CAST(congress AS INTEGER) AS congress, {role} AS role, TRY_CAST(edition_date AS DATE) AS observed_on
       FROM {{committee_assignments}} WHERE regexp_full_match(bioguide_id, {bioguide}) AND NULLIF(system_code, '') IS NOT NULL)
 GROUP BY bioguide_id, normalized_text, congress
 """,
     }
+
+
+REVIEW_COLUMNS = (
+    "category", "reason", "entity_kind", "left_source_system", "left_source_identifier", "right_source_system",
+    "right_source_identifier", "proposed", "locator", "detail",
+)
+
+
+def _review_sql(sha: Mapping[str, str], chosen: Sequence[str]) -> list[str]:
+    """Pre-resolution review rows (land in linked/review-queue), each SELECT yielding REVIEW_COLUMNS."""
+    cand, cmte = _sql_str(_pattern("fec_candidate")), _sql_str(_pattern("fec_committee"))
+    reg, client = (_sql_str(_pattern(s)) for s in ("lda_registrant", "lda_client"))
+    loc = lambda table: f"'spicy-regs:{table}@sha256:{sha[table]}#'"  # noqa: E731
+    out = []
+    principal = {"fec:candidate-master", "fec:committee-master", "fec:ccl-linkage"} & set(chosen)
+    if principal:
+        # I5: two sources naming different principal committees for one candidate and cycle are different keys,
+        # so the projection's within-key conflict flag never sees them. Compared here, before endpoint resolution.
+        claims = {
+            "fec:candidate-master": f"""SELECT 'fec:candidate-master' AS asserted_by, candidate_id AS cand, cycle,
+                principal_committee_id AS cmte, {loc('fec_candidate_history')} || json_object('candidate_id', candidate_id,
+                'cycle', cycle, 'principal_committee_id', principal_committee_id)::VARCHAR AS locator
+              FROM {{fec_candidate_history}} WHERE regexp_full_match(candidate_id, {cand})
+                AND regexp_full_match(principal_committee_id, {cmte})""",
+            "fec:committee-master": f"""SELECT 'fec:committee-master', candidate_id, cycle, committee_id,
+                {loc('fec_committee_history')} || json_object('committee_id', committee_id, 'cycle', cycle,
+                'candidate_id', candidate_id, 'designation', designation)::VARCHAR
+              FROM {{fec_committee_history}} WHERE designation = 'P' AND regexp_full_match(candidate_id, {cand})
+                AND regexp_full_match(committee_id, {cmte})""",
+            "fec:ccl-linkage": f"""SELECT 'fec:ccl-linkage', subject_id, cycle, object_id,
+                {loc('fec_relationships')} || json_object('source_family', 'linkage', 'candidate_id', subject_id,
+                'cycle', cycle, 'committee_id', object_id)::VARCHAR
+              FROM {{fec_relationships}} WHERE source_family = 'linkage' AND value_status = 'reported'
+                AND relationship_type = 'principal_campaign_committee' AND regexp_full_match(subject_id, {cand})
+                AND regexp_full_match(object_id, {cmte})""",
+        }
+        union = " UNION ALL ".join(claims[a] for a in sorted(principal))
+        out.append(f"""
+WITH c AS (SELECT DISTINCT * FROM ({union})),
+d AS (SELECT cand, cycle FROM c GROUP BY cand, cycle HAVING COUNT(DISTINCT cmte) > 1)
+SELECT 'relationship-source-conflict',
+  'Sources name different principal campaign committees for one candidate and cycle; every claim is listed with its locator.',
+  'person', 'fec_candidate', d.cand, 'fec_committee',
+  COALESCE(MIN(c.cmte) FILTER (c.asserted_by = 'fec:candidate-master'), MIN(c.cmte)), 'unsure',
+  string_agg(c.locator, ' | ' ORDER BY c.asserted_by, c.cmte, c.locator),
+  'cycle ' || d.cycle || ': ' || string_agg(DISTINCT c.asserted_by || ' -> ' || c.cmte, '; ' ORDER BY c.asserted_by || ' -> ' || c.cmte)
+FROM d JOIN c USING (cand, cycle) GROUP BY d.cand, d.cycle""")
+    if "lda:filing" in chosen:
+        # I6: a stated termination is kept; a filing period starting after it (or a termination before the first
+        # period, which holds the pair) is a date anomaly for review, both filings cited.
+        out.append(f"""
+SELECT CASE WHEN terminated < first_start THEN 'lda-termination-before-first-period' ELSE 'lda-filing-after-termination' END,
+  CASE WHEN terminated < first_start
+       THEN 'The stated termination precedes the first filing period: no episode lands for the pair.'
+       ELSE 'A filing period starts after the stated termination; the episode keeps the stated date.' END,
+  'organization', 'lda_client', client_id, 'lda_registrant', registrant_id, 'unsure',
+  {loc('lobbying_filings')} || json_object('termination_filing', termination_filing, 'last_filing', last_filing)::VARCHAR,
+  'terminated ' || terminated || '; first period ' || first_start || '; last period from ' || last_start
+FROM ({_lda_pairs(_lda_filings(reg, client))})
+WHERE terminated IS NOT NULL AND (terminated < first_start OR last_start > terminated)""")
+    # I9: a nonblank publisher name the shared rule normalizes to nothing never becomes a mention; it is kept here.
+    names = []
+    if "fec:committee-master" in chosen:
+        names.append(f"""SELECT 'fec-connected-org' AS family, 'fec_committee' AS sys, committee_id AS id,
+            connected_organization_name AS name, {loc('fec_committee_history')} || json_object('committee_id',
+            committee_id, 'cycle', cycle)::VARCHAR AS locator FROM {{fec_committee_history}}""")
+    for asserter, table, family in (("lda:affiliated-organizations", "lobbying_affiliated_organizations", "lda-affiliated-org"),
+                                    ("lda:foreign-entities", "lobbying_foreign_entities", "lda-foreign-entity")):
+        if asserter in chosen:
+            names.append(f"""SELECT '{family}', 'lda_client', f.client_id, t.name,
+                {loc(table)} || json_object('filing_uuid', t.filing_uuid)::VARCHAR
+              FROM {{{table}}} AS t JOIN {{lobbying_filings}} AS f USING (filing_uuid)""")
+    if names:
+        out.append(f"""
+SELECT 'mention-unnormalizable', 'A nonblank publisher name normalizes to nothing under ' || {_sql_str(NAME_RULE)} || '; no mention was minted.',
+  'organization', MIN(sys), MIN(id), NULL, NULL, 'unsure', MIN(locator), family || ': ' || name || ' (' || COUNT(*) || ' rows)'
+FROM ({' UNION ALL '.join(names)})
+WHERE NULLIF(TRIM(name), '') IS NOT NULL AND {normalized_sql('name')} = ''
+GROUP BY family, name""")
+    return out
 
 
 # The mention family each name-endpoint asserter mints.
@@ -374,6 +466,42 @@ _FEC_READS = {  # FEC table -> (party columns, id columns) layer 2 filters on
     "fec_committee_history": ((), ("committee_id",)),
     "fec_relationships": (("subject_type", "object_type"), ("subject_id", "object_id")),
 }
+
+
+def verify_receipts(raw: Path, receipts: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Path], dict[str, str]]:
+    """Each table's exact verified file and digest: the receipt's own path (inside `raw`), its bytes equal to the
+    receipt digest AND to the pinned publication index's entry for that family, generation and file.
+
+    One receipt per table; a path outside `raw`, a second receipt for a table, an index the receipts do not
+    pin, or a digest the index does not publish refuses."""
+    root = raw.resolve()
+    index_names = {row.get("index") for row in receipts}
+    index_digests = {row.get("index_sha256") for row in receipts}
+    if len(index_names) != 1 or len(index_digests) != 1 or None in index_names | index_digests:
+        raise ValueError("The receipts must name one pinned publication index and its digest")
+    index_bytes = (root / index_names.pop()).read_bytes()
+    if sha256(index_bytes).hexdigest() != index_digests.pop():
+        raise ValueError("The publication index differs from the digest the receipts pin")
+    families = json.loads(index_bytes)["families"]
+    paths: dict[str, Path] = {}
+    sha: dict[str, str] = {}
+    for row in receipts:
+        path = (root / row["file"]).resolve()
+        if not path.is_relative_to(root):
+            raise ValueError(f"Receipt path {row['file']} leaves the raw folder")
+        table = path.stem
+        if table in paths:
+            raise ValueError(f"Two receipts name table {table}: {paths[table].relative_to(root)} and {row['file']}")
+        body_sha = sha256(path.read_bytes()).hexdigest()
+        if body_sha != row["sha256"]:
+            raise ValueError(f"{row['file']} differs from its receipt")
+        family = families.get(row["family"]) or {}
+        entry = (family.get("tables") or {}).get(path.name) or {}
+        if family.get("prefix") != row.get("generation_prefix") or entry.get("sha256") != f"sha256:{body_sha}":
+            raise ValueError(f"{row['file']} is not the file the pinned publication index publishes for "
+                             f"{row['family']} ({row.get('generation_prefix')})")
+        paths[table], sha[table] = path, body_sha
+    return paths, sha
 
 
 def _bind(sql: str, views: Mapping[str, str]) -> str:
@@ -391,21 +519,18 @@ def extract(raw: Path, out: Path, *, asserters: Sequence[str] | None = None) -> 
 
     receipts = [json.loads(line) for line in (raw / "receipts.jsonl").read_text().splitlines() if line.strip()]
     check_receipts(receipts)
-    sha = {}
-    for row in receipts:
-        table = Path(row["file"]).stem
-        body_sha = sha256((raw / row["file"]).read_bytes()).hexdigest()
-        if body_sha != row["sha256"]:
-            raise ValueError(f"{row['file']} differs from its receipt")
-        sha[table] = body_sha
+    paths, sha = verify_receipts(raw, receipts)
     con = duckdb.connect()
     con.execute("SET preserve_insertion_order = false")
     views: dict[str, str] = {}
-    for table in sha:
+    for table, path in paths.items():
         require_allowed(table)
-        con.execute(f"CREATE VIEW {table} AS SELECT * FROM read_parquet({_sql_str(str(raw / f'{table}.parquet'))})")
+        # The read is bound to the exact file whose bytes were verified, never re-derived from the table name.
+        con.execute(f"CREATE VIEW {table} AS SELECT * FROM read_parquet({_sql_str(str(path))})")
         views[table] = individual_free(con, table, *_FEC_READS[table]) if table in _FEC_READS else table
-    sql = {**_fec_sql(sha), **_lda_sql(sha), **_committee_sql(sha)}
+    # Every asserter's SQL is written; only the chosen ones run, and _bind refuses one whose table is absent.
+    texts = defaultdict(str, sha)
+    sql = {**_fec_sql(texts), **_lda_sql(texts), **_committee_sql(texts)}
     chosen = asserters or tuple(sql)
     union = " UNION ALL ".join(f"SELECT * FROM ({_bind(sql[a], views)})" for a in chosen)
     con.execute(f"CREATE TEMP TABLE e AS SELECT * FROM ({union}) AS u({', '.join(EDGE_COLUMNS)})")
@@ -443,13 +568,13 @@ FROM (
     con.execute(f"""COPY (
   SELECT 'org_mention' AS mention_system, object_identifier AS mention_identifier,
     split_part(object_identifier, ':', 1) AS mention_family, MIN(mention_text) AS mention_text,
-    {_normalized('MIN(mention_text)')} AS normalized_text, {_sql_str(MENTION_RULE)} AS rule_version,
+    {normalized_sql('MIN(mention_text)')} AS normalized_text, {_sql_str(NAME_RULE)} AS rule_version,
     COUNT(*) AS edge_count, MIN(evidence_locator) AS locator
   FROM edges WHERE object_system = 'org_mention' GROUP BY object_identifier ORDER BY mention_identifier
 ) TO {_sql_str(str(mentions_path))} (FORMAT parquet, COMPRESSION zstd)""")
     counts = dict(con.execute("SELECT relationship_type, COUNT(*) FROM edges GROUP BY 1 ORDER BY 1").fetchall())
     summary = {
-        "method_version": METHOD_VERSION, "mention_rule": MENTION_RULE,
+        "method_version": METHOD_VERSION, "mention_rule": NAME_RULE,
         "inputs": {table: {"sha256": sha[table], "family": SOURCE_TABLES[table]} for table in sorted(sha)},
         "edges_by_type": counts,
         "edges_by_asserter": dict(con.execute("SELECT asserted_by, COUNT(*) FROM edges GROUP BY 1 ORDER BY 1").fetchall()),
@@ -457,13 +582,23 @@ FROM (
         "mentions": dict(con.execute("SELECT split_part(object_identifier, ':', 1), COUNT(DISTINCT object_identifier) "
                                      "FROM edges WHERE object_system = 'org_mention' GROUP BY 1 ORDER BY 1").fetchall()),
     }
+    reviews = _review_sql(texts, chosen)
+    review_path = out / "relationship_review.parquet"
+    review_union = " UNION ALL ".join(f"SELECT * FROM ({_bind(q, views)})" for q in reviews) or (
+        "SELECT " + ", ".join(f"NULL::VARCHAR AS {c}" for c in REVIEW_COLUMNS) + " WHERE FALSE")
+    con.execute(f"""CREATE TEMP TABLE review AS SELECT *, {_sql_str(METHOD_VERSION)} AS method_version
+        FROM ({review_union}) AS r({', '.join(REVIEW_COLUMNS)})""")
+    con.execute(f"""COPY (SELECT * FROM review ORDER BY ALL)
+        TO {_sql_str(str(review_path))} (FORMAT parquet, COMPRESSION zstd)""")
+    summary["review_by_category"] = dict(con.execute("SELECT category, COUNT(*) FROM review GROUP BY 1 ORDER BY 1").fetchall())
+    summary["held_lobbies_for_pairs"] = summary["review_by_category"].get("lda-termination-before-first-period", 0)
     (out / "SUMMARY.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     return summary
 
 
 # --- Landing ---------------------------------------------------------------------------------------
 
-EDGE_BUNDLE, MENTION_BUNDLE, RECEIPT_BUNDLE = "rl-edges", "rl-mentions", "rl-receipts"
+EDGE_BUNDLE, MENTION_BUNDLE, RECEIPT_BUNDLE, REVIEW_BUNDLE = "rl-edges", "rl-mentions", "rl-receipts", "rl-review"
 
 
 @dataclass(frozen=True, slots=True)
@@ -471,6 +606,7 @@ class RelationshipLanding:
     edges: Any  # pyarrow.Table in the linked/entity-relationships column order (source_sha256 set)
     mentions: Any  # pyarrow.Table in the source/relationship-mentions shape
     sources: frozenset[str]
+    review: tuple[dict[str, Any], ...] = ()  # linked/review-queue rows the extraction routed to review
 
 
 @cache
@@ -489,7 +625,20 @@ def landed_relationships() -> RelationshipLanding:
     mentions = bundle_table(MENTION_BUNDLE)
     mentions = mentions.append_column("source_sha256",
                                       pa.array([pins[MENTION_BUNDLE].sha256] * mentions.num_rows, pa.string()))
-    return RelationshipLanding(edges, mentions, frozenset({pins[EDGE_BUNDLE].sha256, pins[MENTION_BUNDLE].sha256}))
+    review = ()
+    if REVIEW_BUNDLE in pins:
+        review_sha = pins[REVIEW_BUNDLE].sha256
+        review = tuple({
+            **{k: row[k] for k in ("category", "reason", "entity_kind", "left_source_system", "left_source_identifier",
+                                   "right_source_system", "right_source_identifier", "proposed", "method_version",
+                                   "locator", "detail")},
+            "queue_id": "rq-" + sha256("|".join(str(row[k]) for k in (
+                "category", "entity_kind", "left_source_system", "left_source_identifier", "right_source_system",
+                "right_source_identifier", "method_version", "locator", "detail")).encode()).hexdigest()[:16],
+            "evidence_grade": None, "source_sha256": review_sha,
+        } for row in bundle_table(REVIEW_BUNDLE).to_pylist())
+    return RelationshipLanding(edges, mentions, frozenset({pins[EDGE_BUNDLE].sha256, pins[MENTION_BUNDLE].sha256}),
+                               review)
 
 
 PROPOSAL_METHOD = "mention-name-exact@1"
@@ -516,7 +665,7 @@ def mention_proposals(mentions: Any, labels: Any, identifiers: Any) -> list[dict
     categories = " ".join(f"WHEN '{f}' THEN '{c}'" for f, c in PROPOSAL_FAMILIES.items())
     rows = con.execute(f"""
 WITH lab AS (
-  SELECT DISTINCT entity_id, {_normalized('label')} AS n, label FROM labels
+  SELECT DISTINCT entity_id, {normalized_sql('label')} AS n, label FROM labels
   WHERE entity_kind = 'organization' AND label_kind IN ('canonical', 'dba', 'former', 'short', 'alias')
 ),
 uniq AS (SELECT n, MIN(entity_id) AS entity_id, MIN(label) AS label FROM lab GROUP BY n HAVING COUNT(DISTINCT entity_id) = 1),
@@ -576,7 +725,7 @@ def committee_mention_judgements(mentions: Any, committee_codes: frozenset[str],
     out, counts = [], {"mentions": len(rows), "judged": 0, "no committee entity": 0}
     for r in rows:
         code = r["mention_text"].strip()
-        if normalize_mention(code) != r["normalized_text"] or code not in committee_codes:
+        if normalize_name(code) != r["normalized_text"] or code not in committee_codes:
             counts["no committee entity"] += 1
             continue
         corroborated = corroboration.get(code, False)

@@ -80,8 +80,12 @@ CATALOG_VERSION = "0.1.0"
 # full current index, not only the systems that sit on edges; seed-v17 lands RL4, SEC Forms
 # 3/4/5 standing roles (director_of, officer_of, ten_percent_owner_of) from the DERA insider data
 # sets, minting the 6,292 unlanded issuer CIKs as sec organizations and the person owners as
-# internal sec_person people; 'other'-flag roles and ambiguous owners are queued.
-SEED_VERSION = "seed-v17"
+# internal sec_person people; 'other'-flag roles and ambiguous owners are queued; seed-v18 applies the
+# RL0 blind-review fix round (ss-wjng): the relationship bundle re-extracted from reads bound to the
+# verified files (rl-extract@2), stated LDA terminations kept and their anomalies queued, cross-key
+# principal-committee conflicts queued, name-normalize@2 for mention keys, committee title and rank
+# kept apart, and three new guards (audience-rule, identifier grammar, relationship_id digest).
+SEED_VERSION = "seed-v18"
 # The View 1.6 members retained as originals beside the organizations and events.
 AGENCY_VIEW_SOURCES = {"federal_agency_bridges": BRIDGES_MEMBER, "federal_agency_fiscal_codes": FISCAL_CODES_MEMBER,
                        "federal_agency_lcnaf_links": LCNAF_MEMBER}

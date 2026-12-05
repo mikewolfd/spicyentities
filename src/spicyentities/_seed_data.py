@@ -43,6 +43,7 @@ from spicyentities.agencies import agency_records, load_agency_view
 from spicyentities.landing import _pattern, landed
 from spicyentities.landing_registrants import BULK_SYSTEMS, RegistrantLanding, landed_registrants
 from spicyentities.ledger import EntityClaim, Ledger
+from spicyentities.names import NAME_RULE
 from spicyentities.relationships import (
     committee_era_corroboration,
     committee_mention_judgements,
@@ -1794,7 +1795,7 @@ def _seed_rows_by_dataset(
         "source/relationship-mentions": BulkRows([{
             "mention_system": SEED_SPONSOR_MENTION[0], "mention_identifier": SEED_SPONSOR_MENTION[1],
             "mention_family": "fec-connected-org", "mention_text": "EXAMPLE MEDICAL ASSOCIATION",
-            "normalized_text": "example medical association", "rule_version": "mention-normalize@1", "edge_count": 1,
+            "normalized_text": "example medical association", "rule_version": NAME_RULE, "edge_count": 1,
             "locator": 'seed:fec-committees-ref#{"committee_id":"C99999993"}',
             "source_sha256": sha_by_system["fec_committee"],
         }], rels.mentions, rels.sources),
@@ -1808,7 +1809,7 @@ def _seed_rows_by_dataset(
         "linked/entity-labels": BulkRows(labels, bulk_labels, bulk_sources),
         "linked/entity-lifecycle-events": events,
         "linked/entity-overrides": [],
-        "linked/review-queue": sorted([*gov["queue"], *landing.queue, *reg.queue, *proposals],
+        "linked/review-queue": sorted([*gov["queue"], *landing.queue, *reg.queue, *proposals, *rels.review],
                                       key=lambda row: row["queue_id"]),
         "source/bundle-identifier-claims": BulkRows([*gov["claims"], *landing.claims], reg.claims),
         "source/agency-fiscal-codes": gov["fiscal"],

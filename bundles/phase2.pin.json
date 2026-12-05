@@ -293,18 +293,18 @@
     {
       "name": "rl-edges",
       "bundle": "RL0",
-      "path": "RL0/out-rl2/relationship_edges.parquet",
-      "bytes": 50678369,
-      "sha256": "1e94c6fda740123393f8fb24f508df315d8a905a0d661c50278c2baf29c7afa7",
+      "path": "RL0/out-rl3/relationship_edges.parquet",
+      "bytes": 52312914,
+      "sha256": "d01e7ea9689df66c0038d86e74423cb34366a8df69043f2d746057e8daf37a97",
       "sourceUrl": "https://data.spicygov.ai/generations/",
       "fetchedAt": "2026-12-05T04:11:22Z"
     },
     {
       "name": "rl-mentions",
       "bundle": "RL0",
-      "path": "RL0/out-rl2/relationship_mentions.parquet",
-      "bytes": 2073253,
-      "sha256": "f46ca65a7b152af9babf9b7ee32afba269a5dbc9117777cb8512afdd8bcfbd62",
+      "path": "RL0/out-rl3/relationship_mentions.parquet",
+      "bytes": 2082503,
+      "sha256": "59ecd83e931adf61185e4d9b2bcbadd359950c143384f8672e430f061dec2c7d",
       "sourceUrl": "https://data.spicygov.ai/generations/",
       "fetchedAt": "2026-12-05T04:11:22Z"
     }

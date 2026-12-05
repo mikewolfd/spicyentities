@@ -59,8 +59,10 @@ CATALOG_VERSION = "0.1.0"
 # FEC-declared candidate/committee relationships and connected-organization mentions
 # from the digest-pinned spicy-regs tables, with exact-unique-name proposals queued;
 # seed-v12 lands RL2, LDA representation and employment (registrant -> client,
-# lobbyist -> registrant, lobbyist -> client spans) and affiliated/foreign mentions.
-SEED_VERSION = "seed-v12"
+# lobbyist -> registrant, lobbyist -> client spans) and affiliated/foreign mentions;
+# seed-v13 lands RL3, committee seats of the 113th-119th Congresses (bioguide ->
+# congress.gov systemCode mention, one episode per Congress).
+SEED_VERSION = "seed-v13"
 # Prefix for release IDs that also identify exact version membership.
 SEED_RELEASE_ID = f"urn:spicyentities:release:{SEED_VERSION}"
 SEED_AUTHORITY = "urn:spicyentities"

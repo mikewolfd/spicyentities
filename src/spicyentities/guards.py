@@ -404,7 +404,7 @@ SELECT COUNT(DISTINCT org_id) AS violations FROM up WHERE org_id = ancestor
     # (6) Every identity reference resolves.
     rules.append(_rule(
         "guard:identity-targets-resolve",
-        "Identifiers, labels, events, redirects and both judgement sides name existing entities or indexed identifiers.",
+        "Identifiers, labels, events and redirects name existing entities; both sides of a judgement name indexed identifiers, except that a negative may name one side the index does not hold yet (a verified wrong pair stays recorded before its other side lands).",
         "WITH " + _SPINE.strip() + """
 SELECT
   (SELECT COUNT(*) FROM entity_identifiers AS i LEFT JOIN spine AS s
@@ -417,14 +417,13 @@ SELECT
        UNION ALL SELECT entity_kind, current_id FROM entity_redirects
      ) AS ref LEFT JOIN spine AS s ON s.entity_kind = ref.entity_kind AND s.entity_id = ref.entity_id
      WHERE s.entity_id IS NULL)
-  + (SELECT COUNT(*) FROM (
-       SELECT entity_kind, left_source_system AS source_system, left_source_identifier AS source_identifier
-       FROM entity_judgements
-       UNION ALL
-       SELECT entity_kind, right_source_system, right_source_identifier FROM entity_judgements
-     ) AS side LEFT JOIN entity_identifiers AS i ON i.entity_kind = side.entity_kind
-       AND i.source_system = side.source_system AND i.source_identifier = side.source_identifier
-     WHERE i.source_identifier IS NULL)
+  + (SELECT COUNT(*) FROM entity_judgements AS j
+     LEFT JOIN entity_identifiers AS l ON l.entity_kind = j.entity_kind
+       AND l.source_system = j.left_source_system AND l.source_identifier = j.left_source_identifier
+     LEFT JOIN entity_identifiers AS r ON r.entity_kind = j.entity_kind
+       AND r.source_system = j.right_source_system AND r.source_identifier = j.right_source_identifier
+     WHERE (l.source_identifier IS NULL OR r.source_identifier IS NULL)
+       AND NOT (j.judgement = 'negative' AND (l.source_identifier IS NOT NULL OR r.source_identifier IS NOT NULL)))
   AS violations
 """,
     ))

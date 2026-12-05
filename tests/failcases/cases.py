@@ -171,6 +171,14 @@ def missing_target(rows: Rows, ledger: Ledger) -> None:
     _row(rows, "linked/entity-identifiers", source_system="fjc", source_identifier="999999992")["person_id"] = ROGUE_PERSON
 
 
+@case("negative-naming-two-unindexed-identifiers", "guard:identity-targets-resolve")
+def dangling_negative(rows: Rows, ledger: Ledger) -> None:
+    # A negative may wait for one side to land, never for both: this one names nothing the index holds.
+    rows["linked/entity-judgements"].append(
+        _judgement("person", ("bonica_rid", "cand999999901"), ("icpsr", "999999901"), "negative", "E4",
+                   created_at=_at(2026, 12, 4), actor="reviewer:seed"))
+
+
 @case("identifier-owned-twice", "guard:primary-key:entity_identifiers")
 def owned_twice(rows: Rows, ledger: Ledger) -> None:
     rows["linked/entity-identifiers"].append({

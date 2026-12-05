@@ -361,7 +361,8 @@ def test_a_mention_judged_to_a_non_edge_system_identifier_projects() -> None:
         "person:aaaaaaaaaaaaaaaa", "org:bbbbbbbbbbbbbbbb", True)
     assert row["audience"] == "internal_evidence_only"
     # R4: a second, corroborating judgement to another identifier of the same committee resolves the mention to
-    # the same entity once: the episode is counted once, not once per judgement.
+    # the same entity once: the episode is counted once, not once per judgement. Since RL5 the per-side MIN pairing
+    # also collapses the duplicate, so the mention CTE's DISTINCT is defense-in-depth (F8): this passes without it.
     con.execute("""INSERT INTO entity_identifiers VALUES
         ('organization', 'thomas_committee', 'HSBU', NULL, 'org:bbbbbbbbbbbbbbbb', NULL, NULL)""")
     con.execute(f"""INSERT INTO entity_judgements VALUES
@@ -448,13 +449,36 @@ def test_committee_names_keep_each_tenure() -> None:
     assert tenures == [(date(2007, 1, 3), date(2019, 1, 2)), (date(2025, 1, 3), None)]
 
 
+def test_an_ended_final_tenure_keeps_its_dated_row_beside_the_canonical() -> None:
+    """F6: hlcn00's only name is its canonical, used 2019-01-03 .. 2023-01-03. The ended final tenure keeps its
+    published interval as a dated row beside the canonical display label (which guard:canonical-label-agrees keeps
+    current for every entity), so the tenure read names it within the tenure and no current name after it."""
+    from spicyentities.landing import landed
+
+    spec, = (s for s in landed().specs if s["anchor"] == ("house_committee", "hlcn00"))
+    name = "Select Committee on the Climate Crisis"
+    assert spec["row"]["status"] == "inactive"
+    assert sorted(spec["labels"]) == [("alias", name, date(2019, 1, 3), date(2023, 1, 3)),
+                                      ("canonical", name, date(2019, 1, 3), None)]
+
+    def tenure_names_at(day: date) -> set[str]:
+        return {label for kind, label, vf, vt in spec["labels"] if kind != "canonical"
+                if (vf is None or vf <= day) and (vt is None or vt >= day)}
+
+    assert tenure_names_at(date(2022, 6, 1)) == {name}
+    assert tenure_names_at(date(2023, 6, 1)) == set()
+
+
 def test_insider_people_without_affirmative_evidence_are_reviewed() -> None:
-    """R5: the 29 organization-marker names and the CIK a GLEIF organization also holds go to review; the
-    already-issued people stay (append-only ledger), and nothing new is minted for them."""
+    """R5: the 39 organization-marker names and the CIK a GLEIF organization also holds go to review; the
+    already-issued people stay (append-only ledger), and nothing new is minted for them. F1 added ten end-of-name
+    dotted suffixes the `\b` boundary missed (nine S.A./N.V. names and one SARL; the seven S.a.r.l./S.A.S. names
+    it caught by accident are named markers now): 29 -> 39 marker names over the 58,489 person owners."""
     from spicyentities.landing import landed
 
     review = [q for q in landed().queue if q["category"] == "sec-person-review"]
-    assert len(review) == 30
+    assert len(review) == 40
+    assert "0001825471" in {q["left_source_identifier"] for q in review}  # 'Danone S.A.'
     dual, = (q for q in review if q["left_source_identifier"] == "0001268476")
     assert "a landed sec organization holds the CIK" in dual["detail"]
     assert all("already issued, kept pending review" in q["detail"] for q in review)
@@ -495,6 +519,12 @@ def test_insider_roles_with_no_stated_end_stay_current_ten_years_and_say_so() ->
     got = {r[0]: (r[1], r[2]) for r in con.execute(
         f"SELECT subject_identifier, is_current, assumed_open FROM ({_projection_sql('2026-11-22')})").fetchall()}
     assert got == {"0000000001": (True, True), "0000000002": (False, False), "0000000003": (True, False)}
+    # F4: the qualifying filing is bounded at as_of. Role 1's period ends Mar 31 and its filing lands Apr 2, so an
+    # Apr 1 read has not seen that filing: not current (the unbounded predicate said current, assumed open). Role 2,
+    # last seen 2016-07-01, is within ten years of this earlier as_of.
+    got = {r[0]: (r[1], r[2]) for r in con.execute(
+        f"SELECT subject_identifier, is_current, assumed_open FROM ({_projection_sql('2026-04-01')})").fetchall()}
+    assert got == {"0000000001": (False, False), "0000000002": (True, True), "0000000003": (True, False)}
 
 
 def test_ultimate_parents_reconcile_with_the_bundle() -> None:

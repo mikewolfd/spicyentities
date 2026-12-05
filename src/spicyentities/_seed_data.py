@@ -35,6 +35,7 @@ from spicyentities.guards import (
     anchor_recovery_systems,
     crosswalk_agreement_rules,
     entity_resolution_guards,
+    judgement_id,
     relationship_guards,
     relationship_id,
     relationship_key,
@@ -1505,8 +1506,12 @@ def _agency_spec(row: Mapping[str, Any], by_fr: Mapping[int, Mapping[str, Any]],
     return spec
 
 
-def _entity_specs(agencies: Sequence[Mapping[str, Any]], uei: str, legal_business_name: str) -> list[dict[str, Any]]:
-    """Seed entities keyed by issuance anchor; IDs come from the ledger, never from names."""
+def _entity_specs(agencies: Sequence[Mapping[str, Any]], uei: str, legal_business_name: str,
+                  ledger: Ledger | None = None) -> list[dict[str, Any]]:
+    """Seed entities keyed by issuance anchor; IDs come from the ledger, never from names.
+
+    `ledger` is the one the caller resolves against (default: the repository ledger): the landing's issuance
+    decisions read the same one (F2)."""
     by_fr = {row["id"]: dict(row) for row in agencies}
     predecessors: dict[int, list[Mapping[str, Any]]] = {}
     for row in by_fr.values():
@@ -1558,7 +1563,7 @@ def _entity_specs(agencies: Sequence[Mapping[str, Any]], uei: str, legal_busines
              identifiers=[("fec_committee", "C99999992")]),
     ]
     # The Phase 2 bundles' entities (ss-kssi), beside the constructed fixtures above.
-    return specs + landed().specs
+    return specs + landed(ledger).specs
 
 
 def _registrants(specs: Sequence[Mapping[str, Any]]) -> RegistrantLanding:
@@ -1582,9 +1587,10 @@ def _claims(specs: Sequence[Mapping[str, Any]]) -> list[EntityClaim]:
     return claims
 
 
-def seed_claims(agencies: Sequence[Mapping[str, Any]], uei: str, legal_business_name: str) -> list[EntityClaim]:
+def seed_claims(agencies: Sequence[Mapping[str, Any]], uei: str, legal_business_name: str,
+                ledger: Ledger | None = None) -> list[EntityClaim]:
     """The seed entities, as ledger claims: issuance anchor plus every identifier each has held."""
-    return _claims(_entity_specs(agencies, uei, legal_business_name))
+    return _claims(_entity_specs(agencies, uei, legal_business_name, ledger))
 
 
 def _judgement(kind: str, left: Anchor, right: Anchor, judgement: str, grade: str, *, created_at: datetime,
@@ -1592,9 +1598,8 @@ def _judgement(kind: str, left: Anchor, right: Anchor, judgement: str, grade: st
                rationale: str | None = None, audience: str = "internal_evidence_only") -> dict[str, Any]:
     """A judgement row. Claims default to internal_evidence_only; publishing one needs an explicit audience."""
     (ls, li), (rs, ri) = sorted((left, right))
-    key = "|".join((kind, ls, li, rs, ri, created_at.isoformat()))
     return {
-        "judgement_id": f"jdg-{sha256(key.encode('utf-8')).hexdigest()[:16]}",
+        "judgement_id": judgement_id(kind, left, right, created_at),
         "entity_kind": kind,
         "left_source_system": ls, "left_source_identifier": li,
         "right_source_system": rs, "right_source_identifier": ri,
@@ -1688,8 +1693,8 @@ def _seed_rows_by_dataset(
 ) -> dict[str, list[dict[str, Any]]]:
     agency_rows = _agency_rows(agencies, sha_by_system["federal_agencies"])
     gov = agency_records(load_agency_view(), list(agencies))
-    landing = landed()
-    specs = _entity_specs(agencies, sam_row["uei"], sam_row["legal_business_name"])
+    landing = landed(ledger)
+    specs = _entity_specs(agencies, sam_row["uei"], sam_row["legal_business_name"], ledger)
     ids, missing = ledger.resolve(_claims(specs), recovery_systems=anchor_recovery_systems())
     if missing:
         raise KeyError(f"No entity ID issued for {[claim.anchor for claim in missing]}; "

@@ -33,6 +33,9 @@ mention_judgement AS (
   WHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND j.left_source_system IN ('org_mention', 'person_mention')
 ),
 -- One row per (mention, entity): two judgements naming two identifiers of one entity must not double its episodes (R4).
+-- Since RL5 the per-side MIN in `paired` already collapses a duplicate (mention, entity) row, so this DISTINCT is
+-- defense-in-depth behind the MIN pairing (F8): kept so the CTE states its own grain, and so a later pairing that
+-- drops the MIN cannot reintroduce the double count.
 mention AS (
   SELECT DISTINCT m.source_system, m.source_identifier,
     COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id
@@ -85,8 +88,11 @@ per_asserter AS (
               AND (valid_through IS NULL OR valid_through >= CAST($as_of AS DATE)) THEN 1 ELSE 0 END) AS current_flag,
     -- Owner rule E5 (R12): a standing role whose source states no end (SEC Forms 3/4/5) stays current for ten
     -- years past its last-seen filing; such keys say so (assumed_open). The asserter list is guards.OPEN_ENDED_ROLES.
+    -- The qualifying observation is bounded at $as_of on both sides (F4): a filing after $as_of is not yet seen, so
+    -- an as-of read never qualifies a role through a future filing.
     MAX(CASE WHEN asserted_by IN ('sec:forms345') AND valid_from <= CAST($as_of AS DATE)
-              AND COALESCE(last_observed_on, valid_through) >= CAST($as_of AS DATE) - INTERVAL '10 years'
+              AND COALESCE(last_observed_on, valid_through)
+                  BETWEEN CAST($as_of AS DATE) - INTERVAL '10 years' AND CAST($as_of AS DATE)
              THEN 1 ELSE 0 END) AS assumed_flag,
     COUNT(*) AS episodes,
     MAX(role_detail) AS role_detail,

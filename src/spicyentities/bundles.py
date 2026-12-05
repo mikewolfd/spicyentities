@@ -28,7 +28,8 @@ from spicyentities.paths import REPO_ROOT
 PIN_PATH = REPO_ROOT / "bundles/phase2.pin.json"
 DEFAULT_ROOT = "../artifacts/spicyentities-phase2-20261204/acquisitions"
 
-# name -> (bundle, path under the root, upstream URL, earliest capture its receipts record)
+# name -> (bundle, path under the root, upstream URL or None, earliest capture its receipts record). None marks a
+# file with no publisher endpoint: its origin is OWNER_FILES' provenance, never a guessed URL.
 _P1_URL = "https://raw.githubusercontent.com/unitedstates/congress-legislators/feb08e19f01fbdb257645874b700e6f5ed24ccec/"
 _P2_URL = "https://voteview.com/static/data/out/members/HSall_members.csv"
 _P3_URL = "https://query.wikidata.org/sparql"
@@ -42,7 +43,7 @@ _USASPENDING_URL = "https://api.usaspending.gov/api/v2/recipient/"
 _SEC_INSIDER_URL = "https://www.sec.gov/data-research/sec-markets-data/insider-transactions-data-sets"
 _GB_CONGRESS_URL = "https://data.spicygov.ai/generations/committee-rosters/"
 _GB_COURTS_URL = "https://raw.githubusercontent.com/freelawproject/courts-db/152dd09f55a920c8a176d2c092765521698a228a/"  # the relationship bundle of the latest landed package (each package keeps its own folder)
-BUNDLE_FILES: Mapping[str, tuple[str, str, str, str]] = {
+BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
     "p1-receipts": ("P1", "P1/RECEIPTS.json", _P1_URL, "2026-12-04T19:29:43Z"),
     "p1-people": ("P1", "P1/bundle/people.parquet", _P1_URL, "2026-12-04T19:29:43Z"),
     "p1-identifiers": ("P1", "P1/bundle/entity_identifiers.parquet", _P1_URL, "2026-12-04T19:29:43Z"),
@@ -103,9 +104,9 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str, str]] = {
     "gb-court-judgements": ("GOV-B", "GOV-B/bundle/courts/crosswalk_judgements.parquet", _GB_COURTS_URL, "2026-12-05T01:44:00Z"),
     "gb-court-fjc-labels": ("GOV-B", "GOV-B/bundle/courts/fjc_label_mapping.parquet", _GB_COURTS_URL, "2026-12-05T01:44:00Z"),
     "gb-court-queue": ("GOV-B", "GOV-B/bundle/courts/review_queue.parquet", _GB_COURTS_URL, "2026-12-05T01:44:00Z"),
-    # R14: the owner's Category A re-verification, the evidence its adjudicated rows cite.
-    "est-a-reverify": ("EST", "EST/A-REVERIFY.md", "https://www.fec.gov/data/candidate/S8OK00019/",
-                       "2026-12-05T12:00:00Z"),
+    # R14: the owner's Category A re-verification, the evidence its adjudicated rows cite. F5: an owner
+    # adjudication file, not a fetch: it has no publisher URL (the FEC page it once named is one of its citations).
+    "est-a-reverify": ("EST", "EST/A-REVERIFY.md", None, "2026-12-05T12:00:00Z"),
     # RL5: USAspending ultimate parents (ACQ-RL5 landing bundle; its RECEIPTS.json pins every input and output).
     "rl5-receipts": ("ACQ-RL5", "ACQ-RL5/out/RECEIPTS.json", _USASPENDING_URL, "2026-12-05T04:17:14Z"),
     "rl5-edges": ("ACQ-RL5", "ACQ-RL5/out/rl5_ultimate_parent_edges.parquet", _USASPENDING_URL, "2026-12-05T04:17:14Z"),
@@ -123,6 +124,10 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str, str]] = {
 }
 
 
+# Pinned files that are owner adjudications rather than acquisitions, by name -> provenance the release records.
+OWNER_FILES: Mapping[str, str] = {"est-a-reverify": "owner_adjudication_file"}
+
+
 @dataclass(frozen=True, slots=True)
 class BundleFile:
     """One pinned bundle file and the receipt facts the release carries for it."""
@@ -132,7 +137,7 @@ class BundleFile:
     path: Path
     sha256: str
     byte_size: int
-    source_url: str
+    source_url: str | None
     fetched_at: str
 
     def read_bytes(self) -> bytes:

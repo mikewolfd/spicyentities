@@ -36,7 +36,7 @@ from spicyentities.agencies import (
     load_agency_view,
     seed_agencies,
 )
-from spicyentities.bundles import bundle_bytes, load_pins
+from spicyentities.bundles import OWNER_FILES, bundle_bytes, load_pins
 from spicyentities.guards import DISCRIMINATED_SOURCES, SYSTEM_SOURCES, anchor_recovery_systems
 from spicyentities.ledger import load_ledger
 from spicyentities.paths import CATALOG_PROJECT_PATH, DATAMAP_ROOT, FIXTURES_DIR, REPO_ROOT
@@ -91,12 +91,20 @@ CATALOG_VERSION = "0.1.0"
 # reviewed, mention resolutions count once per entity in the projection, and SEC roles with no
 # stated end stay current ten years past their last filing (assumed_open, owner E5); seed-v20
 # lands RL5, USAspending ultimate parents (sam -> sam): recipient-profile and prime-transaction
-# asserters, government children and same-name pairs held, source conflicts queued.
-SEED_VERSION = "seed-v20"
+# asserters, government children and same-name pairs held, source conflicts queued; seed-v21 is LAND-2 fix
+# round 3: dotted corporate suffixes at the end of an insider's name are review markers (+10 reviewed, nothing
+# minted), ended final committee tenures keep their dated row beside the canonical label, the owner memo is an
+# adjudication file (no URL) in the sources of the versions it decides, and the assumed_open window is bounded
+# at as_of.
+SEED_VERSION = "seed-v21"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/entity-labels": ("gb-committee-labels", "gb-court-fjc-labels"),
-    "linked/entity-judgements": ("gb-committee-era",),
+    # F5: the owner memo decides the owner judgements, the UAB Medicine split and Delta Career Institute's
+    # corrected organization row, and its deactivation event.
+    "linked/entity-judgements": ("gb-committee-era", "est-a-reverify"),
+    "linked/organizations": ("est-a-reverify",),
+    "linked/entity-lifecycle-events": ("est-a-reverify",),
     "linked/entity-relationships": ("rl4-filing-edges", "rl4-receipts", "rl-receipts", "rl-publication-index",
                                     "rl5-receipts", "rl5-held", "rl5-endpoints", "rl5-summary"),
 }
@@ -304,8 +312,9 @@ def seed_entity_anchors(ledger_path: Path | None = None) -> list[tuple[str, str,
     """Anchors of seed entities that resolve to no issued ID, through their anchor or any identifier they held."""
     _, sam = _sam_entity()
     uei, = sam.ueis
-    claims = seed_claims(seed_agencies(load_agency_view()), uei.identifier.value, uei.legal_business_name)
+    # One verified ledger decides both what the landing mints and what resolves (F2).
     ledger = load_ledger(ledger_path) if ledger_path else load_ledger()
+    claims = seed_claims(seed_agencies(load_agency_view()), uei.identifier.value, uei.legal_business_name, ledger)
     _, missing = ledger.resolve(claims, recovery_systems=anchor_recovery_systems())
     return [(claim.kind, *claim.anchor) for claim in missing]
 
@@ -910,7 +919,8 @@ def _materialize_seed(
         suffix = Path(pinned.path).suffix
         media = {".parquet": "application/vnd.apache.parquet", ".jsonl": "application/jsonl", ".md": "text/markdown"}.get(
             suffix, "application/json")
-        sources[name] = (bundle_bytes(name), "retained_phase2_bundle", pinned.source_url, (media, suffix))
+        sources[name] = (bundle_bytes(name), OWNER_FILES.get(name, "retained_phase2_bundle"), pinned.source_url,
+                         (media, suffix))
         observed[name] = (datetime.fromisoformat(pinned.fetched_at.replace("Z", "+00:00")).astimezone(UTC),
                           pinned.fetched_at, f"Pinned Phase 2 bundle file {name} ({pinned.bundle}); "
                           "bundles/phase2.pin.json pins its bytes and the bundle's receipts file its captures.")

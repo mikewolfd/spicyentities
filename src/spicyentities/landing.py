@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from functools import cache
@@ -34,8 +34,8 @@ from urllib.parse import unquote
 import pyarrow as pa
 
 from spicyentities.bundles import bundle_csv_rows, bundle_rows, bundle_table, load_pins
-from spicyentities.guards import SYSTEM_DEFINITIONS, definition_multiplicity, system_pattern
-from spicyentities.ledger import load_ledger
+from spicyentities.guards import SYSTEM_DEFINITIONS, definition_multiplicity, judgement_id, system_pattern
+from spicyentities.ledger import Ledger, load_ledger
 from spicyentities.relationships import RL4_METHOD, landed_insiders
 
 # REF-035 tiers per source (ADJUDICATION B); a lower tier is the stronger claim.
@@ -69,10 +69,14 @@ UNITID_ERA_SPLITS: Mapping[str, tuple[int, str, str]] = {
 }
 # R5: organization markers the RL4 issuance rule (relationships.ORG_TOKENS) does not settle; a person owner whose
 # name carries one is reviewed before minting (corporate suffixes in several languages, "Holding", "Securities").
+# The closing boundary is "no word character follows", not `\b`: after a dotted suffix's final period `\b` needs a
+# word character next, so "Acme S.A." at the end of a name (or before a space) never matched, and "S.a.r.l." and
+# "S.A.S." matched only by that accident; they are named markers now (F1).
 REVIEW_ORG_MARKERS = re.compile(
     r"(?i)\b(trust|trustee|fund|funds|l\.?l\.?c\.?|l\.?p\.?|inc\.?|corp|corporation|company|co\.|partners|"
-    r"partnership|capital|holdings?|group|bank|associates|foundation|estate|plc|limited|ltd|n\.v\.|s\.a\.|gmbh|ag|"
-    r"llp|advisors?|advisers?|management|ventures?|investments?|securities|financial|equity|insurance|assets?)\b")
+    r"partnership|capital|holdings?|group|bank|associates|foundation|estate|plc|limited|ltd|n\.v\.|s\.a\.|"
+    r"s\.?a\.?r\.?l\.?|s\.a\.s\.|gmbh|ag|"
+    r"llp|advisors?|advisers?|management|ventures?|investments?|securities|financial|equity|insurance|assets?)(?!\w)")
 # R14: owner adjudications of Category A (2026-12-05, after the re-verification in EST/A-REVERIFY.md, pinned as
 # est-a-reverify). Owner-grade rows: each replaces the bundle's own judgement on the pair, which is kept and
 # retracted (append-only history). (kind, left, right, judgement, section of the evidence file, rationale)
@@ -101,6 +105,15 @@ OWNER_VERDICTS: tuple[tuple[str, Node, Node, str, str, str], ...] = (
      "Wikidata id); ROR withdrew the School of Medicine's own record 012d2pf35 into UAB 008s83205. The Wikidata "
      "P6782 on the school item is one-directional."),
 )
+# F3: the bundle judgement row each owner verdict superseded (retracted at OWNER_AT since seed-v19), by its row id.
+# Only that row is retracted at the ruling; any other assertion of an owner pair goes to review, never retracted.
+OWNER_SUPERSEDED: Mapping[tuple[str, Node, Node], str] = {
+    ("organization", ("ipeds_unitid", "241377"), ("wikidata_org", "Q5039438")): "jdg-f845d4539da64e8e",
+    ("person", ("bonica_rid", "cand181237"), ("icpsr", "14100")): "jdg-08fa598e66ed38ef",
+    ("organization", ("ipeds_unitid", "251242"), ("opeid", "02608500")): "jdg-429a6fa420676c4d",
+    ("organization", ("ipeds_unitid", "157465"), ("wikidata_org", "Q5243247")): "jdg-626480b6e621f6fa",
+    ("organization", ("ror", "https://ror.org/036554539"), ("wikidata_org", "Q7895038")): "jdg-f0e63fe10847593f",
+}
 # R14 attribute corrections the owner adjudicated (append-safe: the entity keeps its ID).
 OWNER_CORRECTIONS: Mapping[str, dict[str, Any]] = {
     "251242": {"state": "TX", "status": "inactive", "closed": date(2000, 5, 31),
@@ -126,6 +139,21 @@ DUPLICATE_COMMITTEE_CODES = (("jjec00", "jsec00"), ("jhje00", "jsec00"), ("htde0
 
 def _sha16(*parts: object) -> str:
     return sha256("|".join("" if p is None else str(p) for p in parts).encode("utf-8")).hexdigest()[:16]
+
+
+def person_issuance(name: str, *, org_holds_cik: bool, issued: bool) -> tuple[list[str], bool]:
+    """R5/F1: the one issuance decision for an SEC reporting owner the token rule made a person: (doubts, mint).
+
+    A person needs affirmative evidence. A CIK a landed organization already holds, a blank name, or an
+    organization marker the issuance rule missed is a doubt, and a doubted owner is held for review. One the
+    ledger already issued stays (the ledger is append-only; review decides by judgement); an unseen one is not
+    minted.
+    """
+    doubts = [why for why, hit in (("a landed sec organization holds the CIK", org_holds_cik),
+                                    ("blank name", not name.strip()),
+                                    ("organization marker in the name", REVIEW_ORG_MARKERS.search(name) is not None))
+              if hit]
+    return doubts, issued or not doubts
 
 
 def _timestamp(text: str) -> datetime:
@@ -269,7 +297,9 @@ class Index:
 
 
 class _Lander:
-    def __init__(self) -> None:
+    def __init__(self, issued: Collection[tuple[str, str, str]]) -> None:
+        # The anchors the caller's verified ledger issued: the one ledger every issuance decision consults (F2).
+        self.issued = issued
         self.landing = Landing()
         self.pins = load_pins()
         self.index = Index(self.landing, self.queue)
@@ -278,6 +308,9 @@ class _Lander:
         self.negated: set[tuple[str, Node, Node]] = set()
         self.owner = {(kind, *sorted((left, right))): (verdict, section, rationale)
                       for kind, left, right, verdict, section, rationale in OWNER_VERDICTS}
+        if set(self.owner) != set(OWNER_SUPERSEDED):
+            raise ValueError("Every owner verdict names the one bundle judgement it superseded (OWNER_SUPERSEDED)")
+        self.superseded_settled: set[tuple[str, Node, Node]] = set()
 
     # -- shared plumbing -------------------------------------------------
     def sha(self, source: str) -> str:
@@ -390,10 +423,22 @@ class _Lander:
                            "positive", a.grade, a.method, a.locator, where, a.source)
 
     def settle_owned(self, key: tuple[str, Node, Node], a: Assertion, audience_of: Callable[[Node], str]) -> None:
-        """R14: the bundle's judgement on an owner-adjudicated pair is kept, retracted at the owner's ruling; the
-        owner's positive appends beside it (both sides must sit on one entity, or the landing refuses)."""
+        """R14: the bundle judgement the owner's ruling superseded (OWNER_SUPERSEDED, by row id) is kept, retracted
+        at the ruling; the owner's positive appends beside it (both sides must sit on one entity, or the landing
+        refuses). F3: any other assertion of the pair is never retracted on the ruling's date (that would date a
+        retraction before its row): it goes to review, as contradicts-negative against an owner negative."""
         kind, left, right = key
         verdict, section, rationale = self.owner[key]
+        if judgement_id(kind, left, right, a.created_at) != OWNER_SUPERSEDED[key]:
+            if verdict == "negative":
+                self.queue("contradicts-negative", "a current negative judgement says these are different entities",
+                           kind, left, right, "positive", a.grade, a.method, a.locator, a.rationale, a.source)
+            else:
+                self.queue("owner-adjudicated-pair", "the owner already ruled this pair; a later assertion waits for "
+                           "review beside the owner's positive", kind, left, right, "positive", a.grade, a.method,
+                           a.locator, a.rationale, a.source)
+            return
+        self.superseded_settled.add(key)
         owners = {self.index.entity_of(kind, left), self.index.entity_of(kind, right)}
         one = owners.pop() if len(owners) == 1 and None not in owners else None
         self.landing.judgements.append({
@@ -1195,8 +1240,10 @@ class _Lander:
                 last = position == len(rows) - 1
                 for label in sorted({(r["official_name"] or "").strip(), (r["loc_name"] or "").strip()} - {""}):
                     kind_ = "alias" if last else "former"
-                    if last and label == spec["row"]["canonical_name"]:
-                        continue  # the canonical row below carries it over this tenure
+                    if last and finish is None and label == spec["row"]["canonical_name"]:
+                        continue  # the open canonical row below carries it over this open tenure
+                    # F6: an ended final tenure keeps its dated row beside the canonical display label, which
+                    # guard:canonical-label-agrees keeps current for every entity, inactive ones included.
                     spans[(kind_, label)].append([begin, finish])
             # Overlapping history entries of one name (congress.gov sometimes overlaps eras: ssaf14) are one
             # tenure; separated ones stay separate rows.
@@ -1365,30 +1412,23 @@ class _Lander:
             minted += 1
         stats["issuers already landed"], stats["issuers minted"] = landed_before, minted
         owners = insiders.owners.to_pylist()
-        issued = load_ledger().by_anchor
         for row in owners:
             if row["kind"] == "person":
                 anchor = ("sec_person", row["cik"])
                 name = (row["name"] or "").strip()
-                # R5: a person needs affirmative evidence. A CIK a landed organization already holds, a blank
-                # name, or an organization marker the issuance rule missed is held for review. A person the
-                # ledger already issued stays (the ledger is append-only; review decides by judgement).
-                doubts = [why for why, hit in (
-                    ("a landed sec organization holds the CIK", idx.entity_of("organization", ("sec", row["cik"]))
-                     is not None),
-                    ("blank name", not name),
-                    ("organization marker in the name", REVIEW_ORG_MARKERS.search(name) is not None)) if hit]
+                doubts, mint = person_issuance(
+                    name, org_holds_cik=idx.entity_of("organization", ("sec", row["cik"])) is not None,
+                    issued=("person", *anchor) in self.issued)
                 if doubts:
-                    minted_before = ("person", *anchor) in issued
                     self.queue("sec-person-review", "an SEC reporting owner the token rule made a person, without "
                                "affirmative person evidence", "person", anchor, None, "identifier", None, method,
                                f"rl4_standing_role_edges.parquet owner_cik={row['cik']}",
                                f"{row['name']!r}: {'; '.join(doubts)}; "
-                               f"{'already issued, kept pending review' if minted_before else 'not minted'}",
+                               f"{'already issued, kept pending review' if mint else 'not minted'}",
                                "rl4-standing-edges")
                     stats["people held for review"] += 1
-                    if not minted_before:
-                        continue
+                if not mint:
+                    continue
                 name = name or f"SEC reporting owner {row['cik']}"
                 self.claim("rl4-standing-edges", "sec_person", row["cik"], "person", method,
                            f"rl4_standing_role_edges.parquet owner_cik={row['cik']}")
@@ -1440,9 +1480,10 @@ def _event_date(text: str | None, year: str | None) -> date:
     return date(int(year), 1, 1)
 
 
-def land() -> Landing:
-    """Land every pinned bundle; deterministic for fixed pins."""
-    lander = _Lander()
+def land(ledger: Ledger) -> Landing:
+    """Land every pinned bundle; deterministic for fixed pins and a fixed ledger (its issued anchors decide
+    whether a doubted insider person stays)."""
+    lander = _Lander(ledger.by_anchor.keys())
     lander.owner_negatives()
     lander.owner_notes()
     lander.people()
@@ -1456,11 +1497,32 @@ def land() -> Landing:
     p5_methods = {a.method for a in lander.assertions.values() if a.source.startswith("p5-")}
     lander.settle_judgements(lambda anchor: audience[anchor], quiet_methods=p5_methods,
                              aggregate_methods={m for m in p5_methods if "@scorecard-" in m})
+    # F3: each superseded row is still asserted exactly as recorded, or its retracted history row would change.
+    if unsettled := sorted(OWNER_SUPERSEDED[key] for key in set(OWNER_SUPERSEDED) - lander.superseded_settled):
+        raise ValueError(f"Superseded judgements {unsettled} are no longer asserted as recorded")
     lander.landing.queue.sort(key=lambda row: row["queue_id"])
     lander.landing.claims.sort(key=lambda row: row["claim_id"])
     return lander.landing
 
 
 @cache
-def landed() -> Landing:
-    return land()
+def _repository_ledger() -> Ledger:
+    """The repository ledger, verified once per process."""
+    return load_ledger()
+
+
+_LANDINGS: dict[tuple[str, str], Landing] = {}
+
+
+def landed(ledger: Ledger | None = None) -> Landing:
+    """The landing decided against `ledger` (default: the repository ledger), one per verified ledger head.
+
+    F2: a caller resolves IDs against the same ledger the landing's issuance decisions read, so pass the one
+    ledger it verified; a landing never consults a second ledger of its own.
+    """
+    if ledger is None:
+        ledger = _repository_ledger()
+    key = (str(ledger.path), ledger.head_sha256)
+    if key not in _LANDINGS:
+        _LANDINGS[key] = land(ledger)
+    return _LANDINGS[key]

@@ -608,6 +608,10 @@ FROM (
     }
     summary["held_lobbies_for_pairs"] = summary["review_by_category"].get("lda-termination-before-first-period", 0)
     out.mkdir(parents=True, exist_ok=True)
+    # Every output is staged first, then each replaces its final name in turn and SUMMARY.json is written last:
+    # three sequential renames and a write, not one atomic move. An interruption between them can leave new and old
+    # files interleaved in `out`. The landing reads these files only through their bundles/phase2.pin.json digests,
+    # so a mixed set refuses there; re-run the extraction rather than re-pinning it.
     staged = {name: out / f".{name}.partial" for name in (
         "relationship_edges.parquet", "relationship_mentions.parquet", "relationship_review.parquet")}
     con.execute(f"""COPY (SELECT * EXCLUDE (mention_text) FROM edges ORDER BY relationship_id)

@@ -858,6 +858,13 @@ def relationship_id(key: str, asserted_by: str, valid_from: str) -> str:
     return "rel-" + sha256("\x1f".join((key, asserted_by, valid_from)).encode("utf-8")).hexdigest()[:16]
 
 
+def judgement_id(kind: str, left: tuple[str, str], right: tuple[str, str], created_at: Any) -> str:
+    """jdg- and the first 16 hex of SHA-256 over the (sorted) pair and created_at: one judgement row's identity."""
+    from hashlib import sha256
+    (ls, li), (rs, ri) = sorted((left, right))
+    return "jdg-" + sha256("|".join((kind, ls, li, rs, ri, created_at.isoformat())).encode("utf-8")).hexdigest()[:16]
+
+
 def _sql_key(prefix: str = "") -> str:
     def side(role: str) -> str:
         return (f"{prefix}{role}_system || ':' || replace(replace({prefix}{role}_identifier, '%', '%25'), '|', '%7C')")

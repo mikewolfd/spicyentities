@@ -277,7 +277,10 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     for member in ("federal_agency_bridges", "federal_agency_fiscal_codes", "federal_agency_lcnaf_links"):
         assert provenance.pop(member) == "retained_refspec_agency_registry_view"
     assert provenance.pop("sam") == "retained_sam_public_pin"
-    assert {provenance.pop(name) for name in bundle_pins} == {"retained_phase2_bundle"}
+    # F5: the owner memo is an adjudication file with no publisher URL, not an acquisition.
+    assert provenance.pop("est-a-reverify") == "owner_adjudication_file"
+    assert bundle_pins["est-a-reverify"].source_url is None
+    assert {provenance.pop(name) for name in bundle_pins if name != "est-a-reverify"} == {"retained_phase2_bundle"}
     assert set(provenance.values()) == {"constructed_fixture"}
 
     # Verify releases[] and selections[] in catalog.ddk.json
@@ -296,6 +299,10 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert {agency_source["id"], sam_source["id"]} <= set(versions[release.bindings["linked/organizations"]]["sources"])
     assert {agency_source["id"], sam_source["id"]} <= set(versions[release.bindings["answers/organization-crosswalk"]]["sources"])
     assert versions[release.bindings["answers/person-crosswalk"]]["sources"]
+    # F5: the owner memo reaches every dataset version whose rows it decides.
+    memo = next(src["id"] for src in metadata["sources"] if src["reference"]["value"]["system"] == "est-a-reverify")
+    for alias in ("linked/entity-judgements", "linked/organizations", "linked/entity-lifecycle-events"):
+        assert memo in versions[release.bindings[alias]]["sources"], alias
 
     # The saved request, its input pins and the catalog version pins all name retained files.
     job_path = data_dir / "seed-materialize.job.json"

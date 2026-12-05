@@ -554,7 +554,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             properties=[
                 _col("org_id", "string", "Opaque organization identifier (org:<16 hex>) issued once from ledger/entity-ids.jsonl; never name-derived, never reused.", pk_pos=1, defn="org-id"),
                 _col("canonical_name", "string", "Display name; equals the entity's current canonical label.", required=True),
-                _col("org_kind", "string", "Organization classification (federal_agency, sam_registrant, public_company, nonprofit, pac, lobbying_firm, healthcare_organization).", required=True),
+                _col("org_kind", "string", "Organization classification (federal_agency, congressional_committee, court, sam_registrant, sec_registrant, public_company, nonprofit, pac, lobbying_firm, healthcare_organization, and the Phase 2 school and bank kinds).", required=True),
                 _col("parent_org_id", "string", "Parent org_id in the federal or corporate hierarchy; acyclic.", defn="org-id"),
                 _col("state", "string", "Two-letter state or jurisdiction code."),
                 _col("country", "string", "Country code when known."),

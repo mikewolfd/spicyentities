@@ -65,6 +65,14 @@ HD_LATEST_YEAR = 2024  # HD2024 is the latest published IPEDS directory (HD2025 
 UNITID_ERA_SPLITS: Mapping[str, tuple[int, str, str]] = {
     "118888": (2022, "Q638859", "Mills College"),
 }
+# GOV-B (plans/gov-bodies.md GB3): the pins its committee and court rows rest on.
+CT_COMMIT = "f623d36af2ac"  # CT's House committee-code normalizer (meeting_records blob 4de7b7950a65)
+CONGRESS_GOV_PIN = "f58afaf8d388"  # spicy-regs committee-rosters generation of congress.gov's committees
+COMMITTEE_METHOD = f"congress-gov-committees@{CONGRESS_GOV_PIN}"
+COURTS_METHOD = "courtlistener-bulk@2026-06-30"
+COURT_LABEL_METHOD = "courts-db-and-fjc-seat-prefix@0.10.28+152dd09f55a9"
+# Committees congress.gov publishes under more than one code (GOV-B BUNDLE.md GA4 decision 5).
+DUPLICATE_COMMITTEE_CODES = (("jjec00", "jsec00"), ("jhje00", "jsec00"), ("htde00", "jtdr00"))
 
 
 def _sha16(*parts: object) -> str:
@@ -1008,6 +1016,177 @@ class _Lander:
             spec["labels"].append((label_kind, name, _year_start(r["valid_from"]) if dated else None,
                                    _year_end(r["valid_to"]) if dated else None))
 
+    # -- government bodies (GOV-B: committees and courts; plans/gov-bodies.md GB3) -----------------
+    def committees(self) -> None:  # noqa: C901 - one pass per GOV-B committee table
+        """One organization per congress.gov systemCode (G1 D9), era-dated labels, THOMAS ids and LCNAF.
+
+        Committees are public bodies, published as agencies are. The THOMAS and LCNAF pairs land as the
+        bundle's E4 judgements once both sides are on the code's entity; the four LCNAF ids congress.gov
+        puts on several codes, the codes carrying several LCNAF ids, the parent and era disagreements, the
+        Wikidata P244 disagreements and the two D9 split candidates go to the queue. The ten derivation
+        exceptions stay evidence: the pinned file is an original of the release.
+        """
+        idx, kind, stats = self.index, "organization", self.landing.stats["committees"]
+        source = "gb-committee-entities"
+        fetched = _timestamp(self.pins[source].fetched_at)
+        entities = bundle_rows(source)
+        codes = {r["source_identifier"] for r in entities}
+        multi = {r["system_code"] for r in bundle_rows("gb-committee-lcnaf-multi")}
+        held_parent = {r["system_code"]: r for r in bundle_rows("gb-committee-parents")}
+        for r in entities:
+            code = r["source_identifier"]
+            if r["source_system"] != "house-committee-code":
+                raise ValueError(f"Committee {code} is keyed on {r['source_system']}, not house-committee-code")
+            name = (r["current_name"] or "").strip()
+            if not name:
+                raise ValueError(f"Committee {code} has no name")
+            anchor = ("house_committee", code)
+            self.claim(source, "house_committee", code, kind, COMMITTEE_METHOD, f"committees.parquet system_code={code}")
+            parent = r["parent_system_code"]
+            idx.add_entity({
+                "kind": kind, "anchor": anchor,
+                "row": {"canonical_name": name, "org_kind": "congressional_committee", "state": None, "country": "US",
+                        # A historical committee answers as inactive: its records still resolve to it.
+                        "status": "active" if r["is_current"] else "inactive", "audience": PUBLIC},
+                "identifiers": [(*anchor, True, None, None)], "labels": [("canonical", name, None, None)],
+                # The three parent disagreements are held (queued below), not set either way.
+                "parent": ("house_committee", parent) if parent and parent in codes and code not in held_parent else None,
+                "events": [],
+            })
+        stats["entities"] = len(entities)
+        # Era-dated labels (one per name per kind; repeated eras widen to the outer dates).
+        spans: dict[tuple[Node, str, str], list[date | None]] = {}
+        for r in bundle_rows("gb-committee-labels"):
+            anchor = ("house_committee", r["system_code"])
+            spec = idx.specs[anchor]
+            start, end = _iso_date(r["start_date"]), _iso_date(r["end_date"])
+            for label in {(r["official_name"] or "").strip(), (r["loc_name"] or "").strip()} - {""}:
+                if label == spec["row"]["canonical_name"]:
+                    continue
+                label_kind = "former" if end is not None else "alias"
+                key = (anchor, label_kind, label)
+                held = spans.get(key)
+                spans[key] = [start, end] if held is None else [
+                    None if held[0] is None or start is None else min(held[0], start),
+                    None if held[1] is None or end is None else max(held[1], end)]
+        for (anchor, label_kind, label), (start, end) in sorted(spans.items(), key=lambda kv: kv[0]):
+            idx.specs[anchor]["labels"].append((label_kind, label, start, end))
+        stats["dated labels"] = len(spans)
+
+        # THOMAS ids and LCNAF ids attach through the bundle's code pairs, then land as its judgements.
+        held_ids = {r["key"] for r in bundle_rows("gb-committee-queue") if r["kind"] == "lcnaf-id-on-two-codes"}
+        method_of = {"thomas-committee-id": f"ct-normalize@{CT_COMMIT}", "lcnaf-id": f"congress-gov-history@{CONGRESS_GOV_PIN}"}
+        system_of = {"thomas-committee-id": "thomas_committee", "lcnaf-id": "lcnaf"}
+        for r in bundle_rows("gb-committee-judgements"):
+            if r["left_source_system"] != "house-committee-code" or r["judgement"] != "positive":
+                raise ValueError(f"Unexpected committee judgement {r['left_source_system']} {r['judgement']}")
+            code, system, value = r["left_source_identifier"], system_of[r["right_source_system"]], r["right_source_identifier"]
+            anchor, node, method = ("house_committee", code), (system, value), method_of[r["right_source_system"]]
+            locator = r["source_locator"] or f"committees.parquet system_code={code}"
+            self.claim("gb-committee-judgements", system, value, kind, method, locator, holder=anchor)
+            if value in held_ids:
+                continue  # queued below as lcnaf-id-on-two-codes
+            if system == "lcnaf" and code in multi:
+                self.queue("committee-lcnaf-multi-id", "congress.gov gives this committee code several LCNAF ids "
+                           "(eras or renames); held for review per the bundle", kind, anchor, node, "positive",
+                           r["evidence_grade_proposed"], method, locator, r["rationale"], "gb-committee-judgements")
+                continue
+            if idx.attach(kind, anchor, node, source="gb-committee-judgements", method=method, locator=locator):
+                self.assert_pair(Assertion(kind, anchor, node, r["evidence_grade_proposed"], method, fetched,
+                                           f"{r['rationale']} ({r['method_version']})", locator,
+                                           "gb-committee-judgements"))
+        for r in bundle_rows("gb-committee-queue"):
+            category = f"committee-{r['kind']}"
+            if r["kind"] == "lcnaf-id-on-two-codes":
+                left, right = ("lcnaf", r["key"]), None
+            else:
+                left, right = ("house_committee", r["key"]), None
+            self.queue(category, r["kind"].replace("-", " "), kind, left, right,
+                       "identifier" if right is None else "positive", None, f"gov-b-review@{CONGRESS_GOV_PIN}",
+                       f"review_queue.parquet key={r['key']}", r["detail"], "gb-committee-queue")
+        # congress.gov publishes some committees under several codes (BUNDLE.md decision 5): all keep their
+        # entity (one per systemCode, D9); the possible duplicates wait for the owner.
+        for code, other in DUPLICATE_COMMITTEE_CODES:
+            if ("house_committee", code) in idx.specs and ("house_committee", other) in idx.specs:
+                self.queue("committee-possible-duplicate", "congress.gov publishes this committee under another "
+                           "code too; both keep their entity until the owner rules", kind, ("house_committee", code),
+                           ("house_committee", other), "positive", None, f"gov-b-review@{CONGRESS_GOV_PIN}",
+                           "BUNDLE.md GA4 decision 5", None, "gb-committee-entities")
+
+    def courts(self) -> None:
+        """Federal courts as organizations anchored on the CourtListener id (G1 D8: the mapping lives here).
+
+        PACER PCL ids and the 112 FJC court labels both methods agree on attach as the bundle's E4
+        judgements; the FJC court name rides as an alias label. The bundle's queue (47 labels, 7 PCL
+        irregulars) goes to the queue; courts-db's fjc_court_id stays an attribute (district and
+        bankruptcy courts share it) and is not landed.
+        """
+        idx, kind = self.index, "organization"
+        source = "gb-court-entities"
+        fetched = _timestamp(self.pins[source].fetched_at)
+        courts = bundle_rows(source)
+        ids = {r["id"] for r in courts}
+        for r in courts:
+            name = (r["full_name"] or "").strip()
+            if not name:
+                raise ValueError(f"Court {r['id']} has no name")
+            anchor = ("courtlistener_court", r["id"])
+            self.claim(source, "courtlistener_court", r["id"], kind, COURTS_METHOD, f"courts-2026-06-30.csv id={r['id']}")
+            labels = [("canonical", name, None, None)]
+            if r["short_name"] and r["short_name"].strip() not in ("", name):
+                labels.append(("short", r["short_name"].strip(), None, None))
+            idx.add_entity({
+                "kind": kind, "anchor": anchor,
+                "row": {"canonical_name": name, "org_kind": "court", "state": None, "country": "US",
+                        "status": "active" if r["in_use"] == "t" else "inactive", "audience": PUBLIC},
+                "identifiers": [(*anchor, True, None, None)], "labels": labels,
+                "parent": ("courtlistener_court", r["parent_court_id"]) if r["parent_court_id"] in ids else None,
+                "events": [],
+            })
+        self.landing.stats["courts"]["entities"] = len(courts)
+        fjc_names = {r["court_label_id"].rsplit("fjc-court-label:", 1)[1]: r["court_name_raw"]
+                     for r in bundle_rows("gb-court-fjc-labels")}
+        for r in bundle_rows("gb-court-judgements"):
+            if r["left_source_system"] != "courtlistener-court-id" or r["judgement"] != "positive":
+                raise ValueError(f"Unexpected court judgement {r['left_source_system']} {r['judgement']}")
+            anchor = ("courtlistener_court", r["left_source_identifier"])
+            raw = r["right_source_identifier"]
+            if r["right_source_system"] == "pacer-pcl-court-id":
+                node, method = ("pacer_pcl_court", raw), "pcl-derive@v1"
+            elif r["right_source_system"] == "fjc-court-label":
+                node, method = ("fjc_court_label", raw.rsplit("fjc-court-label:", 1)[1]), COURT_LABEL_METHOD
+            else:
+                raise ValueError(f"Unexpected court system {r['right_source_system']}")
+            self.claim("gb-court-judgements", node[0], node[1], kind, method, r["source_locator"], holder=anchor)
+            if idx.attach(kind, anchor, node, source="gb-court-judgements", method=method, locator=r["source_locator"]):
+                self.assert_pair(Assertion(kind, anchor, node, r["evidence_grade_proposed"], method, fetched,
+                                           f"{r['rationale']} ({r['method_version']})", r["source_locator"],
+                                           "gb-court-judgements"))
+                if node[0] == "fjc_court_label" and (label := (fjc_names.get(node[1]) or "").strip()):
+                    spec = idx.specs[anchor]
+                    if label != spec["row"]["canonical_name"] and ("alias", label) not in {
+                            (k, v) for k, v, *_ in spec["labels"]}:
+                        spec["labels"].append(("alias", label, None, None))
+        label_of_name: dict[str, str] = {}
+        for r in bundle_rows("gb-court-fjc-labels"):
+            if label_of_name.setdefault(r["court_name_raw"], r["court_label_id"]) != r["court_label_id"]:
+                raise ValueError(f"Two FJC court labels share the name {r['court_name_raw']!r}")
+        for r in bundle_rows("gb-court-queue"):
+            if r["kind"].startswith("fjc-label"):
+                left = ("fjc_court_label", label_of_name[r["key"]].rsplit("fjc-court-label:", 1)[1])
+            elif r["kind"] == "pcl-listed-not-derived":
+                left = ("pacer_pcl_court", r["key"])
+            else:
+                left = ("courtlistener_court", r["key"])
+            self.queue(f"court-{r['kind']}", r["kind"].replace("-", " "), kind, left, None, "identifier", None,
+                       COURT_LABEL_METHOD if r["kind"].startswith("fjc-label") else "pcl-derive@v1",
+                       f"review_queue.parquet key={r['key']}", r["detail"], "gb-court-queue")
+
+
+def _iso_date(text: str | None) -> date | None:
+    """The UTC calendar date of a congress.gov history timestamp."""
+    return date.fromisoformat(text[:10]) if text else None
+
 
 def _event_date(text: str | None, year: str | None) -> date:
     """An IPEDS event date: CLOSEDAT as mm/dd/yyyy when whole, else January 1 of the directory year."""
@@ -1027,6 +1206,8 @@ def land() -> Landing:
     lander.people()
     lander.schools()
     lander.gleif()
+    lander.committees()
+    lander.courts()
     audience = {anchor: spec["row"]["audience"] for anchor, spec in lander.index.specs.items()}
     # A P5 pair with a side outside the spine (a branch OPEID, a department's ROR) is counted, not queued.
     p5_methods = {a.method for a in lander.assertions.values() if a.source.startswith("p5-")}

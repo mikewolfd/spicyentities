@@ -71,8 +71,11 @@ CATALOG_VERSION = "0.1.0"
 # Agency Registry View 1.6 (REF-083) and lands all 473 Federal Register agencies instead of 9,
 # with the view's successions (renames, merges, splits, transfers; the MMA merger held), its
 # bridged roster identifiers, FPDS codes of bridged Federal Hierarchy records, the 79 agency
-# LCNAF links and the fiscal-code attribute table (plans/gov-bodies.md GB4).
-SEED_VERSION = "seed-v14"
+# LCNAF links and the fiscal-code attribute table (plans/gov-bodies.md GB4); seed-v15 lands
+# GOV-B's 817 congressional committees (one per congress.gov systemCode, era-dated labels,
+# THOMAS and LCNAF identifiers) and 397 federal courts (CourtListener ids, PACER PCL ids, the
+# 112 two-method FJC court labels), with the bundle's holds queued (plans/gov-bodies.md GB3).
+SEED_VERSION = "seed-v15"
 # The View 1.6 members retained as originals beside the organizations and events.
 AGENCY_VIEW_SOURCES = {"federal_agency_bridges": BRIDGES_MEMBER, "federal_agency_fiscal_codes": FISCAL_CODES_MEMBER,
                        "federal_agency_lcnaf_links": LCNAF_MEMBER}

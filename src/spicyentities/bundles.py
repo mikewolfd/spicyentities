@@ -86,6 +86,19 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str, str]] = {
     "gb-receipts": ("GOV-B", "GOV-B/RECEIPTS.json", _GB_WIKIDATA_URL, "2026-12-05T01:44:00Z"),
     "gb-agency-lcnaf-batch1": ("GOV-B", "GOV-B/bundle/agency-lcnaf/agency_lcnaf_batch1_top100.parquet",
                                _GB_WIKIDATA_URL, "2026-12-05T01:44:00Z"),
+    # Committees (congress.gov systemCodes, D9) and courts (CourtListener ids, D8).
+    "gb-committee-entities": ("GOV-B", "GOV-B/bundle/committees/committee_entities.parquet", _GB_CONGRESS_URL, "2026-12-05T01:44:00Z"),
+    "gb-committee-labels": ("GOV-B", "GOV-B/bundle/committees/committee_labels.parquet", _GB_CONGRESS_URL, "2026-12-05T01:44:00Z"),
+    "gb-committee-judgements": ("GOV-B", "GOV-B/bundle/committees/crosswalk_judgements.parquet", _GB_CONGRESS_URL, "2026-12-05T01:44:00Z"),
+    "gb-committee-lcnaf-multi": ("GOV-B", "GOV-B/bundle/committees/lcnaf_multi_id_codes.parquet", _GB_CONGRESS_URL, "2026-12-05T01:44:00Z"),
+    "gb-committee-parents": ("GOV-B", "GOV-B/bundle/committees/parent_disagreements.parquet", _GB_CONGRESS_URL, "2026-12-05T01:44:00Z"),
+    "gb-committee-queue": ("GOV-B", "GOV-B/bundle/committees/review_queue.parquet", _GB_CONGRESS_URL, "2026-12-05T01:44:00Z"),
+    "gb-committee-exceptions": ("GOV-B", "GOV-B/bundle/committees/derivation_exceptions.parquet", _GB_CONGRESS_URL, "2026-12-05T01:44:00Z"),
+    "gb-committee-era": ("GOV-B", "GOV-B/bundle/committees/era_corroboration.parquet", _GB_CONGRESS_URL, "2026-12-05T01:44:00Z"),
+    "gb-court-entities": ("GOV-B", "GOV-B/bundle/courts/court_entities.parquet", _GB_COURTS_URL, "2026-12-05T01:44:00Z"),
+    "gb-court-judgements": ("GOV-B", "GOV-B/bundle/courts/crosswalk_judgements.parquet", _GB_COURTS_URL, "2026-12-05T01:44:00Z"),
+    "gb-court-fjc-labels": ("GOV-B", "GOV-B/bundle/courts/fjc_label_mapping.parquet", _GB_COURTS_URL, "2026-12-05T01:44:00Z"),
+    "gb-court-queue": ("GOV-B", "GOV-B/bundle/courts/review_queue.parquet", _GB_COURTS_URL, "2026-12-05T01:44:00Z"),
 }
 
 

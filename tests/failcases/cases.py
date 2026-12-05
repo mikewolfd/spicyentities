@@ -401,3 +401,31 @@ def duplicate_episode(rows: Rows, ledger: Ledger) -> None:
 @case("asserter-outside-the-closed-list", "guard:closed-list:entity_relationships.asserted_by")
 def unknown_asserter(rows: Rows, ledger: Ledger) -> None:
     _seed_edge(rows, "lobbies_for")["asserted_by"] = "scraper:opensecrets"
+
+
+# Government bodies (GB3/GB4): one owner per committee code, one CourtListener id per court, CGAC never indexed.
+@case("committee-code-owned-twice", "guard:primary-key:entity_identifiers")
+def committee_code_twice(rows: Rows, ledger: Ledger) -> None:
+    rows["linked/entity-identifiers"].append({
+        **_row(rows, "linked/entity-identifiers", source_system="house_committee", source_identifier="hsbu00"),
+        "org_id": ledger.id_for("organization", "house_committee", "hsag00"), "is_primary": False,
+    })
+
+
+@case("court-with-two-courtlistener-ids", "guard:merge-gives-two-once-per-entity-values")
+def court_two_ids(rows: Rows, ledger: Ledger) -> None:
+    rows["linked/entity-identifiers"].append({
+        "entity_kind": "organization", "source_system": "courtlistener_court", "source_identifier": "akdx",
+        "person_id": None, "org_id": ledger.id_for("organization", "courtlistener_court", "akd"),
+        "is_primary": False, "valid_from": None, "valid_through": None,
+    })
+
+
+@case("cgac-indexed-as-a-merge-key", "guard:closed-list:entity_identifiers.source_system")
+def cgac_identifier(rows: Rows, ledger: Ledger) -> None:
+    # REF-083: CGAC sits on up to 67 Federal Hierarchy records; it is an attribute, never an identifier.
+    rows["linked/entity-identifiers"].append({
+        "entity_kind": "organization", "source_system": "cgac", "source_identifier": "075",
+        "person_id": None, "org_id": ledger.id_for("organization", "federal_agencies", "health-and-human-services-department"),
+        "is_primary": False, "valid_from": None, "valid_through": None,
+    })

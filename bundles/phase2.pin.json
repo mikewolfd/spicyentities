@@ -325,6 +325,114 @@
       "sha256": "e717c7f59bfa5479c7fae1acc2c54aa7d292af5e776698b4b325c52976b5f088",
       "sourceUrl": "https://qlever.dev/api/wikidata",
       "fetchedAt": "2026-12-05T01:44:00Z"
+    },
+    {
+      "name": "gb-committee-entities",
+      "bundle": "GOV-B",
+      "path": "GOV-B/bundle/committees/committee_entities.parquet",
+      "bytes": 52649,
+      "sha256": "48febda30731e01bdc2f635840bbfc45c4da4e71c3c4b8c3614ccc78539aac54",
+      "sourceUrl": "https://data.spicygov.ai/generations/committee-rosters/",
+      "fetchedAt": "2026-12-05T01:44:00Z"
+    },
+    {
+      "name": "gb-committee-labels",
+      "bundle": "GOV-B",
+      "path": "GOV-B/bundle/committees/committee_labels.parquet",
+      "bytes": 105942,
+      "sha256": "882d28cf87ef34e95ca2867efe57fe86c549913219168e5e26ed4b9fe2d08d31",
+      "sourceUrl": "https://data.spicygov.ai/generations/committee-rosters/",
+      "fetchedAt": "2026-12-05T01:44:00Z"
+    },
+    {
+      "name": "gb-committee-judgements",
+      "bundle": "GOV-B",
+      "path": "GOV-B/bundle/committees/crosswalk_judgements.parquet",
+      "bytes": 40316,
+      "sha256": "dc1fd0d5e296967f75566f1b801b4aee86da8828e32d8f218f4e7dc167a0596b",
+      "sourceUrl": "https://data.spicygov.ai/generations/committee-rosters/",
+      "fetchedAt": "2026-12-05T01:44:00Z"
+    },
+    {
+      "name": "gb-committee-lcnaf-multi",
+      "bundle": "GOV-B",
+      "path": "GOV-B/bundle/committees/lcnaf_multi_id_codes.parquet",
+      "bytes": 13088,
+      "sha256": "9be610b87444d3e85903979935e21c21d11cba8ea56565845a9eae638215afaf",
+      "sourceUrl": "https://data.spicygov.ai/generations/committee-rosters/",
+      "fetchedAt": "2026-12-05T01:44:00Z"
+    },
+    {
+      "name": "gb-committee-parents",
+      "bundle": "GOV-B",
+      "path": "GOV-B/bundle/committees/parent_disagreements.parquet",
+      "bytes": 4314,
+      "sha256": "81fc67fcc43247b720dc1e2fa79ba91293671eb4579d24007ba6f128ee9decb7",
+      "sourceUrl": "https://data.spicygov.ai/generations/committee-rosters/",
+      "fetchedAt": "2026-12-05T01:44:00Z"
+    },
+    {
+      "name": "gb-committee-queue",
+      "bundle": "GOV-B",
+      "path": "GOV-B/bundle/committees/review_queue.parquet",
+      "bytes": 3159,
+      "sha256": "391c703b2c943f4a1759f1bdd842467604375561bce890c1925c0d68d46ab907",
+      "sourceUrl": "https://data.spicygov.ai/generations/committee-rosters/",
+      "fetchedAt": "2026-12-05T01:44:00Z"
+    },
+    {
+      "name": "gb-committee-exceptions",
+      "bundle": "GOV-B",
+      "path": "GOV-B/bundle/committees/derivation_exceptions.parquet",
+      "bytes": 9589,
+      "sha256": "efcb1831a6d774bfa7d08b95685287bccb2c7ee3a0959df96ca81ff935cf7f22",
+      "sourceUrl": "https://data.spicygov.ai/generations/committee-rosters/",
+      "fetchedAt": "2026-12-05T01:44:00Z"
+    },
+    {
+      "name": "gb-committee-era",
+      "bundle": "GOV-B",
+      "path": "GOV-B/bundle/committees/era_corroboration.parquet",
+      "bytes": 46927,
+      "sha256": "2b47f87bd611e35fb0c85000e11116b8d97123f8b5172dec5f6296ea24132eea",
+      "sourceUrl": "https://data.spicygov.ai/generations/committee-rosters/",
+      "fetchedAt": "2026-12-05T01:44:00Z"
+    },
+    {
+      "name": "gb-court-entities",
+      "bundle": "GOV-B",
+      "path": "GOV-B/bundle/courts/court_entities.parquet",
+      "bytes": 32718,
+      "sha256": "ce62e9b285f316b6ea1b77a7a4132f072911960d3025256d51ead276ecc18d79",
+      "sourceUrl": "https://raw.githubusercontent.com/freelawproject/courts-db/152dd09f55a920c8a176d2c092765521698a228a/",
+      "fetchedAt": "2026-12-05T01:44:00Z"
+    },
+    {
+      "name": "gb-court-judgements",
+      "bundle": "GOV-B",
+      "path": "GOV-B/bundle/courts/crosswalk_judgements.parquet",
+      "bytes": 40357,
+      "sha256": "91a28c08dcf8b94610fa3c25aa9859c0d2d374bb3970e0caf8ef84587ba25660",
+      "sourceUrl": "https://raw.githubusercontent.com/freelawproject/courts-db/152dd09f55a920c8a176d2c092765521698a228a/",
+      "fetchedAt": "2026-12-05T01:44:00Z"
+    },
+    {
+      "name": "gb-court-fjc-labels",
+      "bundle": "GOV-B",
+      "path": "GOV-B/bundle/courts/fjc_label_mapping.parquet",
+      "bytes": 43290,
+      "sha256": "a30071a4aeefd2d4e08f6f0c2e2e60044fde8af60cc502657f5a101ff2ef1aec",
+      "sourceUrl": "https://raw.githubusercontent.com/freelawproject/courts-db/152dd09f55a920c8a176d2c092765521698a228a/",
+      "fetchedAt": "2026-12-05T01:44:00Z"
+    },
+    {
+      "name": "gb-court-queue",
+      "bundle": "GOV-B",
+      "path": "GOV-B/bundle/courts/review_queue.parquet",
+      "bytes": 4275,
+      "sha256": "5116d4edcbe3903129504a359bd79fd45341d6821433306a9c66595980ac94eb",
+      "sourceUrl": "https://raw.githubusercontent.com/freelawproject/courts-db/152dd09f55a920c8a176d2c092765521698a228a/",
+      "fetchedAt": "2026-12-05T01:44:00Z"
     }
   ]
 }

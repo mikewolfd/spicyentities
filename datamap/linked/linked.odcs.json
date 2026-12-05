@@ -109,7 +109,7 @@
           "name": "org_kind",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Organization classification (federal_agency, sam_registrant, public_company, nonprofit, pac, lobbying_firm, healthcare_organization).",
+          "description": "Organization classification (federal_agency, congressional_committee, court, sam_registrant, sec_registrant, public_company, nonprofit, pac, lobbying_firm, healthcare_organization, and the Phase 2 school and bank kinds).",
           "required": true
         },
         {

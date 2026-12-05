@@ -55,8 +55,10 @@ CATALOG_VERSION = "0.1.0"
 # seed-v10 adds standing relationships (linked/entity-relationships, the mention
 # records and the answers projection; plans/relationships.md RL0) and retires the
 # person-organization-affiliations table and organizations.connected_sponsor_org_id,
-# whose content becomes edges (no consumer binds either).
-SEED_VERSION = "seed-v10"
+# whose content becomes edges (no consumer binds either); seed-v11 lands RL1, the
+# FEC-declared candidate/committee relationships and connected-organization mentions
+# from the digest-pinned spicy-regs tables, with exact-unique-name proposals queued.
+SEED_VERSION = "seed-v11"
 # Prefix for release IDs that also identify exact version membership.
 SEED_RELEASE_ID = f"urn:spicyentities:release:{SEED_VERSION}"
 SEED_AUTHORITY = "urn:spicyentities"

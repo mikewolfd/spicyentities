@@ -271,6 +271,42 @@
       "sha256": "abbb1095f146e65a0a438d2b1c355af3030e0b9396b456a28b719ed006dcac2d",
       "sourceUrl": "https://data.spicygov.ai/generations/",
       "fetchedAt": "2026-12-04T19:32:29Z"
+    },
+    {
+      "name": "rl-publication-index",
+      "bundle": "RL0",
+      "path": "RL0/raw/spicyregs-parquet-20261204/publication.v2.json",
+      "bytes": 472323,
+      "sha256": "395713c3ac7d6c26f408d47d0590f6d3f5385c7ca35036658465fe717d211a3b",
+      "sourceUrl": "https://data.spicygov.ai/publication.v2.json",
+      "fetchedAt": "2026-12-05T04:11:22Z"
+    },
+    {
+      "name": "rl-receipts",
+      "bundle": "RL0",
+      "path": "RL0/raw/spicyregs-parquet-20261204/receipts.jsonl",
+      "bytes": 6425,
+      "sha256": "cad1d6a9bc5908b201cb27060c5f9c2d283c04d6f7430fc4d47cd15e7fcfe929",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-05T04:11:22Z"
+    },
+    {
+      "name": "rl-edges",
+      "bundle": "RL0",
+      "path": "RL0/out-rl1/relationship_edges.parquet",
+      "bytes": 6770399,
+      "sha256": "ab80521d5435645d0ec282708a64382d1a6b49a002be6d1fe273a2eb97710997",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-05T04:11:22Z"
+    },
+    {
+      "name": "rl-mentions",
+      "bundle": "RL0",
+      "path": "RL0/out-rl1/relationship_mentions.parquet",
+      "bytes": 1056870,
+      "sha256": "f1689d1fad4975862606d7d8031a79f71c7aebc7928bf3348ec1904e3f2ca680",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-05T04:11:22Z"
     }
   ]
 }

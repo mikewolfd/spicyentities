@@ -35,6 +35,8 @@ _P3_URL = "https://query.wikidata.org/sparql"
 _P5_URL = "https://nces.ed.gov/ipeds/datacenter/data/"
 _P4_GLEIF_URL = "https://api.gleif.org/api/v1/lei-records"
 _P4_STACK_URL = "https://data.spicygov.ai/generations/"
+_RL_INDEX_URL = "https://data.spicygov.ai/publication.v2.json"
+_RL_OUT = "out-rl1"  # the relationship bundle of the latest landed package (each package keeps its own folder)
 BUNDLE_FILES: Mapping[str, tuple[str, str, str, str]] = {
     "p1-receipts": ("P1", "P1/RECEIPTS.json", _P1_URL, "2026-12-04T19:29:43Z"),
     "p1-people": ("P1", "P1/bundle/people.parquet", _P1_URL, "2026-12-04T19:29:43Z"),
@@ -70,6 +72,13 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str, str]] = {
     "p4-judgements": ("P4", "P4/out/crosswalk_judgement_candidates.parquet", _P4_GLEIF_URL, "2026-12-04T19:31:03Z"),
     "p4-gleif": ("P4", "P4/out/gleif_records_flat.parquet", _P4_GLEIF_URL, "2026-12-04T19:31:03Z"),
     "p4-ein-irs527": ("P4", "P4/out/ein_entity_identifiers_irs527.parquet", _P4_STACK_URL, "2026-12-04T19:32:29Z"),
+    # Standing relationships (RL0-RL3): the spicy-regs publication index and the receipts that tie each
+    # consumed table to its index entry, then the extraction's edges and mentions (relationships.extract).
+    "rl-publication-index": ("RL0", "RL0/raw/spicyregs-parquet-20261204/publication.v2.json", _RL_INDEX_URL,
+                             "2026-12-05T04:11:22Z"),
+    "rl-receipts": ("RL0", "RL0/raw/spicyregs-parquet-20261204/receipts.jsonl", _P4_STACK_URL, "2026-12-05T04:11:22Z"),
+    "rl-edges": ("RL0", f"RL0/{_RL_OUT}/relationship_edges.parquet", _P4_STACK_URL, "2026-12-05T04:11:22Z"),
+    "rl-mentions": ("RL0", f"RL0/{_RL_OUT}/relationship_mentions.parquet", _P4_STACK_URL, "2026-12-05T04:11:22Z"),
 }
 
 

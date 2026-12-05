@@ -50,8 +50,9 @@ CATALOG_VERSION = "0.1.0"
 # beside the constructed fixtures, the bundle claims and the review queue; seed-v8
 # lands the P4 organizations (SAM UEIs, FEC committees, GLEIF-mapped SEC filers and
 # FDIC banks) column-wise, the IRS 527 EIN attribute table, and makes the
-# constructed fixtures internal.
-SEED_VERSION = "seed-v8"
+# constructed fixtures internal; seed-v9 lands P2's 19 hand-verified wrong-person
+# DIME rid/ICPSR pairs as negative judgements, so the merge guard protects them.
+SEED_VERSION = "seed-v9"
 # Prefix for release IDs that also identify exact version membership.
 SEED_RELEASE_ID = f"urn:spicyentities:release:{SEED_VERSION}"
 SEED_AUTHORITY = "urn:spicyentities"

@@ -45,6 +45,17 @@ def same_name_people(rows: Rows, ledger: Ledger) -> None:
     ]
 
 
+@case("dime-wrong-person-rid-landed-on-the-icpsr-holder", "guard:merge-across-negative-judgement")
+def dime_wrong_person(rows: Rows, ledger: Ledger) -> None:
+    # A later source re-asserts DIME's wrong ICPSR: Jesse Jackson's rid lands on Henry Jackson, whom
+    # Voteview's ICPSR 4851 names. The landed P2 negative (rid cand1610 vs icpsr 4851) must refuse it.
+    rows["linked/entity-identifiers"].append({
+        "entity_kind": "person", "source_system": "bonica_rid", "source_identifier": "cand1610",
+        "person_id": ledger.id_for("person", "bioguide", "J000013"), "org_id": None, "is_primary": False,
+        "valid_from": None, "valid_through": None,
+    })
+
+
 @case("sponsor-and-pac-merged-on-a-shared-ein", "guard:non-merge-key-positive")
 def ein_merge(rows: Rows, ledger: Ledger) -> None:
     # The EIN-overlap matcher proposes the PAC and its sponsor are one organization, on another day.

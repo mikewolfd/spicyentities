@@ -34,7 +34,7 @@ from refspec.spicyentities.definitions import definition_path
 
 import pyarrow as pa
 
-from spicyentities.bundles import bundle_rows, bundle_table, load_pins
+from spicyentities.bundles import bundle_csv_rows, bundle_rows, bundle_table, load_pins
 from spicyentities.guards import SYSTEM_DEFINITIONS, definition_multiplicity
 
 # REF-035 tiers per source (ADJUDICATION B); a lower tier is the stronger claim.
@@ -43,6 +43,10 @@ GRADE_P2 = "E4"  # Voteview and DIME: maintained crosswalks
 GRADE_WIKIDATA = "E3"
 GRADE_PUBLISHER = "E2"
 ACTOR = "reconciler:ss-kssi"
+# Verified wrong-person pairs land as negatives (PHASE2-DECISIONS section 4, plan D6), so the
+# merge guard refuses any later merge of their sides and a re-assertion goes to the queue.
+NEGATIVE_ACTOR = "reconciler:ss-kssi-cc"
+P2_NEGATIVE_METHOD = "p2-voteview-crosscheck@2026-12-04"
 PUBLIC = "publishable"
 INTERNAL = "internal_evidence_only"
 # P1 upstream keys that land under another system (sheet A).
@@ -220,6 +224,7 @@ class _Lander:
         self.index = Index(self.landing, self.queue)
         self.assertions: dict[tuple[str, Node, Node], Assertion] = {}
         self.queued: set[str] = set()
+        self.negated: set[tuple[str, Node, Node]] = set()
 
     # -- shared plumbing -------------------------------------------------
     def sha(self, source: str) -> str:
@@ -269,6 +274,17 @@ class _Lander:
         elif assertion.method != held.method and assertion.method not in held.corroborated_by:
             held.corroborated_by.append(assertion.method)
 
+    def negative(self, kind: str, left: Node, right: Node, grade: str, method: str, created_at: datetime,
+                 rationale: str) -> None:
+        """Record a verified different-entity pair; it stays internal (judgements default to internal)."""
+        left, right = sorted((left, right))
+        self.negated.add((kind, left, right))
+        self.landing.judgements.append({
+            "kind": kind, "left": left, "right": right, "judgement": "negative", "grade": grade, "method": method,
+            "created_at": created_at, "rationale": rationale, "audience": INTERNAL, "actor": NEGATIVE_ACTOR,
+        })
+        self.landing.stats["judgements:negative"][method] += 1
+
     def settle_judgements(self, audience_of: Callable[[Node], str], *, quiet_methods: Iterable[str] = (),
                           aggregate_methods: Iterable[str] = ()) -> None:
         """Admit each collected assertion whose sides landed on one entity; queue the rest.
@@ -281,14 +297,19 @@ class _Lander:
         for key in sorted(self.assertions, key=lambda k: (k[0], k[1], k[2])):
             a = self.assertions[key]
             kind, left, right = key
+            if key in self.negated:
+                self.queue("contradicts-negative", "a current negative judgement says these are different entities",
+                           kind, left, right, "positive", a.grade, a.method, a.locator, a.rationale, a.source)
+                continue
             owners = {self.index.entity_of(kind, left), self.index.entity_of(kind, right)}
             if len(owners) == 1 and None not in owners:
                 anchor = owners.pop()
                 rationale = a.rationale + (f" Also asserted by {', '.join(sorted(set(a.corroborated_by)))}."
                                            if a.corroborated_by else "")
                 self.landing.judgements.append({
-                    "kind": kind, "left": left, "right": right, "grade": a.grade, "method": a.method,
-                    "created_at": a.created_at, "rationale": rationale, "audience": audience_of(anchor),
+                    "kind": kind, "left": left, "right": right, "judgement": "positive", "grade": a.grade,
+                    "method": a.method, "created_at": a.created_at, "rationale": rationale,
+                    "audience": audience_of(anchor), "actor": ACTOR,
                 })
                 self.landing.stats["judgements:landed"][a.method] += 1
             elif a.method in quiet and None in owners:
@@ -416,6 +437,10 @@ class _Lander:
 
         # P2 DIME: a rid reaches the spine only through an ICPSR that Voteview (or P1) placed there.
         rid_rows = [r for r in p2 if r["method_version"].startswith("dime-")]
+        # P2's hand check against Voteview, keyed by the DIME (rid, icpsr) it judged.
+        flags = {(f["rid"], f["dime_icpsr"]): (line, f)
+                 for line, f in enumerate(bundle_csv_rows("p2-voteview-dime-flags"), start=2)}
+        flags_at = _timestamp(self.pins["p2-voteview-dime-flags"].fetched_at)
         reach: dict[str, set[Node]] = defaultdict(set)
         for row in rid_rows:
             if row["right_source_system"] != "icpsr":
@@ -423,7 +448,16 @@ class _Lander:
             flag = row["p2_flag"] or ""
             rid, icpsr = ("bonica_rid", row["left_source_identifier"]), ("icpsr", row["right_source_identifier"])
             if flag.startswith("conflicts_with_voteview:different_person"):
-                self.landing.stats["rejected-by-sheet"]["DIME wrong-person ICPSR (sheet C: never lands)"] += 1
+                # Sheet C: never lands as a positive; the hand-verified pair lands as a negative.
+                line, f = flags[(rid[1], icpsr[1])]
+                self.negative(
+                    "person", rid, ("icpsr", f["vv_icpsr"]), GRADE_P2, P2_NEGATIVE_METHOD, flags_at,
+                    f"Voteview, the ICPSR issuer, gives ICPSR {f['vv_icpsr']} to {f['vv_name']} ({f['vv_states']}, "
+                    f"congresses {f['first_congress']}-{f['last_congress']}, bioguide {f['bioguide_id']}); DIME rid "
+                    f"{rid[1]} is {f['dime_name']} ({f['dime_states']}, cycles {f['first_cycle']}-{f['last_cycle']}) "
+                    f"and carries it in {f['columns']}. Checked by hand: {f['p2_label']} ({f['verdict']}). Evidence: "
+                    f"P2/out/flag_voteview_vs_dime_icpsr.csv line {line}; DIME {row['source_dataset']} "
+                    f"{row['source_locator']}.")
                 continue
             if flag == "icpsr_under_multiple_rids":
                 self.queue("dime-shared-icpsr", "DIME puts this ICPSR under several rids", "person", rid, icpsr,

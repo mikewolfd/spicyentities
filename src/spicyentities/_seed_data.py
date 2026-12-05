@@ -28,7 +28,6 @@ from spicyentities.guards import (
     crosswalk_agreement_rules,
     entity_resolution_guards,
 )
-from spicyentities.landing import ACTOR as LANDING_ACTOR
 from spicyentities.landing import _pattern, landed
 from spicyentities.landing_registrants import BULK_SYSTEMS, RegistrantLanding, landed_registrants
 from spicyentities.ledger import EntityClaim, Ledger
@@ -1535,8 +1534,8 @@ def _seed_rows_by_dataset(
         ],
         "linked/entity-identifiers": BulkRows(identifiers, bulk_ids, bulk_sources),
         "linked/entity-judgements": _seed_judgements() + [
-            _judgement(j["kind"], j["left"], j["right"], "positive", j["grade"], created_at=j["created_at"],
-                       actor=LANDING_ACTOR, method=j["method"], rationale=j["rationale"], audience=j["audience"])
+            _judgement(j["kind"], j["left"], j["right"], j["judgement"], j["grade"], created_at=j["created_at"],
+                       actor=j["actor"], method=j["method"], rationale=j["rationale"], audience=j["audience"])
             for j in landing.judgements
         ],
         "linked/entity-redirects": redirects,

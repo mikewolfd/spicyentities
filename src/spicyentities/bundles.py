@@ -44,6 +44,8 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str, str]] = {
     "p2-receipts": ("P2", "P2/RECEIPTS.json", _P2_URL, "2026-12-04T19:29:44Z"),
     "p2-identifiers": ("P2", "P2/out/entity_identifiers_candidates.parquet", _P2_URL, "2026-12-04T19:29:44Z"),
     "p2-judgements": ("P2", "P2/out/judgement_candidates.parquet", _P2_URL, "2026-12-04T19:29:44Z"),
+    # P2's hand check of DIME's ICPSRs against Voteview (the ICPSR issuer): the evidence for the negatives.
+    "p2-voteview-dime-flags": ("P2", "P2/out/flag_voteview_vs_dime_icpsr.csv", _P2_URL, "2026-12-04T19:29:44Z"),
     "p3-receipts": ("P3", "P3/RECEIPTS.json", _P3_URL, "2026-12-04T19:35:44Z"),
     "p3-identifiers": ("P3", "P3/bundle/entity_identifiers.parquet", _P3_URL, "2026-12-04T19:35:44Z"),
     "p3-identifiers-held": ("P3", "P3/bundle/entity_identifiers_held.parquet", _P3_URL, "2026-12-04T19:35:44Z"),
@@ -118,6 +120,13 @@ def bundle_table(name: str, columns: Sequence[str] | None = None, *, systems: Se
 
     return pq.read_table(io.BytesIO(bundle_bytes(name)), columns=list(columns) if columns else None,
                          filters=[("source_system", "in", list(systems))] if systems else None)
+
+
+def bundle_csv_rows(name: str) -> list[dict[str, str]]:
+    """A pinned CSV file's rows, read from its verified bytes."""
+    import csv
+
+    return list(csv.DictReader(io.StringIO(bundle_bytes(name).decode("utf-8"))))
 
 
 def bundle_rows(name: str, columns: Sequence[str] | None = None) -> list[dict[str, Any]]:

@@ -75,6 +75,15 @@
       "fetchedAt": "2026-12-04T19:29:44Z"
     },
     {
+      "name": "p2-voteview-dime-flags",
+      "bundle": "P2",
+      "path": "P2/out/flag_voteview_vs_dime_icpsr.csv",
+      "bytes": 4147,
+      "sha256": "5616faca8ffac933da1699d2eb310195e65243fd77c58230cd46975d6458dabc",
+      "sourceUrl": "https://voteview.com/static/data/out/members/HSall_members.csv",
+      "fetchedAt": "2026-12-04T19:29:44Z"
+    },
+    {
       "name": "p3-receipts",
       "bundle": "P3",
       "path": "P3/RECEIPTS.json",

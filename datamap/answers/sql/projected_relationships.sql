@@ -1,7 +1,8 @@
 -- Standing relationships projected to current entities at $as_of: one row per relationship key whose two
 -- endpoints resolve. An identifier resolves when current at $as_of (one redirect hop); a mention key resolves
--- only through a current positive judgement whose other side is such an identifier. Two hash joins resolve each
--- episode's ends (the index narrowed to the systems edges name), then two aggregations; no recursion.
+-- only through a current positive judgement whose other side is such an identifier, in any system. Two hash joins
+-- resolve each episode's ends (direct endpoints through the index narrowed to the systems edges name; mentions
+-- through the few judgements naming one, looked up in the full index), then two aggregations; no recursion.
 WITH edge_systems AS (
   SELECT subject_system AS source_system FROM entity_relationships
   UNION
@@ -16,16 +17,27 @@ idx AS (
     AND (i.valid_from IS NULL OR i.valid_from <= CAST($as_of AS DATE))
     AND (i.valid_through IS NULL OR i.valid_through >= CAST($as_of AS DATE))
 ),
-mention AS (
-  SELECT j.right_source_system AS source_system, j.right_source_identifier AS source_identifier, x.entity_id
+-- A mention resolves through a current positive judgement whose other side is an identifier current at $as_of
+-- (one redirect hop) in ANY system: the judgements naming a mention are few, so they drive the lookup into the
+-- full index (a committee or agency target need not be an edge system).
+mention_judgement AS (
+  SELECT j.right_source_system AS source_system, j.right_source_identifier AS source_identifier,
+    j.left_source_system AS other_system, j.left_source_identifier AS other_identifier
   FROM entity_judgements AS j
-  JOIN idx AS x ON x.source_system = j.left_source_system AND x.source_identifier = j.left_source_identifier
   WHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND j.right_source_system IN ('org_mention', 'person_mention')
   UNION ALL
-  SELECT j.left_source_system, j.left_source_identifier, x.entity_id
+  SELECT j.left_source_system, j.left_source_identifier, j.right_source_system, j.right_source_identifier
   FROM entity_judgements AS j
-  JOIN idx AS x ON x.source_system = j.right_source_system AND x.source_identifier = j.right_source_identifier
   WHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND j.left_source_system IN ('org_mention', 'person_mention')
+),
+mention AS (
+  SELECT m.source_system, m.source_identifier,
+    COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id
+  FROM mention_judgement AS m
+  JOIN entity_identifiers AS i ON i.source_system = m.other_system AND i.source_identifier = m.other_identifier
+  LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)
+  WHERE (i.valid_from IS NULL OR i.valid_from <= CAST($as_of AS DATE))
+    AND (i.valid_through IS NULL OR i.valid_through >= CAST($as_of AS DATE))
 ),
 endpoint AS (
   SELECT source_system, source_identifier, entity_id FROM idx

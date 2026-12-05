@@ -74,8 +74,11 @@ CATALOG_VERSION = "0.1.0"
 # LCNAF links and the fiscal-code attribute table (plans/gov-bodies.md GB4); seed-v15 lands
 # GOV-B's 817 congressional committees (one per congress.gov systemCode, era-dated labels,
 # THOMAS and LCNAF identifiers) and 397 federal courts (CourtListener ids, PACER PCL ids, the
-# 112 two-method FJC court labels), with the bundle's holds queued (plans/gov-bodies.md GB3).
-SEED_VERSION = "seed-v15"
+# 112 two-method FJC court labels), with the bundle's holds queued (plans/gov-bodies.md GB3);
+# seed-v16 resolves the RL3 committee-seat mentions: one judgement per systemCode mention that
+# names a landed committee, and the projection now resolves mention judgements against the
+# full current index, not only the systems that sit on edges.
+SEED_VERSION = "seed-v16"
 # The View 1.6 members retained as originals beside the organizations and events.
 AGENCY_VIEW_SOURCES = {"federal_agency_bridges": BRIDGES_MEMBER, "federal_agency_fiscal_codes": FISCAL_CODES_MEMBER,
                        "federal_agency_lcnaf_links": LCNAF_MEMBER}

@@ -543,6 +543,57 @@ ORDER BY m.mention_identifier""").fetchall()
     return out
 
 
+COMMITTEE_MENTION_FAMILY = "house-committee-code"
+COMMITTEE_ERA_BUNDLE = "gb-committee-era"
+
+
+def committee_era_corroboration() -> dict[str, bool]:
+    """systemCode -> whether congress-legislators' era names agree with congress.gov on every Congress GOV-B
+    could compare (at least one, none disagreeing)."""
+    from spicyentities.bundles import bundle_rows, load_pins
+
+    if COMMITTEE_ERA_BUNDLE not in load_pins():
+        return {}
+    verdicts: dict[str, list[bool | None]] = {}
+    for row in bundle_rows(COMMITTEE_ERA_BUNDLE, ["system_code", "name_agrees"]):
+        verdicts.setdefault(row["system_code"], []).append(row["name_agrees"])
+    return {code: any(v is True for v in vs) and not any(v is False for v in vs) for code, vs in verdicts.items()}
+COMMITTEE_MENTION_METHOD = "committee-landing@gov-b-f58afaf8d388"
+
+
+def committee_mention_judgements(mentions: Any, committee_codes: frozenset[str],
+                                 corroboration: Mapping[str, bool]) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """RL0's recorded upgrade: one positive judgement per committee-seat mention whose systemCode is a landed
+    committee (house_committee), so committee_member edges answer through mention resolution.
+
+    The mention text is the congress.gov systemCode itself; the grade follows GOV-B's era corroboration:
+    E4 where the congress-legislators era names agree with congress.gov on every corroborated Congress,
+    E5 where the code has no corroborating era (or a disagreeing one).
+    """
+    from datetime import UTC, datetime
+
+    rows = [r for r in mentions.to_pylist() if r["mention_family"] == COMMITTEE_MENTION_FAMILY]
+    out, counts = [], {"mentions": len(rows), "judged": 0, "no committee entity": 0}
+    for r in rows:
+        code = r["mention_text"].strip()
+        if normalize_mention(code) != r["normalized_text"] or code not in committee_codes:
+            counts["no committee entity"] += 1
+            continue
+        corroborated = corroboration.get(code, False)
+        grade = "E4" if corroborated else "E5"
+        counts[f"grade {grade}"] = counts.get(f"grade {grade}", 0) + 1
+        out.append({
+            "kind": "organization", "left": ("house_committee", code), "right": (r["mention_system"], r["mention_identifier"]),
+            "judgement": "positive", "grade": grade, "method": COMMITTEE_MENTION_METHOD,
+            "created_at": datetime(2026, 12, 5, tzinfo=UTC), "actor": "reconciler:ss-wjng",
+            "audience": "internal_evidence_only",
+            "rationale": f"The committee-seat mention's text is the congress.gov systemCode {code}, the landed "
+                         f"committee's anchor ({'era names corroborated by congress-legislators' if corroborated else 'no corroborating era'}).",
+        })
+    counts["judged"] = len(out)
+    return out, counts
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)

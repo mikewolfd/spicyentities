@@ -43,7 +43,12 @@ from spicyentities.agencies import agency_records, load_agency_view
 from spicyentities.landing import _pattern, landed
 from spicyentities.landing_registrants import BULK_SYSTEMS, RegistrantLanding, landed_registrants
 from spicyentities.ledger import EntityClaim, Ledger
-from spicyentities.relationships import landed_relationships, mention_proposals
+from spicyentities.relationships import (
+    committee_era_corroboration,
+    committee_mention_judgements,
+    landed_relationships,
+    mention_proposals,
+)
 
 
 class BulkRows(list):
@@ -1743,6 +1748,10 @@ def _seed_rows_by_dataset(
     avery, morgan = pid("bioguide", "X999991"), pid("bioguide", "X999992")
     sage = pid("nppes", "1999999919")
     rels = landed_relationships()
+    # RL0's recorded upgrade: committee-seat mentions resolve to the landed committees (GB3).
+    committee_judgements = committee_mention_judgements(
+        rels.mentions, frozenset(anchor[1] for anchor in (spec["anchor"] for spec in landing.specs) if anchor[0] == "house_committee"),
+        committee_era_corroboration())[0] if rels.mentions is not None else []
     # D7: exact-unique-name proposals for FEC connected organizations (queued, never applied).
     proposals = mention_proposals(
         rels.mentions,
@@ -1783,7 +1792,7 @@ def _seed_rows_by_dataset(
         "linked/entity-judgements": _seed_judgements() + [
             _judgement(j["kind"], j["left"], j["right"], j["judgement"], j["grade"], created_at=j["created_at"],
                        actor=j["actor"], method=j["method"], rationale=j["rationale"], audience=j["audience"])
-            for j in (*gov["judgements"], *landing.judgements)
+            for j in (*gov["judgements"], *landing.judgements, *committee_judgements)
         ],
         "linked/entity-redirects": redirects,
         "linked/entity-labels": BulkRows(labels, bulk_labels, bulk_sources),

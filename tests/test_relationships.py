@@ -144,3 +144,58 @@ def test_crosswalk_endpoint_lists_match_the_vocabulary() -> None:
         lists = [set(re.findall(r"'([a-z_]+)'", m)) for m in re.findall(r"_system IN \(([^)]*)\)", sql)]
         assert lists and all(found in (people, orgs) for found in lists), (name, lists)
         assert people in lists
+
+
+def _projection_sql(as_of: str) -> str:
+    from spicyentities.paths import DATAMAP_ROOT
+
+    return (DATAMAP_ROOT / "answers/sql/projected_relationships.sql").read_text().replace("$as_of", f"'{as_of}'")
+
+
+def test_a_mention_judged_to_a_non_edge_system_identifier_projects() -> None:
+    # The regression the LAND-2 review found: mention judgements resolved only through the index narrowed to
+    # systems that sit on edges, so a judgement to a committee (house_committee, on no edge) never projected.
+    con = duckdb.connect()
+    mention = "house-committee-code:" + sha256(b"hsbu00").hexdigest()[:16]
+    con.execute("""CREATE TABLE entity_identifiers AS SELECT * FROM (VALUES
+        ('person', 'bioguide', 'X000001', 'person:aaaaaaaaaaaaaaaa', NULL, NULL::DATE, NULL::DATE),
+        ('organization', 'house_committee', 'hsbu00', NULL, 'org:bbbbbbbbbbbbbbbb', NULL::DATE, NULL::DATE),
+        ('organization', 'house_committee', 'hsxx00', NULL, 'org:cccccccccccccccc', NULL::DATE, DATE '2000-01-01'))
+        AS t(entity_kind, source_system, source_identifier, person_id, org_id, valid_from, valid_through)""")
+    con.execute("CREATE TABLE entity_redirects (superseded_id VARCHAR, current_id VARCHAR)")
+    con.execute(f"""CREATE TABLE entity_judgements AS SELECT * FROM (VALUES
+        ('organization', 'house_committee', 'hsbu00', 'org_mention', '{mention}', 'positive', NULL::TIMESTAMP))
+        AS t(entity_kind, left_source_system, left_source_identifier, right_source_system, right_source_identifier,
+             judgement, retracted_at)""")
+    con.execute(f"""CREATE TABLE entity_relationships AS SELECT * FROM (VALUES
+        ('bioguide:X000001|committee_member|org_mention:{mention}', 'committee_member', 'person', 'bioguide', 'X000001',
+         'organization', 'org_mention', '{mention}', DATE '2025-01-03', DATE '2027-01-02', NULL,
+         'congress:committee-assignments', 'internal_evidence_only'))
+        AS t(relationship_key, relationship_type, subject_kind, subject_system, subject_identifier, object_kind,
+             object_system, object_identifier, valid_from, valid_through, role_detail, asserted_by, audience)""")
+    con.execute("CREATE TABLE people AS SELECT 'person:aaaaaaaaaaaaaaaa' AS person_id, 'publishable' AS audience")
+    con.execute("CREATE TABLE organizations AS SELECT 'org:bbbbbbbbbbbbbbbb' AS org_id, 'publishable' AS audience")
+    rows = con.execute(_projection_sql("2026-11-22")).fetchall()
+    cols = [d[0] for d in con.description]
+    row, = (dict(zip(cols, r, strict=True)) for r in rows)
+    assert (row["subject_entity_id"], row["object_entity_id"], row["is_current"]) == (
+        "person:aaaaaaaaaaaaaaaa", "org:bbbbbbbbbbbbbbbb", True)
+    assert row["audience"] == "internal_evidence_only"
+
+
+def test_committee_seat_mentions_judge_to_the_landed_committees() -> None:
+    from spicyentities.landing import landed
+    from spicyentities.relationships import (
+        committee_era_corroboration,
+        committee_mention_judgements,
+        landed_relationships,
+    )
+
+    codes = frozenset(spec["anchor"][1] for spec in landed().specs if spec["anchor"][0] == "house_committee")
+    judgements, counts = committee_mention_judgements(landed_relationships().mentions, codes,
+                                                      committee_era_corroboration())
+    # 285 systemCode mentions (RL3); hsec00, jsik00 and a task-force code are not congress.gov committees.
+    assert (counts["mentions"], counts["judged"], counts["no committee entity"]) == (285, 282, 3)
+    assert {j["grade"] for j in judgements} <= {"E4", "E5"}
+    assert all(j["left"][0] == "house_committee" and j["right"][0] == "org_mention" for j in judgements)
+    assert {j["audience"] for j in judgements} == {"internal_evidence_only"}

@@ -22,6 +22,11 @@ dev = [
 backup = [
     "boto3>=1.34",
 ]
+# Gold-set estimators (plan G6, decision D5). ER-Evaluation is AGPL-3.0: evaluation only, never
+# imported by the catalog build or runtime, and not a default group (`uv sync --group eval`).
+eval = [
+    "er-evaluation==2.3.0",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/spicyentities"]

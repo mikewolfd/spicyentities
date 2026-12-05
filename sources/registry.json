@@ -1,0 +1,56 @@
+{
+  "about": "Source-health config (crosscutting plan H0). Baselines are the pinned receipts (spicyentities.sources.receipt_captures); this file holds only the probe, cadence, band and retired hosts. Wikidata baselines are the counts the P3/P5 bundles measured (P3 BUNDLE 'Counts'; P5 BUNDLE line 16).",
+  "sources": [
+    {"id": "congress-legislators", "probe": "git-commit", "cadence_days": 30,
+     "url": "https://api.github.com/repos/unitedstates/congress-legislators/commits/main",
+     "baseline_url": "https://raw.githubusercontent.com/unitedstates/congress-legislators/feb08e19f01fbdb257645874b700e6f5ed24ccec/legislators-current.yaml"},
+    {"id": "voteview-members", "probe": "http-file", "cadence_days": 30, "band": {"pct": 5},
+     "url": "https://voteview.com/static/data/out/members/HSall_members.csv"},
+    {"id": "dime-v4-recipients", "probe": "http-file", "cadence_days": 730, "band": {"pct": 5},
+     "url": "https://www.dropbox.com/scl/fi/pauqwdprfq2wn5db9oa9b/dime_recipients_all_1979_2024.csv.gz?rlkey=c80m4bvdbr14gyrr469sksfgq&dl=1",
+     "redirect_domains": ["dropboxusercontent.com"]},
+    {"id": "wikidata-counts", "probe": "sparql-count", "url": "https://query.wikidata.org/sparql",
+     "queries": [
+       {"name": "P1157 bioguide statements", "baseline": 13063, "band": {"pct": 5, "no_drop": true},
+        "sparql": "SELECT (COUNT(*) AS ?n) WHERE { ?item p:P1157 ?st . ?st ps:P1157 ?v . }"},
+       {"name": "P1157 deprecated statements", "baseline": 3, "band": {"no_rise": true},
+        "sparql": "SELECT (COUNT(*) AS ?n) WHERE { ?item p:P1157 ?st . ?st ps:P1157 ?v ; wikibase:rank wikibase:DeprecatedRank . }"},
+       {"name": "P12000 FJC statements", "baseline": 4029, "band": {"pct": 5, "no_drop": true},
+        "sparql": "SELECT (COUNT(*) AS ?n) WHERE { ?item p:P12000 ?st . ?st ps:P12000 ?v . }"},
+       {"name": "P1839 FEC statements on bioguide holders", "baseline": 1349, "band": {"pct": 5},
+        "sparql": "SELECT (COUNT(*) AS ?n) WHERE { ?item p:P1157 [] ; p:P1839 ?st . ?st ps:P1839 ?v . }"},
+       {"name": "P1771 IPEDS items", "baseline": 3860, "band": {"pct": 5},
+        "sparql": "SELECT (COUNT(DISTINCT ?item) AS ?n) WHERE { ?item wdt:P1771 ?v . }"},
+       {"name": "P1771 items with P6782 ROR", "baseline": 3226, "band": {"pct": 5},
+        "sparql": "SELECT (COUNT(DISTINCT ?item) AS ?n) WHERE { ?item wdt:P1771 ?u ; wdt:P6782 ?r . }"}
+     ]},
+    {"id": "ipeds-hd", "probe": "http-file", "cadence_days": 365, "band": {"pct": 5},
+     "url": "https://nces.ed.gov/ipeds/datacenter/data/HD2024.zip",
+     "next_url": "https://nces.ed.gov/ipeds/datacenter/data/HD2025.zip"},
+    {"id": "scorecard-institution", "probe": "http-file", "cadence_days": 365, "band": {"pct": 5},
+     "url": "https://ed-public-download.scorecard.network/downloads/Most-Recent-Cohorts-Institution_11022026.zip"},
+    {"id": "scorecard-raw-crosswalks", "probe": "http-file", "cadence_days": 365, "band": {"pct": 5},
+     "url": "https://ed-public-download.scorecard.network/downloads/College_Scorecard_Raw_Data_11022026.zip",
+     "baseline_bytes": 561612763},
+    {"id": "ror-dump", "probe": "zenodo-latest", "cadence_days": 45,
+     "url": "https://zenodo.org/api/records/24378467/versions/latest",
+     "baseline_url": "https://zenodo.org/api/records/24378467/files/v2.16-2026-11-19-ror-data.zip/content"},
+    {"id": "gleif-registration-authorities", "probe": "gleif-count", "band": {"pct": 5},
+     "url": "https://api.gleif.org/api/v1/lei-records",
+     "registration_authorities": {
+       "RA000665": "https://api.gleif.org/api/v1/lei-records?filter%5Bentity.registeredAt%5D=RA000665",
+       "RA000744": "https://api.gleif.org/api/v1/lei-records?filter%5Bentity.registeredAt%5D=RA000744"}},
+    {"id": "spicy-regs-generations", "probe": "in-stack-lag",
+     "url": "https://data.spicygov.ai/publication.v2.json"},
+    {"id": "pinned-copies", "probe": "pinned-copies"}
+  ],
+  "retired": [
+    {"id": "GRID", "hosts": ["grid.ac"], "replaced_by": "ROR (ror.org)", "evidence": "spicyentities-research-2026-12-04/SYNTHESIS.md line 74"},
+    {"id": "FedScope", "hosts": ["fedscope.opm.gov"], "replaced_by": "data.opm.gov (Jan 2026)", "evidence": "SYNTHESIS.md line 73"},
+    {"id": "Senate LDA API", "hosts": ["lda.senate.gov"], "replaced_by": "lda.gov/api/v1 (after 2026-06-30)", "evidence": "SYNTHESIS.md line 70; inventory-relationships.md line 103"},
+    {"id": "FPDS", "hosts": ["fpds.gov", "www.fpds.gov"], "replaced_by": "SAM.gov contract data", "evidence": "SYNTHESIS.md line 75"},
+    {"id": "OpenSecrets API", "hosts": ["www.opensecrets.org/api", "opensecrets.org/api"], "replaced_by": "none (sign-ups closed April 2025); Wikidata P2686 for ids", "evidence": "inventory-crosswalk-overlap-measurements.md line 39"},
+    {"id": "GovTrack API", "hosts": ["www.govtrack.us/api", "govtrack.us/api"], "replaced_by": "congress-legislators ids; api.congress.gov", "evidence": "inventory-crosswalk-overlap-measurements.md line 27"},
+    {"id": "ProPublica Congress API", "hosts": ["api.propublica.org/congress"], "replaced_by": "api.congress.gov", "evidence": "inventory-crosswalk-overlap-measurements.md line 36"}
+  ]
+}

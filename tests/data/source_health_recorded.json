@@ -1,0 +1,227 @@
+{
+ "checked_at": "2026-12-05T01:51:22.988271+00:00",
+ "responses": {
+  "GET https://api.github.com/repos/unitedstates/congress-legislators/commits/main": {
+   "body": "{\"sha\": \"feb08e19f01fbdb257645874b700e6f5ed24ccec\", \"commit\": {\"committer\": {\"date\": \"2026-12-02T19:22:19Z\"}}}",
+   "error": null,
+   "headers": {
+    "content-length": "5304",
+    "content-type": "application/json; charset=utf-8",
+    "etag": "W/\"5f1f801133001fd09cc36ae380842526277bb824964a27f2efe2b99fc2c666a4\"",
+    "last-modified": "Wed, 02 Dec 2026 19:22:19 GMT"
+   },
+   "redirects": [],
+   "status": 200,
+   "url": "https://api.github.com/repos/unitedstates/congress-legislators/commits/main"
+  },
+  "GET https://api.gleif.org/api/v1/lei-records?filter%5Bentity.registeredAt%5D=RA000665&page%5Bsize%5D=1": {
+   "body": "{\"meta\":{\"goldenCopy\":{\"publishDate\":\"2026-12-04T16:00:00Z\"},\"pagination\":{\"currentPage\":1,\"perPage\":1,\"from\":1,\"to\":1,\"total\":28388,\"lastPage\":28388}},\"links\":{\"first\":\"https:\\/\\/api.gleif.org\\/api\\/v1\\/lei-records?filter%5Bentity.registeredAt%5D=RA000665&page%5Bnumber%5D=1&page%5Bsize%5D=1\",\"next\":\"https:\\/\\/api.gleif.org\\/api\\/v1\\/lei-records?filter%5Bentity.registeredAt%5D=RA000665&page%5Bnumber%5D=2&page%5Bsize%5D=1\",\"last\":\"https:\\/\\/api.gleif.org\\/api\\/v1\\/lei-records?filter%5Bentity.registeredAt%5D=RA000665&page%5Bnumber%5D=28388&page%5Bsize%5D=1\"},\"data\":[{\"type\":\"lei-records\",\"id\":\"529900M8DU0DJFVNWX83\",\"attributes\":{\"lei\":\"529900M8DU0DJFVNWX83\",\"entity\":{\"legalName\":{\"name\":\"SP Funds U.S. Small Cap ETF\",\"language\":\"en\"},\"otherNames\":[],\"transliteratedOtherNames\":[],\"legalAddress\":{\"language\":\"en\",\"addressLines\":[\"c\\/o The Corporation Trust Company, Corporation Trust Center, 1209 Orange Street\"],\"addressNumber\":null,\"addressNumberWithinBuilding\":null,\"mailRouting\":null,\"city\":\"Wilmington\",\"region\":\"US-DE\",\"country\":\"US\",\"postalCode\":\"19801\"},\"headquartersAddress\":{\"language\":\"en\",\"addressLines\":[\"c\\/o SP Funds Management, LLC, c\\/o NAUSHAD VIRJI, 1331 South INTERNATIONAL Parkway, SUITE 2291\"],\"addressNumber\":null,\"addressNumberWithinBuilding\":null,\"mailRouting\":\"c\\/o SP Funds Management, LLC\",\"city\":\"LAKE MARY\",\"region\":\"US-FL\",\"country\":\"US\",\"postalCode\":\"32746\"},\"registeredAt\":{\"id\":\"RA000665\",\"other\":null},\"registeredAs\":\"S000113815\",\"jurisdiction\":\"US-DE\",\"category\":\"FUND\",\"legalForm\":{\"id\":\"4FSX\",\"other\":null},\"associatedEntity\":{\"lei\":null,\"name\":null},\"status\":\"ACTIVE\",\"expiration\":{\"date\":null,\"reason\":null},\"successorEntity\":{\"lei\":null,\"name\":null},\"successorEntities\":[],\"creationDate\":\"2026-10-08T22:00:00Z\",\"subCategory\":null,\"otherAddresses\":[],\"eventGroups\":[]},\"registration\":{\"initialRegistrationDate\":\"2026-12-04T12:21:02Z\",\"lastUpdateDate\":\"2026-12-04T12:21:02Z\",\"status\":\"ISSUED\",\"nextRenewalDate\":\"2027-12-04T12:21:02Z\",\"managingLou\":\"5299000J2N45DDNE4Y28\",\"corroborationLevel\":\"FULLY_CORROBORATED\",\"validatedAt\":{\"id\":\"RA000665\",\"other\":null},\"validatedAs\":\"S000113815\",\"otherValidationAuthorities\":[]},\"bic\":null,\"mic\":null,\"ocid\":null,\"qcc\":null,\"gem\":null,\"spglobal\":null,\"conformityFlag\":null},\"relationships\":{\"managing-lou\":{\"links\":{\"related\":\"https:\\/\\/api.gleif.org\\/api\\/v1\\/lei-records\\/529900M8DU0DJFVNWX83\\/managing-lou\"}},\"lei-issuer\":{\"links\":{\"related\":\"https:\\/\\/api.gleif.org\\/api\\/v1\\/lei-records\\/529900M8DU0DJFVNWX83\\/lei-issuer\"}},\"field-modifications\":{\"links\":{\"related\":\"https:\\/\\/api.gleif.org\\/api\\/v1\\/lei-records\\/529900M8DU0DJFVNWX83\\/field-modifications\"}},\"direct-parent\":{\"links\":{\"reporting-exception\":\"https:\\/\\/api.gleif.org\\/api\\/v1\\/lei-records\\/529900M8DU0DJFVNWX83\\/direct-parent-reporting-exception\"}},\"ultimate-parent\":{\"links\":{\"reporting-exception\":\"https:\\/\\/api.gleif.org\\/api\\/v1\\/lei-records\\/529900M8DU0DJFVNWX83\\/ultimate-parent-reporting-exception\"}},\"umbrella-fund\":{\"links\":{\"lei-record\":\"https:\\/\\/api.gleif.org\\/api\\/v1\\/lei-records\\/529900M8DU0DJFVNWX83\\/umbrella-fund\",\"relationship-record\":\"https:\\/\\/api.gleif.org\\/api\\/v1\\/lei-records\\/529900M8DU0DJFVNWX83\\/umbrella-fund-relationship\"}}},\"links\":{\"self\":\"https:\\/\\/api.gleif.org\\/api\\/v1\\/lei-records\\/529900M8DU0DJFVNWX83\"}}]}",
+   "error": null,
+   "headers": {
+    "content-type": "application/vnd.api+json"
+   },
+   "redirects": [],
+   "status": 200,
+   "url": "https://api.gleif.org/api/v1/lei-records?filter%5Bentity.registeredAt%5D=RA000665&page%5Bsize%5D=1"
+  },
+  "GET https://api.gleif.org/api/v1/lei-records?filter%5Bentity.registeredAt%5D=RA000744&page%5Bsize%5D=1": {
+   "body": "{\"meta\":{\"goldenCopy\":{\"publishDate\":\"2026-12-04T16:00:00Z\"},\"pagination\":{\"currentPage\":1,\"perPage\":1,\"from\":1,\"to\":1,\"total\":3401,\"lastPage\":3401}},\"links\":{\"first\":\"https:\\/\\/api.gleif.org\\/api\\/v1\\/lei-records?filter%5Bentity.registeredAt%5D=RA000744&page%5Bnumber%5D=1&page%5Bsize%5D=1\",\"next\":\"https:\\/\\/api.gleif.org\\/api\\/v1\\/lei-records?filter%5Bentity.registeredAt%5D=RA000744&page%5Bnumber%5D=2&page%5Bsize%5D=1\",\"last\":\"https:\\/\\/api.gleif.org\\/api\\/v1\\/lei-records?filter%5Bentity.registeredAt%5D=RA000744&page%5Bnumber%5D=3401&page%5Bsize%5D=1\"},\"data\":[{\"type\":\"lei-records\",\"id\":\"254900SJGGQZWSS2Q046\",\"attributes\":{\"lei\":\"254900SJGGQZWSS2Q046\",\"entity\":{\"legalName\":{\"name\":\"THE TURBOTVILLE NATIONAL BANK\",\"language\":\"en\"},\"otherNames\":[{\"name\":\"TURBOTVILLE NATIONAL BANK\",\"language\":\"en\",\"type\":\"TRADING_OR_OPERATING_NAME\"}],\"transliteratedOtherNames\":[],\"legalAddress\":{\"language\":\"en\",\"addressLines\":[\"4710 State Route 54\"],\"addressNumber\":null,\"addressNumberWithinBuilding\":null,\"mailRouting\":null,\"city\":\"Turbotville\",\"region\":\"US-PA\",\"country\":\"US\",\"postalCode\":\"17772\"},\"headquartersAddress\":{\"language\":\"en\",\"addressLines\":[\"4710 State Route 54\"],\"addressNumber\":null,\"addressNumberWithinBuilding\":null,\"mailRouting\":null,\"city\":\"Turbotville\",\"region\":\"US-PA\",\"country\":\"US\",\"postalCode\":\"17772\"},\"registeredAt\":{\"id\":\"RA000744\",\"other\":null},\"registeredAs\":\"7789\",\"jurisdiction\":\"US-PA\",\"category\":\"GENERAL\",\"legalForm\":{\"id\":\"R9OY\",\"other\":null},\"associatedEntity\":{\"lei\":null,\"name\":null},\"status\":\"ACTIVE\",\"expiration\":{\"date\":null,\"reason\":null},\"successorEntity\":{\"lei\":null,\"name\":null},\"successorEntities\":[],\"creationDate\":\"1910-01-01T00:00:00Z\",\"subCategory\":null,\"otherAddresses\":[],\"eventGroups\":[]},\"registration\":{\"initialRegistrationDate\":\"2026-11-17T07:43:19Z\",\"lastUpdateDate\":\"2026-11-17T07:43:19Z\",\"status\":\"ISSUED\",\"nextRenewalDate\":\"2027-11-17T07:43:19Z\",\"managingLou\":\"5493001KJTIIGC8Y1R12\",\"corroborationLevel\":\"FULLY_CORROBORATED\",\"validatedAt\":{\"id\":\"RA000744\",\"other\":null},\"validatedAs\":\"7789\",\"otherValidationAuthorities\":[]},\"bic\":null,\"mic\":null,\"ocid\":null,\"qcc\":null,\"gem\":null,\"spglobal\":[\"3188556\"],\"conformityFlag\":\"NON_CONFORMING\"},\"relationships\":{\"managing-lou\":{\"links\":{\"related\":\"https:\\/\\/api.gleif.org\\/api\\/v1\\/lei-records\\/254900SJGGQZWSS2Q046\\/managing-lou\"}},\"lei-issuer\":{\"links\":{\"related\":\"https:\\/\\/api.gleif.org\\/api\\/v1\\/lei-records\\/254900SJGGQZWSS2Q046\\/lei-issuer\"}},\"field-modifications\":{\"links\":{\"related\":\"https:\\/\\/api.gleif.org\\/api\\/v1\\/lei-records\\/254900SJGGQZWSS2Q046\\/field-modifications\"}},\"direct-parent\":{\"links\":{\"reporting-exception\":\"https:\\/\\/api.gleif.org\\/api\\/v1\\/lei-records\\/254900SJGGQZWSS2Q046\\/direct-parent-reporting-exception\"}},\"ultimate-parent\":{\"links\":{\"reporting-exception\":\"https:\\/\\/api.gleif.org\\/api\\/v1\\/lei-records\\/254900SJGGQZWSS2Q046\\/ultimate-parent-reporting-exception\"}}},\"links\":{\"self\":\"https:\\/\\/api.gleif.org\\/api\\/v1\\/lei-records\\/254900SJGGQZWSS2Q046\"}}]}",
+   "error": null,
+   "headers": {
+    "content-type": "application/vnd.api+json"
+   },
+   "redirects": [],
+   "status": 200,
+   "url": "https://api.gleif.org/api/v1/lei-records?filter%5Bentity.registeredAt%5D=RA000744&page%5Bsize%5D=1"
+  },
+  "GET https://data.spicygov.ai/publication.v2.json": {
+   "body": "{\"families\": {\"fec-committee-history\": {\"prefix\": \"generations/fec-committee-history/60e28fbf3857d39b5f2c1c04aba2ccafc61e15785bcffc0b8b30b77945ed5056\", \"publishedAt\": \"2026-12-04T19:47:14Z\"}, \"fec-committees\": {\"prefix\": \"generations/fec-committees/8ea631a953a6348ae7fd90099e385e1afb83f68858f2caa80d28b3283359f1e1\", \"publishedAt\": \"2026-12-04T19:38:39Z\"}, \"irs-527\": {\"prefix\": \"generations/irs-527/278cd6f73b478d045ca1a78ad6e250ee22a2794632591fa6067bd0a1bc30cf5a\", \"publishedAt\": \"2026-11-26T01:51:08Z\"}, \"lobbying-filings\": {\"prefix\": \"generations/lobbying-filings/58ccc7e86b0528d86fd07ea4672dd7551c15266f60eec25a83505c577dbb4bb7\", \"publishedAt\": \"2026-12-04T19:08:51Z\"}, \"sam-entities\": {\"prefix\": \"generations/sam-entities/cefabb0dcf8dcc2b3b8ba929a3d3bb7dac0b18fd62a3c4bcd5552cdce18b9b82\", \"publishedAt\": \"2026-10-30T19:15:33Z\"}}}",
+   "error": null,
+   "headers": {
+    "content-length": "472322",
+    "content-type": "application/json",
+    "etag": "\"50acf3a2affc85708394415c86459550\"",
+    "last-modified": "Sat, 05 Dec 2026 01:11:26 GMT"
+   },
+   "redirects": [],
+   "status": 200,
+   "url": "https://data.spicygov.ai/publication.v2.json"
+  },
+  "GET https://zenodo.org/api/records/24378467/versions/latest": {
+   "body": "{\"id\": 24378467, \"metadata\": {\"version\": \"v2.16\", \"publication_date\": \"2026-11-19\"}}",
+   "error": null,
+   "headers": {
+    "content-length": "15623",
+    "content-type": "application/json",
+    "etag": "\"4\""
+   },
+   "redirects": [
+    [
+     301,
+     "https://zenodo.org/api/records/24378467"
+    ]
+   ],
+   "status": 200,
+   "url": "https://zenodo.org/api/records/24378467"
+  },
+  "HEAD https://ed-public-download.scorecard.network/downloads/College_Scorecard_Raw_Data_11022026.zip": {
+   "body": "",
+   "error": null,
+   "headers": {
+    "content-length": "561612763",
+    "content-type": "application/zip",
+    "etag": "\"7545c9a8b38e187c1c4b3eb60014e695\"",
+    "last-modified": "Mon, 02 Nov 2026 17:12:11 GMT"
+   },
+   "redirects": [],
+   "status": 200,
+   "url": "https://ed-public-download.scorecard.network/downloads/College_Scorecard_Raw_Data_11022026.zip"
+  },
+  "HEAD https://ed-public-download.scorecard.network/downloads/Most-Recent-Cohorts-Institution_11022026.zip": {
+   "body": "",
+   "error": null,
+   "headers": {
+    "content-length": "24209950",
+    "content-type": "application/zip",
+    "etag": "\"bccb0f903ce141c8d9e048c669194558\"",
+    "last-modified": "Mon, 02 Nov 2026 17:12:01 GMT"
+   },
+   "redirects": [],
+   "status": 200,
+   "url": "https://ed-public-download.scorecard.network/downloads/Most-Recent-Cohorts-Institution_11022026.zip"
+  },
+  "HEAD https://nces.ed.gov/ipeds/datacenter/data/HD2024.zip": {
+   "body": "",
+   "error": null,
+   "headers": {
+    "content-length": "1088372",
+    "content-type": "application/x-zip-compressed",
+    "etag": "\"0a9cb8382bdc1:0\"",
+    "last-modified": "Sun, 21 Sep 2025 20:40:58 GMT"
+   },
+   "redirects": [],
+   "status": 200,
+   "url": "https://nces.ed.gov/ipeds/datacenter/data/HD2024.zip"
+  },
+  "HEAD https://nces.ed.gov/ipeds/datacenter/data/HD2025.zip": {
+   "body": "",
+   "error": null,
+   "headers": {
+    "content-length": "1245",
+    "content-type": "text/html"
+   },
+   "redirects": [],
+   "status": 404,
+   "url": "https://nces.ed.gov/ipeds/datacenter/data/HD2025.zip"
+  },
+  "HEAD https://voteview.com/static/data/out/members/HSall_members.csv": {
+   "body": "",
+   "error": null,
+   "headers": {
+    "content-length": "6201653",
+    "content-type": "application/octet-stream",
+    "etag": "\"6b0d14cf-5ea135\"",
+    "last-modified": "Mon, 30 Nov 2026 06:16:47 GMT"
+   },
+   "redirects": [],
+   "status": 200,
+   "url": "https://voteview.com/static/data/out/members/HSall_members.csv"
+  },
+  "HEAD https://www.dropbox.com/scl/fi/pauqwdprfq2wn5db9oa9b/dime_recipients_all_1979_2024.csv.gz?rlkey=c80m4bvdbr14gyrr469sksfgq&dl=1": {
+   "body": "",
+   "error": null,
+   "headers": {
+    "content-length": "46920897",
+    "content-type": "application/binary",
+    "etag": "1746215587464054d"
+   },
+   "redirects": [
+    [
+     302,
+     "https://uc193a2949598e8c8b92649d0d67.dl.dropboxusercontent.com/cd/0/get/DNPCKWW-4n1xPxoSTLtb143Io-GCpZceYja5QTg2blFDBjvuQj-jecRCNZEWqz0uneDqgL0FQnOWkVX3wCQKn-sohPfNhMr2pnt7yb8O_TKq2jsL_KL3_n5ldCErzm9pSQc1tP53NBkP-3_09pYaczmS/file?dl=1"
+    ]
+   ],
+   "status": 200,
+   "url": "https://uc193a2949598e8c8b92649d0d67.dl.dropboxusercontent.com/cd/0/get/DNPCKWW-4n1xPxoSTLtb143Io-GCpZceYja5QTg2blFDBjvuQj-jecRCNZEWqz0uneDqgL0FQnOWkVX3wCQKn-sohPfNhMr2pnt7yb8O_TKq2jsL_KL3_n5ldCErzm9pSQc1tP53NBkP-3_09pYaczmS/file?dl=1"
+  },
+  "POST https://query.wikidata.org/sparql query=SELECT+%28COUNT%28%2A%29+AS+%3Fn%29+WHERE+%7B+%3Fitem+p%3AP1157+%3Fst+.+%3Fst+ps%3AP1157+%3Fv+%3B+wikibase%3Arank+wikibase%3ADeprecatedRank+.+%7D": {
+   "body": "{\n  \"head\" : {\n    \"vars\" : [ \"n\" ]\n  },\n  \"results\" : {\n    \"bindings\" : [ {\n      \"n\" : {\n        \"datatype\" : \"http://www.w3.org/2001/XMLSchema#integer\",\n        \"type\" : \"literal\",\n        \"value\" : \"3\"\n      }\n    } ]\n  }\n}",
+   "error": null,
+   "headers": {
+    "content-length": "228",
+    "content-type": "application/sparql-results+json;charset=utf-8"
+   },
+   "redirects": [],
+   "status": 200,
+   "url": "https://query.wikidata.org/sparql"
+  },
+  "POST https://query.wikidata.org/sparql query=SELECT+%28COUNT%28%2A%29+AS+%3Fn%29+WHERE+%7B+%3Fitem+p%3AP1157+%3Fst+.+%3Fst+ps%3AP1157+%3Fv+.+%7D": {
+   "body": "{\n  \"head\" : {\n    \"vars\" : [ \"n\" ]\n  },\n  \"results\" : {\n    \"bindings\" : [ {\n      \"n\" : {\n        \"datatype\" : \"http://www.w3.org/2001/XMLSchema#integer\",\n        \"type\" : \"literal\",\n        \"value\" : \"13063\"\n      }\n    } ]\n  }\n}",
+   "error": null,
+   "headers": {
+    "content-length": "232",
+    "content-type": "application/sparql-results+json;charset=utf-8"
+   },
+   "redirects": [],
+   "status": 200,
+   "url": "https://query.wikidata.org/sparql"
+  },
+  "POST https://query.wikidata.org/sparql query=SELECT+%28COUNT%28%2A%29+AS+%3Fn%29+WHERE+%7B+%3Fitem+p%3AP1157+%5B%5D+%3B+p%3AP1839+%3Fst+.+%3Fst+ps%3AP1839+%3Fv+.+%7D": {
+   "body": "{\n  \"head\" : {\n    \"vars\" : [ \"n\" ]\n  },\n  \"results\" : {\n    \"bindings\" : [ {\n      \"n\" : {\n        \"datatype\" : \"http://www.w3.org/2001/XMLSchema#integer\",\n        \"type\" : \"literal\",\n        \"value\" : \"1350\"\n      }\n    } ]\n  }\n}",
+   "error": null,
+   "headers": {
+    "content-length": "231",
+    "content-type": "application/sparql-results+json;charset=utf-8"
+   },
+   "redirects": [],
+   "status": 200,
+   "url": "https://query.wikidata.org/sparql"
+  },
+  "POST https://query.wikidata.org/sparql query=SELECT+%28COUNT%28%2A%29+AS+%3Fn%29+WHERE+%7B+%3Fitem+p%3AP12000+%3Fst+.+%3Fst+ps%3AP12000+%3Fv+.+%7D": {
+   "body": "{\n  \"head\" : {\n    \"vars\" : [ \"n\" ]\n  },\n  \"results\" : {\n    \"bindings\" : [ {\n      \"n\" : {\n        \"datatype\" : \"http://www.w3.org/2001/XMLSchema#integer\",\n        \"type\" : \"literal\",\n        \"value\" : \"4029\"\n      }\n    } ]\n  }\n}",
+   "error": null,
+   "headers": {
+    "content-length": "231",
+    "content-type": "application/sparql-results+json;charset=utf-8"
+   },
+   "redirects": [],
+   "status": 200,
+   "url": "https://query.wikidata.org/sparql"
+  },
+  "POST https://query.wikidata.org/sparql query=SELECT+%28COUNT%28DISTINCT+%3Fitem%29+AS+%3Fn%29+WHERE+%7B+%3Fitem+wdt%3AP1771+%3Fu+%3B+wdt%3AP6782+%3Fr+.+%7D": {
+   "body": "{\n  \"head\" : {\n    \"vars\" : [ \"n\" ]\n  },\n  \"results\" : {\n    \"bindings\" : [ {\n      \"n\" : {\n        \"datatype\" : \"http://www.w3.org/2001/XMLSchema#integer\",\n        \"type\" : \"literal\",\n        \"value\" : \"3226\"\n      }\n    } ]\n  }\n}",
+   "error": null,
+   "headers": {
+    "content-length": "231",
+    "content-type": "application/sparql-results+json;charset=utf-8"
+   },
+   "redirects": [],
+   "status": 200,
+   "url": "https://query.wikidata.org/sparql"
+  },
+  "POST https://query.wikidata.org/sparql query=SELECT+%28COUNT%28DISTINCT+%3Fitem%29+AS+%3Fn%29+WHERE+%7B+%3Fitem+wdt%3AP1771+%3Fv+.+%7D": {
+   "body": "{\n  \"head\" : {\n    \"vars\" : [ \"n\" ]\n  },\n  \"results\" : {\n    \"bindings\" : [ {\n      \"n\" : {\n        \"datatype\" : \"http://www.w3.org/2001/XMLSchema#integer\",\n        \"type\" : \"literal\",\n        \"value\" : \"3860\"\n      }\n    } ]\n  }\n}",
+   "error": null,
+   "headers": {
+    "content-length": "231",
+    "content-type": "application/sparql-results+json;charset=utf-8"
+   },
+   "redirects": [],
+   "status": 200,
+   "url": "https://query.wikidata.org/sparql"
+  }
+ },
+ "statuses": {
+  "congress-legislators": "live",
+  "dime-v4-recipients": "live",
+  "gleif-registration-authorities": "live",
+  "ipeds-hd": "live",
+  "pinned-copies": "live",
+  "ror-dump": "live",
+  "scorecard-institution": "live",
+  "scorecard-raw-crosswalks": "live",
+  "spicy-regs-generations": "changed",
+  "voteview-members": "live",
+  "wikidata-counts": "live"
+ }
+}

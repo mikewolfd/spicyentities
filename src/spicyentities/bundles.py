@@ -38,6 +38,7 @@ _P4_STACK_URL = "https://data.spicygov.ai/generations/"
 _RL_INDEX_URL = "https://data.spicygov.ai/publication.v2.json"
 _RL_OUT = "out-fix1"
 _GB_WIKIDATA_URL = "https://qlever.dev/api/wikidata"
+_USASPENDING_URL = "https://api.usaspending.gov/api/v2/recipient/"
 _SEC_INSIDER_URL = "https://www.sec.gov/data-research/sec-markets-data/insider-transactions-data-sets"
 _GB_CONGRESS_URL = "https://data.spicygov.ai/generations/committee-rosters/"
 _GB_COURTS_URL = "https://raw.githubusercontent.com/freelawproject/courts-db/152dd09f55a920c8a176d2c092765521698a228a/"  # the relationship bundle of the latest landed package (each package keeps its own folder)
@@ -105,6 +106,13 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str, str]] = {
     # R14: the owner's Category A re-verification, the evidence its adjudicated rows cite.
     "est-a-reverify": ("EST", "EST/A-REVERIFY.md", "https://www.fec.gov/data/candidate/S8OK00019/",
                        "2026-12-05T12:00:00Z"),
+    # RL5: USAspending ultimate parents (ACQ-RL5 landing bundle; its RECEIPTS.json pins every input and output).
+    "rl5-receipts": ("ACQ-RL5", "ACQ-RL5/out/RECEIPTS.json", _USASPENDING_URL, "2026-12-05T04:17:14Z"),
+    "rl5-edges": ("ACQ-RL5", "ACQ-RL5/out/rl5_ultimate_parent_edges.parquet", _USASPENDING_URL, "2026-12-05T04:17:14Z"),
+    "rl5-held": ("ACQ-RL5", "ACQ-RL5/out/rl5_held_edges.parquet", _USASPENDING_URL, "2026-12-05T04:17:14Z"),
+    "rl5-review": ("ACQ-RL5", "ACQ-RL5/out/rl5_review_queue.parquet", _USASPENDING_URL, "2026-12-05T04:17:14Z"),
+    "rl5-endpoints": ("ACQ-RL5", "ACQ-RL5/out/rl5_endpoint_ueis.parquet", _USASPENDING_URL, "2026-12-05T04:17:14Z"),
+    "rl5-summary": ("ACQ-RL5", "ACQ-RL5/out/rl5_summary.json", _USASPENDING_URL, "2026-12-05T04:17:14Z"),
     # RL4: SEC Forms 3/4/5 standing roles, four quarters 2025q4-2026q3 (ACQ-RL4).
     "rl4-receipts": ("ACQ-RL4", "ACQ-RL4/RECEIPTS.json", _SEC_INSIDER_URL, "2026-12-05T04:21:55Z"),
     "rl4-standing-edges": ("ACQ-RL4", "ACQ-RL4/out/rl4_standing_role_edges.parquet", _SEC_INSIDER_URL,

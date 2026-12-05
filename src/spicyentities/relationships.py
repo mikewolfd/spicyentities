@@ -640,6 +640,22 @@ class RelationshipLanding:
     review: tuple[dict[str, Any], ...] = ()  # linked/review-queue rows the extraction routed to review
 
 
+def review_rows(name: str) -> tuple[dict[str, Any], ...]:
+    """linked/review-queue rows from a pinned review file in RL0's review shape (REVIEW_COLUMNS + method_version)."""
+    from spicyentities.bundles import bundle_table, load_pins
+
+    review_sha = load_pins()[name].sha256
+    return tuple({
+        **{k: row[k] for k in ("category", "reason", "entity_kind", "left_source_system", "left_source_identifier",
+                               "right_source_system", "right_source_identifier", "proposed", "method_version",
+                               "locator", "detail")},
+        "queue_id": "rq-" + sha256("|".join(str(row[k]) for k in (
+            "category", "entity_kind", "left_source_system", "left_source_identifier", "right_source_system",
+            "right_source_identifier", "method_version", "locator", "detail")).encode()).hexdigest()[:16],
+        "evidence_grade": None, "source_sha256": review_sha,
+    } for row in bundle_table(name).to_pylist())
+
+
 @cache
 def landed_relationships() -> RelationshipLanding:
     """The pinned relationship bundle, column-wise: every edge and mention, never per-row dicts."""
@@ -656,18 +672,7 @@ def landed_relationships() -> RelationshipLanding:
     mentions = bundle_table(MENTION_BUNDLE)
     mentions = mentions.append_column("source_sha256",
                                       pa.array([pins[MENTION_BUNDLE].sha256] * mentions.num_rows, pa.string()))
-    review = ()
-    if REVIEW_BUNDLE in pins:
-        review_sha = pins[REVIEW_BUNDLE].sha256
-        review = tuple({
-            **{k: row[k] for k in ("category", "reason", "entity_kind", "left_source_system", "left_source_identifier",
-                                   "right_source_system", "right_source_identifier", "proposed", "method_version",
-                                   "locator", "detail")},
-            "queue_id": "rq-" + sha256("|".join(str(row[k]) for k in (
-                "category", "entity_kind", "left_source_system", "left_source_identifier", "right_source_system",
-                "right_source_identifier", "method_version", "locator", "detail")).encode()).hexdigest()[:16],
-            "evidence_grade": None, "source_sha256": review_sha,
-        } for row in bundle_table(REVIEW_BUNDLE).to_pylist())
+    review = review_rows(REVIEW_BUNDLE) if REVIEW_BUNDLE in pins else ()
     return RelationshipLanding(edges, mentions, frozenset({pins[EDGE_BUNDLE].sha256, pins[MENTION_BUNDLE].sha256}),
                                review)
 
@@ -883,6 +888,64 @@ FROM (
         owners=con.execute("SELECT * FROM owners ORDER BY cik").to_arrow_table(),
         issuers=con.execute("SELECT source_identifier AS cik, issuer_name FROM i ORDER BY 1").to_arrow_table(),
         held=held, sources=frozenset({edges_sha, pins[RL4_ISSUERS].sha256}), counts=counts)
+
+
+# --- RL5: USAspending ultimate parents -------------------------------------------------------------
+
+RL5_EDGES, RL5_HELD, RL5_REVIEW, RL5_RECEIPTS = "rl5-edges", "rl5-held", "rl5-review", "rl5-receipts"
+RL5_ASSERTERS = ("usaspending:recipient-profile", "usaspending:prime-transaction-parent")
+# ACQ-RL5 BUNDLE.md and rl5_summary.json, reconciled before anything lands.
+RL5_EXPECTED = {"edges": 16_035, "usaspending:recipient-profile": 8_814, "usaspending:prime-transaction-parent": 7_221,
+                "keys": 12_096, "held": 13_698, "route-gov-bodies": 4_641, "held-same-name": 9_057, "queue": 5_747}
+
+
+@dataclass(frozen=True, slots=True)
+class ParentLanding:
+    edges: Any  # pyarrow.Table in the rl-edges column order, source_sha256 appended
+    review: tuple[dict[str, Any], ...]
+    sources: frozenset[str]
+    counts: dict[str, int]
+
+
+@cache
+def landed_ultimate_parents() -> ParentLanding | None:
+    """The pinned ACQ-RL5 bundle: edges land as built (both asserters, B-only keys included), the queue rows land,
+    held episodes stay in their pinned file. Refuses a bundle whose receipts do not name these exact outputs, whose
+    seed is not read through the repository's pinned publication index, or whose counts drift from BUNDLE.md."""
+    import duckdb
+    import pyarrow as pa
+
+    from spicyentities.bundles import bundle_bytes, bundle_table, load_pins
+
+    pins = load_pins()
+    if RL5_EDGES not in pins:
+        return None
+    receipts = json.loads(bundle_bytes(RL5_RECEIPTS))
+    outputs = {Path(o["path"]).name: o["sha256"] for o in receipts["outputs"]}
+    for name in (RL5_EDGES, RL5_HELD, RL5_REVIEW, "rl5-endpoints", "rl5-summary"):
+        if outputs.get(pins[name].path.name) != pins[name].sha256:
+            raise ValueError(f"ACQ-RL5 receipts do not name the pinned {name} bytes")
+    index = pinned_publication_index_sha256()
+    if any(i.get("index_sha256", index) != index for i in receipts["inputs"]):
+        raise ValueError("An ACQ-RL5 input was read through a publication index other than the repository's pin")
+    con = duckdb.connect()
+    edges = bundle_table(RL5_EDGES)
+    con.register("e", edges)
+    con.register("h", bundle_table(RL5_HELD))
+    review = review_rows(RL5_REVIEW)
+    got = {"edges": edges.num_rows, "keys": con.execute("SELECT COUNT(DISTINCT relationship_key) FROM e").fetchone()[0],
+           **dict(con.execute("SELECT asserted_by, COUNT(*) FROM e GROUP BY 1").fetchall()),
+           "held": con.execute("SELECT COUNT(*) FROM h").fetchone()[0],
+           **dict(con.execute("SELECT hold, COUNT(*) FROM h GROUP BY 1").fetchall()), "queue": len(review)}
+    if got != RL5_EXPECTED:
+        raise ValueError(f"ACQ-RL5 counts {got} do not reconcile with BUNDLE.md {RL5_EXPECTED}")
+    bad = con.execute(f"""SELECT COUNT(*) FROM e WHERE relationship_type <> 'ultimate_parent' OR subject_system <> 'sam'
+        OR object_system <> 'sam' OR subject_identifier = object_identifier OR audience <> 'internal_evidence_only'
+        OR asserted_by NOT IN ({', '.join(_sql_str(a) for a in RL5_ASSERTERS)})""").fetchone()[0]
+    if bad or {row["category"] for row in review} != {"relationship-source-conflict"}:
+        raise ValueError(f"{bad} ACQ-RL5 edges fall outside sam -> sam ultimate_parent, or the queue has another category")
+    edges = edges.append_column("source_sha256", pa.array([pins[RL5_EDGES].sha256] * edges.num_rows, pa.string()))
+    return ParentLanding(edges, review, frozenset({pins[RL5_EDGES].sha256, pins[RL5_REVIEW].sha256}), got)
 
 
 EXTRACTION_ASSERTERS = tuple(sorted(_extraction_sql(defaultdict(str))))

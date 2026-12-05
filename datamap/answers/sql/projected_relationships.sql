@@ -1,20 +1,22 @@
 -- Standing relationships projected to current entities at $as_of: one row per relationship key whose two
 -- endpoints resolve. An identifier resolves when current at $as_of (one redirect hop); a mention key resolves
--- only through a current positive judgement whose other side is such an identifier, in any system. Two hash joins
--- resolve each episode's ends (direct endpoints through the index narrowed to the systems edges name; mentions
--- through the few judgements naming one, looked up in the full index), then two aggregations; no recursion.
-WITH edge_systems AS (
-  SELECT subject_system AS source_system FROM entity_relationships
+-- only through a current positive judgement whose other side is such an identifier, in any system. One hash join
+-- resolves both ends of every episode (direct endpoints through the index narrowed to the identifiers edges name;
+-- mentions through the few judgements naming one, looked up in the full index), then aggregations; no recursion.
+WITH endpoint_keys AS (
+  SELECT subject_system AS source_system, subject_identifier AS source_identifier FROM entity_relationships
   UNION
-  SELECT object_system FROM entity_relationships
+  SELECT object_system, object_identifier FROM entity_relationships
 ),
+-- The index narrowed to the identifiers edges name (RL5 put the whole sam scheme on edges: narrowing by system
+-- alone hashed ~0.8M UEIs and exhausted the 512 MB pool).
 idx AS (
   SELECT i.source_system, i.source_identifier,
     COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id
-  FROM entity_identifiers AS i
+  FROM endpoint_keys AS k
+  JOIN entity_identifiers AS i ON i.source_system = k.source_system AND i.source_identifier = k.source_identifier
   LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)
-  WHERE i.source_system IN (SELECT source_system FROM edge_systems)
-    AND (i.valid_from IS NULL OR i.valid_from <= CAST($as_of AS DATE))
+  WHERE (i.valid_from IS NULL OR i.valid_from <= CAST($as_of AS DATE))
     AND (i.valid_through IS NULL OR i.valid_through >= CAST($as_of AS DATE))
 ),
 -- A mention resolves through a current positive judgement whose other side is an identifier current at $as_of
@@ -45,12 +47,29 @@ endpoint AS (
   UNION ALL
   SELECT source_system, source_identifier, entity_id FROM mention
 ),
--- Resolve each episode's endpoints first (all episodes of a key share them), so only resolvable edges aggregate.
+-- Resolve each episode's endpoints first, so only resolvable edges aggregate. Both ends go through ONE join against
+-- ONE copy of endpoint and pair back by relationship_id (the primary key): joining endpoint once per side inlined it
+-- twice (two key aggregates, two identifier hash tables), peaked at ~470 MB of the 512 MB pool, and the spill that
+-- followed hung DocSpec until the job timeout in ~1 of 6 RL5 builds. One copy peaks at ~350 MB; same rows.
+ends AS (
+  SELECT relationship_id, 0 AS side, subject_system AS source_system, subject_identifier AS source_identifier
+  FROM entity_relationships
+  UNION ALL
+  SELECT relationship_id, 1, object_system, object_identifier FROM entity_relationships
+),
+paired AS (
+  SELECT n.relationship_id,
+    MIN(CASE WHEN n.side = 0 THEN p.entity_id END) AS subject_entity_id,
+    MIN(CASE WHEN n.side = 1 THEN p.entity_id END) AS object_entity_id
+  FROM ends AS n
+  JOIN endpoint AS p ON p.source_system = n.source_system AND p.source_identifier = n.source_identifier
+  GROUP BY n.relationship_id
+),
 resolved AS (
-  SELECT e.*, s.entity_id AS subject_entity_id, o.entity_id AS object_entity_id
-  FROM entity_relationships AS e
-  JOIN endpoint AS s ON s.source_system = e.subject_system AND s.source_identifier = e.subject_identifier
-  JOIN endpoint AS o ON o.source_system = e.object_system AND o.source_identifier = e.object_identifier
+  SELECT e.*, pr.subject_entity_id, pr.object_entity_id
+  FROM paired AS pr
+  JOIN entity_relationships AS e ON e.relationship_id = pr.relationship_id
+  WHERE pr.subject_entity_id IS NOT NULL AND pr.object_entity_id IS NOT NULL
 ),
 -- One row per (key, asserter): its span, whether as_of falls in an episode, and its episodes.
 per_asserter AS (

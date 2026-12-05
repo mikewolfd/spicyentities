@@ -783,6 +783,8 @@ RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "director_of": (("sec_person", "sec"), ("sec",)),
     "officer_of": (("sec_person", "sec"), ("sec",)),
     "ten_percent_owner_of": (("sec_person", "sec"), ("sec",)),
+    # USAspending's ultimate parent (RL5): the child UEI names the parent UEI USAspending reports as its top parent.
+    "ultimate_parent": (("sam",), ("sam",)),
 }
 # Owner audience-rule records: relationship_type -> the owner decision that lets edges of that type be
 # publishable between publishable entities. Empty until the owner rules (OWNER-BATCH E4): every edge stays
@@ -805,6 +807,9 @@ RELATIONSHIP_ASSERTERS: Mapping[str, str | None] = {
     "congress:committee-assignments": "committee_assignments",
     # SEC DERA insider data sets (SUBMISSION + REPORTINGOWNER only; no transaction or holding table is read).
     "sec:forms345": "insider_transactions_form345",
+    # USAspending (RL5): the recipient profile API and the prime-transaction bulk download, read by ACQ-RL5.
+    "usaspending:recipient-profile": "recipient_profile",
+    "usaspending:prime-transaction-parent": "prime_transaction",
     "seed:constructed": None,  # the constructed fixtures; locator `seed:<dataset>#<key>`
 }
 # Owner rule E5 (R12): asserters whose standing roles carry no stated end, and the years past the last-seen filing
@@ -812,7 +817,11 @@ RELATIONSHIP_ASSERTERS: Mapping[str, str | None] = {
 OPEN_ENDED_ROLES: Mapping[str, int] = {"sec:forms345": 10}
 # The publisher namespace an asserter's evidence locator names its table in (`<namespace>:<table>@sha256:...`);
 # every other asserter's evidence is a digest-verified spicy-regs table.
-LOCATOR_NAMESPACES: Mapping[str, str] = {"sec:forms345": "sec-dera"}
+LOCATOR_NAMESPACES: Mapping[str, str] = {
+    "sec:forms345": "sec-dera",
+    "usaspending:recipient-profile": "usaspending",
+    "usaspending:prime-transaction-parent": "usaspending",
+}
 # Statutory walls (plans/relationships.md "Statutory enforcement points"). Contribution records
 # (52 U.S.C. 30111(a)(4); ss-39zl "never link commenters or small donors") and financial disclosures
 # (5 U.S.C. 13107) are never relationship sources: the source allowlist refuses these tables, the

@@ -49,6 +49,7 @@ from spicyentities.relationships import (
     committee_mention_judgements,
     landed_insiders,
     landed_relationships,
+    landed_ultimate_parents,
     mention_proposals,
 )
 
@@ -1669,11 +1670,14 @@ def seed_relationships() -> list[dict[str, Any]]:
 
 def _with_insider_edges(rels: Any) -> tuple[pa.Table | None, frozenset[str]]:
     """RL1-RL3's edges and RL4's insider roles as one column-wise bulk, with both bundles' sources."""
-    insiders = landed_insiders()
-    if insiders is None or rels.edges is None:
+    if rels.edges is None:
         return rels.edges, rels.sources
-    edges = pa.concat_tables([rels.edges, insiders.edges.select(rels.edges.column_names).cast(rels.edges.schema)])
-    return edges, rels.sources | insiders.sources
+    edges, sources = [rels.edges], set(rels.sources)
+    for extra in (landed_insiders(), landed_ultimate_parents()):  # RL4, RL5
+        if extra is not None:
+            edges.append(extra.edges.select(rels.edges.column_names).cast(rels.edges.schema))
+            sources |= extra.sources
+    return pa.concat_tables(edges), frozenset(sources)
 
 
 def _seed_rows_by_dataset(
@@ -1814,7 +1818,8 @@ def _seed_rows_by_dataset(
         "linked/entity-labels": BulkRows(labels, bulk_labels, bulk_sources),
         "linked/entity-lifecycle-events": events,
         "linked/entity-overrides": [],
-        "linked/review-queue": sorted([*gov["queue"], *landing.queue, *reg.queue, *proposals, *rels.review],
+        "linked/review-queue": sorted([*gov["queue"], *landing.queue, *reg.queue, *proposals, *rels.review,
+                                       *(parents.review if (parents := landed_ultimate_parents()) else ())],
                                       key=lambda row: row["queue_id"]),
         "source/bundle-identifier-claims": BulkRows([*gov["claims"], *landing.claims], reg.claims),
         "source/agency-fiscal-codes": gov["fiscal"],

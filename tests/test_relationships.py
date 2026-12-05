@@ -343,13 +343,15 @@ def test_a_mention_judged_to_a_non_edge_system_identifier_projects() -> None:
         ('organization', 'house_committee', 'hsbu00', 'org_mention', '{mention}', 'positive', NULL::TIMESTAMP))
         AS t(entity_kind, left_source_system, left_source_identifier, right_source_system, right_source_identifier,
              judgement, retracted_at)""")
+    key = f"bioguide:X000001|committee_member|org_mention:{mention}"
     con.execute(f"""CREATE TABLE entity_relationships AS SELECT * FROM (VALUES
-        ('bioguide:X000001|committee_member|org_mention:{mention}', 'committee_member', 'person', 'bioguide', 'X000001',
+        ('{relationship_id(key, "congress:committee-assignments", "2025-01-03")}', '{key}', 'committee_member',
+         'person', 'bioguide', 'X000001',
          'organization', 'org_mention', '{mention}', DATE '2025-01-03', DATE '2027-01-02', NULL,
          'congress:committee-assignments', 'internal_evidence_only', NULL::DATE))
-        AS t(relationship_key, relationship_type, subject_kind, subject_system, subject_identifier, object_kind,
-             object_system, object_identifier, valid_from, valid_through, role_detail, asserted_by, audience,
-             last_observed_on)""")
+        AS t(relationship_id, relationship_key, relationship_type, subject_kind, subject_system, subject_identifier,
+             object_kind, object_system, object_identifier, valid_from, valid_through, role_detail, asserted_by,
+             audience, last_observed_on)""")
     con.execute("CREATE TABLE people AS SELECT 'person:aaaaaaaaaaaaaaaa' AS person_id, 'publishable' AS audience")
     con.execute("CREATE TABLE organizations AS SELECT 'org:bbbbbbbbbbbbbbbb' AS org_id, 'publishable' AS audience")
     rows = con.execute(_projection_sql("2026-11-22")).fetchall()
@@ -480,15 +482,37 @@ def test_insider_roles_with_no_stated_end_stay_current_ten_years_and_say_so() ->
     rows = [("0000000001", "2025-10-01", "2026-03-31", "2026-04-02"),   # last seen this year: assumed open
             ("0000000002", "2010-01-01", "2016-06-30", "2016-07-01"),   # last seen > 10 years back: not current
             ("0000000003", "2026-01-01", "2026-12-31", "2026-02-01")]   # stated window covers as_of
-    values = ", ".join(f"('sec_person:{c}|director_of|sec:0000000009', 'director_of', 'person', 'sec_person', '{c}', "
+    values = ", ".join(f"('{relationship_id(f'sec_person:{c}|director_of|sec:0000000009', 'sec:forms345', vf)}', "
+                       f"'sec_person:{c}|director_of|sec:0000000009', 'director_of', 'person', 'sec_person', '{c}', "
                        f"'organization', 'sec', '0000000009', DATE '{vf}', DATE '{vt}', NULL, 'sec:forms345', "
                        f"'internal_evidence_only', DATE '{seen}')" for c, vf, vt, seen in rows)
     con.execute(f"""CREATE TABLE entity_relationships AS SELECT * FROM (VALUES {values})
-        AS t(relationship_key, relationship_type, subject_kind, subject_system, subject_identifier, object_kind,
-             object_system, object_identifier, valid_from, valid_through, role_detail, asserted_by, audience,
-             last_observed_on)""")
+        AS t(relationship_id, relationship_key, relationship_type, subject_kind, subject_system, subject_identifier,
+             object_kind, object_system, object_identifier, valid_from, valid_through, role_detail, asserted_by,
+             audience, last_observed_on)""")
     con.execute("CREATE TABLE people AS SELECT 'x' AS person_id, 'internal_evidence_only' AS audience")
     con.execute("CREATE TABLE organizations AS SELECT 'y' AS org_id, 'publishable' AS audience")
     got = {r[0]: (r[1], r[2]) for r in con.execute(
         f"SELECT subject_identifier, is_current, assumed_open FROM ({_projection_sql('2026-11-22')})").fetchall()}
     assert got == {"0000000001": (True, True), "0000000002": (False, False), "0000000003": (True, False)}
+
+
+def test_ultimate_parents_reconcile_with_the_bundle() -> None:
+    """RL5: the pinned ACQ-RL5 bundle lands as built and reconciles with its BUNDLE.md before landing."""
+    from spicyentities.guards import LOCATOR_NAMESPACES, RELATIONSHIP_ASSERTERS
+    from spicyentities.relationships import RL5_ASSERTERS, RL5_EXPECTED, landed_ultimate_parents
+
+    parents = landed_ultimate_parents()
+    assert parents.counts == RL5_EXPECTED
+    con = duckdb.connect()
+    con.register("e", parents.edges)
+    for asserter in RL5_ASSERTERS:
+        prefix = f"{LOCATOR_NAMESPACES[asserter]}:{RELATIONSHIP_ASSERTERS[asserter]}@sha256:"
+        assert con.execute(f"SELECT COUNT(*) FROM e WHERE asserted_by = '{asserter}' "
+                           f"AND NOT starts_with(evidence_locator, '{prefix}')").fetchone()[0] == 0
+    assert con.execute("SELECT DISTINCT audience FROM e").fetchall() == [("internal_evidence_only",)]
+    for row in parents.edges.take(list(range(0, parents.edges.num_rows, 997))).to_pylist():
+        key = relationship_key(row["subject_system"], row["subject_identifier"], row["relationship_type"],
+                               row["object_system"], row["object_identifier"])
+        assert key == row["relationship_key"]
+        assert relationship_id(key, row["asserted_by"], row["valid_from"].isoformat()) == row["relationship_id"]

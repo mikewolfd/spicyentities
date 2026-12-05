@@ -89,13 +89,16 @@ CATALOG_VERSION = "0.1.0"
 # IDs stay slug-anchored), committee labels keep each tenure (entity_labels.tenure joins the key),
 # agency start dates come only from renames, insider people without affirmative evidence are
 # reviewed, mention resolutions count once per entity in the projection, and SEC roles with no
-# stated end stay current ten years past their last filing (assumed_open, owner E5).
-SEED_VERSION = "seed-v19"
+# stated end stay current ten years past their last filing (assumed_open, owner E5); seed-v20
+# lands RL5, USAspending ultimate parents (sam -> sam): recipient-profile and prime-transaction
+# asserters, government children and same-name pairs held, source conflicts queued.
+SEED_VERSION = "seed-v20"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/entity-labels": ("gb-committee-labels", "gb-court-fjc-labels"),
     "linked/entity-judgements": ("gb-committee-era",),
-    "linked/entity-relationships": ("rl4-filing-edges", "rl4-receipts", "rl-receipts", "rl-publication-index"),
+    "linked/entity-relationships": ("rl4-filing-edges", "rl4-receipts", "rl-receipts", "rl-publication-index",
+                                    "rl5-receipts", "rl5-held", "rl5-endpoints", "rl5-summary"),
 }
 # The View 1.6 members retained as originals beside the organizations and events.
 AGENCY_VIEW_SOURCES = {"federal_agency_bridges": BRIDGES_MEMBER, "federal_agency_fiscal_codes": FISCAL_CODES_MEMBER,

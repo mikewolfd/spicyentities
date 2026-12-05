@@ -483,3 +483,19 @@ def malformed_local_identifier(rows: Rows, ledger: Ledger) -> None:
 def id_not_digest(rows: Rows, ledger: Ledger) -> None:
     # Well formed (rel- and 16 hex) but not the digest of its key, asserter and valid_from.
     _seed_edge(rows, "principal_campaign_committee")["relationship_id"] = "rel-0123456789abcdef"
+
+
+@case("usaspending-edge-citing-a-contribution-table", "guard:no-contributor-edges")
+def usaspending_contribution_locator(rows: Rows, ledger: Ledger) -> None:
+    # RL5: the statutory wall reads the locator's table in any publisher namespace, usaspending included.
+    key = relationship_key("sam", "ZZZZZZZZZZZ1", "ultimate_parent", "sam", "ZZZZZZZZZZZ2")
+    rows["linked/entity-relationships"].append({
+        "relationship_id": relationship_id(key, "usaspending:recipient-profile", "2026-12-05"), "relationship_key": key,
+        "relationship_type": "ultimate_parent", "subject_kind": "organization", "subject_system": "sam",
+        "subject_identifier": "ZZZZZZZZZZZ1", "object_kind": "organization", "object_system": "sam",
+        "object_identifier": "ZZZZZZZZZZZ2", "valid_from": date(2026, 12, 5), "valid_through": date(2026, 12, 5),
+        "validity_basis": "snapshot", "first_observed_on": None, "last_observed_on": None, "observation_count": 1,
+        "role_detail": None, "asserted_by": "usaspending:recipient-profile", "method_version": "rl5-usaspending-parent@1",
+        "evidence_locator": "usaspending:fec_receipts@sha256:" + "0" * 64 + '#{"line":1}',
+        "assertion_basis": "publisher_stated", "audience": "internal_evidence_only", "source_sha256": "0" * 64,
+    })

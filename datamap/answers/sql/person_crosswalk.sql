@@ -18,16 +18,22 @@ projected AS (
   GROUP BY person_id
 ),
 -- Standing relationships to organizations, the person resolved through a current identifier (distinct keys).
+-- The person-endpoint systems of the relationship vocabulary are listed literally (a filter, not a hash
+-- table over the edges; tests pin the list to guards.RELATIONSHIP_TYPES), so the only hash join builds on
+-- the identifiers while the edges stream past.
+person_edges AS (
+  SELECT relationship_key, subject_system AS source_system, subject_identifier AS source_identifier
+  FROM entity_relationships
+  WHERE object_kind = 'organization' AND subject_system IN ('bioguide', 'fec_candidate', 'lda_lobbyist')
+  UNION ALL
+  SELECT relationship_key, object_system, object_identifier
+  FROM entity_relationships
+  WHERE subject_kind = 'organization' AND object_system IN ('bioguide', 'fec_candidate', 'lda_lobbyist')
+),
 affil AS (
-  SELECT c.person_id, e.relationship_key
-  FROM entity_relationships AS e
-  JOIN current_ids AS c ON c.source_system = e.subject_system AND c.source_identifier = e.subject_identifier
-  WHERE e.object_kind = 'organization'
-  UNION
-  SELECT c.person_id, e.relationship_key
-  FROM entity_relationships AS e
-  JOIN current_ids AS c ON c.source_system = e.object_system AND c.source_identifier = e.object_identifier
-  WHERE e.subject_kind = 'organization'
+  SELECT DISTINCT c.person_id, e.relationship_key
+  FROM current_ids AS c
+  JOIN person_edges AS e ON e.source_system = c.source_system AND e.source_identifier = c.source_identifier
 ),
 affil_counts AS (
   SELECT person_id, COUNT(relationship_key) AS affiliation_count

@@ -29,18 +29,30 @@ person_ids AS (
     AND (valid_from IS NULL OR valid_from <= CAST($as_of AS DATE))
     AND (valid_through IS NULL OR valid_through >= CAST($as_of AS DATE))
 ),
+-- Person/organization edges as (person side, organization side). Endpoint systems are listed literally
+-- (filters, not hash tables over the edges; tests pin the lists to guards.RELATIONSHIP_TYPES). An edge
+-- first meets the person identifiers, which few edges match, then the organization identifiers.
+pair_edges AS (
+  SELECT subject_system AS p_system, subject_identifier AS p_identifier,
+    object_system AS o_system, object_identifier AS o_identifier
+  FROM entity_relationships
+  WHERE subject_system IN ('bioguide', 'fec_candidate', 'lda_lobbyist')
+    AND object_system IN ('fec_committee', 'lda_client', 'lda_registrant')
+  UNION ALL
+  SELECT object_system, object_identifier, subject_system, subject_identifier
+  FROM entity_relationships
+  WHERE object_system IN ('bioguide', 'fec_candidate', 'lda_lobbyist')
+    AND subject_system IN ('fec_committee', 'lda_client', 'lda_registrant')
+),
+person_pairs AS (
+  SELECT p.person_id, e.o_system, e.o_identifier
+  FROM person_ids AS p
+  JOIN pair_edges AS e ON e.p_system = p.source_system AND e.p_identifier = p.source_identifier
+),
 distinct_org_people AS (
-  SELECT c.org_id, p.person_id
-  FROM entity_relationships AS e
-  JOIN current_ids AS c ON c.source_system = e.object_system AND c.source_identifier = e.object_identifier
-  JOIN person_ids AS p ON p.source_system = e.subject_system AND p.source_identifier = e.subject_identifier
-  WHERE e.subject_kind = 'person' AND e.object_kind = 'organization'
-  UNION
-  SELECT c.org_id, p.person_id
-  FROM entity_relationships AS e
-  JOIN current_ids AS c ON c.source_system = e.subject_system AND c.source_identifier = e.subject_identifier
-  JOIN person_ids AS p ON p.source_system = e.object_system AND p.source_identifier = e.object_identifier
-  WHERE e.subject_kind = 'organization' AND e.object_kind = 'person'
+  SELECT DISTINCT c.org_id, pp.person_id
+  FROM person_pairs AS pp
+  JOIN current_ids AS c ON c.source_system = pp.o_system AND c.source_identifier = pp.o_identifier
 ),
 people_counts AS (
   SELECT

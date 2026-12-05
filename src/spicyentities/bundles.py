@@ -36,7 +36,7 @@ _P5_URL = "https://nces.ed.gov/ipeds/datacenter/data/"
 _P4_GLEIF_URL = "https://api.gleif.org/api/v1/lei-records"
 _P4_STACK_URL = "https://data.spicygov.ai/generations/"
 _RL_INDEX_URL = "https://data.spicygov.ai/publication.v2.json"
-_RL_OUT = "out-rl1"  # the relationship bundle of the latest landed package (each package keeps its own folder)
+_RL_OUT = "out-rl2"  # the relationship bundle of the latest landed package (each package keeps its own folder)
 BUNDLE_FILES: Mapping[str, tuple[str, str, str, str]] = {
     "p1-receipts": ("P1", "P1/RECEIPTS.json", _P1_URL, "2026-12-04T19:29:43Z"),
     "p1-people": ("P1", "P1/bundle/people.parquet", _P1_URL, "2026-12-04T19:29:43Z"),

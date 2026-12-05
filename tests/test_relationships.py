@@ -126,3 +126,21 @@ def test_pinned_bundle_holds_the_wall_and_the_contract() -> None:
         assert relationship_id(key, row["asserted_by"], row["valid_from"].isoformat()) == row["relationship_id"]
         assert isinstance(row["valid_from"], date)
     assert sha256(load_pins()[EDGE_BUNDLE].read_bytes()).hexdigest() == load_pins()[EDGE_BUNDLE].sha256
+
+
+def test_crosswalk_endpoint_lists_match_the_vocabulary() -> None:
+    """The crosswalks filter edges by literal endpoint systems (no hash table over the edges); a new type's
+    systems must join the lists, or its people silently drop out of the counts."""
+    import re
+
+    from spicyentities.guards import SYSTEM_KINDS
+    from spicyentities.paths import DATAMAP_ROOT
+
+    used = {system for subjects, objects in RELATIONSHIP_TYPES.values() for system in (*subjects, *objects)}
+    people = {s for s in used if SYSTEM_KINDS[s] == "person"}
+    orgs = {s for s in used if SYSTEM_KINDS[s] == "organization" and not s.endswith("_mention")}
+    for name in ("person_crosswalk.sql", "organization_crosswalk.sql"):
+        sql = (DATAMAP_ROOT / "answers/sql" / name).read_text()
+        lists = [set(re.findall(r"'([a-z_]+)'", m)) for m in re.findall(r"_system IN \(([^)]*)\)", sql)]
+        assert lists and all(found in (people, orgs) for found in lists), (name, lists)
+        assert people in lists

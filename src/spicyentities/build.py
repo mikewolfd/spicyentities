@@ -57,8 +57,10 @@ CATALOG_VERSION = "0.1.0"
 # person-organization-affiliations table and organizations.connected_sponsor_org_id,
 # whose content becomes edges (no consumer binds either); seed-v11 lands RL1, the
 # FEC-declared candidate/committee relationships and connected-organization mentions
-# from the digest-pinned spicy-regs tables, with exact-unique-name proposals queued.
-SEED_VERSION = "seed-v11"
+# from the digest-pinned spicy-regs tables, with exact-unique-name proposals queued;
+# seed-v12 lands RL2, LDA representation and employment (registrant -> client,
+# lobbyist -> registrant, lobbyist -> client spans) and affiliated/foreign mentions.
+SEED_VERSION = "seed-v12"
 # Prefix for release IDs that also identify exact version membership.
 SEED_RELEASE_ID = f"urn:spicyentities:release:{SEED_VERSION}"
 SEED_AUTHORITY = "urn:spicyentities"

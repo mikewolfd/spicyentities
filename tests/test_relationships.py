@@ -199,3 +199,41 @@ def test_committee_seat_mentions_judge_to_the_landed_committees() -> None:
     assert {j["grade"] for j in judgements} <= {"E4", "E5"}
     assert all(j["left"][0] == "house_committee" and j["right"][0] == "org_mention" for j in judgements)
     assert {j["audience"] for j in judgements} == {"internal_evidence_only"}
+
+
+def test_insider_roles_reconcile_with_the_bundle_and_hold_what_the_dispositions_hold() -> None:
+    from spicyentities.guards import LOCATOR_NAMESPACES, METHOD_VERSION_PATTERN
+    from spicyentities.relationships import RL4_ASSERTER, landed_insiders
+
+    insiders = landed_insiders()
+    counts = insiders.counts
+    # 87,302 standing edges (BUNDLE.md) = landed + held: self-edges dropped, 'other' and owner-kind queued.
+    assert sum(n for k, n in counts.items() if not k.startswith("owners:")) == 87_302
+    assert counts["self-edge"] == 29 and counts["other-flag"] + 2 == 2_901  # two 'other' rows are self-edges
+    con = duckdb.connect()
+    con.register("e", insiders.edges)
+    assert con.execute("SELECT COUNT(*) FROM e").fetchone()[0] == counts["landed"]
+    assert con.execute("SELECT DISTINCT relationship_type FROM e ORDER BY 1").fetchall() == [
+        ("director_of",), ("officer_of",), ("ten_percent_owner_of",)]
+    # Edges and their people stay internal (D4); every locator names the SEC data set in its own namespace.
+    assert con.execute("SELECT DISTINCT audience, asserted_by FROM e").fetchall() == [
+        ("internal_evidence_only", RL4_ASSERTER)]
+    namespace = LOCATOR_NAMESPACES[RL4_ASSERTER]
+    assert con.execute(f"SELECT COUNT(*) FROM e WHERE NOT starts_with(evidence_locator, '{namespace}:"
+                       f"{RELATIONSHIP_ASSERTERS[RL4_ASSERTER]}@sha256:') OR valid_from > valid_through "
+                       "OR subject_system NOT IN ('sec_person', 'sec') OR subject_identifier = object_identifier"
+                       ).fetchone()[0] == 0
+    assert con.execute(f"SELECT COUNT(*) FROM e WHERE NOT regexp_matches(method_version, '{METHOD_VERSION_PATTERN}')"
+                       ).fetchone()[0] == 0
+    for row in insiders.edges.take(list(range(0, insiders.edges.num_rows, 1_681))).to_pylist():
+        key = relationship_key(row["subject_system"], row["subject_identifier"], row["relationship_type"],
+                               row["object_system"], row["object_identifier"])
+        assert key == row["relationship_key"]
+        assert relationship_id(key, row["asserted_by"], row["valid_from"].isoformat()) == row["relationship_id"]
+
+
+def test_the_seed_fixture_cik_is_never_an_insider_issuer() -> None:
+    from spicyentities.landing import SEED_FIXTURE_CIKS
+    from spicyentities.relationships import landed_insiders
+
+    assert not SEED_FIXTURE_CIKS & set(landed_insiders().issuers["cik"].to_pylist())

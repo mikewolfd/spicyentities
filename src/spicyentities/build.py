@@ -77,8 +77,11 @@ CATALOG_VERSION = "0.1.0"
 # 112 two-method FJC court labels), with the bundle's holds queued (plans/gov-bodies.md GB3);
 # seed-v16 resolves the RL3 committee-seat mentions: one judgement per systemCode mention that
 # names a landed committee, and the projection now resolves mention judgements against the
-# full current index, not only the systems that sit on edges.
-SEED_VERSION = "seed-v16"
+# full current index, not only the systems that sit on edges; seed-v17 lands RL4, SEC Forms
+# 3/4/5 standing roles (director_of, officer_of, ten_percent_owner_of) from the DERA insider data
+# sets, minting the 6,292 unlanded issuer CIKs as sec organizations and the person owners as
+# internal sec_person people; 'other'-flag roles and ambiguous owners are queued.
+SEED_VERSION = "seed-v17"
 # The View 1.6 members retained as originals beside the organizations and events.
 AGENCY_VIEW_SOURCES = {"federal_agency_bridges": BRIDGES_MEMBER, "federal_agency_fiscal_codes": FISCAL_CODES_MEMBER,
                        "federal_agency_lcnaf_links": LCNAF_MEMBER}

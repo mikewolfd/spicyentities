@@ -433,6 +433,42 @@
       "sha256": "5116d4edcbe3903129504a359bd79fd45341d6821433306a9c66595980ac94eb",
       "sourceUrl": "https://raw.githubusercontent.com/freelawproject/courts-db/152dd09f55a920c8a176d2c092765521698a228a/",
       "fetchedAt": "2026-12-05T01:44:00Z"
+    },
+    {
+      "name": "rl4-receipts",
+      "bundle": "ACQ-RL4",
+      "path": "ACQ-RL4/RECEIPTS.json",
+      "bytes": 9436,
+      "sha256": "d44133bf98765bd356bd5f0c9cf2d309d812e5ce27e715108d9d7ab97010a04e",
+      "sourceUrl": "https://www.sec.gov/data-research/sec-markets-data/insider-transactions-data-sets",
+      "fetchedAt": "2026-12-05T04:21:55Z"
+    },
+    {
+      "name": "rl4-standing-edges",
+      "bundle": "ACQ-RL4",
+      "path": "ACQ-RL4/out/rl4_standing_role_edges.parquet",
+      "bytes": 5083722,
+      "sha256": "f81ba9d50ee58b12b22309c49d7cf225383de52ddde87707e6a06373ad757972",
+      "sourceUrl": "https://www.sec.gov/data-research/sec-markets-data/insider-transactions-data-sets",
+      "fetchedAt": "2026-12-05T04:21:55Z"
+    },
+    {
+      "name": "rl4-issuer-ciks",
+      "bundle": "ACQ-RL4",
+      "path": "ACQ-RL4/out/rl4_issuer_ciks.parquet",
+      "bytes": 146403,
+      "sha256": "39a0d36fe4f289422e8ddc6195312d7042e301049040aa9a9dd4208560972065",
+      "sourceUrl": "https://www.sec.gov/data-research/sec-markets-data/insider-transactions-data-sets",
+      "fetchedAt": "2026-12-05T04:21:55Z"
+    },
+    {
+      "name": "rl4-filing-edges",
+      "bundle": "ACQ-RL4",
+      "path": "ACQ-RL4/out/rl4_filing_role_edges.parquet",
+      "bytes": 8436573,
+      "sha256": "fecc7d17210c5de84c001694b8546366212c8ea23367327295541fdd20b25139",
+      "sourceUrl": "https://www.sec.gov/data-research/sec-markets-data/insider-transactions-data-sets",
+      "fetchedAt": "2026-12-05T04:21:55Z"
     }
   ]
 }

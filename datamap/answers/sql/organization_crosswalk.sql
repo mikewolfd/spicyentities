@@ -36,13 +36,13 @@ pair_edges AS (
   SELECT subject_system AS p_system, subject_identifier AS p_identifier,
     object_system AS o_system, object_identifier AS o_identifier
   FROM entity_relationships
-  WHERE subject_system IN ('bioguide', 'fec_candidate', 'lda_lobbyist')
-    AND object_system IN ('fec_committee', 'lda_client', 'lda_registrant')
+  WHERE subject_system IN ('bioguide', 'fec_candidate', 'lda_lobbyist', 'sec_person')
+    AND object_system IN ('fec_committee', 'lda_client', 'lda_registrant', 'sec')
   UNION ALL
   SELECT object_system, object_identifier, subject_system, subject_identifier
   FROM entity_relationships
-  WHERE object_system IN ('bioguide', 'fec_candidate', 'lda_lobbyist')
-    AND subject_system IN ('fec_committee', 'lda_client', 'lda_registrant')
+  WHERE object_system IN ('bioguide', 'fec_candidate', 'lda_lobbyist', 'sec_person')
+    AND subject_system IN ('fec_committee', 'lda_client', 'lda_registrant', 'sec')
 ),
 person_pairs AS (
   SELECT p.person_id, e.o_system, e.o_identifier

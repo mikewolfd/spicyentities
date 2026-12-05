@@ -183,7 +183,7 @@
           "name": "relationship_type",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "One of principal_campaign_committee, authorized_committee, joint_fundraising_participant, leadership_pac_sponsor, linked_candidate_committee, connected_organization, lobbies_for, lobbyist_at, lobbied_for, affiliated_organization, foreign_entity_interest, committee_member; each type fixes its subject and object systems.",
+          "description": "One of principal_campaign_committee, authorized_committee, joint_fundraising_participant, leadership_pac_sponsor, linked_candidate_committee, connected_organization, lobbies_for, lobbyist_at, lobbied_for, affiliated_organization, foreign_entity_interest, committee_member, director_of, officer_of, ten_percent_owner_of; each type fixes its subject and object systems.",
           "required": true
         },
         {
@@ -277,7 +277,7 @@
           "name": "asserted_by",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Publisher record family asserting the edge, one of fec:candidate-master, fec:committee-master, fec:ccl-linkage, fec:leadership-pac, lda:filing, lda:filing-lobbyists, lda:affiliated-organizations, lda:foreign-entities, congress:committee-assignments, seed:constructed.",
+          "description": "Publisher record family asserting the edge, one of fec:candidate-master, fec:committee-master, fec:ccl-linkage, fec:leadership-pac, lda:filing, lda:filing-lobbyists, lda:affiliated-organizations, lda:foreign-entities, congress:committee-assignments, sec:forms345, seed:constructed.",
           "required": true
         },
         {

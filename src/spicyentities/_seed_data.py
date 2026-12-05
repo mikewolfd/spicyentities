@@ -46,6 +46,7 @@ from spicyentities.ledger import EntityClaim, Ledger
 from spicyentities.relationships import (
     committee_era_corroboration,
     committee_mention_judgements,
+    landed_insiders,
     landed_relationships,
     mention_proposals,
 )
@@ -1665,6 +1666,15 @@ def seed_relationships() -> list[dict[str, Any]]:
     ]
 
 
+def _with_insider_edges(rels: Any) -> tuple[pa.Table | None, frozenset[str]]:
+    """RL1-RL3's edges and RL4's insider roles as one column-wise bulk, with both bundles' sources."""
+    insiders = landed_insiders()
+    if insiders is None or rels.edges is None:
+        return rels.edges, rels.sources
+    edges = pa.concat_tables([rels.edges, insiders.edges.select(rels.edges.column_names).cast(rels.edges.schema)])
+    return edges, rels.sources | insiders.sources
+
+
 def _seed_rows_by_dataset(
     sha_by_system: Mapping[str, str],
     agencies: Sequence[Mapping[str, Any]],
@@ -1780,7 +1790,7 @@ def _seed_rows_by_dataset(
         "linked/organizations": BulkRows(organizations, bulk_orgs, bulk_sources),
         "linked/entity-relationships": BulkRows(
             [{**{k: v for k, v in edge.items() if k != "source"}, "source_sha256": sha_by_system[edge["source"]]}
-             for edge in seed_relationships()], rels.edges, rels.sources),
+             for edge in seed_relationships()], *_with_insider_edges(rels)),
         "source/relationship-mentions": BulkRows([{
             "mention_system": SEED_SPONSOR_MENTION[0], "mention_identifier": SEED_SPONSOR_MENTION[1],
             "mention_family": "fec-connected-org", "mention_text": "EXAMPLE MEDICAL ASSOCIATION",

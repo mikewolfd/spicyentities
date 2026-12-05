@@ -739,6 +739,11 @@ RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "foreign_entity_interest": (("lda_client",), ("org_mention",)),
     # Congressional committee seats; the committee side is a mention until committee entities land.
     "committee_member": (("bioguide",), ("org_mention",)),
+    # SEC Section 16 standing roles (Forms 3/4/5; RL4), reporting owner -> issuer. The owner-kind rule puts a
+    # person owner on sec_person and an organization owner (a fund filing as director) on sec.
+    "director_of": (("sec_person", "sec"), ("sec",)),
+    "officer_of": (("sec_person", "sec"), ("sec",)),
+    "ten_percent_owner_of": (("sec_person", "sec"), ("sec",)),
 }
 VALIDITY_BASES = ("stated", "observed_span", "cycle", "congress", "filing_period", "tax_year", "snapshot")
 ASSERTION_BASES = ("publisher_stated", "publisher_stated_name_endpoint", "derived")
@@ -755,8 +760,13 @@ RELATIONSHIP_ASSERTERS: Mapping[str, str | None] = {
     "lda:affiliated-organizations": "lobbying_affiliated_organizations",
     "lda:foreign-entities": "lobbying_foreign_entities",
     "congress:committee-assignments": "committee_assignments",
+    # SEC DERA insider data sets (SUBMISSION + REPORTINGOWNER only; no transaction or holding table is read).
+    "sec:forms345": "insider_transactions_form345",
     "seed:constructed": None,  # the constructed fixtures; locator `seed:<dataset>#<key>`
 }
+# The publisher namespace an asserter's evidence locator names its table in (`<namespace>:<table>@sha256:...`);
+# every other asserter's evidence is a digest-verified spicy-regs table.
+LOCATOR_NAMESPACES: Mapping[str, str] = {"sec:forms345": "sec-dera"}
 # Statutory walls (plans/relationships.md "Statutory enforcement points"). Contribution records
 # (52 U.S.C. 30111(a)(4); ss-39zl "never link commenters or small donors") and financial disclosures
 # (5 U.S.C. 13107) are never relationship sources: the source allowlist refuses these tables, the
@@ -771,7 +781,7 @@ DISCLOSURE_TABLE_PATTERNS = (
     "%financial_disclosure%", "%ptr%", "oge%", "house_disclosure%", "senate_disclosure%",
 )
 RELATIONSHIP_ID_PATTERN = r"^rel-[0-9a-f]{16}$"
-_LOCATOR_TABLE = "regexp_replace(evidence_locator, '^spicy-regs:([a-z0-9_]+)@.*$', '\\1')"
+_LOCATOR_TABLE = "regexp_replace(evidence_locator, '^[a-z][a-z-]*:([a-z0-9_]+)@.*$', '\\1')"
 
 
 def relationship_key(subject_system: str, subject_identifier: str, relationship_type: str,
@@ -860,9 +870,10 @@ WHERE sig.relationship_type IS NULL
     ))
     asserter_tables = " ".join(f"WHEN '{asserter}' THEN '{table}'" for asserter, table in RELATIONSHIP_ASSERTERS.items()
                                if table is not None)
+    namespaces = " ".join(f"WHEN '{asserter}' THEN '{ns}'" for asserter, ns in LOCATOR_NAMESPACES.items())
     rules.append(_rule(
         "guard:relationship-evidence",
-        "Every edge carries its asserter, source digest and an evidence locator naming the asserter's own spicy-regs table (or a seed fixture); method_version is method@version; the key and ID are their canonical forms.",
+        "Every edge carries its asserter, source digest and an evidence locator naming the asserter's own table in its publisher namespace (spicy-regs unless LOCATOR_NAMESPACES says otherwise; or a seed fixture); method_version is method@version; the key and ID are their canonical forms.",
         f"""
 SELECT COUNT(*) AS violations FROM entity_relationships
 WHERE asserted_by IS NULL OR source_sha256 IS NULL OR evidence_locator IS NULL OR TRIM(evidence_locator) = ''
@@ -870,7 +881,8 @@ WHERE asserted_by IS NULL OR source_sha256 IS NULL OR evidence_locator IS NULL O
    OR NOT regexp_like(relationship_id, '{RELATIONSHIP_ID_PATTERN}')
    OR relationship_key IS NULL OR relationship_key <> {_sql_key()}
    OR (asserted_by = 'seed:constructed' AND NOT starts_with(evidence_locator, 'seed:'))
-   OR (asserted_by <> 'seed:constructed' AND (NOT regexp_like(evidence_locator, '^spicy-regs:[a-z0-9_]+@sha256:[0-9a-f]{{64}}#.+$')
+   OR (asserted_by <> 'seed:constructed' AND (NOT regexp_like(evidence_locator, '^' || CASE asserted_by {namespaces}
+       ELSE 'spicy-regs' END || ':[a-z0-9_]+@sha256:[0-9a-f]{{64}}#.+$')
        OR {_LOCATOR_TABLE} <> CASE asserted_by {asserter_tables} END))
 """,
     ))

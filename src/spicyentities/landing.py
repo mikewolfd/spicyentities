@@ -35,6 +35,7 @@ import pyarrow as pa
 
 from spicyentities.bundles import bundle_csv_rows, bundle_rows, bundle_table, load_pins
 from spicyentities.guards import SYSTEM_DEFINITIONS, definition_multiplicity, system_pattern
+from spicyentities.relationships import RL4_METHOD, landed_insiders
 
 # REF-035 tiers per source (ADJUDICATION B); a lower tier is the stronger claim.
 GRADE_P1 = "E4"  # congress-legislators: maintained community crosswalk
@@ -65,6 +66,8 @@ HD_LATEST_YEAR = 2024  # HD2024 is the latest published IPEDS directory (HD2025 
 UNITID_ERA_SPLITS: Mapping[str, tuple[int, str, str]] = {
     "118888": (2022, "Q638859", "Mills College"),
 }
+# The constructed seed fixture's CIK (_seed_data): not real, never joined to a bundle (ACQ-RL4 BUNDLE.md).
+SEED_FIXTURE_CIKS = frozenset({"9999999901"})
 # GOV-B (plans/gov-bodies.md GB3): the pins its committee and court rows rest on.
 CT_COMMIT = "f623d36af2ac"  # CT's House committee-code normalizer (meeting_records blob 4de7b7950a65)
 CONGRESS_GOV_PIN = "f58afaf8d388"  # spicy-regs committee-rosters generation of congress.gov's committees
@@ -1182,6 +1185,81 @@ class _Lander:
                        COURT_LABEL_METHOD if r["kind"].startswith("fjc-label") else "pcl-derive@v1",
                        f"review_queue.parquet key={r['key']}", r["detail"], "gb-court-queue")
 
+    # -- SEC insiders (RL4: plans/relationships.md; ss-wjng 2026-12-05 dispositions) ----------------
+    def sec_insiders(self) -> None:
+        """Mint the RL4 issuers as sec organizations and the person owners as sec_person people.
+
+        Issuers: every issuer CIK no landed sec organization holds, with its latest SEC name (once_per_entity
+        anchor plus a non-blank name; disposition a). People: owners the name-token rule makes people, internal
+        (D4). Organization owners are not minted: their edges land and answer only where the owner CIK is
+        itself a landed sec organization. Ambiguous owners, 'other'-flag edges and edges without a usable
+        period go to the queue (dispositions b, c).
+        """
+        insiders = landed_insiders()
+        if insiders is None:
+            return
+        idx, stats = self.index, self.landing.stats["sec-insiders"]
+        source, method = "rl4-issuer-ciks", RL4_METHOD
+        landed_before = minted = 0
+        for cik, name in zip(insiders.issuers["cik"].to_pylist(), insiders.issuers["issuer_name"].to_pylist(),
+                             strict=True):
+            if cik in SEED_FIXTURE_CIKS:
+                raise ValueError(f"RL4 names the constructed fixture CIK {cik}")
+            anchor = ("sec", cik)
+            if idx.entity_of("organization", anchor) is not None:
+                landed_before += 1
+                continue
+            name = (name or "").strip()
+            if not name or not grammar_ok(*anchor):
+                self.queue("sec-issuer-unmintable", "an issuer needs a sec-cik anchor and a non-blank name",
+                           "organization", anchor, None, "identifier", None, method,
+                           f"rl4_issuer_ciks.parquet cik={cik}", name or None, source)
+                continue
+            self.claim(source, "sec", cik, "organization", method, f"rl4_issuer_ciks.parquet cik={cik}")
+            idx.add_entity({"kind": "organization", "anchor": anchor,
+                            "row": {"canonical_name": name, "org_kind": "sec_registrant", "state": None,
+                                    "country": None, "status": "active", "audience": PUBLIC},
+                            "identifiers": [(*anchor, True, None, None)], "labels": [("canonical", name, None, None)],
+                            "parent": None, "events": []})
+            minted += 1
+        stats["issuers already landed"], stats["issuers minted"] = landed_before, minted
+        owners = insiders.owners.to_pylist()
+        for row in owners:
+            if row["kind"] == "person":
+                anchor = ("sec_person", row["cik"])
+                name = (row["name"] or "").strip() or f"SEC reporting owner {row['cik']}"
+                self.claim("rl4-standing-edges", "sec_person", row["cik"], "person", method,
+                           f"rl4_standing_role_edges.parquet owner_cik={row['cik']}")
+                idx.add_entity({"kind": "person", "anchor": anchor,
+                                "row": {"canonical_name": name, "normalized_name": _normalized_name(name),
+                                        "birth_year": None, "primary_role": "sec_insider", "status": "active",
+                                        "audience": INTERNAL},
+                                "identifiers": [(*anchor, True, None, None)],
+                                "labels": [("canonical", name, None, None)]})
+                stats["people minted"] += 1
+            elif row["kind"] == "ambiguous":
+                self.queue("sec-owner-kind", "the owner-kind rule cannot tell a person from an organization (a "
+                           "weak organization marker, several names, or a CIK that is also an issuer)", "person",
+                           ("sec_person", row["cik"]), None, "identifier", None, method,
+                           f"rl4_standing_role_edges.parquet owner_cik={row['cik']}",
+                           f"{row['name']!r}; {row['edges']} standing edges held", "rl4-standing-edges")
+        kind_of = {row["cik"]: row["kind"] for row in owners}
+        for row in insiders.held.to_pylist():
+            if row["hold"] not in ("other-flag", "no-usable-period"):
+                continue  # self-edges are dropped and counted; ambiguous owners are queued once above
+            self.queue("sec-role-other" if row["hold"] == "other-flag" else "sec-role-no-period",
+                       "Forms 3/4/5 'other' relationship: semantics unclear, abstain (disposition c)"
+                       if row["hold"] == "other-flag" else "no usable period of report for the role",
+                       "organization", ("sec", row["object_identifier"]),
+                       ("sec" if kind_of.get(row["subject_identifier"]) == "organization" else "sec_person",
+                        row["subject_identifier"]),
+                       "relationship", None, method,
+                       f"rl4_standing_role_edges.parquet owner_cik={row['subject_identifier']} "
+                       f"issuer_cik={row['object_identifier']} type={row['relationship_type']}",
+                       f"{row['owner_name']} -> {row['issuer_name']}; role {row['role_details']}; "
+                       f"seen {row['first_seen']}..{row['last_seen']}", "rl4-standing-edges")
+        stats.update({f"edges {k}": v for k, v in insiders.counts.items()})
+
 
 def _iso_date(text: str | None) -> date | None:
     """The UTC calendar date of a congress.gov history timestamp."""
@@ -1208,6 +1286,7 @@ def land() -> Landing:
     lander.gleif()
     lander.committees()
     lander.courts()
+    lander.sec_insiders()
     audience = {anchor: spec["row"]["audience"] for anchor, spec in lander.index.specs.items()}
     # A P5 pair with a side outside the spine (a branch OPEID, a department's ROR) is counted, not queued.
     p5_methods = {a.method for a in lander.assertions.values() if a.source.startswith("p5-")}

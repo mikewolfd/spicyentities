@@ -594,6 +594,117 @@ def committee_mention_judgements(mentions: Any, committee_codes: frozenset[str],
     return out, counts
 
 
+# --- RL4: SEC Forms 3/4/5 insider standing roles ---------------------------------------------------
+
+RL4_EDGES, RL4_ISSUERS, RL4_RECEIPTS = "rl4-standing-edges", "rl4-issuer-ciks", "rl4-receipts"
+RL4_ASSERTER = "sec:forms345"
+RL4_METHOD = "rl4-standing@1"
+# The owner-kind rule (ss-wjng D-RL4-b, applied to every flag): the bundle's strong organization tokens make
+# an owner an organization; a person-shaped name with a weaker organization marker (or a CIK that is also an
+# issuer) is ambiguous and goes to the queue (`sec-owner-kind`); every other owner is a person.
+ORG_TOKENS = r"\b(LLC|L\.?L\.?C|L\.?P|INC|CORP|LTD|FUND|TRUST|HOLDINGS|PARTNERS|MANAGEMENT)\b"
+WEAK_ORG_MARKERS = (r"(\b(CAPITAL|GROUP|ADVISORS|ADVISERS|VENTURES|BANK|PLC|COMPANY|CO|ASSOCIATES|INVESTMENTS?|"
+                    r"FOUNDATION|LLP|GMBH|AG|SA|NV|BV|LIMITED|CORPORATION|INCORPORATED|PARTNERSHIP|ESTATE)\b|[0-9&/])")
+RL4_TYPES = ("director_of", "officer_of", "ten_percent_owner_of")
+# BUNDLE.md counts the landing reconciles against before it lands anything.
+RL4_EXPECTED = {"edges": 87_302, "other": 2_901, "self": 29, "issuers": 6_606}
+
+
+@dataclass(frozen=True, slots=True)
+class InsiderLanding:
+    edges: Any  # pyarrow.Table in the linked/entity-relationships shape (source_sha256 set)
+    owners: Any  # pyarrow.Table: cik, name, kind ('person' | 'organization' | 'ambiguous'), edges
+    issuers: Any  # pyarrow.Table: cik, issuer_name
+    held: Any  # pyarrow.Table: held edges (other flag, ambiguous owner, no usable period) with a reason
+    sources: frozenset[str]
+    counts: dict[str, int]
+
+
+@cache
+def landed_insiders() -> InsiderLanding | None:
+    """The pinned RL4 bundle, column-wise: owner kinds, landable edges and the held rest (BUNDLE.md reconciled)."""
+    import duckdb
+
+    from spicyentities.bundles import bundle_table, load_pins
+
+    pins = load_pins()
+    if RL4_EDGES not in pins:
+        return None
+    edges_sha = pins[RL4_EDGES].sha256
+    con = duckdb.connect()
+    con.register("s", bundle_table(RL4_EDGES))
+    con.register("i", bundle_table(RL4_ISSUERS))
+    got = dict(zip(("edges", "other", "self", "issuers"), con.execute(
+        "SELECT COUNT(*), COUNT(*) FILTER (relationship_type = 'other'), COUNT(*) FILTER (self_edge), "
+        "(SELECT COUNT(*) FROM i) FROM s").fetchone(), strict=True))
+    if got != RL4_EXPECTED:
+        raise ValueError(f"RL4 bundle counts {got} do not reconcile with BUNDLE.md {RL4_EXPECTED}")
+    bad = con.execute("SELECT COUNT(*) FROM s WHERE subject_system <> 'sec_insider_cik' OR object_system <> 'sec' "
+                      "OR relationship_type NOT IN ('director_of', 'officer_of', 'ten_percent_owner_of', 'other')"
+                      ).fetchone()[0]
+    if bad:
+        raise ValueError(f"{bad} RL4 edges fall outside the owner->issuer role shapes")
+    cik = _sql_str(_pattern("sec"))
+    con.execute(f"""
+CREATE TEMP TABLE owners AS
+SELECT subject_identifier AS cik, MAX(owner_name) AS name, COUNT(*) AS edges,
+  CASE WHEN regexp_matches(upper(MAX(owner_name)), {_sql_str(ORG_TOKENS)}) THEN 'organization'
+       WHEN regexp_matches(upper(MAX(owner_name)), {_sql_str(WEAK_ORG_MARKERS)})
+         OR subject_identifier IN (SELECT source_identifier FROM i) OR COUNT(DISTINCT owner_name) > 1
+         OR NOT regexp_full_match(subject_identifier, {cik}) THEN 'ambiguous'
+       ELSE 'person' END AS kind
+FROM s WHERE NOT self_edge GROUP BY subject_identifier""")
+    loc = f"'sec-dera:insider_transactions_form345@sha256:{edges_sha}#'"
+    con.execute("""
+CREATE TEMP TABLE typed AS
+SELECT s.*, o.kind AS owner_kind,
+  CASE WHEN s.self_edge THEN 'self-edge'
+       WHEN s.relationship_type = 'other' THEN 'other-flag'
+       WHEN o.kind = 'ambiguous' THEN 'owner-kind'
+       WHEN COALESCE(s.form3_stated_start, s.first_seen) IS NULL OR s.last_seen IS NULL
+         OR COALESCE(s.form3_stated_start, s.first_seen) > s.last_seen THEN 'no-usable-period'
+  END AS hold
+FROM s LEFT JOIN owners AS o ON o.cik = s.subject_identifier""")
+    edges = con.execute(f"""
+SELECT relationship_id, relationship_key, relationship_type, subject_kind, subject_system, subject_identifier,
+  object_kind, object_system, object_identifier, valid_from, valid_through, validity_basis, first_observed_on,
+  last_observed_on, observation_count, role_detail, asserted_by, method_version, evidence_locator, assertion_basis,
+  audience, {_sql_str(edges_sha)} AS source_sha256
+FROM (
+  SELECT *, 'rel-' || sha256(relationship_key || chr(31) || asserted_by || chr(31) || strftime(valid_from, '%Y-%m-%d'))[:16]
+    AS relationship_id
+  FROM (
+    SELECT relationship_type,
+      CASE owner_kind WHEN 'person' THEN 'person' ELSE 'organization' END AS subject_kind,
+      CASE owner_kind WHEN 'person' THEN 'sec_person' ELSE 'sec' END AS subject_system,
+      subject_identifier, 'organization' AS object_kind, 'sec' AS object_system, object_identifier,
+      (CASE owner_kind WHEN 'person' THEN 'sec_person' ELSE 'sec' END) || ':' || subject_identifier || '|'
+        || relationship_type || '|sec:' || object_identifier AS relationship_key,
+      COALESCE(form3_stated_start, first_seen) AS valid_from, last_seen AS valid_through,
+      CASE WHEN form3_stated_start IS NOT NULL THEN 'stated' ELSE 'observed_span' END AS validity_basis,
+      first_filed AS first_observed_on, last_filed AS last_observed_on, observation_count,
+      NULLIF(array_to_string(list_sort(role_details), '; '), '') AS role_detail,
+      {_sql_str(RL4_ASSERTER)} AS asserted_by, {_sql_str(RL4_METHOD)} AS method_version,
+      {loc} || json_object('owner_cik', subject_identifier, 'issuer_cik', object_identifier,
+        'relationship', relationship_type, 'accessions', len(evidence_accessions),
+        'first_accession', list_sort(evidence_accessions)[1], 'last_accession', list_sort(evidence_accessions)[-1],
+        'quarters', asserted_by_quarters)::VARCHAR AS evidence_locator,
+      'publisher_stated' AS assertion_basis, 'internal_evidence_only' AS audience
+    FROM typed WHERE hold IS NULL
+  )
+) ORDER BY relationship_id""").to_arrow_table()
+    held = con.execute("SELECT hold, subject_identifier, object_identifier, relationship_type, owner_name, issuer_name, "
+                       "role_details, first_seen, last_seen FROM typed WHERE hold IS NOT NULL "
+                       "ORDER BY hold, subject_identifier, object_identifier, relationship_type").to_arrow_table()
+    counts = dict(con.execute("SELECT COALESCE(hold, 'landed'), COUNT(*) FROM typed GROUP BY 1").fetchall())
+    counts |= {f"owners:{k}": n for k, n in con.execute("SELECT kind, COUNT(*) FROM owners GROUP BY 1").fetchall()}
+    return InsiderLanding(
+        edges=edges,
+        owners=con.execute("SELECT * FROM owners ORDER BY cik").to_arrow_table(),
+        issuers=con.execute("SELECT source_identifier AS cik, issuer_name FROM i ORDER BY 1").to_arrow_table(),
+        held=held, sources=frozenset({edges_sha, pins[RL4_ISSUERS].sha256}), counts=counts)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)

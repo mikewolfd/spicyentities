@@ -38,6 +38,7 @@ _P4_STACK_URL = "https://data.spicygov.ai/generations/"
 _RL_INDEX_URL = "https://data.spicygov.ai/publication.v2.json"
 _RL_OUT = "out-rl3"
 _GB_WIKIDATA_URL = "https://qlever.dev/api/wikidata"
+_SEC_INSIDER_URL = "https://www.sec.gov/data-research/sec-markets-data/insider-transactions-data-sets"
 _GB_CONGRESS_URL = "https://data.spicygov.ai/generations/committee-rosters/"
 _GB_COURTS_URL = "https://raw.githubusercontent.com/freelawproject/courts-db/152dd09f55a920c8a176d2c092765521698a228a/"  # the relationship bundle of the latest landed package (each package keeps its own folder)
 BUNDLE_FILES: Mapping[str, tuple[str, str, str, str]] = {
@@ -99,6 +100,13 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str, str]] = {
     "gb-court-judgements": ("GOV-B", "GOV-B/bundle/courts/crosswalk_judgements.parquet", _GB_COURTS_URL, "2026-12-05T01:44:00Z"),
     "gb-court-fjc-labels": ("GOV-B", "GOV-B/bundle/courts/fjc_label_mapping.parquet", _GB_COURTS_URL, "2026-12-05T01:44:00Z"),
     "gb-court-queue": ("GOV-B", "GOV-B/bundle/courts/review_queue.parquet", _GB_COURTS_URL, "2026-12-05T01:44:00Z"),
+    # RL4: SEC Forms 3/4/5 standing roles, four quarters 2025q4-2026q3 (ACQ-RL4).
+    "rl4-receipts": ("ACQ-RL4", "ACQ-RL4/RECEIPTS.json", _SEC_INSIDER_URL, "2026-12-05T04:21:55Z"),
+    "rl4-standing-edges": ("ACQ-RL4", "ACQ-RL4/out/rl4_standing_role_edges.parquet", _SEC_INSIDER_URL,
+                           "2026-12-05T04:21:55Z"),
+    "rl4-issuer-ciks": ("ACQ-RL4", "ACQ-RL4/out/rl4_issuer_ciks.parquet", _SEC_INSIDER_URL, "2026-12-05T04:21:55Z"),
+    "rl4-filing-edges": ("ACQ-RL4", "ACQ-RL4/out/rl4_filing_role_edges.parquet", _SEC_INSIDER_URL,
+                         "2026-12-05T04:21:55Z"),
 }
 
 

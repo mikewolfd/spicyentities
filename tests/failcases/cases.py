@@ -429,3 +429,11 @@ def cgac_identifier(rows: Rows, ledger: Ledger) -> None:
         "person_id": None, "org_id": ledger.id_for("organization", "federal_agencies", "health-and-human-services-department"),
         "is_primary": False, "valid_from": None, "valid_through": None,
     })
+
+
+@case("insider-edge-citing-a-spicy-regs-table", "guard:relationship-evidence")
+def insider_wrong_namespace(rows: Rows, ledger: Ledger) -> None:
+    # SEC Forms 3/4/5 roles cite the DERA data set (sec-dera namespace), never a spicy-regs table.
+    edge = _seed_edge(rows, "lobbies_for")
+    edge.update(asserted_by="sec:forms345",
+                evidence_locator="spicy-regs:insider_transactions_form345@sha256:" + "0" * 64 + "#{}")

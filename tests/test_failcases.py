@@ -170,6 +170,34 @@ def test_resolution_that_answers_a_retired_id_as_itself_is_refused(tmp_path, mon
     assert "Quality counter guard:resolution-answers for answers/entity-resolution failed" in message, message
 
 
+@pytest.mark.ddk_integration
+def test_succession_walk_cut_short_by_its_bound_is_refused(tmp_path, monkeypatch) -> None:
+    # One hop reaches BOEM and BSEE from BOEMRE (568) but never MMA: the walk must refuse, not answer null.
+    project = _copied_sql(tmp_path, "entity_resolution.sql", "  WHERE walk.hops < 8\n", "  WHERE walk.hops < 1\n")
+    message = _refusal(tmp_path, monkeypatch, project_path=project)
+    _log("succession-walk-cut-short-by-its-bound", ("guard:succession-walk-terminates",), message)
+    assert "Quality counter guard:succession-walk-terminates for answers/entity-resolution failed" in message, message
+
+
+def _future_transfer(rows, ledger) -> None:
+    """EPA's functions pass to DOT a month after as_of: the walk must not follow a step not yet in effect."""
+    epa = ledger.id_for("organization", "federal_agencies", "environmental-protection-agency")
+    dot = ledger.id_for("organization", "federal_agencies", "transportation-department")
+    on = date.fromisoformat(SEED_PARAMETERS["as_of"]) + timedelta(days=30)
+    rows["linked/entity-lifecycle-events"].append({
+        "event_id": f"{epa}/deactivated/{on}/{dot}", "entity_id": epa, "entity_kind": "organization",
+        "event_kind": "deactivated", "effective_on": on, "related_entity_id": dot, "evidence": "failcase: future transfer"})
+
+
+@pytest.mark.ddk_integration
+def test_succession_walk_ignoring_as_of_is_refused(tmp_path, monkeypatch) -> None:
+    project = _copied_sql(tmp_path, "entity_resolution.sql", "    AND effective_on <= CAST($as_of AS DATE)\n", "")
+    _mutate(monkeypatch, _future_transfer)
+    message = _refusal(tmp_path, monkeypatch, project_path=project)
+    _log("succession-walk-follows-a-step-after-as-of", ("guard:succession-walk-terminates",), message)
+    assert "Quality counter guard:succession-walk-terminates for answers/entity-resolution failed" in message, message
+
+
 def _future_fec(rows, ledger) -> None:
     starts = date.fromisoformat(SEED_PARAMETERS["as_of"]) + timedelta(days=30)
     for row in rows["linked/entity-identifiers"]:
@@ -299,7 +327,7 @@ def test_a_later_cms_rename_releases_green_with_the_same_entity(tmp_path, monkey
         cms.update(successor_id=9045, succession_event_id="test#event:cms-rename", succession_date="2026-01-01")
         return [*agencies, {**cms, "id": 9045, "slug": "medicare-and-medicaid-administration",
                             "name": "Medicare and Medicaid Administration", "short_name": "MMADM",
-                            # View 1.6 gives MMA to the Marine Minerals Administration (FR 627); the fiction takes
+                            # The view gives MMA to the Marine Minerals Administration (FR 627); the fiction takes
                             # an unused code and no bridged identifiers of its own.
                             "regulations_gov_code": "MMADM", "regulations_gov_codes": ["MMADM"], "extras": {},
                             "successor_id": None, "succession_event_id": None, "succession_date": None}]

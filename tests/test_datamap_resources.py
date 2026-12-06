@@ -9,7 +9,14 @@ from pathlib import Path
 import pytest
 from refspec.spicyentities.definitions import DEFINITIONS_DIR
 
-from spicyentities.agencies import AGENCY_VIEW_DIR, AGENCY_VIEW_PIN_PATH, load_agency_view, seed_agencies
+from spicyentities.agencies import (
+    AGENCY_HISTORY_PATH,
+    AGENCY_VIEW_DIR,
+    AGENCY_VIEW_PIN_PATH,
+    load_agency_history,
+    load_agency_view,
+    seed_agencies,
+)
 from spicyentities.build import CATALOG_USED_DEFINITIONS
 from spicyentities.paths import DATAMAP_ROOT
 
@@ -51,9 +58,9 @@ def test_no_vocabulary_is_emitted_without_a_consumer() -> None:
 def test_agency_view_pin_loads_every_agency_with_codes_and_the_hcfa_rename() -> None:
     view = load_agency_view()
     assert len(view.rows) == 473
-    assert len(view.events) == 33
-    # RefSpec tools/build_agency_registry_view.py VIEW_MANIFEST_SHA256 (REF-083, View 1.6).
-    assert view.manifest_sha256 == "sha256:82fc41f5fec7527d7c8a2e60909f69fd7030d049643623035c184268f300e40e"
+    assert len(view.events) == 39
+    # RefSpec tools/build_agency_registry_view.py VIEW_MANIFEST_SHA256 (REF-084, View 1.7).
+    assert view.manifest_sha256 == "sha256:e7e58a2263847dc11a09f7c787d10792058fa9a2a273f53b9c96563a4d427ade"
     every = seed_agencies(view)
     assert len(every) == 473
     by_id = {row["id"]: row for row in every}
@@ -70,15 +77,41 @@ def test_agency_view_pin_loads_every_agency_with_codes_and_the_hcfa_rename() -> 
     assert (agencies["ATF"]["id"], agencies["ATF"]["parent_id"]) == (19, agencies["DOJ"]["id"])
     assert (agencies["FAA"]["id"], agencies["FAA"]["parent_id"]) == (159, agencies["DOT"]["id"])
     assert agencies["EPA"]["parent_id"] is None
-    # Successions follow the events: 13 renames, the ICC split, MedPAC's merger, ACDA's transfer to State.
-    assert sum(row["successor_id"] is not None for row in every) == 13
+    # Successions follow the events: 10 renames (13 less the three absorptions), the ICC split, MedPAC's merger,
+    # ACDA's transfer to State.
+    assert sum(row["successor_id"] is not None for row in every) == 10
     assert (by_id[543]["fate"]["kind"], by_id[543]["fate"]["results"]) == ("split", [481, 492])
     assert {by_id[fr]["fate"]["kind"] for fr in (407, 440)} == {"merged"}
     assert (by_id[31]["fate"]["kind"], by_id[31]["fate"]["results"]) == ("transfer", [476])
-    # SO 3451's merger of BOEM and BSEE into MMA is held: both stay open (REF-083; G2 transition rule pending).
+    # REF-084 (G2, OWNER-BATCH C3-C5): OTS splits four ways; NCLIS and TDPOB carry functions_taken, so they are
+    # transfers into bodies that already existed, never renames.
+    assert (by_id[489]["fate"]["kind"], by_id[489]["fate"]["results"], by_id[489]["fate"]["date"]) == (
+        "split", [80, 164, 188, 573], "2011-10-19")
+    assert (by_id[320]["fate"]["kind"], by_id[320]["fate"]["results"], by_id[320]["fate"]["date"]) == (
+        "transfer", [591], "2010-12-22")
+    assert (by_id[488]["fate"]["kind"], by_id[488]["fate"]["results"], by_id[488]["fate"]["date"]) == (
+        "transfer", [497], "1998-10-28")
+    # G2-Q1: the three whole-agency events the view seals without functions are absorptions, not renames.
+    assert {fr: (by_id[fr]["fate"]["kind"], by_id[fr]["fate"]["results"], by_id[fr]["successor_id"])
+            for fr in (306, 557, 175)} == {306: ("transfer", [212], None), 557: ("transfer", [91], None),
+                                           175: ("transfer", [174], None)}
+    # Owner D: SO 3451's merger of BOEM and BSEE into MMA is applied open: both stay current, with a dated merge.
     for fr in (575, 576):
         assert by_id[fr]["fate"] is None and by_id[fr]["successor_id"] is None
-        assert by_id[fr]["held_event"]["results"] == [627]
+        assert (by_id[fr]["open_succession"]["kind"], by_id[fr]["open_succession"]["results"]) == (
+            "succeeded-open", [627])
+    assert sum(row["open_succession"] is not None for row in every) == 2
+    # C1/C2: the pinned history's termination facts retire three agencies with no successor.
+    assert {fr: (by_id[fr]["fate"]["kind"], by_id[fr]["fate"]["results"], by_id[fr]["fate"]["date"])
+            for fr in (400, 496, 484)} == {400: ("terminated", [], "2004-10-01"), 496: ("terminated", [], "1996-10-11"),
+                                           484: ("terminated", [], "2007-08-09")}
+    assert by_id[400]["fate"]["evidence"] == (
+        "https://www.govinfo.gov/content/pkg/STATUTE-118/pdf/STATUTE-118-Pg1137.pdf"
+        "#sha256:b2b09293ccb08fcb9b38f45c571d5f6dff5813334c6de504d06157cf973c69a2")
+    assert sum(row["fate"] is not None and row["fate"]["kind"] == "terminated" for row in every) == 3
+    # Held and dropped C1 rows and the Fiscal Commission (B4) are untouched.
+    for fr in (348, 582, 252, 341, 391, 50, 549, 70, 317):
+        assert by_id[fr]["fate"] is None and by_id[fr]["successor_id"] is None, fr
     # Batch 3 bridges: OA on FR 2, MMA on FR 627; an agency with two regulations.gov codes holds neither.
     assert (by_id[2]["regulations_gov_code"], by_id[627]["regulations_gov_code"]) == ("OA", "MMA")
     assert by_id[78]["regulations_gov_codes"] == ["CDFI", "CDFIF"] and by_id[78]["regulations_gov_code"] is None
@@ -117,7 +150,7 @@ def test_agency_fiscal_codes_refuse_a_bare_code() -> None:
 
 @pytest.mark.parametrize("member", [
     "view-manifest.json", "tables/agency-registry-organizations.parquet", "tables/agency-registry-events.parquet",
-    "tables/agency-registry-fiscal-codes.parquet",
+    "tables/agency-registry-fiscal-codes.parquet", "tables/agency-registry-current-successors.parquet",
 ])
 def test_agency_view_refuses_changed_bytes(tmp_path: Path, member: str) -> None:
     copy = tmp_path / "view"
@@ -128,6 +161,40 @@ def test_agency_view_refuses_changed_bytes(tmp_path: Path, member: str) -> None:
     target.write_bytes(bytes(body))
     with pytest.raises(ValueError, match="pinned sha256"):
         load_agency_view(copy)
+
+
+def test_agency_history_refuses_changed_bytes(tmp_path: Path) -> None:
+    copy = tmp_path / AGENCY_HISTORY_PATH.name
+    copy.write_bytes(AGENCY_HISTORY_PATH.read_bytes().replace(b"2004-10-01", b"2004-10-02"))
+    with pytest.raises(ValueError, match="pinned sha256"):
+        load_agency_history(copy)
+
+
+def test_a_termination_fact_never_overrides_a_succession_event() -> None:
+    view = load_agency_view()
+    fact, = (fact for fact in load_agency_history() if fact["agency"] == 400)
+    with pytest.raises(ValueError, match="489 has a termination fact and a succession event"):
+        seed_agencies(view, history=(*load_agency_history(), {**fact, "agency": 489}))
+    with pytest.raises(ValueError, match="names a recipient"):
+        seed_agencies(view, history=({**fact, "recipient": 591},))
+
+
+def test_a_view_that_changes_judged_rows_refuses_until_its_judgements_are_redated() -> None:
+    """Agency judgements keep the view that recorded them (guard:judgement-history-preserved); View 1.7 changes no
+    judged row, and one that renames a slug refuses instead of silently re-citing 596 judgements."""
+    from dataclasses import replace
+
+    from spicyentities.agencies import JUDGEMENT_METHOD, ORGANIZATIONS_MEMBER, agency_records
+
+    view = load_agency_view()
+    records = agency_records(view, seed_agencies(view))
+    assert {row["method"] for row in records["judgements"]} == {JUDGEMENT_METHOD} == {"agency-registry-view@1.6"}
+    assert len(records["judgements"]) == 596
+    body, rows = view.members[ORGANIZATIONS_MEMBER]
+    renamed = tuple({**row, "slug": "renamed-" + row["slug"]} if row["fr_id"] == 12 else row for row in rows)
+    planted = replace(view, members={**view.members, ORGANIZATIONS_MEMBER: (body, renamed)})
+    with pytest.raises(ValueError, match="changes judged rows"):
+        agency_records(planted, seed_agencies(planted))
 
 
 def test_agency_view_refuses_a_pin_that_disagrees_with_the_manifest(tmp_path: Path) -> None:
@@ -174,13 +241,23 @@ def test_every_agency_carries_its_numeric_fr_id_on_its_issued_entity() -> None:
 
 
 def test_receiving_functions_does_not_start_an_agency() -> None:
-    """R7: only a rename (successor_id) starts an agency; State, DOT and FDIC keep no derived start. (USGS keeps
-    1996-10-01: the view gives NBS -> USGS as a whole-agency succession, which the seed models as a rename.)"""
+    """R7: only a rename (successor_id) starts an agency; a body that receives another's functions keeps no derived
+    start. G2-Q1: USGS, CNCS and FHFA absorbed NBS, ACTION and FHFB, so they no longer start on 1996-10-01,
+    1994-04-04 and 2009-07-30 (FHFA existed from 2008-07-30); 10 renames remain."""
     from spicyentities._seed_data import _agency_rows
 
     agencies = seed_agencies(load_agency_view())
     rows = {row["fr_numeric_id"]: row for row in _agency_rows(agencies, "0" * 64)}
-    for recipient in (476, 492, 164):  # State (ACDA, USIA), DOT (ICC), FDIC (RTC)
-        assert rows[recipient]["start_date"] is None
+    # State (ACDA, USIA), DOT (ICC), FDIC (RTC, OTS), Treasury (TDPOB), IMLS (NCLIS), OCC, FRS and CFPB (OTS),
+    # USGS (NBS), CNCS (ACTION), FHFA (FHFB).
+    for recipient in (476, 492, 164, 497, 591, 80, 188, 573, 212, 91, 174):
+        assert rows[recipient]["start_date"] is None, recipient
     renamed_into = {row["successor_id"] for row in agencies if row["successor_id"] is not None}
     assert {fr for fr, row in rows.items() if row["start_date"] is not None} == renamed_into
+    assert len(renamed_into) == 10
+    # The ended agencies are INACTIVE with their dated end; BOEM and BSEE stay open while FR issues them (owner D).
+    assert {fr: (rows[fr]["status"], str(rows[fr]["end_date"])) for fr in (489, 320, 488, 400, 496, 484, 306)} == {
+        489: ("INACTIVE", "2011-10-19"), 320: ("INACTIVE", "2010-12-22"), 488: ("INACTIVE", "1998-10-28"),
+        400: ("INACTIVE", "2004-10-01"), 496: ("INACTIVE", "1996-10-11"), 484: ("INACTIVE", "2007-08-09"),
+        306: ("INACTIVE", "1996-10-01")}
+    assert all((rows[fr]["status"], rows[fr]["end_date"]) == (None, None) for fr in (575, 576))

@@ -552,3 +552,28 @@ def person_key_as_witness_key(rows: Rows, ledger: Ledger) -> None:
     event = _witness_event(rows)
     appearance = _row(rows, "source/ct-witness-appearances", witness_key=event["witness_key_current"])
     event["witness_key_current"] = appearance["person_key"]
+
+
+def _agency(ledger: Ledger, slug: str) -> str:
+    return ledger.id_for("organization", "federal_agencies", slug)
+
+
+def _step(rows: Rows, entity_id: str, kind: str, related: str, evidence: str, on: date = RETIRED_ON) -> None:
+    rows["linked/entity-lifecycle-events"].append({
+        "event_id": f"{entity_id}/{kind}/{on}/{related}", "entity_id": entity_id, "entity_kind": "organization",
+        "event_kind": kind, "effective_on": on, "related_entity_id": related, "evidence": evidence,
+    })
+
+
+@case("merge-on-a-current-agency-outside-the-open-successions", "guard:open-succession-listed")
+def unlisted_open_merge(rows: Rows, ledger: Ledger) -> None:
+    # A pipeline dates EPA's merger into DOT but forgets the redirect and the retirement: EPA stays active.
+    _step(rows, _agency(ledger, "environmental-protection-agency"), "merged",
+          _agency(ledger, "transportation-department"), "failcase: constructed merge")
+
+
+@case("transfer-recorded-both-ways-cycles-the-walk", "guard:succession-walk-terminates")
+def walk_cycle(rows: Rows, ledger: Ledger) -> None:
+    # NCLIS's functions went to IMLS (2010-12-22); a reversed copy of the event sends IMLS back to NCLIS.
+    _step(rows, _agency(ledger, "institute-of-museum-and-library-services"), "deactivated",
+          _agency(ledger, "national-commission-on-libraries-and-information-science"), "failcase: reversed transfer")

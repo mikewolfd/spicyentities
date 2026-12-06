@@ -283,6 +283,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert provenance.pop("federal_agency_events") == "retained_refspec_agency_registry_view"
     for member in ("federal_agency_bridges", "federal_agency_fiscal_codes", "federal_agency_lcnaf_links"):
         assert provenance.pop(member) == "retained_refspec_agency_registry_view"
+    assert provenance.pop("federal_agency_history") == "retained_refspec_agency_history"
     assert provenance.pop("sam") == "retained_sam_public_pin"
     # F5: the owner memo is an adjudication file with no publisher URL, not an acquisition.
     # ss-scgs: the Heffernan memo is one too; the precision gate's estimate and labels are estimation artifacts.
@@ -463,7 +464,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     bulk = _registrants(_entity_specs(seed_agencies(load_agency_view()), "YLQMY5SGNE55", "3M COMPANY")).entities
     landed_anchors |= {("organization", *anchor) for anchor in zip(
         bulk["anchor_system"].to_pylist(), bulk["anchor_identifier"].to_pylist(), strict=True)}
-    # Of the 473 View 1.6 agencies, the subject is the illustrative seed's eight (the HCFA/CMS rename and two
+    # Of the 473 View 1.7 agencies, the subject is the illustrative seed's eight (the HCFA/CMS rename and two
     # parent/child pairs); the rest are checked by their guards.
     view_agencies = {row["slug"]: row["id"] for row in seed_agencies(load_agency_view())}
     landed_anchors |= {("organization", "federal_agencies", slug) for slug, fr in view_agencies.items()
@@ -642,7 +643,7 @@ ORDER BY r.short_name
          agency_sha, "resolved"),
         ("ATF", 19, "DOJ", 268, ledger.id_for("organization", "federal_agencies", "alcohol-tobacco-firearms-and-explosives-bureau"),
          agency_sha, "resolved"),
-        # Every View 1.6 agency lands since seed-v14 (USDA was outside the nine-agency seed before).
+        # Every view agency lands since seed-v14 (USDA was outside the nine-agency seed before).
         ("USDA", 12, None, None, ledger.id_for("organization", "federal_agencies", "agriculture-department"),
          agency_sha, "resolved"),
         ("ZZNONE", None, None, None, None, None, "unresolved"),
@@ -835,6 +836,108 @@ def test_seed_coverage_gate_checks_catalog_and_manifest_pins(seed_release) -> No
             read_coverage()
     finally:
         manifest.write_bytes(original)
+
+@pytest.mark.ddk_integration
+def test_dated_successions_land_and_the_walk_matches_the_view(seed_release) -> None:
+    """GB7 (G2 owner round): View 1.7's events, the pinned termination facts, owner D's open succession and the
+    G2-Q1 absorptions, read back from the release; then the walk's parity with the view's current-successors member.
+
+    What the parity cannot see: both sides derive from the same sealed event rows, so it proves the walk is
+    implemented as the view's, not that the events are true. Renames fold FR ids into one entity (spicyentities
+    only), so the view's pairs are compared after mapping each FR id to the entity holding it."""
+    from spicyentities.agencies import CURRENT_SUCCESSORS_MEMBER, FR_AGENCY_IRI_PREFIX
+
+    tables = seed_release.data_dir / "tables"
+    ledger = load_ledger()
+
+    def org(slug: str) -> str:
+        return ledger.id_for("organization", "federal_agencies", slug)
+
+    agencies = {row["org_id"]: row for row in pq.read_table(tables / "linked/organizations.parquet", filters=[
+        ("org_kind", "=", "federal_agency")]).to_pylist()}
+    assert len(agencies) == 463  # 460 + NBS, ACTION and FHFB (G2-Q1)
+    resolution = {row["entity_id"]: row for row in pq.read_table(tables / "answers/entity-resolution.parquet", filters=[
+        ("entity_id", "in", sorted(agencies))]).to_pylist()}
+    identifiers = pq.read_table(tables / "linked/entity-identifiers.parquet", filters=[
+        ("org_id", "in", sorted(agencies))]).to_pylist()
+    events = [row for row in pq.read_table(tables / "linked/entity-lifecycle-events.parquet").to_pylist()
+              if row["entity_id"] in agencies]
+
+    def walk(slug: str) -> list[str] | None:
+        ids = resolution[org(slug)]["current_successor_entity_ids"]
+        return None if ids is None else ids.split(" ")
+
+    def held(entity_id: str) -> set[tuple[str, str, date | None]]:
+        return {(row["source_system"], row["source_identifier"], row["valid_through"]) for row in identifiers
+                if row["org_id"] == entity_id}
+
+    ots, imls, treasury, mma = (org(slug) for slug in (
+        "thrift-supervision-office", "institute-of-museum-and-library-services", "treasury-department",
+        "marine-minerals-administration"))
+    ots_successors = sorted(org(slug) for slug in (
+        "comptroller-of-the-currency", "federal-deposit-insurance-corporation", "federal-reserve-system",
+        "consumer-financial-protection-bureau"))
+    # C4: OTS split four ways on its abolition, identifiers end-dated with it.
+    assert (agencies[ots]["status"], resolution[ots]["current_entity_id"]) == ("split", None)
+    assert resolution[ots]["successor_entity_ids"].split(" ") == walk("thrift-supervision-office") == ots_successors
+    assert {vt for _, _, vt in held(ots)} == {date(2011, 10, 19)}
+    assert {("federal_agencies", "thrift-supervision-office"), ("federal_register_agency", "489"),
+            ("regulations_gov_agency", "OTS")} <= {(system, value) for system, value, _ in held(ots)}
+    # C5/C3: transfers into existing bodies leave inactive agencies whose records still answer.
+    for slug, target, on in (("national-commission-on-libraries-and-information-science", imls, date(2010, 12, 22)),
+                             ("thrift-depositor-protection-oversight-board", treasury, date(1998, 10, 28))):
+        entity = org(slug)
+        assert (agencies[entity]["status"], resolution[entity]["current_entity_id"], walk(slug)) == (
+            "inactive", entity, [target])
+        assert {vt for _, _, vt in held(entity)} == {None}
+        assert [(e["event_kind"], e["effective_on"], e["related_entity_id"]) for e in events
+                if e["entity_id"] == entity] == [("deactivated", on, target)]
+    # C1/C2: terminations end inactive with an undirected, dated event and nothing to walk.
+    for slug, on in (("panama-canal-commission", date(2004, 10, 1)), ("travel-and-tourism-administration",
+                     date(1996, 10, 11)), ("technology-administration", date(2007, 8, 9))):
+        entity = org(slug)
+        assert (agencies[entity]["status"], walk(slug)) == ("inactive", None)
+        event, = (e for e in events if e["entity_id"] == entity)
+        assert (event["event_kind"], event["effective_on"], event["related_entity_id"]) == ("deactivated", on, None)
+        assert event["evidence"].startswith("https://www.govinfo.gov/content/pkg/STATUTE-")
+    # Owner D: BOEM and BSEE stay current with open identifiers while FR issues them; today they are MMA.
+    for slug in ("ocean-energy-management-bureau", "safety-and-environmental-enforcement-bureau"):
+        entity = org(slug)
+        assert (agencies[entity]["status"], resolution[entity]["current_entity_id"], walk(slug)) == (
+            "active", entity, [mma])
+        assert {vt for _, _, vt in held(entity)} == {None}
+        assert [(e["event_kind"], e["effective_on"], e["related_entity_id"]) for e in events
+                if e["entity_id"] == entity] == [("merged", date(2026, 7, 10), mma)]
+    assert walk("ocean-energy-management-regulation-and-enforcement-bureau") == [mma]  # BOEMRE, via 575 and 576
+    assert walk("arms-control-and-disarmament-agency") == [org("state-department")]
+    # G2-Q1: NBS, ACTION and FHFB are their own inactive entities, absorbed by USGS, CNCS and FHFA.
+    for slug, into, value in (("national-biological-service", "geological-survey", "306"),
+                              ("action", "corporation-for-national-and-community-service", "557"),
+                              ("federal-housing-finance-board", "federal-housing-finance-agency", "175")):
+        entity = org(slug)
+        assert (agencies[entity]["status"], walk(slug)) == ("inactive", [org(into)])
+        assert ("federal_register_agency", value, None) in held(entity)
+        assert walk(into) is None and {vf for row in identifiers if row["org_id"] == org(into)
+                                       for vf in [row["valid_from"]]} == {None}
+    assert {("regulations_gov_agency", "FHFB", None), ("lcnaf", "no91008750", None)} <= held(
+        org("federal-housing-finance-board"))
+    assert sum(e["event_kind"] == "renamed" for e in events) == 10
+    queue = pq.read_table(tables / "linked/review-queue.parquet", columns=["category"]).column("category").to_pylist()
+    assert "agency-succession-held" not in queue
+
+    # Parity with View 1.7's derived current successors, after folding renamed FR ids into their entity.
+    entity_of = {row["source_identifier"]: row["org_id"] for row in identifiers
+                 if row["source_system"] == "federal_register_agency"}
+    expected = {(entity_of[str(row["original"].removeprefix(FR_AGENCY_IRI_PREFIX))],
+                 entity_of[str(row["successor"].removeprefix(FR_AGENCY_IRI_PREFIX))])
+                for row in load_agency_view().members[CURRENT_SUCCESSORS_MEMBER][1]}
+    expected = {(a, b) for a, b in expected if a != b}
+    walked = {(entity_id, target) for entity_id, row in resolution.items()
+              if row["current_successor_entity_ids"] for target in row["current_successor_entity_ids"].split(" ")}
+    assert walked == expected
+    # The view's 38 pairs fold to 37 (MMS 289 shares BOEMRE 568's entity), 9 of them the renames' self-pairs.
+    assert len(walked) == 28
+
 
 @pytest.mark.ddk_integration("DDK_SPICYGOV_DOCKET_COMMENTS_SQL")
 def test_spicygov_docket_recipe_and_coverage_gate(tmp_path, docspec_bin, seed_release) -> None:

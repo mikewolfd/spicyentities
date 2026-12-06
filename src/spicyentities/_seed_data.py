@@ -48,7 +48,7 @@ from spicyentities.landing import _pattern, landed
 from spicyentities.landing_registrants import BULK_SYSTEMS, RegistrantLanding, landed_registrants
 from spicyentities.ledger import EntityClaim, Ledger
 from spicyentities.names import NAME_RULE
-from spicyentities.rulings import rule_queue
+from spicyentities.rulings import SETTLED_RECORDS, rule_queue
 from spicyentities.relationships import (
     committee_era_corroboration,
     committee_mention_judgements,
@@ -2048,8 +2048,10 @@ def _seed_rows_by_dataset(
         "linked/entity-overrides": [],
         "linked/review-queue": sorted(_lda_episodes_agree(rule_queue(
             [*gov["queue"], *landing.queue, *reg.queue, *proposals, *rels.review,
-             *(parents.review if (parents := landed_ultimate_parents(pins)) else ()), *witnesses.queue],
-            {**gov["decided"], **landing.decided, **name_decided, **witnesses.decided}), rels.edges),
+             *(parents.review if (parents := landed_ultimate_parents(pins)) else ()), *witnesses.queue,
+             *(row for row, _ in SETTLED_RECORDS)],
+            {**gov["decided"], **landing.decided, **name_decided, **witnesses.decided,
+             **{row["queue_id"]: ruling for row, ruling in SETTLED_RECORDS}}), rels.edges),
             key=lambda row: row["queue_id"]),
         "source/identity-review-events": witnesses.events,
         "source/ct-witness-appearances": witnesses.appearances,

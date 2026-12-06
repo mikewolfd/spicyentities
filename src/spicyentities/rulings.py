@@ -86,6 +86,9 @@ RULINGS: Mapping[str, Ruling] = {
     "e3-s13-standing-guard": Ruling(13, "closed", "owner-decided merge artifact: a standing guard, off the open count"),
     "e3-s13-held": Ruling(13, "held", "crosswalk conflict: individual read"),
     # 14 agencies
+    # Settled by owner decision D (G2-Q2): the walk replaced the hold. No landing path emits it any more; it names
+    # the two SETTLED_RECORDS below, kept as the record of that settlement.
+    "e3-s14-succession-walk": Ruling(14, "closed", "decided: walk the succession events (owner decision D, G2-Q2)"),
     "e3-s14-dual-code-landed": Ruling(14, "closed", "both regulations.gov codes landed (regulations_gov_agency multiple)"),
     "e3-s14-lcnaf-held": Ruling(14, "held", "agency LCNAF outside the mechanical basis: individual G2 decision"),
     # Owner notes outside the sheet (section 0): an upstream data error the owner recorded (ss-scgs, Heffernan).
@@ -129,6 +132,24 @@ S8_CONFIRMED_PERSONS: Mapping[str, str] = {
 S8_REKIND_SINCE = "2026-11-21"
 # Section 8 class rule: a trust or GRAT is an organization and is never linked to the individuals its title names.
 TRUST_MARKERS = r"(?i)\b(trust|trustees?|grat|co-trustees)\b"
+
+# Closed rows whose landing path is retired, kept verbatim as the record of how they were settled (closed rows stay
+# in the queue). GB7 (seed-v25) retired the agency-succession-held path when owner decision D replaced the BOEM/BSEE
+# hold with the succession walk; these are its two rows as generation ff70e27a shipped them, byte for byte (cited
+# against View 1.6, which recorded them). Nothing re-emits the category: a row here is history, never new work.
+_SO_3451_HOLD = ("SO 3451 leaves BOEM and BSEE open through its transition; the owner's rule for the 575/576 -> 627 "
+                 "successor walk is pending (G2), so the merger is not applied")
+SETTLED_RECORDS: tuple[tuple[Mapping[str, Any], str], ...] = tuple(({
+    "queue_id": queue_id, "category": "agency-succession-held", "reason": _SO_3451_HOLD, "entity_kind": "organization",
+    "left_source_system": "federal_agencies", "left_source_identifier": "marine-minerals-administration",
+    "right_source_system": "federal_agencies", "right_source_identifier": bureau, "proposed": "merged",
+    "evidence_grade": "E4", "method_version": "agency-registry-view@1.6",
+    "locator": "urn:ref:agency-registry-view:f0e62157e6380f2f46e1635a62c4f90bc87a7ca43a2de3b8eedae68f64ffb09b"
+               "#event:fr575+fr576",
+    "detail": "effective 2026-07-10", "source_sha256": "10907599491a76b303bbeb36157f80c35df19466cd524dbc1d055c402df8a6dd",
+}, "e3-s14-succession-walk") for queue_id, bureau in (
+    ("rq-8402da0404e8e970", "ocean-energy-management-bureau"),
+    ("rq-aad85cb357a1bef3", "safety-and-environmental-enforcement-bureau")))
 
 # Rows whose category alone decides the ruling: holds, and closes with no consequence to land. A ruling that lands
 # something (an identifier, judgement, attribute or edge) is never applied by category: the code that lands it marks

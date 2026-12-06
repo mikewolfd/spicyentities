@@ -114,8 +114,10 @@ CATALOG_VERSION = "0.1.0"
 # termination facts retire the Panama Canal Commission, USTTA and TA as inactive; BOEM/BSEE keep open identifiers and
 # active status with dated merged events to MMA (owner D, no longer queued); NBS, ACTION and FHFB are absorptions, not
 # renames (3 new IDs; 8 identifiers move off USGS, CNCS and FHFA); answers/entity-resolution gains
-# current_successor_entity_ids, the dated succession walk (additive column) and its two guards.
-SEED_VERSION = "seed-v25"
+# current_successor_entity_ids, the dated succession walk (additive column) and its two guards; seed-v26 restores the
+# two closed agency-succession-held queue rows GB7 dropped (closed rows stay as the settlement record;
+# rulings.SETTLED_RECORDS, ruling e3-s14-succession-walk).
+SEED_VERSION = "seed-v26"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/entity-labels": ("gb-committee-labels", "gb-court-fjc-labels"),

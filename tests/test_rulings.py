@@ -47,3 +47,19 @@ def test_lda_rows_split_only_on_a_later_filing_more_than_a_quarter_after_the_ter
     assert lda_ruling(row("2009-01-01", "2009-04-01", False)) == "e3-s4-keep-stated-date"  # 90 days
     assert lda_ruling(row("2008-08-31", "2008-10-01", True)) == "e3-s4-keep-stated-date"
     assert lda_ruling(row("2008-08-31", "2010-01-01", True)) == "e3-s4-gap-held"
+
+
+def test_settled_records_stay_closed_and_keep_their_shipped_ids() -> None:
+    """GB7 retired the agency-succession-held path; its two closed rows stay as the settlement record (batch-1
+    convention), each id still the queue id recipe of its own content (landing._Lander.queue), so a byte drifts loud."""
+    from spicyentities.landing import _sha16
+    from spicyentities.rulings import SETTLED_RECORDS
+
+    ruled = rule_queue([row for row, _ in SETTLED_RECORDS], {row["queue_id"]: r for row, r in SETTLED_RECORDS})
+    assert [(r["queue_id"], r["disposition"], r["ruling"]) for r in ruled] == [
+        ("rq-8402da0404e8e970", "closed", "e3-s14-succession-walk"),
+        ("rq-aad85cb357a1bef3", "closed", "e3-s14-succession-walk")]
+    for row, _ in SETTLED_RECORDS:
+        assert row["queue_id"] == "rq-" + _sha16(
+            row["category"], row["entity_kind"], row["left_source_system"], row["left_source_identifier"],
+            row["right_source_system"], row["right_source_identifier"], row["method_version"], row["locator"])

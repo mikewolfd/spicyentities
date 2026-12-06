@@ -462,6 +462,60 @@
       "fetchedAt": "2026-12-05T12:00:00Z"
     },
     {
+      "name": "est-estimate-md",
+      "bundle": "EST",
+      "path": "EST/ESTIMATE.md",
+      "bytes": 35284,
+      "sha256": "ee303af746c4bc2c053b2cd7d12115b8d46a5daebfab349a32b75441bbdaaa7f",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-05T12:00:00Z"
+    },
+    {
+      "name": "est-v3",
+      "bundle": "EST",
+      "path": "EST/estimate-v3.json",
+      "bytes": 106043,
+      "sha256": "a871ba8be6aba477cdd9ee92581cbbc9a7abb18f8a6ae01ce5be93b6d9ebf747",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-06T00:05:38Z"
+    },
+    {
+      "name": "est-labels-a",
+      "bundle": "LBL-A",
+      "path": "LBL-A/labels.jsonl",
+      "bytes": 299091,
+      "sha256": "a482180184f427aa96e70cbc4529fe3addfdcdcfb6504c87e883cfa83d7126dc",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-05T12:00:00Z"
+    },
+    {
+      "name": "est-labels-b",
+      "bundle": "LBL-B",
+      "path": "LBL-B/labels.jsonl",
+      "bytes": 406085,
+      "sha256": "70bf2b5433584ca525014bcacf84e79fdb7e106a6e4c32c0e63657405e45297a",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-05T12:00:00Z"
+    },
+    {
+      "name": "est-b2-labels-a",
+      "bundle": "EST",
+      "path": "EST/topup-b2/arm-A-labels.jsonl",
+      "bytes": 98247,
+      "sha256": "855022c81aeab1e1edc0871725056569e44c87e9928102cc5f8afd49a78c8a15",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-05T18:35:00Z"
+    },
+    {
+      "name": "est-b2-labels-b",
+      "bundle": "EST",
+      "path": "EST/topup-b2/arm-B-labels.jsonl",
+      "bytes": 151480,
+      "sha256": "2349e89752a4274dc239c7036f26ac2290903706b2f901665cc2c59a8287f642",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-05T18:18:00Z"
+    },
+    {
       "name": "rl5-receipts",
       "bundle": "ACQ-RL5",
       "path": "ACQ-RL5/out/RECEIPTS.json",

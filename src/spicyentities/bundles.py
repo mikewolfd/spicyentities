@@ -111,6 +111,14 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
     # R14: the owner's Category A re-verification, the evidence its adjudicated rows cite. F5: an owner
     # adjudication file, not a fetch: it has no publisher URL (the FEC page it once named is one of its citations).
     "est-a-reverify": ("EST", "EST/A-REVERIFY.md", None, "2026-12-05T12:00:00Z"),
+    # ss-scgs: the owner's Heffernan ruling (ESTIMATE.md v3, "Owner rulings") and the precision gate's inputs: the
+    # estimate artifact and the four label files its per-stratum counts derive from (produced, never fetched).
+    "est-estimate-md": ("EST", "EST/ESTIMATE.md", None, "2026-12-05T12:00:00Z"),
+    "est-v3": ("EST", "EST/estimate-v3.json", None, "2026-12-06T00:05:38Z"),
+    "est-labels-a": ("LBL-A", "LBL-A/labels.jsonl", None, "2026-12-05T12:00:00Z"),
+    "est-labels-b": ("LBL-B", "LBL-B/labels.jsonl", None, "2026-12-05T12:00:00Z"),
+    "est-b2-labels-a": ("EST", "EST/topup-b2/arm-A-labels.jsonl", None, "2026-12-05T18:35:00Z"),
+    "est-b2-labels-b": ("EST", "EST/topup-b2/arm-B-labels.jsonl", None, "2026-12-05T18:18:00Z"),
     # RL5: USAspending ultimate parents (ACQ-RL5 landing bundle; its RECEIPTS.json pins every input and output).
     "rl5-receipts": ("ACQ-RL5", "ACQ-RL5/out/RECEIPTS.json", _USASPENDING_URL, "2026-12-05T04:17:14Z"),
     "rl5-edges": ("ACQ-RL5", "ACQ-RL5/out/rl5_ultimate_parent_edges.parquet", _USASPENDING_URL, "2026-12-05T04:17:14Z"),
@@ -132,7 +140,11 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
 
 
 # Pinned files that are owner adjudications rather than acquisitions, by name -> provenance the release records.
-OWNER_FILES: Mapping[str, str] = {"est-a-reverify": "owner_adjudication_file"}
+OWNER_FILES: Mapping[str, str] = {
+    "est-a-reverify": "owner_adjudication_file", "est-estimate-md": "owner_adjudication_file",
+    **dict.fromkeys(("est-v3", "est-labels-a", "est-labels-b", "est-b2-labels-a", "est-b2-labels-b"),
+                    "estimation_artifact"),
+}
 
 
 @dataclass(frozen=True, slots=True)

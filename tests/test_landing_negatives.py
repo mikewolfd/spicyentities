@@ -63,7 +63,8 @@ def test_a_re_asserted_negative_pair_goes_to_the_queue() -> None:
 
 
 def test_only_the_superseded_rows_are_retracted_at_the_owner_ruling() -> None:
-    """F3: the five rows retracted at the ruling are exactly the bundle judgements OWNER_SUPERSEDED names."""
+    """F3: the six rows retracted at the rulings (R14's five, ss-scgs's Heffernan) are exactly the bundle judgements
+    OWNER_SUPERSEDED names."""
     from spicyentities.guards import judgement_id
     from spicyentities.landing import OWNER_AT, OWNER_SUPERSEDED
 
@@ -94,12 +95,19 @@ _RECORDED = (
      datetime(2026, 12, 4, 19, 33, 35, 395213, tzinfo=UTC),
      "wikidata record Q7895038 asserts wikidata_org Q7895038 = ror https://ror.org/036554539 (" + _P6782 + ").",
      INTERNAL),
+    # ss-scgs: Heffernan, the congress-legislators row the owner's SAME supersedes (Voteview corroborates it).
+    ("person", ("bioguide", "H000443"), ("icpsr", "4279"), "E4",
+     "upstream-crosswalk@feb08e19f01fbdb257645874b700e6f5ed24ccec", datetime(2026, 12, 4, 19, 29, 53, tzinfo=UTC),
+     "unitedstates/congress-legislators@feb08e19f01f legislators-historical.yaml:296445 lists icpsr=4279 under id for "
+     "bioguide H000443", PUBLIC),
 )
 _SCORECARD = "upstream-crosswalk@scorecard-11022026-CW"
 # I5: each recorded row's source locator as the real intake reads it (by the pair's right side).
 _LOCATORS = {"Q5039438": "item=Q5039438 P1771", "14100": "record 1463", "02608500": "hd2002.csv:line 5455",
-             "Q5243247": "item=Q5243247 P1771", "Q7895038": "item=Q7895038 P6782"}
-_ALSO = {"jdg-429a6fa420676c4d": f" Also asserted by {_SCORECARD}."}
+             "Q5243247": "item=Q5243247 P1771", "Q7895038": "item=Q7895038 P6782",
+             "4279": "legislators-historical.yaml:296445"}
+_VOTEVIEW = "voteview@2026-11-30"
+_ALSO = {"jdg-429a6fa420676c4d": f" Also asserted by {_SCORECARD}.", "jdg-0e66f5ca4852d226": f" Also asserted by {_VOTEVIEW}."}
 
 
 def _owner_lander() -> tuple[_Lander, list[Assertion]]:
@@ -115,6 +123,11 @@ def _owner_lander() -> tuple[_Lander, list[Assertion]]:
     historical = [Assertion(kind, right, left, grade, method, at, rationale, _LOCATORS[right[1]], "p5-judgements")
                   for kind, left, right, grade, method, at, rationale, _ in _RECORDED]
     historical.append(_scorecard_capture())
+    historical.append(Assertion("person", ("icpsr", "4279"), ("bioguide", "H000443"), "E4", _VOTEVIEW,
+                                datetime(2026, 12, 4, tzinfo=UTC),
+                                "Voteview HSall_members.csv pairs icpsr 4279 with bioguide H000443 (HEFFERNAN, James "
+                                "Joseph, congresses 77-82, 6 rows; first at record 27721)", "record 27721",
+                                "p2-judgements"))
     return lander, historical
 
 
@@ -157,7 +170,7 @@ def test_a_later_assertion_of_an_owner_pair_goes_to_review_and_leaves_history_un
     assert sorted((q["right_source_identifier"], q["category"], q["evidence_grade"]) for q in lander.landing.queue) == \
         sorted([("14100", "owner-adjudicated-pair", grade), ("Q5039438", "owner-adjudicated-pair", grade),
                 ("02608500", "owner-adjudicated-pair", grade), ("Q5243247", "owner-adjudicated-pair", grade),
-                ("Q7895038", "contradicts-negative", grade)])
+                ("Q7895038", "contradicts-negative", grade), ("4279", "owner-adjudicated-pair", grade)])
 
 
 @pytest.mark.parametrize("later_first", [False, True])
@@ -281,7 +294,11 @@ def test_the_owner_memo_is_an_adjudication_file_that_decides_its_datasets() -> N
     from spicyentities.landing import OWNER_EVIDENCE
 
     assert load_pins()[OWNER_EVIDENCE].source_url is None
-    assert OWNER_FILES == {OWNER_EVIDENCE: "owner_adjudication_file"}
+    assert OWNER_FILES[OWNER_EVIDENCE] == "owner_adjudication_file"
+    # ss-scgs: the Heffernan ruling's memo is an adjudication file too; the gate's inputs are estimation artifacts.
+    assert OWNER_FILES["est-estimate-md"] == "owner_adjudication_file" and load_pins()["est-estimate-md"].source_url is None
+    assert {name for name, kind in OWNER_FILES.items() if kind == "estimation_artifact"} == {
+        "est-v3", "est-labels-a", "est-labels-b", "est-b2-labels-a", "est-b2-labels-b"}
     for alias in ("linked/entity-judgements", "linked/organizations", "linked/entity-lifecycle-events"):
         assert OWNER_EVIDENCE in DECIDING_INPUTS[alias], alias
 

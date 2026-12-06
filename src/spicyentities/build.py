@@ -37,6 +37,7 @@ from spicyentities.agencies import (
     seed_agencies,
 )
 from spicyentities.bundles import OWNER_FILES, load_pins
+from spicyentities.precision import precision_gate
 from spicyentities.guards import DISCRIMINATED_SOURCES, SYSTEM_SOURCES, anchor_recovery_systems
 from spicyentities.ledger import load_ledger
 from spicyentities.paths import CATALOG_PROJECT_PATH, DATAMAP_ROOT, FIXTURES_DIR, REPO_ROOT
@@ -108,11 +109,11 @@ DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/entity-labels": ("gb-committee-labels", "gb-court-fjc-labels"),
     # F5: the owner memo decides the owner judgements, the UAB Medicine split and Delta Career Institute's
     # corrected organization row, and its deactivation event.
-    "linked/entity-judgements": ("gb-committee-era", "est-a-reverify", "rl-committee-cycles"),
+    "linked/entity-judgements": ("gb-committee-era", "est-a-reverify", "rl-committee-cycles", "est-estimate-md"),
     "linked/organizations": ("est-a-reverify",),
     "linked/entity-lifecycle-events": ("est-a-reverify",),
     # E3 section 7's landing gate decides which UnitID reuse rows close.
-    "linked/review-queue": ("land3-unitid-locations", "rl-committee-cycles"),
+    "linked/review-queue": ("land3-unitid-locations", "rl-committee-cycles", "est-estimate-md"),
     "linked/entity-relationships": ("rl4-filing-edges", "rl4-receipts", "rl-receipts", "rl-publication-index",
                                     "rl5-receipts", "rl5-held", "rl5-endpoints", "rl5-summary"),
 }
@@ -925,6 +926,8 @@ def _materialize_seed(
     observed = {"sam": (sam_captured_at, sam.captured_at, "Pinned SAM public response.")}
     # I1: one read of the pin manifest for the whole build; every bundle consumer reads through this snapshot.
     pins = load_pins()
+    # ss-scgs: the people-precision release gate, recomputed from the pinned estimate and labels; refuses below 0.99.
+    precision_gate(pins)
     for name, pinned in sorted(pins.items()):
         suffix = Path(pinned.path).suffix
         media = {".parquet": "application/vnd.apache.parquet", ".jsonl": "application/jsonl", ".md": "text/markdown"}.get(
@@ -937,6 +940,9 @@ def _materialize_seed(
                           pinned.fetched_at,
                           f"Owner adjudication memo {name} ({pinned.bundle}/{pinned.path.name}), adjudicated and retained at the observed "
                           "time; not fetched (no publisher endpoint). bundles/phase2.pin.json pins its bytes."
+                          if OWNER_FILES.get(name) == "owner_adjudication_file" else
+                          f"Precision-estimate artifact {name} ({pinned.bundle}/{pinned.path.name}), produced and retained at the "
+                          "observed time; not fetched. bundles/phase2.pin.json pins its bytes; the precision gate reads it."
                           if name in OWNER_FILES else
                           f"Pinned Phase 2 bundle file {name} ({pinned.bundle}); "
                           "bundles/phase2.pin.json pins its bytes and the bundle's receipts file its captures.")

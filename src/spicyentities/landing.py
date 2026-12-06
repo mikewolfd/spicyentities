@@ -109,7 +109,16 @@ OWNER_VERDICTS: tuple[tuple[str, Node, Node, str, str, str], ...] = (
      "ROR 036554539 is UAB Medicine, the health system (type healthcare, parent University of Alabama System, no "
      "Wikidata id); ROR withdrew the School of Medicine's own record 012d2pf35 into UAB 008s83205. The Wikidata "
      "P6782 on the school item is one-directional."),
+    # ss-scgs: the owner's Heffernan ruling (owner questions round 2026-12-05, after web research).
+    ("person", ("bioguide", "H000443"), ("icpsr", "4279"), "positive", "Owner rulings item 1",
+     "James J. Heffernan: every biographical source gives 1888-11-08 to 1967-01-27, NY-5 then NY-11, matching "
+     "ICPSR 4279's seats exactly; no source supports an 1879-born congressman Heffernan. Voteview's 1879 birth year "
+     "for ICPSR 4279 is a corrupted-year data error (queued as upstream-data-error)."),
 )
+# The evidence file each verdict cites (default: EST/A-REVERIFY.md, the R14 memo) and the pin that carries it.
+OWNER_VERDICT_EVIDENCE: Mapping[tuple[str, Node, Node], tuple[str, str]] = {
+    ("person", ("bioguide", "H000443"), ("icpsr", "4279")): ("EST/ESTIMATE.md (v3) and EST/topup-b2", "est-estimate-md"),
+}
 def capture_digest(a: Assertion) -> str:
     """I3/I5: the content of one capture beyond its pair, method and locator: capture time, grade and rationale."""
     return _sha16(a.created_at.isoformat(), a.grade, a.rationale)
@@ -162,6 +171,10 @@ OWNER_SUPERSEDED: Mapping[tuple[str, Node, Node], Superseded] = {
         Superseded(Capture(_P1771, "jdg-626480b6e621f6fa", "item=Q5243247 P1771", "7f92d7b91b11d6dd")),
     ("organization", ("ror", "https://ror.org/036554539"), ("wikidata_org", "Q7895038")):
         Superseded(Capture(_P6782, "jdg-f0e63fe10847593f", "item=Q7895038 P6782", "907f8dff6b1641c7")),
+    ("person", ("bioguide", "H000443"), ("icpsr", "4279")):
+        Superseded(Capture("upstream-crosswalk@feb08e19f01fbdb257645874b700e6f5ed24ccec", "jdg-0e66f5ca4852d226",
+                           "legislators-historical.yaml:296445", "da15fe11fe2d1f53"),
+                   (Capture("voteview@2026-11-30", "jdg-925d995d3c5fcf43", "record 27721", "2c281c9ced6c4b74"),)),
 }
 # R14 attribute corrections the owner adjudicated (append-safe: the entity keeps its ID).
 OWNER_CORRECTIONS: Mapping[str, dict[str, Any]] = {
@@ -510,7 +523,7 @@ class _Lander:
                 self.landing.judgements.append({
                     "kind": kind, "left": left, "right": right, "judgement": "negative", "grade": "E4",
                     "method": OWNER_METHOD, "created_at": OWNER_AT, "audience": INTERNAL, "actor": OWNER_ACTOR,
-                    "rationale": f"{rationale} Owner adjudication; evidence EST/A-REVERIFY.md {section}.",
+                    "rationale": f"{rationale} Owner adjudication; evidence {self.evidence_of((kind, left, right))} {section}.",
                 })
 
     def settle_judgements(self, audience_of: Callable[[Node], str], *, quiet_methods: Iterable[str] = (),
@@ -574,9 +587,14 @@ class _Lander:
             self.landing.judgements.append({
                 "kind": kind, "left": left, "right": right, "judgement": "positive", "grade": "E4",
                 "method": OWNER_METHOD, "created_at": OWNER_AT, "audience": audience_of(one), "actor": OWNER_ACTOR,
-                "rationale": f"{rationale} Owner adjudication; evidence EST/A-REVERIFY.md {section}.",
+                "rationale": f"{rationale} Owner adjudication; evidence {self.evidence_of((kind, left, right))} {section}.",
             })
         self.landing.stats["judgements:owner"][verdict] += 1
+
+    @staticmethod
+    def evidence_of(key: tuple[str, Node, Node]) -> str:
+        """The evidence file an owner verdict cites (R14's memo unless OWNER_VERDICT_EVIDENCE names another)."""
+        return OWNER_VERDICT_EVIDENCE.get(key, ("EST/A-REVERIFY.md", OWNER_EVIDENCE))[0]
 
     def owner_notes(self) -> None:
         """R14 queue rows: the DIME record that mixes two Bartletts, and Wikidata merge artifacts on Daymar."""
@@ -597,6 +615,14 @@ class _Lander:
                    "the Nashville address and ZIP 37214, the 1879 inception and the Clarksville TN description are "
                    "IPEDS 220002 / Q5243248 (Tennessee) values merged into the Owensboro item (EST/A-REVERIFY.md "
                    "section 4)", OWNER_EVIDENCE)
+        # ss-scgs: the upstream data error behind the Heffernan ruling, recorded as the merge-artifact note is.
+        self.queue("upstream-data-error", "Voteview's birth year for this ICPSR contradicts every biographical "
+                   "source; never import it", "person", ("icpsr", "4279"), None, "identifier", None, OWNER_METHOD,
+                   "P2 Voteview HSall_members.csv icpsr=4279 born=1879 (record 27721)",
+                   "Voteview gives James J. Heffernan (ICPSR 4279) born 1879; congress-legislators, the Biographical "
+                   "Directory and every other source give 1888-11-08 (to 1967-01-27). A corrupted-year artifact "
+                   "(owner ruling 2026-12-05, EST/ESTIMATE.md v3 Owner rulings item 1); to be reported upstream.",
+                   "est-estimate-md", ruling="owner-upstream-data-error")
 
     # -- people (P1, P2, P3) ---------------------------------------------
     def people(self) -> None:

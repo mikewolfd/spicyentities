@@ -89,6 +89,8 @@ RULINGS: Mapping[str, Ruling] = {
     "e3-s14-succession-walk": Ruling(14, "closed", "decided: walk the succession events (owner decision D, G2-Q2)"),
     "e3-s14-dual-code-landed": Ruling(14, "closed", "both regulations.gov codes landed (regulations_gov_agency multiple)"),
     "e3-s14-lcnaf-held": Ruling(14, "held", "agency LCNAF outside the mechanical basis: individual G2 decision"),
+    # Owner notes outside the sheet (section 0): an upstream data error the owner recorded (ss-scgs, Heffernan).
+    "owner-upstream-data-error": Ruling(0, "closed", "owner-recorded upstream data error: a standing note, never imported"),
     # 15 unnormalizable mentions
     "e3-s15-no-information": Ruling(15, "closed", "placeholder name with no information: no mention, no edge"),
 }

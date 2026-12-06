@@ -202,9 +202,9 @@ def test_catalog_structure_pks_zero_isolated_nodes_and_docspec_recipe_gate(
         "end_date",
     } <= agency_cols
 
-    # Verify all 5 SQL recipes passed DocSpec's native recipe gate
+    # Verify all 6 SQL recipes passed DocSpec's native recipe gate (witness S1 adds witness-appearance-decisions)
     recipe_checks = [c for c in report["checks"] if c["group"] == "catalog.recipes"]
-    assert len(recipe_checks) == 5
+    assert len(recipe_checks) == 6
     assert all(c["status"] == "passed" and c["evidence"] == "executed" for c in recipe_checks)
 
     # Verify all 13 `when`-discriminated relationships on linked/entity-matches compiled cleanly

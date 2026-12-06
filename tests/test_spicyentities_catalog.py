@@ -925,8 +925,13 @@ def test_dated_successions_land_and_the_walk_matches_the_view(seed_release) -> N
     assert {("regulations_gov_agency", "FHFB", None), ("lcnaf", "no91008750", None)} <= held(
         org("federal-housing-finance-board"))
     assert sum(e["event_kind"] == "renamed" for e in events) == 10
-    queue = pq.read_table(tables / "linked/review-queue.parquet", columns=["category"]).column("category").to_pylist()
-    assert "agency-succession-held" not in queue
+    # The retired hold path emits nothing new; its two closed rows stay as the settlement record (rulings.SETTLED_RECORDS).
+    queue = pq.read_table(tables / "linked/review-queue.parquet",
+                          columns=["queue_id", "category", "disposition", "ruling"]).to_pylist()
+    assert sorted((row["queue_id"], row["disposition"], row["ruling"]) for row in queue
+                  if row["category"] == "agency-succession-held") == [
+        ("rq-8402da0404e8e970", "closed", "e3-s14-succession-walk"),
+        ("rq-aad85cb357a1bef3", "closed", "e3-s14-succession-walk")]
 
     # Parity with View 1.7's derived current successors, after folding renamed FR ids into their entity.
     entity_of = {row["source_identifier"]: row["org_id"] for row in identifiers

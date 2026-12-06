@@ -1042,9 +1042,10 @@ FROM (
 
 RL5_EDGES, RL5_HELD, RL5_REVIEW, RL5_RECEIPTS = "rl5-edges", "rl5-held", "rl5-review", "rl5-receipts"
 RL5_ASSERTERS = ("usaspending:recipient-profile", "usaspending:prime-transaction-parent")
-# ACQ-RL5 BUNDLE.md and rl5_summary.json, reconciled before anything lands.
-RL5_EXPECTED = {"edges": 16_035, "usaspending:recipient-profile": 8_814, "usaspending:prime-transaction-parent": 7_221,
-                "keys": 12_096, "held": 13_698, "route-gov-bodies": 4_641, "held-same-name": 9_057, "queue": 5_747}
+# ACQ-RL5 BUNDLE.md plus followup-children/BUNDLE.md (+3,490 episodes on 2,401 keys, +904 queue rows) and
+# out-followup/rl5_summary.json, reconciled before anything lands.
+RL5_EXPECTED = {"edges": 19_525, "usaspending:recipient-profile": 10_347, "usaspending:prime-transaction-parent": 9_178,
+                "keys": 14_497, "held": 16_878, "route-gov-bodies": 5_026, "held-same-name": 11_852, "queue": 6_651}
 
 
 RL5_PINS = (RL5_RECEIPTS, RL5_EDGES, RL5_HELD, RL5_REVIEW, "rl5-endpoints", "rl5-summary")

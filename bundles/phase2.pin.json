@@ -518,56 +518,56 @@
     {
       "name": "rl5-receipts",
       "bundle": "ACQ-RL5",
-      "path": "ACQ-RL5/out/RECEIPTS.json",
-      "bytes": 8761,
-      "sha256": "2ff81f16b4a15ccfce3897e736e20b43675f73c80e151948525152e3624382da",
+      "path": "ACQ-RL5/out-followup/RECEIPTS.json",
+      "bytes": 9995,
+      "sha256": "c3f000a06d0b754cb3ebe0acdb9ed264901e8248afc9085af6de2b03447f2fa7",
       "sourceUrl": "https://api.usaspending.gov/api/v2/recipient/",
-      "fetchedAt": "2026-12-05T04:17:14Z"
+      "fetchedAt": "2026-12-06T01:56:52Z"
     },
     {
       "name": "rl5-edges",
       "bundle": "ACQ-RL5",
-      "path": "ACQ-RL5/out/rl5_ultimate_parent_edges.parquet",
-      "bytes": 1189399,
-      "sha256": "2c00084f7fb749efa862ab3192ee95c46d8e501e351d30b5fca37dc8ea685cc5",
+      "path": "ACQ-RL5/out-followup/rl5_ultimate_parent_edges.parquet",
+      "bytes": 1456012,
+      "sha256": "2b86308beb14dae330daab5c14afd5477ef787c05e65fa046403cd6b4c203166",
       "sourceUrl": "https://api.usaspending.gov/api/v2/recipient/",
-      "fetchedAt": "2026-12-05T04:17:14Z"
+      "fetchedAt": "2026-12-06T01:56:52Z"
     },
     {
       "name": "rl5-held",
       "bundle": "ACQ-RL5",
-      "path": "ACQ-RL5/out/rl5_held_edges.parquet",
-      "bytes": 1278886,
-      "sha256": "c0958ed2e4673b3fb641f42372cbef18a50637d0af3b53b3800d815c0f63efd4",
+      "path": "ACQ-RL5/out-followup/rl5_held_edges.parquet",
+      "bytes": 1581837,
+      "sha256": "7b3ba4d5c12d34abbf611f63565e214d8181b06e340df7ab23740ef53a577f3f",
       "sourceUrl": "https://api.usaspending.gov/api/v2/recipient/",
-      "fetchedAt": "2026-12-05T04:17:14Z"
+      "fetchedAt": "2026-12-06T01:56:52Z"
     },
     {
       "name": "rl5-review",
       "bundle": "ACQ-RL5",
-      "path": "ACQ-RL5/out/rl5_review_queue.parquet",
-      "bytes": 649414,
-      "sha256": "8d419d675f93334e0eb63caf5ebcab21bcf33998fe6a7abc4146400add25e282",
+      "path": "ACQ-RL5/out-followup/rl5_review_queue.parquet",
+      "bytes": 758723,
+      "sha256": "a7280227f924ea1701fffdb5a7060cdcb74171ee58a3f00520753ac1a62339c9",
       "sourceUrl": "https://api.usaspending.gov/api/v2/recipient/",
-      "fetchedAt": "2026-12-05T04:17:14Z"
+      "fetchedAt": "2026-12-06T01:56:52Z"
     },
     {
       "name": "rl5-endpoints",
       "bundle": "ACQ-RL5",
-      "path": "ACQ-RL5/out/rl5_endpoint_ueis.parquet",
-      "bytes": 407441,
-      "sha256": "05c7a17238e3161fba21da3aeabec09887c6c3b4aeeab80c7046de7952628245",
+      "path": "ACQ-RL5/out-followup/rl5_endpoint_ueis.parquet",
+      "bytes": 482280,
+      "sha256": "534efa2c491b56f29c74cc50e81ba7bd8718889fb565d7348ed45518e9ac62ff",
       "sourceUrl": "https://api.usaspending.gov/api/v2/recipient/",
-      "fetchedAt": "2026-12-05T04:17:14Z"
+      "fetchedAt": "2026-12-06T01:56:52Z"
     },
     {
       "name": "rl5-summary",
       "bundle": "ACQ-RL5",
-      "path": "ACQ-RL5/out/rl5_summary.json",
-      "bytes": 4919,
-      "sha256": "b3c368089b147bf80aa1a37092ad4e601208492cc0a257044e3a42844951b2c2",
+      "path": "ACQ-RL5/out-followup/rl5_summary.json",
+      "bytes": 5265,
+      "sha256": "55f9ff0e079eadcfbcfc479f8972c29ad0d22c304df4e63a181069c82f9cd8e8",
       "sourceUrl": "https://api.usaspending.gov/api/v2/recipient/",
-      "fetchedAt": "2026-12-05T04:17:14Z"
+      "fetchedAt": "2026-12-06T01:56:52Z"
     },
     {
       "name": "land3-unitid-locations",

@@ -655,7 +655,7 @@ def test_a_re_pin_between_key_and_read_is_keyed_to_what_was_read(tmp_path: Path,
                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
     """I1: the cache key and the landing come from one manifest snapshot. A re-pin to a manifest without RL5 takes
     effect right after the first read of the manifest (fix 5 read the key there, then re-read the manifest inside
-    the landing): the value cached under the digest read is the full landing of those pins (16,035 edges, 5,747
+    the landing): the value cached under the digest read is the full landing of those pins (19,525 edges, 6,651
     review rows), never a None computed from the flipped file; the flipped pins get their own key and value."""
     from spicyentities import bundles
     from spicyentities.relationships import landed_ultimate_parents
@@ -677,14 +677,14 @@ def test_a_re_pin_between_key_and_read_is_keyed_to_what_was_read(tmp_path: Path,
     monkeypatch.setattr(bundles, "PIN_PATH", RePinnedAfterRead(bundles.PIN_PATH))
     parents = landed_ultimate_parents()
     assert len(reads) == 1 and landed_ultimate_parents.slot.key[1] == reads[0]  # keyed by the one read
-    assert parents is not None and (parents.counts["edges"], parents.counts["queue"]) == (16035, 5747)
+    assert parents is not None and (parents.counts["edges"], parents.counts["queue"]) == (19525, 6651)
     assert landed_ultimate_parents() is None  # the flipped pins: their own key and value
     assert landed_ultimate_parents.slot.key[1] == sha256(flipped.read_bytes()).hexdigest()
 
 
 def test_rl4_and_rl5_refuse_without_the_base_edge_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """H4: with the base rl-edges pin absent and the RL4/RL5 pins present, the landings both the edge bulk and the
-    review queue read refuse (never a queue-only catalog: RL5's 5,747 review rows without its 16,035 edges)."""
+    review queue read refuse (never a queue-only catalog: RL5's 6,651 review rows without its 19,525 edges)."""
     from spicyentities import bundles
     from spicyentities._seed_data import _with_insider_edges
     from spicyentities.relationships import (EDGE_BUNDLE, landed_insiders, landed_relationships,

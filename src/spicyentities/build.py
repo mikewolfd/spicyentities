@@ -120,8 +120,13 @@ CATALOG_VERSION = "0.1.0"
 # one internal person per ratified component of spicy-regs' accepted identity_review pairs (1,364, anchored on the
 # lowest LDA lobbyist ID, holding 3,288 witness_keys and 1,408 lobbyist IDs), the 3,370 positives by
 # owner:rule-ratification@2026-12-05, and their queue rows closed under owner-witness-ratified-minted; the 553
-# quarantined pairs stay held (guard:witness-positive-is-ratified).
-SEED_VERSION = "seed-v26"
+# quarantined pairs stay held (guard:witness-positive-is-ratified); seed-v27 lands RL5's follow-up children (ACQ-RL5
+# followup-children, ss-wjng): recipient profiles for 3,905 of the 3,909 children RL5 excluded as unprofiled, built
+# into ACQ-RL5/out-followup by the same builder as a second, non-seed profile source: +3,490 ultimate_parent episodes
+# on 2,401 new keys (1,533 profile, 1,957 transaction), +3,180 held, +904 source-conflict queue rows ruled by their
+# section 3 class (752 e3-s3-profile-current, 152 e3-s3-same-name-reconciler); no entity minted. ss-zu29 rides it:
+# relationship-evidence anchors the seed locator grammar.
+SEED_VERSION = "seed-v27"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/entity-labels": ("gb-committee-labels", "gb-court-fjc-labels"),

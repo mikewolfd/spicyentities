@@ -121,13 +121,15 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
     "est-labels-b": ("LBL-B", "LBL-B/labels.jsonl", None, "2026-12-05T12:00:00Z"),
     "est-b2-labels-a": ("EST", "EST/topup-b2/arm-A-labels.jsonl", None, "2026-12-05T18:35:00Z"),
     "est-b2-labels-b": ("EST", "EST/topup-b2/arm-B-labels.jsonl", None, "2026-12-05T18:18:00Z"),
-    # RL5: USAspending ultimate parents (ACQ-RL5 landing bundle; its RECEIPTS.json pins every input and output).
-    "rl5-receipts": ("ACQ-RL5", "ACQ-RL5/out/RECEIPTS.json", _USASPENDING_URL, "2026-12-05T04:17:14Z"),
-    "rl5-edges": ("ACQ-RL5", "ACQ-RL5/out/rl5_ultimate_parent_edges.parquet", _USASPENDING_URL, "2026-12-05T04:17:14Z"),
-    "rl5-held": ("ACQ-RL5", "ACQ-RL5/out/rl5_held_edges.parquet", _USASPENDING_URL, "2026-12-05T04:17:14Z"),
-    "rl5-review": ("ACQ-RL5", "ACQ-RL5/out/rl5_review_queue.parquet", _USASPENDING_URL, "2026-12-05T04:17:14Z"),
-    "rl5-endpoints": ("ACQ-RL5", "ACQ-RL5/out/rl5_endpoint_ueis.parquet", _USASPENDING_URL, "2026-12-05T04:17:14Z"),
-    "rl5-summary": ("ACQ-RL5", "ACQ-RL5/out/rl5_summary.json", _USASPENDING_URL, "2026-12-05T04:17:14Z"),
+    # RL5: USAspending ultimate parents (ACQ-RL5 landing bundle; its RECEIPTS.json pins every input and output),
+    # rebuilt with the follow-up children's profiles (followup-children, fetched to 2026-12-06T01:56:52Z) as a
+    # second profile source into out-followup/; the first build's out/ stays as the earlier releases pinned it.
+    "rl5-receipts": ("ACQ-RL5", "ACQ-RL5/out-followup/RECEIPTS.json", _USASPENDING_URL, "2026-12-06T01:56:52Z"),
+    "rl5-edges": ("ACQ-RL5", "ACQ-RL5/out-followup/rl5_ultimate_parent_edges.parquet", _USASPENDING_URL, "2026-12-06T01:56:52Z"),
+    "rl5-held": ("ACQ-RL5", "ACQ-RL5/out-followup/rl5_held_edges.parquet", _USASPENDING_URL, "2026-12-06T01:56:52Z"),
+    "rl5-review": ("ACQ-RL5", "ACQ-RL5/out-followup/rl5_review_queue.parquet", _USASPENDING_URL, "2026-12-06T01:56:52Z"),
+    "rl5-endpoints": ("ACQ-RL5", "ACQ-RL5/out-followup/rl5_endpoint_ueis.parquet", _USASPENDING_URL, "2026-12-06T01:56:52Z"),
+    "rl5-summary": ("ACQ-RL5", "ACQ-RL5/out-followup/rl5_summary.json", _USASPENDING_URL, "2026-12-06T01:56:52Z"),
     # E3 section 7's landing gate: city and state of each UnitID reuse candidate in every IPEDS HD year, read from
     # the P5 raw HD zips (each verified against P5/receipts.jsonl) by LAND-3/s7/unitid_locations.py.
     "land3-unitid-locations": ("LAND-3", "LAND-3/s7/unitid_locations.parquet", _P5_URL, "2026-12-04T19:30:12Z"),

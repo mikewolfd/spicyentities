@@ -127,7 +127,9 @@ CATALOG_VERSION = "0.1.0"
 # section 3 class (752 e3-s3-profile-current, 152 e3-s3-same-name-reconciler); no entity minted. ss-zu29 rides it:
 # relationship-evidence anchors the seed locator grammar; seed-v28 is the post-review fix batch: the eight closed
 # dual-code queue rows return under their View 1.6 ids and the eight View 1.7 re-keyed copies are withdrawn (ss-7jtp;
-# rulings.SETTLED_RECORDS, WITHDRAWN_QUEUE_ROWS, guard:settled-queue-rows-preserved over the accepted release's queue).
+# rulings.SETTLED_RECORDS, WITHDRAWN_QUEUE_ROWS, guard:settled-queue-rows-preserved over the accepted release's queue);
+# a ratified witness component over 60 nodes mints with a held witness-component-oversize flag row, refusing only over
+# 150 (owner ruling 6, ss-37fx; none today, the largest is 54).
 SEED_VERSION = "seed-v28"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {

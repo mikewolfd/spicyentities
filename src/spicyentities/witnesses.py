@@ -65,9 +65,14 @@ RATIFIED_AT = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)  # the owner's ratificati
 # REF-035 E4: a human (the owner) adjudicated the rule on an audited sample; the owner-adjudication tier.
 RATIFIED_GRADE = "E4"
 MINTED_RULING = "owner-witness-ratified-minted"
-# Owner sanity cap (ruling 3): the plan measured the largest component at 54 nodes; a bigger one means the inputs
-# changed under the landing, so it refuses rather than mint it.
-MAX_COMPONENT_NODES = 60
+# Owner sanity cap (ruling 3; raised by ruling 6, 2026-12-06, ss-37fx): the plan measured the largest component at 54
+# nodes. Ordinary new hearings may grow one past 60, so a component over OVERSIZE_FLAG_NODES lands and writes one held
+# review-queue flag row (OVERSIZE_CATEGORY) naming its anchor and node count; one over MAX_COMPONENT_NODES means the
+# inputs changed under the landing, so it refuses rather than mint it.
+MAX_COMPONENT_NODES = 150
+OVERSIZE_FLAG_NODES = 60
+OVERSIZE_CATEGORY = "witness-component-oversize"
+OVERSIZE_RULING = "owner-witness-component-oversize-held"
 INTERNAL = "internal_evidence_only"
 SOURCE_ARTIFACT_DIGEST = "sha256:f6ca49bb1163fb6f50a16a710e3f31ea8a7611dc5b9d95ab57f50809aa0a1cee"
 FAMILY = "person-identity-decisions"
@@ -317,8 +322,9 @@ def components(pairs: Iterable[tuple[str, str]]) -> list[tuple[list[str], list[s
 
 
 def mint(accepted: Sequence[Mapping[str, Any]], status: Mapping[str, tuple[str, str | None]], source_sha256: str,
-         ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Owner ruling 3: one person per ratified component, its positives and its identifiers' L1 claims.
+         ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Owner ruling 3: one person per ratified component, its positives, its identifiers' L1 claims, and (ruling 6)
+    one held flag row per component over OVERSIZE_FLAG_NODES.
 
     Refuses a component over MAX_COMPONENT_NODES, a redirected key whose live key sits in another component (that
     would merge through CT's redirect, not a ratified pair), a blank stated name, and a positive whose two sides
@@ -338,6 +344,18 @@ def mint(accepted: Sequence[Mapping[str, Any]], status: Mapping[str, tuple[str, 
     if big := [(len(keys) + len(ids), ids[0]) for keys, ids in comps if len(keys) + len(ids) > MAX_COMPONENT_NODES]:
         raise ValueError(f"Ratified witness components over {MAX_COMPONENT_NODES} nodes (nodes, lowest lobbyist ID): "
                          f"{sorted(big, reverse=True)[:5]}; the inputs changed, refusing to mint")
+    flags = [{
+        "queue_id": f"rq-{_sha16(OVERSIZE_CATEGORY, 'person', LOBBYIST, ids[0], None, None, METHOD, None)}",
+        "category": OVERSIZE_CATEGORY,
+        "reason": f"ratified witness component over {OVERSIZE_FLAG_NODES} nodes (owner ruling 6, 2026-12-06): minted, "
+                  "held for an owner read of its size",
+        "entity_kind": "person", "left_source_system": LOBBYIST, "left_source_identifier": ids[0],
+        "right_source_system": None, "right_source_identifier": None, "proposed": "positive", "evidence_grade": None,
+        "method_version": METHOD, "locator": None,
+        "detail": json.dumps({"anchor": f"{LOBBYIST}:{ids[0]}", "nodes": len(keys) + len(ids),
+                              "witness_keys": len(keys), "lobbyist_ids": len(ids)}, sort_keys=True),
+        "source_sha256": source_sha256,
+    } for keys, ids in comps if len(keys) + len(ids) > OVERSIZE_FLAG_NODES]
     names: dict[int, Counter[str]] = {i: Counter() for i in range(len(comps))}
     for row in accepted:
         names[owner[(SYSTEM, row["witness_key"])]][(row["stated_name"] or "").strip()] += 1
@@ -376,7 +394,7 @@ def mint(accepted: Sequence[Mapping[str, Any]], status: Mapping[str, tuple[str, 
                 "holder_system": None, "holder_identifier": None, "claim_source": METHOD, "upstream_status": None,
                 "valid_from": None, "valid_through": None, "locator": locator, "source_sha256": source_sha256,
             })
-    return specs, judgements, claims
+    return specs, judgements, claims, flags
 
 
 def landed_witnesses(pins: Pins | None = None) -> WitnessLanding:
@@ -438,8 +456,10 @@ def landed_witnesses(pins: Pins | None = None) -> WitnessLanding:
         out.decided[queued["queue_id"]] = "owner-witness-quarantine-held"
     if len(out.decided) != len(out.queue):
         raise ValueError("Two witness queue rows share an id")
-    out.specs, out.judgements, out.claims = mint([r for r in rows if r["decision"] == "accepted"], status,
-                                                 decisions.sha256)
+    out.specs, out.judgements, out.claims, flags = mint([r for r in rows if r["decision"] == "accepted"], status,
+                                                        decisions.sha256)
+    out.queue += flags
+    out.decided.update(dict.fromkeys((flag["queue_id"] for flag in flags), OVERSIZE_RULING))
     if len(out.judgements) != sum(1 for q in out.decided.values() if q == MINTED_RULING):
         raise ValueError("Every closed ratified queue row needs its landed positive")
 

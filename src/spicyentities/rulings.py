@@ -101,6 +101,8 @@ RULINGS: Mapping[str, Ruling] = {
     # so the generations that shipped it remain explicable.
     "owner-witness-ratified-minted": Ruling(0, "closed", "ratified spicy-regs decision (person-identity-review/1, owner 2026-12-05): landed as a positive by owner:rule-ratification@2026-12-05 on the person minted for its ratified component (mint on demand, owner 2026-12-06)"),
     "owner-witness-ratified-awaits-entities": Ruling(0, "held", "ratified spicy-regs decision (person-identity-review/1, owner 2026-12-05): lands as a positive by owner:rule-ratification@2026-12-05 once both sides sit on one entity; witness minting deferred"),
+    # Owner ruling 6 (2026-12-06, ss-37fx): a ratified component over 60 nodes is minted and flagged for a read.
+    "owner-witness-component-oversize-held": Ruling(0, "held", "ratified witness component over 60 nodes: minted (the refusal cap is 150), held for an owner read of its size (owner ruling 6, 2026-12-06)"),
     "owner-witness-quarantine-held": Ruling(0, "held", "pair the rule quarantined (gap over 5 years, undated, initial-only first name): never decided, held for an individual read (owner 2026-12-05)"),
     # 15 unnormalizable mentions
     "e3-s15-no-information": Ruling(15, "closed", "placeholder name with no information: no mention, no edge"),

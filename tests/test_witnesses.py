@@ -182,6 +182,7 @@ def test_mint_on_demand_lands_one_person_per_ratified_component(landing) -> None
         assert (j["actor"], j["method"], j["grade"], j["audience"]) == (
             "owner:rule-ratification@2026-12-05", "spicy-regs-person-identity-review@1", "E4", "internal_evidence_only")
     assert max(len(spec["identifiers"]) for spec in landing.specs) <= MAX_COMPONENT_NODES
+    assert not [q for q in landing.queue if q["category"] == "witness-component-oversize"]  # largest is 54 nodes
     # The 553 quarantined pairs never become judgements.
     quarantined = {(q["left_source_identifier"], q["right_source_identifier"])
                    for q in landing.queue if q["category"] == QUARANTINE_CATEGORY}
@@ -199,18 +200,38 @@ def test_components_join_only_through_ratified_pairs() -> None:
 
 
 def test_mint_refuses_an_oversized_component_and_a_redirect_across_components() -> None:
-    star = [_event(f"{n:016x}", "1") for n in range(MAX_COMPONENT_NODES)]  # 60 keys + 1 lobbyist = 61 nodes
+    # Owner ruling 6 (2026-12-06): 150 keys + 1 lobbyist = 151 nodes still refuses.
+    star = [_event(f"{n:016x}", "1") for n in range(MAX_COMPONENT_NODES)]
     status = {e["witness_key"]: ("live", e["witness_key"]) for e in star}
-    with pytest.raises(ValueError, match="over 60 nodes"):
+    with pytest.raises(ValueError, match="over 150 nodes"):
         mint(star, status, "0" * 64)
     two = [_event("a" * 16, "1"), _event("b" * 16, "2")]
     with pytest.raises(ValueError, match="would join two ratified components"):
         mint(two, {"a" * 16: ("redirected", "b" * 16), "b" * 16: ("live", "b" * 16)}, "0" * 64)
     # A redirect to a key no ratified pair names stays on its own person; the most printed name wins.
-    specs, judgements, claims = mint([_event("a" * 16, "1", "Jo Doe"), _event("c" * 16, "1", "Jo Doe"),
+    specs, judgements, claims, flags = mint([_event("a" * 16, "1", "Jo Doe"), _event("c" * 16, "1", "Jo Doe"),
                                       _event("d" * 16, "1", "J. Doe")],
                                      {"a" * 16: ("redirected", "e" * 16), "c" * 16: ("live", "c" * 16),
                                       "d" * 16: ("live", "d" * 16)}, "0" * 64)
     assert [(s["anchor"], s["row"]["canonical_name"], sorted(i[1] for i in s["identifiers"])) for s in specs] == [
         ((LOBBYIST, "1"), "Jo Doe", ["1", "a" * 16, "c" * 16, "d" * 16, "e" * 16])]
-    assert (len(judgements), len(claims)) == (3, 6)
+    assert (len(judgements), len(claims), flags) == (3, 6, [])
+
+
+def test_a_component_over_60_nodes_mints_and_writes_one_held_flag_row() -> None:
+    """Owner ruling 6 (2026-12-06, ss-37fx): 60 keys + 1 lobbyist = 61 nodes no longer refuses; it lands as one person
+    and one held witness-component-oversize row naming its anchor and node count. 60 nodes writes none."""
+    from spicyentities.rulings import rule_queue
+    from spicyentities.witnesses import OVERSIZE_CATEGORY, OVERSIZE_FLAG_NODES
+
+    for keys, expected in ((OVERSIZE_FLAG_NODES - 1, 0), (OVERSIZE_FLAG_NODES, 1), (MAX_COMPONENT_NODES - 1, 1)):
+        star = [_event(f"{n:016x}", "7") for n in range(keys)]
+        specs, judgements, _, flags = mint(star, {e["witness_key"]: ("live", e["witness_key"]) for e in star}, "0" * 64)
+        assert (len(specs), len(judgements), len(flags)) == (1, keys, expected)
+    flag, = flags
+    assert (flag["category"], flag["left_source_system"], flag["left_source_identifier"], flag["right_source_system"]) == (
+        OVERSIZE_CATEGORY, LOBBYIST, "7", None)
+    assert json.loads(flag["detail"]) == {"anchor": "lda_lobbyist:7", "nodes": 150, "witness_keys": 149,
+                                          "lobbyist_ids": 1}
+    ruled, = rule_queue(flags, {flag["queue_id"]: "owner-witness-component-oversize-held"})
+    assert (ruled["disposition"], ruled["ruling"]) == ("held", "owner-witness-component-oversize-held")

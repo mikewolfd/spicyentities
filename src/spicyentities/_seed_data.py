@@ -400,7 +400,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             role="source_record",
             origin="rule",
             granularity="One federal department, independent agency, or sub-tier unit on the Federal Register agency roster.",
-            description="All Federal Register agencies of RefSpec's Agency Registry View 1.6 with identifiers, bridged roster identifiers and parent links.",
+            description="All Federal Register agencies of RefSpec's Agency Registry View 1.7 with identifiers, bridged roster identifiers and parent links.",
             properties=[
                 _col("agency_id", "string", "Canonical Federal Register agency slug.", pk_pos=1, pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$"),
                 _col("fr_numeric_id", "integer", "Federal Register API numeric agency identifier.", required=True),
@@ -411,11 +411,11 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("sam_fhorg_id", "string", "SAM.gov Federal Hierarchy fhorgid, when the registry view bridges exactly one Federal Hierarchy record to the agency.", pattern=r"^[1-9]\d{5,9}$"),
                 _col("fpds_agency_code", "string", "FPDS / SAM 4-character awarding agency/office code, when the agency's bridged Federal Hierarchy record carries exactly one. A typed single-family column: the native code its definition's grammar requires; source/agency-fiscal-codes keeps the namespaced URN.", pattern=r"^[0-9A-Z]{2,6}$"),
                 _col("agency_code", "string", "Regulations.gov agency code the registry view records as reviewed for this agency, when it records one.", defn="regulations-gov-agency-code"),
-                _col("successor_agency_id", "string", "agency_id of the agency's rename successor (a one-to-one REF-072 event with no partial functions), dated by that event; merges, splits and transfers are lifecycle events.", pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$"),
-                _col("ecfr_slug", "string", "eCFR agency slug, when the registry view bridges exactly one eCFR agency to the agency (View 1.6 bridges 18)."),
-                _col("status", "string", "Operational status (ACTIVE or INACTIVE), when known. INACTIVE marks an agency that ended in a dated REF-072 rename, merge, split or transfer the seed applies."),
+                _col("successor_agency_id", "string", "agency_id of the agency's rename successor (a one-to-one REF-072 event with no partial functions that the owner did not rule an absorption), dated by that event; merges, splits and transfers are lifecycle events.", pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$"),
+                _col("ecfr_slug", "string", "eCFR agency slug, when the registry view bridges exactly one eCFR agency to the agency (Views 1.6 and 1.7 bridge 18)."),
+                _col("status", "string", "Operational status (ACTIVE or INACTIVE), when known. INACTIVE marks an agency that ended in a dated REF-072 rename, merge, split or transfer the seed applies, or in a RefSpec agency-history termination fact; an open succession (agencies.OPEN_SUCCESSIONS) leaves it null."),
                 _col("start_date", "date", "Statutory establishment or reorganization start date. Filled only from a REF-072 rename (successor_id) succession that results in this agency; receiving another agency's functions in a merge, split or transfer does not start an agency."),
-                _col("end_date", "date", "Termination or succession end date when inactive. seed-v4 fills it only from a REF-072 succession event."),
+                _col("end_date", "date", "Termination or succession end date when inactive: the date of the REF-072 succession event or of the RefSpec agency-history termination fact that ended the agency."),
                 sha_col,
             ],
         ),
@@ -605,7 +605,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             "agency-fiscal-codes",
             role="source_record",
             origin="third_party",
-            granularity="One USAspending fiscal code RefSpec's Agency Registry View 1.6 attaches to a Federal Hierarchy record.",
+            granularity="One USAspending fiscal code RefSpec's Agency Registry View 1.7 attaches to a Federal Hierarchy record.",
             description="The view's agencyRegistryFiscalCodes member (REF-083): FPDS agency codes (identifiers) and CGAC/FREC codes (attributes, never merge keys), every value a namespaced URN from REF-083's closed list. agency_id names the Federal Register agency when the view bridges the holder to one; only those FPDS codes are entity identifiers (fpds_agency).",
             properties=[
                 _col("holder", "string", "Federal Hierarchy record IRI the code is attached to (urn:ref:federal-hierarchy-org:<id>).", pk_pos=1),
@@ -961,6 +961,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("resolution_status", "string", f"How entity_id answers: {', '.join(sorted(set(RESOLUTION_STATUSES.values())))}.", required=True),
                 _col("current_entity_id", "string", "Entity that answers for entity_id; null for split and withdrawn IDs."),
                 _col("successor_entity_ids", "string", "Space-separated successors named by split lifecycle events, in order; null otherwise."),
+                _col("current_successor_entity_ids", "string", "Who entity_id is today: the space-separated current entities, in order, reached by walking its succession lifecycle events dated on or before as_of (merged, split, and deactivated with a related entity) until entities with no such event; null when entity_id has none. current_entity_id keeps its meaning (an open succession's original still answers as itself while its publisher issues it)."),
                 _col("audience", "string", "Publication tier of the answering entity (of entity_id itself when none answers).", required=True),
                 _col("as_of", "date", "Release effective date.", required=True),
             ],
@@ -1647,7 +1648,8 @@ def _agency_root(fr_id: int, by_fr: Mapping[int, Mapping[str, Any]]) -> Mapping[
 def _agency_spec(row: Mapping[str, Any], by_fr: Mapping[int, Mapping[str, Any]],
                  predecessors: Mapping[int, Sequence[Mapping[str, Any]]]) -> dict[str, Any]:
     """One entity for an agency and every predecessor it was renamed from (REF-072 renames); a merge,
-    split or transfer the agency ended in sets its status, events and redirect (agencies.seed_agencies)."""
+    split, transfer or termination the agency ended in sets its status, events and redirect, and an open succession
+    adds its dated merged events alone (agencies.seed_agencies)."""
     chain, todo = [], [row]
     while todo:
         member = todo.pop()
@@ -1676,14 +1678,21 @@ def _agency_spec(row: Mapping[str, Any], by_fr: Mapping[int, Mapping[str, Any]],
             spec["events"].append(("renamed", ended, None, member["succession_event_id"]))
     if row["short_name"]:
         spec["labels"].append(("short", row["short_name"], None, None))
+    if (opened := row["open_succession"]) is not None:
+        # Owner D: the merger is dated and walked (answers/entity-resolution.current_successor_entity_ids) while the
+        # Federal Register still issues the original, so status, identifiers and redirects stay as they are.
+        spec["events"] += [("merged", date.fromisoformat(opened["date"]),
+                            ("federal_agencies", _agency_root(result, by_fr)["slug"]), opened["evidence"])
+                           for result in opened["results"]]
     fate = row["fate"]
     if fate is not None:
         when = date.fromisoformat(fate["date"])
         targets = [("federal_agencies", _agency_root(result, by_fr)["slug"]) for result in fate["results"]]
-        if fate["kind"] == "transfer":
-            # Named functions passed to another agency and this one ended: inactive, its records still answer.
+        if fate["kind"] in ("transfer", "terminated"):
+            # Named functions passed to another agency (or none, for a termination) and this one ended: inactive,
+            # its records still answer.
             spec["row"]["status"] = "inactive"
-            spec["events"].append(("deactivated", when, targets[0], fate["evidence"]))
+            spec["events"].append(("deactivated", when, targets[0] if targets else None, fate["evidence"]))
         else:
             spec["row"]["status"] = fate["kind"]  # merged or split
             spec["events"] += [(fate["kind"], when, target, fate["evidence"]) for target in targets]

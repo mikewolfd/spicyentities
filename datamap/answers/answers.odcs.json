@@ -467,6 +467,12 @@
           "description": "Space-separated successors named by split lifecycle events, in order; null otherwise."
         },
         {
+          "name": "current_successor_entity_ids",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Who entity_id is today: the space-separated current entities, in order, reached by walking its succession lifecycle events dated on or before as_of (merged, split, and deactivated with a related entity) until entities with no such event; null when entity_id has none. current_entity_id keeps its meaning (an open succession's original still answers as itself while its publisher issues it)."
+        },
+        {
           "name": "audience",
           "logicalType": "string",
           "physicalType": "VARCHAR",
@@ -830,6 +836,20 @@
           "description": "Split, withdrawn, merged, duplicate and rekinded entities each carry a lifecycle event of that kind.",
           "type": "sql",
           "query": "WITH spine AS (\n  SELECT 'person' AS entity_kind, person_id AS entity_id, status, canonical_name FROM people\n  UNION ALL\n  SELECT 'organization' AS entity_kind, org_id AS entity_id, status, canonical_name FROM organizations\n)\nSELECT COUNT(*) AS violations FROM spine AS s\nLEFT JOIN (SELECT DISTINCT entity_id, event_kind FROM entity_lifecycle_events) AS e\n  ON e.entity_id = s.entity_id AND e.event_kind = s.status\nWHERE s.status IN ('split', 'withdrawn', 'merged', 'duplicate', 'rekinded') AND e.entity_id IS NULL",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:open-succession-listed",
+          "description": "A merged lifecycle event on an entity whose status is current comes from an event in agencies.OPEN_SUCCESSIONS; any other merge redirects and retires its original.",
+          "type": "sql",
+          "query": "WITH spine AS (\n  SELECT 'person' AS entity_kind, person_id AS entity_id, status, canonical_name FROM people\n  UNION ALL\n  SELECT 'organization' AS entity_kind, org_id AS entity_id, status, canonical_name FROM organizations\n)\nSELECT COUNT(*) AS violations FROM entity_lifecycle_events AS e\nJOIN spine AS s ON s.entity_kind = e.entity_kind AND s.entity_id = e.entity_id\nWHERE e.event_kind = 'merged' AND s.status IN ('active', 'inactive') AND NOT (e.evidence LIKE '%#event:fr575+fr576')",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:succession-walk-terminates",
+          "description": "current_successor_entity_ids is set exactly for the entities with a succession step (merged, split, or deactivated with a related entity) dated on or before as_of, and lists only active or inactive entities with no step onward: a walk the recipe's bound cuts short, or a cycle, refuses.",
+          "type": "sql",
+          "query": "WITH spine AS (\n  SELECT 'person' AS entity_kind, person_id AS entity_id, status, canonical_name FROM people\n  UNION ALL\n  SELECT 'organization' AS entity_kind, org_id AS entity_id, status, canonical_name FROM organizations\n),\nstep AS (\n  SELECT DISTINCT entity_id, related_entity_id FROM entity_lifecycle_events\n  WHERE event_kind IN ('merged', 'split', 'deactivated') AND related_entity_id IS NOT NULL\n    AND effective_on <= (SELECT MAX(as_of) FROM ${object})\n),\nonward AS (SELECT DISTINCT entity_id FROM step),\nended AS (\n  SELECT DISTINCT step.related_entity_id AS entity_id FROM step\n  JOIN spine AS s ON s.entity_id = step.related_entity_id\n  LEFT JOIN onward AS o ON o.entity_id = step.related_entity_id\n  WHERE o.entity_id IS NULL AND s.status IN ('active', 'inactive')\n),\nanswered AS (\n  SELECT entity_id, current_successor_entity_ids AS ids FROM ${object} WHERE current_successor_entity_ids IS NOT NULL\n)\nSELECT\n  (SELECT COUNT(*) FROM onward AS o LEFT JOIN answered AS a ON a.entity_id = o.entity_id WHERE a.entity_id IS NULL)\n  + (SELECT COUNT(*) FROM answered AS a LEFT JOIN onward AS o ON o.entity_id = a.entity_id WHERE o.entity_id IS NULL)\n  + (SELECT COUNT(*) FROM (\n       SELECT a.entity_id, a.ids, COUNT(e.entity_id) AS n FROM answered AS a\n       LEFT JOIN ended AS e ON strpos(' ' || a.ids || ' ', ' ' || e.entity_id || ' ') > 0\n       GROUP BY a.entity_id, a.ids\n     ) AS listed WHERE listed.n <> length(listed.ids) - length(replace(listed.ids, ' ', '')) + 1)\n  AS violations",
           "mustBe": 0
         },
         {

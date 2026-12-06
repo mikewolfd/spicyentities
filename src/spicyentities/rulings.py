@@ -86,7 +86,6 @@ RULINGS: Mapping[str, Ruling] = {
     "e3-s13-standing-guard": Ruling(13, "closed", "owner-decided merge artifact: a standing guard, off the open count"),
     "e3-s13-held": Ruling(13, "held", "crosswalk conflict: individual read"),
     # 14 agencies
-    "e3-s14-succession-walk": Ruling(14, "closed", "decided: walk the succession events (owner decision D, G2-Q2)"),
     "e3-s14-dual-code-landed": Ruling(14, "closed", "both regulations.gov codes landed (regulations_gov_agency multiple)"),
     "e3-s14-lcnaf-held": Ruling(14, "held", "agency LCNAF outside the mechanical basis: individual G2 decision"),
     # Owner notes outside the sheet (section 0): an upstream data error the owner recorded (ss-scgs, Heffernan).
@@ -150,7 +149,6 @@ CATEGORY_RULINGS: Mapping[str, str] = {
     "wikidata-merge-artifact": "e3-s13-standing-guard",
     **{c: "e3-s13-held" for c in ("identifier-conflict", "gleif-shared-value", "wikidata-double-unitid",
                                   "judgement-unapplied", "ror-wikidata-conflict", "wikidata-withdrawn")},
-    "agency-succession-held": "e3-s14-succession-walk",
     "agency-lcnaf-judged": "e3-s14-lcnaf-held",
     "mention-unnormalizable": "e3-s15-no-information",
     "sec-role-no-period": "e3-s5-no-period-held",

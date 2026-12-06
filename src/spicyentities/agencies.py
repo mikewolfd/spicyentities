@@ -1,24 +1,28 @@
-"""Federal agencies from RefSpec's Agency Registry View 1.6 (REF-083), vendored by digest pin.
+"""Federal agencies from RefSpec's Agency Registry View 1.7 (REF-084), vendored by digest pin.
 
-The vendored copy holds the view manifest and the five members the seed reads:
+The vendored copy holds the view manifest and the six members the catalog reads:
 the organizations (all 473 Federal Register agencies, with their reviewed
 regulations.gov codes), the REF-072 succession events, the owner-decided
 bridges to other agency rosters (Federal Hierarchy, eCFR, OPM EHRI,
 regulations.gov), the USAspending fiscal codes attached to Federal Hierarchy
-records, and the agency LCNAF links. `fixtures/agency-registry-view-1.6.pin.json`
-records each file's sha256, byte length and row count; loading refuses any
-bytes that differ from the pin or from the manifest's own member record. The
-manifest's sha256 equals RefSpec's `VIEW_MANIFEST_SHA256`, so the copy is the
-REF-083 view, rebuilt from RefSpec's pinned rosters rather than copied from
-another consumer.
+records, the agency LCNAF links, and the view's derived current successors
+(read only by the parity test of answers/entity-resolution's walk).
+`fixtures/agency-registry-view-1.7.pin.json` records each file's sha256, byte
+length and row count; loading refuses any bytes that differ from the pin or from
+the manifest's own member record. The manifest's sha256 equals RefSpec's
+`VIEW_MANIFEST_SHA256`, so the copy is the REF-084 view, rebuilt from RefSpec's
+pinned rosters rather than copied from another consumer.
 
 Successions follow the view's events, never its derived current-successor walk:
 a one-to-one event with no partial functions is a rename (one entity, the
-predecessor's records end-dated on it); an event with several originals is a
-merge (each original redirects to the result); one with several results is a
-split; a one-to-one transfer of named functions retires the original as
-inactive. HELD_EVENTS are not applied: their originals stay open and the event
-goes to the review queue.
+predecessor's records end-dated on it), unless the owner ruled it an absorption
+(ABSORBED_EVENTS); an event with several originals is a merge (each original
+redirects to the result); one with several results is a split; a one-to-one
+transfer of named functions retires the original as inactive. OPEN_SUCCESSIONS
+are applied without retiring their originals: dated merged events only, the
+originals stay active with open identifiers. RefSpec's dated agency-history
+termination facts (`fixtures/agency-history-2026-12-05.json`, pinned the same
+way) retire an agency with no successor as inactive.
 """
 
 from __future__ import annotations
@@ -36,14 +40,18 @@ from spicyentities.paths import FIXTURES_DIR
 if TYPE_CHECKING:
     from spicyentities.bundles import Pins
 
-AGENCY_VIEW_DIR = FIXTURES_DIR / "agency-registry-view-1.6"
-AGENCY_VIEW_PIN_PATH = FIXTURES_DIR / "agency-registry-view-1.6.pin.json"
+AGENCY_VIEW_DIR = FIXTURES_DIR / "agency-registry-view-1.7"
+AGENCY_VIEW_PIN_PATH = FIXTURES_DIR / "agency-registry-view-1.7.pin.json"
+AGENCY_HISTORY_PATH = FIXTURES_DIR / "agency-history-2026-12-05.json"
+AGENCY_HISTORY_PIN_PATH = FIXTURES_DIR / "agency-history-2026-12-05.pin.json"
 ORGANIZATIONS_MEMBER = "tables/agency-registry-organizations.parquet"
 EVENTS_MEMBER = "tables/agency-registry-events.parquet"
 BRIDGES_MEMBER = "tables/agency-registry-bridges.parquet"
 FISCAL_CODES_MEMBER = "tables/agency-registry-fiscal-codes.parquet"
 LCNAF_MEMBER = "tables/agency-registry-lcnaf-links.parquet"
-MEMBERS = (ORGANIZATIONS_MEMBER, EVENTS_MEMBER, BRIDGES_MEMBER, FISCAL_CODES_MEMBER, LCNAF_MEMBER)
+CURRENT_SUCCESSORS_MEMBER = "tables/agency-registry-current-successors.parquet"
+MEMBERS = (ORGANIZATIONS_MEMBER, EVENTS_MEMBER, BRIDGES_MEMBER, FISCAL_CODES_MEMBER, LCNAF_MEMBER,
+           CURRENT_SUCCESSORS_MEMBER)
 FR_AGENCY_IRI_PREFIX = "urn:ref:federal-register-agency:"
 # Bridge object namespaces -> the identifier system the value lands under.
 BRIDGE_SYSTEMS = {
@@ -53,14 +61,32 @@ BRIDGE_SYSTEMS = {
     "urn:ref:regulations-gov-agency:": "regulations_gov_agency",
 }
 FPDS_URN_PREFIX = "urn:ref:fpds-agency-code:"
-# REF-083's closed fiscal namespace list as View 1.6 carries it.
+# REF-083's closed fiscal namespace list as Views 1.6 and 1.7 carry it.
 FISCAL_NAMESPACES = ("cgac", "frec", "fpds-agency-code")
-# Events the view seals but the owner has not ruled how to apply. SO 3451 merges BOEM (575) and BSEE (576)
-# into MMA (627) on 2026-07-10, but leaves both open through its transition; the rule for the
-# 575/576 -> 627 successor walk is pending (G2, REF-083), so neither is end-dated or redirected.
-HELD_EVENTS: dict[str, str] = {
-    "event:fr575+fr576": "SO 3451 leaves BOEM and BSEE open through its transition; the owner's rule for the "
-                         "575/576 -> 627 successor walk is pending (G2), so the merger is not applied",
+# Merges applied without retiring their originals (owner decision D, 2026-12-05: walk the events). SO 3451 merges
+# BOEM (575) and BSEE (576) into MMA (627) on 2026-07-10, but the Federal Register still issues both: each keeps
+# active status and open identifiers and takes a dated merged event, so answers/entity-resolution's
+# current_successor_entity_ids answers MMA for them. When the roster retires 575 or 576, a later view end-dates them
+# and the event retires them normally. guard:open-succession-listed refuses any other merged event on a current entity.
+OPEN_SUCCESSIONS: dict[str, str] = {
+    "event:fr575+fr576": "SO 3451 sec. 5 transition: the Federal Register still issues 575/576 (owner D, 2026-12-05)",
+}
+# One-to-one events the sealed view carries with no functions_taken, which the owner ruled absorptions into a body
+# that already existed, not renames (G2-Q1, OWNER-BATCH 2026-12-05): NBS -> USGS (61 FR 57890), ACTION -> CNCS
+# (Proclamation 6662), FHFB -> FHFA (FHFA existed from 2008-07-30, FR Doc 2018-16972). Each original keeps its own
+# entity and ends inactive, as a transfer; RefSpec's sealed decisions are not reopened.
+ABSORBED_EVENTS = frozenset({"event:fr306", "event:fr557", "event:fr175"})
+# The view release whose rows the agency judgements were first recorded under. Judgements are history
+# (guard:judgement-history-preserved): a later view re-cites none of them. View 1.7 adds events only; its bridges and
+# LCNAF members are byte-identical to 1.6's and its organizations keep every (fr_id, slug), which JUDGED_ROWS pins, so
+# a view that changes any judged row refuses until its judgements are dated to it.
+JUDGEMENT_METHOD = "agency-registry-view@1.6"
+JUDGEMENT_VIEW_ID = "urn:ref:agency-registry-view:f0e62157e6380f2f46e1635a62c4f90bc87a7ca43a2de3b8eedae68f64ffb09b"
+JUDGED_ROWS = {
+    BRIDGES_MEMBER: "1ec2b4027496a2789b3c54d179e702ce61ecd8d300f2ac205788f4d987c6aefe",
+    LCNAF_MEMBER: "8d918179b3284a60ae20f0695bb5afc599478d0500b6aa732830b732edef8b00",
+    # sha256 of the sorted "fr_id|slug" lines of the organizations member.
+    ORGANIZATIONS_MEMBER: "713e133d4eb86a7aa03c55f100165118e8ca88cdd193d6b6e223a2242db66910",
 }
 
 
@@ -128,6 +154,24 @@ def load_agency_view(view_dir: Path = AGENCY_VIEW_DIR, pin_path: Path = AGENCY_V
                       members=members)
 
 
+def load_agency_history(path: Path = AGENCY_HISTORY_PATH, pin_path: Path = AGENCY_HISTORY_PIN_PATH
+                        ) -> tuple[dict[str, Any], ...]:
+    """RefSpec's dated agency-history facts (REF-084), refusing bytes that differ from the pin.
+
+    Read from the vendored copy, never through the installed package: an editable install is not a pinned original."""
+    pin = json.loads(pin_path.read_bytes())
+    return tuple(json.loads(_verified(path, pin))["facts"])
+
+
+def history_bytes(path: Path = AGENCY_HISTORY_PATH, pin_path: Path = AGENCY_HISTORY_PIN_PATH) -> bytes:
+    return _verified(path, json.loads(pin_path.read_bytes()))
+
+
+def _slugs_digest(view: AgencyView) -> str:
+    return sha256("".join(f"{row['fr_id']}|{row['slug']}\n" for row in sorted(view.rows, key=lambda r: r["fr_id"]))
+                  .encode("utf-8")).hexdigest()
+
+
 def _fr_id(iri: str) -> int:
     if not iri.startswith(FR_AGENCY_IRI_PREFIX):
         raise ValueError(f"Not a Federal Register agency IRI: {iri!r}")
@@ -147,14 +191,18 @@ def _classify(view: AgencyView) -> dict[str, dict[str, Any]]:
         dates = {row["effective_date"] for row in rows}
         if len(dates) != 1:
             raise ValueError(f"Succession {event_id} carries several effective dates {sorted(dates)}")
-        if event_id in HELD_EVENTS:
-            kind = "held"
-        elif len(originals) > 1:
+        if event_id in ABSORBED_EVENTS and (len(originals), len(results)) != (1, 1):
+            raise ValueError(f"Absorbed succession {event_id} is not one-to-one")
+        if len(originals) > 1:
             kind = "merged" if len(results) == 1 else "unsupported"
         elif len(results) > 1:
             kind = "split"
         else:
-            kind = "transfer" if partial else "rename"
+            kind = "transfer" if partial or event_id in ABSORBED_EVENTS else "rename"
+        if event_id in OPEN_SUCCESSIONS:
+            if kind != "merged":
+                raise ValueError(f"Open succession {event_id} is a {kind}, not a merge")
+            kind = "succeeded-open"
         if kind == "unsupported":
             raise ValueError(f"Succession {event_id} has several originals and several results")
         events[event_id] = {"event_id": event_id, "kind": kind, "originals": originals, "results": results,
@@ -193,12 +241,16 @@ def fh_bridged_agencies(view: AgencyView) -> dict[str, int]:
             if row["object"].startswith("urn:ref:federal-hierarchy-org:")}
 
 
-def seed_agencies(view: AgencyView, fr_ids: tuple[int, ...] | None = None) -> list[dict[str, Any]]:
+def seed_agencies(view: AgencyView, fr_ids: tuple[int, ...] | None = None,
+                  history: tuple[dict[str, Any], ...] | None = None) -> list[dict[str, Any]]:
     """Return the agencies (all of the view's by default) with parent, codes and dated successions resolved.
 
     `successor_id` is set only for a rename (the successor's entity carries the
-    predecessor); `fate` names a merge, split or transfer the agency ended in.
-    Selections must be closed under parents and successions.
+    predecessor); `fate` names a merge, split, transfer or termination the agency
+    ended in; `open_succession` an OPEN_SUCCESSIONS merge it takes part in while
+    staying current. `history` defaults to the pinned agency-history facts; only
+    `termination` facts apply, each to an agency no succession event names as an
+    original. Selections must be closed under parents and successions.
     """
     by_id = {row["fr_id"]: row for row in view.rows}
     selected_ids = tuple(sorted(by_id)) if fr_ids is None else tuple(sorted(fr_ids))
@@ -207,17 +259,28 @@ def seed_agencies(view: AgencyView, fr_ids: tuple[int, ...] | None = None) -> li
         raise ValueError(f"Agency registry view lacks Federal Register agencies {missing}")
     chosen = set(selected_ids)
     ended: dict[int, dict[str, Any]] = {}
-    held: dict[int, dict[str, Any]] = {}
+    open_: dict[int, dict[str, Any]] = {}
     for event in _classify(view).values():
         for original in event["originals"]:
             if original not in chosen:
                 continue
-            if original in ended:
+            if original in ended or original in open_:
                 raise ValueError(f"Agency {original} ends in two successions")
-            (held if event["kind"] == "held" else ended)[original] = event
+            (open_ if event["kind"] == "succeeded-open" else ended)[original] = event
             outside = sorted(set(event["results"]) - chosen)
-            if outside and event["kind"] != "held":
+            if outside:
                 raise ValueError(f"Agency {original} names successor {outside[0]} outside the seed selection")
+    for fact in load_agency_history() if history is None else history:
+        # Owner C1/C2 (G2-Q3): a termination with no successor retires the agency as inactive, dated by its record.
+        if fact["kind"] != "termination" or fact["agency"] not in chosen:
+            continue
+        if fact["recipient"] is not None:
+            raise ValueError(f"Termination of agency {fact['agency']} names a recipient")
+        if fact["agency"] in ended or fact["agency"] in open_:
+            raise ValueError(f"Agency {fact['agency']} has a termination fact and a succession event")
+        ended[fact["agency"]] = {"event_id": None, "kind": "terminated", "originals": [fact["agency"]], "results": [],
+                                 "date": fact["effective"],
+                                 "evidence": f"{fact['source']['url']}#{fact['source']['sha256']}"}
     extras = _extras(view)
     selected: list[dict[str, Any]] = []
     for fr_id in selected_ids:
@@ -246,13 +309,13 @@ def seed_agencies(view: AgencyView, fr_ids: tuple[int, ...] | None = None) -> li
             "succession_event_id": event["evidence"] if rename else None,
             "succession_date": event["date"] if rename else None,
             "fate": None if event is None or rename else event,
-            "held_event": held.get(fr_id),
+            "open_succession": open_.get(fr_id),
             "extras": {system: sorted(values) for system, values in extras.get(fr_id, {}).items()},
         })
     return selected
 
 
-VIEW_METHOD = "agency-registry-view@1.6"
+VIEW_METHOD = "agency-registry-view@1.7"
 GOV_ACTOR = "reconciler:ss-fype"
 LCNAF_BATCH_BUNDLE = "gb-agency-lcnaf-batch1"
 
@@ -278,12 +341,12 @@ def _queue_row(category: str, reason: str, left: tuple[str, str], right: tuple[s
 
 def agency_records(view: AgencyView, agencies: list[dict[str, Any]], pins: Pins | None = None
                    ) -> dict[str, list[dict[str, Any]]]:
-    """The view's agency claims, judgements, held items and fiscal-code attribute rows.
+    """The view's agency claims, judgements, queue rows and fiscal-code attribute rows.
 
     Claims: every bridged, FPDS and LCNAF identifier on the FR record it attaches to (its L1 record).
     Judgements: each owner-decided bridge (E4) and mechanical LCNAF link (E3) as a positive between the
-    agency slug and the value, both landed on the agency's entity. Queue: held successions, agencies the
-    roster gives two regulations.gov codes, and LCNAF batch-1 rows that wait for individual decisions.
+    agency slug and the value, both landed on the agency's entity, cited as recorded (JUDGEMENT_METHOD). Queue:
+    agencies the roster gives two regulations.gov codes, and LCNAF batch-1 rows that wait for individual decisions.
     """
     from datetime import UTC, datetime
 
@@ -294,6 +357,11 @@ def agency_records(view: AgencyView, agencies: list[dict[str, Any]], pins: Pins 
     members = {"federal_hierarchy_org": BRIDGES_MEMBER, "ecfr_agency": BRIDGES_MEMBER,
                "opm_subelement": BRIDGES_MEMBER, "regulations_gov_agency": BRIDGES_MEMBER,
                "fpds_agency": FISCAL_CODES_MEMBER, "lcnaf": LCNAF_MEMBER}
+    judged = {**{member: view.sha(member) for member in (BRIDGES_MEMBER, LCNAF_MEMBER)},
+              ORGANIZATIONS_MEMBER: _slugs_digest(view)}
+    if changed := sorted(member for member, digest in JUDGED_ROWS.items() if judged[member] != digest):
+        raise ValueError(f"Agency registry view changes judged rows ({', '.join(changed)}); date their judgements "
+                         f"to the new view before landing it")
     claims, judgements, queue, fiscal = [], [], [], []
     ruled: dict[str, str] = {}  # E3: queue_id -> the ruling applied
     seen: dict[tuple[str, str], int] = {}
@@ -312,10 +380,10 @@ def agency_records(view: AgencyView, agencies: list[dict[str, Any]], pins: Pins 
         judgements.append({
             "kind": "organization", "left": ("federal_agencies", row["slug"]),
             "right": ("federal_register_agency", str(row["id"])), "judgement": "positive", "grade": "E1",
-            "method": VIEW_METHOD, "created_at": datetime(2026, 12, 5, tzinfo=UTC), "actor": GOV_ACTOR,
+            "method": JUDGEMENT_METHOD, "created_at": datetime(2026, 12, 5, tzinfo=UTC), "actor": GOV_ACTOR,
             "audience": "publishable",
             "rationale": f"The Federal Register agency roster record {FR_AGENCY_IRI_PREFIX}{row['id']} states the "
-                         f"slug {row['slug']} ({view.view_id}).",
+                         f"slug {row['slug']} ({JUDGEMENT_VIEW_ID}).",
         })
         for system, values in row["extras"].items():
             for value, locator, basis in values:
@@ -341,9 +409,9 @@ def agency_records(view: AgencyView, agencies: list[dict[str, Any]], pins: Pins 
             continue
         judgements.append({
             "kind": "organization", "left": ("federal_agencies", slug[fr]), "right": (system, value),
-            "judgement": "positive", "grade": row["evidence_tier"], "method": VIEW_METHOD,
+            "judgement": "positive", "grade": row["evidence_tier"], "method": JUDGEMENT_METHOD,
             "created_at": decided(row["decision"]), "actor": GOV_ACTOR, "audience": "publishable",
-            "rationale": f"{row['reasoning']} ({row['basis']}; {view.view_id}#{row['candidate_id']})",
+            "rationale": f"{row['reasoning']} ({row['basis']}; {JUDGEMENT_VIEW_ID}#{row['candidate_id']})",
         })
     for row in view.members[LCNAF_MEMBER][1]:
         fr = _fr_id(row["fr_resource"])
@@ -351,21 +419,13 @@ def agency_records(view: AgencyView, agencies: list[dict[str, Any]], pins: Pins 
             continue
         judgements.append({
             "kind": "organization", "left": ("federal_agencies", slug[fr]), "right": ("lcnaf", row["lcnaf_id"]),
-            "judgement": "positive", "grade": row["evidence_tier"], "method": VIEW_METHOD,
+            "judgement": "positive", "grade": row["evidence_tier"], "method": JUDGEMENT_METHOD,
             "created_at": decided(row["decision"]), "actor": GOV_ACTOR, "audience": "publishable",
             "rationale": f"LCNAF {row['lcnaf_id']} names {row['fr_publisher_name']} (Wikidata {row['wikidata_item']}; "
                          f"{row['basis']}, {row['parent_agreement']}); mechanical basis approved as a category "
-                         f"({view.view_id}#{row['link_id']}).",
+                         f"({JUDGEMENT_VIEW_ID}#{row['link_id']}).",
         })
-    events_sha = view.sha(EVENTS_MEMBER)
     for row in agencies:
-        event = row["held_event"]
-        if event is not None:
-            for result in event["results"]:
-                queue.append(_queue_row(
-                    "agency-succession-held", HELD_EVENTS[event["event_id"]], ("federal_agencies", row["slug"]),
-                    ("federal_agencies", slug[result]) if result in slug else ("federal_agencies", str(result)),
-                    "merged", "E4", VIEW_METHOD, event["evidence"], f"effective {event['date']}", events_sha))
         if len(row["regulations_gov_codes"]) > 1:
             for code in row["regulations_gov_codes"]:
                 # E3 section 14: regulations_gov_agency is multiple (guards.MULTIPLICITY_OVERRIDES); both codes land.

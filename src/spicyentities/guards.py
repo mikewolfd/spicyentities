@@ -23,6 +23,8 @@ from typing import Any
 
 from refspec.spicyentities.definitions import definition_path
 
+from spicyentities.agencies import OPEN_SUCCESSIONS
+
 ENTITY_KINDS = ("person", "organization")
 # "rekinded" (E3 section 8, owner contract change 2026-12-05): an entity minted under the wrong kind (an organization
 # minted as a person) is retired and redirects, in one hop, to the entity of the other kind that replaces it.
@@ -59,7 +61,7 @@ SYSTEM_DEFINITIONS: Mapping[str, str | None] = {
     "lda_client": "lda-client-id",
     "regulations_gov_agency": "regulations-gov-agency-code",
     "federal_agencies": None,
-    # The Federal Register API's numeric agency id (View 1.6 keys agencies by it). Agency entities stay
+    # The Federal Register API's numeric agency id (the Agency Registry View keys agencies by it). Agency entities stay
     # anchored on the slug their IDs were issued for; the numeric id is a value on the same entity (R1).
     "federal_register_agency": None,
     # Phase 2 people (ADJUDICATION sheet A; RefSpec 10b0cf84).
@@ -743,6 +745,50 @@ SELECT COUNT(*) AS violations FROM spine AS s
 LEFT JOIN (SELECT DISTINCT entity_id, event_kind FROM entity_lifecycle_events) AS e
   ON e.entity_id = s.entity_id AND e.event_kind = s.status
 WHERE s.status IN ('split', 'withdrawn', 'merged', 'duplicate', 'rekinded') AND e.entity_id IS NULL
+""",
+    ))
+    # Owner D: an open succession dates a merge without retiring its original; any other merge retires it.
+    listed = " OR ".join(f"e.evidence LIKE '%#{event_id}'" for event_id in sorted(OPEN_SUCCESSIONS))
+    rules.append(_rule(
+        "guard:open-succession-listed",
+        "A merged lifecycle event on an entity whose status is current comes from an event in "
+        "agencies.OPEN_SUCCESSIONS; any other merge redirects and retires its original.",
+        "WITH " + _SPINE.strip() + f"""
+SELECT COUNT(*) AS violations FROM entity_lifecycle_events AS e
+JOIN spine AS s ON s.entity_kind = e.entity_kind AND s.entity_id = e.entity_id
+WHERE e.event_kind = 'merged' AND s.status IN ({_in(CURRENT_STATUSES)}) AND NOT ({listed})
+""",
+    ))
+    rules.append(_rule(
+        "guard:succession-walk-terminates",
+        "current_successor_entity_ids is set exactly for the entities with a succession step (merged, split, or "
+        "deactivated with a related entity) dated on or before as_of, and lists only active or inactive entities with "
+        "no step onward: a walk the recipe's bound cuts short, or a cycle, refuses.",
+        "WITH " + _SPINE.strip() + f""",
+step AS (
+  SELECT DISTINCT entity_id, related_entity_id FROM entity_lifecycle_events
+  WHERE event_kind IN ('merged', 'split', 'deactivated') AND related_entity_id IS NOT NULL
+    AND effective_on <= {_AS_OF}
+),
+onward AS (SELECT DISTINCT entity_id FROM step),
+ended AS (
+  SELECT DISTINCT step.related_entity_id AS entity_id FROM step
+  JOIN spine AS s ON s.entity_id = step.related_entity_id
+  LEFT JOIN onward AS o ON o.entity_id = step.related_entity_id
+  WHERE o.entity_id IS NULL AND s.status IN ({_in(CURRENT_STATUSES)})
+),
+answered AS (
+  SELECT entity_id, current_successor_entity_ids AS ids FROM ${{object}} WHERE current_successor_entity_ids IS NOT NULL
+)
+SELECT
+  (SELECT COUNT(*) FROM onward AS o LEFT JOIN answered AS a ON a.entity_id = o.entity_id WHERE a.entity_id IS NULL)
+  + (SELECT COUNT(*) FROM answered AS a LEFT JOIN onward AS o ON o.entity_id = a.entity_id WHERE o.entity_id IS NULL)
+  + (SELECT COUNT(*) FROM (
+       SELECT a.entity_id, a.ids, COUNT(e.entity_id) AS n FROM answered AS a
+       LEFT JOIN ended AS e ON strpos(' ' || a.ids || ' ', ' ' || e.entity_id || ' ') > 0
+       GROUP BY a.entity_id, a.ids
+     ) AS listed WHERE listed.n <> length(listed.ids) - length(replace(listed.ids, ' ', '')) + 1)
+  AS violations
 """,
     ))
     rules.append(_rule(

@@ -1,0 +1,8 @@
+{
+  "file": "RefSpec src/refspec/resources/agency_history/2026-12-05.json",
+  "decision": "RefSpec docs/decisions.md#ref-084",
+  "builtWith": "copied from RefSpec feat/agency-events-batch4 6335d632 (GB7 batch 4)",
+  "path": "agency-history-2026-12-05.json",
+  "sha256": "sha256:543b552a66862b0c22877495640fd9fe6538b54f698a10826c2132749267c902",
+  "byteLength": 2531
+}

@@ -214,7 +214,7 @@
       "logicalType": "object",
       "physicalType": "table",
       "dataGranularityDescription": "One federal department, independent agency, or sub-tier unit on the Federal Register agency roster.",
-      "description": "All Federal Register agencies of RefSpec's Agency Registry View 1.6 with identifiers, bridged roster identifiers and parent links.",
+      "description": "All Federal Register agencies of RefSpec's Agency Registry View 1.7 with identifiers, bridged roster identifiers and parent links.",
       "properties": [
         {
           "name": "agency_id",
@@ -300,7 +300,7 @@
           "name": "successor_agency_id",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "agency_id of the agency's rename successor (a one-to-one REF-072 event with no partial functions), dated by that event; merges, splits and transfers are lifecycle events.",
+          "description": "agency_id of the agency's rename successor (a one-to-one REF-072 event with no partial functions that the owner did not rule an absorption), dated by that event; merges, splits and transfers are lifecycle events.",
           "logicalTypeOptions": {
             "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
           }
@@ -309,13 +309,13 @@
           "name": "ecfr_slug",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "eCFR agency slug, when the registry view bridges exactly one eCFR agency to the agency (View 1.6 bridges 18)."
+          "description": "eCFR agency slug, when the registry view bridges exactly one eCFR agency to the agency (Views 1.6 and 1.7 bridge 18)."
         },
         {
           "name": "status",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Operational status (ACTIVE or INACTIVE), when known. INACTIVE marks an agency that ended in a dated REF-072 rename, merge, split or transfer the seed applies."
+          "description": "Operational status (ACTIVE or INACTIVE), when known. INACTIVE marks an agency that ended in a dated REF-072 rename, merge, split or transfer the seed applies, or in a RefSpec agency-history termination fact; an open succession (agencies.OPEN_SUCCESSIONS) leaves it null."
         },
         {
           "name": "start_date",
@@ -327,7 +327,7 @@
           "name": "end_date",
           "logicalType": "date",
           "physicalType": "DATE",
-          "description": "Termination or succession end date when inactive. seed-v4 fills it only from a REF-072 succession event."
+          "description": "Termination or succession end date when inactive: the date of the REF-072 succession event or of the RefSpec agency-history termination fact that ended the agency."
         },
         {
           "name": "source_sha256",
@@ -1183,7 +1183,7 @@
       "name": "agency_fiscal_codes",
       "logicalType": "object",
       "physicalType": "table",
-      "dataGranularityDescription": "One USAspending fiscal code RefSpec's Agency Registry View 1.6 attaches to a Federal Hierarchy record.",
+      "dataGranularityDescription": "One USAspending fiscal code RefSpec's Agency Registry View 1.7 attaches to a Federal Hierarchy record.",
       "description": "The view's agencyRegistryFiscalCodes member (REF-083): FPDS agency codes (identifiers) and CGAC/FREC codes (attributes, never merge keys), every value a namespaced URN from REF-083's closed list. agency_id names the Federal Register agency when the view bridges the holder to one; only those FPDS codes are entity identifiers (fpds_agency).",
       "properties": [
         {

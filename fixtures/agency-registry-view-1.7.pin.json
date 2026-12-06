@@ -1,0 +1,50 @@
+{
+  "view": "RefSpec Agency Registry View 1.7",
+  "decision": "RefSpec docs/decisions.md#ref-084",
+  "viewId": "urn:ref:agency-registry-view:730c69af3c6424a2c1d7ffcdc62fc06e944a12c0f450529eccc2f47356466f93",
+  "schemaVersion": "1.7",
+  "builtWith": "RefSpec tools/build_agency_registry_view.py at feat/agency-events-batch4 6335d632 (GB7 batch 4); reproduces VIEW_MANIFEST_SHA256 and passes --verify",
+  "manifest": {
+    "path": "view-manifest.json",
+    "sha256": "sha256:e7e58a2263847dc11a09f7c787d10792058fa9a2a273f53b9c96563a4d427ade",
+    "byteLength": 6486
+  },
+  "members": [
+    {
+      "path": "tables/agency-registry-bridges.parquet",
+      "sha256": "sha256:1ec2b4027496a2789b3c54d179e702ce61ecd8d300f2ac205788f4d987c6aefe",
+      "byteLength": 14790,
+      "rowCount": 44
+    },
+    {
+      "path": "tables/agency-registry-events.parquet",
+      "sha256": "sha256:ce43e262b91536ec810069636c692dd9737fa7f9a863e27c9bcae7b18a650c2d",
+      "byteLength": 29603,
+      "rowCount": 39
+    },
+    {
+      "path": "tables/agency-registry-organizations.parquet",
+      "sha256": "sha256:ec03d4b2e99a9147bf55878064e0e24735a2dcf4eb18b2477fe6044d226bdfa8",
+      "byteLength": 22071,
+      "rowCount": 473
+    },
+    {
+      "path": "tables/agency-registry-lcnaf-links.parquet",
+      "sha256": "sha256:8d918179b3284a60ae20f0695bb5afc599478d0500b6aa732830b732edef8b00",
+      "byteLength": 9385,
+      "rowCount": 79
+    },
+    {
+      "path": "tables/agency-registry-fiscal-codes.parquet",
+      "sha256": "sha256:f6c90cece2a14c2239940fa1203de79c2a839622358c2f8546e0ec74120f0238",
+      "byteLength": 27092,
+      "rowCount": 2161
+    },
+    {
+      "path": "tables/agency-registry-current-successors.parquet",
+      "sha256": "sha256:a0748fc8a4c85e9b3516136f5289cc3925cedf67a0e128dc864f000cc240e1f6",
+      "byteLength": 1243,
+      "rowCount": 38
+    }
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "reviewedOn": "2026-12-05",
+  "facts": [
+    {
+      "agency": 400,
+      "kind": "termination",
+      "effective": "2004-10-01",
+      "scope": "Panama Canal Act of 1979 sec. 1302(e)(1) (22 U.S.C. 3712), as added by Pub. L. 108-309 sec. 121: the Commission 'shall terminate on October 1, 2004'; the Revolving Fund passes to GSA to pay its liabilities, not as a successor (sec. 1302(e)(2)).",
+      "recipient": null,
+      "source": {
+        "url": "https://www.govinfo.gov/content/pkg/STATUTE-118/pdf/STATUTE-118-Pg1137.pdf",
+        "sha256": "sha256:b2b09293ccb08fcb9b38f45c571d5f6dff5813334c6de504d06157cf973c69a2"
+      },
+      "reviewedClaim": "sha256:f8ec68034d5691e25527bfacf29ac8b18a559c95db2a65b2dd778d695135f915"
+    },
+    {
+      "agency": 496,
+      "kind": "termination",
+      "effective": "1996-10-11",
+      "scope": "Pub. L. 104-288 sec. 9 repeals the USTTA provisions of the International Travel Act of 1961 (approved October 11, 1996); the Act has no effective-date section, so the repeal takes effect on enactment. The Register's record 496 describes ITA's Office of Travel & Tourism Industries, a roster oddity left to the alias round.",
+      "recipient": null,
+      "source": {
+        "url": "https://www.govinfo.gov/content/pkg/STATUTE-110/pdf/STATUTE-110-Pg3402.pdf",
+        "sha256": "sha256:70faa138411a2bde2097b494507e4acca04c229ae194340fe4d00ceffd55fc59"
+      },
+      "reviewedClaim": "sha256:1c79b8e602bc01e0f628ac7bb8ccf395ddb59c3e44e917761aa0a8582fd188b0"
+    },
+    {
+      "agency": 484,
+      "kind": "termination",
+      "effective": "2007-08-09",
+      "scope": "Pub. L. 110-69 sec. 3002(a)(1) strikes 15 U.S.C. 3704(a)-(e), which established the Technology Administration (approved August 9, 2007; the Act's one effective-date clause, sec. 8008(c), does not reach sec. 3002). NIST was its component and now reports to the Secretary (sec. 3002(c)(2)(B)); sec. 3002(b) keeps NIST and NTIS.",
+      "recipient": null,
+      "source": {
+        "url": "https://www.govinfo.gov/content/pkg/STATUTE-121/pdf/STATUTE-121-Pg572.pdf",
+        "sha256": "sha256:69b0505309098646e0ec24a008002f9bc4f42256efb62a787b14617d10c077e7"
+      },
+      "reviewedClaim": "sha256:d6cfaba71224146b0bbcc42578a45f8a6552a6132c884746568d0cb7a56cf397",
+      "contextSource": {
+        "url": "https://www.govinfo.gov/content/pkg/USCODE-2006-title15/html/USCODE-2006-title15-chap63-sec3704.htm",
+        "sha256": "sha256:b859c34acaca634de6a19907e40bffa8ab9afe8508952c3ef3f6f538e3bc38f5"
+      }
+    }
+  ]
+}

@@ -33,6 +33,8 @@ from spicyentities.agencies import (
     BRIDGES_MEMBER,
     FISCAL_CODES_MEMBER,
     LCNAF_MEMBER,
+    history_bytes,
+    load_agency_history,
     load_agency_view,
     seed_agencies,
 )
@@ -106,8 +108,14 @@ CATALOG_VERSION = "0.1.0"
 # (plans/witness-s1.md, ss-39zl): spicy-regs' identity_review import as source + queue rows (3,370 decisions replayed
 # verbatim, source/identity-review-events; the pinned CT release's appearances and meetings they name; the
 # ct_witness_appearance system; the owner-ratified pairs and the 553 quarantined pairs held in the queue until
-# witness entities exist; answers/witness-appearance-decisions and its four guards).
-SEED_VERSION = "seed-v24"
+# witness entities exist; answers/witness-appearance-decisions and its four guards); seed-v25 is GB7 (G2 owner round,
+# OWNER-BATCH C, D, G2-Q1..Q3): RefSpec Agency Registry View 1.7 (REF-084) re-vendored by digest pin, so OTS splits to
+# OCC/FDIC/FRS/CFPB and NCLIS and TDPOB end as transfers to IMLS and Treasury; RefSpec's pinned agency-history
+# termination facts retire the Panama Canal Commission, USTTA and TA as inactive; BOEM/BSEE keep open identifiers and
+# active status with dated merged events to MMA (owner D, no longer queued); NBS, ACTION and FHFB are absorptions, not
+# renames (3 new IDs; 8 identifiers move off USGS, CNCS and FHFA); answers/entity-resolution gains
+# current_successor_entity_ids, the dated succession walk (additive column) and its two guards.
+SEED_VERSION = "seed-v25"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/entity-labels": ("gb-committee-labels", "gb-court-fjc-labels"),
@@ -128,7 +136,7 @@ DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/entity-relationships": ("rl4-filing-edges", "rl4-receipts", "rl-receipts", "rl-publication-index",
                                     "rl5-receipts", "rl5-held", "rl5-endpoints", "rl5-summary"),
 }
-# The View 1.6 members retained as originals beside the organizations and events.
+# The view members retained as originals beside the organizations and events.
 AGENCY_VIEW_SOURCES = {"federal_agency_bridges": BRIDGES_MEMBER, "federal_agency_fiscal_codes": FISCAL_CODES_MEMBER,
                        "federal_agency_lcnaf_links": LCNAF_MEMBER}
 # Prefix for release IDs that also identify exact version membership.
@@ -926,6 +934,8 @@ def _materialize_seed(
         **{system: (agency_view.members[member][0], "retained_refspec_agency_registry_view", None,
                     ("application/vnd.apache.parquet", ".parquet"))
            for system, member in AGENCY_VIEW_SOURCES.items()},
+        # RefSpec's dated agency-history facts (REF-084), whose terminations retire agencies with no successor.
+        "federal_agency_history": (history_bytes(), "retained_refspec_agency_history", None, json_input),
         "sam": (sam_raw, "retained_sam_public_pin", sam_pin.url, json_input),
         **{
             system: ((json.dumps({"records": rows}, sort_keys=True, default=date.isoformat) + "\n").encode("utf-8"),
@@ -1261,10 +1271,13 @@ def _materialize_seed(
     # Succession dates on agency records and agency succession events come from the retained events table;
     # the agency columns filled from bridges and fiscal codes come from those members.
     alias_sources["source/federal-agencies"] |= {source_by_system[system] for system in (
-        "federal_agency_events", "federal_agency_bridges", "federal_agency_fiscal_codes")}
+        "federal_agency_events", "federal_agency_bridges", "federal_agency_fiscal_codes", "federal_agency_history")}
     if any(str(row["evidence"]).startswith(agency_view.view_id)
            for row in rows_by_alias["linked/entity-lifecycle-events"]):
         alias_sources["linked/entity-lifecycle-events"].add(source_by_system["federal_agency_events"])
+    terminations = {f"{fact['source']['url']}#{fact['source']['sha256']}" for fact in load_agency_history()}
+    if any(row["evidence"] in terminations for row in rows_by_alias["linked/entity-lifecycle-events"]):
+        alias_sources["linked/entity-lifecycle-events"].add(source_by_system["federal_agency_history"])
     for row in rows_by_alias["linked/entity-matches"]:
         alias_sources["linked/entity-matches"].add(source_by_system[row["source_system"]])
     # Inputs that decide a row without carrying an identifier (R8): committee tenure names and FJC court names

@@ -7,6 +7,7 @@ separators) and spicy-regs identity_review.PERSON_DIGEST_FIELDS. Every mutation 
 from __future__ import annotations
 
 import copy
+from collections import Counter
 import hashlib
 import io
 import json
@@ -167,20 +168,38 @@ def test_classification_follows_one_hop_only() -> None:
 
 def test_mint_on_demand_lands_one_person_per_ratified_component(landing) -> None:
     """Owner ruling 3: 1,364 components (plans/witness-s1.md measured), every key and lobbyist ID on exactly one
-    internal person, one owner-ratified positive per accepted event with both sides on that person."""
+    person, one owner-ratified positive per accepted event with both sides on that person. Owner ruling 4: each
+    positive is its E4 row retracted at the re-grade plus an E5 successor; the publication rule publishes a person and
+    its E5 positives unless a quarantined pair names one of its values (163 people, 718 positives stay internal)."""
+    from datetime import UTC, datetime
+
     assert len(landing.specs) == 1364
     held = [(spec["anchor"], i[0], i[1]) for spec in landing.specs for i in spec["identifiers"]]
     assert len({(s, v) for _, s, v in held}) == len(held)  # one owner per value
     assert {s: sum(1 for _, x, _ in held if x == s) for s in (SYSTEM, LOBBYIST)} == {SYSTEM: 3288, LOBBYIST: 1408}
-    assert {spec["row"]["audience"] for spec in landing.specs} == {"internal_evidence_only"}
+    audience = {spec["anchor"]: spec["row"]["audience"] for spec in landing.specs}
+    assert Counter(audience.values()) == {"publishable": 1201, "internal_evidence_only": 163}
     assert all(spec["anchor"][0] == LOBBYIST and spec["anchor"] == (LOBBYIST, min(
         (i[1] for i in spec["identifiers"] if i[0] == LOBBYIST), key=int)) for spec in landing.specs)
     owner = {(s, v): anchor for anchor, s, v in held}
-    assert len(landing.judgements) == 3370
-    for j in landing.judgements:
-        assert owner[j["left"]] == owner[j["right"]]
-        assert (j["actor"], j["method"], j["grade"], j["audience"]) == (
-            "owner:rule-ratification@2026-12-05", "spicy-regs-person-identity-review@1", "E4", "internal_evidence_only")
+    quarantined = {(q["left_source_system"], q["left_source_identifier"]) for q in landing.queue
+                   if q["category"] == QUARANTINE_CATEGORY} | {
+        (q["right_source_system"], q["right_source_identifier"]) for q in landing.queue
+        if q["category"] == QUARANTINE_CATEGORY}
+    touched = {owner[node] for node in quarantined if node in owner}
+    assert {a for a, tier in audience.items() if tier == "internal_evidence_only"} == touched
+    assert len(landing.judgements) == 6740
+    regrade = datetime(2026, 12, 6, 12, tzinfo=UTC)
+    old, new = landing.judgements[0::2], landing.judgements[1::2]
+    for e4, e5 in zip(old, new, strict=True):
+        assert owner[e4["left"]] == owner[e4["right"]] and (e4["left"], e4["right"]) == (e5["left"], e5["right"])
+        assert (e4["actor"], e4["method"], e4["grade"], e4["audience"], e4["retracted_at"]) == (
+            "owner:rule-ratification@2026-12-05", "spicy-regs-person-identity-review@1", "E4", "internal_evidence_only",
+            regrade)
+        assert (e5["actor"], e5["method"], e5["grade"], e5["created_at"], e5.get("retracted_at")) == (
+            e4["actor"], e4["method"], "E5", regrade, None)
+        assert e5["audience"] == audience[owner[e5["left"]]]  # never more public than its person
+    assert Counter(j["audience"] for j in new) == {"publishable": 2652, "internal_evidence_only": 718}
     assert max(len(spec["identifiers"]) for spec in landing.specs) <= MAX_COMPONENT_NODES
     assert not [q for q in landing.queue if q["category"] == "witness-component-oversize"]  # largest is 54 nodes
     # The 553 quarantined pairs never become judgements.
@@ -215,7 +234,7 @@ def test_mint_refuses_an_oversized_component_and_a_redirect_across_components() 
                                       "d" * 16: ("live", "d" * 16)}, "0" * 64)
     assert [(s["anchor"], s["row"]["canonical_name"], sorted(i[1] for i in s["identifiers"])) for s in specs] == [
         ((LOBBYIST, "1"), "Jo Doe", ["1", "a" * 16, "c" * 16, "d" * 16, "e" * 16])]
-    assert (len(judgements), len(claims), flags) == (3, 6, [])
+    assert (len(judgements), len(claims), flags) == (6, 6, [])
 
 
 def test_a_component_over_60_nodes_mints_and_writes_one_held_flag_row() -> None:
@@ -227,7 +246,7 @@ def test_a_component_over_60_nodes_mints_and_writes_one_held_flag_row() -> None:
     for keys, expected in ((OVERSIZE_FLAG_NODES - 1, 0), (OVERSIZE_FLAG_NODES, 1), (MAX_COMPONENT_NODES - 1, 1)):
         star = [_event(f"{n:016x}", "7") for n in range(keys)]
         specs, judgements, _, flags = mint(star, {e["witness_key"]: ("live", e["witness_key"]) for e in star}, "0" * 64)
-        assert (len(specs), len(judgements), len(flags)) == (1, keys, expected)
+        assert (len(specs), len(judgements), len(flags)) == (1, 2 * keys, expected)
     flag, = flags
     assert (flag["category"], flag["left_source_system"], flag["left_source_identifier"], flag["right_source_system"]) == (
         OVERSIZE_CATEGORY, LOBBYIST, "7", None)
@@ -235,3 +254,16 @@ def test_a_component_over_60_nodes_mints_and_writes_one_held_flag_row() -> None:
                                           "lobbyist_ids": 1}
     ruled, = rule_queue(flags, {flag["queue_id"]: "owner-witness-component-oversize-held"})
     assert (ruled["disposition"], ruled["ruling"]) == ("held", "owner-witness-component-oversize-held")
+
+
+def test_a_quarantine_touched_component_stays_internal_with_its_positives() -> None:
+    """owner-witness-publication@2026-12-06: ratified links publish; a person holding a value a quarantined pair names
+    stays internal, and so do its E5 positives (a judgement is never more public than its person)."""
+    events = [_event("a" * 16, "1"), _event("b" * 16, "2")]
+    specs, judgements, _, _ = mint(events, {e["witness_key"]: ("live", e["witness_key"]) for e in events}, "0" * 64,
+                                   frozenset({(LOBBYIST, "2")}))
+    assert [(s["anchor"], s["row"]["audience"]) for s in specs] == [
+        ((LOBBYIST, "1"), "publishable"), ((LOBBYIST, "2"), "internal_evidence_only")]
+    assert [(j["right"][1], j["grade"], j["audience"], j.get("retracted_at") is None) for j in judgements] == [
+        ("1", "E4", "internal_evidence_only", False), ("1", "E5", "publishable", True),
+        ("2", "E4", "internal_evidence_only", False), ("2", "E5", "internal_evidence_only", True)]

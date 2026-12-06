@@ -108,6 +108,18 @@ RULINGS: Mapping[str, Ruling] = {
     "e3-s15-no-information": Ruling(15, "closed", "placeholder name with no information: no mention, no edge"),
 }
 
+# Owner audience rulings: decisions that make a class of rows publishable (person-level publication needs an
+# affirmative rule in the decision record; people and judgements default to internal_evidence_only).
+WITNESS_PUBLICATION = "owner-witness-publication@2026-12-06"
+AUDIENCE_RULINGS: Mapping[str, str] = {
+    # Owner ruling 4 (2026-12-06): "don't keep it internal only, it still offers user value". The ratified witness links
+    # publish: the E5 positives, the people minted for them, their identifiers and labels (which carry their person's
+    # audience), and the witness-appearance-decisions answer rows of those pairs. Everything unratified stays internal:
+    # the quarantined pairs, the held same-name rows, and any person or claim they touch (a person holding a value a
+    # quarantined pair names stays internal with its positives); the imported events and CT rows stay source-only.
+    WITNESS_PUBLICATION: "ratified witness links publish; quarantined pairs and anything they touch stay internal",
+}
+
 # Section 8 (contract change): the SEC reporting owners RL4 minted as people whose names the owner ruled organizations
 # (re-kinded: the person is retired and redirected to a minted organization, nothing re-issued), and the five personal
 # names the marker rule flagged, confirmed people. CIK -> name as SEC files it (sec-person-review, 2026-12-05).

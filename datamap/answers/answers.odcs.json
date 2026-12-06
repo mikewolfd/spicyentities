@@ -1159,7 +1159,7 @@
       "logicalType": "object",
       "physicalType": "table",
       "dataGranularityDescription": "One imported identity_review decision on its current CT appearance and meeting.",
-      "description": "The witness_key join surface (plans/witness-s1.md T4): each spicy-regs decision, its witness_key's status and current key in the pinned CT release, the appearance's occasion and meeting chamber, the House EventID docs.house.gov shares, and the review-queue row it waits in. Source identifiers only; ct_person_key_display is never a join key. Carries the witness guards. Internal only.",
+      "description": "The witness_key join surface (plans/witness-s1.md T4): each spicy-regs decision, its witness_key's status and current key in the pinned CT release, the appearance's occasion and meeting chamber, the House EventID docs.house.gov shares, and the review-queue row it waits in. Source identifiers only; ct_person_key_display is never a join key. Carries the witness guards. A row is publishable when its pair's current owner-ratified positive is (owner-witness-publication@2026-12-06); every other row is internal.",
       "properties": [
         {
           "name": "decision_event_id",
@@ -1288,7 +1288,7 @@
           "name": "audience",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Publication tier: always internal_evidence_only (witnesses are private individuals; guard:witness-internal-only).",
+          "description": "Publication tier: the audience of the pair's current positive (publishable for a ratified link no quarantined pair touches, owner-witness-publication@2026-12-06); internal_evidence_only otherwise.",
           "required": true
         }
       ],
@@ -1308,10 +1308,10 @@
           "mustBe": 0
         },
         {
-          "name": "guard:witness-internal-only",
-          "description": "Witnesses are private individuals: no judgement naming a ct_witness_appearance, no imported decision, CT appearance or answer row is anything but internal_evidence_only.",
+          "name": "guard:witness-publication-ratified-only",
+          "description": "The owner's publication rule (owner-witness-publication@2026-12-06) publishes ratified witness links only: a publishable judgement naming a ct_witness_appearance is a current owner E5 positive no quarantined pair touches; a publishable person holding a witness or lobbyist value holds none a quarantined pair names and is named by such a positive; an answer row is publishable only with its pair's publishable positive; the imported events and CT appearances stay internal_evidence_only.",
           "type": "sql",
-          "query": "SELECT\n  (SELECT COUNT(*) FROM entity_judgements WHERE ('ct_witness_appearance' IN (left_source_system, right_source_system)) AND audience <> 'internal_evidence_only')\n  + (SELECT COUNT(*) FROM identity_review_events WHERE audience IS NULL OR audience <> 'internal_evidence_only')\n  + (SELECT COUNT(*) FROM ct_witness_appearances WHERE audience IS NULL OR audience <> 'internal_evidence_only')\n  + (SELECT COUNT(*) FROM ${object} WHERE audience IS NULL OR audience <> 'internal_evidence_only')\n  AS violations",
+          "query": "WITH quarantined AS (\n  SELECT left_source_system AS s, left_source_identifier AS v FROM review_queue\n  WHERE category = 'identity-review-quarantine'\n  UNION SELECT right_source_system, right_source_identifier FROM review_queue\n  WHERE category = 'identity-review-quarantine'\n),\npublished AS (SELECT * FROM entity_judgements WHERE audience <> 'internal_evidence_only' AND ('ct_witness_appearance' IN (left_source_system, right_source_system))),\nsides AS (\n  SELECT judgement_id, left_source_system AS s, left_source_identifier AS v FROM published\n  UNION ALL SELECT judgement_id, right_source_system, right_source_identifier FROM published\n),\nwitness_people AS (\n  SELECT DISTINCT p.person_id FROM people AS p JOIN entity_identifiers AS i ON i.person_id = p.person_id\n  WHERE p.audience <> 'internal_evidence_only' AND i.source_system IN ('ct_witness_appearance', 'lda_lobbyist')\n)\nSELECT\n  (SELECT COUNT(*) FROM published\n   WHERE retracted_at IS NOT NULL OR judgement <> 'positive' OR evidence_grade <> 'E5' OR NOT starts_with(actor, 'owner:'))\n  + (SELECT COUNT(DISTINCT sides.judgement_id) FROM sides JOIN quarantined AS q ON q.s = sides.s AND q.v = sides.v)\n  + (SELECT COUNT(DISTINCT w.person_id) FROM witness_people AS w\n     JOIN entity_identifiers AS i ON i.person_id = w.person_id JOIN quarantined AS q\n       ON q.s = i.source_system AND q.v = i.source_identifier)\n  + (SELECT COUNT(*) FROM witness_people AS w WHERE NOT EXISTS (\n       SELECT 1 FROM entity_identifiers AS i JOIN sides ON sides.s = i.source_system AND sides.v = i.source_identifier\n       WHERE i.person_id = w.person_id))\n  + (SELECT COUNT(*) FROM ${object} AS x WHERE x.audience IS NULL OR (x.audience <> 'internal_evidence_only'\n       AND NOT EXISTS (SELECT 1 FROM published AS j WHERE j.retracted_at IS NULL AND j.judgement = 'positive'\n         AND j.left_source_identifier = x.witness_key AND j.right_source_identifier = x.lda_lobbyist_id)))\n  + (SELECT COUNT(*) FROM identity_review_events WHERE audience IS NULL OR audience <> 'internal_evidence_only')\n  + (SELECT COUNT(*) FROM ct_witness_appearances WHERE audience IS NULL OR audience <> 'internal_evidence_only')\n  AS violations",
           "mustBe": 0
         },
         {

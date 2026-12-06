@@ -24,7 +24,7 @@ from typing import Any
 from refspec.spicyentities.definitions import definition_path
 
 from spicyentities.agencies import OPEN_SUCCESSIONS
-from spicyentities.rulings import WITHDRAWN_QUEUE_ROWS
+from spicyentities.rulings import WITHDRAWN_QUEUE_ROWS, WITNESS_PUBLICATION
 
 ENTITY_KINDS = ("person", "organization")
 # "rekinded" (E3 section 8, owner contract change 2026-12-05): an entity minted under the wrong kind (an organization
@@ -834,8 +834,8 @@ WHERE (resolution_status IN ('split', 'withdrawn') AND current_entity_id IS NOT 
 def witness_guards(expected_events: int, expected_quarantined: int) -> list[dict[str, Any]]:
     """The witness bridge guards (plans/witness-s1.md T6; parent plan S4), as ODCS SQL quality rules on
     answers/witness-appearance-decisions. Each is linear or one hash join. They read the recipe inputs
-    identity_review_events, ct_witness_appearances, review_queue, entity_judgements and entity_identifiers, and the
-    recipe output (${object}). The import counts come from the pinned bytes (witnesses.EXPECTED)."""
+    identity_review_events, ct_witness_appearances, review_queue, entity_judgements, entity_identifiers and people,
+    and the recipe output (${object}). The import counts come from the pinned bytes (witnesses.EXPECTED)."""
     system = "'ct_witness_appearance'"
     names = f"({system} IN (left_source_system, right_source_system))"
     return [
@@ -857,14 +857,39 @@ WHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND {system} IN (j.lef
 """,
         ),
         _rule(
-            "guard:witness-internal-only",
-            "Witnesses are private individuals: no judgement naming a ct_witness_appearance, no imported decision, CT appearance or answer row is anything but internal_evidence_only.",
+            "guard:witness-publication-ratified-only",
+            f"The owner's publication rule ({WITNESS_PUBLICATION}) publishes ratified witness links only: a publishable judgement naming a ct_witness_appearance is a current owner E5 positive no quarantined pair touches; a publishable person holding a witness or lobbyist value holds none a quarantined pair names and is named by such a positive; an answer row is publishable only with its pair's publishable positive; the imported events and CT appearances stay internal_evidence_only.",
             f"""
+WITH quarantined AS (
+  SELECT left_source_system AS s, left_source_identifier AS v FROM review_queue
+  WHERE category = 'identity-review-quarantine'
+  UNION SELECT right_source_system, right_source_identifier FROM review_queue
+  WHERE category = 'identity-review-quarantine'
+),
+published AS (SELECT * FROM entity_judgements WHERE audience <> 'internal_evidence_only' AND {names}),
+sides AS (
+  SELECT judgement_id, left_source_system AS s, left_source_identifier AS v FROM published
+  UNION ALL SELECT judgement_id, right_source_system, right_source_identifier FROM published
+),
+witness_people AS (
+  SELECT DISTINCT p.person_id FROM people AS p JOIN entity_identifiers AS i ON i.person_id = p.person_id
+  WHERE p.audience <> 'internal_evidence_only' AND i.source_system IN ({system}, 'lda_lobbyist')
+)
 SELECT
-  (SELECT COUNT(*) FROM entity_judgements WHERE {names} AND audience <> 'internal_evidence_only')
+  (SELECT COUNT(*) FROM published
+   WHERE retracted_at IS NOT NULL OR judgement <> 'positive' OR evidence_grade <> 'E5' OR NOT starts_with(actor, 'owner:'))
+  + (SELECT COUNT(DISTINCT sides.judgement_id) FROM sides JOIN quarantined AS q ON q.s = sides.s AND q.v = sides.v)
+  + (SELECT COUNT(DISTINCT w.person_id) FROM witness_people AS w
+     JOIN entity_identifiers AS i ON i.person_id = w.person_id JOIN quarantined AS q
+       ON q.s = i.source_system AND q.v = i.source_identifier)
+  + (SELECT COUNT(*) FROM witness_people AS w WHERE NOT EXISTS (
+       SELECT 1 FROM entity_identifiers AS i JOIN sides ON sides.s = i.source_system AND sides.v = i.source_identifier
+       WHERE i.person_id = w.person_id))
+  + (SELECT COUNT(*) FROM ${{object}} AS x WHERE x.audience IS NULL OR (x.audience <> 'internal_evidence_only'
+       AND NOT EXISTS (SELECT 1 FROM published AS j WHERE j.retracted_at IS NULL AND j.judgement = 'positive'
+         AND j.left_source_identifier = x.witness_key AND j.right_source_identifier = x.lda_lobbyist_id)))
   + (SELECT COUNT(*) FROM identity_review_events WHERE audience IS NULL OR audience <> 'internal_evidence_only')
   + (SELECT COUNT(*) FROM ct_witness_appearances WHERE audience IS NULL OR audience <> 'internal_evidence_only')
-  + (SELECT COUNT(*) FROM ${{object}} WHERE audience IS NULL OR audience <> 'internal_evidence_only')
   AS violations
 """,
         ),

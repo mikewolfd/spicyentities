@@ -562,9 +562,31 @@ def quarantined_pair_merged(rows: Rows, ledger: Ledger) -> None:
                    method="spicy-regs-person-identity-review@1"))
 
 
-@case("witness-decision-published", "guard:witness-internal-only")
+# The owner's publication rule (owner-witness-publication@2026-12-06) publishes ratified links only; the boundary holds.
+@case("witness-source-event-published", "guard:witness-publication-ratified-only")
 def witness_published(rows: Rows, ledger: Ledger) -> None:
+    # The imported spicy-regs event carries the hearing record's names and quotes: it stays source-only.
     _witness_event(rows)["audience"] = "publishable"
+
+
+@case("quarantined-witness-pair-published", "guard:witness-positive-is-ratified", "guard:witness-publication-ratified-only")
+def quarantined_pair_published(rows: Rows, ledger: Ledger) -> None:
+    # An unratified pair dressed as a ratified link: owner actor, E5, publishable. It is neither ratified nor published.
+    held = next(row for row in rows["linked/review-queue"] if row["category"] == "identity-review-quarantine")
+    rows["linked/entity-judgements"].append(
+        _judgement("person", (held["left_source_system"], held["left_source_identifier"]),
+                   (held["right_source_system"], held["right_source_identifier"]), "positive", "E5",
+                   created_at=_at(2026, 12, 6, 12), actor="owner:rule-ratification@2026-12-05",
+                   method="spicy-regs-person-identity-review@1", audience="publishable"))
+
+
+@case("unratified-witness-person-published", "guard:witness-publication-ratified-only")
+def touched_person_published(rows: Rows, ledger: Ledger) -> None:
+    # A minted witness a quarantined pair touches stays internal with its positives; publishing the person alone
+    # (its judgements stay internal, so guard:judgement-audience-within-participants has nothing to say) refuses.
+    person = next(row for row in rows["linked/people"]
+                  if row["primary_role"] == "hearing_witness" and row["audience"] == "internal_evidence_only")
+    person["audience"] = "publishable"
 
 
 @case("identity-review-event-dropped", "guard:identity-review-import-complete")

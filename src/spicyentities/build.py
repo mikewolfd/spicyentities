@@ -129,7 +129,11 @@ CATALOG_VERSION = "0.1.0"
 # dual-code queue rows return under their View 1.6 ids and the eight View 1.7 re-keyed copies are withdrawn (ss-7jtp;
 # rulings.SETTLED_RECORDS, WITHDRAWN_QUEUE_ROWS, guard:settled-queue-rows-preserved over the accepted release's queue);
 # a ratified witness component over 60 nodes mints with a held witness-component-oversize flag row, refusing only over
-# 150 (owner ruling 6, ss-37fx; none today, the largest is 54).
+# 150 (owner ruling 6, ss-37fx; none today, the largest is 54); the 3,370 witness positives re-grade E4 -> E5
+# append-only (owner ruling 4: each E4 row retracted at 2026-12-06T12:00Z beside its E5 successor) and the ratified
+# links publish under owner-witness-publication@2026-12-06 (1,201 people and their 2,652 E5 positives and answer rows;
+# the 163 people a quarantined pair touches stay internal with their 718 positives; guard:witness-internal-only becomes
+# guard:witness-publication-ratified-only).
 SEED_VERSION = "seed-v28"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {

@@ -724,7 +724,8 @@
           "ct_meetings": "/source/ct-meetings",
           "review_queue": "/linked/review-queue",
           "entity_judgements": "/linked/entity-judgements",
-          "entity_identifiers": "/linked/entity-identifiers"
+          "entity_identifiers": "/linked/entity-identifiers",
+          "people": "/linked/people"
         },
         "relationships": [
           "urn:spicyentities:relationship:identity-review-events-appearance",

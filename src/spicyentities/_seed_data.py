@@ -192,7 +192,7 @@ def _rel(
 
 
 _WITNESS_KEY = "ct-witness-appearance-key"
-_INTERNAL_COL = ("audience", "string", "Publication tier: always internal_evidence_only (witnesses are private individuals; guard:witness-internal-only).")
+_INTERNAL_COL = ("audience", "string", "Publication tier: always internal_evidence_only (imported source rows; the ratified links publish through linked/ and answers/ under owner-witness-publication@2026-12-06; guard:witness-publication-ratified-only).")
 
 
 def _witness_tables(sha_col: dict[str, Any]) -> list[dict[str, Any]]:
@@ -235,7 +235,7 @@ def _witness_tables(sha_col: dict[str, Any]) -> list[dict[str, Any]]:
             role="source_record",
             origin="third_party",
             granularity="One spicy-regs person-identity-review/1 decision event (hash-chained log), verbatim.",
-            description="spicy-regs' identity_review decisions pairing a CT hearing appearance (witness_key) with an LDA lobbyist ID, imported as source rows with their rule versions and provenance intact (owner 2026-12-04; plans/witness-s1.md). The landing replays the chain and digests and refuses any mismatch. The owner ratified the rule (2026-12-05); its accepted pairs wait in linked/review-queue (identity-review-import) until witness entities exist. Internal only.",
+            description="spicy-regs' identity_review decisions pairing a CT hearing appearance (witness_key) with an LDA lobbyist ID, imported as source rows with their rule versions and provenance intact (owner 2026-12-04; plans/witness-s1.md). The landing replays the chain and digests and refuses any mismatch. The owner ratified the rule (2026-12-05); its accepted pairs landed as positives on the people minted for them (identity-review-import rows closed; owner rulings 3 and 4). Internal only: the ratified links publish through linked/ and answers/.",
             properties=[
                 *published,
                 _col("source_artifact_digest", s, "spicy-regs publication artifact digest of the family generation (publication.v2).", required=True),
@@ -284,7 +284,7 @@ def _witness_answer_table() -> dict[str, Any]:
         role="application",
         origin="rule",
         granularity="One imported identity_review decision on its current CT appearance and meeting.",
-        description="The witness_key join surface (plans/witness-s1.md T4): each spicy-regs decision, its witness_key's status and current key in the pinned CT release, the appearance's occasion and meeting chamber, the House EventID docs.house.gov shares, and the review-queue row it waits in. Source identifiers only; ct_person_key_display is never a join key. Carries the witness guards. Internal only.",
+        description="The witness_key join surface (plans/witness-s1.md T4): each spicy-regs decision, its witness_key's status and current key in the pinned CT release, the appearance's occasion and meeting chamber, the House EventID docs.house.gov shares, and the review-queue row it waits in. Source identifiers only; ct_person_key_display is never a join key. Carries the witness guards. A row is publishable when its pair's current owner-ratified positive is (owner-witness-publication@2026-12-06); every other row is internal.",
         properties=[
             _col("decision_event_id", s, "spicy-regs event_id (source/identity-review-events).", pk_pos=1),
             _col("as_of", "date", "Release effective date. The decisions' validity is unbounded upstream (null), so it filters nothing.", required=True),
@@ -303,7 +303,7 @@ def _witness_answer_table() -> dict[str, Any]:
             _col("queue_id", s, "The linked/review-queue row the accepted decision waits in."),
             _col("disposition", s, "That row's disposition."),
             _col("ruling", s, "That row's ruling."),
-            _col(*_INTERNAL_COL, required=True),
+            _col("audience", s, "Publication tier: the audience of the pair's current positive (publishable for a ratified link no quarantined pair touches, owner-witness-publication@2026-12-06); internal_evidence_only otherwise.", required=True),
         ],
     )
     table["odcs"]["quality"] = witness_guards(WITNESS_EXPECTED["events"], WITNESS_EXPECTED["quarantined"])
@@ -1270,8 +1270,8 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             "id": f"{PROJECT_URN}:recipe:witness-appearance-decisions",
             "sql": "sql/witness_appearance_decisions.sql",
             "dialect": "datafusion",
-            # The answer joins the decisions to the pinned CT appearances, meetings and the queue; judgements and the
-            # index feed the witness guards carried as ODCS quality rules.
+            # The answer joins the decisions to the pinned CT appearances, meetings, the queue and (for its audience)
+            # the pair's current judgement; judgements, the index and people feed the witness guards (ODCS rules).
             "inputs": {
                 "identity_review_events": "/source/identity-review-events",
                 "ct_witness_appearances": "/source/ct-witness-appearances",
@@ -1279,6 +1279,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 "review_queue": "/linked/review-queue",
                 "entity_judgements": "/linked/entity-judgements",
                 "entity_identifiers": "/linked/entity-identifiers",
+                "people": "/linked/people",
             },
             "relationships": [
                 f"{PROJECT_URN}:relationship:identity-review-events-appearance",

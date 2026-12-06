@@ -22,12 +22,11 @@ import re
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from functools import cache
 from typing import Any
 
 import pyarrow as pa
 
-from spicyentities.bundles import bundle_table, load_pins, pins_key
+from spicyentities.bundles import Pins, Slots, load_pins
 from spicyentities.landing import _sha16
 
 SOURCE = "p4-identifiers"
@@ -57,17 +56,18 @@ class RegistrantLanding:
     stats: Counter[str] = field(default_factory=Counter)
 
 
-def land_registrants(patterns: Mapping[str, str], reserved: Iterable[tuple[str, str]]) -> RegistrantLanding:
-    """`patterns`: system -> RefSpec grammar; `reserved`: (system, value) already owned in the spine."""
+def land_registrants(patterns: Mapping[str, str], reserved: Iterable[tuple[str, str]], pins: Pins) -> RegistrantLanding:
+    """`patterns`: system -> RefSpec grammar; `reserved`: (system, value) already owned in the spine; `pins`: the
+    one pin snapshot every read goes through (I1)."""
     import duckdb
 
     con = duckdb.connect()
     con.execute("SET threads = 4")
     con.execute("SET memory_limit = '2GB'")
-    cand = bundle_table(SOURCE, ["source_system", "source_identifier", "source_identifier_raw", "name", "attributes",
+    cand = pins.table(SOURCE, ["source_system", "source_identifier", "source_identifier_raw", "name", "attributes",
                                  "flags", "locator", "provenance_version"], systems=BULK_SYSTEMS)
     con.register("cand", cand)
-    sha = load_pins()[SOURCE].sha256
+    sha = pins[SOURCE].sha256
     con.register("reserved", pa.table({"source_system": pa.array([s for s, _ in reserved], pa.string()),
                                        "source_identifier": pa.array([v for _, v in reserved], pa.string())}))
     con.register("grammar", pa.table({"source_system": list(patterns), "pattern": list(patterns.values())}))
@@ -124,8 +124,8 @@ SELECT 'clm-' || substr(sha256(concat_ws('|', '{SOURCE}', locator, source_system
   CAST(NULL AS DATE) AS valid_from, CAST(NULL AS DATE) AS valid_through, locator, '{sha}' AS source_sha256
 FROM reg ORDER BY claim_id
 """).to_arrow_table()
-    landing = RegistrantLanding(entities, labels, claims, _ein_attributes(con),
-                                frozenset(load_pins()[name].sha256 for name in (SOURCE, EIN_SOURCE)))
+    landing = RegistrantLanding(entities, labels, claims, _ein_attributes(con, pins),
+                                frozenset(pins[name].sha256 for name in (SOURCE, EIN_SOURCE)))
     for system, value, raw, locator, version, why in con.execute(f"""
 SELECT source_system, source_identifier, source_identifier_raw, locator, provenance_version,
   CASE WHEN NOT grammar_ok THEN 'grammar' ELSE 'unnamed' END
@@ -160,11 +160,11 @@ SELECT source_system, COUNT(*), COUNT(*) FILTER (WHERE owned), COUNT(*) FILTER (
     return landing
 
 
-def _ein_attributes(con: Any) -> pa.Table:
+def _ein_attributes(con: Any, pins: Pins) -> pa.Table:
     """IRS 527 EINs (D7): one row per EIN with its 527 names; shared-EIN clusters feed the sponsor pattern."""
-    ein = bundle_table(EIN_SOURCE, ["source_identifier", "name", "attributes", "flags", "locator"])
+    ein = pins.table(EIN_SOURCE, ["source_identifier", "name", "attributes", "flags", "locator"])
     con.register("ein527", ein)
-    sha = load_pins()[EIN_SOURCE].sha256
+    sha = pins[EIN_SOURCE].sha256
     return con.execute(f"""
 SELECT source_identifier AS ein, NULLIF(TRIM(name), '') AS org_name,
   CAST(json_extract(attributes, '$.form8871_filings') AS BIGINT) AS form8871_filings,
@@ -176,15 +176,16 @@ FROM ein527 ORDER BY ein
 """).to_arrow_table()
 
 
-def landed_registrants(patterns: tuple[tuple[str, str], ...], reserved: frozenset[tuple[str, str]]
-                       ) -> RegistrantLanding:
-    """The registrant landing for these patterns and reserved identifiers under the pins in force (H3: a re-pin
-    recomputes)."""
-    return _landed_registrants(patterns, reserved, pins_key())
+# I4: bounded. Values computed under one pin manifest only (a re-pin drops the prior generation's GB-scale tables),
+# and at most two reserved sets under it: callers alternate two ledgers (repository and a test's own), and one slot
+# recomputed the ~0.9M-record landing on every switch (fix 5: unit suite 622 s vs 318 s).
+_REGISTRANTS = Slots(2)
 
 
-@cache  # per (patterns, reserved, pins): callers alternate ledgers, whose reserved sets differ
-def _landed_registrants(patterns: tuple[tuple[str, str], ...], reserved: frozenset[tuple[str, str]],
-                        pins: tuple[str, str]) -> RegistrantLanding:
-    return land_registrants(dict(patterns), reserved)
-
+def landed_registrants(patterns: tuple[tuple[str, str], ...], reserved: frozenset[tuple[str, str]],
+                       pins: Pins | None = None) -> RegistrantLanding:
+    """The registrant landing for these patterns and reserved identifiers, computed from and keyed by one pin
+    snapshot (H3/I1: a re-pin recomputes; default: the manifest read once for this call)."""
+    snapshot = load_pins() if pins is None else pins
+    return _REGISTRANTS.get((patterns, reserved, snapshot.key),
+                            lambda: land_registrants(dict(patterns), reserved, snapshot), scope=snapshot.key)

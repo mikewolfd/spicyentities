@@ -36,7 +36,7 @@ from spicyentities.agencies import (
     load_agency_view,
     seed_agencies,
 )
-from spicyentities.bundles import OWNER_FILES, bundle_bytes, load_pins
+from spicyentities.bundles import OWNER_FILES, load_pins
 from spicyentities.guards import DISCRIMINATED_SOURCES, SYSTEM_SOURCES, anchor_recovery_systems
 from spicyentities.ledger import load_ledger
 from spicyentities.paths import CATALOG_PROJECT_PATH, DATAMAP_ROOT, FIXTURES_DIR, REPO_ROOT
@@ -917,11 +917,13 @@ def _materialize_seed(
     # The Phase 2 acquisition bundles, each file read through its digest pin; the
     # receipts file of each bundle rides along as an original of its own.
     observed = {"sam": (sam_captured_at, sam.captured_at, "Pinned SAM public response.")}
-    for name, pinned in sorted(load_pins().items()):
+    # I1: one read of the pin manifest for the whole build; every bundle consumer reads through this snapshot.
+    pins = load_pins()
+    for name, pinned in sorted(pins.items()):
         suffix = Path(pinned.path).suffix
         media = {".parquet": "application/vnd.apache.parquet", ".jsonl": "application/jsonl", ".md": "text/markdown"}.get(
             suffix, "application/json")
-        sources[name] = (bundle_bytes(name), OWNER_FILES.get(name, "retained_phase2_bundle"), pinned.source_url,
+        sources[name] = (pins.bytes(name), OWNER_FILES.get(name, "retained_phase2_bundle"), pinned.source_url,
                          (media, suffix))
         # G7: an owner adjudication file was never fetched: its pinned time is when the owner adjudicated and the
         # memo was retained, carried as the observed date and first_seen_at, never as a fetch receipt's fetched_at.
@@ -982,7 +984,7 @@ def _materialize_seed(
         "registration_status": uei.registration_status,
         "source_sha256": sha_by_system["sam"],
     }
-    rows_by_alias = _seed_rows_by_dataset(sha_by_system, agencies, sam_row, load_ledger())
+    rows_by_alias = _seed_rows_by_dataset(sha_by_system, agencies, sam_row, load_ledger(), pins)
     rows_by_alias.update({
         alias: [{**row, "source_sha256": sha_by_system[system]} for row in rows]
         for system, (alias, rows) in constructed.items()

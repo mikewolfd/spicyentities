@@ -96,6 +96,9 @@ _RECORDED = (
      INTERNAL),
 )
 _SCORECARD = "upstream-crosswalk@scorecard-11022026-CW"
+# I5: each recorded row's source locator as the real intake reads it (by the pair's right side).
+_LOCATORS = {"Q5039438": "item=Q5039438 P1771", "14100": "record 1463", "02608500": "hd2002.csv:line 5455",
+             "Q5243247": "item=Q5243247 P1771", "Q7895038": "item=Q7895038 P6782"}
 _ALSO = {"jdg-429a6fa420676c4d": f" Also asserted by {_SCORECARD}."}
 
 
@@ -109,12 +112,19 @@ def _owner_lander() -> tuple[_Lander, list[Assertion]]:
         if verdict == "positive":
             lander.index.add_entity({"kind": kind, "anchor": left, "row": {"audience": PUBLIC}, "labels": [],
                                      "identifiers": [(*left, True, None, None), (*right, False, None, None)]})
-    historical = [Assertion(kind, right, left, grade, method, at, rationale, "recorded", "p5-judgements")
+    historical = [Assertion(kind, right, left, grade, method, at, rationale, _LOCATORS[right[1]], "p5-judgements")
                   for kind, left, right, grade, method, at, rationale, _ in _RECORDED]
-    historical.append(Assertion("organization", ("opeid", "02608500"), ("ipeds_unitid", "251242"), "E2", _SCORECARD,
-                                datetime(2026, 12, 4, 22, 35, 17, tzinfo=UTC), "Scorecard crosswalk", "Crosswalk row 20506",
-                                "p5-judgements"))
+    historical.append(_scorecard_capture())
     return lander, historical
+
+
+def _scorecard_capture(**changes: object) -> Assertion:
+    """The 251242 Scorecard corroboration as the real intake reads it (Crosswalk row 20506), with `changes`."""
+    fields = {"created_at": datetime(2026, 12, 4, 22, 35, 17, tzinfo=UTC), "locator": "Crosswalk row 20506",
+              "rationale": "scorecard_cw pairs OPEID 02608500 with UnitID 251242 (cw_years=2000,2001,2002;"
+                           "match_source=1;addmatch=False).", **changes}
+    return Assertion("organization", ("opeid", "02608500"), ("ipeds_unitid", "251242"), "E2", _SCORECARD,
+                     fields["created_at"], fields["rationale"], fields["locator"], "p5-judgements")
 
 
 @pytest.mark.parametrize("later_first", [False, True])
@@ -160,12 +170,52 @@ def test_a_later_capture_by_a_corroborating_method_is_reviewed_not_merged(
     lander, historical = _owner_lander()
     if not original_present:
         historical = [a for a in historical if a.method != _SCORECARD]
-    later = Assertion("organization", ("opeid", "02608500"), ("ipeds_unitid", "251242"), "E2", _SCORECARD,
-                      datetime(2027, 2, 1, tzinfo=UTC), "Scorecard crosswalk", "Crosswalk row 20999", "p5-judgements")
+    later = _scorecard_capture(created_at=datetime(2027, 2, 1, tzinfo=UTC), locator="Crosswalk row 20999")
     for a in (later, *historical) if later_first else (*historical, later):
         lander.assert_pair(a)
     assert [(q["category"], q["method_version"], q["locator"]) for q in lander.landing.queue] == [
         ("owner-adjudicated-pair", _SCORECARD, "Crosswalk row 20999")]
+    if original_present:
+        lander.superseded_rows_asserted()
+    else:
+        with pytest.raises(ValueError, match="jdg-429a6fa420676c4d"):
+            lander.superseded_rows_asserted()
+
+
+@pytest.mark.parametrize("later_first", [False, True])
+def test_two_later_captures_with_one_locator_are_two_review_rows(later_first: bool) -> None:
+    """I3: two later Scorecard captures of the 251242 pair by one method and locator, differing only in rationale,
+    are two owner-adjudicated-pair rows in either order (neither is dropped, input order decides nothing); an
+    identical repeat of one adds no row."""
+    lander, historical = _owner_lander()
+    at, where = datetime(2027, 2, 1, tzinfo=UTC), "Crosswalk row 20999"
+    first = _scorecard_capture(created_at=at, locator=where, rationale="scorecard_cw pairs them (cw_years=2026).")
+    second = _scorecard_capture(created_at=at, locator=where, rationale="scorecard_cw pairs them (cw_years=2027).")
+    later = [first, second, first]
+    for a in (*later, *historical) if later_first else (*historical, *later):
+        lander.assert_pair(a)
+    rows = [(q["category"], q["locator"], q["detail"]) for q in lander.landing.queue]
+    assert sorted(rows) == sorted([("owner-adjudicated-pair", where, first.rationale),
+                                   ("owner-adjudicated-pair", where, second.rationale)])
+    assert len({q["queue_id"] for q in lander.landing.queue}) == 2
+    lander.superseded_rows_asserted()
+
+
+@pytest.mark.parametrize("change", ["locator", "rationale"])
+@pytest.mark.parametrize("original_present", [True, False])
+def test_a_corrected_capture_at_the_recorded_time_is_reviewed_not_recorded(change: str, original_present: bool) -> None:
+    """I5: a corrected Scorecard row with the pair, method and capture time of the recorded corroboration but another
+    locator or detail is a different capture: one review row, and it never completes the recorded row in the
+    original's place (absent the original, the landing refuses)."""
+    lander, historical = _owner_lander()
+    if not original_present:
+        historical = [a for a in historical if a.method != _SCORECARD]
+    corrected = _scorecard_capture(**({"locator": "Crosswalk row 20507"} if change == "locator" else
+                                      {"rationale": "scorecard_cw pairs OPEID 02608500 with UnitID 251242 (corrected)."}))
+    for a in (*historical, corrected):
+        lander.assert_pair(a)
+    assert [(q["category"], q["locator"], q["detail"]) for q in lander.landing.queue] == [
+        ("owner-adjudicated-pair", corrected.locator, corrected.rationale)]
     if original_present:
         lander.superseded_rows_asserted()
     else:
@@ -263,3 +313,25 @@ def test_the_one_slot_cache_is_atomic_under_concurrent_heads() -> None:
     for t in threads:
         t.join()
     assert got == {k: (k % 2) * 10 for k in range(8)} and peak[0] == 1 and slot.key in (0, 1)
+
+
+def test_the_registrant_cache_holds_two_reserved_sets_of_the_current_pins_only() -> None:
+    """I4: the registrant cache is bounded: values of the current pin manifest only (a re-pin drops every value of
+    the prior generation before computing), and at most two reserved sets under it (the two ledgers callers
+    alternate), least recently used evicted first."""
+    from spicyentities.bundles import Slots
+    from spicyentities.landing_registrants import _REGISTRANTS
+
+    assert isinstance(_REGISTRANTS, Slots) and _REGISTRANTS._size == 2
+    slots, computed = Slots(2), []
+
+    def get(reserved: str, pins: str) -> str:
+        return slots.get((reserved, pins), lambda: computed.append((reserved, pins)) or f"{reserved}@{pins}", scope=pins)
+
+    for reserved in ("repo", "test", "repo", "test"):  # alternating ledgers: computed once each
+        get(reserved, "A")
+    assert computed == [("repo", "A"), ("test", "A")] and set(slots.keys) == {("repo", "A"), ("test", "A")}
+    get("repo", "B")  # a re-pin: generation A is released
+    assert slots.keys == (("repo", "B"),)
+    get("test", "B"), get("third", "B")  # a third reserved set evicts the least recently used
+    assert slots.keys == (("test", "B"), ("third", "B"))

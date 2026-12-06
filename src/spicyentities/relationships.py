@@ -33,7 +33,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
-from spicyentities.bundles import pinned_once
+from spicyentities.bundles import Pins, load_pins, pinned_once
 from spicyentities.names import NAME_RULE, normalize_name, normalized_sql
 from spicyentities.guards import (
     CONTRIBUTION_TABLE_PATTERNS,
@@ -529,11 +529,9 @@ def _bind(sql: str, views: Mapping[str, str]) -> str:
     return sql
 
 
-def pinned_publication_index_sha256() -> str:
-    """The publication index digest the repository pins (bundles/phase2.pin.json rl-publication-index)."""
-    from spicyentities.bundles import load_pins
-
-    return load_pins()["rl-publication-index"].sha256
+def pinned_publication_index_sha256(pins: Pins | None = None) -> str:
+    """The publication index digest `pins` (default: the repository's pin manifest) names (rl-publication-index)."""
+    return (load_pins() if pins is None else pins)["rl-publication-index"].sha256
 
 
 def extract(raw: Path, out: Path, *, asserters: Sequence[str] | None = None,
@@ -645,11 +643,9 @@ class RelationshipLanding:
     review: tuple[dict[str, Any], ...] = ()  # linked/review-queue rows the extraction routed to review
 
 
-def review_rows(name: str) -> tuple[dict[str, Any], ...]:
+def review_rows(pins: Pins, name: str) -> tuple[dict[str, Any], ...]:
     """linked/review-queue rows from a pinned review file in RL0's review shape (REVIEW_COLUMNS + method_version)."""
-    from spicyentities.bundles import bundle_table, load_pins
-
-    review_sha = load_pins()[name].sha256
+    review_sha = pins[name].sha256
     return tuple({
         **{k: row[k] for k in ("category", "reason", "entity_kind", "left_source_system", "left_source_identifier",
                                "right_source_system", "right_source_identifier", "proposed", "method_version",
@@ -658,26 +654,23 @@ def review_rows(name: str) -> tuple[dict[str, Any], ...]:
             "category", "entity_kind", "left_source_system", "left_source_identifier", "right_source_system",
             "right_source_identifier", "method_version", "locator", "detail")).encode()).hexdigest()[:16],
         "evidence_grade": None, "source_sha256": review_sha,
-    } for row in bundle_table(name).to_pylist())
+    } for row in pins.table(name).to_pylist())
 
 
-@pinned_once  # H3: keyed by the pins in force
-def landed_relationships() -> RelationshipLanding:
+@pinned_once  # H3/I1: keyed by, and read through, one pin snapshot
+def landed_relationships(pins: Pins) -> RelationshipLanding:
     """The pinned relationship bundle, column-wise: every edge and mention, never per-row dicts."""
     import pyarrow as pa
 
-    from spicyentities.bundles import bundle_bytes, bundle_table, load_pins
-
-    pins = load_pins()
     if EDGE_BUNDLE not in pins:
         return RelationshipLanding(None, None, frozenset())
-    check_receipts([json.loads(line) for line in bundle_bytes(RECEIPT_BUNDLE).decode().splitlines() if line.strip()])
-    edges = bundle_table(EDGE_BUNDLE)
+    check_receipts([json.loads(line) for line in pins.bytes(RECEIPT_BUNDLE).decode().splitlines() if line.strip()])
+    edges = pins.table(EDGE_BUNDLE)
     edges = edges.append_column("source_sha256", pa.array([pins[EDGE_BUNDLE].sha256] * edges.num_rows, pa.string()))
-    mentions = bundle_table(MENTION_BUNDLE)
+    mentions = pins.table(MENTION_BUNDLE)
     mentions = mentions.append_column("source_sha256",
                                       pa.array([pins[MENTION_BUNDLE].sha256] * mentions.num_rows, pa.string()))
-    review = review_rows(REVIEW_BUNDLE) if REVIEW_BUNDLE in pins else ()
+    review = review_rows(pins, REVIEW_BUNDLE) if REVIEW_BUNDLE in pins else ()
     return RelationshipLanding(edges, mentions, frozenset({pins[EDGE_BUNDLE].sha256, pins[MENTION_BUNDLE].sha256}),
                                review)
 
@@ -737,15 +730,14 @@ COMMITTEE_MENTION_FAMILY = "house-committee-code"
 COMMITTEE_ERA_BUNDLE = "gb-committee-era"
 
 
-def committee_era_corroboration() -> dict[str, bool]:
+def committee_era_corroboration(pins: Pins | None = None) -> dict[str, bool]:
     """systemCode -> whether congress-legislators' era names agree with congress.gov on every Congress GOV-B
-    could compare (at least one, none disagreeing)."""
-    from spicyentities.bundles import bundle_rows, load_pins
-
-    if COMMITTEE_ERA_BUNDLE not in load_pins():
+    could compare (at least one, none disagreeing), read from `pins` (default: the manifest read once)."""
+    pins = load_pins() if pins is None else pins
+    if COMMITTEE_ERA_BUNDLE not in pins:
         return {}
     verdicts: dict[str, list[bool | None]] = {}
-    for row in bundle_rows(COMMITTEE_ERA_BUNDLE, ["system_code", "name_agrees"]):
+    for row in pins.rows(COMMITTEE_ERA_BUNDLE, ["system_code", "name_agrees"]):
         verdicts.setdefault(row["system_code"], []).append(row["name_agrees"])
     return {code: any(v is True for v in vs) and not any(v is False for v in vs) for code, vs in verdicts.items()}
 COMMITTEE_MENTION_METHOD = "committee-landing@gov-b-f58afaf8d388"
@@ -846,21 +838,18 @@ class InsiderLanding:
     counts: dict[str, int]
 
 
-@pinned_once  # H3: keyed by the pins in force
-def landed_insiders() -> InsiderLanding | None:
+@pinned_once  # H3/I1: keyed by, and read through, one pin snapshot
+def landed_insiders(pins: Pins) -> InsiderLanding | None:
     """The pinned RL4 bundle, column-wise: owner kinds, landable edges and the held rest (BUNDLE.md reconciled)."""
     import duckdb
 
-    from spicyentities.bundles import bundle_table, load_pins
-
-    pins = load_pins()
     if RL4_EDGES not in pins:
         return None
     require_base_edges(pins, "ACQ-RL4")
     edges_sha = pins[RL4_EDGES].sha256
     con = duckdb.connect()
-    con.register("s", bundle_table(RL4_EDGES))
-    con.register("i", bundle_table(RL4_ISSUERS))
+    con.register("s", pins.table(RL4_EDGES))
+    con.register("i", pins.table(RL4_ISSUERS))
     got = dict(zip(("edges", "other", "self", "issuers"), con.execute(
         "SELECT COUNT(*), COUNT(*) FILTER (relationship_type = 'other'), COUNT(*) FILTER (self_edge), "
         "(SELECT COUNT(*) FROM i) FROM s").fetchone(), strict=True))
@@ -871,7 +860,7 @@ def landed_insiders() -> InsiderLanding | None:
                       ).fetchone()[0]
     if bad:
         raise ValueError(f"{bad} RL4 edges fall outside the owner->issuer role shapes")
-    con.register("f", bundle_table(RL4_FILINGS))
+    con.register("f", pins.table(RL4_FILINGS))
     if refusal := open_window_refusal(con, OPEN_ENDED_ROLES[RL4_ASSERTER]):
         raise ValueError(refusal)
     cik = _sql_str(_pattern("sec"))
@@ -997,25 +986,22 @@ class ParentLanding:
     counts: dict[str, int]
 
 
-@pinned_once  # H3: keyed by the pins in force
-def landed_ultimate_parents() -> ParentLanding | None:
+@pinned_once  # H3/I1: keyed by, and read through, one pin snapshot
+def landed_ultimate_parents(pins: Pins) -> ParentLanding | None:
     """The pinned ACQ-RL5 bundle: edges land as built (both asserters, B-only keys included), the queue rows land,
     held episodes stay in their pinned file. Refuses a bundle whose receipts do not name these exact outputs, whose
     seed is not read through the repository's pinned publication index, or whose counts drift from BUNDLE.md."""
     import duckdb
     import pyarrow as pa
 
-    from spicyentities.bundles import bundle_bytes, bundle_table, load_pins
-
-    pins = load_pins()
     if not rl5_pins_complete(pins):
         return None
-    check_rl5_receipts(pins, json.loads(bundle_bytes(RL5_RECEIPTS)), pinned_publication_index_sha256())
+    check_rl5_receipts(pins, json.loads(pins.bytes(RL5_RECEIPTS)), pinned_publication_index_sha256(pins))
     con = duckdb.connect()
-    edges = bundle_table(RL5_EDGES)
+    edges = pins.table(RL5_EDGES)
     con.register("e", edges)
-    con.register("h", bundle_table(RL5_HELD))
-    review = review_rows(RL5_REVIEW)
+    con.register("h", pins.table(RL5_HELD))
+    review = review_rows(pins, RL5_REVIEW)
     got = {"edges": edges.num_rows, "keys": con.execute("SELECT COUNT(DISTINCT relationship_key) FROM e").fetchone()[0],
            **dict(con.execute("SELECT asserted_by, COUNT(*) FROM e GROUP BY 1").fetchall()),
            "held": con.execute("SELECT COUNT(*) FROM h").fetchone()[0],

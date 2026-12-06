@@ -512,3 +512,10 @@ def usaspending_contribution_locator(rows: Rows, ledger: Ledger) -> None:
         "evidence_locator": "usaspending:fec_receipts@sha256:" + "0" * 64 + '#{"line":1}',
         "assertion_basis": "publisher_stated", "audience": "internal_evidence_only", "source_sha256": "0" * 64,
     })
+
+
+@case("seed-edge-citing-a-contribution-table", "guard:no-contributor-edges")
+def seed_contribution_locator(rows: Rows, ledger: Ledger) -> None:
+    # I2: the statutory wall reads the dataset of a seed-form locator (seed:<dataset>#<key>) too; only the locator of
+    # a valid constructed edge changes, so the evidence guard (seed edges need only the seed: prefix) still passes.
+    _seed_edge(rows, "principal_campaign_committee")["evidence_locator"] = 'seed:fec_receipts#{"line":1}'

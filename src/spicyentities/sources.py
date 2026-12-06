@@ -36,7 +36,7 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
-from spicyentities.bundles import bundle_bytes, load_pins
+from spicyentities.bundles import load_pins
 from spicyentities.paths import REPO_ROOT
 
 REGISTRY_PATH = REPO_ROOT / "sources/registry.json"
@@ -58,10 +58,11 @@ def receipt_captures() -> list[dict[str, Any]]:
                     **{k: r[k] for k in ("records", "golden_copy_publish_date", "generation_prefix") if k in r},
                     **extra})
 
-    for name, pinned in sorted(load_pins().items()):
+    pins = load_pins()  # I1: one manifest read for every file listed and read
+    for name, pinned in sorted(pins.items()):
         if not name.endswith("receipts") and "-receipts-" not in name:
             continue
-        body = bundle_bytes(name)
+        body = pins.bytes(name)
         if pinned.path.suffix == ".jsonl":  # P4, P5
             for line in body.decode("utf-8").splitlines():
                 if line.strip():
@@ -323,12 +324,13 @@ def probe_in_stack(source, captures, fetch: Fetch, now: datetime) -> Result:
 def probe_pinned_copies(source, captures, fetch: Fetch, now: datetime) -> Result:
     """Raw-data safety: every pinned bundle file is still present with its pinned bytes."""
     missing, changed = [], []
-    for name, pinned in sorted(load_pins().items()):
+    pins = load_pins()
+    for name, pinned in sorted(pins.items()):
         try:
             pinned.read_bytes()
         except ValueError as exc:
             (missing if "missing" in str(exc) else changed).append(name)
-    observed = {"files": len(load_pins()), "missing": missing, "changed": changed}
+    observed = {"files": len(pins), "missing": missing, "changed": changed}
     if missing:
         return Result(source["id"], "pinned-copies", "unreachable", f"missing: {', '.join(missing)}", observed)
     if changed:

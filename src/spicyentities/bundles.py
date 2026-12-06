@@ -17,7 +17,8 @@ import io
 import json
 import os
 import threading
-from collections.abc import Callable, Hashable, Mapping, Sequence
+from collections import OrderedDict
+from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import wraps
 from hashlib import sha256
@@ -155,84 +156,117 @@ def _root(pin: Mapping[str, Any]) -> Path:
     return Path(os.environ.get("SPICYENTITIES_BUNDLES_ROOT") or (REPO_ROOT / pin["root"])).resolve()
 
 
-def load_pins(path: Path | None = None) -> dict[str, BundleFile]:
-    """The pinned bundle files by name (no bytes read yet), from `path` or the manifest PIN_PATH names now."""
-    pin = json.loads((path or PIN_PATH).read_bytes())
-    root = _root(pin)
-    return {entry["name"]: BundleFile(entry["name"], entry["bundle"], root / entry["path"], entry["sha256"],
-                                      entry["bytes"], entry["sourceUrl"], entry["fetchedAt"])
-            for entry in pin["files"]}
+class Pins(Mapping[str, BundleFile]):
+    """I1: one read of the pin manifest. Its files and its identity (`key`: the bundles root and the manifest's
+    content digest) come from the same bytes, and every bundle read goes through it, so a computation keyed by
+    `key` reads exactly the pins that key names: a re-pin while a build runs changes neither its key nor its
+    reads. A build loads one snapshot and threads it through every consumer; none re-reads the live manifest."""
+
+    __slots__ = ("_files", "key")
+
+    def __init__(self, files: Mapping[str, BundleFile], key: tuple[str, str]) -> None:
+        self._files, self.key = dict(files), key
+
+    def __getitem__(self, name: str) -> BundleFile:
+        return self._files[name]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._files)
+
+    def __len__(self) -> int:
+        return len(self._files)
+
+    def bytes(self, name: str) -> bytes:
+        """A pinned file's verified bytes, read once per pinned identity (H3: path, digest and size; a re-pin
+        re-reads and re-verifies, and replaces the bytes held for that name)."""
+        pinned = self[name]
+        return _BYTES.setdefault(name, OneSlot()).get((str(pinned.path), pinned.sha256, pinned.byte_size),
+                                                      pinned.read_bytes)
+
+    def table(self, name: str, columns: Sequence[str] | None = None, *, systems: Sequence[str] | None = None) -> Any:
+        """A pinned parquet table as Arrow, read from its verified bytes (optionally only some `source_system`s)."""
+        import pyarrow.parquet as pq
+
+        return pq.read_table(io.BytesIO(self.bytes(name)), columns=list(columns) if columns else None,
+                             filters=[("source_system", "in", list(systems))] if systems else None)
+
+    def rows(self, name: str, columns: Sequence[str] | None = None) -> list[dict[str, Any]]:
+        """A pinned parquet table's rows, read from its verified bytes."""
+        return self.table(name, columns).to_pylist()
+
+    def csv_rows(self, name: str) -> list[dict[str, str]]:
+        """A pinned CSV file's rows, read from its verified bytes."""
+        import csv
+
+        return list(csv.DictReader(io.StringIO(self.bytes(name).decode("utf-8"))))
 
 
-def pins_key(path: Path | None = None) -> tuple[str, str]:
-    """H3: the identity of the pins in force: the bundles root and the pin manifest's content digest."""
+def load_pins(path: Path | None = None) -> Pins:
+    """The pin manifest at `path` (default: the one PIN_PATH names now), read once: its files (no bundle bytes
+    read yet) and its identity."""
     body = (path or PIN_PATH).read_bytes()
-    return str(_root(json.loads(body))), sha256(body).hexdigest()
+    pin = json.loads(body)
+    root = _root(pin)
+    return Pins({entry["name"]: BundleFile(entry["name"], entry["bundle"], root / entry["path"], entry["sha256"],
+                                           entry["bytes"], entry["sourceUrl"], entry["fetchedAt"])
+                 for entry in pin["files"]}, (str(root), sha256(body).hexdigest()))
 
 
-class OneSlot:
+class Slots:
+    """H3/H5/I4: at most `size` cached values, least recently used evicted first. Check, compute and insert run
+    under one lock: concurrent callers never lose theirs between check and lookup, and misses are serialized (one
+    computation in flight). A call naming a `scope` (a pin manifest's identity) first drops every value computed
+    under another scope, so a re-pin never keeps a prior generation's values alive."""
+
+    def __init__(self, size: int) -> None:
+        self._lock = threading.Lock()
+        self._size = size
+        self._slots: OrderedDict[Hashable, tuple[Hashable, Any]] = OrderedDict()  # key -> (scope, value)
+
+    def get(self, key: Hashable, compute: Callable[[], Any], *, scope: Hashable = None) -> Any:
+        with self._lock:
+            for stale in [k for k, (s, _) in self._slots.items() if s != scope]:
+                del self._slots[stale]
+            if key in self._slots:
+                self._slots.move_to_end(key)
+            else:
+                while len(self._slots) >= self._size:
+                    self._slots.popitem(last=False)  # release before computing the new value
+                self._slots[key] = (scope, compute())
+            return self._slots[key][1]
+
+    @property
+    def keys(self) -> tuple[Hashable, ...]:
+        return tuple(self._slots)
+
+
+class OneSlot(Slots):
     """H3/H5: one cached value under the key it was computed for. A call with another key (a re-pin, a new ledger
-    head) recomputes and replaces it, so a warm process re-checks what changed. Check, compute and insert run
-    under one lock: concurrent callers never hold two values, never lose theirs between check and lookup, and
-    misses are serialized (one computation in flight, never two landings alive at once)."""
+    head) recomputes and replaces it, so a warm process re-checks what changed (never two landings alive)."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._slot: tuple[Hashable, Any] | None = None
-
-    def get(self, key: Hashable, compute: Callable[[], Any]) -> Any:
-        with self._lock:
-            if self._slot is None or self._slot[0] != key:
-                self._slot = None  # release the old value before computing the new one
-                self._slot = (key, compute())
-            return self._slot[1]
+        super().__init__(1)
 
     @property
     def key(self) -> Hashable | None:
-        return None if self._slot is None else self._slot[0]
+        return self.keys[0] if self.keys else None
 
 
-def pinned_once(fn: Callable[[], Any]) -> Callable[[], Any]:
-    """H3: fn() cached for the pins in force (pins_key), in one slot; a re-pin in the same process recomputes it."""
+def pinned_once(fn: Callable[[Pins], Any]) -> Callable[..., Any]:
+    """H3/I1: fn(pins) cached in one slot under pins.key, computed from that same snapshot (never a second read of
+    the manifest). Callers pass the build's snapshot; without one, the manifest is read once for this call."""
     slot = OneSlot()
 
     @wraps(fn)
-    def once() -> Any:
-        return slot.get(pins_key(), fn)
+    def once(pins: Pins | None = None) -> Any:
+        snapshot = load_pins() if pins is None else pins
+        return slot.get(snapshot.key, lambda: fn(snapshot))
 
     once.slot = slot  # type: ignore[attr-defined]
     return once
 
 
 _BYTES: dict[str, OneSlot] = {}
-
-
-def bundle_bytes(name: str) -> bytes:
-    """A pinned bundle file's verified bytes, read once per pinned identity (H3: path, digest and size; a re-pin
-    re-reads and re-verifies, and replaces the bytes held for that name)."""
-    pinned = load_pins()[name]
-    return _BYTES.setdefault(name, OneSlot()).get((str(pinned.path), pinned.sha256, pinned.byte_size),
-                                                  pinned.read_bytes)
-
-
-def bundle_table(name: str, columns: Sequence[str] | None = None, *, systems: Sequence[str] | None = None) -> Any:
-    """A pinned parquet table as Arrow, read from its verified bytes (optionally only some `source_system`s)."""
-    import pyarrow.parquet as pq
-
-    return pq.read_table(io.BytesIO(bundle_bytes(name)), columns=list(columns) if columns else None,
-                         filters=[("source_system", "in", list(systems))] if systems else None)
-
-
-def bundle_csv_rows(name: str) -> list[dict[str, str]]:
-    """A pinned CSV file's rows, read from its verified bytes."""
-    import csv
-
-    return list(csv.DictReader(io.StringIO(bundle_bytes(name).decode("utf-8"))))
-
-
-def bundle_rows(name: str, columns: Sequence[str] | None = None) -> list[dict[str, Any]]:
-    """A pinned parquet table's rows, read from its verified bytes."""
-    return bundle_table(name, columns).to_pylist()
 
 
 def write_pin(root: str = DEFAULT_ROOT, path: Path = PIN_PATH) -> Path:

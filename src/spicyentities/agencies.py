@@ -29,9 +29,12 @@ from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from spicyentities.paths import FIXTURES_DIR
+
+if TYPE_CHECKING:
+    from spicyentities.bundles import Pins
 
 AGENCY_VIEW_DIR = FIXTURES_DIR / "agency-registry-view-1.6"
 AGENCY_VIEW_PIN_PATH = FIXTURES_DIR / "agency-registry-view-1.6.pin.json"
@@ -272,7 +275,8 @@ def _queue_row(category: str, reason: str, left: tuple[str, str], right: tuple[s
     }
 
 
-def agency_records(view: AgencyView, agencies: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+def agency_records(view: AgencyView, agencies: list[dict[str, Any]], pins: Pins | None = None
+                   ) -> dict[str, list[dict[str, Any]]]:
     """The view's agency claims, judgements, held items and fiscal-code attribute rows.
 
     Claims: every bridged, FPDS and LCNAF identifier on the FR record it attaches to (its L1 record).
@@ -282,7 +286,7 @@ def agency_records(view: AgencyView, agencies: list[dict[str, Any]]) -> dict[str
     """
     from datetime import UTC, datetime
 
-    from spicyentities.bundles import bundle_rows, load_pins
+    from spicyentities.bundles import load_pins
 
     by_fr = {row["id"]: row for row in agencies}
     slug = {row["id"]: row["slug"] for row in agencies}
@@ -369,9 +373,9 @@ def agency_records(view: AgencyView, agencies: list[dict[str, Any]]) -> dict[str
                     VIEW_METHOD, f"{view.view_id}#fr{row['id']}", f"codes {row['regulations_gov_codes']}",
                     view.sha(ORGANIZATIONS_MEMBER)))
     # LCNAF batch 1 (GOV-B): the view seals exactly the mechanical rows; the judged rest waits for G2.
-    pins = load_pins()
+    pins = load_pins() if pins is None else pins  # I1: the build's one snapshot when it passes one
     if LCNAF_BATCH_BUNDLE in pins:
-        batch = bundle_rows(LCNAF_BATCH_BUNDLE)
+        batch = pins.rows(LCNAF_BATCH_BUNDLE)
         sealed = {(_fr_id(r["fr_resource"]), r["lcnaf_id"]) for r in view.members[LCNAF_MEMBER][1]}
         mechanical = {(r["fr_agency_id"], i) for r in batch if r["mechanical"] for i in r["lcnaf_ids"]}
         if mechanical != sealed:

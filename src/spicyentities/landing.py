@@ -33,7 +33,7 @@ from urllib.parse import unquote
 
 import pyarrow as pa
 
-from spicyentities.bundles import OneSlot, bundle_csv_rows, bundle_rows, bundle_table, load_pins, pins_key
+from spicyentities.bundles import OneSlot, Pins, load_pins
 from spicyentities.guards import SYSTEM_DEFINITIONS, definition_multiplicity, judgement_id, system_pattern
 from spicyentities.ledger import Ledger, load_ledger
 from spicyentities.relationships import RL4_METHOD, landed_insiders
@@ -107,35 +107,58 @@ OWNER_VERDICTS: tuple[tuple[str, Node, Node, str, str, str], ...] = (
      "Wikidata id); ROR withdrew the School of Medicine's own record 012d2pf35 into UAB 008s83205. The Wikidata "
      "P6782 on the school item is one-directional."),
 )
+def capture_digest(a: Assertion) -> str:
+    """I3/I5: the content of one capture beyond its pair, method and locator: capture time, grade and rationale."""
+    return _sha16(a.created_at.isoformat(), a.grade, a.rationale)
+
+
+@dataclass(frozen=True, slots=True)
+class Capture:
+    """I5: one historical assertion of an owner-ruled pair, pinned by content: its method, the judgement id of its
+    capture time, its source locator and its capture digest. A corrected row that keeps pair, method and capture
+    time but changes the locator or the detail is a different capture."""
+
+    method: str
+    judgement_id: str
+    locator: str
+    digest: str
+
+    def recorded(self, a: Assertion) -> bool:
+        """The assertion is this capture: same method, capture time, locator and content."""
+        return (a.method, judgement_id(a.kind, a.left, a.right, a.created_at), a.locator, capture_digest(a)) == (
+            self.method, self.judgement_id, self.locator, self.digest)
+
+
 @dataclass(frozen=True, slots=True)
 class Superseded:
-    """F3/G1/H1: the bundle judgement row an owner verdict superseded (retracted at OWNER_AT since seed-v19): its
-    row id, the method that asserted it and the corroborations its recorded rationale cites ("Also asserted by
-    ..."), each pinned by content identity (method, judgement id of its capture time), as the row itself is.
-    Exactly those assertions are recognized at intake and rebuild the row byte for byte; a later assertion by the
-    same method is a different capture and goes to review."""
+    """F3/G1/H1/I5: the bundle judgement row an owner verdict superseded (retracted at OWNER_AT since seed-v19): the
+    capture that asserted it and the corroborations its recorded rationale cites ("Also asserted by ..."), each
+    pinned by content (Capture). Exactly those assertions are recognized at intake and rebuild the row byte for
+    byte; any other capture, by the same method or not, goes to review."""
 
-    judgement_id: str
-    method: str
-    also_asserted_by: tuple[tuple[str, str], ...] = ()  # (method, judgement_id)
+    row: Capture
+    also_asserted_by: tuple[Capture, ...] = ()
 
-    @staticmethod
-    def recorded(a: Assertion, method: str, jid: str) -> bool:
-        """The assertion is the recorded one: same method and the same capture (judgement id), not method alone."""
-        return a.method == method and judgement_id(a.kind, a.left, a.right, a.created_at) == jid
+    @property
+    def judgement_id(self) -> str:
+        return self.row.judgement_id
 
 
+_P1771, _P6782 = "upstream-crosswalk@wikidata-sparql-20261204-P1771", "upstream-crosswalk@wikidata-sparql-20261204-P6782"
 OWNER_SUPERSEDED: Mapping[tuple[str, Node, Node], Superseded] = {
     ("organization", ("ipeds_unitid", "241377"), ("wikidata_org", "Q5039438")):
-        Superseded("jdg-f845d4539da64e8e", "upstream-crosswalk@wikidata-sparql-20261204-P1771"),
-    ("person", ("bonica_rid", "cand181237"), ("icpsr", "14100")): Superseded("jdg-08fa598e66ed38ef", "dime-v4@4.0"),
+        Superseded(Capture(_P1771, "jdg-f845d4539da64e8e", "item=Q5039438 P1771", "c72ce5f6f7911e4d")),
+    ("person", ("bonica_rid", "cand181237"), ("icpsr", "14100")):
+        Superseded(Capture("dime-v4@4.0", "jdg-08fa598e66ed38ef", "record 1463", "044881be1e5e5c60")),
     ("organization", ("ipeds_unitid", "251242"), ("opeid", "02608500")):
-        Superseded("jdg-429a6fa420676c4d", "upstream-crosswalk@ipeds-hd2002-2024",
-                   (("upstream-crosswalk@scorecard-11022026-CW", "jdg-a9fbf5907ca8ff73"),)),
+        Superseded(Capture("upstream-crosswalk@ipeds-hd2002-2024", "jdg-429a6fa420676c4d", "hd2002.csv:line 5455",
+                           "16ac74c8bafc38e1"),
+                   (Capture("upstream-crosswalk@scorecard-11022026-CW", "jdg-a9fbf5907ca8ff73", "Crosswalk row 20506",
+                            "7e1d43245d7fb39b"),)),
     ("organization", ("ipeds_unitid", "157465"), ("wikidata_org", "Q5243247")):
-        Superseded("jdg-626480b6e621f6fa", "upstream-crosswalk@wikidata-sparql-20261204-P1771"),
+        Superseded(Capture(_P1771, "jdg-626480b6e621f6fa", "item=Q5243247 P1771", "7f92d7b91b11d6dd")),
     ("organization", ("ror", "https://ror.org/036554539"), ("wikidata_org", "Q7895038")):
-        Superseded("jdg-f0e63fe10847593f", "upstream-crosswalk@wikidata-sparql-20261204-P6782"),
+        Superseded(Capture(_P6782, "jdg-f0e63fe10847593f", "item=Q7895038 P6782", "907f8dff6b1641c7")),
 }
 # R14 attribute corrections the owner adjudicated (append-safe: the entity keeps its ID).
 OWNER_CORRECTIONS: Mapping[str, dict[str, Any]] = {
@@ -320,11 +343,11 @@ class Index:
 
 
 class _Lander:
-    def __init__(self, issued: Collection[tuple[str, str, str]]) -> None:
+    def __init__(self, issued: Collection[tuple[str, str, str]], pins: Pins | None = None) -> None:
         # The anchors the caller's verified ledger issued: the one ledger every issuance decision consults (F2).
         self.issued = issued
         self.landing = Landing()
-        self.pins = load_pins()
+        self.pins = load_pins() if pins is None else pins  # I1: the one snapshot every bundle read goes through
         self.index = Index(self.landing, self.queue)
         self.assertions: dict[tuple[str, Node, Node], Assertion] = {}
         self.queued: set[str] = set()
@@ -335,17 +358,20 @@ class _Lander:
             raise ValueError("Every owner verdict names the one bundle judgement it superseded (OWNER_SUPERSEDED)")
         # G1: the superseded row's own assertion and the corroborations its rationale cites, recognized at intake.
         self.superseded: dict[tuple[str, Node, Node], Assertion] = {}
-        self.superseded_also: defaultdict[tuple[str, Node, Node], set[tuple[str, str]]] = defaultdict(set)
+        self.superseded_also: defaultdict[tuple[str, Node, Node], set[Capture]] = defaultdict(set)
 
     # -- shared plumbing -------------------------------------------------
     def sha(self, source: str) -> str:
         return self.pins[source].sha256
 
     def queue(self, category: str, reason: str, kind: str, left: Node, right: Node | None, proposed: str,
-              grade: str | None, method: str, locator: str | None, detail: str | None, source: str) -> None:
+              grade: str | None, method: str, locator: str | None, detail: str | None, source: str, *,
+              capture: str | None = None) -> None:
+        """One review row, deduplicated by its id. `capture` (I3) adds a capture's content to the id, so two distinct
+        captures of one pair, method and locator are two rows; without it the id (and every shipped id) is as before."""
         if right is not None:
             left, right = sorted((left, right))
-        queue_id = f"rq-{_sha16(category, kind, *left, *(right or (None, None)), method, locator)}"
+        queue_id = f"rq-{_sha16(category, kind, *left, *(right or (None, None)), method, locator, *filter(None, (capture,)))}"
         if queue_id in self.queued:
             return
         self.queued.add(queue_id)
@@ -392,29 +418,27 @@ class _Lander:
             held.corroborated_by.append(assertion.method)
 
     def intake_owned(self, key: tuple[str, Node, Node], a: Assertion) -> None:
-        """G1: an assertion of an owner-ruled pair is either part of the superseded row's record (its own
-        assertion, or a corroboration its rationale cites) or a later assertion, which goes to review at once:
+        """G1/I5: an assertion of an owner-ruled pair is either part of the superseded row's record (its own
+        capture, or a corroboration its rationale cites, each matched by content) or another capture, which goes to
+        review at once, one row per distinct capture (I3):
         contradicts-negative against an owner negative, owner-adjudicated-pair beside an owner positive. Never
         retracted on the ruling's date (that would date a retraction before its row). Independent of order and
         strength: no assertion displaces, drops or rewrites another."""
         kind, left, right = key
         pinned = OWNER_SUPERSEDED[key]
-        also = next((c for c in pinned.also_asserted_by if pinned.recorded(a, *c)), None)
-        if pinned.recorded(a, pinned.method, pinned.judgement_id):
-            held = self.superseded.get(key)
-            if held is not None and (held.grade, held.rationale) != (a.grade, a.rationale):
-                raise ValueError(f"Superseded judgement {pinned.judgement_id} is asserted twice with different "
-                                 "content; the recorded row cannot be told apart")
+        also = next((c for c in pinned.also_asserted_by if c.recorded(a)), None)
+        if pinned.row.recorded(a):  # I5: content-pinned, so a repeat of it is the same row (ROR 036554539 comes twice)
             self.superseded.setdefault(key, a)
         elif also is not None:
             self.superseded_also[key].add(also)
         elif self.owner[key][0] == "negative":
             self.queue("contradicts-negative", "a current negative judgement says these are different entities",
-                       kind, left, right, "positive", a.grade, a.method, a.locator, a.rationale, a.source)
+                       kind, left, right, "positive", a.grade, a.method, a.locator, a.rationale, a.source,
+                       capture=capture_digest(a))
         else:
             self.queue("owner-adjudicated-pair", "the owner already ruled this pair; a later assertion waits for "
                        "review beside the owner's positive", kind, left, right, "positive", a.grade, a.method,
-                       a.locator, a.rationale, a.source)
+                       a.locator, a.rationale, a.source, capture=capture_digest(a))
 
     def superseded_rows_asserted(self) -> None:
         """F3/G1: each superseded row is still asserted exactly as recorded (its own assertion and every
@@ -492,7 +516,7 @@ class _Lander:
         G1: the row is rebuilt from its own assertion and the corroborations it recorded, nothing else."""
         kind, left, right = key
         verdict, section, rationale = self.owner[key]
-        a, also = self.superseded[key], [method for method, _ in OWNER_SUPERSEDED[key].also_asserted_by]
+        a, also = self.superseded[key], [c.method for c in OWNER_SUPERSEDED[key].also_asserted_by]
         owners = {self.index.entity_of(kind, left), self.index.entity_of(kind, right)}
         one = owners.pop() if len(owners) == 1 and None not in owners else None
         self.landing.judgements.append({
@@ -546,7 +570,7 @@ class _Lander:
             })
 
         # P1: one person per bioguide; Members of Congress are public officials.
-        for row in bundle_rows("p1-people"):
+        for row in self.pins.rows("p1-people"):
             name = row["name_official_full"] or " ".join(filter(None, (
                 row["name_first"], row["name_middle"], row["name_last"], row["name_suffix"])))
             birth = int(row["birth_date"][:4]) if row["birth_date"] else None
@@ -554,7 +578,7 @@ class _Lander:
         self.landing.stats["entities:person"]["congress-legislators"] = len(idx.specs)
 
         # P3 Wikidata: the withdrawn bioguide claims congress-legislators still asserts (sheet C).
-        p3_ids = bundle_rows("p3-identifiers")
+        p3_ids = self.pins.rows("p3-identifiers")
         # (bioguide, QID) pairs P3's crosscheck found deprecated on Wikidata as withdrawn values.
         withdrawn = {("B000552", "Q7104081"), ("S000446", "Q2423319")}
 
@@ -582,7 +606,7 @@ class _Lander:
                         if row["source_system"] == "fjc" and ("fjc", row["source_identifier"]) in idx.specs}
 
         # P1 identifiers and judgements.
-        for row in bundle_rows("p1-identifiers"):
+        for row in self.pins.rows("p1-identifiers"):
             system = P1_SYSTEM_ALIASES.get(row["source_system"], row["source_system"])
             hub = ("bioguide", row["hub_bioguide"])
             self.claim("p1-identifiers", system, row["source_identifier"], "person", p1_method, row["source_locator"],
@@ -602,7 +626,7 @@ class _Lander:
                 continue
             idx.attach("person", hub, node, source="p1-identifiers", method=p1_method, locator=row["source_locator"])
         for name, held in (("p1-judgements", False), ("p1-judgements-held", True)):
-            for row in bundle_rows(name):
+            for row in self.pins.rows(name):
                 left = (P1_SYSTEM_ALIASES.get(row["left_source_system"], row["left_source_system"]),
                         normalize(row["left_source_system"], row["left_source_identifier"]))
                 right = (P1_SYSTEM_ALIASES.get(row["right_source_system"], row["right_source_system"]),
@@ -617,8 +641,8 @@ class _Lander:
                                            _timestamp(row["fetched_at"]), row["rationale"], row["source_locator"], name))
 
         # P2 Voteview: icpsr is many per person (party switches, re-entry; sheet A).
-        p2 = bundle_rows("p2-judgements")
-        p2_ids = bundle_rows("p2-identifiers")
+        p2 = self.pins.rows("p2-judgements")
+        p2_ids = self.pins.rows("p2-identifiers")
         for row in p2_ids:
             holder = ((row["anchor_source_system"], row["anchor_source_identifier"])
                       if row["anchor_source_identifier"] else None)
@@ -648,7 +672,7 @@ class _Lander:
         rid_rows = [r for r in p2 if r["method_version"].startswith("dime-")]
         # P2's hand check against Voteview, keyed by the DIME (rid, icpsr) it judged.
         flags = {(f["rid"], f["dime_icpsr"]): (line, f)
-                 for line, f in enumerate(bundle_csv_rows("p2-voteview-dime-flags"), start=2)}
+                 for line, f in enumerate(self.pins.csv_rows("p2-voteview-dime-flags"), start=2)}
         flags_at = _timestamp(self.pins["p2-voteview-dime-flags"].fetched_at)
         reach: dict[str, set[Node]] = defaultdict(set)
         for row in rid_rows:
@@ -732,7 +756,7 @@ class _Lander:
 
         # P3 Wikidata identifiers and judgements (hub bioguide, or the judge's own entity by its QID).
         for name, held in (("p3-identifiers", False), ("p3-identifiers-held", True)):
-            for row in bundle_rows(name):
+            for row in self.pins.rows(name):
                 system = row["source_system"]
                 hub = (("bioguide", row["hub_bioguide"]) if row["hub_bioguide"]
                        else judge_by_qid.get(row["qid"]))
@@ -757,7 +781,7 @@ class _Lander:
                 idx.attach("person", hub, node, source=name, method="wikidata@2026-12-04",
                            locator=row["source_locator"])
         for name, held in (("p3-judgements", False), ("p3-judgements-held", True)):
-            for row in bundle_rows(name):
+            for row in self.pins.rows(name):
                 left = (row["left_source_system"], normalize(row["left_source_system"], row["left_source_identifier"]))
                 right = (row["right_source_system"],
                          normalize(row["right_source_system"], row["right_source_identifier"]))
@@ -785,8 +809,8 @@ class _Lander:
         import pyarrow.compute as pc
 
         idx, stats, kind = self.index, self.landing.stats["gleif"], "organization"
-        records = {r["lei"]: r for r in bundle_rows("p4-gleif")}
-        cand = bundle_table("p4-identifiers")
+        records = {r["lei"]: r for r in self.pins.rows("p4-gleif")}
+        cand = self.pins.table("p4-identifiers")
         lei_rows = cand.filter(pc.is_in(cand["source_system"], pa.array(["lei", "sec"]))).to_pylist()
         name_of = {(r["source_system"], r["source_identifier"]): r["name"] for r in lei_rows}
         for r in lei_rows:
@@ -801,10 +825,10 @@ class _Lander:
         # (registration authority, system, method, pairs as (lei, value, locator, created_at, rationale, flags))
         edgar = [(r["left_source_identifier"], r["right_source_identifier"], r["rationale"].rsplit("; ", 1)[-1],
                   _timestamp(r["created_at"]), r["rationale"], set(filter(None, (r["flags"] or "").split(";"))))
-                 for r in bundle_rows("p4-judgements") if r["right_source_system"] == "sec"]
+                 for r in self.pins.rows("p4-judgements") if r["right_source_system"] == "sec"]
         stats["sec_series proposals held (D1: fund series are attributes of the trust)"] = sum(
-            1 for r in bundle_rows("p4-judgements") if r["right_source_system"] == "sec_series")
-        for r in bundle_rows("p4-judgements"):
+            1 for r in self.pins.rows("p4-judgements") if r["right_source_system"] == "sec_series")
+        for r in self.pins.rows("p4-judgements"):
             if r["right_source_system"] == "sec_series":
                 self.claim("p4-judgements", "sec_series", r["right_source_identifier"], kind, GLEIF_METHOD,
                            r["rationale"].rsplit("; ", 1)[-1], holder=("lei", r["left_source_identifier"]),
@@ -897,15 +921,15 @@ class _Lander:
         kind = "organization"
         methods = {"ipeds": "ipeds-hd@2002-2024", "ipeds_system": "ipeds-hd@2024", "ror": "ror@v2.16",
                    "wikidata": "wikidata@2026-12-04"}
-        inst = bundle_rows("p5-institutions")
+        inst = self.pins.rows("p5-institutions")
         record = {(r["source_system"], r["source_identifier"]): r for r in inst}
         ror_status = {r["source_identifier"]: r["status"] for r in inst if r["source_system"] == "ror"}
-        school_level = {r["child_id"] for r in bundle_rows("p5-edges") if r["sub_unit_class"] == "school_level"}
+        school_level = {r["child_id"] for r in self.pins.rows("p5-edges") if r["sub_unit_class"] == "school_level"}
         other_subunits = {r["source_identifier"] for r in inst
                           if r["source_system"] == "wikidata" and r["record_kind"] == "sub_unit"} - school_level
 
         # Claims: every registered identifier P5 carries, on its record.
-        ids = bundle_rows("p5-identifiers")
+        ids = self.pins.rows("p5-identifiers")
         for r in ids:
             system = P5_SCHEMES.get(r["id_scheme"])
             if system is None:
@@ -935,7 +959,7 @@ class _Lander:
             return spec
 
         # IPEDS institutions: one entity per UnitID; re-issued UnitIDs split by era (D4).
-        life = bundle_rows("p5-lifecycle")
+        life = self.pins.rows("p5-lifecycle")
         merged_into: dict[str, tuple[str, date, str]] = {}
         closed_on: dict[str, tuple[date, str]] = {}
         for r in life:
@@ -1028,7 +1052,7 @@ class _Lander:
                        valid_through=_year_end(r["valid_to"]))
 
         # Asserted crosswalks. Double-assigned UnitIDs and ROR-vs-Wikidata disagreements go to the queue whole.
-        judg = bundle_rows("p5-judgements")
+        judg = self.pins.rows("p5-judgements")
 
         def nodes(r: Mapping[str, Any]) -> tuple[Node, Node]:
             ls, rs = P5_SCHEMES[r["left_scheme"]], P5_SCHEMES[r["right_scheme"]]
@@ -1092,7 +1116,7 @@ class _Lander:
                 if m.endswith("coclaim-P1771-P6782") and right[1] in doubtful_units:
                     continue  # rides on a held P1771 statement
                 link(left, right, r, may_attach_qid="ror-v2.16-external_ids" in m)
-            for r in bundle_rows("p5-transitive"):
+            for r in self.pins.rows("p5-transitive"):
                 ror, unit = ("ror", normalize("ror", r["ror"])), ("ipeds_unitid", r["ipeds_unitid"])
                 if r["also_direct_coclaim"] == "True" or unit[1] in doubtful_units or any(
                         a == ror for a, _ in ror_ext_conflicts):
@@ -1131,7 +1155,7 @@ class _Lander:
                                            f"({r['detail'] or m}).", r["locator"], "p5-judgements"))
 
         # UnitID re-use candidates beyond the one adjudicated split (D4) wait for review.
-        reuse = bundle_rows("p5-reuse")
+        reuse = self.pins.rows("p5-reuse")
         strong = [r for r in reuse if "|" in (r["opeid6_values"] or "") and "|" in (r["ein_values"] or "")
                   and (r["n_names"] or 0) > 1 and r["unitid"] not in UNITID_ERA_SPLITS]
         for r in strong:
@@ -1179,7 +1203,7 @@ class _Lander:
             1 for s in idx.specs.values() if s["row"]["status"] == "merged")
 
         # Parents: a campus's current IPEDS system; a school unit's institution.
-        edges = bundle_rows("p5-edges")
+        edges = self.pins.rows("p5-edges")
         system_of: dict[str, tuple[str, str]] = {}
         for r in edges:
             if r["relation"] == "member_of_system" and r["valid_to"] == str(HD_LATEST_YEAR):
@@ -1209,10 +1233,10 @@ class _Lander:
                        "acronym": "short"}
         seen_labels = {(a, "canonical", s["row"]["canonical_name"]) for a, s in idx.specs.items()}
         split_owners = {("wikidata_org", qid) for _, qid, _ in UNITID_ERA_SPLITS.values()}
-        later_era_names = {r["name"].strip() for r in bundle_rows("p5-aliases")
+        later_era_names = {r["name"].strip() for r in self.pins.rows("p5-aliases")
                            if r["source_identifier"] in UNITID_ERA_SPLITS and r["source_system"] == "ipeds"
                            and r["valid_from"] and int(r["valid_from"]) >= UNITID_ERA_SPLITS[r["source_identifier"]][0]}
-        for r in bundle_rows("p5-aliases"):
+        for r in self.pins.rows("p5-aliases"):
             label_kind = label_kinds.get(r["kind"])
             system = P5_RECORD_SYSTEMS.get(r["source_system"])
             if label_kind is None or system is None or not (r["name"] or "").strip():
@@ -1247,10 +1271,10 @@ class _Lander:
         idx, kind, stats = self.index, "organization", self.landing.stats["committees"]
         source = "gb-committee-entities"
         fetched = _timestamp(self.pins[source].fetched_at)
-        entities = bundle_rows(source)
+        entities = self.pins.rows(source)
         codes = {r["source_identifier"] for r in entities}
-        multi = {r["system_code"] for r in bundle_rows("gb-committee-lcnaf-multi")}
-        held_parent = {r["system_code"]: r for r in bundle_rows("gb-committee-parents")}
+        multi = {r["system_code"] for r in self.pins.rows("gb-committee-lcnaf-multi")}
+        held_parent = {r["system_code"]: r for r in self.pins.rows("gb-committee-parents")}
         for r in entities:
             code = r["source_identifier"]
             if r["source_system"] != "house-committee-code":
@@ -1278,7 +1302,7 @@ class _Lander:
         # tenure's official and Library of Congress names are aliases over that tenure. A tenure ends the
         # day before the next begins when congress.gov stamps both on one date.
         eras: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for r in bundle_rows("gb-committee-labels"):
+        for r in self.pins.rows("gb-committee-labels"):
             eras[r["system_code"]].append(r)
         rows_added = 0
         for code, rows in sorted(eras.items()):
@@ -1318,10 +1342,10 @@ class _Lander:
         stats["committees with a dated canonical"] = len(eras)
 
         # THOMAS ids and LCNAF ids attach through the bundle's code pairs, then land as its judgements.
-        held_ids = {r["key"] for r in bundle_rows("gb-committee-queue") if r["kind"] == "lcnaf-id-on-two-codes"}
+        held_ids = {r["key"] for r in self.pins.rows("gb-committee-queue") if r["kind"] == "lcnaf-id-on-two-codes"}
         method_of = {"thomas-committee-id": f"ct-normalize@{CT_COMMIT}", "lcnaf-id": f"congress-gov-history@{CONGRESS_GOV_PIN}"}
         system_of = {"thomas-committee-id": "thomas_committee", "lcnaf-id": "lcnaf"}
-        for r in bundle_rows("gb-committee-judgements"):
+        for r in self.pins.rows("gb-committee-judgements"):
             if r["left_source_system"] != "house-committee-code" or r["judgement"] != "positive":
                 raise ValueError(f"Unexpected committee judgement {r['left_source_system']} {r['judgement']}")
             code, system, value = r["left_source_identifier"], system_of[r["right_source_system"]], r["right_source_identifier"]
@@ -1339,7 +1363,7 @@ class _Lander:
                 self.assert_pair(Assertion(kind, anchor, node, r["evidence_grade_proposed"], method, fetched,
                                            f"{r['rationale']} ({r['method_version']})", locator,
                                            "gb-committee-judgements"))
-        for r in bundle_rows("gb-committee-queue"):
+        for r in self.pins.rows("gb-committee-queue"):
             category = f"committee-{r['kind']}"
             if r["kind"] == "lcnaf-id-on-two-codes":
                 left, right = ("lcnaf", r["key"]), None
@@ -1368,7 +1392,7 @@ class _Lander:
         idx, kind = self.index, "organization"
         source = "gb-court-entities"
         fetched = _timestamp(self.pins[source].fetched_at)
-        courts = bundle_rows(source)
+        courts = self.pins.rows(source)
         ids = {r["id"] for r in courts}
         for r in courts:
             name = (r["full_name"] or "").strip()
@@ -1389,8 +1413,8 @@ class _Lander:
             })
         self.landing.stats["courts"]["entities"] = len(courts)
         fjc_names = {r["court_label_id"].rsplit("fjc-court-label:", 1)[1]: r["court_name_raw"]
-                     for r in bundle_rows("gb-court-fjc-labels")}
-        for r in bundle_rows("gb-court-judgements"):
+                     for r in self.pins.rows("gb-court-fjc-labels")}
+        for r in self.pins.rows("gb-court-judgements"):
             if r["left_source_system"] != "courtlistener-court-id" or r["judgement"] != "positive":
                 raise ValueError(f"Unexpected court judgement {r['left_source_system']} {r['judgement']}")
             anchor = ("courtlistener_court", r["left_source_identifier"])
@@ -1412,10 +1436,10 @@ class _Lander:
                             (k, v) for k, v, *_ in spec["labels"]}:
                         spec["labels"].append(("alias", label, None, None))
         label_of_name: dict[str, str] = {}
-        for r in bundle_rows("gb-court-fjc-labels"):
+        for r in self.pins.rows("gb-court-fjc-labels"):
             if label_of_name.setdefault(r["court_name_raw"], r["court_label_id"]) != r["court_label_id"]:
                 raise ValueError(f"Two FJC court labels share the name {r['court_name_raw']!r}")
-        for r in bundle_rows("gb-court-queue"):
+        for r in self.pins.rows("gb-court-queue"):
             if r["kind"].startswith("fjc-label"):
                 left = ("fjc_court_label", label_of_name[r["key"]].rsplit("fjc-court-label:", 1)[1])
             elif r["kind"] == "pcl-listed-not-derived":
@@ -1436,7 +1460,7 @@ class _Lander:
         itself a landed sec organization. Ambiguous owners, 'other'-flag edges and edges without a usable
         period go to the queue (dispositions b, c).
         """
-        insiders = landed_insiders()
+        insiders = landed_insiders(self.pins)
         if insiders is None:
             return
         idx, stats = self.index, self.landing.stats["sec-insiders"]
@@ -1533,10 +1557,10 @@ def _event_date(text: str | None, year: str | None) -> date:
     return date(int(year), 1, 1)
 
 
-def land(ledger: Ledger) -> Landing:
-    """Land every pinned bundle; deterministic for fixed pins and a fixed ledger (its issued anchors decide
+def land(ledger: Ledger, pins: Pins) -> Landing:
+    """Land every bundle `pins` names; deterministic for fixed pins and a fixed ledger (its issued anchors decide
     whether a doubted insider person stays)."""
-    lander = _Lander(ledger.by_anchor.keys())
+    lander = _Lander(ledger.by_anchor.keys(), pins)
     lander.owner_negatives()
     lander.owner_notes()
     lander.people()
@@ -1568,7 +1592,7 @@ def _repository_ledger() -> Ledger:
 _LANDING = OneSlot()
 
 
-def landed(ledger: Ledger | None = None) -> Landing:
+def landed(ledger: Ledger | None = None, pins: Pins | None = None) -> Landing:
     """The landing decided against `ledger` (default: the repository ledger), cached for the latest verified head.
 
     F2: a caller resolves IDs against the same ledger the landing's issuance decisions read, so pass the one
@@ -1576,4 +1600,5 @@ def landed(ledger: Ledger | None = None) -> Landing:
     """
     if ledger is None:
         ledger = _repository_ledger()
-    return _LANDING.get((str(ledger.path), ledger.head_sha256, pins_key()), lambda: land(ledger))
+    snapshot = load_pins() if pins is None else pins  # I1: key and landing from one manifest read
+    return _LANDING.get((str(ledger.path), ledger.head_sha256, snapshot.key), lambda: land(ledger, snapshot))

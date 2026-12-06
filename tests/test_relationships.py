@@ -15,8 +15,9 @@ from pathlib import Path
 import duckdb
 import pytest
 
-from spicyentities.bundles import bundle_table, load_pins
-from spicyentities.guards import RELATIONSHIP_ASSERTERS, RELATIONSHIP_TYPES, relationship_id, relationship_key
+from spicyentities.bundles import load_pins
+from spicyentities.guards import (CONTRIBUTION_TABLE_PATTERNS, RELATIONSHIP_ASSERTERS, RELATIONSHIP_TYPES, _LOCATOR_TABLE,
+                                  relationship_id, relationship_key)
 from spicyentities.relationships import (
     EDGE_BUNDLE,
     MENTION_BUNDLE,
@@ -105,10 +106,10 @@ def test_mention_normalization_and_keys_agree_between_python_and_sql() -> None:
 
 @pytest.mark.skipif(MENTION_BUNDLE not in load_pins(), reason="no relationship bundle pinned")
 def test_every_landed_mention_normalizes_identically_in_python_and_sql() -> None:
-    mentions = bundle_table(MENTION_BUNDLE).to_pylist()
+    mentions = load_pins().table(MENTION_BUNDLE).to_pylist()
     assert {row["rule_version"] for row in mentions} == {NAME_RULE}
     con = duckdb.connect()
-    con.register("m", bundle_table(MENTION_BUNDLE))
+    con.register("m", load_pins().table(MENTION_BUNDLE))
     sql = dict(con.execute(f"SELECT mention_identifier, {normalized_sql('mention_text')} FROM m").fetchall())
     for row in mentions:
         assert normalize_name(row["mention_text"]) == sql[row["mention_identifier"]] == row["normalized_text"]
@@ -244,7 +245,7 @@ def test_a_file_the_pinned_index_does_not_publish_is_refused(tmp_path) -> None:
 def test_review_routes_conflicts_and_termination_anomalies_with_their_locators() -> None:
     """I5, I6, I9 on the pinned bundle: principal-committee conflicts carry every claim's locator; a stated LDA
     termination is the episode's end even when a later filing exists; unnormalizable names are kept."""
-    review = bundle_table(REVIEW_BUNDLE).to_pylist()
+    review = load_pins().table(REVIEW_BUNDLE).to_pylist()
     by = {}
     for row in review:
         by.setdefault(row["category"], []).append(row)
@@ -252,7 +253,7 @@ def test_review_routes_conflicts_and_termination_anomalies_with_their_locators()
     assert conflicts and all(len(row["locator"].split(" | ")) >= 2 for row in conflicts)
     assert all(row["left_source_system"] == "fec_candidate" for row in conflicts)
     edges = duckdb.connect()
-    edges.register("e", bundle_table(EDGE_BUNDLE))
+    edges.register("e", load_pins().table(EDGE_BUNDLE))
     later = by["lda-filing-after-termination"]
     sample = later[:: max(1, len(later) // 50)]
     for row in sample:
@@ -273,7 +274,7 @@ def test_review_routes_conflicts_and_termination_anomalies_with_their_locators()
 def test_pinned_bundle_holds_the_wall_and_the_contract() -> None:
     receipts = [json.loads(line) for line in Path(load_pins()[RECEIPT_BUNDLE].path).read_text().splitlines() if line]
     check_receipts(receipts)  # layer 1, on the pinned receipts
-    edges = bundle_table(EDGE_BUNDLE)
+    edges = load_pins().table(EDGE_BUNDLE)
     con = duckdb.connect()
     con.register("edges", edges)
     # Layer 2, on the landed bytes: an FEC edge joins only candidates, committees and organization mentions.
@@ -558,10 +559,9 @@ def test_ultimate_parents_reconcile_with_the_bundle() -> None:
 def _rl5_receipts() -> dict:
     import json
 
-    from spicyentities.bundles import bundle_bytes
     from spicyentities.relationships import RL5_RECEIPTS
 
-    return json.loads(bundle_bytes(RL5_RECEIPTS))
+    return json.loads(load_pins().bytes(RL5_RECEIPTS))
 
 
 def test_the_pinned_rl5_receipts_pass_the_provenance_check() -> None:
@@ -631,11 +631,42 @@ def test_a_re_pin_in_a_warm_process_is_re_checked(tmp_path: Path, monkeypatch: p
     (tmp_path / "phase2.pin.json").write_text(json.dumps(manifest))
     with monkeypatch.context() as m:
         m.setattr(bundles, "PIN_PATH", tmp_path / "phase2.pin.json")
-        assert bundles.bundle_bytes(RL5_RECEIPTS) == body
+        assert bundles.load_pins().bytes(RL5_RECEIPTS) == body
         with pytest.raises(ValueError, match="ACQ-RL5 receipts"):
             landed_ultimate_parents()
     assert landed_ultimate_parents() is not None
-    assert bundles.bundle_bytes(RL5_RECEIPTS) != body
+    assert bundles.load_pins().bytes(RL5_RECEIPTS) != body
+
+
+def test_a_re_pin_between_key_and_read_is_keyed_to_what_was_read(tmp_path: Path,
+                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """I1: the cache key and the landing come from one manifest snapshot. A re-pin to a manifest without RL5 takes
+    effect right after the first read of the manifest (fix 5 read the key there, then re-read the manifest inside
+    the landing): the value cached under the digest read is the full landing of those pins (16,035 edges, 5,747
+    review rows), never a None computed from the flipped file; the flipped pins get their own key and value."""
+    from spicyentities import bundles
+    from spicyentities.relationships import landed_ultimate_parents
+
+    manifest = json.loads(bundles.PIN_PATH.read_bytes())
+    manifest["files"] = [e for e in manifest["files"] if not e["name"].startswith("rl5-")]
+    flipped = tmp_path / "phase2.pin.json"
+    flipped.write_text(json.dumps(manifest))
+    reads: list[str] = []
+
+    class RePinnedAfterRead(type(bundles.PIN_PATH)):  # type: ignore[misc]
+        def read_bytes(self) -> bytes:
+            body = super().read_bytes()
+            reads.append(sha256(body).hexdigest())
+            monkeypatch.setattr(bundles, "PIN_PATH", flipped)  # a concurrent re-pin, just after this read
+            return body
+
+    landed_ultimate_parents.slot.get("reset", lambda: None)  # force a computation on the next call
+    monkeypatch.setattr(bundles, "PIN_PATH", RePinnedAfterRead(bundles.PIN_PATH))
+    parents = landed_ultimate_parents()
+    assert len(reads) == 1 and landed_ultimate_parents.slot.key[1] == reads[0]  # keyed by the one read
+    assert parents is not None and (parents.counts["edges"], parents.counts["queue"]) == (16035, 5747)
+    assert landed_ultimate_parents() is None  # the flipped pins: their own key and value
+    assert landed_ultimate_parents.slot.key[1] == sha256(flipped.read_bytes()).hexdigest()
 
 
 def test_rl4_and_rl5_refuse_without_the_base_edge_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -658,6 +689,25 @@ def test_rl4_and_rl5_refuse_without_the_base_edge_bundle(tmp_path: Path, monkeyp
         rels = landed_relationships()
         assert rels.edges is None
         _with_insider_edges(rels)  # the edge path
+
+
+@pytest.mark.parametrize(("locator", "table"), [
+    ("spicy-regs:fec_committees@sha256:" + "0" * 64 + "#{}", "fec_committees"),
+    ("usaspending:fec_receipts@sha256:" + "0" * 64 + '#{"line":1}', "fec_receipts"),
+    ('seed:fec_receipts#{"line":1}', "fec_receipts"),
+    ('seed:fec-receipts#{"line":1}', "fec_receipts"),
+    ("SEED:ITCONT#x", "itcont"),
+    ("seed:fec_receipts", "fec_receipts"),
+    ('seed:itcont#{"a":\n"b"}', "itcont"),
+    ('seed:fec-committees-ref#{"committee_id":"C99999993"}', "fec_committees_ref"),
+])
+def test_the_statutory_guards_read_the_table_of_either_locator_form(locator: str, table: str) -> None:
+    """I2: the table or dataset is read from the publisher form and the seed form alike (the seed form was returned
+    whole, so no contribution pattern could match it); only the last, a shipped seed dataset, is not walled."""
+    con = duckdb.connect()
+    got = con.execute(f"SELECT {_LOCATOR_TABLE.replace('evidence_locator', '$1')}", [locator]).fetchone()[0]
+    walled = any(con.execute("SELECT ? LIKE ?", [got, p]).fetchone()[0] for p in CONTRIBUTION_TABLE_PATTERNS)
+    assert (got, walled) == (table, table != "fec_committees_ref" and table != "fec_committees")
 
 
 def test_the_published_locator_contract_names_every_namespace_the_guard_accepts() -> None:

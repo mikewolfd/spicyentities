@@ -42,6 +42,7 @@ from spicyentities.guards import (
     relationship_key,
 )
 from spicyentities.agencies import agency_records, load_agency_view
+from spicyentities.bundles import Pins, load_pins
 from spicyentities.landing import _pattern, landed
 from spicyentities.landing_registrants import BULK_SYSTEMS, RegistrantLanding, landed_registrants
 from spicyentities.ledger import EntityClaim, Ledger
@@ -1508,7 +1509,7 @@ def _agency_spec(row: Mapping[str, Any], by_fr: Mapping[int, Mapping[str, Any]],
 
 
 def _entity_specs(agencies: Sequence[Mapping[str, Any]], uei: str, legal_business_name: str,
-                  ledger: Ledger | None = None) -> list[dict[str, Any]]:
+                  ledger: Ledger | None = None, pins: Pins | None = None) -> list[dict[str, Any]]:
     """Seed entities keyed by issuance anchor; IDs come from the ledger, never from names.
 
     `ledger` is the one the caller resolves against (default: the repository ledger): the landing's issuance
@@ -1564,17 +1565,17 @@ def _entity_specs(agencies: Sequence[Mapping[str, Any]], uei: str, legal_busines
              identifiers=[("fec_committee", "C99999992")]),
     ]
     # The Phase 2 bundles' entities (ss-kssi), beside the constructed fixtures above.
-    return specs + landed(ledger).specs
+    return specs + landed(ledger, pins).specs
 
 
-def _registrants(specs: Sequence[Mapping[str, Any]]) -> RegistrantLanding:
+def _registrants(specs: Sequence[Mapping[str, Any]], pins: Pins | None = None) -> RegistrantLanding:
     """The column-wise SAM/FEC/LDA landing, skipping every value an entity in `specs` already owns."""
     reserved = frozenset((system, value) for spec in specs for system, value, *_ in spec["identifiers"]
                          if system in BULK_SYSTEMS)
-    return landed_registrants(tuple((system, _pattern(system).pattern) for system in BULK_SYSTEMS), reserved)
+    return landed_registrants(tuple((system, _pattern(system).pattern) for system in BULK_SYSTEMS), reserved, pins)
 
 
-def _claims(specs: Sequence[Mapping[str, Any]]) -> list[EntityClaim]:
+def _claims(specs: Sequence[Mapping[str, Any]], pins: Pins | None = None) -> list[EntityClaim]:
     """Ledger claims: an entity recovers its ID through any identifier it has held,
     except an ended value of a time-scoped system, which may now name another entity.
     The column-wise registrants hold only their anchor, so it is their whole claim."""
@@ -1582,16 +1583,18 @@ def _claims(specs: Sequence[Mapping[str, Any]]) -> list[EntityClaim]:
         (system, value) for system, value, _, _, valid_through in spec["identifiers"]
         if valid_through is None or system not in TIME_SCOPED_SYSTEMS))
               for spec in specs]
-    reg = _registrants(specs)
+    reg = _registrants(specs, pins)
     claims += [EntityClaim("organization", anchor, (anchor,)) for anchor in zip(
         reg.entities["anchor_system"].to_pylist(), reg.entities["anchor_identifier"].to_pylist(), strict=True)]
     return claims
 
 
 def seed_claims(agencies: Sequence[Mapping[str, Any]], uei: str, legal_business_name: str,
-                ledger: Ledger | None = None) -> list[EntityClaim]:
-    """The seed entities, as ledger claims: issuance anchor plus every identifier each has held."""
-    return _claims(_entity_specs(agencies, uei, legal_business_name, ledger))
+                ledger: Ledger | None = None, pins: Pins | None = None) -> list[EntityClaim]:
+    """The seed entities, as ledger claims: issuance anchor plus every identifier each has held (I1: every bundle
+    read through one pin snapshot, the manifest read once when none is given)."""
+    pins = load_pins() if pins is None else pins
+    return _claims(_entity_specs(agencies, uei, legal_business_name, ledger, pins), pins)
 
 
 def _judgement(kind: str, left: Anchor, right: Anchor, judgement: str, grade: str, *, created_at: datetime,
@@ -1674,11 +1677,12 @@ def seed_relationships() -> list[dict[str, Any]]:
     ]
 
 
-def _with_insider_edges(rels: Any) -> tuple[pa.Table | None, frozenset[str]]:
+def _with_insider_edges(rels: Any, pins: Pins | None = None) -> tuple[pa.Table | None, frozenset[str]]:
     """RL1-RL3's edges, RL4's insider roles and RL5's parents as one column-wise bulk, with their sources. H4: the
     RL4/RL5 landings are read before the base check; without the base bundle they refuse (as on the review-queue
     path), so no early return drops their edges while their other rows land."""
-    extras = [extra for extra in (landed_insiders(), landed_ultimate_parents()) if extra is not None]  # RL4, RL5
+    pins = load_pins() if pins is None else pins
+    extras = [extra for extra in (landed_insiders(pins), landed_ultimate_parents(pins)) if extra is not None]  # RL4, RL5
     if rels.edges is None:
         return rels.edges, rels.sources
     edges, sources = [rels.edges], set(rels.sources)
@@ -1693,12 +1697,14 @@ def _seed_rows_by_dataset(
     agencies: Sequence[Mapping[str, Any]],
     sam_row: dict[str, Any],
     ledger: Ledger,
+    pins: Pins,
 ) -> dict[str, list[dict[str, Any]]]:
+    """Every seed dataset's rows, each bundle read through `pins`, the build's one pin snapshot (I1)."""
     agency_rows = _agency_rows(agencies, sha_by_system["federal_agencies"])
-    gov = agency_records(load_agency_view(), list(agencies))
-    landing = landed(ledger)
-    specs = _entity_specs(agencies, sam_row["uei"], sam_row["legal_business_name"], ledger)
-    ids, missing = ledger.resolve(_claims(specs), recovery_systems=anchor_recovery_systems())
+    gov = agency_records(load_agency_view(), list(agencies), pins)
+    landing = landed(ledger, pins)
+    specs = _entity_specs(agencies, sam_row["uei"], sam_row["legal_business_name"], ledger, pins)
+    ids, missing = ledger.resolve(_claims(specs, pins), recovery_systems=anchor_recovery_systems())
     if missing:
         raise KeyError(f"No entity ID issued for {[claim.anchor for claim in missing]}; "
                        "run `python -m spicyentities.ledger issue-seed`")
@@ -1741,7 +1747,7 @@ def _seed_rows_by_dataset(
     def pid(system: str, value: str) -> str:
         return ids[(system, value)]
 
-    reg = _registrants(specs)
+    reg = _registrants(specs, pins)
     org_ids = pa.array([ids[anchor] for anchor in zip(reg.entities["anchor_system"].to_pylist(),
                                                       reg.entities["anchor_identifier"].to_pylist(), strict=True)],
                        pa.string())
@@ -1774,11 +1780,11 @@ def _seed_rows_by_dataset(
 
     avery, morgan = pid("bioguide", "X999991"), pid("bioguide", "X999992")
     sage = pid("nppes", "1999999919")
-    rels = landed_relationships()
+    rels = landed_relationships(pins)
     # RL0's recorded upgrade: committee-seat mentions resolve to the landed committees (GB3).
     committee_judgements = committee_mention_judgements(
         rels.mentions, frozenset(anchor[1] for anchor in (spec["anchor"] for spec in landing.specs) if anchor[0] == "house_committee"),
-        committee_era_corroboration())[0] if rels.mentions is not None else []
+        committee_era_corroboration(pins))[0] if rels.mentions is not None else []
     # D7: exact-unique-name proposals for FEC connected organizations (queued, never applied).
     proposals = mention_proposals(
         rels.mentions,
@@ -1807,7 +1813,7 @@ def _seed_rows_by_dataset(
         "linked/organizations": BulkRows(organizations, bulk_orgs, bulk_sources),
         "linked/entity-relationships": BulkRows(
             [{**{k: v for k, v in edge.items() if k != "source"}, "source_sha256": sha_by_system[edge["source"]]}
-             for edge in seed_relationships()], *_with_insider_edges(rels)),
+             for edge in seed_relationships()], *_with_insider_edges(rels, pins)),
         "source/relationship-mentions": BulkRows([{
             "mention_system": SEED_SPONSOR_MENTION[0], "mention_identifier": SEED_SPONSOR_MENTION[1],
             "mention_family": "fec-connected-org", "mention_text": "EXAMPLE MEDICAL ASSOCIATION",
@@ -1827,7 +1833,7 @@ def _seed_rows_by_dataset(
         "linked/entity-lifecycle-events": events,
         "linked/entity-overrides": [],
         "linked/review-queue": sorted([*gov["queue"], *landing.queue, *reg.queue, *proposals, *rels.review,
-                                       *(parents.review if (parents := landed_ultimate_parents()) else ())],
+                                       *(parents.review if (parents := landed_ultimate_parents(pins)) else ())],
                                       key=lambda row: row["queue_id"]),
         "source/bundle-identifier-claims": BulkRows([*gov["claims"], *landing.claims], reg.claims),
         "source/agency-fiscal-codes": gov["fiscal"],

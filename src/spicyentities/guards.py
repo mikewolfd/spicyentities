@@ -855,7 +855,12 @@ DISCLOSURE_TABLE_PATTERNS = (
     "%financial_disclosure%", "%ptr%", "oge%", "house_disclosure%", "senate_disclosure%",
 )
 RELATIONSHIP_ID_PATTERN = r"^rel-[0-9a-f]{16}$"
-_LOCATOR_TABLE = "regexp_replace(evidence_locator, '^[a-z][a-z-]*:([a-z0-9_]+)@.*$', '\\1')"
+# The table or dataset a locator names, in either form the contract allows: publisher `<ns>:<table>@sha256:...#...`
+# and seed `seed:<dataset>#...` (I2: the seed form was returned whole, so no table pattern could match it). Read
+# case-folded, with a dataset's hyphens as underscores (seed:fec-receipts names the table fec_receipts), so the
+# statutory patterns below see one spelling; a key with a line break still matches ((?s)).
+_LOCATOR_TABLE = ("replace(regexp_replace(regexp_replace(lower(evidence_locator), '(?s)^seed:([a-z0-9_-]+)(#.*)?$', "
+                  "'\\1'), '(?s)^[a-z][a-z-]*:([a-z0-9_-]+)@.*$', '\\1'), '-', '_')")
 
 
 def relationship_key(subject_system: str, subject_identifier: str, relationship_type: str,

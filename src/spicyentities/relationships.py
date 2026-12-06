@@ -29,11 +29,11 @@ import fnmatch
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from functools import cache
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
+from spicyentities.bundles import pinned_once
 from spicyentities.names import NAME_RULE, normalize_name, normalized_sql
 from spicyentities.guards import (
     CONTRIBUTION_TABLE_PATTERNS,
@@ -661,7 +661,7 @@ def review_rows(name: str) -> tuple[dict[str, Any], ...]:
     } for row in bundle_table(name).to_pylist())
 
 
-@cache
+@pinned_once  # H3: keyed by the pins in force
 def landed_relationships() -> RelationshipLanding:
     """The pinned relationship bundle, column-wise: every edge and mention, never per-row dicts."""
     import pyarrow as pa
@@ -809,18 +809,25 @@ def open_window_refusal(con: Any, years: int) -> str | None:
     consecutive filings lie more than `years` apart the union is one interval, [first_filed, last_filed + years],
     so first_observed_on and last_observed_on decide it with no per-filing column. Refuses unless every standing
     role's first/last filing dates and filing count reconcile with its filings `f`, and no gap exceeds the window.
+    H2: the proof holds only over dated evidence (a NULL date reconciles under IS DISTINCT FROM and makes the gap
+    test NULL, i.e. false), so it refuses first when any filing date or any role's first/last filing date is NULL.
     """
-    unreconciled, gapped = con.execute(f"""
+    undated, unreconciled, gapped = con.execute(f"""
 WITH g AS (
   SELECT subject_identifier, object_identifier, relationship_type, MIN(filing_date) AS mn, MAX(filing_date) AS mx,
     COUNT(DISTINCT evidence_locator) AS n, COALESCE(bool_or(wide), FALSE) AS wide
   FROM (SELECT *, filing_date > LAG(filing_date) OVER (PARTITION BY subject_identifier, object_identifier,
           relationship_type ORDER BY filing_date) + INTERVAL '{years} years' AS wide FROM f)
   GROUP BY ALL)
-SELECT COUNT(*) FILTER (g.mn IS DISTINCT FROM s.first_filed OR g.mx IS DISTINCT FROM s.last_filed
-                        OR g.n IS DISTINCT FROM s.observation_count),
+SELECT (SELECT COUNT(*) FROM f WHERE filing_date IS NULL)
+         + COUNT(*) FILTER (s.first_filed IS NULL OR s.last_filed IS NULL),
+  COUNT(*) FILTER (g.mn IS DISTINCT FROM s.first_filed OR g.mx IS DISTINCT FROM s.last_filed
+                   OR g.n IS DISTINCT FROM s.observation_count),
   COUNT(*) FILTER (g.wide)
 FROM s LEFT JOIN g USING (subject_identifier, object_identifier, relationship_type)""").fetchone()
+    if undated:
+        return (f"{undated} RL4 filing or standing-role first/last filing dates are NULL: the open-ended predicate "
+                "is proven only over dated filings")
     if unreconciled:
         return f"{unreconciled} RL4 standing roles do not reconcile with their filings (first/last filed, count)"
     if gapped:
@@ -839,7 +846,7 @@ class InsiderLanding:
     counts: dict[str, int]
 
 
-@cache
+@pinned_once  # H3: keyed by the pins in force
 def landed_insiders() -> InsiderLanding | None:
     """The pinned RL4 bundle, column-wise: owner kinds, landable edges and the held rest (BUNDLE.md reconciled)."""
     import duckdb
@@ -849,6 +856,7 @@ def landed_insiders() -> InsiderLanding | None:
     pins = load_pins()
     if RL4_EDGES not in pins:
         return None
+    require_base_edges(pins, "ACQ-RL4")
     edges_sha = pins[RL4_EDGES].sha256
     con = duckdb.connect()
     con.register("s", bundle_table(RL4_EDGES))
@@ -940,14 +948,25 @@ RL5_PINS = (RL5_RECEIPTS, RL5_EDGES, RL5_HELD, RL5_REVIEW, "rl5-endpoints", "rl5
 RL5_SEED_FAMILY = "usaspending-recipients"  # the seed input ACQ-RL5 read through the spicy-regs publication index
 
 
+def require_base_edges(pins: Mapping[str, Any], bundle: str) -> None:
+    """H4: the one decision for which relationship bundles land. RL4's and RL5's edges append to the base bundle's
+    edges (one column-wise bulk, in its column order), while their other rows (owners, review rows) land by other
+    paths; a pinned RL4/RL5 bundle without the base bundle refuses in its landing, which every path reads, so its
+    edges and its other rows land together or not at all."""
+    if EDGE_BUNDLE not in pins:
+        raise ValueError(f"{bundle} is pinned but the base relationship bundle {EDGE_BUNDLE} is not: its edges "
+                         "could not land beside its other rows")
+
+
 def rl5_pins_complete(pins: Mapping[str, Any]) -> bool:
     """G3: False when the manifest pins no ACQ-RL5 file; True when it pins all of them; refuses a partial set (an
-    incomplete manifest never silently skips the landing)."""
+    incomplete manifest never silently skips the landing), and (H4) a full set without the base edge bundle."""
     present = {name for name in pins if name.startswith("rl5-")}
     if missing := sorted(set(RL5_PINS) - present):
         if present:
             raise ValueError(f"ACQ-RL5 pins {missing} are missing beside {sorted(present)}: the bundle lands whole")
         return False
+    require_base_edges(pins, "ACQ-RL5")
     return True
 
 
@@ -978,7 +997,7 @@ class ParentLanding:
     counts: dict[str, int]
 
 
-@cache
+@pinned_once  # H3: keyed by the pins in force
 def landed_ultimate_parents() -> ParentLanding | None:
     """The pinned ACQ-RL5 bundle: edges land as built (both asserters, B-only keys included), the queue rows land,
     held episodes stay in their pinned file. Refuses a bundle whose receipts do not name these exact outputs, whose

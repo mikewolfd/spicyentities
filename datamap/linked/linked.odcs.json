@@ -294,7 +294,7 @@
           "name": "evidence_locator",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "spicy-regs:<table>@sha256:<file digest>#<native key JSON> (or seed:<dataset>#<key>).",
+          "description": "<namespace>:<table>@sha256:<file digest>#<native key JSON>, the namespace being the asserter's publisher: sec-dera for sec:forms345; usaspending for usaspending:prime-transaction-parent, usaspending:recipient-profile; spicy-regs for every other asserter. seed:constructed edges carry seed:<dataset>#<key>.",
           "required": true
         },
         {

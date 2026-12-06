@@ -33,7 +33,7 @@ from urllib.parse import unquote
 
 import pyarrow as pa
 
-from spicyentities.bundles import bundle_csv_rows, bundle_rows, bundle_table, load_pins
+from spicyentities.bundles import OneSlot, bundle_csv_rows, bundle_rows, bundle_table, load_pins, pins_key
 from spicyentities.guards import SYSTEM_DEFINITIONS, definition_multiplicity, judgement_id, system_pattern
 from spicyentities.ledger import Ledger, load_ledger
 from spicyentities.relationships import RL4_METHOD, landed_insiders
@@ -109,13 +109,20 @@ OWNER_VERDICTS: tuple[tuple[str, Node, Node, str, str, str], ...] = (
 )
 @dataclass(frozen=True, slots=True)
 class Superseded:
-    """F3/G1: the bundle judgement row an owner verdict superseded (retracted at OWNER_AT since seed-v19): its row
-    id, the method that asserted it and the corroborating methods its recorded rationale cites ("Also asserted
-    by ..."). Those assertions are recognized at intake and rebuild the row byte for byte; nothing else touches it."""
+    """F3/G1/H1: the bundle judgement row an owner verdict superseded (retracted at OWNER_AT since seed-v19): its
+    row id, the method that asserted it and the corroborations its recorded rationale cites ("Also asserted by
+    ..."), each pinned by content identity (method, judgement id of its capture time), as the row itself is.
+    Exactly those assertions are recognized at intake and rebuild the row byte for byte; a later assertion by the
+    same method is a different capture and goes to review."""
 
     judgement_id: str
     method: str
-    also_asserted_by: tuple[str, ...] = ()
+    also_asserted_by: tuple[tuple[str, str], ...] = ()  # (method, judgement_id)
+
+    @staticmethod
+    def recorded(a: Assertion, method: str, jid: str) -> bool:
+        """The assertion is the recorded one: same method and the same capture (judgement id), not method alone."""
+        return a.method == method and judgement_id(a.kind, a.left, a.right, a.created_at) == jid
 
 
 OWNER_SUPERSEDED: Mapping[tuple[str, Node, Node], Superseded] = {
@@ -124,7 +131,7 @@ OWNER_SUPERSEDED: Mapping[tuple[str, Node, Node], Superseded] = {
     ("person", ("bonica_rid", "cand181237"), ("icpsr", "14100")): Superseded("jdg-08fa598e66ed38ef", "dime-v4@4.0"),
     ("organization", ("ipeds_unitid", "251242"), ("opeid", "02608500")):
         Superseded("jdg-429a6fa420676c4d", "upstream-crosswalk@ipeds-hd2002-2024",
-                   ("upstream-crosswalk@scorecard-11022026-CW",)),
+                   (("upstream-crosswalk@scorecard-11022026-CW", "jdg-a9fbf5907ca8ff73"),)),
     ("organization", ("ipeds_unitid", "157465"), ("wikidata_org", "Q5243247")):
         Superseded("jdg-626480b6e621f6fa", "upstream-crosswalk@wikidata-sparql-20261204-P1771"),
     ("organization", ("ror", "https://ror.org/036554539"), ("wikidata_org", "Q7895038")):
@@ -328,7 +335,7 @@ class _Lander:
             raise ValueError("Every owner verdict names the one bundle judgement it superseded (OWNER_SUPERSEDED)")
         # G1: the superseded row's own assertion and the corroborations its rationale cites, recognized at intake.
         self.superseded: dict[tuple[str, Node, Node], Assertion] = {}
-        self.superseded_also: defaultdict[tuple[str, Node, Node], set[str]] = defaultdict(set)
+        self.superseded_also: defaultdict[tuple[str, Node, Node], set[tuple[str, str]]] = defaultdict(set)
 
     # -- shared plumbing -------------------------------------------------
     def sha(self, source: str) -> str:
@@ -392,14 +399,15 @@ class _Lander:
         strength: no assertion displaces, drops or rewrites another."""
         kind, left, right = key
         pinned = OWNER_SUPERSEDED[key]
-        if a.method == pinned.method and judgement_id(kind, left, right, a.created_at) == pinned.judgement_id:
+        also = next((c for c in pinned.also_asserted_by if pinned.recorded(a, *c)), None)
+        if pinned.recorded(a, pinned.method, pinned.judgement_id):
             held = self.superseded.get(key)
             if held is not None and (held.grade, held.rationale) != (a.grade, a.rationale):
                 raise ValueError(f"Superseded judgement {pinned.judgement_id} is asserted twice with different "
                                  "content; the recorded row cannot be told apart")
             self.superseded.setdefault(key, a)
-        elif a.method in pinned.also_asserted_by:
-            self.superseded_also[key].add(a.method)
+        elif also is not None:
+            self.superseded_also[key].add(also)
         elif self.owner[key][0] == "negative":
             self.queue("contradicts-negative", "a current negative judgement says these are different entities",
                        kind, left, right, "positive", a.grade, a.method, a.locator, a.rationale, a.source)
@@ -484,7 +492,7 @@ class _Lander:
         G1: the row is rebuilt from its own assertion and the corroborations it recorded, nothing else."""
         kind, left, right = key
         verdict, section, rationale = self.owner[key]
-        a, also = self.superseded[key], OWNER_SUPERSEDED[key].also_asserted_by
+        a, also = self.superseded[key], [method for method, _ in OWNER_SUPERSEDED[key].also_asserted_by]
         owners = {self.index.entity_of(kind, left), self.index.entity_of(kind, right)}
         one = owners.pop() if len(owners) == 1 and None not in owners else None
         self.landing.judgements.append({
@@ -1554,9 +1562,10 @@ def _repository_ledger() -> Ledger:
     return load_ledger()
 
 
-# G6: one slot, the landing of the latest verified ledger head; a new head replaces it, so a process that builds
-# successive heads holds one landing, not one per generation.
-_LANDING: dict[tuple[str, str], Landing] = {}
+# G6/H3/H5: one slot, the landing of the latest verified ledger head under the pins in force; a new head or a
+# re-pin replaces it, so a process that builds successive heads holds one landing, not one per generation. The
+# slot's lock makes check-compute-insert atomic (one landing in flight).
+_LANDING = OneSlot()
 
 
 def landed(ledger: Ledger | None = None) -> Landing:
@@ -1567,8 +1576,4 @@ def landed(ledger: Ledger | None = None) -> Landing:
     """
     if ledger is None:
         ledger = _repository_ledger()
-    key = (str(ledger.path), ledger.head_sha256)
-    if key not in _LANDING:
-        _LANDING.clear()  # before landing: never two landings alive at once
-        _LANDING[key] = land(ledger)
-    return _LANDING[key]
+    return _LANDING.get((str(ledger.path), ledger.head_sha256, pins_key()), lambda: land(ledger))

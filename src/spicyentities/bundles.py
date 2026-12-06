@@ -16,9 +16,10 @@ import argparse
 import io
 import json
 import os
-from collections.abc import Mapping, Sequence
+import threading
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass
-from functools import cache
+from functools import wraps
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -154,19 +155,64 @@ def _root(pin: Mapping[str, Any]) -> Path:
     return Path(os.environ.get("SPICYENTITIES_BUNDLES_ROOT") or (REPO_ROOT / pin["root"])).resolve()
 
 
-def load_pins(path: Path = PIN_PATH) -> dict[str, BundleFile]:
-    """The pinned bundle files by name (no bytes read yet)."""
-    pin = json.loads(path.read_bytes())
+def load_pins(path: Path | None = None) -> dict[str, BundleFile]:
+    """The pinned bundle files by name (no bytes read yet), from `path` or the manifest PIN_PATH names now."""
+    pin = json.loads((path or PIN_PATH).read_bytes())
     root = _root(pin)
     return {entry["name"]: BundleFile(entry["name"], entry["bundle"], root / entry["path"], entry["sha256"],
                                       entry["bytes"], entry["sourceUrl"], entry["fetchedAt"])
             for entry in pin["files"]}
 
 
-@cache
+def pins_key(path: Path | None = None) -> tuple[str, str]:
+    """H3: the identity of the pins in force: the bundles root and the pin manifest's content digest."""
+    body = (path or PIN_PATH).read_bytes()
+    return str(_root(json.loads(body))), sha256(body).hexdigest()
+
+
+class OneSlot:
+    """H3/H5: one cached value under the key it was computed for. A call with another key (a re-pin, a new ledger
+    head) recomputes and replaces it, so a warm process re-checks what changed. Check, compute and insert run
+    under one lock: concurrent callers never hold two values, never lose theirs between check and lookup, and
+    misses are serialized (one computation in flight, never two landings alive at once)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._slot: tuple[Hashable, Any] | None = None
+
+    def get(self, key: Hashable, compute: Callable[[], Any]) -> Any:
+        with self._lock:
+            if self._slot is None or self._slot[0] != key:
+                self._slot = None  # release the old value before computing the new one
+                self._slot = (key, compute())
+            return self._slot[1]
+
+    @property
+    def key(self) -> Hashable | None:
+        return None if self._slot is None else self._slot[0]
+
+
+def pinned_once(fn: Callable[[], Any]) -> Callable[[], Any]:
+    """H3: fn() cached for the pins in force (pins_key), in one slot; a re-pin in the same process recomputes it."""
+    slot = OneSlot()
+
+    @wraps(fn)
+    def once() -> Any:
+        return slot.get(pins_key(), fn)
+
+    once.slot = slot  # type: ignore[attr-defined]
+    return once
+
+
+_BYTES: dict[str, OneSlot] = {}
+
+
 def bundle_bytes(name: str) -> bytes:
-    """A pinned bundle file's verified bytes, read once per process."""
-    return load_pins()[name].read_bytes()
+    """A pinned bundle file's verified bytes, read once per pinned identity (H3: path, digest and size; a re-pin
+    re-reads and re-verifies, and replaces the bytes held for that name)."""
+    pinned = load_pins()[name]
+    return _BYTES.setdefault(name, OneSlot()).get((str(pinned.path), pinned.sha256, pinned.byte_size),
+                                                  pinned.read_bytes)
 
 
 def bundle_table(name: str, columns: Sequence[str] | None = None, *, systems: Sequence[str] | None = None) -> Any:

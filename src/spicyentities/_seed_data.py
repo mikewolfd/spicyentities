@@ -15,6 +15,7 @@ from spicyentities.guards import (
     AUDIENCES,
     DISCRIMINATED_SOURCES,
     EVIDENCE_GRADES,
+    evidence_locator_description,
     JUDGEMENTS,
     LABEL_KINDS,
     LIFECYCLE_EVENT_KINDS,
@@ -596,7 +597,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("role_detail", "string", "Published title, rank or designation code as the source writes it."),
                 _col("asserted_by", "string", f"Publisher record family asserting the edge, one of {', '.join(RELATIONSHIP_ASSERTERS)}.", required=True),
                 _col("method_version", "string", "Extraction method, as method@version.", required=True, pattern=METHOD_VERSION_PATTERN),
-                _col("evidence_locator", "string", "spicy-regs:<table>@sha256:<file digest>#<native key JSON> (or seed:<dataset>#<key>).", required=True),
+                _col("evidence_locator", "string", evidence_locator_description(), required=True),
                 _col("assertion_basis", "string", f"One of {', '.join(ASSERTION_BASES)}.", required=True),
                 _col("audience", "string", f"Publication tier, one of {', '.join(AUDIENCES)}; never wider than either endpoint (guard:relationship-audience).", required=True),
                 sha_col,
@@ -1674,14 +1675,16 @@ def seed_relationships() -> list[dict[str, Any]]:
 
 
 def _with_insider_edges(rels: Any) -> tuple[pa.Table | None, frozenset[str]]:
-    """RL1-RL3's edges and RL4's insider roles as one column-wise bulk, with both bundles' sources."""
+    """RL1-RL3's edges, RL4's insider roles and RL5's parents as one column-wise bulk, with their sources. H4: the
+    RL4/RL5 landings are read before the base check; without the base bundle they refuse (as on the review-queue
+    path), so no early return drops their edges while their other rows land."""
+    extras = [extra for extra in (landed_insiders(), landed_ultimate_parents()) if extra is not None]  # RL4, RL5
     if rels.edges is None:
         return rels.edges, rels.sources
     edges, sources = [rels.edges], set(rels.sources)
-    for extra in (landed_insiders(), landed_ultimate_parents()):  # RL4, RL5
-        if extra is not None:
-            edges.append(extra.edges.select(rels.edges.column_names).cast(rels.edges.schema))
-            sources |= extra.sources
+    for extra in extras:
+        edges.append(extra.edges.select(rels.edges.column_names).cast(rels.edges.schema))
+        sources |= extra.sources
     return pa.concat_tables(edges), frozenset(sources)
 
 

@@ -150,6 +150,29 @@ def test_a_later_assertion_of_an_owner_pair_goes_to_review_and_leaves_history_un
                 ("Q7895038", "contradicts-negative", grade)])
 
 
+@pytest.mark.parametrize("later_first", [False, True])
+@pytest.mark.parametrize("original_present", [True, False])
+def test_a_later_capture_by_a_corroborating_method_is_reviewed_not_merged(
+        later_first: bool, original_present: bool) -> None:
+    """H1: the 251242 row's Scorecard corroboration is pinned by capture (judgement id), not method alone. A later
+    Scorecard capture of the pair is one owner-adjudicated-pair review row in either order; it never satisfies the
+    completeness check in the original's place."""
+    lander, historical = _owner_lander()
+    if not original_present:
+        historical = [a for a in historical if a.method != _SCORECARD]
+    later = Assertion("organization", ("opeid", "02608500"), ("ipeds_unitid", "251242"), "E2", _SCORECARD,
+                      datetime(2027, 2, 1, tzinfo=UTC), "Scorecard crosswalk", "Crosswalk row 20999", "p5-judgements")
+    for a in (later, *historical) if later_first else (*historical, later):
+        lander.assert_pair(a)
+    assert [(q["category"], q["method_version"], q["locator"]) for q in lander.landing.queue] == [
+        ("owner-adjudicated-pair", _SCORECARD, "Crosswalk row 20999")]
+    if original_present:
+        lander.superseded_rows_asserted()
+    else:
+        with pytest.raises(ValueError, match="jdg-429a6fa420676c4d"):
+            lander.superseded_rows_asserted()
+
+
 def test_a_superseded_row_missing_a_recorded_corroboration_refuses() -> None:
     """G1: the 251242 row cites Scorecard; without that assertion its bytes would change, so the landing refuses."""
     lander, historical = _owner_lander()
@@ -194,10 +217,10 @@ def test_the_landing_decides_issuance_against_the_callers_ledger(tmp_path: Path)
     missing = seed_entity_anchors(tmp_path / "ledger" / "entity-ids.jsonl")
     assert missing  # every seed anchor is new to an empty ledger ...
     assert not {anchor for anchor in missing if anchor[1] == "sec_person" and anchor[2] in held}  # ... but these
-    # G6: the landing cache holds the latest verified head only (here the empty ledger's), never one per head.
+    # G6/H5: the landing cache holds the latest verified head only (here the empty ledger's), never one per head.
     from spicyentities.landing import _LANDING
 
-    assert len(_LANDING) == 1 and next(iter(_LANDING))[0] == str(tmp_path / "ledger" / "entity-ids.jsonl")
+    assert _LANDING.key[0] == str(tmp_path / "ledger" / "entity-ids.jsonl")
 
 
 def test_the_owner_memo_is_an_adjudication_file_that_decides_its_datasets() -> None:
@@ -211,3 +234,32 @@ def test_the_owner_memo_is_an_adjudication_file_that_decides_its_datasets() -> N
     assert OWNER_FILES == {OWNER_EVIDENCE: "owner_adjudication_file"}
     for alias in ("linked/entity-judgements", "linked/organizations", "linked/entity-lifecycle-events"):
         assert OWNER_EVIDENCE in DECIDING_INPUTS[alias], alias
+
+
+def test_the_one_slot_cache_is_atomic_under_concurrent_heads() -> None:
+    """H5: callers with different keys racing on one slot each get their own value, at most one computation is in
+    flight (never two landings alive), and the slot ends holding exactly one key."""
+    import threading
+    import time
+
+    from spicyentities.bundles import OneSlot
+
+    slot, live, peak, guard = OneSlot(), [0], [0], threading.Lock()
+
+    def compute(key: int) -> int:
+        with guard:
+            live[0] += 1
+            peak[0] = max(peak[0], live[0])
+        time.sleep(0.01)
+        with guard:
+            live[0] -= 1
+        return key * 10
+
+    got: dict[int, int] = {}
+    threads = [threading.Thread(target=lambda k=k: got.__setitem__(k, slot.get(k % 2, lambda: compute(k % 2))))
+               for k in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert got == {k: (k % 2) * 10 for k in range(8)} and peak[0] == 1 and slot.key in (0, 1)

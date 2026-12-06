@@ -613,17 +613,80 @@ def test_incomplete_rl5_receipts_refuse(omission: str) -> None:
         check_rl5_receipts(load_pins(), receipts, pinned_publication_index_sha256())
 
 
-def _windows(filings: list[tuple[str, str]], first: str, last: str, count: int) -> str | None:
-    """open_window_refusal over one standing role and its filings (accession, filing date)."""
+def test_a_re_pin_in_a_warm_process_is_re_checked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """H3: the RL5 landing and the bundle bytes are cached under the pins in force, not once per process. After a
+    successful landing, re-pinning a receipt whose seed input lacks its index digest refuses in the same process
+    (the stale validated landing and stale bytes are not served); restoring the pins lands again."""
+    from spicyentities import bundles
+    from spicyentities.relationships import RL5_RECEIPTS, landed_ultimate_parents
+
+    assert landed_ultimate_parents() is not None  # validated (and cached) under the repository pins
+    receipts = _rl5_receipts()
+    del _seed_input(receipts)["index_sha256"]
+    body = json.dumps(receipts).encode()
+    (tmp_path / "RECEIPTS.json").write_bytes(body)
+    manifest = json.loads(bundles.PIN_PATH.read_bytes())
+    entry, = (e for e in manifest["files"] if e["name"] == RL5_RECEIPTS)
+    entry.update(path=str(tmp_path / "RECEIPTS.json"), bytes=len(body), sha256=sha256(body).hexdigest())
+    (tmp_path / "phase2.pin.json").write_text(json.dumps(manifest))
+    with monkeypatch.context() as m:
+        m.setattr(bundles, "PIN_PATH", tmp_path / "phase2.pin.json")
+        assert bundles.bundle_bytes(RL5_RECEIPTS) == body
+        with pytest.raises(ValueError, match="ACQ-RL5 receipts"):
+            landed_ultimate_parents()
+    assert landed_ultimate_parents() is not None
+    assert bundles.bundle_bytes(RL5_RECEIPTS) != body
+
+
+def test_rl4_and_rl5_refuse_without_the_base_edge_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """H4: with the base rl-edges pin absent and the RL4/RL5 pins present, the landings both the edge bulk and the
+    review queue read refuse (never a queue-only catalog: RL5's 5,747 review rows without its 16,035 edges)."""
+    from spicyentities import bundles
+    from spicyentities._seed_data import _with_insider_edges
+    from spicyentities.relationships import (EDGE_BUNDLE, landed_insiders, landed_relationships,
+                                             landed_ultimate_parents)
+
+    manifest = json.loads(bundles.PIN_PATH.read_bytes())
+    manifest["files"] = [e for e in manifest["files"] if e["name"] != EDGE_BUNDLE]
+    (tmp_path / "phase2.pin.json").write_text(json.dumps(manifest))
+    monkeypatch.setattr(bundles, "PIN_PATH", tmp_path / "phase2.pin.json")
+    with pytest.raises(ValueError, match="ACQ-RL5 is pinned but the base relationship bundle rl-edges is not"):
+        landed_ultimate_parents()  # the review-queue path's read
+    with pytest.raises(ValueError, match="ACQ-RL4 is pinned but the base relationship bundle rl-edges is not"):
+        landed_insiders()
+    with pytest.raises(ValueError, match="base relationship bundle rl-edges is not"):
+        rels = landed_relationships()
+        assert rels.edges is None
+        _with_insider_edges(rels)  # the edge path
+
+
+def test_the_published_locator_contract_names_every_namespace_the_guard_accepts() -> None:
+    """H6: the linked declaration's evidence_locator description is derived from LOCATOR_NAMESPACES, so a consumer
+    implementing it accepts sec-dera: and usaspending: locators beside spicy-regs: and seed:."""
+    from spicyentities.guards import DEFAULT_LOCATOR_NAMESPACE, LOCATOR_NAMESPACES, evidence_locator_description
+
+    published = json.loads((Path(__file__).parents[1] / "datamap/linked/linked.odcs.json").read_text())
+    descriptions = [p.get("description") for s in published["schema"] for p in s.get("properties", ())
+                    if s["name"] == "entity_relationships" and p["name"] == "evidence_locator"]
+    assert descriptions == [evidence_locator_description()]
+    for namespace in {*LOCATOR_NAMESPACES.values(), DEFAULT_LOCATOR_NAMESPACE, "seed"}:
+        assert f"{namespace} for" in descriptions[0] or f"{namespace}:" in descriptions[0], namespace
+
+
+def _windows(filings: list[tuple[str, str | None]], first: str | None, last: str | None, count: int) -> str | None:
+    """open_window_refusal over one standing role and its filings (accession, filing date; None is NULL)."""
     from spicyentities.relationships import open_window_refusal
+
+    def day(d: str | None) -> str:
+        return "NULL" if d is None else f"'{d}'"
 
     con = duckdb.connect()
     con.execute(f"""CREATE TABLE s AS SELECT '1' AS subject_identifier, '9' AS object_identifier,
-        'director_of' AS relationship_type, DATE '{first}' AS first_filed, DATE '{last}' AS last_filed,
-        {count} AS observation_count""")
+        'director_of' AS relationship_type, CAST({day(first)} AS DATE) AS first_filed,
+        CAST({day(last)} AS DATE) AS last_filed, {count} AS observation_count""")
     con.execute("CREATE TABLE f AS SELECT '1' AS subject_identifier, '9' AS object_identifier, "
                 "'director_of' AS relationship_type, accession AS evidence_locator, CAST(day AS DATE) AS filing_date "
-                f"FROM (VALUES {', '.join(f'({a!r}, {d!r})' for a, d in filings)}) AS t(accession, day)")
+                f"FROM (VALUES {', '.join(f'({a!r}, {day(d)})' for a, d in filings)}) AS t(accession, day)")
     return open_window_refusal(con, 10)
 
 
@@ -637,3 +700,11 @@ def test_first_and_last_filing_decide_the_open_window_only_without_a_wider_gap()
                                                    "2016-01-02", 2)
     assert "do not reconcile" in _windows([("a", "2026-03-10"), ("b", "2026-04-02")], "2026-03-10", "2026-04-02", 3)
     assert "do not reconcile" in _windows([("a", "2026-03-10")], "2026-03-01", "2026-03-10", 1)
+
+
+def test_an_undated_filing_refuses_the_open_window_proof() -> None:
+    """H2: one filing with a locator and no date, its role's first/last NULL and count 1, reconciles under
+    IS DISTINCT FROM and passes the gap test (NULL is false); the proof refuses it instead, as it does a NULL
+    filing beside dated ones."""
+    assert "are NULL" in _windows([("a", None)], None, None, 1)
+    assert "are NULL" in _windows([("a", "2026-03-10"), ("b", None)], "2026-03-10", "2026-03-10", 2)

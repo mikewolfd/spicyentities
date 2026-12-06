@@ -827,6 +827,20 @@ LOCATOR_NAMESPACES: Mapping[str, str] = {
     "usaspending:recipient-profile": "usaspending",
     "usaspending:prime-transaction-parent": "usaspending",
 }
+DEFAULT_LOCATOR_NAMESPACE = "spicy-regs"
+
+
+def evidence_locator_description() -> str:
+    """H6: the published evidence_locator contract, derived from LOCATOR_NAMESPACES (the map the guard reads), so
+    it names every namespace a valid edge may carry and cannot drift from the guard."""
+    by_namespace: dict[str, list[str]] = {}
+    for asserter, namespace in LOCATOR_NAMESPACES.items():
+        by_namespace.setdefault(namespace, []).append(asserter)
+    named = "; ".join(f"{namespace} for {', '.join(sorted(asserters))}"
+                      for namespace, asserters in sorted(by_namespace.items()))
+    return (f"<namespace>:<table>@sha256:<file digest>#<native key JSON>, the namespace being the asserter's "
+            f"publisher: {named}; {DEFAULT_LOCATOR_NAMESPACE} for every other asserter. seed:constructed edges "
+            "carry seed:<dataset>#<key>.")
 # Statutory walls (plans/relationships.md "Statutory enforcement points"). Contribution records
 # (52 U.S.C. 30111(a)(4); ss-39zl "never link commenters or small donors") and financial disclosures
 # (5 U.S.C. 13107) are never relationship sources: the source allowlist refuses these tables, the
@@ -950,7 +964,7 @@ WHERE asserted_by IS NULL OR source_sha256 IS NULL OR evidence_locator IS NULL O
    OR relationship_key IS NULL OR relationship_key <> {_sql_key()}
    OR (asserted_by = 'seed:constructed' AND NOT starts_with(evidence_locator, 'seed:'))
    OR (asserted_by <> 'seed:constructed' AND (NOT regexp_like(evidence_locator, '^' || CASE asserted_by {namespaces}
-       ELSE 'spicy-regs' END || ':[a-z0-9_]+@sha256:[0-9a-f]{{64}}#.+$')
+       ELSE '{DEFAULT_LOCATOR_NAMESPACE}' END || ':[a-z0-9_]+@sha256:[0-9a-f]{{64}}#.+$')
        OR {_LOCATOR_TABLE} <> CASE asserted_by {asserter_tables} END))
 """,
     ))

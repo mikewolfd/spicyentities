@@ -27,7 +27,7 @@ from typing import Any
 
 import pyarrow as pa
 
-from spicyentities.bundles import bundle_table, load_pins
+from spicyentities.bundles import bundle_table, load_pins, pins_key
 from spicyentities.landing import _sha16
 
 SOURCE = "p4-identifiers"
@@ -176,8 +176,15 @@ FROM ein527 ORDER BY ein
 """).to_arrow_table()
 
 
-@cache
 def landed_registrants(patterns: tuple[tuple[str, str], ...], reserved: frozenset[tuple[str, str]]
                        ) -> RegistrantLanding:
+    """The registrant landing for these patterns and reserved identifiers under the pins in force (H3: a re-pin
+    recomputes)."""
+    return _landed_registrants(patterns, reserved, pins_key())
+
+
+@cache  # per (patterns, reserved, pins): callers alternate ledgers, whose reserved sets differ
+def _landed_registrants(patterns: tuple[tuple[str, str], ...], reserved: frozenset[tuple[str, str]],
+                        pins: tuple[str, str]) -> RegistrantLanding:
     return land_registrants(dict(patterns), reserved)
 

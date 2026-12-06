@@ -47,6 +47,7 @@ from spicyentities.landing import _pattern, landed
 from spicyentities.landing_registrants import BULK_SYSTEMS, RegistrantLanding, landed_registrants
 from spicyentities.ledger import EntityClaim, Ledger
 from spicyentities.names import NAME_RULE
+from spicyentities.rulings import rule_queue
 from spicyentities.relationships import (
     committee_era_corroboration,
     committee_mention_judgements,
@@ -54,6 +55,7 @@ from spicyentities.relationships import (
     landed_relationships,
     landed_ultimate_parents,
     mention_proposals,
+    rule_name_matches,
 )
 
 
@@ -730,7 +732,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             role="evidence",
             origin="rule",
             granularity="One bundle assertion the landing held back for owner adjudication, with its reason.",
-            description="The owner's review queue: identifiers and judgements a bundle asserted but the landing did not admit (upstream holds, cross-source conflicts, re-issued keys, would-be merges of two once_per_entity values). Nothing here is indexed; an adjudicated row lands as a judgement or override.",
+            description="The owner's review queue: identifiers and judgements a bundle asserted but the landing did not admit on its own (upstream holds, cross-source conflicts, re-issued keys, would-be merges of two once_per_entity values), each under the owner's class ruling (E3, rulings.py). A held row is open work and nothing in it is indexed; a closed row records how its ruling settled it (landed as an identifier, judgement or edge, a negative, rejected, no information, or a standing guard).",
             properties=[
                 _col("queue_id", "string", "rq- and the first 16 hex of SHA-256 over the category and the held assertion.", pk_pos=1, pattern=r"^rq-[0-9a-f]{16}$"),
                 _col("category", "string", "Queue category, the adjudication bucket the row waits in.", required=True),
@@ -745,6 +747,28 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("method_version", "string", "Upstream release that asserts it, as method@version.", required=True),
                 _col("locator", "string", "Record locator in the upstream capture."),
                 _col("detail", "string", "Evidence for the reviewer: the competing holder, the upstream flag, the name history."),
+                sha_col,
+                _col("disposition", "string", "closed (the ruling settled the row) or held (open work under a named hold).", required=True),
+                _col("ruling", "string", "The owner's E3 class ruling that decided the row (rulings.RULINGS, queue-pass/SHEETS.md section in its id).", required=True),
+            ],
+        ),
+        _table(
+            "identifier-attributes",
+            role="evidence",
+            origin="rule",
+            granularity="One attribute an owner ruling sets on an indexed identifier.",
+            description="Attributes of indexed identifiers that are not identity (E3 rulings): a lapsed LEI's registration status, and the OPEID a UnitID participates under when IPEDS gives one OPEID to several UnitIDs (opeid multiple, never a merge key: a shared OPEID is never an identifier and never a judgement side). Keyed on source identifiers, never entity IDs.",
+            properties=[
+                _col("entity_kind", "string", "Entity kind of the identifier the attribute sits on.", pk_pos=1),
+                _col("source_system", "string", "System of the identifier the attribute sits on.", pk_pos=2),
+                _col("source_identifier", "string", "Value of the identifier the attribute sits on.", pk_pos=3),
+                _col("attribute", "string", "lei_registration_status or opeid_participation.", pk_pos=4),
+                _col("value", "string", "The attribute value (LAPSED; an 8-digit OPEID).", pk_pos=5),
+                _col("valid_from", "date", "First date the source shows the value, when it dates it."),
+                _col("valid_through", "date", "Last date the source shows the value, when it has ended."),
+                _col("method_version", "string", "Upstream release that states it, as method@version.", required=True),
+                _col("locator", "string", "Record locator in the upstream capture."),
+                _col("ruling", "string", "The E3 ruling that set the attribute.", required=True),
                 sha_col,
             ],
         ),
@@ -985,6 +1009,10 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         _rel("entity-matches-lda-client", "entity-matches", ["source_key"], "/source/lda-clients-ref", ["client_id"], source_when={"field": "source_system", "equals": "lda_client"}, nulls="reject", meaning="Discriminated entity-matches source_key join to Senate OPR LDA clients."),
         _rel("review-queue-originals", "review-queue", ["source_sha256"], "/original/originals", ["sha256"],
              nulls="reject", meaning="Traces each held assertion to the pinned bundle file that carries it."),
+        _rel("identifier-attributes-originals", "identifier-attributes", ["source_sha256"], "/original/originals", ["sha256"],
+             nulls="reject", meaning="Traces each identifier attribute to the pinned bundle file that states it."),
+        _rel("identifier-attributes-identifiers", "identifier-attributes", ["entity_kind", "source_system", "source_identifier"], "/linked/entity-identifiers", ["entity_kind", "source_system", "source_identifier"],
+             nulls="reject", resolution="required", meaning="Every attribute sits on an indexed identifier."),
         _rel("entity-overrides-normalized-names", "entity-overrides", ["source_system", "source_key"], "/extracted/normalized-entity-names", ["source_system", "source_key"], nulls="reject", resolution="required", meaning="Every human override targets an extracted L2 source entity record."),
     ]
 
@@ -1477,8 +1505,8 @@ def _agency_spec(row: Mapping[str, Any], by_fr: Mapping[int, Mapping[str, Any]],
         began = date.fromisoformat(member["_renamed_on"]) if member.get("_renamed_on") else None
         spec["identifiers"].append(("federal_agencies", member["slug"], member is row, began, ended))
         spec["identifiers"].append(("federal_register_agency", str(member["id"]), False, began, ended))
-        if member["regulations_gov_code"]:
-            spec["identifiers"].append(("regulations_gov_agency", member["regulations_gov_code"], False, began, ended))
+        for code in member["regulations_gov_codes"]:  # E3 s14: multiple; a dual-code agency holds both
+            spec["identifiers"].append(("regulations_gov_agency", code, False, began, ended))
         for system in AGENCY_EXTRA_SYSTEMS:
             for value, _, _ in member["extras"].get(system, ()):
                 spec["identifiers"].append((system, value, False, began, ended))
@@ -1692,6 +1720,22 @@ def _with_insider_edges(rels: Any, pins: Pins | None = None) -> tuple[pa.Table |
     return pa.concat_tables(edges), frozenset(sources)
 
 
+def _lda_episodes_agree(rows: list[dict[str, Any]], edges: Any) -> list[dict[str, Any]]:
+    """E3 section 4: the rows ruled a new episode are exactly the pairs the extraction gave a second episode."""
+    if edges is None:
+        return rows
+    import pyarrow.compute as pc
+
+    second = edges.filter(pc.and_(pc.equal(edges["asserted_by"], "lda:filing"),
+                                  pc.match_substring(edges["evidence_locator"], '"episode":2')))
+    split = set(zip(second["object_identifier"].to_pylist(), second["subject_identifier"].to_pylist(), strict=True))
+    ruled = {(r["left_source_identifier"], r["right_source_identifier"]) for r in rows
+             if r["ruling"] == "e3-s4-new-episode"}
+    if split != ruled:
+        raise ValueError(f"E3 s4: {len(ruled)} rows ruled a new episode, {len(split)} pairs split; they must agree")
+    return rows
+
+
 def _seed_rows_by_dataset(
     sha_by_system: Mapping[str, str],
     agencies: Sequence[Mapping[str, Any]],
@@ -1791,6 +1835,7 @@ def _seed_rows_by_dataset(
         pa.concat_tables([pa.Table.from_pylist(labels, schema=bulk_labels.schema), bulk_labels]),
         pa.concat_tables([pa.Table.from_pylist(identifiers, schema=bulk_ids.schema), bulk_ids]),
     ) if rels.mentions is not None else []
+    name_decided, name_judgements, _ = rule_name_matches(proposals, pins) if proposals else ({}, [], {})
     match_targets = {
         ("irs_eo", "999999902"): ("organization", pid("ein", "999999902")),
         ("bioguide", "X999991"): ("person", avery),
@@ -1826,15 +1871,18 @@ def _seed_rows_by_dataset(
             _judgement(j["kind"], j["left"], j["right"], j["judgement"], j["grade"], created_at=j["created_at"],
                        retracted_at=j.get("retracted_at"), actor=j["actor"], method=j["method"],
                        rationale=j["rationale"], audience=j["audience"])
-            for j in (*gov["judgements"], *landing.judgements, *committee_judgements)
+            for j in (*gov["judgements"], *landing.judgements, *committee_judgements, *name_judgements)
         ],
         "linked/entity-redirects": redirects,
         "linked/entity-labels": BulkRows(labels, bulk_labels, bulk_sources),
         "linked/entity-lifecycle-events": events,
         "linked/entity-overrides": [],
-        "linked/review-queue": sorted([*gov["queue"], *landing.queue, *reg.queue, *proposals, *rels.review,
-                                       *(parents.review if (parents := landed_ultimate_parents(pins)) else ())],
-                                      key=lambda row: row["queue_id"]),
+        "linked/review-queue": sorted(_lda_episodes_agree(rule_queue(
+            [*gov["queue"], *landing.queue, *reg.queue, *proposals, *rels.review,
+             *(parents.review if (parents := landed_ultimate_parents(pins)) else ())],
+            {**gov["decided"], **landing.decided, **name_decided}), rels.edges), key=lambda row: row["queue_id"]),
+        "linked/identifier-attributes": sorted(landing.attributes, key=lambda row: (
+            row["entity_kind"], row["source_system"], row["source_identifier"], row["attribute"], row["value"])),
         "source/bundle-identifier-claims": BulkRows([*gov["claims"], *landing.claims], reg.claims),
         "source/agency-fiscal-codes": gov["fiscal"],
         "source/irs527-ein-attributes": BulkRows([], reg.ein_attributes),

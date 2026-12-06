@@ -93,8 +93,12 @@ def test_agency_fiscal_codes_are_namespaced_and_cgac_never_an_identifier() -> No
     assert all(row["value"].startswith(f"urn:ref:{row['namespace']}:") for row in records["fiscal"])
     assert {row["namespace"] for row in records["fiscal"] if row["kind"] == "attribute"} == {"cgac", "frec"}
     # Only FPDS codes of bridged Federal Hierarchy records become entity identifiers.
+    # E3 section 14: the dual regulations.gov codes are claims too (regulations_gov_agency is multiple).
     assert {claim["source_system"] for claim in records["claims"]} == {
-        "federal_hierarchy_org", "ecfr_agency", "opm_subelement", "fpds_agency", "lcnaf", "federal_register_agency"}
+        "federal_hierarchy_org", "ecfr_agency", "opm_subelement", "fpds_agency", "lcnaf", "federal_register_agency",
+        "regulations_gov_agency"}
+    assert sorted(c["source_identifier"] for c in records["claims"] if c["source_system"] == "regulations_gov_agency") == [
+        "ACHP", "CDFI", "CDFIF", "CNCS", "CORP", "FPPO", "HPAC", "OFPP"]
     assert sum(claim["source_system"] == "lcnaf" for claim in records["claims"]) == 79
 
 

@@ -18,12 +18,12 @@ SELECT
   s.status,
   CASE
     WHEN s.status IN ('active', 'inactive') THEN 'current'
-    WHEN s.status IN ('merged', 'duplicate') THEN 'redirected'
+    WHEN s.status IN ('merged', 'duplicate', 'rekinded') THEN 'redirected'
     ELSE s.status
   END AS resolution_status,
   CASE
     WHEN s.status IN ('active', 'inactive') THEN s.entity_id
-    WHEN s.status IN ('merged', 'duplicate') THEN r.current_id
+    WHEN s.status IN ('merged', 'duplicate', 'rekinded') THEN r.current_id
   END AS current_entity_id,
   CASE WHEN s.status = 'split' THEN x.successor_entity_ids END AS successor_entity_ids,
   COALESCE(r.current_audience, s.audience) AS audience,

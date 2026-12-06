@@ -109,10 +109,17 @@ def test_missing_anchor_points_at_issuance() -> None:
 
 
 def test_once_per_entity_systems_follow_the_refspec_multiplicity() -> None:
+    # E3 sections 6 and 14 (owner contract change 2026-12-05): opeid and regulations_gov_agency are multiple here
+    # although RefSpec says once_per_entity (guards.MULTIPLICITY_OVERRIDES).
+    from spicyentities.guards import MULTIPLICITY_OVERRIDES
+
+    assert {s: definition_multiplicity(SYSTEM_DEFINITIONS[s]) for s in MULTIPLICITY_OVERRIDES} == dict.fromkeys(
+        MULTIPLICITY_OVERRIDES, "once_per_entity")
+    assert dict(MULTIPLICITY_OVERRIDES) == {"opeid": "multiple", "regulations_gov_agency": "multiple"}
     assert once_per_entity_systems() == (
         "bioguide", "bonica_rid", "courtlistener_court", "cspan", "fdic_cert", "fec_committee", "fjc",
-        "google_entity_id", "govtrack", "ipeds_unitid", "lei", "lis", "maplight", "nppes", "opeid", "opensecrets",
-        "pacer_pcl_court", "pictorial", "regulations_gov_agency", "ror", "sam", "sec", "sec_person", "thomas",
+        "google_entity_id", "govtrack", "ipeds_unitid", "lei", "lis", "maplight", "nppes", "opensecrets",
+        "pacer_pcl_court", "pictorial", "ror", "sam", "sec", "sec_person", "thomas",
         "thomas_committee", "votesmart", "wikidata", "wikidata_org",
     )
     # lda_registrant is multiple since RefSpec 10b0cf84 (ss-cx8b: upstream collisions); page titles,

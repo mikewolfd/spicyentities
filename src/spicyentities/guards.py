@@ -24,9 +24,11 @@ from typing import Any
 from refspec.spicyentities.definitions import definition_path
 
 ENTITY_KINDS = ("person", "organization")
-STATUSES = ("active", "merged", "split", "duplicate", "withdrawn", "inactive")
+# "rekinded" (E3 section 8, owner contract change 2026-12-05): an entity minted under the wrong kind (an organization
+# minted as a person) is retired and redirects, in one hop, to the entity of the other kind that replaces it.
+STATUSES = ("active", "merged", "split", "duplicate", "withdrawn", "inactive", "rekinded")
 CURRENT_STATUSES = ("active", "inactive")
-REDIRECT_REASONS = ("merged", "duplicate")
+REDIRECT_REASONS = ("merged", "duplicate", "rekinded")
 AUDIENCES = ("publishable", "internal_evidence_only")
 JUDGEMENTS = ("positive", "negative", "unsure")
 # RefSpec docs/decisions.md REF-035 evidence tiers, E1 (publisher owns both
@@ -34,7 +36,7 @@ JUDGEMENTS = ("positive", "negative", "unsure")
 EVIDENCE_GRADES = ("E1", "E2", "E3", "E4", "E5")
 # alias: another published name; matching_alias: a free-text token kept for matching, never displayed (P5 D6).
 LABEL_KINDS = ("canonical", "dba", "former", "short", "alias", "matching_alias")
-LIFECYCLE_EVENT_KINDS = ("renamed", "merged", "split", "duplicate", "withdrawn", "deactivated", "reactivated")
+LIFECYCLE_EVENT_KINDS = ("renamed", "merged", "split", "duplicate", "withdrawn", "deactivated", "reactivated", "rekinded")
 METHOD_VERSION_PATTERN = r"^[a-z0-9][a-z0-9_.:-]*@[0-9A-Za-z][0-9A-Za-z_.+-]*$"
 
 # Identifier systems in linked/entity-identifiers, with the RefSpec definition
@@ -153,7 +155,8 @@ _LEGACY_SOURCES: Mapping[str, tuple[tuple[str, str, bool], ...]] = {
     "fec_committee": (("fec-committees-ref", "committee_id", True), _CLAIMS),
     "lda_registrant": (("lda-registrants-ref", "registrant_id", True),),
     "lda_client": (("lda-clients-ref", "client_id", True),),
-    "regulations_gov_agency": (("federal-agencies", "agency_code", False),),
+    # A dual-code agency's codes (E3 section 14) are carried by their claims; a single code by its agency row too.
+    "regulations_gov_agency": (("federal-agencies", "agency_code", False), _CLAIMS),
     "federal_agencies": (("federal-agencies", "agency_id", True),),
 }
 # One owner for "which L1 records can carry this identifier": the catalog's
@@ -168,7 +171,7 @@ SYSTEM_SOURCES: Mapping[str, tuple[tuple[str, str, bool], ...]] = {
 MATCH_IDENTIFIER_SYSTEMS: Mapping[str, str] = {"irs_eo": "ein"}
 # answers/entity-resolution: how each status answers.
 RESOLUTION_STATUSES: Mapping[str, str] = {
-    "active": "current", "inactive": "current", "merged": "redirected", "duplicate": "redirected",
+    "active": "current", "inactive": "current", "merged": "redirected", "duplicate": "redirected", "rekinded": "redirected",
     "split": "split", "withdrawn": "withdrawn",
 }
 JUDGEMENT_COLUMNS = (
@@ -179,6 +182,21 @@ JUDGEMENT_COLUMNS = (
 # The EIN definition's usageNote: shared across related filers (a sponsor and its
 # PAC); a crosswalk attribute, never a merge key.
 NON_MERGE_KEY_SYSTEMS = ("ein",)
+
+
+# Owner contract changes (E3, queue-pass/SHEETS.md sections 6 and 14, approved 2026-12-05): systems this catalog
+# treats as `multiple` although their RefSpec definition says once_per_entity. OPEID names a federal student-aid
+# participation agreement a main campus shares with its branches; regulations.gov publishes two codes for some
+# agencies. A `multiple` system is never an anchor-recovery or merge key (anchor_recovery_systems).
+MULTIPLICITY_OVERRIDES: Mapping[str, str] = {"opeid": "multiple", "regulations_gov_agency": "multiple"}
+
+
+def system_multiplicity(system: str) -> str | None:
+    """A registered system's multiplicity in this catalog: the owner's override, else its RefSpec definition's."""
+    if system in MULTIPLICITY_OVERRIDES:
+        return MULTIPLICITY_OVERRIDES[system]
+    stem = SYSTEM_DEFINITIONS[system]
+    return definition_multiplicity(stem) if stem is not None else None
 
 
 def definition_multiplicity(stem: str) -> str | None:
@@ -199,9 +217,9 @@ def system_pattern(system: str) -> str | None:
 
 
 def once_per_entity_systems() -> tuple[str, ...]:
-    """Identifier systems whose RefSpec definition allows one value per entity."""
-    return tuple(sorted(system for system, stem in SYSTEM_DEFINITIONS.items()
-                        if stem is not None and definition_multiplicity(stem) == "once_per_entity"))
+    """Identifier systems allowed one value per entity: the RefSpec definition's multiplicity, after the owner's
+    overrides (MULTIPLICITY_OVERRIDES)."""
+    return tuple(sorted(system for system in SYSTEM_DEFINITIONS if system_multiplicity(system) == "once_per_entity"))
 
 
 def anchor_recovery_systems() -> tuple[str, ...]:
@@ -276,6 +294,20 @@ spine AS (
   SELECT 'organization' AS entity_kind, org_id AS entity_id, status, canonical_name FROM organizations
 )
 """
+
+def _target_kind(kind: str, rekinded: str) -> str:
+    """SQL: the entity kind a redirect or lifecycle event points at; a re-kind (E3 s8) points at the other kind."""
+    return (f"CASE WHEN {rekinded} THEN CASE {kind} WHEN 'person' THEN 'organization' ELSE 'person' END "
+            f"ELSE {kind} END")
+
+
+# Every entity reference outside the identifier index, with the kind of entity it names.
+_ENTITY_REFS = f"""       SELECT entity_kind, entity_id FROM entity_labels
+       UNION ALL SELECT entity_kind, entity_id FROM entity_lifecycle_events
+       UNION ALL SELECT {_target_kind("entity_kind", "event_kind = 'rekinded'")}, related_entity_id
+         FROM entity_lifecycle_events WHERE related_entity_id IS NOT NULL
+       UNION ALL SELECT entity_kind, superseded_id FROM entity_redirects
+       UNION ALL SELECT {_target_kind("entity_kind", "reason = 'rekinded'")}, current_id FROM entity_redirects"""
 
 _PAIR_KEYS = ("entity_kind", "left_source_system", "left_source_identifier",
               "right_source_system", "right_source_identifier")
@@ -439,11 +471,7 @@ SELECT
    WHERE (entity_kind = 'person' AND (person_id IS NULL OR org_id IS NOT NULL))
       OR (entity_kind = 'organization' AND (org_id IS NULL OR person_id IS NOT NULL)))
   + (SELECT COUNT(*) FROM (
-       SELECT entity_kind, entity_id FROM entity_labels
-       UNION ALL SELECT entity_kind, entity_id FROM entity_lifecycle_events
-       UNION ALL SELECT entity_kind, related_entity_id FROM entity_lifecycle_events WHERE related_entity_id IS NOT NULL
-       UNION ALL SELECT entity_kind, superseded_id FROM entity_redirects
-       UNION ALL SELECT entity_kind, current_id FROM entity_redirects
+""" + _ENTITY_REFS + """
      ) AS ids
      WHERE NOT ((entity_kind = 'person' AND starts_with(entity_id, 'person:'))
              OR (entity_kind = 'organization' AND starts_with(entity_id, 'org:'))))
@@ -488,11 +516,7 @@ SELECT
   (SELECT COUNT(*) FROM entity_identifiers AS i LEFT JOIN spine AS s
      ON s.entity_kind = i.entity_kind AND s.entity_id = COALESCE(i.person_id, i.org_id) WHERE s.entity_id IS NULL)
   + (SELECT COUNT(*) FROM (
-       SELECT entity_kind, entity_id FROM entity_labels
-       UNION ALL SELECT entity_kind, entity_id FROM entity_lifecycle_events
-       UNION ALL SELECT entity_kind, related_entity_id FROM entity_lifecycle_events WHERE related_entity_id IS NOT NULL
-       UNION ALL SELECT entity_kind, superseded_id FROM entity_redirects
-       UNION ALL SELECT entity_kind, current_id FROM entity_redirects
+{_ENTITY_REFS}
      ) AS ref LEFT JOIN spine AS s ON s.entity_kind = ref.entity_kind AND s.entity_id = ref.entity_id
      WHERE s.entity_id IS NULL)
   + (SELECT COUNT(*) FROM entity_judgements AS j
@@ -545,7 +569,7 @@ WHERE NOT (left_source_system < right_source_system
         "Every redirect lands on an active or inactive entity that is not itself redirected.",
         "WITH " + _SPINE.strip() + f"""
 SELECT COUNT(*) AS violations FROM entity_redirects AS r
-LEFT JOIN spine AS s ON s.entity_kind = r.entity_kind AND s.entity_id = r.current_id
+LEFT JOIN spine AS s ON s.entity_kind = {_target_kind("r.entity_kind", "r.reason = 'rekinded'")} AND s.entity_id = r.current_id
 LEFT JOIN entity_redirects AS again ON again.superseded_id = r.current_id
 WHERE again.superseded_id IS NOT NULL OR s.status IS NULL OR s.status NOT IN ({_in(CURRENT_STATUSES)})
 """,
@@ -710,12 +734,12 @@ WHERE (s.status = 'split' AND (succ.n IS NULL OR succ.n < 2 OR succ.bad > 0))
     ))
     rules.append(_rule(
         "guard:retired-status-has-event",
-        "Split, withdrawn, merged and duplicate entities each carry a lifecycle event of that kind.",
+        "Split, withdrawn, merged, duplicate and rekinded entities each carry a lifecycle event of that kind.",
         "WITH " + _SPINE.strip() + """
 SELECT COUNT(*) AS violations FROM spine AS s
 LEFT JOIN (SELECT DISTINCT entity_id, event_kind FROM entity_lifecycle_events) AS e
   ON e.entity_id = s.entity_id AND e.event_kind = s.status
-WHERE s.status IN ('split', 'withdrawn', 'merged', 'duplicate') AND e.entity_id IS NULL
+WHERE s.status IN ('split', 'withdrawn', 'merged', 'duplicate', 'rekinded') AND e.entity_id IS NULL
 """,
     ))
     rules.append(_rule(
@@ -788,6 +812,10 @@ RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "director_of": (("sec_person", "sec"), ("sec",)),
     "officer_of": (("sec_person", "sec"), ("sec",)),
     "ten_percent_owner_of": (("sec_person", "sec"), ("sec",)),
+    # E3 section 5: a Forms 3/4/5 'other' role, its text verbatim in role_detail (never mapped onto the three above);
+    # a former or ceased one ends at its last filing and is never assumed open (CLOSED_ROLE_TYPES).
+    "insider_other_role_of": (("sec_person", "sec"), ("sec",)),
+    "former_insider_role_of": (("sec_person", "sec"), ("sec",)),
     # USAspending's ultimate parent (RL5): the child UEI names the parent UEI USAspending reports as its top parent.
     "ultimate_parent": (("sam",), ("sam",)),
 }
@@ -820,6 +848,8 @@ RELATIONSHIP_ASSERTERS: Mapping[str, str | None] = {
 # Owner rule E5 (R12): asserters whose standing roles carry no stated end, and the years past the last-seen filing
 # such a role counts as current (answers/projected-relationships.assumed_open). The projection SQL lists them literally.
 OPEN_ENDED_ROLES: Mapping[str, int] = {"sec:forms345": 10}
+# Types an open-ended asserter states as over: never assumed open (the projection SQL lists them literally).
+CLOSED_ROLE_TYPES = ("former_insider_role_of",)
 # The publisher namespace an asserter's evidence locator names its table in (`<namespace>:<table>@sha256:...`);
 # every other asserter's evidence is a digest-verified spicy-regs table.
 LOCATOR_NAMESPACES: Mapping[str, str] = {

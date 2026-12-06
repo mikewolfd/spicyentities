@@ -1,0 +1,202 @@
+"""The E3 review-queue class rulings (queue-pass/SHEETS.md, all fifteen approved by the owner on 2026-12-05).
+
+Every `linked/review-queue` row carries the ruling that decided it: `disposition` is `closed` (the ruling settled
+it: landed, negative, rejected, no information, or a standing guard) or `held` (it waits, under a named hold).
+Closed rows stay in the queue as the record of how they were settled; only held rows are open work. The code
+that lands a ruling's consequence (an identifier, a judgement, an edge) marks the rows it settled with that
+ruling's id; every other row takes its category's ruling here. A category no ruling covers refuses the build, so
+a new queue category cannot ship undecided.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from typing import Any
+
+RULED_AT = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)  # the owner's approval of the sheet (OWNER-BATCH.md, E3)
+SHEET = "queue-pass/SHEETS.md"
+DISPOSITIONS = ("closed", "held")
+
+
+@dataclass(frozen=True, slots=True)
+class Ruling:
+    section: int
+    disposition: str  # closed | held
+    text: str
+
+
+# Ruling ids are `e3-s<section>-<rule>`; the text is the sheet's recommended class ruling, as approved.
+RULINGS: Mapping[str, Ruling] = {
+    # 1 LEI flags
+    "e3-s1-lapsed-landed": Ruling(1, "closed", "LAPSED LEI landed at E2 with lei_registration_status=LAPSED"),
+    "e3-s1-retired-landed": Ruling(1, "closed", "RETIRED LEI landed end-dated (approved retired-LEI rule; CIK padded)"),
+    "e3-s1-issued-landed": Ruling(1, "closed", "ISSUED LEI with NULL entity status landed"),
+    "e3-s1-validated-as-held": Ruling(1, "held", "validatedAs disagrees with registeredAs: held until the CIK side exists"),
+    # 2 connected-organization name matches
+    "e3-s2-a-landed": Ruling(2, "closed", "multi-word exactly-one-label match accepted: the mention resolves by an E5 positive"),
+    "e3-s2-a-cycle-held": Ruling(2, "held", "committee target's cycles do not overlap the cycles the source named"),
+    "e3-s2-b-self-reference": Ruling(2, "closed", "self-reference: the committee names itself; no information, no edge"),
+    "e3-s2-c-surname-negative": Ruling(2, "closed", "one-word surname matched to an IPEDS school: negative"),
+    "e3-s2-d-one-word-held": Ruling(2, "held", "one-word name: may be a sole proprietor (statutory wall); read individually"),
+    # 3 relationship source conflicts
+    "e3-s3-profile-current": Ruling(3, "closed", "both parents kept as dated edges; the recipient profile is current"),
+    "e3-s3-same-name-reconciler": Ruling(3, "held", "same-name parent: an identity duplicate for the reconciler (ACQ-RL5 decision 3)"),
+    "e3-s3-candidate-master-wins": Ruling(3, "closed", "the candidate master's principal committee is principal; others stay linked"),
+    "e3-s3-no-candidate-master-held": Ruling(3, "held", "no candidate-master claim to decide the principal committee"),
+    # 4 LDA termination anomalies
+    "e3-s4-new-episode": Ruling(4, "closed", "a filing period more than one quarter after the termination opens a new episode"),
+    "e3-s4-keep-stated-date": Ruling(4, "closed", "late or trailing report: the stated termination date stands"),
+    "e3-s4-gap-held": Ruling(4, "held", "termination report more than a year after the stated date: likely a typo, read individually"),
+    "e3-s4-no-episode-held": Ruling(4, "held", "termination precedes the first period: no episode, read individually"),
+    # 5 SEC 'other' insider roles
+    "e3-s5-other-role-landed": Ruling(5, "closed", "self-describing 'other' role landed verbatim as insider_other_role_of"),
+    "e3-s5-former-role-landed": Ruling(5, "closed", "former or ceased role landed end-dated at last-seen (not assumed open)"),
+    "e3-s5-pointer-held": Ruling(5, "held", "pointer or blank role text: the meaning is in remarks the build does not carry"),
+    "e3-s5-no-period-held": Ruling(5, "held", "no usable period of report"),
+    # 6 shared OPEIDs (contract change: opeid multiple, never a merge key)
+    "e3-s6-shared-attribute": Ruling(6, "closed", "shared OPEID attached as a participation attribute on every UnitID; never a merge key"),
+    # 7 UnitID reuse
+    "e3-s7-ownership-change": Ruling(7, "closed", "not a re-issue: same campus, ownership changed (one city and state in every HD year)"),
+    "e3-s7-state-gate-held": Ruling(7, "held", "the campus's city or state changed across HD years (the landing gate): read for a re-issue"),
+    "e3-s7-merge-target-held": Ruling(7, "held", "IPEDS names a combine target the directory lacks, or a self-cycle"),
+    # 8 SEC owner kind (contract change: re-kind by retire + redirect + mint)
+    "e3-s8-rekinded": Ruling(8, "closed", "an organization minted as a person: re-kinded (person retired, redirected, organization minted)"),
+    "e3-s8-person-confirmed": Ruling(8, "closed", "a personal name the marker rule flagged: confirmed a person"),
+    "e3-s8-owner-kind-held": Ruling(8, "held", "owner kind undecided: ss-q1o3; a trust or GRAT is never linked to individuals in its title"),
+    # 9 DIME
+    # The sheet's "different surname: negative" (49) is not applied: one rid in each ticket group is the candidate, so
+    # negating every rid is wrong for that one (the merge guard refused cand219231 ~ H4NH02399). Held for the owner.
+    "e3-s9-different-surname-stopped": Ruling(9, "held", "different surnames under one FEC id: a ticket id, but one rid is the candidate; LAND-3 stopped the class negative, owner to re-rule"),
+    "e3-s9-same-surname-held": Ruling(9, "held", "same surname under several rids: first-name and cycle check first"),
+    "e3-s9-individual-held": Ruling(9, "held", "shared ICPSR or rid conflict: individual read"),
+    "e3-s9-standing-guard": Ruling(9, "closed", "owner-decided mixed record: a standing guard, off the open count"),
+    # 10 committees
+    "e3-s10-era-heading": Ruling(10, "closed", "LCNAF era heading landed on the one committee entity, era-dated"),
+    "e3-s10-gov-b-held": Ruling(10, "held", "GOV-B committee review item: ss-6vtc"),
+    # 11 upstream holds
+    "e3-s11-wikidata-rejected": Ruling(11, "closed", "Wikidata deprecated or malformed the value: rejected (negative)"),
+    "e3-s11-upstream-held": Ruling(11, "held", "upstream defect with no class answer (blank name, retired bioguide)"),
+    # 12 courts
+    "e3-s12-seat-prefix-landed": Ruling(12, "closed", "FJC label accepted on the seat prefix"),
+    "e3-s12-court-held": Ruling(12, "held", "court mapping item: ss-6vtc"),
+    # 13 crosswalk conflicts
+    "e3-s13-malformed-rejected": Ruling(13, "closed", "malformed upstream value: rejected (negative)"),
+    "e3-s13-standing-guard": Ruling(13, "closed", "owner-decided merge artifact: a standing guard, off the open count"),
+    "e3-s13-held": Ruling(13, "held", "crosswalk conflict: individual read"),
+    # 14 agencies
+    "e3-s14-succession-walk": Ruling(14, "closed", "decided: walk the succession events (owner decision D, G2-Q2)"),
+    "e3-s14-dual-code-landed": Ruling(14, "closed", "both regulations.gov codes landed (regulations_gov_agency multiple)"),
+    "e3-s14-lcnaf-held": Ruling(14, "held", "agency LCNAF outside the mechanical basis: individual G2 decision"),
+    # 15 unnormalizable mentions
+    "e3-s15-no-information": Ruling(15, "closed", "placeholder name with no information: no mention, no edge"),
+}
+
+# Section 8 (contract change): the SEC reporting owners RL4 minted as people whose names the owner ruled organizations
+# (re-kinded: the person is retired and redirected to a minted organization, nothing re-issued), and the five personal
+# names the marker rule flagged, confirmed people. CIK -> name as SEC files it (sec-person-review, 2026-12-05).
+S8_REKINDED: Mapping[str, str] = {
+    "0002136721": "AI Alpine (Luxembourg) S.a.r.l.", "0001887853": "Bitfury Holding B.V.",
+    "0002065260": "Bpifrance Investissement S.A.S.", "0002044291": "Byborg Enterprises S.A.",
+    "0001219066": "CANTOR FITZGERALD SECURITIES", "0001636586": "Cavendish Square Holding B.V.",
+    "0001273693": "Control Empresarial de Capitales S.A. de C.V.", "0001825471": "Danone S.A.",
+    "0001597213": "Deutsche Telekom Holding B.V.", "0002044274": "Docler Holding S.a r.l.",
+    "0001988262": "Frankenius Equity AB", "0001433317": "Frisco Holding II", "0001993642": "GBL Verwaltung S.A.",
+    "0001882491": "GPE IX GP S.a.r.l.", "0001764293": "GPE VIII GP S.a.r.l.",
+    "0001420106": "Gilde Healthcare Holding B.V.", "0001783455": "Gulf Hungary Holding Korlatolt Felelossegu Tarsasag",
+    "0001392780": "HERCULES HOLDING II", "0001535327": "Jean Madar Holding SAS",
+    "0001746867": "Joh. A. Benckiser s.a.r.l.", "0002149734": "LNA Holding SRL", "0001766340": "MFA Global S.a.r.l.",
+    "0001766820": "MFA Holding S.a.r.l.", "0001709662": "Next Alt S.a.r.l.",
+    "0001933233": "Opportunity Private Equity Gestora de Recursos Ltda.", "0001535326": "Philippe Benacin Holding SAS",
+    "0001864839": "Prosus N.V.", "0002090032": "SPT Holding Sarl", "0001723829": "Sapphire Holding S.a r.l.",
+    "0000314984": "THRIVENT FINANCIAL FOR LUTHERANS", "0002130094": "TPM, S.A. de C.V.",
+    "0001941906": "TotalEnergies Gestion USA SARL", "0002010872": "Umbrella Global Energy, S.A.",
+    "0002098201": "Wendel Luxenbourg S.A.", "0001283968": "Westend S.A.",
+}
+S8_CONFIRMED_PERSONS: Mapping[str, str] = {
+    "0001065415": "BRYANT HOPE HOLDING", "0001065416": "HOLDING FRANK B JR",
+    "0002083202": "Holding George Edward Bell", "0001563717": "Holding Olivia Britton",
+    "0001268476": "DOUGLAS JAMES E III",
+}
+# The re-kind takes effect for this release: the person identifier and redirect end the day before its as_of.
+S8_REKIND_SINCE = "2026-11-21"
+# Section 8 class rule: a trust or GRAT is an organization and is never linked to the individuals its title names.
+TRUST_MARKERS = r"(?i)\b(trust|trustees?|grat|co-trustees)\b"
+
+# Rows whose category alone decides the ruling: holds, and closes with no consequence to land. A ruling that lands
+# something (an identifier, judgement, attribute or edge) is never applied by category: the code that lands it marks
+# each row it settled, so a row whose landing failed cannot read as settled.
+CATEGORY_RULINGS: Mapping[str, str] = {
+    "merge-target-missing": "e3-s7-merge-target-held",
+    "sec-owner-kind": "e3-s8-owner-kind-held",
+    "dime-shared-icpsr": "e3-s9-individual-held",
+    "dime-rid-conflict": "e3-s9-individual-held",
+    "mixed-upstream-record": "e3-s9-standing-guard",
+    **{f"committee-{kind}": "e3-s10-gov-b-held" for kind in (
+        "d9-split-candidate", "era-name-disagreement", "lcnaf-id-on-two-codes", "parent-disagreement",
+        "possible-duplicate", "wikidata-p244-disagree", "wikidata-p244-overlap-partial")},
+    **{f"court-{kind}": "e3-s12-court-held" for kind in (
+        "fjc-label-conflict", "fjc-label-courts-db-only", "fjc-label-neither", "pcl-listed-not-derived",
+        "pcl-derived-not-listed")},
+    "grammar-misfit": "e3-s13-malformed-rejected",
+    "wikidata-merge-artifact": "e3-s13-standing-guard",
+    **{c: "e3-s13-held" for c in ("identifier-conflict", "gleif-shared-value", "wikidata-double-unitid",
+                                  "judgement-unapplied", "ror-wikidata-conflict", "wikidata-withdrawn")},
+    "agency-succession-held": "e3-s14-succession-walk",
+    "agency-lcnaf-judged": "e3-s14-lcnaf-held",
+    "mention-unnormalizable": "e3-s15-no-information",
+    "sec-role-no-period": "e3-s5-no-period-held",
+    "lda-termination-before-first-period": "e3-s4-no-episode-held",
+}
+
+
+def _row_ruling(row: Mapping[str, Any]) -> str | None:
+    """The ruling of a row its category alone does not decide, read from the row itself."""
+    category = row["category"]
+    if category == "relationship-source-conflict":
+        # Both sides already stand as dated edges; the projection prefers one asserter for what is current
+        # (answers/projected-relationships, `preferred`). Same-name parents go to the identity reconciler.
+        if row["method_version"].startswith("rl5-"):
+            return "e3-s3-same-name-reconciler" if "[held-same-name]" in row["detail"] else "e3-s3-profile-current"
+        return ("e3-s3-candidate-master-wins" if "fec:candidate-master -> " in row["detail"]
+                else "e3-s3-no-candidate-master-held")
+    if category == "lda-filing-after-termination":
+        return lda_ruling(row)
+    if category == "upstream-hold":
+        return "e3-s11-wikidata-rejected" if row["method_version"].startswith("wikidata@") else "e3-s11-upstream-held"
+    return None
+
+
+def lda_ruling(row: Mapping[str, Any]) -> str:
+    """Section 4: a filing after the stated termination. When the last filing is not the termination report and starts
+    more than one quarter (92 days) later, the relationship extraction opened a new episode (`_lda_pairs`, episodes);
+    a late or trailing report keeps the stated date; a termination report more than a year after it is held."""
+    import json
+    import re
+
+    match = re.fullmatch(r"terminated (\S+); first period \S+; last period from (\S+)", row["detail"])
+    filings = json.loads(row["locator"].split("#", 1)[1])
+    gap = (date.fromisoformat(match[2]) - date.fromisoformat(match[1])).days
+    if filings["termination_filing"] != filings["last_filing"]:
+        return "e3-s4-new-episode" if gap > 92 else "e3-s4-keep-stated-date"
+    return "e3-s4-gap-held" if gap > 366 else "e3-s4-keep-stated-date"
+
+
+def rule_queue(rows: Iterable[Mapping[str, Any]], decided: Mapping[str, str]) -> list[dict[str, Any]]:
+    """Every queue row with its `disposition` and `ruling`: the landing's own decision for the rows it settled
+    (`decided`, queue_id -> ruling id), else the row's or its category's ruling. Refuses an unruled row, a decision
+    naming an unknown ruling, and a decision for a row the queue does not hold."""
+    out, seen = [], set()
+    for row in rows:
+        ruling = decided.get(row["queue_id"]) or _row_ruling(row) or CATEGORY_RULINGS.get(row["category"])
+        if ruling is None:
+            raise ValueError(f"Queue category {row['category']!r} has no E3 ruling (row {row['queue_id']}); rule it "
+                             f"in rulings.py before it ships")
+        if ruling not in RULINGS:
+            raise ValueError(f"Unknown ruling {ruling!r} for {row['queue_id']}")
+        seen.add(row["queue_id"])
+        out.append({**row, "disposition": RULINGS[ruling].disposition, "ruling": ruling})
+    if stray := sorted(set(decided) - seen):
+        raise ValueError(f"Rulings decided for {len(stray)} rows the queue does not hold, e.g. {stray[:3]}")
+    return out

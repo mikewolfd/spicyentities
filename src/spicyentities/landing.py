@@ -34,9 +34,10 @@ from urllib.parse import unquote
 import pyarrow as pa
 
 from spicyentities.bundles import OneSlot, Pins, load_pins
-from spicyentities.guards import SYSTEM_DEFINITIONS, definition_multiplicity, judgement_id, system_pattern
+from spicyentities.guards import judgement_id, system_multiplicity, system_pattern
 from spicyentities.ledger import Ledger, load_ledger
 from spicyentities.relationships import RL4_METHOD, landed_insiders
+from spicyentities.rulings import S8_CONFIRMED_PERSONS, S8_REKIND_SINCE, S8_REKINDED, SHEET, TRUST_MARKERS
 
 # REF-035 tiers per source (ADJUDICATION B); a lower tier is the stronger claim.
 GRADE_P1 = "E4"  # congress-legislators: maintained community crosswalk
@@ -48,6 +49,8 @@ ACTOR = "reconciler:ss-kssi"
 # merge guard refuses any later merge of their sides and a re-assertion goes to the queue.
 NEGATIVE_ACTOR = "reconciler:ss-kssi-cc"
 P2_NEGATIVE_METHOD = "p2-voteview-crosscheck@2026-12-04"
+TRUST_TITLE = re.compile(TRUST_MARKERS)
+OTHER_ROLE_RULINGS = {"A": "e3-s5-other-role-landed", "C": "e3-s5-former-role-landed"}
 PUBLIC = "publishable"
 INTERNAL = "internal_evidence_only"
 # P1 upstream keys that land under another system (sheet A).
@@ -202,6 +205,27 @@ def person_issuance(name: str, *, org_holds_cik: bool, issued: bool) -> tuple[li
     return doubts, issued or not doubts
 
 
+def dime_surname(rationale: str) -> str:
+    """The surname DIME gives a rid, from P2's rationale ("... under bonica.rid cand1 (surname, first ...")."""
+    match = re.search(r"under bonica\.rid [a-z0-9]+ \(([^,]+), ", rationale)
+    if match is None:
+        raise ValueError(f"E3 s9: no DIME surname in {rationale!r}")
+    return match[1]
+
+
+def gleif_flag_ruling(status: str, entity_status: str | None, flags: set[str]) -> str | None:
+    """E3 section 1: the ruling that lands a flagged GLEIF record, or None (it stays held under no ruling, which
+    refuses the build: a new flag shape needs its own ruling). The unpadded CIK is normalized on read."""
+    if status == "LAPSED" and entity_status == "ACTIVE" and not flags - {"lei_registration_lapsed"}:
+        return "e3-s1-lapsed-landed"
+    if status == "RETIRED" and not flags - {"lei_registration_retired", "entity_status_inactive",
+                                            "cik_unpadded_in_source"}:
+        return "e3-s1-retired-landed"
+    if status == "ISSUED" and entity_status in (None, "NULL") and not flags - {"entity_status_null"}:
+        return "e3-s1-issued-landed"
+    return None
+
+
 def _timestamp(text: str) -> datetime:
     return datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(UTC)
 
@@ -225,8 +249,7 @@ def _pattern(system: str) -> re.Pattern[str] | None:
 
 @cache
 def once_per_entity(system: str) -> bool:
-    stem = SYSTEM_DEFINITIONS[system]
-    return stem is not None and definition_multiplicity(stem) == "once_per_entity"
+    return system_multiplicity(system) == "once_per_entity"
 
 
 def normalize(system: str, raw: str) -> str:
@@ -283,6 +306,9 @@ class Landing:
     queue: list[dict[str, Any]] = field(default_factory=list)
     claims: list[dict[str, Any]] = field(default_factory=list)
     stats: dict[str, Counter[str]] = field(default_factory=lambda: defaultdict(Counter))
+    # E3 (rulings.py): queue_id -> the ruling the landing applied to that row, and the identifier attributes it set.
+    decided: dict[str, str] = field(default_factory=dict)
+    attributes: list[dict[str, Any]] = field(default_factory=list)
 
 
 class Index:
@@ -294,6 +320,8 @@ class Index:
         self.specs: dict[Node, dict[str, Any]] = {}
         self.owner: dict[tuple[str, Node], Node] = {}  # (kind, node) -> entity anchor
         self.current: dict[tuple[Node, str], str] = {}  # (anchor, system) -> current once_per_entity value
+        # E3 section 6: values that are attributes, never identifiers or merge keys (shared OPEIDs). attach refuses them.
+        self.never_keys: set[Node] = set()
 
     def add_entity(self, spec: dict[str, Any]) -> None:
         anchor = spec["anchor"]
@@ -314,6 +342,9 @@ class Index:
                quiet: bool = False) -> bool:
         """Land `node` on the entity, or queue it; True when it is (now) the entity's."""
         system, value = node
+        if node in self.never_keys:
+            self.landing.stats["never-merge keys refused"][system] += 1
+            return False
         held = self.owner.get((kind, node))
         if held == anchor:
             return True
@@ -366,14 +397,17 @@ class _Lander:
 
     def queue(self, category: str, reason: str, kind: str, left: Node, right: Node | None, proposed: str,
               grade: str | None, method: str, locator: str | None, detail: str | None, source: str, *,
-              capture: str | None = None) -> None:
+              capture: str | None = None, ruling: str | None = None) -> str:
         """One review row, deduplicated by its id. `capture` (I3) adds a capture's content to the id, so two distinct
-        captures of one pair, method and locator are two rows; without it the id (and every shipped id) is as before."""
+        captures of one pair, method and locator are two rows; without it the id (and every shipped id) is as before.
+        `ruling` (E3) records the class ruling the landing applied to the row (rulings.py)."""
         if right is not None:
             left, right = sorted((left, right))
         queue_id = f"rq-{_sha16(category, kind, *left, *(right or (None, None)), method, locator, *filter(None, (capture,)))}"
+        if ruling is not None:
+            self.landing.decided[queue_id] = ruling
         if queue_id in self.queued:
-            return
+            return queue_id
         self.queued.add(queue_id)
         self.landing.stats[f"queue:{category}"][source] += 1
         self.landing.queue.append({
@@ -383,6 +417,15 @@ class _Lander:
             "proposed": proposed, "evidence_grade": grade, "method_version": method, "locator": locator,
             "detail": detail, "source_sha256": self.sha(source),
         })
+        return queue_id
+
+    def attribute(self, kind: str, node: Node, attribute: str, value: str, method: str, locator: str | None,
+                  source: str, ruling: str, *, valid_from: date | None = None, valid_through: date | None = None) -> None:
+        """E3: an attribute on an indexed identifier (linked/identifier-attributes); never an identity key."""
+        self.landing.attributes.append({
+            "entity_kind": kind, "source_system": node[0], "source_identifier": node[1], "attribute": attribute,
+            "value": value, "valid_from": valid_from, "valid_through": valid_through, "method_version": method,
+            "locator": locator, "ruling": ruling, "source_sha256": self.sha(source)})
 
     def claim(self, source: str, system: str, raw: str, kind: str, method: str, locator: str, *,
               holder: Node | None = None, status: str | None = None, valid_from: date | None = None,
@@ -707,6 +750,7 @@ class _Lander:
             if len(owners) == 1:
                 by_person[next(iter(owners))].add(rid)
         landed_rids: set[str] = set()
+        shared_fec: list[tuple[Node, Node, Mapping[str, Any]]] = []  # E3 section 9, ruled once every row is seen
         for row in rid_rows:
             rid = ("bonica_rid", row["left_source_identifier"])
             owners = reach.get(rid[1])
@@ -723,9 +767,7 @@ class _Lander:
                 continue
             flag = row["p2_flag"] or ""
             if flag == "fec_id_under_multiple_rids":
-                self.queue("dime-shared-fec", "DIME puts this FEC id under several rids (split person or a shared "
-                           "ticket id)", "person", rid, other, "positive", GRADE_P2, row["method_version"],
-                           row["source_locator"], row["rationale"], "p2-judgements")
+                shared_fec.append((rid, other, row))
                 continue
             if flag.startswith("conflicts_with_voteview:different_person"):
                 continue
@@ -746,13 +788,12 @@ class _Lander:
             if row["left_source_identifier"] in reach:
                 continue
             if flag == "fec_id_under_multiple_rids":
-                self.queue("dime-shared-fec", "DIME puts this FEC id under several rids (split person or a shared "
-                           "ticket id)", "person", ("bonica_rid", row["left_source_identifier"]),
-                           (row["right_source_system"], row["right_source_identifier"]), "positive", GRADE_P2,
-                           row["method_version"], row["source_locator"], row["rationale"], "p2-judgements")
+                shared_fec.append((("bonica_rid", row["left_source_identifier"]),
+                                   (row["right_source_system"], row["right_source_identifier"]), row))
             elif row["right_source_system"] == "fec_candidate":
                 self.landing.stats["not-in-spine"]["DIME rid-fec pairs outside the spine"] += 1
         self.landing.stats["dime"]["rids landed"] = len(landed_rids)
+        self.dime_shared_fec(shared_fec)
 
         # P3 Wikidata identifiers and judgements (hub bioguide, or the judge's own entity by its QID).
         for name, held in (("p3-identifiers", False), ("p3-identifiers-held", True)):
@@ -793,6 +834,67 @@ class _Lander:
                                            _timestamp(row["fetched_at"]), row["rationale"], row["source_locator"],
                                            name))
 
+
+    def dime_shared_fec(self, rows: list[tuple[Node, Node, Mapping[str, Any]]]) -> None:
+        """E3 section 9: DIME groups one FEC candidate id under several rids. Same surnames wait for a first-name and
+        cycle check (the Bartlett Sr./Jr. precedent). Different surnames (a shared ticket id) are held too, not landed
+        as the sheet's negatives (LAND-3 STOP): one rid in each such group is the candidate (the merge guard refused
+        cand219231 ~ H4NH02399, both Goodlander G000604), so a negative on every rid would be wrong for that one."""
+        surnames: defaultdict[Node, set[str]] = defaultdict(set)
+        for rid, fec, row in rows:
+            surnames[fec].add(dime_surname(row["rationale"]))
+        for rid, fec, row in rows:
+            self.queue("dime-shared-fec", "DIME puts this FEC id under several rids (split person or a shared "
+                       "ticket id)", "person", rid, fec, "positive", GRADE_P2, row["method_version"],
+                       row["source_locator"], row["rationale"], "p2-judgements",
+                       ruling="e3-s9-different-surname-stopped" if len(surnames[fec]) > 1 else "e3-s9-same-surname-held")
+
+    def rekind_owners(self, owners: list[dict[str, Any]], method: str) -> None:
+        """E3 section 8 (contract change): each owner the owner ruled an organization that RL4 had minted as a person.
+        The person keeps its ledger ID and its record: retired as `rekinded`, its sec_person identifier end-dated, a
+        `rekinded` lifecycle event and a one-hop redirect to the organization, which is minted on the sec CIK anchor
+        (or is the landed sec organization that already holds it). Nothing is re-issued; the ledger only appends."""
+        idx, stats = self.index, self.landing.stats["E3 s8"]
+        since = date.fromisoformat(S8_REKIND_SINCE)
+        kinds = {row["cik"]: row for row in owners}
+        if missing := sorted(set(S8_REKINDED) - kinds.keys()):
+            raise ValueError(f"E3 s8: re-kinded owners {missing} are not RL4 owners")
+        for cik, ruled_name in sorted(S8_REKINDED.items()):
+            row = kinds[cik]
+            if row["kind"] != "organization" or (row["name"] or "").strip() != ruled_name:
+                raise ValueError(f"E3 s8: owner {cik} is {row['kind']} {row['name']!r}, not the ruled {ruled_name!r}")
+            person, org = ("sec_person", cik), ("sec", cik)
+            evidence = (f"E3 section 8 ({SHEET}, owner-approved 2026-12-05): {ruled_name!r} is an organization the "
+                        f"RL4 token rule minted as a person; re-kinded to the sec organization {cik}")
+            if idx.entity_of("organization", org) is None:
+                self.claim("rl4-standing-edges", "sec", cik, "organization", method,
+                           f"rl4_standing_role_edges.parquet owner_cik={cik}")
+                idx.add_entity({"kind": "organization", "anchor": org,
+                                "row": {"canonical_name": ruled_name, "org_kind": "sec_registrant", "state": None,
+                                        "country": None, "status": "active", "audience": PUBLIC},
+                                "identifiers": [(*org, True, None, None)],
+                                "labels": [("canonical", ruled_name, None, None)], "parent": None, "events": []})
+                stats["organizations minted"] += 1
+            target = idx.entity_of("organization", org)
+            self.queue("sec-person-review", "an SEC reporting owner the token rule made a person, without "
+                       "affirmative person evidence", "person", person, None, "identifier", None, method,
+                       f"rl4_standing_role_edges.parquet owner_cik={cik}",
+                       f"{ruled_name!r}: organization marker in the name; re-kinded to an organization (E3 s8)",
+                       "rl4-standing-edges", ruling="e3-s8-rekinded")
+            stats["people re-kinded"] += 1
+            if ("person", *person) not in self.issued:
+                continue  # a ledger that never issued the person: the organization alone, nothing to retire
+            self.claim("rl4-standing-edges", "sec_person", cik, "person", method,
+                       f"rl4_standing_role_edges.parquet owner_cik={cik}", status="re-kinded to organization (E3 s8)",
+                       valid_through=since)
+            idx.add_entity({"kind": "person", "anchor": person,
+                            "row": {"canonical_name": ruled_name, "normalized_name": _normalized_name(ruled_name),
+                                    "birth_year": None, "primary_role": "sec_insider", "status": "rekinded",
+                                    "audience": INTERNAL},
+                            "identifiers": [(*person, True, None, since)],
+                            "labels": [("canonical", ruled_name, None, None)],
+                            "redirect": (target, "rekinded", since),
+                            "events": [("rekinded", since, target, evidence)]})
 
     # -- organizations (P4: GLEIF filers and banks) ------------------------
     def gleif(self) -> None:  # noqa: C901 - one pass per GLEIF registration authority
@@ -864,7 +966,7 @@ class _Lander:
                 if "validated_as_disagrees" in flags:
                     self.queue("gleif-flagged", "GLEIF's validatedAs disagrees with its registeredAs", kind,
                                ("lei", lei), (system, value), "positive", GRADE_PUBLISHER, method, locator,
-                               f"validatedAs {record['validated_as']}", source)
+                               f"validatedAs {record['validated_as']}", source, ruling="e3-s1-validated-as-held")
                     continue
                 credible[value].append(lei)
                 live[value].append(lei)
@@ -898,22 +1000,33 @@ class _Lander:
                 if duplicates.get(value) and all(records[d]["successor_lei"] == lei for d in duplicates[value]):
                     flags = flags - {"registered_as_shared_by_2_leis"}  # the other is this LEI's GLEIF duplicate
                     stats[f"{system}: shared with a GLEIF duplicate whose successor is this LEI"] += 1
-                status = record["registration_status"]
+                status, ruling = record["registration_status"], None
                 if status == "LAPSED" or (flags - {"lei_registration_retired", "entity_status_inactive"}) or (
                         record["entity_status"] is None):
+                    # E3 section 1: the record stays on the queue as settled, under the ruling that lands it.
+                    ruling = gleif_flag_ruling(status, record["entity_status"], flags)
                     self.queue("gleif-flagged", "sheet C lands only unflagged (or retired) lei records",
                                kind, ("lei", lei), (system, value), "positive", GRADE_PUBLISHER, method, locator,
                                f"registration {status}; entity {record['entity_status']}; flags "
-                               f"{sorted(flags) or '-'}", source)
-                    continue
+                               f"{sorted(flags) or '-'}", source, ruling=ruling)
+                    if ruling is None:
+                        continue
+                    stats[f"{system}: E3 {ruling}"] += 1
                 ended = end_of(record)
                 if idx.attach(kind, (system, value), ("lei", lei), source=source, method=method, locator=locator,
                               valid_through=ended):
                     self.assert_pair(Assertion(kind, ("lei", lei), (system, value), GRADE_PUBLISHER, method,
                                                created_at, rationale + (f" Retired; end-dated at GLEIF's last "
-                                                                        f"update {ended}." if ended else ""),
+                                                                        f"update {ended}." if ended else "") + (
+                                                   " GLEIF registration LAPSED: the LEI is current, its reference "
+                                                   "data not re-certified (E3 section 1)." if status == "LAPSED" else ""),
                                                locator, source))
                     stats[f"{system}: lei attached ({'end-dated, retired' if ended else 'current'})"] += 1
+                    if status == "LAPSED":  # E3 s1: a lapsed LEI is current, its registration not re-certified
+                        self.attribute(kind, ("lei", lei), "lei_registration_status", status, method, locator, source,
+                                       "e3-s1-lapsed-landed")
+                elif ruling is not None:
+                    raise ValueError(f"E3 ruled LEI {lei} to land, but it did not attach to {system} {value}")
 
     # -- schools (P5) -----------------------------------------------------
     def schools(self) -> None:  # noqa: C901 - one pass per P5 table, in dependency order
@@ -1025,6 +1138,7 @@ class _Lander:
 
         # OPEID (once_per_entity, dated) and EIN (multiple, never a merge key) from IPEDS HD's own fields.
         holders: dict[tuple[str, str], set[Node]] = defaultdict(set)
+        shared_spans: dict[tuple[str, Node], list[Any]] = {}  # (opeid, owner) -> [locator, from, through, open]
         for r in ids:
             if r["source_system"] == "ipeds" and r["id_scheme"] in ("opeid", "ein"):
                 holders[(P5_SCHEMES[r["id_scheme"]], normalize(P5_SCHEMES[r["id_scheme"]], r["id_value"]))].add(
@@ -1036,10 +1150,20 @@ class _Lander:
             owners = holders[node]
             if len(owners) > 1:
                 if node[0] == "opeid":
+                    # E3 section 6 (contract change): a shared OPEID is the participation agreement every UnitID that
+                    # reports it shares; it is an attribute on each, never an identifier or a merge key.
+                    owner = era_owner(r["source_identifier"], r["valid_from"])
+                    span = shared_spans.setdefault((node[1], owner), [r["locator"], None, None, False])
+                    start, end = _year_start(r["valid_from"]), _year_end(r["valid_to"])
+                    span[1] = start if span[1] is None or (start and start < span[1]) else span[1]
+                    span[3] = span[3] or end is None
+                    span[2] = None if span[3] else max(filter(None, (span[2], end)), default=None)
+                    idx.never_keys.add(node)
                     self.queue("opeid-shared", "IPEDS HD gives this OPEID to several UnitIDs (opeid is "
                                "once_per_entity; the index keeps one owner per value)", kind, node, None,
                                "identifier", None, methods["ipeds"], None,
-                               f"UnitIDs {sorted(v for _, v in owners)}", "p5-identifiers")
+                               f"UnitIDs {sorted(v for _, v in owners)}", "p5-identifiers",
+                               ruling="e3-s6-shared-attribute")
                 else:
                     stats["EIN shared by several UnitIDs (not landed; EIN never merges)"] += 1
                 continue
@@ -1050,6 +1174,12 @@ class _Lander:
             idx.attach(kind, era_owner(r["source_identifier"], r["valid_from"]), node, source="p5-identifiers",
                        method=methods["ipeds"], locator=r["locator"], valid_from=_year_start(r["valid_from"]),
                        valid_through=_year_end(r["valid_to"]))
+
+        for (opeid, owner), (locator, start, end, _) in sorted(shared_spans.items(), key=lambda kv: (kv[0][0], kv[0][1])):
+            self.attribute(kind, owner, "opeid_participation", opeid, methods["ipeds"], locator, "p5-identifiers",
+                           "e3-s6-shared-attribute", valid_from=start, valid_through=end)
+        stats["E3 s6: shared OPEIDs (attributes, never keys)"] = len({o for o, _ in shared_spans})
+        stats["E3 s6: opeid_participation attributes"] = len(shared_spans)
 
         # Asserted crosswalks. Double-assigned UnitIDs and ROR-vs-Wikidata disagreements go to the queue whole.
         judg = self.pins.rows("p5-judgements")
@@ -1158,11 +1288,19 @@ class _Lander:
         reuse = self.pins.rows("p5-reuse")
         strong = [r for r in reuse if "|" in (r["opeid6_values"] or "") and "|" in (r["ein_values"] or "")
                   and (r["n_names"] or 0) > 1 and r["unitid"] not in UNITID_ERA_SPLITS]
+        # E3 section 7: not a re-issue (same campus, ownership changed) when the campus kept one city and state in
+        # every HD year (the landing gate); a move holds the row for a read. Mills (118888) is the split precedent.
+        places: defaultdict[str, set[tuple[str, str]]] = defaultdict(set)
+        for loc in self.pins.rows("land3-unitid-locations"):
+            places[loc["unitid"]].add(((loc["city"] or "").strip().upper(), loc["state"] or ""))
         for r in strong:
+            if not places[r["unitid"]]:
+                raise ValueError(f"E3 s7: no HD locations for UnitID reuse candidate {r['unitid']}")
             self.queue("unitid-reuse-candidate", "OPEID6, EIN and name all changed under one UnitID: possibly a "
                        "re-issued UnitID (D4 splits only adjudicated cases)", kind, ("ipeds_unitid", r["unitid"]), None,
                        "identifier", None, methods["ipeds"], None,
-                       f"opeid6 {r['opeid6_values']}; ein {r['ein_values']}; {r['name_history']}", "p5-reuse")
+                       f"opeid6 {r['opeid6_values']}; ein {r['ein_values']}; {r['name_history']}", "p5-reuse",
+                       ruling="e3-s7-ownership-change" if len(places[r["unitid"]]) == 1 else "e3-s7-state-gate-held")
         stats["reuse table rows (UnitIDs with >1 OPEID6 or EIN)"] = len(reuse)
         recount = defaultdict(lambda: (set(), set()))
         for r in ids:
@@ -1274,6 +1412,14 @@ class _Lander:
         entities = self.pins.rows(source)
         codes = {r["source_identifier"] for r in entities}
         multi = {r["system_code"] for r in self.pins.rows("gb-committee-lcnaf-multi")}
+        # E3 section 10: each heading's era, the union of the congress.gov history entries that carry it (open when
+        # any entry is open).
+        spans: dict[tuple[str, str], list[tuple[date | None, date | None]]] = defaultdict(list)
+        for r in self.pins.rows("gb-committee-lcnaf-multi"):
+            spans[(r["system_code"], r["lcnaf_id"])].append((_iso_date(r["start_date"]), _iso_date(r["end_date"])))
+        multi_eras = {key: (min((b for b, _ in v), default=None) if all(b for b, _ in v) else None,
+                            None if any(e is None for _, e in v) else max(e for _, e in v))
+                      for key, v in spans.items()}
         held_parent = {r["system_code"]: r for r in self.pins.rows("gb-committee-parents")}
         for r in entities:
             code = r["source_identifier"]
@@ -1354,10 +1500,21 @@ class _Lander:
             self.claim("gb-committee-judgements", system, value, kind, method, locator, holder=anchor)
             if value in held_ids:
                 continue  # queued below as lcnaf-id-on-two-codes
+            era: tuple[date | None, date | None] = (None, None)
             if system == "lcnaf" and code in multi:
+                # E3 section 10: an era heading lands on the one committee entity, dated where congress.gov dates it.
+                era = multi_eras[(code, value)]
+                landed = idx.attach(kind, anchor, node, source="gb-committee-judgements", method=method,
+                                    locator=locator, valid_from=era[0], valid_through=era[1])
                 self.queue("committee-lcnaf-multi-id", "congress.gov gives this committee code several LCNAF ids "
                            "(eras or renames); held for review per the bundle", kind, anchor, node, "positive",
-                           r["evidence_grade_proposed"], method, locator, r["rationale"], "gb-committee-judgements")
+                           r["evidence_grade_proposed"], method, locator, r["rationale"], "gb-committee-judgements",
+                           ruling="e3-s10-era-heading" if landed else "e3-s10-gov-b-held")
+                if landed:
+                    self.assert_pair(Assertion(kind, anchor, node, r["evidence_grade_proposed"], method, fetched,
+                                               f"{r['rationale']} ({r['method_version']}); era heading "
+                                               f"{era[0] or '..'}..{era[1] or '..'} (E3 section 10)", locator,
+                                               "gb-committee-judgements"))
                 continue
             if idx.attach(kind, anchor, node, source="gb-committee-judgements", method=method, locator=locator):
                 self.assert_pair(Assertion(kind, anchor, node, r["evidence_grade_proposed"], method, fetched,
@@ -1440,7 +1597,28 @@ class _Lander:
             if label_of_name.setdefault(r["court_name_raw"], r["court_label_id"]) != r["court_label_id"]:
                 raise ValueError(f"Two FJC court labels share the name {r['court_name_raw']!r}")
         for r in self.pins.rows("gb-court-queue"):
-            if r["kind"].startswith("fjc-label"):
+            ruling = None
+            if r["kind"] == "fjc-label-seat-prefix-only":
+                # E3 section 12: accepted on the seat prefix, the one method that answers.
+                left = ("fjc_court_label", label_of_name[r["key"]].rsplit("fjc-court-label:", 1)[1])
+                court = ("courtlistener_court", re.fullmatch(r".*; seat prefix gives ([a-z0-9]+)", r["detail"])[1])
+                if court not in idx.specs:
+                    raise ValueError(f"E3 s12: the seat prefix names court {court[1]}, which did not land")
+                locator = f"review_queue.parquet key={r['key']}"
+                self.claim("gb-court-queue", "fjc_court_label", left[1], kind, COURT_LABEL_METHOD, locator, holder=court)
+                if idx.attach(kind, court, left, source="gb-court-queue", method=COURT_LABEL_METHOD, locator=locator):
+                    self.assert_pair(Assertion(kind, court, left, "E4", COURT_LABEL_METHOD, fetched,
+                                               f"The FJC court label {r['key']!r} maps to {court[1]} by the seat "
+                                               f"prefix; courts-db's answer is ambiguous ({r['detail']}). Accepted "
+                                               "on the seat prefix (E3 section 12).", locator, "gb-court-queue"))
+                    ruling = "e3-s12-seat-prefix-landed"
+                    spec = idx.specs[court]
+                    if r["key"] != spec["row"]["canonical_name"] and ("alias", r["key"]) not in {
+                            (k, v) for k, v, *_ in spec["labels"]}:
+                        spec["labels"].append(("alias", r["key"], None, None))
+                else:
+                    ruling = "e3-s12-court-held"
+            elif r["kind"].startswith("fjc-label"):
                 left = ("fjc_court_label", label_of_name[r["key"]].rsplit("fjc-court-label:", 1)[1])
             elif r["kind"] == "pcl-listed-not-derived":
                 left = ("pacer_pcl_court", r["key"])
@@ -1448,7 +1626,7 @@ class _Lander:
                 left = ("courtlistener_court", r["key"])
             self.queue(f"court-{r['kind']}", r["kind"].replace("-", " "), kind, left, None, "identifier", None,
                        COURT_LABEL_METHOD if r["kind"].startswith("fjc-label") else "pcl-derive@v1",
-                       f"review_queue.parquet key={r['key']}", r["detail"], "gb-court-queue")
+                       f"review_queue.parquet key={r['key']}", r["detail"], "gb-court-queue", ruling=ruling)
 
     # -- SEC insiders (RL4: plans/relationships.md; ss-wjng 2026-12-05 dispositions) ----------------
     def sec_insiders(self) -> None:
@@ -1489,7 +1667,11 @@ class _Lander:
             minted += 1
         stats["issuers already landed"], stats["issuers minted"] = landed_before, minted
         owners = insiders.owners.to_pylist()
+        self.rekind_owners(owners, method)
         for row in owners:
+            if row["kind"] == "person" and TRUST_TITLE.search(row["name"] or ""):
+                # E3 s8 class rule: a trust or GRAT is an organization, never linked to individuals its title names.
+                raise ValueError(f"E3 s8: SEC owner {row['cik']} {row['name']!r} is a trust or GRAT, not a person")
             if row["kind"] == "person":
                 anchor = ("sec_person", row["cik"])
                 name = (row["name"] or "").strip()
@@ -1502,7 +1684,8 @@ class _Lander:
                                f"rl4_standing_role_edges.parquet owner_cik={row['cik']}",
                                f"{row['name']!r}: {'; '.join(doubts)}; "
                                f"{'already issued, kept pending review' if mint else 'not minted'}",
-                               "rl4-standing-edges")
+                               "rl4-standing-edges",
+                               ruling="e3-s8-person-confirmed" if row["cik"] in S8_CONFIRMED_PERSONS else None)
                     stats["people held for review"] += 1
                 if not mint:
                     continue
@@ -1524,11 +1707,17 @@ class _Lander:
                            f"{row['name']!r}; {row['edges']} standing edges held", "rl4-standing-edges")
         kind_of = {row["cik"]: row["kind"] for row in owners}
         for row in insiders.held.to_pylist():
-            if row["hold"] not in ("other-flag", "no-usable-period"):
+            other = row["relationship_type"] == "other"
+            if row["hold"] == "self-edge" or not (other or row["hold"] == "no-usable-period"):
                 continue  # self-edges are dropped and counted; ambiguous owners are queued once above
-            self.queue("sec-role-other" if row["hold"] == "other-flag" else "sec-role-no-period",
+            ruling = None
+            if other:  # E3 section 5: every 'other' role keeps its row, under the ruling that settled or holds it
+                ruling = (OTHER_ROLE_RULINGS[row["other_bucket"]] if row["hold"] is None
+                          else "e3-s5-pointer-held" if row["hold"] == "other-flag"
+                          else "e3-s8-owner-kind-held" if row["hold"] == "owner-kind" else "e3-s5-no-period-held")
+            self.queue("sec-role-other" if other else "sec-role-no-period",
                        "Forms 3/4/5 'other' relationship: semantics unclear, abstain (disposition c)"
-                       if row["hold"] == "other-flag" else "no usable period of report for the role",
+                       if other else "no usable period of report for the role",
                        "organization", ("sec", row["object_identifier"]),
                        ("sec" if kind_of.get(row["subject_identifier"]) == "organization" else "sec_person",
                         row["subject_identifier"]),
@@ -1536,7 +1725,7 @@ class _Lander:
                        f"rl4_standing_role_edges.parquet owner_cik={row['subject_identifier']} "
                        f"issuer_cik={row['object_identifier']} type={row['relationship_type']}",
                        f"{row['owner_name']} -> {row['issuer_name']}; role {row['role_details']}; "
-                       f"seen {row['first_seen']}..{row['last_seen']}", "rl4-standing-edges")
+                       f"seen {row['first_seen']}..{row['last_seen']}", "rl4-standing-edges", ruling=ruling)
         stats.update({f"edges {k}": v for k, v in insiders.counts.items()})
 
 

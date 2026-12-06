@@ -35,6 +35,7 @@ from typing import Any
 
 from spicyentities.bundles import Pins, load_pins, pinned_once
 from spicyentities.names import NAME_RULE, normalize_name, normalized_sql
+from spicyentities.rulings import S8_REKINDED
 from spicyentities.guards import (
     CONTRIBUTION_TABLE_PATTERNS,
     DISCLOSURE_TABLE_PATTERNS,
@@ -265,20 +266,44 @@ GROUP BY subject_id, object_id
     }
 
 
-def _lda_pairs(filings: str) -> str:
-    """One row per (registrant, client): first and last period, the latest stated termination, posting dates."""
+def _lda_pairs(filings: str, *, episodes: bool = False) -> str:
+    """One row per (registrant, client): first and last period, the latest stated termination, posting dates.
+
+    With `episodes` (E3 section 4, owner ruling 2026-12-05), one row per episode: when the pair's last filing is not
+    its termination report and its period starts more than one quarter (92 days) after the stated termination, the
+    filings so placed (never the termination report) open a new episode at their first period, with no stated end;
+    the first episode keeps the stated date. A pair whose termination precedes its first period forms no episode and
+    is never split (it stays held). Every other pair is one episode, exactly as without `episodes`."""
+    episode = "1"
+    if episodes:
+        late = lambda q: f"date_diff('day', p.terminated, {_Q_START.replace('q_from', q)}) > {LDA_REENGAGEMENT_DAYS}"  # noqa: E731
+        filings = f"""(SELECT f.*, CASE WHEN p.last_filing <> p.termination_filing AND {late('p.last_q')}
+                  AND p.terminated >= {_Q_START.replace('q_from', 'p.first_q')}
+                  AND f.filing_uuid <> p.termination_filing AND {late('f.q_from')} THEN 2 ELSE 1 END AS episode
+              FROM {filings} AS f JOIN (
+                SELECT registrant_id, client_id, MAX(termination_date) AS terminated, MAX(q_from) AS last_q,
+                  MIN(q_from) AS first_q,
+                  arg_max(filing_uuid, CAST(termination_date AS VARCHAR) || filing_uuid) AS termination_filing,
+                  arg_max(filing_uuid, lpad(CAST(q_from AS VARCHAR), 8, '0') || filing_uuid) AS last_filing
+                FROM {filings} GROUP BY registrant_id, client_id) AS p USING (registrant_id, client_id))"""
+        episode = "episode"
     return f"""
-SELECT registrant_id, client_id, {_Q_START.replace('q_from', 'MIN(q_from)')} AS first_start,
+SELECT registrant_id, client_id, {episode} AS episode, {_Q_START.replace('q_from', 'MIN(q_from)')} AS first_start,
   {_Q_START.replace('q_from', 'MAX(q_from)')} AS last_start, {_Q_END.replace('q_to', 'MAX(q_to)')} AS last_end,
-  MAX(termination_date) AS terminated, MIN(posted) AS first_posted, MAX(posted) AS last_posted,
+  CASE WHEN {episode} = 1 THEN MAX(termination_date) END AS terminated, MIN(posted) AS first_posted,
+  MAX(posted) AS last_posted,
   COUNT(*) AS observation_count, CASE WHEN bool_or(COALESCE(self_select, FALSE)) THEN 'in_house' END AS role_detail,
   -- ties broken by filing_uuid, so the cited filings are deterministic
   arg_max(filing_uuid, CAST(termination_date AS VARCHAR) || filing_uuid) AS termination_filing,
   arg_max(filing_uuid, lpad(CAST(q_from AS VARCHAR), 8, '0') || filing_uuid) AS last_filing
 FROM (SELECT f.*, c.client_self_select AS self_select FROM {filings} AS f
       LEFT JOIN {{lobbying_clients}} AS c USING (client_id))
-GROUP BY registrant_id, client_id
+GROUP BY registrant_id, client_id, {episode}
 """
+
+
+# E3 section 4: a filing period starting more than one quarter after the stated termination is a re-engagement.
+LDA_REENGAGEMENT_DAYS = 92
 
 
 def _lda_filings(reg: str, client: str) -> str:
@@ -319,12 +344,15 @@ FROM ({_quarter_islands(named(table), ("client_id", "normalized_text"), {"mentio
         # Registrant -> client: first period start to the stated termination (kept as stated even when a later
         # filing exists; that pair goes to review, `lda_termination_review`), else the last period end. A pair
         # whose stated termination precedes its first filing period cannot form an episode: held, reviewed.
+        # E3 section 4: a re-engagement after the stated termination is a second episode (its locator says so).
         "lda:filing": f"""
 SELECT 'lobbies_for', 'lda_registrant', registrant_id, 'lda_client', client_id, first_start,
   COALESCE(terminated, last_end), 'filing_period', first_posted, last_posted, observation_count,
   role_detail, 'lda:filing', 'publisher_stated',
-  {loc('lobbying_filings')} || json_object('registrant_id', registrant_id, 'client_id', client_id)::VARCHAR, NULL
-FROM ({_lda_pairs(filings)})
+  {loc('lobbying_filings')} || CASE WHEN episode = 1
+    THEN json_object('registrant_id', registrant_id, 'client_id', client_id)
+    ELSE json_object('registrant_id', registrant_id, 'client_id', client_id, 'episode', episode) END::VARCHAR, NULL
+FROM ({_lda_pairs(filings, episodes=True)})
 WHERE terminated IS NULL OR terminated >= first_start
 """,
         "lda:filing-lobbyists": f"""
@@ -611,8 +639,17 @@ FROM (
     # three sequential renames and a write, not one atomic move. An interruption between them can leave new and old
     # files interleaved in `out`. The landing reads these files only through their bundles/phase2.pin.json digests,
     # so a mixed set refuses there; re-run the extraction rather than re-pinning it.
-    staged = {name: out / f".{name}.partial" for name in (
-        "relationship_edges.parquet", "relationship_mentions.parquet", "relationship_review.parquet")}
+    names = ["relationship_edges.parquet", "relationship_mentions.parquet", "relationship_review.parquet"]
+    if "fec_committee_history" in views:
+        # E3 section 2's landing gate: the cycles each FEC committee files in (first and last), so a name match to a
+        # committee lands only where the target existed during the cycles the naming committee named it.
+        con.execute(f"""CREATE TEMP TABLE committee_cycles AS
+            SELECT committee_id, MIN(cycle) AS first_cycle, MAX(cycle) AS last_cycle,
+              string_agg(DISTINCT COALESCE(designation, '-'), '' ORDER BY COALESCE(designation, '-')) AS designations
+            FROM {views['fec_committee_history']} WHERE regexp_full_match(committee_id, {_sql_str(_pattern('fec_committee'))})
+            GROUP BY committee_id""")
+        names.append("committee_cycles.parquet")
+    staged = {name: out / f".{name}.partial" for name in names}
     con.execute(f"""COPY (SELECT * EXCLUDE (mention_text) FROM edges ORDER BY relationship_id)
         TO {_sql_str(str(staged['relationship_edges.parquet']))} (FORMAT parquet, COMPRESSION zstd)""")
     con.execute(f"""COPY (
@@ -624,6 +661,9 @@ FROM (
 ) TO {_sql_str(str(staged['relationship_mentions.parquet']))} (FORMAT parquet, COMPRESSION zstd)""")
     con.execute(f"""COPY (SELECT * FROM review ORDER BY ALL)
         TO {_sql_str(str(staged['relationship_review.parquet']))} (FORMAT parquet, COMPRESSION zstd)""")
+    if "committee_cycles.parquet" in staged:
+        con.execute(f"""COPY (SELECT * FROM committee_cycles ORDER BY committee_id)
+            TO {_sql_str(str(staged['committee_cycles.parquet']))} (FORMAT parquet, COMPRESSION zstd)""")
     for name, path in staged.items():
         path.replace(out / name)
     (out / "SUMMARY.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
@@ -726,6 +766,60 @@ ORDER BY m.mention_identifier""").fetchall()
     return out
 
 
+CYCLES_BUNDLE = "rl-committee-cycles"
+
+
+def rule_name_matches(proposals: Sequence[Mapping[str, Any]], pins: Pins
+                      ) -> tuple[dict[str, str], list[dict[str, Any]], dict[str, int]]:
+    """E3 section 2 (owner ruling 2026-12-05) over the connected-organization name proposals: (queue_id -> ruling, the
+    judgements the rulings land, counts).
+
+    A. A multi-word name matching exactly one organization's label resolves the mention by an E5 positive; for a
+       committee target only where the target's filing cycles overlap the cycles the naming committee named it in
+       (rl-committee-cycles), else held. B. A committee naming itself carries no information: closed, no edge.
+    C. A one-word name matching an IPEDS school is a surname, not the school: an E5 negative. D. Any other one-word name
+       may be a sole proprietor's (statutory wall): held, read individually.
+    """
+    from datetime import UTC, datetime
+
+    cycles = {r["committee_id"]: (r["first_cycle"], r["last_cycle"])
+              for r in pins.rows(CYCLES_BUNDLE, ["committee_id", "first_cycle", "last_cycle"])}
+    decided, judgements, counts = {}, [], defaultdict(int)
+    for row in proposals:
+        if row["category"] != PROPOSAL_FAMILIES["fec-connected-org"]:
+            raise ValueError(f"E3 s2 rules only connected-org proposals, not {row['category']}")
+        mention, target = sorted(((row["left_source_system"], row["left_source_identifier"]),
+                                  (row["right_source_system"], row["right_source_identifier"])),
+                                 key=lambda node: node[0] != "org_mention")
+        stated = json.loads(row["locator"].split("#", 1)[1])
+        words = [w for w in "".join(c if c.isalnum() else " " for c in stated["connected_organization_name"]).split()]
+        if target == ("fec_committee", stated["committee_id"]):
+            ruling = "e3-s2-b-self-reference"
+        elif len(words) == 1:
+            ruling = "e3-s2-c-surname-negative" if target[0] == "ipeds_unitid" else "e3-s2-d-one-word-held"
+        elif target[0] == "fec_committee" and not (
+                (span := cycles.get(target[1])) and stated["cycles"][0] <= span[1] and span[0] <= stated["cycles"][1]):
+            ruling = "e3-s2-a-cycle-held"
+        else:
+            ruling = "e3-s2-a-landed"
+        decided[row["queue_id"]] = ruling
+        counts[f"{ruling} {target[0]}"] += 1
+        if ruling in ("e3-s2-a-landed", "e3-s2-c-surname-negative"):
+            positive = ruling == "e3-s2-a-landed"
+            judgements.append({
+                "kind": "organization", "left": target, "right": mention, "judgement": "positive" if positive else "negative",
+                "grade": "E5", "method": PROPOSAL_METHOD, "created_at": datetime(2026, 12, 5, 12, tzinfo=UTC),
+                "actor": "owner:e3-class-ruling", "audience": "internal_evidence_only",
+                "rationale": (f"{row['detail']} " + (
+                    "A multi-word name equal to exactly one organization's label" + (
+                        f", the committee filing in cycles {span[0]}-{span[1]} that overlap the named cycles "
+                        f"{stated['cycles'][0]}-{stated['cycles'][1]}" if target[0] == "fec_committee" else "")
+                    + ": the mention resolves to it." if positive else
+                    "A one-word surname, not the school.") + " Owner class ruling, queue-pass/SHEETS.md section 2."),
+            })
+    return decided, judgements, dict(counts)
+
+
 COMMITTEE_MENTION_FAMILY = "house-committee-code"
 COMMITTEE_ERA_BUNDLE = "gb-committee-era"
 
@@ -789,6 +883,13 @@ ORG_TOKENS = r"\b(LLC|L\.?L\.?C|L\.?P|INC|CORP|LTD|FUND|TRUST|HOLDINGS|PARTNERS|
 WEAK_ORG_MARKERS = (r"(\b(CAPITAL|GROUP|ADVISORS|ADVISERS|VENTURES|BANK|PLC|COMPANY|CO|ASSOCIATES|INVESTMENTS?|"
                     r"FOUNDATION|LLP|GMBH|AG|SA|NV|BV|LIMITED|CORPORATION|INCORPORATED|PARTNERSHIP|ESTATE)\b|[0-9&/])")
 RL4_TYPES = ("director_of", "officer_of", "ten_percent_owner_of")
+# E3 section 5's buckets of a Forms 3/4/5 'other' role over its verbatim text (the sheet's q33): B a pointer or blank (the
+# meaning is in remarks the build does not carry), C former or ceased, A everything else (self-describing).
+_ROLE_TEXT = "lower(array_to_string(list_sort(s.role_details), '; '))"
+OTHER_ROLE_BUCKET = (
+    f"(CASE WHEN trim(COALESCE({_ROLE_TEXT}, ''), ' ' || chr(39)) = '' THEN 'B' "
+    f"WHEN regexp_matches({_ROLE_TEXT}, 'see (remark|footnote|explanation|attached|exhibit|note)') THEN 'B' "
+    f"WHEN regexp_matches({_ROLE_TEXT}, 'former|retired|resigned|ceased') THEN 'C' ELSE 'A' END)")
 # BUNDLE.md counts the landing reconciles against before it lands anything.
 RL4_EXPECTED = {"edges": 87_302, "other": 2_901, "self": 29, "issuers": 6_606}
 
@@ -864,26 +965,36 @@ def landed_insiders(pins: Pins) -> InsiderLanding | None:
     if refusal := open_window_refusal(con, OPEN_ENDED_ROLES[RL4_ASSERTER]):
         raise ValueError(refusal)
     cik = _sql_str(_pattern("sec"))
+    # E3 section 8: the owners the owner re-kinded from person to organization (rulings.S8_REKINDED).
+    rekinded = ", ".join(_sql_str(c) for c in sorted(S8_REKINDED))
     con.execute(f"""
 CREATE TEMP TABLE owners AS
 SELECT subject_identifier AS cik, MAX(owner_name) AS name, COUNT(*) AS edges,
-  CASE WHEN regexp_matches(upper(MAX(owner_name)), {_sql_str(ORG_TOKENS)}) THEN 'organization'
+  CASE WHEN subject_identifier IN ({rekinded}) THEN 'organization'
+       WHEN regexp_matches(upper(MAX(owner_name)), {_sql_str(ORG_TOKENS)}) THEN 'organization'
        WHEN regexp_matches(upper(MAX(owner_name)), {_sql_str(WEAK_ORG_MARKERS)})
          OR subject_identifier IN (SELECT source_identifier FROM i) OR COUNT(DISTINCT owner_name) > 1
          OR NOT regexp_full_match(subject_identifier, {cik}) THEN 'ambiguous'
        ELSE 'person' END AS kind
 FROM s WHERE NOT self_edge GROUP BY subject_identifier""")
     loc = f"'sec-dera:insider_transactions_form345@sha256:{edges_sha}#'"
-    con.execute("""
+    # E3 section 5: an 'other' role whose text describes itself lands verbatim as insider_other_role_of; a former or
+    # ceased one lands as former_insider_role_of (ended at last-seen, never assumed open); a pointer ("see remarks")
+    # or blank stays held. Either lands only where an unflagged role would (a decided owner kind, a usable period).
+    con.execute(f"""
 CREATE TEMP TABLE typed AS
-SELECT s.*, o.kind AS owner_kind,
+SELECT *, CASE WHEN relationship_type <> 'other' THEN relationship_type
+               WHEN other_bucket = 'A' THEN 'insider_other_role_of'
+               WHEN other_bucket = 'C' THEN 'former_insider_role_of' END AS landed_type
+FROM (
+SELECT s.*, o.kind AS owner_kind, CASE WHEN s.relationship_type = 'other' THEN {OTHER_ROLE_BUCKET} END AS other_bucket,
   CASE WHEN s.self_edge THEN 'self-edge'
-       WHEN s.relationship_type = 'other' THEN 'other-flag'
+       WHEN s.relationship_type = 'other' AND {OTHER_ROLE_BUCKET} = 'B' THEN 'other-flag'
        WHEN o.kind = 'ambiguous' THEN 'owner-kind'
        WHEN COALESCE(s.form3_stated_start, s.first_seen) IS NULL OR s.last_seen IS NULL
          OR COALESCE(s.form3_stated_start, s.first_seen) > s.last_seen THEN 'no-usable-period'
   END AS hold
-FROM s LEFT JOIN owners AS o ON o.cik = s.subject_identifier""")
+FROM s LEFT JOIN owners AS o ON o.cik = s.subject_identifier)""")
     edges = con.execute(f"""
 SELECT relationship_id, relationship_key, relationship_type, subject_kind, subject_system, subject_identifier,
   object_kind, object_system, object_identifier, valid_from, valid_through, validity_basis, first_observed_on,
@@ -893,12 +1004,12 @@ FROM (
   SELECT *, 'rel-' || sha256(relationship_key || chr(31) || asserted_by || chr(31) || strftime(valid_from, '%Y-%m-%d'))[:16]
     AS relationship_id
   FROM (
-    SELECT relationship_type,
+    SELECT landed_type AS relationship_type,
       CASE owner_kind WHEN 'person' THEN 'person' ELSE 'organization' END AS subject_kind,
       CASE owner_kind WHEN 'person' THEN 'sec_person' ELSE 'sec' END AS subject_system,
       subject_identifier, 'organization' AS object_kind, 'sec' AS object_system, object_identifier,
       (CASE owner_kind WHEN 'person' THEN 'sec_person' ELSE 'sec' END) || ':' || subject_identifier || '|'
-        || relationship_type || '|sec:' || object_identifier AS relationship_key,
+        || landed_type || '|sec:' || object_identifier AS relationship_key,
       COALESCE(form3_stated_start, first_seen) AS valid_from, last_seen AS valid_through,
       CASE WHEN form3_stated_start IS NOT NULL THEN 'stated' ELSE 'observed_span' END AS validity_basis,
       first_filed AS first_observed_on, last_filed AS last_observed_on, observation_count,
@@ -913,9 +1024,12 @@ FROM (
   )
 ) ORDER BY relationship_id""").to_arrow_table()
     held = con.execute("SELECT hold, subject_identifier, object_identifier, relationship_type, owner_name, issuer_name, "
-                       "role_details, first_seen, last_seen FROM typed WHERE hold IS NOT NULL "
-                       "ORDER BY hold, subject_identifier, object_identifier, relationship_type").to_arrow_table()
+                       "role_details, first_seen, last_seen, other_bucket FROM typed "
+                       "WHERE hold IS NOT NULL OR relationship_type = 'other' "
+                       "ORDER BY hold NULLS FIRST, subject_identifier, object_identifier, relationship_type").to_arrow_table()
     counts = dict(con.execute("SELECT COALESCE(hold, 'landed'), COUNT(*) FROM typed GROUP BY 1").fetchall())
+    counts |= {f"other:{b}:{h or 'landed'}": n for b, h, n in con.execute(
+        "SELECT other_bucket, hold, COUNT(*) FROM typed WHERE relationship_type = 'other' GROUP BY ALL").fetchall()}
     counts |= {f"owners:{k}": n for k, n in con.execute("SELECT kind, COUNT(*) FROM owners GROUP BY 1").fetchall()}
     return InsiderLanding(
         edges=edges,

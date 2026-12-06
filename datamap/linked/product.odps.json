@@ -64,6 +64,11 @@
       "name": "review-queue",
       "contractId": "urn:spicyentities:linked",
       "version": "0.1.0"
+    },
+    {
+      "name": "identifier-attributes",
+      "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
     }
   ],
   "inputPorts": [

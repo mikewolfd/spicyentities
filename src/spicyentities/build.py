@@ -97,16 +97,22 @@ CATALOG_VERSION = "0.1.0"
 # adjudication file (no URL) in the sources of the versions it decides, and the assumed_open window is bounded
 # at as_of; seed-v22 is LAND-2 fix round 4: the owner memo's acquisition row has no fetched_at (never fetched; its
 # adjudication time is the observed date), assumed_open qualifies on the most recent filing on or before as_of,
-# and the contract text says both (row content otherwise unchanged at the 2026-11-22 as_of).
-SEED_VERSION = "seed-v22"
+# and the contract text says both (row content otherwise unchanged at the 2026-11-22 as_of); seed-v23 is LAND-3: the
+# owner's E3 review-queue class rulings (queue-pass/SHEETS.md: queue rows carry disposition and ruling, LAPSED LEIs,
+# name-match resolutions, LDA re-engagement episodes, 'other' insider roles, shared OPEIDs as attributes, the
+# person-to-organization re-kind, LCNAF era headings, dual regulations.gov codes) and ss-scgs (the Heffernan owner
+# verdict and its Voteview data-error note; the people-precision release gate).
+SEED_VERSION = "seed-v23"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/entity-labels": ("gb-committee-labels", "gb-court-fjc-labels"),
     # F5: the owner memo decides the owner judgements, the UAB Medicine split and Delta Career Institute's
     # corrected organization row, and its deactivation event.
-    "linked/entity-judgements": ("gb-committee-era", "est-a-reverify"),
+    "linked/entity-judgements": ("gb-committee-era", "est-a-reverify", "rl-committee-cycles"),
     "linked/organizations": ("est-a-reverify",),
     "linked/entity-lifecycle-events": ("est-a-reverify",),
+    # E3 section 7's landing gate decides which UnitID reuse rows close.
+    "linked/review-queue": ("land3-unitid-locations", "rl-committee-cycles"),
     "linked/entity-relationships": ("rl4-filing-edges", "rl4-receipts", "rl-receipts", "rl-publication-index",
                                     "rl5-receipts", "rl5-held", "rl5-endpoints", "rl5-summary"),
 }

@@ -293,16 +293,16 @@
     {
       "name": "rl-edges",
       "bundle": "RL0",
-      "path": "RL0/out-fix1/relationship_edges.parquet",
-      "bytes": 52325013,
-      "sha256": "e0d16cc135302a0c387b53c94c30b7a8048cf617e09608bc1303c4fd61e96c30",
+      "path": "RL0/out-land3/relationship_edges.parquet",
+      "bytes": 52393630,
+      "sha256": "34ff2b0083bf02ea554555d094ed8c35819810742d98b91535e344a39df3f013",
       "sourceUrl": "https://data.spicygov.ai/generations/",
       "fetchedAt": "2026-12-05T04:11:22Z"
     },
     {
       "name": "rl-mentions",
       "bundle": "RL0",
-      "path": "RL0/out-fix1/relationship_mentions.parquet",
+      "path": "RL0/out-land3/relationship_mentions.parquet",
       "bytes": 2082442,
       "sha256": "b96dc4162af9786b4c5ecc6a9cff72ba41592db5d0a41e1014572f0458781b52",
       "sourceUrl": "https://data.spicygov.ai/generations/",
@@ -311,9 +311,18 @@
     {
       "name": "rl-review",
       "bundle": "RL0",
-      "path": "RL0/out-fix1/relationship_review.parquet",
+      "path": "RL0/out-land3/relationship_review.parquet",
       "bytes": 169096,
       "sha256": "99346b8e4adc96478f0ba72c1f8de116c1265febba177dc43aed815a96bec63c",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-05T04:11:22Z"
+    },
+    {
+      "name": "rl-committee-cycles",
+      "bundle": "RL0",
+      "path": "RL0/out-land3/committee_cycles.parquet",
+      "bytes": 237568,
+      "sha256": "5d7651e8cec61ef963bc0c2d9f341ca67b68ecd398c41f59f49c0747488b7cf5",
       "sourceUrl": "https://data.spicygov.ai/generations/",
       "fetchedAt": "2026-12-05T04:11:22Z"
     },
@@ -505,6 +514,15 @@
       "sha256": "b3c368089b147bf80aa1a37092ad4e601208492cc0a257044e3a42844951b2c2",
       "sourceUrl": "https://api.usaspending.gov/api/v2/recipient/",
       "fetchedAt": "2026-12-05T04:17:14Z"
+    },
+    {
+      "name": "land3-unitid-locations",
+      "bundle": "LAND-3",
+      "path": "LAND-3/s7/unitid_locations.parquet",
+      "bytes": 63046,
+      "sha256": "70da6f58c3a7124741ee5b8f1df0dd64a47aad4e14981abb7ccca3d9e8d29055",
+      "sourceUrl": "https://nces.ed.gov/ipeds/datacenter/data/",
+      "fetchedAt": "2026-12-04T19:30:12Z"
     },
     {
       "name": "rl4-receipts",

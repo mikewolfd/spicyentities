@@ -39,7 +39,7 @@ _P5_URL = "https://nces.ed.gov/ipeds/datacenter/data/"
 _P4_GLEIF_URL = "https://api.gleif.org/api/v1/lei-records"
 _P4_STACK_URL = "https://data.spicygov.ai/generations/"
 _RL_INDEX_URL = "https://data.spicygov.ai/publication.v2.json"
-_RL_OUT = "out-fix1"
+_RL_OUT = "out-land3"  # LAND-3 re-extraction: E3 section 4 LDA episodes, section 2 committee cycles
 _GB_WIKIDATA_URL = "https://qlever.dev/api/wikidata"
 _USASPENDING_URL = "https://api.usaspending.gov/api/v2/recipient/"
 _SEC_INSIDER_URL = "https://www.sec.gov/data-research/sec-markets-data/insider-transactions-data-sets"
@@ -89,6 +89,8 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
     "rl-mentions": ("RL0", f"RL0/{_RL_OUT}/relationship_mentions.parquet", _P4_STACK_URL, "2026-12-05T04:11:22Z"),
     # Pre-resolution review rows (principal-committee conflicts, LDA termination anomalies, unnormalizable names).
     "rl-review": ("RL0", f"RL0/{_RL_OUT}/relationship_review.parquet", _P4_STACK_URL, "2026-12-05T04:11:22Z"),
+    # E3 section 2's landing gate: each FEC committee's first and last filing cycle (fec_committee_history).
+    "rl-committee-cycles": ("RL0", f"RL0/{_RL_OUT}/committee_cycles.parquet", _P4_STACK_URL, "2026-12-05T04:11:22Z"),
     # Government bodies (GOV-B, plans/gov-bodies.md GB3/GB4): the agency LCNAF batch the view seals 79 of.
     "gb-receipts": ("GOV-B", "GOV-B/RECEIPTS.json", _GB_WIKIDATA_URL, "2026-12-05T01:44:00Z"),
     "gb-agency-lcnaf-batch1": ("GOV-B", "GOV-B/bundle/agency-lcnaf/agency_lcnaf_batch1_top100.parquet",
@@ -116,6 +118,9 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
     "rl5-review": ("ACQ-RL5", "ACQ-RL5/out/rl5_review_queue.parquet", _USASPENDING_URL, "2026-12-05T04:17:14Z"),
     "rl5-endpoints": ("ACQ-RL5", "ACQ-RL5/out/rl5_endpoint_ueis.parquet", _USASPENDING_URL, "2026-12-05T04:17:14Z"),
     "rl5-summary": ("ACQ-RL5", "ACQ-RL5/out/rl5_summary.json", _USASPENDING_URL, "2026-12-05T04:17:14Z"),
+    # E3 section 7's landing gate: city and state of each UnitID reuse candidate in every IPEDS HD year, read from
+    # the P5 raw HD zips (each verified against P5/receipts.jsonl) by LAND-3/s7/unitid_locations.py.
+    "land3-unitid-locations": ("LAND-3", "LAND-3/s7/unitid_locations.parquet", _P5_URL, "2026-12-04T19:30:12Z"),
     # RL4: SEC Forms 3/4/5 standing roles, four quarters 2025q4-2026q3 (ACQ-RL4).
     "rl4-receipts": ("ACQ-RL4", "ACQ-RL4/RECEIPTS.json", _SEC_INSIDER_URL, "2026-12-05T04:21:55Z"),
     "rl4-standing-edges": ("ACQ-RL4", "ACQ-RL4/out/rl4_standing_role_edges.parquet", _SEC_INSIDER_URL,

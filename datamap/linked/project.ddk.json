@@ -74,6 +74,14 @@
       "role": "derived",
       "origin": "rule"
     },
+    "identifier-attributes": {
+      "kind": "dataset",
+      "path": "linked.odcs.json",
+      "object": "identifier_attributes",
+      "catalogId": "urn:spicyentities:dataset:identifier-attributes",
+      "role": "evidence",
+      "origin": "rule"
+    },
     "linked-product": {
       "kind": "product",
       "path": "product.odps.json"
@@ -308,6 +316,13 @@
         "port": "review-queue",
         "version": "0.1.0",
         "dataset": "review-queue"
+      },
+      {
+        "product": "linked-product",
+        "direction": "output",
+        "port": "identifier-attributes",
+        "version": "0.1.0",
+        "dataset": "identifier-attributes"
       }
     ],
     "relationships": [
@@ -1199,7 +1214,7 @@
         "meaning": "Discriminated lda_client identifier join to an L1 record in source/lda-clients-ref that carries it."
       },
       {
-        "id": "urn:spicyentities:relationship:entity-identifiers-regulations-gov-agency",
+        "id": "urn:spicyentities:relationship:entity-identifiers-regulations-gov-agency-federal-agencies",
         "source": {
           "dataset": "entity-identifiers",
           "paths": [
@@ -1230,6 +1245,43 @@
         "resolution": "unresolved_allowed",
         "nulls": "reject",
         "meaning": "Discriminated regulations_gov_agency identifier join to an L1 record in source/federal-agencies that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-regulations-gov-agency-bundle-identifier-claims",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "regulations_gov_agency"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "regulations_gov_agency"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated regulations_gov_agency identifier join to an L1 record in source/bundle-identifier-claims that carries it."
       },
       {
         "id": "urn:spicyentities:relationship:entity-identifiers-federal-agencies",
@@ -3623,6 +3675,84 @@
         "resolution": "unresolved_allowed",
         "nulls": "reject",
         "meaning": "Traces each held assertion to the pinned bundle file that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:identifier-attributes-originals",
+        "source": {
+          "dataset": "identifier-attributes",
+          "paths": [
+            [
+              {
+                "field": "source_sha256"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/original/originals",
+          "paths": [
+            [
+              {
+                "field": "sha256"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Traces each identifier attribute to the pinned bundle file that states it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:identifier-attributes-identifiers",
+        "source": {
+          "dataset": "identifier-attributes",
+          "paths": [
+            [
+              {
+                "field": "entity_kind"
+              }
+            ],
+            [
+              {
+                "field": "source_system"
+              }
+            ],
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/linked/entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "entity_kind"
+              }
+            ],
+            [
+              {
+                "field": "source_system"
+              }
+            ],
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Every attribute sits on an indexed identifier."
       },
       {
         "id": "urn:spicyentities:relationship:entity-overrides-normalized-names",

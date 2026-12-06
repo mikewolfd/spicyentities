@@ -237,7 +237,8 @@ def seed_agencies(view: AgencyView, fr_ids: tuple[int, ...] | None = None) -> li
             "short_name": row["short_name"],
             "parent_id": parent_id,
             "slug": row["slug"],
-            # regulations.gov codes are once_per_entity: an agency the roster gives two codes holds neither.
+            # The single-code column (federal-agencies.agency_code) for an agency with one code; every code is an
+            # identifier (regulations_gov_agency is multiple, E3 section 14).
             "regulations_gov_code": codes[0] if len(codes) == 1 else None,
             "regulations_gov_codes": codes,
             "successor_id": event["results"][0] if rename else None,
@@ -294,6 +295,7 @@ def agency_records(view: AgencyView, agencies: list[dict[str, Any]], pins: Pins 
                "opm_subelement": BRIDGES_MEMBER, "regulations_gov_agency": BRIDGES_MEMBER,
                "fpds_agency": FISCAL_CODES_MEMBER, "lcnaf": LCNAF_MEMBER}
     claims, judgements, queue, fiscal = [], [], [], []
+    ruled: dict[str, str] = {}  # E3: queue_id -> the ruling applied
     seen: dict[tuple[str, str], int] = {}
     org_sha = view.sha(ORGANIZATIONS_MEMBER)
     for row in agencies:
@@ -335,7 +337,7 @@ def agency_records(view: AgencyView, agencies: list[dict[str, Any]], pins: Pins 
         fr = _fr_id(row["subject"])
         prefix = next(p for p in BRIDGE_SYSTEMS if row["object"].startswith(p))
         system, value = BRIDGE_SYSTEMS[prefix], row["object"].removeprefix(prefix)
-        if fr not in by_fr or (system == "regulations_gov_agency" and value != by_fr[fr]["regulations_gov_code"]):
+        if fr not in by_fr or (system == "regulations_gov_agency" and value not in by_fr[fr]["regulations_gov_codes"]):
             continue
         judgements.append({
             "kind": "organization", "left": ("federal_agencies", slug[fr]), "right": (system, value),
@@ -366,12 +368,21 @@ def agency_records(view: AgencyView, agencies: list[dict[str, Any]], pins: Pins 
                     "merged", "E4", VIEW_METHOD, event["evidence"], f"effective {event['date']}", events_sha))
         if len(row["regulations_gov_codes"]) > 1:
             for code in row["regulations_gov_codes"]:
+                # E3 section 14: regulations_gov_agency is multiple (guards.MULTIPLICITY_OVERRIDES); both codes land.
                 queue.append(_queue_row(
                     "regulations-gov-code-ambiguous", "the registry view gives the agency several regulations.gov "
-                    "codes; regulations_gov_agency is once_per_entity, so none attaches",
+                    "codes; regulations_gov_agency is multiple (E3 section 14), so both land",
                     ("federal_agencies", row["slug"]), ("regulations_gov_agency", code), "identifier", None,
                     VIEW_METHOD, f"{view.view_id}#fr{row['id']}", f"codes {row['regulations_gov_codes']}",
                     view.sha(ORGANIZATIONS_MEMBER)))
+                ruled[queue[-1]["queue_id"]] = "e3-s14-dual-code-landed"
+                claims.append({  # the code's L1 record: the view's organizations member states both codes
+                    "claim_id": f"clm-{_sha16(ORGANIZATIONS_MEMBER, row['id'], 'regulations_gov_agency', code)}",
+                    "source_system": "regulations_gov_agency", "source_identifier": code, "raw_value": code,
+                    "entity_kind": "organization", "holder_system": "federal_agencies", "holder_identifier": row["slug"],
+                    "claim_source": VIEW_METHOD, "upstream_status": None, "valid_from": None, "valid_through": None,
+                    "locator": f"{view.view_id}#fr{row['id']}", "source_sha256": view.sha(ORGANIZATIONS_MEMBER),
+                })
     # LCNAF batch 1 (GOV-B): the view seals exactly the mechanical rows; the judged rest waits for G2.
     pins = load_pins() if pins is None else pins  # I1: the build's one snapshot when it passes one
     if LCNAF_BATCH_BUNDLE in pins:
@@ -403,4 +414,4 @@ def agency_records(view: AgencyView, agencies: list[dict[str, Any]], pins: Pins 
             "source_release": row["source_release"], "row_locator": row["row_locator"],
             "attach_rule": row["attach_rule"], "source_sha256": view.sha(FISCAL_CODES_MEMBER),
         })
-    return {"claims": claims, "judgements": judgements, "queue": queue, "fiscal": fiscal}
+    return {"claims": claims, "judgements": judgements, "queue": queue, "fiscal": fiscal, "decided": ruled}

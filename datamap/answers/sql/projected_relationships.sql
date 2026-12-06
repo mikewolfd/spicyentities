@@ -92,7 +92,9 @@ per_asserter AS (
     -- when a later one falls after $as_of (G4). Over a role's filings that is "first filing <= $as_of <= last
     -- filing + 10 years" exactly when no two consecutive filings lie more than 10 years apart, which the landing
     -- verifies against the per-filing bundle (relationships.open_window_refusal) before any edge lands.
-    MAX(CASE WHEN asserted_by IN ('sec:forms345') AND valid_from <= CAST($as_of AS DATE)
+    -- A role the filer states is over (guards.CLOSED_ROLE_TYPES, E3 section 5) is never assumed open.
+    MAX(CASE WHEN asserted_by IN ('sec:forms345') AND relationship_type NOT IN ('former_insider_role_of')
+              AND valid_from <= CAST($as_of AS DATE)
               AND COALESCE(first_observed_on, valid_from) <= CAST($as_of AS DATE)
               AND COALESCE(last_observed_on, valid_through) >= CAST($as_of AS DATE) - INTERVAL '10 years'
              THEN 1 ELSE 0 END) AS assumed_flag,
@@ -121,6 +123,18 @@ per_key AS (
   FROM per_asserter
   GROUP BY relationship_key
 ),
+-- E3 section 3 (owner rulings 2026-12-05): one asserter is preferred for what is current, per type. USAspending's
+-- recipient profile names a child's current ultimate parent whenever it names one; the candidate's own Form 2
+-- (fec:candidate-master) names the current principal campaign committee. A key of that type and subject the preferred
+-- asserter does not assert is then not current (nor assumed open); it stays as dated history.
+-- Read from the edges themselves (a few thousand rows), never a second pass over the aggregated keys.
+preferred AS (
+  SELECT DISTINCT relationship_type, subject_system, subject_identifier FROM entity_relationships
+  WHERE (relationship_type = 'ultimate_parent' AND asserted_by = 'usaspending:recipient-profile')
+     OR (relationship_type = 'principal_campaign_committee' AND asserted_by = 'fec:candidate-master'
+         AND valid_from <= CAST($as_of AS DATE)
+         AND (valid_through IS NULL OR valid_through >= CAST($as_of AS DATE)))
+),
 aud AS (
   SELECT person_id AS entity_id, audience FROM people
   UNION ALL
@@ -141,8 +155,8 @@ SELECT
   k.role_detail,
   k.valid_from,
   k.valid_through,
-  k.is_current,
-  k.assumed_open,
+  k.is_current AND pf.subject_identifier IS NULL AS is_current,
+  k.assumed_open AND pf.subject_identifier IS NULL AS assumed_open,
   k.asserted_by,
   k.episode_count,
   k.conflict,
@@ -151,3 +165,10 @@ SELECT
 FROM per_key AS k
 LEFT JOIN aud AS sa ON sa.entity_id = k.subject_entity_id
 LEFT JOIN aud AS oa ON oa.entity_id = k.object_entity_id
+LEFT JOIN preferred AS pf ON pf.relationship_type = k.relationship_type
+  AND pf.subject_system = k.subject_system AND pf.subject_identifier = k.subject_identifier
+  AND NOT (k.relationship_type = 'ultimate_parent' AND k.asserted_by LIKE '%usaspending:recipient-profile%')
+  AND NOT (k.relationship_type = 'principal_campaign_committee' AND k.asserted_by LIKE '%fec:candidate-master%')
+-- E3 section 2, rule B: a committee naming itself as its connected organization carries no information, so once its
+-- mention resolves (another committee named the same organization) that self-reference projects no edge.
+WHERE NOT (k.relationship_type = 'connected_organization' AND k.subject_entity_id = k.object_entity_id)

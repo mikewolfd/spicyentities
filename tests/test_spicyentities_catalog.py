@@ -83,6 +83,7 @@ EXPECTED_DATASETS = {
     "linked/entity-matches",
     "linked/entity-overrides",
     "linked/review-queue",
+    "linked/identifier-attributes",
     "linked/entity-judgements",
     "linked/entity-redirects",
     "linked/entity-labels",

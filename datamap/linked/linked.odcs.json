@@ -63,7 +63,7 @@
           "name": "status",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Lifecycle status, one of active, merged, split, duplicate, withdrawn, inactive. Merged and duplicate entities answer through linked/entity-redirects; split successors are lifecycle events.",
+          "description": "Lifecycle status, one of active, merged, split, duplicate, withdrawn, inactive, rekinded. Merged and duplicate entities answer through linked/entity-redirects; split successors are lifecycle events.",
           "required": true
         },
         {
@@ -140,7 +140,7 @@
           "name": "status",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Lifecycle status, one of active, merged, split, duplicate, withdrawn, inactive. Merged and duplicate entities answer through linked/entity-redirects; split successors are lifecycle events.",
+          "description": "Lifecycle status, one of active, merged, split, duplicate, withdrawn, inactive, rekinded. Merged and duplicate entities answer through linked/entity-redirects; split successors are lifecycle events.",
           "required": true
         },
         {
@@ -183,7 +183,7 @@
           "name": "relationship_type",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "One of principal_campaign_committee, authorized_committee, joint_fundraising_participant, leadership_pac_sponsor, linked_candidate_committee, connected_organization, lobbies_for, lobbyist_at, lobbied_for, affiliated_organization, foreign_entity_interest, committee_member, director_of, officer_of, ten_percent_owner_of, ultimate_parent; each type fixes its subject and object systems.",
+          "description": "One of principal_campaign_committee, authorized_committee, joint_fundraising_participant, leadership_pac_sponsor, linked_candidate_committee, connected_organization, lobbies_for, lobbyist_at, lobbied_for, affiliated_organization, foreign_entity_interest, committee_member, director_of, officer_of, ten_percent_owner_of, insider_other_role_of, former_insider_role_of, ultimate_parent; each type fixes its subject and object systems.",
           "required": true
         },
         {
@@ -694,7 +694,7 @@
           "name": "reason",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Why the ID was superseded, one of merged, duplicate; equals the superseded entity's status.",
+          "description": "Why the ID was superseded, one of merged, duplicate, rekinded; equals the superseded entity's status.",
           "required": true
         },
         {
@@ -806,7 +806,7 @@
           "name": "event_kind",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "One of renamed, merged, split, duplicate, withdrawn, deactivated, reactivated.",
+          "description": "One of renamed, merged, split, duplicate, withdrawn, deactivated, reactivated, rekinded.",
           "required": true
         },
         {
@@ -837,7 +837,7 @@
       "logicalType": "object",
       "physicalType": "table",
       "dataGranularityDescription": "One bundle assertion the landing held back for owner adjudication, with its reason.",
-      "description": "The owner's review queue: identifiers and judgements a bundle asserted but the landing did not admit (upstream holds, cross-source conflicts, re-issued keys, would-be merges of two once_per_entity values). Nothing here is indexed; an adjudicated row lands as a judgement or override.",
+      "description": "The owner's review queue: identifiers and judgements a bundle asserted but the landing did not admit on its own (upstream holds, cross-source conflicts, re-issued keys, would-be merges of two once_per_entity values), each under the owner's class ruling (E3, rulings.py). A held row is open work and nothing in it is indexed; a closed row records how its ruling settled it (landed as an identifier, judgement or edge, a negative, rejected, no information, or a standing guard).",
       "properties": [
         {
           "name": "queue_id",
@@ -929,6 +929,117 @@
           "logicalType": "string",
           "physicalType": "VARCHAR",
           "description": "Evidence for the reviewer: the competing holder, the upstream flag, the name history."
+        },
+        {
+          "name": "source_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SHA-256 digest of the input bytes in original/originals.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        {
+          "name": "disposition",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "closed (the ruling settled the row) or held (open work under a named hold).",
+          "required": true
+        },
+        {
+          "name": "ruling",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "The owner's E3 class ruling that decided the row (rulings.RULINGS, queue-pass/SHEETS.md section in its id).",
+          "required": true
+        }
+      ]
+    },
+    {
+      "id": "identifier_attributes",
+      "name": "identifier_attributes",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One attribute an owner ruling sets on an indexed identifier.",
+      "description": "Attributes of indexed identifiers that are not identity (E3 rulings): a lapsed LEI's registration status, and the OPEID a UnitID participates under when IPEDS gives one OPEID to several UnitIDs (opeid multiple, never a merge key: a shared OPEID is never an identifier and never a judgement side). Keyed on source identifiers, never entity IDs.",
+      "properties": [
+        {
+          "name": "entity_kind",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Entity kind of the identifier the attribute sits on.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1
+        },
+        {
+          "name": "source_system",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "System of the identifier the attribute sits on.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 2
+        },
+        {
+          "name": "source_identifier",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Value of the identifier the attribute sits on.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 3
+        },
+        {
+          "name": "attribute",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "lei_registration_status or opeid_participation.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 4
+        },
+        {
+          "name": "value",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "The attribute value (LAPSED; an 8-digit OPEID).",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 5
+        },
+        {
+          "name": "valid_from",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "First date the source shows the value, when it dates it."
+        },
+        {
+          "name": "valid_through",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "Last date the source shows the value, when it has ended."
+        },
+        {
+          "name": "method_version",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Upstream release that states it, as method@version.",
+          "required": true
+        },
+        {
+          "name": "locator",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Record locator in the upstream capture."
+        },
+        {
+          "name": "ruling",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "The E3 ruling that set the attribute.",
+          "required": true
         },
         {
           "name": "source_sha256",

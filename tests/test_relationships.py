@@ -245,6 +245,8 @@ def test_a_file_the_pinned_index_does_not_publish_is_refused(tmp_path) -> None:
 def test_review_routes_conflicts_and_termination_anomalies_with_their_locators() -> None:
     """I5, I6, I9 on the pinned bundle: principal-committee conflicts carry every claim's locator; a stated LDA
     termination is the episode's end even when a later filing exists; unnormalizable names are kept."""
+    from spicyentities.rulings import lda_ruling
+
     review = load_pins().table(REVIEW_BUNDLE).to_pylist()
     by = {}
     for row in review:
@@ -259,9 +261,10 @@ def test_review_routes_conflicts_and_termination_anomalies_with_their_locators()
     for row in sample:
         stated = row["detail"].split(";")[0].removeprefix("terminated ")
         got = edges.execute("""SELECT CAST(valid_through AS VARCHAR) FROM e WHERE relationship_type = 'lobbies_for'
-            AND subject_identifier = ? AND object_identifier = ?""",
+            AND subject_identifier = ? AND object_identifier = ? ORDER BY valid_from""",
                             [row["right_source_identifier"], row["left_source_identifier"]]).fetchall()
-        assert got == [(stated,)], row
+        # The first episode keeps the stated date; an E3 s4 re-engagement is a second episode, never a rewrite.
+        assert got[0] == (stated,) and len(got) == (2 if lda_ruling(row) == "e3-s4-new-episode" else 1), row
     for row in by.get("lda-termination-before-first-period", []):
         assert not edges.execute("SELECT 1 FROM e WHERE relationship_type = 'lobbies_for' AND subject_identifier = ? "
                                  "AND object_identifier = ?", [row["right_source_identifier"],
@@ -398,13 +401,19 @@ def test_insider_roles_reconcile_with_the_bundle_and_hold_what_the_dispositions_
     insiders = landed_insiders()
     counts = insiders.counts
     # 87,302 standing edges (BUNDLE.md) = landed + held: self-edges dropped, 'other' and owner-kind queued.
-    assert sum(n for k, n in counts.items() if not k.startswith("owners:")) == 87_302
-    assert counts["self-edge"] == 29 and counts["other-flag"] + 2 == 2_901  # two 'other' rows are self-edges
+    assert sum(n for k, n in counts.items() if not k.startswith(("owners:", "other:"))) == 87_302
+    assert counts["self-edge"] == 29  # two 'other' rows are self-edges
+    # E3 section 5: 'other' roles by bucket (A self-describing, B pointer/blank, C former) and outcome.
+    assert {k: n for k, n in counts.items() if k.startswith("other:")} == {
+        "other:A:landed": 2_030, "other:A:owner-kind": 17, "other:A:self-edge": 2, "other:B:other-flag": 586,
+        "other:C:landed": 262, "other:C:owner-kind": 4}
+    assert counts["other-flag"] == 586 and sum(n for k, n in counts.items() if k.startswith("other:")) == 2_901
     con = duckdb.connect()
     con.register("e", insiders.edges)
     assert con.execute("SELECT COUNT(*) FROM e").fetchone()[0] == counts["landed"]
     assert con.execute("SELECT DISTINCT relationship_type FROM e ORDER BY 1").fetchall() == [
-        ("director_of",), ("officer_of",), ("ten_percent_owner_of",)]
+        ("director_of",), ("former_insider_role_of",), ("insider_other_role_of",), ("officer_of",),
+        ("ten_percent_owner_of",)]  # E3 section 5 adds the two 'other' role types
     # Edges and their people stay internal (D4); every locator names the SEC data set in its own namespace.
     assert con.execute("SELECT DISTINCT audience, asserted_by FROM e").fetchall() == [
         ("internal_evidence_only", RL4_ASSERTER)]
@@ -482,7 +491,10 @@ def test_insider_people_without_affirmative_evidence_are_reviewed() -> None:
     assert "0001825471" in {q["left_source_identifier"] for q in review}  # 'Danone S.A.'
     dual, = (q for q in review if q["left_source_identifier"] == "0001268476")
     assert "a landed sec organization holds the CIK" in dual["detail"]
-    assert all("already issued, kept pending review" in q["detail"] for q in review)
+    # E3 section 8: 35 re-kinded to organizations; the five confirmed people stay issued, pending nothing.
+    rekinded = [q for q in review if "re-kinded" in q["detail"]]
+    assert len(rekinded) == 35
+    assert all("already issued, kept pending review" in q["detail"] for q in review if q not in rekinded)
 
 
 def test_insider_roles_with_no_stated_end_stay_current_ten_years_and_say_so() -> None:

@@ -137,23 +137,61 @@ S8_REKIND_SINCE = "2026-11-21"
 # Section 8 class rule: a trust or GRAT is an organization and is never linked to the individuals its title names.
 TRUST_MARKERS = r"(?i)\b(trust|trustees?|grat|co-trustees)\b"
 
-# Closed rows whose landing path is retired, kept verbatim as the record of how they were settled (closed rows stay
-# in the queue). GB7 (seed-v25) retired the agency-succession-held path when owner decision D replaced the BOEM/BSEE
-# hold with the succession walk; these are its two rows as generation ff70e27a shipped them, byte for byte (cited
-# against View 1.6, which recorded them). Nothing re-emits the category: a row here is history, never new work.
+# Settled (closed) rows carried forward verbatim as the record of how they were settled (closed rows stay in the
+# queue). A landing path never re-emits a row settled here: its id hashes the citing release (method_version,
+# locator), so a later view would re-key it (ss-7jtp). Each is byte for byte the row the release that settled it
+# shipped, cited against View 1.6, which recorded them. guard:settled-queue-rows-preserved refuses a release that
+# drops any closed row of the accepted release.
+_VIEW_1_6 = "urn:ref:agency-registry-view:f0e62157e6380f2f46e1635a62c4f90bc87a7ca43a2de3b8eedae68f64ffb09b"
+# GB7 (seed-v25) retired the agency-succession-held path when owner decision D replaced the BOEM/BSEE hold with the
+# succession walk; its two rows as generation ff70e27a shipped them. Nothing re-emits the category.
 _SO_3451_HOLD = ("SO 3451 leaves BOEM and BSEE open through its transition; the owner's rule for the 575/576 -> 627 "
                  "successor walk is pending (G2), so the merger is not applied")
-SETTLED_RECORDS: tuple[tuple[Mapping[str, Any], str], ...] = tuple(({
+_SUCCESSION_RECORDS = tuple(({
     "queue_id": queue_id, "category": "agency-succession-held", "reason": _SO_3451_HOLD, "entity_kind": "organization",
     "left_source_system": "federal_agencies", "left_source_identifier": "marine-minerals-administration",
     "right_source_system": "federal_agencies", "right_source_identifier": bureau, "proposed": "merged",
-    "evidence_grade": "E4", "method_version": "agency-registry-view@1.6",
-    "locator": "urn:ref:agency-registry-view:f0e62157e6380f2f46e1635a62c4f90bc87a7ca43a2de3b8eedae68f64ffb09b"
-               "#event:fr575+fr576",
+    "evidence_grade": "E4", "method_version": "agency-registry-view@1.6", "locator": f"{_VIEW_1_6}#event:fr575+fr576",
     "detail": "effective 2026-07-10", "source_sha256": "10907599491a76b303bbeb36157f80c35df19466cd524dbc1d055c402df8a6dd",
 }, "e3-s14-succession-walk") for queue_id, bureau in (
     ("rq-8402da0404e8e970", "ocean-energy-management-bureau"),
     ("rq-aad85cb357a1bef3", "safety-and-environmental-enforcement-bureau")))
+# E3 section 14: the four dual-code agencies' eight rows as LAND-3 (seed-v23) shipped them. agencies.agency_records
+# lands both codes as identifiers and emits no row for a pair settled here.
+DUAL_CODE_CATEGORY = "regulations-gov-code-ambiguous"
+DUAL_CODE_REASON = ("the registry view gives the agency several regulations.gov codes; regulations_gov_agency is "
+                     "multiple (E3 section 14), so both land")
+_DUAL_CODE_RECORDS = tuple(({
+    "queue_id": queue_id, "category": DUAL_CODE_CATEGORY, "reason": DUAL_CODE_REASON, "entity_kind": "organization",
+    "left_source_system": "federal_agencies", "left_source_identifier": slug,
+    "right_source_system": "regulations_gov_agency", "right_source_identifier": code, "proposed": "identifier",
+    "evidence_grade": None, "method_version": "agency-registry-view@1.6", "locator": f"{_VIEW_1_6}#fr{fr}",
+    "detail": f"codes {list(codes)}", "source_sha256": "d828872386204be3786510ad9a4300d8ede65a86295c99c036ac4e8a6cdb67bc",
+}, "e3-s14-dual-code-landed") for slug, fr, codes in (
+    ("advisory-council-on-historic-preservation", 225, ("ACHP", "HPAC")),
+    ("corporation-for-national-and-community-service", 91, ("CNCS", "CORP")),
+    ("community-development-financial-institutions-fund", 78, ("CDFI", "CDFIF")),
+    ("federal-procurement-policy-office", 184, ("FPPO", "OFPP")),
+) for code, queue_id in zip(codes, {
+    225: ("rq-075b90c5ac694016", "rq-eb01bd61fe1ab7dd"), 91: ("rq-2958415d17ed54e4", "rq-fd1bfc43e759fd4a"),
+    78: ("rq-5cb9f5f07ea3a5f3", "rq-29d3f7aac82be41f"), 184: ("rq-c7a55f90a7d0692c", "rq-516b1214efb53d6a")}[fr],
+    strict=True))
+SETTLED_RECORDS: tuple[tuple[Mapping[str, Any], str], ...] = (*_SUCCESSION_RECORDS, *_DUAL_CODE_RECORDS)
+# Closed rows of an accepted release that no later release carries, each with why it was never a settlement record.
+# guard:settled-queue-rows-preserved exempts exactly these. Batch 3 (GB7, seed-v25, View 1.7) re-emitted the eight
+# dual-code rows above under new ids (the view version moved their citation) and dropped the originals. The copies
+# settled nothing the originals had not; ss-7jtp restores the originals and withdraws the copies.
+_REKEYED = "a View 1.7 re-emission of a settled dual-code row under a new id (batch 3); the View 1.6 original is the record (ss-7jtp)"
+WITHDRAWN_QUEUE_ROWS: Mapping[str, str] = dict.fromkeys((
+    "rq-07277d63543d2a56", "rq-cb044a455cfe782f", "rq-94f9b03772264851", "rq-f3827a99265c8db8",
+    "rq-5e65504db6db87cc", "rq-6642a6d2033a8214", "rq-cc6dedbc676c6d33", "rq-c451483c79911ed1"), _REKEYED)
+
+
+def settled_pairs(category: str) -> frozenset[tuple[tuple[str, str], tuple[str, str]]]:
+    """The (left, right) sides of the settled records of a category, for the landing path that must not re-emit them."""
+    return frozenset(((row["left_source_system"], row["left_source_identifier"]),
+                      (row["right_source_system"], row["right_source_identifier"]))
+                     for row, _ in SETTLED_RECORDS if row["category"] == category)
 
 # Rows whose category alone decides the ruling: holds, and closes with no consequence to land. A ruling that lands
 # something (an identifier, judgement, attribute or edge) is never applied by category: the code that lands it marks

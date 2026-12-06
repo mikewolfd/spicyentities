@@ -41,6 +41,7 @@ from spicyentities.build import (
 from spicyentities.ddk_backend import DdkSeedCatalogBackend
 from spicyentities.ledger import load_ledger
 from spicyentities.paths import CATALOG_PROJECT_PATH, DATAMAP_ROOT, FIXTURES_DIR, REPO_ROOT
+from spicyentities.rulings import SETTLED_RECORDS, WITHDRAWN_QUEUE_ROWS
 
 # These tests bootstrap judgement history where no accepted release carries one;
 # an accepted release's history is still verified when one exists.
@@ -932,6 +933,10 @@ def test_dated_successions_land_and_the_walk_matches_the_view(seed_release) -> N
                   if row["category"] == "agency-succession-held") == [
         ("rq-8402da0404e8e970", "closed", "e3-s14-succession-walk"),
         ("rq-aad85cb357a1bef3", "closed", "e3-s14-succession-walk")]
+    # The eight dual-code rows keep their View 1.6 ids across the view bump (ss-7jtp); the re-keyed copies are gone.
+    assert sorted(row["queue_id"] for row in queue if row["category"] == "regulations-gov-code-ambiguous") == sorted(
+        row["queue_id"] for row, _ in SETTLED_RECORDS if row["category"] == "regulations-gov-code-ambiguous")
+    assert not {row["queue_id"] for row in queue} & set(WITHDRAWN_QUEUE_ROWS)
 
     # Parity with View 1.7's derived current successors, after folding renamed FR ids into their entity.
     entity_of = {row["source_identifier"]: row["org_id"] for row in identifiers

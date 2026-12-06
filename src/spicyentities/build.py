@@ -125,8 +125,10 @@ CATALOG_VERSION = "0.1.0"
 # into ACQ-RL5/out-followup by the same builder as a second, non-seed profile source: +3,490 ultimate_parent episodes
 # on 2,401 new keys (1,533 profile, 1,957 transaction), +3,180 held, +904 source-conflict queue rows ruled by their
 # section 3 class (752 e3-s3-profile-current, 152 e3-s3-same-name-reconciler); no entity minted. ss-zu29 rides it:
-# relationship-evidence anchors the seed locator grammar.
-SEED_VERSION = "seed-v27"
+# relationship-evidence anchors the seed locator grammar; seed-v28 is the post-review fix batch: the eight closed
+# dual-code queue rows return under their View 1.6 ids and the eight View 1.7 re-keyed copies are withdrawn (ss-7jtp;
+# rulings.SETTLED_RECORDS, WITHDRAWN_QUEUE_ROWS, guard:settled-queue-rows-preserved over the accepted release's queue).
+SEED_VERSION = "seed-v28"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/entity-labels": ("gb-committee-labels", "gb-court-fjc-labels"),
@@ -672,18 +674,20 @@ def _prune_generations(generations: Path, selector: Path, *, keep: int = GENERAT
 
 
 @dataclass(frozen=True, slots=True)
-class _PriorJudgements:
-    """The accepted release's judgements, verified against that release's own lock; body None bootstraps."""
+class _PriorRelease:
+    """The accepted release's judgements and review queue, verified against that release's own lock; None bootstraps
+    (a release that pinned no review queue gives an empty one)."""
 
     body: bytes | None
     lock_sha256: str | None
     version: str | None
+    queue: bytes | None = None
 
 
-def _accepted_judgements(
+def _accepted_history(
     selector: Path, backend: SeedCatalogBackend, *, replacing: bool, first_release: bool,
-) -> _PriorJudgements:
-    """Read the accepted release's entity-judgements bytes and check them against its pinned digest.
+) -> _PriorRelease:
+    """Read the accepted release's entity-judgements and review-queue bytes and check them against its pinned digests.
 
     A missing or changed file refuses; it never stands in as an empty history.
     """
@@ -692,25 +696,31 @@ def _accepted_judgements(
         lock_sha = json.loads((accepted / "data/release-summary.json").read_bytes())["lockSha256"]
         frozen = backend.export_frozen_catalog_release(accepted / "catalog", expected_lock_sha256=lock_sha,
                                                        audience="local")
-        versions = [version for version in frozen.catalog.get("versions", ())
-                    if version["dataset"] == "linked/entity-judgements"]
-        if len(versions) > 1:
-            raise ValueError("The accepted release pins several entity-judgements versions")
-        if versions:
+
+        def pinned(alias: str, what: str) -> tuple[bytes, str] | None:
+            versions = [version for version in frozen.catalog.get("versions", ()) if version["dataset"] == alias]
+            if len(versions) > 1:
+                raise ValueError(f"The accepted release pins several {alias} versions")
+            if not versions:
+                return None
             version, = versions
-            pinned = version["reference"]["value"]
-            location = urlsplit(pinned["location"])
+            reference = version["reference"]["value"]
+            location = urlsplit(reference["location"])
             try:
                 body = Path(unquote(location.path)).read_bytes()
             except OSError as exc:
-                raise ValueError(f"The accepted release's judgements are missing: {pinned['location']}") from exc
-            if sha256(body).hexdigest() != pinned["sha256"]:
-                raise ValueError("The accepted release's judgements differ from the digest its lock pins")
-            return _PriorJudgements(body, lock_sha, version["id"])
+                raise ValueError(f"The accepted release's {what} are missing: {reference['location']}") from exc
+            if sha256(body).hexdigest() != reference["sha256"]:
+                raise ValueError(f"The accepted release's {what} differ from the digest its lock pins")
+            return body, version["id"]
+
+        if (judgements := pinned("linked/entity-judgements", "judgements")) is not None:
+            queue = pinned("linked/review-queue", "review-queue rows")
+            return _PriorRelease(judgements[0], lock_sha, judgements[1], queue[0] if queue else None)
     if not first_release:
         raise ValueError("No accepted release carries judgement history; pass first_release=True "
                          "(--first-release) to bootstrap one")
-    return _PriorJudgements(None, None, None)
+    return _PriorRelease(None, None, None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -830,8 +840,8 @@ def build_seed_release(
     with _locked_output_parents(catalog_dir, backing_dir):
         _resolve_without_symlinks(generations)
         replacing = _check_replacement(catalog_dir, backing_dir, selector, overwrite=overwrite)
-        # The previously accepted release's judgements: the history guard compares against them.
-        prior = _accepted_judgements(selector, backend, replacing=replacing, first_release=first_release)
+        # The previously accepted release's judgements and queue: the history guards compare against them.
+        prior = _accepted_history(selector, backend, replacing=replacing, first_release=first_release)
         generation = generations / uuid4().hex
         generation.mkdir(parents=True)
         catalog, backing = generation / "catalog", generation / "data"
@@ -905,7 +915,7 @@ def _materialize_seed(
     backend: SeedCatalogBackend,
     docspec_bin: str,
     *,
-    prior: _PriorJudgements,
+    prior: _PriorRelease,
 ) -> tuple[str, dict[str, str], dict[str, int]]:
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -1125,6 +1135,15 @@ def _materialize_seed(
     input_digests[str(prior_path)] = sha256(prior_path.read_bytes()).hexdigest()
     job_inputs_map["prior_entity_judgements"] = {"kind": "parquet", "name": "prior_entity_judgements",
                                                  "path": str(prior_path)}
+    # The accepted release's queue: guard:settled-queue-rows-preserved's comparand (empty when it has none).
+    prior_queue = backing_dir / ("prior/review-queue.parquet" if prior.queue is not None
+                                 else "prior/review-queue.empty.parquet")
+    if prior.queue is not None:
+        prior_queue.write_bytes(prior.queue)
+    else:
+        pq.write_table(schemas_by_alias["linked/review-queue"][1].empty_table(), prior_queue)
+    input_digests[str(prior_queue)] = sha256(prior_queue.read_bytes()).hexdigest()
+    job_inputs_map["prior_review_queue"] = {"kind": "parquet", "name": "prior_review_queue", "path": str(prior_queue)}
 
     scratch = backing_dir / "scratch"
     scratch.mkdir()
@@ -1193,6 +1212,10 @@ def _materialize_seed(
                 "firstRelease": prior.body is None,
                 "acceptedLockSha256": prior.lock_sha256,
                 "acceptedVersion": prior.version,
+            },
+            "priorReviewQueue": {
+                "path": prior_queue.relative_to(backing_dir).as_posix(),
+                "sha256": input_digests[str(prior_queue)],
             },
             "rowCounts": dict(sorted(row_counts.items())),
         },

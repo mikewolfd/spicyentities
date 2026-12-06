@@ -50,16 +50,40 @@ def test_lda_rows_split_only_on_a_later_filing_more_than_a_quarter_after_the_ter
 
 
 def test_settled_records_stay_closed_and_keep_their_shipped_ids() -> None:
-    """GB7 retired the agency-succession-held path; its two closed rows stay as the settlement record (batch-1
-    convention), each id still the queue id recipe of its own content (landing._Lander.queue), so a byte drifts loud."""
+    """Closed rows stay as the settlement record (batch-1 convention): GB7's two retired agency-succession-held rows
+    and LAND-3's eight dual-code rows, each id still the queue id recipe of its own content (landing._Lander.queue),
+    so a byte drifts loud. The eight re-keyed copies batch 3 shipped are withdrawn, never carried (ss-7jtp)."""
     from spicyentities.landing import _sha16
-    from spicyentities.rulings import SETTLED_RECORDS
+    from spicyentities.rulings import SETTLED_RECORDS, WITHDRAWN_QUEUE_ROWS
 
     ruled = rule_queue([row for row, _ in SETTLED_RECORDS], {row["queue_id"]: r for row, r in SETTLED_RECORDS})
-    assert [(r["queue_id"], r["disposition"], r["ruling"]) for r in ruled] == [
+    assert sorted((r["queue_id"], r["disposition"], r["ruling"]) for r in ruled) == sorted([
         ("rq-8402da0404e8e970", "closed", "e3-s14-succession-walk"),
-        ("rq-aad85cb357a1bef3", "closed", "e3-s14-succession-walk")]
+        ("rq-aad85cb357a1bef3", "closed", "e3-s14-succession-walk"),
+        *((queue_id, "closed", "e3-s14-dual-code-landed") for queue_id in (
+            "rq-075b90c5ac694016", "rq-eb01bd61fe1ab7dd", "rq-2958415d17ed54e4", "rq-fd1bfc43e759fd4a",
+            "rq-5cb9f5f07ea3a5f3", "rq-29d3f7aac82be41f", "rq-c7a55f90a7d0692c", "rq-516b1214efb53d6a"))])
     for row, _ in SETTLED_RECORDS:
         assert row["queue_id"] == "rq-" + _sha16(
             row["category"], row["entity_kind"], row["left_source_system"], row["left_source_identifier"],
             row["right_source_system"], row["right_source_identifier"], row["method_version"], row["locator"])
+    assert len(WITHDRAWN_QUEUE_ROWS) == 8 and not set(WITHDRAWN_QUEUE_ROWS) & {row["queue_id"] for row, _ in SETTLED_RECORDS}
+
+
+def test_a_view_bump_never_re_emits_a_settled_dual_code_row() -> None:
+    """ss-7jtp: View 1.7 still gives the four agencies two codes each; both land as claims, and the landing emits no
+    queue row for a settled pair (re-emitting would re-key it under the new view's citation)."""
+    from spicyentities.agencies import agency_records, load_agency_view
+    from spicyentities.build import seed_agencies
+    from spicyentities.rulings import DUAL_CODE_CATEGORY
+
+    view = load_agency_view()
+    records = agency_records(view, seed_agencies(view))
+    assert not [row for row in records["queue"] if row["category"] == DUAL_CODE_CATEGORY]
+    assert sum(c["source_system"] == "regulations_gov_agency" for c in records["claims"]) == 8
+    # A dual code a later view adds is new work: it still gets its row.
+    agencies = seed_agencies(view)
+    oa = next(row for row in agencies if row["regulations_gov_codes"] == ["OA"])
+    oa["regulations_gov_codes"] = ["OA", "OAX"]
+    added = [row for row in agency_records(view, agencies)["queue"] if row["category"] == DUAL_CODE_CATEGORY]
+    assert sorted(row["right_source_identifier"] for row in added) == ["OA", "OAX"]

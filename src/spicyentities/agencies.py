@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from spicyentities.paths import FIXTURES_DIR
+from spicyentities.rulings import DUAL_CODE_CATEGORY, DUAL_CODE_REASON, settled_pairs
 
 if TYPE_CHECKING:
     from spicyentities.bundles import Pins
@@ -425,17 +426,20 @@ def agency_records(view: AgencyView, agencies: list[dict[str, Any]], pins: Pins 
                          f"{row['basis']}, {row['parent_agreement']}); mechanical basis approved as a category "
                          f"({JUDGEMENT_VIEW_ID}#{row['link_id']}).",
         })
+    settled = settled_pairs(DUAL_CODE_CATEGORY)
     for row in agencies:
         if len(row["regulations_gov_codes"]) > 1:
             for code in row["regulations_gov_codes"]:
                 # E3 section 14: regulations_gov_agency is multiple (guards.MULTIPLICITY_OVERRIDES); both codes land.
-                queue.append(_queue_row(
-                    "regulations-gov-code-ambiguous", "the registry view gives the agency several regulations.gov "
-                    "codes; regulations_gov_agency is multiple (E3 section 14), so both land",
-                    ("federal_agencies", row["slug"]), ("regulations_gov_agency", code), "identifier", None,
-                    VIEW_METHOD, f"{view.view_id}#fr{row['id']}", f"codes {row['regulations_gov_codes']}",
-                    view.sha(ORGANIZATIONS_MEMBER)))
-                ruled[queue[-1]["queue_id"]] = "e3-s14-dual-code-landed"
+                # A pair already settled keeps its record (rulings.SETTLED_RECORDS): re-emitting it here would re-key
+                # it under this view's citation (ss-7jtp). Only a dual code a later view adds gets a new row.
+                if (("federal_agencies", row["slug"]), ("regulations_gov_agency", code)) not in settled:
+                    queue.append(_queue_row(
+                        DUAL_CODE_CATEGORY, DUAL_CODE_REASON, ("federal_agencies", row["slug"]),
+                        ("regulations_gov_agency", code), "identifier", None, VIEW_METHOD,
+                        f"{view.view_id}#fr{row['id']}", f"codes {row['regulations_gov_codes']}",
+                        view.sha(ORGANIZATIONS_MEMBER)))
+                    ruled[queue[-1]["queue_id"]] = "e3-s14-dual-code-landed"
                 claims.append({  # the code's L1 record: the view's organizations member states both codes
                     "claim_id": f"clm-{_sha16(ORGANIZATIONS_MEMBER, row['id'], 'regulations_gov_agency', code)}",
                     "source_system": "regulations_gov_agency", "source_identifier": code, "raw_value": code,

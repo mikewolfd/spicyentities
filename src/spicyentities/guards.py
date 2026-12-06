@@ -24,6 +24,7 @@ from typing import Any
 from refspec.spicyentities.definitions import definition_path
 
 from spicyentities.agencies import OPEN_SUCCESSIONS
+from spicyentities.rulings import WITHDRAWN_QUEUE_ROWS
 
 ENTITY_KINDS = ("person", "organization")
 # "rekinded" (E3 section 8, owner contract change 2026-12-05): an entity minted under the wrong kind (an organization
@@ -668,6 +669,16 @@ LEFT JOIN entity_judgements AS c ON c.judgement_id = p.judgement_id
 WHERE c.judgement_id IS NULL OR NOT ({same})
    OR NOT (p.retracted_at IS NULL OR (c.retracted_at IS NOT DISTINCT FROM p.retracted_at))
    OR NOT (c.audience = p.audience OR (p.audience = 'publishable' AND c.audience = 'internal_evidence_only'))
+""",
+    ))
+    # Settlement history: a closed queue row is the record of how its ruling settled it (rulings.py, ss-7jtp).
+    rules.append(_rule(
+        "guard:settled-queue-rows-preserved",
+        "Every closed review-queue row of the previously accepted release reappears under its own queue_id, except a row rulings.WITHDRAWN_QUEUE_ROWS records was never a settlement record.",
+        f"""
+SELECT COUNT(*) AS violations FROM prior_review_queue AS p
+LEFT JOIN review_queue AS c ON c.queue_id = p.queue_id
+WHERE p.disposition = 'closed' AND c.queue_id IS NULL AND p.queue_id NOT IN ({_in(sorted(WITHDRAWN_QUEUE_ROWS))})
 """,
     ))
 

@@ -811,6 +811,13 @@
           "mustBe": 0
         },
         {
+          "name": "guard:settled-queue-rows-preserved",
+          "description": "Every closed review-queue row of the previously accepted release reappears under its own queue_id, except a row rulings.WITHDRAWN_QUEUE_ROWS records was never a settlement record.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM prior_review_queue AS p\nLEFT JOIN review_queue AS c ON c.queue_id = p.queue_id\nWHERE p.disposition = 'closed' AND c.queue_id IS NULL AND p.queue_id NOT IN ('rq-07277d63543d2a56', 'rq-5e65504db6db87cc', 'rq-6642a6d2033a8214', 'rq-94f9b03772264851', 'rq-c451483c79911ed1', 'rq-cb044a455cfe782f', 'rq-cc6dedbc676c6d33', 'rq-f3827a99265c8db8')",
+          "mustBe": 0
+        },
+        {
           "name": "guard:judgement-audience-within-participants",
           "description": "A current (unretracted) publishable judgement names only publishable entities; private participants keep it internal.",
           "type": "sql",

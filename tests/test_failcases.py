@@ -132,6 +132,25 @@ def test_rewriting_a_prior_release_judgement_is_refused(tmp_path, monkeypatch) -
     assert len(rows) == 6 and sum(row["retracted_at"] is None for row in rows) == 4
 
 
+@pytest.mark.ddk_integration
+def test_dropping_or_re_keying_a_settled_queue_row_is_refused(tmp_path, monkeypatch) -> None:
+    """ss-7jtp: a closed queue row of the accepted release is the record of its settlement. A rebuild that drops it,
+    or re-emits it under a new id (what a registry view bump did to the dual-code rows), refuses."""
+    catalog = tmp_path / "catalog"
+    accepted = build_seed_release(catalog, backend=DdkSeedCatalogBackend())
+    manifest = json.loads((accepted.data_dir / "seed-manifest.json").read_bytes())
+    assert manifest["priorReviewQueue"]["path"] == "prior/review-queue.empty.parquet"
+
+    def re_key(rows, ledger):
+        row = next(row for row in rows["linked/review-queue"] if row["queue_id"] == "rq-075b90c5ac694016")
+        row["queue_id"] = "rq-07277d63543d2a57"  # the same settlement under a citation-derived new id
+
+    message = _refusal(tmp_path, monkeypatch, re_key, catalog=catalog, overwrite=True)
+    _log("settled-queue-row-re-keyed", ("guard:settled-queue-rows-preserved",), message)
+    assert "Quality counter guard:settled-queue-rows-preserved for answers/entity-resolution failed" in message, message
+    assert catalog.resolve(strict=True) == accepted.catalog_dir
+
+
 def _build_with(tmp_path, monkeypatch, mutation, project_path=None):
     _mutate(monkeypatch, mutation)
     options = {"project_path": project_path} if project_path else {}

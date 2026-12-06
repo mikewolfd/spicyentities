@@ -244,7 +244,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert release.catalog_selector.resolve(strict=True) == cat_dir
     assert release.data_selector.resolve(strict=True) == data_dir
     assert release.report["decision"] == "passed"
-    assert len(release.bindings) == 33
+    assert len(release.bindings) == 34  # LAND-3 adds linked/identifier-attributes
     metadata = json.loads((data_dir / "metadata.json").read_bytes())
     assert metadata["illustrative"] is True
     assert metadata["runs"][0]["inputCoverage"]["status"] == "partial"
@@ -281,9 +281,10 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
         assert provenance.pop(member) == "retained_refspec_agency_registry_view"
     assert provenance.pop("sam") == "retained_sam_public_pin"
     # F5: the owner memo is an adjudication file with no publisher URL, not an acquisition.
-    assert provenance.pop("est-a-reverify") == "owner_adjudication_file"
-    assert bundle_pins["est-a-reverify"].source_url is None
-    assert {provenance.pop(name) for name in bundle_pins if name != "est-a-reverify"} == {"retained_phase2_bundle"}
+    # ss-scgs: the Heffernan memo is one too; the precision gate's estimate and labels are estimation artifacts.
+    for name, kind in OWNER_FILES.items():
+        assert provenance.pop(name) == kind and bundle_pins[name].source_url is None, name
+    assert {provenance.pop(name) for name in bundle_pins if name not in OWNER_FILES} == {"retained_phase2_bundle"}
     assert set(provenance.values()) == {"constructed_fixture"}
 
     # Verify releases[] and selections[] in catalog.ddk.json
@@ -336,7 +337,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
         assert digest == version_pins[path.as_uri()]
         if binding in job["inputs"]:
             assert digest == pinned_inputs[str(path)]
-    assert len(cat["versions"]) == 33
+    assert len(cat["versions"]) == 34  # LAND-3 adds linked/identifier-attributes
     assert len(cat["releases"]) == 1
     assert cat["releases"][0]["id"] == release.release_id
     assert release.release_id.startswith(f"{SEED_RELEASE_ID}:")
@@ -345,7 +346,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert len(membership["membershipSha256"]) == 64
     assert release.release_id.endswith(membership["membershipSha256"][:12])
     assert cat["releases"][0]["membership"] == "partial"
-    assert len(cat["releases"][0]["members"]) == 33
+    assert len(cat["releases"][0]["members"]) == 34  # LAND-3 adds linked/identifier-attributes
     assert len(cat["selections"]) == 1
     assert cat["selections"][0]["purpose"] == "illustrative"
     assert cat["selections"][0]["release"] == release.release_id
@@ -974,8 +975,8 @@ def test_precompiled_preview_peer_artifact_is_valid() -> None:
     frozen = export_frozen_catalog_release(PREVIEW_PEER_DIR, expected_lock_sha256=PREVIEW_PEER_PIN, audience="local")
     assert frozen.lock_sha256 == PREVIEW_PEER_PIN
     assert frozen.catalog["id"] == CATALOG_URN
-    assert len(frozen.catalog["datasets"]) == 33
-    assert len(frozen.catalog["versions"]) == 33
+    assert len(frozen.catalog["datasets"]) == 34  # LAND-3 adds linked/identifier-attributes
+    assert len(frozen.catalog["versions"]) == 34  # LAND-3 adds linked/identifier-attributes
     assert len(frozen.catalog["releases"]) == 1
     assert len(frozen.catalog["selections"]) == 1
 

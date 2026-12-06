@@ -160,8 +160,8 @@ def test_split_and_withdrawn_entities_answer_with_no_current_entity(tmp_path, mo
 @pytest.mark.ddk_integration
 def test_resolution_that_answers_a_retired_id_as_itself_is_refused(tmp_path, monkeypatch) -> None:
     project = _copied_sql(tmp_path, "entity_resolution.sql",
-                          "    WHEN s.status IN ('merged', 'duplicate') THEN r.current_id\n",
-                          "    WHEN s.status IN ('merged', 'duplicate') THEN r.current_id\n    ELSE s.entity_id\n")
+                          "    WHEN s.status IN ('merged', 'duplicate', 'rekinded') THEN r.current_id\n",
+                          "    WHEN s.status IN ('merged', 'duplicate', 'rekinded') THEN r.current_id\n    ELSE s.entity_id\n")
     _mutate(monkeypatch, withdraw_quinn)
     message = _refusal(tmp_path, monkeypatch, project_path=project)
     _log("withdrawn-id-answers-as-itself", ("guard:resolution-answers",), message)

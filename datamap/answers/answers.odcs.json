@@ -1294,6 +1294,13 @@
           "mustBe": 0
         },
         {
+          "name": "guard:witness-positive-is-ratified",
+          "description": "Every current positive naming a ct_witness_appearance is an accepted identity_review decision's own pair (witness_key ~ lda_lobbyist, as the event names them): the owner's ratification covers those pairs only, so a quarantined pair, a pair of two appearances or any other pair never merges witnesses (mint on demand, owner 2026-12-06).",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM entity_judgements AS j\nWHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND 'ct_witness_appearance' IN (j.left_source_system, j.right_source_system)\n  AND NOT EXISTS (\n    SELECT 1 FROM identity_review_events AS e\n    WHERE e.decision = 'accepted' AND j.left_source_system = 'ct_witness_appearance' AND j.left_source_identifier = e.witness_key\n      AND j.right_source_system = 'lda_lobbyist' AND 'lda_lobbyist:' || j.right_source_identifier = e.external_native_id)",
+          "mustBe": 0
+        },
+        {
           "name": "guard:witness-internal-only",
           "description": "Witnesses are private individuals: no judgement naming a ct_witness_appearance, no imported decision, CT appearance or answer row is anything but internal_evidence_only.",
           "type": "sql",

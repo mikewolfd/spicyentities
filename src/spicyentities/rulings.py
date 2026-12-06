@@ -95,7 +95,11 @@ RULINGS: Mapping[str, Ruling] = {
     "owner-upstream-data-error": Ruling(0, "closed", "owner-recorded upstream data error: a standing note, never imported"),
     # Witness bridge S1 (owner, 2026-12-05, OWNER-BATCH "Witness rule ratification"): the owner ratified
     # person-identity-review/1 (AUDIT-20, 20/20 same) and deferred witness entity minting. A positive lands only when
-    # both its sides sit on one entity, so the ratified pairs wait, held, until entities exist (witnesses.py).
+    # both its sides sit on one entity, so the ratified pairs waited, held, until entities existed (seed-v24, v25).
+    # Owner ruling 3 (2026-12-06, mint on demand) settled them: witnesses.py mints one person per ratified component
+    # and closes each row it landed under owner-witness-ratified-minted. The held ruling names no row now; it stays
+    # so the generations that shipped it remain explicable.
+    "owner-witness-ratified-minted": Ruling(0, "closed", "ratified spicy-regs decision (person-identity-review/1, owner 2026-12-05): landed as a positive by owner:rule-ratification@2026-12-05 on the person minted for its ratified component (mint on demand, owner 2026-12-06)"),
     "owner-witness-ratified-awaits-entities": Ruling(0, "held", "ratified spicy-regs decision (person-identity-review/1, owner 2026-12-05): lands as a positive by owner:rule-ratification@2026-12-05 once both sides sit on one entity; witness minting deferred"),
     "owner-witness-quarantine-held": Ruling(0, "held", "pair the rule quarantined (gap over 5 years, undated, initial-only first name): never decided, held for an individual read (owner 2026-12-05)"),
     # 15 unnormalizable mentions

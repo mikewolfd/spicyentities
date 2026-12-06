@@ -15,11 +15,17 @@ What lands, all `internal_evidence_only` (witnesses are private individuals here
   quarantined (`identity-review-quarantine`; spicy-regs never published those 553, read from the ss-39zl run's own
   output, pinned as wit-quarantine).
 
-No judgement lands. The owner ratified the rule (AUDIT-20, 20/20 same, 2026-12-05) and ruled the accepted pairs
-land as positives by `owner:rule-ratification@2026-12-05`, and also deferred minting witness entities. A positive
-lands only when both its sides sit on one entity (guard:positive-judgement-applied, guard:identity-targets-resolve),
-and no entity holds a witness_key or an lda_lobbyist ID, so the ratified pairs wait in the queue under the ruling
-that names the ratification until minting lands.
+Mint on demand (owner ruling 3, 2026-12-06, OWNER-BATCH "BATCH 2 LANDED"; plans/witnesses.md D6). The owner ratified
+the rule (AUDIT-20, 20/20 same, 2026-12-05): the accepted pairs land as positives by `owner:rule-ratification@2026-12-05`.
+A positive lands only when both its sides sit on one entity (guard:positive-judgement-applied), so the people these
+links touch are minted, and only they: one person per connected component of the ratified SAME pairs (witness_key and
+LDA lobbyist ID nodes; 1,364 on the pin), each holding every witness_key and lobbyist ID of its component (both
+`multiple`). Nothing but a ratified pair joins two nodes: the 553 quarantined pairs never do (they stay held), and a
+redirected witness_key lands beside its live key only when a ratified pair already put the two in one component. The
+person is anchored on its lowest LDA lobbyist ID (Senate-issued, never re-keyed; CT re-keys appearances on re-fetch),
+named as the hearing record printed it most often, and internal_evidence_only. Its identifiers' L1 records are claims
+read from the events (one per side of each event). Each accepted event's queue row closes under
+`owner-witness-ratified-minted`; the rows stay as the record.
 
 Rule versions stay as published (`rule`, `policy_version`: person-identity-review/1). Columns that require
 METHOD_VERSION_PATTERN (`method_version`) carry the mapped form `spicy-regs-person-identity-review@1`.
@@ -38,6 +44,7 @@ import re
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -47,13 +54,20 @@ from refspec.spicyentities.keys import WITNESS_KEY_PATTERN
 
 from spicyentities.bundles import Pins, load_pins
 from spicyentities.guards import LOCAL_GRAMMARS
-from spicyentities.landing import _sha16
+from spicyentities.landing import _normalized_name, _sha16
 
 SYSTEM = "ct_witness_appearance"
 LOBBYIST = "lda_lobbyist"
 RULE = "person-identity-review/1"
 METHOD = "spicy-regs-person-identity-review@1"
 RATIFIED_ACTOR = "owner:rule-ratification@2026-12-05"
+RATIFIED_AT = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)  # the owner's ratification (OWNER-BATCH, AUDIT-20)
+# REF-035 E4: a human (the owner) adjudicated the rule on an audited sample; the owner-adjudication tier.
+RATIFIED_GRADE = "E4"
+MINTED_RULING = "owner-witness-ratified-minted"
+# Owner sanity cap (ruling 3): the plan measured the largest component at 54 nodes; a bigger one means the inputs
+# changed under the landing, so it refuses rather than mint it.
+MAX_COMPONENT_NODES = 60
 INTERNAL = "internal_evidence_only"
 SOURCE_ARTIFACT_DIGEST = "sha256:f6ca49bb1163fb6f50a16a710e3f31ea8a7611dc5b9d95ab57f50809aa0a1cee"
 FAMILY = "person-identity-decisions"
@@ -258,6 +272,10 @@ class WitnessLanding:
     queue: list[dict[str, Any]] = field(default_factory=list)
     decided: dict[str, str] = field(default_factory=dict)
     reconcile: dict[str, Any] = field(default_factory=dict)
+    # Mint on demand: one person spec per ratified component, its positives, and its identifiers' L1 claims.
+    specs: list[dict[str, Any]] = field(default_factory=list)
+    judgements: list[dict[str, Any]] = field(default_factory=list)
+    claims: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _queue_id(category: str, left: tuple[str, str], right: tuple[str, str], locator: str) -> str:
@@ -275,6 +293,90 @@ def _queue_row(category: str, reason: str, key: str, external: str, locator: str
         "evidence_grade": None, "method_version": METHOD, "locator": locator, "detail": detail,
         "source_sha256": source_sha256,
     }
+
+
+def components(pairs: Iterable[tuple[str, str]]) -> list[tuple[list[str], list[str]]]:
+    """Connected components of the bipartite graph the ratified pairs (witness_key, lobbyist ID) draw, each as
+    (sorted witness_keys, lobbyist IDs in numeric order), ordered by lowest lobbyist ID. Union-find, near-linear."""
+    parent: dict[tuple[str, str], tuple[str, str]] = {}
+
+    def find(node: tuple[str, str]) -> tuple[str, str]:
+        while (up := parent.setdefault(node, node)) != node:
+            parent[node] = parent[up]
+            node = parent[node]
+        return node
+
+    for key, lobbyist in pairs:
+        parent[find((SYSTEM, key))] = find((LOBBYIST, lobbyist))
+    groups: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    for node in parent:
+        groups.setdefault(find(node), []).append(node)
+    out = [(sorted(v for s, v in nodes if s == SYSTEM), sorted((v for s, v in nodes if s == LOBBYIST), key=int))
+           for nodes in groups.values()]
+    return sorted(out, key=lambda c: int(c[1][0]))
+
+
+def mint(accepted: Sequence[Mapping[str, Any]], status: Mapping[str, tuple[str, str | None]], source_sha256: str,
+         ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Owner ruling 3: one person per ratified component, its positives and its identifiers' L1 claims.
+
+    Refuses a component over MAX_COMPONENT_NODES, a redirected key whose live key sits in another component (that
+    would merge through CT's redirect, not a ratified pair), a blank stated name, and a positive whose two sides
+    are not on one spec (they always are by construction; the check keeps it so)."""
+    comps = components((row["witness_key"], lobbyist_id(row["external_native_id"])) for row in accepted)
+    owner = {(SYSTEM, k): i for i, (keys, ids) in enumerate(comps) for k in keys}
+    owner.update({(LOBBYIST, v): i for i, (_, ids) in enumerate(comps) for v in ids})
+    held: dict[int, set[str]] = {i: set(keys) for i, (keys, _) in enumerate(comps)}
+    for key in sorted({row["witness_key"] for row in accepted}):
+        state, current = status[key]
+        if state == "redirected" and current is not None:
+            here, there = owner[(SYSTEM, key)], owner.get((SYSTEM, current))
+            if there is not None and there != here:
+                raise ValueError(f"Redirected witness_key {key} -> {current} would join two ratified components")
+            held[here].add(current)
+            owner[(SYSTEM, current)] = here
+    if big := [(len(keys) + len(ids), ids[0]) for keys, ids in comps if len(keys) + len(ids) > MAX_COMPONENT_NODES]:
+        raise ValueError(f"Ratified witness components over {MAX_COMPONENT_NODES} nodes (nodes, lowest lobbyist ID): "
+                         f"{sorted(big, reverse=True)[:5]}; the inputs changed, refusing to mint")
+    names: dict[int, Counter[str]] = {i: Counter() for i in range(len(comps))}
+    for row in accepted:
+        names[owner[(SYSTEM, row["witness_key"])]][(row["stated_name"] or "").strip()] += 1
+    specs = []
+    for i, (_, ids) in enumerate(comps):
+        name = min(names[i].items(), key=lambda item: (-item[1], item[0]))[0]
+        if not name:
+            raise ValueError(f"Ratified witness component of lda_lobbyist {ids[0]} has a blank stated name")
+        anchor = (LOBBYIST, ids[0])
+        specs.append({
+            "kind": "person", "anchor": anchor,
+            "row": {"canonical_name": name, "normalized_name": _normalized_name(name), "birth_year": None,
+                    "primary_role": "hearing_witness", "status": "active", "audience": INTERNAL},
+            "identifiers": [(LOBBYIST, v, (LOBBYIST, v) == anchor, None, None) for v in ids]
+                           + [(SYSTEM, k, False, None, None) for k in sorted(held[i])],
+            "labels": [("canonical", name, None, None)],
+        })
+    judgements, claims = [], []
+    for row in accepted:
+        key, external = row["witness_key"], row["external_native_id"]
+        lobbyist = lobbyist_id(external)
+        if owner[(SYSTEM, key)] != owner[(LOBBYIST, lobbyist)]:
+            raise ValueError(f"Ratified pair {key} ~ {external} does not land on one minted person")
+        locator = f"spicy-regs:person_identity_decisions#{row['event_id']}"
+        judgements.append({
+            "kind": "person", "left": (SYSTEM, key), "right": (LOBBYIST, lobbyist), "judgement": "positive",
+            "grade": RATIFIED_GRADE, "method": METHOD, "created_at": RATIFIED_AT, "actor": RATIFIED_ACTOR,
+            "audience": INTERNAL,
+            "rationale": f"{row['reason']} Evidence: {row['evidence_json']} Decided {row['decided_at']} by "
+                         f"{row['reviewer']} ({locator}); {RULE} ratified by the owner 2026-12-05 (AUDIT-20, 20/20 same).",
+        })
+        for system, raw, value in ((SYSTEM, key, key), (LOBBYIST, external, lobbyist)):
+            claims.append({
+                "claim_id": f"clm-{_sha16('wit-decisions', locator, system, raw, None, None, None)}",
+                "source_system": system, "source_identifier": value, "raw_value": raw, "entity_kind": "person",
+                "holder_system": None, "holder_identifier": None, "claim_source": METHOD, "upstream_status": None,
+                "valid_from": None, "valid_through": None, "locator": locator, "source_sha256": source_sha256,
+            })
+    return specs, judgements, claims
 
 
 def landed_witnesses(pins: Pins | None = None) -> WitnessLanding:
@@ -302,9 +404,9 @@ def landed_witnesses(pins: Pins | None = None) -> WitnessLanding:
 
     status = {key: classify(key, ct) for key in keys}
     out = WitnessLanding()
-    reason_accepted = (f"the owner ratified {RULE} (AUDIT-20, 20/20 same, 2026-12-05): this accepted decision lands as "
-                       f"a positive judgement by {RATIFIED_ACTOR} once both sides sit on one entity; witness entity "
-                       "minting is deferred (owner), and no entity holds a witness_key or an LDA lobbyist ID yet")
+    reason_accepted = (f"the owner ratified {RULE} (AUDIT-20, 20/20 same, 2026-12-05): this accepted decision landed "
+                       f"as a positive judgement by {RATIFIED_ACTOR} on the person minted for its ratified component "
+                       "(mint on demand, owner 2026-12-06)")
     for row in sorted(rows, key=lambda r: r["event_ordinal"]):
         state, current = status[row["witness_key"]]
         out.events.append({**row, "source_artifact_digest": SOURCE_ARTIFACT_DIGEST, "ct_release_pinned": CT_RELEASE,
@@ -319,7 +421,7 @@ def landed_witnesses(pins: Pins | None = None) -> WitnessLanding:
         queued = _queue_row(IMPORT_CATEGORY, reason_accepted if current else f"{NOT_IN_RELEASE}; {reason_accepted}",
                             row["witness_key"], row["external_native_id"], locator, detail, decisions.sha256)
         out.queue.append(queued)
-        out.decided[queued["queue_id"]] = "owner-witness-ratified-awaits-entities"
+        out.decided[queued["queue_id"]] = MINTED_RULING
     quarantine_sha = pins["wit-quarantine"].sha256
     for cand in sorted(quarantined, key=lambda c: c["candidate_id"]):
         state, _ = status[cand["witness_key"]]
@@ -336,6 +438,10 @@ def landed_witnesses(pins: Pins | None = None) -> WitnessLanding:
         out.decided[queued["queue_id"]] = "owner-witness-quarantine-held"
     if len(out.decided) != len(out.queue):
         raise ValueError("Two witness queue rows share an id")
+    out.specs, out.judgements, out.claims = mint([r for r in rows if r["decision"] == "accepted"], status,
+                                                 decisions.sha256)
+    if len(out.judgements) != sum(1 for q in out.decided.values() if q == MINTED_RULING):
+        raise ValueError("Every closed ratified queue row needs its landed positive")
 
     # The join surface: the pinned CT rows of every current key, and the chamber of each meeting they name.
     current = sorted({c for _, c in status.values() if c is not None})
@@ -367,6 +473,9 @@ def landed_witnesses(pins: Pins | None = None) -> WitnessLanding:
         "join_surface": {"appearances": len(out.appearances), "meetings": len(out.meetings),
                          "meetings_by_chamber": dict(Counter(m["chamber"] for m in out.meetings))},
         "queue": dict(Counter(q["category"] for q in out.queue)),
+        "minted": {"people": len(out.specs), "positives": len(out.judgements), "claims": len(out.claims),
+                   "identifiers": dict(Counter(i[0] for spec in out.specs for i in spec["identifiers"])),
+                   "largest_person_identifiers": max(len(spec["identifiers"]) for spec in out.specs)},
     }
     if sum(out.reconcile["witness_key_status"].values()) != EXPECTED["witness_keys"]:
         raise ValueError("The witness_key status partition does not sum to the distinct keys")

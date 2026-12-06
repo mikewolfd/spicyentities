@@ -116,7 +116,11 @@ CATALOG_VERSION = "0.1.0"
 # renames (3 new IDs; 8 identifiers move off USGS, CNCS and FHFA); answers/entity-resolution gains
 # current_successor_entity_ids, the dated succession walk (additive column) and its two guards; seed-v26 restores the
 # two closed agency-succession-held queue rows GB7 dropped (closed rows stay as the settlement record;
-# rulings.SETTLED_RECORDS, ruling e3-s14-succession-walk).
+# rulings.SETTLED_RECORDS, ruling e3-s14-succession-walk) and mints witnesses on demand (owner ruling 3, 2026-12-06):
+# one internal person per ratified component of spicy-regs' accepted identity_review pairs (1,364, anchored on the
+# lowest LDA lobbyist ID, holding 3,288 witness_keys and 1,408 lobbyist IDs), the 3,370 positives by
+# owner:rule-ratification@2026-12-05, and their queue rows closed under owner-witness-ratified-minted; the 553
+# quarantined pairs stay held (guard:witness-positive-is-ratified).
 SEED_VERSION = "seed-v26"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {

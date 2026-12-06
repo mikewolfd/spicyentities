@@ -1760,8 +1760,15 @@ def _entity_specs(agencies: Sequence[Mapping[str, Any]], uei: str, legal_busines
         _org(("fec_committee", "C99999992"), "Friends of Morgan Example", "pac", state="NY",
              identifiers=[("fec_committee", "C99999992")]),
     ]
-    # The Phase 2 bundles' entities (ss-kssi), beside the constructed fixtures above.
-    return specs + landed(ledger, pins).specs
+    # The Phase 2 bundles' entities (ss-kssi), beside the constructed fixtures above, and the witnesses minted on
+    # demand (owner ruling 3). A witness identifier is admitted only when no other entity holds it (the landing's
+    # one-owner rule; landing.Index for the bundles).
+    specs += landed(ledger, pins).specs
+    witnesses = landed_witnesses(load_pins() if pins is None else pins).specs
+    held = {(spec["kind"], i[0], i[1]) for spec in specs for i in spec["identifiers"]}
+    if clash := sorted(k for spec in witnesses for i in spec["identifiers"] if (k := (spec["kind"], i[0], i[1])) in held):
+        raise ValueError(f"{len(clash)} minted witness identifiers already belong to another entity, e.g. {clash[:3]}")
+    return specs + witnesses
 
 
 def _registrants(specs: Sequence[Mapping[str, Any]], pins: Pins | None = None) -> RegistrantLanding:
@@ -2040,7 +2047,8 @@ def _seed_rows_by_dataset(
             _judgement(j["kind"], j["left"], j["right"], j["judgement"], j["grade"], created_at=j["created_at"],
                        retracted_at=j.get("retracted_at"), actor=j["actor"], method=j["method"],
                        rationale=j["rationale"], audience=j["audience"])
-            for j in (*gov["judgements"], *landing.judgements, *committee_judgements, *name_judgements)
+            for j in (*gov["judgements"], *landing.judgements, *committee_judgements, *name_judgements,
+                      *witnesses.judgements)
         ],
         "linked/entity-redirects": redirects,
         "linked/entity-labels": BulkRows(labels, bulk_labels, bulk_sources),
@@ -2058,7 +2066,7 @@ def _seed_rows_by_dataset(
         "source/ct-meetings": witnesses.meetings,
         "linked/identifier-attributes": sorted(landing.attributes, key=lambda row: (
             row["entity_kind"], row["source_system"], row["source_identifier"], row["attribute"], row["value"])),
-        "source/bundle-identifier-claims": BulkRows([*gov["claims"], *landing.claims], reg.claims),
+        "source/bundle-identifier-claims": BulkRows([*gov["claims"], *landing.claims, *witnesses.claims], reg.claims),
         "source/agency-fiscal-codes": gov["fiscal"],
         "source/irs527-ein-attributes": BulkRows([], reg.ein_attributes),
         "linked/entity-matches": [

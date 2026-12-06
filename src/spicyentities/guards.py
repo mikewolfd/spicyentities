@@ -819,6 +819,18 @@ def witness_guards(expected_events: int, expected_quarantined: int) -> list[dict
             f"SELECT COUNT(*) AS violations FROM entity_judgements WHERE retracted_at IS NULL AND judgement = 'positive' AND {names} AND NOT starts_with(actor, 'owner:')",
         ),
         _rule(
+            "guard:witness-positive-is-ratified",
+            "Every current positive naming a ct_witness_appearance is an accepted identity_review decision's own pair (witness_key ~ lda_lobbyist, as the event names them): the owner's ratification covers those pairs only, so a quarantined pair, a pair of two appearances or any other pair never merges witnesses (mint on demand, owner 2026-12-06).",
+            f"""
+SELECT COUNT(*) AS violations FROM entity_judgements AS j
+WHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND {system} IN (j.left_source_system, j.right_source_system)
+  AND NOT EXISTS (
+    SELECT 1 FROM identity_review_events AS e
+    WHERE e.decision = 'accepted' AND j.left_source_system = {system} AND j.left_source_identifier = e.witness_key
+      AND j.right_source_system = 'lda_lobbyist' AND 'lda_lobbyist:' || j.right_source_identifier = e.external_native_id)
+""",
+        ),
+        _rule(
             "guard:witness-internal-only",
             "Witnesses are private individuals: no judgement naming a ct_witness_appearance, no imported decision, CT appearance or answer row is anything but internal_evidence_only.",
             f"""

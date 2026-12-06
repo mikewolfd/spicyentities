@@ -29,6 +29,11 @@
       "name": "projected-relationships",
       "contractId": "urn:spicyentities:answers",
       "version": "0.1.0"
+    },
+    {
+      "name": "witness-appearance-decisions",
+      "contractId": "urn:spicyentities:answers",
+      "version": "0.1.0"
     }
   ],
   "inputPorts": [
@@ -85,6 +90,26 @@
     {
       "name": "federal-agencies",
       "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "identity-review-events",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "ct-witness-appearances",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "ct-meetings",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "review-queue",
+      "contractId": "urn:spicyentities:linked",
       "version": "0.1.0"
     }
   ]

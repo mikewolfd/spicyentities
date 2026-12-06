@@ -1,0 +1,389 @@
+"""Witness bridge S1 (plans/witness-s1.md; ss-39zl): spicy-regs' identity_review decisions as source rows.
+
+spicy-regs published 3,370 `person-identity-review/1` decisions (generation f6ca49bb, 2026-11-28), each pairing a
+congressional-tech hearing appearance (`ct_witness_appearance`, the CT `witness_key`) with a Senate LDA lobbyist ID.
+The owner approved the import as source rows with their rule versions and provenance intact, one logbook in this
+catalog, and cross-source decisions naming CT witness_keys, never CT person_keys (approved-plan.md 2026-12-04).
+
+What lands, all `internal_evidence_only` (witnesses are private individuals here):
+- `source/identity-review-events`: every published event, its 28 columns verbatim, plus the pinned CT release's
+  status of its witness_key (live, redirected one hop through witness_key_map, ambiguous, unresolved, absent).
+- `source/ct-witness-appearances` and `source/ct-meetings`: the pinned CT release's rows for the appearances the
+  import names (projected: no names, positions or biography text), the join surface of
+  answers/witness-appearance-decisions.
+- `linked/review-queue`: one held row per accepted event (`identity-review-import`) and one per pair the rule
+  quarantined (`identity-review-quarantine`; spicy-regs never published those 553, read from the ss-39zl run's own
+  output, pinned as wit-quarantine).
+
+No judgement lands. The owner ratified the rule (AUDIT-20, 20/20 same, 2026-12-05) and ruled the accepted pairs
+land as positives by `owner:rule-ratification@2026-12-05`, and also deferred minting witness entities. A positive
+lands only when both its sides sit on one entity (guard:positive-judgement-applied, guard:identity-targets-resolve),
+and no entity holds a witness_key or an lda_lobbyist ID, so the ratified pairs wait in the queue under the ruling
+that names the ratification until minting lands.
+
+Rule versions stay as published (`rule`, `policy_version`: person-identity-review/1). Columns that require
+METHOD_VERSION_PATTERN (`method_version`) carry the mapped form `spicy-regs-person-identity-review@1`.
+
+The replay here is the oracle of the published hash chain, re-derived without importing spicy-regs: canonical JSON
+(sort_keys, ensure_ascii=False, compact separators), event_id = sha256 of the event without its id, candidate_digest
+= sha256 of the seven content fields (spicy-regs identity_review.PERSON_DIGEST_FIELDS, copied).
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import re
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from hashlib import sha256
+from pathlib import Path
+from typing import Any
+
+import pyarrow.parquet as pq
+from refspec.spicyentities.keys import WITNESS_KEY_PATTERN
+
+from spicyentities.bundles import Pins, load_pins
+from spicyentities.guards import LOCAL_GRAMMARS
+from spicyentities.landing import _sha16
+
+SYSTEM = "ct_witness_appearance"
+LOBBYIST = "lda_lobbyist"
+RULE = "person-identity-review/1"
+METHOD = "spicy-regs-person-identity-review@1"
+RATIFIED_ACTOR = "owner:rule-ratification@2026-12-05"
+INTERNAL = "internal_evidence_only"
+SOURCE_ARTIFACT_DIGEST = "sha256:f6ca49bb1163fb6f50a16a710e3f31ea8a7611dc5b9d95ab57f50809aa0a1cee"
+FAMILY = "person-identity-decisions"
+TABLE = "person_identity_decisions.parquet"
+CT_RELEASE = "679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf"
+# The counts the plan measured on the pinned bytes (plans/witness-s1.md "Measured inputs"); the landing refuses others.
+EXPECTED = {"events": 3370, "witness_keys": 3288, "lobbyists": 1408, "quarantined": 553}
+# spicy-regs identity_review.PERSON_DIGEST_FIELDS (copied; never imported).
+DIGEST_FIELDS = ("stated_name", "stated_org", "body_sha256", "page_or_offset", "quoted_span", "external_native_id",
+                 "rule_version")
+# The published columns: (column, where event_to_row reads it in the event JSON).
+_EVENT_COLUMNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("event_id", ("event_id",)), ("previous_event_id", ("previous_event_id",)),
+    ("policy_version", ("policy_version",)), ("rule", ("rule",)), ("decision", ("decision",)),
+    ("candidate_id", ("candidate", "candidate_id")), ("candidate_digest", ("candidate_digest",)),
+    ("witness_key", ("witness_key",)), ("external_native_id", ("external_native_id",)),
+    ("relation", ("scope", "relationship")), ("role", ("scope", "role")),
+    ("stated_name", ("candidate", "stated_name")), ("stated_org", ("candidate", "stated_org")),
+    ("body_sha256", ("candidate", "body_sha256")), ("page_or_offset", ("candidate", "page_or_offset")),
+    ("quoted_span", ("candidate", "quoted_span")), ("release_id", ("candidate", "release_id")),
+    ("source_generation_digest", ("candidate", "source_generation_digest")), ("reviewer", ("reviewer",)),
+    ("decided_at", ("decided_at",)), ("reason", ("reason",)), ("valid_from", ("scope", "valid_from")),
+    ("valid_to", ("scope", "valid_to")), ("validity_basis", ("scope", "validity_basis")),
+)
+PUBLISHED_COLUMNS = ("event_ordinal", *(name for name, _ in _EVENT_COLUMNS), "evidence_json", "scope_json",
+                     "event_json")
+STATUSES = ("live", "redirected", "ambiguous", "unresolved", "absent")
+IMPORT_CATEGORY = "identity-review-import"
+QUARANTINE_CATEGORY = "identity-review-quarantine"
+NOT_IN_RELEASE = "witness-key-not-in-pinned-release"
+
+
+def canonical(value: object) -> bytes:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+
+
+def digest(value: object) -> str:
+    return "sha256:" + sha256(canonical(value)).hexdigest()
+
+
+def _lookup(event: Mapping[str, Any], path: Sequence[str]) -> Any:
+    value: Any = event
+    for step in path:
+        value = value.get(step) if isinstance(value, Mapping) else None
+    return value
+
+
+def lobbyist_id(external_native_id: str) -> str | None:
+    """The LDA lobbyist ID of `lda_lobbyist:<id>`, or None for any other scheme or a misfit."""
+    scheme, _, value = external_native_id.partition(":")
+    return value if scheme == LOBBYIST and re.fullmatch(LOCAL_GRAMMARS[LOBBYIST], value) else None
+
+
+def replay_problems(rows: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Every way the published table fails its own hash chain, digests, columns and grammars (empty when clean).
+
+    Rows are read in event_ordinal order; the ordinals must run 0..n-1 (a swapped pair breaks the chain)."""
+    problems: list[str] = []
+    previous: str | None = None
+    for position, row in enumerate(sorted(rows, key=lambda r: r["event_ordinal"])):
+        where = f"event_ordinal {row['event_ordinal']}"
+        if row["event_ordinal"] != position:
+            problems.append(f"{where}: ordinal gap or repeat (expected {position})")
+        try:
+            event = json.loads(row["event_json"])
+        except (TypeError, ValueError):
+            problems.append(f"{where}: event_json is not JSON")
+            continue
+        body = {k: v for k, v in event.items() if k != "event_id"}
+        if digest(body) != event.get("event_id"):
+            problems.append(f"{where}: event_id does not recompute")
+        if event.get("previous_event_id") != previous:
+            problems.append(f"{where}: chain break (previous_event_id is not the prior event_id)")
+        previous = event.get("event_id")
+        candidate = event.get("candidate") or {}
+        if digest({name: candidate.get(name) for name in DIGEST_FIELDS}) != event.get("candidate_digest"):
+            problems.append(f"{where}: candidate_digest does not recompute")
+        for column, path in _EVENT_COLUMNS:
+            if row[column] != _lookup(event, path):
+                problems.append(f"{where}: column {column} differs from event_json")
+        for column, value in (("evidence_json", event.get("evidence")), ("scope_json", event.get("scope"))):
+            if row[column] != canonical(value).decode("utf-8"):
+                problems.append(f"{where}: column {column} differs from event_json")
+        if row["rule"] != RULE or row["policy_version"] != RULE or candidate.get("rule_version") != RULE:
+            problems.append(f"{where}: rule is not {RULE}")
+        if candidate.get("subject_kind") != SYSTEM:
+            problems.append(f"{where}: subject_kind is not {SYSTEM}")
+        if not isinstance(row["witness_key"], str) or not re.fullmatch(WITNESS_KEY_PATTERN, row["witness_key"]):
+            problems.append(f"{where}: witness_key misfits the RefSpec ct-witness-appearance-key grammar")
+        if not isinstance(row["external_native_id"], str) or lobbyist_id(row["external_native_id"]) is None:
+            problems.append(f"{where}: external ID is not lda_lobbyist:<LOCAL_GRAMMARS lda_lobbyist>")
+        if row["decision"] not in ("accepted", "rejected", "revoked"):
+            problems.append(f"{where}: unknown decision {row['decision']!r}")
+    return problems
+
+
+def quarantine_problems(rows: Sequence[Mapping[str, Any]], accepted: Iterable[tuple[str, str]]) -> list[str]:
+    """Every way the quarantined partition fails its rule, grammars and content digests, or overlaps the accepted."""
+    problems: list[str] = []
+    accepted_pairs = set(accepted)
+    seen: set[str] = set()
+    for row in rows:
+        where = f"quarantined {row.get('candidate_id')}"
+        if row.get("rule_version") != RULE or row.get("subject_kind") != SYSTEM:
+            problems.append(f"{where}: not a {RULE} {SYSTEM} candidate")
+        if row.get("auto_publish_disposition") != "manual_review_quarantine" or not row.get("quarantine_reasons"):
+            problems.append(f"{where}: not a manual_review_quarantine row with reasons")
+        if digest({name: row.get(name) for name in DIGEST_FIELDS}) != row.get("content_digest"):
+            problems.append(f"{where}: content_digest does not recompute")
+        key, external = row.get("witness_key"), row.get("external_native_id")
+        if not isinstance(key, str) or not re.fullmatch(WITNESS_KEY_PATTERN, key):
+            problems.append(f"{where}: witness_key misfits the RefSpec grammar")
+        if not isinstance(external, str) or lobbyist_id(external) is None:
+            problems.append(f"{where}: external ID is not lda_lobbyist:<id>")
+        if row.get("candidate_id") != f"lda_witness:{key}:{external}":
+            problems.append(f"{where}: candidate_id is not lda_witness:<witness_key>:<external id>")
+        if (key, external) in accepted_pairs:
+            problems.append(f"{where}: also an accepted decision")
+        if row.get("candidate_id") in seen:
+            problems.append(f"{where}: repeated")
+        seen.add(row.get("candidate_id"))
+    return problems
+
+
+def publication_problems(index: Mapping[str, Any], file_sha256: str, byte_size: int) -> list[str]:
+    """The publication index names this exact file under the pinned family generation."""
+    entry = index.get("families", {}).get(FAMILY, {})
+    table = entry.get("tables", {}).get(TABLE, {})
+    problems = []
+    if entry.get("artifactDigest") != SOURCE_ARTIFACT_DIGEST:
+        problems.append(f"publication index names {entry.get('artifactDigest')} for {FAMILY}, not the pin")
+    if table.get("sha256") != f"sha256:{file_sha256}" or table.get("byteSize") != byte_size:
+        problems.append("publication index digest or size differs from the pinned decisions file")
+    return problems
+
+
+@dataclass(slots=True)
+class CtRelease:
+    """The pinned CT release's appearances and key map, as the classification reads them."""
+
+    live: dict[str, Mapping[str, Any]]  # current witness_key -> its appearance row (superseded_by null)
+    superseded: dict[str, str | None]  # witness_key -> superseded_by, for rows CT still lists but superseded
+    key_map: dict[str, Mapping[str, Any]]  # old_key -> its witness_key_map row
+    person_keys: frozenset[str]
+    chambers: dict[int, str]  # meeting event_id -> chamber
+
+
+def ct_release(pins: Pins) -> CtRelease:
+    manifest = json.loads(pins.bytes("wit-ct-manifest"))
+    if manifest.get("release_id") != CT_RELEASE:
+        raise ValueError(f"wit-ct-manifest is release {manifest.get('release_id')}, not the pinned {CT_RELEASE}")
+    entries = {row["name"]: row for row in manifest["files"]}
+    for pin, name in (("wit-ct-witnesses", "witnesses.parquet"), ("wit-ct-witness-key-map", "witness_key_map.parquet"),
+                      ("wit-ct-meetings", "meetings.parquet")):
+        if (entries[name]["sha256"], entries[name]["size"]) != (pins[pin].sha256, pins[pin].byte_size):
+            raise ValueError(f"{pin} is not the {name} the CT release manifest names")
+    witnesses = pq.read_table(io.BytesIO(pins.bytes("wit-ct-witnesses")),
+                              columns=["witness_key", "person_key", "superseded_by", "occasion", "source", "event_id"])
+    live: dict[str, Mapping[str, Any]] = {}
+    superseded: dict[str, str | None] = {}
+    for row in witnesses.to_pylist():
+        if row["superseded_by"] is None:
+            live[row["witness_key"]] = row
+        else:
+            superseded[row["witness_key"]] = row["superseded_by"]
+    key_map = {row["old_key"]: row for row in pq.read_table(io.BytesIO(pins.bytes("wit-ct-witness-key-map"))).to_pylist()}
+    meetings = pq.read_table(io.BytesIO(pins.bytes("wit-ct-meetings")), columns=["event_id", "chamber"]).to_pylist()
+    chambers: dict[int, str] = {}
+    for row in meetings:
+        if chambers.setdefault(row["event_id"], row["chamber"]) != row["chamber"]:
+            raise ValueError(f"CT meeting event_id {row['event_id']} names two chambers")
+    person_keys = frozenset(p for p in witnesses.column("person_key").to_pylist() if p)
+    return CtRelease(live, superseded, key_map, person_keys, chambers)
+
+
+def classify(key: str, ct: CtRelease) -> tuple[str, str | None]:
+    """A witness_key's status in the pinned release and its current key (one hop; None unless live or redirected).
+
+    CT publishes two one-hop redirects: a row it still lists but superseded within the release (`superseded_by`, the
+    same occasion read from another source; 38,311 rows of 679a3112) and a key of an earlier release
+    (`witness_key_map`, unambiguous). Either lands `redirected` when its target is live; nothing walks a second hop."""
+    if key in ct.live:
+        return "live", key
+    if key in ct.superseded:
+        target = ct.superseded[key]
+        return ("redirected", target) if target in ct.live else ("unresolved", None)
+    mapped = ct.key_map.get(key)
+    if mapped is None:
+        return "absent", None
+    if mapped["status"] == "unambiguous" and mapped["witness_key"] in ct.live:
+        return "redirected", mapped["witness_key"]
+    if mapped["status"] == "ambiguous":
+        return "ambiguous", None
+    return "unresolved", None
+
+
+@dataclass(slots=True)
+class WitnessLanding:
+    events: list[dict[str, Any]] = field(default_factory=list)
+    appearances: list[dict[str, Any]] = field(default_factory=list)
+    meetings: list[dict[str, Any]] = field(default_factory=list)
+    queue: list[dict[str, Any]] = field(default_factory=list)
+    decided: dict[str, str] = field(default_factory=dict)
+    reconcile: dict[str, Any] = field(default_factory=dict)
+
+
+def _queue_id(category: str, left: tuple[str, str], right: tuple[str, str], locator: str) -> str:
+    """landing._Lander.queue's id recipe: category, kind, both sides, method, locator."""
+    return f"rq-{_sha16(category, 'person', *left, *right, METHOD, locator)}"
+
+
+def _queue_row(category: str, reason: str, key: str, external: str, locator: str, detail: str, source_sha256: str,
+               ) -> dict[str, Any]:
+    left, right = sorted(((SYSTEM, key), (LOBBYIST, lobbyist_id(external) or external)))
+    return {
+        "queue_id": _queue_id(category, left, right, locator), "category": category, "reason": reason,
+        "entity_kind": "person", "left_source_system": left[0], "left_source_identifier": left[1],
+        "right_source_system": right[0], "right_source_identifier": right[1], "proposed": "positive",
+        "evidence_grade": None, "method_version": METHOD, "locator": locator, "detail": detail,
+        "source_sha256": source_sha256,
+    }
+
+
+def landed_witnesses(pins: Pins | None = None) -> WitnessLanding:
+    """The S1 rows from the pinned bytes; refuses any replay, publication, grammar or count mismatch."""
+    pins = load_pins() if pins is None else pins
+    decisions = pins["wit-decisions"]
+    rows = pq.read_table(io.BytesIO(pins.bytes("wit-decisions"))).to_pylist()
+    if not rows or tuple(rows[0]) != PUBLISHED_COLUMNS:
+        raise ValueError("wit-decisions does not carry the 28 published columns in order")
+    problems = replay_problems(rows)
+    problems += publication_problems(json.loads(pins.bytes("wit-publication-index")), decisions.sha256,
+                                     decisions.byte_size)
+    quarantined = json.loads(pins.bytes("wit-quarantine"))
+    problems += quarantine_problems(quarantined, ((r["witness_key"], r["external_native_id"]) for r in rows))
+    ct = ct_release(pins)
+    keys = {r["witness_key"] for r in rows} | {r["witness_key"] for r in quarantined}
+    if clash := sorted(keys & ct.person_keys):
+        problems.append(f"{len(clash)} witness_keys equal a CT person_key in the pinned release, e.g. {clash[:3]}")
+    counts = {"events": len(rows), "witness_keys": len({r["witness_key"] for r in rows}),
+              "lobbyists": len({r["external_native_id"] for r in rows}), "quarantined": len(quarantined)}
+    if counts != EXPECTED:
+        problems.append(f"counts {counts} differ from the plan's measured {EXPECTED}")
+    if problems:
+        raise ValueError(f"Witness S1 import refused ({len(problems)} problems): " + "; ".join(problems[:10]))
+
+    status = {key: classify(key, ct) for key in keys}
+    out = WitnessLanding()
+    reason_accepted = (f"the owner ratified {RULE} (AUDIT-20, 20/20 same, 2026-12-05): this accepted decision lands as "
+                       f"a positive judgement by {RATIFIED_ACTOR} once both sides sit on one entity; witness entity "
+                       "minting is deferred (owner), and no entity holds a witness_key or an LDA lobbyist ID yet")
+    for row in sorted(rows, key=lambda r: r["event_ordinal"]):
+        state, current = status[row["witness_key"]]
+        out.events.append({**row, "source_artifact_digest": SOURCE_ARTIFACT_DIGEST, "ct_release_pinned": CT_RELEASE,
+                           "witness_key_status": state, "witness_key_current": current, "audience": INTERNAL,
+                           "source_sha256": decisions.sha256})
+        if row["decision"] != "accepted":
+            continue
+        locator = f"spicy-regs:person_identity_decisions#{row['event_id']}"
+        detail = json.dumps({"reviewer": row["reviewer"], "candidate_digest": row["candidate_digest"],
+                             "validity_basis": row["validity_basis"], "witness_key_status": state,
+                             **({"hold": NOT_IN_RELEASE} if current is None else {})}, sort_keys=True)
+        queued = _queue_row(IMPORT_CATEGORY, reason_accepted if current else f"{NOT_IN_RELEASE}; {reason_accepted}",
+                            row["witness_key"], row["external_native_id"], locator, detail, decisions.sha256)
+        out.queue.append(queued)
+        out.decided[queued["queue_id"]] = "owner-witness-ratified-awaits-entities"
+    quarantine_sha = pins["wit-quarantine"].sha256
+    for cand in sorted(quarantined, key=lambda c: c["candidate_id"]):
+        state, _ = status[cand["witness_key"]]
+        reasons = ", ".join(cand["quarantine_reasons"])
+        detail = json.dumps({"quarantine_reasons": cand["quarantine_reasons"], "content_digest": cand["content_digest"],
+                             "hearing_date": cand.get("hearing_date"), "temporal_gap_years": cand.get("temporal_gap_years"),
+                             "lda_filing_years": cand.get("lda_filing_years"), "witness_key_status": state},
+                            sort_keys=True)
+        queued = _queue_row(QUARANTINE_CATEGORY, f"the rule quarantined this pair for manual review ({reasons}); never "
+                            "decided, so held for an individual read (owner 2026-12-05)", cand["witness_key"],
+                            cand["external_native_id"], f"spicy-regs:ss-39zl-quarantined-v2#{cand['candidate_id']}",
+                            detail, quarantine_sha)
+        out.queue.append(queued)
+        out.decided[queued["queue_id"]] = "owner-witness-quarantine-held"
+    if len(out.decided) != len(out.queue):
+        raise ValueError("Two witness queue rows share an id")
+
+    # The join surface: the pinned CT rows of every current key, and the chamber of each meeting they name.
+    current = sorted({c for _, c in status.values() if c is not None})
+    for key in current:
+        row = ct.live[key]
+        out.appearances.append({"witness_key": key, "person_key": row["person_key"], "occasion": row["occasion"],
+                                "source": row["source"], "event_id": row["event_id"], "audience": INTERNAL,
+                                "source_sha256": pins["wit-ct-witnesses"].sha256})
+    for event_id in sorted({a["event_id"] for a in out.appearances if a["event_id"] is not None}):
+        if event_id in ct.chambers:
+            out.meetings.append({"event_id": event_id, "chamber": ct.chambers[event_id],
+                                 "source_sha256": pins["wit-ct-meetings"].sha256})
+
+    accepted_keys = {r["witness_key"] for r in rows}
+    by_status = Counter(status[k][0] for k in accepted_keys)
+    out.reconcile = {
+        "source": {"artifactDigest": SOURCE_ARTIFACT_DIGEST, "fileSha256": decisions.sha256, "bytes": decisions.byte_size},
+        "ctRelease": CT_RELEASE,
+        "rows": counts["events"], "decisions": dict(Counter(r["decision"] for r in rows)),
+        "witness_keys": counts["witness_keys"], "lobbyist_ids": counts["lobbyists"],
+        "witness_key_status": {s: by_status.get(s, 0) for s in STATUSES},
+        "ct_person_keys_reached": len({ct.live[status[k][1]]["person_key"] for k in accepted_keys
+                                       if status[k][1] is not None and ct.live[status[k][1]]["person_key"]}),
+        "quarantined": {"pairs": counts["quarantined"],
+                        "witness_keys": len({c["witness_key"] for c in quarantined}),
+                        "witness_key_status": dict(Counter(status[c["witness_key"]][0] for c in quarantined)),
+                        "reasons": dict(Counter(", ".join(c["quarantine_reasons"]) for c in quarantined))},
+        "replay_mismatches": {"event_id": 0, "candidate_digest": 0, "chain": 0, "column_vs_event": 0},
+        "join_surface": {"appearances": len(out.appearances), "meetings": len(out.meetings),
+                         "meetings_by_chamber": dict(Counter(m["chamber"] for m in out.meetings))},
+        "queue": dict(Counter(q["category"] for q in out.queue)),
+    }
+    if sum(out.reconcile["witness_key_status"].values()) != EXPECTED["witness_keys"]:
+        raise ValueError("The witness_key status partition does not sum to the distinct keys")
+    return out
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+    rec = sub.add_parser("reconcile", help="replay the pinned import and write reconcile.json (T2)")
+    rec.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args(argv)
+    landing = landed_witnesses()
+    args.out.write_text(json.dumps(landing.reconcile, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(json.dumps(landing.reconcile, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

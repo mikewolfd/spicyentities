@@ -102,8 +102,12 @@ CATALOG_VERSION = "0.1.0"
 # owner's E3 review-queue class rulings (queue-pass/SHEETS.md: queue rows carry disposition and ruling, LAPSED LEIs,
 # name-match resolutions, LDA re-engagement episodes, 'other' insider roles, shared OPEIDs as attributes, the
 # person-to-organization re-kind, LCNAF era headings, dual regulations.gov codes) and ss-scgs (the Heffernan owner
-# verdict and its Voteview data-error note; the people-precision release gate).
-SEED_VERSION = "seed-v23"
+# verdict and its Voteview data-error note; the people-precision release gate); seed-v24 is witness S1
+# (plans/witness-s1.md, ss-39zl): spicy-regs' identity_review import as source + queue rows (3,370 decisions replayed
+# verbatim, source/identity-review-events; the pinned CT release's appearances and meetings they name; the
+# ct_witness_appearance system; the owner-ratified pairs and the 553 quarantined pairs held in the queue until
+# witness entities exist; answers/witness-appearance-decisions and its four guards).
+SEED_VERSION = "seed-v24"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/entity-labels": ("gb-committee-labels", "gb-court-fjc-labels"),
@@ -113,7 +117,14 @@ DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/organizations": ("est-a-reverify",),
     "linked/entity-lifecycle-events": ("est-a-reverify",),
     # E3 section 7's landing gate decides which UnitID reuse rows close.
-    "linked/review-queue": ("land3-unitid-locations", "rl-committee-cycles", "est-estimate-md"),
+    "linked/review-queue": ("land3-unitid-locations", "rl-committee-cycles", "est-estimate-md", "wit-ct-witnesses",
+                            "wit-ct-witness-key-map", "wit-ct-manifest"),
+    # Witness S1: the CT release decides each decision's witness_key status; the index and receipts tie the decisions
+    # file to its spicy-regs generation.
+    "source/identity-review-events": ("wit-ct-witnesses", "wit-ct-witness-key-map", "wit-ct-manifest",
+                                      "wit-publication-index", "wit-receipts"),
+    "source/ct-witness-appearances": ("wit-ct-manifest",),
+    "source/ct-meetings": ("wit-ct-manifest",),
     "linked/entity-relationships": ("rl4-filing-edges", "rl4-receipts", "rl-receipts", "rl-publication-index",
                                     "rl5-receipts", "rl5-held", "rl5-endpoints", "rl5-summary"),
 }
@@ -146,6 +157,7 @@ DEFAULT_DOCSPEC_LIMITS: dict[str, int] = {
 CATALOG_USED_DEFINITIONS: tuple[str, ...] = (
     "bioguide-id",
     "courtlistener-court-id",
+    "ct-witness-appearance-key",
     "ein",
     "fec-candidate-id",
     "fec-committee-id",
@@ -941,6 +953,10 @@ def _materialize_seed(
                           f"Owner adjudication memo {name} ({pinned.bundle}/{pinned.path.name}), adjudicated and retained at the observed "
                           "time; not fetched (no publisher endpoint). bundles/phase2.pin.json pins its bytes."
                           if OWNER_FILES.get(name) == "owner_adjudication_file" else
+                          f"Unpublished upstream output {name} ({pinned.bundle}/{pinned.path.name}), produced by the upstream run "
+                          "at the observed time and retained as copied; not fetched (the publisher never released it). "
+                          "bundles/phase2.pin.json pins its bytes and the bundle's receipts file records the copy."
+                          if OWNER_FILES.get(name) == "retained_upstream_output" else
                           f"Precision-estimate artifact {name} ({pinned.bundle}/{pinned.path.name}), produced and retained at the "
                           "observed time; not fetched. bundles/phase2.pin.json pins its bytes; the precision gate reads it."
                           if name in OWNER_FILES else

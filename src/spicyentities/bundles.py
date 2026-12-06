@@ -44,6 +44,8 @@ _GB_WIKIDATA_URL = "https://qlever.dev/api/wikidata"
 _USASPENDING_URL = "https://api.usaspending.gov/api/v2/recipient/"
 _SEC_INSIDER_URL = "https://www.sec.gov/data-research/sec-markets-data/insider-transactions-data-sets"
 _GB_CONGRESS_URL = "https://data.spicygov.ai/generations/committee-rosters/"
+_CT_RELEASE_URL = ("https://congressional-data.spicygov.ai/viewer-publications/releases/"
+                   "679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/")
 _GB_COURTS_URL = "https://raw.githubusercontent.com/freelawproject/courts-db/152dd09f55a920c8a176d2c092765521698a228a/"  # the relationship bundle of the latest landed package (each package keeps its own folder)
 BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
     "p1-receipts": ("P1", "P1/RECEIPTS.json", _P1_URL, "2026-12-04T19:29:43Z"),
@@ -136,14 +138,33 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
     "rl4-issuer-ciks": ("ACQ-RL4", "ACQ-RL4/out/rl4_issuer_ciks.parquet", _SEC_INSIDER_URL, "2026-12-05T04:21:55Z"),
     "rl4-filing-edges": ("ACQ-RL4", "ACQ-RL4/out/rl4_filing_role_edges.parquet", _SEC_INSIDER_URL,
                          "2026-12-05T04:21:55Z"),
+    # Witness bridge S1 (plans/witness-s1.md, ss-39zl): spicy-regs' person-identity-decisions generation f6ca49bb, the
+    # publication index naming it, the CT release 679a3112 files the witness_key classification reads (the newest
+    # release data.spicygov.ai/pins/archive-releases.json lists), and the rule's unpublished quarantined partition.
+    "wit-receipts": ("WIT-S1", "WIT-S1/RECEIPTS.json", _P4_STACK_URL, "2026-12-06T07:07:58Z"),
+    "wit-decisions": ("WIT-S1", "WIT-S1/raw/person_identity_decisions.parquet", _P4_STACK_URL, "2026-12-06T07:07:58Z"),
+    "wit-publication-index": ("WIT-S1", "WIT-S1/raw/publication.v2.json", _RL_INDEX_URL, "2026-12-06T07:07:58Z"),
+    "wit-ct-manifest": ("WIT-S1", "WIT-S1/raw/ct-release-679a3112/manifest.json", _CT_RELEASE_URL, "2026-12-06T07:09:14Z"),
+    "wit-ct-witnesses": ("WIT-S1", "WIT-S1/raw/ct-release-679a3112/witnesses.parquet", _CT_RELEASE_URL,
+                         "2026-12-06T07:09:14Z"),
+    "wit-ct-witness-key-map": ("WIT-S1", "WIT-S1/raw/ct-release-679a3112/witness_key_map.parquet", _CT_RELEASE_URL,
+                               "2026-12-06T07:09:15Z"),
+    "wit-ct-meetings": ("WIT-S1", "WIT-S1/raw/ct-release-679a3112/meetings.parquet", _CT_RELEASE_URL,
+                        "2026-12-06T07:09:16Z"),
+    # Not a fetch: the ss-39zl run's own quarantined output (spicy-regs never published it); RECEIPTS.json records
+    # where it was copied from. Its time is the file's, as produced.
+    "wit-quarantine": ("WIT-S1", "WIT-S1/raw/spicy-regs-quarantine/ss-39zl-quarantined-v2.json", None,
+                       "2026-11-27T20:09:00Z"),
 }
 
 
-# Pinned files that are owner adjudications rather than acquisitions, by name -> provenance the release records.
+# Pinned files that are not fetches (owner adjudications, produced artifacts, an upstream run's unpublished output),
+# by name -> provenance the release records. None has a publisher URL or a fetched_at.
 OWNER_FILES: Mapping[str, str] = {
     "est-a-reverify": "owner_adjudication_file", "est-estimate-md": "owner_adjudication_file",
     **dict.fromkeys(("est-v3", "est-labels-a", "est-labels-b", "est-b2-labels-a", "est-b2-labels-b"),
                     "estimation_artifact"),
+    "wit-quarantine": "retained_upstream_output",
 }
 
 

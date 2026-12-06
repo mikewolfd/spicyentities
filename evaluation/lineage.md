@@ -17,6 +17,14 @@ identifier's issuing authority, read blind (`report.py`).
 | ipeds_unitid ↔ wikidata_org | Wikidata P1771 | **Freebase** | WDQS 2026-12-05: 3,864 statements; 3,371 "stated in Freebase Data Dumps", 32 NCES, 2 College Navigator; 445 unreferenced. | Derived from a dead 2015 dump: expect stale UnitIDs (P5 found 492 pointing at inactive UnitIDs). Label against IPEDS HD. |
 | ror ↔ ipeds_unitid | P5 co-claim / transitive | Wikidata only | P5 BUNDLE line 53: "ROR↔IPEDS has no direct upstream source"; every link rests on Wikidata. | No independent corroboration exists for this pair. |
 
+## Witness ↔ LDA lobbyist (witness S1, 2026-12-06)
+
+spicy-regs' `person-identity-review/1` decisions (3,370 accepted, `source/identity-review-events`) are one rule's
+output audited by one model family: every row's reviewer is `blind-neon-review-v2` (48/48 on a 50-pair sample),
+and the owner's 20-pair audit (AUDIT-20, 20/20 same) ratified the rule. Neither audit is independent of the
+matcher's inputs (CT witness rows and LDA filings). Import them as challenge items, never as estimation labels; a
+label for a witness pair comes from reading the hearing record and the LDA filing, blind to the rule.
+
 ## Independent pairs (no lineage link found)
 
 - Voteview (ICPSR issuer) vs Bioguide-side records: independent issuers.

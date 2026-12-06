@@ -156,6 +156,21 @@
       "name": "relationship-mentions",
       "contractId": "urn:spicyentities:source",
       "version": "0.1.0"
+    },
+    {
+      "name": "identity-review-events",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "ct-witness-appearances",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
+      "name": "ct-meetings",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
     }
   ]
 }

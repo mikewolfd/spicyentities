@@ -91,6 +91,11 @@ RULINGS: Mapping[str, Ruling] = {
     "e3-s14-lcnaf-held": Ruling(14, "held", "agency LCNAF outside the mechanical basis: individual G2 decision"),
     # Owner notes outside the sheet (section 0): an upstream data error the owner recorded (ss-scgs, Heffernan).
     "owner-upstream-data-error": Ruling(0, "closed", "owner-recorded upstream data error: a standing note, never imported"),
+    # Witness bridge S1 (owner, 2026-12-05, OWNER-BATCH "Witness rule ratification"): the owner ratified
+    # person-identity-review/1 (AUDIT-20, 20/20 same) and deferred witness entity minting. A positive lands only when
+    # both its sides sit on one entity, so the ratified pairs wait, held, until entities exist (witnesses.py).
+    "owner-witness-ratified-awaits-entities": Ruling(0, "held", "ratified spicy-regs decision (person-identity-review/1, owner 2026-12-05): lands as a positive by owner:rule-ratification@2026-12-05 once both sides sit on one entity; witness minting deferred"),
+    "owner-witness-quarantine-held": Ruling(0, "held", "pair the rule quarantined (gap over 5 years, undated, initial-only first name): never decided, held for an individual read (owner 2026-12-05)"),
     # 15 unnormalizable mentions
     "e3-s15-no-information": Ruling(15, "closed", "placeholder name with no information: no mention, no edge"),
 }

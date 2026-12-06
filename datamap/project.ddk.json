@@ -28,6 +28,10 @@
       "kind": "definition",
       "path": "definitions/courtlistener-court-id.json"
     },
+    "ct-witness-appearance-key": {
+      "kind": "definition",
+      "path": "definitions/ct-witness-appearance-key.json"
+    },
     "ein": {
       "kind": "definition",
       "path": "definitions/ein.json"

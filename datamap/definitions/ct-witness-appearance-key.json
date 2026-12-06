@@ -1,0 +1,47 @@
+{
+  "description": "congressional-tech witness appearance key (witnesses.witness_key): one witness's appearance at one occasion, 16 lowercase hex digits, e.g. df92b930964b5e43. New appearances mint the first 8 bytes of SHA-256 over [\"witness-appearance-v3\", occasion, source, package, name, organization, position, occurrence ordinal]; published keys carry forward across re-fetches.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^[0-9a-f]{16}$"
+  },
+  "examples": [
+    "df92b930964b5e43",
+    "6497c07a98e1b64e",
+    "72966d44c79c7978"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:legislative:concept:witness-key"
+    },
+    {
+      "vendor": "ddk",
+      "property": "exactMatch",
+      "value": [
+        "urn:congressional-tech:concept:witness-key"
+      ]
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "multiple"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "Names an appearance, never a CT person_key: person keys share the 16-hex shape, so the column, not the value, says which one it is. A person holds many appearances; each value has one owner. A superseded key resolves one hop through CT witness_key_map (redirect, candidate_keys or unresolved); end-date it, never delete it. An appearance's meeting is CT's (chamber, event_id): congress.gov eventId equals docs.house.gov EventID for the House only, and co-hosting committees come from docs.house.gov, not the API."
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://github.com/civictechdc/congressional-tech/blob/main/docs/release-relationships.md"
+    }
+  ]
+}

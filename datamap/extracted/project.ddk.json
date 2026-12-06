@@ -140,6 +140,27 @@
       },
       {
         "product": "extracted-product",
+        "direction": "input",
+        "port": "identity-review-events",
+        "version": "0.1.0",
+        "dataset": "/source/identity-review-events"
+      },
+      {
+        "product": "extracted-product",
+        "direction": "input",
+        "port": "ct-witness-appearances",
+        "version": "0.1.0",
+        "dataset": "/source/ct-witness-appearances"
+      },
+      {
+        "product": "extracted-product",
+        "direction": "input",
+        "port": "ct-meetings",
+        "version": "0.1.0",
+        "dataset": "/source/ct-meetings"
+      },
+      {
+        "product": "extracted-product",
         "direction": "output",
         "port": "normalized-entity-names",
         "version": "0.1.0",
@@ -197,7 +218,10 @@
           "bundle_identifier_claims": "/source/bundle-identifier-claims",
           "irs527_ein_attributes": "/source/irs527-ein-attributes",
           "agency_fiscal_codes": "/source/agency-fiscal-codes",
-          "relationship_mentions": "/source/relationship-mentions"
+          "relationship_mentions": "/source/relationship-mentions",
+          "identity_review_events": "/source/identity-review-events",
+          "ct_witness_appearances": "/source/ct-witness-appearances",
+          "ct_meetings": "/source/ct-meetings"
         },
         "relationships": [],
         "parameters": {

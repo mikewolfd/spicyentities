@@ -1025,7 +1025,7 @@
           "name": "source_system",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Canonical identifier system, one of bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies, federal_register_agency, bioguide_previous, ballotpedia, bonica_rid, cspan, google_entity_id, govtrack, house_history, icpsr, lis, maplight, opensecrets, pictorial, thomas, votesmart, wikidata, wikipedia, fdic_cert, ipeds_system, ipeds_unitid, ipeds_unitid_previous, lei, opeid, ror, sec_series, wikidata_org, lda_lobbyist, federal_hierarchy_org, fpds_agency, ecfr_agency, opm_subelement, lcnaf, house_committee, thomas_committee, courtlistener_court, pacer_pcl_court, fjc_court_label, sec_person.",
+          "description": "Canonical identifier system, one of bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies, federal_register_agency, bioguide_previous, ballotpedia, bonica_rid, cspan, google_entity_id, govtrack, house_history, icpsr, lis, maplight, opensecrets, pictorial, thomas, votesmart, wikidata, wikipedia, fdic_cert, ipeds_system, ipeds_unitid, ipeds_unitid_previous, lei, opeid, ror, sec_series, wikidata_org, lda_lobbyist, federal_hierarchy_org, fpds_agency, ecfr_agency, opm_subelement, lcnaf, house_committee, thomas_committee, courtlistener_court, pacer_pcl_court, fjc_court_label, sec_person, ct_witness_appearance.",
           "required": true
         },
         {
@@ -1341,6 +1341,370 @@
           "logicalType": "string",
           "physicalType": "VARCHAR",
           "description": "Evidence locator of one edge naming it.",
+          "required": true
+        },
+        {
+          "name": "source_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SHA-256 digest of the input bytes in original/originals.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      ]
+    },
+    {
+      "id": "identity_review_events",
+      "name": "identity_review_events",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One spicy-regs person-identity-review/1 decision event (hash-chained log), verbatim.",
+      "description": "spicy-regs' identity_review decisions pairing a CT hearing appearance (witness_key) with an LDA lobbyist ID, imported as source rows with their rule versions and provenance intact (owner 2026-12-04; plans/witness-s1.md). The landing replays the chain and digests and refuses any mismatch. The owner ratified the rule (2026-12-05); its accepted pairs wait in linked/review-queue (identity-review-import) until witness entities exist. Internal only.",
+      "properties": [
+        {
+          "name": "event_ordinal",
+          "logicalType": "integer",
+          "physicalType": "BIGINT",
+          "description": "Position of the event in spicy-regs' hash-chained log (0 first).",
+          "required": true
+        },
+        {
+          "name": "event_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "spicy-regs event id: sha256: over the canonical event JSON without it.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1,
+          "logicalTypeOptions": {
+            "pattern": "^sha256:[0-9a-f]{64}$"
+          }
+        },
+        {
+          "name": "previous_event_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "event_id of the prior event; null for the first (the hash chain)."
+        },
+        {
+          "name": "policy_version",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "spicy-regs policy version, as published (person-identity-review/1).",
+          "required": true
+        },
+        {
+          "name": "rule",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "spicy-regs matching rule, as published (person-identity-review/1; method_version columns elsewhere carry spicy-regs-person-identity-review@1).",
+          "required": true
+        },
+        {
+          "name": "decision",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "accepted, rejected or revoked, as published.",
+          "required": true
+        },
+        {
+          "name": "candidate_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "spicy-regs candidate id, lda_witness:<witness_key>:<external id>.",
+          "required": true
+        },
+        {
+          "name": "candidate_digest",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "sha256: over the candidate's seven content fields (spicy-regs PERSON_DIGEST_FIELDS).",
+          "required": true
+        },
+        {
+          "name": "witness_key",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "CT witness_key the decision names, as published (an appearance, never a person).",
+          "required": true,
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/ct-witness-appearance-key.json"
+            }
+          ]
+        },
+        {
+          "name": "external_native_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "LDA lobbyist the decision names, lda_lobbyist:<id>.",
+          "required": true
+        },
+        {
+          "name": "relation",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Relation asserted (same_person).",
+          "required": true
+        },
+        {
+          "name": "role",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "spicy-regs pair role (witness_appearance_lobbyist).",
+          "required": true
+        },
+        {
+          "name": "stated_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Witness name as the hearing record prints it.",
+          "required": true
+        },
+        {
+          "name": "stated_org",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Witness organization as the hearing record prints it.",
+          "required": true
+        },
+        {
+          "name": "body_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "sha256: of the CT record body the witness row comes from.",
+          "required": true
+        },
+        {
+          "name": "page_or_offset",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Locator of the witness inside that record.",
+          "required": true
+        },
+        {
+          "name": "quoted_span",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "The span spicy-regs quotes as evidence.",
+          "required": true
+        },
+        {
+          "name": "release_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "CT release the rule ran on."
+        },
+        {
+          "name": "source_generation_digest",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "spicy-regs lobbying generation the rule ran on."
+        },
+        {
+          "name": "reviewer",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Reviewer spicy-regs records (a model audit: blind-neon-review-v2).",
+          "required": true
+        },
+        {
+          "name": "decided_at",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Decision time as published (ISO 8601 text).",
+          "required": true
+        },
+        {
+          "name": "reason",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Reason text as published.",
+          "required": true
+        },
+        {
+          "name": "valid_from",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Validity start as published; null in every row (an upstream defect carried verbatim, never synthesized)."
+        },
+        {
+          "name": "valid_to",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Validity end as published; null in every row."
+        },
+        {
+          "name": "validity_basis",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Validity basis text as published ('LDA None-None filing period ...').",
+          "required": true
+        },
+        {
+          "name": "evidence_json",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "The event's evidence list, canonical JSON.",
+          "required": true
+        },
+        {
+          "name": "scope_json",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "The event's scope, canonical JSON.",
+          "required": true
+        },
+        {
+          "name": "event_json",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "The whole event, canonical JSON: the hash chain's input.",
+          "required": true
+        },
+        {
+          "name": "source_artifact_digest",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "spicy-regs publication artifact digest of the family generation (publication.v2).",
+          "required": true
+        },
+        {
+          "name": "ct_release_pinned",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "CT release the witness_key status is read against.",
+          "required": true
+        },
+        {
+          "name": "witness_key_status",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "witness_key in the pinned CT release: live, redirected (one hop: superseded_by or witness_key_map), ambiguous, unresolved or absent.",
+          "required": true
+        },
+        {
+          "name": "witness_key_current",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Current witness_key (the key itself when live, its one-hop target when redirected); null otherwise. The witness join surface.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/ct-witness-appearance-key.json"
+            }
+          ]
+        },
+        {
+          "name": "audience",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Publication tier: always internal_evidence_only (witnesses are private individuals; guard:witness-internal-only).",
+          "required": true
+        },
+        {
+          "name": "source_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SHA-256 digest of the input bytes in original/originals.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ct_witness_appearances",
+      "name": "ct_witness_appearances",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One current CT hearing appearance an imported decision or quarantined pair names, in the pinned CT release.",
+      "description": "The pinned CT release's witnesses rows for the appearances the witness import names, projected to keys and occasion only (no names, positions or biography text). person_key is CT's person grouping, a display column: never a join key for a cross-source decision.",
+      "properties": [
+        {
+          "name": "witness_key",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "CT witness_key (live in the pinned release).",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1,
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/ct-witness-appearance-key.json"
+            }
+          ]
+        },
+        {
+          "name": "person_key",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "CT person_key of the appearance (display only)."
+        },
+        {
+          "name": "occasion",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "CT occasion (meeting:<event_id>, package:<id>, page:<url key>)."
+        },
+        {
+          "name": "source",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "CT source the row comes from (mods, congress_gov, house_xml, senate_page)."
+        },
+        {
+          "name": "event_id",
+          "logicalType": "integer",
+          "physicalType": "BIGINT",
+          "description": "CT meeting event_id when the occasion is a meeting."
+        },
+        {
+          "name": "audience",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Publication tier: always internal_evidence_only (witnesses are private individuals; guard:witness-internal-only).",
+          "required": true
+        },
+        {
+          "name": "source_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SHA-256 digest of the input bytes in original/originals.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ct_meetings",
+      "name": "ct_meetings",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One CT meeting an imported appearance names, in the pinned CT release.",
+      "description": "Chamber of each CT meeting the witness import reaches. A meeting is (chamber, event_id); congress.gov eventId equals docs.house.gov EventID for the House only (REF-085, WIT-PRE), and joint-hearing co-hosts come from docs.house.gov.",
+      "properties": [
+        {
+          "name": "event_id",
+          "logicalType": "integer",
+          "physicalType": "BIGINT",
+          "description": "CT meeting event_id.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1
+        },
+        {
+          "name": "chamber",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "house or senate.",
           "required": true
         },
         {

@@ -40,6 +40,7 @@ from spicyentities.guards import (
     relationship_guards,
     relationship_id,
     relationship_key,
+    witness_guards,
 )
 from spicyentities.agencies import agency_records, load_agency_view
 from spicyentities.bundles import Pins, load_pins
@@ -57,6 +58,8 @@ from spicyentities.relationships import (
     mention_proposals,
     rule_name_matches,
 )
+from spicyentities.witnesses import EXPECTED as WITNESS_EXPECTED
+from spicyentities.witnesses import landed_witnesses
 
 
 class BulkRows(list):
@@ -186,6 +189,125 @@ def _rel(
         "nulls": nulls,
         "meaning": meaning,
     }
+
+
+_WITNESS_KEY = "ct-witness-appearance-key"
+_INTERNAL_COL = ("audience", "string", "Publication tier: always internal_evidence_only (witnesses are private individuals; guard:witness-internal-only).")
+
+
+def _witness_tables(sha_col: dict[str, Any]) -> list[dict[str, Any]]:
+    """Witness bridge S1 (plans/witness-s1.md T4; witnesses.py): the imported decisions and the pinned CT rows they
+    join. spicy-regs' 28 published columns stay verbatim and as published (VARCHAR); every row is internal."""
+    s = "string"
+    published = [
+        _col("event_ordinal", "integer", "Position of the event in spicy-regs' hash-chained log (0 first).", required=True),
+        _col("event_id", s, "spicy-regs event id: sha256: over the canonical event JSON without it.", pk_pos=1, pattern=r"^sha256:[0-9a-f]{64}$"),
+        _col("previous_event_id", s, "event_id of the prior event; null for the first (the hash chain)."),
+        _col("policy_version", s, "spicy-regs policy version, as published (person-identity-review/1).", required=True),
+        _col("rule", s, "spicy-regs matching rule, as published (person-identity-review/1; method_version columns elsewhere carry spicy-regs-person-identity-review@1).", required=True),
+        _col("decision", s, "accepted, rejected or revoked, as published.", required=True),
+        _col("candidate_id", s, "spicy-regs candidate id, lda_witness:<witness_key>:<external id>.", required=True),
+        _col("candidate_digest", s, "sha256: over the candidate's seven content fields (spicy-regs PERSON_DIGEST_FIELDS).", required=True),
+        _col("witness_key", s, "CT witness_key the decision names, as published (an appearance, never a person).", required=True, defn=_WITNESS_KEY),
+        _col("external_native_id", s, "LDA lobbyist the decision names, lda_lobbyist:<id>.", required=True),
+        _col("relation", s, "Relation asserted (same_person).", required=True),
+        _col("role", s, "spicy-regs pair role (witness_appearance_lobbyist).", required=True),
+        _col("stated_name", s, "Witness name as the hearing record prints it.", required=True),
+        _col("stated_org", s, "Witness organization as the hearing record prints it.", required=True),
+        _col("body_sha256", s, "sha256: of the CT record body the witness row comes from.", required=True),
+        _col("page_or_offset", s, "Locator of the witness inside that record.", required=True),
+        _col("quoted_span", s, "The span spicy-regs quotes as evidence.", required=True),
+        _col("release_id", s, "CT release the rule ran on."),
+        _col("source_generation_digest", s, "spicy-regs lobbying generation the rule ran on."),
+        _col("reviewer", s, "Reviewer spicy-regs records (a model audit: blind-neon-review-v2).", required=True),
+        _col("decided_at", s, "Decision time as published (ISO 8601 text).", required=True),
+        _col("reason", s, "Reason text as published.", required=True),
+        _col("valid_from", s, "Validity start as published; null in every row (an upstream defect carried verbatim, never synthesized)."),
+        _col("valid_to", s, "Validity end as published; null in every row."),
+        _col("validity_basis", s, "Validity basis text as published ('LDA None-None filing period ...').", required=True),
+        _col("evidence_json", s, "The event's evidence list, canonical JSON.", required=True),
+        _col("scope_json", s, "The event's scope, canonical JSON.", required=True),
+        _col("event_json", s, "The whole event, canonical JSON: the hash chain's input.", required=True),
+    ]
+    return [
+        _table(
+            "identity-review-events",
+            role="source_record",
+            origin="third_party",
+            granularity="One spicy-regs person-identity-review/1 decision event (hash-chained log), verbatim.",
+            description="spicy-regs' identity_review decisions pairing a CT hearing appearance (witness_key) with an LDA lobbyist ID, imported as source rows with their rule versions and provenance intact (owner 2026-12-04; plans/witness-s1.md). The landing replays the chain and digests and refuses any mismatch. The owner ratified the rule (2026-12-05); its accepted pairs wait in linked/review-queue (identity-review-import) until witness entities exist. Internal only.",
+            properties=[
+                *published,
+                _col("source_artifact_digest", s, "spicy-regs publication artifact digest of the family generation (publication.v2).", required=True),
+                _col("ct_release_pinned", s, "CT release the witness_key status is read against.", required=True),
+                _col("witness_key_status", s, "witness_key in the pinned CT release: live, redirected (one hop: superseded_by or witness_key_map), ambiguous, unresolved or absent.", required=True),
+                _col("witness_key_current", s, "Current witness_key (the key itself when live, its one-hop target when redirected); null otherwise. The witness join surface.", defn=_WITNESS_KEY),
+                _col(*_INTERNAL_COL, required=True),
+                sha_col,
+            ],
+        ),
+        _table(
+            "ct-witness-appearances",
+            role="source_record",
+            origin="third_party",
+            granularity="One current CT hearing appearance an imported decision or quarantined pair names, in the pinned CT release.",
+            description="The pinned CT release's witnesses rows for the appearances the witness import names, projected to keys and occasion only (no names, positions or biography text). person_key is CT's person grouping, a display column: never a join key for a cross-source decision.",
+            properties=[
+                _col("witness_key", s, "CT witness_key (live in the pinned release).", pk_pos=1, defn=_WITNESS_KEY),
+                _col("person_key", s, "CT person_key of the appearance (display only)."),
+                _col("occasion", s, "CT occasion (meeting:<event_id>, package:<id>, page:<url key>)."),
+                _col("source", s, "CT source the row comes from (mods, congress_gov, house_xml, senate_page)."),
+                _col("event_id", "integer", "CT meeting event_id when the occasion is a meeting."),
+                _col(*_INTERNAL_COL, required=True),
+                sha_col,
+            ],
+        ),
+        _table(
+            "ct-meetings",
+            role="source_record",
+            origin="third_party",
+            granularity="One CT meeting an imported appearance names, in the pinned CT release.",
+            description="Chamber of each CT meeting the witness import reaches. A meeting is (chamber, event_id); congress.gov eventId equals docs.house.gov EventID for the House only (REF-085, WIT-PRE), and joint-hearing co-hosts come from docs.house.gov.",
+            properties=[
+                _col("event_id", "integer", "CT meeting event_id.", pk_pos=1),
+                _col("chamber", s, "house or senate.", required=True),
+                sha_col,
+            ],
+        ),
+    ]
+
+
+def _witness_answer_table() -> dict[str, Any]:
+    s = "string"
+    table = _table(
+        "witness-appearance-decisions",
+        role="application",
+        origin="rule",
+        granularity="One imported identity_review decision on its current CT appearance and meeting.",
+        description="The witness_key join surface (plans/witness-s1.md T4): each spicy-regs decision, its witness_key's status and current key in the pinned CT release, the appearance's occasion and meeting chamber, the House EventID docs.house.gov shares, and the review-queue row it waits in. Source identifiers only; ct_person_key_display is never a join key. Carries the witness guards. Internal only.",
+        properties=[
+            _col("decision_event_id", s, "spicy-regs event_id (source/identity-review-events).", pk_pos=1),
+            _col("as_of", "date", "Release effective date. The decisions' validity is unbounded upstream (null), so it filters nothing.", required=True),
+            _col("decision", s, "accepted, rejected or revoked.", required=True),
+            _col("rule", s, "spicy-regs rule, as published.", required=True),
+            _col("witness_key", s, "CT witness_key as the decision names it.", required=True, defn=_WITNESS_KEY),
+            _col("witness_key_status", s, "Status in the pinned CT release.", required=True),
+            _col("witness_key_current", s, "Current witness_key (one hop); null unless live or redirected.", defn=_WITNESS_KEY),
+            _col("lda_lobbyist_id", s, "LDA lobbyist ID (the lda_lobbyist system's value).", required=True),
+            _col("occasion", s, "CT occasion of the current appearance."),
+            _col("appearance_source", s, "CT source of the current appearance."),
+            _col("meeting_event_id", "integer", "CT meeting event_id of the appearance."),
+            _col("chamber", s, "Meeting chamber (house or senate)."),
+            _col("house_event_id", "integer", "docs.house.gov EventID: the meeting event_id when the chamber is the House (Senate ids are a separate range)."),
+            _col("ct_person_key_display", s, "CT person_key, for display only; never a join key."),
+            _col("queue_id", s, "The linked/review-queue row the accepted decision waits in."),
+            _col("disposition", s, "That row's disposition."),
+            _col("ruling", s, "That row's ruling."),
+            _col(*_INTERNAL_COL, required=True),
+        ],
+    )
+    table["odcs"]["quality"] = witness_guards(WITNESS_EXPECTED["events"], WITNESS_EXPECTED["quarantined"])
+    return table
 
 
 def _layer_definitions() -> dict[str, dict[str, Any]]:
@@ -516,6 +638,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 sha_col,
             ],
         ),
+        *_witness_tables(sha_col),
     ]
 
     l2_tables = [
@@ -877,6 +1000,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
     l4_tables[1]["odcs"]["quality"] = crosswalk_agreement_rules("org_id", ORGANIZATION_PROJECTIONS)
     l4_tables[2]["odcs"]["quality"] = entity_resolution_guards()
     l4_tables[3]["odcs"]["quality"] = relationship_guards()
+    l4_tables.append(_witness_answer_table())
 
     l0_rels = [
         _rel(
@@ -919,6 +1043,11 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             ["committee_id"],
             meaning="Links FEC candidates to their designated principal campaign committee.",
         ),
+        _rel("identity-review-events-appearance", "identity-review-events", ["witness_key_current"],
+             "ct-witness-appearances", ["witness_key"],
+             meaning="An imported decision's current witness_key names its appearance in the pinned CT release."),
+        _rel("ct-witness-appearances-meeting", "ct-witness-appearances", ["event_id"], "ct-meetings", ["event_id"],
+             meaning="A CT appearance at a meeting names that meeting (chamber, event_id)."),
         _rel(
             "lda-clients-registrant",
             "lda-clients-ref",
@@ -1034,6 +1163,11 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         ),
     ]
 
+    l4_rels.append(_rel(
+        "witness-appearance-decisions-events", "witness-appearance-decisions", ["decision_event_id"],
+        "/source/identity-review-events", ["event_id"], cardinality="one_to_one", nulls="reject", resolution="required",
+        meaning="Each answer row is one imported identity_review event."))
+
     l2_recipes = [
         {
             "id": f"{PROJECT_URN}:recipe:normalized-entity-names",
@@ -1131,6 +1265,27 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             "parameters": AS_OF_PARAMETERS,
             "resultDataset": "projected-relationships",
         },
+        {
+            "id": f"{PROJECT_URN}:recipe:witness-appearance-decisions",
+            "sql": "sql/witness_appearance_decisions.sql",
+            "dialect": "datafusion",
+            # The answer joins the decisions to the pinned CT appearances, meetings and the queue; judgements and the
+            # index feed the witness guards carried as ODCS quality rules.
+            "inputs": {
+                "identity_review_events": "/source/identity-review-events",
+                "ct_witness_appearances": "/source/ct-witness-appearances",
+                "ct_meetings": "/source/ct-meetings",
+                "review_queue": "/linked/review-queue",
+                "entity_judgements": "/linked/entity-judgements",
+                "entity_identifiers": "/linked/entity-identifiers",
+            },
+            "relationships": [
+                f"{PROJECT_URN}:relationship:identity-review-events-appearance",
+                f"{PROJECT_URN}:relationship:ct-witness-appearances-meeting",
+            ],
+            "parameters": AS_OF_PARAMETERS,
+            "resultDataset": "witness-appearance-decisions",
+        },
     ]
 
     return {
@@ -1196,6 +1351,10 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 ("entity-lifecycle-events", f"{PROJECT_URN}:linked", "/linked/entity-lifecycle-events"),
                 ("entity-matches", f"{PROJECT_URN}:linked", "/linked/entity-matches"),
                 ("federal-agencies", f"{PROJECT_URN}:source", "/source/federal-agencies"),
+                ("identity-review-events", f"{PROJECT_URN}:source", "/source/identity-review-events"),
+                ("ct-witness-appearances", f"{PROJECT_URN}:source", "/source/ct-witness-appearances"),
+                ("ct-meetings", f"{PROJECT_URN}:source", "/source/ct-meetings"),
+                ("review-queue", f"{PROJECT_URN}:linked", "/linked/review-queue"),
             ],
             "relationships": l4_rels,
             "recipes": l4_recipes,
@@ -1836,6 +1995,7 @@ def _seed_rows_by_dataset(
         pa.concat_tables([pa.Table.from_pylist(identifiers, schema=bulk_ids.schema), bulk_ids]),
     ) if rels.mentions is not None else []
     name_decided, name_judgements, _ = rule_name_matches(proposals, pins) if proposals else ({}, [], {})
+    witnesses = landed_witnesses(pins)
     match_targets = {
         ("irs_eo", "999999902"): ("organization", pid("ein", "999999902")),
         ("bioguide", "X999991"): ("person", avery),
@@ -1879,8 +2039,12 @@ def _seed_rows_by_dataset(
         "linked/entity-overrides": [],
         "linked/review-queue": sorted(_lda_episodes_agree(rule_queue(
             [*gov["queue"], *landing.queue, *reg.queue, *proposals, *rels.review,
-             *(parents.review if (parents := landed_ultimate_parents(pins)) else ())],
-            {**gov["decided"], **landing.decided, **name_decided}), rels.edges), key=lambda row: row["queue_id"]),
+             *(parents.review if (parents := landed_ultimate_parents(pins)) else ()), *witnesses.queue],
+            {**gov["decided"], **landing.decided, **name_decided, **witnesses.decided}), rels.edges),
+            key=lambda row: row["queue_id"]),
+        "source/identity-review-events": witnesses.events,
+        "source/ct-witness-appearances": witnesses.appearances,
+        "source/ct-meetings": witnesses.meetings,
         "linked/identifier-attributes": sorted(landing.attributes, key=lambda row: (
             row["entity_kind"], row["source_system"], row["source_identifier"], row["attribute"], row["value"])),
         "source/bundle-identifier-claims": BulkRows([*gov["claims"], *landing.claims], reg.claims),

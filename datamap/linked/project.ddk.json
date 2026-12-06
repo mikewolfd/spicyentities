@@ -242,6 +242,27 @@
       },
       {
         "product": "linked-product",
+        "direction": "input",
+        "port": "identity-review-events",
+        "version": "0.1.0",
+        "dataset": "/source/identity-review-events"
+      },
+      {
+        "product": "linked-product",
+        "direction": "input",
+        "port": "ct-witness-appearances",
+        "version": "0.1.0",
+        "dataset": "/source/ct-witness-appearances"
+      },
+      {
+        "product": "linked-product",
+        "direction": "input",
+        "port": "ct-meetings",
+        "version": "0.1.0",
+        "dataset": "/source/ct-meetings"
+      },
+      {
+        "product": "linked-product",
         "direction": "output",
         "port": "people",
         "version": "0.1.0",
@@ -2721,6 +2742,43 @@
         "resolution": "unresolved_allowed",
         "nulls": "reject",
         "meaning": "Discriminated sec_person identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-ct-witness-appearance",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "ct_witness_appearance"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "ct_witness_appearance"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated ct_witness_appearance identifier join to an L1 record in source/bundle-identifier-claims that carries it."
       },
       {
         "id": "urn:spicyentities:relationship:entity-judgements-left",

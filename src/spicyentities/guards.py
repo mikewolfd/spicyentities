@@ -107,6 +107,9 @@ SYSTEM_DEFINITIONS: Mapping[str, str | None] = {
     # SEC Section 16 reporting owners who are people (plans/relationships.md D4: a person CIK anchor);
     # the same CIK grammar as `sec`, which keys organizations (guard:system-single-kind).
     "sec_person": "sec-cik",
+    # A congressional-tech hearing appearance (CT `witness_key`, RefSpec REF-085; plans/witness-s1.md T3): spicy-regs'
+    # own subject_kind. Multiplicity `multiple` (a person holds many appearances), so it never anchors or merges alone.
+    "ct_witness_appearance": "ct-witness-appearance-key",
 }
 # Grammars for registered systems with no RefSpec definition (the RL0 lda_lobbyist precedent); the landing,
 # the relationship extraction and guard:relationship-endpoint-registered read them with the definitions'.
@@ -121,7 +124,7 @@ LOCAL_GRAMMARS: Mapping[str, str] = {
 PERSON_SYSTEMS = (
     "bioguide", "fjc", "fec_candidate", "nppes", "bioguide_previous", "ballotpedia", "bonica_rid", "cspan",
     "google_entity_id", "govtrack", "house_history", "icpsr", "lis", "maplight", "opensecrets", "pictorial",
-    "thomas", "votesmart", "wikidata", "wikipedia", "lda_lobbyist", "sec_person",
+    "thomas", "votesmart", "wikidata", "wikipedia", "lda_lobbyist", "sec_person", "ct_witness_appearance",
 )
 # Name-only relationship endpoints (plans/relationships.md "mention keys"): `<family>:<sha16 of the
 # normalized text>`. Never anchors, never merge keys, never in the identifier index; a mention resolves
@@ -754,6 +757,67 @@ WHERE (resolution_status IN ('split', 'withdrawn') AND current_entity_id IS NOT 
 """,
     ))
     return rules
+
+
+def witness_guards(expected_events: int, expected_quarantined: int) -> list[dict[str, Any]]:
+    """The witness bridge guards (plans/witness-s1.md T6; parent plan S4), as ODCS SQL quality rules on
+    answers/witness-appearance-decisions. Each is linear or one hash join. They read the recipe inputs
+    identity_review_events, ct_witness_appearances, review_queue, entity_judgements and entity_identifiers, and the
+    recipe output (${object}). The import counts come from the pinned bytes (witnesses.EXPECTED)."""
+    system = "'ct_witness_appearance'"
+    names = f"({system} IN (left_source_system, right_source_system))"
+    return [
+        _rule(
+            "guard:witness-positive-owner-only",
+            "No current positive judgement names a ct_witness_appearance unless the owner recorded it (actor owner:...): a model or matcher never merges witnesses.",
+            f"SELECT COUNT(*) AS violations FROM entity_judgements WHERE retracted_at IS NULL AND judgement = 'positive' AND {names} AND NOT starts_with(actor, 'owner:')",
+        ),
+        _rule(
+            "guard:witness-internal-only",
+            "Witnesses are private individuals: no judgement naming a ct_witness_appearance, no imported decision, CT appearance or answer row is anything but internal_evidence_only.",
+            f"""
+SELECT
+  (SELECT COUNT(*) FROM entity_judgements WHERE {names} AND audience <> 'internal_evidence_only')
+  + (SELECT COUNT(*) FROM identity_review_events WHERE audience IS NULL OR audience <> 'internal_evidence_only')
+  + (SELECT COUNT(*) FROM ct_witness_appearances WHERE audience IS NULL OR audience <> 'internal_evidence_only')
+  + (SELECT COUNT(*) FROM ${{object}} WHERE audience IS NULL OR audience <> 'internal_evidence_only')
+  AS violations
+""",
+        ),
+        _rule(
+            "guard:identity-review-import-complete",
+            f"Every pinned identity_review event is carried ({expected_events}), each accepted event has exactly one identity-review-import queue row naming it, and every quarantined pair ({expected_quarantined}) is queued: nothing is dropped.",
+            f"""
+WITH accepted AS (SELECT event_id FROM identity_review_events WHERE decision = 'accepted'),
+imported AS (SELECT locator FROM review_queue WHERE category = 'identity-review-import')
+SELECT
+  ABS((SELECT COUNT(*) FROM identity_review_events) - {expected_events})
+  + ABS((SELECT COUNT(*) FROM imported) - (SELECT COUNT(*) FROM accepted))
+  + (SELECT COUNT(*) FROM accepted AS a LEFT JOIN imported AS q
+       ON q.locator = 'spicy-regs:person_identity_decisions#' || a.event_id WHERE q.locator IS NULL)
+  + ABS((SELECT COUNT(*) FROM review_queue WHERE category = 'identity-review-quarantine') - {expected_quarantined})
+  AS violations
+""",
+        ),
+        _rule(
+            "guard:no-person-key-as-witness-key",
+            "No ct_witness_appearance value anywhere (imported decisions, current keys, CT appearances, queue sides, judgement sides, the index) equals a CT person_key of the pinned appearances: the two share the 16-hex shape (REF-085), so the guard checks values. The landing checks the whole pinned release; this re-checks the carried rows.",
+            f"""
+WITH v AS (
+  SELECT witness_key AS value FROM identity_review_events
+  UNION ALL SELECT witness_key_current FROM identity_review_events
+  UNION ALL SELECT witness_key FROM ct_witness_appearances
+  UNION ALL SELECT left_source_identifier FROM review_queue WHERE left_source_system = {system}
+  UNION ALL SELECT right_source_identifier FROM review_queue WHERE right_source_system = {system}
+  UNION ALL SELECT left_source_identifier FROM entity_judgements WHERE left_source_system = {system}
+  UNION ALL SELECT right_source_identifier FROM entity_judgements WHERE right_source_system = {system}
+  UNION ALL SELECT source_identifier FROM entity_identifiers WHERE source_system = {system}
+)
+SELECT COUNT(*) AS violations FROM v
+WHERE v.value IN (SELECT person_key FROM ct_witness_appearances WHERE person_key IS NOT NULL)
+""",
+        ),
+    ]
 
 
 def crosswalk_agreement_rules(id_column: str, projections: Mapping[str, str]) -> list[dict[str, Any]]:

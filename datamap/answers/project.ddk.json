@@ -45,6 +45,14 @@
       "catalogId": "urn:spicyentities:dataset:projected-relationships",
       "role": "application",
       "origin": "rule"
+    },
+    "witness-appearance-decisions": {
+      "kind": "dataset",
+      "path": "answers.odcs.json",
+      "object": "witness_appearance_decisions",
+      "catalogId": "urn:spicyentities:dataset:witness-appearance-decisions",
+      "role": "application",
+      "origin": "rule"
     }
   },
   "imports": {},
@@ -136,6 +144,34 @@
       },
       {
         "product": "answers-product",
+        "direction": "input",
+        "port": "identity-review-events",
+        "version": "0.1.0",
+        "dataset": "/source/identity-review-events"
+      },
+      {
+        "product": "answers-product",
+        "direction": "input",
+        "port": "ct-witness-appearances",
+        "version": "0.1.0",
+        "dataset": "/source/ct-witness-appearances"
+      },
+      {
+        "product": "answers-product",
+        "direction": "input",
+        "port": "ct-meetings",
+        "version": "0.1.0",
+        "dataset": "/source/ct-meetings"
+      },
+      {
+        "product": "answers-product",
+        "direction": "input",
+        "port": "review-queue",
+        "version": "0.1.0",
+        "dataset": "/linked/review-queue"
+      },
+      {
+        "product": "answers-product",
         "direction": "output",
         "port": "person-crosswalk",
         "version": "0.1.0",
@@ -161,6 +197,13 @@
         "port": "projected-relationships",
         "version": "0.1.0",
         "dataset": "projected-relationships"
+      },
+      {
+        "product": "answers-product",
+        "direction": "output",
+        "port": "witness-appearance-decisions",
+        "version": "0.1.0",
+        "dataset": "witness-appearance-decisions"
       }
     ],
     "relationships": [
@@ -514,6 +557,35 @@
         "resolution": "required",
         "nulls": "reject",
         "meaning": "Each projected object lands on a current organization."
+      },
+      {
+        "id": "urn:spicyentities:relationship:witness-appearance-decisions-events",
+        "source": {
+          "dataset": "witness-appearance-decisions",
+          "paths": [
+            [
+              {
+                "field": "decision_event_id"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/source/identity-review-events",
+          "paths": [
+            [
+              {
+                "field": "event_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "one_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Each answer row is one imported identity_review event."
       }
     ],
     "recipes": [
@@ -641,6 +713,37 @@
           "additionalProperties": false
         },
         "resultDataset": "projected-relationships"
+      },
+      {
+        "id": "urn:spicyentities:recipe:witness-appearance-decisions",
+        "sql": "sql/witness_appearance_decisions.sql",
+        "dialect": "datafusion",
+        "inputs": {
+          "identity_review_events": "/source/identity-review-events",
+          "ct_witness_appearances": "/source/ct-witness-appearances",
+          "ct_meetings": "/source/ct-meetings",
+          "review_queue": "/linked/review-queue",
+          "entity_judgements": "/linked/entity-judgements",
+          "entity_identifiers": "/linked/entity-identifiers"
+        },
+        "relationships": [
+          "urn:spicyentities:relationship:identity-review-events-appearance",
+          "urn:spicyentities:relationship:ct-witness-appearances-meeting"
+        ],
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "as_of": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          "required": [
+            "as_of"
+          ],
+          "additionalProperties": false
+        },
+        "resultDataset": "witness-appearance-decisions"
       }
     ]
   }

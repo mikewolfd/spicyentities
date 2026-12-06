@@ -34,6 +34,22 @@
       "role": "source_record",
       "origin": "third_party"
     },
+    "ct-meetings": {
+      "kind": "dataset",
+      "path": "registries.odcs.json",
+      "object": "ct_meetings",
+      "catalogId": "urn:spicyentities:dataset:ct-meetings",
+      "role": "source_record",
+      "origin": "third_party"
+    },
+    "ct-witness-appearances": {
+      "kind": "dataset",
+      "path": "registries.odcs.json",
+      "object": "ct_witness_appearances",
+      "catalogId": "urn:spicyentities:dataset:ct-witness-appearances",
+      "role": "source_record",
+      "origin": "third_party"
+    },
     "fec-candidates-ref": {
       "kind": "dataset",
       "path": "registries.odcs.json",
@@ -65,6 +81,14 @@
       "catalogId": "urn:spicyentities:dataset:fjc-judges-ref",
       "role": "source_record",
       "origin": "human"
+    },
+    "identity-review-events": {
+      "kind": "dataset",
+      "path": "registries.odcs.json",
+      "object": "identity_review_events",
+      "catalogId": "urn:spicyentities:dataset:identity-review-events",
+      "role": "source_record",
+      "origin": "third_party"
     },
     "irs-exempt-organizations-ref": {
       "kind": "dataset",
@@ -256,6 +280,27 @@
         "port": "relationship-mentions",
         "version": "0.1.0",
         "dataset": "relationship-mentions"
+      },
+      {
+        "product": "source-product",
+        "direction": "output",
+        "port": "identity-review-events",
+        "version": "0.1.0",
+        "dataset": "identity-review-events"
+      },
+      {
+        "product": "source-product",
+        "direction": "output",
+        "port": "ct-witness-appearances",
+        "version": "0.1.0",
+        "dataset": "ct-witness-appearances"
+      },
+      {
+        "product": "source-product",
+        "direction": "output",
+        "port": "ct-meetings",
+        "version": "0.1.0",
+        "dataset": "ct-meetings"
       }
     ],
     "relationships": [
@@ -695,6 +740,93 @@
         "meaning": "Traces relationship-mentions rows to the illustrative input record (retained extract, pinned public response, or complete constructed fixture)."
       },
       {
+        "id": "urn:spicyentities:relationship:identity-review-events-originals",
+        "source": {
+          "dataset": "identity-review-events",
+          "paths": [
+            [
+              {
+                "field": "source_sha256"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/original/originals",
+          "paths": [
+            [
+              {
+                "field": "sha256"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Traces identity-review-events rows to the illustrative input record (retained extract, pinned public response, or complete constructed fixture)."
+      },
+      {
+        "id": "urn:spicyentities:relationship:ct-witness-appearances-originals",
+        "source": {
+          "dataset": "ct-witness-appearances",
+          "paths": [
+            [
+              {
+                "field": "source_sha256"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/original/originals",
+          "paths": [
+            [
+              {
+                "field": "sha256"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Traces ct-witness-appearances rows to the illustrative input record (retained extract, pinned public response, or complete constructed fixture)."
+      },
+      {
+        "id": "urn:spicyentities:relationship:ct-meetings-originals",
+        "source": {
+          "dataset": "ct-meetings",
+          "paths": [
+            [
+              {
+                "field": "source_sha256"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/original/originals",
+          "paths": [
+            [
+              {
+                "field": "sha256"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Traces ct-meetings rows to the illustrative input record (retained extract, pinned public response, or complete constructed fixture)."
+      },
+      {
         "id": "urn:spicyentities:relationship:federal-agencies-parent",
         "source": {
           "dataset": "federal-agencies",
@@ -751,6 +883,64 @@
         "resolution": "unresolved_allowed",
         "nulls": "skip",
         "meaning": "Links FEC candidates to their designated principal campaign committee."
+      },
+      {
+        "id": "urn:spicyentities:relationship:identity-review-events-appearance",
+        "source": {
+          "dataset": "identity-review-events",
+          "paths": [
+            [
+              {
+                "field": "witness_key_current"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "ct-witness-appearances",
+          "paths": [
+            [
+              {
+                "field": "witness_key"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "skip",
+        "meaning": "An imported decision's current witness_key names its appearance in the pinned CT release."
+      },
+      {
+        "id": "urn:spicyentities:relationship:ct-witness-appearances-meeting",
+        "source": {
+          "dataset": "ct-witness-appearances",
+          "paths": [
+            [
+              {
+                "field": "event_id"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "ct-meetings",
+          "paths": [
+            [
+              {
+                "field": "event_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "skip",
+        "meaning": "A CT appearance at a meeting names that meeting (chamber, event_id)."
       },
       {
         "id": "urn:spicyentities:relationship:lda-clients-registrant",

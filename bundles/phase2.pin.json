@@ -613,6 +613,78 @@
       "sha256": "fecc7d17210c5de84c001694b8546366212c8ea23367327295541fdd20b25139",
       "sourceUrl": "https://www.sec.gov/data-research/sec-markets-data/insider-transactions-data-sets",
       "fetchedAt": "2026-12-05T04:21:55Z"
+    },
+    {
+      "name": "wit-receipts",
+      "bundle": "WIT-S1",
+      "path": "WIT-S1/RECEIPTS.json",
+      "bytes": 4021,
+      "sha256": "f679922a5651ead98128894693ea5d18649a21680b0f4fe1495742291180eae1",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-06T07:07:58Z"
+    },
+    {
+      "name": "wit-decisions",
+      "bundle": "WIT-S1",
+      "path": "WIT-S1/raw/person_identity_decisions.parquet",
+      "bytes": 2390928,
+      "sha256": "47766fa9d5a4c7ce573f420f851137638d6dd07c1e8cb4b7fad138755262b873",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-06T07:07:58Z"
+    },
+    {
+      "name": "wit-publication-index",
+      "bundle": "WIT-S1",
+      "path": "WIT-S1/raw/publication.v2.json",
+      "bytes": 472324,
+      "sha256": "2519fc4b618e7a689b5c1e2046a60f48bd2231935607126bc7d2099db892d937",
+      "sourceUrl": "https://data.spicygov.ai/publication.v2.json",
+      "fetchedAt": "2026-12-06T07:07:58Z"
+    },
+    {
+      "name": "wit-ct-manifest",
+      "bundle": "WIT-S1",
+      "path": "WIT-S1/raw/ct-release-679a3112/manifest.json",
+      "bytes": 916820,
+      "sha256": "f6a7bf9080e5077ecc91b8bd2cf7137837d5d875777a5b93f1372a28ec9f8d6c",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-06T07:09:14Z"
+    },
+    {
+      "name": "wit-ct-witnesses",
+      "bundle": "WIT-S1",
+      "path": "WIT-S1/raw/ct-release-679a3112/witnesses.parquet",
+      "bytes": 10072695,
+      "sha256": "aa93f0907b020a3e043dfa4826859d48f5b62a8b4010d5dad3224c88fd0fd784",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-06T07:09:14Z"
+    },
+    {
+      "name": "wit-ct-witness-key-map",
+      "bundle": "WIT-S1",
+      "path": "WIT-S1/raw/ct-release-679a3112/witness_key_map.parquet",
+      "bytes": 2944187,
+      "sha256": "bb2a521afc9743d18b0e7ff35c23e247c6630ae3f56b3c043bb93ffda69b346a",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-06T07:09:15Z"
+    },
+    {
+      "name": "wit-ct-meetings",
+      "bundle": "WIT-S1",
+      "path": "WIT-S1/raw/ct-release-679a3112/meetings.parquet",
+      "bytes": 8750137,
+      "sha256": "c8d518f7a464ffc373c6d8d043c5b400c40b0c2396f84acaa0e048fca03af7b6",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-06T07:09:16Z"
+    },
+    {
+      "name": "wit-quarantine",
+      "bundle": "WIT-S1",
+      "path": "WIT-S1/raw/spicy-regs-quarantine/ss-39zl-quarantined-v2.json",
+      "bytes": 1325922,
+      "sha256": "d70dbf4ad57179aa711fe32b1b04f70dd1e78af2f358c287c2341621c4d965e6",
+      "sourceUrl": null,
+      "fetchedAt": "2026-11-27T20:09:00Z"
     }
   ]
 }

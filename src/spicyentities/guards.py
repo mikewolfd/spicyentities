@@ -193,7 +193,8 @@ NON_MERGE_KEY_SYSTEMS = ("ein",)
 # Owner contract changes (E3, queue-pass/SHEETS.md sections 6 and 14, approved 2026-12-05): systems this catalog
 # treats as `multiple` although their RefSpec definition says once_per_entity. OPEID names a federal student-aid
 # participation agreement a main campus shares with its branches; regulations.gov publishes two codes for some
-# agencies. A `multiple` system is never an anchor-recovery or merge key (anchor_recovery_systems).
+# agencies. A `multiple` system is never a merge key, nor an anchor-recovery key unless the owner named its values
+# one entity each (RECOVERY_OVERRIDES, anchor_recovery_systems).
 MULTIPLICITY_OVERRIDES: Mapping[str, str] = {"opeid": "multiple", "regulations_gov_agency": "multiple"}
 
 
@@ -228,12 +229,26 @@ def once_per_entity_systems() -> tuple[str, ...]:
     return tuple(sorted(system for system in SYSTEM_DEFINITIONS if system_multiplicity(system) == "once_per_entity"))
 
 
+# Owner ruling 5, 2026-12-06 (ss-37fx): schemes whose values each name one entity although an entity may hold several
+# (multiplicity stays `multiple`). A minted witness is anchored on its lowest LDA lobbyist ID; when its ratified
+# component later gains a lower one, it recovers its issued ID through the lobbyist ID it was issued for (the ledger
+# recovers only through issued anchors, so ct_witness_appearance counts once an entity is anchored on a witness_key).
+# Two candidate IDs for one claim (two minted witnesses ruled one person) still refuse (ledger.resolve).
+RECOVERY_OVERRIDES: Mapping[str, str] = {
+    "lda_lobbyist": "owner ruling 5, 2026-12-06 (ss-37fx): one person per Senate-issued lobbyist ID",
+    "ct_witness_appearance": "owner ruling 5, 2026-12-06 (ss-37fx): one person per CT hearing appearance",
+}
+
+
 def anchor_recovery_systems() -> tuple[str, ...]:
     """Identifier systems an entity may recover its issued ID through after its anchor changes.
 
     Only schemes whose values name one entity each: the once_per_entity schemes,
-    plus the Federal Register agency slug (one agency per slug; it has no RefSpec
-    definition). Never EIN or any `multiple` scheme, whose values can be shared.
+    the Federal Register agency slug (one agency per slug; it has no RefSpec
+    definition), and the schemes the owner named one-entity-per-value
+    (RECOVERY_OVERRIDES: lda_lobbyist and ct_witness_appearance, owner ruling 5,
+    2026-12-06 (ss-37fx); they stay `multiple`, several values per entity). Never
+    EIN or any other `multiple` scheme, whose values can be shared.
 
     Anchor policy (R1): agency IDs were issued for the FR slug and stay anchored
     there; the numeric FR id is an identifier on the same entity, not an anchor.
@@ -242,7 +257,7 @@ def anchor_recovery_systems() -> tuple[str, ...]:
     agency anchors to the numeric id would need the ledger to recover through
     non-anchor identifiers: an owner decision, not made here.
     """
-    return (*once_per_entity_systems(), "federal_agencies")
+    return (*once_per_entity_systems(), "federal_agencies", *RECOVERY_OVERRIDES)
 
 
 def _in(values: Sequence[str]) -> str:

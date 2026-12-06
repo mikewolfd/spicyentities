@@ -141,6 +141,39 @@ def test_a_shared_ein_never_recovers_another_entitys_id() -> None:
     assert "ein" not in anchor_recovery_systems() and "fec_candidate" not in anchor_recovery_systems()
 
 
+def test_a_witness_whose_component_gains_a_lower_lobbyist_id_keeps_its_issued_id() -> None:
+    """Owner ruling 5, 2026-12-06 (ss-37fx): lda_lobbyist and ct_witness_appearance recover issued IDs (one entity per
+    value) while staying `multiple`. A minted witness anchored on its lowest lobbyist ID gains a numerically lower one:
+    the new anchor is unissued, and the claim recovers the same person through the lobbyist ID it was issued for."""
+    from spicyentities.guards import RECOVERY_OVERRIDES, system_multiplicity
+
+    assert set(RECOVERY_OVERRIDES) == {"lda_lobbyist", "ct_witness_appearance"} <= set(anchor_recovery_systems())
+    # Neither becomes once_per_entity: ct_witness_appearance stays RefSpec `multiple`; lda_lobbyist has no definition.
+    assert {s: system_multiplicity(s) for s in RECOVERY_OVERRIDES} == {"lda_lobbyist": None,
+                                                                       "ct_witness_appearance": "multiple"}
+    assert not set(RECOVERY_OVERRIDES) & set(once_per_entity_systems())
+    ledger = load_ledger()
+    (_, _, lobbyist), person = min(((a, i) for a, i in ledger.by_anchor.items() if a[:2] == ("person", "lda_lobbyist")),
+                                   key=lambda item: int(item[0][2]))
+    lower = str(int(lobbyist) - 1)
+    assert ("person", "lda_lobbyist", lower) not in ledger.by_anchor
+    claim = EntityClaim("person", ("lda_lobbyist", lower), (("lda_lobbyist", lower), ("lda_lobbyist", lobbyist),
+                                                            ("ct_witness_appearance", "0123456789abcdef")))
+    assert ledger.resolve([claim], recovery_systems=anchor_recovery_systems()) == ({("lda_lobbyist", lower): person}, [])
+    # Without the ruling the same claim strands: no route, a new ID would be needed.
+    assert ledger.resolve([claim], recovery_systems=once_per_entity_systems()) == ({}, [claim])
+
+
+def test_two_minted_witnesses_in_one_claim_still_refuse() -> None:
+    """Recovery never merges: a component that now spans two minted witnesses' anchors names two issued IDs and
+    refuses (the owner rules a merge through redirects, never through the ledger)."""
+    ledger = load_ledger()
+    two = sorted((a[2] for a in ledger.by_anchor if a[:2] == ("person", "lda_lobbyist")), key=int)[:2]
+    claim = EntityClaim("person", ("lda_lobbyist", "0"), (("lda_lobbyist", "0"), *(("lda_lobbyist", v) for v in two)))
+    with pytest.raises(ValueError, match="matches several issued IDs"):
+        ledger.resolve([claim], recovery_systems=anchor_recovery_systems())
+
+
 def test_interrupted_issuance_recovers_one_line_and_refuses_two(tmp_path: Path, caplog) -> None:
     path = _copy_ledger(tmp_path)
     head = head_path_for(path)

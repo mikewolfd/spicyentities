@@ -336,10 +336,11 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
         path = Path(binding["path"])
         assert path.is_relative_to(data_dir.resolve())
         digest = sha256(path.read_bytes()).hexdigest()
-        if binding.get("name") == "prior_entity_judgements":
-            # The history guard's comparand is retained and pinned in the manifest, not a catalog version.
+        comparand = {"prior_entity_judgements": "priorJudgements", "prior_review_queue": "priorReviewQueue"}
+        if binding.get("name") in comparand:
+            # The history guards' comparands are retained and pinned in the manifest, not catalog versions.
             assert digest == pinned_inputs[str(path)] == json.loads(
-                (data_dir / "seed-manifest.json").read_bytes())["priorJudgements"]["sha256"]
+                (data_dir / "seed-manifest.json").read_bytes())[comparand[binding["name"]]]["sha256"]
             continue
         assert digest == version_pins[path.as_uri()]
         if binding in job["inputs"]:

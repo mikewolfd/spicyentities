@@ -15,9 +15,10 @@ from pathlib import Path
 import duckdb
 import pytest
 
+from spicyentities._seed_data import seed_relationships
 from spicyentities.bundles import load_pins
 from spicyentities.guards import (CONTRIBUTION_TABLE_PATTERNS, RELATIONSHIP_ASSERTERS, RELATIONSHIP_TYPES, _LOCATOR_TABLE,
-                                  relationship_id, relationship_key)
+                                  SEED_LOCATOR_PATTERN, relationship_id, relationship_key)
 from spicyentities.relationships import (
     EDGE_BUNDLE,
     MENTION_BUNDLE,
@@ -720,6 +721,18 @@ def test_the_statutory_guards_read_the_table_of_either_locator_form(locator: str
     got = con.execute(f"SELECT {_LOCATOR_TABLE.replace('evidence_locator', '$1')}", [locator]).fetchone()[0]
     walled = any(con.execute("SELECT ? LIKE ?", [got, p]).fetchone()[0] for p in CONTRIBUTION_TABLE_PATTERNS)
     assert (got, walled) == (table, table != "fec_committees_ref" and table != "fec_committees")
+
+
+@pytest.mark.parametrize(("locator", "canonical"), [
+    *((edge["evidence_locator"], True) for edge in seed_relationships()),
+    ('seed:oge_278#{"doc_id":"1"}', True),
+    ("seed:fec_receipts.csv#1", False), ("seed:fec_receipts/line/1", False), ("seed:fec_receipts:1", False),
+    ("seed:itcont.txt#1", False), ("seed:oge_278.json#1", False), ("SEED:ITCONT#x", False), ("seed:fec_receipts", False),
+])
+def test_the_seed_locator_grammar_is_anchored(locator: str, canonical: bool) -> None:
+    """ss-zu29 (FIX6 minor 1): relationship-evidence holds a constructed edge to seed:<dataset>#<key>, the spelling the
+    statutory extraction reads; the shipped seed edges pass and every non-canonical spelling the review probed fails."""
+    assert bool(duckdb.connect().execute("SELECT regexp_matches(?, ?)", [locator, SEED_LOCATOR_PATTERN]).fetchone()[0]) is canonical
 
 
 def test_the_published_locator_contract_names_every_namespace_the_guard_accepts() -> None:

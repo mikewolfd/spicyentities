@@ -1007,6 +1007,9 @@ DISCLOSURE_TABLE_PATTERNS = (
     "%financial_disclosure%", "%ptr%", "oge%", "house_disclosure%", "senate_disclosure%",
 )
 RELATIONSHIP_ID_PATTERN = r"^rel-[0-9a-f]{16}$"
+# The seed-form locator, anchored (ss-zu29): a constructed edge names its fixture dataset in the extraction's own
+# spelling, so a non-canonical form (seed:fec_receipts.csv#1, seed:fec_receipts:1) is refused, not passed whole.
+SEED_LOCATOR_PATTERN = r"(?s)^seed:[a-z0-9_-]+#.+$"
 # The table or dataset a locator names, in either form the contract allows: publisher `<ns>:<table>@sha256:...#...`
 # and seed `seed:<dataset>#...` (I2: the seed form was returned whole, so no table pattern could match it). Read
 # case-folded, with a dataset's hyphens as underscores (seed:fec-receipts names the table fec_receipts), so the
@@ -1111,7 +1114,7 @@ WHERE sig.relationship_type IS NULL
     namespaces = " ".join(f"WHEN '{asserter}' THEN '{ns}'" for asserter, ns in LOCATOR_NAMESPACES.items())
     rules.append(_rule(
         "guard:relationship-evidence",
-        "Every edge carries its asserter, source digest and an evidence locator naming the asserter's own table in its publisher namespace (spicy-regs unless LOCATOR_NAMESPACES says otherwise; or a seed fixture); method_version is method@version; the key and ID are their canonical forms (the ID re-derived from key, asserter and valid_from).",
+        "Every edge carries its asserter, source digest and an evidence locator naming the asserter's own table in its publisher namespace (spicy-regs unless LOCATOR_NAMESPACES says otherwise; or a seed fixture's seed:<dataset>#<key>); method_version is method@version; the key and ID are their canonical forms (the ID re-derived from key, asserter and valid_from).",
         f"""
 SELECT COUNT(*) AS violations FROM entity_relationships
 WHERE asserted_by IS NULL OR source_sha256 IS NULL OR evidence_locator IS NULL OR TRIM(evidence_locator) = ''
@@ -1119,7 +1122,7 @@ WHERE asserted_by IS NULL OR source_sha256 IS NULL OR evidence_locator IS NULL O
    OR NOT regexp_like(relationship_id, '{RELATIONSHIP_ID_PATTERN}')
    OR relationship_id <> 'rel-' || substr(encode(sha256(relationship_key || chr(31) || asserted_by || chr(31) || to_char(valid_from, '%Y-%m-%d')), 'hex'), 1, 16)
    OR relationship_key IS NULL OR relationship_key <> {_sql_key()}
-   OR (asserted_by = 'seed:constructed' AND NOT starts_with(evidence_locator, 'seed:'))
+   OR (asserted_by = 'seed:constructed' AND NOT regexp_like(evidence_locator, '{SEED_LOCATOR_PATTERN}'))
    OR (asserted_by <> 'seed:constructed' AND (NOT regexp_like(evidence_locator, '^' || CASE asserted_by {namespaces}
        ELSE '{DEFAULT_LOCATOR_NAMESPACE}' END || ':[a-z0-9_]+@sha256:[0-9a-f]{{64}}#.+$')
        OR {_LOCATOR_TABLE} <> CASE asserted_by {asserter_tables} END))

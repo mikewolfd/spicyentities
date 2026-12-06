@@ -517,8 +517,22 @@ def usaspending_contribution_locator(rows: Rows, ledger: Ledger) -> None:
 @case("seed-edge-citing-a-contribution-table", "guard:no-contributor-edges")
 def seed_contribution_locator(rows: Rows, ledger: Ledger) -> None:
     # I2: the statutory wall reads the dataset of a seed-form locator (seed:<dataset>#<key>) too; only the locator of
-    # a valid constructed edge changes, so the evidence guard (seed edges need only the seed: prefix) still passes.
+    # a valid constructed edge changes, in the canonical seed grammar, so the evidence guard still passes.
     _seed_edge(rows, "principal_campaign_committee")["evidence_locator"] = 'seed:fec_receipts#{"line":1}'
+
+
+@case("seed-edge-citing-a-disclosure-table", "guard:no-financial-disclosure-edges")
+def seed_disclosure_locator(rows: Rows, ledger: Ledger) -> None:
+    # ss-zu29: the disclosure wall alone (the locator is canonical, so relationship-evidence passes it) refuses a
+    # constructed edge citing an OGE 278 filing.
+    _seed_edge(rows, "principal_campaign_committee")["evidence_locator"] = 'seed:oge_278#{"doc_id":"1"}'
+
+
+@case("seed-edge-with-a-non-canonical-locator", "guard:relationship-evidence")
+def seed_noncanonical_locator(rows: Rows, ledger: Ledger) -> None:
+    # ss-zu29: a dataset spelled as a file (seed:fec_receipts.csv#1) extracts to no table the statutory patterns know,
+    # so the anchored seed grammar refuses it before the walls are asked.
+    _seed_edge(rows, "principal_campaign_committee")["evidence_locator"] = "seed:fec_receipts.csv#1"
 
 
 # Witness bridge S1 (plans/witness-s1.md T6): each witness guard refuses its mutation of the imported rows.

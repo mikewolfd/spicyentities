@@ -1,0 +1,158 @@
+"""Witness bridge S1 (witnesses.py, plans/witness-s1.md T2/T7): the replay of spicy-regs' identity_review log.
+
+The oracle is copied here, never imported from spicy-regs: canonical JSON (sort_keys, ensure_ascii=False, compact
+separators) and spicy-regs identity_review.PERSON_DIGEST_FIELDS. Every mutation of the pinned table must refuse.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import io
+import json
+
+import pyarrow.parquet as pq
+import pytest
+
+from spicyentities.bundles import load_pins
+from spicyentities.witnesses import (
+    DIGEST_FIELDS,
+    EXPECTED,
+    IMPORT_CATEGORY,
+    QUARANTINE_CATEGORY,
+    RULE,
+    SYSTEM,
+    CtRelease,
+    classify,
+    landed_witnesses,
+    quarantine_problems,
+    replay_problems,
+)
+
+# spicy-regs identity_review.PERSON_DIGEST_FIELDS at 4705c8518, copied.
+ORACLE_FIELDS = ("stated_name", "stated_org", "body_sha256", "page_or_offset", "quoted_span", "external_native_id",
+                 "rule_version")
+
+
+def _oracle_digest(value: object) -> str:
+    body = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    return "sha256:" + hashlib.sha256(body).hexdigest()
+
+
+@pytest.fixture(scope="module")
+def rows() -> list[dict]:
+    return pq.read_table(io.BytesIO(load_pins().bytes("wit-decisions"))).to_pylist()
+
+
+@pytest.fixture(scope="module")
+def landing():
+    return landed_witnesses()
+
+
+def test_the_oracle_is_spicy_regs_own(rows) -> None:
+    assert DIGEST_FIELDS == ORACLE_FIELDS
+    event = json.loads(rows[0]["event_json"])
+    event_id = event.pop("event_id")
+    assert _oracle_digest(event) == event_id == rows[0]["event_id"]
+    assert _oracle_digest({f: event["candidate"][f] for f in ORACLE_FIELDS}) == rows[0]["candidate_digest"]
+
+
+def test_the_pinned_import_replays_clean_and_reconciles_to_the_plan(rows, landing) -> None:
+    assert replay_problems(rows) == []
+    r = landing.reconcile
+    assert (r["rows"], r["witness_keys"], r["lobbyist_ids"], r["quarantined"]["pairs"]) == (
+        EXPECTED["events"], EXPECTED["witness_keys"], EXPECTED["lobbyists"], EXPECTED["quarantined"])
+    assert r["decisions"] == {"accepted": 3370}
+    assert sum(r["witness_key_status"].values()) == 3288
+    # 679a3112: five keys are superseded inside the release by a live key of the same meeting (one hop).
+    assert r["witness_key_status"] == {"live": 3283, "redirected": 5, "ambiguous": 0, "unresolved": 0, "absent": 0}
+    # Validity is unbounded upstream in every row and is carried verbatim, never synthesized.
+    assert all(e["valid_from"] is None and e["valid_to"] is None for e in landing.events)
+    assert all(e["validity_basis"].startswith("LDA None-None filing period") for e in landing.events)
+
+
+def test_every_decision_waits_held_and_nothing_is_judged_or_published(landing) -> None:
+    queued = {category: [q for q in landing.queue if q["category"] == category]
+              for category in (IMPORT_CATEGORY, QUARANTINE_CATEGORY)}
+    assert (len(queued[IMPORT_CATEGORY]), len(queued[QUARANTINE_CATEGORY])) == (3370, 553)
+    assert set(landing.decided.values()) == {"owner-witness-ratified-awaits-entities", "owner-witness-quarantine-held"}
+    for q in landing.queue:
+        assert (q["left_source_system"], q["right_source_system"], q["proposed"]) == (SYSTEM, "lda_lobbyist", "positive")
+        assert q["method_version"] == "spicy-regs-person-identity-review@1"
+    # One queue row per accepted event, named by its locator; cross-source decisions name witness_keys only.
+    assert {q["locator"] for q in queued[IMPORT_CATEGORY]} == {
+        f"spicy-regs:person_identity_decisions#{e['event_id']}" for e in landing.events}
+    assert {e["audience"] for e in landing.events} | {a["audience"] for a in landing.appearances} == {
+        "internal_evidence_only"}
+    assert all(e["rule"] == e["policy_version"] == RULE for e in landing.events)
+    # The join surface carries no names, positions or biography text.
+    assert set(landing.appearances[0]) == {"witness_key", "person_key", "occasion", "source", "event_id", "audience",
+                                           "source_sha256"}
+
+
+def _rewrite(row: dict, event: dict) -> None:
+    row["event_json"] = json.dumps(event, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def test_a_flipped_quoted_span_byte_refuses_even_with_its_candidate_digest_recomputed(rows) -> None:
+    mutated = copy.deepcopy(rows)
+    row = mutated[7]
+    event = json.loads(row["event_json"])
+    span = event["candidate"]["quoted_span"]
+    event["candidate"]["quoted_span"] = span[:-1] + chr(ord(span[-1]) ^ 1)
+    event["candidate_digest"] = _oracle_digest({f: event["candidate"][f] for f in ORACLE_FIELDS})
+    row["quoted_span"], row["candidate_digest"] = event["candidate"]["quoted_span"], event["candidate_digest"]
+    _rewrite(row, event)
+    assert any("event_id does not recompute" in p for p in replay_problems(mutated))
+
+
+def test_a_broken_previous_event_id_refuses(rows) -> None:
+    mutated = copy.deepcopy(rows)
+    row = mutated[100]
+    event = json.loads(row["event_json"])
+    event["previous_event_id"] = row["previous_event_id"] = "sha256:" + "0" * 64
+    _rewrite(row, event)
+    problems = replay_problems(mutated)
+    assert any("chain break" in p for p in problems), problems
+
+
+def test_an_uppercased_witness_key_refuses(rows) -> None:
+    mutated = copy.deepcopy(rows)
+    mutated[3]["witness_key"] = mutated[3]["witness_key"].upper()
+    problems = replay_problems(mutated)
+    assert any("misfits the RefSpec" in p for p in problems) and any("column witness_key differs" in p for p in problems)
+
+
+def test_two_swapped_events_refuse(rows) -> None:
+    mutated = copy.deepcopy(rows)
+    mutated[10]["event_ordinal"], mutated[11]["event_ordinal"] = mutated[11]["event_ordinal"], mutated[10]["event_ordinal"]
+    assert any("chain break" in p for p in replay_problems(mutated))
+
+
+def test_a_quarantined_pair_that_was_also_accepted_or_altered_refuses(rows) -> None:
+    quarantined = json.loads(load_pins().bytes("wit-quarantine"))
+    accepted = [(r["witness_key"], r["external_native_id"]) for r in rows]
+    assert quarantine_problems(quarantined, accepted) == []
+    tampered = copy.deepcopy(quarantined)
+    tampered[0]["stated_org"] += " "
+    assert any("content_digest does not recompute" in p for p in quarantine_problems(tampered, accepted))
+    assert any("also an accepted decision" in p
+               for p in quarantine_problems(quarantined, [*accepted, (quarantined[0]["witness_key"],
+                                                                     quarantined[0]["external_native_id"])]))
+
+
+def test_classification_follows_one_hop_only() -> None:
+    ct = CtRelease(live={"a" * 16: {}, "b" * 16: {}}, superseded={"c" * 16: "a" * 16, "d" * 16: "e" * 16},
+                   key_map={"f" * 16: {"status": "unambiguous", "witness_key": "b" * 16},
+                            "0" * 16: {"status": "ambiguous", "witness_key": None},
+                            "1" * 16: {"status": "unambiguous", "witness_key": "c" * 16},
+                            "2" * 16: {"status": "unresolved", "witness_key": None}},
+                   person_keys=frozenset(), chambers={})
+    assert classify("a" * 16, ct) == ("live", "a" * 16)
+    assert classify("c" * 16, ct) == ("redirected", "a" * 16)  # superseded inside the release
+    assert classify("f" * 16, ct) == ("redirected", "b" * 16)  # an earlier release's key
+    assert classify("d" * 16, ct) == ("unresolved", None)  # its target is not live
+    assert classify("1" * 16, ct) == ("unresolved", None)  # a second hop is never walked
+    assert classify("0" * 16, ct) == ("ambiguous", None)
+    assert classify("2" * 16, ct) == ("unresolved", None)
+    assert classify("9" * 16, ct) == ("absent", None)

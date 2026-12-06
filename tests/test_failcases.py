@@ -23,10 +23,12 @@ from datetime import date, timedelta
 import pyarrow.parquet as pq
 
 from failcases.cases import CASES, retire_epa_as_split, withdraw_quinn
-from spicyentities.guards import relationship_guards
+from spicyentities.guards import relationship_guards, witness_guards
 
-# Guards ride on the recipe output whose inputs they read; the relationship guards on the projection.
-GUARD_HOMES = {rule["name"]: "answers/projected-relationships" for rule in relationship_guards()}
+# Guards ride on the recipe output whose inputs they read; the relationship guards on the projection, the witness
+# guards on the witness answer.
+GUARD_HOMES = {**{rule["name"]: "answers/projected-relationships" for rule in relationship_guards()},
+               **{rule["name"]: "answers/witness-appearance-decisions" for rule in witness_guards(0, 0)}}
 from spicyentities.build import SEED_PARAMETERS
 from spicyentities.ledger import load_ledger
 

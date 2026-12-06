@@ -519,3 +519,36 @@ def seed_contribution_locator(rows: Rows, ledger: Ledger) -> None:
     # I2: the statutory wall reads the dataset of a seed-form locator (seed:<dataset>#<key>) too; only the locator of
     # a valid constructed edge changes, so the evidence guard (seed edges need only the seed: prefix) still passes.
     _seed_edge(rows, "principal_campaign_committee")["evidence_locator"] = 'seed:fec_receipts#{"line":1}'
+
+
+# Witness bridge S1 (plans/witness-s1.md T6): each witness guard refuses its mutation of the imported rows.
+def _witness_event(rows: Rows) -> dict[str, Any]:
+    return rows["source/identity-review-events"][0]
+
+
+@case("witness-positive-recorded-by-a-model", "guard:witness-positive-owner-only")
+def witness_positive_by_model(rows: Rows, ledger: Ledger) -> None:
+    # Stage A's agent (or spicy-regs' model audit) records a positive on an imported pair: only the owner may.
+    event = _witness_event(rows)
+    rows["linked/entity-judgements"].append(
+        _judgement("person", ("ct_witness_appearance", event["witness_key"]),
+                   ("lda_lobbyist", event["external_native_id"].split(":", 1)[1]), "positive", "E4",
+                   created_at=_at(2026, 12, 6), actor="agent:witness-stage-a", method="witness-stage-a@1"))
+
+
+@case("witness-decision-published", "guard:witness-internal-only")
+def witness_published(rows: Rows, ledger: Ledger) -> None:
+    _witness_event(rows)["audience"] = "publishable"
+
+
+@case("identity-review-event-dropped", "guard:identity-review-import-complete")
+def witness_event_dropped(rows: Rows, ledger: Ledger) -> None:
+    del rows["source/identity-review-events"][0]
+
+
+@case("ct-person-key-in-a-witness-column", "guard:no-person-key-as-witness-key")
+def person_key_as_witness_key(rows: Rows, ledger: Ledger) -> None:
+    # The two keys share CT's 16-hex shape (REF-085): a pipeline that reads person_key for witness_key passes grammar.
+    event = _witness_event(rows)
+    appearance = _row(rows, "source/ct-witness-appearances", witness_key=event["witness_key_current"])
+    event["witness_key_current"] = appearance["person_key"]

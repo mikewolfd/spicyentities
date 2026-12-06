@@ -73,6 +73,9 @@ EXPECTED_DATASETS = {
     "source/irs527-ein-attributes",
     "source/agency-fiscal-codes",
     "source/relationship-mentions",
+    "source/identity-review-events",
+    "source/ct-witness-appearances",
+    "source/ct-meetings",
     # L2 extracted
     "extracted/normalized-entity-names",
     # L3 linked
@@ -93,6 +96,7 @@ EXPECTED_DATASETS = {
     "answers/organization-crosswalk",
     "answers/entity-resolution",
     "answers/projected-relationships",
+    "answers/witness-appearance-decisions",
 }
 
 
@@ -244,7 +248,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert release.catalog_selector.resolve(strict=True) == cat_dir
     assert release.data_selector.resolve(strict=True) == data_dir
     assert release.report["decision"] == "passed"
-    assert len(release.bindings) == 34  # LAND-3 adds linked/identifier-attributes
+    assert len(release.bindings) == 38  # LAND-3 adds linked/identifier-attributes; witness S1 adds three source tables and one answer
     metadata = json.loads((data_dir / "metadata.json").read_bytes())
     assert metadata["illustrative"] is True
     assert metadata["runs"][0]["inputCoverage"]["status"] == "partial"
@@ -337,7 +341,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
         assert digest == version_pins[path.as_uri()]
         if binding in job["inputs"]:
             assert digest == pinned_inputs[str(path)]
-    assert len(cat["versions"]) == 34  # LAND-3 adds linked/identifier-attributes
+    assert len(cat["versions"]) == 38  # LAND-3 adds linked/identifier-attributes; witness S1 adds three source tables and one answer
     assert len(cat["releases"]) == 1
     assert cat["releases"][0]["id"] == release.release_id
     assert release.release_id.startswith(f"{SEED_RELEASE_ID}:")
@@ -346,7 +350,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert len(membership["membershipSha256"]) == 64
     assert release.release_id.endswith(membership["membershipSha256"][:12])
     assert cat["releases"][0]["membership"] == "partial"
-    assert len(cat["releases"][0]["members"]) == 34  # LAND-3 adds linked/identifier-attributes
+    assert len(cat["releases"][0]["members"]) == 38  # LAND-3 adds linked/identifier-attributes; witness S1 adds three source tables and one answer
     assert len(cat["selections"]) == 1
     assert cat["selections"][0]["purpose"] == "illustrative"
     assert cat["selections"][0]["release"] == release.release_id
@@ -975,8 +979,8 @@ def test_precompiled_preview_peer_artifact_is_valid() -> None:
     frozen = export_frozen_catalog_release(PREVIEW_PEER_DIR, expected_lock_sha256=PREVIEW_PEER_PIN, audience="local")
     assert frozen.lock_sha256 == PREVIEW_PEER_PIN
     assert frozen.catalog["id"] == CATALOG_URN
-    assert len(frozen.catalog["datasets"]) == 34  # LAND-3 adds linked/identifier-attributes
-    assert len(frozen.catalog["versions"]) == 34  # LAND-3 adds linked/identifier-attributes
+    assert len(frozen.catalog["datasets"]) == 38  # LAND-3 adds linked/identifier-attributes; witness S1 adds three source tables and one answer
+    assert len(frozen.catalog["versions"]) == 38  # LAND-3 adds linked/identifier-attributes; witness S1 adds three source tables and one answer
     assert len(frozen.catalog["releases"]) == 1
     assert len(frozen.catalog["selections"]) == 1
 
@@ -1204,7 +1208,7 @@ def test_seed_release_refuses_mismatched_project_before_staging(tmp_path, fake_d
     declarations["catalog"]["recipes"].pop()
     answers.write_text(json.dumps(declarations), encoding="utf-8")
     before = _snapshot(tmp_path)
-    with pytest.raises(ValueError, match="Missing seed recipes.*projected-relationships"):
+    with pytest.raises(ValueError, match="Missing seed recipes.*witness-appearance-decisions"):
         build_seed_release(tmp_path / "catalog", project_path=project, backend=_SeedBackend(), docspec=fake_docspec)
     assert _snapshot(tmp_path) == before
 

@@ -24,6 +24,7 @@ from functools import partial
 
 from spicyentities.bundles import OWNER_FILES, load_pins
 from spicyentities.landing import landed
+from spicyentities.witnesses import landed_witnesses
 from spicyentities.build import (
     CATALOG_URN,
     DEFAULT_DOCSPEC_LIMITS,
@@ -457,6 +458,8 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     as_of = f"'{SEED_OBSERVED_AT[:10]}'"
     # The constructed fixtures are the subject here; the landed Phase 2 entities are checked by their guards.
     landed_anchors = {(spec["kind"], *spec["anchor"]) for spec in landed().specs}
+    # ... the witnesses minted on demand, a landing of their own beside the bundles' (_seed_data._entity_specs) ...
+    landed_anchors |= {(spec["kind"], *spec["anchor"]) for spec in landed_witnesses().specs}
     # ... and the column-wise organization bulk (P4 SAM/FEC registrants).
     from spicyentities._seed_data import _entity_specs, _registrants
     from spicyentities.agencies import seed_agencies

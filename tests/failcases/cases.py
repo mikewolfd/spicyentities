@@ -536,6 +536,18 @@ def witness_positive_by_model(rows: Rows, ledger: Ledger) -> None:
                    created_at=_at(2026, 12, 6), actor="agent:witness-stage-a", method="witness-stage-a@1"))
 
 
+@case("quarantined-witness-pair-merged-under-the-ratification", "guard:witness-positive-is-ratified")
+def quarantined_pair_merged(rows: Rows, ledger: Ledger) -> None:
+    # The ratification covers the accepted pairs only: a quarantined pair landed by the owner's ratification actor
+    # (the actor passes guard:witness-positive-owner-only) still never merges witnesses (owner ruling 3, 2026-12-06).
+    held = next(row for row in rows["linked/review-queue"] if row["category"] == "identity-review-quarantine")
+    rows["linked/entity-judgements"].append(
+        _judgement("person", (held["left_source_system"], held["left_source_identifier"]),
+                   (held["right_source_system"], held["right_source_identifier"]), "positive", "E4",
+                   created_at=_at(2026, 12, 5, 12), actor="owner:rule-ratification@2026-12-05",
+                   method="spicy-regs-person-identity-review@1"))
+
+
 @case("witness-decision-published", "guard:witness-internal-only")
 def witness_published(rows: Rows, ledger: Ledger) -> None:
     _witness_event(rows)["audience"] = "publishable"

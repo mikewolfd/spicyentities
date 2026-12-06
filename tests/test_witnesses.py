@@ -19,12 +19,17 @@ from spicyentities.witnesses import (
     DIGEST_FIELDS,
     EXPECTED,
     IMPORT_CATEGORY,
+    LOBBYIST,
+    MAX_COMPONENT_NODES,
+    MINTED_RULING,
     QUARANTINE_CATEGORY,
     RULE,
     SYSTEM,
     CtRelease,
     classify,
+    components,
     landed_witnesses,
+    mint,
     quarantine_problems,
     replay_problems,
 )
@@ -71,11 +76,13 @@ def test_the_pinned_import_replays_clean_and_reconciles_to_the_plan(rows, landin
     assert all(e["validity_basis"].startswith("LDA None-None filing period") for e in landing.events)
 
 
-def test_every_decision_waits_held_and_nothing_is_judged_or_published(landing) -> None:
+def test_every_decision_is_queued_and_nothing_is_published(landing) -> None:
     queued = {category: [q for q in landing.queue if q["category"] == category]
               for category in (IMPORT_CATEGORY, QUARANTINE_CATEGORY)}
     assert (len(queued[IMPORT_CATEGORY]), len(queued[QUARANTINE_CATEGORY])) == (3370, 553)
-    assert set(landing.decided.values()) == {"owner-witness-ratified-awaits-entities", "owner-witness-quarantine-held"}
+    # Ratified pairs close under the mint ruling; the quarantined pairs stay held.
+    assert {landing.decided[q["queue_id"]] for q in queued[IMPORT_CATEGORY]} == {MINTED_RULING}
+    assert {landing.decided[q["queue_id"]] for q in queued[QUARANTINE_CATEGORY]} == {"owner-witness-quarantine-held"}
     for q in landing.queue:
         assert (q["left_source_system"], q["right_source_system"], q["proposed"]) == (SYSTEM, "lda_lobbyist", "positive")
         assert q["method_version"] == "spicy-regs-person-identity-review@1"
@@ -156,3 +163,54 @@ def test_classification_follows_one_hop_only() -> None:
     assert classify("0" * 16, ct) == ("ambiguous", None)
     assert classify("2" * 16, ct) == ("unresolved", None)
     assert classify("9" * 16, ct) == ("absent", None)
+
+
+def test_mint_on_demand_lands_one_person_per_ratified_component(landing) -> None:
+    """Owner ruling 3: 1,364 components (plans/witness-s1.md measured), every key and lobbyist ID on exactly one
+    internal person, one owner-ratified positive per accepted event with both sides on that person."""
+    assert len(landing.specs) == 1364
+    held = [(spec["anchor"], i[0], i[1]) for spec in landing.specs for i in spec["identifiers"]]
+    assert len({(s, v) for _, s, v in held}) == len(held)  # one owner per value
+    assert {s: sum(1 for _, x, _ in held if x == s) for s in (SYSTEM, LOBBYIST)} == {SYSTEM: 3288, LOBBYIST: 1408}
+    assert {spec["row"]["audience"] for spec in landing.specs} == {"internal_evidence_only"}
+    assert all(spec["anchor"][0] == LOBBYIST and spec["anchor"] == (LOBBYIST, min(
+        (i[1] for i in spec["identifiers"] if i[0] == LOBBYIST), key=int)) for spec in landing.specs)
+    owner = {(s, v): anchor for anchor, s, v in held}
+    assert len(landing.judgements) == 3370
+    for j in landing.judgements:
+        assert owner[j["left"]] == owner[j["right"]]
+        assert (j["actor"], j["method"], j["grade"], j["audience"]) == (
+            "owner:rule-ratification@2026-12-05", "spicy-regs-person-identity-review@1", "E4", "internal_evidence_only")
+    assert max(len(spec["identifiers"]) for spec in landing.specs) <= MAX_COMPONENT_NODES
+    # The 553 quarantined pairs never become judgements.
+    quarantined = {(q["left_source_identifier"], q["right_source_identifier"])
+                   for q in landing.queue if q["category"] == QUARANTINE_CATEGORY}
+    assert not quarantined & {(j["left"][1], j["right"][1]) for j in landing.judgements}
+
+
+def _event(key: str, lobbyist: str, name: str = "A Witness") -> dict:
+    return {"event_id": f"sha256:{key}{lobbyist}", "witness_key": key, "external_native_id": f"lda_lobbyist:{lobbyist}",
+            "stated_name": name, "reason": "r", "evidence_json": "[]", "decided_at": "t", "reviewer": "x"}
+
+
+def test_components_join_only_through_ratified_pairs() -> None:
+    assert components([("a" * 16, "7"), ("b" * 16, "7"), ("c" * 16, "10"), ("c" * 16, "9")]) == [
+        (["a" * 16, "b" * 16], ["7"]), (["c" * 16], ["9", "10"])]
+
+
+def test_mint_refuses_an_oversized_component_and_a_redirect_across_components() -> None:
+    star = [_event(f"{n:016x}", "1") for n in range(MAX_COMPONENT_NODES)]  # 60 keys + 1 lobbyist = 61 nodes
+    status = {e["witness_key"]: ("live", e["witness_key"]) for e in star}
+    with pytest.raises(ValueError, match="over 60 nodes"):
+        mint(star, status, "0" * 64)
+    two = [_event("a" * 16, "1"), _event("b" * 16, "2")]
+    with pytest.raises(ValueError, match="would join two ratified components"):
+        mint(two, {"a" * 16: ("redirected", "b" * 16), "b" * 16: ("live", "b" * 16)}, "0" * 64)
+    # A redirect to a key no ratified pair names stays on its own person; the most printed name wins.
+    specs, judgements, claims = mint([_event("a" * 16, "1", "Jo Doe"), _event("c" * 16, "1", "Jo Doe"),
+                                      _event("d" * 16, "1", "J. Doe")],
+                                     {"a" * 16: ("redirected", "e" * 16), "c" * 16: ("live", "c" * 16),
+                                      "d" * 16: ("live", "d" * 16)}, "0" * 64)
+    assert [(s["anchor"], s["row"]["canonical_name"], sorted(i[1] for i in s["identifiers"])) for s in specs] == [
+        ((LOBBYIST, "1"), "Jo Doe", ["1", "a" * 16, "c" * 16, "d" * 16, "e" * 16])]
+    assert (len(judgements), len(claims)) == (3, 6)

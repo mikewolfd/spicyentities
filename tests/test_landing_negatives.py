@@ -23,8 +23,12 @@ from spicyentities.landing import (
     person_issuance,
 )
 
+from _artifacts import require_ledger_shards, require_phase2_bundles
+
 
 def test_the_19_wrong_person_dime_pairs_land_as_internal_negatives() -> None:
+    require_phase2_bundles()
+    require_ledger_shards()
     landing = landed()
     negatives = [j for j in landing.judgements if j["judgement"] == "negative" and j["actor"] != "owner:adjudication"]
     assert len(negatives) == 19
@@ -72,6 +76,8 @@ def test_only_the_superseded_rows_are_retracted_at_the_owner_ruling() -> None:
     assert not hasattr(landing_mod, "OWNER_SUPERSEDED")
     assert not hasattr(landing_mod, "Capture")
     assert not hasattr(landing_mod, "Superseded")
+    require_phase2_bundles()
+    require_ledger_shards()
     retracted = [j for j in landed().judgements if j.get("retracted_at")]
     retracted_pairs = {(j["kind"], *sorted((j["left"], j["right"]))) for j in retracted}
     expected_pairs = {(kind, *sorted((left, right))) for kind, left, right, *_ in OWNER_VERDICTS}
@@ -349,6 +355,8 @@ def test_distinct_later_corroborations_record_without_mutating_and_negatives_sti
 def test_seed_v28_corroborated_rows_and_owner_superseded_rows_stay_byte_identical() -> None:
     """ss-96tv: the baseline Phase 2 corroborated rows (42,067 'Also asserted by ...' rows, including 12,297 active +
     1 retracted Heffernan bioguide~icpsr rows) remain intact after freezing."""
+    require_phase2_bundles()
+    require_ledger_shards()
     landing = landed()
     also = [j for j in landing.judgements if "Also asserted by" in (j.get("rationale") or "")]
     assert len(also) == 42_067
@@ -366,6 +374,8 @@ def test_voteview_r2_lands_tedford_and_corroborates_hern_without_mutating_prior_
     - All 360 prior voteview@2026-11-30 judgements, 12,298 P1+Voteview judgements and Heffernan stay byte-identical."""
     from spicyentities.landing import VOTEVIEW_R2_METHOD
 
+    require_phase2_bundles()
+    require_ledger_shards()
     landing = landed()
     ted_spec, = (s for s in landing.specs if s["anchor"] == ("bioguide", "T000493"))
     assert any(sys == "icpsr" and val == "22573" for sys, val, *_ in ted_spec["identifiers"])
@@ -395,6 +405,7 @@ def test_voteview_r2_lands_tedford_and_corroborates_hern_without_mutating_prior_
 
 def test_voteview_r2_refuses_a_dropped_p2_pair() -> None:
     """ss-djo9: if a Voteview re-acquisition drops any prior P2 (bioguide, icpsr) pair, landing refuses loudly."""
+    require_phase2_bundles("voteview-r2-members")
     from spicyentities.bundles import load_pins
 
     pins = load_pins()
@@ -431,6 +442,8 @@ def test_the_landing_decides_issuance_against_the_callers_ledger(tmp_path: Path)
     """F2: seed_entity_anchors resolves against the ledger it is given, and the landing's issuance decisions read
     that same ledger. With an empty ledger no doubted insider was ever issued, so none is minted or missing; the
     repository ledger keeps them (already issued, pending review)."""
+    require_phase2_bundles()
+    require_ledger_shards()
     from spicyentities.build import seed_entity_anchors
 
     held = {q["left_source_identifier"] for q in landed().queue if q["category"] == "sec-person-review"}

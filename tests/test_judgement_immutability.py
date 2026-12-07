@@ -30,6 +30,8 @@ from spicyentities.landing import (
     landed,
 )
 
+from _artifacts import require_ledger_shards, require_phase2_bundles
+
 JUDGEMENT_ARROW_SCHEMA = pa.schema([
     ("judgement_id", pa.string()),
     ("entity_kind", pa.string()),
@@ -249,6 +251,8 @@ def test_owner_superseded_sha256_boilerplate_is_retired_while_verdicts_stay_inta
     assert not hasattr(landing_mod, "Capture")
     assert not hasattr(landing_mod, "Superseded")
 
+    require_phase2_bundles()
+    require_ledger_shards()
     result = landed()
     owner_pairs = {(kind, *sorted((left, right))): verdict for kind, left, right, verdict, *_ in OWNER_VERDICTS}
     assert len(owner_pairs) == 6

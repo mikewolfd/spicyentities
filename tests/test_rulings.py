@@ -75,15 +75,17 @@ def test_a_view_bump_never_re_emits_a_settled_dual_code_row() -> None:
     queue row for a settled pair (re-emitting would re-key it under the new view's citation)."""
     from spicyentities.agencies import agency_records, load_agency_view
     from spicyentities.build import seed_agencies
+    from spicyentities.bundles import Pins
     from spicyentities.rulings import DUAL_CODE_CATEGORY
 
+    empty_pins = Pins({}, ("test", ""))
     view = load_agency_view()
-    records = agency_records(view, seed_agencies(view))
+    records = agency_records(view, seed_agencies(view), empty_pins)
     assert not [row for row in records["queue"] if row["category"] == DUAL_CODE_CATEGORY]
     assert sum(c["source_system"] == "regulations_gov_agency" for c in records["claims"]) == 8
     # A dual code a later view adds is new work: it still gets its row.
     agencies = seed_agencies(view)
     oa = next(row for row in agencies if row["regulations_gov_codes"] == ["OA"])
     oa["regulations_gov_codes"] = ["OA", "OAX"]
-    added = [row for row in agency_records(view, agencies)["queue"] if row["category"] == DUAL_CODE_CATEGORY]
+    added = [row for row in agency_records(view, agencies, empty_pins)["queue"] if row["category"] == DUAL_CODE_CATEGORY]
     assert sorted(row["right_source_identifier"] for row in added) == ["OA", "OAX"]

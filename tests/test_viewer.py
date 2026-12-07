@@ -436,6 +436,7 @@ def test_staged_project_receives_discovery_without_mutating_source_datamap(tmp_p
         backend=_DiscoveryStubBackend(),
         docspec=fake_docspec,
         first_release=True,
+        fixture_only=True,
     )
 
     assert source_project.read_bytes() == before_bytes

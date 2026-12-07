@@ -23,6 +23,8 @@ from spicyentities.precision import (
 )
 from spicyentities.witnesses import landed_witnesses
 
+from _artifacts import require_ledger_shards, require_phase2_bundles
+
 
 def _release_judgements() -> list[dict]:
     """Build the release's linked/entity-judgements rows for people (seed fixtures + landing + witnesses)."""
@@ -38,6 +40,7 @@ def _release_judgements() -> list[dict]:
 
 
 def test_the_precision_gate_recomputes_the_pinned_bound_and_refuses_below_99() -> None:
+    require_phase2_bundles(ESTIMATE_PIN, WITNESS_AUDIT_PIN, VOTEVIEW_R2_DIFF_PIN, "est-labels-a", "est-labels-b")
     result = precision_gate()
     assert result["base_one_sided_lower"] == pytest.approx(0.9919561245342268, abs=1e-12)
     assert result["n"] == 454
@@ -63,6 +66,8 @@ def test_the_precision_gate_checks_actual_release_strata_including_witnesses_and
     """ss-i77f (blind review F4): the gate reads the actual release's active positive merge-bearing person
     judgements, covers all 3,370 ratified witness links and Voteview R2's Tedford row, exempts individual
     owner:adjudication E4 verdicts, and recomputes the lower bound over actual release counts."""
+    require_phase2_bundles()
+    require_ledger_shards()
     pins = load_pins()
     judgements = _release_judgements()
     result = precision_gate(pins, judgements=judgements)
@@ -81,6 +86,8 @@ def test_the_precision_gate_checks_actual_release_strata_including_witnesses_and
 def test_the_precision_gate_refuses_uncovered_merge_bearing_strata() -> None:
     """ss-i77f: planting any uncovered merge-bearing person stratum — an unestimated system pair, a rogue method on
     an attribute pair, or an unaudited owner:rule-ratification rule — causes precision_gate to refuse."""
+    require_phase2_bundles()
+    require_ledger_shards()
     pins = load_pins()
     base = _release_judgements()
     at = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
@@ -111,6 +118,8 @@ def test_the_precision_gate_refuses_uncovered_merge_bearing_strata() -> None:
 def test_the_precision_gate_refuses_stratum_count_drift_beyond_audited_frame() -> None:
     """ss-i77f: if a covered stratum grows past its audited frame N_h (e.g. witness links 3,370 -> 3,371 or Voteview R2
     1 -> 2) without re-estimation, precision_gate refuses."""
+    require_phase2_bundles()
+    require_ledger_shards()
     pins = load_pins()
     base = _release_judgements()
     at = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
@@ -128,6 +137,7 @@ def test_the_precision_gate_refuses_stratum_count_drift_beyond_audited_frame() -
 
 
 def test_the_precision_gate_refuses_labels_or_audit_pins_that_disagree() -> None:
+    require_phase2_bundles(ESTIMATE_PIN, WITNESS_AUDIT_PIN, VOTEVIEW_R2_DIFF_PIN, "est-labels-a", "est-labels-b")
     pins = load_pins()
 
     class Swapped:

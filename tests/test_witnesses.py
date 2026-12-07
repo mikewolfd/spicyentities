@@ -16,6 +16,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from spicyentities.bundles import load_pins
+from _artifacts import require_phase2_bundles
 from spicyentities.witnesses import (
     DIGEST_FIELDS,
     EXPECTED,
@@ -47,11 +48,16 @@ def _oracle_digest(value: object) -> str:
 
 @pytest.fixture(scope="module")
 def rows() -> list[dict]:
+    require_phase2_bundles("wit-decisions", "wit-quarantine")
     return pq.read_table(io.BytesIO(load_pins().bytes("wit-decisions"))).to_pylist()
 
 
 @pytest.fixture(scope="module")
 def landing():
+    require_phase2_bundles(
+        "wit-decisions", "wit-quarantine", "wit-ct-witnesses", "wit-ct-witness-key-map",
+        "wit-ct-manifest", "wit-publication-index", "wit-receipts",
+    )
     return landed_witnesses()
 
 

@@ -33,6 +33,8 @@ from spicyentities.relationships import (
 )
 from spicyentities.names import NAME_RULE, normalize_name, normalized_sql
 
+from _artifacts import require_ledger_shards, require_phase2_bundles
+
 
 def _log(case_id: str, layer: str, message: str) -> None:
     path = os.environ.get("SPICYENTITIES_GATE_REJECTIONS_LOG")
@@ -107,6 +109,7 @@ def test_mention_normalization_and_keys_agree_between_python_and_sql() -> None:
 
 @pytest.mark.skipif(MENTION_BUNDLE not in load_pins(), reason="no relationship bundle pinned")
 def test_every_landed_mention_normalizes_identically_in_python_and_sql() -> None:
+    require_phase2_bundles(MENTION_BUNDLE)
     mentions = load_pins().table(MENTION_BUNDLE).to_pylist()
     assert {row["rule_version"] for row in mentions} == {NAME_RULE}
     con = duckdb.connect()
@@ -246,6 +249,7 @@ def test_a_file_the_pinned_index_does_not_publish_is_refused(tmp_path) -> None:
 def test_review_routes_conflicts_and_termination_anomalies_with_their_locators() -> None:
     """I5, I6, I9 on the pinned bundle: principal-committee conflicts carry every claim's locator; a stated LDA
     termination is the episode's end even when a later filing exists; unnormalizable names are kept."""
+    require_phase2_bundles(REVIEW_BUNDLE, EDGE_BUNDLE)
     from spicyentities.rulings import lda_ruling
 
     review = load_pins().table(REVIEW_BUNDLE).to_pylist()
@@ -276,6 +280,7 @@ def test_review_routes_conflicts_and_termination_anomalies_with_their_locators()
 
 @pytest.mark.skipif(EDGE_BUNDLE not in load_pins(), reason="no relationship bundle pinned")
 def test_pinned_bundle_holds_the_wall_and_the_contract() -> None:
+    require_phase2_bundles(EDGE_BUNDLE, RECEIPT_BUNDLE)
     receipts = [json.loads(line) for line in Path(load_pins()[RECEIPT_BUNDLE].path).read_text().splitlines() if line]
     check_receipts(receipts)  # layer 1, on the pinned receipts
     edges = load_pins().table(EDGE_BUNDLE)
@@ -378,6 +383,8 @@ def test_a_mention_judged_to_a_non_edge_system_identifier_projects() -> None:
 
 
 def test_committee_seat_mentions_judge_to_the_landed_committees() -> None:
+    require_phase2_bundles()
+    require_ledger_shards()
     from spicyentities.landing import landed
     from spicyentities.relationships import (
         committee_era_corroboration,
@@ -396,6 +403,7 @@ def test_committee_seat_mentions_judge_to_the_landed_committees() -> None:
 
 
 def test_insider_roles_reconcile_with_the_bundle_and_hold_what_the_dispositions_hold() -> None:
+    require_phase2_bundles("rl-edges", "rl4-standing-edges", "rl4-issuer-ciks", "rl4-receipts", "rl4-filing-edges")
     from spicyentities.guards import LOCATOR_NAMESPACES, METHOD_VERSION_PATTERN
     from spicyentities.relationships import RL4_ASSERTER, landed_insiders
 
@@ -433,6 +441,7 @@ def test_insider_roles_reconcile_with_the_bundle_and_hold_what_the_dispositions_
 
 
 def test_the_seed_fixture_cik_is_never_an_insider_issuer() -> None:
+    require_phase2_bundles("rl-edges", "rl4-standing-edges", "rl4-issuer-ciks", "rl4-receipts", "rl4-filing-edges")
     from spicyentities.landing import SEED_FIXTURE_CIKS
     from spicyentities.relationships import landed_insiders
 
@@ -442,6 +451,8 @@ def test_the_seed_fixture_cik_is_never_an_insider_issuer() -> None:
 def test_committee_names_keep_each_tenure() -> None:
     """R2: hsgo00's history keeps every tenure's interval, and an as-of read in one tenure shows only its name
     (Oversight and Government Reform 2007-2019 and again from 2025; Oversight and Reform in between)."""
+    require_phase2_bundles()
+    require_ledger_shards()
     from spicyentities.landing import landed
 
     spec, = (s for s in landed().specs if s["anchor"] == ("house_committee", "hsgo00"))
@@ -464,6 +475,8 @@ def test_an_ended_final_tenure_keeps_its_dated_row_beside_the_canonical() -> Non
     """F6: hlcn00's only name is its canonical, used 2019-01-03 .. 2023-01-03. The ended final tenure keeps its
     published interval as a dated row beside the canonical display label (which guard:canonical-label-agrees keeps
     current for every entity), so the tenure read names it within the tenure and no current name after it."""
+    require_phase2_bundles()
+    require_ledger_shards()
     from spicyentities.landing import landed
 
     spec, = (s for s in landed().specs if s["anchor"] == ("house_committee", "hlcn00"))
@@ -485,6 +498,8 @@ def test_insider_people_without_affirmative_evidence_are_reviewed() -> None:
     already-issued people stay (append-only ledger), and nothing new is minted for them. F1 added ten end-of-name
     dotted suffixes the `\b` boundary missed (nine S.A./N.V. names and one SARL; the seven S.a.r.l./S.A.S. names
     it caught by accident are named markers now): 29 -> 39 marker names over the 58,489 person owners."""
+    require_phase2_bundles()
+    require_ledger_shards()
     from spicyentities.landing import landed
 
     review = [q for q in landed().queue if q["category"] == "sec-person-review"]
@@ -550,6 +565,7 @@ def test_insider_roles_with_no_stated_end_stay_current_ten_years_and_say_so() ->
 
 def test_ultimate_parents_reconcile_with_the_bundle() -> None:
     """RL5: the pinned ACQ-RL5 bundle lands as built and reconciles with its BUNDLE.md before landing."""
+    require_phase2_bundles("rl-edges", "rl5-receipts", "rl5-edges", "rl5-held", "rl5-review", "rl5-endpoints", "rl5-summary")
     from spicyentities.guards import LOCATOR_NAMESPACES, RELATIONSHIP_ASSERTERS
     from spicyentities.relationships import RL5_ASSERTERS, RL5_EXPECTED, landed_ultimate_parents
 
@@ -578,6 +594,7 @@ def _rl5_receipts() -> dict:
 
 
 def test_the_pinned_rl5_receipts_pass_the_provenance_check() -> None:
+    require_phase2_bundles("rl5-receipts", "rl-publication-index")
     from spicyentities.bundles import load_pins
     from spicyentities.relationships import check_rl5_receipts, pinned_publication_index_sha256, rl5_pins_complete
 
@@ -608,6 +625,7 @@ def _seed_input(receipts: dict) -> dict:
 def test_incomplete_rl5_receipts_refuse(omission: str) -> None:
     """G3: empty or missing inputs, a seed input without an explicit index_sha256 (no default stands in for it), one
     naming another index, or no designated seed input at all: each refuses."""
+    require_phase2_bundles("rl5-receipts", "rl-publication-index")
     from spicyentities.bundles import load_pins
     from spicyentities.relationships import check_rl5_receipts, pinned_publication_index_sha256
 
@@ -630,6 +648,7 @@ def test_a_re_pin_in_a_warm_process_is_re_checked(tmp_path: Path, monkeypatch: p
     """H3: the RL5 landing and the bundle bytes are cached under the pins in force, not once per process. After a
     successful landing, re-pinning a receipt whose seed input lacks its index digest refuses in the same process
     (the stale validated landing and stale bytes are not served); restoring the pins lands again."""
+    require_phase2_bundles("rl-edges", "rl5-receipts", "rl5-edges", "rl5-held", "rl5-review", "rl5-endpoints", "rl5-summary")
     from spicyentities import bundles
     from spicyentities.relationships import RL5_RECEIPTS, landed_ultimate_parents
 
@@ -657,6 +676,7 @@ def test_a_re_pin_between_key_and_read_is_keyed_to_what_was_read(tmp_path: Path,
     effect right after the first read of the manifest (fix 5 read the key there, then re-read the manifest inside
     the landing): the value cached under the digest read is the full landing of those pins (19,525 edges, 6,651
     review rows), never a None computed from the flipped file; the flipped pins get their own key and value."""
+    require_phase2_bundles("rl-edges", "rl5-receipts", "rl5-edges", "rl5-held", "rl5-review", "rl5-endpoints", "rl5-summary")
     from spicyentities import bundles
     from spicyentities.relationships import landed_ultimate_parents
 

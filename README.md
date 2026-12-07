@@ -1,0 +1,178 @@
+# SpicyEntities
+
+SpicyEntities (`urn:spicyentities:catalog`) is an open-source civic entity catalog built on [Data Design Kit (DDK)](https://github.com/mikewolfd/data-design-kit) and [RefSpec](https://github.com/Formspec-Labs/RefSpec). It assigns opaque, append-only entity IDs (`person:<16-hex>`, `org:<16-hex>`) and cross-registry identifier mappings across U.S. federal legislators, federal judges, agencies, congressional committees, federal courts, SAM.gov contractors, SEC issuers, FEC committees, FDIC institutions, accredited schools, and public institutional relationships.
+
+Every release runs SQL identity and privacy guards inside DocSpec before selection: no identifier is owned twice, EINs never merge separate organizations, retired or renamed agencies keep their IDs and succession history, and statutory privacy walls fail closed.
+
+## Quickstart (5 Minutes, Zero External Data Required)
+
+All Python dependencies are pinned to public GitHub commits and wheels—no sibling checkouts or Phase 2 data artifacts are required.
+
+```sh
+git clone https://github.com/mikewolfd/spicyentities.git
+cd spicyentities
+uv sync --frozen
+```
+
+Run the DDK structural check, retired-host check, and offline test suite:
+
+```sh
+uv run --frozen python -m ddk check datamap/project.ddk.json --permit-root datamap
+uv run --frozen python -m spicyentities.sources refuse-retired src tests
+uv run --frozen pytest -q
+```
+
+Tests that inspect the full ~991K-row Phase 2 acquisition bundles or sharded ID ledger automatically skip when those external artifacts are absent, and run automatically whenever they are present.
+
+### Build a Compact Fixture Catalog & Viewer Config
+
+With a `docspec` executable available (set `SPICYENTITIES_DOCSPEC_BIN` or `DDK_DOCSPEC_BINARY`), build a complete schema-valid, guard-checked synthetic catalog with zero external bundles:
+
+```sh
+export SPICYENTITIES_DOCSPEC_BIN=/path/to/docspec
+
+uv run --frozen python -m spicyentities.build \
+  --fixture-only \
+  --output /tmp/spicyentities-fixture-cat
+```
+
+Generate the DDK Entity Profile viewer configuration for that catalog:
+
+```sh
+uv run --frozen python -m spicyentities.viewer \
+  --catalog /tmp/spicyentities-fixture-cat \
+  --output /tmp/spicyentities-viewer-owners.json
+```
+
+Pass the generated owners JSON and `viewer/theme.json` to the DDK viewer to browse entity profiles, crosswalk lookups, and standing relationships. You can also run the full 77-case SQL guard refusal suite against the compact fixture catalog:
+
+```sh
+uv run --frozen pytest tests/test_failcases.py --ddk-integration -q
+```
+
+## Querying the Public Release Directly with DuckDB over HTTPS
+
+Published `publishable`-only releases are hosted as entity-ID-sorted, ZSTD-compressed Parquet files with 32,768-row groups for fast HTTP Range point lookups. Start from the release manifest:
+
+`https://data.spicygov.ai/spicyentities/publication.v1.json`
+
+### Discover the Current Release URLs
+
+```sql
+INSTALL httpfs; LOAD httpfs;
+
+SELECT
+  releaseId,
+  publishedAt,
+  baseUrl || '/' || prefix AS release_root
+FROM read_json('https://data.spicygov.ai/spicyentities/publication.v1.json');
+```
+
+Substitute `<RELEASE_ROOT>` below with `release_root` from the manifest (for example, `https://data.spicygov.ai/spicyentities/releases/seed-v30-<lock12>`).
+
+### Resolve a Federal Legislator by Bioguide ID
+
+```sql
+SELECT
+  i.source_identifier AS bioguide_id,
+  r.current_entity_id AS person_id,
+  p.canonical_name,
+  p.primary_role,
+  cw.fec_candidate_id,
+  cw.identifier_count
+FROM read_parquet('<RELEASE_ROOT>/entity_identifiers.parquet') AS i
+JOIN read_parquet('<RELEASE_ROOT>/entity_resolution.parquet') AS r
+  ON r.entity_id = i.person_id
+JOIN read_parquet('<RELEASE_ROOT>/people.parquet') AS p
+  ON p.person_id = r.current_entity_id
+JOIN read_parquet('<RELEASE_ROOT>/person_crosswalk.parquet') AS cw
+  ON cw.person_id = r.current_entity_id
+WHERE i.source_system = 'bioguide'
+  AND i.source_identifier = 'P000197';
+```
+
+### Look Up a Federal Agency or SAM.gov Contractor
+
+```sql
+-- Federal agency by Regulations.gov code (with succession resolution)
+SELECT
+  cw.org_id,
+  cw.canonical_name,
+  cw.agency_id,
+  cw.agency_code,
+  r.resolution_status,
+  r.current_successor_entity_ids
+FROM read_parquet('<RELEASE_ROOT>/organization_crosswalk.parquet') AS cw
+JOIN read_parquet('<RELEASE_ROOT>/entity_resolution.parquet') AS r
+  ON r.entity_id = cw.org_id
+WHERE cw.agency_code = 'CMS';
+
+-- SAM.gov registrant by UEI
+SELECT org_id, canonical_name, org_kind, uei, sec_cik, state
+FROM read_parquet('<RELEASE_ROOT>/organization_crosswalk.parquet')
+WHERE uei = 'YLQMY5SGNE55';
+```
+
+### Inspect Public Institutional Relationships
+
+```sql
+SELECT
+  rel.relationship_type,
+  rel.subject_entity_id,
+  rel.object_entity_id,
+  rel.valid_from,
+  rel.valid_through,
+  rel.is_current,
+  rel.asserted_by
+FROM read_parquet('<RELEASE_ROOT>/projected_relationships.parquet') AS rel
+WHERE rel.relationship_type IN (
+    'committee_member',
+    'principal_campaign_committee',
+    'ultimate_parent',
+    'lobbies_for'
+  )
+  AND rel.is_current
+LIMIT 25;
+```
+
+## Audience & Statutory Privacy Boundaries
+
+Every entity, judgement, and relationship carries an explicit `audience` (`publishable` or `internal_evidence_only`). Public exports (`spicyentities.publish_public`) filter to `publishable` rows and run a fail-closed privacy audit before writing `publication.v1.json`.
+
+| Class | Default Audience | Governing Rule / Guard |
+| --- | --- | --- |
+| Public officials (legislators, federal judges), federal agencies, congressional committees, federal courts | `publishable` | `owner-public-federal-records@2026-12-07` |
+| Public federal org registries (SAM.gov registrants, SEC EDGAR issuers, FEC committees, FDIC institutions, accredited IPEDS schools) | `publishable` | `owner-public-federal-records@2026-12-07` |
+| Owner-ratified hearing witness links untouched by quarantine | `publishable` | `owner-witness-publication@2026-12-06`, `guard:witness-publication-ratified-only` |
+| 16 public institutional relationship types (`committee_member`, FEC candidate/committee links, LDA links, `ultimate_parent`, SEC `director_of`/`officer_of`/`ten_percent_owner_of`) when **both** endpoints are `publishable` | `publishable` | `guards.RELATIONSHIP_AUDIENCE_RULES`, `guard:relationship-audience`, `guard:relationship-audience-rule` |
+| Private individuals (`sec_person` Section 16 reporting owners, clinicians, commenters, unratified or quarantined hearing witnesses) | `internal_evidence_only` | `guard:judgement-audience-within-participants`, `guard:relationship-audience`, `guard:witness-publication-ratified-only` |
+| Provisional school sub-units, constructed test fixtures, free-text SEC insider roles (`insider_other_role_of`, `former_insider_role_of`) | `internal_evidence_only` | `apply_relationship_audience_policy()`, `guard:relationship-audience-rule` |
+| Negative/unsure judgements, review queue, raw witness events, raw CT appearances, identifier claims, relationship mentions | `internal_evidence_only` | Excluded from public export allowlist (`publish_public.FORBIDDEN_INTERNAL_TABLES`) |
+| Campaign contribution edges (`52 U.S.C. 30111(a)(4)`) and financial disclosure edges (`5 U.S.C. 13107`) | **Prohibited** | Refused at source allowlist, extraction filter, DocSpec guards (`guard:no-contributor-edges`, `guard:no-financial-disclosure-edges`), and export audit |
+
+## Repository Layout & Upstream Acquisitions
+
+- `datamap/`: Five-layer DDK project (`original/`, `source/`, `extracted/`, `linked/`, `answers/`), `project.ddk.json`, `policy.ddk.json`, and RefSpec identifier definitions. JSON declarations are generated by `uv run python -m spicyentities.build --write-declarations`; SQL recipes live under `datamap/*/sql/`.
+- `src/spicyentities/build.py`: Catalog declaration generator and release builder (`--fixture-only` for self-contained builds; full Phase 2 builds when external bundles and ledger shards are present).
+- `src/spicyentities/guards.py`: Closed vocabularies, `RELATIONSHIP_AUDIENCE_RULES`, and ODCS SQL quality guards compiled into DocSpec zero-counters.
+- `src/spicyentities/fixtures.py`: Compact synthetic fixture generator and deterministic in-memory ledger powering zero-artifact builds and fast guard failcases.
+- `src/spicyentities/acquisitions/`: Version-controlled Phase 2 upstream acquisition and bundle-builder pipelines. List all pipelines and run individual lanes via:
+  ```sh
+  uv run --frozen python -m spicyentities.acquisitions list
+  ```
+- `src/spicyentities/publish_public.py`: Publishable-only entity-sorted Parquet exporter, fail-closed privacy auditor, manifest verifier, and atomic Cloudflare R2 publisher (`export`, `audit`, `verify`, `publish`).
+- `src/spicyentities/viewer.py` and `viewer/theme.json`: DDK viewer configuration generator and Entity Profile theme.
+- `fixtures/`: Digest-pinned in-repo inputs (RefSpec Agency Registry View 1.7, agency termination history, 3M SAM public fixture).
+- `bundles/phase2.pin.json` and `ledger/`: Digest pins for external Phase 2 acquisition bundles (`SPICYENTITIES_BUNDLES_ROOT`) and the append-only sharded entity ID ledger (`SPICYENTITIES_LEDGER_STORE`).
+- `tests/`: Offline unit tests, privacy/audience tests, public exporter tests, acquisition tests, and DocSpec SQL guard failcases (`tests/failcases/`, `tests/test_failcases.py`).
+
+## Local Editable Overrides (Cross-Repo Maintainers)
+
+Contributors hacking on `data-design-kit` or `refspec` alongside `spicyentities` do not need to edit `pyproject.toml`. Install local sibling checkouts on top of the locked environment with `uv pip install -e`:
+
+```sh
+uv sync --frozen
+uv pip install --no-deps -e ../data-design-kit -e ../spicy-stack/RefSpec
+```
+
+Or point `UV_OVERRIDE` at a local requirements override file (e.g. `data-design-kit @ file:///path/to/data-design-kit`) during local development, keeping committed `pyproject.toml` and `uv.lock` pinned to public upstream commits.

@@ -11,9 +11,10 @@ supported-markers = [
 
 [manifest]
 overrides = [
-    { name = "rulespec-artifacts", path = "../spicy-stack/RefSpec/vendor/rulespec_artifacts-1.1.3-py3-none-any.whl" },
-    { name = "rulespec-conformance", path = "../spicy-stack/RefSpec/vendor/rulespec_conformance-0.2.0rc19-py3-none-any.whl" },
-    { name = "spicy-docs", extras = ["acquisition", "pdf-pypdf"], editable = "../spicy-stack/spicy-docs" },
+    { name = "rulespec-artifacts", url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/aa0fbf5e27333cbdb2e17a511ae79cc080df5cbf/vendor/rulespec_artifacts-1.1.3-py3-none-any.whl" },
+    { name = "rulespec-conformance", url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/aa0fbf5e27333cbdb2e17a511ae79cc080df5cbf/vendor/rulespec_conformance-0.2.0rc19-py3-none-any.whl" },
+    { name = "spicy-docs", extras = ["acquisition", "pdf-pypdf"], url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/aa0fbf5e27333cbdb2e17a511ae79cc080df5cbf/vendor/spicy_docs-0.85.0%2Breaders.20261203.5-py3-none-any.whl" },
+    { name = "spicy-docs-citations", url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/aa0fbf5e27333cbdb2e17a511ae79cc080df5cbf/vendor/spicy_docs_citations-1.2.3-py3-none-any.whl" },
 ]
 
 [[package]]
@@ -283,7 +284,7 @@ wheels = [
 [[package]]
 name = "data-design-kit"
 version = "0.2.0"
-source = { editable = "../data-design-kit" }
+source = { git = "https://github.com/mikewolfd/data-design-kit.git?rev=f509c40d28770a07cde017c48e90d1a07749d2fc#f509c40d28770a07cde017c48e90d1a07749d2fc" }
 dependencies = [
     { name = "blake3" },
     { name = "jsonschema" },
@@ -292,27 +293,6 @@ dependencies = [
     { name = "rdflib" },
     { name = "referencing" },
 ]
-
-[package.metadata]
-requires-dist = [
-    { name = "blake3", specifier = ">=0.4" },
-    { name = "datacontract-cli", marker = "extra == 'quality-cli'", specifier = ">=1.2.9" },
-    { name = "duckdb", marker = "extra == 'conformance'", specifier = ">=1.1" },
-    { name = "duckdb", marker = "extra == 'quality-cli'", specifier = ">=1.1" },
-    { name = "ibis-framework", marker = "extra == 'quality-cli'", specifier = ">=9.0" },
-    { name = "jsonschema", specifier = ">=4.23" },
-    { name = "mcp", specifier = ">=1.2" },
-    { name = "open-data-contract-standard", marker = "extra == 'quality-cli'", specifier = ">=3.2.0" },
-    { name = "pandas", marker = "extra == 'quality-cli'", specifier = ">=2.2" },
-    { name = "pyarrow", specifier = ">=18.0" },
-    { name = "pytest", marker = "extra == 'conformance'", specifier = ">=8.0" },
-    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
-    { name = "rdflib", specifier = ">=7.1" },
-    { name = "referencing", specifier = ">=0.35" },
-    { name = "sqlglot", marker = "extra == 'conformance'", specifier = ">=25.0" },
-    { name = "sqlglot", marker = "extra == 'quality-cli'", specifier = ">=25.0" },
-]
-provides-extras = ["quality-cli", "dev", "conformance"]
 
 [[package]]
 name = "duckdb"
@@ -1029,7 +1009,7 @@ wheels = [
 [[package]]
 name = "refspec"
 version = "0.1.0.dev31"
-source = { editable = "../spicy-stack/RefSpec" }
+source = { git = "https://github.com/Formspec-Labs/RefSpec.git?rev=aa0fbf5e27333cbdb2e17a511ae79cc080df5cbf#aa0fbf5e27333cbdb2e17a511ae79cc080df5cbf" }
 dependencies = [
     { name = "backports-zstd" },
     { name = "duckdb" },
@@ -1045,39 +1025,6 @@ dependencies = [
     { name = "rulespec-conformance" },
     { name = "spicy-docs", extra = ["acquisition", "pdf-pypdf"] },
     { name = "typing-extensions" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "backports-zstd", marker = "python_full_version < '3.14'", specifier = "==1.6.0" },
-    { name = "duckdb", specifier = ">=1.5.5,<2" },
-    { name = "httpx", specifier = ">=0.28,<1" },
-    { name = "jsonschema", specifier = ">=4.26,<5" },
-    { name = "numpy", marker = "extra == 'vectors'", specifier = ">=1.26,<3" },
-    { name = "openpyxl", specifier = ">=3.1,<4" },
-    { name = "pyarrow", specifier = "==25.0.1" },
-    { name = "pymarc", specifier = ">=5.1,<6" },
-    { name = "pypdf", specifier = ">=6,<7" },
-    { name = "rdflib", specifier = ">=7.1,<8" },
-    { name = "referencing", specifier = ">=0.37,<1" },
-    { name = "rulespec-artifacts", path = "../spicy-stack/RefSpec/vendor/rulespec_artifacts-1.1.3-py3-none-any.whl" },
-    { name = "rulespec-conformance", path = "../spicy-stack/RefSpec/vendor/rulespec_conformance-0.2.0rc19-py3-none-any.whl" },
-    { name = "spicy-docs", extras = ["acquisition", "pdf-pypdf"], path = "../spicy-stack/RefSpec/vendor/spicy_docs-0.85.0+readers.20261203.5-py3-none-any.whl" },
-    { name = "typing-extensions", specifier = ">=4.12,<5" },
-]
-provides-extras = ["vectors"]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "boto3", specifier = ">=1.40,<2" },
-    { name = "numpy", specifier = ">=1.26,<3" },
-    { name = "owlrl", specifier = "==7.1.4" },
-    { name = "pyoxigraph", specifier = "==0.5.9" },
-    { name = "pyshacl", specifier = "==0.31.0" },
-    { name = "pytest", specifier = ">=8,<9" },
-    { name = "pytest-xdist", specifier = ">=3.6,<4" },
-    { name = "pyyaml", specifier = ">=6,<7" },
-    { name = "ruff", specifier = "==0.16.0" },
 ]
 
 [[package]]
@@ -1147,15 +1094,15 @@ wheels = [
 [[package]]
 name = "rulespec-artifacts"
 version = "1.1.3"
-source = { path = "../spicy-stack/RefSpec/vendor/rulespec_artifacts-1.1.3-py3-none-any.whl" }
+source = { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/aa0fbf5e27333cbdb2e17a511ae79cc080df5cbf/vendor/rulespec_artifacts-1.1.3-py3-none-any.whl" }
 wheels = [
-    { filename = "rulespec_artifacts-1.1.3-py3-none-any.whl", hash = "sha256:c551f489c54ef912fdc33fb056d37e5f079bbeb1a8cb4e6f6e52844aecb333ca" },
+    { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/aa0fbf5e27333cbdb2e17a511ae79cc080df5cbf/vendor/rulespec_artifacts-1.1.3-py3-none-any.whl", hash = "sha256:c551f489c54ef912fdc33fb056d37e5f079bbeb1a8cb4e6f6e52844aecb333ca" },
 ]
 
 [[package]]
 name = "rulespec-conformance"
 version = "0.2.0rc19"
-source = { path = "../spicy-stack/RefSpec/vendor/rulespec_conformance-0.2.0rc19-py3-none-any.whl" }
+source = { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/aa0fbf5e27333cbdb2e17a511ae79cc080df5cbf/vendor/rulespec_conformance-0.2.0rc19-py3-none-any.whl" }
 dependencies = [
     { name = "pyshacl" },
     { name = "rdfcanon" },
@@ -1163,7 +1110,7 @@ dependencies = [
     { name = "rulespec-artifacts" },
 ]
 wheels = [
-    { filename = "rulespec_conformance-0.2.0rc19-py3-none-any.whl", hash = "sha256:bb1e2fd674b8863be8022b2bafe4093279194c8dde7aa2c6ce0a6a28ec48e218" },
+    { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/aa0fbf5e27333cbdb2e17a511ae79cc080df5cbf/vendor/rulespec_conformance-0.2.0rc19-py3-none-any.whl", hash = "sha256:bb1e2fd674b8863be8022b2bafe4093279194c8dde7aa2c6ce0a6a28ec48e218" },
 ]
 
 [package.metadata]
@@ -1249,12 +1196,15 @@ wheels = [
 [[package]]
 name = "spicy-docs"
 version = "0.85.0+readers.20261203.5"
-source = { editable = "../spicy-stack/spicy-docs" }
+source = { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/aa0fbf5e27333cbdb2e17a511ae79cc080df5cbf/vendor/spicy_docs-0.85.0%2Breaders.20261203.5-py3-none-any.whl" }
 dependencies = [
     { name = "inflate64" },
     { name = "jsonschema" },
     { name = "rulespec-artifacts" },
     { name = "spicy-docs-citations" },
+]
+wheels = [
+    { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/aa0fbf5e27333cbdb2e17a511ae79cc080df5cbf/vendor/spicy_docs-0.85.0%2Breaders.20261203.5-py3-none-any.whl", hash = "sha256:f8521e9bd57b89fcc086eac779483d818cabc141eba7ee709c9cf9098b5f6f43" },
 ]
 
 [package.optional-dependencies]
@@ -1274,8 +1224,8 @@ requires-dist = [
     { name = "beautifulsoup4", marker = "extra == 'html'", specifier = "==4.14.3" },
     { name = "beautifulsoup4", marker = "extra == 'record-speeches'", specifier = "==4.14.3" },
     { name = "boto3", marker = "extra == 'acquisition'" },
-    { name = "congressionalrecord", marker = "extra == 'record-speeches'", git = "https://github.com/mikewolfd/congressional-record?rev=ee5ba237b7db90bbf8a8fa438f2eb68a0077d973" },
-    { name = "deltatrack", marker = "extra == 'bill-diff'", git = "https://github.com/civictechdc/DeltaTrack?rev=c636448ba08d55bba7cb8c884aad0f5ac1ccf2f6" },
+    { name = "congressionalrecord", marker = "extra == 'record-speeches'", specifier = "==2.3.0" },
+    { name = "deltatrack", marker = "extra == 'bill-diff'", specifier = "==0.1.0" },
     { name = "docling", extras = ["ocrmac", "rapidocr"], marker = "extra == 'pdf-docling'", specifier = "==2.131.0" },
     { name = "duckdb", marker = "extra == 'courtlistener-local'", specifier = ">=1.5.5,<2" },
     { name = "httpx", marker = "extra == 'acquisition'" },
@@ -1297,26 +1247,20 @@ requires-dist = [
     { name = "pypdf", marker = "extra == 'pdf-pypdf'", specifier = ">=6,<7" },
     { name = "pyyaml", marker = "extra == 'yaml'", specifier = ">=6,<7" },
     { name = "rapidocr-onnxruntime", marker = "extra == 'pdf-rapidocr'", specifier = ">=1.4.4,<2" },
-    { name = "rulespec-artifacts", path = "../spicy-stack/spicy-docs/vendor/rulespec_artifacts-1.1.3-py3-none-any.whl" },
-    { name = "spicy-docs-citations", editable = "../spicy-stack/spicy-docs/src" },
+    { name = "rulespec-artifacts", specifier = "==1.1.3" },
+    { name = "spicy-docs-citations", specifier = "==1.2.3" },
     { name = "tqdm", marker = "extra == 'acquisition'" },
     { name = "warcio", marker = "extra == 'acquisition'", specifier = "==1.7.5" },
 ]
-provides-extras = ["acquisition", "public-table", "courtlistener-local", "html", "yaml", "pdf", "pdf-pypdf", "pdf-rapidocr", "pdf-apple", "pdf-mlx", "pdf-gemini", "pdf-openai", "pdf-docling", "bill-diff", "record-speeches", "reconstruct"]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "duckdb" },
-    { name = "msgspec", specifier = ">=0.18,<1" },
-    { name = "pytest" },
-    { name = "ruff" },
-    { name = "ty" },
-]
+provides-extras = ["acquisition", "bill-diff", "courtlistener-local", "html", "pdf", "pdf-apple", "pdf-docling", "pdf-gemini", "pdf-mlx", "pdf-openai", "pdf-pypdf", "pdf-rapidocr", "public-table", "reconstruct", "record-speeches", "yaml"]
 
 [[package]]
 name = "spicy-docs-citations"
 version = "1.2.3"
-source = { editable = "../spicy-stack/spicy-docs/src" }
+source = { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/aa0fbf5e27333cbdb2e17a511ae79cc080df5cbf/vendor/spicy_docs_citations-1.2.3-py3-none-any.whl" }
+wheels = [
+    { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/aa0fbf5e27333cbdb2e17a511ae79cc080df5cbf/vendor/spicy_docs_citations-1.2.3-py3-none-any.whl", hash = "sha256:c43bff00d97ca80940691be91ecbb8d8bdb1db16f07c65f4a45d9e0b14e36ed9" },
+]
 
 [[package]]
 name = "spicyentities"
@@ -1343,9 +1287,9 @@ eval = [
 
 [package.metadata]
 requires-dist = [
-    { name = "data-design-kit", editable = "../data-design-kit" },
+    { name = "data-design-kit", git = "https://github.com/mikewolfd/data-design-kit.git?rev=f509c40d28770a07cde017c48e90d1a07749d2fc" },
     { name = "pyarrow", specifier = ">=18.0" },
-    { name = "refspec", editable = "../spicy-stack/RefSpec" },
+    { name = "refspec", git = "https://github.com/Formspec-Labs/RefSpec.git?rev=aa0fbf5e27333cbdb2e17a511ae79cc080df5cbf" },
 ]
 
 [package.metadata.requires-dev]

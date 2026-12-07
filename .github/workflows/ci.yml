@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Install locked dependencies
+        run: uv sync --frozen
+
+      - name: Check DDK declarations and policies
+        run: uv run --frozen python -m ddk check datamap/project.ddk.json --permit-root datamap
+
+      - name: Refuse retired upstream hosts
+        run: uv run --frozen python -m spicyentities.sources refuse-retired src tests
+
+      - name: Run offline test suite
+        run: uv run --frozen pytest -q

@@ -18,7 +18,12 @@ from spicyentities.agencies import (
     seed_agencies,
 )
 from spicyentities.build import CATALOG_USED_DEFINITIONS
+from spicyentities.bundles import Pins
 from spicyentities.paths import DATAMAP_ROOT
+
+from _artifacts import require_ledger_shards, require_phase2_bundles
+
+_EMPTY_PINS = Pins({}, ("test", ""))
 
 
 def test_definitions_are_byte_identical_to_the_installed_refspec_package() -> None:
@@ -121,7 +126,7 @@ def test_agency_fiscal_codes_are_namespaced_and_cgac_never_an_identifier() -> No
     from spicyentities.agencies import agency_records
 
     view = load_agency_view()
-    records = agency_records(view, seed_agencies(view))
+    records = agency_records(view, seed_agencies(view), _EMPTY_PINS)
     assert len(records["fiscal"]) == 2161
     assert all(row["value"].startswith(f"urn:ref:{row['namespace']}:") for row in records["fiscal"])
     assert {row["namespace"] for row in records["fiscal"] if row["kind"] == "attribute"} == {"cgac", "frec"}
@@ -145,7 +150,7 @@ def test_agency_fiscal_codes_refuse_a_bare_code() -> None:
     bare = ({**rows[0], "value": rows[0]["value"].rsplit(":", 1)[1]}, *rows[1:])
     planted = replace(view, members={**view.members, FISCAL_CODES_MEMBER: (body, bare)})
     with pytest.raises(ValueError, match="not a namespaced"):
-        agency_records(planted, seed_agencies(planted))
+        agency_records(planted, seed_agencies(planted), _EMPTY_PINS)
 
 
 @pytest.mark.parametrize("member", [
@@ -187,14 +192,14 @@ def test_a_view_that_changes_judged_rows_refuses_until_its_judgements_are_redate
     from spicyentities.agencies import JUDGEMENT_METHOD, ORGANIZATIONS_MEMBER, agency_records
 
     view = load_agency_view()
-    records = agency_records(view, seed_agencies(view))
+    records = agency_records(view, seed_agencies(view), _EMPTY_PINS)
     assert {row["method"] for row in records["judgements"]} == {JUDGEMENT_METHOD} == {"agency-registry-view@1.6"}
     assert len(records["judgements"]) == 596
     body, rows = view.members[ORGANIZATIONS_MEMBER]
     renamed = tuple({**row, "slug": "renamed-" + row["slug"]} if row["fr_id"] == 12 else row for row in rows)
     planted = replace(view, members={**view.members, ORGANIZATIONS_MEMBER: (body, renamed)})
     with pytest.raises(ValueError, match="changes judged rows"):
-        agency_records(planted, seed_agencies(planted))
+        agency_records(planted, seed_agencies(planted), _EMPTY_PINS)
 
 
 def test_agency_view_refuses_a_pin_that_disagrees_with_the_manifest(tmp_path: Path) -> None:
@@ -225,6 +230,8 @@ def test_seed_agencies_refuses_a_successor_outside_the_selection() -> None:
 
 def test_every_agency_carries_its_numeric_fr_id_on_its_issued_entity() -> None:
     """R1: a consumer holding FR 12 joins through linked/entity-identifiers; IDs stay anchored on the slug."""
+    require_phase2_bundles()
+    require_ledger_shards()
     from spicyentities._seed_data import _entity_specs
     from spicyentities.ledger import load_ledger
 

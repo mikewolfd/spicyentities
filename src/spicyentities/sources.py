@@ -427,8 +427,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(receipt_captures(), indent=1))
         return 0
     if args.command == "refuse-retired":
-        files = [p for path in args.paths for p in ([path] if path.is_file() else sorted(path.rglob("*")))
-                 if p.is_file()]
+        files = [
+            p for path in args.paths for p in ([path] if path.is_file() else sorted(path.rglob("*")))
+            if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"
+        ]
         hits = retired_hits(((str(p), p.read_text(encoding="utf-8", errors="replace")) for p in files),
                             load_registry())
         print("\n".join(hits) or "no retired host named")

@@ -37,6 +37,8 @@ from spicyentities.guards import (
 from spicyentities.landing_registrants import ANCHORED
 from spicyentities.ledger import load_ledger
 from spicyentities.bundles import load_pins
+
+from _artifacts import require_ledger_shards, require_phase2_bundles
 from spicyentities.relationships import (
     apply_relationship_audience_policy,
     require_allowed,
@@ -451,6 +453,8 @@ def test_relationship_audience_and_statutory_guards_in_duckdb() -> None:
 
 @pytest.fixture(scope="module")
 def assembled_release() -> dict[str, object]:
+    require_phase2_bundles()
+    require_ledger_shards()
     agencies = seed_agencies(load_agency_view())
     sha_by_system = {
         system: "0" * 64

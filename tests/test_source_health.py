@@ -11,6 +11,8 @@ import pytest
 from spicyentities import sources
 from spicyentities.sources import Response, health, load_registry, receipt_captures, retired_hits
 
+from _artifacts import require_phase2_bundles
+
 RECORDED = json.loads((Path(__file__).parent / "data/source_health_recorded.json").read_text())
 NOW = datetime.fromisoformat(RECORDED["checked_at"])
 VOTEVIEW = "HEAD https://voteview.com/static/data/out/members/HSall_members.csv"
@@ -47,6 +49,7 @@ def _with(key: str, **changes) -> dict:
 
 @pytest.fixture(scope="module")
 def captures():
+    require_phase2_bundles()
     return receipt_captures()
 
 
@@ -119,8 +122,9 @@ def test_three_unreachable_runs_make_a_source_dead(tmp_path, captures) -> None:
 
 
 def test_a_file_naming_a_retired_host_is_refused(tmp_path) -> None:
+    retired_host = load_registry()["retired"][0]["hosts"][0]
     script = tmp_path / "acquire.py"
-    script.write_text('URL = "https://lda.senate.gov/api/v1/registrants/"\nOK = "https://lda.gov/api/v1/"\n')
+    script.write_text(f'URL = "https://{retired_host}/api/v1/registrants/"\nOK = "https://lda.gov/api/v1/"\n')
     assert sources.main(["refuse-retired", str(script)]) == 1
     script.write_text('OK = "https://lda.gov/api/v1/" # and grid-like words: grid.acre\n')
     assert sources.main(["refuse-retired", str(script)]) == 0

@@ -30,6 +30,8 @@ from spicyentities.ledger import (
     read_manifest,
 )
 
+from _artifacts import require_ledger_shards, require_phase2_bundles
+
 
 def _copy_ledger(tmp_path: Path) -> Path:
     return copy_ledger(tmp_path / "ledger")
@@ -40,6 +42,8 @@ def _seed_claims(agencies=None):
 
 
 def test_committed_ledger_issues_every_seed_anchor_an_opaque_id() -> None:
+    require_phase2_bundles()
+    require_ledger_shards()
     ledger = load_ledger()
     assert seed_entity_anchors() == []
     anchors = [(claim.kind, *claim.anchor) for claim in _seed_claims()]
@@ -53,6 +57,7 @@ def test_committed_ledger_issues_every_seed_anchor_an_opaque_id() -> None:
 
 
 def test_issue_appends_once_and_the_chain_refuses_edits(tmp_path: Path) -> None:
+    require_ledger_shards()
     path = _copy_ledger(tmp_path)
     before = path.read_bytes()
     existing = next(iter(load_ledger(path).by_anchor))
@@ -75,6 +80,7 @@ def test_issue_appends_once_and_the_chain_refuses_edits(tmp_path: Path) -> None:
 
 
 def test_shortened_ledger_is_refused_against_its_pinned_head(tmp_path: Path) -> None:
+    require_ledger_shards()
     path = _copy_ledger(tmp_path)
     lines = path.read_bytes().splitlines(keepends=True)
     total = json.loads(head_path_for(path).read_bytes())["seq"]
@@ -87,6 +93,8 @@ def test_shortened_ledger_is_refused_against_its_pinned_head(tmp_path: Path) -> 
 
 def test_a_later_rename_keeps_the_issued_entity_id(tmp_path: Path) -> None:
     """Simulate CMS renamed after the seed: the new slug resolves to CMS's issued ID, nothing is minted."""
+    require_phase2_bundles()
+    require_ledger_shards()
     ledger = load_ledger()
     agencies = seed_agencies(load_agency_view())
     cms_id = ledger.id_for("organization", "federal_agencies", "centers-for-medicare-medicaid-services")
@@ -104,6 +112,7 @@ def test_a_later_rename_keeps_the_issued_entity_id(tmp_path: Path) -> None:
 
 
 def test_missing_anchor_points_at_issuance() -> None:
+    require_ledger_shards()
     with pytest.raises(KeyError, match="issue-seed"):
         load_ledger().id_for("person", "bioguide", "X000000")
 
@@ -135,6 +144,7 @@ def test_once_per_entity_systems_follow_the_refspec_multiplicity() -> None:
 
 def test_a_shared_ein_never_recovers_another_entitys_id() -> None:
     """A new SEC registrant carrying the sponsor's EIN, with the sponsor absent: it needs a new ID."""
+    require_ledger_shards()
     claim = EntityClaim("organization", ("sec", "9999999977"), (("sec", "9999999977"), ("ein", "999999902")))
     resolved, missing = load_ledger().resolve([claim], recovery_systems=anchor_recovery_systems())
     assert (resolved, missing) == ({}, [claim])
@@ -152,6 +162,7 @@ def test_a_witness_whose_component_gains_a_lower_lobbyist_id_keeps_its_issued_id
     assert {s: system_multiplicity(s) for s in RECOVERY_OVERRIDES} == {"lda_lobbyist": None,
                                                                        "ct_witness_appearance": "multiple"}
     assert not set(RECOVERY_OVERRIDES) & set(once_per_entity_systems())
+    require_ledger_shards()
     ledger = load_ledger()
     (_, _, lobbyist), person = min(((a, i) for a, i in ledger.by_anchor.items() if a[:2] == ("person", "lda_lobbyist")),
                                    key=lambda item: int(item[0][2]))
@@ -167,6 +178,7 @@ def test_a_witness_whose_component_gains_a_lower_lobbyist_id_keeps_its_issued_id
 def test_two_minted_witnesses_in_one_claim_still_refuse() -> None:
     """Recovery never merges: a component that now spans two minted witnesses' anchors names two issued IDs and
     refuses (the owner rules a merge through redirects, never through the ledger)."""
+    require_ledger_shards()
     ledger = load_ledger()
     two = sorted((a[2] for a in ledger.by_anchor if a[:2] == ("person", "lda_lobbyist")), key=int)[:2]
     claim = EntityClaim("person", ("lda_lobbyist", "0"), (("lda_lobbyist", "0"), *(("lda_lobbyist", v) for v in two)))
@@ -175,6 +187,7 @@ def test_two_minted_witnesses_in_one_claim_still_refuse() -> None:
 
 
 def test_interrupted_issuance_recovers_one_line_and_refuses_two(tmp_path: Path, caplog) -> None:
+    require_ledger_shards()
     path = _copy_ledger(tmp_path)
     head = head_path_for(path)
     pinned = head.read_bytes()
@@ -202,7 +215,8 @@ def _fresh(tmp_path: Path, n: int, shard_lines: int) -> tuple[Path, list[str]]:
     return path, ids
 
 
-def test_the_tail_rotates_into_shards_and_the_chain_spans_them(tmp_path: Path) -> None:
+def test_the_tail_rotates_into_shards_and_the_chain_spans_them(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SPICYENTITIES_LEDGER_STORE", raising=False)
     path, ids = _fresh(tmp_path, 23, shard_lines=10)
     manifest = read_manifest(path)
     assert [(s.first, s.last) for s in manifest.shards] == [(1, 10), (11, 20)]
@@ -223,7 +237,8 @@ def test_the_tail_rotates_into_shards_and_the_chain_spans_them(tmp_path: Path) -
     assert len(load_ledger(path).by_anchor) == 31
 
 
-def test_a_missing_or_tampered_shard_refuses(tmp_path: Path) -> None:
+def test_a_missing_or_tampered_shard_refuses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SPICYENTITIES_LEDGER_STORE", raising=False)
     path, _ = _fresh(tmp_path, 23, shard_lines=10)
     shard = read_manifest(path).shards[0]
     shard_file = tmp_path / "store/shards" / shard.file_name
@@ -255,7 +270,8 @@ def test_a_missing_or_tampered_shard_refuses(tmp_path: Path) -> None:
         load_ledger(path)
 
 
-def test_an_interrupted_rotation_is_repaired_once_and_logged(tmp_path: Path, caplog) -> None:
+def test_an_interrupted_rotation_is_repaired_once_and_logged(tmp_path: Path, caplog, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SPICYENTITIES_LEDGER_STORE", raising=False)
     path, _ = _fresh(tmp_path, 9, shard_lines=10)
     issue([("person", "bioguide", "X000009"), ("person", "bioguide", "X000010")], path)
     assert read_manifest(path).sealed == 10
@@ -282,7 +298,8 @@ def test_the_committed_ledger_is_sharded_from_the_accepted_history() -> None:
     assert len(LEDGER_PATH.read_bytes().splitlines()) < manifest.shard_lines
 
 
-def test_upload_shards_keys_by_digest_and_verifies_by_listing(tmp_path: Path) -> None:
+def test_upload_shards_keys_by_digest_and_verifies_by_listing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SPICYENTITIES_LEDGER_STORE", raising=False)
     boto3 = pytest.importorskip("boto3")
     moto = pytest.importorskip("moto")
     from spicyentities.ledger import upload_shards

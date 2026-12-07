@@ -27,7 +27,7 @@ def configure_viewer(
     output: Path | str,
     *,
     docspec: Path | str | None = None,
-    evidence: Path | str,
+    evidence: Path | str | None = None,
     python: Path | str | None = None,
     ddk_source: Path | str | None = None,
     catalog_id: str = "spicyentities",
@@ -79,7 +79,9 @@ def configure_viewer(
     binary = Path(resolve_docspec_binary(docspec)).resolve(strict=True)
     docspec_sha256 = sha256(binary.read_bytes()).hexdigest()
 
-    evidence_path = Path(evidence).resolve()
+    output_path = Path(output)
+    default_evidence = output_path.with_name(f"{output_path.stem}-evidence")
+    evidence_path = (default_evidence if evidence is None else Path(evidence)).resolve()
     evidence_path.mkdir(parents=True, exist_ok=True)
     receipts_dir = evidence_path / "native-receipts"
     receipts_dir.mkdir(parents=True, exist_ok=True)
@@ -111,7 +113,6 @@ def configure_viewer(
         "localSql": local_sql,
     }
 
-    output_path = Path(output)
     _write_json(output_path, [entry])
     return {
         "status": "passed",
@@ -128,7 +129,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--data-dir", type=Path, help="Companion data directory (defaults to sibling data/)")
     parser.add_argument("--output", type=Path, required=True, help="Output path for viewer owners JSON config")
     parser.add_argument("--docspec", type=Path, help="Explicit path to DocSpec runtime executable")
-    parser.add_argument("--evidence", type=Path, required=True, help="Directory for retained native query receipts")
+    parser.add_argument(
+        "--evidence",
+        type=Path,
+        help="Directory for retained native query receipts (defaults to sibling <output-stem>-evidence/)",
+    )
     parser.add_argument("--python", type=Path, help="Optional Python executable for localSql compatibility")
     parser.add_argument("--ddk-source", type=Path, help="Optional DDK source checkout for localSql compatibility")
     parser.add_argument("--catalog-id", default="spicyentities", help="Viewer application ID (default: spicyentities)")

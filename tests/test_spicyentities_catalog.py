@@ -1341,7 +1341,7 @@ def test_seed_release_refuses_mismatched_project_before_staging(tmp_path, fake_d
 def test_seed_release_preserves_selection_on_foreign_catalog_id(tmp_path, fake_docspec, monkeypatch, stage) -> None:
     catalog, data = tmp_path / "catalog", tmp_path / "data"
     backend = _SeedBackend()
-    options = {"data_dir": data, "docspec": fake_docspec, "backend": backend}
+    options = {"data_dir": data, "docspec": fake_docspec, "backend": backend, "fixture_only": True}
     res_a = build_seed_release(catalog, **options)
     project = write_catalog_declarations(tmp_path / "copied")
     foreign_id = "urn:example:foreign-catalog"
@@ -1428,7 +1428,7 @@ def test_seed_release_preserves_both_outputs_on_failure(tmp_path, fake_docspec, 
     catalog = tmp_path / "catalog"
     data = tmp_path / "data"
     backend = _SeedBackend()
-    build_seed_release(catalog, data_dir=data, backend=backend, docspec=fake_docspec)
+    build_seed_release(catalog, data_dir=data, backend=backend, docspec=fake_docspec, fixture_only=True)
     assert backend.calls == ["execute_job", "build_catalog", "export_frozen_catalog_release"]
     before = _snapshot(tmp_path)
     backend.failure = failure
@@ -1440,7 +1440,8 @@ def test_seed_release_preserves_both_outputs_on_failure(tmp_path, fake_docspec, 
         monkeypatch.setattr(os, "replace", interrupt_selection)
 
     with pytest.raises(KeyboardInterrupt if failure == "select" else RuntimeError, match="Injected"):
-        build_seed_release(catalog, data_dir=data, backend=backend, docspec=fake_docspec, overwrite=True)
+        build_seed_release(catalog, data_dir=data, backend=backend, docspec=fake_docspec, overwrite=True,
+                           fixture_only=True)
 
     assert _snapshot(tmp_path) == before
 
@@ -1449,12 +1450,13 @@ def test_seed_release_refuses_crossed_and_half_missing_pairs(tmp_path, fake_docs
     cat_a, data_a, cat_b, data_b = (tmp_path / name for name in ("cat-a", "data-a", "cat-b", "data-b"))
     backend = _SeedBackend()
     for catalog, data in ((cat_a, data_a), (cat_b, data_b)):
-        build_seed_release(catalog, data_dir=data, backend=backend, docspec=fake_docspec)
+        build_seed_release(catalog, data_dir=data, backend=backend, docspec=fake_docspec, fixture_only=True)
     before = _snapshot(tmp_path)
     backend.calls.clear()
     for catalog, data in ((cat_a, data_b), (cat_a, tmp_path / "missing-data"), (tmp_path / "missing-cat", data_b)):
         with pytest.raises(ValueError, match="paired builder ownership"):
-            build_seed_release(catalog, data_dir=data, backend=backend, docspec=fake_docspec, overwrite=True)
+            build_seed_release(catalog, data_dir=data, backend=backend, docspec=fake_docspec, overwrite=True,
+                               fixture_only=True)
     assert _snapshot(tmp_path) == before
     assert not backend.calls
 
@@ -1475,11 +1477,12 @@ def test_seed_release_recovers_interrupted_first_publication(tmp_path, fake_docs
     backend = _SeedBackend()
     before = _snapshot(tmp_path)
     with pytest.raises(FileExistsError, match="Output already exists"):
-        build_seed_release(catalog, data_dir=data, backend=backend, docspec=fake_docspec)
+        build_seed_release(catalog, data_dir=data, backend=backend, docspec=fake_docspec, fixture_only=True)
     assert _snapshot(tmp_path) == before
     assert not backend.calls
 
-    result = build_seed_release(catalog, data_dir=data, backend=backend, docspec=fake_docspec, overwrite=True)
+    result = build_seed_release(catalog, data_dir=data, backend=backend, docspec=fake_docspec, overwrite=True,
+                                fixture_only=True)
     assert catalog.resolve(strict=True) == result.catalog_dir
     assert data.resolve(strict=True) == result.data_dir
     assert result.catalog_dir.parent == result.data_dir.parent != abandoned
@@ -1520,7 +1523,8 @@ def test_seed_release_switches_both_selectors_and_retains_previous_files(tmp_pat
     catalog.mkdir()
     data.mkdir(parents=True)
     backend = _SeedBackend()
-    first = build_seed_release(catalog, data_dir=data, backend=backend, docspec=fake_docspec, overwrite=True)
+    first = build_seed_release(catalog, data_dir=data, backend=backend, docspec=fake_docspec, overwrite=True,
+                               fixture_only=True)
     previous = (catalog.resolve(), data.resolve())
     before = tuple(_snapshot(path) for path in previous)
     replace_link = os.replace
@@ -1533,7 +1537,8 @@ def test_seed_release_switches_both_selectors_and_retains_previous_files(tmp_pat
         assert catalog.resolve().parent != previous[0].parent
 
     monkeypatch.setattr(os, "replace", observe_switch)
-    second = build_seed_release(catalog, data_dir=data, backend=backend, docspec=fake_docspec, overwrite=True)
+    second = build_seed_release(catalog, data_dir=data, backend=backend, docspec=fake_docspec, overwrite=True,
+                                fixture_only=True)
     assert first.release_id == second.release_id
     first_run, second_run = (
         json.loads((result.data_dir / "metadata.json").read_bytes())["runs"][0]["id"]
@@ -1545,7 +1550,10 @@ def test_seed_release_switches_both_selectors_and_retains_previous_files(tmp_pat
 
 def test_zero_developer_paths_in_spicyentities() -> None:
     # uv.lock is generated and names public dependency URLs; the authored tree is scanned.
-    forbidden_tokens = ("/Use" + "rs/", "mike" + "wolfd")
+    # Public GitHub repository URLs in pyproject.toml are allowed; local filesystem paths are never allowed.
+    owner = "mike" + "wolfd"
+    forbidden_tokens = ("/Use" + "rs/", owner)
+    public_github_prefix = f"https://github.com/{owner}/"
     hits: list[str] = []
     targets = (
         REPO_ROOT / "datamap",
@@ -1561,7 +1569,9 @@ def test_zero_developer_paths_in_spicyentities() -> None:
             if not path.is_file() or path.suffix in {".parquet", ".pyc"}:
                 continue
             text = path.read_text(encoding="utf-8", errors="ignore")
+            rel = path.relative_to(REPO_ROOT)
             for idx, line in enumerate(text.splitlines(), 1):
-                if any(tok in line for tok in forbidden_tokens):
-                    hits.append(f"{path.relative_to(REPO_ROOT)}:{idx}: {line.strip()}")
+                check = line.replace(public_github_prefix, "") if rel == Path("pyproject.toml") else line
+                if any(tok in check for tok in forbidden_tokens):
+                    hits.append(f"{rel}:{idx}: {line.strip()}")
     assert hits == [], "Found hardcoded developer path(s):\n" + "\n".join(hits)

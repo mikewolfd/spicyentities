@@ -18,6 +18,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
+from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Protocol
@@ -27,7 +28,12 @@ from uuid import uuid4
 from refspec.registry.uei_cage_identifiers import SAM_ENTITY_3M_PUBLIC_PIN, parse_sam_entity_public_response
 from refspec.spicyentities.definitions import definition_path
 
-from spicyentities._seed_data import _layer_definitions, _seed_rows_by_dataset, _seed_source_payloads, seed_claims
+from spicyentities._seed_data import (
+    _layer_definitions,
+    _seed_rows_by_dataset as _full_seed_rows_by_dataset,
+    _seed_source_payloads,
+    seed_claims,
+)
 from spicyentities._tree import write_tree
 from spicyentities.agencies import (
     BRIDGES_MEMBER,
@@ -38,17 +44,45 @@ from spicyentities.agencies import (
     load_agency_view,
     seed_agencies,
 )
-from spicyentities.bundles import OWNER_FILES, load_pins
+from spicyentities.bundles import OWNER_FILES, Pins, load_pins
 from spicyentities.discovery import (
     DISCOVERY_EXTENSION,
     PROFILE_RECIPE_IDS,
     DatasetDiscoveryMeta,
     build_discovery,
 )
+from spicyentities.fixtures import (
+    FIXTURE_AGENCY_IDS,
+    FIXTURE_SOURCE_SYSTEM,
+    FIXTURE_WITNESS_EXPECTED,
+    build_fixture_ledger,
+    cached_agency_view,
+    fixture_seed_rows,
+    fixture_source_bytes,
+)
 from spicyentities.precision import precision_gate
-from spicyentities.guards import DISCRIMINATED_SOURCES, SYSTEM_SOURCES, anchor_recovery_systems
-from spicyentities.ledger import load_ledger
+from spicyentities.guards import DISCRIMINATED_SOURCES, SYSTEM_SOURCES, anchor_recovery_systems, witness_guards
+from spicyentities.ledger import Ledger, load_ledger
 from spicyentities.paths import CATALOG_PROJECT_PATH, DATAMAP_ROOT, FIXTURES_DIR, REPO_ROOT
+
+load_fixture_ledger = build_fixture_ledger
+
+
+def _seed_rows_by_dataset(
+    sha_by_system: Mapping[str, str],
+    agencies: Sequence[Mapping[str, Any]],
+    sam_row: dict[str, Any],
+    ledger: Ledger,
+    pins: Pins | None = None,
+    *,
+    fixture_only: bool = False,
+) -> dict[str, list[dict[str, Any]]]:
+    """Every seed dataset's rows: full Phase 2 bundles by default, or compact synthetic fixtures when `fixture_only=True`."""
+    if fixture_only:
+        return fixture_seed_rows(sha_by_system, agencies, sam_row, ledger)
+    return _full_seed_rows_by_dataset(
+        sha_by_system, agencies, sam_row, ledger, load_pins() if pins is None else pins,
+    )
 
 CATALOG_URN = "urn:spicyentities:catalog"
 PROJECT_URN = "urn:spicyentities"
@@ -202,6 +236,8 @@ DEFAULT_DOCSPEC_LIMITS: dict[str, int] = {
     "max_batch_bytes": 8 << 20,
     "max_metadata_bytes": 4 << 20,
 }
+# Single-threaded limits avoid DataFusion repartitioning overhead on compact synthetic fixtures.
+FIXTURE_DOCSPEC_LIMITS: dict[str, int] = {**DEFAULT_DOCSPEC_LIMITS, "compute_threads": 1}
 
 # Definitions registered in spicyentities/project.ddk.json: exactly those a dataset
 # column references. The other identifier systems' definitions govern through the
@@ -315,6 +351,7 @@ def resolve_docspec_binary(explicit: Path | str | None = None) -> str:
         candidates = [
             os.environ.get("DDK_DOCSPEC_BINARY", ""),
             os.environ.get("DDK_DOCSPEC_BIN", ""),
+            os.environ.get("SPICYENTITIES_DOCSPEC_BIN", ""),
             shutil.which("docspec") or "",
             str(DOCSPEC_FALLBACK),
         ]
@@ -324,7 +361,7 @@ def resolve_docspec_binary(explicit: Path | str | None = None) -> str:
     if explicit is not None:
         raise FileNotFoundError(f"DocSpec executable is missing or not executable: {explicit}")
     raise FileNotFoundError(
-        f"Set DDK_DOCSPEC_BINARY or pass docspec=... with the path to the executable (fallback {DOCSPEC_FALLBACK} is absent)."
+        f"Set DDK_DOCSPEC_BINARY or SPICYENTITIES_DOCSPEC_BIN or pass docspec=... with the path to the executable (fallback {DOCSPEC_FALLBACK} is absent)."
     )
 
 
@@ -817,11 +854,19 @@ def _dataset_declarations(inventory: Any) -> dict[str, _DatasetDeclaration]:
     return declarations
 
 
+@lru_cache(maxsize=1)
+def _expected_seed_tables() -> dict[str, dict[str, Any]]:
+    return {
+        f"{layer}/{table['alias']}": table
+        for layer, spec in _layer_definitions().items()
+        for table in spec["tables"]
+    }
+
+
 def _seed_recipes(
     inventory: Any, proj_root: Path, schemas: Mapping[str, tuple[dict[str, Any], Any]],
 ) -> tuple[dict[str, _SeedRecipe], dict[str, _CatalogRecipe]]:
-    expected = {f"{layer}/{table['alias']}": table
-                for layer, spec in _layer_definitions().items() for table in spec["tables"]}
+    expected = _expected_seed_tables()
     if schemas.keys() != expected.keys():
         raise ValueError("Project datasets differ from the seed datasets")
     for alias, table in expected.items():
@@ -898,6 +943,7 @@ def build_seed_release(
     project_path: Path | str = CATALOG_PROJECT_PATH,
     overwrite: bool = False,
     first_release: bool = False,
+    fixture_only: bool = False,
 ) -> SeedReleaseResult:
     """Build and validate an illustrative release before selecting its generation.
 
@@ -958,7 +1004,9 @@ def build_seed_release(
         generation.mkdir(parents=True)
         catalog, backing = generation / "catalog", generation / "data"
         try:
-            materialized = _materialize_seed(backing, schemas_by_alias, recipes, backend, docspec_bin, prior=prior)
+            materialized = _materialize_seed(
+                backing, schemas_by_alias, recipes, backend, docspec_bin, prior=prior, fixture_only=fixture_only,
+            )
             staged_project = backing / "project"
             shutil.copytree(proj_root, staged_project, symlinks=False)
             staged_proj_file = staged_project / proj_file.name
@@ -994,12 +1042,14 @@ def build_seed_release(
             result = _finish_seed_release(
                 catalog, backing, staged_proj_file, backend, docspec_bin,
                 catalog_recipes, release_id, bindings, row_counts,
+                docspec_limits=FIXTURE_DOCSPEC_LIMITS if fixture_only else DEFAULT_DOCSPEC_LIMITS,
             )
             _write_json(
                 backing / "release-summary.json",
                 {
                     "catalogId": CATALOG_URN,
                     "illustrative": True,
+                    **({"fixtureOnly": True} if fixture_only else {}),
                     "catalogDir": str(catalog_dir),
                     "dataDir": str(backing_dir),
                     "generationCatalogDir": str(catalog),
@@ -1061,6 +1111,7 @@ def _materialize_seed(
     docspec_bin: str,
     *,
     prior: _PriorRelease,
+    fixture_only: bool = False,
 ) -> _MaterializedSeed:
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -1074,8 +1125,8 @@ def _materialize_seed(
     evidence_dir.mkdir(parents=True)
 
     # Retain the pinned input bytes and give constructed inputs their own provenance.
-    agency_view = load_agency_view()
-    agencies = seed_agencies(agency_view)
+    agency_view = cached_agency_view() if fixture_only else load_agency_view()
+    agencies = seed_agencies(agency_view, FIXTURE_AGENCY_IDS) if fixture_only else seed_agencies(agency_view)
     recorded_at = datetime.fromisoformat(SEED_OBSERVED_AT).astimezone(UTC)
     sha_by_system: dict[str, str] = {}
     originals_rows: list[dict[str, Any]] = []
@@ -1111,31 +1162,36 @@ def _materialize_seed(
     }
     # The Phase 2 acquisition bundles, each file read through its digest pin; the
     # receipts file of each bundle rides along as an original of its own.
+    # Compact fixture mode (`fixture_only=True`) uses only in-repo fixtures + synthetic stand-ins.
     observed = {"sam": (sam_captured_at, sam.captured_at, "Pinned SAM public response.")}
-    # I1: one read of the pin manifest for the whole build; every bundle consumer reads through this snapshot.
-    pins = load_pins()
-    for name, pinned in sorted(pins.items()):
-        suffix = Path(pinned.path).suffix
-        media = {".parquet": "application/vnd.apache.parquet", ".jsonl": "application/jsonl", ".md": "text/markdown",
-                 ".csv": "text/csv"}.get(suffix, "application/json")
-        sources[name] = (pins.bytes(name), OWNER_FILES.get(name, "retained_phase2_bundle"), pinned.source_url,
-                         (media, suffix))
-        # G7: an owner adjudication file was never fetched: its pinned time is when the owner adjudicated and the
-        # memo was retained, carried as the observed date and first_seen_at, never as a fetch receipt's fetched_at.
-        observed[name] = (datetime.fromisoformat(pinned.fetched_at.replace("Z", "+00:00")).astimezone(UTC),
-                          pinned.fetched_at,
-                          f"Owner adjudication memo {name} ({pinned.bundle}/{pinned.path.name}), adjudicated and retained at the observed "
-                          "time; not fetched (no publisher endpoint). bundles/phase2.pin.json pins its bytes."
-                          if OWNER_FILES.get(name) == "owner_adjudication_file" else
-                          f"Unpublished upstream output {name} ({pinned.bundle}/{pinned.path.name}), produced by the upstream run "
-                          "at the observed time and retained as copied; not fetched (the publisher never released it). "
-                          "bundles/phase2.pin.json pins its bytes and the bundle's receipts file records the copy."
-                          if OWNER_FILES.get(name) == "retained_upstream_output" else
-                          f"Precision-estimate artifact {name} ({pinned.bundle}/{pinned.path.name}), produced and retained at the "
-                          "observed time; not fetched. bundles/phase2.pin.json pins its bytes; the precision gate reads it."
-                          if name in OWNER_FILES else
-                          f"Pinned Phase 2 bundle file {name} ({pinned.bundle}); "
-                          "bundles/phase2.pin.json pins its bytes and the bundle's receipts file its captures.")
+    pins: Pins | None = None
+    if fixture_only:
+        sources[FIXTURE_SOURCE_SYSTEM] = (fixture_source_bytes(), "constructed_fixture", None, json_input)
+    else:
+        # I1: one read of the pin manifest for the whole build; every bundle consumer reads through this snapshot.
+        pins = load_pins()
+        for name, pinned in sorted(pins.items()):
+            suffix = Path(pinned.path).suffix
+            media = {".parquet": "application/vnd.apache.parquet", ".jsonl": "application/jsonl", ".md": "text/markdown",
+                     ".csv": "text/csv"}.get(suffix, "application/json")
+            sources[name] = (pins.bytes(name), OWNER_FILES.get(name, "retained_phase2_bundle"), pinned.source_url,
+                             (media, suffix))
+            # G7: an owner adjudication file was never fetched: its pinned time is when the owner adjudicated and the
+            # memo was retained, carried as the observed date and first_seen_at, never as a fetch receipt's fetched_at.
+            observed[name] = (datetime.fromisoformat(pinned.fetched_at.replace("Z", "+00:00")).astimezone(UTC),
+                              pinned.fetched_at,
+                              f"Owner adjudication memo {name} ({pinned.bundle}/{pinned.path.name}), adjudicated and retained at the observed "
+                              "time; not fetched (no publisher endpoint). bundles/phase2.pin.json pins its bytes."
+                              if OWNER_FILES.get(name) == "owner_adjudication_file" else
+                              f"Unpublished upstream output {name} ({pinned.bundle}/{pinned.path.name}), produced by the upstream run "
+                              "at the observed time and retained as copied; not fetched (the publisher never released it). "
+                              "bundles/phase2.pin.json pins its bytes and the bundle's receipts file records the copy."
+                              if OWNER_FILES.get(name) == "retained_upstream_output" else
+                              f"Precision-estimate artifact {name} ({pinned.bundle}/{pinned.path.name}), produced and retained at the "
+                              "observed time; not fetched. bundles/phase2.pin.json pins its bytes; the precision gate reads it."
+                              if name in OWNER_FILES else
+                              f"Pinned Phase 2 bundle file {name} ({pinned.bundle}); "
+                              "bundles/phase2.pin.json pins its bytes and the bundle's receipts file its captures.")
 
     for idx, (system, (raw_bytes, provenance, url, (media_type, suffix))) in enumerate(sorted(sources.items()), 1):
         seen_at = observed[system][0] if system in observed else None
@@ -1186,7 +1242,8 @@ def _materialize_seed(
         "registration_status": uei.registration_status,
         "source_sha256": sha_by_system["sam"],
     }
-    rows_by_alias = _seed_rows_by_dataset(sha_by_system, agencies, sam_row, load_ledger(), pins)
+    ledger = load_fixture_ledger() if fixture_only else load_ledger()
+    rows_by_alias = _seed_rows_by_dataset(sha_by_system, agencies, sam_row, ledger, pins, fixture_only=fixture_only)
     rows_by_alias.update({
         alias: [{**row, "source_sha256": sha_by_system[system]} for row in rows]
         for system, (alias, rows) in constructed.items()
@@ -1233,6 +1290,14 @@ def _materialize_seed(
         out_pq = tables_dir / f"{ds_alias}.parquet"
         out_pq.parent.mkdir(parents=True, exist_ok=True)
         eff_odcs, _ = schemas_by_alias[ds_alias]
+        if fixture_only and ds_alias == "answers/witness-appearance-decisions":
+            eff_odcs = {
+                **eff_odcs,
+                "quality": witness_guards(
+                    FIXTURE_WITNESS_EXPECTED["events"],
+                    FIXTURE_WITNESS_EXPECTED["quarantined"],
+                ),
+            }
         counters = backend.compile_quality_counters(eff_odcs, step_name)
         job_queries.extend(counters["queries"])
         rules_by_alias[ds_alias] = counters["rules"]
@@ -1305,7 +1370,7 @@ def _materialize_seed(
     run_started = datetime.now(UTC)
     exec_res = backend.execute_job(
         docspec_bin,
-        SEED_JOB_LIMITS,
+        FIXTURE_DOCSPEC_LIMITS if fixture_only else SEED_JOB_LIMITS,
         evidence_dir=evidence_dir / "job",
         timeout=SEED_JOB_TIMEOUT,
         job_spec=job_spec,
@@ -1316,9 +1381,10 @@ def _materialize_seed(
     if exec_res.get("status") != "succeeded":
         raise RuntimeError(f"DocSpec seed materialization failed: {exec_res}")
     _check_seed_quality_counters(rules_by_alias, exec_res)
-    # ss-scgs / ss-i77f: check every active merge-bearing person stratum in the built release against est-v3 + pinned
-    # post-estimate audit evidence; runs after DocSpec SQL guards so structural failcases report their named guard.
-    precision_gate(pins, judgements=rows_by_alias["linked/entity-judgements"])
+    if not fixture_only:
+        # ss-scgs / ss-i77f: check every active merge-bearing person stratum in the built release against est-v3 + pinned
+        # post-estimate audit evidence; runs after DocSpec SQL guards so structural failcases report their named guard.
+        precision_gate(pins, judgements=rows_by_alias["linked/entity-judgements"])
 
     for ds_alias in recipes:
         out_pq = parquet_paths[ds_alias]
@@ -1338,13 +1404,18 @@ def _materialize_seed(
     source_systems = {*sha_by_system, "regulations_gov_comment", "regulations_gov_agency"}
     match_coverage = {system: "illustrative" if system in match_systems else "uncovered"
                       for system in sorted(source_systems | match_systems)}
-    manifest_scope = "Selected example rows. Unlisted match systems are uncovered."
+    manifest_scope = (
+        "Compact synthetic fixture release (fixture_only=True). Not for production publication."
+        if fixture_only else
+        "Selected example rows. Unlisted match systems are uncovered."
+    )
     manifest_path = backing_dir / "seed-manifest.json"
     _write_json(
         manifest_path,
         {
             "releaseId": release_id,
             "illustrative": True,
+            **({"fixtureOnly": True} if fixture_only else {}),
             "scope": manifest_scope,
             "matchCoverage": match_coverage,
             "sources": [
@@ -1590,6 +1661,8 @@ def _finish_seed_release(
     release_id: str,
     bindings: Mapping[str, str],
     row_counts: Mapping[str, int],
+    *,
+    docspec_limits: Mapping[str, int] = DEFAULT_DOCSPEC_LIMITS,
 ) -> SeedReleaseResult:
     report = backend.build_catalog(
         proj_file,
@@ -1601,7 +1674,7 @@ def _finish_seed_release(
         current_selection=(SEED_AUTHORITY, "illustrative"),
         permitted_roots=(proj_file.parent, backing_dir, catalog_dir.parent),
         docspec=docspec_bin,
-        docspec_limits=DEFAULT_DOCSPEC_LIMITS,
+        docspec_limits=docspec_limits,
         docspec_evidence_dir=backing_dir / "evidence/catalog-gates",
     )
     if report["decision"] != "passed":
@@ -1646,6 +1719,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--overwrite", action="store_true", help="Replace a builder-owned release after staging and validation")
     parser.add_argument("--first-release", action="store_true",
                         help="Bootstrap judgement history when no accepted release carries one (recorded in the release)")
+    parser.add_argument("--fixture-only", action="store_true",
+                        help="Build a compact synthetic fixture catalog with zero dependency on external Phase 2 artifacts or ledger shards")
     args = parser.parse_args(argv)
 
     if args.write_declarations:
@@ -1661,7 +1736,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             data_dir=args.data_dir,
             docspec=args.docspec,
             overwrite=args.overwrite,
-            first_release=args.first_release,
+            first_release=args.first_release or args.fixture_only,
+            fixture_only=args.fixture_only,
         )
         print(
             json.dumps(

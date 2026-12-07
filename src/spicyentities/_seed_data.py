@@ -51,6 +51,7 @@ from spicyentities.ledger import EntityClaim, Ledger
 from spicyentities.names import NAME_RULE
 from spicyentities.rulings import SETTLED_RECORDS, rule_queue
 from spicyentities.relationships import (
+    apply_relationship_audience_policy,
     committee_era_corroboration,
     committee_mention_judgements,
     landed_insiders,
@@ -664,7 +665,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
     ]
 
     status_col = _col("status", "string", f"Lifecycle status, one of {', '.join(STATUSES)}. Merged and duplicate entities answer through linked/entity-redirects; split successors are lifecycle events.", required=True)
-    audience_col = _col("audience", "string", f"Publication tier, one of {', '.join(AUDIENCES)}. Private individuals (witnesses, commenters, mention-only people) default to internal_evidence_only; person-level publication needs an affirmative rule in the decision record.", required=True)
+    audience_col = _col("audience", "string", f"Publication tier, one of {', '.join(AUDIENCES)}. Public federal organization registries and public officials default to publishable; private individuals (unratified or quarantined witnesses, SEC reporting owners, commenters, clinicians), provisional sub-units, and constructed fixtures stay internal_evidence_only.", required=True)
     l3_tables = [
         _table(
             "people",
@@ -2008,13 +2009,54 @@ def _seed_rows_by_dataset(
         rels.mentions, frozenset(anchor[1] for anchor in (spec["anchor"] for spec in landing.specs) if anchor[0] == "house_committee"),
         committee_era_corroboration(pins))[0] if rels.mentions is not None else []
     # D7: exact-unique-name proposals for FEC connected organizations (queued, never applied).
+    all_ids = pa.concat_tables([pa.Table.from_pylist(identifiers, schema=bulk_ids.schema), bulk_ids])
     proposals = mention_proposals(
         rels.mentions,
         pa.concat_tables([pa.Table.from_pylist(labels, schema=bulk_labels.schema), bulk_labels]),
-        pa.concat_tables([pa.Table.from_pylist(identifiers, schema=bulk_ids.schema), bulk_ids]),
+        all_ids,
     ) if rels.mentions is not None else []
     name_decided, name_judgements, _ = rule_name_matches(proposals, pins) if proposals else ({}, [], {})
     witnesses = landed_witnesses(pins)
+    all_judgements = _seed_judgements() + [
+        _judgement(j["kind"], j["left"], j["right"], j["judgement"], j["grade"], created_at=j["created_at"],
+                   retracted_at=j.get("retracted_at"), actor=j["actor"], method=j["method"],
+                   rationale=j["rationale"], audience=j["audience"])
+        for j in (*gov["judgements"], *landing.judgements, *committee_judgements, *name_judgements,
+                  *witnesses.judgements)
+    ]
+    edges_bulk, edge_sources = _with_insider_edges(rels, pins)
+    if edges_bulk is not None and edges_bulk.num_rows > 0:
+        people_aud = pa.table({
+            "person_id": pa.array([row["person_id"] for row in people], pa.string()),
+            "audience": pa.array([row["audience"] for row in people], pa.string()),
+        })
+        orgs_aud = pa.concat_tables([
+            pa.table({
+                "org_id": pa.array([row["org_id"] for row in organizations], pa.string()),
+                "audience": pa.array([row["audience"] for row in organizations], pa.string()),
+            }),
+            bulk_orgs.select(["org_id", "audience"]),
+        ])
+        judg_table = pa.table({
+            "left_source_system": pa.array([j["left_source_system"] for j in all_judgements], pa.string()),
+            "left_source_identifier": pa.array([j["left_source_identifier"] for j in all_judgements], pa.string()),
+            "right_source_system": pa.array([j["right_source_system"] for j in all_judgements], pa.string()),
+            "right_source_identifier": pa.array([j["right_source_identifier"] for j in all_judgements], pa.string()),
+            "judgement": pa.array([j["judgement"] for j in all_judgements], pa.string()),
+            "retracted_at": pa.array([j["retracted_at"] for j in all_judgements], pa.timestamp("us", tz="UTC")),
+        })
+        redir_table = pa.table({
+            "superseded_id": pa.array([r["superseded_id"] for r in redirects], pa.string()),
+            "current_id": pa.array([r["current_id"] for r in redirects], pa.string()),
+        })
+        edges_bulk = apply_relationship_audience_policy(
+            edges_bulk,
+            people=people_aud,
+            organizations=orgs_aud,
+            identifiers=all_ids,
+            judgements=judg_table,
+            redirects=redir_table,
+        )
     match_targets = {
         ("irs_eo", "999999902"): ("organization", pid("ein", "999999902")),
         ("bioguide", "X999991"): ("person", avery),
@@ -2037,7 +2079,7 @@ def _seed_rows_by_dataset(
         "linked/organizations": BulkRows(organizations, bulk_orgs, bulk_sources),
         "linked/entity-relationships": BulkRows(
             [{**{k: v for k, v in edge.items() if k != "source"}, "source_sha256": sha_by_system[edge["source"]]}
-             for edge in seed_relationships()], *_with_insider_edges(rels, pins)),
+             for edge in seed_relationships()], edges_bulk, edge_sources),
         "source/relationship-mentions": BulkRows([{
             "mention_system": SEED_SPONSOR_MENTION[0], "mention_identifier": SEED_SPONSOR_MENTION[1],
             "mention_family": "fec-connected-org", "mention_text": "EXAMPLE MEDICAL ASSOCIATION",
@@ -2046,13 +2088,7 @@ def _seed_rows_by_dataset(
             "source_sha256": sha_by_system["fec_committee"],
         }], rels.mentions, rels.sources),
         "linked/entity-identifiers": BulkRows(identifiers, bulk_ids, bulk_sources),
-        "linked/entity-judgements": _seed_judgements() + [
-            _judgement(j["kind"], j["left"], j["right"], j["judgement"], j["grade"], created_at=j["created_at"],
-                       retracted_at=j.get("retracted_at"), actor=j["actor"], method=j["method"],
-                       rationale=j["rationale"], audience=j["audience"])
-            for j in (*gov["judgements"], *landing.judgements, *committee_judgements, *name_judgements,
-                      *witnesses.judgements)
-        ],
+        "linked/entity-judgements": all_judgements,
         "linked/entity-redirects": redirects,
         "linked/entity-labels": BulkRows(labels, bulk_labels, bulk_sources),
         "linked/entity-lifecycle-events": events,

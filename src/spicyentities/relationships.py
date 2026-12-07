@@ -39,7 +39,9 @@ from spicyentities.rulings import S8_REKINDED
 from spicyentities.guards import (
     CONTRIBUTION_TABLE_PATTERNS,
     DISCLOSURE_TABLE_PATTERNS,
+    MENTION_SYSTEMS,
     OPEN_ENDED_ROLES,
+    RELATIONSHIP_AUDIENCE_RULES,
     SYSTEM_KINDS,
     system_pattern,
 )
@@ -1130,6 +1132,124 @@ def landed_ultimate_parents(pins: Pins) -> ParentLanding | None:
         raise ValueError(f"{bad} ACQ-RL5 edges fall outside sam -> sam ultimate_parent, or the queue has another category")
     edges = edges.append_column("source_sha256", pa.array([pins[RL5_EDGES].sha256] * edges.num_rows, pa.string()))
     return ParentLanding(edges, review, frozenset({pins[RL5_EDGES].sha256, pins[RL5_REVIEW].sha256}), got)
+
+
+def apply_relationship_audience_policy(
+    edges: Any,
+    *,
+    people: Any,
+    organizations: Any,
+    identifiers: Any,
+    judgements: Any,
+    redirects: Any | None = None,
+    as_of: str = "2026-11-22",
+    audience_rules: Mapping[str, str] | None = None,
+) -> Any:
+    """Assign ``audience`` column-wise on ``edges`` per ``guards.RELATIONSHIP_AUDIENCE_RULES`` (ss-abet).
+
+    An edge receives ``audience = 'publishable'`` if and only if:
+    1. Its ``relationship_type`` is named in ``audience_rules`` (default: ``RELATIONSHIP_AUDIENCE_RULES``),
+    2. Its subject endpoint resolves at ``as_of`` (via a current ``entity_identifiers`` row or a current
+       positive mention judgement, following one redirect hop) to a ``publishable`` entity,
+    3. Its object endpoint similarly resolves at ``as_of`` to a ``publishable`` entity, and
+    4. For ``connected_organization``, subject and object do not resolve to the same entity (E3 section 2 rule B
+       self-references carry no information and are excluded from ``answers/projected-relationships``).
+
+    Every other edge — including any edge touching a private individual (``sec_person``, unratified or
+    quarantined witness, clinician), provisional sub-unit, constructed fixture, unresolved endpoint, or a
+    predicate outside ``audience_rules`` — stays ``internal_evidence_only``.
+    """
+    import duckdb
+    import pyarrow as pa
+
+    if edges is None or edges.num_rows == 0:
+        return edges
+    rules = RELATIONSHIP_AUDIENCE_RULES if audience_rules is None else audience_rules
+    if not rules:
+        idx = edges.schema.get_field_index("audience")
+        return edges.set_column(idx, "audience", pa.array(["internal_evidence_only"] * edges.num_rows, pa.string()))
+    if redirects is None:
+        redirects = pa.table({"superseded_id": pa.array([], pa.string()), "current_id": pa.array([], pa.string())})
+
+    con = duckdb.connect()
+    indexed = edges.append_column("_rn", pa.array(range(edges.num_rows), pa.int64()))
+    con.register("indexed_edges", indexed)
+    con.register("people", people)
+    con.register("organizations", organizations)
+    con.register("identifiers", identifiers)
+    con.register("judgements", judgements)
+    con.register("redirects", redirects)
+
+    allowed_sql = ", ".join(_sql_str(t) for t in sorted(rules))
+    mentions_sql = ", ".join(_sql_str(m) for m in sorted(MENTION_SYSTEMS))
+    as_of_sql = _sql_str(str(as_of))
+    audience_expr = (
+        f"CASE WHEN e.relationship_type IN ({allowed_sql}) "
+        "AND e.asserted_by <> 'seed:constructed' "
+        "AND s.entity_id IS NOT NULL AND o.entity_id IS NOT NULL "
+        "AND NOT (e.relationship_type = 'connected_organization' AND s.entity_id = o.entity_id) "
+        "THEN 'publishable' ELSE 'internal_evidence_only' END AS audience"
+    )
+    select_cols = ", ".join(audience_expr if col == "audience" else f"e.{col}" for col in edges.column_names)
+    result = con.execute(f"""
+WITH aud AS (
+  SELECT person_id AS entity_id, audience FROM people
+  UNION ALL
+  SELECT org_id AS entity_id, audience FROM organizations
+),
+cur_idx AS (
+  SELECT i.source_system, i.source_identifier,
+    COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id
+  FROM identifiers AS i
+  LEFT JOIN redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)
+  WHERE (i.valid_from IS NULL OR i.valid_from <= CAST({as_of_sql} AS DATE))
+    AND (i.valid_through IS NULL OR i.valid_through >= CAST({as_of_sql} AS DATE))
+),
+direct_pub AS (
+  SELECT c.source_system, c.source_identifier, MIN(c.entity_id) AS entity_id
+  FROM cur_idx AS c
+  LEFT JOIN aud ON aud.entity_id = c.entity_id
+  GROUP BY c.source_system, c.source_identifier
+  HAVING MIN(COALESCE(aud.audience, '')) = 'publishable'
+),
+mention_j AS (
+  SELECT j.right_source_system AS source_system, j.right_source_identifier AS source_identifier,
+    j.left_source_system AS other_system, j.left_source_identifier AS other_identifier
+  FROM judgements AS j
+  WHERE j.retracted_at IS NULL AND j.judgement = 'positive'
+    AND j.right_source_system IN ({mentions_sql})
+  UNION ALL
+  SELECT j.left_source_system, j.left_source_identifier, j.right_source_system, j.right_source_identifier
+  FROM judgements AS j
+  WHERE j.retracted_at IS NULL AND j.judgement = 'positive'
+    AND j.left_source_system IN ({mentions_sql})
+),
+mention_pub AS (
+  SELECT m.source_system, m.source_identifier, MIN(c.entity_id) AS entity_id
+  FROM mention_j AS m
+  JOIN cur_idx AS c ON c.source_system = m.other_system AND c.source_identifier = m.other_identifier
+  LEFT JOIN aud ON aud.entity_id = c.entity_id
+  GROUP BY m.source_system, m.source_identifier
+  HAVING COUNT(DISTINCT c.entity_id) = 1 AND MIN(COALESCE(aud.audience, '')) = 'publishable'
+),
+pub_endpoint AS (
+  SELECT source_system, source_identifier, MIN(entity_id) AS entity_id
+  FROM (
+    SELECT source_system, source_identifier, entity_id FROM direct_pub
+    UNION ALL
+    SELECT source_system, source_identifier, entity_id FROM mention_pub
+  )
+  GROUP BY source_system, source_identifier
+)
+SELECT {select_cols}
+FROM indexed_edges AS e
+LEFT JOIN pub_endpoint AS s ON s.source_system = e.subject_system AND s.source_identifier = e.subject_identifier
+LEFT JOIN pub_endpoint AS o ON o.source_system = e.object_system AND o.source_identifier = e.object_identifier
+ORDER BY e._rn
+""").to_arrow_table()
+    if result.num_rows != edges.num_rows:
+        raise ValueError(f"Relationship audience policy changed row count ({edges.num_rows} -> {result.num_rows})")
+    return result.select(edges.column_names).cast(edges.schema)
 
 
 EXTRACTION_ASSERTERS = tuple(sorted(_extraction_sql(defaultdict(str))))

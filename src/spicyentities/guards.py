@@ -24,7 +24,7 @@ from typing import Any
 from refspec.spicyentities.definitions import definition_path
 
 from spicyentities.agencies import OPEN_SUCCESSIONS
-from spicyentities.rulings import WITHDRAWN_QUEUE_ROWS, WITNESS_PUBLICATION
+from spicyentities.rulings import PUBLIC_FEDERAL_RECORDS, WITHDRAWN_QUEUE_ROWS, WITNESS_PUBLICATION
 
 ENTITY_KINDS = ("person", "organization")
 # "rekinded" (E3 section 8, owner contract change 2026-12-05): an entity minted under the wrong kind (an organization
@@ -1017,10 +1017,33 @@ RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     # USAspending's ultimate parent (RL5): the child UEI names the parent UEI USAspending reports as its top parent.
     "ultimate_parent": (("sam",), ("sam",)),
 }
-# Owner audience-rule records: relationship_type -> the owner decision that lets edges of that type be
-# publishable between publishable entities. Empty until the owner rules (OWNER-BATCH E4): every edge stays
-# internal_evidence_only (guard:relationship-audience-rule).
-RELATIONSHIP_AUDIENCE_RULES: Mapping[str, str] = {}
+# Owner audience-rule records (ss-abet): relationship_type -> the owner decision that lets edges of that
+# type be publishable when both endpoints resolve to publishable entities at as_of (guard:relationship-audience).
+# Free-text SEC Form 3/4/5 'other' and 'former' roles stay excluded (internal_evidence_only), and private
+# individuals (sec_person, unratified/quarantined witnesses) stay internal_evidence_only so no edge touching
+# a private individual ever publishes.
+RELATIONSHIP_AUDIENCE_RULES: Mapping[str, str] = {
+    # Congressional & campaign institutional links
+    "committee_member": PUBLIC_FEDERAL_RECORDS,
+    "principal_campaign_committee": PUBLIC_FEDERAL_RECORDS,
+    "authorized_committee": PUBLIC_FEDERAL_RECORDS,
+    "joint_fundraising_participant": PUBLIC_FEDERAL_RECORDS,
+    "leadership_pac_sponsor": PUBLIC_FEDERAL_RECORDS,
+    "linked_candidate_committee": PUBLIC_FEDERAL_RECORDS,
+    "connected_organization": PUBLIC_FEDERAL_RECORDS,
+    # Lobbying (LDA statutory public filings; publishable only when both endpoints are publishable entities)
+    "lobbies_for": PUBLIC_FEDERAL_RECORDS,
+    "lobbyist_at": PUBLIC_FEDERAL_RECORDS,
+    "lobbied_for": PUBLIC_FEDERAL_RECORDS,
+    "affiliated_organization": PUBLIC_FEDERAL_RECORDS,
+    "foreign_entity_interest": PUBLIC_FEDERAL_RECORDS,
+    # Corporate structure & public SEC issuer filings (sec_person stays internal_evidence_only, so only
+    # institutional / public-entity edges ever satisfy guard:relationship-audience)
+    "ultimate_parent": PUBLIC_FEDERAL_RECORDS,
+    "director_of": PUBLIC_FEDERAL_RECORDS,
+    "officer_of": PUBLIC_FEDERAL_RECORDS,
+    "ten_percent_owner_of": PUBLIC_FEDERAL_RECORDS,
+}
 VALIDITY_BASES = ("stated", "observed_span", "cycle", "congress", "filing_period", "tax_year", "snapshot")
 ASSERTION_BASES = ("publisher_stated", "publisher_stated_name_endpoint", "derived")
 # The closed list of asserters: a stable publisher record family, and the one spicy-regs table its
@@ -1279,11 +1302,11 @@ WHERE {_like_any('asserted_by', ('%contribut%', '%receipt%', '%itcont%', '%indiv
         f"SELECT COUNT(*) AS violations FROM entity_relationships WHERE {_like_any(_LOCATOR_TABLE, DISCLOSURE_TABLE_PATTERNS)}",
     ))
     # Publication: an edge is never more public than either endpoint, in the linked table and the projection.
-    # Resolve from the publishable edges (few) into the index: the counterfactual LEFT JOIN of every edge
-    # to every identifier hashed the whole index and exhausted the 512 MB pool at RL3 volume (LAND-2).
+    # Narrow the index to the publishable edges' endpoint keys (and resolve mention endpoints through current
+    # positive judgements, matching answers/projected-relationships), so the check stays well within the pool.
     rules.append(_rule(
         "guard:relationship-audience",
-        "A publishable edge, and a publishable projected edge, names only publishable entities at as_of.",
+        "A publishable edge, and a publishable projected edge, names only publishable entities at as_of (direct identifiers or mention resolutions).",
         f"""
 WITH aud AS (
   SELECT person_id AS entity_id, audience FROM people UNION ALL SELECT org_id, audience FROM organizations
@@ -1292,13 +1315,52 @@ pub AS (
   SELECT relationship_id, subject_system, subject_identifier, object_system, object_identifier
   FROM entity_relationships WHERE audience = 'publishable'
 ),
+pub_keys AS (
+  SELECT subject_system AS source_system, subject_identifier AS source_identifier FROM pub
+  UNION
+  SELECT object_system, object_identifier FROM pub
+),
+direct_pub AS (
+  SELECT i.source_system, i.source_identifier
+  FROM pub_keys AS k
+  JOIN entity_identifiers AS i ON i.source_system = k.source_system AND i.source_identifier = k.source_identifier
+  LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)
+  LEFT JOIN aud ON aud.entity_id = COALESCE(r.current_id, COALESCE(i.person_id, i.org_id))
+  WHERE {_valid_at("i", _AS_OF)}
+  GROUP BY i.source_system, i.source_identifier
+  HAVING MIN(COALESCE(aud.audience, '')) = 'publishable'
+),
+mention_j AS (
+  SELECT j.right_source_system AS source_system, j.right_source_identifier AS source_identifier,
+    j.left_source_system AS other_system, j.left_source_identifier AS other_identifier
+  FROM entity_judgements AS j
+  WHERE j.retracted_at IS NULL AND j.judgement = 'positive'
+    AND j.right_source_system IN ({_in(tuple(MENTION_SYSTEMS))})
+  UNION ALL
+  SELECT j.left_source_system, j.left_source_identifier, j.right_source_system, j.right_source_identifier
+  FROM entity_judgements AS j
+  WHERE j.retracted_at IS NULL AND j.judgement = 'positive'
+    AND j.left_source_system IN ({_in(tuple(MENTION_SYSTEMS))})
+),
+mention_pub AS (
+  SELECT m.source_system, m.source_identifier
+  FROM mention_j AS m
+  JOIN entity_identifiers AS i ON i.source_system = m.other_system AND i.source_identifier = m.other_identifier
+  LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)
+  LEFT JOIN aud ON aud.entity_id = COALESCE(r.current_id, COALESCE(i.person_id, i.org_id))
+  WHERE {_valid_at("i", _AS_OF)}
+  GROUP BY m.source_system, m.source_identifier
+  HAVING MIN(COALESCE(aud.audience, '')) = 'publishable'
+),
+pub_endpoint AS (
+  SELECT source_system, source_identifier FROM direct_pub
+  UNION
+  SELECT source_system, source_identifier FROM mention_pub
+),
 ok AS (
   SELECT DISTINCT e.relationship_id FROM pub AS e
-  JOIN entity_identifiers AS s ON s.source_system = e.subject_system AND s.source_identifier = e.subject_identifier
-  JOIN entity_identifiers AS o ON o.source_system = e.object_system AND o.source_identifier = e.object_identifier
-  JOIN aud AS sa ON sa.entity_id = COALESCE(s.person_id, s.org_id) AND sa.audience = 'publishable'
-  JOIN aud AS oa ON oa.entity_id = COALESCE(o.person_id, o.org_id) AND oa.audience = 'publishable'
-  WHERE {_valid_at("s", _AS_OF)} AND {_valid_at("o", _AS_OF)}
+  JOIN pub_endpoint AS s ON s.source_system = e.subject_system AND s.source_identifier = e.subject_identifier
+  JOIN pub_endpoint AS o ON o.source_system = e.object_system AND o.source_identifier = e.object_identifier
 )
 SELECT
   (SELECT COUNT(*) FROM pub) - (SELECT COUNT(*) FROM ok)
@@ -1310,14 +1372,14 @@ SELECT
   AS violations
 """,
     ))
-    # Publication waits for the owner (OWNER-BATCH E4): an edge, or a projected edge, is publishable only for a
-    # type the owner's audience rule names (RELATIONSHIP_AUDIENCE_RULES; empty today, so every edge stays
-    # internal_evidence_only even between two publishable entities).
+    # Publication policy (ss-abet): an edge, or a projected edge, is publishable only for a type the owner's
+    # audience rule names (RELATIONSHIP_AUDIENCE_RULES) and only when both endpoints are publishable.
     allowed = (f"relationship_type NOT IN ({_in(tuple(RELATIONSHIP_AUDIENCE_RULES))})" if RELATIONSHIP_AUDIENCE_RULES
                else "TRUE")
+    allowed_desc = ", ".join(sorted(RELATIONSHIP_AUDIENCE_RULES)) or "none"
     rules.append(_rule(
         "guard:relationship-audience-rule",
-        "No edge or projected edge is publishable unless an owner audience-rule record names its type (guards.RELATIONSHIP_AUDIENCE_RULES; none exists yet).",
+        f"No edge or projected edge is publishable unless an owner audience-rule record names its type (guards.RELATIONSHIP_AUDIENCE_RULES: {allowed_desc}).",
         f"""
 SELECT
   (SELECT COUNT(*) FROM entity_relationships WHERE audience <> 'internal_evidence_only' AND {allowed})

@@ -21,18 +21,18 @@ _MIXED_AUDIENCE_DATASETS: frozenset[str] = frozenset({
     "linked/people",
     "linked/organizations",
     "linked/entity-judgements",
+    "linked/entity-relationships",
     "answers/person-crosswalk",
     "answers/organization-crosswalk",
     "answers/entity-resolution",
+    "answers/projected-relationships",
     "answers/witness-appearance-decisions",
 })
 
 _INTERNAL_ONLY_DATASETS: frozenset[str] = frozenset({
     "source/identity-review-events",
     "source/ct-witness-appearances",
-    "linked/entity-relationships",
     "linked/review-queue",
-    "answers/projected-relationships",
 })
 
 

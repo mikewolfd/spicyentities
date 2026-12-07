@@ -31,7 +31,9 @@ from spicyentities.landing import _sha16
 
 SOURCE = "p4-identifiers"
 EIN_SOURCE = "p4-ein-irs527"
-ANCHORED = {"sam": ("sam_registrant", "internal_evidence_only"),
+# ss-abet: public federal organization registries (SAM.gov federal registrants and FEC political committees)
+# publish by default (rulings.PUBLIC_FEDERAL_RECORDS).
+ANCHORED = {"sam": ("sam_registrant", "publishable"),
             "fec_committee": ("political_committee", "publishable")}
 IDENTIFIER_ONLY = ("lda_registrant", "lda_client")
 BULK_SYSTEMS = (*ANCHORED, *IDENTIFIER_ONLY)

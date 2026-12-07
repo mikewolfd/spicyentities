@@ -109,8 +109,9 @@ RULINGS: Mapping[str, Ruling] = {
 }
 
 # Owner audience rulings: decisions that make a class of rows publishable (person-level publication needs an
-# affirmative rule in the decision record; people and judgements default to internal_evidence_only).
+# affirmative rule in the decision record; private individuals stay internal_evidence_only).
 WITNESS_PUBLICATION = "owner-witness-publication@2026-12-06"
+PUBLIC_FEDERAL_RECORDS = "owner-public-federal-records@2026-12-07"
 AUDIENCE_RULINGS: Mapping[str, str] = {
     # Owner ruling 4 (2026-12-06): "don't keep it internal only, it still offers user value". The ratified witness links
     # publish: the E5 positives, the people minted for them, their identifiers and labels (which carry their person's
@@ -118,6 +119,15 @@ AUDIENCE_RULINGS: Mapping[str, str] = {
     # the quarantined pairs, the held same-name rows, and any person or claim they touch (a person holding a value a
     # quarantined pair names stays internal with its positives); the imported events and CT rows stay source-only.
     WITNESS_PUBLICATION: "ratified witness links publish; quarantined pairs and anything they touch stay internal",
+    # ss-abet (2026-12-07): public federal organization registries (SAM.gov registrants, SEC EDGAR issuers, FEC
+    # committees, FDIC-insured institutions, agencies, congressional committees, courts, accredited schools) and public
+    # institutional relationships publish by default when both endpoints are publishable. Private individuals
+    # (sec_person insiders, unratified/quarantined witnesses, clinicians), provisional sub-units, statutorily
+    # restricted sources (52 U.S.C. 30111(a)(4), 5 U.S.C. 13107), and constructed fixtures stay internal_evidence_only.
+    PUBLIC_FEDERAL_RECORDS: (
+        "public federal organization registries and public institutional relationships publish when both endpoints "
+        "are publishable; private individuals, provisional sub-units, restricted sources, and fixtures stay internal"
+    ),
 }
 
 # Section 8 (contract change): the SEC reporting owners RL4 minted as people whose names the owner ruled organizations

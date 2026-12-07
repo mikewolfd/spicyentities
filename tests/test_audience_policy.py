@@ -1,0 +1,639 @@
+"""Regression tests for public federal records publication policy (ss-abet).
+
+Verifies:
+1. Public federal organization registries (SAM.gov, SEC EDGAR issuers, FEC committees,
+   FDIC institutions, federal agencies, congressional committees, courts, accredited schools)
+   carry ``audience="publishable"`` by default.
+2. Public institutional relationships between two publishable entities carry
+   ``audience="publishable"`` when named in ``guards.RELATIONSHIP_AUDIENCE_RULES``.
+3. Private individuals (``sec_person``, quarantine-touched / unratified witnesses, clinicians),
+   provisional sub-units, constructed fixtures, edges touching any ``internal_evidence_only``
+   or unresolved endpoint, unlisted edge types, statutorily restricted sources
+   (52 U.S.C. 30111(a)(4) / 5 U.S.C. 13107), and negative judgements stay
+   ``internal_evidence_only``.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from datetime import UTC, date, datetime
+from hashlib import sha256
+
+import duckdb
+import pyarrow as pa
+import pytest
+
+from spicyentities import discovery
+from spicyentities._seed_data import _seed_rows_by_dataset
+from spicyentities.agencies import load_agency_view, seed_agencies
+from spicyentities.build import SEED_OBSERVED_AT
+from spicyentities.guards import (
+    RELATIONSHIP_AUDIENCE_RULES,
+    RELATIONSHIP_TYPES,
+    relationship_guards,
+    relationship_id,
+    relationship_key,
+)
+from spicyentities.landing_registrants import ANCHORED
+from spicyentities.ledger import load_ledger
+from spicyentities.bundles import load_pins
+from spicyentities.relationships import (
+    apply_relationship_audience_policy,
+    require_allowed,
+)
+from spicyentities.rulings import AUDIENCE_RULINGS, PUBLIC_FEDERAL_RECORDS
+
+
+def _guard_sql(name: str, as_of: str = "2026-11-22", object_table: str = "projected_relationships") -> str:
+    rule = next(r for r in relationship_guards() if r["name"] == name)
+    return rule["query"].replace("${object}", object_table).replace("(SELECT MAX(as_of) FROM projected_relationships)", f"DATE '{as_of}'")
+
+
+def _edge_row(
+    rtype: str,
+    subj_kind: str,
+    subj_sys: str,
+    subj_id: str,
+    obj_kind: str,
+    obj_sys: str,
+    obj_id: str,
+    *,
+    asserted_by: str = "usaspending:recipient-profile",
+    locator: str | None = None,
+    audience: str = "internal_evidence_only",
+    valid_from: date = date(2025, 1, 1),
+) -> dict[str, object]:
+    key = relationship_key(subj_sys, subj_id, rtype, obj_sys, obj_id)
+    rid = relationship_id(key, asserted_by, valid_from.isoformat())
+    if locator is None:
+        if asserted_by == "seed:constructed":
+            locator = f"seed:fixture#{subj_id}"
+        else:
+            locator = f"usaspending:recipient_profile@sha256:{'a' * 64}#{subj_id}"
+    return {
+        "relationship_id": rid,
+        "relationship_key": key,
+        "relationship_type": rtype,
+        "subject_kind": subj_kind,
+        "subject_system": subj_sys,
+        "subject_identifier": subj_id,
+        "object_kind": obj_kind,
+        "object_system": obj_sys,
+        "object_identifier": obj_id,
+        "role_detail": None,
+        "valid_from": valid_from,
+        "valid_through": None,
+        "validity_basis": "observed",
+        "assertion_basis": "publisher_stated",
+        "asserted_by": asserted_by,
+        "method_version": "test@1",
+        "audience": audience,
+        "first_observed_on": valid_from,
+        "last_observed_on": valid_from,
+        "observation_count": 1,
+        "evidence_locator": locator,
+        "source_sha256": "a" * 64,
+    }
+
+
+def _edges_arrow(rows: list[dict[str, object]]) -> pa.Table:
+    schema = pa.schema([
+        ("relationship_id", pa.string()),
+        ("relationship_key", pa.string()),
+        ("relationship_type", pa.string()),
+        ("subject_kind", pa.string()),
+        ("subject_system", pa.string()),
+        ("subject_identifier", pa.string()),
+        ("object_kind", pa.string()),
+        ("object_system", pa.string()),
+        ("object_identifier", pa.string()),
+        ("role_detail", pa.string()),
+        ("valid_from", pa.date32()),
+        ("valid_through", pa.date32()),
+        ("validity_basis", pa.string()),
+        ("assertion_basis", pa.string()),
+        ("asserted_by", pa.string()),
+        ("method_version", pa.string()),
+        ("audience", pa.string()),
+        ("first_observed_on", pa.date32()),
+        ("last_observed_on", pa.date32()),
+        ("observation_count", pa.int64()),
+        ("evidence_locator", pa.string()),
+        ("source_sha256", pa.string()),
+    ])
+    return pa.Table.from_pylist(rows, schema=schema)
+
+
+def _synthetic_graph() -> dict[str, pa.Table]:
+    people = pa.table({
+        "person_id": pa.array([
+            "person:1111111111111111",  # public legislator
+            "person:2222222222222222",  # private SEC reporting owner
+            "person:3333333333333333",  # private/quarantined witness or clinician
+        ], pa.string()),
+        "audience": pa.array([
+            "publishable",
+            "internal_evidence_only",
+            "internal_evidence_only",
+        ], pa.string()),
+    })
+    organizations = pa.table({
+        "org_id": pa.array([
+            "org:1111111111111111",  # public SAM child
+            "org:2222222222222222",  # public SAM parent (target of redirect)
+            "org:3333333333333333",  # public congressional committee
+            "org:4444444444444444",  # public FEC committee
+            "org:5555555555555555",  # public SEC issuer A
+            "org:6666666666666666",  # public SEC issuer B (institutional holder)
+            "org:7777777777777777",  # internal provisional / fixture org
+            "org:8888888888888888",  # superseded org redirecting to org:2222222222222222
+        ], pa.string()),
+        "audience": pa.array([
+            "publishable",
+            "publishable",
+            "publishable",
+            "publishable",
+            "publishable",
+            "publishable",
+            "internal_evidence_only",
+            "internal_evidence_only",
+        ], pa.string()),
+    })
+    identifiers = pa.table({
+        "entity_kind": pa.array([
+            "person", "person", "person", "person",
+            "organization", "organization", "organization", "organization",
+            "organization", "organization", "organization", "organization",
+            "organization", "organization", "organization",
+        ], pa.string()),
+        "source_system": pa.array([
+            "bioguide", "fec_candidate", "sec_person", "bioguide",
+            "sam", "sam", "sam", "sam",
+            "house_committee", "fec_committee", "sec", "sec",
+            "sam", "sam", "sam",
+        ], pa.string()),
+        "source_identifier": pa.array([
+            "A000001", "H0AL01055", "0001000001", "Z000001",
+            "SAMCHILD0001", "SAMPRNT00002", "SAMREDIR0008", "SAMEXPRD0009",
+            "hsbu00", "C00697789", "0000000005", "0000000006",
+            "SAMINTRN0007", "SAMMIXED0010", "SAMMIXED0010",
+        ], pa.string()),
+        "person_id": pa.array([
+            "person:1111111111111111", "person:1111111111111111",
+            "person:2222222222222222", "person:3333333333333333",
+            None, None, None, None, None, None, None, None, None, None, None,
+        ], pa.string()),
+        "org_id": pa.array([
+            None, None, None, None,
+            "org:1111111111111111", "org:2222222222222222", "org:8888888888888888", "org:1111111111111111",
+            "org:3333333333333333", "org:4444444444444444", "org:5555555555555555", "org:6666666666666666",
+            "org:7777777777777777", "org:1111111111111111", "org:7777777777777777",
+        ], pa.string()),
+        "valid_from": pa.array([None] * 15, pa.date32()),
+        "valid_through": pa.array([
+            None, None, None, None,
+            None, None, None, date(2020, 12, 31),
+            None, None, None, None,
+            None, None, None,
+        ], pa.date32()),
+    })
+    m_committee = "house-committee-code:" + sha256(b"hsbu00").hexdigest()[:16]
+    m_public_org = "fec-connected-org:" + sha256(b"public parent").hexdigest()[:16]
+    m_self_pac = "fec-connected-org:" + sha256(b"self pac").hexdigest()[:16]
+    m_internal_org = "fec-connected-org:" + sha256(b"internal org").hexdigest()[:16]
+    m_retracted = "fec-connected-org:" + sha256(b"retracted org").hexdigest()[:16]
+    m_negative = "fec-connected-org:" + sha256(b"negative org").hexdigest()[:16]
+    judgements = pa.table({
+        "entity_kind": pa.array(["organization"] * 6, pa.string()),
+        "left_source_system": pa.array([
+            "house_committee", "sam", "fec_committee", "sam", "sam", "sam",
+        ], pa.string()),
+        "left_source_identifier": pa.array([
+            "hsbu00", "SAMPRNT00002", "C00697789", "SAMINTRN0007", "SAMPRNT00002", "SAMPRNT00002",
+        ], pa.string()),
+        "right_source_system": pa.array(["org_mention"] * 6, pa.string()),
+        "right_source_identifier": pa.array([
+            m_committee, m_public_org, m_self_pac, m_internal_org, m_retracted, m_negative,
+        ], pa.string()),
+        "judgement": pa.array([
+            "positive", "positive", "positive", "positive", "positive", "negative",
+        ], pa.string()),
+        "retracted_at": pa.array([
+            None, None, None, None, datetime(2026, 11, 1, tzinfo=UTC), None,
+        ], pa.timestamp("us", tz="UTC")),
+    })
+    redirects = pa.table({
+        "superseded_id": pa.array(["org:8888888888888888"], pa.string()),
+        "current_id": pa.array(["org:2222222222222222"], pa.string()),
+    })
+    return {
+        "people": people,
+        "organizations": organizations,
+        "identifiers": identifiers,
+        "judgements": judgements,
+        "redirects": redirects,
+        "mentions": {
+            "committee": m_committee,
+            "public_org": m_public_org,
+            "self_pac": m_self_pac,
+            "internal_org": m_internal_org,
+            "retracted": m_retracted,
+            "negative": m_negative,
+            "unresolved": "fec-connected-org:" + sha256(b"no judgement").hexdigest()[:16],
+        },
+    }
+
+
+def test_audience_policy_constants_and_discovery_classification() -> None:
+    assert PUBLIC_FEDERAL_RECORDS in AUDIENCE_RULINGS
+    assert ANCHORED["sam"] == ("sam_registrant", "publishable")
+    assert ANCHORED["fec_committee"] == ("political_committee", "publishable")
+    expected_types = {
+        "committee_member",
+        "principal_campaign_committee",
+        "authorized_committee",
+        "joint_fundraising_participant",
+        "leadership_pac_sponsor",
+        "linked_candidate_committee",
+        "connected_organization",
+        "lobbies_for",
+        "lobbyist_at",
+        "lobbied_for",
+        "affiliated_organization",
+        "foreign_entity_interest",
+        "ultimate_parent",
+        "director_of",
+        "officer_of",
+        "ten_percent_owner_of",
+    }
+    assert set(RELATIONSHIP_AUDIENCE_RULES) == expected_types
+    assert set(RELATIONSHIP_AUDIENCE_RULES) <= set(RELATIONSHIP_TYPES)
+    assert "insider_other_role_of" not in RELATIONSHIP_AUDIENCE_RULES
+    assert "former_insider_role_of" not in RELATIONSHIP_AUDIENCE_RULES
+    assert all(ruling == PUBLIC_FEDERAL_RECORDS for ruling in RELATIONSHIP_AUDIENCE_RULES.values())
+    assert {"linked/entity-relationships", "answers/projected-relationships"} <= discovery._MIXED_AUDIENCE_DATASETS
+    assert {"source/identity-review-events", "source/ct-witness-appearances", "linked/review-queue"} <= (
+        discovery._INTERNAL_ONLY_DATASETS
+    )
+
+
+def test_apply_relationship_audience_policy_promotes_only_eligible_public_edges() -> None:
+    graph = _synthetic_graph()
+    m = graph["mentions"]
+    rows = [
+        # --- Eligible public institutional edges (MUST become publishable) ---
+        _edge_row("ultimate_parent", "organization", "sam", "SAMCHILD0001", "organization", "sam", "SAMPRNT00002"),
+        _edge_row("principal_campaign_committee", "person", "fec_candidate", "H0AL01055",
+                  "organization", "fec_committee", "C00697789", asserted_by="fec:candidate-master"),
+        _edge_row("committee_member", "person", "bioguide", "A000001",
+                  "organization", "org_mention", m["committee"], asserted_by="congress:committee-assignments"),
+        _edge_row("connected_organization", "organization", "fec_committee", "C00697789",
+                  "organization", "org_mention", m["public_org"], asserted_by="fec:committee-master"),
+        _edge_row("ultimate_parent", "organization", "sam", "SAMCHILD0001", "organization", "sam", "SAMREDIR0008"),
+        _edge_row("director_of", "organization", "sec", "0000000006", "organization", "sec", "0000000005",
+                  asserted_by="sec:forms345"),
+        _edge_row("officer_of", "organization", "sec", "0000000006", "organization", "sec", "0000000005",
+                  asserted_by="sec:forms345"),
+        _edge_row("ten_percent_owner_of", "organization", "sec", "0000000006", "organization", "sec", "0000000005",
+                  asserted_by="sec:forms345"),
+        # --- Must stay internal_evidence_only ---
+        # Private SEC reporting-owner individuals
+        _edge_row("director_of", "person", "sec_person", "0001000001", "organization", "sec", "0000000005",
+                  asserted_by="sec:forms345"),
+        _edge_row("officer_of", "person", "sec_person", "0001000001", "organization", "sec", "0000000005",
+                  asserted_by="sec:forms345"),
+        _edge_row("ten_percent_owner_of", "person", "sec_person", "0001000001", "organization", "sec", "0000000005",
+                  asserted_by="sec:forms345"),
+        # Internal person / provisional org / mixed-audience identifier / constructed fixture
+        _edge_row("committee_member", "person", "bioguide", "Z000001",
+                  "organization", "org_mention", m["committee"], asserted_by="congress:committee-assignments"),
+        _edge_row("ultimate_parent", "organization", "sam", "SAMINTRN0007", "organization", "sam", "SAMPRNT00002"),
+        _edge_row("ultimate_parent", "organization", "sam", "SAMMIXED0010", "organization", "sam", "SAMPRNT00002"),
+        _edge_row("ultimate_parent", "organization", "sam", "SAMCHILD0001", "organization", "sam", "SAMPRNT00002",
+                  asserted_by="seed:constructed"),
+        # End-dated identifier past as_of, unresolved mention, internal mention, retracted or negative mention
+        _edge_row("ultimate_parent", "organization", "sam", "SAMEXPRD0009", "organization", "sam", "SAMPRNT00002"),
+        _edge_row("connected_organization", "organization", "fec_committee", "C00697789",
+                  "organization", "org_mention", m["unresolved"], asserted_by="fec:committee-master"),
+        _edge_row("connected_organization", "organization", "fec_committee", "C00697789",
+                  "organization", "org_mention", m["internal_org"], asserted_by="fec:committee-master"),
+        _edge_row("connected_organization", "organization", "fec_committee", "C00697789",
+                  "organization", "org_mention", m["retracted"], asserted_by="fec:committee-master"),
+        _edge_row("connected_organization", "organization", "fec_committee", "C00697789",
+                  "organization", "org_mention", m["negative"], asserted_by="fec:committee-master"),
+        # Connected-organization self-reference (E3 s2 rule B)
+        _edge_row("connected_organization", "organization", "fec_committee", "C00697789",
+                  "organization", "org_mention", m["self_pac"], asserted_by="fec:committee-master"),
+        # Predicates outside RELATIONSHIP_AUDIENCE_RULES even between two publishable SEC orgs
+        _edge_row("insider_other_role_of", "organization", "sec", "0000000006", "organization", "sec", "0000000005",
+                  asserted_by="sec:forms345"),
+        _edge_row("former_insider_role_of", "organization", "sec", "0000000006", "organization", "sec", "0000000005",
+                  asserted_by="sec:forms345"),
+    ]
+    edges = _edges_arrow(rows)
+    out = apply_relationship_audience_policy(
+        edges,
+        people=graph["people"],
+        organizations=graph["organizations"],
+        identifiers=graph["identifiers"],
+        judgements=graph["judgements"],
+        redirects=graph["redirects"],
+    )
+    assert out.schema == edges.schema
+    assert out.column_names == edges.column_names
+    assert out.num_rows == edges.num_rows
+    assert out["relationship_id"].to_pylist() == edges["relationship_id"].to_pylist()
+
+    expected = ["publishable"] * 8 + ["internal_evidence_only"] * (len(rows) - 8)
+    assert out["audience"].to_pylist() == expected
+
+    # Empty rules force every row back to internal_evidence_only.
+    none_public = apply_relationship_audience_policy(
+        out,
+        people=graph["people"],
+        organizations=graph["organizations"],
+        identifiers=graph["identifiers"],
+        judgements=graph["judgements"],
+        redirects=graph["redirects"],
+        audience_rules={},
+    )
+    assert set(none_public["audience"].to_pylist()) == {"internal_evidence_only"}
+
+
+def test_relationship_audience_and_statutory_guards_in_duckdb() -> None:
+    graph = _synthetic_graph()
+    m = graph["mentions"]
+    con = duckdb.connect()
+    con.register("people", graph["people"])
+    con.register("organizations", graph["organizations"])
+    con.register("entity_identifiers", graph["identifiers"])
+    con.register("entity_judgements", graph["judgements"])
+    con.register("entity_redirects", graph["redirects"])
+
+    def eval_guard(name: str, edge_rows: list[dict[str, object]], proj_rows: list[dict[str, object]] | None = None) -> int:
+        con.register("entity_relationships", _edges_arrow(edge_rows))
+        proj_schema = pa.schema([
+            ("relationship_key", pa.string()),
+            ("as_of", pa.date32()),
+            ("relationship_type", pa.string()),
+            ("subject_entity_id", pa.string()),
+            ("object_entity_id", pa.string()),
+            ("audience", pa.string()),
+        ])
+        con.register("projected_relationships", pa.Table.from_pylist(proj_rows or [], schema=proj_schema))
+        return con.execute(_guard_sql(name)).fetchone()[0]
+
+    # Valid publishable direct, mention-resolved, and redirected edges pass both audience guards.
+    valid_edges = [
+        _edge_row("ultimate_parent", "organization", "sam", "SAMCHILD0001", "organization", "sam", "SAMPRNT00002",
+                  audience="publishable"),
+        _edge_row("committee_member", "person", "bioguide", "A000001", "organization", "org_mention", m["committee"],
+                  asserted_by="congress:committee-assignments", audience="publishable"),
+        _edge_row("ultimate_parent", "organization", "sam", "SAMCHILD0001", "organization", "sam", "SAMREDIR0008",
+                  audience="publishable"),
+    ]
+    valid_proj = [
+        {"relationship_key": valid_edges[0]["relationship_key"], "as_of": date(2026, 11, 22),
+         "relationship_type": "ultimate_parent", "subject_entity_id": "org:1111111111111111",
+         "object_entity_id": "org:2222222222222222", "audience": "publishable"},
+        {"relationship_key": valid_edges[1]["relationship_key"], "as_of": date(2026, 11, 22),
+         "relationship_type": "committee_member", "subject_entity_id": "person:1111111111111111",
+         "object_entity_id": "org:3333333333333333", "audience": "publishable"},
+    ]
+    assert eval_guard("guard:relationship-audience", valid_edges, valid_proj) == 0
+    assert eval_guard("guard:relationship-audience-rule", valid_edges, valid_proj) == 0
+
+    # Publishing an edge touching a private SEC reporting owner refuses.
+    private_insider = [_edge_row(
+        "director_of", "person", "sec_person", "0001000001", "organization", "sec", "0000000005",
+        asserted_by="sec:forms345", audience="publishable",
+    )]
+    assert eval_guard("guard:relationship-audience", private_insider) == 1
+
+    # Publishing an edge whose mention resolves to an internal org, is retracted, or uses a mixed identifier refuses.
+    for bad_edge in (
+        _edge_row("connected_organization", "organization", "fec_committee", "C00697789",
+                  "organization", "org_mention", m["internal_org"], audience="publishable"),
+        _edge_row("connected_organization", "organization", "fec_committee", "C00697789",
+                  "organization", "org_mention", m["retracted"], audience="publishable"),
+        _edge_row("ultimate_parent", "organization", "sam", "SAMMIXED0010",
+                  "organization", "sam", "SAMPRNT00002", audience="publishable"),
+    ):
+        assert eval_guard("guard:relationship-audience", [bad_edge]) == 1
+
+    # Publishing a predicate outside RELATIONSHIP_AUDIENCE_RULES between two publishable SEC orgs refuses.
+    unlisted = [_edge_row(
+        "insider_other_role_of", "organization", "sec", "0000000006", "organization", "sec", "0000000005",
+        asserted_by="sec:forms345", audience="publishable",
+    )]
+    assert eval_guard("guard:relationship-audience", unlisted) == 0
+    assert eval_guard("guard:relationship-audience-rule", unlisted) == 1
+
+    # Statutory walls remain sealed: 52 U.S.C. 30111(a)(4) contributions and 5 U.S.C. 13107 disclosures.
+    with pytest.raises(ValueError, match="Statutory wall"):
+        require_allowed("fec_receipts")
+    with pytest.raises(ValueError, match="Statutory wall"):
+        require_allowed("house_disclosure")
+    contrib_edge = [_edge_row(
+        "principal_campaign_committee", "person", "fec_candidate", "H0AL01055",
+        "organization", "fec_committee", "C00697789",
+        asserted_by="fec:candidate-master",
+        locator=f"spicy-regs:fec_receipts@sha256:{'b' * 64}#1",
+    )]
+    disclosure_edge = [_edge_row(
+        "director_of", "person", "sec_person", "0001000001", "organization", "sec", "0000000005",
+        asserted_by="sec:forms345",
+        locator=f"spicy-regs:house_disclosure@sha256:{'c' * 64}#1",
+    )]
+    assert eval_guard("guard:no-contributor-edges", contrib_edge) == 1
+    assert eval_guard("guard:no-financial-disclosure-edges", disclosure_edge) == 1
+
+
+@pytest.fixture(scope="module")
+def assembled_release() -> dict[str, object]:
+    agencies = seed_agencies(load_agency_view())
+    sha_by_system = {
+        system: "0" * 64
+        for system in ("federal_agencies", "sam", "irs_eo", "bioguide", "fec_candidate", "fjc", "nppes", "sec",
+                       "fec_committee", "lda_registrant", "lda_client")
+    }
+    sam_row = {
+        "uei": "YLQMY5SGNE55",
+        "legal_business_name": "3M COMPANY",
+        "cage_code": "76381",
+        "ein": None,
+        "registration_status": "active",
+        "source_sha256": sha_by_system["sam"],
+    }
+    return _seed_rows_by_dataset(sha_by_system, agencies, sam_row, load_ledger(), load_pins())
+
+
+def test_assembled_organizations_publish_public_federal_registries_and_hold_provisional_and_fixtures(
+    assembled_release: dict[str, object],
+) -> None:
+    orgs = assembled_release["linked/organizations"]
+    counts: Counter[tuple[str, str]] = Counter()
+    for row in orgs:
+        counts[(row["org_kind"], row["audience"])] += 1
+    for kind, aud in zip(orgs.bulk["org_kind"].to_pylist(), orgs.bulk["audience"].to_pylist(), strict=True):
+        counts[(kind, aud)] += 1
+
+    public_org_kinds = {
+        "sam_registrant",
+        "sec_registrant",
+        "political_committee",
+        "fdic_insured_institution",
+        "federal_agency",
+        "congressional_committee",
+        "court",
+        "postsecondary_institution",
+        "postsecondary_system",
+        "education_organization",
+        "healthcare_organization",
+    }
+    for kind in public_org_kinds:
+        assert counts[(kind, "publishable")] > 0, f"expected publishable {kind} rows"
+        assert counts[(kind, "internal_evidence_only")] == 0, f"unexpected internal_evidence_only {kind} rows"
+
+    # Spot-check scale of the promoted public registries.
+    assert counts[("sam_registrant", "publishable")] >= 790_000
+    assert counts[("sec_registrant", "publishable")] >= 11_000
+    assert counts[("political_committee", "publishable")] >= 90_000
+    assert counts[("fdic_insured_institution", "publishable")] >= 3_000
+
+    # Provisional school sub-units and constructed fixture orgs must remain internal_evidence_only.
+    for internal_kind in ("school_unit_provisional", "nonprofit", "pac", "public_company"):
+        assert counts[(internal_kind, "publishable")] == 0, f"{internal_kind} must stay internal_evidence_only"
+        assert counts[(internal_kind, "internal_evidence_only")] > 0
+
+
+def test_assembled_people_and_judgements_preserve_private_individual_boundaries(
+    assembled_release: dict[str, object],
+) -> None:
+    people = assembled_release["linked/people"]
+    by_role_aud = Counter((p["primary_role"], p["audience"]) for p in people)
+    # All SEC Form 3/4/5 reporting-owner individuals stay strictly internal_evidence_only.
+    assert by_role_aud[("sec_insider", "publishable")] == 0
+    assert by_role_aud[("sec_insider", "internal_evidence_only")] == 58_489
+    # Private clinicians and constructed duplicate candidates stay strictly internal_evidence_only.
+    assert by_role_aud[("clinician", "publishable")] == 0
+    assert by_role_aud[("candidate", "publishable")] == 0
+    # Ratified public witnesses vs 163 quarantine-touched witnesses remain unchanged.
+    assert by_role_aud[("hearing_witness", "publishable")] == 1_201
+    assert by_role_aud[("hearing_witness", "internal_evidence_only")] == 163
+    # Public officials (legislators & judges) are publishable; constructed fixtures stay internal.
+    assert by_role_aud[("legislator", "publishable")] == 13_063
+    assert by_role_aud[("legislator", "internal_evidence_only")] == 2
+    assert by_role_aud[("judge", "publishable")] == 3_772
+    assert by_role_aud[("judge", "internal_evidence_only")] == 2
+
+    # Every negative judgement stays internal_evidence_only.
+    neg_audiences = {j["audience"] for j in assembled_release["linked/entity-judgements"] if j["judgement"] == "negative"}
+    assert neg_audiences == {"internal_evidence_only"}
+
+
+def test_assembled_relationships_publish_public_institutional_edges_and_pass_guards(
+    assembled_release: dict[str, object],
+) -> None:
+    rels = assembled_release["linked/entity-relationships"]
+    # Constructed fixture edges stay strictly internal_evidence_only.
+    assert {row["audience"] for row in rels} == {"internal_evidence_only"}
+
+    con = duckdb.connect()
+    con.register("entity_relationships", rels.bulk)
+    by_type = dict(con.execute("""
+        SELECT relationship_type, COUNT(*)
+        FROM entity_relationships
+        WHERE audience = 'publishable'
+        GROUP BY 1
+    """).fetchall())
+
+    # Public institutional relationships between two publishable entities are published.
+    for expected_pub in (
+        "committee_member",
+        "principal_campaign_committee",
+        "authorized_committee",
+        "joint_fundraising_participant",
+        "leadership_pac_sponsor",
+        "linked_candidate_committee",
+        "connected_organization",
+        "ultimate_parent",
+        "director_of",
+        "ten_percent_owner_of",
+    ):
+        assert by_type.get(expected_pub, 0) > 0, f"expected publishable {expected_pub} edges"
+    assert sum(by_type.values()) > 49_000
+
+    # Strict exclusions: zero private SEC individuals, zero unlisted types, zero constructed edges.
+    assert con.execute("""
+        SELECT COUNT(*) FROM entity_relationships
+        WHERE audience = 'publishable'
+          AND (subject_system = 'sec_person' OR object_system = 'sec_person')
+    """).fetchone()[0] == 0
+    assert con.execute("""
+        SELECT COUNT(*) FROM entity_relationships
+        WHERE audience = 'publishable'
+          AND relationship_type IN ('insider_other_role_of', 'former_insider_role_of')
+    """).fetchone()[0] == 0
+    assert set(by_type) <= set(RELATIONSHIP_AUDIENCE_RULES)
+
+    # Execute the actual ODCS SQL guards against the full assembled dataset in DuckDB.
+    people_tbl = pa.table({
+        "person_id": pa.array([p["person_id"] for p in assembled_release["linked/people"]], pa.string()),
+        "audience": pa.array([p["audience"] for p in assembled_release["linked/people"]], pa.string()),
+    })
+    orgs_bulk = assembled_release["linked/organizations"]
+    orgs_tbl = pa.concat_tables([
+        pa.table({
+            "org_id": pa.array([o["org_id"] for o in orgs_bulk], pa.string()),
+            "audience": pa.array([o["audience"] for o in orgs_bulk], pa.string()),
+        }),
+        orgs_bulk.bulk.select(["org_id", "audience"]),
+    ])
+    ids_bulk = assembled_release["linked/entity-identifiers"]
+    ids_tbl = pa.concat_tables([
+        pa.table({
+            "entity_kind": pa.array([i["entity_kind"] for i in ids_bulk], pa.string()),
+            "source_system": pa.array([i["source_system"] for i in ids_bulk], pa.string()),
+            "source_identifier": pa.array([i["source_identifier"] for i in ids_bulk], pa.string()),
+            "person_id": pa.array([i["person_id"] for i in ids_bulk], pa.string()),
+            "org_id": pa.array([i["org_id"] for i in ids_bulk], pa.string()),
+            "valid_from": pa.array([i["valid_from"] for i in ids_bulk], pa.date32()),
+            "valid_through": pa.array([i["valid_through"] for i in ids_bulk], pa.date32()),
+        }),
+        ids_bulk.bulk.select(["entity_kind", "source_system", "source_identifier", "person_id", "org_id",
+                              "valid_from", "valid_through"]),
+    ])
+    judgements_tbl = pa.table({
+        "entity_kind": pa.array([j["entity_kind"] for j in assembled_release["linked/entity-judgements"]], pa.string()),
+        "left_source_system": pa.array([j["left_source_system"] for j in assembled_release["linked/entity-judgements"]], pa.string()),
+        "left_source_identifier": pa.array([j["left_source_identifier"] for j in assembled_release["linked/entity-judgements"]], pa.string()),
+        "right_source_system": pa.array([j["right_source_system"] for j in assembled_release["linked/entity-judgements"]], pa.string()),
+        "right_source_identifier": pa.array([j["right_source_identifier"] for j in assembled_release["linked/entity-judgements"]], pa.string()),
+        "judgement": pa.array([j["judgement"] for j in assembled_release["linked/entity-judgements"]], pa.string()),
+        "retracted_at": pa.array([j["retracted_at"] for j in assembled_release["linked/entity-judgements"]], pa.timestamp("us", tz="UTC")),
+    })
+    redirects_tbl = pa.table({
+        "superseded_id": pa.array([r["superseded_id"] for r in assembled_release["linked/entity-redirects"]], pa.string()),
+        "current_id": pa.array([r["current_id"] for r in assembled_release["linked/entity-redirects"]], pa.string()),
+    })
+    empty_proj = pa.table({
+        "relationship_key": pa.array([], pa.string()),
+        "as_of": pa.array([], pa.date32()),
+        "relationship_type": pa.array([], pa.string()),
+        "subject_entity_id": pa.array([], pa.string()),
+        "object_entity_id": pa.array([], pa.string()),
+        "audience": pa.array([], pa.string()),
+    })
+    con.register("people", people_tbl)
+    con.register("organizations", orgs_tbl)
+    con.register("entity_identifiers", ids_tbl)
+    con.register("entity_judgements", judgements_tbl)
+    con.register("entity_redirects", redirects_tbl)
+    con.register("projected_relationships", empty_proj)
+
+    as_of = SEED_OBSERVED_AT[:10]
+    assert con.execute(_guard_sql("guard:relationship-audience", as_of=as_of)).fetchone()[0] == 0
+    assert con.execute(_guard_sql("guard:relationship-audience-rule", as_of=as_of)).fetchone()[0] == 0
+    assert con.execute(_guard_sql("guard:no-contributor-edges", as_of=as_of)).fetchone()[0] == 0
+    assert con.execute(_guard_sql("guard:no-financial-disclosure-edges", as_of=as_of)).fetchone()[0] == 0

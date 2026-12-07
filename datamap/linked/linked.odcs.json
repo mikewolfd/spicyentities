@@ -70,7 +70,7 @@
           "name": "audience",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Publication tier, one of publishable, internal_evidence_only. Private individuals (witnesses, commenters, mention-only people) default to internal_evidence_only; person-level publication needs an affirmative rule in the decision record.",
+          "description": "Publication tier, one of publishable, internal_evidence_only. Public federal organization registries and public officials default to publishable; private individuals (unratified or quarantined witnesses, SEC reporting owners, commenters, clinicians), provisional sub-units, and constructed fixtures stay internal_evidence_only.",
           "required": true
         }
       ]
@@ -147,7 +147,7 @@
           "name": "audience",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Publication tier, one of publishable, internal_evidence_only. Private individuals (witnesses, commenters, mention-only people) default to internal_evidence_only; person-level publication needs an affirmative rule in the decision record.",
+          "description": "Publication tier, one of publishable, internal_evidence_only. Public federal organization registries and public officials default to publishable; private individuals (unratified or quarantined witnesses, SEC reporting owners, commenters, clinicians), provisional sub-units, and constructed fixtures stay internal_evidence_only.",
           "required": true
         }
       ]
@@ -654,7 +654,7 @@
           "name": "audience",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Publication tier, one of publishable, internal_evidence_only. Private individuals (witnesses, commenters, mention-only people) default to internal_evidence_only; person-level publication needs an affirmative rule in the decision record.",
+          "description": "Publication tier, one of publishable, internal_evidence_only. Public federal organization registries and public officials default to publishable; private individuals (unratified or quarantined witnesses, SEC reporting owners, commenters, clinicians), provisional sub-units, and constructed fixtures stay internal_evidence_only.",
           "required": true
         }
       ]

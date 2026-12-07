@@ -304,6 +304,22 @@ def test_upload_shards_keys_by_digest_and_verifies_by_listing(tmp_path: Path) ->
             upload_shards(path, client=client, bucket="private-backup")
 
 
+def test_r2_client_configures_s3v4_and_when_required_checksums(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cloudflare R2 hangs on boto3 1.44+ default trailing checksums unless when_required + s3v4 are configured."""
+    pytest.importorskip("boto3")
+    from spicyentities.ledger import r2_client
+
+    monkeypatch.setenv("TEST_R2_KEY_ID", "fake-key-id")
+    monkeypatch.setenv("TEST_R2_SECRET", "fake-secret")
+    client = r2_client("https://example.r2.cloudflarestorage.com", "TEST_R2_KEY_ID", "TEST_R2_SECRET")
+    cfg = client._client_config
+    assert cfg.signature_version == "s3v4"
+    assert cfg.request_checksum_calculation == "when_required"
+    assert cfg.response_checksum_validation == "when_required"
+    assert client.meta.endpoint_url == "https://example.r2.cloudflarestorage.com"
+    assert client.meta.region_name == "auto"
+
+
 def test_generation_pruning_keeps_the_newest_three_and_the_selected_one(tmp_path: Path) -> None:
     import os
 

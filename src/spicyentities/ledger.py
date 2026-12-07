@@ -469,11 +469,25 @@ def upload_shards(path: Path = LEDGER_PATH, *, client: Any, bucket: str, prefix:
 
 
 def r2_client(endpoint: str, key_id_env: str, secret_env: str) -> Any:
-    """An S3 client for an R2 endpoint; the credentials are read from the named environment variables only."""
-    import boto3
+    """An S3 client for an R2 endpoint; the credentials are read from the named environment variables only.
 
-    return boto3.client("s3", endpoint_url=endpoint, region_name="auto",
-                        aws_access_key_id=os.environ[key_id_env], aws_secret_access_key=os.environ[secret_env])
+    boto3 >= 1.36 defaults to sending CRC32 trailing checksums that hang Cloudflare R2 PUTs; `when_required`
+    with `s3v4` avoids it."""
+    import boto3
+    from botocore.config import Config
+
+    return boto3.client(
+        "s3",
+        endpoint_url=endpoint,
+        region_name="auto",
+        aws_access_key_id=os.environ[key_id_env],
+        aws_secret_access_key=os.environ[secret_env],
+        config=Config(
+            signature_version="s3v4",
+            request_checksum_calculation="when_required",
+            response_checksum_validation="when_required",
+        ),
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:

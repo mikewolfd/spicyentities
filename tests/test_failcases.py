@@ -5,35 +5,138 @@ Set SPICYENTITIES_GATE_REJECTIONS_LOG to append each verbatim refusal to a log.
 
 from __future__ import annotations
 
+from datetime import date, timedelta
+from functools import partial
 import io
 import json
 import os
 from pathlib import Path
 
+import pyarrow.parquet as pq
 import pytest
 
 from spicyentities import build as seed_build
-from functools import partial
 
+from spicyentities.build import SEED_PARAMETERS, load_fixture_ledger, write_catalog_declarations
 from spicyentities.build import build_seed_release as strict_build_seed_release
-from spicyentities.build import write_catalog_declarations
 from spicyentities.ddk_backend import DdkSeedCatalogBackend
-from datetime import date, timedelta
-
-import pyarrow.parquet as pq
+from spicyentities.fixtures import write_fixture_ledger
+from spicyentities.guards import relationship_guards, witness_guards
+from spicyentities.ledger import issue, load_ledger
+from spicyentities.paths import CATALOG_PROJECT_PATH
 
 from failcases.cases import CASES, retire_epa_as_split, withdraw_quinn
-from spicyentities.guards import relationship_guards, witness_guards
 
 # Guards ride on the recipe output whose inputs they read; the relationship guards on the projection, the witness
 # guards on the witness answer.
 GUARD_HOMES = {**{rule["name"]: "answers/projected-relationships" for rule in relationship_guards()},
                **{rule["name"]: "answers/witness-appearance-decisions" for rule in witness_guards(0, 0)}}
-from spicyentities.build import SEED_PARAMETERS
-from spicyentities.ledger import load_ledger
 
-# Fresh test outputs bootstrap judgement history; an accepted release's history is always verified.
-build_seed_release = partial(strict_build_seed_release, first_release=True)
+# Guard failcases exercise every SQL guard in real DocSpec against the compact synthetic fixture catalog
+# (zero Phase 2 artifacts / 991K-row ledger overhead); full 991K-row catalog verification lives in
+# tests/test_full_catalog_build.py.
+strict_fixture_build = partial(strict_build_seed_release, fixture_only=True)
+build_seed_release = partial(strict_build_seed_release, first_release=True, fixture_only=True)
+
+
+class _CachedDdkBackend(DdkSeedCatalogBackend):
+    """Cache immutable project check/load results and DocSpecAdapter instances across failcases.
+
+    Copied/mutated SQL projects under `tmp_path` always run uncached, and every DocSpec job and catalog
+    build still executes live against real Parquet files and SQL guards (reusing `DocSpecAdapter` only
+    avoids re-hashing the ~50MB DocSpec executable on every call).
+    """
+
+    def __init__(self) -> None:
+        self._default_project = CATALOG_PROJECT_PATH.resolve()
+        self._check_cache: dict[tuple[Path, tuple[Path, ...]], object] = {}
+        self._load_cache: dict[tuple[Path, tuple[Path, ...]], object] = {}
+        self._adapters: dict[tuple[str, tuple[tuple[str, int], ...], int], object] = {}
+
+    def _adapter(self, docspec_bin: str, limits, *, evidence_dir: Path, timeout: int):
+        from ddk.adapters.docspec import DocSpecAdapter
+
+        key = (docspec_bin, tuple(sorted(dict(limits).items())), timeout)
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+        adapter = self._adapters.get(key)
+        if adapter is None:
+            adapter = DocSpecAdapter(docspec_bin, dict(limits), evidence_dir=evidence_dir, timeout=timeout)
+            self._adapters[key] = adapter
+        else:
+            adapter.evidence_dir = evidence_dir.resolve()
+        return adapter
+
+    def check_project(self, project_path: Path, *, permitted_roots: tuple[Path, ...]):
+        key = (project_path.resolve(), permitted_roots)
+        if key[0] == self._default_project:
+            if key not in self._check_cache:
+                self._check_cache[key] = super().check_project(project_path, permitted_roots=permitted_roots)
+            return self._check_cache[key]
+        return super().check_project(project_path, permitted_roots=permitted_roots)
+
+    def load_project(self, project_path: Path, *, permitted_roots: tuple[Path, ...]):
+        key = (project_path.resolve(), permitted_roots)
+        if key[0] == self._default_project:
+            if key not in self._load_cache:
+                self._load_cache[key] = super().load_project(project_path, permitted_roots=permitted_roots)
+            return self._load_cache[key]
+        return super().load_project(project_path, permitted_roots=permitted_roots)
+
+    def execute_job(
+        self,
+        docspec_bin: str,
+        limits,
+        *,
+        evidence_dir: Path,
+        timeout: int,
+        job_spec,
+        input_digests,
+        spec_path: Path,
+    ):
+        adapter = self._adapter(docspec_bin, limits, evidence_dir=evidence_dir, timeout=timeout)
+        return adapter.execute(dict(job_spec), input_digests=dict(input_digests), spec_path=spec_path)
+
+    def build_catalog(
+        self,
+        project_path: Path,
+        *,
+        metadata: Path,
+        metadata_adapter: str,
+        required_groups: tuple[str, ...],
+        exports: tuple[str, ...],
+        output: Path,
+        current_selection: tuple[str, str],
+        permitted_roots: tuple[Path, ...],
+        docspec: str,
+        docspec_limits,
+        docspec_evidence_dir: Path,
+    ):
+        from ddk.catalog import build_catalog
+
+        adapter = self._adapter(docspec, docspec_limits, evidence_dir=docspec_evidence_dir, timeout=120)
+        return build_catalog(
+            project_path,
+            metadata=metadata,
+            metadata_adapter=metadata_adapter,
+            required_groups=required_groups,
+            exports=exports,
+            output=output,
+            current_selection=current_selection,
+            permitted_roots=permitted_roots,
+            docspec=adapter,
+            docspec_limits=dict(docspec_limits),
+            docspec_evidence_dir=docspec_evidence_dir,
+        )
+
+
+_BACKEND = _CachedDdkBackend()
+
+
+@pytest.fixture(scope="module")
+def accepted_fixture_release(tmp_path_factory):
+    """Unmodified accepted fixture catalog reused by read-only/refusing-overwrite history tests."""
+    catalog = tmp_path_factory.mktemp("accepted-fixture") / "catalog"
+    return catalog, build_seed_release(catalog, backend=_BACKEND)
 
 
 def _log(case_id: str, guards: tuple[str, ...], message: str) -> None:
@@ -60,7 +163,7 @@ def _refusal(tmp_path, monkeypatch, mutation=None, project_path=None, *, catalog
     options = {"project_path": project_path} if project_path else {}
     catalog = catalog or tmp_path / "catalog"
     with pytest.raises(ValueError) as refused:
-        build_seed_release(catalog, backend=DdkSeedCatalogBackend(), overwrite=overwrite, **options)
+        build_seed_release(catalog, backend=_BACKEND, overwrite=overwrite, **options)
     if not overwrite:
         assert not catalog.exists()
     return str(refused.value)
@@ -97,7 +200,7 @@ def test_crosswalk_projection_that_disagrees_with_the_index_is_refused(tmp_path,
 @pytest.mark.ddk_integration
 def test_rewriting_a_prior_release_judgement_is_refused(tmp_path, monkeypatch) -> None:
     catalog = tmp_path / "catalog"
-    accepted = build_seed_release(catalog, backend=DdkSeedCatalogBackend())
+    accepted = build_seed_release(catalog, backend=_BACKEND)
 
     def regrade(rows, ledger):
         rows["linked/entity-judgements"][0]["evidence_grade"] = "E3"
@@ -126,18 +229,17 @@ def test_rewriting_a_prior_release_judgement_is_refused(tmp_path, monkeypatch) -
 
     monkeypatch.undo()
     _mutate(monkeypatch, retract_and_append)
-    retracted = build_seed_release(catalog, backend=DdkSeedCatalogBackend(), overwrite=True)
+    retracted = build_seed_release(catalog, backend=_BACKEND, overwrite=True)
     rows = pq.read_table(retracted.data_dir / "tables/linked/entity-judgements.parquet").to_pylist()
     rows = [row for row in rows if not row["actor"].startswith(("reconciler:", "owner:"))]  # the constructed fixtures' judgements
     assert len(rows) == 6 and sum(row["retracted_at"] is None for row in rows) == 4
 
 
 @pytest.mark.ddk_integration
-def test_dropping_or_re_keying_a_settled_queue_row_is_refused(tmp_path, monkeypatch) -> None:
+def test_dropping_or_re_keying_a_settled_queue_row_is_refused(tmp_path, monkeypatch, accepted_fixture_release) -> None:
     """ss-7jtp: a closed queue row of the accepted release is the record of its settlement. A rebuild that drops it,
     or re-emits it under a new id (what a registry view bump did to the dual-code rows), refuses."""
-    catalog = tmp_path / "catalog"
-    accepted = build_seed_release(catalog, backend=DdkSeedCatalogBackend())
+    catalog, accepted = accepted_fixture_release
     manifest = json.loads((accepted.data_dir / "seed-manifest.json").read_bytes())
     assert manifest["priorReviewQueue"]["path"] == "prior/review-queue.empty.parquet"
 
@@ -154,12 +256,12 @@ def test_dropping_or_re_keying_a_settled_queue_row_is_refused(tmp_path, monkeypa
 def _build_with(tmp_path, monkeypatch, mutation, project_path=None):
     _mutate(monkeypatch, mutation)
     options = {"project_path": project_path} if project_path else {}
-    return build_seed_release(tmp_path / "catalog", backend=DdkSeedCatalogBackend(), **options)
+    return build_seed_release(tmp_path / "catalog", backend=_BACKEND, **options)
 
 
 @pytest.mark.ddk_integration
 def test_split_and_withdrawn_entities_answer_with_no_current_entity(tmp_path, monkeypatch) -> None:
-    ledger = load_ledger()
+    ledger = load_fixture_ledger()
     successors = ("transportation-department", "justice-department")
     ids = {}
 
@@ -229,7 +331,7 @@ def _future_fec(rows, ledger) -> None:
 @pytest.mark.ddk_integration
 def test_identifier_valid_from_next_month_is_not_current(tmp_path, monkeypatch) -> None:
     release = _build_with(tmp_path, monkeypatch, _future_fec)
-    avery = load_ledger().id_for("person", "bioguide", "X999991")
+    avery = load_fixture_ledger().id_for("person", "bioguide", "X999991")
     row, = (row for row in pq.read_table(release.data_dir / "tables/answers/person-crosswalk.parquet").to_pylist()
             if row["person_id"] == avery)
     assert (row["bioguide_id"], row["fec_candidate_id"], row["identifier_count"]) == ("X999991", None, 1)
@@ -248,8 +350,8 @@ def test_crosswalk_ignoring_valid_from_is_refused(tmp_path, monkeypatch) -> None
 @pytest.mark.ddk_integration
 def test_first_release_needs_the_explicit_flag(tmp_path) -> None:
     with pytest.raises(ValueError, match="first_release=True"):
-        strict_build_seed_release(tmp_path / "catalog", backend=DdkSeedCatalogBackend())
-    release = build_seed_release(tmp_path / "catalog", backend=DdkSeedCatalogBackend())
+        strict_fixture_build(tmp_path / "catalog", backend=_BACKEND)
+    release = build_seed_release(tmp_path / "catalog", backend=_BACKEND)
     manifest = json.loads((release.data_dir / "seed-manifest.json").read_bytes())
     assert manifest["priorJudgements"]["firstRelease"] is True
     assert manifest["priorJudgements"]["path"] == "prior/entity-judgements.first-release.parquet"
@@ -262,22 +364,21 @@ def _accepted_judgements_file(release) -> Path:
 
 
 @pytest.mark.ddk_integration
-def test_missing_or_substituted_prior_judgements_refuse(tmp_path, monkeypatch) -> None:
-    catalog = tmp_path / "catalog"
-    accepted = build_seed_release(catalog, backend=DdkSeedCatalogBackend())
+def test_missing_or_substituted_prior_judgements_refuse(monkeypatch, accepted_fixture_release) -> None:
+    catalog, accepted = accepted_fixture_release
     accepted_file = _accepted_judgements_file(accepted)
     body = accepted_file.read_bytes()
     try:
         accepted_file.unlink()
         with pytest.raises(ValueError, match="judgements are missing") as refused:
-            build_seed_release(catalog, backend=DdkSeedCatalogBackend(), overwrite=True)
+            build_seed_release(catalog, backend=_BACKEND, overwrite=True)
         _log("accepted-judgements-file-deleted", ("prior judgements missing",), str(refused.value))
 
         # Other judgements, internally consistent but not the bytes the accepted lock pins.
         original = pq.read_table(io.BytesIO(body))
         pq.write_table(original.slice(0, original.num_rows - 1), accepted_file)
         with pytest.raises(ValueError, match="differ from the digest its lock pins") as refused:
-            build_seed_release(catalog, backend=DdkSeedCatalogBackend(), overwrite=True)
+            build_seed_release(catalog, backend=_BACKEND, overwrite=True)
         _log("accepted-judgements-file-substituted", ("prior judgements digest",), str(refused.value))
     finally:
         accepted_file.write_bytes(body)
@@ -290,7 +391,7 @@ def test_privacy_correction_path_and_its_refusals(tmp_path, monkeypatch) -> None
 
     from spicyentities._seed_data import _judgement
     catalog = tmp_path / "catalog"
-    ledger = load_ledger()
+    ledger = load_fixture_ledger()
     avery = ledger.id_for("person", "bioguide", "X999991")
     internal_pair = _judgement("person", ("fjc", "999999991"), ("fjc", "999999992"), "negative", "E4",
                                created_at=datetime(2026, 11, 16, tzinfo=UTC))
@@ -307,7 +408,7 @@ def test_privacy_correction_path_and_its_refusals(tmp_path, monkeypatch) -> None
                 row["audience"] = "publishable"
 
     _mutate(monkeypatch, with_internal)
-    build_seed_release(catalog, backend=DdkSeedCatalogBackend())
+    build_seed_release(catalog, backend=_BACKEND)
     monkeypatch.undo()
 
     def publish_internal(rows, ledger):
@@ -328,7 +429,7 @@ def test_privacy_correction_path_and_its_refusals(tmp_path, monkeypatch) -> None
                 row.update(retracted_at=datetime(2026, 11, 21, tzinfo=UTC), audience="internal_evidence_only")
 
     _mutate(monkeypatch, correct)
-    corrected = build_seed_release(catalog, backend=DdkSeedCatalogBackend(), overwrite=True)
+    corrected = build_seed_release(catalog, backend=_BACKEND, overwrite=True)
     rows = pq.read_table(_accepted_judgements_file(corrected)).to_pylist()
     avery_row, = (row for row in rows if row["left_source_identifier"] == "X999991")
     assert (avery_row["audience"], avery_row["retracted_at"] is not None) == ("internal_evidence_only", True)
@@ -336,12 +437,12 @@ def test_privacy_correction_path_and_its_refusals(tmp_path, monkeypatch) -> None
 
 @pytest.mark.ddk_integration
 def test_a_later_cms_rename_releases_green_with_the_same_entity(tmp_path, monkeypatch) -> None:
-    ledger = load_ledger()
+    ledger = load_fixture_ledger()
     cms_id = ledger.id_for("organization", "federal_agencies", "centers-for-medicare-medicaid-services")
     agencies_of = seed_build.seed_agencies
 
-    def renamed(view):
-        agencies = agencies_of(view)
+    def renamed(view, *args, **kwargs):
+        agencies = agencies_of(view, *args, **kwargs)
         cms = next(row for row in agencies if row["short_name"] == "CMS")
         cms.update(successor_id=9045, succession_event_id="test#event:cms-rename", succession_date="2026-01-01")
         return [*agencies, {**cms, "id": 9045, "slug": "medicare-and-medicaid-administration",
@@ -352,7 +453,7 @@ def test_a_later_cms_rename_releases_green_with_the_same_entity(tmp_path, monkey
                             "successor_id": None, "succession_event_id": None, "succession_date": None}]
 
     monkeypatch.setattr(seed_build, "seed_agencies", renamed)
-    release = build_seed_release(tmp_path / "catalog", backend=DdkSeedCatalogBackend())
+    release = build_seed_release(tmp_path / "catalog", backend=_BACKEND)
     identifiers = pq.read_table(release.data_dir / "tables/linked/entity-identifiers.parquet").to_pylist()
     owners = {row["source_identifier"]: row["org_id"] for row in identifiers if row["entity_kind"] == "organization"}
     assert owners["medicare-and-medicaid-administration"] == owners["centers-for-medicare-medicaid-services"] == cms_id
@@ -365,12 +466,11 @@ def test_a_later_cms_rename_releases_green_with_the_same_entity(tmp_path, monkey
 
 @pytest.mark.ddk_integration
 def test_new_registrant_sharing_an_ein_gets_a_new_id(tmp_path, monkeypatch) -> None:
-    from spicyentities.ledger import copy_ledger, issue
-    ledger_copy = copy_ledger(tmp_path / "ledger")
+    ledger_copy = write_fixture_ledger(tmp_path / "ledger")
     registrant, = issue([("organization", "sec", "9999999977")], ledger_copy)
-    sponsor = load_ledger().id_for("organization", "ein", "999999902")
+    sponsor = load_fixture_ledger().id_for("organization", "ein", "999999902")
     assert registrant != sponsor
-    monkeypatch.setattr(seed_build, "load_ledger", lambda: load_ledger(ledger_copy))
+    monkeypatch.setattr(seed_build, "load_fixture_ledger", lambda: load_ledger(ledger_copy))
     payloads = seed_build._seed_source_payloads
 
     def with_registrant():

@@ -466,7 +466,9 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     from spicyentities._seed_data import _entity_specs, _registrants
     from spicyentities.agencies import seed_agencies
 
-    bulk = _registrants(_entity_specs(seed_agencies(load_agency_view()), "YLQMY5SGNE55", "3M COMPANY")).entities
+    pins = load_pins()
+    bulk = _registrants(_entity_specs(seed_agencies(load_agency_view()), "YLQMY5SGNE55", "3M COMPANY", None, pins),
+                        pins).entities
     landed_anchors |= {("organization", *anchor) for anchor in zip(
         bulk["anchor_system"].to_pylist(), bulk["anchor_identifier"].to_pylist(), strict=True)}
     # Of the 473 View 1.7 agencies, the subject is the illustrative seed's eight (the HCFA/CMS rename and two

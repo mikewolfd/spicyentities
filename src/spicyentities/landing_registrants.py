@@ -26,7 +26,7 @@ from typing import Any
 
 import pyarrow as pa
 
-from spicyentities.bundles import Pins, Slots, load_pins
+from spicyentities.bundles import Pins, Slots
 from spicyentities.landing import _sha16
 
 SOURCE = "p4-identifiers"
@@ -185,9 +185,8 @@ _REGISTRANTS = Slots(2)
 
 
 def landed_registrants(patterns: tuple[tuple[str, str], ...], reserved: frozenset[tuple[str, str]],
-                       pins: Pins | None = None) -> RegistrantLanding:
+                       pins: Pins) -> RegistrantLanding:
     """The registrant landing for these patterns and reserved identifiers, computed from and keyed by one pin
-    snapshot (H3/I1: a re-pin recomputes; default: the manifest read once for this call)."""
-    snapshot = load_pins() if pins is None else pins
-    return _REGISTRANTS.get((patterns, reserved, snapshot.key),
-                            lambda: land_registrants(dict(patterns), reserved, snapshot), scope=snapshot.key)
+    snapshot (H3/I1: caller threads its one snapshot; a re-pin recomputes)."""
+    return _REGISTRANTS.get((patterns, reserved, pins.key),
+                            lambda: land_registrants(dict(patterns), reserved, pins), scope=pins.key)

@@ -337,11 +337,11 @@ class Index:
 
 
 class _Lander:
-    def __init__(self, issued: Collection[tuple[str, str, str]], pins: Pins | None = None) -> None:
+    def __init__(self, issued: Collection[tuple[str, str, str]], pins: Pins) -> None:
         # The anchors the caller's verified ledger issued: the one ledger every issuance decision consults (F2).
         self.issued = issued
         self.landing = Landing()
-        self.pins = load_pins() if pins is None else pins  # I1: the one snapshot every bundle read goes through
+        self.pins = pins  # I1: the one snapshot every bundle read goes through (required by signature)
         self.index = Index(self.landing, self.queue)
         self.assertions: dict[tuple[str, Node, Node], Assertion] = {}
         self.frozen: set[tuple[str, Node, Node]] = set()

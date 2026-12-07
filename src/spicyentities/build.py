@@ -39,6 +39,7 @@ from spicyentities.agencies import (
     BRIDGES_MEMBER,
     FISCAL_CODES_MEMBER,
     LCNAF_MEMBER,
+    AgencyView,
     history_bytes,
     load_agency_history,
     load_agency_view,
@@ -75,6 +76,7 @@ def _seed_rows_by_dataset(
     ledger: Ledger,
     pins: Pins | None = None,
     *,
+    agency_view: AgencyView | None = None,
     fixture_only: bool = False,
     as_of: str | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
@@ -83,7 +85,8 @@ def _seed_rows_by_dataset(
     if fixture_only:
         return fixture_seed_rows(sha_by_system, agencies, sam_row, ledger, as_of=effective_as_of)
     return _full_seed_rows_by_dataset(
-        sha_by_system, agencies, sam_row, ledger, load_pins() if pins is None else pins, as_of=effective_as_of,
+        sha_by_system, agencies, sam_row, ledger, load_pins() if pins is None else pins,
+        agency_view=agency_view, as_of=effective_as_of,
     )
 
 CATALOG_URN = "urn:spicyentities:catalog"
@@ -1258,6 +1261,7 @@ def _materialize_seed(
         sam_row,
         ledger,
         pins,
+        agency_view=agency_view,
         fixture_only=fixture_only,
         as_of=SEED_PARAMETERS["as_of"],
     )

@@ -559,9 +559,9 @@ def _bind(sql: str, views: Mapping[str, str]) -> str:
     return sql
 
 
-def pinned_publication_index_sha256(pins: Pins | None = None) -> str:
-    """The publication index digest `pins` (default: the repository's pin manifest) names (rl-publication-index)."""
-    return (load_pins() if pins is None else pins)["rl-publication-index"].sha256
+def pinned_publication_index_sha256(pins: Pins) -> str:
+    """The publication index digest `pins` names (rl-publication-index; I1: caller threads its snapshot)."""
+    return pins["rl-publication-index"].sha256
 
 
 def extract(raw: Path, out: Path, *, asserters: Sequence[str] | None = None,
@@ -573,7 +573,7 @@ def extract(raw: Path, out: Path, *, asserters: Sequence[str] | None = None,
     receipts = [json.loads(line) for line in (raw / "receipts.jsonl").read_text().splitlines() if line.strip()]
     check_receipts(receipts)
     paths, sha = verify_receipts(raw, receipts,
-                                 expected_index_sha256=expected_index_sha256 or pinned_publication_index_sha256())
+                                 expected_index_sha256=expected_index_sha256 or pinned_publication_index_sha256(load_pins()))
     con = duckdb.connect()
     con.execute("SET preserve_insertion_order = false")
     views: dict[str, str] = {}
@@ -826,10 +826,9 @@ COMMITTEE_MENTION_FAMILY = "house-committee-code"
 COMMITTEE_ERA_BUNDLE = "gb-committee-era"
 
 
-def committee_era_corroboration(pins: Pins | None = None) -> dict[str, bool]:
+def committee_era_corroboration(pins: Pins) -> dict[str, bool]:
     """systemCode -> whether congress-legislators' era names agree with congress.gov on every Congress GOV-B
-    could compare (at least one, none disagreeing), read from `pins` (default: the manifest read once)."""
-    pins = load_pins() if pins is None else pins
+    could compare (at least one, none disagreeing), read from `pins` (I1: caller threads its snapshot)."""
     if COMMITTEE_ERA_BUNDLE not in pins:
         return {}
     verdicts: dict[str, list[bool | None]] = {}

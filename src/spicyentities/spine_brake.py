@@ -72,7 +72,7 @@ def resolve_max_spine_churn_pct(
 def _spine_churn_ctes() -> str:
     """Shared ANSI SQL CTEs classifying every prior spine entity against the candidate release."""
     return """
-WITH
+WITH RECURSIVE
 prior_members AS (
   SELECT person_id AS entity_id, CAST('person' AS VARCHAR) AS entity_kind, status
   FROM prior_people
@@ -248,45 +248,70 @@ current_curr_split_tokens AS (
   ) AS t
   WHERE tok <> ''
 ),
-prior_all_split_tokens AS (
-  SELECT entity_id, tok FROM prior_direct_split_tokens
-  UNION
-  SELECT entity_id, tok FROM prior_curr_split_tokens
-),
-current_all_split_tokens AS (
-  SELECT entity_id, tok FROM current_direct_split_tokens
-  UNION
-  SELECT entity_id, tok FROM current_curr_split_tokens
-),
-new_split_tokens AS (
+new_direct_split_tokens AS (
   SELECT ct.entity_id, ct.tok
-  FROM current_all_split_tokens AS ct
+  FROM current_direct_split_tokens AS ct
   WHERE NOT EXISTS (
-    SELECT 1 FROM prior_all_split_tokens AS pt
+    SELECT 1 FROM prior_direct_split_tokens AS pt
     WHERE pt.entity_id = ct.entity_id AND pt.tok = ct.tok
   )
 ),
-unbacked_split_entities AS (
-  -- Every newly added successor token in successor_entity_ids or current_successor_entity_ids
-  -- must be explicitly backed by a split/transfer lifecycle event naming that successor
-  -- (or, for non-split transfer/walk updates where successor_entity_ids is unchanged, a
-  -- split/transfer/deactivated/merged event naming that successor).
-  SELECT DISTINCT nst.entity_id
-  FROM new_split_tokens AS nst
-  JOIN split_candidates AS sc ON sc.entity_id = nst.entity_id
+new_curr_split_tokens AS (
+  SELECT ct.entity_id, ct.tok
+  FROM current_curr_split_tokens AS ct
   WHERE NOT EXISTS (
-    SELECT 1 FROM current_entity_lifecycle_events AS ev
-    WHERE ev.entity_id = nst.entity_id
-      AND ev.related_entity_id IS NOT NULL
-      AND ev.related_entity_id = nst.tok
-      AND (
-        ev.event_kind IN ('split', 'transfer')
-        OR (
-          COALESCE(sc.c_status, '') <> 'split'
-          AND sc.c_succ IS NOT DISTINCT FROM sc.p_succ
-          AND ev.event_kind IN ('deactivated', 'merged')
-        )
+    SELECT 1 FROM prior_curr_split_tokens AS pt
+    WHERE pt.entity_id = ct.entity_id AND pt.tok = ct.tok
+  )
+),
+split_walk(root_id, node_id, depth) AS (
+  -- Hop 1: direct lifecycle edges from split_candidates (enforce split/transfer when c_status='split').
+  SELECT DISTINCT
+    sc.entity_id AS root_id,
+    ev.related_entity_id AS node_id,
+    1 AS depth
+  FROM split_candidates AS sc
+  JOIN current_entity_lifecycle_events AS ev
+    ON ev.entity_id = sc.entity_id
+  WHERE ev.related_entity_id IS NOT NULL
+    AND (
+      ev.event_kind IN ('split', 'transfer')
+      OR (
+        COALESCE(sc.c_status, '') <> 'split'
+        AND ev.event_kind IN ('deactivated', 'merged')
       )
+    )
+  UNION
+  -- Hops 2..8: transitive succession walk mirroring entity_resolution.sql (depth <= 8).
+  SELECT
+    w.root_id,
+    ev.related_entity_id AS node_id,
+    w.depth + 1 AS depth
+  FROM split_walk AS w
+  JOIN current_entity_lifecycle_events AS ev
+    ON ev.entity_id = w.node_id
+  WHERE w.depth < 8
+    AND ev.related_entity_id IS NOT NULL
+    AND ev.event_kind IN ('split', 'transfer', 'deactivated', 'merged')
+),
+unbacked_split_entities AS (
+  -- Direct successor_entity_ids additions must be backed by a 1-hop lifecycle event (depth = 1).
+  SELECT DISTINCT ndt.entity_id
+  FROM new_direct_split_tokens AS ndt
+  WHERE NOT EXISTS (
+    SELECT 1 FROM split_walk AS w
+    WHERE w.root_id = ndt.entity_id
+      AND w.node_id = ndt.tok
+      AND w.depth = 1
+  )
+  UNION
+  -- Walked current_successor_entity_ids additions must be reachable via bounded 8-hop split_walk.
+  SELECT DISTINCT nct.entity_id
+  FROM new_curr_split_tokens AS nct
+  WHERE NOT EXISTS (
+    SELECT 1 FROM split_walk AS w
+    WHERE w.root_id = nct.entity_id
+      AND w.node_id = nct.tok
   )
 ),
 unexplained_wiped_split_entities AS (
@@ -393,7 +418,7 @@ classified AS (
             WHERE u.entity_id = p.entity_id
           ) AND (
             (
-              (c.status = 'split' OR c.successor_entity_ids IS DISTINCT FROM p.successor_entity_ids)
+              c.status = 'split'
               AND EXISTS (
                 SELECT 1 FROM current_entity_lifecycle_events AS ev
                 WHERE ev.entity_id = p.entity_id
@@ -402,7 +427,6 @@ classified AS (
               )
             ) OR (
               COALESCE(c.status, '') <> 'split'
-              AND c.successor_entity_ids IS NOT DISTINCT FROM p.successor_entity_ids
               AND EXISTS (
                 SELECT 1 FROM current_entity_lifecycle_events AS ev
                 WHERE ev.entity_id = p.entity_id

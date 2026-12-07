@@ -1032,3 +1032,84 @@ def test_refresh_forwards_env_max_spine_churn_pct_into_stage2_build(
     assert receipt["stages"]["verify"]["checks"]["spineChurnBrake"]["maxSpineChurnPct"] == pytest.approx(0.075)
 
 
+def test_multi_hop_succession_walk_passes_as_caused_split(tmp_path: Path) -> None:
+    """R2-B1: legitimate 2-hop succession walks (BOEMRE -> BOEM/BSEE -> MMA) pass as caused_split."""
+    boemre, boem, bsee, mma = _oid(10), _oid(11), _oid(12), _oid(13)
+    prior_data = _base_dataset(num_people=100, num_orgs=100)
+    curr_data = _base_dataset(num_people=100, num_orgs=100)
+
+    # Prior: BOEMRE already split into BOEM & BSEE (both active).
+    for row in prior_data["organizations"]:
+        if row["org_id"] == boemre:
+            row["status"] = "split"
+    for row in prior_data["entity_resolution"]:
+        if row["entity_id"] == boemre:
+            row["status"] = "split"
+            row["resolution_status"] = "split"
+            row["current_entity_id"] = None
+            row["successor_entity_ids"] = f"{boem} {bsee}"
+            row["current_successor_entity_ids"] = f"{boem} {bsee}"
+    for succ in (boem, bsee):
+        ev = {
+            "event_id": f"{boemre}/split/2011-10-01/{succ}",
+            "entity_id": boemre,
+            "entity_kind": "organization",
+            "event_kind": "split",
+            "effective_on": date(2011, 10, 1),
+            "related_entity_id": succ,
+            "evidence": "Secretarial Order 3299",
+        }
+        prior_data["entity_lifecycle_events"].append(dict(ev))
+        curr_data["entity_lifecycle_events"].append(dict(ev))
+
+    # Current: BOEM and BSEE both deactivate into MMA; BOEMRE's walked current_successor_entity_ids advances to MMA.
+    for row in curr_data["organizations"]:
+        if row["org_id"] == boemre:
+            row["status"] = "split"
+        elif row["org_id"] in (boem, bsee):
+            row["status"] = "inactive"
+    for row in curr_data["entity_resolution"]:
+        if row["entity_id"] == boemre:
+            row["status"] = "split"
+            row["resolution_status"] = "split"
+            row["current_entity_id"] = None
+            row["successor_entity_ids"] = f"{boem} {bsee}"
+            row["current_successor_entity_ids"] = mma
+        elif row["entity_id"] in (boem, bsee):
+            row["status"] = "inactive"
+            row["resolution_status"] = "succeeded"
+            row["current_entity_id"] = None
+            row["successor_entity_ids"] = mma
+            row["current_successor_entity_ids"] = mma
+    for child in (boem, bsee):
+        curr_data["entity_lifecycle_events"].append({
+            "event_id": f"{child}/deactivated/2026-12-07/{mma}",
+            "entity_id": child,
+            "entity_kind": "organization",
+            "event_kind": "deactivated",
+            "effective_on": date(2026, 12, 7),
+            "related_entity_id": mma,
+            "evidence": "2-hop consolidation into MMA",
+        })
+
+    prior = _write_release_dir(tmp_path / "prior", prior_data)
+    current = _write_release_dir(tmp_path / "current", curr_data)
+    rep = check_spine_churn(prior, current, max_churn_pct=0.05)
+    assert rep["passed"] is True
+    assert rep["unexplainedChurnCount"] == 0
+    assert rep["causedSplitCount"] == 3
+    assert _sql_guard_violations(prior, current, max_churn_pct=0.05) == 0
+
+    # Negative check: stuffing a 2-hop target directly into successor_entity_ids (skipping hop 1) MUST be refused.
+    for row in curr_data["entity_resolution"]:
+        if row["entity_id"] == boemre:
+            row["successor_entity_ids"] = f"{boem} {bsee} {mma}"
+    current_bad = _write_release_dir(tmp_path / "current-bad", curr_data)
+    with pytest.raises(SpineChurnError, match="unexplained spine churn") as exc_info:
+        check_spine_churn(prior, current_bad, max_churn_pct=1.0)
+    assert exc_info.value.report["unexplainedSplitCount"] == 1
+    assert boemre in exc_info.value.report["samples"]["unexplainedSplit"]
+    assert _sql_guard_violations(prior, current_bad, max_churn_pct=1.0) == 1
+
+
+

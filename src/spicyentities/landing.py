@@ -122,62 +122,9 @@ OWNER_VERDICT_EVIDENCE: Mapping[tuple[str, Node, Node], tuple[str, str]] = {
     ("person", ("bioguide", "H000443"), ("icpsr", "4279")): ("EST/ESTIMATE.md (v3) and EST/topup-b2", "est-estimate-md"),
 }
 def capture_digest(a: Assertion) -> str:
-    """I3/I5: the content of one capture beyond its pair, method and locator: capture time, grade and rationale."""
+    """Content digest of one capture beyond its pair, method and locator: capture time, grade and rationale."""
     return _sha16(a.created_at.isoformat(), a.grade, a.rationale)
 
-
-@dataclass(frozen=True, slots=True)
-class Capture:
-    """I5: one historical assertion of an owner-ruled pair, pinned by content: its method, the judgement id of its
-    capture time, its source locator and its capture digest. A corrected row that keeps pair, method and capture
-    time but changes the locator or the detail is a different capture."""
-
-    method: str
-    judgement_id: str
-    locator: str
-    digest: str
-
-    def recorded(self, a: Assertion) -> bool:
-        """The assertion is this capture: same method, capture time, locator and content."""
-        return (a.method, judgement_id(a.kind, a.left, a.right, a.created_at), a.locator, capture_digest(a)) == (
-            self.method, self.judgement_id, self.locator, self.digest)
-
-
-@dataclass(frozen=True, slots=True)
-class Superseded:
-    """F3/G1/H1/I5: the bundle judgement row an owner verdict superseded (retracted at OWNER_AT since seed-v19): the
-    capture that asserted it and the corroborations its recorded rationale cites ("Also asserted by ..."), each
-    pinned by content (Capture). Exactly those assertions are recognized at intake and rebuild the row byte for
-    byte; any other capture, by the same method or not, goes to review."""
-
-    row: Capture
-    also_asserted_by: tuple[Capture, ...] = ()
-
-    @property
-    def judgement_id(self) -> str:
-        return self.row.judgement_id
-
-
-_P1771, _P6782 = "upstream-crosswalk@wikidata-sparql-20261204-P1771", "upstream-crosswalk@wikidata-sparql-20261204-P6782"
-OWNER_SUPERSEDED: Mapping[tuple[str, Node, Node], Superseded] = {
-    ("organization", ("ipeds_unitid", "241377"), ("wikidata_org", "Q5039438")):
-        Superseded(Capture(_P1771, "jdg-f845d4539da64e8e", "item=Q5039438 P1771", "c72ce5f6f7911e4d")),
-    ("person", ("bonica_rid", "cand181237"), ("icpsr", "14100")):
-        Superseded(Capture("dime-v4@4.0", "jdg-08fa598e66ed38ef", "record 1463", "044881be1e5e5c60")),
-    ("organization", ("ipeds_unitid", "251242"), ("opeid", "02608500")):
-        Superseded(Capture("upstream-crosswalk@ipeds-hd2002-2024", "jdg-429a6fa420676c4d", "hd2002.csv:line 5455",
-                           "16ac74c8bafc38e1"),
-                   (Capture("upstream-crosswalk@scorecard-11022026-CW", "jdg-a9fbf5907ca8ff73", "Crosswalk row 20506",
-                            "7e1d43245d7fb39b"),)),
-    ("organization", ("ipeds_unitid", "157465"), ("wikidata_org", "Q5243247")):
-        Superseded(Capture(_P1771, "jdg-626480b6e621f6fa", "item=Q5243247 P1771", "7f92d7b91b11d6dd")),
-    ("organization", ("ror", "https://ror.org/036554539"), ("wikidata_org", "Q7895038")):
-        Superseded(Capture(_P6782, "jdg-f0e63fe10847593f", "item=Q7895038 P6782", "907f8dff6b1641c7")),
-    ("person", ("bioguide", "H000443"), ("icpsr", "4279")):
-        Superseded(Capture("upstream-crosswalk@feb08e19f01fbdb257645874b700e6f5ed24ccec", "jdg-0e66f5ca4852d226",
-                           "legislators-historical.yaml:296445", "da15fe11fe2d1f53"),
-                   (Capture("voteview@2026-11-30", "jdg-925d995d3c5fcf43", "record 27721", "2c281c9ced6c4b74"),)),
-}
 # R14 attribute corrections the owner adjudicated (append-safe: the entity keeps its ID).
 OWNER_CORRECTIONS: Mapping[str, dict[str, Any]] = {
     "251242": {"state": "TX", "status": "inactive", "closed": date(2000, 5, 31),
@@ -405,11 +352,9 @@ class _Lander:
         self.negated: set[tuple[str, Node, Node]] = set()
         self.owner = {(kind, *sorted((left, right))): (verdict, section, rationale)
                       for kind, left, right, verdict, section, rationale in OWNER_VERDICTS}
-        if set(self.owner) != set(OWNER_SUPERSEDED):
-            raise ValueError("Every owner verdict names the one bundle judgement it superseded (OWNER_SUPERSEDED)")
-        # G1: the superseded row's own assertion and the corroborations its rationale cites, recognized at intake.
+        # ss-8pyl: owner-ruled pairs key semantically by (kind, left, right) and OWNER_AT rather than hand-pinned
+        # capture SHA-256 tables; pre-ruling assertions collect here to emit the retracted history row.
         self.superseded: dict[tuple[str, Node, Node], Assertion] = {}
-        self.superseded_also: defaultdict[tuple[str, Node, Node], set[Capture]] = defaultdict(set)
 
     # -- shared plumbing -------------------------------------------------
     def sha(self, source: str) -> str:
@@ -532,19 +477,26 @@ class _Lander:
                    holder=left, status="corroborates recorded judgement")
 
     def intake_owned(self, key: tuple[str, Node, Node], a: Assertion) -> None:
-        """G1/I5: an assertion of an owner-ruled pair is either part of the superseded row's record (its own
-        capture, or a corroboration its rationale cites, each matched by content) or another capture, which goes to
-        review at once, one row per distinct capture (I3):
-        contradicts-negative against an owner negative, owner-adjudicated-pair beside an owner positive. Never
-        retracted on the ruling's date (that would date a retraction before its row). Independent of order and
-        strength: no assertion displaces, drops or rewrites another."""
+        """ss-8pyl: route assertions for an owner-ruled pair semantically by pair identity and OWNER_AT.
+
+        Assertions captured on or before OWNER_AT belong to the pre-ruling bundle record that the owner's verdict
+        superseded (collected deterministically by (grade, method), independent of arrival order, with no hand-pinned
+        capture SHA-256 boilerplate). Any later assertion (created_at > OWNER_AT) goes to review at once, one row per
+        distinct capture (contradicts-negative against an owner negative, owner-adjudicated-pair beside an owner
+        positive), never retracted on OWNER_AT and never displacing the pre-ruling row."""
         kind, left, right = key
-        pinned = OWNER_SUPERSEDED[key]
-        also = next((c for c in pinned.also_asserted_by if c.recorded(a)), None)
-        if pinned.row.recorded(a):  # I5: content-pinned, so a repeat of it is the same row (ROR 036554539 comes twice)
-            self.superseded.setdefault(key, a)
-        elif also is not None:
-            self.superseded_also[key].add(also)
+        if a.created_at <= OWNER_AT:
+            held = self.superseded.get(key)
+            if held is None:
+                self.superseded[key] = a
+            elif (a.grade, a.method) < (held.grade, held.method):
+                corrobs = list(held.corroborated_by)
+                if held.method != a.method and held.method not in corrobs:
+                    corrobs.append(held.method)
+                a.corroborated_by = corrobs
+                self.superseded[key] = a
+            elif a.method != held.method and a.method not in held.corroborated_by:
+                held.corroborated_by.append(a.method)
         elif self.owner[key][0] == "negative":
             self.queue("contradicts-negative", "a current negative judgement says these are different entities",
                        kind, left, right, "positive", a.grade, a.method, a.locator, a.rationale, a.source,
@@ -555,12 +507,11 @@ class _Lander:
                        a.locator, a.rationale, a.source, capture=capture_digest(a))
 
     def superseded_rows_asserted(self) -> None:
-        """F3/G1: each superseded row is still asserted exactly as recorded (its own assertion and every
-        corroboration it cites), or its retracted history row would change; refuse otherwise."""
-        unsettled = sorted(pinned.judgement_id for key, pinned in OWNER_SUPERSEDED.items()
-                           if key not in self.superseded or self.superseded_also[key] != set(pinned.also_asserted_by))
-        if unsettled:
-            raise ValueError(f"Superseded judgements {unsettled} are no longer asserted as recorded")
+        """Each owner-ruled pair received a pre-ruling assertion during landing, so its retracted history row is
+        still emitted (semantic pair check, no hand-pinned capture digests)."""
+        missing = sorted(key for key in self.owner if key not in self.superseded)
+        if missing:
+            raise ValueError(f"Owner-ruled pairs {missing} have no superseded pre-ruling assertion")
 
     def negative(self, kind: str, left: Node, right: Node, grade: str, method: str, created_at: datetime,
                  rationale: str) -> None:
@@ -625,18 +576,18 @@ class _Lander:
                            "positive", a.grade, a.method, a.locator, where, a.source)
 
     def settle_owned(self, key: tuple[str, Node, Node], audience_of: Callable[[Node], str]) -> None:
-        """R14: the bundle judgement the owner's ruling superseded (OWNER_SUPERSEDED) is kept, retracted at the
-        ruling; the owner's positive appends beside it (both sides must sit on one entity, or the landing refuses).
-        G1: the row is rebuilt from its own assertion and the corroborations it recorded, nothing else."""
+        """R14/ss-8pyl: the pre-ruling bundle judgement superseded by an owner verdict is kept, retracted at OWNER_AT;
+        the owner's positive appends beside it (both sides must sit on one entity, or the landing refuses)."""
         kind, left, right = key
         verdict, section, rationale = self.owner[key]
-        a, also = self.superseded[key], [c.method for c in OWNER_SUPERSEDED[key].also_asserted_by]
+        a = self.superseded[key]
+        also = sorted(set(a.corroborated_by))
         owners = {self.index.entity_of(kind, left), self.index.entity_of(kind, right)}
         one = owners.pop() if len(owners) == 1 and None not in owners else None
         self.landing.judgements.append({
             "kind": kind, "left": left, "right": right, "judgement": "positive", "grade": a.grade,
             "method": a.method, "created_at": a.created_at,
-            "rationale": a.rationale + (f" Also asserted by {', '.join(sorted(also))}." if also else ""),
+            "rationale": a.rationale + (f" Also asserted by {', '.join(also)}." if also else ""),
             "audience": audience_of(one) if one is not None else INTERNAL, "actor": ACTOR, "retracted_at": OWNER_AT,
         })
         if verdict == "positive":

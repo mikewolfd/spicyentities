@@ -786,8 +786,8 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             "entity-judgements",
             role="evidence",
             origin="human",
-            granularity="One judgement on whether two source identifiers denote the same entity; rows are appended, never edited.",
-            description="Append-only judgement ledger keyed on source-identifier pairs. A row is retracted by setting retracted_at, never deleted; at most one unretracted row per pair. Merges come only from current positives; unsure never connects; a current negative refuses any merge that would join its sides.",
+            granularity="One judgement on whether two source identifiers denote the same entity; semantic verdicts are immutable once recorded.",
+            description="Append-only judgement ledger keyed on source-identifier pairs with semantic verdict immutability (pair identity, verdict polarity, evidence grade floor, and retraction permanence cannot be weakened or erased). A row is retracted by setting retracted_at, never deleted; at most one unretracted row per pair. Merges come only from current positives; unsure never connects; a current negative refuses any merge that would join its sides.",
             properties=[
                 _col("judgement_id", "string", "Row identifier: jdg- and the first 16 hex of SHA-256 over the pair and created_at.", pk_pos=1, pattern=r"^jdg-[0-9a-f]{16}$"),
                 _col("entity_kind", "string", "Entity kind of both sides ('person' or 'organization').", required=True),

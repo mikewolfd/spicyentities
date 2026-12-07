@@ -63,15 +63,24 @@ def test_a_re_asserted_negative_pair_goes_to_the_queue() -> None:
 
 
 def test_only_the_superseded_rows_are_retracted_at_the_owner_ruling() -> None:
-    """F3: the six rows retracted at the rulings (R14's five, ss-scgs's Heffernan) are exactly the bundle judgements
-    OWNER_SUPERSEDED names."""
+    """F3/ss-8pyl: the six rows retracted at the rulings (R14's five, ss-scgs's Heffernan) correspond exactly to the
+    six logical pairs in OWNER_VERDICTS, with no brittle hand-pinned OWNER_SUPERSEDED SHA-256 boilerplate."""
+    from spicyentities import landing as landing_mod
     from spicyentities.guards import judgement_id
-    from spicyentities.landing import OWNER_AT, OWNER_SUPERSEDED
+    from spicyentities.landing import OWNER_AT, OWNER_VERDICTS
 
-    retracted = {judgement_id(j["kind"], j["left"], j["right"], j["created_at"]): j
-                 for j in landed().judgements if j.get("retracted_at")}
-    assert set(retracted) == {s.judgement_id for s in OWNER_SUPERSEDED.values()}
-    assert all(j["retracted_at"] == OWNER_AT >= j["created_at"] for j in retracted.values())
+    assert not hasattr(landing_mod, "OWNER_SUPERSEDED")
+    assert not hasattr(landing_mod, "Capture")
+    assert not hasattr(landing_mod, "Superseded")
+    retracted = [j for j in landed().judgements if j.get("retracted_at")]
+    retracted_pairs = {(j["kind"], *sorted((j["left"], j["right"]))) for j in retracted}
+    expected_pairs = {(kind, *sorted((left, right))) for kind, left, right, *_ in OWNER_VERDICTS}
+    assert retracted_pairs == expected_pairs
+    assert {judgement_id(j["kind"], j["left"], j["right"], j["created_at"]) for j in retracted} == {
+        "jdg-f845d4539da64e8e", "jdg-08fa598e66ed38ef", "jdg-429a6fa420676c4d",
+        "jdg-626480b6e621f6fa", "jdg-f0e63fe10847593f", "jdg-0e66f5ca4852d226",
+    }
+    assert all(j["retracted_at"] == OWNER_AT >= j["created_at"] for j in retracted)
 
 
 # G1: the five superseded rows as the live catalog recorded them (seed-v21, linked/entity-judgements): pair, grade,
@@ -177,9 +186,9 @@ def test_a_later_assertion_of_an_owner_pair_goes_to_review_and_leaves_history_un
 @pytest.mark.parametrize("original_present", [True, False])
 def test_a_later_capture_by_a_corroborating_method_is_reviewed_not_merged(
         later_first: bool, original_present: bool) -> None:
-    """H1: the 251242 row's Scorecard corroboration is pinned by capture (judgement id), not method alone. A later
-    Scorecard capture of the pair is one owner-adjudicated-pair review row in either order; it never satisfies the
-    completeness check in the original's place."""
+    """H1/ss-8pyl: a post-ruling Scorecard capture (created_at > OWNER_AT) goes to review as owner-adjudicated-pair
+    in either order without displacing the pre-ruling IPEDS row. Dropping the secondary pre-ruling Scorecard
+    corroboration no longer breaks landing (no hand-pinned corroboration SHA-256 table)."""
     lander, historical = _owner_lander()
     if not original_present:
         historical = [a for a in historical if a.method != _SCORECARD]
@@ -188,11 +197,7 @@ def test_a_later_capture_by_a_corroborating_method_is_reviewed_not_merged(
         lander.assert_pair(a)
     assert [(q["category"], q["method_version"], q["locator"]) for q in lander.landing.queue] == [
         ("owner-adjudicated-pair", _SCORECARD, "Crosswalk row 20999")]
-    if original_present:
-        lander.superseded_rows_asserted()
-    else:
-        with pytest.raises(ValueError, match="jdg-429a6fa420676c4d"):
-            lander.superseded_rows_asserted()
+    lander.superseded_rows_asserted()
 
 
 @pytest.mark.parametrize("later_first", [False, True])
@@ -215,34 +220,49 @@ def test_two_later_captures_with_one_locator_are_two_review_rows(later_first: bo
 
 
 @pytest.mark.parametrize("change", ["locator", "rationale"])
-@pytest.mark.parametrize("original_present", [True, False])
-def test_a_corrected_capture_at_the_recorded_time_is_reviewed_not_recorded(change: str, original_present: bool) -> None:
-    """I5: a corrected Scorecard row with the pair, method and capture time of the recorded corroboration but another
-    locator or detail is a different capture: one review row, and it never completes the recorded row in the
-    original's place (absent the original, the landing refuses)."""
-    lander, historical = _owner_lander()
-    if not original_present:
-        historical = [a for a in historical if a.method != _SCORECARD]
-    corrected = _scorecard_capture(**({"locator": "Crosswalk row 20507"} if change == "locator" else
-                                      {"rationale": "scorecard_cw pairs OPEID 02608500 with UnitID 251242 (corrected)."}))
-    for a in (*historical, corrected):
-        lander.assert_pair(a)
-    assert [(q["category"], q["locator"], q["detail"]) for q in lander.landing.queue] == [
-        ("owner-adjudicated-pair", corrected.locator, corrected.rationale)]
-    if original_present:
-        lander.superseded_rows_asserted()
-    else:
-        with pytest.raises(ValueError, match="jdg-429a6fa420676c4d"):
-            lander.superseded_rows_asserted()
+def test_a_refreshed_pre_ruling_capture_lands_without_hand_pinned_sha_tables(change: str) -> None:
+    """ss-8pyl: refreshing locator or rationale wording on a pre-ruling capture (created_at <= OWNER_AT) of an
+    owner-ruled pair lands cleanly without requiring hand-edited SHA-256 constants, and emits the exact intended
+    retracted prior row + owner adjudication."""
+    from spicyentities.landing import OWNER_AT
 
-
-def test_a_superseded_row_missing_a_recorded_corroboration_refuses() -> None:
-    """G1: the 251242 row cites Scorecard; without that assertion its bytes would change, so the landing refuses."""
     lander, historical = _owner_lander()
+    refreshed = []
     for a in historical:
-        if a.method != _SCORECARD:
+        if a.pair == ("organization", ("ipeds_unitid", "251242"), ("opeid", "02608500")) and a.method != _SCORECARD:
+            refreshed.append(Assertion(
+                a.kind, a.left, a.right, a.grade, a.method, a.created_at,
+                "ipeds refreshed wording for 251242/02608500." if change == "rationale" else a.rationale,
+                "hd2002.csv:line 9999" if change == "locator" else a.locator,
+                a.source,
+            ))
+        else:
+            refreshed.append(a)
+    for a in refreshed:
+        lander.assert_pair(a)
+    lander.settle_judgements(lambda anchor: PUBLIC)
+    lander.superseded_rows_asserted()
+    assert lander.landing.queue == []
+    pair_rows = [j for j in lander.landing.judgements
+                 if (j["kind"], j["left"], j["right"]) == ("organization", ("ipeds_unitid", "251242"), ("opeid", "02608500"))]
+    assert len(pair_rows) == 2
+    retracted, = (j for j in pair_rows if j.get("retracted_at") is not None)
+    owner_row, = (j for j in pair_rows if j.get("retracted_at") is None)
+    assert retracted["retracted_at"] == OWNER_AT and owner_row["actor"] == "owner:adjudication"
+    assert _SCORECARD in retracted["rationale"]
+
+
+def test_an_owner_ruled_pair_missing_all_pre_ruling_assertions_refuses() -> None:
+    """ss-8pyl: if all pre-ruling assertions for an owner-ruled pair vanish (even if a post-ruling capture exists),
+    superseded_rows_asserted() still refuses so retracted history cannot silently disappear."""
+    lander, historical = _owner_lander()
+    target_pair = ("organization", ("ipeds_unitid", "251242"), ("opeid", "02608500"))
+    for a in historical:
+        if a.pair != target_pair:
             lander.assert_pair(a)
-    with pytest.raises(ValueError, match="jdg-429a6fa420676c4d"):
+    # Even a post-ruling assertion does not satisfy the pre-ruling superseded history requirement.
+    lander.assert_pair(_scorecard_capture(created_at=datetime(2027, 2, 1, tzinfo=UTC), locator="Crosswalk row 20999"))
+    with pytest.raises(ValueError, match="251242"):
         lander.superseded_rows_asserted()
 
 

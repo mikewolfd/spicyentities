@@ -35,8 +35,9 @@ REDIRECT_REASONS = ("merged", "duplicate", "rekinded")
 AUDIENCES = ("publishable", "internal_evidence_only")
 JUDGEMENTS = ("positive", "negative", "unsure")
 # RefSpec docs/decisions.md REF-035 evidence tiers, E1 (publisher owns both
-# vocabularies) through E5 (graph closure).
+# vocabularies) through E5 (graph closure). Lower rank = stronger evidence.
 EVIDENCE_GRADES = ("E1", "E2", "E3", "E4", "E5")
+EVIDENCE_GRADE_RANK: Mapping[str, int] = {grade: rank for rank, grade in enumerate(EVIDENCE_GRADES, start=1)}
 # alias: another published name; matching_alias: a free-text token kept for matching, never displayed (P5 D6).
 LABEL_KINDS = ("canonical", "dba", "former", "short", "alias", "matching_alias")
 LIFECYCLE_EVENT_KINDS = ("renamed", "merged", "split", "duplicate", "withdrawn", "deactivated", "reactivated", "rekinded")
@@ -185,6 +186,19 @@ JUDGEMENT_COLUMNS = (
     "right_source_identifier", "judgement", "evidence_grade", "method_version", "actor", "created_at",
     "retracted_at", "rationale", "audience",
 )
+# Semantic verdict columns that cannot mutate on an existing judgement_id (ss-8pyl):
+# pair identity and verdict polarity. evidence_grade enforces a floor (no downgrade),
+# and retracted_at is monotonic (cannot be cleared or edited once set).
+IMMUTABLE_VERDICT_COLUMNS = (
+    "entity_kind", "left_source_system", "left_source_identifier",
+    "right_source_system", "right_source_identifier", "judgement",
+)
+
+
+def _grade_rank_sql(alias: str) -> str:
+    """SQL CASE mapping REF-035 evidence grades E1 (strongest = 1) through E5 (weakest = 5)."""
+    whens = " ".join(f"WHEN '{grade}' THEN {rank}" for grade, rank in EVIDENCE_GRADE_RANK.items())
+    return f"CASE {alias}.evidence_grade {whens} END"
 # The EIN definition's usageNote: shared across related filers (a sponsor and its
 # PAC); a crosswalk attribute, never a merge key.
 NON_MERGE_KEY_SYSTEMS = ("ein",)
@@ -672,18 +686,29 @@ WHERE a.successor_agency_id IS NOT NULL
   AND (p.entity_id IS NULL OR s.entity_id IS NULL OR p.entity_id <> s.entity_id)
 """,
     ))
-    # Judgement history: the previously accepted release's rows survive unchanged.
-    same = " AND ".join(f"(c.{col} IS NOT DISTINCT FROM p.{col})" for col in JUDGEMENT_COLUMNS
-                        if col not in {"retracted_at", "audience"})
+    # Judgement history (ss-8pyl): semantic verdict immutability.
+    # Strictly refuse deleting a prior judgement_id, mutating pair identity, flipping verdict
+    # polarity, downgrading evidence_grade (E1 strongest .. E5 weakest), or un-retracting /
+    # editing an already-set retracted_at. Permit refreshing rationale prose or non-verdict
+    # metadata (method_version, actor, created_at), upgrading evidence_grade, retracting an
+    # unretracted row, and policy-driven audience changes (endpoint and witness audience bounds
+    # are enforced by guard:judgement-audience-within-participants and guard:witness-publication-ratified-only).
+    verdict_same = " AND ".join(
+        f"(c.{col} IS NOT DISTINCT FROM p.{col})" for col in IMMUTABLE_VERDICT_COLUMNS
+    )
+    c_rank, p_rank = _grade_rank_sql("c"), _grade_rank_sql("p")
     rules.append(_rule(
         "guard:judgement-history-preserved",
-        "Every judgement of the previously accepted release reappears unchanged except for two moves: a first retracted_at, and audience from publishable to internal_evidence_only. New rows append.",
+        "Every judgement of the previously accepted release reappears with the same pair identity and verdict polarity, "
+        "no evidence_grade downgrade (E1 strongest through E5 weakest), and no un-retraction or mutation of an already-set "
+        "retracted_at. Refreshing rationale or non-verdict metadata, upgrading evidence_grade, retracting an unretracted "
+        "row, and policy-driven audience changes are permitted; new rows append.",
         f"""
 SELECT COUNT(*) AS violations FROM prior_entity_judgements AS p
 LEFT JOIN entity_judgements AS c ON c.judgement_id = p.judgement_id
-WHERE c.judgement_id IS NULL OR NOT ({same})
+WHERE c.judgement_id IS NULL OR NOT ({verdict_same})
+   OR ({c_rank}) IS NULL OR ({p_rank}) IS NULL OR ({c_rank}) > ({p_rank})
    OR NOT (p.retracted_at IS NULL OR (c.retracted_at IS NOT DISTINCT FROM p.retracted_at))
-   OR NOT (c.audience = p.audience OR (p.audience = 'publishable' AND c.audience = 'internal_evidence_only'))
 """,
     ))
     # Settlement history: a closed queue row is the record of how its ruling settled it (rulings.py, ss-7jtp).

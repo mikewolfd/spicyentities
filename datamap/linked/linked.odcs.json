@@ -550,8 +550,8 @@
       "name": "entity_judgements",
       "logicalType": "object",
       "physicalType": "table",
-      "dataGranularityDescription": "One judgement on whether two source identifiers denote the same entity; rows are appended, never edited.",
-      "description": "Append-only judgement ledger keyed on source-identifier pairs. A row is retracted by setting retracted_at, never deleted; at most one unretracted row per pair. Merges come only from current positives; unsure never connects; a current negative refuses any merge that would join its sides.",
+      "dataGranularityDescription": "One judgement on whether two source identifiers denote the same entity; semantic verdicts are immutable once recorded.",
+      "description": "Append-only judgement ledger keyed on source-identifier pairs with semantic verdict immutability (pair identity, verdict polarity, evidence grade floor, and retraction permanence cannot be weakened or erased). A row is retracted by setting retracted_at, never deleted; at most one unretracted row per pair. Merges come only from current positives; unsure never connects; a current negative refuses any merge that would join its sides.",
       "properties": [
         {
           "name": "judgement_id",

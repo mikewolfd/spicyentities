@@ -53,7 +53,7 @@ override-dependencies = [
 ]
 
 [tool.uv.sources]
-data-design-kit = { git = "https://github.com/mikewolfd/data-design-kit.git", rev = "f509c40d28770a07cde017c48e90d1a07749d2fc" }
+data-design-kit = { git = "https://github.com/mikewolfd/data-design-kit.git", rev = "b3c1bde964a9a5a2860ede71c4cc5752fee5272a" }
 refspec = { git = "https://github.com/Formspec-Labs/RefSpec.git", rev = "aa0fbf5e27333cbdb2e17a511ae79cc080df5cbf" }
 spicy-docs = { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/aa0fbf5e27333cbdb2e17a511ae79cc080df5cbf/vendor/spicy_docs-0.85.0%2Breaders.20261203.5-py3-none-any.whl" }
 spicy-docs-citations = { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/aa0fbf5e27333cbdb2e17a511ae79cc080df5cbf/vendor/spicy_docs_citations-1.2.3-py3-none-any.whl" }

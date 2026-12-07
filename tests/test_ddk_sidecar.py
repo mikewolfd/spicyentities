@@ -389,19 +389,48 @@ def test_build_sidecar_wire_parity_odcs_iceberg_and_discovery(tmp_path: Path) ->
         assert "5 U.S.C. 13107" in desc["limitations"]
         assert "publishable" in desc["limitations"].lower()
 
-    # Verify lookup keys cover all required entity & registry keys
+    # Verify lookup keys cover all required entity & registry keys and do not misclassify PKs as partial
     lks = cat["extensions"][ds.LOOKUP_KEYS_EXT]
     lk_fields = {tuple(e["fields"]) for e in lks}
     for required_field in (("entity_id",), ("bioguide_id",), ("uei",), ("sec_cik",), ("fec_committee_id",), ("agency_code",), ("witness_key",)):
         assert required_field in lk_fields
+    assert not any(
+        e["dataset"] == "entity-resolution" and e["fields"] == ["entity_id"] and e["cardinality"] == "partial"
+        for e in lks
+    )
 
-    # Verify shared ontology concepts
+    # Verify origin corrections on public catalog datasets
+    ds_by_alias = {d["alias"]: d for d in cat["datasets"]}
+    assert ds_by_alias["entity-judgements"]["origin"] == "rule"
+
+    # Verify complete relationships (28 total), zero orphaned datasets, and compound when.all targets
+    rels = cat["relationships"]
+    assert len(rels) == 28
+    rel_ids = {r["id"] for r in rels}
+    for expected_rel in (
+        "urn:spicyentities:relationship:entity-judgements-left",
+        "urn:spicyentities:relationship:entity-judgements-right",
+        "urn:spicyentities:relationship:entity-lifecycle-related-person",
+        "urn:spicyentities:relationship:entity-lifecycle-related-org",
+        "urn:spicyentities:relationship:witness-appearance-decisions-witness-key",
+        "urn:spicyentities:relationship:witness-appearance-decisions-witness-key-current",
+        "urn:spicyentities:relationship:witness-appearance-decisions-lda-lobbyist",
+    ):
+        assert expected_rel in rel_ids
+    connected_datasets = {r["source"]["dataset"] for r in rels} | {r["target"]["dataset"] for r in rels}
+    assert connected_datasets == dataset_aliases
+
+    # Verify shared ontology concepts (17 total including supplemental cross-catalog bindings)
     concepts = {c["concept"] for c in cat["concepts"]}
+    assert len(concepts) == 17
     assert "urn:ddk:legislative:concept:bioguide-id" in concepts
     assert "urn:ddk:entity:concept:uei" in concepts
     assert "urn:ddk:corporate:concept:sec-cik" in concepts
     assert "urn:ddk:regulatory:concept:agency-code" in concepts
     assert "urn:ddk:legislative:concept:witness-key" in concepts
+    assert "urn:ddk:lobbying:concept:lda-lobbyist-id" in concepts
+    assert "urn:ddk:legislative:concept:event-id" in concepts
+    assert "urn:ddk:regulatory:concept:federal-register-agency" in concepts
 
     # Verify urn:ddk:publisher:discovery + read-presets + derivations in projectExtensions
     asm = cat["extensions"]["urn:ddk:catalog:assembly"]
@@ -409,6 +438,11 @@ def test_build_sidecar_wire_parity_odcs_iceberg_and_discovery(tmp_path: Path) ->
     assert ds.DISCOVERY_EXT in pe_exts
     assert ds.READ_PRESETS_EXT in pe_exts
     assert ds.DERIVATIONS_EXT in pe_exts
+    derivs = pe_exts[ds.DERIVATIONS_EXT]
+    assert len(derivs) == 12
+    deriv_pairs = {(d["upstream"], d["downstream"]) for d in derivs}
+    assert ("entity-redirects", "projected-relationships") in deriv_pairs
+    assert ("entity-judgements", "witness-appearance-decisions") in deriv_pairs
     disc = pe_exts[ds.DISCOVERY_EXT]
     assert disc["schemaVersion"] == 1
     assert len(disc["records"]) == 12

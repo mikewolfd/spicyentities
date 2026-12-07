@@ -332,25 +332,27 @@ PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
         catalog_id="urn:spicyentities:dataset:entity-judgements",
         layer="linked",
         role="evidence",
-        origin="human",
+        origin="rule",
         title="Publishable positive cross-registry match judgements",
         purpose=(
             "Append-only provenance ledger of current, unretracted positive identity judgements "
             "linking pairs of publishable external identifiers with RefSpec E1–E5 evidence grades, "
-            "methods, actors, and source rationales."
+            "combining deterministic rule reconcilers, owner-ratified rules, and human adjudications "
+            "(distinguished by actor and method_version)."
         ),
         usage=(
             "Filter by left_source_system/left_source_identifier, right_source_system/"
-            "right_source_identifier, evidence_grade, or judgement_id to audit why two registry "
+            "right_source_identifier, evidence_grade, actor, or judgement_id to audit why two registry "
             "identifiers were linked to the same entity."
         ),
         limitations=(
             f"Public slice includes strictly current, unretracted positive judgements where both "
-            f"endpoints belong to publishable entities; negative, unsure, retracted, and "
-            f"quarantined review judgements stay internal_evidence_only. "
+            f"endpoints belong to publishable entities; most rows come from deterministic reconciler "
+            f"rules with owner-ratified rules and human adjudications recorded under actor='owner:*'. "
+            f"Negative, unsure, retracted, and quarantined review judgements stay internal_evidence_only. "
             f"{STATUTORY_BOUNDARIES_DISCLOSURE}"
         ),
-        caution_summary="Contains only current positive judgements on publishable identifiers; negative and retracted rows are withheld.",
+        caution_summary="Contains only current positive judgements (rule reconcilers plus owner-ratified/adjudicated rows); negative and retracted rows are withheld.",
     ),
     "entity_lifecycle_events": PublicTableMeta(
         table_name="entity_lifecycle_events",
@@ -755,6 +757,155 @@ _PUBLIC_RELATIONSHIPS: tuple[dict[str, Any], ...] = (
         "nulls": "reject",
         "meaning": "Each redirected organization resolves in one hop to a current publishable organization.",
     },
+    {
+        "id": "urn:spicyentities:relationship:entity-judgements-left",
+        "source": {
+            "dataset": "entity-judgements",
+            "paths": [
+                [{"field": "entity_kind"}],
+                [{"field": "left_source_system"}],
+                [{"field": "left_source_identifier"}],
+            ],
+        },
+        "target": {
+            "dataset": "entity-identifiers",
+            "paths": [
+                [{"field": "entity_kind"}],
+                [{"field": "source_system"}],
+                [{"field": "source_identifier"}],
+            ],
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "same_release",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "The left side of each publishable positive judgement names an indexed publishable identifier.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:entity-judgements-right",
+        "source": {
+            "dataset": "entity-judgements",
+            "paths": [
+                [{"field": "entity_kind"}],
+                [{"field": "right_source_system"}],
+                [{"field": "right_source_identifier"}],
+            ],
+        },
+        "target": {
+            "dataset": "entity-identifiers",
+            "paths": [
+                [{"field": "entity_kind"}],
+                [{"field": "source_system"}],
+                [{"field": "source_identifier"}],
+            ],
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "same_release",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "The right side of each publishable positive judgement names an indexed publishable identifier.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:entity-lifecycle-related-person",
+        "source": {
+            "dataset": "entity-lifecycle-events",
+            "paths": [[{"field": "related_entity_id"}]],
+            "when": {"field": "entity_kind", "equals": "person"},
+        },
+        "target": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "same_release",
+        "resolution": "required",
+        "nulls": "skip",
+        "meaning": "When a person lifecycle event names a related successor or target entity, it resolves to a publishable person.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:entity-lifecycle-related-org",
+        "source": {
+            "dataset": "entity-lifecycle-events",
+            "paths": [[{"field": "related_entity_id"}]],
+            "when": {"field": "entity_kind", "equals": "organization"},
+        },
+        "target": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "same_release",
+        "resolution": "required",
+        "nulls": "skip",
+        "meaning": "When an organization lifecycle event names a related successor or target entity, it resolves to a publishable organization.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:witness-appearance-decisions-witness-key",
+        "source": {
+            "dataset": "witness-appearance-decisions",
+            "paths": [[{"field": "witness_key"}]],
+        },
+        "target": {
+            "dataset": "entity-identifiers",
+            "paths": [[{"field": "source_identifier"}]],
+            "when": {
+                "all": [
+                    {"field": "entity_kind", "equals": "person"},
+                    {"field": "source_system", "equals": "ct_witness_appearance"},
+                ]
+            },
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "same_release",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Each ratified witness appearance key resolves to its indexed ct_witness_appearance person identifier.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:witness-appearance-decisions-witness-key-current",
+        "source": {
+            "dataset": "witness-appearance-decisions",
+            "paths": [[{"field": "witness_key_current"}]],
+        },
+        "target": {
+            "dataset": "entity-identifiers",
+            "paths": [[{"field": "source_identifier"}]],
+            "when": {
+                "all": [
+                    {"field": "entity_kind", "equals": "person"},
+                    {"field": "source_system", "equals": "ct_witness_appearance"},
+                ]
+            },
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "same_release",
+        "resolution": "required",
+        "nulls": "skip",
+        "meaning": "Each current witness appearance key resolves to its indexed ct_witness_appearance person identifier.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:witness-appearance-decisions-lda-lobbyist",
+        "source": {
+            "dataset": "witness-appearance-decisions",
+            "paths": [[{"field": "lda_lobbyist_id"}]],
+        },
+        "target": {
+            "dataset": "entity-identifiers",
+            "paths": [[{"field": "source_identifier"}]],
+            "when": {
+                "all": [
+                    {"field": "entity_kind", "equals": "person"},
+                    {"field": "source_system", "equals": "lda_lobbyist"},
+                ]
+            },
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "same_release",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Each ratified witness decision's Senate LDA lobbyist ID resolves to its indexed lda_lobbyist person identifier.",
+    },
 )
 
 _PUBLIC_DERIVATIONS: tuple[dict[str, str], ...] = (
@@ -818,15 +969,21 @@ _PUBLIC_DERIVATIONS: tuple[dict[str, str], ...] = (
         "label": "Mention endpoint resolution",
         "meaning": "Apply current positive identity judgements to resolve named relationship endpoints.",
     },
+    {
+        "upstream": "entity-redirects",
+        "downstream": "projected-relationships",
+        "label": "Redirect resolution",
+        "meaning": "Forward superseded endpoint IDs in one hop to current publishable entities.",
+    },
+    {
+        "upstream": "entity-judgements",
+        "downstream": "witness-appearance-decisions",
+        "label": "Ratified witness matches",
+        "meaning": "Publish only witness-to-lobbyist appearances backed by current owner-ratified positive judgements.",
+    },
 )
 
 _PUBLIC_LOOKUP_KEYS: tuple[dict[str, Any], ...] = (
-    {
-        "dataset": "entity-resolution",
-        "fields": ["entity_id"],
-        "cardinality": "partial",
-        "meaning": "Opaque issued SpicyEntities entity_id (person:<16 hex> or org:<16 hex>) resolving to its current entity.",
-    },
     {
         "dataset": "entity-resolution",
         "fields": ["current_entity_id"],
@@ -2272,9 +2429,47 @@ def _load_datamap_definitions(datamap_dir: Path) -> dict[str, dict[str, Any]]:
     return out
 
 
+_PUBLIC_SUPPLEMENTAL_CONCEPTS: Mapping[tuple[str, str], tuple[str, str, str]] = {
+    (
+        "witness_appearance_decisions",
+        "lda_lobbyist_id",
+    ): (
+        "urn:ddk:lobbying:concept:lda-lobbyist-id",
+        "identifier",
+        "Senate Lobbying Disclosure Act identifier for a registered individual lobbyist.",
+    ),
+    (
+        "witness_appearance_decisions",
+        "meeting_event_id",
+    ): (
+        "urn:ddk:legislative:concept:event-id",
+        "identifier",
+        "Congress.gov identifier for a congressional meeting or hearing.",
+    ),
+    (
+        "witness_appearance_decisions",
+        "house_event_id",
+    ): (
+        "urn:ddk:legislative:concept:event-id",
+        "identifier",
+        "Congress.gov identifier for a congressional meeting or hearing.",
+    ),
+    (
+        "organization_crosswalk",
+        "agency_id",
+    ): (
+        "urn:ddk:regulatory:concept:federal-register-agency",
+        "identifier",
+        "Agency slug as represented by the Federal Register's agency registry.",
+    ),
+}
+
+
 def _convert_property_for_public_odcs(
     prop: Mapping[str, Any],
     definitions_by_filename: Mapping[str, Mapping[str, Any]],
+    *,
+    table_name: str = "",
 ) -> dict[str, Any]:
     """Convert a SpicyEntities SQL-typed ODCS property into a self-contained DDK Arrow-profile property."""
     out = deepcopy(dict(prop))
@@ -2319,6 +2514,13 @@ def _convert_property_for_public_odcs(
                         if isinstance(pname, str) and pname not in existing_ddk_props:
                             custom_props.append(deepcopy(dict(cp)))
                             existing_ddk_props.add(pname)
+    supplemental = _PUBLIC_SUPPLEMENTAL_CONCEPTS.get((table_name, str(out.get("name") or "")))
+    if supplemental is not None and "concept" not in existing_ddk_props:
+        c_iri, c_kind, c_desc = supplemental
+        custom_props.append({"vendor": "ddk", "property": "concept", "value": c_iri})
+        custom_props.append({"vendor": "ddk", "property": "conceptKind", "value": c_kind})
+        custom_props.append({"vendor": "ddk", "property": "conceptDescription", "value": c_desc})
+        existing_ddk_props.update({"concept", "conceptKind", "conceptDescription"})
     # Strip local relative authoritativeDefinitions (concept links are re-attached cleanly during staging)
     out.pop("authoritativeDefinitions", None)
     if custom_props:
@@ -2357,7 +2559,7 @@ def load_public_odcs_contracts(
         meta = PUBLIC_TABLE_META[table_name]
         raw_schema = raw_schemas[table_name]
         converted_props = [
-            _convert_property_for_public_odcs(prop, definitions)
+            _convert_property_for_public_odcs(prop, definitions, table_name=table_name)
             for prop in (raw_schema.get("properties") or ())
             if isinstance(prop, Mapping)
         ]

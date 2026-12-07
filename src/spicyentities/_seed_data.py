@@ -359,7 +359,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         _table(
             "bioguide-members-ref",
             role="source_record",
-            origin="human",
+            origin="third_party",
             granularity="One Member of Congress in the Biographical Directory of the United States Congress.",
             description="Constructed Bioguide-format examples keyed by bioguide_id.",
             properties=[
@@ -379,7 +379,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         _table(
             "fjc-judges-ref",
             role="source_record",
-            origin="human",
+            origin="third_party",
             granularity="One federal judge in the Federal Judicial Center Biographical Directory.",
             description="Constructed Federal Judicial Center examples keyed by fjc_nid.",
             properties=[
@@ -424,7 +424,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         _table(
             "sam-entities-ref",
             role="source_record",
-            origin="human",
+            origin="third_party",
             granularity="One public SAM.gov entity registration keyed by 12-character UEI.",
             description="SAM.gov Unique Entity Identifier registration reference records.",
             properties=[
@@ -443,7 +443,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         _table(
             "sec-issuers-ref",
             role="source_record",
-            origin="human",
+            origin="third_party",
             granularity="One SEC EDGAR registrant/issuer keyed by 10-digit zero-padded CIK.",
             description="Constructed SEC EDGAR registrant example.",
             properties=[
@@ -461,7 +461,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         _table(
             "irs-exempt-organizations-ref",
             role="source_record",
-            origin="human",
+            origin="third_party",
             granularity="One tax-exempt organization in the IRS Exempt Organizations Business Master File.",
             description="IRS EO BMF / Form 990 authority roster keyed by 9-digit EIN.",
             properties=[
@@ -479,7 +479,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         _table(
             "nppes-providers-ref",
             role="source_record",
-            origin="human",
+            origin="third_party",
             granularity="One CMS National Plan and Provider Enumeration System record keyed by 10-digit NPI.",
             description="NPPES individual clinician (NPI-1) and healthcare organization (NPI-2) authority reference.",
             properties=[
@@ -498,7 +498,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         _table(
             "fec-candidates-ref",
             role="source_record",
-            origin="human",
+            origin="third_party",
             granularity="One Federal Election Commission candidate registration keyed by candidate_id.",
             description="FEC federal candidate master authority records across House, Senate, and Presidential cycles.",
             properties=[
@@ -516,7 +516,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         _table(
             "fec-committees-ref",
             role="source_record",
-            origin="human",
+            origin="third_party",
             granularity="One Federal Election Commission registered political committee keyed by committee_id.",
             description="FEC committee master authority records covering campaign committees, PACs, and party committees.",
             properties=[
@@ -534,7 +534,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         _table(
             "lda-registrants-ref",
             role="source_record",
-            origin="human",
+            origin="third_party",
             granularity="One Lobbying Disclosure Act registrant in Senate Office of Public Records filings.",
             description="Senate OPR LDA lobbying firms and self-filing in-house registrants.",
             properties=[
@@ -550,7 +550,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         _table(
             "lda-clients-ref",
             role="source_record",
-            origin="human",
+            origin="third_party",
             granularity="One Lobbying Disclosure Act client record in Senate Office of Public Records filings.",
             description="Senate OPR LDA lobbying clients linked to their filing registrant.",
             properties=[
@@ -786,7 +786,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         _table(
             "entity-judgements",
             role="evidence",
-            origin="human",
+            origin="rule",
             granularity="One judgement on whether two source identifiers denote the same entity; semantic verdicts are immutable once recorded.",
             description="Append-only judgement ledger keyed on source-identifier pairs with semantic verdict immutability (pair identity, verdict polarity, evidence grade floor, and retraction permanence cannot be weakened or erased). A row is retracted by setting retracted_at, never deleted; at most one unretracted row per pair. Merges come only from current positives; unsure never connects; a current negative refuses any merge that would join its sides.",
             properties=[
@@ -1075,10 +1075,11 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
     ]
 
     def _by_kind(slug: str, source_ds: str, field: str, meaning: str, *, kind_field: str = "entity_kind",
-                 nulls: str = "reject") -> list[dict[str, Any]]:
+                 nulls: str = "reject", cardinality: str = "many_to_one") -> list[dict[str, Any]]:
         return [
             _rel(f"{slug}-{kind}", source_ds, [field], target, [key],
-                 source_when={"field": kind_field, "equals": kind_value}, nulls=nulls, resolution="required",
+                 source_when={"field": kind_field, "equals": kind_value}, cardinality=cardinality,
+                 nulls=nulls, resolution="required",
                  meaning=f"{meaning} ({kind_value})")
             for kind, kind_value, target, key in (("person", "person", "people", "person_id"),
                                                   ("org", "organization", "organizations", "org_id"))
@@ -1119,7 +1120,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                  meaning=f"The {side} side of each judgement names an indexed identifier.")
             for side in ("left", "right")
         ),
-        *_by_kind("entity-redirects-superseded", "entity-redirects", "superseded_id", "Each superseded ID remains an issued entity"),
+        *_by_kind("entity-redirects-superseded", "entity-redirects", "superseded_id", "Each superseded ID remains an issued entity", cardinality="one_to_one"),
         *_by_kind("entity-redirects-current", "entity-redirects", "current_id", "Each redirect lands on an entity"),
         *_by_kind("entity-labels", "entity-labels", "entity_id", "Each label names an entity"),
         *_by_kind("entity-lifecycle-events", "entity-lifecycle-events", "entity_id", "Each lifecycle event happens to an entity"),

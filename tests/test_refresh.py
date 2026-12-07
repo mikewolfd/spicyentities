@@ -828,7 +828,7 @@ def test_release_refresh_workflow_yaml_contract() -> None:
 
     dispatch_inputs = triggers["workflow_dispatch"]["inputs"]
     assert dispatch_inputs["mode"]["type"] == "choice"
-    assert dispatch_inputs["mode"]["options"] == ["dry-run", "publish"]
+    assert dispatch_inputs["mode"]["options"] == ["dry-run", "sidecar-publish", "publish"]
     assert dispatch_inputs["mode"]["default"] == "dry-run"
     assert dispatch_inputs["check_network"]["type"] == "boolean"
     assert dispatch_inputs["check_network"]["default"] is True
@@ -846,8 +846,26 @@ def test_release_refresh_workflow_yaml_contract() -> None:
     assert "pytest -q" in check_steps_text
     assert "GITHUB_STEP_SUMMARY" in check_steps_text
 
+    sidecar_job = jobs["publish-sidecar"]
+    assert sidecar_job["needs"] == "refresh-check"
+    assert sidecar_job["runs-on"] == "ubuntu-latest"
+    assert sidecar_job["timeout-minutes"] == 20
+    assert "workflow_dispatch" in sidecar_job["if"]
+    assert "inputs.mode == 'sidecar-publish'" in sidecar_job["if"]
+    sidecar_steps_text = "\n".join(str(step) for step in sidecar_job["steps"])
+    for secret_name in refresh.REQUIRED_R2_ENV:
+        assert secret_name in sidecar_steps_text
+    assert "spicyentities.ddk_sidecar publish" in sidecar_steps_text
+    assert "spicyentities.ddk_sidecar verify" in sidecar_steps_text
+
+    docspec_job = jobs["build-docspec"]
+    assert docspec_job["needs"] == "refresh-check"
+    assert docspec_job["runs-on"] == "ubuntu-latest"
+    assert "workflow_dispatch" in docspec_job["if"]
+    assert "inputs.mode == 'publish'" in docspec_job["if"]
+
     pub_job = jobs["publish-release"]
-    assert pub_job["needs"] == "refresh-check"
+    assert pub_job["needs"] == ["refresh-check", "build-docspec"]
     assert pub_job["runs-on"] == "ubuntu-latest"
     assert pub_job["timeout-minutes"] == 30
     assert "workflow_dispatch" in pub_job["if"]

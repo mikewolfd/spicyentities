@@ -6,10 +6,11 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Execution mode: dry-run (checks + tests only) or publish (fail-closed R2 release publish)'
+        description: 'Execution mode: dry-run (checks + tests only), sidecar-publish (zero-copy DDK sidecar publish to R2), or publish (fail-closed full R2 release publish)'
         type: choice
         options:
           - dry-run
+          - sidecar-publish
           - publish
         default: dry-run
       check_network:
@@ -23,6 +24,9 @@ permissions:
 concurrency:
   group: release-refresh-${{ github.ref }}
   cancel-in-progress: false
+
+env:
+  DOCSPEC_RS_REV: b027a492dda8a099995999cfb5615df9c30982c8
 
 jobs:
   refresh-check:
@@ -77,14 +81,184 @@ jobs:
             echo "## SpicyEntities Release Refresh: refresh-check.json was not generated" >> "${GITHUB_STEP_SUMMARY}"
           fi
 
-  publish-release:
+  publish-sidecar:
     needs: refresh-check
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'sidecar-publish'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Install locked dependencies
+        run: uv sync --frozen
+
+      - name: Verify required R2 secrets (fail-closed)
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          MISSING_SECRETS=()
+          for VAR_NAME in R2_ENDPOINT R2_BUCKET_NAME R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY; do
+            if [ -z "${!VAR_NAME:-}" ]; then
+              MISSING_SECRETS+=("${VAR_NAME}")
+            fi
+          done
+          if [ "${#MISSING_SECRETS[@]}" -gt 0 ]; then
+            echo "::error::Sidecar publish refused fail-closed: missing required R2 secrets."
+            for S in "${MISSING_SECRETS[@]}"; do
+              echo "  - ${S}"
+            done
+            exit 1
+          fi
+          echo "All required R2 secrets verified."
+
+      - name: Publish zero-copy DDK sidecar to R2 and verify live HTTPS readback
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          SPICYENTITIES_PUBLIC_URL: ${{ vars.SPICYENTITIES_PUBLIC_URL }}
+        run: |
+          set -euo pipefail
+          PUBLIC_BASE="${SPICYENTITIES_PUBLIC_URL:-https://data.spicygov.ai}"
+          PUBLIC_BASE="${PUBLIC_BASE%/}"
+          uv run --frozen python -m spicyentities.ddk_sidecar publish \
+            --publication-url "${PUBLIC_BASE}/spicyentities/publication.v1.json" \
+            --public-base-url "${PUBLIC_BASE}" \
+            --expect-prior-release-id auto \
+            > sidecar-publish.json
+          RELEASE_ID=$(python3 -c 'import json; print(json.load(open("sidecar-publish.json"))["release_id"])')
+          uv run --frozen python -m spicyentities.ddk_sidecar verify \
+            --live \
+            --public-base-url "${PUBLIC_BASE}" \
+            --expected-release-id "${RELEASE_ID}" \
+            > sidecar-verify.json
+
+      - name: Upload sidecar publish receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sidecar-publish-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            sidecar-publish.json
+            sidecar-verify.json
+          if-no-files-found: warn
+          retention-days: 90
+
+      - name: Append sidecar publish summary
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "${GITHUB_STEP_SUMMARY}"
+          import json
+          from pathlib import Path
+
+          print("## SpicyEntities Zero-Copy DDK Sidecar Publish")
+          pub_path = Path("sidecar-publish.json")
+          ver_path = Path("sidecar-verify.json")
+          if not pub_path.exists():
+              print("\nSidecar publish receipt was not generated.")
+          else:
+              pub = json.loads(pub_path.read_text(encoding="utf-8"))
+              ver = json.loads(ver_path.read_text(encoding="utf-8")) if ver_path.exists() else {}
+              print("")
+              print("| Field | Value |")
+              print("| --- | --- |")
+              print(f"| Release ID | `{pub.get('release_id', '')}` |")
+              print(f"| Tables | `{pub.get('tables', '')}` |")
+              print(f"| Iceberg snapshots | `{pub.get('iceberg_snapshots', '')}` |")
+              print(f"| Live HTTPS verified | `{ver.get('verified', False)}` |")
+              print(f"| Pointer URL | `{ver.get('pointer_url', '')}` |")
+          PY
+
+  build-docspec:
+    needs: refresh-check
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'publish'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Restore cached DocSpec Linux binary
+        id: docspec-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/docspec-ci
+          key: docspec-linux-amd64-${{ env.DOCSPEC_RS_REV }}-v2
+
+      - name: Checkout Formspec-Labs/docspec-rs
+        if: steps.docspec-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: Formspec-Labs/docspec-rs
+          ref: ${{ env.DOCSPEC_RS_REV }}
+          path: _docspec-rs
+          persist-credentials: false
+
+      - name: Build and strip DocSpec Linux binary
+        if: steps.docspec-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          if ! command -v protoc >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq protobuf-compiler
+          fi
+          mkdir -p "$HOME/.cache/docspec-ci"
+          cd _docspec-rs
+          CARGO_PROFILE_RELEASE_DEBUG=0 cargo build --locked --release --features remote,substrait --bin docspec
+          cp target/release/docspec "$HOME/.cache/docspec-ci/docspec"
+          strip "$HOME/.cache/docspec-ci/docspec"
+          chmod +x "$HOME/.cache/docspec-ci/docspec"
+          sha256sum "$HOME/.cache/docspec-ci/docspec" | awk '{print $1}' > "$HOME/.cache/docspec-ci/docspec.sha256"
+
+      - name: Save DocSpec binary cache
+        if: steps.docspec-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/docspec-ci
+          key: docspec-linux-amd64-${{ env.DOCSPEC_RS_REV }}-v2
+
+      - name: Smoke-check DocSpec binary
+        run: |
+          set -euo pipefail
+          chmod +x "$HOME/.cache/docspec-ci/docspec"
+          "$HOME/.cache/docspec-ci/docspec" inspect-external --help >/dev/null
+          echo "DocSpec SHA-256: $(cat "$HOME/.cache/docspec-ci/docspec.sha256")"
+
+  publish-release:
+    needs: [refresh-check, build-docspec]
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'publish'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Restore cached DocSpec Linux binary
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/docspec-ci
+          key: docspec-linux-amd64-${{ env.DOCSPEC_RS_REV }}-v2
+          fail-on-cache-miss: true
+
+      - name: Configure DocSpec binary path
+        env:
+          CONFIGURED_DOCSPEC_BIN: ${{ vars.SPICYENTITIES_DOCSPEC_BIN }}
+        run: |
+          set -euo pipefail
+          chmod +x "$HOME/.cache/docspec-ci/docspec"
+          DOCSPEC_PATH="${CONFIGURED_DOCSPEC_BIN:-$HOME/.cache/docspec-ci/docspec}"
+          echo "SPICYENTITIES_DOCSPEC_BIN=${DOCSPEC_PATH}" >> "${GITHUB_ENV}"
+          echo "DDK_DOCSPEC_BINARY=${DOCSPEC_PATH}" >> "${GITHUB_ENV}"
 
       - name: Set up uv and Python 3.12
         uses: astral-sh/setup-uv@v5
@@ -101,7 +275,6 @@ jobs:
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          SPICYENTITIES_DOCSPEC_BIN: ${{ vars.SPICYENTITIES_DOCSPEC_BIN }}
           SPICYENTITIES_BUNDLES_ROOT: ${{ vars.SPICYENTITIES_BUNDLES_ROOT }}
           SPICYENTITIES_LEDGER_STORE: ${{ vars.SPICYENTITIES_LEDGER_STORE }}
           SPICYENTITIES_CATALOG_DIR: ${{ vars.SPICYENTITIES_CATALOG_DIR }}
@@ -155,7 +328,6 @@ jobs:
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          SPICYENTITIES_DOCSPEC_BIN: ${{ vars.SPICYENTITIES_DOCSPEC_BIN }}
           SPICYENTITIES_BUNDLES_ROOT: ${{ vars.SPICYENTITIES_BUNDLES_ROOT }}
           SPICYENTITIES_LEDGER_STORE: ${{ vars.SPICYENTITIES_LEDGER_STORE }}
           SPICYENTITIES_PUBLIC_URL: ${{ vars.SPICYENTITIES_PUBLIC_URL }}

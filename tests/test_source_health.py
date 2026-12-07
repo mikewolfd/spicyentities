@@ -51,9 +51,23 @@ def captures():
 
 
 def test_the_merged_receipts_cover_every_registered_source(captures) -> None:
-    assert {c["bundle"] for c in captures} == {"P1", "P2", "P3", "P4", "P5", "RL0", "GOV-B", "ACQ-RL4", "WIT-S1"}
+    assert {c["bundle"] for c in captures} == {
+        "P1", "P2", "P3", "P4", "P5", "RL0", "GOV-B", "ACQ-RL4", "WIT-S1", "VOTEVIEW-R2"}
     assert all(c["url"] and c["sha256"] for c in captures)
     assert not retired_hits(((c["bundle"], c["url"]) for c in captures), load_registry())
+
+
+def test_voteview_baseline_prefers_latest_pinned_capture(captures) -> None:
+    """ss-djo9: VOTEVIEW-R2 is pinned additively beside P2; source-health uses the newer 2026-12-06 capture as
+    baseline so live 2026-12-06 reads 'live' and the superseded 2026-11-30 ETag reads 'changed'."""
+    vv_source, = (s for s in load_registry()["sources"] if s["id"] == "voteview-members")
+    base = sources._baseline(vv_source, captures)
+    assert base["bundle"] == "VOTEVIEW-R2"
+    assert base["sha256"] == "b474f38de05b881780b0c9e5bea0cbf467dfaae8de287469771d35fdc5d6d847"
+    assert base["bytes"] == 6201777
+    stale = _with(VOTEVIEW, headers={"etag": '"6b0d14cf-5ea135"', "last-modified": "Mon, 30 Nov 2026 06:16:47 GMT",
+                                     "content-length": "6201653"})
+    assert _statuses(_replay(**stale), captures=captures)["voteview-members"] == "changed"
 
 
 def test_the_recorded_run_replays_to_its_recorded_statuses(captures) -> None:

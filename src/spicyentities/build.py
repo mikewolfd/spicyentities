@@ -979,8 +979,8 @@ def _materialize_seed(
     precision_gate(pins)
     for name, pinned in sorted(pins.items()):
         suffix = Path(pinned.path).suffix
-        media = {".parquet": "application/vnd.apache.parquet", ".jsonl": "application/jsonl", ".md": "text/markdown"}.get(
-            suffix, "application/json")
+        media = {".parquet": "application/vnd.apache.parquet", ".jsonl": "application/jsonl", ".md": "text/markdown",
+                 ".csv": "text/csv"}.get(suffix, "application/json")
         sources[name] = (pins.bytes(name), OWNER_FILES.get(name, "retained_phase2_bundle"), pinned.source_url,
                          (media, suffix))
         # G7: an owner adjudication file was never fetched: its pinned time is when the owner adjudicated and the

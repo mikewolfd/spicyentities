@@ -339,6 +339,51 @@ def test_seed_v28_corroborated_rows_and_owner_superseded_rows_stay_byte_identica
     assert len(vv_only) == 360 and all("Also asserted by" not in j["rationale"] for j in vv_only)
 
 
+def test_voteview_r2_lands_tedford_and_corroborates_hern_without_mutating_prior_judgements() -> None:
+    """ss-djo9: VOTEVIEW-R2 (voteview@2026-12-06, b474f38d...) lands additively beside P2:
+    - Mark Tedford (T000493, already in P1 and the ledger) gains icpsr 22573 + 1 new voteview@2026-12-06 judgement.
+    - Kevin Hern's 119th Senate row corroborates H001082 ~ 21760 without mutating his P1+P2 judgement.
+    - All 360 prior voteview@2026-11-30 judgements, 12,298 P1+Voteview judgements and Heffernan stay byte-identical."""
+    from spicyentities.landing import VOTEVIEW_R2_METHOD
+
+    landing = landed()
+    ted_spec, = (s for s in landing.specs if s["anchor"] == ("bioguide", "T000493"))
+    assert any(sys == "icpsr" and val == "22573" for sys, val, *_ in ted_spec["identifiers"])
+    r2_judgements = [j for j in landing.judgements if j["method"] == VOTEVIEW_R2_METHOD]
+    assert len(r2_judgements) == 1
+    ted_j, = r2_judgements
+    assert (ted_j["kind"], ted_j["left"], ted_j["right"], ted_j["judgement"], ted_j["grade"], ted_j["audience"]) == (
+        "person", ("bioguide", "T000493"), ("icpsr", "22573"), "positive", GRADE_P2, PUBLIC)
+    assert "record 50838" in ted_j["rationale"]
+    # Kevin Hern's 119th Senate row records as a non-mutating corroboration; his recorded P1+P2 judgement is untouched.
+    hern_j, = (j for j in landing.judgements if j["left"] == ("bioguide", "H001082") and j["right"] == ("icpsr", "21760"))
+    assert hern_j["method"] == "upstream-crosswalk@feb08e19f01fbdb257645874b700e6f5ed24ccec"
+    assert hern_j["rationale"].endswith(" Also asserted by voteview@2026-11-30.")
+    hern_corrobs = [c for c in landing.corroborations if c["method_version"] == VOTEVIEW_R2_METHOD]
+    assert len(hern_corrobs) == 1
+    assert (hern_corrobs[0]["left_source_identifier"], hern_corrobs[0]["right_source_identifier"],
+            hern_corrobs[0]["locator"]) == ("H001082", "21760", "record 51036")
+    # Corroboration also lands as an L1 claim with the VOTEVIEW-R2 CSV digest.
+    r2_claims = [c for c in landing.claims if c["claim_source"] == VOTEVIEW_R2_METHOD]
+    assert sorted((c["holder_identifier"], c["source_identifier"], c["upstream_status"]) for c in r2_claims) == [
+        ("H001082", "21760", "corroborates recorded judgement"),
+        ("T000493", "22573", None),
+    ]
+    # Heffernan's upstream-data-error note stands and no owner-adjudicated-pair queue row is spawned for unchanged rows.
+    assert not any(q["category"] == "owner-adjudicated-pair" for q in landing.queue)
+
+
+def test_voteview_r2_refuses_a_dropped_p2_pair() -> None:
+    """ss-djo9: if a Voteview re-acquisition drops any prior P2 (bioguide, icpsr) pair, landing refuses loudly."""
+    from spicyentities.bundles import load_pins
+
+    pins = load_pins()
+    lander = _Lander(frozenset(), pins)
+    lander._p2_voteview_counts[("Z999999", "999999")] = 1
+    with pytest.raises(ValueError, match="VOTEVIEW-R2 dropped 1 P2"):
+        lander.voteview_r2()
+
+
 @pytest.mark.parametrize("name", ["Acme S.A.", "Prosus N.V.", "Acme S.A. de C.V.", "Next Alt S.a.r.l.",
                                   "Bpifrance Investissement S.A.S.", "Delta & Co.", "Gamma L.L.C.",
                                   "Acme S.A.B. de C.V.", "TotalEnergies Gestion USA SARL"])

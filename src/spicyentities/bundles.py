@@ -157,6 +157,12 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
     # where it was copied from. Its time is the file's, as produced.
     "wit-quarantine": ("WIT-S1", "WIT-S1/raw/spicy-regs-quarantine/ss-39zl-quarantined-v2.json", None,
                        "2026-11-27T20:09:00Z"),
+    # Voteview re-acquisition (ss-djo9, voteview@2026-12-06): pinned additively beside P2 so prior voteview@2026-11-30
+    # judgements stay byte-identical while the fresh edition's baseline and identity additions (Tedford, Hern Senate) land.
+    "voteview-r2-receipts": ("VOTEVIEW-R2", "VOTEVIEW-R2/RECEIPTS.json", _P2_URL, "2026-12-06T11:39:52Z"),
+    "voteview-r2-members": ("VOTEVIEW-R2", "VOTEVIEW-R2/raw/fetch-20261206/HSall_members.csv", _P2_URL,
+                            "2026-12-06T11:39:52Z"),
+    "voteview-r2-diff": ("VOTEVIEW-R2", "VOTEVIEW-R2/diff-vs-pin.json", _P2_URL, "2026-12-06T11:39:52Z"),
 }
 
 

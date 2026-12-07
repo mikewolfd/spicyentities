@@ -49,6 +49,8 @@ ACTOR = "reconciler:ss-kssi"
 # merge guard refuses any later merge of their sides and a re-assertion goes to the queue.
 NEGATIVE_ACTOR = "reconciler:ss-kssi-cc"
 P2_NEGATIVE_METHOD = "p2-voteview-crosscheck@2026-12-04"
+VOTEVIEW_R2_METHOD = "voteview@2026-12-06"
+VOTEVIEW_R2_PINS = ("voteview-r2-receipts", "voteview-r2-members", "voteview-r2-diff")
 TRUST_TITLE = re.compile(TRUST_MARKERS)
 OTHER_ROLE_RULINGS = {"A": "e3-s5-other-role-landed", "C": "e3-s5-former-role-landed"}
 PUBLIC = "publishable"
@@ -398,6 +400,7 @@ class _Lander:
         self.frozen: set[tuple[str, Node, Node]] = set()
         self.seen_corroborations: set[tuple[tuple[str, Node, Node], str, str | None, str]] = set()
         self.claim_ids: set[str] = set()
+        self._p2_voteview_counts: dict[tuple[str, str], int] = {}
         self.queued: set[str] = set()
         self.negated: set[tuple[str, Node, Node]] = set()
         self.owner = {(kind, *sorted((left, right))): (verdict, section, rationale)
@@ -779,6 +782,10 @@ class _Lander:
             if row["method_version"].startswith("voteview@"):
                 bio = ("bioguide", row["left_source_identifier"])
                 icpsr = ("icpsr", row["right_source_identifier"])
+                match = re.search(r", (\d+) rows; first at record \d+\)$", row["rationale"])
+                if match is None:
+                    raise ValueError(f"Unexpected P2 Voteview rationale shape: {row['rationale']!r}")
+                self._p2_voteview_counts[(row["left_source_identifier"], row["right_source_identifier"])] = int(match[1])
                 if bio not in idx.specs:
                     self.landing.stats["not-in-spine"]["voteview bioguide outside the spine"] += 1
                     continue
@@ -915,6 +922,69 @@ class _Lander:
                                            _timestamp(row["fetched_at"]), row["rationale"], row["source_locator"],
                                            name))
 
+
+    def voteview_r2(self) -> None:
+        """ss-djo9: additive Voteview re-acquisition (voteview@2026-12-06) landed after baseline freeze.
+
+        Refuses any dropped or shrunk P2 (bioguide, icpsr) pair. New pairs (Tedford T000493 <-> icpsr 22573) attach
+        to their spine entity and land as new judgements; existing pairs with newly added rows (Hern H001082
+        119th Senate) go through `assert_pair` against frozen assertions so prior judgements stay byte-identical
+        and the new row records as appended corroboration evidence (ss-96tv)."""
+        import json
+
+        present = [name for name in VOTEVIEW_R2_PINS if name in self.pins]
+        if not present:
+            return
+        if len(present) != len(VOTEVIEW_R2_PINS):
+            missing_pins = sorted(set(VOTEVIEW_R2_PINS) - set(present))
+            raise ValueError(f"VOTEVIEW-R2 pins incomplete; missing {missing_pins}")
+        receipts = json.loads(self.pins.bytes("voteview-r2-receipts"))
+        members_pin = self.pins["voteview-r2-members"]
+        if not any(r.get("sha256") == members_pin.sha256 and r.get("bytes") == members_pin.byte_size
+                   and r.get("release_label") == VOTEVIEW_R2_METHOD for r in receipts if isinstance(r, Mapping)):
+            raise ValueError("voteview-r2-receipts does not match voteview-r2-members digest, size and release_label")
+        r2_rows: dict[tuple[str, str], list[tuple[int, dict[str, str]]]] = defaultdict(list)
+        for rec_no, row in enumerate(self.pins.csv_rows("voteview-r2-members"), start=1):
+            bio_id, icpsr_val = (row["bioguide_id"] or "").strip(), (row["icpsr"] or "").strip()
+            if bio_id and icpsr_val:
+                r2_rows[(bio_id, icpsr_val)].append((rec_no, row))
+        if dropped := sorted(set(self._p2_voteview_counts) - set(r2_rows)):
+            raise ValueError(f"VOTEVIEW-R2 dropped {len(dropped)} P2 (bioguide, icpsr) pairs, e.g. {dropped[:5]}")
+        if shrunk := sorted(pair for pair, old_n in self._p2_voteview_counts.items() if len(r2_rows[pair]) < old_n):
+            raise ValueError(f"VOTEVIEW-R2 shrank {len(shrunk)} P2 (bioguide, icpsr) pairs, e.g. {shrunk[:5]}")
+        fetched_at = _timestamp(members_pin.fetched_at)
+        for (bio_id, icpsr_val), rows in sorted(r2_rows.items()):
+            old_n = self._p2_voteview_counts.get((bio_id, icpsr_val), 0)
+            if len(rows) == old_n:
+                continue
+            bio, icpsr = ("bioguide", bio_id), ("icpsr", icpsr_val)
+            if old_n == 0:
+                first_rec, first_row = rows[0]
+                locator = f"record {first_rec}"
+                congresses = sorted({int(r["congress"]) for _, r in rows})
+                rationale = (f"Voteview HSall_members.csv pairs icpsr {icpsr_val} with bioguide {bio_id} "
+                             f"({first_row['bioname']}, congresses {congresses[0]}-{congresses[-1]}, "
+                             f"{len(rows)} rows; first at {locator})")
+                self.claim("voteview-r2-members", "icpsr", icpsr_val, "person", VOTEVIEW_R2_METHOD, locator, holder=bio)
+                if bio not in self.index.specs:
+                    self.landing.stats["not-in-spine"]["voteview-r2 bioguide outside the spine"] += 1
+                    continue
+                if not grammar_ok(*icpsr):
+                    self.queue("grammar-misfit", "value fails the icpsr definition's pattern", "person", icpsr, None,
+                               "identifier", None, VOTEVIEW_R2_METHOD, locator, None, "voteview-r2-members")
+                    continue
+                if self.index.attach("person", bio, icpsr, source="voteview-r2-members", method=VOTEVIEW_R2_METHOD,
+                                     locator=locator):
+                    self.assert_pair(Assertion("person", bio, icpsr, GRADE_P2, VOTEVIEW_R2_METHOD, fetched_at,
+                                               rationale, locator, "voteview-r2-members"))
+            else:
+                for rec_no, row in rows[old_n:]:
+                    locator = f"record {rec_no}"
+                    rationale = (f"Voteview HSall_members.csv ({VOTEVIEW_R2_METHOD}) adds {row['congress']}th "
+                                 f"{row['chamber']} row for icpsr {icpsr_val} / bioguide {bio_id} "
+                                 f"({row['bioname']}; {locator})")
+                    self.assert_pair(Assertion("person", bio, icpsr, GRADE_P2, VOTEVIEW_R2_METHOD, fetched_at,
+                                               rationale, locator, "voteview-r2-members"))
 
     def dime_shared_fec(self, rows: list[tuple[Node, Node, Mapping[str, Any]]]) -> None:
         """E3 section 9: DIME groups one FEC candidate id under several rids. Same surnames wait for a first-name and
@@ -1839,6 +1909,8 @@ def land(ledger: Ledger, pins: Pins) -> Landing:
     lander.committees()
     lander.courts()
     lander.sec_insiders()
+    lander.freeze_assertions()
+    lander.voteview_r2()
     lander.freeze_assertions()
     audience = {anchor: spec["row"]["audience"] for anchor, spec in lander.index.specs.items()}
     # A P5 pair with a side outside the spine (a branch OPEID, a department's ROR) is counted, not queued.

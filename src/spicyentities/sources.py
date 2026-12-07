@@ -69,9 +69,10 @@ def receipt_captures() -> list[dict[str, Any]]:
                     add(pinned.bundle, json.loads(line))
             continue
         doc = json.loads(body)
-        if isinstance(doc, list):  # P2
+        if isinstance(doc, list):  # P2, VOTEVIEW-R2 (skip non-capture metadata objects such as supersedes_pin)
             for r in doc:
-                add(pinned.bundle, r)
+                if r.get("url") and r.get("sha256"):
+                    add(pinned.bundle, r)
         elif "files" in doc:  # P1: one git commit; GOV-B and ACQ-RL4 date each file
             for r in doc["files"]:
                 add(pinned.bundle, r, upstream_version=doc.get("upstream_commit") or r.get("upstream_commit")
@@ -195,7 +196,7 @@ def _baseline(source: Mapping[str, Any], captures: Sequence[Mapping[str, Any]]) 
     hits = [c for c in captures if c["url"] == url]
     if not hits:
         raise ValueError(f"No pinned receipt records {url} (source {source['id']})")
-    return dict(hits[0])
+    return dict(max(hits, key=lambda c: c.get("fetched_at") or ""))
 
 
 def probe_http_file(source, captures, fetch: Fetch, now: datetime) -> Result:

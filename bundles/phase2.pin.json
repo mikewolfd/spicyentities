@@ -685,6 +685,33 @@
       "sha256": "d70dbf4ad57179aa711fe32b1b04f70dd1e78af2f358c287c2341621c4d965e6",
       "sourceUrl": null,
       "fetchedAt": "2026-11-27T20:09:00Z"
+    },
+    {
+      "name": "voteview-r2-receipts",
+      "bundle": "VOTEVIEW-R2",
+      "path": "VOTEVIEW-R2/RECEIPTS.json",
+      "bytes": 1911,
+      "sha256": "6cbb6683da40d71da1989e278ccbc66204c7667c3b187da7a392abb0787fd86f",
+      "sourceUrl": "https://voteview.com/static/data/out/members/HSall_members.csv",
+      "fetchedAt": "2026-12-06T11:39:52Z"
+    },
+    {
+      "name": "voteview-r2-members",
+      "bundle": "VOTEVIEW-R2",
+      "path": "VOTEVIEW-R2/raw/fetch-20261206/HSall_members.csv",
+      "bytes": 6201777,
+      "sha256": "b474f38de05b881780b0c9e5bea0cbf467dfaae8de287469771d35fdc5d6d847",
+      "sourceUrl": "https://voteview.com/static/data/out/members/HSall_members.csv",
+      "fetchedAt": "2026-12-06T11:39:52Z"
+    },
+    {
+      "name": "voteview-r2-diff",
+      "bundle": "VOTEVIEW-R2",
+      "path": "VOTEVIEW-R2/diff-vs-pin.json",
+      "bytes": 6030,
+      "sha256": "3e45ba9f47a60df6152a205096b516ea324c44b54db654415b94ea3ef6af8aa7",
+      "sourceUrl": "https://voteview.com/static/data/out/members/HSall_members.csv",
+      "fetchedAt": "2026-12-06T11:39:52Z"
     }
   ]
 }

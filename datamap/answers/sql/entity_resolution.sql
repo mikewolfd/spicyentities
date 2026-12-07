@@ -51,11 +51,16 @@ SELECT
   w.current_successor_entity_ids,
   COALESCE(r.current_audience, s.audience) AS audience,
   CAST($as_of AS DATE) AS as_of
-FROM spine AS s
--- Redirect targets are resolved over the (small) redirect table, never by a second pass over the spine.
-LEFT JOIN (
-  SELECT d.superseded_id, d.current_id, c.audience AS current_audience
-  FROM entity_redirects AS d LEFT JOIN spine AS c ON c.entity_id = d.current_id
-) AS r ON r.superseded_id = s.entity_id
-LEFT JOIN successors AS x ON x.entity_id = s.entity_id
-LEFT JOIN walked AS w ON w.entity_id = s.entity_id
+-- walked uses WITH RECURSIVE (unknown cardinality to DataFusion), so place it on the build side of a RIGHT JOIN
+-- instead of spine LEFT JOIN walked (which built a 991K-row hash table on spine). All three small lookups (r, x, w)
+-- now build tiny (<600-row) hash tables while spine streams past.
+FROM walked AS w
+RIGHT JOIN (
+  spine AS s
+  -- Redirect targets are resolved over the (small) redirect table, never by a second pass over the spine.
+  LEFT JOIN (
+    SELECT d.superseded_id, d.current_id, c.audience AS current_audience
+    FROM entity_redirects AS d LEFT JOIN spine AS c ON c.entity_id = d.current_id
+  ) AS r ON r.superseded_id = s.entity_id
+  LEFT JOIN successors AS x ON x.entity_id = s.entity_id
+) ON w.entity_id = s.entity_id

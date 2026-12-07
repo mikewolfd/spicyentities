@@ -39,6 +39,12 @@ from spicyentities.agencies import (
     seed_agencies,
 )
 from spicyentities.bundles import OWNER_FILES, load_pins
+from spicyentities.discovery import (
+    DISCOVERY_EXTENSION,
+    PROFILE_RECIPE_IDS,
+    DatasetDiscoveryMeta,
+    build_discovery,
+)
 from spicyentities.precision import precision_gate
 from spicyentities.guards import DISCRIMINATED_SOURCES, SYSTEM_SOURCES, anchor_recovery_systems
 from spicyentities.ledger import load_ledger
@@ -47,6 +53,14 @@ from spicyentities.paths import CATALOG_PROJECT_PATH, DATAMAP_ROOT, FIXTURES_DIR
 CATALOG_URN = "urn:spicyentities:catalog"
 PROJECT_URN = "urn:spicyentities"
 CATALOG_VERSION = "0.1.0"
+MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
+    f"{PROJECT_URN}:recipe:normalized-entity-names",
+    f"{PROJECT_URN}:recipe:person-crosswalk",
+    f"{PROJECT_URN}:recipe:organization-crosswalk",
+    f"{PROJECT_URN}:recipe:entity-resolution",
+    f"{PROJECT_URN}:recipe:projected-relationships",
+    f"{PROJECT_URN}:recipe:witness-appearance-decisions",
+})
 # seed-v2 named different agency and committee identities than seed-v1; seed-v3
 # reads agencies from RefSpec's Agency Registry View 1.5 instead of a roster extract;
 # seed-v4 replaces name-slug entity IDs with opaque ledger-issued IDs, moves identity
@@ -133,14 +147,18 @@ CATALOG_VERSION = "0.1.0"
 # append-only (owner ruling 4: each E4 row retracted at 2026-12-06T12:00Z beside its E5 successor) and the ratified
 # links publish under owner-witness-publication@2026-12-06 (1,201 people and their 2,652 E5 positives and answer rows;
 # the 163 people a quarantined pair touches stay internal with their 718 positives; guard:witness-internal-only becomes
-# guard:witness-publication-ratified-only); seed-v29 is the next-rebuild hardening batch: non-owner corroborations from
-# later waves never mutate or displace already-recorded judgement rows (ss-96tv: frozen assertions record corroboration
-# as appended L1 claims + landing.corroborations); Voteview members re-pinned additively to voteview@2026-12-06
-# (b474f38d..., ss-djo9: +1 icpsr 22573 + judgement on existing P1 legislator Mark Tedford T000493, Kevin Hern 119th
-# Senate row corroborated without mutating his P1+P2 judgement, source-health baseline updated); and the people-precision
-# release gate checks every active merge-bearing person stratum in the built release against est-v3 + pinned post-estimate
-# audit evidence (WIT-AUDIT/AUDIT-20.md 20/20 on the 3,370 ratified witness links and VOTEVIEW-R2 1-row census),
-# refusing uncovered strata, frame count drift, or a bound below 0.99 (ss-i77f, blind review F4).
+# guard:witness-publication-ratified-only); seed-v29 is the next-rebuild hardening and Option 1 Entity Profile UI batch:
+# non-owner corroborations from later waves never mutate or displace already-recorded judgement rows (ss-96tv: frozen
+# assertions record corroboration as appended L1 claims + landing.corroborations); Voteview members re-pinned additively
+# to voteview@2026-12-06 (b474f38d..., ss-djo9: +1 icpsr 22573 + judgement on existing P1 legislator Mark Tedford
+# T000493, Kevin Hern 119th Senate row corroborated without mutating his P1+P2 judgement, source-health baseline updated
+# and .csv media type mapped); the people-precision release gate checks every active merge-bearing person stratum in the
+# built release against est-v3 + pinned post-estimate audit evidence (WIT-AUDIT/AUDIT-20.md 20/20 on the 3,370 ratified
+# witness links and VOTEVIEW-R2 1-row census), refusing uncovered strata, frame count drift, or a bound below 0.99
+# (ss-i77f, blind review F4); r2_client() configures s3v4 signing and when_required checksums for Cloudflare R2
+# compatibility; and Option 1 Entity Profile UI adds publisher-authored urn:ddk:publisher:discovery metadata (injected
+# into the staged build project so tracked datamap/project.ddk.json stays free of build digests), 15 read-only profile
+# and lookup SQL recipes (raising SEED_JOB_LIMITS memory_bytes to 2 GiB), and viewer/theme.json.
 SEED_VERSION = "seed-v29"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
@@ -274,11 +292,11 @@ class SeedCatalogBackend(Protocol):
 
 
 # The materialization job runs the identity guards over the whole landed index.
-# At the landed Phase 2 volume (ss-kssi: ~17K people, ~110K identifiers, ~95K
-# judgements) the closure guards exhaust the 128 MB pool the default limits
-# give DataFusion, so the job takes its own, larger budget; the catalog gates
-# keep the defaults. SCALE-CHECKPOINT.md records the measured need.
-SEED_JOB_LIMITS: dict[str, int] = {**DEFAULT_DOCSPEC_LIMITS, "memory_bytes": 1 << 30, "scratch_bytes": 1 << 30}
+# At the landed volume (~991K entities, ~1.6M identifiers), DataFusion's fair
+# pool (half of memory_bytes) exceeds 512 MB on guard:identity-targets-resolve
+# under DataFusion 53.1, so the materialization job takes a 2 GiB memory budget
+# (1 GiB fair pool); the catalog gates keep DEFAULT_DOCSPEC_LIMITS.
+SEED_JOB_LIMITS: dict[str, int] = {**DEFAULT_DOCSPEC_LIMITS, "memory_bytes": 2 << 30, "scratch_bytes": 1 << 30}
 SEED_JOB_TIMEOUT = 600
 
 
@@ -746,7 +764,62 @@ class _SeedRecipe:
     parameters: tuple[str, ...] = ()
 
 
-def _seed_recipes(inventory: Any, proj_root: Path, schemas: Mapping[str, tuple[dict[str, Any], Any]]) -> dict[str, _SeedRecipe]:
+@dataclass(frozen=True, slots=True)
+class _CatalogRecipe:
+    id: str
+    sql: str
+    inputs: Mapping[str, str]
+    result_dataset: str
+
+
+@dataclass(frozen=True, slots=True)
+class _DatasetDeclaration:
+    alias: str
+    dataset_id: str
+    contract_id: str
+    contract_version: str
+    object_id: str
+    source_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class _MaterializedSeed:
+    release_id: str
+    bindings: dict[str, str]
+    representation_ids: dict[str, str]
+    row_counts: dict[str, int]
+    owner_record: dict[str, str]
+    manifest_scope: str
+    rows_by_alias: Mapping[str, Any]
+
+
+def _dataset_declarations(inventory: Any) -> dict[str, _DatasetDeclaration]:
+    declarations: dict[str, _DatasetDeclaration] = {}
+    contract_cache: dict[Path, tuple[bytes, dict[str, Any]]] = {}
+    for namespace, document in sorted(inventory.projects.items()):
+        for name, registration in sorted(document.value.get("artifacts", {}).items()):
+            if registration.get("kind") != "dataset":
+                continue
+            alias = f"{namespace}/{name}" if namespace else name
+            contract_path = _resolve_without_symlinks(document.path.parent / registration["path"], strict=True)
+            if contract_path not in contract_cache:
+                raw = contract_path.read_bytes()
+                contract_cache[contract_path] = (raw, json.loads(raw))
+            raw, contract = contract_cache[contract_path]
+            declarations[alias] = _DatasetDeclaration(
+                alias=alias,
+                dataset_id=registration["catalogId"],
+                contract_id=contract["id"],
+                contract_version=contract["version"],
+                object_id=registration["object"],
+                source_sha256=sha256(raw).hexdigest(),
+            )
+    return declarations
+
+
+def _seed_recipes(
+    inventory: Any, proj_root: Path, schemas: Mapping[str, tuple[dict[str, Any], Any]],
+) -> tuple[dict[str, _SeedRecipe], dict[str, _CatalogRecipe]]:
     expected = {f"{layer}/{table['alias']}": table
                 for layer, spec in _layer_definitions().items() for table in spec["tables"]}
     if schemas.keys() != expected.keys():
@@ -757,39 +830,63 @@ def _seed_recipes(inventory: Any, proj_root: Path, schemas: Mapping[str, tuple[d
 
     derived = {alias for alias in expected if alias.split("/", 1)[0] in {"extracted", "answers"}}
     recipes: dict[str, _SeedRecipe] = {}
+    catalog_recipes: dict[str, _CatalogRecipe] = {}
     bound_inputs: dict[str, str] = {}
     for namespace, document in sorted(inventory.projects.items()):
         for declaration in document.value.get("catalog", {}).get("recipes", ()):
+            recipe_id = declaration["id"]
+            if recipe_id in catalog_recipes:
+                raise ValueError(f"Duplicate recipe ID in project: {recipe_id}")
             result = declaration.get("resultDataset")
             if result is None:
-                raise ValueError(f"Seed recipe has no result dataset: {declaration['id']}")
+                raise ValueError(f"Seed recipe has no result dataset: {recipe_id}")
             alias = inventory.resolve(result, namespace, "dataset").alias
-            if alias not in derived or alias in recipes:
-                raise ValueError(f"Unexpected or duplicate seed recipe output: {alias}")
-            inputs: dict[str, str] = {}
-            for name, ref in declaration["inputs"].items():
-                if not isinstance(ref, str):
-                    raise ValueError(f"Seed recipe requires a local dataset input: {ref}")
-                input_alias = inventory.resolve(ref, namespace, "dataset").alias
-                if input_alias in derived or input_alias not in schemas:
-                    raise ValueError(f"Seed recipe requires a supplied input dataset: {input_alias}")
-                if bound_inputs.setdefault(name, input_alias) != input_alias:
-                    raise ValueError(f"Seed recipes bind {name!r} to different inputs")
-                inputs[name] = input_alias
-
             sql_path = _resolve_without_symlinks(document.path.parent / declaration["sql"], strict=True)
             if not sql_path.is_relative_to(proj_root) or not sql_path.is_file():
                 raise ValueError(f"Seed recipe SQL must be a file inside the project: {sql_path}")
-            columns = schemas[alias][0]["properties"]
-            key = sorted((col["primaryKeyPosition"], col["name"]) for col in columns if col.get("primaryKey"))
-            declared = tuple(sorted(declaration.get("parameters", {}).get("properties", {})))
-            if not set(declared) <= set(SEED_PARAMETERS):
-                raise ValueError(f"Seed recipe {declaration['id']} declares unsupported parameters {declared}")
-            recipes[alias] = _SeedRecipe(declaration["id"], sql_path.read_bytes().decode("utf-8"),
-                                         inputs, tuple(name for _, name in key), declared)
+            sql_text = sql_path.read_bytes().decode("utf-8")
+
+            if recipe_id in MATERIALIZED_RECIPE_IDS:
+                if alias not in derived or alias in recipes:
+                    raise ValueError(f"Unexpected or duplicate seed recipe output: {alias}")
+                inputs: dict[str, str] = {}
+                for name, ref in declaration["inputs"].items():
+                    if not isinstance(ref, str):
+                        raise ValueError(f"Seed recipe requires a local dataset input: {ref}")
+                    input_alias = inventory.resolve(ref, namespace, "dataset").alias
+                    if input_alias in derived or input_alias not in schemas:
+                        raise ValueError(f"Seed recipe requires a supplied input dataset: {input_alias}")
+                    if bound_inputs.setdefault(name, input_alias) != input_alias:
+                        raise ValueError(f"Seed recipes bind {name!r} to different inputs")
+                    inputs[name] = input_alias
+
+                columns = schemas[alias][0]["properties"]
+                key = sorted((col["primaryKeyPosition"], col["name"]) for col in columns if col.get("primaryKey"))
+                declared = tuple(sorted(declaration.get("parameters", {}).get("properties", {})))
+                if not set(declared) <= set(SEED_PARAMETERS):
+                    raise ValueError(f"Seed recipe {recipe_id} declares unsupported parameters {declared}")
+                recipes[alias] = _SeedRecipe(recipe_id, sql_text, inputs, tuple(name for _, name in key), declared)
+                catalog_recipes[recipe_id] = _CatalogRecipe(recipe_id, sql_text, inputs, alias)
+            elif recipe_id in PROFILE_RECIPE_IDS:
+                if alias not in schemas:
+                    raise ValueError(f"Profile recipe targets unknown dataset: {alias}")
+                inputs = {}
+                for name, ref in declaration["inputs"].items():
+                    if not isinstance(ref, str):
+                        raise ValueError(f"Profile recipe requires a local dataset input: {ref}")
+                    input_alias = inventory.resolve(ref, namespace, "dataset").alias
+                    if input_alias not in schemas:
+                        raise ValueError(f"Profile recipe requires a declared input dataset: {input_alias}")
+                    inputs[name] = input_alias
+                catalog_recipes[recipe_id] = _CatalogRecipe(recipe_id, sql_text, inputs, alias)
+            else:
+                raise ValueError(f"Unexpected recipe in seed project: {recipe_id}")
+
     if recipes.keys() != derived:
         raise ValueError(f"Missing seed recipes for {sorted(derived - recipes.keys())}")
-    return recipes
+    if not PROFILE_RECIPE_IDS <= catalog_recipes.keys():
+        raise ValueError(f"Missing profile recipes: {sorted(PROFILE_RECIPE_IDS - catalog_recipes.keys())}")
+    return recipes, catalog_recipes
 
 
 def build_seed_release(
@@ -850,7 +947,8 @@ def build_seed_release(
         if artifact.kind == "dataset"
     }
 
-    recipes = _seed_recipes(inventory, proj_root, schemas_by_alias)
+    dataset_decls = _dataset_declarations(inventory)
+    recipes, catalog_recipes = _seed_recipes(inventory, proj_root, schemas_by_alias)
     with _locked_output_parents(catalog_dir, backing_dir):
         _resolve_without_symlinks(generations)
         replacing = _check_replacement(catalog_dir, backing_dir, selector, overwrite=overwrite)
@@ -860,10 +958,38 @@ def build_seed_release(
         generation.mkdir(parents=True)
         catalog, backing = generation / "catalog", generation / "data"
         try:
-            release_id, bindings, row_counts = _materialize_seed(backing, schemas_by_alias, recipes, backend, docspec_bin,
-                                                                 prior=prior)
-            result = _finish_seed_release(catalog, backing, proj_file, backend, docspec_bin,
-                                          recipes, release_id, bindings, row_counts)
+            materialized = _materialize_seed(backing, schemas_by_alias, recipes, backend, docspec_bin, prior=prior)
+            staged_project = backing / "project"
+            shutil.copytree(proj_root, staged_project, symlinks=False)
+            staged_proj_file = staged_project / proj_file.name
+            discovery_metas = {
+                alias: DatasetDiscoveryMeta(
+                    alias=alias,
+                    dataset_id=decl.dataset_id,
+                    contract_id=decl.contract_id,
+                    contract_version=decl.contract_version,
+                    object_id=decl.object_id,
+                    source_sha256=decl.source_sha256,
+                    version_id=materialized.bindings[alias],
+                    representation_id=materialized.representation_ids[alias],
+                )
+                for alias, decl in sorted(dataset_decls.items())
+            }
+            root_doc = json.loads(staged_proj_file.read_bytes())
+            root_extensions = dict(root_doc.get("extensions") or {})
+            root_extensions[DISCOVERY_EXTENSION] = build_discovery(
+                discovery_metas,
+                owner_record=materialized.owner_record,
+                reviewed_on=SEED_OBSERVED_AT[:10],
+                rows_by_alias=materialized.rows_by_alias,
+                inclusion_scope=materialized.manifest_scope,
+            )
+            root_doc["extensions"] = root_extensions
+            _write_json(staged_proj_file, root_doc)
+            result = _finish_seed_release(
+                catalog, backing, staged_proj_file, backend, docspec_bin,
+                catalog_recipes, materialized.release_id, materialized.bindings, materialized.row_counts,
+            )
             _write_json(
                 backing / "release-summary.json",
                 {
@@ -876,8 +1002,8 @@ def build_seed_release(
                     "lockSha256": result.lock_sha256,
                     "catalogSha256": result.catalog_sha256,
                     "releaseId": result.release_id,
-                    "bindings": bindings,
-                    "rowCounts": dict(sorted(row_counts.items())),
+                    "bindings": materialized.bindings,
+                    "rowCounts": dict(sorted(materialized.row_counts.items())),
                 },
             )
             _select_generation(generation, selector, catalog_dir, backing_dir, replacing=replacing)
@@ -930,7 +1056,7 @@ def _materialize_seed(
     docspec_bin: str,
     *,
     prior: _PriorRelease,
-) -> tuple[str, dict[str, str], dict[str, int]]:
+) -> _MaterializedSeed:
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -1207,13 +1333,14 @@ def _materialize_seed(
     source_systems = {*sha_by_system, "regulations_gov_comment", "regulations_gov_agency"}
     match_coverage = {system: "illustrative" if system in match_systems else "uncovered"
                       for system in sorted(source_systems | match_systems)}
+    manifest_scope = "Selected example rows. Unlisted match systems are uncovered."
     manifest_path = backing_dir / "seed-manifest.json"
     _write_json(
         manifest_path,
         {
             "releaseId": release_id,
             "illustrative": True,
-            "scope": "Selected example rows. Unlisted match systems are uncovered.",
+            "scope": manifest_scope,
             "matchCoverage": match_coverage,
             "sources": [
                 {**src, "path": src["path"].relative_to(backing_dir).as_posix()}
@@ -1339,12 +1466,14 @@ def _materialize_seed(
 
     versions: list[dict[str, Any]] = []
     representations: list[dict[str, Any]] = []
+    representation_ids: dict[str, str] = {}
     for alias, pq_sha in table_digests.items():
         pq_path = parquet_paths[alias]
         pq_size = pq_path.stat().st_size
         pq_rows = row_counts[alias]
         ver_id = bindings[alias]
         rep_id = f"{PROJECT_URN}:representation:{alias.replace('/', ':')}:{pq_sha[:16]}"
+        representation_ids[alias] = rep_id
         versions.append(
             {
                 "id": ver_id,
@@ -1435,7 +1564,15 @@ def _materialize_seed(
         },
     )
 
-    return release_id, bindings, row_counts
+    return _MaterializedSeed(
+        release_id=release_id,
+        bindings=bindings,
+        representation_ids=representation_ids,
+        row_counts=row_counts,
+        owner_record=owner_record,
+        manifest_scope=manifest_scope,
+        rows_by_alias=rows_by_alias,
+    )
 
 
 def _finish_seed_release(
@@ -1444,7 +1581,7 @@ def _finish_seed_release(
     proj_file: Path,
     backend: SeedCatalogBackend,
     docspec_bin: str,
-    recipes: Mapping[str, _SeedRecipe],
+    catalog_recipes: Mapping[str, _CatalogRecipe],
     release_id: str,
     bindings: Mapping[str, str],
     row_counts: Mapping[str, int],
@@ -1471,14 +1608,14 @@ def _finish_seed_release(
         raise ValueError(f"Frozen catalog.id must be {CATALOG_URN}")
 
     published = {recipe["id"]: recipe for recipe in frozen.catalog["recipes"]}
-    if published.keys() != {recipe.id for recipe in recipes.values()}:
-        raise ValueError("Catalog recipes differ from the materialized recipe set")
+    if published.keys() != catalog_recipes.keys():
+        raise ValueError("Catalog recipes differ from the declared recipe set")
     pinned_files = {entry["path"]: entry["sha256"] for entry in frozen.catalog["files"]}
-    for alias, recipe in recipes.items():
-        row = published.get(recipe.id)
-        if (row is None or row.get("resultDataset") != alias or row["inputs"] != recipe.inputs
+    for recipe_id, recipe in catalog_recipes.items():
+        row = published.get(recipe_id)
+        if (row is None or row.get("resultDataset") != recipe.result_dataset or row["inputs"] != recipe.inputs
                 or pinned_files.get(row["sql"]) != sha256(recipe.sql.encode("utf-8")).hexdigest()):
-            raise ValueError(f"Catalog recipe differs from materialized recipe: {recipe.id}")
+            raise ValueError(f"Catalog recipe differs from declared recipe: {recipe_id}")
 
     return SeedReleaseResult(
         catalog_dir=catalog_dir,

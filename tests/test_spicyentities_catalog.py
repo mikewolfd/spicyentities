@@ -204,9 +204,9 @@ def test_catalog_structure_pks_zero_isolated_nodes_and_docspec_recipe_gate(
         "end_date",
     } <= agency_cols
 
-    # Verify all 6 SQL recipes passed DocSpec's native recipe gate (witness S1 adds witness-appearance-decisions)
+    # Verify all 21 SQL recipes (6 materialized + 15 profile/lookup) passed DocSpec's native recipe gate
     recipe_checks = [c for c in report["checks"] if c["group"] == "catalog.recipes"]
-    assert len(recipe_checks) == 6
+    assert len(recipe_checks) == 21
     assert all(c["status"] == "passed" and c["evidence"] == "executed" for c in recipe_checks)
 
     # Verify all 13 `when`-discriminated relationships on linked/entity-matches compiled cleanly
@@ -1279,7 +1279,11 @@ class _SeedBackend:
                 digest = sha256((document.path.parent / declaration["sql"]).read_bytes()).hexdigest()
                 recipes.append({
                     "id": declaration["id"], "sql": digest,
-                    "resultDataset": inventory.resolve(declaration["resultDataset"], namespace, "dataset").alias,
+                    "resultDataset": (
+                        inventory.resolve(declaration["resultDataset"], namespace, "dataset").alias
+                        if declaration.get("resultDataset") is not None
+                        else None
+                    ),
                     "inputs": {name: inventory.resolve(ref, namespace, "dataset").alias
                                for name, ref in declaration["inputs"].items()},
                 })
@@ -1322,7 +1326,10 @@ def test_seed_release_refuses_mismatched_project_before_staging(tmp_path, fake_d
     project = write_catalog_declarations(tmp_path / "inputs")
     answers = project.parent / "answers/project.ddk.json"
     declarations = json.loads(answers.read_bytes())
-    declarations["catalog"]["recipes"].pop()
+    declarations["catalog"]["recipes"] = [
+        recipe for recipe in declarations["catalog"]["recipes"]
+        if recipe["id"] != "urn:spicyentities:recipe:witness-appearance-decisions"
+    ]
     answers.write_text(json.dumps(declarations), encoding="utf-8")
     before = _snapshot(tmp_path)
     with pytest.raises(ValueError, match="Missing seed recipes.*witness-appearance-decisions"):

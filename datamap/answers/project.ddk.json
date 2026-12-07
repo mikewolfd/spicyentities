@@ -745,6 +745,498 @@
           "additionalProperties": false
         },
         "resultDataset": "witness-appearance-decisions"
+      },
+      {
+        "id": "urn:spicyentities:recipe:find-people-by-name",
+        "title": "Find people by name",
+        "notes": [
+          "Search canonical and historical person labels (case-insensitive substring match).",
+          "No person in this release has a canonical name or recorded label containing that text."
+        ],
+        "sql": "sql/profile_find_people_by_name.sql",
+        "dialect": "datafusion",
+        "inputs": {
+          "people": "/linked/people",
+          "entity_labels": "/linked/entity-labels"
+        },
+        "relationships": [],
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "name_query": {
+              "type": "string",
+              "minLength": 1,
+              "title": "Name contains"
+            }
+          },
+          "required": [
+            "name_query"
+          ],
+          "additionalProperties": false
+        },
+        "parameterOrder": [
+          "name_query"
+        ],
+        "resultDataset": "/linked/people"
+      },
+      {
+        "id": "urn:spicyentities:recipe:find-organizations-by-name",
+        "title": "Find organizations by name",
+        "notes": [
+          "Search canonical, former, DBA, short, and alias organization labels (case-insensitive substring match).",
+          "No organization in this release has a canonical name or recorded label containing that text."
+        ],
+        "sql": "sql/profile_find_organizations_by_name.sql",
+        "dialect": "datafusion",
+        "inputs": {
+          "organizations": "/linked/organizations",
+          "entity_labels": "/linked/entity-labels"
+        },
+        "relationships": [],
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "name_query": {
+              "type": "string",
+              "minLength": 1,
+              "title": "Name contains"
+            }
+          },
+          "required": [
+            "name_query"
+          ],
+          "additionalProperties": false
+        },
+        "parameterOrder": [
+          "name_query"
+        ],
+        "resultDataset": "/linked/organizations"
+      },
+      {
+        "id": "urn:spicyentities:recipe:find-by-identifier",
+        "title": "Find entity by external identifier",
+        "notes": [
+          "Look up which person or organization holds an exact external identifier across registries.",
+          "No entity in this release holds that exact external identifier."
+        ],
+        "sql": "sql/profile_find_by_identifier.sql",
+        "dialect": "datafusion",
+        "inputs": {
+          "entity_identifiers": "/linked/entity-identifiers"
+        },
+        "relationships": [],
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "source_identifier": {
+              "type": "string",
+              "minLength": 1,
+              "title": "External identifier"
+            }
+          },
+          "required": [
+            "source_identifier"
+          ],
+          "additionalProperties": false
+        },
+        "parameterOrder": [
+          "source_identifier"
+        ],
+        "resultDataset": "/linked/entity-identifiers"
+      },
+      {
+        "id": "urn:spicyentities:recipe:find-by-system-and-id",
+        "title": "Find entity by system and identifier",
+        "notes": [
+          "Look up an entity by both its exact identifier system (such as bioguide, sam, sec, or ein) and identifier value.",
+          "No entity in this release holds that exact system and identifier pair."
+        ],
+        "sql": "sql/profile_find_by_system_and_id.sql",
+        "dialect": "datafusion",
+        "inputs": {
+          "entity_identifiers": "/linked/entity-identifiers"
+        },
+        "relationships": [],
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "source_system": {
+              "type": "string",
+              "minLength": 1,
+              "title": "Identifier system"
+            },
+            "source_identifier": {
+              "type": "string",
+              "minLength": 1,
+              "title": "External identifier"
+            }
+          },
+          "required": [
+            "source_system",
+            "source_identifier"
+          ],
+          "additionalProperties": false
+        },
+        "parameterOrder": [
+          "source_system",
+          "source_identifier"
+        ],
+        "resultDataset": "/linked/entity-identifiers"
+      },
+      {
+        "id": "urn:spicyentities:recipe:person-by-id",
+        "title": "Open person profile",
+        "notes": [
+          "Open a canonical person record by its opaque issued person_id.",
+          "No person record matches this issued entity ID in this release."
+        ],
+        "sql": "sql/profile_person_by_id.sql",
+        "dialect": "datafusion",
+        "inputs": {
+          "people": "/linked/people"
+        },
+        "relationships": [],
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "entity_id": {
+              "type": "string",
+              "minLength": 1,
+              "title": "Person ID"
+            }
+          },
+          "required": [
+            "entity_id"
+          ],
+          "additionalProperties": false
+        },
+        "parameterOrder": [
+          "entity_id"
+        ],
+        "resultDataset": "/linked/people"
+      },
+      {
+        "id": "urn:spicyentities:recipe:organization-by-id",
+        "title": "Open organization profile",
+        "notes": [
+          "Open a canonical organization record by its opaque issued org_id.",
+          "No organization record matches this issued entity ID in this release."
+        ],
+        "sql": "sql/profile_organization_by_id.sql",
+        "dialect": "datafusion",
+        "inputs": {
+          "organizations": "/linked/organizations"
+        },
+        "relationships": [],
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "entity_id": {
+              "type": "string",
+              "minLength": 1,
+              "title": "Organization ID"
+            }
+          },
+          "required": [
+            "entity_id"
+          ],
+          "additionalProperties": false
+        },
+        "parameterOrder": [
+          "entity_id"
+        ],
+        "resultDataset": "/linked/organizations"
+      },
+      {
+        "id": "urn:spicyentities:recipe:entity-resolution-by-id",
+        "title": "Resolution & redirects",
+        "notes": [
+          "Inspect how an issued entity ID answers (current, redirected, split, or withdrawn) and which superseded IDs redirect to it.",
+          "No resolution or redirect row matches this entity ID in this release."
+        ],
+        "sql": "sql/profile_entity_resolution_by_id.sql",
+        "dialect": "datafusion",
+        "inputs": {
+          "entity_resolution": "entity-resolution"
+        },
+        "relationships": [],
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "entity_id": {
+              "type": "string",
+              "minLength": 1,
+              "title": "Entity ID"
+            }
+          },
+          "required": [
+            "entity_id"
+          ],
+          "additionalProperties": false
+        },
+        "parameterOrder": [
+          "entity_id"
+        ],
+        "resultDataset": "entity-resolution"
+      },
+      {
+        "id": "urn:spicyentities:recipe:entity-identifiers-by-id",
+        "title": "IDs across systems",
+        "notes": [
+          "List every external registry identifier held by an entity, with primary status and validity dates.",
+          "No external identifiers are indexed for this entity ID in this release."
+        ],
+        "sql": "sql/profile_entity_identifiers_by_id.sql",
+        "dialect": "datafusion",
+        "inputs": {
+          "entity_identifiers": "/linked/entity-identifiers"
+        },
+        "relationships": [],
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "entity_id": {
+              "type": "string",
+              "minLength": 1,
+              "title": "Entity ID"
+            }
+          },
+          "required": [
+            "entity_id"
+          ],
+          "additionalProperties": false
+        },
+        "parameterOrder": [
+          "entity_id"
+        ],
+        "resultDataset": "/linked/entity-identifiers"
+      },
+      {
+        "id": "urn:spicyentities:recipe:entity-labels-by-id",
+        "title": "Names over time",
+        "notes": [
+          "List canonical, short, DBA, former, and alias labels recorded for an entity across tenures.",
+          "No recorded labels match this entity ID in this release."
+        ],
+        "sql": "sql/profile_entity_labels_by_id.sql",
+        "dialect": "datafusion",
+        "inputs": {
+          "entity_labels": "/linked/entity-labels"
+        },
+        "relationships": [],
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "entity_id": {
+              "type": "string",
+              "minLength": 1,
+              "title": "Entity ID"
+            }
+          },
+          "required": [
+            "entity_id"
+          ],
+          "additionalProperties": false
+        },
+        "parameterOrder": [
+          "entity_id"
+        ],
+        "resultDataset": "/linked/entity-labels"
+      },
+      {
+        "id": "urn:spicyentities:recipe:entity-judgements-by-id",
+        "title": "Why we think these match",
+        "notes": [
+          "Inspect the append-only identity judgements (evidence grade, method, actor, rationale, and retractions) touching this entity's identifiers.",
+          "No identity judgements reference any identifier held by this entity in this release."
+        ],
+        "sql": "sql/profile_entity_judgements_by_id.sql",
+        "dialect": "datafusion",
+        "inputs": {
+          "entity_judgements": "/linked/entity-judgements",
+          "entity_identifiers": "/linked/entity-identifiers"
+        },
+        "relationships": [],
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "entity_id": {
+              "type": "string",
+              "minLength": 1,
+              "title": "Entity ID"
+            }
+          },
+          "required": [
+            "entity_id"
+          ],
+          "additionalProperties": false
+        },
+        "parameterOrder": [
+          "entity_id"
+        ],
+        "resultDataset": "/linked/entity-judgements"
+      },
+      {
+        "id": "urn:spicyentities:recipe:entity-lifecycle-by-id",
+        "title": "History & lifecycle",
+        "notes": [
+          "Inspect dated renames, merges, splits, deactivations, and counterpart links involving this entity.",
+          "No lifecycle events are recorded for this entity ID in this release."
+        ],
+        "sql": "sql/profile_entity_lifecycle_by_id.sql",
+        "dialect": "datafusion",
+        "inputs": {
+          "entity_lifecycle_events": "/linked/entity-lifecycle-events"
+        },
+        "relationships": [],
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "entity_id": {
+              "type": "string",
+              "minLength": 1,
+              "title": "Entity ID"
+            }
+          },
+          "required": [
+            "entity_id"
+          ],
+          "additionalProperties": false
+        },
+        "parameterOrder": [
+          "entity_id"
+        ],
+        "resultDataset": "/linked/entity-lifecycle-events"
+      },
+      {
+        "id": "urn:spicyentities:recipe:entity-connections-by-id",
+        "title": "Connections",
+        "notes": [
+          "List standing relationships (committees, lobbying, SEC insider roles, campaign committees, corporate parents) projected to this entity.",
+          "No projected standing relationships involve this entity ID in this release."
+        ],
+        "sql": "sql/profile_entity_connections_by_id.sql",
+        "dialect": "datafusion",
+        "inputs": {
+          "projected_relationships": "projected-relationships"
+        },
+        "relationships": [],
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "entity_id": {
+              "type": "string",
+              "minLength": 1,
+              "title": "Entity ID"
+            }
+          },
+          "required": [
+            "entity_id"
+          ],
+          "additionalProperties": false
+        },
+        "parameterOrder": [
+          "entity_id"
+        ],
+        "resultDataset": "projected-relationships"
+      },
+      {
+        "id": "urn:spicyentities:recipe:entity-witness-appearances-by-id",
+        "title": "Hearing appearances",
+        "notes": [
+          "List congressional witness appearance decisions linked to a person's witness or LDA lobbyist identifiers.",
+          "No congressional witness appearance decisions are linked to this person in this release."
+        ],
+        "sql": "sql/profile_entity_witness_appearances_by_id.sql",
+        "dialect": "datafusion",
+        "inputs": {
+          "witness_appearance_decisions": "witness-appearance-decisions",
+          "entity_identifiers": "/linked/entity-identifiers"
+        },
+        "relationships": [],
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "entity_id": {
+              "type": "string",
+              "minLength": 1,
+              "title": "Person ID"
+            }
+          },
+          "required": [
+            "entity_id"
+          ],
+          "additionalProperties": false
+        },
+        "parameterOrder": [
+          "entity_id"
+        ],
+        "resultDataset": "witness-appearance-decisions"
+      },
+      {
+        "id": "urn:spicyentities:recipe:entity-review-queue-by-id",
+        "title": "Open review items",
+        "notes": [
+          "Inspect held and settled review-queue assertions touching this entity's identifiers (held items listed first).",
+          "No held or settled review-queue items reference this entity's identifiers in this release."
+        ],
+        "sql": "sql/profile_entity_review_queue_by_id.sql",
+        "dialect": "datafusion",
+        "inputs": {
+          "review_queue": "/linked/review-queue",
+          "entity_identifiers": "/linked/entity-identifiers"
+        },
+        "relationships": [],
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "entity_id": {
+              "type": "string",
+              "minLength": 1,
+              "title": "Entity ID"
+            }
+          },
+          "required": [
+            "entity_id"
+          ],
+          "additionalProperties": false
+        },
+        "parameterOrder": [
+          "entity_id"
+        ],
+        "resultDataset": "/linked/review-queue"
+      },
+      {
+        "id": "urn:spicyentities:recipe:source-acquisitions-by-sha256",
+        "title": "Source acquisition custody",
+        "notes": [
+          "Inspect acquisition provenance, publisher system, URL, and capture time for a retained input SHA-256 digest.",
+          "No acquisition custody record matches that SHA-256 digest in this release."
+        ],
+        "sql": "sql/profile_source_acquisitions_by_sha256.sql",
+        "dialect": "datafusion",
+        "inputs": {
+          "acquisitions": "/original/acquisitions"
+        },
+        "relationships": [],
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "source_sha256": {
+              "type": "string",
+              "minLength": 1,
+              "title": "Source SHA-256"
+            }
+          },
+          "required": [
+            "source_sha256"
+          ],
+          "additionalProperties": false
+        },
+        "parameterOrder": [
+          "source_sha256"
+        ],
+        "resultDataset": "/original/acquisitions"
       }
     ]
   }

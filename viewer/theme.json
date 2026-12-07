@@ -1,0 +1,26 @@
+{
+  "brand": {
+    "name": "SpicyEntities",
+    "mark": "s/e",
+    "tagline": "Civic entity identities, crosswalks and evidence"
+  },
+  "colors": {
+    "accent": "#1f5c6b",
+    "accentHover": "#164450",
+    "ink": "#1d2428",
+    "muted": "#4d5b63",
+    "line": "#d7ddd9",
+    "paper": "#fcfbf7",
+    "sidebar": "#eff2f0",
+    "surface": "#ffffff",
+    "soft": "#f3f6f4",
+    "selected": "#dce8ea"
+  },
+  "fonts": {
+    "ui": "inter",
+    "reading": "serif"
+  },
+  "layout": {
+    "sidebarWidth": 260
+  }
+}

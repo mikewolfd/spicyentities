@@ -44,6 +44,7 @@ from spicyentities.guards import (
 )
 from spicyentities.agencies import agency_records, load_agency_view
 from spicyentities.bundles import Pins, load_pins
+from spicyentities.discovery import profile_recipes
 from spicyentities.landing import _pattern, landed
 from spicyentities.landing_registrants import BULK_SYSTEMS, RegistrantLanding, landed_registrants
 from spicyentities.ledger import EntityClaim, Ledger
@@ -1288,6 +1289,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             "parameters": AS_OF_PARAMETERS,
             "resultDataset": "witness-appearance-decisions",
         },
+        *profile_recipes(),
     ]
 
     return {

@@ -588,6 +588,9 @@ def _verify_public_export(
     *,
     base_url: str,
     expected_lock_sha256: str,
+    r2_bucket: str | None = None,
+    r2_prefix: str = publish_public.DEFAULT_R2_PREFIX,
+    search_input_uri: str | None = None,
 ) -> dict[str, Any]:
     """Export publishable-only Parquet release into `stage_dir`, audit fail-closed, and verify digests."""
     manifest = publish_public.export_public_release(
@@ -596,6 +599,9 @@ def _verify_public_export(
         data_dir=data_dir,
         base_url=base_url,
         expected_lock_sha256=expected_lock_sha256,
+        search_input_uri=search_input_uri,
+        r2_bucket=r2_bucket,
+        r2_prefix=r2_prefix,
     )
     release_dir = stage_dir / manifest["prefix"]
     audit_report = publish_public.audit_export_dir(release_dir, require_zstd_and_sort=True)
@@ -908,6 +914,7 @@ def run_refresh(
     base_url: str | None = None,
     r2_prefix: str = publish_public.DEFAULT_R2_PREFIX,
     sidecar_prefix: str = DEFAULT_SIDECAR_R2_PREFIX,
+    search_input_uri: str | None = None,
     backend: build.SeedCatalogBackend | None = None,
     fetch: sources.Fetch = sources.http_fetch,
     environ: Mapping[str, str] | None = None,
@@ -1102,6 +1109,9 @@ def run_refresh(
                 stage_dir,
                 base_url=effective_base_url,
                 expected_lock_sha256=release.lock_sha256,
+                r2_bucket=(env.get("R2_BUCKET_NAME") or "").strip() or None,
+                r2_prefix=r2_prefix,
+                search_input_uri=search_input_uri,
             )
             stages["verify"] = {
                 "ok": True,
@@ -1174,6 +1184,7 @@ def run_refresh(
                 prefix=clean_r2_prefix,
                 base_url=effective_base_url,
                 expected_lock_sha256=release.lock_sha256,
+                search_input_uri=search_input_uri,
                 dry_run=False,
             )
             sidecar_res = _try_publish_sidecar(
@@ -1368,6 +1379,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_SIDECAR_R2_PREFIX,
         help="DDK sidecar R2 prefix (under ddk-catalogs/spicyentities/)",
     )
+    run.add_argument(
+        "--search-input-uri",
+        default=None,
+        help="Optional explicit input.parquet URI for search_entities/dataset.json",
+    )
     run.add_argument("--json-report", type=Path, help="Optional path to write the structured JSON receipt")
 
     summ = sub.add_parser("summary", help="Format a refresh JSON receipt as a Markdown summary")
@@ -1404,6 +1420,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             base_url=args.base_url,
             r2_prefix=args.r2_prefix,
             sidecar_prefix=args.sidecar_prefix,
+            search_input_uri=args.search_input_uri,
             prior_data_dir=args.prior_data_dir,
             max_spine_churn_pct=args.max_spine_churn_pct,
         )

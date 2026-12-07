@@ -90,8 +90,30 @@ SEARCH_ENTITIES_SCHEMA = pa.schema(
         pa.field("entity_kind", pa.list_(pa.string()), nullable=False),
         pa.field("org_kind", pa.list_(pa.string()), nullable=False),
         pa.field("state", pa.list_(pa.string()), nullable=False),
+        pa.field("identifiers", pa.list_(pa.string()), nullable=False),
         pa.field("entity_id", pa.string(), nullable=False),
     ]
+)
+
+_ALLOWED_DATASET_MANIFEST_KEYS: frozenset[str] = frozenset(
+    {
+        "input",
+        "input_options",
+        "fields",
+        "label",
+        "release_id",
+        "facet_labels",
+        "facet_aliases",
+        "facet_help",
+        "cited_reference_coverage",
+        "text_storage",
+        "text_compression",
+        "row_group_size",
+        "source_links",
+        "excerpt_key",
+        "view_filters",
+        "tablespace",
+    }
 )
 
 CACHE_CONTROL_IMMUTABLE = "public, max-age=31536000, immutable"
@@ -511,14 +533,21 @@ def _scalar_to_singleton_list(col: pa.ChunkedArray | pa.Array | None, n: int) ->
     return pa.ListArray.from_arrays(offsets, values, type=pa.list_(pa.string()))
 
 
-def _assert_publishable_input(table: pa.Table, label: str) -> None:
+def _assert_publishable_input(table: pa.Table, label: str, *, require_column: bool = False) -> None:
     """Fail closed if any input table passed to the search pack contains non-publishable rows."""
-    if "audience" in table.column_names and table.num_rows > 0:
-        bad = pc.or_kleene(pc.is_null(table["audience"]), pc.not_equal(table["audience"], "publishable"))
-        if pc.any(bad).as_py():
+    if table.num_rows == 0:
+        return
+    if "audience" not in table.column_names:
+        if require_column:
             raise PrivacyAuditError(
-                f"search_entities builder refused {label}: contains row(s) with audience != 'publishable'"
+                f"search_entities builder refused {label}: required 'audience' column is missing"
             )
+        return
+    bad = pc.or_kleene(pc.is_null(table["audience"]), pc.not_equal(table["audience"], "publishable"))
+    if pc.any(bad).as_py():
+        raise PrivacyAuditError(
+            f"search_entities builder refused {label}: contains row(s) with audience != 'publishable'"
+        )
 
 
 def _assert_valid_spine_ids(ids: pa.Array, label: str) -> None:
@@ -551,9 +580,9 @@ def build_search_entities_table(
     with `org:*` / `person:*` IDs (Wave 2C `keyEncoding='at'`), guards `1 <= len(member_key) <= 1000`,
     and deterministically deduplicates any NULL-tenure collisions while recording exact stats.
     """
-    _assert_publishable_input(organizations, "organizations")
-    _assert_publishable_input(entity_labels, "entity_labels")
-    _assert_publishable_input(people, "people")
+    _assert_publishable_input(organizations, "organizations", require_column=True)
+    _assert_publishable_input(entity_labels, "entity_labels", require_column=False)
+    _assert_publishable_input(people, "people", require_column=True)
 
     # 1. organizations
     n_orgs = organizations.num_rows
@@ -580,6 +609,7 @@ def build_search_entities_table(
                 organizations["state"] if "state" in organizations.column_names else None,
                 n_orgs,
             ),
+            "identifiers": _scalar_to_singleton_list(org_id, n_orgs),
             "entity_id": org_id,
         },
         schema=SEARCH_ENTITIES_SCHEMA,
@@ -607,6 +637,7 @@ def build_search_entities_table(
                 n_people,
             ),
             "state": _empty_list_array(n_people),
+            "identifiers": _scalar_to_singleton_list(person_id, n_people),
             "entity_id": person_id,
         },
         schema=SEARCH_ENTITIES_SCHEMA,
@@ -747,6 +778,7 @@ def build_search_entities_table(
                         "entity_kind": _constant_singleton_list_array("label", n_lab),
                         "org_kind": _scalar_to_singleton_list(w_lkind, n_lab),
                         "state": _empty_list_array(n_lab),
+                        "identifiers": _scalar_to_singleton_list(w_eid, n_lab),
                         "entity_id": w_eid,
                     },
                     schema=SEARCH_ENTITIES_SCHEMA,
@@ -772,6 +804,14 @@ def build_search_entities_table(
             same_mk = pc.equal(mk_col.slice(1), mk_col.slice(0, unified.num_rows - 1))
             if pc.any(pc.and_(same_sid, same_mk)).as_py():
                 raise PrivacyAuditError("search_entities contains duplicate (source_id, member_key) identity")
+        row_bytes: pa.Array | None = None
+        for tcol in ("title", "canonical_name", "label"):
+            b = pc.fill_null(pc.binary_length(_as_string_col(unified[tcol]).combine_chunks()), 0).cast(pa.int64())
+            row_bytes = b if row_bytes is None else pc.add(row_bytes, b)
+        if row_bytes is not None and pc.any(pc.greater(row_bytes, SEARCH_MAX_ROW_TEXT_BYTES)).as_py():
+            raise PrivacyAuditError(
+                f"search_entities row text size exceeds {SEARCH_MAX_ROW_TEXT_BYTES} bytes"
+            )
 
     stats = {
         "rowsTotal": unified.num_rows,
@@ -882,7 +922,16 @@ def build_search_entities_dataset_manifest(
     release_id: str,
     release_slug: str,
 ) -> dict[str, Any]:
-    """Build a `spicyengine`-compatible `search_entities/dataset.json` manifest (`text_storage: 'auto'`)."""
+    """Build a `spicyengine`-compatible `search_entities/dataset.json` manifest (`text_storage: 'auto'`).
+
+    Uses the dedicated `identifiers` (`VARCHAR[]`) column for `fields.identifiers` while leaving
+    scalar `entity_id` unassigned so DDK Wave 2C `getAllowed()` never misclassifies `entity-labels.entity_id`
+    as a scalar-list column and `pk_disclosed` remains `True` across all three sources.
+
+    Release-pinned `releases/<slug>/search_entities/part-<sha12>.parquet` paths update SereneDB
+    via `spicyengine publish <dataset.json> --collection spicy_entities`; `spicyengine refresh`
+    reindexes a stable glob URI supplied via `--search-input-uri`.
+    """
     clean_loc = _validate_spicyengine_input_location(parquet_location)
     if (
         not isinstance(release_id, str)
@@ -900,7 +949,7 @@ def build_search_entities_dataset_manifest(
         "fields": {
             "title": "title",
             "text": ["canonical_name", "label"],
-            "identifiers": "entity_id",
+            "identifiers": "identifiers",
             "labels": {
                 "entity_kind": "Entity kind",
                 "org_kind": "Organization / role kind",
@@ -910,14 +959,40 @@ def build_search_entities_dataset_manifest(
     }
 
 
-def _validate_search_dataset_manifest_doc(doc: Any) -> None:
+def _validate_search_dataset_manifest_doc(doc: Any, *, require_remote_input: bool = False) -> None:
     """Validate a parsed `search_entities/dataset.json` document against the SpicyEngine contract."""
     if not isinstance(doc, Mapping):
         raise ValueError("search_entities/dataset.json must be a JSON object")
+    extra_keys = sorted(set(doc) - _ALLOWED_DATASET_MANIFEST_KEYS)
+    if extra_keys:
+        raise ValueError(f"search_entities/dataset.json contains unsupported top-level key(s): {extra_keys}")
+    if "text_compression" in doc:
+        raise ValueError("search_entities/dataset.json must not specify text_compression alongside text_storage")
     inp = doc.get("input")
     if not isinstance(inp, Mapping) or set(inp) != {"parquet"}:
         raise ValueError("search_entities/dataset.json input must specify only 'parquet'")
-    _validate_spicyengine_input_location(str(inp["parquet"]))
+    raw_parquet = inp["parquet"]
+    if not isinstance(raw_parquet, str):
+        raise ValueError("search_entities/dataset.json input.parquet must be a string")
+    clean_loc = _validate_spicyengine_input_location(raw_parquet)
+    if require_remote_input:
+        scheme = urllib.parse.urlsplit(clean_loc).scheme
+        if scheme not in {"https", "s3", "r2"}:
+            raise ValueError(
+                f"Refusing to publish search_entities/dataset.json to R2 with non-remote input.parquet "
+                f"{clean_loc!r}; pass --search-input-uri or r2_bucket so dataset.json uses an r2://, s3://, or https:// URI"
+            )
+    label = doc.get("label")
+    if not isinstance(label, str) or not 0 < len(label) <= 200:
+        raise ValueError("search_entities/dataset.json label must be a 1..200 character string")
+    release_id = doc.get("release_id")
+    if (
+        not isinstance(release_id, str)
+        or not 0 < len(release_id) <= 200
+        or not release_id.strip()
+        or not release_id.isprintable()
+    ):
+        raise ValueError("search_entities/dataset.json release_id must be a printable 1..200 character string")
     if doc.get("text_storage") != "auto":
         raise ValueError(f"search_entities/dataset.json text_storage must be 'auto', got {doc.get('text_storage')!r}")
     fields = doc.get("fields")
@@ -925,12 +1000,13 @@ def _validate_search_dataset_manifest_doc(doc: Any) -> None:
         raise ValueError("search_entities/dataset.json fields must be an object")
     if fields.get("title") != "title":
         raise ValueError(f"search_entities/dataset.json fields.title must be 'title', got {fields.get('title')!r}")
-    text_cols = fields.get("text")
-    if not isinstance(text_cols, list) or "canonical_name" not in text_cols:
-        raise ValueError("search_entities/dataset.json fields.text must include 'canonical_name'")
-    if fields.get("identifiers") != "entity_id":
+    if fields.get("text") != ["canonical_name", "label"]:
         raise ValueError(
-            f"search_entities/dataset.json fields.identifiers must be 'entity_id', got {fields.get('identifiers')!r}"
+            f"search_entities/dataset.json fields.text must be ['canonical_name', 'label'], got {fields.get('text')!r}"
+        )
+    if fields.get("identifiers") != "identifiers":
+        raise ValueError(
+            f"search_entities/dataset.json fields.identifiers must be 'identifiers', got {fields.get('identifiers')!r}"
         )
 
 
@@ -1246,14 +1322,17 @@ def _audit_search_entities_parquet(
         )
         return tbl.num_rows, violations
 
+    schema_bad = False
     for field in SEARCH_ENTITIES_SCHEMA:
         actual_type = tbl.schema.field(field.name).type
         if pa.types.is_list(field.type):
             if not (pa.types.is_list(actual_type) and pa.types.is_string(actual_type.value_type)):
                 violations.append(f"{label}: column {field.name!r} has type {actual_type}, expected list<string>")
+                schema_bad = True
         elif not pa.types.is_string(actual_type):
             violations.append(f"{label}: column {field.name!r} has type {actual_type}, expected string")
-    if violations:
+            schema_bad = True
+    if schema_bad:
         return tbl.num_rows, violations
 
     n = tbl.num_rows
@@ -1379,8 +1458,8 @@ def _audit_search_entities_parquet(
                 ).as_py():
                     violations.append(f"{label}: entity_labels rows must have entity_kind=['label']")
 
-        # Bounded VARCHAR[] filter array validation (matches spicyengine.indexing.dataset.validate_rows)
-        for list_col in ("entity_kind", "org_kind", "state"):
+        # Bounded VARCHAR[] filter & identifier array validation (matches spicyengine.indexing.dataset.validate_rows)
+        for list_col in ("entity_kind", "org_kind", "state", "identifiers"):
             arr = tbl[list_col].combine_chunks()
             if arr.null_count > 0:
                 violations.append(f"{label}: list column {list_col!r} contains NULL list(s)")
@@ -1398,6 +1477,15 @@ def _audit_search_entities_parquet(
                         violations.append(
                             f"{label}: list column {list_col!r} contains element outside 1..{SEARCH_MAX_KEY_CHARS} chars"
                         )
+
+        # Dedicated `identifiers` column must hold exact `[entity_id]` on every row
+        if eid.null_count == 0:
+            ident_arr = tbl["identifiers"].combine_chunks()
+            if ident_arr.null_count == 0:
+                if pc.any(pc.not_equal(pc.list_value_length(ident_arr), 1)).as_py() or pc.any(
+                    pc.not_equal(pc.list_element(ident_arr, 0), eid)
+                ).as_py():
+                    violations.append(f"{label}: identifiers column must equal [entity_id] on every row")
 
         # Bounded row text bytes (matches spicyengine.indexing.dataset.MAX_ROW_BYTES)
         row_bytes: pa.Array | None = None
@@ -1855,6 +1943,8 @@ def export_public_release(
     expected_lock_sha256: str | None = None,
     published_at: str | None = None,
     search_input_uri: str | None = None,
+    r2_bucket: str | None = None,
+    r2_prefix: str = DEFAULT_R2_PREFIX,
 ) -> dict[str, Any]:
     """Export a compiled catalog's `publishable`-only tables, run fail-closed audit, and write `publication.v1.json`."""
     verified = verify_compiled_catalog(
@@ -2049,8 +2139,20 @@ def export_public_release(
     search_rel_path = f"{rel_prefix}/{SEARCH_ENTITIES_DIR}/{search_written['filename']}"
     search_url = f"{clean_base}/{search_rel_path}"
 
+    # Resolve search_entities/dataset.json input.parquet URI:
+    # - Release-pinned paths (`releases/<slug>/search_entities/part-<sha12>.parquet`) update SereneDB
+    #   via `spicyengine publish <dataset.json> --collection spicy_entities`; `spicyengine refresh`
+    #   reindexes a stable glob URI supplied via `--search-input-uri`.
+    # - Prefer explicit `search_input_uri`, then direct `r2://<bucket>/<prefix>/...` (avoiding WAF
+    #   and using Wave 2A persistent R2 secrets), then HTTPS, falling back to local path only for
+    #   non-R2 local exports (refused fail-closed by `publish_export_to_r2()`).
     if search_input_uri is not None:
         dataset_input_location = _validate_spicyengine_input_location(search_input_uri)
+    elif isinstance(r2_bucket, str) and r2_bucket.strip():
+        clean_r2_prefix = validate_r2_prefix(r2_prefix)
+        dataset_input_location = _validate_spicyengine_input_location(
+            f"r2://{r2_bucket.strip()}/{clean_r2_prefix}/{search_rel_path}"
+        )
     else:
         parsed_search_url = urllib.parse.urlsplit(search_url)
         if (
@@ -2264,6 +2366,12 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
             raise ValueError(
                 f"Manifest searchEntities.datasetManifest path {dm_entry['path']!r} escapes release dir"
             ) from exc
+        expected_dm_path = (release_dir / SEARCH_ENTITIES_DIR / SEARCH_ENTITIES_DATASET_FILENAME).resolve()
+        if dm_path != expected_dm_path:
+            raise ValueError(
+                f"Manifest searchEntities.datasetManifest path {dm_rel_path!r} must point to "
+                f"{SEARCH_ENTITIES_DIR}/{SEARCH_ENTITIES_DATASET_FILENAME}"
+            )
         if not dm_path.is_file():
             raise FileNotFoundError(
                 f"Manifest searchEntities dataset.json missing on disk: {dm_entry['path']}"
@@ -2382,12 +2490,17 @@ def publish_export_to_r2(
         dm_entry = search_entry.get("datasetManifest")
         if isinstance(dm_entry, Mapping):
             dm_rel_path = _validate_manifest_rel_path("searchEntities.datasetManifest", dm_entry.get("path"))
+            dm_local_path = root / dm_rel_path
+            _validate_search_dataset_manifest_doc(
+                json.loads(dm_local_path.read_text(encoding="utf-8")),
+                require_remote_input=True,
+            )
             planned_dataset_manifest_key = f"{clean_prefix}/{dm_rel_path}"
             planned_immutable.append(
                 (
                     "search_entities_dataset_manifest",
                     planned_dataset_manifest_key,
-                    root / dm_rel_path,
+                    dm_local_path,
                     int(dm_entry["bytes"]),
                     str(dm_entry["sha256"]),
                     "application/json",
@@ -2494,8 +2607,14 @@ def publish_catalog(
     search_input_uri: str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """End-to-end export + fail-closed audit + atomic R2 publish under `spicyentities/`."""
-    validate_r2_prefix(prefix)
+    """End-to-end export + fail-closed audit + atomic R2 publish under `spicyentities/`.
+
+    When `search_input_uri` is omitted and `bucket` is non-empty, `search_entities/dataset.json`
+    defaults to `r2://<bucket>/<prefix>/releases/<slug>/search_entities/part-<sha12>.parquet`
+    (direct R2 reads via Wave 2A persistent secrets, avoiding public HTTPS WAF).
+    """
+    clean_prefix = validate_r2_prefix(prefix)
+    eff_r2_bucket = bucket.strip() if isinstance(bucket, str) and bucket.strip() else None
     if staging_dir is not None:
         export_public_release(
             catalog_dir,
@@ -2504,8 +2623,10 @@ def publish_catalog(
             base_url=base_url,
             expected_lock_sha256=expected_lock_sha256,
             search_input_uri=search_input_uri,
+            r2_bucket=eff_r2_bucket,
+            r2_prefix=clean_prefix,
         )
-        return publish_export_to_r2(staging_dir, client=client, bucket=bucket, prefix=prefix, dry_run=dry_run)
+        return publish_export_to_r2(staging_dir, client=client, bucket=bucket, prefix=clean_prefix, dry_run=dry_run)
 
     with tempfile.TemporaryDirectory(prefix="spicyentities-public-") as tmp:
         stage = Path(tmp)
@@ -2516,8 +2637,10 @@ def publish_catalog(
             base_url=base_url,
             expected_lock_sha256=expected_lock_sha256,
             search_input_uri=search_input_uri,
+            r2_bucket=eff_r2_bucket,
+            r2_prefix=clean_prefix,
         )
-        return publish_export_to_r2(stage, client=client, bucket=bucket, prefix=prefix, dry_run=dry_run)
+        return publish_export_to_r2(stage, client=client, bucket=bucket, prefix=clean_prefix, dry_run=dry_run)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

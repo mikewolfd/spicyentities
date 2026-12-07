@@ -2947,20 +2947,96 @@ def validate_publication_manifest(
             raise SidecarError(
                 f"searchEntities URL {se_url!r} must end with {expected_suffix!r}"
             )
+        try:
+            se_remote_key = _safe_rel_path(
+                se_url[len(clean_origin) + 1 :],
+                label="searchEntities.remote_key",
+                allow_equals=False,
+            )
+        except ValueError as exc:
+            raise SidecarError(f"Fail-closed URL refusal: {exc}") from exc
+        if not se_remote_key.startswith("spicyentities/releases/"):
+            raise SidecarError(
+                f"searchEntities remote_key {se_remote_key!r} must stay under 'spicyentities/releases/'"
+            )
+        if "path" in search_entities:
+            raw_se_path = search_entities.get("path")
+            try:
+                se_rel_path = _safe_rel_path(
+                    raw_se_path if isinstance(raw_se_path, str) else "",
+                    label="searchEntities.path",
+                    allow_equals=False,
+                )
+            except ValueError as exc:
+                raise SidecarError(f"Invalid searchEntities.path: {exc}") from exc
+            if not se_rel_path.startswith("releases/") or not se_rel_path.endswith(expected_suffix):
+                raise SidecarError(
+                    f"searchEntities.path {se_rel_path!r} must stay under 'releases/' and end with {expected_suffix!r}"
+                )
         raw_sources = search_entities.get("sources")
         if raw_sources is not None:
-            if not isinstance(raw_sources, list) or not all(isinstance(s, str) for s in raw_sources):
-                raise SidecarError("searchEntities.sources must be a list of source IDs")
+            if not isinstance(raw_sources, list) or not raw_sources or not all(isinstance(s, str) for s in raw_sources):
+                raise SidecarError("searchEntities.sources must be a non-empty list of source IDs")
             for src in raw_sources:
                 if _is_forbidden_table_name(src) or src not in pp.SEARCH_ENTITIES_SOURCES:
                     raise SidecarError(
                         f"Fail-closed privacy refusal: disallowed searchEntities source {src!r}"
                     )
-        raw_enc = search_entities.get("keyEncoding")
-        if isinstance(raw_enc, Mapping) and raw_enc.get("entity_labels") not in (None, "at"):
-            raise SidecarError(
-                f"searchEntities.keyEncoding.entity_labels must be 'at', got {raw_enc.get('entity_labels')!r}"
-            )
+        if "keyEncoding" in search_entities:
+            raw_enc = search_entities.get("keyEncoding")
+            expected_enc = dict(pp.SEARCH_ENTITIES_KEY_ENCODING)
+            if not isinstance(raw_enc, Mapping) or dict(raw_enc) != expected_enc:
+                raise SidecarError(
+                    f"searchEntities.keyEncoding must be {expected_enc!r}, got {raw_enc!r}"
+                )
+        if "datasetManifest" in search_entities:
+            dm = search_entities.get("datasetManifest")
+            if not isinstance(dm, Mapping):
+                raise SidecarError("searchEntities.datasetManifest must be a JSON object")
+            dm_sha = dm.get("sha256")
+            if not isinstance(dm_sha, str) or not _HEX64_RE.fullmatch(dm_sha):
+                raise SidecarError(f"searchEntities.datasetManifest has invalid sha256: {dm_sha!r}")
+            dm_bytes = dm.get("bytes")
+            if isinstance(dm_bytes, bool) or not isinstance(dm_bytes, int) or dm_bytes <= 0:
+                raise SidecarError(f"searchEntities.datasetManifest has invalid byte size: {dm_bytes!r}")
+            expected_dm_suffix = f"/{pp.SEARCH_ENTITIES_DIR}/{pp.SEARCH_ENTITIES_DATASET_FILENAME}"
+            raw_dm_path = dm.get("path")
+            try:
+                dm_rel_path = _safe_rel_path(
+                    raw_dm_path if isinstance(raw_dm_path, str) else "",
+                    label="searchEntities.datasetManifest.path",
+                    allow_equals=False,
+                )
+            except ValueError as exc:
+                raise SidecarError(f"Invalid searchEntities.datasetManifest.path: {exc}") from exc
+            if not dm_rel_path.startswith("releases/") or not dm_rel_path.endswith(expected_dm_suffix):
+                raise SidecarError(
+                    f"searchEntities.datasetManifest.path {dm_rel_path!r} must stay under 'releases/' "
+                    f"and end with {expected_dm_suffix!r}"
+                )
+            if "url" in dm:
+                dm_url = _validate_http_url(
+                    str(dm.get("url") or "").strip(),
+                    allow_insecure_http=allow_insecure_http,
+                    allow_path=True,
+                )
+                if not dm_url.startswith(required_url_prefix) or not dm_url.endswith(expected_dm_suffix):
+                    raise SidecarError(
+                        f"Fail-closed URL refusal: searchEntities.datasetManifest.url {dm_url!r} must start with "
+                        f"{required_url_prefix!r} and end with {expected_dm_suffix!r}"
+                    )
+                try:
+                    dm_remote_key = _safe_rel_path(
+                        dm_url[len(clean_origin) + 1 :],
+                        label="searchEntities.datasetManifest.remote_key",
+                        allow_equals=False,
+                    )
+                except ValueError as exc:
+                    raise SidecarError(f"Fail-closed URL refusal: {exc}") from exc
+                if not dm_remote_key.startswith("spicyentities/releases/"):
+                    raise SidecarError(
+                        f"searchEntities.datasetManifest remote_key {dm_remote_key!r} must stay under 'spicyentities/releases/'"
+                    )
 
     return ValidatedPublication(
         release_id=release_id.strip(),
@@ -3679,8 +3755,11 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
             snips = target.get("snippetSourceFields")
             if not isinstance(snips, Mapping) or not snips.get("title"):
                 violations.append(f"{SEARCH_SOURCE_MAP_EXT}.{sid} must declare snippetSourceFields.title")
-        if search_map.get("entity_labels", {}).get("keyEncoding") != "at":
-            violations.append(f"{SEARCH_SOURCE_MAP_EXT}.entity_labels must declare keyEncoding='at'")
+        for sid, expected_enc in pp.SEARCH_ENTITIES_KEY_ENCODING.items():
+            if search_map.get(sid, {}).get("keyEncoding") != expected_enc:
+                violations.append(
+                    f"{SEARCH_SOURCE_MAP_EXT}.{sid} must declare keyEncoding={expected_enc!r}"
+                )
 
     # 3. Inspect pointer (current.json) and release.manifest.json
     pointer_doc = json.loads(sidecar.bundle.plan.pointer_bytes)

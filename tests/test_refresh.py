@@ -689,6 +689,30 @@ def test_run_publish_succeeds_with_moto_r2_and_optional_sidecar(
         keys = {item["Key"] for item in objs.get("Contents", ())}
         assert "spicyentities/publication.v1.json" in keys
         assert any(k.endswith("/people.parquet") for k in keys)
+        dm_keys = [k for k in keys if k.endswith("/search_entities/dataset.json")]
+        assert len(dm_keys) == 1
+        uploaded_dm = json.loads(s3.get_object(Bucket="spicygov-public-test", Key=dm_keys[0])["Body"].read())
+        assert uploaded_dm["input"]["parquet"].startswith("r2://spicygov-public-test/spicyentities/releases/")
+        assert uploaded_dm["fields"]["identifiers"] == "identifiers"
+
+        # Verify explicit search_input_uri threads through refresh.run_refresh
+        override_uri = "r2://spicygov-public-test/search-shards/spicy_entities/part-*.parquet"
+        receipt_override = refresh.run_refresh(
+            mode="fixture",
+            output=tmp_path / "out-cat-override",
+            publish=True,
+            skip_failcases=True,
+            environ=env,
+            search_input_uri=override_uri,
+        )
+        assert receipt_override["ok"] is True
+        objs2 = s3.list_objects_v2(Bucket="spicygov-public-test", Prefix="spicyentities/")
+        keys2 = {item["Key"] for item in objs2.get("Contents", ())}
+        pub_v1 = json.loads(s3.get_object(Bucket="spicygov-public-test", Key="spicyentities/publication.v1.json")["Body"].read())
+        dm_key2 = f"spicyentities/{pub_v1['searchEntities']['datasetManifest']['path']}"
+        assert dm_key2 in keys2
+        uploaded_dm2 = json.loads(s3.get_object(Bucket="spicygov-public-test", Key=dm_key2)["Body"].read())
+        assert uploaded_dm2["input"]["parquet"] == override_uri
 
         serialized = json.dumps(receipt)
         assert secret_key not in serialized

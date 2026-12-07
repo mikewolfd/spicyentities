@@ -569,6 +569,7 @@ def test_export_audit_verify_and_duckdb_query(tmp_path: Path) -> None:
         "entity_kind",
         "org_kind",
         "state",
+        "identifiers",
         "entity_id",
     ]
     se_rows = se_tbl.to_pylist()
@@ -580,6 +581,7 @@ def test_export_audit_verify_and_duckdb_query(tmp_path: Path) -> None:
         ("people", "person:0000000000000001"),
         ("people", "person:0000000000000002"),
     ]
+    assert all(r["identifiers"] == [r["entity_id"]] for r in se_rows)
     assert se_rows[0]["title"] == "Alpha Holdings Corp"
     assert se_rows[0]["canonical_name"] == "Alpha Holdings Corp"
     assert se_rows[0]["label"] == "Alpha Holdings Corp"
@@ -606,7 +608,7 @@ def test_export_audit_verify_and_duckdb_query(tmp_path: Path) -> None:
     assert dm_doc["release_id"] == manifest["releaseId"]
     assert dm_doc["fields"]["title"] == "title"
     assert dm_doc["fields"]["text"] == ["canonical_name", "label"]
-    assert dm_doc["fields"]["identifiers"] == "entity_id"
+    assert dm_doc["fields"]["identifiers"] == "identifiers"
 
     # Verify manifest tables, exact counts, ZSTD compression, stats, and ascending sort
     assert set(manifest["tables"]) == set(pp.ALLOWED_PUBLIC_TABLE_NAMES)
@@ -1577,6 +1579,7 @@ def test_search_entities_privacy_audit_fails_closed_on_every_violation(tmp_path:
             "entity_kind": [["label"]],
             "org_kind": [["canonical"]],
             "state": [[]],
+            "identifiers": [["person:9999999999999999"]],
             "entity_id": ["person:9999999999999999"],
         },
         schema=pp.SEARCH_ENTITIES_SCHEMA,
@@ -1585,6 +1588,40 @@ def test_search_entities_privacy_audit_fails_closed_on_every_violation(tmp_path:
     _rewrite_search_pack(rel_dir, merged)
     with pytest.raises(pp.PrivacyAuditError, match="non-publishable entity_id"):
         pp.audit_export_dir(rel_dir)
+
+    # 2b. Hash mismatch does NOT short-circuit privacy/encoding checks (both violations reported together)
+    _, rel_dir_both = _fresh_release_dir(tmp_path / "case_hash_and_leak")
+    orig_both = pq.read_table(next((rel_dir_both / pp.SEARCH_ENTITIES_DIR).glob("part-*.parquet")))
+    merged_both = pa.concat_tables([orig_both, leaked_row]).sort_by(
+        [("source_id", "ascending"), ("member_key", "ascending")]
+    )
+    _rewrite_search_pack(rel_dir_both, merged_both, keep_old_name=True)
+    with pytest.raises(pp.PrivacyAuditError) as exc_both:
+        pp.audit_export_dir(rel_dir_both)
+    both_msg = str(exc_both.value)
+    assert "content-addressed hash prefix" in both_msg
+    assert "non-publishable entity_id" in both_msg
+
+    # 2c. Missing `audience` column on non-empty spine tables is refused fail-closed
+    orgs_no_aud = pub_orgs.drop_columns(["audience"])
+    people_no_aud = pub_people.drop_columns(["audience"])
+    with pytest.raises(pp.PrivacyAuditError, match="required 'audience' column is missing"):
+        pp.build_search_entities_table(orgs_no_aud, empty_labels, pub_people)
+    with pytest.raises(pp.PrivacyAuditError, match="required 'audience' column is missing"):
+        pp.build_search_entities_table(pub_orgs, empty_labels, people_no_aud)
+
+    # 2d. Oversized row text (> 16 MiB across title/canonical_name/label) fails closed in builder
+    huge_orgs = pa.table(
+        {
+            "org_id": ["org:0000000000000001"],
+            "canonical_name": ["A" * (9 * 1024 * 1024)],  # 9 MiB title + 9 MiB canonical_name = 18 MiB > 16 MiB
+            "org_kind": ["corporation"],
+            "state": ["DC"],
+            "audience": ["publishable"],
+        }
+    )
+    with pytest.raises(pp.PrivacyAuditError, match="row text size exceeds"):
+        pp.build_search_entities_table(huge_orgs, empty_labels, pub_people)
 
     # 3. Colon-delimited entity_labels member_key (regression from '@' to ':') fails audit_export_dir
     _, rel_dir_colon = _fresh_release_dir(tmp_path / "case_colon")
@@ -1714,6 +1751,7 @@ def test_search_entities_duckdb_standalone_row_validation(tmp_path: Path) -> Non
             "entity_kind": "VARCHAR[]",
             "org_kind": "VARCHAR[]",
             "state": "VARCHAR[]",
+            "identifiers": "VARCHAR[]",
             "entity_id": "VARCHAR",
         }
         row = con.execute(
@@ -1737,6 +1775,8 @@ def test_search_entities_duckdb_standalone_row_validation(tmp_path: Path) -> Non
                   OR EXISTS (SELECT 1 FROM unnest(org_kind) AS v(val) WHERE val IS NULL OR length(val) NOT BETWEEN 1 AND 1000)
                   OR array_length(state) > 4096
                   OR EXISTS (SELECT 1 FROM unnest(state) AS v(val) WHERE val IS NULL OR length(val) NOT BETWEEN 1 AND 1000)
+                  OR array_length(identifiers) != 1
+                  OR EXISTS (SELECT 1 FROM unnest(identifiers) AS v(val) WHERE val IS NULL OR length(val) NOT BETWEEN 1 AND 1000)
                 THEN 1 ELSE 0 END) AS invalid
               FROM read_parquet('{pq_path.as_posix()}')
               GROUP BY source_id
@@ -1806,9 +1846,12 @@ def test_search_entities_spicyengine_contract_validation(tmp_path: Path) -> None
             assert fields.key == "member_key"
             assert fields.title == "title"
             assert fields.text == ["canonical_name", "label"]
-            assert fields.identifiers == "entity_id"
+            assert fields.identifiers == "identifiers"
+            assert fields.identifier_alias is None  # native VARCHAR[] avoids scalar CASE WHEN alias!
             assert sorted(fields.filters) == ["entity_kind", "org_kind", "state"]
             assert fields.columns["canonical_name"] == "VARCHAR"
+            assert fields.columns["entity_id"] == "VARCHAR"
+            assert fields.columns["identifiers"] == "VARCHAR[]"
 
             # Direct prepared_fields.from_schema() parity check
             desc_rows = asyncio.run(_run(f"DESCRIBE SELECT * FROM {se_dataset.reader(local_source)}"))
@@ -1816,7 +1859,7 @@ def test_search_entities_spicyengine_contract_validation(tmp_path: Path) -> None
             pf_desc = prepared_fields.from_schema(schema_cols, validated_manifest["fields"])
             assert pf_desc["title"] == "title"
             assert pf_desc["text"] == ["canonical_name", "label"]
-            assert pf_desc["identifiers"] == "entity_id"
+            assert pf_desc["identifiers"] == "identifiers"
 
             # Verify generated view_sql executes cleanly in DuckDB
             view_query = se_dataset.view_sql(local_source, fields)
@@ -1830,4 +1873,117 @@ def test_search_entities_spicyengine_contract_validation(tmp_path: Path) -> None
     finally:
         if added_to_path and src_str in sys.path:
             sys.path.remove(src_str)
+
+
+def test_search_entities_labels_with_at_colon_and_multibyte_utf8_boundary(tmp_path: Path) -> None:
+    """Labels containing '@' or ':' and multi-byte UTF-8 right at the 1000-codepoint boundary behave cleanly."""
+    orgs = pa.table(
+        {
+            "org_id": ["org:0000000000000001"],
+            "canonical_name": ["Alpha Corp"],
+            "org_kind": ["corporation"],
+            "state": ["DC"],
+            "audience": ["publishable"],
+        }
+    )
+    people = pa.table(
+        {
+            "person_id": pa.array([], type=pa.string()),
+            "canonical_name": pa.array([], type=pa.string()),
+            "primary_role": pa.array([], type=pa.string()),
+            "audience": pa.array([], type=pa.string()),
+        }
+    )
+    # Prefix 'org:0000000000000001@alias@@0' has 20 + 1 + 5 + 1 + 1 + 1 = 29 chars -> 971 chars remain for 1000-char limit!
+    prefix_overhead = len("org:0000000000000001@alias@@0")
+    exact_1000_utf8_label = "é" * (1000 - prefix_overhead)  # 2 UTF-8 bytes/char, exact 1000 codepoints total
+    over_1001_utf8_label = "é" * (1001 - prefix_overhead)  # 1001 codepoints -> MUST be dropped
+    labels = pa.table(
+        {
+            "entity_id": ["org:0000000000000001"] * 4,
+            "label_kind": ["dba", "alias", "alias", "alias"],
+            "label": ["CAFE @ MAIN", "A:B", exact_1000_utf8_label, over_1001_utf8_label],
+            "tenure": pa.array([0, 0, 0, 0], type=pa.int64()),
+        }
+    )
+    tbl, stats = pp.build_search_entities_table(orgs, labels, people)
+    assert stats["droppedOverlongKeys"] == 1
+    assert stats["dedupedRows"] == 0
+    assert stats["rowsBySource"]["entity_labels"] == 3
+    lbl_keys = [r["member_key"] for r in tbl.to_pylist() if r["source_id"] == "entity_labels"]
+    assert "org:0000000000000001@dba@CAFE @ MAIN@0" in lbl_keys
+    assert "org:0000000000000001@alias@A:B@0" in lbl_keys
+    exact_key = f"org:0000000000000001@alias@{exact_1000_utf8_label}@0"
+    assert exact_key in lbl_keys
+    assert len(exact_key) == 1000
+    assert len(exact_key.encode("utf-8")) > 1000
+
+    # Confirm DuckDB length(member_key) <= 1000 agrees with PyArrow utf8_length on multi-byte UTF-8
+    written = pp._write_search_entities_parquet(tbl, tmp_path / "utf8_pack")
+    con = duckdb.connect()
+    try:
+        max_len = con.execute(
+            f"SELECT max(length(member_key)) FROM read_parquet('{written['path'].as_posix()}')"
+        ).fetchone()
+        assert max_len == (1000,)
+    finally:
+        con.close()
+
+
+def test_search_entities_r2_refuses_local_dataset_json_and_publish_catalog_defaults_r2_uri(tmp_path: Path) -> None:
+    """P1: publish_export_to_r2 refuses local-path dataset.json; publish_catalog emits r2://<bucket>/... by default."""
+    cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled")
+
+    # 1. Local HTTP export produces a local-path input.parquet in dataset.json -> refused by publish_export_to_r2!
+    local_out = tmp_path / "local_http_export"
+    manifest_local = pp.export_public_release(cat_dir, local_out, base_url="http://127.0.0.1:9999/spicyentities")
+    dm_local = json.loads((local_out / manifest_local["searchEntities"]["datasetManifest"]["path"]).read_text(encoding="utf-8"))
+    assert Path(dm_local["input"]["parquet"]).is_absolute()
+    with pytest.raises(ValueError, match="non-remote input\\.parquet"):
+        pp.publish_export_to_r2(local_out, client=None, bucket="spicy-regs", prefix="spicyentities", dry_run=True)
+
+    # 2. publish_catalog() with a bucket defaults dataset.json input.parquet to r2://<bucket>/<prefix>/releases/...
+    stage_dir = tmp_path / "staged_r2"
+    dry = pp.publish_catalog(
+        cat_dir,
+        staging_dir=stage_dir,
+        client=None,
+        bucket="spicy-regs",
+        prefix="spicyentities",
+        dry_run=True,
+    )
+    assert dry["dryRun"] is True
+    staged_manifest = json.loads((stage_dir / "publication.v1.json").read_text(encoding="utf-8"))
+    staged_dm = json.loads(
+        (stage_dir / staged_manifest["searchEntities"]["datasetManifest"]["path"]).read_text(encoding="utf-8")
+    )
+    expected_r2_uri = f"r2://spicy-regs/spicyentities/{staged_manifest['searchEntities']['path']}"
+    assert staged_dm["input"]["parquet"] == expected_r2_uri
+
+    # 3. _validate_search_dataset_manifest_doc rejects unknown top-level keys, non-string input, wrong identifiers/text
+    bad_extra = {**staged_dm, "unexpected_extra_key": True}
+    with pytest.raises(ValueError, match="unsupported top-level key"):
+        pp._validate_search_dataset_manifest_doc(bad_extra)
+    bad_non_str = {**staged_dm, "input": {"parquet": 12345}}
+    with pytest.raises(ValueError, match="input\\.parquet must be a string"):
+        pp._validate_search_dataset_manifest_doc(bad_non_str)
+    bad_ident = {**staged_dm, "fields": {**staged_dm["fields"], "identifiers": "entity_id"}}
+    with pytest.raises(ValueError, match="fields\\.identifiers must be 'identifiers'"):
+        pp._validate_search_dataset_manifest_doc(bad_ident)
+    bad_text = {**staged_dm, "fields": {**staged_dm["fields"], "text": ["canonical_name"]}}
+    with pytest.raises(ValueError, match="fields\\.text must be"):
+        pp._validate_search_dataset_manifest_doc(bad_text)
+
+    # 4. Misplaced datasetManifest.path inside release_dir (outside search_entities/dataset.json) fails verify_export_dir
+    misplaced_dir = tmp_path / "misplaced_dm"
+    misplaced_manifest = pp.export_public_release(cat_dir, misplaced_dir)
+    rel_dir = misplaced_dir / misplaced_manifest["prefix"]
+    alt_dm = rel_dir / "alt-dataset.json"
+    orig_dm_bytes = (rel_dir / pp.SEARCH_ENTITIES_DIR / pp.SEARCH_ENTITIES_DATASET_FILENAME).read_bytes()
+    alt_dm.write_bytes(orig_dm_bytes)
+    misplaced_manifest["searchEntities"]["datasetManifest"]["path"] = f"{misplaced_manifest['prefix']}/alt-dataset.json"
+    (misplaced_dir / "publication.v1.json").write_text(json.dumps(misplaced_manifest, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="must point to search_entities/dataset\\.json"):
+        pp.verify_export_dir(misplaced_dir)
+
 

@@ -7,12 +7,16 @@ from datetime import UTC, date, datetime
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import threading
 from typing import Any
 
 import boto3
 import ddk.publication as dp
+import duckdb
 from moto import mock_aws
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -38,6 +42,7 @@ def _build_realistic_12_table_export(
     *,
     public_base_url: str = "https://data.spicygov.ai",
     release_id: str = "urn:spicyentities:release:seed-v30:abcdef123456",
+    r2_bucket: str | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     """Create a realistic compiled catalog with exact ODCS types and export its 12 publishable tables."""
     cat_dir = root / "compiled-catalog"
@@ -271,6 +276,7 @@ def _build_realistic_12_table_export(
         data_dir=data_dir,
         base_url=f"{public_base_url.rstrip('/')}/spicyentities",
         published_at="2026-12-07T07:22:14Z",
+        r2_bucket=r2_bucket,
     )
     return export_dir, manifest
 
@@ -622,13 +628,59 @@ def test_sidecar_validates_search_entities_entry_and_accepts_legacy_manifest(tmp
 
     bad_enc = deepcopy(manifest)
     bad_enc["searchEntities"]["keyEncoding"]["entity_labels"] = "colon"
-    with pytest.raises(ds.SidecarError, match="keyEncoding.entity_labels must be 'at'"):
+    with pytest.raises(ds.SidecarError, match="searchEntities\\.keyEncoding must be"):
         ds.validate_publication_manifest(bad_enc)
+
+    bad_enc_type = deepcopy(manifest)
+    bad_enc_type["searchEntities"]["keyEncoding"] = "at"
+    with pytest.raises(ds.SidecarError, match="searchEntities\\.keyEncoding must be"):
+        ds.validate_publication_manifest(bad_enc_type)
+
+    bad_enc_org = deepcopy(manifest)
+    bad_enc_org["searchEntities"]["keyEncoding"]["organizations"] = "colon"
+    with pytest.raises(ds.SidecarError, match="searchEntities\\.keyEncoding must be"):
+        ds.validate_publication_manifest(bad_enc_org)
+
+    bad_empty_src = deepcopy(manifest)
+    bad_empty_src["searchEntities"]["sources"] = []
+    with pytest.raises(ds.SidecarError, match="non-empty list"):
+        ds.validate_publication_manifest(bad_empty_src)
 
     bad_url = deepcopy(manifest)
     bad_url["searchEntities"]["url"] = "https://data.spicygov.ai/generations/search_entities/part-000000000000.parquet"
     with pytest.raises(ds.SidecarError, match="must start with"):
         ds.validate_publication_manifest(bad_url)
+
+    se_sha12 = manifest["searchEntities"]["sha256"][:12]
+    bad_traversal = deepcopy(manifest)
+    bad_traversal["searchEntities"]["url"] = (
+        f"https://data.spicygov.ai/spicyentities/releases/../generations/search_entities/part-{se_sha12}.parquet"
+    )
+    with pytest.raises(ds.SidecarError, match="Unsafe searchEntities\\.remote_key"):
+        ds.validate_publication_manifest(bad_traversal)
+
+    bad_dm_path = deepcopy(manifest)
+    bad_dm_path["searchEntities"]["datasetManifest"]["path"] = "releases/../evil/search_entities/dataset.json"
+    with pytest.raises(ds.SidecarError, match="Invalid searchEntities\\.datasetManifest\\.path"):
+        ds.validate_publication_manifest(bad_dm_path)
+
+    bad_dm_url = deepcopy(manifest)
+    bad_dm_url["searchEntities"]["datasetManifest"]["url"] = (
+        "https://data.spicygov.ai/spicyentities/releases/../evil/search_entities/dataset.json"
+    )
+    with pytest.raises(ds.SidecarError, match="Unsafe searchEntities\\.datasetManifest\\.remote_key"):
+        ds.validate_publication_manifest(bad_dm_url)
+
+    # audit_sidecar_bundle fails closed if organizations/people keyEncoding != 'raw'
+    pub = ds.validate_publication_manifest(manifest, public_dir=export_dir)
+    out_dir = tmp_path / "sidecar-bad-enc"
+    sidecar = ds.build_sidecar_bundle(pub, output_dir=out_dir / "catalog", bundle_dir=out_dir, bucket="spicy-regs")
+    cat_path = sidecar.bundle.catalog_dir / "catalog.ddk.json"
+    tampered_cat = json.loads(cat_path.read_text(encoding="utf-8"))
+    tampered_cat["extensions"][ds.SEARCH_SOURCE_MAP_EXT]["organizations"]["keyEncoding"] = "colon"
+    cat_path.write_text(json.dumps(tampered_cat), encoding="utf-8")
+    with pytest.raises(ds.SidecarError, match="organizations must declare keyEncoding='raw'"):
+        ds.audit_sidecar_bundle(sidecar)
 
 
 # ---------------------------------------------------------------------------
@@ -706,7 +758,11 @@ def test_moto_publish_upload_order_sibling_isolation_and_idempotent_republish(tm
 
     server, base_url = _start_s3_http_server(s3, bucket)
     try:
-        export_dir, manifest = _build_realistic_12_table_export(tmp_path, public_base_url=base_url)
+        export_dir, manifest = _build_realistic_12_table_export(
+            tmp_path,
+            public_base_url=base_url,
+            r2_bucket=bucket,
+        )
 
         # Upload pre-existing live public Parquet files + sibling sentinels into moto S3
         pp.publish_export_to_r2(export_dir, client=s3, bucket=bucket, prefix="spicyentities")
@@ -829,3 +885,182 @@ def test_cli_build_and_verify_local(tmp_path: Path, capsys: pytest.CaptureFixtur
     verified = json.loads(capsys.readouterr().out)
     assert verified["verified"] is True
     assert verified["tables"] == 12
+
+
+def _locate_sibling_repo_src(env_var: str, rel_candidates: tuple[tuple[str, ...], ...], sentinel: tuple[str, ...]) -> Path | None:
+    """Resolve a sibling repository src/ directory without hardcoding developer paths."""
+    override = os.environ.get(env_var)
+    if override:
+        cand = Path(override).resolve()
+        if cand.joinpath(*sentinel).is_file():
+            return cand
+    repo_root = Path(__file__).resolve().parents[1]
+    roots = [repo_root.parent]
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            common_git = Path(proc.stdout.strip())
+            if not common_git.is_absolute():
+                common_git = (repo_root / common_git).resolve()
+            else:
+                common_git = common_git.resolve()
+            roots.append(common_git.parent.parent)
+    except OSError:
+        pass
+    for base in roots:
+        for parts in rel_candidates:
+            cand = base.joinpath(*parts)
+            if cand.joinpath(*sentinel).is_file():
+                return cand.resolve()
+    return None
+
+
+def test_search_entities_ddk_serenedb_policy_pk_disclosed_all_three_sources(tmp_path: Path) -> None:
+    """P0 regression guard: DDK serenedb_policy discloses PK on organizations, entity_labels, AND people."""
+    from ddk import serenedb_policy as installed_policy
+
+    export_dir, manifest = _build_realistic_12_table_export(tmp_path / "pub")
+    pub = ds.validate_publication_manifest(manifest, public_dir=export_dir)
+    sidecar_dir = tmp_path / "sidecar"
+    ds.build_sidecar_bundle(pub, output_dir=sidecar_dir / "catalog", bundle_dir=sidecar_dir, bucket="spicy-regs")
+    cat_doc = json.loads((sidecar_dir / "catalog" / "catalog.ddk.json").read_text(encoding="utf-8"))
+
+    # Derive SereneDB /v1/catalogs metadata from our emitted search_entities/dataset.json + Parquet schema
+    se = manifest["searchEntities"]
+    pq_path = (export_dir / se["path"]).resolve()
+    dm_doc = json.loads((export_dir / se["datasetManifest"]["path"]).read_text(encoding="utf-8"))
+    con = duckdb.connect()
+    try:
+        schema_cols = {
+            r[0]: r[1]
+            for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{pq_path.as_posix()}')").fetchall()
+        }
+    finally:
+        con.close()
+
+    se_src = _locate_sibling_repo_src(
+        "SPICYENGINE_SRC",
+        (("spicy-stack", "spicyengine", "src"), ("spicyengine", "src")),
+        ("spicyengine", "prepared_fields.py"),
+    )
+    if se_src is not None:
+        src_str = str(se_src)
+        added = False
+        if src_str not in sys.path:
+            sys.path.insert(0, src_str)
+            added = True
+        try:
+            from spicyengine import prepared_fields as se_pf  # type: ignore[import-not-found]
+
+            pf_desc = se_pf.from_schema(schema_cols, dm_doc["fields"])
+        finally:
+            if added and src_str in sys.path:
+                sys.path.remove(src_str)
+    else:
+        pf_desc = {
+            "key": "member_key",
+            "title": dm_doc["fields"]["title"],
+            "url": None,
+            "text": list(dm_doc["fields"]["text"]),
+            "identifiers": dm_doc["fields"]["identifiers"],
+            "date_default": None,
+            "filters": [{"name": c, "column": c} for c in ("entity_kind", "org_kind", "state")],
+            "dates": [],
+        }
+
+    # Exact /v1/catalogs payload emitted by spicyengine (omits identifiersKind!)
+    catalog_meta = {
+        "configVersion": "a" * 64,
+        "filterFields": pf_desc["filters"],
+        "dateFields": pf_desc["dates"],
+        "facetLabels": {},
+        "preparedFields": {
+            "key": pf_desc["key"],
+            "title": pf_desc["title"],
+            "url": pf_desc["url"],
+            "text": pf_desc["text"],
+            "identifiers": pf_desc["identifiers"],
+            "date_default": pf_desc["date_default"],
+        },
+    }
+
+    # 1. Verify against installed ddk.serenedb_policy (runs in CI and local)
+    maps = installed_policy._build_catalog_maps(cat_doc, "public")
+    assert set(maps["source_to_alias"]) == {"organizations", "entity_labels", "people"}
+    rows = pq.read_table(pq_path).to_pylist()
+    for sid in ("organizations", "entity_labels", "people"):
+        alias = maps["source_to_alias"][sid]
+        allowed = installed_policy._get_allowed(maps, alias, catalog_meta)
+        target = maps["source_targets"][sid]
+        evidence = maps["key_evidence"][alias]
+        pk_disclosed, key_fields, withheld = installed_policy.resolve_key_disclosure(
+            evidence, target, allowed, catalog_meta["preparedFields"]["key"]
+        )
+        assert pk_disclosed is True, f"{sid}: pk_disclosed=False (withheld={withheld}, allowed={allowed})"
+        assert key_fields
+        sample_mk = next(r["member_key"] for r in rows if r["source_id"] == sid)
+        decoded = installed_policy.decode_member_key(sample_mk, key_fields, target.get("keyEncoding"))
+        assert set(decoded) == {name for name, _ in key_fields}
+
+    # Counterfactual proof: setting preparedFields.identifiers='entity_id' breaks entity_labels pk_disclosed!
+    broken_meta = {
+        **catalog_meta,
+        "preparedFields": {**catalog_meta["preparedFields"], "identifiers": "entity_id"},
+    }
+    broken_allowed = installed_policy._get_allowed(maps, "entity-labels", broken_meta)
+    assert broken_allowed is not None and "entity_id" not in broken_allowed
+    broken_pk, _, _ = installed_policy.resolve_key_disclosure(
+        maps["key_evidence"]["entity-labels"],
+        maps["source_targets"]["entity_labels"],
+        broken_allowed,
+        "member_key",
+    )
+    assert broken_pk is False
+
+    # 2. Also verify directly against sibling data-design-kit/src/ddk/serenedb_policy.py when present
+    ddk_src = _locate_sibling_repo_src(
+        "DDK_SRC",
+        (("data-design-kit", "src"),),
+        ("ddk", "serenedb_policy.py"),
+    )
+    if ddk_src is not None:
+        probe_payload = json.dumps({"catalog": cat_doc, "meta": catalog_meta, "broken_meta": broken_meta})
+        probe_code = """
+import json, sys
+from ddk import serenedb_policy as sp
+payload = json.loads(sys.stdin.read())
+cat = payload["catalog"]
+meta = payload["meta"]
+broken = payload["broken_meta"]
+maps = sp._build_catalog_maps(cat, "public")
+for sid in ("organizations", "entity_labels", "people"):
+    alias = maps["source_to_alias"][sid]
+    allowed = sp._get_allowed(maps, alias, meta)
+    pk_ok, _, withheld = sp.resolve_key_disclosure(
+        maps["key_evidence"][alias], maps["source_targets"][sid], allowed, "member_key"
+    )
+    assert pk_ok is True, f"sibling DDK pk_disclosed=False for {sid}: withheld={withheld}"
+b_allowed = sp._get_allowed(maps, "entity-labels", broken)
+b_ok, _, _ = sp.resolve_key_disclosure(
+    maps["key_evidence"]["entity-labels"], maps["source_targets"]["entity_labels"], b_allowed, "member_key"
+)
+assert b_ok is False
+print("SIBLING_DDK_POLICY_OK")
+"""
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(ddk_src)
+        proc = subprocess.run(
+            [sys.executable, "-c", probe_code],
+            input=probe_payload,
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert proc.returncode == 0, f"sibling DDK policy check failed: {proc.stderr}\n{proc.stdout}"
+        assert "SIBLING_DDK_POLICY_OK" in proc.stdout

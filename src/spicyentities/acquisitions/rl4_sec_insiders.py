@@ -145,7 +145,7 @@ def build_rl4_bundle(extracted_dir: Path, output_dir: Path) -> dict[str, int]:
         con.execute(
             """
             CREATE OR REPLACE TEMP TABLE issuers AS
-            SELECT object_identifier AS issuer_cik,
+            SELECT object_identifier AS source_identifier,
                    arg_max(issuer_name, last_filed) AS issuer_name,
                    count(*) AS standing_edge_count
             FROM standing

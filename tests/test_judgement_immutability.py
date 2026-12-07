@@ -308,3 +308,43 @@ def test_owner_negative_pair_still_blocks_and_queues_later_assertions_without_sh
     assert (queued["category"], queued["proposed"], queued["locator"]) == (
         "contradicts-negative", "positive", "later-locator",
     )
+
+
+@pytest.mark.parametrize("reverse_order", [False, True])
+def test_intake_owned_strictly_before_owner_at_tiebreaks_deterministically_and_strips_self_corroboration(
+    reverse_order: bool,
+) -> None:
+    """W4: assertions at exact OWNER_AT route to review (never colliding with the owner's judgement_id),
+    pre-ruling assertions tie-break deterministically by (grade, method, created_at), and displacing a held
+    row strips the winner's own method from corroborated_by."""
+    lander = _Lander(frozenset())
+    lander.owner_negatives()
+    ror = ("ror", "https://ror.org/036554539")
+    qid = ("wikidata_org", "Q7895038")
+    t_early = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    t_late = datetime(2026, 12, 4, 20, 0, tzinfo=UTC)
+
+    # First method M1 at E3, then weaker M2 at E4 (added to M1.corroborated_by), then stronger M2 at E2
+    # (displaces M1; must NOT retain M2 in its own corroborated_by), plus same-(E2, M2) earlier timestamp.
+    assertions = [
+        Assertion("organization", qid, ror, "E3", "method@m1", t_early, "m1 rationale", "loc-m1", "p5-judgements"),
+        Assertion("organization", qid, ror, "E4", "method@m2", t_late, "m2 weak", "loc-m2-weak", "p5-judgements"),
+        Assertion("organization", qid, ror, "E2", "method@m2", t_late, "m2 late", "loc-m2-late", "p5-judgements"),
+        Assertion("organization", qid, ror, "E2", "method@m2", t_early, "m2 early", "loc-m2-early", "p5-judgements"),
+        # Exact OWNER_AT timestamp must go to review, not displace/collide with OWNER_AT ruling.
+        Assertion("organization", qid, ror, "E1", "method@at-owner", OWNER_AT, "exact owner_at", "loc-exact", "p5-judgements"),
+    ]
+    for a in (reversed(assertions) if reverse_order else assertions):
+        lander.assert_pair(a)
+    lander.settle_judgements(lambda anchor: PUBLIC)
+
+    sup, = (j for j in lander.landing.judgements if j["judgement"] == "positive")
+    assert (sup["grade"], sup["method"], sup["created_at"]) == ("E2", "method@m2", t_early)
+    assert "method@m1" in sup["rationale"]
+    assert "Also asserted by method@m2" not in sup["rationale"]
+    assert "method@m2" not in sup["rationale"]
+
+    queued, = lander.landing.queue
+    assert (queued["category"], queued["method_version"], queued["locator"]) == (
+        "contradicts-negative", "method@at-owner", "loc-exact",
+    )

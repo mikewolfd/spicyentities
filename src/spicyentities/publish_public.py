@@ -41,7 +41,7 @@ import pyarrow.parquet as pq
 from spicyentities.guards import (
     CONTRIBUTION_TABLE_PATTERNS,
     DISCLOSURE_TABLE_PATTERNS,
-    RELATIONSHIP_TYPES,
+    RELATIONSHIP_AUDIENCE_RULES,
 )
 
 SCHEMA_VERSION = "spicyentities.publication.v1"
@@ -178,7 +178,7 @@ FORBIDDEN_ASSERTER_PATTERNS = (
     "*disclosure*",
     "oge*",
 )
-ALLOWED_RELATIONSHIP_TYPES = frozenset(RELATIONSHIP_TYPES)
+ALLOWED_RELATIONSHIP_TYPES = frozenset(RELATIONSHIP_AUDIENCE_RULES)
 
 
 def _sha256_file(path: Path) -> str:
@@ -370,17 +370,21 @@ def verify_compiled_catalog(
     if not release_id:
         raise ValueError(f"Could not determine releaseId from {lock_path}, release-summary.json, or catalog.ddk.json")
 
-    # 4. Resolve and digest-verify every public source Parquet table
+    # 4. Resolve and digest-verify every public source Parquet table (fail closed if unpinned)
     table_paths: dict[str, Path] = {}
     for spec in PUBLIC_TABLES:
         src_path = _locate_source_parquet(data, spec)
         expected_sha = dataset_digests.get(spec.dataset_key) or lock_file_digests.get(str(src_path.resolve()))
-        if expected_sha is not None:
-            actual_sha = _sha256_file(src_path)
-            if actual_sha != expected_sha:
-                raise ValueError(
-                    f"Source table {spec.name} ({src_path}) SHA-256 {actual_sha} != pinned {expected_sha}"
-                )
+        if expected_sha is None:
+            raise ValueError(
+                f"Source table {spec.name} ({spec.dataset_key}, {src_path}) has no pinned SHA-256 digest in "
+                "catalog.ddk.json or catalog.lock.json"
+            )
+        actual_sha = _sha256_file(src_path)
+        if actual_sha != expected_sha:
+            raise ValueError(
+                f"Source table {spec.name} ({src_path}) SHA-256 {actual_sha} != pinned {expected_sha}"
+            )
         table_paths[spec.name] = src_path
 
     return VerifiedCatalog(
@@ -504,7 +508,7 @@ def _relationship_statutory_violations(table: pa.Table, label: str) -> list[str]
     if "asserted_by" in cols and ("subject_system" in cols or "object_system" in cols):
         for row in table.select([c for c in ("asserted_by", "subject_system", "object_system") if c in cols]).to_pylist():
             ab = str(row.get("asserted_by") or "")
-            if "fec:" in ab and (row.get("subject_system") == "person_mention" or row.get("object_system") == "person_mention"):
+            if "fec:" in ab.lower() and (row.get("subject_system") == "person_mention" or row.get("object_system") == "person_mention"):
                 violations.append(f"{label}: FEC edge with person_mention endpoint (52 U.S.C. 30111(a)(4))")
                 break
 
@@ -759,6 +763,13 @@ def audit_export_dir(
                     f"entity_judgements.parquet contains {non_pos.num_rows} non-positive judgement(s) ({bad_j}); "
                     "negative/unsure/quarantined judgements must never be exported"
                 )
+        if "retracted_at" in ej.column_names and ej.num_rows > 0:
+            retracted = ej.filter(pc.is_valid(ej["retracted_at"]))
+            if retracted.num_rows > 0:
+                violations.append(
+                    f"entity_judgements.parquet contains {retracted.num_rows} retracted judgement(s) "
+                    "(non-null retracted_at); retracted judgements must never be exported"
+                )
         check_id_col("entity_judgements", ej, "left_entity_id", pub_entities, allow_null=True)
         check_id_col("entity_judgements", ej, "right_entity_id", pub_entities, allow_null=True)
         if (
@@ -978,7 +989,9 @@ def export_public_release(
     ej_raw = pq.read_table(verified.table_paths["entity_judgements"])
     ej_pub = _filter_publishable_audience(ej_raw)
     if "judgement" in ej_pub.column_names and ej_pub.num_rows > 0:
-        ej_pub = ej_pub.filter(pc.equal(ej_pub["judgement"], "positive"))
+        ej_pub = ej_pub.filter(pc.and_kleene(pc.is_valid(ej_pub["judgement"]), pc.equal(ej_pub["judgement"], "positive")))
+    if "retracted_at" in ej_pub.column_names and ej_pub.num_rows > 0:
+        ej_pub = ej_pub.filter(pc.is_null(ej_pub["retracted_at"]))
     ej_pub = _filter_in_set(ej_pub, "left_entity_id", pub_entity_arr, allow_null=True)
     ej_pub = _filter_in_set(ej_pub, "right_entity_id", pub_entity_arr, allow_null=True)
     if (
@@ -1085,6 +1098,20 @@ def export_public_release(
     return manifest
 
 
+def _validate_manifest_rel_path(name: str, raw_path: Any) -> str:
+    """Validate that a manifest table path is a clean relative POSIX path without '.' or '..' segments."""
+    if not isinstance(raw_path, str) or not raw_path or raw_path.startswith("/") or "\\" in raw_path:
+        raise ValueError(
+            f"Manifest table {name!r} has unsafe path {raw_path!r}: relative POSIX path required"
+        )
+    segments = raw_path.split("/")
+    if any(seg in ("", ".", "..") for seg in segments):
+        raise ValueError(
+            f"Manifest table {name!r} has unsafe path {raw_path!r}: empty, '.', or '..' path segments refused"
+        )
+    return raw_path
+
+
 def verify_export_dir(export_dir: Path) -> dict[str, Any]:
     """Verify `publication.v1.json`, every file's SHA-256/size/rows, and re-run `audit_export_dir`."""
     root = Path(export_dir).resolve(strict=True)
@@ -1113,9 +1140,15 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
             )
 
     tables = manifest.get("tables") or {}
+    missing_required = [spec.name for spec in PUBLIC_TABLES if spec.required and spec.name not in tables]
+    if missing_required:
+        raise ValueError(
+            "publication.v1.json is missing required public table(s): " + ", ".join(missing_required)
+        )
     manifest_paths: set[Path] = set()
     for name, entry in tables.items():
-        path = (root / entry["path"]).resolve()
+        clean_rel_path = _validate_manifest_rel_path(name, entry.get("path"))
+        path = (root / clean_rel_path).resolve()
         try:
             path.relative_to(release_dir)
         except ValueError as exc:
@@ -1204,8 +1237,9 @@ def publish_export_to_r2(
     planned_tables: list[tuple[str, str, Path, dict[str, Any]]] = []
     for name in sorted(manifest["tables"]):
         entry = manifest["tables"][name]
-        key = f"{clean_prefix}/{entry['path'].lstrip('/')}"
-        planned_tables.append((name, key, root / entry["path"], entry))
+        clean_rel_path = _validate_manifest_rel_path(name, entry.get("path"))
+        key = f"{clean_prefix}/{clean_rel_path}"
+        planned_tables.append((name, key, root / clean_rel_path, entry))
     manifest_key = f"{clean_prefix}/publication.v1.json"
 
     if dry_run:

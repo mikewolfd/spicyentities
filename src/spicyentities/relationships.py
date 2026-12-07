@@ -1210,7 +1210,7 @@ direct_pub AS (
   FROM cur_idx AS c
   LEFT JOIN aud ON aud.entity_id = c.entity_id
   GROUP BY c.source_system, c.source_identifier
-  HAVING MIN(COALESCE(aud.audience, '')) = 'publishable'
+  HAVING MIN(COALESCE(aud.audience, '')) = 'publishable' AND MAX(COALESCE(aud.audience, '')) = 'publishable'
 ),
 mention_j AS (
   SELECT j.right_source_system AS source_system, j.right_source_identifier AS source_identifier,
@@ -1230,7 +1230,9 @@ mention_pub AS (
   JOIN cur_idx AS c ON c.source_system = m.other_system AND c.source_identifier = m.other_identifier
   LEFT JOIN aud ON aud.entity_id = c.entity_id
   GROUP BY m.source_system, m.source_identifier
-  HAVING COUNT(DISTINCT c.entity_id) = 1 AND MIN(COALESCE(aud.audience, '')) = 'publishable'
+  HAVING COUNT(DISTINCT c.entity_id) = 1
+    AND MIN(COALESCE(aud.audience, '')) = 'publishable'
+    AND MAX(COALESCE(aud.audience, '')) = 'publishable'
 ),
 pub_endpoint AS (
   SELECT source_system, source_identifier, MIN(entity_id) AS entity_id

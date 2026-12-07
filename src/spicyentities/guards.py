@@ -722,16 +722,16 @@ WHERE p.disposition = 'closed' AND c.queue_id IS NULL AND p.queue_id NOT IN ({_i
 """,
     ))
 
-    # Publication: a judgement is never more public than the entities it names.
+    # Publication: a judgement is never more public than the entities it names, and non-positive judgements stay internal.
     rules.append(_rule(
         "guard:judgement-audience-within-participants",
-        "A current (unretracted) publishable judgement names only publishable entities; private participants keep it internal.",
+        "A current (unretracted) publishable judgement is positive and names only publishable entities; non-positive judgements and private participants keep it internal.",
         "WITH " + _SPINE.strip() + """,
 side AS (
-  SELECT judgement_id, entity_kind, left_source_system AS source_system, left_source_identifier AS source_identifier
+  SELECT judgement_id, entity_kind, judgement, left_source_system AS source_system, left_source_identifier AS source_identifier
   FROM entity_judgements WHERE audience = 'publishable' AND retracted_at IS NULL
   UNION ALL
-  SELECT judgement_id, entity_kind, right_source_system, right_source_identifier
+  SELECT judgement_id, entity_kind, judgement, right_source_system, right_source_identifier
   FROM entity_judgements WHERE audience = 'publishable' AND retracted_at IS NULL
 ),
 aud AS (
@@ -743,7 +743,7 @@ SELECT COUNT(DISTINCT side.judgement_id) AS violations FROM side
 LEFT JOIN entity_identifiers AS i ON i.entity_kind = side.entity_kind AND i.source_system = side.source_system
   AND i.source_identifier = side.source_identifier
 LEFT JOIN aud ON aud.entity_id = COALESCE(i.person_id, i.org_id)
-WHERE aud.audience IS NULL OR aud.audience <> 'publishable'
+WHERE aud.audience IS NULL OR aud.audience <> 'publishable' OR side.judgement IS NULL OR side.judgement <> 'positive'
 """,
     ))
 
@@ -1328,7 +1328,7 @@ direct_pub AS (
   LEFT JOIN aud ON aud.entity_id = COALESCE(r.current_id, COALESCE(i.person_id, i.org_id))
   WHERE {_valid_at("i", _AS_OF)}
   GROUP BY i.source_system, i.source_identifier
-  HAVING MIN(COALESCE(aud.audience, '')) = 'publishable'
+  HAVING MIN(COALESCE(aud.audience, '')) = 'publishable' AND MAX(COALESCE(aud.audience, '')) = 'publishable'
 ),
 mention_j AS (
   SELECT j.right_source_system AS source_system, j.right_source_identifier AS source_identifier,
@@ -1350,7 +1350,7 @@ mention_pub AS (
   LEFT JOIN aud ON aud.entity_id = COALESCE(r.current_id, COALESCE(i.person_id, i.org_id))
   WHERE {_valid_at("i", _AS_OF)}
   GROUP BY m.source_system, m.source_identifier
-  HAVING MIN(COALESCE(aud.audience, '')) = 'publishable'
+  HAVING MIN(COALESCE(aud.audience, '')) = 'publishable' AND MAX(COALESCE(aud.audience, '')) = 'publishable'
 ),
 pub_endpoint AS (
   SELECT source_system, source_identifier FROM direct_pub

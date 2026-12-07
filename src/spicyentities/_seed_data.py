@@ -1921,6 +1921,8 @@ def _seed_rows_by_dataset(
     sam_row: dict[str, Any],
     ledger: Ledger,
     pins: Pins,
+    *,
+    as_of: str = "2026-11-22",
 ) -> dict[str, list[dict[str, Any]]]:
     """Every seed dataset's rows, each bundle read through `pins`, the build's one pin snapshot (I1)."""
     agency_rows = _agency_rows(agencies, sha_by_system["federal_agencies"])
@@ -2056,6 +2058,7 @@ def _seed_rows_by_dataset(
             identifiers=all_ids,
             judgements=judg_table,
             redirects=redir_table,
+            as_of=as_of,
         )
     match_targets = {
         ("irs_eo", "999999902"): ("organization", pid("ein", "999999902")),

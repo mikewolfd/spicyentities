@@ -33,15 +33,15 @@ export SPICYENTITIES_DOCSPEC_BIN=/path/to/docspec
 
 uv run --frozen python -m spicyentities.build \
   --fixture-only \
-  --output /tmp/spicyentities-fixture-cat
+  --output ./.local/spicyentities-fixture-cat
 ```
 
 Generate the DDK Entity Profile viewer configuration for that catalog:
 
 ```sh
 uv run --frozen python -m spicyentities.viewer \
-  --catalog /tmp/spicyentities-fixture-cat \
-  --output /tmp/spicyentities-viewer-owners.json
+  --catalog ./.local/spicyentities-fixture-cat \
+  --output ./.local/spicyentities-viewer-owners.json
 ```
 
 Pass the generated owners JSON and `viewer/theme.json` to the DDK viewer to browse entity profiles, crosswalk lookups, and standing relationships. You can also run the full 77-case SQL guard refusal suite against the compact fixture catalog:

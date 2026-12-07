@@ -30,6 +30,7 @@ from spicyentities.build import SEED_OBSERVED_AT
 from spicyentities.guards import (
     RELATIONSHIP_AUDIENCE_RULES,
     RELATIONSHIP_TYPES,
+    entity_resolution_guards,
     relationship_guards,
     relationship_id,
     relationship_key,
@@ -449,6 +450,75 @@ def test_relationship_audience_and_statutory_guards_in_duckdb() -> None:
     )]
     assert eval_guard("guard:no-contributor-edges", contrib_edge) == 1
     assert eval_guard("guard:no-financial-disclosure-edges", disclosure_edge) == 1
+
+
+@pytest.mark.parametrize(
+    ("judgement", "audience", "retracted", "expected_violations"),
+    [
+        ("positive", "publishable", False, 0),
+        ("negative", "internal_evidence_only", False, 0),
+        ("unsure", "internal_evidence_only", False, 0),
+        ("negative", "publishable", True, 0),
+        ("negative", "publishable", False, 1),
+        ("unsure", "publishable", False, 1),
+    ],
+)
+def test_judgement_audience_guard_refuses_non_positive_publishable_judgements(
+    judgement: str,
+    audience: str,
+    retracted: bool,
+    expected_violations: int,
+) -> None:
+    """W2: guard:judgement-audience-within-participants refuses non-positive current publishable judgements
+    even when both named organizations are publishable."""
+    rule, = (r for r in entity_resolution_guards() if r["name"] == "guard:judgement-audience-within-participants")
+    con = duckdb.connect()
+    con.register(
+        "people",
+        pa.table({
+            "person_id": pa.array([], pa.string()),
+            "status": pa.array([], pa.string()),
+            "canonical_name": pa.array([], pa.string()),
+            "audience": pa.array([], pa.string()),
+        }),
+    )
+    con.register(
+        "organizations",
+        pa.table({
+            "org_id": pa.array(["org:1111111111111111", "org:2222222222222222"], pa.string()),
+            "status": pa.array(["active", "active"], pa.string()),
+            "canonical_name": pa.array(["Alpha Corp", "Beta Corp"], pa.string()),
+            "audience": pa.array(["publishable", "publishable"], pa.string()),
+        }),
+    )
+    con.register(
+        "entity_identifiers",
+        pa.table({
+            "entity_kind": pa.array(["organization", "organization"], pa.string()),
+            "source_system": pa.array(["sam", "sam"], pa.string()),
+            "source_identifier": pa.array(["SAMCHILD0001", "SAMPRNT00002"], pa.string()),
+            "person_id": pa.array([None, None], pa.string()),
+            "org_id": pa.array(["org:1111111111111111", "org:2222222222222222"], pa.string()),
+        }),
+    )
+    con.register(
+        "entity_judgements",
+        pa.table({
+            "judgement_id": pa.array(["jdg-0000000000000001"], pa.string()),
+            "entity_kind": pa.array(["organization"], pa.string()),
+            "left_source_system": pa.array(["sam"], pa.string()),
+            "left_source_identifier": pa.array(["SAMCHILD0001"], pa.string()),
+            "right_source_system": pa.array(["sam"], pa.string()),
+            "right_source_identifier": pa.array(["SAMPRNT00002"], pa.string()),
+            "judgement": pa.array([judgement], pa.string()),
+            "retracted_at": pa.array(
+                [datetime(2026, 12, 6, 0, 0, tzinfo=UTC) if retracted else None],
+                pa.timestamp("us", tz="UTC"),
+            ),
+            "audience": pa.array([audience], pa.string()),
+        }),
+    )
+    assert int(con.execute(rule["query"]).fetchone()[0]) == expected_violations
 
 
 @pytest.fixture(scope="module")

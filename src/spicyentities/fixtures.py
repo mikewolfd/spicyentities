@@ -674,6 +674,8 @@ def fixture_seed_rows(
     agencies: Sequence[Mapping[str, Any]],
     sam_row: dict[str, Any],
     ledger: Ledger,
+    *,
+    as_of: str = "2026-11-22",
 ) -> dict[str, list[dict[str, Any]]]:
     """Assemble all compact-fixture dataset rows (zero Phase 2 `../artifacts/` bundle reads)."""
     fixture_sha = sha_by_system[FIXTURE_SOURCE_SYSTEM]
@@ -907,6 +909,7 @@ def fixture_seed_rows(
             [{"superseded_id": r["superseded_id"], "current_id": r["current_id"]} for r in redirects],
             schema=pa.schema([("superseded_id", pa.string()), ("current_id", pa.string())]),
         ),
+        as_of=as_of,
     ).to_pylist()
 
     return {

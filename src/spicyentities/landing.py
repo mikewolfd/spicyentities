@@ -479,18 +479,19 @@ class _Lander:
     def intake_owned(self, key: tuple[str, Node, Node], a: Assertion) -> None:
         """ss-8pyl: route assertions for an owner-ruled pair semantically by pair identity and OWNER_AT.
 
-        Assertions captured on or before OWNER_AT belong to the pre-ruling bundle record that the owner's verdict
-        superseded (collected deterministically by (grade, method), independent of arrival order, with no hand-pinned
-        capture SHA-256 boilerplate). Any later assertion (created_at > OWNER_AT) goes to review at once, one row per
-        distinct capture (contradicts-negative against an owner negative, owner-adjudicated-pair beside an owner
-        positive), never retracted on OWNER_AT and never displacing the pre-ruling row."""
+        Assertions captured strictly before OWNER_AT belong to the pre-ruling bundle record that the owner's verdict
+        superseded (collected deterministically by (grade, method, created_at), independent of arrival order, with no
+        hand-pinned capture SHA-256 boilerplate). Any assertion at or after OWNER_AT (created_at >= OWNER_AT) goes to
+        review at once, one row per distinct capture (contradicts-negative against an owner negative,
+        owner-adjudicated-pair beside an owner positive), never colliding with OWNER_AT and never displacing the
+        pre-ruling row."""
         kind, left, right = key
-        if a.created_at <= OWNER_AT:
+        if a.created_at < OWNER_AT:
             held = self.superseded.get(key)
             if held is None:
                 self.superseded[key] = a
-            elif (a.grade, a.method) < (held.grade, held.method):
-                corrobs = list(held.corroborated_by)
+            elif (a.grade, a.method, a.created_at) < (held.grade, held.method, held.created_at):
+                corrobs = [m for m in held.corroborated_by if m != a.method]
                 if held.method != a.method and held.method not in corrobs:
                     corrobs.append(held.method)
                 a.corroborated_by = corrobs

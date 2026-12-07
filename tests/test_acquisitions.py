@@ -415,6 +415,9 @@ def test_rl4_sec_insiders_builder(tmp_path: Path) -> None:
     standing = pq.read_table(out / "rl4_standing_role_edges.parquet")
     assert "RPTOWNER_STREET1" not in standing.column_names
     assert all(r["validity_basis"] == "stated" for r in standing.to_pylist())
+    issuers = pq.read_table(out / "rl4_issuer_ciks.parquet")
+    assert "source_identifier" in issuers.column_names
+    assert issuers.to_pylist()[0]["source_identifier"] == "0000320193"
 
 
 def test_rl5_usaspending_statutory_wall_and_bundle_build(tmp_path: Path) -> None:

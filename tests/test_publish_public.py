@@ -17,6 +17,7 @@ import pytest
 from moto import mock_aws
 
 from spicyentities import publish_public as pp
+from spicyentities.guards import RELATIONSHIP_AUDIENCE_RULES
 
 
 def _sha256_file(path: Path) -> str:
@@ -35,6 +36,7 @@ def _build_synthetic_catalog(
     release_id: str = "urn:spicyentities:release:seed-v30:abcdef123456",
     include_publishable_rel: bool = True,
     forbidden_publishable_predicate: str | None = None,
+    include_retracted_pub_judgement: bool = False,
 ) -> tuple[Path, Path]:
     """Create a realistic DDK-layout compiled catalog containing both publishable and internal rows."""
     cat_dir = root / "catalog"
@@ -241,24 +243,94 @@ def _build_synthetic_catalog(
     )
 
     now_ts = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
-    entity_judgements = pa.table(
+    judgement_rows: list[dict[str, Any]] = [
         {
-            "judgement_id": ["j:pub-pos", "j:pub-neg", "j:priv-pos"],
-            "entity_kind": ["person", "organization", "person"],
-            "left_source_system": ["bioguide", "sec_cik", "ct_witness_appearance"],
-            "left_source_identifier": ["P000197", "0000123456", "ct:wit:priv-9"],
-            "right_source_system": ["wikidata", "lda_registrant", "lda_lobbyist"],
-            "right_source_identifier": ["Q170581", "R-200", "10001"],
-            "judgement": ["positive", "negative", "positive"],
-            "evidence_grade": ["official_crosswalk", "adjudicated", "heuristic"],
-            "method_version": ["v1", "v1", "v1"],
-            "actor": ["pipeline", "reviewer", "pipeline"],
-            "created_at": [now_ts, now_ts, now_ts],
-            "retracted_at": pa.array([None, None, None], type=pa.timestamp("us", tz="UTC")),
-            "rationale": ["matched", "distinct", "priv"],
-            "audience": ["publishable", "internal_evidence_only", "internal_evidence_only"],
-        }
+            "judgement_id": "j:pub-pos",
+            "entity_kind": "person",
+            "left_source_system": "bioguide",
+            "left_source_identifier": "P000197",
+            "right_source_system": "wikidata",
+            "right_source_identifier": "Q170581",
+            "judgement": "positive",
+            "evidence_grade": "official_crosswalk",
+            "method_version": "v1",
+            "actor": "pipeline",
+            "created_at": now_ts,
+            "retracted_at": None,
+            "rationale": "matched",
+            "audience": "publishable",
+        },
+        {
+            "judgement_id": "j:pub-neg",
+            "entity_kind": "organization",
+            "left_source_system": "sec_cik",
+            "left_source_identifier": "0000123456",
+            "right_source_system": "lda_registrant",
+            "right_source_identifier": "R-200",
+            "judgement": "negative",
+            "evidence_grade": "adjudicated",
+            "method_version": "v1",
+            "actor": "reviewer",
+            "created_at": now_ts,
+            "retracted_at": None,
+            "rationale": "distinct",
+            "audience": "internal_evidence_only",
+        },
+        {
+            "judgement_id": "j:priv-pos",
+            "entity_kind": "person",
+            "left_source_system": "ct_witness_appearance",
+            "left_source_identifier": "ct:wit:priv-9",
+            "right_source_system": "lda_lobbyist",
+            "right_source_identifier": "10001",
+            "judgement": "positive",
+            "evidence_grade": "heuristic",
+            "method_version": "v1",
+            "actor": "pipeline",
+            "created_at": now_ts,
+            "retracted_at": None,
+            "rationale": "priv",
+            "audience": "internal_evidence_only",
+        },
+    ]
+    if include_retracted_pub_judgement:
+        judgement_rows.append(
+            {
+                "judgement_id": "j:pub-pos-retracted",
+                "entity_kind": "person",
+                "left_source_system": "bioguide",
+                "left_source_identifier": "P000197",
+                "right_source_system": "wikidata",
+                "right_source_identifier": "Q170581",
+                "judgement": "positive",
+                "evidence_grade": "official_crosswalk",
+                "method_version": "v0",
+                "actor": "pipeline",
+                "created_at": datetime(2026, 12, 4, 12, 0, tzinfo=UTC),
+                "retracted_at": now_ts,
+                "rationale": "superseded",
+                "audience": "publishable",
+            }
+        )
+    ej_schema = pa.schema(
+        [
+            ("judgement_id", pa.string()),
+            ("entity_kind", pa.string()),
+            ("left_source_system", pa.string()),
+            ("left_source_identifier", pa.string()),
+            ("right_source_system", pa.string()),
+            ("right_source_identifier", pa.string()),
+            ("judgement", pa.string()),
+            ("evidence_grade", pa.string()),
+            ("method_version", pa.string()),
+            ("actor", pa.string()),
+            ("created_at", pa.timestamp("us", tz="UTC")),
+            ("retracted_at", pa.timestamp("us", tz="UTC")),
+            ("rationale", pa.string()),
+            ("audience", pa.string()),
+        ]
     )
+    entity_judgements = pa.Table.from_pylist(judgement_rows, schema=ej_schema)
 
     rel_rows: list[dict[str, Any]] = []
     if include_publishable_rel:
@@ -664,6 +736,8 @@ def test_audit_rejects_relationship_referencing_internal_entity(tmp_path: Path, 
     [
         ("relationship_type", "contributed_to", "contributed_to"),
         ("relationship_type", "financial_disclosure_asset", "financial_disclosure_asset"),
+        ("relationship_type", "insider_other_role_of", "insider_other_role_of"),
+        ("relationship_type", "former_insider_role_of", "former_insider_role_of"),
         ("asserted_by", "fec:itcont", "fec:itcont"),
         ("asserted_by", "dime:donor_2024", "dime:donor_2024"),
         ("asserted_by", "oge:financial_disclosure", "oge:financial_disclosure"),
@@ -672,6 +746,11 @@ def test_audit_rejects_relationship_referencing_internal_entity(tmp_path: Path, 
 def test_audit_rejects_statutorily_forbidden_relationship(
     tmp_path: Path, bad_field: str, bad_value: str, match: str
 ) -> None:
+    assert pp.ALLOWED_RELATIONSHIP_TYPES == frozenset(RELATIONSHIP_AUDIENCE_RULES)
+    assert len(pp.ALLOWED_RELATIONSHIP_TYPES) == 16
+    assert "insider_other_role_of" not in pp.ALLOWED_RELATIONSHIP_TYPES
+    assert "former_insider_role_of" not in pp.ALLOWED_RELATIONSHIP_TYPES
+
     _, rel_dir = _fresh_release_dir(tmp_path)
     rel_path = rel_dir / "projected_relationships.parquet"
     base = pq.read_table(rel_path)
@@ -686,6 +765,101 @@ def test_audit_rejects_statutorily_forbidden_relationship(
     )
     with pytest.raises(pp.PrivacyAuditError, match=re.escape(match)):
         pp.audit_export_dir(rel_dir)
+
+
+def test_audit_rejects_mixed_case_fec_person_mention_relationship(tmp_path: Path) -> None:
+    _, rel_dir = _fresh_release_dir(tmp_path)
+    rel_path = rel_dir / "projected_relationships.parquet"
+    base = pq.read_table(rel_path)
+    row = base.slice(0, 1).to_pylist()[0]
+    row["relationship_key"] = "rk:fec-case"
+    row["asserted_by"] = "FEC:candidate-master"
+    row["subject_system"] = "person_mention"
+    leaked_tbl = pa.concat_tables([base, pa.Table.from_pylist([row], schema=base.schema)])
+    pp._write_optimized_parquet(
+        leaked_tbl,
+        rel_path,
+        pp.PUBLIC_TABLE_MAP["projected_relationships"].sort_keys,
+    )
+    with pytest.raises(pp.PrivacyAuditError, match=re.escape("52 U.S.C. 30111(a)(4)")):
+        pp.audit_export_dir(rel_dir)
+
+
+def test_export_drops_and_audit_rejects_retracted_publishable_judgement(tmp_path: Path) -> None:
+    cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled", include_retracted_pub_judgement=True)
+    out_dir = tmp_path / "public_export"
+    manifest = pp.export_public_release(cat_dir, out_dir)
+    rel_dir = out_dir / manifest["prefix"]
+    ej_path = rel_dir / "entity_judgements.parquet"
+    exported = pq.read_table(ej_path)
+    assert exported.num_rows == 1
+    assert exported["judgement_id"].to_pylist() == ["j:pub-pos"]
+    assert exported["retracted_at"].to_pylist() == [None]
+
+    # Planting a retracted publishable positive judgement directly into the export fails audit_export_dir().
+    retracted_row = exported.slice(0, 1).to_pylist()[0]
+    retracted_row["judgement_id"] = "j:planted-retracted"
+    retracted_row["retracted_at"] = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+    pp._write_optimized_parquet(
+        pa.concat_tables([exported, pa.Table.from_pylist([retracted_row], schema=exported.schema)]),
+        ej_path,
+        pp.PUBLIC_TABLE_MAP["entity_judgements"].sort_keys,
+    )
+    with pytest.raises(pp.PrivacyAuditError, match="retracted judgement"):
+        pp.audit_export_dir(rel_dir)
+
+
+def test_verify_compiled_catalog_fails_closed_when_table_digest_pin_missing(tmp_path: Path) -> None:
+    cat_dir, data_dir = _build_synthetic_catalog(tmp_path / "compiled")
+    ddk_path = cat_dir / "catalog.ddk.json"
+    ddk_doc = json.loads(ddk_path.read_text(encoding="utf-8"))
+    ddk_doc["versions"] = [v for v in ddk_doc["versions"] if v["dataset"] != "linked/people"]
+    ddk_path.write_text(json.dumps(ddk_doc, indent=2), encoding="utf-8")
+    ddk_sha = _sha256_file(ddk_path)
+
+    lock_path = cat_dir / "catalog.lock.json"
+    lock_doc = json.loads(lock_path.read_text(encoding="utf-8"))
+    lock_doc["extensions"]["urn:ddk:catalog:output-set"][0]["sha256"] = ddk_sha
+    lock_path.write_text(json.dumps(lock_doc, indent=2), encoding="utf-8")
+    lock_sha = _sha256_file(lock_path)
+
+    summary_path = data_dir / "release-summary.json"
+    summary_doc = json.loads(summary_path.read_text(encoding="utf-8"))
+    summary_doc["lockSha256"] = lock_sha
+    summary_path.write_text(json.dumps(summary_doc, indent=2), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="no pinned SHA-256 digest"):
+        pp.verify_compiled_catalog(cat_dir)
+
+
+def test_verify_export_dir_rejects_missing_required_table(tmp_path: Path) -> None:
+    out_dir, rel_dir = _fresh_release_dir(tmp_path)
+    manifest_path = out_dir / "publication.v1.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["tables"].pop("entity_judgements")
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    (rel_dir / "entity_judgements.parquet").unlink()
+
+    with pytest.raises(ValueError, match="missing required public table.*entity_judgements"):
+        pp.verify_export_dir(out_dir)
+
+
+@pytest.mark.parametrize("bad_rel_segment", ["..", "."])
+def test_publish_export_to_r2_rejects_dot_traversal_segments_in_entry_path(
+    tmp_path: Path, bad_rel_segment: str
+) -> None:
+    out_dir, _ = _fresh_release_dir(tmp_path)
+    manifest_path = out_dir / "publication.v1.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    prefix = manifest["prefix"]
+    if bad_rel_segment == "..":
+        manifest["tables"]["people"]["path"] = f"{prefix}/../{prefix}/people.parquet"
+    else:
+        manifest["tables"]["people"]["path"] = f"{prefix}/./people.parquet"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="unsafe path"):
+        pp.publish_export_to_r2(out_dir, client=None, bucket="b", prefix="spicyentities", dry_run=True)
 
 
 def test_audit_rejects_negative_judgement_and_orphan_judgement(tmp_path: Path) -> None:

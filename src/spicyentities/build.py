@@ -76,12 +76,14 @@ def _seed_rows_by_dataset(
     pins: Pins | None = None,
     *,
     fixture_only: bool = False,
+    as_of: str | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Every seed dataset's rows: full Phase 2 bundles by default, or compact synthetic fixtures when `fixture_only=True`."""
+    effective_as_of = SEED_PARAMETERS["as_of"] if as_of is None else as_of
     if fixture_only:
-        return fixture_seed_rows(sha_by_system, agencies, sam_row, ledger)
+        return fixture_seed_rows(sha_by_system, agencies, sam_row, ledger, as_of=effective_as_of)
     return _full_seed_rows_by_dataset(
-        sha_by_system, agencies, sam_row, ledger, load_pins() if pins is None else pins,
+        sha_by_system, agencies, sam_row, ledger, load_pins() if pins is None else pins, as_of=effective_as_of,
     )
 
 CATALOG_URN = "urn:spicyentities:catalog"
@@ -1250,7 +1252,15 @@ def _materialize_seed(
         "source_sha256": sha_by_system["sam"],
     }
     ledger = load_fixture_ledger() if fixture_only else load_ledger()
-    rows_by_alias = _seed_rows_by_dataset(sha_by_system, agencies, sam_row, ledger, pins, fixture_only=fixture_only)
+    rows_by_alias = _seed_rows_by_dataset(
+        sha_by_system,
+        agencies,
+        sam_row,
+        ledger,
+        pins,
+        fixture_only=fixture_only,
+        as_of=SEED_PARAMETERS["as_of"],
+    )
     rows_by_alias.update({
         alias: [{**row, "source_sha256": sha_by_system[system]} for row in rows]
         for system, (alias, rows) in constructed.items()

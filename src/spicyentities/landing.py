@@ -121,9 +121,17 @@ OWNER_VERDICTS: tuple[tuple[str, Node, Node, str, str, str], ...] = (
 OWNER_VERDICT_EVIDENCE: Mapping[tuple[str, Node, Node], tuple[str, str]] = {
     ("person", ("bioguide", "H000443"), ("icpsr", "4279")): ("EST/ESTIMATE.md (v3) and EST/topup-b2", "est-estimate-md"),
 }
-def capture_digest(a: Assertion) -> str:
-    """Content digest of one capture beyond its pair, method and locator: capture time, grade and rationale."""
-    return _sha16(a.created_at.isoformat(), a.grade, a.rationale)
+def capture_digest(a: Assertion, *, source_sha256: str | None = None) -> str:
+    """Content digest of one capture beyond its pair, method and locator: capture time, grade, rationale and
+    source identity (pinned file name and, when supplied, its bytes digest)."""
+    return _sha16(a.created_at.isoformat(), a.grade, a.rationale, a.source, source_sha256)
+
+
+def capture_detail(a: Assertion) -> str:
+    """Review-queue detail carrying capture time beside the rationale, so two captures differing only in capture
+    time are cleanly distinguishable in row detail (not identical in every column except `queue_id`)."""
+    captured = a.created_at.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    return f"captured_at={captured}; {a.rationale}" if a.rationale else f"captured_at={captured}"
 
 # R14 attribute corrections the owner adjudicated (append-safe: the entity keeps its ID).
 OWNER_CORRECTIONS: Mapping[str, dict[str, Any]] = {
@@ -452,13 +460,13 @@ class _Lander:
         mutating the landed judgement row's rationale or displacing it on a stronger grade). A negated pair still
         queues `contradicts-negative`."""
         kind, left, right = key
+        digest = capture_digest(a, source_sha256=self.sha(a.source))
         if key in self.negated:
             self.queue("contradicts-negative", "a current negative judgement says these are different entities",
-                       kind, left, right, "positive", a.grade, a.method, a.locator, a.rationale, a.source,
-                       capture=capture_digest(a))
+                       kind, left, right, "positive", a.grade, a.method, a.locator, capture_detail(a), a.source,
+                       capture=digest)
             return
         held = self.assertions[key]
-        digest = capture_digest(a)
         token = (key, a.method, a.locator, digest)
         if token in self.seen_corroborations:
             return
@@ -500,12 +508,13 @@ class _Lander:
                 held.corroborated_by.append(a.method)
         elif self.owner[key][0] == "negative":
             self.queue("contradicts-negative", "a current negative judgement says these are different entities",
-                       kind, left, right, "positive", a.grade, a.method, a.locator, a.rationale, a.source,
-                       capture=capture_digest(a))
+                       kind, left, right, "positive", a.grade, a.method, a.locator, capture_detail(a), a.source,
+                       capture=capture_digest(a, source_sha256=self.sha(a.source)))
         else:
             self.queue("owner-adjudicated-pair", "the owner already ruled this pair; a later assertion waits for "
                        "review beside the owner's positive", kind, left, right, "positive", a.grade, a.method,
-                       a.locator, a.rationale, a.source, capture=capture_digest(a))
+                       a.locator, capture_detail(a), a.source,
+                       capture=capture_digest(a, source_sha256=self.sha(a.source)))
 
     def superseded_rows_asserted(self) -> None:
         """Each owner-ruled pair received a pre-ruling assertion during landing, so its retracted history row is

@@ -178,10 +178,10 @@ FROM ein527 ORDER BY ein
 """).to_arrow_table()
 
 
-# I4: bounded. Values computed under one pin manifest only (a re-pin drops the prior generation's GB-scale tables),
-# and at most two reserved sets under it: callers alternate two ledgers (repository and a test's own), and one slot
-# recomputed the ~0.9M-record landing on every switch (fix 5: unit suite 622 s vs 318 s).
-_REGISTRANTS = Slots(2)
+# I4/ss-xkvv: one bounded slot, matching _LANDING and @pinned_once. Ledger issuance only affects sec_person/sec
+# (never BULK_SYSTEMS), so callers alternating ledgers pass the same `reserved` set; keeping 1 slot ensures a warm
+# process never holds two ~0.9M-row Arrow table bundles in memory at once, and a re-pin drops the prior generation.
+_REGISTRANTS = Slots(1)
 
 
 def landed_registrants(patterns: tuple[tuple[str, str], ...], reserved: frozenset[tuple[str, str]],

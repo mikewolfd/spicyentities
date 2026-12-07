@@ -20,6 +20,7 @@ from spicyentities.landing import (
     Assertion,
     _Lander,
     _repository_ledger,
+    capture_detail,
     landed,
     person_issuance,
 )
@@ -220,8 +221,8 @@ def test_two_later_captures_with_one_locator_are_two_review_rows(later_first: bo
     for a in (*later, *historical) if later_first else (*historical, *later):
         lander.assert_pair(a)
     rows = [(q["category"], q["locator"], q["detail"]) for q in lander.landing.queue]
-    assert sorted(rows) == sorted([("owner-adjudicated-pair", where, first.rationale),
-                                   ("owner-adjudicated-pair", where, second.rationale)])
+    assert sorted(rows) == sorted([("owner-adjudicated-pair", where, capture_detail(first)),
+                                   ("owner-adjudicated-pair", where, capture_detail(second))])
     assert len({q["queue_id"] for q in lander.landing.queue}) == 2
     lander.superseded_rows_asserted()
 
@@ -504,14 +505,13 @@ def test_the_one_slot_cache_is_atomic_under_concurrent_heads() -> None:
     assert got == {k: (k % 2) * 10 for k in range(8)} and peak[0] == 1 and slot.key in (0, 1)
 
 
-def test_the_registrant_cache_holds_two_reserved_sets_of_the_current_pins_only() -> None:
-    """I4: the registrant cache is bounded: values of the current pin manifest only (a re-pin drops every value of
-    the prior generation before computing), and at most two reserved sets under it (the two ledgers callers
-    alternate), least recently used evicted first."""
+def test_the_registrant_cache_holds_one_slot_of_the_current_pins_only() -> None:
+    """I4/ss-xkvv: the registrant cache is aligned to 1 slot (matching _LANDING and @pinned_once; ledger issuance
+    only affects sec_person/sec, never BULK_SYSTEMS), and Slots drops every prior-scope value on a re-pin."""
     from spicyentities.bundles import Slots
     from spicyentities.landing_registrants import _REGISTRANTS
 
-    assert isinstance(_REGISTRANTS, Slots) and _REGISTRANTS._size == 2
+    assert isinstance(_REGISTRANTS, Slots) and _REGISTRANTS._size == 1
     slots, computed = Slots(2), []
 
     def get(reserved: str, pins: str) -> str:

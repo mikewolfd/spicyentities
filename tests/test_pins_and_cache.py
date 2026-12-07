@@ -271,3 +271,192 @@ def test_seed_rows_by_dataset_reuses_passed_agency_view_and_keeps_unit_default(
         sha_by_system, agency_list, sam_row, _FakeLedger(), empty_pins,  # type: ignore[arg-type]
     )
     assert view_calls == 1
+
+
+# ---------------------------------------------------------------------------
+# ss-xkvv: Registrant-cache slot alignment & live re-pin eviction
+# ---------------------------------------------------------------------------
+
+
+def _write_registrant_pins(root: Path, *, uei: str, name: str, tag: str) -> Pins:
+    """Write minimal valid p4-identifiers and p4-ein-irs527 parquets under `root` and return a Pins snapshot."""
+    import pyarrow.parquet as pq
+
+    cand_path = root / f"p4-identifiers-{tag}.parquet"
+    ein_path = root / f"p4-ein-{tag}.parquet"
+    cand_tbl = pa.table({
+        "source_system": pa.array(["sam"], pa.string()),
+        "source_identifier": pa.array([uei], pa.string()),
+        "source_identifier_raw": pa.array([uei], pa.string()),
+        "name": pa.array([name], pa.string()),
+        "attributes": pa.array(['{"state":"VA"}'], pa.string()),
+        "flags": pa.array([""], pa.string()),
+        "locator": pa.array([f"row-{tag}"], pa.string()),
+        "provenance_version": pa.array(["spicy-regs generations/sam/0123456789ab"], pa.string()),
+    })
+    ein_tbl = pa.table({
+        "source_identifier": pa.array([], pa.string()),
+        "name": pa.array([], pa.string()),
+        "attributes": pa.array([], pa.string()),
+        "flags": pa.array([], pa.string()),
+        "locator": pa.array([], pa.string()),
+    })
+    pq.write_table(cand_tbl, cand_path)
+    pq.write_table(ein_tbl, ein_path)
+    cand_bytes = cand_path.read_bytes()
+    ein_bytes = ein_path.read_bytes()
+    files = {
+        landing_registrants.SOURCE: bundles.BundleFile(
+            landing_registrants.SOURCE, "P4", cand_path, sha256(cand_bytes).hexdigest(),
+            len(cand_bytes), None, "2026-12-06T00:00:00Z",
+        ),
+        landing_registrants.EIN_SOURCE: bundles.BundleFile(
+            landing_registrants.EIN_SOURCE, "P4", ein_path, sha256(ein_bytes).hexdigest(),
+            len(ein_bytes), None, "2026-12-06T00:00:00Z",
+        ),
+    }
+    return Pins(files, (str(root), sha256(f"manifest-{tag}".encode()).hexdigest()))
+
+
+def test_landed_registrants_drops_prior_cached_values_on_repin_and_caps_at_one_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ss-xkvv(a): directly exercises landed_registrants(...) through _REGISTRANTS (Slots(1)):
+    - caches repeat hits under the same pins + reserved set;
+    - drops prior cached values immediately on a re-pin and serves the new manifest's rows;
+    - caps live entries at 1 slot even when reserved changes under the same pins."""
+    assert landing_registrants._REGISTRANTS._size == 1
+    saved_slots = landing_registrants._REGISTRANTS._slots.copy()
+    landing_registrants._REGISTRANTS._slots.clear()
+
+    real_land = landing_registrants.land_registrants
+    compute_calls = 0
+
+    def spy_land(*args: Any, **kwargs: Any) -> RegistrantLanding:
+        nonlocal compute_calls
+        compute_calls += 1
+        return real_land(*args, **kwargs)
+
+    monkeypatch.setattr(landing_registrants, "land_registrants", spy_land)
+    patterns = (("sam", r"^[A-Z0-9]{12}$"),)
+    reserved_empty: frozenset[tuple[str, str]] = frozenset()
+    reserved_b = frozenset({("sam", "BBBBBBBBBBBB")})
+
+    pins_a = _write_registrant_pins(tmp_path, uei="AAAAAAAAAAAA", name="Alpha Corp", tag="a")
+    pins_b = _write_registrant_pins(tmp_path, uei="BBBBBBBBBBBB", name="Beta Corp", tag="b")
+
+    try:
+        r_a1 = landing_registrants.landed_registrants(patterns, reserved_empty, pins_a)
+        assert r_a1.entities["anchor_identifier"].to_pylist() == ["AAAAAAAAAAAA"]
+        assert compute_calls == 1
+        assert len(landing_registrants._REGISTRANTS.keys) == 1
+        assert landing_registrants._REGISTRANTS.keys[0][2] == pins_a.key
+
+        # Cache hit on identical inputs
+        r_a2 = landing_registrants.landed_registrants(patterns, reserved_empty, pins_a)
+        assert r_a2 is r_a1
+        assert compute_calls == 1
+
+        # Re-pin to pins_b: drops pins_a from _REGISTRANTS and computes pins_b
+        r_b1 = landing_registrants.landed_registrants(patterns, reserved_empty, pins_b)
+        assert r_b1 is not r_a1
+        assert r_b1.entities["anchor_identifier"].to_pylist() == ["BBBBBBBBBBBB"]
+        assert compute_calls == 2
+        assert len(landing_registrants._REGISTRANTS.keys) == 1
+        assert landing_registrants._REGISTRANTS.keys[0][2] == pins_b.key
+        assert all(k[2] != pins_a.key for k in landing_registrants._REGISTRANTS.keys)
+
+        # Different reserved set under pins_b: Slots(1) evicts previous entry instead of holding two tables
+        r_b_reserved = landing_registrants.landed_registrants(patterns, reserved_b, pins_b)
+        assert r_b_reserved.entities.num_rows == 0
+        assert compute_calls == 3
+        assert len(landing_registrants._REGISTRANTS.keys) == 1
+        assert landing_registrants._REGISTRANTS.keys[0][1] == reserved_b
+    finally:
+        landing_registrants._REGISTRANTS._slots.clear()
+        landing_registrants._REGISTRANTS._slots.update(saved_slots)
+
+
+# ---------------------------------------------------------------------------
+# ss-xkvv: Owner-pair review queue capture time & source disambiguation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reverse_order", [False, True])
+@pytest.mark.parametrize("pair_kind", ["owner-positive", "owner-negative"])
+def test_owner_pair_captures_differing_only_in_capture_time_are_distinguishable_in_detail(
+    reverse_order: bool, pair_kind: str,
+) -> None:
+    """ss-xkvv(b): two post-ruling captures of an owner-ruled pair differing ONLY in created_at produce two
+    distinct queue rows whose `detail` column visibly carries their capture timestamps (not identical in every
+    column except queue_id)."""
+    from datetime import UTC, datetime
+
+    pins = load_pins()
+    lander = landing._Lander(frozenset(), pins)
+    lander.owner_negatives()
+    if pair_kind == "owner-positive":
+        left, right = ("ipeds_unitid", "251242"), ("opeid", "02608500")
+        expected_cat = "owner-adjudicated-pair"
+    else:
+        left, right = ("ror", "https://ror.org/036554539"), ("wikidata_org", "Q7895038")
+        expected_cat = "contradicts-negative"
+
+    t1 = datetime(2027, 2, 1, 8, 30, tzinfo=UTC)
+    t2 = datetime(2027, 3, 15, 14, 45, tzinfo=UTC)
+    a1 = landing.Assertion("organization", left, right, "E2", "upstream-crosswalk@scorecard-2027",
+                           t1, "same rationale text", "Crosswalk row 42", "p5-judgements")
+    a2 = landing.Assertion("organization", left, right, "E2", "upstream-crosswalk@scorecard-2027",
+                           t2, "same rationale text", "Crosswalk row 42", "p5-judgements")
+    for a in ([a2, a1] if reverse_order else [a1, a2]):
+        lander.assert_pair(a)
+
+    assert len(lander.landing.queue) == 2
+    assert {q["category"] for q in lander.landing.queue} == {expected_cat}
+    assert len({q["queue_id"] for q in lander.landing.queue}) == 2
+    details = sorted(q["detail"] for q in lander.landing.queue)
+    assert details == [
+        "captured_at=2027-02-01T08:30:00Z; same rationale text",
+        "captured_at=2027-03-15T14:45:00Z; same rationale text",
+    ]
+    assert len(set(details)) == 2
+
+
+@pytest.mark.parametrize("reverse_order", [False, True])
+@pytest.mark.parametrize("pair_kind", ["owner-positive", "owner-negative"])
+def test_same_capture_in_two_source_files_preserves_both_source_digests(
+    reverse_order: bool, pair_kind: str,
+) -> None:
+    """ss-xkvv(b): an identical capture arriving from two different pinned files produces two distinct queue rows
+    citing BOTH files' source_sha256 digests (order-independent), rather than silently colliding on only the
+    first file's digest; repeating the same file remains idempotent."""
+    from datetime import UTC, datetime
+
+    pins = load_pins()
+    assert pins["p5-judgements"].sha256 != pins["p2-judgements"].sha256
+    lander = landing._Lander(frozenset(), pins)
+    lander.owner_negatives()
+    if pair_kind == "owner-positive":
+        left, right = ("ipeds_unitid", "251242"), ("opeid", "02608500")
+        expected_cat = "owner-adjudicated-pair"
+    else:
+        left, right = ("ror", "https://ror.org/036554539"), ("wikidata_org", "Q7895038")
+        expected_cat = "contradicts-negative"
+
+    at = datetime(2027, 4, 1, 12, 0, tzinfo=UTC)
+    from_p5 = landing.Assertion("organization", left, right, "E3", "upstream-crosswalk@shared-2027",
+                                at, "same capture text", "shared row 9", "p5-judgements")
+    from_p2 = landing.Assertion("organization", left, right, "E3", "upstream-crosswalk@shared-2027",
+                                at, "same capture text", "shared row 9", "p2-judgements")
+    stream = [from_p2, from_p5, from_p2] if reverse_order else [from_p5, from_p2, from_p5]
+    for a in stream:
+        lander.assert_pair(a)
+
+    assert len(lander.landing.queue) == 2
+    assert {q["category"] for q in lander.landing.queue} == {expected_cat}
+    assert len({q["queue_id"] for q in lander.landing.queue}) == 2
+    assert {q["source_sha256"] for q in lander.landing.queue} == {
+        pins["p5-judgements"].sha256,
+        pins["p2-judgements"].sha256,
+    }
+

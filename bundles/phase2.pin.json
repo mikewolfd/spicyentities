@@ -687,6 +687,15 @@
       "fetchedAt": "2026-11-27T20:09:00Z"
     },
     {
+      "name": "wit-audit-20",
+      "bundle": "WIT-AUDIT",
+      "path": "WIT-AUDIT/AUDIT-20.md",
+      "bytes": 46029,
+      "sha256": "bb89e147af552a95f7f2688c844105699500b8ecbac03877959073c2cc89190c",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-05T12:00:00Z"
+    },
+    {
       "name": "voteview-r2-receipts",
       "bundle": "VOTEVIEW-R2",
       "path": "VOTEVIEW-R2/RECEIPTS.json",

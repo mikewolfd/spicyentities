@@ -157,6 +157,9 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
     # where it was copied from. Its time is the file's, as produced.
     "wit-quarantine": ("WIT-S1", "WIT-S1/raw/spicy-regs-quarantine/ss-39zl-quarantined-v2.json", None,
                        "2026-11-27T20:09:00Z"),
+    # ss-i77f: the owner's 20-pair stratified audit and ratification of person-identity-review/1 (20/20 SAME, 3,370
+    # accepted pairs), read by the precision gate to cover the witness stratum.
+    "wit-audit-20": ("WIT-AUDIT", "WIT-AUDIT/AUDIT-20.md", None, "2026-12-05T12:00:00Z"),
     # Voteview re-acquisition (ss-djo9, voteview@2026-12-06): pinned additively beside P2 so prior voteview@2026-11-30
     # judgements stay byte-identical while the fresh edition's baseline and identity additions (Tedford, Hern Senate) land.
     "voteview-r2-receipts": ("VOTEVIEW-R2", "VOTEVIEW-R2/RECEIPTS.json", _P2_URL, "2026-12-06T11:39:52Z"),
@@ -170,6 +173,7 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
 # by name -> provenance the release records. None has a publisher URL or a fetched_at.
 OWNER_FILES: Mapping[str, str] = {
     "est-a-reverify": "owner_adjudication_file", "est-estimate-md": "owner_adjudication_file",
+    "wit-audit-20": "owner_adjudication_file",
     **dict.fromkeys(("est-v3", "est-labels-a", "est-labels-b", "est-b2-labels-a", "est-b2-labels-b"),
                     "estimation_artifact"),
     "wit-quarantine": "retained_upstream_output",

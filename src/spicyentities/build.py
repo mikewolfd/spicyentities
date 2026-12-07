@@ -133,14 +133,22 @@ CATALOG_VERSION = "0.1.0"
 # append-only (owner ruling 4: each E4 row retracted at 2026-12-06T12:00Z beside its E5 successor) and the ratified
 # links publish under owner-witness-publication@2026-12-06 (1,201 people and their 2,652 E5 positives and answer rows;
 # the 163 people a quarantined pair touches stay internal with their 718 positives; guard:witness-internal-only becomes
-# guard:witness-publication-ratified-only).
-SEED_VERSION = "seed-v28"
+# guard:witness-publication-ratified-only); seed-v29 is the next-rebuild hardening batch: non-owner corroborations from
+# later waves never mutate or displace already-recorded judgement rows (ss-96tv: frozen assertions record corroboration
+# as appended L1 claims + landing.corroborations); Voteview members re-pinned additively to voteview@2026-12-06
+# (b474f38d..., ss-djo9: +1 icpsr 22573 + judgement on existing P1 legislator Mark Tedford T000493, Kevin Hern 119th
+# Senate row corroborated without mutating his P1+P2 judgement, source-health baseline updated); and the people-precision
+# release gate checks every active merge-bearing person stratum in the built release against est-v3 + pinned post-estimate
+# audit evidence (WIT-AUDIT/AUDIT-20.md 20/20 on the 3,370 ratified witness links and VOTEVIEW-R2 1-row census),
+# refusing uncovered strata, frame count drift, or a bound below 0.99 (ss-i77f, blind review F4).
+SEED_VERSION = "seed-v29"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/entity-labels": ("gb-committee-labels", "gb-court-fjc-labels"),
     # F5: the owner memo decides the owner judgements, the UAB Medicine split and Delta Career Institute's
     # corrected organization row, and its deactivation event.
-    "linked/entity-judgements": ("gb-committee-era", "est-a-reverify", "rl-committee-cycles", "est-estimate-md"),
+    "linked/entity-judgements": ("gb-committee-era", "est-a-reverify", "rl-committee-cycles", "est-estimate-md",
+                                 "wit-audit-20"),
     "linked/organizations": ("est-a-reverify",),
     "linked/entity-lifecycle-events": ("est-a-reverify",),
     # E3 section 7's landing gate decides which UnitID reuse rows close.
@@ -975,8 +983,6 @@ def _materialize_seed(
     observed = {"sam": (sam_captured_at, sam.captured_at, "Pinned SAM public response.")}
     # I1: one read of the pin manifest for the whole build; every bundle consumer reads through this snapshot.
     pins = load_pins()
-    # ss-scgs: the people-precision release gate, recomputed from the pinned estimate and labels; refuses below 0.99.
-    precision_gate(pins)
     for name, pinned in sorted(pins.items()):
         suffix = Path(pinned.path).suffix
         media = {".parquet": "application/vnd.apache.parquet", ".jsonl": "application/jsonl", ".md": "text/markdown",
@@ -1179,6 +1185,9 @@ def _materialize_seed(
     if exec_res.get("status") != "succeeded":
         raise RuntimeError(f"DocSpec seed materialization failed: {exec_res}")
     _check_seed_quality_counters(rules_by_alias, exec_res)
+    # ss-scgs / ss-i77f: check every active merge-bearing person stratum in the built release against est-v3 + pinned
+    # post-estimate audit evidence; runs after DocSpec SQL guards so structural failcases report their named guard.
+    precision_gate(pins, judgements=rows_by_alias["linked/entity-judgements"])
 
     for ds_alias in recipes:
         out_pq = parquet_paths[ds_alias]

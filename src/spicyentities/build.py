@@ -205,8 +205,14 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # while keeping private individuals, provisional sub-units, statutory walls, and constructed fixtures internal (ss-abet),
 # adds compact synthetic fixture mode (--fixture-only) and fast SQL guard failcases (ss-7k65), version-controls Phase 2
 # acquisition pipelines (ss-6q8w), and adds the publishable-only Parquet exporter, fail-closed auditor, and R2 publisher
-# (ss-vwxj, ss-y27e).
-SEED_VERSION = "seed-v30"
+# (ss-vwxj, ss-y27e); seed-v31 mints SEC reporting-owner organizations with a trust privacy split (sec_registrant
+# publishable vs sec_reporting_trust internal, ss-q1o3), migrates linked/entity-matches onto REF-035 judgement
+# references with grade-derived confidence and guard:match-judgement-references-valid (ss-4sa2), adds a fail-closed
+# cross-release spine churn brake in build/refresh (ss-5flh), enforces single-snapshot I1 pins by signature and single
+# agency_view load (ss-98gw), aligns the registrant cache to 1 slot and disambiguates owner-pair queue captures
+# (ss-xkvv), rewrites organization_crosswalk, entity_resolution, and guard:identity-targets-resolve for memory safety
+# (ss-ipw7), and declares duckdb/pyyaml deps while vectorizing the PyArrow audit in publish_public (N1/N4).
+SEED_VERSION = "seed-v31"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/entity-labels": ("gb-committee-labels", "gb-court-fjc-labels"),

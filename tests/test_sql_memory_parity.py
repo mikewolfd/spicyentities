@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from datetime import date
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,7 @@ import pyarrow as pa
 import pytest
 
 from spicyentities.build import SEED_PARAMETERS
+from spicyentities.bundles import load_pins
 from spicyentities.guards import entity_resolution_guards
 from spicyentities.paths import DATAMAP_ROOT, REPO_ROOT
 
@@ -491,18 +493,25 @@ def test_guard_identity_targets_resolve_catches_every_invalid_target(
 # --- Live certified seed-v30 catalog parity tests (skipped cleanly without local catalog) ---
 
 
-def _seed_v30_data_dir() -> Path:
+def _certified_catalog_data_dir() -> Path:
     require_phase2_bundles()
-    candidates = (
-        REPO_ROOT.parent / "artifacts/spicyentities-cat-20261204/spicyentities-cat-data",
-        Path("/Users/mikewolfd/Work/artifacts/spicyentities-cat-20261204/spicyentities-cat-data"),
-    )
+    candidates: list[Path] = []
+    env_dir = os.environ.get("SPICYENTITIES_CATALOG_DATA_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir))
+    candidates.append(REPO_ROOT.parent / "artifacts/spicyentities-cat-20261204/spicyentities-cat-data")
+    bundles_root = Path(load_pins().key[0])
+    if len(bundles_root.parents) >= 2:
+        candidates.append(bundles_root.parents[1] / "spicyentities-cat-20261204/spicyentities-cat-data")
     for candidate in candidates:
         if (candidate / "tables/answers/organization-crosswalk.parquet").is_file() and (
             candidate / "tables/answers/entity-resolution.parquet"
         ).is_file():
             return candidate
-    pytest.skip("requires local certified seed-v30 catalog data directory")
+    pytest.skip("requires local certified catalog data directory")
+
+
+_seed_v30_data_dir = _certified_catalog_data_dir
 
 
 def _register_linked_views(con: duckdb.DuckDBPyConnection, data_dir: Path) -> None:

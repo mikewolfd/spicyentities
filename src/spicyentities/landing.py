@@ -316,6 +316,7 @@ class Assertion:
 class Landing:
     specs: list[dict[str, Any]] = field(default_factory=list)
     judgements: list[dict[str, Any]] = field(default_factory=list)
+    corroborations: list[dict[str, Any]] = field(default_factory=list)
     queue: list[dict[str, Any]] = field(default_factory=list)
     claims: list[dict[str, Any]] = field(default_factory=list)
     stats: dict[str, Counter[str]] = field(default_factory=lambda: defaultdict(Counter))
@@ -394,6 +395,9 @@ class _Lander:
         self.pins = load_pins() if pins is None else pins  # I1: the one snapshot every bundle read goes through
         self.index = Index(self.landing, self.queue)
         self.assertions: dict[tuple[str, Node, Node], Assertion] = {}
+        self.frozen: set[tuple[str, Node, Node]] = set()
+        self.seen_corroborations: set[tuple[tuple[str, Node, Node], str, str | None, str]] = set()
+        self.claim_ids: set[str] = set()
         self.queued: set[str] = set()
         self.negated: set[tuple[str, Node, Node]] = set()
         self.owner = {(kind, *sorted((left, right))): (verdict, section, rationale)
@@ -446,22 +450,44 @@ class _Lander:
         value = normalize(system, raw)
         if not grammar_ok(system, value):
             status = "; ".join(filter(None, (status, "grammar misfit")))
+        claim_id = f"clm-{_sha16(source, locator, system, raw, *(holder or (None, None)), valid_from)}"
+        if claim_id in self.claim_ids:
+            return
+        self.claim_ids.add(claim_id)
         self.landing.claims.append({
-            "claim_id": f"clm-{_sha16(source, locator, system, raw, *(holder or (None, None)), valid_from)}",
+            "claim_id": claim_id,
             "source_system": system, "source_identifier": value, "raw_value": raw, "entity_kind": kind,
             "holder_system": holder[0] if holder else None, "holder_identifier": holder[1] if holder else None,
             "claim_source": method, "upstream_status": status, "valid_from": valid_from,
             "valid_through": valid_through, "locator": locator, "source_sha256": self.sha(source),
         })
 
+    def freeze_assertions(self) -> None:
+        """ss-96tv: lock every non-owner positive pair already settled on one entity so later waves corroborate
+        without mutating its recorded rationale or displacing its judgement row (guard:judgement-history-preserved)."""
+        for key in self.assertions:
+            if key in self.negated:
+                continue
+            kind, left, right = key
+            owners = {self.index.entity_of(kind, left), self.index.entity_of(kind, right)}
+            if len(owners) == 1 and None not in owners:
+                self.frozen.add(key)
+
     def assert_pair(self, assertion: Assertion) -> None:
-        """Collect one assertion; a pair asserted twice keeps the stronger tier and cites the other.
+        """Collect one assertion.
+
+        Within one landing wave, a pair asserted twice keeps the stronger tier and cites the other. Once a pair is
+        frozen (already recorded by an earlier wave/release, `freeze_assertions`), a later assertion never mutates
+        the recorded row's rationale or displaces it (`corroborate_frozen`, ss-96tv).
 
         G1: an owner-ruled pair never enters that collector, where a later assertion could vanish, rewrite the
         superseded row's rationale or displace it. It is recognized here, at intake (`intake_owned`)."""
         key = assertion.pair
         if key in self.owner:
             self.intake_owned(key, assertion)
+            return
+        if key in self.frozen:
+            self.corroborate_frozen(key, assertion)
             return
         held = self.assertions.get(key)
         if held is None:
@@ -472,6 +498,35 @@ class _Lander:
             self.assertions[key] = assertion
         elif assertion.method != held.method and assertion.method not in held.corroborated_by:
             held.corroborated_by.append(assertion.method)
+
+    def corroborate_frozen(self, key: tuple[str, Node, Node], a: Assertion) -> None:
+        """ss-96tv: record a later assertion of an already-recorded non-owner pair as appended evidence (never
+        mutating the landed judgement row's rationale or displacing it on a stronger grade). A negated pair still
+        queues `contradicts-negative`."""
+        kind, left, right = key
+        if key in self.negated:
+            self.queue("contradicts-negative", "a current negative judgement says these are different entities",
+                       kind, left, right, "positive", a.grade, a.method, a.locator, a.rationale, a.source,
+                       capture=capture_digest(a))
+            return
+        held = self.assertions[key]
+        digest = capture_digest(a)
+        token = (key, a.method, a.locator, digest)
+        if token in self.seen_corroborations:
+            return
+        self.seen_corroborations.add(token)
+        self.landing.corroborations.append({
+            "entity_kind": kind,
+            "left_source_system": left[0], "left_source_identifier": left[1],
+            "right_source_system": right[0], "right_source_identifier": right[1],
+            "evidence_grade": a.grade, "method_version": a.method, "created_at": a.created_at,
+            "rationale": a.rationale, "locator": a.locator, "source": a.source, "capture": digest,
+            "recorded_judgement_id": judgement_id(held.kind, held.left, held.right, held.created_at),
+            "recorded_method_version": held.method,
+        })
+        self.landing.stats["judgements:corroborated"][a.method] += 1
+        self.claim(a.source, right[0], right[1], kind, a.method, a.locator or f"{a.method}:{digest}",
+                   holder=left, status="corroborates recorded judgement")
 
     def intake_owned(self, key: tuple[str, Node, Node], a: Assertion) -> None:
         """G1/I5: an assertion of an owner-ruled pair is either part of the superseded row's record (its own
@@ -1784,12 +1839,17 @@ def land(ledger: Ledger, pins: Pins) -> Landing:
     lander.committees()
     lander.courts()
     lander.sec_insiders()
+    lander.freeze_assertions()
     audience = {anchor: spec["row"]["audience"] for anchor, spec in lander.index.specs.items()}
     # A P5 pair with a side outside the spine (a branch OPEID, a department's ROR) is counted, not queued.
     p5_methods = {a.method for a in lander.assertions.values() if a.source.startswith("p5-")}
     lander.settle_judgements(lambda anchor: audience[anchor], quiet_methods=p5_methods,
                              aggregate_methods={m for m in p5_methods if "@scorecard-" in m})
     lander.superseded_rows_asserted()
+    lander.landing.corroborations.sort(key=lambda row: (
+        row["entity_kind"], row["left_source_system"], row["left_source_identifier"],
+        row["right_source_system"], row["right_source_identifier"],
+        row["method_version"], row["locator"] or "", row["capture"]))
     lander.landing.queue.sort(key=lambda row: row["queue_id"])
     lander.landing.claims.sort(key=lambda row: row["claim_id"])
     return lander.landing

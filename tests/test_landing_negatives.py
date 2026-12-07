@@ -246,6 +246,99 @@ def test_a_superseded_row_missing_a_recorded_corroboration_refuses() -> None:
         lander.superseded_rows_asserted()
 
 
+@pytest.mark.parametrize("grade", ["E1", "E4", "E5"])  # stronger, equal, and weaker than the recorded E4 row
+@pytest.mark.parametrize("same_method", [False, True])
+@pytest.mark.parametrize("had_baseline_corroboration", [False, True])
+def test_a_later_corroboration_of_a_non_owner_pair_never_mutates_or_displaces_the_recorded_row(
+        grade: str, same_method: bool, had_baseline_corroboration: bool) -> None:
+    """ss-96tv: once a non-owner pair's judgement is frozen (already landed in a prior wave/release), a later
+    corroborating assertion of weaker, equal, or stronger grade — same method or another — leaves the recorded
+    judgement row byte-identical (so guard:judgement-history-preserved passes) and records appended corroboration
+    evidence in `landing.corroborations` and `source/bundle-identifier-claims`."""
+    from spicyentities.guards import judgement_id
+
+    lander = _Lander(frozenset())
+    bio, icpsr = ("bioguide", "A000360"), ("icpsr", "40304")
+    lander.index.add_entity({"kind": "person", "anchor": bio, "row": {"audience": PUBLIC}, "labels": [],
+                             "identifiers": [(*bio, True, None, None), (*icpsr, False, None, None)]})
+    at0 = datetime(2026, 12, 4, 19, 29, 53, tzinfo=UTC)
+    first = Assertion("person", bio, icpsr, "E4", "upstream-crosswalk@p1", at0,
+                      "congress-legislators lists icpsr=40304 for A000360", "legislators-current.yaml:1",
+                      "p1-judgements")
+    lander.assert_pair(first)
+    if had_baseline_corroboration:
+        lander.assert_pair(Assertion("person", bio, icpsr, "E4", "voteview@2026-11-30",
+                                     datetime(2026, 12, 4, tzinfo=UTC), "Voteview pairs 40304 with A000360",
+                                     "record 100", "p2-judgements"))
+    lander.freeze_assertions()
+
+    later_method = first.method if same_method else "voteview@2026-12-06"
+    later = Assertion("person", icpsr, bio, grade, later_method, datetime(2026, 12, 6, 11, 39, 52, tzinfo=UTC),
+                      "Voteview R2 confirms icpsr 40304 for bioguide A000360", "record 51036", "p2-judgements")
+    lander.assert_pair(later)
+    lander.assert_pair(later)  # identical repeat is idempotent
+    lander.settle_judgements(lambda anchor: PUBLIC)
+
+    expected_rationale = first.rationale + (" Also asserted by voteview@2026-11-30." if had_baseline_corroboration else "")
+    row, = lander.landing.judgements
+    assert (judgement_id(row["kind"], row["left"], row["right"], row["created_at"]),
+            row["grade"], row["method"], row["created_at"], row["rationale"], row["audience"]) == (
+        judgement_id("person", bio, icpsr, at0), "E4", "upstream-crosswalk@p1", at0, expected_rationale, PUBLIC)
+    assert lander.landing.queue == []
+    corrob, = lander.landing.corroborations
+    assert (corrob["recorded_judgement_id"], corrob["recorded_method_version"],
+            corrob["evidence_grade"], corrob["method_version"], corrob["locator"]) == (
+        judgement_id("person", bio, icpsr, at0), "upstream-crosswalk@p1", grade, later_method, "record 51036")
+    claim, = lander.landing.claims
+    assert (claim["source_system"], claim["source_identifier"], claim["holder_system"], claim["holder_identifier"],
+            claim["claim_source"], claim["upstream_status"], claim["locator"]) == (
+        "icpsr", "40304", "bioguide", "A000360", later_method, "corroborates recorded judgement", "record 51036")
+
+
+def test_distinct_later_corroborations_record_without_mutating_and_negatives_still_queue() -> None:
+    """ss-96tv: two distinct later captures on one frozen non-owner pair both record in corroborations without
+    mutating the judgement; a later positive against a negated pair still queues as contradicts-negative."""
+    lander = _Lander(frozenset())
+    bio, icpsr = ("bioguide", "A000360"), ("icpsr", "40304")
+    lander.index.add_entity({"kind": "person", "anchor": bio, "row": {"audience": PUBLIC}, "labels": [],
+                             "identifiers": [(*bio, True, None, None), (*icpsr, False, None, None)]})
+    at0 = datetime(2026, 12, 4, tzinfo=UTC)
+    first = Assertion("person", bio, icpsr, "E4", "voteview@2026-11-30", at0, "baseline", "record 1", "p2-judgements")
+    lander.assert_pair(first)
+    lander.freeze_assertions()
+    c1 = Assertion("person", bio, icpsr, "E2", "voteview@2026-12-06", datetime(2026, 12, 6, tzinfo=UTC),
+                   "Senate seat row", "record 51036", "p2-judgements")
+    c2 = Assertion("person", bio, icpsr, "E1", "other@2027-01-01", datetime(2027, 1, 1, tzinfo=UTC),
+                   "Independent corroboration", "row 9", "p2-judgements")
+    lander.assert_pair(c1)
+    lander.assert_pair(c2)
+    # Negated pair: later positive must still queue as contradicts-negative, never record as corroboration.
+    rid, neg_icpsr = ("bonica_rid", "cand1610"), ("icpsr", "4851")
+    lander.negative("person", rid, neg_icpsr, GRADE_P2, P2_NEGATIVE_METHOD, at0, "verified different")
+    lander.frozen.add(("person", *sorted((rid, neg_icpsr))))
+    lander.assert_pair(Assertion("person", rid, neg_icpsr, "E1", "dime-v5@5.0", datetime(2027, 1, 1, tzinfo=UTC),
+                                 "reasserted", "record 7", "p2-judgements"))
+    lander.settle_judgements(lambda anchor: PUBLIC)
+    pos = [j for j in lander.landing.judgements if j["judgement"] == "positive"]
+    assert len(pos) == 1 and (pos[0]["grade"], pos[0]["method"], pos[0]["rationale"]) == (
+        "E4", "voteview@2026-11-30", "baseline")
+    assert sorted(c["method_version"] for c in lander.landing.corroborations) == ["other@2027-01-01", "voteview@2026-12-06"]
+    assert [(q["category"], q["method_version"]) for q in lander.landing.queue] == [("contradicts-negative", "dime-v5@5.0")]
+
+
+def test_seed_v28_corroborated_rows_and_owner_superseded_rows_stay_byte_identical() -> None:
+    """ss-96tv: the baseline Phase 2 corroborated rows (42,067 'Also asserted by ...' rows, including 12,297 active +
+    1 retracted Heffernan bioguide~icpsr rows) remain intact after freezing."""
+    landing = landed()
+    also = [j for j in landing.judgements if "Also asserted by" in (j.get("rationale") or "")]
+    assert len(also) == 42_067
+    vv_also = [j for j in also if j["left"][0] == "bioguide" and j["right"][0] == "icpsr"
+               and j["rationale"].endswith(" Also asserted by voteview@2026-11-30.")]
+    assert len(vv_also) == 12_298  # 12,297 active + 1 retracted Heffernan
+    vv_only = [j for j in landing.judgements if j["method"] == "voteview@2026-11-30"]
+    assert len(vv_only) == 360 and all("Also asserted by" not in j["rationale"] for j in vv_only)
+
+
 @pytest.mark.parametrize("name", ["Acme S.A.", "Prosus N.V.", "Acme S.A. de C.V.", "Next Alt S.a.r.l.",
                                   "Bpifrance Investissement S.A.S.", "Delta & Co.", "Gamma L.L.C.",
                                   "Acme S.A.B. de C.V.", "TotalEnergies Gestion USA SARL"])

@@ -11,6 +11,7 @@ import pytest
 
 from spicyentities import landing as landing_mod
 from spicyentities._seed_data import _judgement
+from spicyentities.bundles import load_pins
 from spicyentities.guards import (
     EVIDENCE_GRADES,
     EVIDENCE_GRADE_RANK,
@@ -283,7 +284,7 @@ def test_owner_superseded_sha256_boilerplate_is_retired_while_verdicts_stay_inta
 def test_owner_negative_pair_still_blocks_and_queues_later_assertions_without_sha_pins() -> None:
     """Owner negative pair (UAB Medicine ROR vs School of Medicine Wikidata) emits the retracted prior positive
     and active owner negative, and queues any post-ruling re-assertion as contradicts-negative."""
-    lander = _Lander(frozenset())
+    lander = _Lander(frozenset(), load_pins())
     lander.owner_negatives()
     ror = ("ror", "https://ror.org/036554539")
     qid = ("wikidata_org", "Q7895038")
@@ -317,7 +318,7 @@ def test_intake_owned_strictly_before_owner_at_tiebreaks_deterministically_and_s
     """W4: assertions at exact OWNER_AT route to review (never colliding with the owner's judgement_id),
     pre-ruling assertions tie-break deterministically by (grade, method, created_at), and displacing a held
     row strips the winner's own method from corroborated_by."""
-    lander = _Lander(frozenset())
+    lander = _Lander(frozenset(), load_pins())
     lander.owner_negatives()
     ror = ("ror", "https://ror.org/036554539")
     qid = ("wikidata_org", "Q7895038")

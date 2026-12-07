@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from spicyentities.bundles import load_pins
 from spicyentities.guards import METHOD_VERSION_PATTERN
 from spicyentities.landing import (
     GRADE_P2,
@@ -19,6 +20,7 @@ from spicyentities.landing import (
     Assertion,
     _Lander,
     _repository_ledger,
+    capture_detail,
     landed,
     person_issuance,
 )
@@ -54,7 +56,7 @@ def test_the_19_wrong_person_dime_pairs_land_as_internal_negatives() -> None:
 
 
 def test_a_re_asserted_negative_pair_goes_to_the_queue() -> None:
-    lander = _Lander(frozenset())
+    lander = _Lander(frozenset(), load_pins())
     rid, icpsr = ("bonica_rid", "cand1610"), ("icpsr", "4851")
     at = datetime(2026, 12, 4, tzinfo=UTC)
     lander.negative("person", rid, icpsr, GRADE_P2, P2_NEGATIVE_METHOD, at, "verified different")
@@ -129,7 +131,7 @@ def _owner_lander() -> tuple[_Lander, list[Assertion]]:
     """A lander whose index holds each owner-positive pair on one entity, and the recorded assertions."""
     from spicyentities.landing import OWNER_VERDICTS
 
-    lander = _Lander(frozenset())
+    lander = _Lander(frozenset(), load_pins())
     lander.owner_negatives()
     for kind, left, right, verdict, *_ in OWNER_VERDICTS:
         if verdict == "positive":
@@ -219,8 +221,8 @@ def test_two_later_captures_with_one_locator_are_two_review_rows(later_first: bo
     for a in (*later, *historical) if later_first else (*historical, *later):
         lander.assert_pair(a)
     rows = [(q["category"], q["locator"], q["detail"]) for q in lander.landing.queue]
-    assert sorted(rows) == sorted([("owner-adjudicated-pair", where, first.rationale),
-                                   ("owner-adjudicated-pair", where, second.rationale)])
+    assert sorted(rows) == sorted([("owner-adjudicated-pair", where, capture_detail(first)),
+                                   ("owner-adjudicated-pair", where, capture_detail(second))])
     assert len({q["queue_id"] for q in lander.landing.queue}) == 2
     lander.superseded_rows_asserted()
 
@@ -283,7 +285,7 @@ def test_a_later_corroboration_of_a_non_owner_pair_never_mutates_or_displaces_th
     evidence in `landing.corroborations` and `source/bundle-identifier-claims`."""
     from spicyentities.guards import judgement_id
 
-    lander = _Lander(frozenset())
+    lander = _Lander(frozenset(), load_pins())
     bio, icpsr = ("bioguide", "A000360"), ("icpsr", "40304")
     lander.index.add_entity({"kind": "person", "anchor": bio, "row": {"audience": PUBLIC}, "labels": [],
                              "identifiers": [(*bio, True, None, None), (*icpsr, False, None, None)]})
@@ -324,7 +326,7 @@ def test_a_later_corroboration_of_a_non_owner_pair_never_mutates_or_displaces_th
 def test_distinct_later_corroborations_record_without_mutating_and_negatives_still_queue() -> None:
     """ss-96tv: two distinct later captures on one frozen non-owner pair both record in corroborations without
     mutating the judgement; a later positive against a negated pair still queues as contradicts-negative."""
-    lander = _Lander(frozenset())
+    lander = _Lander(frozenset(), load_pins())
     bio, icpsr = ("bioguide", "A000360"), ("icpsr", "40304")
     lander.index.add_entity({"kind": "person", "anchor": bio, "row": {"audience": PUBLIC}, "labels": [],
                              "identifiers": [(*bio, True, None, None), (*icpsr, False, None, None)]})
@@ -503,14 +505,13 @@ def test_the_one_slot_cache_is_atomic_under_concurrent_heads() -> None:
     assert got == {k: (k % 2) * 10 for k in range(8)} and peak[0] == 1 and slot.key in (0, 1)
 
 
-def test_the_registrant_cache_holds_two_reserved_sets_of_the_current_pins_only() -> None:
-    """I4: the registrant cache is bounded: values of the current pin manifest only (a re-pin drops every value of
-    the prior generation before computing), and at most two reserved sets under it (the two ledgers callers
-    alternate), least recently used evicted first."""
+def test_the_registrant_cache_holds_one_slot_of_the_current_pins_only() -> None:
+    """I4/ss-xkvv: the registrant cache is aligned to 1 slot (matching _LANDING and @pinned_once; ledger issuance
+    only affects sec_person/sec, never BULK_SYSTEMS), and Slots drops every prior-scope value on a re-pin."""
     from spicyentities.bundles import Slots
     from spicyentities.landing_registrants import _REGISTRANTS
 
-    assert isinstance(_REGISTRANTS, Slots) and _REGISTRANTS._size == 2
+    assert isinstance(_REGISTRANTS, Slots) and _REGISTRANTS._size == 1
     slots, computed = Slots(2), []
 
     def get(reserved: str, pins: str) -> str:

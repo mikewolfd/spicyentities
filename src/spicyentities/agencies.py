@@ -340,7 +340,7 @@ def _queue_row(category: str, reason: str, left: tuple[str, str], right: tuple[s
     }
 
 
-def agency_records(view: AgencyView, agencies: list[dict[str, Any]], pins: Pins | None = None
+def agency_records(view: AgencyView, agencies: list[dict[str, Any]], pins: Pins
                    ) -> dict[str, list[dict[str, Any]]]:
     """The view's agency claims, judgements, queue rows and fiscal-code attribute rows.
 
@@ -350,8 +350,6 @@ def agency_records(view: AgencyView, agencies: list[dict[str, Any]], pins: Pins 
     agencies the roster gives two regulations.gov codes, and LCNAF batch-1 rows that wait for individual decisions.
     """
     from datetime import UTC, datetime
-
-    from spicyentities.bundles import load_pins
 
     by_fr = {row["id"]: row for row in agencies}
     slug = {row["id"]: row["slug"] for row in agencies}
@@ -447,8 +445,7 @@ def agency_records(view: AgencyView, agencies: list[dict[str, Any]], pins: Pins 
                     "claim_source": VIEW_METHOD, "upstream_status": None, "valid_from": None, "valid_through": None,
                     "locator": f"{view.view_id}#fr{row['id']}", "source_sha256": view.sha(ORGANIZATIONS_MEMBER),
                 })
-    # LCNAF batch 1 (GOV-B): the view seals exactly the mechanical rows; the judged rest waits for G2.
-    pins = load_pins() if pins is None else pins  # I1: the build's one snapshot when it passes one
+    # LCNAF batch 1 (GOV-B): the view seals exactly the mechanical rows; the judged rest waits for G2 (I1: caller's pins).
     if LCNAF_BATCH_BUNDLE in pins:
         batch = pins.rows(LCNAF_BATCH_BUNDLE)
         sealed = {(_fr_id(r["fr_resource"]), r["lcnaf_id"]) for r in view.members[LCNAF_MEMBER][1]}

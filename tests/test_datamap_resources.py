@@ -233,10 +233,11 @@ def test_every_agency_carries_its_numeric_fr_id_on_its_issued_entity() -> None:
     require_phase2_bundles()
     require_ledger_shards()
     from spicyentities._seed_data import _entity_specs
+    from spicyentities.bundles import load_pins
     from spicyentities.ledger import load_ledger
 
     agencies = seed_agencies(load_agency_view())
-    specs = {spec["anchor"]: spec for spec in _entity_specs(agencies, "YLQMY5SGNE55", "3M COMPANY")
+    specs = {spec["anchor"]: spec for spec in _entity_specs(agencies, "YLQMY5SGNE55", "3M COMPANY", None, load_pins())
              if spec["anchor"][0] == "federal_agencies"}
     held = {(value, vt is None) for spec in specs.values()
             for system, value, _, _, vt in spec["identifiers"] if system == "federal_register_agency"}

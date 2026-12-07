@@ -392,9 +392,10 @@ def test_committee_seat_mentions_judge_to_the_landed_committees() -> None:
         landed_relationships,
     )
 
-    codes = frozenset(spec["anchor"][1] for spec in landed().specs if spec["anchor"][0] == "house_committee")
-    judgements, counts = committee_mention_judgements(landed_relationships().mentions, codes,
-                                                      committee_era_corroboration())
+    pins = load_pins()
+    codes = frozenset(spec["anchor"][1] for spec in landed(pins=pins).specs if spec["anchor"][0] == "house_committee")
+    judgements, counts = committee_mention_judgements(landed_relationships(pins).mentions, codes,
+                                                      committee_era_corroboration(pins))
     # 285 systemCode mentions (RL3); hsec00, jsik00 and a task-force code are not congress.gov committees.
     assert (counts["mentions"], counts["judged"], counts["no committee entity"]) == (285, 282, 3)
     assert {j["grade"] for j in judgements} <= {"E4", "E5"}
@@ -600,7 +601,7 @@ def test_the_pinned_rl5_receipts_pass_the_provenance_check() -> None:
 
     pins = load_pins()
     assert rl5_pins_complete(pins)
-    check_rl5_receipts(pins, _rl5_receipts(), pinned_publication_index_sha256())
+    check_rl5_receipts(pins, _rl5_receipts(), pinned_publication_index_sha256(pins))
     assert not rl5_pins_complete({k: v for k, v in pins.items() if not k.startswith("rl5-")})  # none: no landing
 
 
@@ -640,8 +641,9 @@ def test_incomplete_rl5_receipts_refuse(omission: str) -> None:
         _seed_input(receipts)["index_sha256"] = "0" * 64
     else:
         _seed_input(receipts)["family"] = "something-else"
+    pins = load_pins()
     with pytest.raises(ValueError, match="ACQ-RL5 receipts"):
-        check_rl5_receipts(load_pins(), receipts, pinned_publication_index_sha256())
+        check_rl5_receipts(pins, receipts, pinned_publication_index_sha256(pins))
 
 
 def test_a_re_pin_in_a_warm_process_is_re_checked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -682,15 +684,24 @@ def test_a_re_pin_between_key_and_read_is_keyed_to_what_was_read(tmp_path: Path,
 
     manifest = json.loads(bundles.PIN_PATH.read_bytes())
     manifest["files"] = [e for e in manifest["files"] if not e["name"].startswith("rl5-")]
+    flipped_body = json.dumps(manifest).encode()
     flipped = tmp_path / "phase2.pin.json"
-    flipped.write_text(json.dumps(manifest))
+    flipped.write_bytes(flipped_body)
+    flipped_sha = sha256(flipped_body).hexdigest()
     reads: list[str] = []
 
-    class RePinnedAfterRead(type(bundles.PIN_PATH)):  # type: ignore[misc]
+    class InstrumentedPinPath(type(bundles.PIN_PATH)):  # type: ignore[misc]
         def read_bytes(self) -> bytes:
             body = super().read_bytes()
             reads.append(sha256(body).hexdigest())
-            monkeypatch.setattr(bundles, "PIN_PATH", flipped)  # a concurrent re-pin, just after this read
+            return body
+
+    instrumented_flipped = InstrumentedPinPath(flipped)
+
+    class RePinnedAfterRead(InstrumentedPinPath):  # type: ignore[misc]
+        def read_bytes(self) -> bytes:
+            body = super().read_bytes()
+            monkeypatch.setattr(bundles, "PIN_PATH", instrumented_flipped)  # a concurrent re-pin, just after this read
             return body
 
     landed_ultimate_parents.slot.get("reset", lambda: None)  # force a computation on the next call
@@ -699,7 +710,8 @@ def test_a_re_pin_between_key_and_read_is_keyed_to_what_was_read(tmp_path: Path,
     assert len(reads) == 1 and landed_ultimate_parents.slot.key[1] == reads[0]  # keyed by the one read
     assert parents is not None and (parents.counts["edges"], parents.counts["queue"]) == (19525, 6651)
     assert landed_ultimate_parents() is None  # the flipped pins: their own key and value
-    assert landed_ultimate_parents.slot.key[1] == sha256(flipped.read_bytes()).hexdigest()
+    assert len(reads) == 2 and reads[1] == flipped_sha
+    assert landed_ultimate_parents.slot.key[1] == flipped_sha
 
 
 def test_rl4_and_rl5_refuse_without_the_base_edge_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -719,9 +731,10 @@ def test_rl4_and_rl5_refuse_without_the_base_edge_bundle(tmp_path: Path, monkeyp
     with pytest.raises(ValueError, match="ACQ-RL4 is pinned but the base relationship bundle rl-edges is not"):
         landed_insiders()
     with pytest.raises(ValueError, match="base relationship bundle rl-edges is not"):
-        rels = landed_relationships()
+        pins = bundles.load_pins()
+        rels = landed_relationships(pins)
         assert rels.edges is None
-        _with_insider_edges(rels)  # the edge path
+        _with_insider_edges(rels, pins)  # the edge path
 
 
 @pytest.mark.parametrize(("locator", "table"), [

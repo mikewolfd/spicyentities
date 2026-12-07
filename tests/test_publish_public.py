@@ -1089,3 +1089,84 @@ def test_publish_public_has_no_hardcoded_developer_paths() -> None:
     assert ("/Use" + "rs/") not in source
     assert "/home/" not in source
     assert "../artifacts/" not in source
+
+
+def test_vectorized_first_unsorted_row_handles_multi_key_nulls_boundaries_and_dictionaries() -> None:
+    """N4: vectorized `_first_unsorted_row` matches PyArrow ascending nulls-at-end order across all edge cases."""
+    # Sorted multi-key table with NULLs at end (matches table.sort_by(..., "at_end"))
+    raw = pa.table({
+        "k1": pa.array(["b", "a", None, "a", "a", None, "b"], pa.string()),
+        "k2": pa.array([1, None, 2, 1, 1, None, None], pa.int64()),
+        "k3": pa.array(["z", "a", "x", "b", "a", "m", "q"], pa.string()),
+    })
+    sorted_tbl = raw.sort_by([(c, "ascending", "at_end") for c in ("k1", "k2", "k3")])
+    assert pp._first_unsorted_row(sorted_tbl, ("k1", "k2", "k3")) is None
+    assert pp._first_unsorted_row(sorted_tbl, ("k1", "k2", "k3"), batch_size=3) is None
+
+    # NULL before non-NULL on primary key violates nulls-at-end at row 1
+    null_first = pa.table({"k1": pa.array([None, "a"], pa.string())})
+    assert pp._first_unsorted_row(null_first, ("k1",)) == 1
+
+    # NULL before non-NULL on secondary key under tied primary key violates at row 1
+    null_first_sec = pa.table({
+        "k1": pa.array(["a", "a", "a"], pa.string()),
+        "k2": pa.array([None, "x", "y"], pa.string()),
+    })
+    assert pp._first_unsorted_row(null_first_sec, ("k1", "k2")) == 1
+
+    # All-NULL primary key falls through cleanly to secondary key
+    all_null_k1 = pa.table({
+        "k1": pa.array([None, None, None], pa.string()),
+        "k2": pa.array([1, 3, 2], pa.int64()),
+    })
+    assert pp._first_unsorted_row(all_null_k1, ("k1", "k2")) == 2
+
+    # Exact first violating row: row 1 violates k2 while row 2 violates k1 -> reports row 1 (not row 2)
+    earliest = pa.table({
+        "k1": pa.array(["b", "b", "a"], pa.string()),
+        "k2": pa.array([2, 1, 9], pa.int64()),
+    })
+    assert pp._first_unsorted_row(earliest, ("k1", "k2")) == 1
+
+    # Violation right across batch_size seam + multi-chunk ChunkedArray
+    chunk1 = pa.table({"k1": pa.array(["a", "b", "c", "e"], pa.string())})
+    chunk2 = pa.table({"k1": pa.array(["d", "f"], pa.string())})
+    chunked = pa.concat_tables([chunk1, chunk2])
+    assert pp._first_unsorted_row(chunked, ("k1",), batch_size=4) == 4
+
+    # Dictionary-encoded sort column works identically
+    dict_tbl = pa.table({"k1": pa.array(["a", "c", "b"], pa.string()).dictionary_encode()})
+    assert pp._first_unsorted_row(dict_tbl, ("k1",)) == 2
+
+
+def test_vectorized_audit_rejects_null_duplicate_ids_and_orphan_successors_and_witnesses(tmp_path: Path) -> None:
+    """N4: vectorized audit_export_dir preserves strict fail-closed refusal across all ID/endpoint checks."""
+    _, rel_dir = _fresh_release_dir(tmp_path / "case_dup")
+    people_path = rel_dir / "people.parquet"
+    ptbl = pq.read_table(people_path)
+    dup_tbl = pa.concat_tables([ptbl, ptbl.slice(0, 1)])
+    pp._write_optimized_parquet(dup_tbl, people_path, ("person_id",))
+    with pytest.raises(pp.PrivacyAuditError, match="NULL or duplicate person_id"):
+        pp.audit_export_dir(rel_dir)
+
+    _, rel_dir2 = _fresh_release_dir(tmp_path / "case_succ")
+    er_path = rel_dir2 / "entity_resolution.parquet"
+    er = pq.read_table(er_path)
+    rows = er.to_pylist()
+    rows[0]["successor_entity_ids"] = "org:0000000000000001 org:9999999999999999"
+    pp._write_optimized_parquet(pa.Table.from_pylist(rows, schema=er.schema), er_path, ("entity_id",))
+    with pytest.raises(pp.PrivacyAuditError, match="successor_entity_ids.*non-publishable"):
+        pp.audit_export_dir(rel_dir2)
+
+    _, rel_dir3 = _fresh_release_dir(tmp_path / "case_wit")
+    wd_path = rel_dir3 / "witness_appearance_decisions.parquet"
+    wd = pq.read_table(wd_path)
+    wrows = wd.to_pylist()
+    wrows[0]["lda_lobbyist_id"] = "ORPHAN-LOBBYIST"
+    pp._write_optimized_parquet(
+        pa.Table.from_pylist(wrows, schema=wd.schema),
+        wd_path,
+        pp.PUBLIC_TABLE_MAP["witness_appearance_decisions"].sort_keys,
+    )
+    with pytest.raises(pp.PrivacyAuditError, match="lda_lobbyist_id.*outside publishable"):
+        pp.audit_export_dir(rel_dir3)

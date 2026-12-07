@@ -26,7 +26,7 @@ from typing import Any
 
 import pyarrow as pa
 
-from spicyentities.bundles import Pins, Slots, load_pins
+from spicyentities.bundles import Pins, Slots
 from spicyentities.landing import _sha16
 
 SOURCE = "p4-identifiers"
@@ -178,16 +178,15 @@ FROM ein527 ORDER BY ein
 """).to_arrow_table()
 
 
-# I4: bounded. Values computed under one pin manifest only (a re-pin drops the prior generation's GB-scale tables),
-# and at most two reserved sets under it: callers alternate two ledgers (repository and a test's own), and one slot
-# recomputed the ~0.9M-record landing on every switch (fix 5: unit suite 622 s vs 318 s).
-_REGISTRANTS = Slots(2)
+# I4/ss-xkvv: one bounded slot, matching _LANDING and @pinned_once. Ledger issuance only affects sec_person/sec
+# (never BULK_SYSTEMS), so callers alternating ledgers pass the same `reserved` set; keeping 1 slot ensures a warm
+# process never holds two ~0.9M-row Arrow table bundles in memory at once, and a re-pin drops the prior generation.
+_REGISTRANTS = Slots(1)
 
 
 def landed_registrants(patterns: tuple[tuple[str, str], ...], reserved: frozenset[tuple[str, str]],
-                       pins: Pins | None = None) -> RegistrantLanding:
+                       pins: Pins) -> RegistrantLanding:
     """The registrant landing for these patterns and reserved identifiers, computed from and keyed by one pin
-    snapshot (H3/I1: a re-pin recomputes; default: the manifest read once for this call)."""
-    snapshot = load_pins() if pins is None else pins
-    return _REGISTRANTS.get((patterns, reserved, snapshot.key),
-                            lambda: land_registrants(dict(patterns), reserved, snapshot), scope=snapshot.key)
+    snapshot (H3/I1: caller threads its one snapshot; a re-pin recomputes)."""
+    return _REGISTRANTS.get((patterns, reserved, pins.key),
+                            lambda: land_registrants(dict(patterns), reserved, pins), scope=pins.key)

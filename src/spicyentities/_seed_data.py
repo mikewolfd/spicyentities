@@ -47,7 +47,7 @@ from spicyentities.guards import (
     relationship_key,
     witness_guards,
 )
-from spicyentities.agencies import agency_records, load_agency_view
+from spicyentities.agencies import AgencyView, agency_records, load_agency_view
 from spicyentities.bundles import Pins, load_pins
 from spicyentities.discovery import profile_recipes
 from spicyentities.landing import _pattern, landed
@@ -1718,7 +1718,7 @@ def _agency_spec(row: Mapping[str, Any], by_fr: Mapping[int, Mapping[str, Any]],
 
 
 def _entity_specs(agencies: Sequence[Mapping[str, Any]], uei: str, legal_business_name: str,
-                  ledger: Ledger | None = None, pins: Pins | None = None) -> list[dict[str, Any]]:
+                  ledger: Ledger | None, pins: Pins) -> list[dict[str, Any]]:
     """Seed entities keyed by issuance anchor; IDs come from the ledger, never from names.
 
     `ledger` is the one the caller resolves against (default: the repository ledger): the landing's issuance
@@ -1777,21 +1777,21 @@ def _entity_specs(agencies: Sequence[Mapping[str, Any]], uei: str, legal_busines
     # demand (owner ruling 3). A witness identifier is admitted only when no other entity holds it (the landing's
     # one-owner rule; landing.Index for the bundles).
     specs += landed(ledger, pins).specs
-    witnesses = landed_witnesses(load_pins() if pins is None else pins).specs
+    witnesses = landed_witnesses(pins).specs
     held = {(spec["kind"], i[0], i[1]) for spec in specs for i in spec["identifiers"]}
     if clash := sorted(k for spec in witnesses for i in spec["identifiers"] if (k := (spec["kind"], i[0], i[1])) in held):
         raise ValueError(f"{len(clash)} minted witness identifiers already belong to another entity, e.g. {clash[:3]}")
     return specs + witnesses
 
 
-def _registrants(specs: Sequence[Mapping[str, Any]], pins: Pins | None = None) -> RegistrantLanding:
+def _registrants(specs: Sequence[Mapping[str, Any]], pins: Pins) -> RegistrantLanding:
     """The column-wise SAM/FEC/LDA landing, skipping every value an entity in `specs` already owns."""
     reserved = frozenset((system, value) for spec in specs for system, value, *_ in spec["identifiers"]
                          if system in BULK_SYSTEMS)
     return landed_registrants(tuple((system, _pattern(system).pattern) for system in BULK_SYSTEMS), reserved, pins)
 
 
-def _claims(specs: Sequence[Mapping[str, Any]], pins: Pins | None = None) -> list[EntityClaim]:
+def _claims(specs: Sequence[Mapping[str, Any]], pins: Pins) -> list[EntityClaim]:
     """Ledger claims: an entity recovers its ID through any identifier it has held,
     except an ended value of a time-scoped system, which may now name another entity.
     The column-wise registrants hold only their anchor, so it is their whole claim."""
@@ -1893,11 +1893,10 @@ def seed_relationships() -> list[dict[str, Any]]:
     ]
 
 
-def _with_insider_edges(rels: Any, pins: Pins | None = None) -> tuple[pa.Table | None, frozenset[str]]:
+def _with_insider_edges(rels: Any, pins: Pins) -> tuple[pa.Table | None, frozenset[str]]:
     """RL1-RL3's edges, RL4's insider roles and RL5's parents as one column-wise bulk, with their sources. H4: the
     RL4/RL5 landings are read before the base check; without the base bundle they refuse (as on the review-queue
     path), so no early return drops their edges while their other rows land."""
-    pins = load_pins() if pins is None else pins
     extras = [extra for extra in (landed_insiders(pins), landed_ultimate_parents(pins)) if extra is not None]  # RL4, RL5
     if rels.edges is None:
         return rels.edges, rels.sources
@@ -2012,11 +2011,12 @@ def _seed_rows_by_dataset(
     ledger: Ledger,
     pins: Pins,
     *,
+    agency_view: AgencyView | None = None,
     as_of: str = "2026-11-22",
 ) -> dict[str, list[dict[str, Any]]]:
     """Every seed dataset's rows, each bundle read through `pins`, the build's one pin snapshot (I1)."""
     agency_rows = _agency_rows(agencies, sha_by_system["federal_agencies"])
-    gov = agency_records(load_agency_view(), list(agencies), pins)
+    gov = agency_records(load_agency_view() if agency_view is None else agency_view, list(agencies), pins)
     landing = landed(ledger, pins)
     specs = _entity_specs(agencies, sam_row["uei"], sam_row["legal_business_name"], ledger, pins)
     ids, missing = ledger.resolve(_claims(specs, pins), recovery_systems=anchor_recovery_systems())

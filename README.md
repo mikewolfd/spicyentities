@@ -176,3 +176,7 @@ uv pip install --no-deps -e ../data-design-kit -e ../spicy-stack/RefSpec
 ```
 
 Or point `UV_OVERRIDE` at a local requirements override file (e.g. `data-design-kit @ file:///path/to/data-design-kit`) during local development, keeping committed `pyproject.toml` and `uv.lock` pinned to public upstream commits.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE). Public federal records published under `https://data.spicygov.ai/spicyentities/` are subject to the statutory restrictions noted above (`52 U.S.C. 30111(a)(4)` and `5 U.S.C. 13107` exclusions).

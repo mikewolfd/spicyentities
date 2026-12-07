@@ -11,8 +11,10 @@ license = { file = "LICENSE" }
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "data-design-kit>=0.2.0",
-    "refspec>=0.1.0.dev31",
+    "duckdb>=1.5",
     "pyarrow>=18.0",
+    "pyyaml>=6.0",
+    "refspec>=0.1.0.dev31",
 ]
 
 [project.urls]

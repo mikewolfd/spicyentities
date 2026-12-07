@@ -506,11 +506,18 @@ def _relationship_statutory_violations(table: pa.Table, label: str) -> list[str]
                     violations.append(f"{label}: statutorily forbidden asserted_by {tok!r}")
 
     if "asserted_by" in cols and ("subject_system" in cols or "object_system" in cols):
-        for row in table.select([c for c in ("asserted_by", "subject_system", "object_system") if c in cols]).to_pylist():
-            ab = str(row.get("asserted_by") or "")
-            if "fec:" in ab.lower() and (row.get("subject_system") == "person_mention" or row.get("object_system") == "person_mention"):
-                violations.append(f"{label}: FEC edge with person_mention endpoint (52 U.S.C. 30111(a)(4))")
-                break
+        ab_col = table["asserted_by"]
+        if ab_col.null_count < table.num_rows:
+            is_fec = pc.fill_null(pc.match_substring(pc.utf8_lower(_as_string_col(ab_col)), "fec:"), False)
+            pm_masks = [
+                pc.fill_null(pc.equal(_as_string_col(table[c]), "person_mention"), False)
+                for c in ("subject_system", "object_system")
+                if c in cols and table[c].null_count < table.num_rows
+            ]
+            if pm_masks:
+                has_pm = pm_masks[0] if len(pm_masks) == 1 else pc.or_(pm_masks[0], pm_masks[1])
+                if pc.any(pc.and_(is_fec, has_pm)).as_py():
+                    violations.append(f"{label}: FEC edge with person_mention endpoint (52 U.S.C. 30111(a)(4))")
 
     if "evidence_locator" in cols:
         for loc in pc.unique(table["evidence_locator"]).to_pylist():
@@ -558,6 +565,86 @@ def _build_duckdb_examples(base_url: str, prefix: str) -> list[dict[str, str]]:
     ]
 
 
+def _as_string_col(col: pa.ChunkedArray | pa.Array) -> pa.ChunkedArray | pa.Array:
+    """Return `col` as Arrow `string` (avoiding casts when already `pa.string()`)."""
+    return col if pa.types.is_string(col.type) else col.cast(pa.string())
+
+
+def _composite_keys(table: pa.Table, columns: Sequence[str]) -> pa.ChunkedArray | pa.Array:
+    """Join string columns with `\\x1f` into a collision-free composite key vector for `pc.is_in`."""
+    cols = [_as_string_col(table[c]) for c in columns]
+    if len(cols) == 1:
+        return cols[0]
+    escaped = list(cols)
+    for idx in range(len(cols) - 1):
+        col = cols[idx]
+        if col.null_count < len(col) and pc.any(
+            pc.or_kleene(pc.match_substring(col, "\x1f"), pc.match_substring(col, "%"))
+        ).as_py():
+            escaped[idx] = pc.replace_substring(pc.replace_substring(col, "%", "%25"), "\x1f", "%1F")
+    return pc.binary_join_element_wise(*escaped, "\x1f")
+
+
+def _first_unsorted_row(table: pa.Table, sort_keys: Sequence[str], *, batch_size: int = 65_536) -> int | None:
+    """Return the first 0-based row index violating ascending nulls-at-end order on `sort_keys`, or None.
+
+    Uses chunked adjacent PyArrow vector comparisons (bounded O(batch_size) temporary memory) matching
+    `table.sort_by([(col, 'ascending', 'at_end') for col in sort_keys])`.
+    """
+    n = table.num_rows
+    if n <= 1 or not sort_keys:
+        return None
+    cols: list[pa.ChunkedArray | pa.Array] = []
+    for name in sort_keys:
+        col = table[name]
+        if pa.types.is_dictionary(col.type):
+            col = pc.dictionary_decode(col)
+        cols.append(col)
+
+    start = 0
+    while start < n - 1:
+        end = min(start + batch_size, n)
+        length = end - start - 1
+        tied: pa.Array | None = None
+        any_bad: pa.Array | None = None
+        for idx, col in enumerate(cols):
+            window = col.slice(start, end - start).combine_chunks()
+            if window.null_count == len(window) or pa.types.is_null(window.type):
+                continue  # all NULLs compare equal: no violation, ties unchanged
+            prev = window.slice(0, length)
+            curr = window.slice(1, length)
+            need_ties = idx + 1 < len(cols)
+            if window.null_count == 0:
+                col_lt = pc.less(curr, prev)
+                col_eq = pc.equal(curr, prev) if need_ties else None
+            else:
+                prev_null = pc.is_null(prev)
+                curr_null = pc.is_null(curr)
+                # Nulls belong at end: (prev is NULL and curr is valid) or (both valid and curr < prev).
+                col_lt = pc.or_(
+                    pc.and_(prev_null, pc.invert(curr_null)),
+                    pc.fill_null(pc.less(curr, prev), False),
+                )
+                col_eq = (
+                    pc.or_(
+                        pc.and_(prev_null, curr_null),
+                        pc.fill_null(pc.equal(curr, prev), False),
+                    )
+                    if need_ties
+                    else None
+                )
+            bad = col_lt if tied is None else pc.and_(tied, col_lt)
+            any_bad = bad if any_bad is None else pc.or_(any_bad, bad)
+            if need_ties and col_eq is not None:
+                tied = col_eq if tied is None else pc.and_(tied, col_eq)
+                if not pc.any(tied).as_py():
+                    break
+        if any_bad is not None and pc.any(any_bad).as_py():
+            return start + pc.index(any_bad, True).as_py() + 1
+        start = end - 1
+    return None
+
+
 def _check_sorted_and_stats(path: Path, table: pa.Table, sort_keys: Sequence[str], label: str) -> list[str]:
     """Verify Parquet ZSTD compression, row-group statistics on sort key, and sorted row order."""
     violations: list[str] = []
@@ -592,18 +679,10 @@ def _check_sorted_and_stats(path: Path, table: pa.Table, sort_keys: Sequence[str
                         f"{label}: row group {rg_idx} missing Parquet min/max statistics on sort column {key_col!r}"
                     )
 
-    # Verify non-decreasing sort order (nulls last) on active_keys
-    if table.num_rows > 1 and active_keys:
-        cols_data = [table[c].to_pylist() for c in active_keys]
-        prev_key: tuple[tuple[int, Any], ...] | None = None
-        for row_idx in range(table.num_rows):
-            cur_key = tuple((1, "") if cols_data[c][row_idx] is None else (0, cols_data[c][row_idx]) for c in range(len(active_keys)))
-            if prev_key is not None and cur_key < prev_key:
-                violations.append(
-                    f"{label}: not sorted ascending on {list(active_keys)} at row {row_idx}"
-                )
-                break
-            prev_key = cur_key
+    # Verify non-decreasing sort order (nulls last) on active_keys via vectorized PyArrow compute
+    bad_row = _first_unsorted_row(table, active_keys)
+    if bad_row is not None:
+        violations.append(f"{label}: not sorted ascending on {list(active_keys)} at row {bad_row}")
 
     return violations
 
@@ -658,100 +737,161 @@ def audit_export_dir(
                     f"{name}.parquet contains {non_pub.num_rows} row(s) with audience != 'publishable' ({bad_vals})"
                 )
 
-    # 2. Build authoritative exported publishable entity ID sets from people + organizations
+    # 2. Build authoritative exported publishable entity ID sets from people + organizations (vectorized Arrow)
     people_tbl = tables["people"]
     orgs_tbl = tables["organizations"]
-    pub_people = {v for v in people_tbl["person_id"].to_pylist() if v is not None}
-    pub_orgs = {v for v in orgs_tbl["org_id"].to_pylist() if v is not None}
-    if len(pub_people) != people_tbl.num_rows:
+    people_id_col = _as_string_col(people_tbl["person_id"])
+    orgs_id_col = _as_string_col(orgs_tbl["org_id"])
+    pub_people_arr = pc.unique(pc.drop_null(people_id_col))
+    pub_orgs_arr = pc.unique(pc.drop_null(orgs_id_col))
+    if people_id_col.null_count > 0 or len(pub_people_arr) != people_tbl.num_rows:
         violations.append("people.parquet contains NULL or duplicate person_id values")
-    if len(pub_orgs) != orgs_tbl.num_rows:
+    if orgs_id_col.null_count > 0 or len(pub_orgs_arr) != orgs_tbl.num_rows:
         violations.append("organizations.parquet contains NULL or duplicate org_id values")
-    pub_entities = pub_people | pub_orgs
+    pub_entities_arr = pc.unique(pa.chunked_array([pub_people_arr, pub_orgs_arr]))
 
-    if "parent_org_id" in orgs_tbl.column_names:
-        bad_parents = {v for v in orgs_tbl["parent_org_id"].to_pylist() if v is not None and v not in pub_orgs}
-        if bad_parents:
-            violations.append(
-                f"organizations.parquet references {len(bad_parents)} non-publishable parent_org_id(s): "
-                f"{sorted(bad_parents)[:5]}"
-            )
+    if "parent_org_id" in orgs_tbl.column_names and orgs_tbl.num_rows > 0:
+        pcol = orgs_tbl["parent_org_id"]
+        if pcol.null_count < orgs_tbl.num_rows:
+            pcol_s = _as_string_col(pcol)
+            bad_mask = pc.and_kleene(pc.is_valid(pcol_s), pc.invert(pc.is_in(pcol_s, value_set=pub_orgs_arr)))
+            if pc.any(bad_mask).as_py():
+                bad_parents = pc.unique(pcol_s.filter(bad_mask)).to_pylist()
+                violations.append(
+                    f"organizations.parquet references {len(bad_parents)} non-publishable parent_org_id(s): "
+                    f"{sorted(bad_parents)[:5]}"
+                )
 
-    # Helper to verify an entity-ID column against an allowed ID set
-    def check_id_col(name: str, tbl: pa.Table, col: str, allowed: set[str], *, allow_null: bool = False) -> None:
+    # Helper to verify an entity-ID column against an allowed Arrow value set
+    def check_id_col(name: str, tbl: pa.Table, col: str, allowed: pa.Array, *, allow_null: bool = False) -> None:
         if col not in tbl.column_names or tbl.num_rows == 0:
             return
-        vals = tbl[col].to_pylist()
-        if not allow_null and any(v is None for v in vals):
+        arr = tbl[col]
+        if not allow_null and arr.null_count > 0:
             violations.append(f"{name}.parquet has NULL values in required ID column {col!r}")
-        bad = {v for v in vals if v is not None and v not in allowed}
-        if bad:
+        if arr.null_count == tbl.num_rows:
+            return
+        arr_s = _as_string_col(arr)
+        bad_mask = pc.and_kleene(pc.is_valid(arr_s), pc.invert(pc.is_in(arr_s, value_set=allowed)))
+        if pc.any(bad_mask).as_py():
+            bad = pc.unique(arr_s.filter(bad_mask)).to_pylist()
             violations.append(
                 f"{name}.parquet.{col} references {len(bad)} entity ID(s) outside publishable set: {sorted(bad)[:5]}"
             )
 
-    # 3. Build exported identifier lookup (entity_kind, source_system, source_identifier) -> entity_id
-    ident_map: dict[tuple[str, str, str], str] = {}
-    ident_by_sys: dict[tuple[str, str], str] = {}
-    if "entity_identifiers" in tables:
-        id_tbl = tables["entity_identifiers"]
+    # 3. Verify exported entity_identifiers and prepare lazy Arrow lookup vectors
+    id_tbl = tables.get("entity_identifiers")
+    id_valid_tbl: pa.Table | None = None
+    if id_tbl is not None:
         cols = set(id_tbl.column_names)
         if "person_id" in cols:
-            check_id_col("entity_identifiers", id_tbl, "person_id", pub_people, allow_null=True)
+            check_id_col("entity_identifiers", id_tbl, "person_id", pub_people_arr, allow_null=True)
         if "org_id" in cols:
-            check_id_col("entity_identifiers", id_tbl, "org_id", pub_orgs, allow_null=True)
+            check_id_col("entity_identifiers", id_tbl, "org_id", pub_orgs_arr, allow_null=True)
         if "entity_id" in cols:
-            check_id_col("entity_identifiers", id_tbl, "entity_id", pub_entities, allow_null=False)
-        for row in id_tbl.to_pylist():
-            eid = row.get("entity_id") or row.get("person_id") or row.get("org_id")
-            if eid is None or eid not in pub_entities:
-                violations.append(f"entity_identifiers.parquet row references non-publishable entity {eid!r}")
-                break
-            if "entity_kind" in row and "source_system" in row and "source_identifier" in row:
-                ident_map[(row["entity_kind"], row["source_system"], row["source_identifier"])] = eid
-                ident_by_sys[(row["source_system"], row["source_identifier"])] = eid
+            check_id_col("entity_identifiers", id_tbl, "entity_id", pub_entities_arr, allow_null=False)
+        if id_tbl.num_rows > 0:
+            eid_cols: list[pa.ChunkedArray | pa.Array] = []
+            for c in ("entity_id", "person_id", "org_id"):
+                if c in cols:
+                    raw_c = id_tbl[c]
+                    if raw_c.null_count == id_tbl.num_rows:
+                        eid_cols.append(pa.nulls(id_tbl.num_rows, pa.string()))
+                    else:
+                        s_c = _as_string_col(raw_c)
+                        eid_cols.append(pc.if_else(pc.equal(s_c, ""), None, s_c))
+            if len(eid_cols) > 1:
+                eid_col: pa.ChunkedArray | pa.Array = pc.coalesce(*eid_cols)
+            elif len(eid_cols) == 1:
+                eid_col = eid_cols[0]
+            else:
+                eid_col = pa.nulls(id_tbl.num_rows, pa.string())
+            valid_eid_mask = pc.and_kleene(pc.is_valid(eid_col), pc.is_in(eid_col, value_set=pub_entities_arr))
+            bad_eid_mask = pc.invert(valid_eid_mask)
+            if pc.any(bad_eid_mask).as_py():
+                first_bad = pc.index(bad_eid_mask, True).as_py()
+                bad_val = eid_col[first_bad].as_py()
+                violations.append(f"entity_identifiers.parquet row references non-publishable entity {bad_val!r}")
+                id_valid_tbl = id_tbl.filter(valid_eid_mask)
+            else:
+                id_valid_tbl = id_tbl
+        else:
+            id_valid_tbl = id_tbl
+
+    ident_triples_arr: pa.Array | None = None
+    ident_pairs_arr: pa.Array | None = None
+
+    def get_ident_triples() -> pa.Array:
+        nonlocal ident_triples_arr
+        if ident_triples_arr is None:
+            if (
+                id_valid_tbl is not None
+                and id_valid_tbl.num_rows > 0
+                and {"entity_kind", "source_system", "source_identifier"} <= set(id_valid_tbl.column_names)
+            ):
+                ident_triples_arr = pc.unique(
+                    pc.drop_null(_composite_keys(id_valid_tbl, ("entity_kind", "source_system", "source_identifier")))
+                )
+            else:
+                ident_triples_arr = pa.array([], type=pa.string())
+        return ident_triples_arr
+
+    def get_ident_pairs() -> pa.Array:
+        nonlocal ident_pairs_arr
+        if ident_pairs_arr is None:
+            if (
+                id_valid_tbl is not None
+                and id_valid_tbl.num_rows > 0
+                and {"source_system", "source_identifier"} <= set(id_valid_tbl.column_names)
+            ):
+                ident_pairs_arr = pc.unique(
+                    pc.drop_null(_composite_keys(id_valid_tbl, ("source_system", "source_identifier")))
+                )
+            else:
+                ident_pairs_arr = pa.array([], type=pa.string())
+        return ident_pairs_arr
 
     # 4. Per-table referential integrity and statutory checks
     if "entity_resolution" in tables:
         er = tables["entity_resolution"]
-        check_id_col("entity_resolution", er, "entity_id", pub_entities, allow_null=False)
-        check_id_col("entity_resolution", er, "current_entity_id", pub_entities, allow_null=True)
+        check_id_col("entity_resolution", er, "entity_id", pub_entities_arr, allow_null=False)
+        check_id_col("entity_resolution", er, "current_entity_id", pub_entities_arr, allow_null=True)
         for col in ("successor_entity_ids", "current_successor_entity_ids"):
-            if col in er.column_names:
-                bad_toks = {
-                    tok
-                    for val in er[col].to_pylist()
-                    if val
-                    for tok in str(val).split()
-                    if tok not in pub_entities
-                }
-                if bad_toks:
-                    violations.append(
-                        f"entity_resolution.parquet.{col} references non-publishable ID(s): {sorted(bad_toks)[:5]}"
+            if col in er.column_names and er.num_rows > 0 and er[col].null_count < er.num_rows:
+                non_null = pc.drop_null(_as_string_col(er[col]))
+                tokens = pc.list_flatten(pc.utf8_split_whitespace(non_null))
+                if len(tokens) > 0:
+                    bad_tok_mask = pc.and_kleene(
+                        pc.is_valid(tokens), pc.invert(pc.is_in(tokens, value_set=pub_entities_arr))
                     )
+                    if pc.any(bad_tok_mask).as_py():
+                        bad_toks = pc.unique(tokens.filter(bad_tok_mask)).to_pylist()
+                        violations.append(
+                            f"entity_resolution.parquet.{col} references non-publishable ID(s): {sorted(bad_toks)[:5]}"
+                        )
 
     if "person_crosswalk" in tables:
-        check_id_col("person_crosswalk", tables["person_crosswalk"], "person_id", pub_people, allow_null=False)
+        check_id_col("person_crosswalk", tables["person_crosswalk"], "person_id", pub_people_arr, allow_null=False)
 
     if "organization_crosswalk" in tables:
         oc = tables["organization_crosswalk"]
-        check_id_col("organization_crosswalk", oc, "org_id", pub_orgs, allow_null=False)
-        check_id_col("organization_crosswalk", oc, "parent_org_id", pub_orgs, allow_null=True)
+        check_id_col("organization_crosswalk", oc, "org_id", pub_orgs_arr, allow_null=False)
+        check_id_col("organization_crosswalk", oc, "parent_org_id", pub_orgs_arr, allow_null=True)
 
     if "entity_labels" in tables:
-        check_id_col("entity_labels", tables["entity_labels"], "entity_id", pub_entities, allow_null=False)
+        check_id_col("entity_labels", tables["entity_labels"], "entity_id", pub_entities_arr, allow_null=False)
 
     if "entity_lifecycle_events" in tables:
         le = tables["entity_lifecycle_events"]
-        check_id_col("entity_lifecycle_events", le, "entity_id", pub_entities, allow_null=False)
-        check_id_col("entity_lifecycle_events", le, "related_entity_id", pub_entities, allow_null=True)
+        check_id_col("entity_lifecycle_events", le, "entity_id", pub_entities_arr, allow_null=False)
+        check_id_col("entity_lifecycle_events", le, "related_entity_id", pub_entities_arr, allow_null=True)
 
     if "entity_redirects" in tables:
         rd = tables["entity_redirects"]
-        check_id_col("entity_redirects", rd, "superseded_id", pub_entities, allow_null=False)
-        check_id_col("entity_redirects", rd, "current_id", pub_entities, allow_null=False)
-        check_id_col("entity_redirects", rd, "target_entity_id", pub_entities, allow_null=True)
-        check_id_col("entity_redirects", rd, "entity_id", pub_entities, allow_null=True)
+        check_id_col("entity_redirects", rd, "superseded_id", pub_entities_arr, allow_null=False)
+        check_id_col("entity_redirects", rd, "current_id", pub_entities_arr, allow_null=False)
+        check_id_col("entity_redirects", rd, "target_entity_id", pub_entities_arr, allow_null=True)
+        check_id_col("entity_redirects", rd, "entity_id", pub_entities_arr, allow_null=True)
 
     if "entity_judgements" in tables:
         ej = tables["entity_judgements"]
@@ -770,8 +910,8 @@ def audit_export_dir(
                     f"entity_judgements.parquet contains {retracted.num_rows} retracted judgement(s) "
                     "(non-null retracted_at); retracted judgements must never be exported"
                 )
-        check_id_col("entity_judgements", ej, "left_entity_id", pub_entities, allow_null=True)
-        check_id_col("entity_judgements", ej, "right_entity_id", pub_entities, allow_null=True)
+        check_id_col("entity_judgements", ej, "left_entity_id", pub_entities_arr, allow_null=True)
+        check_id_col("entity_judgements", ej, "right_entity_id", pub_entities_arr, allow_null=True)
         if (
             ej.num_rows > 0
             and {"entity_kind", "left_source_system", "left_source_identifier", "right_source_system", "right_source_identifier"} <= set(ej.column_names)
@@ -781,18 +921,29 @@ def audit_export_dir(
                     "entity_judgements.parquet is non-empty but entity_identifiers.parquet is missing for endpoint verification"
                 )
             else:
-                for row in ej.select([
-                    "entity_kind", "left_source_system", "left_source_identifier",
-                    "right_source_system", "right_source_identifier",
-                ]).to_pylist():
-                    lk = (row["entity_kind"], row["left_source_system"], row["left_source_identifier"])
-                    rk = (row["entity_kind"], row["right_source_system"], row["right_source_identifier"])
-                    if lk not in ident_map or rk not in ident_map:
-                        violations.append(
-                            f"entity_judgements.parquet references identifier pair not in exported publishable "
-                            f"entity_identifiers: {lk} ~ {rk}"
-                        )
-                        break
+                triples = get_ident_triples()
+                left_keys = _composite_keys(ej, ("entity_kind", "left_source_system", "left_source_identifier"))
+                right_keys = _composite_keys(ej, ("entity_kind", "right_source_system", "right_source_identifier"))
+                bad_ej = pc.or_kleene(
+                    pc.or_kleene(pc.is_null(left_keys), pc.invert(pc.is_in(left_keys, value_set=triples))),
+                    pc.or_kleene(pc.is_null(right_keys), pc.invert(pc.is_in(right_keys, value_set=triples))),
+                )
+                if pc.any(bad_ej).as_py():
+                    idx = pc.index(bad_ej, True).as_py()
+                    lk = (
+                        ej["entity_kind"][idx].as_py(),
+                        ej["left_source_system"][idx].as_py(),
+                        ej["left_source_identifier"][idx].as_py(),
+                    )
+                    rk = (
+                        ej["entity_kind"][idx].as_py(),
+                        ej["right_source_system"][idx].as_py(),
+                        ej["right_source_identifier"][idx].as_py(),
+                    )
+                    violations.append(
+                        f"entity_judgements.parquet references identifier pair not in exported publishable "
+                        f"entity_identifiers: {lk} ~ {rk}"
+                    )
 
     # Check BOTH projected_relationships AND entity_relationships (if planted)
     rel_count = 0
@@ -802,21 +953,27 @@ def audit_export_dir(
         rt = tables[rel_name]
         if rel_name == "projected_relationships":
             rel_count = rt.num_rows
-        check_id_col(rel_name, rt, "subject_entity_id", pub_entities, allow_null=False)
-        check_id_col(rel_name, rt, "object_entity_id", pub_entities, allow_null=False)
+        check_id_col(rel_name, rt, "subject_entity_id", pub_entities_arr, allow_null=False)
+        check_id_col(rel_name, rt, "object_entity_id", pub_entities_arr, allow_null=False)
         if (
             rt.num_rows > 0
             and "subject_entity_id" not in rt.column_names
             and {"subject_system", "subject_identifier", "object_system", "object_identifier"} <= set(rt.column_names)
         ):
-            for row in rt.select(["subject_system", "subject_identifier", "object_system", "object_identifier"]).to_pylist():
-                sk = (row["subject_system"], row["subject_identifier"])
-                ok = (row["object_system"], row["object_identifier"])
-                if sk not in ident_by_sys or ok not in ident_by_sys:
-                    violations.append(
-                        f"{rel_name}.parquet references non-publishable/unresolved endpoint(s): {sk} -> {ok}"
-                    )
-                    break
+            pairs = get_ident_pairs()
+            subj_keys = _composite_keys(rt, ("subject_system", "subject_identifier"))
+            obj_keys = _composite_keys(rt, ("object_system", "object_identifier"))
+            bad_rt = pc.or_kleene(
+                pc.or_kleene(pc.is_null(subj_keys), pc.invert(pc.is_in(subj_keys, value_set=pairs))),
+                pc.or_kleene(pc.is_null(obj_keys), pc.invert(pc.is_in(obj_keys, value_set=pairs))),
+            )
+            if pc.any(bad_rt).as_py():
+                idx = pc.index(bad_rt, True).as_py()
+                sk = (rt["subject_system"][idx].as_py(), rt["subject_identifier"][idx].as_py())
+                ok = (rt["object_system"][idx].as_py(), rt["object_identifier"][idx].as_py())
+                violations.append(
+                    f"{rel_name}.parquet references non-publishable/unresolved endpoint(s): {sk} -> {ok}"
+                )
         violations.extend(_relationship_statutory_violations(rt, f"{rel_name}.parquet"))
 
     if "witness_appearance_decisions" in tables:
@@ -827,27 +984,49 @@ def audit_export_dir(
                 violations.append(
                     f"witness_appearance_decisions.parquet contains {non_acc.num_rows} non-accepted decision(s)"
                 )
-        check_id_col("witness_appearance_decisions", wd, "entity_id", pub_people, allow_null=True)
-        check_id_col("witness_appearance_decisions", wd, "person_id", pub_people, allow_null=True)
+        check_id_col("witness_appearance_decisions", wd, "entity_id", pub_people_arr, allow_null=True)
+        check_id_col("witness_appearance_decisions", wd, "person_id", pub_people_arr, allow_null=True)
         if wd.num_rows > 0 and "witness_key" in wd.column_names:
             if "entity_identifiers" not in tables:
                 violations.append(
                     "witness_appearance_decisions.parquet is non-empty but entity_identifiers.parquet is missing for endpoint verification"
                 )
             else:
-                for row in wd.select([c for c in ("witness_key", "lda_lobbyist_id") if c in wd.column_names]).to_pylist():
-                    wk = row.get("witness_key")
-                    if wk is None or ("ct_witness_appearance", wk) not in ident_by_sys:
-                        violations.append(
-                            f"witness_appearance_decisions.parquet references witness_key {wk!r} outside publishable people"
-                        )
-                        break
-                    lob = row.get("lda_lobbyist_id")
-                    if lob is not None and ("lda_lobbyist", lob) not in ident_by_sys:
+                if (
+                    id_valid_tbl is not None
+                    and id_valid_tbl.num_rows > 0
+                    and {"source_system", "source_identifier"} <= set(id_valid_tbl.column_names)
+                ):
+                    id_sys = _as_string_col(id_valid_tbl["source_system"])
+                    id_val = _as_string_col(id_valid_tbl["source_identifier"])
+                    pub_wit_arr = pc.unique(
+                        pc.drop_null(id_val.filter(pc.and_kleene(pc.is_valid(id_sys), pc.equal(id_sys, "ct_witness_appearance"))))
+                    )
+                    pub_lob_arr = pc.unique(
+                        pc.drop_null(id_val.filter(pc.and_kleene(pc.is_valid(id_sys), pc.equal(id_sys, "lda_lobbyist"))))
+                    )
+                else:
+                    pub_wit_arr = pa.array([], type=pa.string())
+                    pub_lob_arr = pa.array([], type=pa.string())
+
+                wk_col = wd["witness_key"]
+                wk_s = _as_string_col(wk_col) if wk_col.null_count < wd.num_rows else pa.nulls(wd.num_rows, pa.string())
+                bad_wk = pc.or_kleene(pc.is_null(wk_s), pc.invert(pc.is_in(wk_s, value_set=pub_wit_arr)))
+                if pc.any(bad_wk).as_py():
+                    idx = pc.index(bad_wk, True).as_py()
+                    wk = wk_s[idx].as_py()
+                    violations.append(
+                        f"witness_appearance_decisions.parquet references witness_key {wk!r} outside publishable people"
+                    )
+                elif "lda_lobbyist_id" in wd.column_names and wd["lda_lobbyist_id"].null_count < wd.num_rows:
+                    lob_s = _as_string_col(wd["lda_lobbyist_id"])
+                    bad_lob = pc.and_kleene(pc.is_valid(lob_s), pc.invert(pc.is_in(lob_s, value_set=pub_lob_arr)))
+                    if pc.any(bad_lob).as_py():
+                        idx = pc.index(bad_lob, True).as_py()
+                        lob = lob_s[idx].as_py()
                         violations.append(
                             f"witness_appearance_decisions.parquet references lda_lobbyist_id {lob!r} outside publishable people"
                         )
-                        break
 
     # 5. Fail-closed allowlist check (after detailed leak checks so planted bad tables report exact causes too)
     for name in sorted(by_name):
@@ -866,8 +1045,8 @@ def audit_export_dir(
 
     return {
         "passed": True,
-        "publishablePeople": len(pub_people),
-        "publishableOrganizations": len(pub_orgs),
+        "publishablePeople": len(pub_people_arr),
+        "publishableOrganizations": len(pub_orgs_arr),
         "publishableRelationships": rel_count,
         "tablesAudited": sorted(by_name),
         "verifiedAt": _utc_now_iso(),

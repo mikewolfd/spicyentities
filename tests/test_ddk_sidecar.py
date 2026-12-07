@@ -1,0 +1,710 @@
+"""Tests for `spicyentities.ddk_sidecar`: zero-copy DDK remote catalog sidecar, Iceberg v2, and R2 safety guards."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from datetime import UTC, date, datetime
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import threading
+from typing import Any
+
+import boto3
+import ddk.publication as dp
+from moto import mock_aws
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from ddk.catalog_access import CatalogError
+from spicyentities import ddk_sidecar as ds
+from spicyentities import publish_public as pp
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _write_src_table(path: Path, table: pa.Table) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(table, path)
+    return _sha256_file(path)
+
+
+def _build_realistic_12_table_export(
+    root: Path,
+    *,
+    public_base_url: str = "https://data.spicygov.ai",
+    release_id: str = "urn:spicyentities:release:seed-v30:abcdef123456",
+) -> tuple[Path, dict[str, Any]]:
+    """Create a realistic compiled catalog with exact ODCS types and export its 12 publishable tables."""
+    cat_dir = root / "compiled-catalog"
+    data_dir = root / "compiled-data"
+    cat_dir.mkdir(parents=True, exist_ok=True)
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    people = pa.table(
+        {
+            "person_id": pa.array(["person:0000000000000001", "person:9999999999999999"], type=pa.string()),
+            "canonical_name": pa.array(["Schumer, Charles E.", "Private Citizen"], type=pa.string()),
+            "normalized_name": pa.array(["charles e schumer", "private citizen"], type=pa.string()),
+            "birth_year": pa.array([1950, 1980], type=pa.int64()),
+            "primary_role": pa.array(["legislator", "witness"], type=pa.string()),
+            "status": pa.array(["active", "active"], type=pa.string()),
+            "audience": pa.array(["publishable", "internal_evidence_only"], type=pa.string()),
+        }
+    )
+    organizations = pa.table(
+        {
+            "org_id": pa.array(["org:0000000000000001", "org:0000000000000002", "org:9999999999999999"], type=pa.string()),
+            "canonical_name": pa.array(["Environmental Protection Agency", "Acme Corp", "Private Trust"], type=pa.string()),
+            "org_kind": pa.array(["federal_agency", "sec_registrant", "corporation"], type=pa.string()),
+            "parent_org_id": pa.array([None, None, None], type=pa.string()),
+            "state": pa.array(["DC", "DE", "NV"], type=pa.string()),
+            "country": pa.array(["US", "US", "US"], type=pa.string()),
+            "status": pa.array(["active", "active", "active"], type=pa.string()),
+            "audience": pa.array(["publishable", "publishable", "internal_evidence_only"], type=pa.string()),
+        }
+    )
+    # Use large_string on successor columns to match real seed-v30 DataFusion output!
+    entity_resolution = pa.table(
+        {
+            "entity_id": pa.array(["person:0000000000000001", "org:0000000000000001", "org:0000000000000002"], type=pa.string()),
+            "entity_kind": pa.array(["person", "organization", "organization"], type=pa.string()),
+            "status": pa.array(["active", "active", "active"], type=pa.string()),
+            "resolution_status": pa.array(["current", "current", "current"], type=pa.string()),
+            "current_entity_id": pa.array(["person:0000000000000001", "org:0000000000000001", "org:0000000000000002"], type=pa.string()),
+            "successor_entity_ids": pa.array([None, None, None], type=pa.large_string()),
+            "current_successor_entity_ids": pa.array([None, None, None], type=pa.large_string()),
+            "audience": pa.array(["publishable", "publishable", "publishable"], type=pa.string()),
+            "as_of": pa.array([date(2026, 12, 7)] * 3, type=pa.date32()),
+        }
+    )
+    person_crosswalk = pa.table(
+        {
+            "person_id": pa.array(["person:0000000000000001"], type=pa.string()),
+            "as_of": pa.array([date(2026, 12, 7)], type=pa.date32()),
+            "canonical_name": pa.array(["Schumer, Charles E."], type=pa.string()),
+            "primary_role": pa.array(["legislator"], type=pa.string()),
+            "birth_year": pa.array([1950], type=pa.int64()),
+            "status": pa.array(["active"], type=pa.string()),
+            "audience": pa.array(["publishable"], type=pa.string()),
+            "bioguide_id": pa.array(["S000148"], type=pa.string()),
+            "fjc_nid": pa.array([None], type=pa.string()),
+            "fec_candidate_id": pa.array(["S8NY00082"], type=pa.string()),
+            "npi": pa.array([None], type=pa.string()),
+            "identifier_count": pa.array([3], type=pa.int64()),
+            "affiliation_count": pa.array([1], type=pa.int64()),
+        }
+    )
+    organization_crosswalk = pa.table(
+        {
+            "org_id": pa.array(["org:0000000000000001", "org:0000000000000002"], type=pa.string()),
+            "as_of": pa.array([date(2026, 12, 7)] * 2, type=pa.date32()),
+            "canonical_name": pa.array(["Environmental Protection Agency", "Acme Corp"], type=pa.string()),
+            "org_kind": pa.array(["federal_agency", "sec_registrant"], type=pa.string()),
+            "parent_org_id": pa.array([None, None], type=pa.string()),
+            "status": pa.array(["active", "active"], type=pa.string()),
+            "audience": pa.array(["publishable", "publishable"], type=pa.string()),
+            "agency_id": pa.array(["environmental-protection-agency", None], type=pa.string()),
+            "agency_code": pa.array(["EPA", None], type=pa.string()),
+            "uei": pa.array([None, "V7K5K6LMN1P2"], type=pa.string()),
+            "ein": pa.array([None, "410417775"], type=pa.string()),
+            "sec_cik": pa.array([None, "0000066740"], type=pa.string()),
+            "fec_committee_id": pa.array([None, None], type=pa.string()),
+            "lda_registrant_id": pa.array([None, None], type=pa.string()),
+            "lda_client_id": pa.array([None, None], type=pa.string()),
+            "state": pa.array(["DC", "DE"], type=pa.string()),
+            "country": pa.array(["US", "US"], type=pa.string()),
+            "identifier_count": pa.array([1, 2], type=pa.int64()),
+            "affiliated_person_count": pa.array([0, 0], type=pa.int64()),
+        }
+    )
+    entity_identifiers = pa.table(
+        {
+            "entity_kind": pa.array(["person", "person", "person", "organization", "organization", "organization"], type=pa.string()),
+            "source_system": pa.array(["bioguide", "ct_witness_appearance", "lda_lobbyist", "regulations_gov_agency", "sam", "sec"], type=pa.string()),
+            "source_identifier": pa.array(["S000148", "df92b930964b5e43", "123456", "EPA", "V7K5K6LMN1P2", "0000066740"], type=pa.string()),
+            "person_id": pa.array(["person:0000000000000001", "person:0000000000000001", "person:0000000000000001", None, None, None], type=pa.string()),
+            "org_id": pa.array([None, None, None, "org:0000000000000001", "org:0000000000000002", "org:0000000000000002"], type=pa.string()),
+            "is_primary": pa.array([True, False, False, True, True, False], type=pa.bool_()),
+            "valid_from": pa.array([date(1999, 1, 3), None, None, None, None, None], type=pa.date32()),
+            "valid_through": pa.array([None, None, None, None, None, None], type=pa.date32()),
+        }
+    )
+    entity_labels = pa.table(
+        {
+            "entity_id": pa.array(["person:0000000000000001", "org:0000000000000001"], type=pa.string()),
+            "label_kind": pa.array(["canonical", "canonical"], type=pa.string()),
+            "label": pa.array(["Schumer, Charles E.", "Environmental Protection Agency"], type=pa.string()),
+            "tenure": pa.array([0, 0], type=pa.int64()),
+            "entity_kind": pa.array(["person", "organization"], type=pa.string()),
+            "valid_from": pa.array([None, None], type=pa.date32()),
+            "valid_through": pa.array([None, None], type=pa.date32()),
+        }
+    )
+    entity_lifecycle_events = pa.table(
+        {
+            "event_id": pa.array(["org:0000000000000001/renamed/1970-12-02"], type=pa.string()),
+            "entity_id": pa.array(["org:0000000000000001"], type=pa.string()),
+            "entity_kind": pa.array(["organization"], type=pa.string()),
+            "event_kind": pa.array(["renamed"], type=pa.string()),
+            "effective_on": pa.array([date(1970, 12, 2)], type=pa.date32()),
+            "related_entity_id": pa.array([None], type=pa.string()),
+            "evidence": pa.array(["seed:test#epa"], type=pa.string()),
+        }
+    )
+    entity_redirects = pa.table(
+        {
+            "superseded_id": pa.array([], type=pa.string()),
+            "entity_kind": pa.array([], type=pa.string()),
+            "current_id": pa.array([], type=pa.string()),
+            "reason": pa.array([], type=pa.string()),
+            "since": pa.array([], type=pa.date32()),
+        }
+    )
+    entity_judgements = pa.table(
+        {
+            "judgement_id": pa.array(["jdg-0000000000000001", "jdg-0000000000000002"], type=pa.string()),
+            "entity_kind": pa.array(["organization", "person"], type=pa.string()),
+            "left_source_system": pa.array(["sam", "bioguide"], type=pa.string()),
+            "left_source_identifier": pa.array(["V7K5K6LMN1P2", "S000148"], type=pa.string()),
+            "right_source_system": pa.array(["sec", "lda_lobbyist"], type=pa.string()),
+            "right_source_identifier": pa.array(["0000066740", "123456"], type=pa.string()),
+            "judgement": pa.array(["positive", "negative"], type=pa.string()),
+            "evidence_grade": pa.array(["E1", "E5"], type=pa.string()),
+            "method_version": pa.array(["sam-sec@1.0", "review@1.0"], type=pa.string()),
+            "actor": pa.array(["owner:test", "owner:test"], type=pa.string()),
+            "created_at": pa.array([datetime(2026, 12, 1, 0, 0, tzinfo=UTC)] * 2, type=pa.timestamp("us", tz="UTC")),
+            "retracted_at": pa.array([None, None], type=pa.timestamp("us", tz="UTC")),
+            "rationale": pa.array(["Exact SEC-SAM match", "Distinct individuals"], type=pa.string()),
+            "audience": pa.array(["publishable", "internal_evidence_only"], type=pa.string()),
+        }
+    )
+    projected_relationships = pa.table(
+        {
+            "relationship_key": pa.array(["bioguide:S000148|committee_member|regulations_gov_agency:EPA"], type=pa.string()),
+            "as_of": pa.array([date(2026, 12, 7)], type=pa.date32()),
+            "relationship_type": pa.array(["committee_member"], type=pa.string()),
+            "subject_kind": pa.array(["person"], type=pa.string()),
+            "subject_system": pa.array(["bioguide"], type=pa.string()),
+            "subject_identifier": pa.array(["S000148"], type=pa.string()),
+            "subject_entity_id": pa.array(["person:0000000000000001"], type=pa.string()),
+            "object_kind": pa.array(["organization"], type=pa.string()),
+            "object_system": pa.array(["regulations_gov_agency"], type=pa.string()),
+            "object_identifier": pa.array(["EPA"], type=pa.string()),
+            "object_entity_id": pa.array(["org:0000000000000001"], type=pa.string()),
+            "role_detail": pa.array(["Member"], type=pa.string()),
+            "valid_from": pa.array([date(2025, 1, 3)], type=pa.date32()),
+            "valid_through": pa.array([None], type=pa.date32()),
+            "is_current": pa.array([True], type=pa.bool_()),
+            "assumed_open": pa.array([False], type=pa.bool_()),
+            "asserted_by": pa.array(["congress:committee-assignments"], type=pa.string()),
+            "episode_count": pa.array([1], type=pa.int64()),
+            "conflict": pa.array([False], type=pa.bool_()),
+            "audience": pa.array(["publishable"], type=pa.string()),
+        }
+    )
+    witness_appearance_decisions = pa.table(
+        {
+            "decision_event_id": pa.array(["evt-0001"], type=pa.string()),
+            "as_of": pa.array([date(2026, 12, 7)], type=pa.date32()),
+            "decision": pa.array(["accepted"], type=pa.string()),
+            "rule": pa.array(["owner-witness-publication@2026-12-06"], type=pa.string()),
+            "witness_key": pa.array(["df92b930964b5e43"], type=pa.string()),
+            "witness_key_status": pa.array(["live"], type=pa.string()),
+            "witness_key_current": pa.array(["df92b930964b5e43"], type=pa.string()),
+            "lda_lobbyist_id": pa.array(["123456"], type=pa.string()),
+            "occasion": pa.array(["119-senate-test"], type=pa.string()),
+            "appearance_source": pa.array(["senate"], type=pa.string()),
+            "meeting_event_id": pa.array([1001], type=pa.int64()),
+            "chamber": pa.array(["senate"], type=pa.string()),
+            "house_event_id": pa.array([None], type=pa.int64()),
+            "ct_person_key_display": pa.array(["aaaaaaaaaaaaaaaa"], type=pa.string()),
+            "queue_id": pa.array(["rq-0000000000000001"], type=pa.string()),
+            "disposition": pa.array(["closed"], type=pa.string()),
+            "ruling": pa.array(["ratified"], type=pa.string()),
+            "audience": pa.array(["publishable"], type=pa.string()),
+        }
+    )
+
+    table_map = {
+        "people": people,
+        "organizations": organizations,
+        "entity_resolution": entity_resolution,
+        "person_crosswalk": person_crosswalk,
+        "organization_crosswalk": organization_crosswalk,
+        "entity_identifiers": entity_identifiers,
+        "entity_labels": entity_labels,
+        "entity_lifecycle_events": entity_lifecycle_events,
+        "entity_redirects": entity_redirects,
+        "entity_judgements": entity_judgements,
+        "projected_relationships": projected_relationships,
+        "witness_appearance_decisions": witness_appearance_decisions,
+    }
+
+    versions = []
+    for spec in pp.PUBLIC_TABLES:
+        dest = data_dir / "tables" / spec.layer / spec.source_filename
+        digest = _write_src_table(dest, table_map[spec.name])
+        versions.append({"dataset": spec.dataset_key, "reference": {"value": {"sha256": digest}}})
+
+    ddk_doc = {"releases": [{"id": release_id}], "versions": versions}
+    ddk_path = cat_dir / "catalog.ddk.json"
+    ddk_path.write_text(json.dumps(ddk_doc), encoding="utf-8")
+    lock_doc = {
+        "releaseId": release_id,
+        "extensions": {
+            "urn:ddk:catalog:output-set": [
+                {"path": "catalog.ddk.json", "sha256": _sha256_file(ddk_path), "role": "catalog"}
+            ]
+        },
+    }
+    (cat_dir / "catalog.lock.json").write_text(json.dumps(lock_doc), encoding="utf-8")
+
+    export_dir = root / "public-export"
+    manifest = pp.export_public_release(
+        cat_dir,
+        export_dir,
+        data_dir=data_dir,
+        base_url=f"{public_base_url.rstrip('/')}/spicyentities",
+        published_at="2026-12-07T07:22:14Z",
+    )
+    return export_dir, manifest
+
+
+def _start_s3_http_server(s3_client: Any, bucket: str) -> tuple[ThreadingHTTPServer, str]:
+    """Serve a moto S3 bucket over local loopback HTTP supporting GET, HEAD, and byte Range (206)."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _key(self) -> str:
+            return self.path.lstrip("/")
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            key = self._key()
+            try:
+                head = s3_client.head_object(Bucket=bucket, Key=key)
+            except Exception:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(head["ContentLength"]))
+            if head.get("ETag"):
+                self.send_header("ETag", str(head["ETag"]))
+            if head.get("ContentType"):
+                self.send_header("Content-Type", str(head["ContentType"]))
+            if head.get("CacheControl"):
+                self.send_header("Cache-Control", str(head["CacheControl"]))
+            self.end_headers()
+
+        def do_GET(self) -> None:  # noqa: N802
+            key = self._key()
+            range_hdr = self.headers.get("Range")
+            try:
+                resp = s3_client.get_object(Bucket=bucket, Key=key)
+                data = resp["Body"].read()
+            except Exception:
+                self.send_response(404)
+                self.end_headers()
+                return
+            total = len(data)
+            if range_hdr and range_hdr.startswith("bytes="):
+                spec = range_hdr.removeprefix("bytes=")
+                start_s, end_s = spec.split("-", 1)
+                start = int(start_s)
+                end = int(end_s) if end_s else total - 1
+                chunk = data[start : end + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                self.send_header("Content-Length", str(len(chunk)))
+                if resp.get("ETag"):
+                    self.send_header("ETag", str(resp["ETag"]))
+                self.end_headers()
+                self.wfile.write(chunk)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(total))
+            if resp.get("ETag"):
+                self.send_header("ETag", str(resp["ETag"]))
+            if resp.get("ContentType"):
+                self.send_header("Content-Type", str(resp["ContentType"]))
+            self.end_headers()
+            self.wfile.write(data)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    return server, f"http://{host}:{port}"
+
+
+# ---------------------------------------------------------------------------
+# 1. Wire parity: ddk-remote-pointer-v1 + Iceberg v2 + ODCS v3.2.0 + discovery
+# ---------------------------------------------------------------------------
+
+
+def test_build_sidecar_wire_parity_odcs_iceberg_and_discovery(tmp_path: Path) -> None:
+    export_dir, manifest = _build_realistic_12_table_export(tmp_path)
+    pub = ds.validate_publication_manifest(manifest, public_dir=export_dir)
+    out_dir = tmp_path / "sidecar-bundle"
+
+    sidecar = ds.build_sidecar_bundle(
+        pub,
+        output_dir=out_dir / "catalog",
+        bundle_dir=out_dir,
+        bucket="spicy-regs",
+    )
+
+    # 1. Verify current.json matches ddk-remote-pointer-v1 wire format
+    pointer = json.loads((out_dir / "current.json").read_bytes())
+    assert pointer["schema_version"] == "ddk-remote-pointer-v1"
+    assert pointer["dataset"] == "spicyentities"
+    assert pointer["release_id"] == sidecar.bundle.release_id
+    rm_pin = pointer["release_manifest"]
+    assert rm_pin["remote_key"].startswith("ddk-catalogs/spicyentities/releases/")
+    manifest_bytes = (out_dir / "release.manifest.json").read_bytes()
+    assert hashlib.sha256(manifest_bytes).hexdigest() == rm_pin["sha256"]
+    assert len(pointer["iceberg_snapshots"]) == 12
+
+    # 2. Verify catalog.ddk.json contents: strictly 12 public tables, concepts, lookup-keys, presets, discovery
+    cat = json.loads((out_dir / "catalog" / "catalog.ddk.json").read_bytes())
+    assert cat["audience"] == "public"
+    assert cat["id"] == ds.DEFAULT_CATALOG_ID
+    assert len(cat["datasets"]) == 12
+    dataset_aliases = {d["alias"] for d in cat["datasets"]}
+    assert dataset_aliases == {m.alias for m in ds.PUBLIC_TABLE_META.values()}
+
+    # Verify plain-English ODCS v3.2.0 purpose/usage/limitations and statutory boundaries
+    for d in cat["datasets"]:
+        desc = d["contract"]["description"]
+        assert desc["purpose"]
+        assert desc["usage"]
+        assert "52 U.S.C. 30111(a)(4)" in desc["limitations"]
+        assert "5 U.S.C. 13107" in desc["limitations"]
+        assert "publishable" in desc["limitations"].lower()
+
+    # Verify lookup keys cover all required entity & registry keys
+    lks = cat["extensions"][ds.LOOKUP_KEYS_EXT]
+    lk_fields = {tuple(e["fields"]) for e in lks}
+    for required_field in (("entity_id",), ("bioguide_id",), ("uei",), ("sec_cik",), ("fec_committee_id",), ("agency_code",), ("witness_key",)):
+        assert required_field in lk_fields
+
+    # Verify shared ontology concepts
+    concepts = {c["concept"] for c in cat["concepts"]}
+    assert "urn:ddk:legislative:concept:bioguide-id" in concepts
+    assert "urn:ddk:entity:concept:uei" in concepts
+    assert "urn:ddk:corporate:concept:sec-cik" in concepts
+    assert "urn:ddk:regulatory:concept:agency-code" in concepts
+    assert "urn:ddk:legislative:concept:witness-key" in concepts
+
+    # Verify urn:ddk:publisher:discovery + read-presets + derivations in projectExtensions
+    asm = cat["extensions"]["urn:ddk:catalog:assembly"]
+    pe_exts = asm["projectExtensions"][0]["extensions"]
+    assert ds.DISCOVERY_EXT in pe_exts
+    assert ds.READ_PRESETS_EXT in pe_exts
+    assert ds.DERIVATIONS_EXT in pe_exts
+    disc = pe_exts[ds.DISCOVERY_EXT]
+    assert disc["schemaVersion"] == 1
+    assert len(disc["records"]) == 12
+    assert len(disc["guides"]) == 2
+    assert "workflows" not in disc
+
+    # Verify dataset sourceSha256 in discovery matches catalog.ddk.json definitions byte-for-byte
+    ds_sha_by_id = {d["id"]: d["definition"]["source"]["sha256"] for d in cat["datasets"]}
+    for rec in disc["records"]:
+        tgt = rec["target"]
+        assert tgt["definition"]["sourceSha256"] == ds_sha_by_id[tgt["datasetId"]]
+
+    # 3. Verify Iceberg v2 .metadata.json AND Avro manifest + manifest_list for every table
+    assert len(sidecar.iceberg_avro_artifacts) == 24
+    for snap in pointer["iceberg_snapshots"]:
+        tname = snap["table_name"]
+        meta_bytes = (out_dir / "iceberg" / tname / "metadata" / f"{pointer['release_id'][:16]}.metadata.json").read_bytes()
+        inspected = dp.inspect_iceberg_table_metadata(meta_bytes)
+        assert inspected["current_snapshot_id"] == snap["snapshot_id"]
+        assert inspected["manifest_list"] == snap["manifest_list"]
+        man_bytes = (out_dir / "iceberg" / tname / "metadata" / f"manifest-{pointer['release_id'][:16]}.avro").read_bytes()
+        ml_bytes = (out_dir / "iceberg" / tname / "metadata" / f"snap-{pointer['release_id'][:16]}.avro").read_bytes()
+        ml_info = ds.inspect_avro_ocf_header(ml_bytes)
+        assert ml_info["record_count"] == 1
+        data_files = ds.decode_iceberg_manifest_data_files(man_bytes)
+        assert len(data_files) == 1
+        assert data_files[0]["file_path"] == manifest["tables"][tname]["url"]
+        assert data_files[0]["file_size_in_bytes"] == manifest["tables"][tname]["bytes"]
+        assert data_files[0]["record_count"] == manifest["tables"][tname]["rows"]
+
+    # 4. Verify offline verifier passes cleanly
+    ver = ds.verify_local_bundle(out_dir)
+    assert ver["verified"] is True
+    assert ver["tables"] == 12
+    assert ver["iceberg_avro_checked"] == 24
+
+
+# ---------------------------------------------------------------------------
+# 2. Fail-closed privacy & zero-internal-table refusal tests
+# ---------------------------------------------------------------------------
+
+
+def test_refuses_manifest_when_privacy_audit_failed_or_missing(tmp_path: Path) -> None:
+    _, manifest = _build_realistic_12_table_export(tmp_path)
+
+    bad_false = deepcopy(manifest)
+    bad_false["privacyAudit"]["passed"] = False
+    with pytest.raises(ds.SidecarError, match="privacyAudit.passed"):
+        ds.validate_publication_manifest(bad_false)
+
+    bad_missing = deepcopy(manifest)
+    del bad_missing["privacyAudit"]
+    with pytest.raises(ds.SidecarError, match="privacyAudit.passed"):
+        ds.validate_publication_manifest(bad_missing)
+
+
+@pytest.mark.parametrize(
+    "forbidden_table",
+    [
+        "identity_review_events",
+        "ct_witness_appearances",
+        "review_queue",
+        "entity_relationships",
+        "quarantine_witnesses",
+    ],
+)
+def test_refuses_any_internal_or_quarantine_table(tmp_path: Path, forbidden_table: str) -> None:
+    _, manifest = _build_realistic_12_table_export(tmp_path)
+    tampered = deepcopy(manifest)
+    tampered["tables"][forbidden_table] = deepcopy(manifest["tables"]["people"])
+    tampered["tables"][forbidden_table]["url"] = (
+        f"https://data.spicygov.ai/spicyentities/releases/seed-v30-deadbeef/{forbidden_table}.parquet"
+    )
+    with pytest.raises(ds.SidecarError, match="forbidden internal/quarantine table"):
+        ds.validate_publication_manifest(tampered)
+
+
+def test_refuses_non_publishable_table_audience(tmp_path: Path) -> None:
+    _, manifest = _build_realistic_12_table_export(tmp_path)
+    tampered = deepcopy(manifest)
+    tampered["tables"]["people"]["audience"] = "internal_evidence_only"
+    with pytest.raises(ds.SidecarError, match="expected 'publishable'"):
+        ds.validate_publication_manifest(tampered)
+
+
+def test_refuses_parquet_url_outside_spicyentities_releases(tmp_path: Path) -> None:
+    _, manifest = _build_realistic_12_table_export(tmp_path)
+    tampered = deepcopy(manifest)
+    tampered["tables"]["people"]["url"] = "https://data.spicygov.ai/generations/people/people.parquet"
+    with pytest.raises(ds.SidecarError, match="must start with"):
+        ds.validate_publication_manifest(tampered)
+
+
+def test_refuses_missing_required_public_table(tmp_path: Path) -> None:
+    _, manifest = _build_realistic_12_table_export(tmp_path)
+    tampered = deepcopy(manifest)
+    del tampered["tables"]["witness_appearance_decisions"]
+    with pytest.raises(ds.SidecarError, match="missing required public table"):
+        ds.validate_publication_manifest(tampered)
+
+
+# ---------------------------------------------------------------------------
+# 3. Hard R2 prefix isolation, zero-copy, and additive-only storage guards
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_prefix",
+    [
+        "",
+        "/",
+        "ddk-catalogs/spicy-regs",
+        "ddk-catalogs/spicy-regs/sub",
+        "spicyentities",
+        "generations",
+        "generations/foo",
+        "ddk-catalogs/spicyentities/../spicy-regs",
+        "ddk-catalogs/spicyentities/test.parquet",
+    ],
+)
+def test_validate_sidecar_prefix_hard_refuses_outside_prefix(bad_prefix: str) -> None:
+    with pytest.raises(ValueError):
+        ds.validate_sidecar_prefix(bad_prefix)
+
+
+@mock_aws
+def test_storage_adapter_hard_refuses_outside_keys_parquet_and_deletes() -> None:
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket="spicy-regs")
+    storage = ds.SidecarStorageAdapter(s3, bucket="spicy-regs")
+
+    # Outside prefix keys refused fail-closed
+    for forbidden_key in (
+        "ddk-catalogs/spicy-regs/current.json",
+        "spicyentities/publication.v1.json",
+        "publication.v2.json",
+        "generations/bills/abc/bills.json",
+        "ddk-catalogs/spicyentities/stray.json",
+    ):
+        with pytest.raises(CatalogError) as exc_info:
+            storage.put_bytes(forbidden_key, b"{}", if_none_match=True)
+        assert exc_info.value.code == "CATALOG-WRITE-OUTSIDE-PREFIX"
+
+    # Zero-copy: Parquet uploads are ALWAYS refused even inside releases/
+    with pytest.raises(CatalogError) as exc_info:
+        storage.put_bytes(
+            "ddk-catalogs/spicyentities/releases/abc/people.parquet",
+            b"PAR1",
+            if_none_match=True,
+        )
+    assert exc_info.value.code == "CATALOG-ZERO-COPY-VIOLATION"
+
+    # Pointer requires CAS precondition
+    with pytest.raises(CatalogError) as exc_info:
+        storage.put_bytes("ddk-catalogs/spicyentities/current.json", b"{}")
+    assert exc_info.value.code == "CATALOG-REMOTE-CONFLICT"
+
+    # Deletes are ALWAYS refused
+    with pytest.raises(CatalogError) as exc_info:
+        storage.delete_object("ddk-catalogs/spicyentities/current.json")
+    assert exc_info.value.code == "CATALOG-READONLY-DELETE"
+
+
+# ---------------------------------------------------------------------------
+# 4. End-to-end moto[s3] + HTTP publish order, sibling safety & idempotency
+# ---------------------------------------------------------------------------
+
+
+@mock_aws
+def test_moto_publish_upload_order_sibling_isolation_and_idempotent_republish(tmp_path: Path) -> None:
+    bucket = "spicy-regs"
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket=bucket)
+
+    server, base_url = _start_s3_http_server(s3, bucket)
+    try:
+        export_dir, manifest = _build_realistic_12_table_export(tmp_path, public_base_url=base_url)
+
+        # Upload pre-existing live public Parquet files + sibling sentinels into moto S3
+        pp.publish_export_to_r2(export_dir, client=s3, bucket=bucket, prefix="spicyentities")
+        sentinels = {
+            "ddk-catalogs/spicy-regs/current.json": b'{"sentinel":"spicy-regs"}\n',
+            "publication.v2.json": b'{"sentinel":"pub-v2"}\n',
+            "generations/bills/0000/artifact.json": b'{"sentinel":"gen"}\n',
+        }
+        for k, v in sentinels.items():
+            s3.put_object(Bucket=bucket, Key=k, Body=v, ContentType="application/json")
+        orig_pub_v1 = s3.get_object(Bucket=bucket, Key="spicyentities/publication.v1.json")["Body"].read()
+
+        pub_url = f"{base_url}/spicyentities/publication.v1.json"
+        fetcher = ds.AnonymousPublicFetcher(base_url, allow_insecure_http=True)
+
+        # 1. Dry run makes ZERO writes
+        dry = ds.dry_run_sidecar(
+            publication_url=pub_url,
+            public_base_url=base_url,
+            bucket=bucket,
+            fetcher=fetcher,
+            allow_insecure_http=True,
+        )
+        assert dry["dry_run"] is True
+        assert dry["parquet_upload_count"] == 0
+        assert dry["tables"] == 12
+        assert dry["schema_parity_passed"] == 12
+        with pytest.raises(Exception):
+            s3.head_object(Bucket=bucket, Key="ddk-catalogs/spicyentities/current.json")
+
+        # 2. First live publish
+        storage = ds.SidecarStorageAdapter(s3, bucket=bucket)
+        receipt1 = ds.publish_sidecar(
+            storage=storage,
+            publication_url=pub_url,
+            public_base_url=base_url,
+            bucket=bucket,
+            fetcher=fetcher,
+            allow_insecure_http=True,
+        )
+        assert receipt1["tables"] == 12
+        assert receipt1["iceberg_snapshots"] == 12
+        assert receipt1["iceberg_avro_verified"] == 24
+        assert len(receipt1["iceberg_avro_uploaded"]) == 24
+        assert receipt1["iceberg_avro_reused"] == []
+
+        # Strict upload order: ALL immutable release objects uploaded BEFORE current.json!
+        assert storage.put_keys[-1] == "ddk-catalogs/spicyentities/current.json"
+        release_puts = storage.put_keys[:-1]
+        assert len(release_puts) == 24 + 18  # 24 Avro + 12 metadata.json + 6 catalog files
+        assert all(k.startswith(f"ddk-catalogs/spicyentities/releases/{receipt1['release_id']}/") for k in release_puts)
+        assert not any(k.endswith(".parquet") for k in storage.put_keys)
+
+        # Verify Cache-Control headers
+        ptr_head = s3.head_object(Bucket=bucket, Key="ddk-catalogs/spicyentities/current.json")
+        assert ptr_head["CacheControl"] == "no-store"
+        cat_key = f"ddk-catalogs/spicyentities/releases/{receipt1['release_id']}/catalog/catalog.ddk.json"
+        cat_head = s3.head_object(Bucket=bucket, Key=cat_key)
+        assert cat_head["CacheControl"] == "public, max-age=31536000, immutable"
+
+        # Verify sibling bucket objects are completely untouched
+        for k, v in sentinels.items():
+            assert s3.get_object(Bucket=bucket, Key=k)["Body"].read() == v
+        assert s3.get_object(Bucket=bucket, Key="spicyentities/publication.v1.json")["Body"].read() == orig_pub_v1
+
+        # 3. Verify live readback over HTTP
+        live_ver = ds.verify_live_sidecar(
+            public_base_url=base_url,
+            bucket=bucket,
+            fetcher=fetcher,
+            expected_release_id=receipt1["release_id"],
+            allow_insecure_http=True,
+        )
+        assert live_ver["verified"] is True
+        assert live_ver["tables"] == 12
+        assert live_ver["verified_iceberg_snapshots"] == 12
+        assert live_ver["verified_manifest_lists"] == 12
+
+        # 4. Idempotent re-publish: same release_id, ZERO new PUTs!
+        storage2 = ds.SidecarStorageAdapter(s3, bucket=bucket)
+        receipt2 = ds.publish_sidecar(
+            storage=storage2,
+            publication_url=pub_url,
+            public_base_url=base_url,
+            bucket=bucket,
+            fetcher=fetcher,
+            allow_insecure_http=True,
+        )
+        assert receipt2["release_id"] == receipt1["release_id"]
+        assert receipt2["pointer_sha256"] == receipt1["pointer_sha256"]
+        assert receipt2["iceberg_avro_uploaded"] == []
+        assert len(receipt2["iceberg_avro_reused"]) == 24
+        assert receipt2["uploaded_keys"] == []
+        assert len(receipt2["reused_keys"]) == 18
+        # Zero immutable release objects re-uploaded on idempotent re-publish
+        assert all(k == "ddk-catalogs/spicyentities/current.json" for k in storage2.put_keys)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# ---------------------------------------------------------------------------
+# 5. CLI subcommands (build / verify / publish --dry-run)
+# ---------------------------------------------------------------------------
+
+
+def test_cli_build_and_verify_local(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    export_dir, _ = _build_realistic_12_table_export(tmp_path)
+    out_dir = tmp_path / "cli-bundle"
+
+    rc_build = ds.main(["build", "--public-dir", str(export_dir), "--output-dir", str(out_dir)])
+    assert rc_build == 0
+    built = json.loads(capsys.readouterr().out)
+    assert built["status"] == "built"
+    assert built["tables"] == 12
+    assert built["schema_parity_passed"] == 12
+
+    rc_verify = ds.main(["verify", "--bundle-dir", str(out_dir)])
+    assert rc_verify == 0
+    verified = json.loads(capsys.readouterr().out)
+    assert verified["verified"] is True
+    assert verified["tables"] == 12

@@ -20,7 +20,7 @@ dev = [
 ]
 # `python -m spicyentities.ledger upload-shards` (the R2 backup of the sealed ledger shards).
 backup = [
-    "boto3>=1.34",
+    "boto3>=1.36",
 ]
 # Gold-set estimators (plan G6, decision D5). ER-Evaluation is AGPL-3.0: evaluation only, never
 # imported by the catalog build or runtime, and not a default group (`uv sync --group eval`).

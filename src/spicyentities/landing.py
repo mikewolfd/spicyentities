@@ -978,6 +978,9 @@ class _Lander:
                     self.assert_pair(Assertion("person", bio, icpsr, GRADE_P2, VOTEVIEW_R2_METHOD, fetched_at,
                                                rationale, locator, "voteview-r2-members"))
             else:
+                if bio not in self.index.specs:
+                    self.landing.stats["not-in-spine"]["voteview-r2 bioguide outside the spine"] += 1
+                    continue
                 for rec_no, row in rows[old_n:]:
                     locator = f"record {rec_no}"
                     rationale = (f"Voteview HSall_members.csv ({VOTEVIEW_R2_METHOD}) adds {row['congress']}th "

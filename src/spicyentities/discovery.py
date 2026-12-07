@@ -403,6 +403,13 @@ VERSION_ROW_ACTIONS: dict[str, list[dict[str, Any]]] = {
             {"entity_id": "current_entity_id"},
             when={"field": "entity_kind", "equals": "organization"},
         ),
+        _recipe_action(
+            "open-rekinded-organization",
+            "Open re-kinded organization",
+            "organization-by-id",
+            {"entity_id": "current_entity_id"},
+            when={"field": "status", "equals": "rekinded"},
+        ),
     ],
     "linked/entity-lifecycle-events": [
         _recipe_action(
@@ -432,6 +439,13 @@ VERSION_ROW_ACTIONS: dict[str, list[dict[str, Any]]] = {
             "organization-by-id",
             {"entity_id": "related_entity_id"},
             when={"field": "entity_kind", "equals": "organization"},
+        ),
+        _recipe_action(
+            "open-rekinded-organization",
+            "Open re-kinded organization",
+            "organization-by-id",
+            {"entity_id": "related_entity_id"},
+            when={"field": "event_kind", "equals": "rekinded"},
         ),
     ],
     "linked/review-queue": [

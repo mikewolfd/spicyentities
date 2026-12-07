@@ -191,12 +191,19 @@ def _iso(value: str | None) -> datetime | None:
     return datetime.fromisoformat(value.replace("Z", "+00:00")) if value else None
 
 
+def _baseline_time(capture: Mapping[str, Any]) -> datetime:
+    ts = _iso(capture.get("fetched_at"))
+    if ts is None:
+        return datetime.min.replace(tzinfo=UTC)
+    return ts if ts.tzinfo is not None else ts.replace(tzinfo=UTC)
+
+
 def _baseline(source: Mapping[str, Any], captures: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     url = source.get("baseline_url", source["url"])
     hits = [c for c in captures if c["url"] == url]
     if not hits:
         raise ValueError(f"No pinned receipt records {url} (source {source['id']})")
-    return dict(max(hits, key=lambda c: c.get("fetched_at") or ""))
+    return dict(max(hits, key=_baseline_time))
 
 
 def probe_http_file(source, captures, fetch: Fetch, now: datetime) -> Result:

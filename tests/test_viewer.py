@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 from types import SimpleNamespace
+from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import unquote, urlparse
 from urllib.request import ProxyHandler, Request, build_opener
@@ -39,7 +40,7 @@ from spicyentities.discovery import (
     profile_recipes,
 )
 from spicyentities.paths import DATAMAP_ROOT, REPO_ROOT
-from spicyentities.viewer import VIEWER_THEME_PATH, configure_viewer
+from spicyentities.viewer import VIEWER_DOCSPEC_LIMITS, VIEWER_THEME_PATH, configure_viewer, main as viewer_main
 
 HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -57,8 +58,8 @@ EXPECTED_ROW_ACTION_COUNTS: dict[str, int] = {
     "answers/organization-crosswalk": 8,
     "linked/entity-identifiers": 2,
     "answers/projected-relationships": 4,
-    "answers/entity-resolution": 4,
-    "linked/entity-lifecycle-events": 4,
+    "answers/entity-resolution": 5,
+    "linked/entity-lifecycle-events": 5,
     "linked/review-queue": 1,
 }
 
@@ -319,7 +320,7 @@ def test_discovery_extension_satisfies_ddk_viewer_invariants() -> None:
                     assert "items" not in col_def and "properties" not in col_def
 
     assert version_action_counts == EXPECTED_ROW_ACTION_COUNTS
-    assert sum(version_action_counts.values()) == 47
+    assert sum(version_action_counts.values()) == 49
     assert set(VERSION_ROW_ACTIONS) == set(EXPECTED_ROW_ACTION_COUNTS)
 
     # Guide checks
@@ -485,6 +486,236 @@ def test_build_refuses_missing_profile_recipe_before_staging(tmp_path: Path) -> 
             first_release=True,
         )
     assert not (tmp_path / "catalog").exists()
+
+
+def _make_stub_viewer_release(
+    root: Path,
+    *,
+    catalog_id: str = CATALOG_URN,
+    summary_overrides: dict[str, Any] | None = None,
+    write_summary: bool = True,
+    manifest_scope: str = "Selected example rows.",
+) -> dict[str, Any]:
+    """Create a minimal stub generation directory (catalog/, data/, docspec) for offline viewer tests."""
+    gen = root / "generation"
+    catalog_dir = gen / "catalog"
+    data_dir = gen / "data"
+    catalog_dir.mkdir(parents=True)
+    data_dir.mkdir(parents=True)
+
+    lock_bytes = b'{"catalog":"stub"}\n'
+    (catalog_dir / "catalog.lock.json").write_bytes(lock_bytes)
+    lock_sha = sha256(lock_bytes).hexdigest()
+
+    manifest_path = data_dir / "seed-manifest.json"
+    manifest_bytes = json.dumps({"scope": manifest_scope}).encode("utf-8")
+    manifest_path.write_bytes(manifest_bytes)
+    manifest_sha = sha256(manifest_bytes).hexdigest()
+
+    if write_summary:
+        summary: dict[str, Any] = {
+            "catalogId": CATALOG_URN,
+            "lockSha256": lock_sha,
+            "generationCatalogDir": str(catalog_dir.resolve()),
+            "generationDataDir": str(data_dir.resolve()),
+        }
+        if summary_overrides:
+            summary.update(summary_overrides)
+        (data_dir / "release-summary.json").write_text(json.dumps(summary), encoding="utf-8")
+
+    fake_docspec = root / "fake-docspec"
+    fake_docspec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_docspec.chmod(0o700)
+
+    captured_catalog = {
+        "id": catalog_id,
+        "releases": [
+            {
+                "id": "urn:spicyentities:release:stub",
+                "record": {"uri": manifest_path.resolve().as_uri(), "sha256": manifest_sha},
+            }
+        ],
+    }
+
+    def fake_load_catalog_artifacts(path: Path, *, expected_lock_sha256: str, audience: str):
+        assert Path(path) == catalog_dir.resolve()
+        assert expected_lock_sha256 == lock_sha
+        assert audience == "local"
+        return SimpleNamespace(catalog=captured_catalog)
+
+    return {
+        "catalog_dir": catalog_dir,
+        "data_dir": data_dir,
+        "lock_sha": lock_sha,
+        "manifest_path": manifest_path,
+        "manifest_sha": manifest_sha,
+        "docspec": fake_docspec,
+        "docspec_sha": sha256(fake_docspec.read_bytes()).hexdigest(),
+        "loader": fake_load_catalog_artifacts,
+    }
+
+
+def test_configure_viewer_offline_happy_path_and_python_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """configure_viewer validates pins, resolves catalog/data symlinks, and keeps venv python symlink un-dereferenced."""
+    stub = _make_stub_viewer_release(tmp_path)
+    monkeypatch.setattr("ddk.catalog_delivery.load_catalog_artifacts", stub["loader"])
+
+    cat_link = tmp_path / "catalog-selector"
+    data_link = tmp_path / "data-selector"
+    cat_link.symlink_to(stub["catalog_dir"], target_is_directory=True)
+    data_link.symlink_to(stub["data_dir"], target_is_directory=True)
+
+    real_python = tmp_path / "real-python"
+    real_python.write_text("#!/bin/sh\n", encoding="utf-8")
+    venv_dir = tmp_path / "venv/bin"
+    venv_dir.mkdir(parents=True)
+    venv_python = venv_dir / "python"
+    venv_python.symlink_to(real_python)
+    ddk_src = tmp_path / "ddk-src"
+    ddk_src.mkdir()
+
+    out_path = tmp_path / "out/owners.json"
+    evidence_dir = tmp_path / "evidence"
+    result = configure_viewer(
+        cat_link,
+        data_link,
+        out_path,
+        docspec=stub["docspec"],
+        evidence=evidence_dir,
+        python=venv_dir / "../bin/python",
+        ddk_source=ddk_src,
+        catalog_id="custom-entities",
+        expected_lock_sha256=stub["lock_sha"],
+    )
+
+    assert result == {
+        "status": "passed",
+        "owner_config": str(out_path.resolve()),
+        "catalog_lock_sha256": stub["lock_sha"],
+        "docspec_sha256": stub["docspec_sha"],
+        "theme": str(VIEWER_THEME_PATH),
+    }
+    assert (evidence_dir / "native-receipts").is_dir()
+
+    entries = json.loads(out_path.read_bytes())
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry["id"] == "custom-entities"
+    assert entry["directory"] == str(stub["catalog_dir"].resolve())
+    assert entry["lockSha256"] == stub["lock_sha"]
+    assert entry["docspecBinary"] == str(stub["docspec"].resolve())
+    assert entry["docspecSha256"] == stub["docspec_sha"]
+    assert entry["docspecLimits"] == VIEWER_DOCSPEC_LIMITS
+    assert entry["permittedRoots"] == sorted({
+        str(stub["catalog_dir"].resolve()),
+        str(stub["data_dir"].resolve()),
+        str(evidence_dir.resolve()),
+    })
+    assert entry["retainReceiptsDir"] == str((evidence_dir / "native-receipts").resolve())
+    # os.path.abspath normalizes `..` without dereferencing the venv python symlink to real_python.
+    assert entry["localSql"]["python"] == os.path.abspath(venv_python)
+    assert entry["localSql"]["python"] != os.path.abspath(real_python)
+    assert entry["localSql"]["pythonPath"] == [str(ddk_src.resolve())]
+
+
+def test_configure_viewer_offline_defaults_data_dir_to_sibling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When data_dir is None, configure_viewer resolves sibling catalog.parent / 'data'."""
+    stub = _make_stub_viewer_release(tmp_path)
+    monkeypatch.setattr("ddk.catalog_delivery.load_catalog_artifacts", stub["loader"])
+
+    cat_link = tmp_path / "selected-catalog"
+    cat_link.symlink_to(stub["catalog_dir"], target_is_directory=True)
+
+    out_path = tmp_path / "owners.json"
+    result = configure_viewer(
+        cat_link,
+        None,
+        out_path,
+        docspec=stub["docspec"],
+        evidence=tmp_path / "evidence",
+    )
+    assert result["status"] == "passed"
+    entry, = json.loads(out_path.read_bytes())
+    assert str(stub["data_dir"].resolve()) in entry["permittedRoots"]
+    assert "python" not in entry["localSql"]
+    assert "pythonPath" not in entry["localSql"]
+
+
+def test_configure_viewer_offline_refusals(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """configure_viewer refuses lock mismatch, release-summary mismatches, wrong catalog.id, and manifest drift."""
+    # 1. Expected lock pin mismatch
+    stub = _make_stub_viewer_release(tmp_path / "case-lock")
+    monkeypatch.setattr("ddk.catalog_delivery.load_catalog_artifacts", stub["loader"])
+    with pytest.raises(ValueError, match="Catalog lock SHA-256 differs from expected pin"):
+        configure_viewer(
+            stub["catalog_dir"], stub["data_dir"], tmp_path / "case-lock/owners.json",
+            docspec=stub["docspec"], evidence=tmp_path / "case-lock/ev", expected_lock_sha256="0" * 64,
+        )
+
+    # 2. release-summary.json mismatches
+    other_dir = tmp_path / "other-dir"
+    other_dir.mkdir()
+    summary_cases = (
+        ({"catalogId": "urn:other:catalog"}, f"Release summary catalogId must be {CATALOG_URN}"),
+        ({"lockSha256": "f" * 64}, "Release summary lockSha256 differs from catalog.lock.json"),
+        ({"generationCatalogDir": str(other_dir)}, "Release summary catalog directory differs from catalog_dir"),
+        ({"generationDataDir": str(other_dir)}, "Release summary data directory differs from data_dir"),
+    )
+    for idx, (override, match) in enumerate(summary_cases):
+        case_dir = tmp_path / f"case-summary-{idx}"
+        case_stub = _make_stub_viewer_release(case_dir, summary_overrides=override)
+        monkeypatch.setattr("ddk.catalog_delivery.load_catalog_artifacts", case_stub["loader"])
+        with pytest.raises(ValueError, match=match):
+            configure_viewer(
+                case_stub["catalog_dir"], case_stub["data_dir"], case_dir / "owners.json",
+                docspec=case_stub["docspec"], evidence=case_dir / "ev",
+            )
+
+    # 3. Wrong catalog.id from load_catalog_artifacts
+    wrong_id_stub = _make_stub_viewer_release(tmp_path / "case-id", catalog_id="urn:wrong:catalog")
+    monkeypatch.setattr("ddk.catalog_delivery.load_catalog_artifacts", wrong_id_stub["loader"])
+    with pytest.raises(ValueError, match=f"Catalog id must be {CATALOG_URN}"):
+        configure_viewer(
+            wrong_id_stub["catalog_dir"], wrong_id_stub["data_dir"], tmp_path / "case-id/owners.json",
+            docspec=wrong_id_stub["docspec"], evidence=tmp_path / "case-id/ev",
+        )
+
+    # 4. Seed manifest tampered after catalog lock
+    tampered_stub = _make_stub_viewer_release(tmp_path / "case-manifest")
+    monkeypatch.setattr("ddk.catalog_delivery.load_catalog_artifacts", tampered_stub["loader"])
+    tampered_stub["manifest_path"].write_bytes(b'{"scope":"tampered"}')
+    with pytest.raises(ValueError, match="Seed manifest differs from pinned catalog provenance"):
+        configure_viewer(
+            tampered_stub["catalog_dir"], tampered_stub["data_dir"], tmp_path / "case-manifest/owners.json",
+            docspec=tampered_stub["docspec"], evidence=tmp_path / "case-manifest/ev",
+        )
+
+
+def test_viewer_cli_main_writes_owner_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """python -m spicyentities.viewer CLI delegates to configure_viewer and prints JSON status."""
+    stub = _make_stub_viewer_release(tmp_path)
+    monkeypatch.setattr("ddk.catalog_delivery.load_catalog_artifacts", stub["loader"])
+    out_path = tmp_path / "cli-owners.json"
+    evidence_dir = tmp_path / "cli-evidence"
+
+    rc = viewer_main([
+        "--catalog", str(stub["catalog_dir"]),
+        "--output", str(out_path),
+        "--docspec", str(stub["docspec"]),
+        "--evidence", str(evidence_dir),
+        "--lock-sha256", stub["lock_sha"],
+    ])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "passed"
+    assert payload["catalog_lock_sha256"] == stub["lock_sha"]
+    assert out_path.is_file()
 
 
 # ---------------------------------------------------------------------------
@@ -671,7 +902,7 @@ def test_live_viewer_theme_capabilities_and_zero_publisher_metadata_refusals(liv
         assert verdict["datasets"] == 38
         assert verdict["versions"] == 9
         assert all(item["bound"] for item in verdict["bound"]), verdict["bound"]
-        assert sum(verdict["versionActions"].values()) == 47
+        assert sum(verdict["versionActions"].values()) == 49
 
 
 @pytest.mark.ddk_integration("DDK_DOCSPEC_BINARY", "SPICYENTITIES_VIEWER_BUILD")
@@ -725,9 +956,11 @@ def test_live_viewer_all_15_profile_workflows_and_hops(live_viewer: dict) -> Non
     assert acq["status"] == "ok" and len(acq["rows"]) >= 1
     assert acq["rows"][0]["sha256"] == queue_rows[0]["source_sha256"]
 
-    # 5. Unknown keys & SQL-injection payloads stay safely empty
+    # 5. Unknown keys, LIKE wildcards (STRPOS literal matching), & SQL-injection payloads stay safely empty
     for name, params in (
         ("find-people-by-name", {"name_query": "NO_SUCH_PERSON_ZZZ_99999"}),
+        ("find-people-by-name", {"name_query": "%"}),
+        ("find-organizations-by-name", {"name_query": "NO_SUCH_ORG_%_ZZZ"}),
         ("find-by-identifier", {"source_identifier": "S000148' OR '1'='1"}),
         ("person-by-id", {"entity_id": "person:0000000000000000"}),
     ):

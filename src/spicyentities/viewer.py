@@ -6,6 +6,7 @@ import argparse
 from collections.abc import Sequence
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -86,7 +87,7 @@ def configure_viewer(
     roots = sorted({str(catalog), str(data), str(evidence_path)})
     local_sql: dict[str, Any] = {"evidenceDirectory": str(evidence_path)}
     if python is not None:
-        local_sql["python"] = str(Path(python).absolute())
+        local_sql["python"] = os.path.abspath(python)
     if ddk_source is not None:
         local_sql["pythonPath"] = [str(Path(ddk_source).resolve(strict=True))]
 

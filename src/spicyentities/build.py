@@ -986,9 +986,14 @@ def build_seed_release(
             )
             root_doc["extensions"] = root_extensions
             _write_json(staged_proj_file, root_doc)
+            release_id = materialized.release_id
+            bindings = materialized.bindings
+            row_counts = materialized.row_counts
+            # Release rows_by_alias (and any Arrow bulk tables) before DDK catalog assembly.
+            del materialized
             result = _finish_seed_release(
                 catalog, backing, staged_proj_file, backend, docspec_bin,
-                catalog_recipes, materialized.release_id, materialized.bindings, materialized.row_counts,
+                catalog_recipes, release_id, bindings, row_counts,
             )
             _write_json(
                 backing / "release-summary.json",
@@ -1002,8 +1007,8 @@ def build_seed_release(
                     "lockSha256": result.lock_sha256,
                     "catalogSha256": result.catalog_sha256,
                     "releaseId": result.release_id,
-                    "bindings": materialized.bindings,
-                    "rowCounts": dict(sorted(materialized.row_counts.items())),
+                    "bindings": bindings,
+                    "rowCounts": dict(sorted(row_counts.items())),
                 },
             )
             _select_generation(generation, selector, catalog_dir, backing_dir, replacing=replacing)

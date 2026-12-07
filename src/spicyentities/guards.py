@@ -543,28 +543,76 @@ SELECT COUNT(DISTINCT org_id) AS violations FROM up WHERE org_id = ancestor
     ))
 
     # (6) Every identity reference resolves.
+    # Avoid two concurrent 991K-row spine HashJoin build tables + two 138K-row judgement HashJoin build tables
+    # (which exhausted DataFusion's 512 MiB fair pool; ss-ipw7): check all entity references against people +
+    # organizations in one spillable GROUP BY, and resolve both judgement sides in a single LeftAnti pass over
+    # entity_identifiers with zero second join back to entity_judgements.
     rules.append(_rule(
         "guard:identity-targets-resolve",
         "Identifiers, labels, events and redirects name existing entities; both sides of a judgement name indexed identifiers, except that a negative may name one side the index does not hold yet (a verified wrong pair stays recorded before its other side lands) and a mention resolution names a relationship mention key opposite an indexed identifier. A judgement naming a mention key is of that mention system's kind (org_mention organization, person_mention person), so a mention never resolves to an entity of the other kind.",
-        "WITH " + _SPINE.strip() + f"""
-SELECT
-  (SELECT COUNT(*) FROM entity_identifiers AS i LEFT JOIN spine AS s
-     ON s.entity_kind = i.entity_kind AND s.entity_id = COALESCE(i.person_id, i.org_id) WHERE s.entity_id IS NULL)
-  + (SELECT COUNT(*) FROM (
+        f"""
+WITH missing_entity_refs AS (
+  SELECT SUM(is_ref) AS cnt
+  FROM (
+    SELECT 'person' AS entity_kind, person_id AS entity_id, 1 AS is_target, CAST(0 AS BIGINT) AS is_ref
+    FROM people WHERE person_id IS NOT NULL
+    UNION ALL
+    SELECT 'organization', org_id, 1, CAST(0 AS BIGINT)
+    FROM organizations WHERE org_id IS NOT NULL
+    UNION ALL
+    SELECT entity_kind, COALESCE(person_id, org_id), 0, CAST(1 AS BIGINT)
+    FROM entity_identifiers
+    UNION ALL
+    SELECT entity_kind, entity_id, 0, CAST(1 AS BIGINT) FROM (
 {_ENTITY_REFS}
-     ) AS ref LEFT JOIN spine AS s ON s.entity_kind = ref.entity_kind AND s.entity_id = ref.entity_id
-     WHERE s.entity_id IS NULL)
-  + (SELECT COUNT(*) FROM entity_judgements AS j
-     LEFT JOIN entity_identifiers AS l ON l.entity_kind = j.entity_kind
-       AND l.source_system = j.left_source_system AND l.source_identifier = j.left_source_identifier
-     LEFT JOIN entity_identifiers AS r ON r.entity_kind = j.entity_kind
-       AND r.source_system = j.right_source_system AND r.source_identifier = j.right_source_identifier
-     WHERE ((l.source_identifier IS NULL OR r.source_identifier IS NULL)
-       AND NOT (j.judgement = 'negative' AND (l.source_identifier IS NOT NULL OR r.source_identifier IS NOT NULL))
-       AND NOT (l.source_identifier IS NOT NULL AND j.right_source_system IN ({_in(tuple(MENTION_SYSTEMS))}))
-       AND NOT (r.source_identifier IS NOT NULL AND j.left_source_system IN ({_in(tuple(MENTION_SYSTEMS))})))
-       OR {_MENTION_KIND_MISMATCH})
-  AS violations
+    ) AS ref
+  ) AS u
+  GROUP BY entity_kind, entity_id
+  HAVING MAX(is_target) = 0
+),
+j_ok_kind AS (
+  SELECT
+    ROW_NUMBER() OVER () AS rn,
+    entity_kind,
+    CASE WHEN judgement = 'negative' THEN 1 ELSE 0 END AS is_neg,
+    CASE WHEN left_source_system IN ({_in(tuple(MENTION_SYSTEMS))}) THEN 1 ELSE 0 END AS l_mention,
+    CASE WHEN right_source_system IN ({_in(tuple(MENTION_SYSTEMS))}) THEN 1 ELSE 0 END AS r_mention,
+    left_source_system, left_source_identifier,
+    right_source_system, right_source_identifier
+  FROM entity_judgements AS j
+  WHERE NOT COALESCE({_MENTION_KIND_MISMATCH}, FALSE)
+),
+j_sides AS (
+  SELECT rn, 0 AS side, is_neg, l_mention, r_mention,
+    entity_kind, left_source_system AS source_system, left_source_identifier AS source_identifier
+  FROM j_ok_kind
+  UNION ALL
+  SELECT rn, 1 AS side, is_neg, l_mention, r_mention,
+    entity_kind, right_source_system AS source_system, right_source_identifier AS source_identifier
+  FROM j_ok_kind
+),
+bad_judgement_rns AS (
+  SELECT s.rn
+  FROM j_sides AS s
+  WHERE NOT EXISTS (
+    SELECT 1 FROM entity_identifiers AS i
+    WHERE i.entity_kind = s.entity_kind
+      AND i.source_system = s.source_system
+      AND i.source_identifier = s.source_identifier
+  )
+  GROUP BY s.rn
+  HAVING NOT (MAX(s.is_neg) = 1 AND (MAX(CASE WHEN s.side = 0 THEN 1 ELSE 0 END) = 0 OR MAX(CASE WHEN s.side = 1 THEN 1 ELSE 0 END) = 0))
+     AND NOT (MAX(CASE WHEN s.side = 0 THEN 1 ELSE 0 END) = 0 AND MAX(s.r_mention) = 1)
+     AND NOT (MAX(CASE WHEN s.side = 1 THEN 1 ELSE 0 END) = 0 AND MAX(s.l_mention) = 1)
+)
+SELECT
+  COALESCE(e.v, CAST(0 AS BIGINT)) + mk.v + bj.v AS violations
+FROM (SELECT SUM(cnt) AS v FROM missing_entity_refs) AS e
+CROSS JOIN (
+  SELECT COUNT(*) AS v FROM entity_judgements AS j
+  WHERE {_MENTION_KIND_MISMATCH}
+) AS mk
+CROSS JOIN (SELECT COUNT(*) AS v FROM bad_judgement_rns) AS bj
 """,
     ))
     rules.append(_rule(

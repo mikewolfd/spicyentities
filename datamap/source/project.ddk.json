@@ -24,7 +24,7 @@
       "object": "bioguide_members_ref",
       "catalogId": "urn:spicyentities:dataset:bioguide-members-ref",
       "role": "source_record",
-      "origin": "human"
+      "origin": "third_party"
     },
     "bundle-identifier-claims": {
       "kind": "dataset",
@@ -56,7 +56,7 @@
       "object": "fec_candidates_ref",
       "catalogId": "urn:spicyentities:dataset:fec-candidates-ref",
       "role": "source_record",
-      "origin": "human"
+      "origin": "third_party"
     },
     "fec-committees-ref": {
       "kind": "dataset",
@@ -64,7 +64,7 @@
       "object": "fec_committees_ref",
       "catalogId": "urn:spicyentities:dataset:fec-committees-ref",
       "role": "source_record",
-      "origin": "human"
+      "origin": "third_party"
     },
     "federal-agencies": {
       "kind": "dataset",
@@ -80,7 +80,7 @@
       "object": "fjc_judges_ref",
       "catalogId": "urn:spicyentities:dataset:fjc-judges-ref",
       "role": "source_record",
-      "origin": "human"
+      "origin": "third_party"
     },
     "identity-review-events": {
       "kind": "dataset",
@@ -96,7 +96,7 @@
       "object": "irs_exempt_organizations_ref",
       "catalogId": "urn:spicyentities:dataset:irs-exempt-organizations-ref",
       "role": "source_record",
-      "origin": "human"
+      "origin": "third_party"
     },
     "irs527-ein-attributes": {
       "kind": "dataset",
@@ -112,7 +112,7 @@
       "object": "lda_clients_ref",
       "catalogId": "urn:spicyentities:dataset:lda-clients-ref",
       "role": "source_record",
-      "origin": "human"
+      "origin": "third_party"
     },
     "lda-registrants-ref": {
       "kind": "dataset",
@@ -120,7 +120,7 @@
       "object": "lda_registrants_ref",
       "catalogId": "urn:spicyentities:dataset:lda-registrants-ref",
       "role": "source_record",
-      "origin": "human"
+      "origin": "third_party"
     },
     "nppes-providers-ref": {
       "kind": "dataset",
@@ -128,7 +128,7 @@
       "object": "nppes_providers_ref",
       "catalogId": "urn:spicyentities:dataset:nppes-providers-ref",
       "role": "source_record",
-      "origin": "human"
+      "origin": "third_party"
     },
     "relationship-mentions": {
       "kind": "dataset",
@@ -144,7 +144,7 @@
       "object": "sam_entities_ref",
       "catalogId": "urn:spicyentities:dataset:sam-entities-ref",
       "role": "source_record",
-      "origin": "human"
+      "origin": "third_party"
     },
     "sec-issuers-ref": {
       "kind": "dataset",
@@ -152,7 +152,7 @@
       "object": "sec_issuers_ref",
       "catalogId": "urn:spicyentities:dataset:sec-issuers-ref",
       "role": "source_record",
-      "origin": "human"
+      "origin": "third_party"
     },
     "source-product": {
       "kind": "product",

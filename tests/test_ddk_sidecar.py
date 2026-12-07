@@ -372,13 +372,19 @@ def test_build_sidecar_wire_parity_odcs_iceberg_and_discovery(tmp_path: Path) ->
     assert hashlib.sha256(manifest_bytes).hexdigest() == rm_pin["sha256"]
     assert len(pointer["iceberg_snapshots"]) == 12
 
-    # 2. Verify catalog.ddk.json contents: strictly 12 public tables, concepts, lookup-keys, presets, discovery
+    # 2. Verify catalog.ddk.json contents: 12 hosted public tables + 13 metadata-only L1 upstream registries = 25 datasets
     cat = json.loads((out_dir / "catalog" / "catalog.ddk.json").read_bytes())
     assert cat["audience"] == "public"
     assert cat["id"] == ds.DEFAULT_CATALOG_ID
-    assert len(cat["datasets"]) == 12
+    assert len(cat["datasets"]) == 25
     dataset_aliases = {d["alias"] for d in cat["datasets"]}
-    assert dataset_aliases == {m.alias for m in ds.PUBLIC_TABLE_META.values()}
+    hosted_aliases = {m.alias for m in ds.PUBLIC_TABLE_META.values()}
+    upstream_l1_aliases = {m.alias for m in ds.PUBLIC_L1_SOURCE_META.values()}
+    assert dataset_aliases == hosted_aliases | upstream_l1_aliases
+    # Strictly only the 12 hosted tables carry Parquet versions/representations
+    assert {v["dataset"] for v in cat["versions"]} == hosted_aliases
+    assert len(cat["representations"]) == 12
+    assert {p["name"] for p in cat["products"]} == {"SpicyEntities", "Upstream Federal Registries"}
 
     # Verify plain-English ODCS v3.2.0 purpose/usage/limitations and statutory boundaries
     for d in cat["datasets"]:
@@ -389,19 +395,53 @@ def test_build_sidecar_wire_parity_odcs_iceberg_and_discovery(tmp_path: Path) ->
         assert "5 U.S.C. 13107" in desc["limitations"]
         assert "publishable" in desc["limitations"].lower()
 
-    # Verify lookup keys cover all required entity & registry keys
+    # Verify lookup keys cover all required entity & registry keys and do not misclassify PKs as partial
     lks = cat["extensions"][ds.LOOKUP_KEYS_EXT]
     lk_fields = {tuple(e["fields"]) for e in lks}
     for required_field in (("entity_id",), ("bioguide_id",), ("uei",), ("sec_cik",), ("fec_committee_id",), ("agency_code",), ("witness_key",)):
         assert required_field in lk_fields
+    assert not any(
+        e["dataset"] == "entity-resolution" and e["fields"] == ["entity_id"] and e["cardinality"] == "partial"
+        for e in lks
+    )
 
-    # Verify shared ontology concepts
+    # Verify origin corrections on public catalog datasets
+    ds_by_alias = {d["alias"]: d for d in cat["datasets"]}
+    assert ds_by_alias["entity-judgements"]["origin"] == "rule"
+    assert ds_by_alias["bioguide-members-ref"]["origin"] == "third_party"
+    assert ds_by_alias["federal-agencies"]["origin"] == "rule"
+
+    # Verify complete relationships (31 total = 28 L3/L4 + 3 intra-L1) and compound when.all targets
+    rels = cat["relationships"]
+    assert len(rels) == 31
+    rel_ids = {r["id"] for r in rels}
+    for expected_rel in (
+        "urn:spicyentities:relationship:entity-judgements-left",
+        "urn:spicyentities:relationship:entity-judgements-right",
+        "urn:spicyentities:relationship:entity-lifecycle-related-person",
+        "urn:spicyentities:relationship:entity-lifecycle-related-org",
+        "urn:spicyentities:relationship:witness-appearance-decisions-witness-key",
+        "urn:spicyentities:relationship:witness-appearance-decisions-witness-key-current",
+        "urn:spicyentities:relationship:witness-appearance-decisions-lda-lobbyist",
+        "urn:spicyentities:relationship:federal-agencies-parent",
+        "urn:spicyentities:relationship:fec-candidates-principal-committee",
+        "urn:spicyentities:relationship:lda-clients-registrant",
+    ):
+        assert expected_rel in rel_ids
+    rel_connected = {r["source"]["dataset"] for r in rels} | {r["target"]["dataset"] for r in rels}
+    assert hosted_aliases <= rel_connected
+
+    # Verify shared ontology concepts (including cross-catalog + L1 registry bindings)
     concepts = {c["concept"] for c in cat["concepts"]}
+    assert len(concepts) >= 17
     assert "urn:ddk:legislative:concept:bioguide-id" in concepts
     assert "urn:ddk:entity:concept:uei" in concepts
     assert "urn:ddk:corporate:concept:sec-cik" in concepts
     assert "urn:ddk:regulatory:concept:agency-code" in concepts
     assert "urn:ddk:legislative:concept:witness-key" in concepts
+    assert "urn:ddk:lobbying:concept:lda-lobbyist-id" in concepts
+    assert "urn:ddk:legislative:concept:event-id" in concepts
+    assert "urn:ddk:regulatory:concept:federal-register-agency" in concepts
 
     # Verify urn:ddk:publisher:discovery + read-presets + derivations in projectExtensions
     asm = cat["extensions"]["urn:ddk:catalog:assembly"]
@@ -409,9 +449,20 @@ def test_build_sidecar_wire_parity_odcs_iceberg_and_discovery(tmp_path: Path) ->
     assert ds.DISCOVERY_EXT in pe_exts
     assert ds.READ_PRESETS_EXT in pe_exts
     assert ds.DERIVATIONS_EXT in pe_exts
+    derivs = pe_exts[ds.DERIVATIONS_EXT]
+    assert len(derivs) == 39
+    deriv_pairs = {(d["upstream"], d["downstream"]) for d in derivs}
+    assert ("entity-redirects", "projected-relationships") in deriv_pairs
+    assert ("entity-judgements", "witness-appearance-decisions") in deriv_pairs
+    assert ("bioguide-members-ref", "people") in deriv_pairs
+    assert ("federal-agencies", "organizations") in deriv_pairs
+    # Zero orphaned datasets across the full 25-table L1->L3->L4 graph
+    deriv_connected = {d["upstream"] for d in derivs} | {d["downstream"] for d in derivs}
+    assert (rel_connected | deriv_connected) == dataset_aliases
+    assert upstream_l1_aliases <= {d["upstream"] for d in derivs}
     disc = pe_exts[ds.DISCOVERY_EXT]
     assert disc["schemaVersion"] == 1
-    assert len(disc["records"]) == 12
+    assert len(disc["records"]) == 25
     assert len(disc["guides"]) == 2
     assert "workflows" not in disc
 
@@ -443,6 +494,8 @@ def test_build_sidecar_wire_parity_odcs_iceberg_and_discovery(tmp_path: Path) ->
     ver = ds.verify_local_bundle(out_dir)
     assert ver["verified"] is True
     assert ver["tables"] == 12
+    assert ver["catalog_datasets"] == 25
+    assert ver["upstream_l1_sources"] == 13
     assert ver["iceberg_avro_checked"] == 24
 
 
@@ -483,6 +536,17 @@ def test_refuses_any_internal_or_quarantine_table(tmp_path: Path, forbidden_tabl
         f"https://data.spicygov.ai/spicyentities/releases/seed-v30-deadbeef/{forbidden_table}.parquet"
     )
     with pytest.raises(ds.SidecarError, match="forbidden internal/quarantine table"):
+        ds.validate_publication_manifest(tampered)
+
+
+def test_refuses_upstream_l1_registry_in_publication_manifest(tmp_path: Path) -> None:
+    _, manifest = _build_realistic_12_table_export(tmp_path)
+    tampered = deepcopy(manifest)
+    tampered["tables"]["bioguide_members_ref"] = deepcopy(manifest["tables"]["people"])
+    tampered["tables"]["bioguide_members_ref"]["url"] = (
+        "https://data.spicygov.ai/spicyentities/releases/seed-v30-deadbeef/bioguide_members_ref.parquet"
+    )
+    with pytest.raises(ds.SidecarError, match="non-allowlisted table"):
         ds.validate_publication_manifest(tampered)
 
 

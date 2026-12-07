@@ -72,6 +72,7 @@ DEFAULT_CATALOG_ID = "urn:spicyentities:catalog:public"
 DEFAULT_PROJECT_ID = "urn:spicyentities:project:public"
 DEFAULT_AUTHORITY_ID = "urn:spicyentities:authority:spicygov"
 DEFAULT_PRODUCT_ID = "urn:spicyentities:product:public"
+UPSTREAM_PRODUCT_ID = "urn:spicyentities:product:upstream-registries"
 DEFAULT_PURPOSE = "public-read"
 DEFAULT_AUDIENCE = "public"
 DEFAULT_VERSION = "1.0.0"
@@ -98,6 +99,9 @@ STATUTORY_BOUNDARIES_DISCLOSURE = (
 )
 
 # Forbidden internal / non-public dataset names and aliases that MUST NEVER appear in the sidecar.
+# Note: non-sensitive public government bulk registries in PUBLIC_L1_SOURCE_META may appear as
+# metadata-only L1 provenance datasets in catalog.ddk.json, but are STILL strictly refused in
+# publication.v1.json, versions, representations, logical_tables, and Iceberg snapshots.
 FORBIDDEN_SIDECAR_NAMES: frozenset[str] = frozenset(
     {
         *pp.FORBIDDEN_INTERNAL_TABLES,
@@ -109,32 +113,6 @@ FORBIDDEN_SIDECAR_NAMES: frozenset[str] = frozenset(
         "originals",
         "normalized_entity_names",
         "normalized-entity-names",
-        "bioguide_members_ref",
-        "bioguide-members-ref",
-        "fjc_judges_ref",
-        "fjc-judges-ref",
-        "federal_agencies",
-        "federal-agencies",
-        "sam_entities_ref",
-        "sam-entities-ref",
-        "sec_issuers_ref",
-        "sec-issuers-ref",
-        "irs_exempt_organizations_ref",
-        "irs-exempt-organizations-ref",
-        "nppes_providers_ref",
-        "nppes-providers-ref",
-        "fec_candidates_ref",
-        "fec-candidates-ref",
-        "fec_committees_ref",
-        "fec-committees-ref",
-        "lda_registrants_ref",
-        "lda-registrants-ref",
-        "lda_clients_ref",
-        "lda-clients-ref",
-        "irs527_ein_attributes",
-        "irs527-ein-attributes",
-        "agency_fiscal_codes",
-        "agency-fiscal-codes",
     }
 )
 
@@ -158,6 +136,8 @@ class PublicTableMeta:
     usage: str
     limitations: str
     caution_summary: str
+    publisher_name: str = "SpicyEntities civic entity catalog"
+    hosted_parquet: bool = True
 
 
 PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
@@ -332,25 +312,27 @@ PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
         catalog_id="urn:spicyentities:dataset:entity-judgements",
         layer="linked",
         role="evidence",
-        origin="human",
+        origin="rule",
         title="Publishable positive cross-registry match judgements",
         purpose=(
             "Append-only provenance ledger of current, unretracted positive identity judgements "
             "linking pairs of publishable external identifiers with RefSpec E1–E5 evidence grades, "
-            "methods, actors, and source rationales."
+            "combining deterministic rule reconcilers, owner-ratified rules, and human adjudications "
+            "(distinguished by actor and method_version)."
         ),
         usage=(
             "Filter by left_source_system/left_source_identifier, right_source_system/"
-            "right_source_identifier, evidence_grade, or judgement_id to audit why two registry "
+            "right_source_identifier, evidence_grade, actor, or judgement_id to audit why two registry "
             "identifiers were linked to the same entity."
         ),
         limitations=(
             f"Public slice includes strictly current, unretracted positive judgements where both "
-            f"endpoints belong to publishable entities; negative, unsure, retracted, and "
-            f"quarantined review judgements stay internal_evidence_only. "
+            f"endpoints belong to publishable entities; most rows come from deterministic reconciler "
+            f"rules with owner-ratified rules and human adjudications recorded under actor='owner:*'. "
+            f"Negative, unsure, retracted, and quarantined review judgements stay internal_evidence_only. "
             f"{STATUTORY_BOUNDARIES_DISCLOSURE}"
         ),
-        caution_summary="Contains only current positive judgements on publishable identifiers; negative and retracted rows are withheld.",
+        caution_summary="Contains only current positive judgements (rule reconcilers plus owner-ratified/adjudicated rows); negative and retracted rows are withheld.",
     ),
     "entity_lifecycle_events": PublicTableMeta(
         table_name="entity_lifecycle_events",
@@ -448,6 +430,309 @@ PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
         caution_summary="Owner-ratified accepted witness links only; ct_person_key_display is for display only, never a join key.",
     ),
 }
+
+_UPSTREAM_L1_NOT_REHOSTED = (
+    "Schema and provenance metadata only — rows are hosted by the upstream federal publisher "
+    "rather than re-hosted as Parquet in SpicyEntities. "
+)
+
+# Strictly non-sensitive public federal bulk registries surfaced as metadata-only L1 provenance datasets.
+# Zero private individuals, zero witness appearances, zero review queues, zero re-hosted Parquet files.
+PUBLIC_L1_SOURCE_META: Mapping[str, PublicTableMeta] = {
+    "bioguide_members_ref": PublicTableMeta(
+        table_name="bioguide_members_ref",
+        alias="bioguide-members-ref",
+        catalog_id="urn:spicyentities:dataset:bioguide-members-ref",
+        layer="source",
+        role="source_record",
+        origin="third_party",
+        title="U.S. Congress Bioguide Member Directory",
+        purpose=(
+            "Upstream bulk directory of U.S. Senators and Representatives keyed by Bioguide ID, "
+            "supplying canonical legislator names, birth/death years, chamber, state, and party."
+        ),
+        usage=(
+            "Reference schema for the Bioguide legislator feed normalized into SpicyEntities people, "
+            "entity-identifiers, and entity-labels."
+        ),
+        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
+        caution_summary="Upstream public federal directory (schema & provenance only; not re-hosted as Parquet).",
+        publisher_name="Office of the Historian, U.S. House of Representatives / congress-legislators",
+        hosted_parquet=False,
+    ),
+    "fjc_judges_ref": PublicTableMeta(
+        table_name="fjc_judges_ref",
+        alias="fjc-judges-ref",
+        catalog_id="urn:spicyentities:dataset:fjc-judges-ref",
+        layer="source",
+        role="source_record",
+        origin="third_party",
+        title="Federal Judicial Center Biographical Directory",
+        purpose=(
+            "Upstream bulk roster of Article III federal judges keyed by FJC NID, supplying "
+            "judicial names, birth/death years, commission dates, and primary CourtListener court IDs."
+        ),
+        usage=(
+            "Reference schema for the FJC biographical feed normalized into SpicyEntities people, "
+            "entity-identifiers, and entity-labels."
+        ),
+        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
+        caution_summary="Upstream public federal judicial roster (schema & provenance only; not re-hosted as Parquet).",
+        publisher_name="Federal Judicial Center (FJC)",
+        hosted_parquet=False,
+    ),
+    "federal_agencies": PublicTableMeta(
+        table_name="federal_agencies",
+        alias="federal-agencies",
+        catalog_id="urn:spicyentities:dataset:federal-agencies",
+        layer="source",
+        role="source_record",
+        origin="rule",
+        title="Federal Register & RefSpec Agency Registry",
+        purpose=(
+            "Canonical upstream roster of U.S. federal departments, independent agencies, and "
+            "sub-tier bureaus compiled from the Federal Register API, GSA Federal Hierarchy, "
+            "and Regulations.gov agency codes."
+        ),
+        usage=(
+            "Reference schema for the RefSpec Agency Registry View feeding SpicyEntities "
+            "organizations, entity-identifiers, entity-labels, and entity-lifecycle-events."
+        ),
+        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
+        caution_summary="Pinned RefSpec Agency Registry View (schema & provenance only; not re-hosted as Parquet).",
+        publisher_name="Office of the Federal Register & RefSpec Agency Registry View",
+        hosted_parquet=False,
+    ),
+    "agency_fiscal_codes": PublicTableMeta(
+        table_name="agency_fiscal_codes",
+        alias="agency-fiscal-codes",
+        catalog_id="urn:spicyentities:dataset:agency-fiscal-codes",
+        layer="source",
+        role="source_record",
+        origin="third_party",
+        title="USAspending Federal Agency Fiscal Codes",
+        purpose=(
+            "Upstream mapping of CGAC, OMB toptier, and subtier fiscal codes attached to "
+            "Federal Hierarchy agency records."
+        ),
+        usage=(
+            "Reference schema for federal agency budget/fiscal code bridges normalized into "
+            "SpicyEntities entity-identifiers."
+        ),
+        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
+        caution_summary="Upstream USAspending/OMB fiscal code bridge (schema & provenance only; not re-hosted as Parquet).",
+        publisher_name="U.S. Treasury Bureau of the Fiscal Service (USAspending / OMB)",
+        hosted_parquet=False,
+    ),
+    "sam_entities_ref": PublicTableMeta(
+        table_name="sam_entities_ref",
+        alias="sam-entities-ref",
+        catalog_id="urn:spicyentities:dataset:sam-entities-ref",
+        layer="source",
+        role="source_record",
+        origin="third_party",
+        title="SAM.gov Public Entity Registrations",
+        purpose=(
+            "Upstream public federal contractor and grant recipient registrations keyed by "
+            "12-character Unique Entity Identifier (UEI), including legal names, CAGE codes, "
+            "and corporate parent links."
+        ),
+        usage=(
+            "Reference schema for the public SAM.gov extract normalized into SpicyEntities "
+            "organizations, entity-identifiers, entity-labels, and parent-company projected-relationships."
+        ),
+        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
+        caution_summary="Upstream public SAM.gov bulk extract (schema & provenance only; not re-hosted as Parquet).",
+        publisher_name="U.S. General Services Administration (SAM.gov)",
+        hosted_parquet=False,
+    ),
+    "sec_issuers_ref": PublicTableMeta(
+        table_name="sec_issuers_ref",
+        alias="sec-issuers-ref",
+        catalog_id="urn:spicyentities:dataset:sec-issuers-ref",
+        layer="source",
+        role="source_record",
+        origin="third_party",
+        title="SEC EDGAR Public Issuers & Filers",
+        purpose=(
+            "Upstream bulk roster of SEC EDGAR corporate registrants and public issuers keyed by "
+            "10-digit zero-padded Central Index Key (CIK)."
+        ),
+        usage=(
+            "Reference schema for public SEC EDGAR issuer metadata feeding SpicyEntities "
+            "organizations, entity-identifiers, entity-labels, and cross-registry entity-judgements."
+        ),
+        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
+        caution_summary="Upstream public SEC EDGAR issuer feed (schema & provenance only; not re-hosted as Parquet).",
+        publisher_name="U.S. Securities and Exchange Commission (EDGAR)",
+        hosted_parquet=False,
+    ),
+    "irs_exempt_organizations_ref": PublicTableMeta(
+        table_name="irs_exempt_organizations_ref",
+        alias="irs-exempt-organizations-ref",
+        catalog_id="urn:spicyentities:dataset:irs-exempt-organizations-ref",
+        layer="source",
+        role="source_record",
+        origin="third_party",
+        title="IRS Exempt Organizations Business Master File",
+        purpose=(
+            "Upstream public tax-exempt nonprofit registry keyed by 9-digit Employer Identification "
+            "Number (EIN), including legal name, NTEE classification, and state."
+        ),
+        usage=(
+            "Reference schema for the IRS EO BMF public extract feeding SpicyEntities "
+            "organizations, entity-identifiers, entity-labels, and corroborating entity-judgements."
+        ),
+        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
+        caution_summary="Upstream IRS EO BMF public bulk file (schema & provenance only; not re-hosted as Parquet).",
+        publisher_name="Internal Revenue Service (IRS EO BMF)",
+        hosted_parquet=False,
+    ),
+    "irs527_ein_attributes": PublicTableMeta(
+        table_name="irs527_ein_attributes",
+        alias="irs527-ein-attributes",
+        catalog_id="urn:spicyentities:dataset:irs527-ein-attributes",
+        layer="source",
+        role="source_record",
+        origin="third_party",
+        title="IRS Section 527 Political Organization EINs",
+        purpose=(
+            "Upstream corroborating EIN attributes from IRS Form 8871 political organization "
+            "notices used to support cross-registry entity matching (never as a standalone merge key)."
+        ),
+        usage=(
+            "Reference schema for IRS Form 8871 attributes feeding corroborating cross-registry "
+            "evidence in entity-judgements."
+        ),
+        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
+        caution_summary="Upstream IRS Form 8871 attribute feed (schema & provenance only; not re-hosted as Parquet).",
+        publisher_name="Internal Revenue Service (Form 8871)",
+        hosted_parquet=False,
+    ),
+    "nppes_providers_ref": PublicTableMeta(
+        table_name="nppes_providers_ref",
+        alias="nppes-providers-ref",
+        catalog_id="urn:spicyentities:dataset:nppes-providers-ref",
+        layer="source",
+        role="source_record",
+        origin="third_party",
+        title="CMS NPPES Organizational Provider Registry",
+        purpose=(
+            "Upstream CMS National Plan and Provider Enumeration System registry keyed by "
+            "10-digit NPI, used strictly for public organizational healthcare entities."
+        ),
+        usage=(
+            "Reference schema for CMS NPPES organizational records feeding SpicyEntities "
+            "organizations, entity-identifiers, and cross-registry entity-judgements."
+        ),
+        limitations=(
+            f"Individual private clinicians are excluded from public SpicyEntities exports. "
+            f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}"
+        ),
+        caution_summary="Upstream CMS NPPES bulk registry (organizational entities only; schema & provenance only).",
+        publisher_name="Centers for Medicare & Medicaid Services (CMS NPPES)",
+        hosted_parquet=False,
+    ),
+    "fec_candidates_ref": PublicTableMeta(
+        table_name="fec_candidates_ref",
+        alias="fec-candidates-ref",
+        catalog_id="urn:spicyentities:dataset:fec-candidates-ref",
+        layer="source",
+        role="source_record",
+        origin="third_party",
+        title="FEC Federal Candidate Registrations",
+        purpose=(
+            "Upstream bulk federal candidate master registry keyed by FEC candidate_id, "
+            "supplying candidate names, offices sought, parties, and principal campaign committees."
+        ),
+        usage=(
+            "Reference schema for FEC candidate master records normalized into SpicyEntities "
+            "people, entity-identifiers, and candidate-committee projected-relationships."
+        ),
+        limitations=(
+            f"Candidate registration roster only; campaign contribution records are strictly "
+            f"excluded under 52 U.S.C. 30111(a)(4). {_UPSTREAM_L1_NOT_REHOSTED}"
+            f"{STATUTORY_BOUNDARIES_DISCLOSURE}"
+        ),
+        caution_summary="Upstream FEC candidate master roster only (no contribution records; schema & provenance only).",
+        publisher_name="Federal Election Commission (FEC)",
+        hosted_parquet=False,
+    ),
+    "fec_committees_ref": PublicTableMeta(
+        table_name="fec_committees_ref",
+        alias="fec-committees-ref",
+        catalog_id="urn:spicyentities:dataset:fec-committees-ref",
+        layer="source",
+        role="source_record",
+        origin="third_party",
+        title="FEC Registered Political Committees",
+        purpose=(
+            "Upstream bulk registered political committee roster (campaign committees, PACs, "
+            "and party committees) keyed by FEC committee_id."
+        ),
+        usage=(
+            "Reference schema for FEC committee master records normalized into SpicyEntities "
+            "organizations, entity-identifiers, entity-labels, and projected-relationships."
+        ),
+        limitations=(
+            f"Committee registration roster only; contribution receipts and donor records are "
+            f"strictly excluded under 52 U.S.C. 30111(a)(4). {_UPSTREAM_L1_NOT_REHOSTED}"
+            f"{STATUTORY_BOUNDARIES_DISCLOSURE}"
+        ),
+        caution_summary="Upstream FEC committee master roster only (no contribution records; schema & provenance only).",
+        publisher_name="Federal Election Commission (FEC)",
+        hosted_parquet=False,
+    ),
+    "lda_registrants_ref": PublicTableMeta(
+        table_name="lda_registrants_ref",
+        alias="lda-registrants-ref",
+        catalog_id="urn:spicyentities:dataset:lda-registrants-ref",
+        layer="source",
+        role="source_record",
+        origin="third_party",
+        title="Senate LDA Lobbying Registrants",
+        purpose=(
+            "Upstream bulk registry of registered lobbying firms and self-filing organizations "
+            "from Senate Lobbying Disclosure Act filings keyed by registrant_id."
+        ),
+        usage=(
+            "Reference schema for Senate LDA registrant records normalized into SpicyEntities "
+            "organizations, entity-identifiers, entity-labels, and lobbying projected-relationships."
+        ),
+        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
+        caution_summary="Upstream Senate LDA registrant bulk feed (schema & provenance only; not re-hosted as Parquet).",
+        publisher_name="U.S. Senate Office of Public Records (LDA)",
+        hosted_parquet=False,
+    ),
+    "lda_clients_ref": PublicTableMeta(
+        table_name="lda_clients_ref",
+        alias="lda-clients-ref",
+        catalog_id="urn:spicyentities:dataset:lda-clients-ref",
+        layer="source",
+        role="source_record",
+        origin="third_party",
+        title="Senate LDA Lobbying Clients",
+        purpose=(
+            "Upstream bulk registry of organizations represented in Senate Lobbying Disclosure "
+            "Act filings keyed by client_id and linked to filing registrants."
+        ),
+        usage=(
+            "Reference schema for Senate LDA client records normalized into SpicyEntities "
+            "organizations, entity-identifiers, entity-labels, and lobbying projected-relationships."
+        ),
+        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
+        caution_summary="Upstream Senate LDA client bulk feed (schema & provenance only; not re-hosted as Parquet).",
+        publisher_name="U.S. Senate Office of Public Records (LDA)",
+        hosted_parquet=False,
+    ),
+}
+
+ALLOWED_PUBLIC_L1_TABLE_NAMES: frozenset[str] = frozenset(PUBLIC_L1_SOURCE_META)
+ALL_PUBLIC_CATALOG_META: Mapping[str, PublicTableMeta] = {
+    **PUBLIC_TABLE_META,
+    **PUBLIC_L1_SOURCE_META,
+}
+ALL_PUBLIC_CATALOG_TABLE_NAMES: frozenset[str] = frozenset(ALL_PUBLIC_CATALOG_META)
 
 # Relationships strictly within the 12 public tables (same-release scope).
 _PUBLIC_RELATIONSHIPS: tuple[dict[str, Any], ...] = (
@@ -755,9 +1040,357 @@ _PUBLIC_RELATIONSHIPS: tuple[dict[str, Any], ...] = (
         "nulls": "reject",
         "meaning": "Each redirected organization resolves in one hop to a current publishable organization.",
     },
+    {
+        "id": "urn:spicyentities:relationship:entity-judgements-left",
+        "source": {
+            "dataset": "entity-judgements",
+            "paths": [
+                [{"field": "entity_kind"}],
+                [{"field": "left_source_system"}],
+                [{"field": "left_source_identifier"}],
+            ],
+        },
+        "target": {
+            "dataset": "entity-identifiers",
+            "paths": [
+                [{"field": "entity_kind"}],
+                [{"field": "source_system"}],
+                [{"field": "source_identifier"}],
+            ],
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "same_release",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "The left side of each publishable positive judgement names an indexed publishable identifier.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:entity-judgements-right",
+        "source": {
+            "dataset": "entity-judgements",
+            "paths": [
+                [{"field": "entity_kind"}],
+                [{"field": "right_source_system"}],
+                [{"field": "right_source_identifier"}],
+            ],
+        },
+        "target": {
+            "dataset": "entity-identifiers",
+            "paths": [
+                [{"field": "entity_kind"}],
+                [{"field": "source_system"}],
+                [{"field": "source_identifier"}],
+            ],
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "same_release",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "The right side of each publishable positive judgement names an indexed publishable identifier.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:entity-lifecycle-related-person",
+        "source": {
+            "dataset": "entity-lifecycle-events",
+            "paths": [[{"field": "related_entity_id"}]],
+            "when": {"field": "entity_kind", "equals": "person"},
+        },
+        "target": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "same_release",
+        "resolution": "required",
+        "nulls": "skip",
+        "meaning": "When a person lifecycle event names a related successor or target entity, it resolves to a publishable person.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:entity-lifecycle-related-org",
+        "source": {
+            "dataset": "entity-lifecycle-events",
+            "paths": [[{"field": "related_entity_id"}]],
+            "when": {"field": "entity_kind", "equals": "organization"},
+        },
+        "target": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "same_release",
+        "resolution": "required",
+        "nulls": "skip",
+        "meaning": "When an organization lifecycle event names a related successor or target entity, it resolves to a publishable organization.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:witness-appearance-decisions-witness-key",
+        "source": {
+            "dataset": "witness-appearance-decisions",
+            "paths": [[{"field": "witness_key"}]],
+        },
+        "target": {
+            "dataset": "entity-identifiers",
+            "paths": [[{"field": "source_identifier"}]],
+            "when": {
+                "all": [
+                    {"field": "entity_kind", "equals": "person"},
+                    {"field": "source_system", "equals": "ct_witness_appearance"},
+                ]
+            },
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "same_release",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Each ratified witness appearance key resolves to its indexed ct_witness_appearance person identifier.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:witness-appearance-decisions-witness-key-current",
+        "source": {
+            "dataset": "witness-appearance-decisions",
+            "paths": [[{"field": "witness_key_current"}]],
+        },
+        "target": {
+            "dataset": "entity-identifiers",
+            "paths": [[{"field": "source_identifier"}]],
+            "when": {
+                "all": [
+                    {"field": "entity_kind", "equals": "person"},
+                    {"field": "source_system", "equals": "ct_witness_appearance"},
+                ]
+            },
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "same_release",
+        "resolution": "required",
+        "nulls": "skip",
+        "meaning": "Each current witness appearance key resolves to its indexed ct_witness_appearance person identifier.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:witness-appearance-decisions-lda-lobbyist",
+        "source": {
+            "dataset": "witness-appearance-decisions",
+            "paths": [[{"field": "lda_lobbyist_id"}]],
+        },
+        "target": {
+            "dataset": "entity-identifiers",
+            "paths": [[{"field": "source_identifier"}]],
+            "when": {
+                "all": [
+                    {"field": "entity_kind", "equals": "person"},
+                    {"field": "source_system", "equals": "lda_lobbyist"},
+                ]
+            },
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "same_release",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Each ratified witness decision's Senate LDA lobbyist ID resolves to its indexed lda_lobbyist person identifier.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:federal-agencies-parent",
+        "source": {"dataset": "federal-agencies", "paths": [[{"field": "parent_agency_id"}]]},
+        "target": {"dataset": "federal-agencies", "paths": [[{"field": "agency_id"}]]},
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "unresolvedReason": "design_optional",
+        "nulls": "skip",
+        "meaning": "Links sub-tier federal agencies to their parent Cabinet department or independent agency.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:fec-candidates-principal-committee",
+        "source": {"dataset": "fec-candidates-ref", "paths": [[{"field": "principal_committee_id"}]]},
+        "target": {"dataset": "fec-committees-ref", "paths": [[{"field": "committee_id"}]]},
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "unresolvedReason": "design_optional",
+        "nulls": "skip",
+        "meaning": "Links FEC federal candidates to their designated principal campaign committee.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:lda-clients-registrant",
+        "source": {"dataset": "lda-clients-ref", "paths": [[{"field": "registrant_id"}]]},
+        "target": {"dataset": "lda-registrants-ref", "paths": [[{"field": "registrant_id"}]]},
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Links each Senate LDA lobbying client record to its filing registrant.",
+    },
 )
 
 _PUBLIC_DERIVATIONS: tuple[dict[str, str], ...] = (
+    # L1 upstream bulk government registries -> L3 canonical entity spine & evidence
+    {
+        "upstream": "bioguide-members-ref",
+        "downstream": "people",
+        "label": "Legislator spine ingestion",
+        "meaning": "Populate canonical person rows for U.S. Senators and Representatives from Bioguide.",
+    },
+    {
+        "upstream": "bioguide-members-ref",
+        "downstream": "entity-identifiers",
+        "label": "Bioguide ID index",
+        "meaning": "Index official Congressional Bioguide IDs against canonical person_id records.",
+    },
+    {
+        "upstream": "fjc-judges-ref",
+        "downstream": "people",
+        "label": "Federal judge spine ingestion",
+        "meaning": "Populate canonical person rows for Article III federal judges from the FJC directory.",
+    },
+    {
+        "upstream": "fjc-judges-ref",
+        "downstream": "entity-identifiers",
+        "label": "FJC NID index",
+        "meaning": "Index Federal Judicial Center judge NIDs against canonical person_id records.",
+    },
+    {
+        "upstream": "fec-candidates-ref",
+        "downstream": "people",
+        "label": "Federal candidate ingestion",
+        "meaning": "Resolve FEC federal candidate registrations onto publishable people.",
+    },
+    {
+        "upstream": "fec-candidates-ref",
+        "downstream": "entity-identifiers",
+        "label": "FEC candidate ID index",
+        "meaning": "Index FEC candidate_id values against canonical person_id records.",
+    },
+    {
+        "upstream": "federal-agencies",
+        "downstream": "organizations",
+        "label": "Federal agency spine ingestion",
+        "meaning": "Populate canonical organization rows and parent hierarchy for federal agencies from RefSpec.",
+    },
+    {
+        "upstream": "federal-agencies",
+        "downstream": "entity-identifiers",
+        "label": "Federal agency IDs & codes",
+        "meaning": "Index Federal Register slugs and Regulations.gov agency codes against org_id records.",
+    },
+    {
+        "upstream": "federal-agencies",
+        "downstream": "entity-lifecycle-events",
+        "label": "Agency rename & succession history",
+        "meaning": "Record historical federal agency renames, splits, and mergers in lifecycle events.",
+    },
+    {
+        "upstream": "agency-fiscal-codes",
+        "downstream": "entity-identifiers",
+        "label": "USAspending fiscal code index",
+        "meaning": "Attach CGAC, OMB toptier, and subtier fiscal codes to federal agency entities.",
+    },
+    {
+        "upstream": "sam-entities-ref",
+        "downstream": "organizations",
+        "label": "SAM.gov registrant ingestion",
+        "meaning": "Populate canonical organization rows for public SAM.gov federal contractors and grantees.",
+    },
+    {
+        "upstream": "sam-entities-ref",
+        "downstream": "entity-identifiers",
+        "label": "SAM UEI & CAGE index",
+        "meaning": "Index SAM.gov 12-character UEI identifiers against canonical org_id records.",
+    },
+    {
+        "upstream": "sec-issuers-ref",
+        "downstream": "organizations",
+        "label": "SEC issuer ingestion",
+        "meaning": "Populate canonical organization rows for SEC EDGAR registrants and public issuers.",
+    },
+    {
+        "upstream": "sec-issuers-ref",
+        "downstream": "entity-identifiers",
+        "label": "SEC CIK index",
+        "meaning": "Index 10-digit zero-padded SEC CIK identifiers against canonical org_id records.",
+    },
+    {
+        "upstream": "sec-issuers-ref",
+        "downstream": "entity-judgements",
+        "label": "SEC cross-registry matching",
+        "meaning": "Supply SEC EDGAR corporate issuer records for high-precision cross-registry match judgements.",
+    },
+    {
+        "upstream": "irs-exempt-organizations-ref",
+        "downstream": "organizations",
+        "label": "IRS nonprofit ingestion",
+        "meaning": "Populate canonical organization rows for tax-exempt nonprofits from IRS EO BMF.",
+    },
+    {
+        "upstream": "irs-exempt-organizations-ref",
+        "downstream": "entity-identifiers",
+        "label": "IRS EIN index",
+        "meaning": "Index IRS Employer Identification Numbers for publishable tax-exempt organizations.",
+    },
+    {
+        "upstream": "irs-exempt-organizations-ref",
+        "downstream": "entity-judgements",
+        "label": "IRS EO cross-registry matching",
+        "meaning": "Supply IRS EO BMF records as corroborating evidence for organization match judgements.",
+    },
+    {
+        "upstream": "irs527-ein-attributes",
+        "downstream": "entity-judgements",
+        "label": "IRS 527 EIN corroboration",
+        "meaning": "Supply IRS Form 8871 EIN attributes as corroborating evidence in political-committee matching.",
+    },
+    {
+        "upstream": "nppes-providers-ref",
+        "downstream": "organizations",
+        "label": "Organizational NPI ingestion",
+        "meaning": "Populate canonical organization rows for public organizational healthcare providers (no individual clinicians).",
+    },
+    {
+        "upstream": "nppes-providers-ref",
+        "downstream": "entity-identifiers",
+        "label": "Organizational NPI index",
+        "meaning": "Index 10-digit CMS NPI identifiers for publishable healthcare organizations.",
+    },
+    {
+        "upstream": "fec-committees-ref",
+        "downstream": "organizations",
+        "label": "FEC committee ingestion",
+        "meaning": "Populate canonical organization rows for FEC registered political committees (rosters only, no contributions).",
+    },
+    {
+        "upstream": "fec-committees-ref",
+        "downstream": "entity-identifiers",
+        "label": "FEC committee ID index",
+        "meaning": "Index FEC committee_id identifiers against canonical org_id records.",
+    },
+    {
+        "upstream": "lda-registrants-ref",
+        "downstream": "organizations",
+        "label": "LDA registrant ingestion",
+        "meaning": "Populate canonical organization rows for registered Senate LDA lobbying firms.",
+    },
+    {
+        "upstream": "lda-registrants-ref",
+        "downstream": "entity-identifiers",
+        "label": "LDA registrant ID index",
+        "meaning": "Index Senate LDA registrant_id values against canonical org_id records.",
+    },
+    {
+        "upstream": "lda-clients-ref",
+        "downstream": "organizations",
+        "label": "LDA client ingestion",
+        "meaning": "Populate canonical organization rows for Senate LDA lobbying client organizations.",
+    },
+    {
+        "upstream": "lda-clients-ref",
+        "downstream": "entity-identifiers",
+        "label": "LDA client ID index",
+        "meaning": "Index Senate LDA client_id values against canonical org_id records.",
+    },
+    # L3 canonical entity spine & evidence -> L4 answers & crosswalks
     {
         "upstream": "people",
         "downstream": "person-crosswalk",
@@ -818,15 +1451,21 @@ _PUBLIC_DERIVATIONS: tuple[dict[str, str], ...] = (
         "label": "Mention endpoint resolution",
         "meaning": "Apply current positive identity judgements to resolve named relationship endpoints.",
     },
+    {
+        "upstream": "entity-redirects",
+        "downstream": "projected-relationships",
+        "label": "Redirect resolution",
+        "meaning": "Forward superseded endpoint IDs in one hop to current publishable entities.",
+    },
+    {
+        "upstream": "entity-judgements",
+        "downstream": "witness-appearance-decisions",
+        "label": "Ratified witness matches",
+        "meaning": "Publish only witness-to-lobbyist appearances backed by current owner-ratified positive judgements.",
+    },
 )
 
 _PUBLIC_LOOKUP_KEYS: tuple[dict[str, Any], ...] = (
-    {
-        "dataset": "entity-resolution",
-        "fields": ["entity_id"],
-        "cardinality": "partial",
-        "meaning": "Opaque issued SpicyEntities entity_id (person:<16 hex> or org:<16 hex>) resolving to its current entity.",
-    },
     {
         "dataset": "entity-resolution",
         "fields": ["current_entity_id"],
@@ -2272,9 +2911,55 @@ def _load_datamap_definitions(datamap_dir: Path) -> dict[str, dict[str, Any]]:
     return out
 
 
+_PUBLIC_SUPPLEMENTAL_CONCEPTS: Mapping[tuple[str, str], tuple[str, str, str]] = {
+    (
+        "witness_appearance_decisions",
+        "lda_lobbyist_id",
+    ): (
+        "urn:ddk:lobbying:concept:lda-lobbyist-id",
+        "identifier",
+        "Senate Lobbying Disclosure Act identifier for a registered individual lobbyist.",
+    ),
+    (
+        "witness_appearance_decisions",
+        "meeting_event_id",
+    ): (
+        "urn:ddk:legislative:concept:event-id",
+        "identifier",
+        "Congress.gov identifier for a congressional meeting or hearing.",
+    ),
+    (
+        "witness_appearance_decisions",
+        "house_event_id",
+    ): (
+        "urn:ddk:legislative:concept:event-id",
+        "identifier",
+        "Congress.gov identifier for a congressional meeting or hearing.",
+    ),
+    (
+        "organization_crosswalk",
+        "agency_id",
+    ): (
+        "urn:ddk:regulatory:concept:federal-register-agency",
+        "identifier",
+        "Agency slug as represented by the Federal Register's agency registry.",
+    ),
+    (
+        "federal_agencies",
+        "agency_id",
+    ): (
+        "urn:ddk:regulatory:concept:federal-register-agency",
+        "identifier",
+        "Agency slug as represented by the Federal Register's agency registry.",
+    ),
+}
+
+
 def _convert_property_for_public_odcs(
     prop: Mapping[str, Any],
     definitions_by_filename: Mapping[str, Mapping[str, Any]],
+    *,
+    table_name: str = "",
 ) -> dict[str, Any]:
     """Convert a SpicyEntities SQL-typed ODCS property into a self-contained DDK Arrow-profile property."""
     out = deepcopy(dict(prop))
@@ -2319,6 +3004,13 @@ def _convert_property_for_public_odcs(
                         if isinstance(pname, str) and pname not in existing_ddk_props:
                             custom_props.append(deepcopy(dict(cp)))
                             existing_ddk_props.add(pname)
+    supplemental = _PUBLIC_SUPPLEMENTAL_CONCEPTS.get((table_name, str(out.get("name") or "")))
+    if supplemental is not None and "concept" not in existing_ddk_props:
+        c_iri, c_kind, c_desc = supplemental
+        custom_props.append({"vendor": "ddk", "property": "concept", "value": c_iri})
+        custom_props.append({"vendor": "ddk", "property": "conceptKind", "value": c_kind})
+        custom_props.append({"vendor": "ddk", "property": "conceptDescription", "value": c_desc})
+        existing_ddk_props.update({"concept", "conceptKind", "conceptDescription"})
     # Strip local relative authoritativeDefinitions (concept links are re-attached cleanly during staging)
     out.pop("authoritativeDefinitions", None)
     if custom_props:
@@ -2333,16 +3025,18 @@ def load_public_odcs_contracts(
     datamap_dir: Path = REPO_ROOT / "datamap",
     version: str = DEFAULT_VERSION,
 ) -> dict[str, dict[str, Any]]:
-    """Build clean ODCS ``v3.2.0`` contracts strictly for the 12 public SpicyEntities tables."""
+    """Build clean ODCS ``v3.2.0`` contracts for the 12 hosted public tables and 13 public L1 upstream registries."""
+    source_path = datamap_dir / "source" / "registries.odcs.json"
     linked_path = datamap_dir / "linked" / "linked.odcs.json"
     answers_path = datamap_dir / "answers" / "answers.odcs.json"
-    if not linked_path.is_file() or not answers_path.is_file():
+    if not source_path.is_file() or not linked_path.is_file() or not answers_path.is_file():
         raise SidecarError(f"Missing SpicyEntities ODCS contracts under {datamap_dir}")
 
+    source_doc = json.loads(source_path.read_text(encoding="utf-8"))
     linked_doc = json.loads(linked_path.read_text(encoding="utf-8"))
     answers_doc = json.loads(answers_path.read_text(encoding="utf-8"))
     raw_schemas: dict[str, Mapping[str, Any]] = {}
-    for doc in (linked_doc, answers_doc):
+    for doc in (source_doc, linked_doc, answers_doc):
         for s_obj in doc.get("schema") or ():
             if isinstance(s_obj, Mapping) and isinstance(s_obj.get("name"), str):
                 raw_schemas[s_obj["name"]] = s_obj
@@ -2350,17 +3044,24 @@ def load_public_odcs_contracts(
     definitions = _load_datamap_definitions(datamap_dir)
     contracts: dict[str, dict[str, Any]] = {}
 
-    for spec in pp.PUBLIC_TABLES:
-        table_name = spec.name
+    ordered_names = [*(spec.name for spec in pp.PUBLIC_TABLES), *PUBLIC_L1_SOURCE_META.keys()]
+    for table_name in ordered_names:
         if table_name not in raw_schemas:
             raise SidecarError(f"Public table {table_name!r} missing from {datamap_dir} ODCS contracts")
-        meta = PUBLIC_TABLE_META[table_name]
+        meta = ALL_PUBLIC_CATALOG_META[table_name]
         raw_schema = raw_schemas[table_name]
         converted_props = [
-            _convert_property_for_public_odcs(prop, definitions)
+            _convert_property_for_public_odcs(prop, definitions, table_name=table_name)
             for prop in (raw_schema.get("properties") or ())
             if isinstance(prop, Mapping)
         ]
+        tags = [
+            "ddk-domain:spicyentities",
+            "audience:publishable",
+            f"layer:{meta.layer}",
+        ]
+        if not meta.hosted_parquet:
+            tags.append("custody:upstream-reference")
         schema_obj: dict[str, Any] = {
             "id": table_name,
             "name": table_name,
@@ -2371,11 +3072,7 @@ def load_public_odcs_contracts(
                 raw_schema.get("dataGranularityDescription") or meta.purpose
             ),
             "description": meta.purpose,
-            "tags": [
-                "ddk-domain:spicyentities",
-                "audience:publishable",
-                f"layer:{meta.layer}",
-            ],
+            "tags": tags,
             "properties": converted_props,
         }
         contracts[table_name] = {
@@ -2391,11 +3088,7 @@ def load_public_odcs_contracts(
                 "usage": meta.usage,
                 "limitations": meta.limitations,
             },
-            "tags": [
-                "ddk-domain:spicyentities",
-                "audience:publishable",
-                f"layer:{meta.layer}",
-            ],
+            "tags": tags,
             "schema": [schema_obj],
         }
     return contracts
@@ -2546,7 +3239,7 @@ def _build_public_discovery_extension(
     }
 
     def _dataset_target(table_name: str) -> dict[str, Any]:
-        meta = PUBLIC_TABLE_META[table_name]
+        meta = ALL_PUBLIC_CATALOG_META[table_name]
         contract = contracts[table_name]
         return {
             "kind": "dataset",
@@ -2559,18 +3252,30 @@ def _build_public_discovery_extension(
             },
         }
 
+    upstream_coverage = {
+        "population": (
+            "Public U.S. federal bulk registry feeds ingested as upstream L1 inputs into the "
+            "SpicyEntities entity spine."
+        ),
+        "inclusion": (
+            f"Metadata and ODCS schema declarations for the 13 non-sensitive public federal "
+            f"registries feeding certified release {publication.release_id}; rows remain hosted "
+            f"by each upstream federal publisher rather than re-hosted as Parquet."
+        ),
+        "exclusions": STATUTORY_BOUNDARIES_DISCLOSURE,
+    }
+
     records: list[dict[str, Any]] = []
-    for spec in pp.PUBLIC_TABLES:
-        tname = spec.name
-        meta = PUBLIC_TABLE_META[tname]
+    for tname in [*(spec.name for spec in pp.PUBLIC_TABLES), *PUBLIC_L1_SOURCE_META.keys()]:
+        meta = ALL_PUBLIC_CATALOG_META[tname]
         records.append(
             {
                 "target": _dataset_target(tname),
-                "coverage": coverage,
+                "coverage": coverage if meta.hosted_parquet else upstream_coverage,
                 "dates": [{"kind": "dataUpdated", "value": observed_at}],
                 "publishers": [
                     {
-                        "name": "SpicyEntities civic entity catalog",
+                        "name": meta.publisher_name,
                     }
                 ],
                 "cautions": [
@@ -2587,6 +3292,11 @@ def _build_public_discovery_extension(
                             "Records reflect the pinned public release snapshot rather than a live "
                             "upstream query; unacquired external registries and internal_evidence_only "
                             "records are absent."
+                            if meta.hosted_parquet
+                            else (
+                                "Upstream bulk registry rows are not re-hosted in SpicyEntities; "
+                                "inspect the linked L3/L4 tables for live queryable publishable records."
+                            )
                         ),
                     }
                 ],
@@ -2704,6 +3414,52 @@ def _build_odps_product(
     }
 
 
+def _build_upstream_odps_product(
+    *,
+    publication: ValidatedPublication,
+    contracts: Mapping[str, Mapping[str, Any]],
+    observed_at: str,
+    version: str,
+) -> dict[str, Any]:
+    output_ports = [
+        {
+            "name": meta.alias,
+            "version": str(contracts[tname].get("version") or version),
+            "contractId": str(contracts[tname]["id"]),
+        }
+        for tname, meta in PUBLIC_L1_SOURCE_META.items()
+    ]
+    return {
+        "apiVersion": "v1.1.0",
+        "kind": "DataProduct",
+        "id": UPSTREAM_PRODUCT_ID,
+        "name": "Upstream Federal Registries",
+        "version": version,
+        "status": "active",
+        "type": "source-aligned",
+        "domain": "spicyentities",
+        "description": {
+            "purpose": (
+                "Schema and provenance declarations for the 13 non-sensitive public U.S. federal "
+                "bulk registries ingested into SpicyEntities L3 entity resolution."
+            ),
+            "usage": (
+                "Trace upstream authority registries into SpicyEntities people, organizations, "
+                "entity-identifiers, and entity-judgements. Rows remain hosted by each federal "
+                "publisher rather than re-hosted as Parquet."
+            ),
+            "limitations": f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
+        },
+        "outputPorts": output_ports,
+        "customProperties": [
+            {"property": "metadataOnlyProvenance", "value": True},
+            {"property": "sourceReleaseId", "value": publication.release_id},
+            {"property": "observedAt", "value": observed_at},
+            {"property": "audienceScope", "value": "publishable"},
+        ],
+    }
+
+
 # ---------------------------------------------------------------------------
 # Sidecar bundle assembly, fail-closed auditing, dry-run, publish, and verify
 # ---------------------------------------------------------------------------
@@ -2775,7 +3531,8 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
     if cat_doc.get("audience") != "public":
         violations.append(f"catalog.ddk.json audience is {cat_doc.get('audience')!r}, expected 'public'")
 
-    allowed_aliases = {PUBLIC_TABLE_META[t].alias for t in pp.ALLOWED_PUBLIC_TABLE_NAMES}
+    allowed_catalog_aliases = {meta.alias for meta in ALL_PUBLIC_CATALOG_META.values()}
+    hosted_aliases = {PUBLIC_TABLE_META[t].alias for t in pp.ALLOWED_PUBLIC_TABLE_NAMES}
     cat_aliases: set[str] = set()
     for ds in cat_doc.get("datasets") or ():
         alias = str(ds.get("alias") or "")
@@ -2783,11 +3540,17 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
         cat_aliases.add(alias)
         if _is_forbidden_table_name(alias) or _is_forbidden_table_name(obj_name):
             violations.append(f"Forbidden internal dataset in catalog.ddk.json: alias={alias!r}, object={obj_name!r}")
-        if alias not in allowed_aliases or obj_name not in pp.ALLOWED_PUBLIC_TABLE_NAMES:
+        if alias not in allowed_catalog_aliases or obj_name not in ALL_PUBLIC_CATALOG_TABLE_NAMES:
             violations.append(f"Non-allowlisted dataset in catalog.ddk.json: alias={alias!r}, object={obj_name!r}")
-    if cat_aliases != allowed_aliases:
+    if cat_aliases != allowed_catalog_aliases:
         violations.append(
-            f"catalog.ddk.json dataset aliases {sorted(cat_aliases)} != expected 12 public aliases {sorted(allowed_aliases)}"
+            f"catalog.ddk.json dataset aliases {sorted(cat_aliases)} != expected 25 public catalog aliases {sorted(allowed_catalog_aliases)}"
+        )
+
+    version_datasets = {str(v.get("dataset") or "") for v in (cat_doc.get("versions") or ())}
+    if version_datasets != hosted_aliases:
+        violations.append(
+            f"catalog.ddk.json versions datasets {sorted(version_datasets)} != strictly 12 hosted public aliases {sorted(hosted_aliases)}"
         )
 
     for rep in cat_doc.get("representations") or ():
@@ -2797,9 +3560,9 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
                 f"Representation {rep.get('id')!r} location {loc!r} must start with {required_parquet_prefix!r}"
             )
 
-    # Verify urn:ddk:publisher:discovery targets ONLY the 12 public datasets
+    # Verify urn:ddk:publisher:discovery targets ONLY the 25 allowlisted public datasets (12 hosted + 13 L1 upstream)
     asm_ext = (cat_doc.get("extensions") or {}).get("urn:ddk:catalog:assembly") or {}
-    allowed_ds_ids = {PUBLIC_TABLE_META[t].catalog_id for t in pp.ALLOWED_PUBLIC_TABLE_NAMES}
+    allowed_ds_ids = {meta.catalog_id for meta in ALL_PUBLIC_CATALOG_META.values()}
     found_discovery = False
     for pe in asm_ext.get("projectExtensions") or ():
         exts = pe.get("extensions") if isinstance(pe, Mapping) else None
@@ -2815,7 +3578,7 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
                 if ds_id not in allowed_ds_ids or _is_forbidden_table_name(obj_name):
                     violations.append(f"Forbidden dataset in urn:ddk:publisher:discovery record: {ds_id!r} ({obj_name!r})")
             if rec_ids != allowed_ds_ids:
-                violations.append("urn:ddk:publisher:discovery records do not match exact 12 public datasets")
+                violations.append("urn:ddk:publisher:discovery records do not match exact 25 public catalog datasets")
             for guide in disc.get("guides") or ():
                 for lnk in guide.get("links") or ():
                     tgt = lnk.get("target") or {}
@@ -3097,21 +3860,21 @@ def build_sidecar_bundle(
         )
 
     # 2. Synthesize shared DDK concept definitions + stage contract JSON bytes to obtain exact sourceSha256
-    reserved_aliases = {PUBLIC_TABLE_META[s.name].alias for s in pp.PUBLIC_TABLES}
+    ordered_catalog_names = [*(s.name for s in pp.PUBLIC_TABLES), *PUBLIC_L1_SOURCE_META.keys()]
+    reserved_aliases = {ALL_PUBLIC_CATALOG_META[n].alias for n in ordered_catalog_names} | {"upstream-registries"}
     synthesized_concepts = _synthesize_concept_definitions(contracts, reserved_aliases)
     concept_alias_by_iri = {c["concept"]: c["alias"] for c in synthesized_concepts}
 
     staged_contract_bytes: dict[str, bytes] = {}
     staged_contract_sha256: dict[str, str] = {}
-    for spec in pp.PUBLIC_TABLES:
-        tname = spec.name
+    for tname in ordered_catalog_names:
         c_copy = deepcopy(contracts[tname])
         _attach_concept_links(c_copy, concept_alias_by_iri)
         c_bytes = (json_dumps(c_copy) + "\n").encode("utf-8")
         staged_contract_bytes[tname] = c_bytes
         staged_contract_sha256[tname] = sha256(c_bytes).hexdigest()
 
-    # 3. Build urn:ddk:publisher:discovery (strictly 12 public tables) and ODPS product
+    # 3. Build urn:ddk:publisher:discovery (12 hosted + 13 upstream L1) and ODPS products
     discovery_ext = _build_public_discovery_extension(
         publication=publication,
         contracts=contracts,
@@ -3123,6 +3886,12 @@ def build_sidecar_bundle(
         publication=publication,
         contracts=contracts,
         sidecar_prefix=clean_prefix,
+        observed_at=eff_observed_at,
+        version=version,
+    )
+    upstream_product_doc = _build_upstream_odps_product(
+        publication=publication,
+        contracts=contracts,
         observed_at=eff_observed_at,
         version=version,
     )
@@ -3148,7 +3917,15 @@ def build_sidecar_bundle(
         "lookup_keys": list(_PUBLIC_LOOKUP_KEYS),
         "discovery": discovery_ext,
         "product": product_doc,
+        "upstream_product": upstream_product_doc,
         "concepts": [{"alias": c["alias"], "document": c["document"]} for c in synthesized_concepts],
+        "upstream_l1_contracts": [
+            {
+                "table_name": tname,
+                "contract_sha256": staged_contract_sha256[tname],
+            }
+            for tname in PUBLIC_L1_SOURCE_META
+        ],
         "tables": [
             {
                 "table_name": spec.name,
@@ -3282,9 +4059,8 @@ def build_sidecar_bundle(
                 extra_aliases.add(c_spec["alias"])
                 extra_ids.update(c_spec["extra_ids"])
 
-        for spec in pp.PUBLIC_TABLES:
-            tname = spec.name
-            meta = PUBLIC_TABLE_META[tname]
+        for tname in ordered_catalog_names:
+            meta = ALL_PUBLIC_CATALOG_META[tname]
             alias = meta.alias
             contract_rel = f"contracts/{alias}.odcs.json"
             (stage / contract_rel).write_bytes(staged_contract_bytes[tname])
@@ -3298,7 +4074,7 @@ def build_sidecar_bundle(
             }
             catalog_ports.append(
                 {
-                    "product": "product",
+                    "product": "product" if meta.hosted_parquet else "upstream-registries",
                     "direction": "output",
                     "port": alias,
                     "version": version,
@@ -3314,6 +4090,11 @@ def build_sidecar_bundle(
 
         (stage / "product.odps.json").write_text(json_dumps(product_doc) + "\n", encoding="utf-8")
         artifacts_cfg["product"] = {"kind": "product", "path": "product.odps.json"}
+        (stage / "upstream-registries.odps.json").write_text(
+            json_dumps(upstream_product_doc) + "\n", encoding="utf-8"
+        )
+        artifacts_cfg["upstream-registries"] = {"kind": "product", "path": "upstream-registries.odps.json"}
+        extra_aliases.add("upstream-registries")
 
         project_extensions = {
             LOOKUP_KEYS_EXT: list(_PUBLIC_LOOKUP_KEYS),
@@ -3434,6 +4215,7 @@ def build_sidecar_bundle(
                     catalog_id,
                     project_id,
                     DEFAULT_PRODUCT_ID,
+                    UPSTREAM_PRODUCT_ID,
                     authority,
                     ext_release_id,
                     *dataset_ids_by_alias.values(),
@@ -3866,10 +4648,19 @@ def verify_local_bundle(bundle_dir: Path | str, *, public_base_url: str = DEFAUL
     if cat_doc.get("audience") != "public":
         raise SidecarError(f"catalog.ddk.json audience must be 'public', got {cat_doc.get('audience')!r}")
 
-    allowed_aliases = {PUBLIC_TABLE_META[t].alias for t in pp.ALLOWED_PUBLIC_TABLE_NAMES}
+    allowed_aliases = {meta.alias for meta in ALL_PUBLIC_CATALOG_META.values()}
     seen_aliases = {str(d.get("alias") or "") for d in (cat_doc.get("datasets") or ())}
     if seen_aliases != allowed_aliases:
-        raise SidecarError(f"catalog.ddk.json datasets {sorted(seen_aliases)} != expected 12 public tables")
+        raise SidecarError(
+            f"catalog.ddk.json datasets {sorted(seen_aliases)} != expected 25 public catalog datasets"
+        )
+
+    hosted_aliases = {PUBLIC_TABLE_META[t].alias for t in pp.ALLOWED_PUBLIC_TABLE_NAMES}
+    version_datasets = {str(v.get("dataset") or "") for v in (cat_doc.get("versions") or ())}
+    if version_datasets != hosted_aliases:
+        raise SidecarError(
+            f"catalog.ddk.json versions {sorted(version_datasets)} != expected 12 hosted public tables"
+        )
 
     req_parquet_prefix = f"{public_base_url.rstrip('/')}/spicyentities/releases/"
     avro_checked = 0
@@ -3893,7 +4684,9 @@ def verify_local_bundle(bundle_dir: Path | str, *, public_base_url: str = DEFAUL
     return {
         "verified": True,
         "release_id": pointer_doc["release_id"],
-        "tables": len(seen_aliases),
+        "tables": len(hosted_aliases),
+        "catalog_datasets": len(seen_aliases),
+        "upstream_l1_sources": len(PUBLIC_L1_SOURCE_META),
         "iceberg_snapshots": len(pointer_doc.get("iceberg_snapshots") or ()),
         "iceberg_avro_checked": avro_checked,
     }
@@ -3948,10 +4741,14 @@ def verify_live_sidecar(
     if cat_doc.get("audience") != "public":
         raise SidecarError(f"Live catalog.ddk.json audience is {cat_doc.get('audience')!r}, expected 'public'")
 
-    allowed_aliases = {PUBLIC_TABLE_META[t].alias for t in pp.ALLOWED_PUBLIC_TABLE_NAMES}
+    allowed_aliases = {meta.alias for meta in ALL_PUBLIC_CATALOG_META.values()}
+    hosted_aliases = {PUBLIC_TABLE_META[t].alias for t in pp.ALLOWED_PUBLIC_TABLE_NAMES}
     live_aliases = {str(d.get("alias") or "") for d in (cat_doc.get("datasets") or ())}
     if live_aliases != allowed_aliases:
-        raise SidecarError(f"Live catalog.ddk.json datasets {sorted(live_aliases)} != 12 public tables")
+        raise SidecarError(f"Live catalog.ddk.json datasets {sorted(live_aliases)} != 25 public catalog datasets")
+    live_version_datasets = {str(v.get("dataset") or "") for v in (cat_doc.get("versions") or ())}
+    if live_version_datasets != hosted_aliases:
+        raise SidecarError(f"Live catalog.ddk.json versions {sorted(live_version_datasets)} != 12 hosted public tables")
 
     req_parquet_prefix = f"{clean_base}/spicyentities/releases/"
     manifest_lists_verified = 0
@@ -3973,7 +4770,9 @@ def verify_live_sidecar(
         "release_id": readback["release_id"],
         "pointer_key": destination.pointer_key,
         "pointer_url": f"{clean_base}/{destination.pointer_key}",
-        "tables": len(live_aliases),
+        "tables": len(hosted_aliases),
+        "catalog_datasets": len(live_aliases),
+        "upstream_l1_sources": len(PUBLIC_L1_SOURCE_META),
         "verified_iceberg_snapshots": len(readback["verified_iceberg_snapshots"]),
         "verified_manifest_lists": manifest_lists_verified,
         "verified_members": len(readback["verified_members"]),

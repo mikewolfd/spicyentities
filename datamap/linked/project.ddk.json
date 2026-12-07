@@ -24,7 +24,7 @@
       "object": "entity_judgements",
       "catalogId": "urn:spicyentities:dataset:entity-judgements",
       "role": "evidence",
-      "origin": "human"
+      "origin": "rule"
     },
     "entity-labels": {
       "kind": "dataset",
@@ -2905,7 +2905,7 @@
           ]
         },
         "match": "equal",
-        "cardinality": "many_to_one",
+        "cardinality": "one_to_one",
         "scope": "version_pair",
         "resolution": "required",
         "nulls": "reject",
@@ -2938,7 +2938,7 @@
           ]
         },
         "match": "equal",
-        "cardinality": "many_to_one",
+        "cardinality": "one_to_one",
         "scope": "version_pair",
         "resolution": "required",
         "nulls": "reject",

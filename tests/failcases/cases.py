@@ -468,10 +468,10 @@ def insider_wrong_namespace(rows: Rows, ledger: Ledger) -> None:
 
 @case("public-edge-between-two-public-entities", "guard:relationship-audience-rule")
 def all_public_edge(rows: Rows, ledger: Ledger) -> None:
-    # Both ends publishable (a spine legislator's FEC candidacy and a landed FEC committee): the endpoint audience
-    # guard passes, but no owner audience rule exists yet (OWNER-BATCH E4), so the edge must stay internal.
-    _add_edge(rows, _edge("principal_campaign_committee", ("fec_candidate", "H0AL01055"), ("fec_committee", "C00697789"),
-                          datetime(2019, 1, 1).date(), "fec_committee", "fec-candidates-ref#{}"),
+    # Both ends publishable (two publishable SEC issuers): guard:relationship-audience passes,
+    # but insider_other_role_of is excluded from RELATIONSHIP_AUDIENCE_RULES (ss-abet), so the edge must stay internal.
+    _add_edge(rows, _edge("insider_other_role_of", ("sec", "0000999901"), ("sec", "0000999902"),
+                          datetime(2025, 1, 1).date(), "sec", "sec-issuers-ref#{}", role_detail="Special Advisor"),
               audience="publishable")
 
 

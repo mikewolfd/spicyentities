@@ -95,12 +95,18 @@ def test_fixture_seed_rows_cover_all_domains_and_valid_witness_chain(monkeypatch
     rows = fixture_seed_rows(sha_by_system, agencies, sam_row, build_fixture_ledger())
 
     assert len(rows["linked/people"]) == 11
-    assert len(rows["linked/organizations"]) == 34
+    assert len(rows["linked/organizations"]) == 36
     assert len(rows["linked/entity-identifiers"]) > 50
     assert len(rows["linked/entity-judgements"]) > 40
     assert len(rows["linked/entity-redirects"]) >= 3
     assert len(rows["linked/entity-lifecycle-events"]) >= 8
-    assert len(rows["linked/entity-relationships"]) >= 4
+    assert len(rows["linked/entity-relationships"]) >= 5
+    assert any(r["audience"] == "publishable" for r in rows["linked/entity-relationships"])
+    assert all(
+        r["audience"] == "internal_evidence_only"
+        for r in rows["linked/entity-relationships"]
+        if r["asserted_by"] == "seed:constructed"
+    )
     assert len(rows["source/relationship-mentions"]) >= 1
     assert len(rows["source/identity-review-events"]) == FIXTURE_WITNESS_EXPECTED["events"]
     assert sum(r["category"] == "identity-review-quarantine" for r in rows["linked/review-queue"]) == (

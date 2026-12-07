@@ -203,12 +203,29 @@ def test_rewriting_a_prior_release_judgement_is_refused(tmp_path, monkeypatch) -
     accepted = build_seed_release(catalog, backend=_BACKEND)
 
     def regrade(rows, ledger):
-        rows["linked/entity-judgements"][0]["evidence_grade"] = "E3"
+        # Downgrading evidence_grade (E4 -> E5) is refused under semantic verdict immutability (ss-8pyl).
+        rows["linked/entity-judgements"][0]["evidence_grade"] = "E5"
 
     message = _refusal(tmp_path, monkeypatch, regrade, catalog=catalog, overwrite=True)
     _log("prior-release-judgement-regraded", ("guard:judgement-history-preserved",), message)
     assert "Quality counter guard:judgement-history-preserved for answers/entity-resolution failed" in message, message
     assert catalog.resolve(strict=True) == accepted.catalog_dir
+
+    def flip_polarity(rows, ledger):
+        rows["linked/entity-judgements"][0]["judgement"] = "unsure"
+
+    monkeypatch.undo()
+    message = _refusal(tmp_path, monkeypatch, flip_polarity, catalog=catalog, overwrite=True)
+    _log("prior-release-judgement-polarity-flipped", ("guard:judgement-history-preserved",), message)
+    assert "guard:judgement-history-preserved" in message, message
+
+    def unretract(rows, ledger):
+        rows["linked/entity-judgements"][2]["retracted_at"] = None  # the retracted EIN-overlap positive
+
+    monkeypatch.undo()
+    message = _refusal(tmp_path, monkeypatch, unretract, catalog=catalog, overwrite=True)
+    _log("prior-release-judgement-unretracted", ("guard:judgement-history-preserved",), message)
+    assert "guard:judgement-history-preserved" in message, message
 
     def drop(rows, ledger):
         del rows["linked/entity-judgements"][2]  # the retracted EIN-overlap positive
@@ -415,8 +432,8 @@ def test_privacy_correction_path_and_its_refusals(tmp_path, monkeypatch) -> None
         rows["linked/entity-judgements"].append({**internal_pair, "audience": "publishable"})
 
     message = _refusal(tmp_path, monkeypatch, publish_internal, catalog=catalog, overwrite=True)
-    _log("prior-judgement-audience-made-public", ("guard:judgement-history-preserved",), message)
-    assert "guard:judgement-history-preserved" in message, message
+    _log("prior-judgement-audience-made-public", ("guard:judgement-audience-within-participants",), message)
+    assert "guard:judgement-audience-within-participants" in message, message
     monkeypatch.undo()
 
     def correct(rows, ledger):

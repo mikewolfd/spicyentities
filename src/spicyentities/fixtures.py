@@ -19,6 +19,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
+import pyarrow as pa
 from refspec.registry.uei_cage_identifiers import SAM_ENTITY_3M_PUBLIC_PIN, parse_sam_entity_public_response
 
 from spicyentities._seed_data import (
@@ -35,10 +36,11 @@ from spicyentities._seed_data import (
 )
 from spicyentities.agencies import AgencyView, agency_records, load_agency_view, seed_agencies
 from spicyentities.bundles import Pins
-from spicyentities.guards import TIME_SCOPED_SYSTEMS, anchor_recovery_systems
+from spicyentities.guards import TIME_SCOPED_SYSTEMS, anchor_recovery_systems, relationship_id, relationship_key
 from spicyentities.ledger import GENESIS, PREFIXES, Anchor, EntityClaim, Ledger, head_path_for
 from spicyentities.names import NAME_RULE
 from spicyentities.paths import FIXTURES_DIR
+from spicyentities.relationships import apply_relationship_audience_policy
 from spicyentities.rulings import SETTLED_RECORDS, rule_queue
 from spicyentities.witnesses import (
     CT_RELEASE,
@@ -373,7 +375,7 @@ def _synthetic_phase2_standins(fixture_sha: str) -> dict[str, Any]:
             identifiers=[("bioguide", "J000013"), ("icpsr", "4851")],
             audience="publishable",
         ),
-        # Public legislator + FEC candidacy stand-in (supports all_public_edge audience-rule test)
+        # Public legislator + FEC candidacy stand-in (exercises publishable institutional relationship)
         _person(
             ("bioguide", "C001054"),
             "Jerry Carl",
@@ -383,13 +385,30 @@ def _synthetic_phase2_standins(fixture_sha: str) -> dict[str, Any]:
             identifiers=[("bioguide", "C001054"), ("fec_candidate", "H0AL01055")],
             audience="publishable",
         ),
-        # Public FEC committee stand-in (supports all_public_edge audience-rule test)
+        # Public FEC committee stand-in (exercises publishable institutional relationship)
         _org(
             ("fec_committee", "C00697789"),
             "JERRY CARL FOR CONGRESS",
             "pac",
             identifiers=[("fec_committee", "C00697789")],
             state="AL",
+            audience="publishable",
+        ),
+        # Publishable SEC issuer stand-ins (supports all_public_edge guard:relationship-audience-rule test)
+        _org(
+            ("sec", "0000999901"),
+            "Example Public Holdings Inc.",
+            "public_company",
+            identifiers=[("sec", "0000999901")],
+            state="DE",
+            audience="publishable",
+        ),
+        _org(
+            ("sec", "0000999902"),
+            "Example Public Issuer Corp.",
+            "public_company",
+            identifiers=[("sec", "0000999902")],
+            state="DE",
             audience="publishable",
         ),
         # Congressional committees stand-ins (supports committee_code_twice PK guard test)
@@ -432,6 +451,8 @@ def _synthetic_phase2_standins(fixture_sha: str) -> dict[str, Any]:
         _claim("bioguide", "C001054", "person", fixture_sha),
         _claim("fec_candidate", "H0AL01055", "person", fixture_sha, holder_system="bioguide", holder_identifier="C001054"),
         _claim("fec_committee", "C00697789", "organization", fixture_sha),
+        _claim("sec", "0000999901", "organization", fixture_sha),
+        _claim("sec", "0000999902", "organization", fixture_sha),
         _claim("house_committee", "hsbu00", "organization", fixture_sha),
         _claim("house_committee", "hsag00", "organization", fixture_sha),
         _claim("courtlistener_court", "akd", "organization", fixture_sha),
@@ -503,12 +524,40 @@ def _synthetic_phase2_standins(fixture_sha: str) -> dict[str, Any]:
             "source_sha256": fixture_sha,
         },
     ]
+    pcc_key = relationship_key("fec_candidate", "H0AL01055", "principal_campaign_committee", "fec_committee", "C00697789")
+    relationships = [
+        {
+            "relationship_id": relationship_id(pcc_key, "fec:candidate-master", "2020-01-01"),
+            "relationship_key": pcc_key,
+            "relationship_type": "principal_campaign_committee",
+            "subject_kind": "person",
+            "subject_system": "fec_candidate",
+            "subject_identifier": "H0AL01055",
+            "object_kind": "organization",
+            "object_system": "fec_committee",
+            "object_identifier": "C00697789",
+            "valid_from": date(2020, 1, 1),
+            "valid_through": date(2024, 12, 31),
+            "validity_basis": "cycle",
+            "first_observed_on": None,
+            "last_observed_on": None,
+            "observation_count": 1,
+            "role_detail": None,
+            "asserted_by": "fec:candidate-master",
+            "method_version": "rl1-fec@1",
+            "evidence_locator": f'spicy-regs:fec_candidate_history@sha256:{fixture_sha}#{{"candidate_id":"H0AL01055"}}',
+            "assertion_basis": "publisher_stated",
+            "audience": "internal_evidence_only",
+            "source_sha256": fixture_sha,
+        },
+    ]
     return {
         "specs": specs,
         "claims": claims,
         "judgements": judgements,
         "attributes": attributes,
         "ein_attributes": ein_attributes,
+        "relationships": relationships,
     }
 
 
@@ -758,15 +807,114 @@ def fixture_seed_rows(
         key=lambda row: row["queue_id"],
     )
 
+    all_judgements = _seed_judgements() + [
+        _judgement(
+            j["kind"],
+            j["left"],
+            j["right"],
+            j["judgement"],
+            j["grade"],
+            created_at=j["created_at"],
+            retracted_at=j.get("retracted_at"),
+            actor=j["actor"],
+            method=j["method"],
+            rationale=j["rationale"],
+            audience=j["audience"],
+        )
+        for j in (*gov["judgements"], *standins["judgements"], *witnesses["judgements"])
+    ]
+    raw_relationships = [
+        {**{k: v for k, v in edge.items() if k != "source"}, "source_sha256": sha_by_system[edge["source"]]}
+        for edge in seed_relationships()
+    ] + standins["relationships"]
+    edge_schema = pa.schema([
+        ("relationship_id", pa.string()),
+        ("relationship_key", pa.string()),
+        ("relationship_type", pa.string()),
+        ("subject_kind", pa.string()),
+        ("subject_system", pa.string()),
+        ("subject_identifier", pa.string()),
+        ("object_kind", pa.string()),
+        ("object_system", pa.string()),
+        ("object_identifier", pa.string()),
+        ("valid_from", pa.date32()),
+        ("valid_through", pa.date32()),
+        ("validity_basis", pa.string()),
+        ("first_observed_on", pa.date32()),
+        ("last_observed_on", pa.date32()),
+        ("observation_count", pa.int64()),
+        ("role_detail", pa.string()),
+        ("asserted_by", pa.string()),
+        ("method_version", pa.string()),
+        ("evidence_locator", pa.string()),
+        ("assertion_basis", pa.string()),
+        ("audience", pa.string()),
+        ("source_sha256", pa.string()),
+    ])
+    relationships = apply_relationship_audience_policy(
+        pa.Table.from_pylist(raw_relationships, schema=edge_schema),
+        people=pa.Table.from_pylist(
+            [{"person_id": r["person_id"], "audience": r["audience"]} for r in people],
+            schema=pa.schema([("person_id", pa.string()), ("audience", pa.string())]),
+        ),
+        organizations=pa.Table.from_pylist(
+            [{"org_id": r["org_id"], "audience": r["audience"]} for r in organizations],
+            schema=pa.schema([("org_id", pa.string()), ("audience", pa.string())]),
+        ),
+        identifiers=pa.Table.from_pylist(
+            [
+                {
+                    "source_system": r["source_system"],
+                    "source_identifier": r["source_identifier"],
+                    "person_id": r["person_id"],
+                    "org_id": r["org_id"],
+                    "valid_from": r["valid_from"],
+                    "valid_through": r["valid_through"],
+                }
+                for r in identifiers
+            ],
+            schema=pa.schema([
+                ("source_system", pa.string()),
+                ("source_identifier", pa.string()),
+                ("person_id", pa.string()),
+                ("org_id", pa.string()),
+                ("valid_from", pa.date32()),
+                ("valid_through", pa.date32()),
+            ]),
+        ),
+        judgements=pa.Table.from_pylist(
+            [
+                {
+                    "retracted_at": r["retracted_at"],
+                    "judgement": r["judgement"],
+                    "left_source_system": r["left_source_system"],
+                    "left_source_identifier": r["left_source_identifier"],
+                    "right_source_system": r["right_source_system"],
+                    "right_source_identifier": r["right_source_identifier"],
+                }
+                for r in all_judgements
+            ],
+            schema=pa.schema([
+                ("retracted_at", pa.timestamp("us", tz="UTC")),
+                ("judgement", pa.string()),
+                ("left_source_system", pa.string()),
+                ("left_source_identifier", pa.string()),
+                ("right_source_system", pa.string()),
+                ("right_source_identifier", pa.string()),
+            ]),
+        ),
+        redirects=pa.Table.from_pylist(
+            [{"superseded_id": r["superseded_id"], "current_id": r["current_id"]} for r in redirects],
+            schema=pa.schema([("superseded_id", pa.string()), ("current_id", pa.string())]),
+        ),
+    ).to_pylist()
+
     return {
         "source/federal-agencies": agency_rows,
         "source/sam-entities-ref": [dict(sam_row)],
         "linked/people": people,
         "linked/organizations": organizations,
-        "linked/entity-relationships": [
-            {**{k: v for k, v in edge.items() if k != "source"}, "source_sha256": sha_by_system[edge["source"]]}
-            for edge in seed_relationships()
-        ],
+        "linked/entity-relationships": relationships,
         "source/relationship-mentions": [{
             "mention_system": SEED_SPONSOR_MENTION[0],
             "mention_identifier": SEED_SPONSOR_MENTION[1],
@@ -779,22 +927,7 @@ def fixture_seed_rows(
             "source_sha256": sha_by_system["fec_committee"],
         }],
         "linked/entity-identifiers": identifiers,
-        "linked/entity-judgements": _seed_judgements() + [
-            _judgement(
-                j["kind"],
-                j["left"],
-                j["right"],
-                j["judgement"],
-                j["grade"],
-                created_at=j["created_at"],
-                retracted_at=j.get("retracted_at"),
-                actor=j["actor"],
-                method=j["method"],
-                rationale=j["rationale"],
-                audience=j["audience"],
-            )
-            for j in (*gov["judgements"], *standins["judgements"], *witnesses["judgements"])
-        ],
+        "linked/entity-judgements": all_judgements,
         "linked/entity-redirects": redirects,
         "linked/entity-labels": labels,
         "linked/entity-lifecycle-events": events,

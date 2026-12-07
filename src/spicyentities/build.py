@@ -192,8 +192,15 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # (ss-i77f, blind review F4); r2_client() configures s3v4 signing and when_required checksums for Cloudflare R2
 # compatibility; and Option 1 Entity Profile UI adds publisher-authored urn:ddk:publisher:discovery metadata (injected
 # into the staged build project so tracked datamap/project.ddk.json stays free of build digests), 15 read-only profile
-# and lookup SQL recipes (raising SEED_JOB_LIMITS memory_bytes to 2 GiB), and viewer/theme.json.
-SEED_VERSION = "seed-v29"
+# and lookup SQL recipes (raising SEED_JOB_LIMITS memory_bytes to 2 GiB), and viewer/theme.json; seed-v30 integrates
+# semantic verdict immutability on guard:judgement-history-preserved and retires OWNER_SUPERSEDED capture pins (ss-8pyl),
+# promotes public federal organization registries (including SAM.gov registrants) and 16 institutional relationship types
+# to publishable by default via guards.RELATIONSHIP_AUDIENCE_RULES and relationships.apply_relationship_audience_policy()
+# while keeping private individuals, provisional sub-units, statutory walls, and constructed fixtures internal (ss-abet),
+# adds compact synthetic fixture mode (--fixture-only) and fast SQL guard failcases (ss-7k65), version-controls Phase 2
+# acquisition pipelines (ss-6q8w), and adds the publishable-only Parquet exporter, fail-closed auditor, and R2 publisher
+# (ss-vwxj, ss-y27e).
+SEED_VERSION = "seed-v30"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/entity-labels": ("gb-committee-labels", "gb-court-fjc-labels"),

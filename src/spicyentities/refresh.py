@@ -23,6 +23,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -694,10 +695,19 @@ def _verify_precision_gate(data_dir: Path, *, expected_lock_sha256: str, expecte
     }
 
 
+def _origin_base_url(url: str) -> str:
+    """Extract `scheme://netloc` origin from a public URL (e.g. `https://data.spicygov.ai/spicyentities`)."""
+    parsed = urllib.parse.urlsplit(url.strip())
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}"
+    return url.rstrip("/")
+
+
 def _try_publish_sidecar(
     *,
     catalog_dir: Path,
     data_dir: Path,
+    stage_dir: Path | None = None,
     client: Any | None,
     bucket: str,
     prefix: str,
@@ -718,6 +728,61 @@ def _try_publish_sidecar(
                 "detail": "spicyentities.ddk_sidecar is not installed in this environment",
             }
         raise
+
+    # Real zero-copy DDK sidecar module (`spicyentities.ddk_sidecar`) consumes the staged public export.
+    if (
+        stage_dir is not None
+        and (stage_dir / "publication.v1.json").is_file()
+        and callable(getattr(mod, "load_publication_manifest", None))
+        and callable(getattr(mod, "build_sidecar_bundle", None))
+        and hasattr(mod, "SidecarStorageAdapter")
+    ):
+        origin_url = _origin_base_url(base_url)
+        publication = mod.load_publication_manifest(
+            publication_manifest=stage_dir / "publication.v1.json",
+            public_dir=stage_dir,
+            public_base_url=origin_url,
+        )
+        if dry_run:
+            with tempfile.TemporaryDirectory(prefix="spicyentities-refresh-sidecar-") as tmp_sidecar:
+                sidecar = mod.build_sidecar_bundle(
+                    publication,
+                    output_dir=Path(tmp_sidecar) / "catalog",
+                    bucket=bucket,
+                    sidecar_prefix=clean_prefix,
+                    verify_schema_parity=False,
+                )
+            return {
+                "available": True,
+                "status": "dry-run",
+                "entrypoint": "build_sidecar_bundle",
+                "prefix": clean_prefix,
+                "result": {
+                    "dry_run": True,
+                    "release_id": sidecar.bundle.release_id,
+                    "lock_sha256": sidecar.bundle.lock_sha256,
+                    "catalog_sha256": sidecar.bundle.catalog_sha256,
+                    "tables": len(publication.tables),
+                    "iceberg_snapshots": len(sidecar.bundle.iceberg_snapshots),
+                    "planned_avro_keys": [a.remote_key for a in sidecar.iceberg_avro_artifacts],
+                },
+            }
+        storage = mod.SidecarStorageAdapter(client=client, bucket=bucket, sidecar_prefix=clean_prefix)
+        result = mod.publish_sidecar(
+            storage=storage,
+            publication_manifest=stage_dir / "publication.v1.json",
+            public_dir=stage_dir,
+            public_base_url=origin_url,
+            sidecar_prefix=clean_prefix,
+            bucket=bucket,
+        )
+        return {
+            "available": True,
+            "status": "published",
+            "entrypoint": "publish_sidecar",
+            "prefix": clean_prefix,
+            "result": result,
+        }
 
     fn = next((getattr(mod, name, None) for name in _SIDECAR_ENTRYPOINTS if callable(getattr(mod, name, None))), None)
     if fn is None:
@@ -981,6 +1046,7 @@ def run_refresh(
                 sidecar_plan = _try_publish_sidecar(
                     catalog_dir=release.catalog_dir,
                     data_dir=release.data_dir,
+                    stage_dir=stage_dir,
                     client=None,
                     bucket=dry_bucket,
                     prefix=clean_sidecar_prefix,
@@ -1025,6 +1091,7 @@ def run_refresh(
             sidecar_res = _try_publish_sidecar(
                 catalog_dir=release.catalog_dir,
                 data_dir=release.data_dir,
+                stage_dir=stage_dir,
                 client=client,
                 bucket=bucket,
                 prefix=clean_sidecar_prefix,

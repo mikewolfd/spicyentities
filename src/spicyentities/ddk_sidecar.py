@@ -1443,7 +1443,10 @@ class AnonymousPublicFetcher:
         self.user_agent = (user_agent or "").strip() or SIDECAR_USER_AGENT
         self.timeout = float(timeout)
         self.allow_insecure_http = bool(allow_insecure_http)
-        self._opener = urllib.request.build_opener(_NoRedirectHandler())
+        handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
+        if self.allow_insecure_http:
+            handlers.insert(0, urllib.request.ProxyHandler({}))
+        self._opener = urllib.request.build_opener(*handlers)
 
     def url_for_key(self, rel_key: str) -> str:
         safe_key = _safe_rel_path(rel_key, allow_equals=True)

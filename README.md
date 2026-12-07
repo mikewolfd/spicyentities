@@ -52,7 +52,7 @@ uv run --frozen pytest tests/test_failcases.py --ddk-integration -q
 
 ## Querying the Public Release Directly with DuckDB over HTTPS
 
-Published `publishable`-only releases are hosted as entity-ID-sorted, ZSTD-compressed Parquet files with 32,768-row groups for fast HTTP Range point lookups. Start from the release manifest:
+Published `publishable`-only releases are hosted as entity-ID-sorted, ZSTD-compressed Parquet files with 32,768-row groups for fast HTTP Range point lookups, and are also browsable live in the public DDK Viewer at **https://ddk.spicygov.ai** (catalog ID `spicyentities`, pointer `https://data.spicygov.ai/ddk-catalogs/spicyentities/current.json`). Start from the release manifest:
 
 `https://data.spicygov.ai/spicyentities/publication.v1.json`
 
@@ -161,6 +161,8 @@ Every entity, judgement, and relationship carries an explicit `audience` (`publi
   uv run --frozen python -m spicyentities.acquisitions list
   ```
 - `src/spicyentities/publish_public.py`: Publishable-only entity-sorted Parquet exporter, fail-closed privacy auditor, manifest verifier, and atomic Cloudflare R2 publisher (`export`, `audit`, `verify`, `publish`).
+- `src/spicyentities/ddk_sidecar.py`: Zero-copy `ddk-remote-pointer-v1` + Iceberg v2 DDK sidecar publisher targeting `ddk-catalogs/spicyentities/` for live serving on `https://ddk.spicygov.ai`.
+- `src/spicyentities/refresh.py` and `.github/workflows/release-refresh.yml`: Fail-closed `seed-vNext` refresh orchestrator (`check`, `run`, `summary`) and scheduled/manual GitHub Actions release refresh workflow.
 - `src/spicyentities/viewer.py` and `viewer/theme.json`: DDK viewer configuration generator and Entity Profile theme.
 - `fixtures/`: Digest-pinned in-repo inputs (RefSpec Agency Registry View 1.7, agency termination history, 3M SAM public fixture).
 - `bundles/phase2.pin.json` and `ledger/`: Digest pins for external Phase 2 acquisition bundles (`SPICYENTITIES_BUNDLES_ROOT`) and the append-only sharded entity ID ledger (`SPICYENTITIES_LEDGER_STORE`).

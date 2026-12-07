@@ -408,8 +408,8 @@
       "name": "entity_matches",
       "logicalType": "object",
       "physicalType": "table",
-      "dataGranularityDescription": "One deterministic or human-adjudicated resolution decision linking a source record to an entity.",
-      "description": "Auditable entity resolution ledger recording match_method, confidence, and optional human override provenance.",
+      "dataGranularityDescription": "One deterministic or judgement-backed resolution decision linking a source record to an entity.",
+      "description": "Auditable entity resolution ledger recording match_method, deterministic grade-derived confidence, optional human override provenance, and REF-035 judgement references (judgement_id, evidence_grade, method_version).",
       "properties": [
         {
           "name": "match_id",
@@ -452,14 +452,14 @@
           "name": "match_method",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Deterministic match method or human_override.",
+          "description": "Deterministic match method, judgement_reference, or human_override.",
           "required": true
         },
         {
           "name": "confidence",
           "logicalType": "number",
           "physicalType": "DOUBLE",
-          "description": "Match confidence in [0.0, 1.0].",
+          "description": "Deterministic match confidence in [0.0, 1.0] derived from evidence_grade.",
           "required": true
         },
         {
@@ -467,6 +467,32 @@
           "logicalType": "string",
           "physicalType": "VARCHAR",
           "description": "Reference to entity-overrides.override_id when adjudicated by human review."
+        },
+        {
+          "name": "judgement_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Reference to linked/entity-judgements.judgement_id when backed by a cross-system judgement; null for direct primary-anchor matches.",
+          "logicalTypeOptions": {
+            "pattern": "^jdg-[0-9a-f]{16}$"
+          }
+        },
+        {
+          "name": "evidence_grade",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "RefSpec REF-035 evidence tier, one of E1, E2, E3, E4, E5; derived from the referenced judgement or E1 for direct primary registry anchors.",
+          "required": true
+        },
+        {
+          "name": "method_version",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Structured method@version provenance, derived from the referenced judgement or anchor:direct@v1 for primary anchors.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[a-z0-9][a-z0-9_.:-]*@[0-9A-Za-z][0-9A-Za-z_.+-]*$"
+          }
         }
       ]
     },

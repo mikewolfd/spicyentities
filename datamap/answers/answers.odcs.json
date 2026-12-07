@@ -832,6 +832,13 @@
           "mustBe": 0
         },
         {
+          "name": "guard:match-judgement-references-valid",
+          "description": "Every entity-matches row carries a REF-035 evidence_grade (E1..E5), deterministic grade-derived confidence, and a non-blank method@version identifier; when judgement_id is set, it resolves to a current (unretracted) positive judgement in entity_judgements agreeing on entity_kind, evidence_grade, and method_version, and referencing the row's (source_system, source_key) on its left or right side.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations\nFROM entity_matches AS m\nLEFT JOIN entity_judgements AS j ON j.judgement_id = m.judgement_id\nWHERE m.evidence_grade IS NULL\n   OR m.evidence_grade NOT IN ('E1', 'E2', 'E3', 'E4', 'E5')\n   OR m.method_version IS NULL\n   OR TRIM(m.method_version) = ''\n   OR m.method_version <> TRIM(m.method_version)\n   OR m.method_version NOT LIKE '_%@_%'\n   OR m.method_version LIKE '% %'\n   OR m.method_version LIKE '%@%@%'\n   OR m.confidence IS NULL\n   OR ABS(m.confidence - CASE m.evidence_grade WHEN 'E1' THEN CAST(1.0 AS DOUBLE) WHEN 'E2' THEN CAST(0.95 AS DOUBLE) WHEN 'E3' THEN CAST(0.85 AS DOUBLE) WHEN 'E4' THEN CAST(0.75 AS DOUBLE) WHEN 'E5' THEN CAST(0.6 AS DOUBLE) END) > 1e-9\n   OR (m.judgement_id IS NOT NULL AND (\n         j.judgement_id IS NULL\n      OR j.retracted_at IS NOT NULL\n      OR j.judgement IS NULL OR j.judgement <> 'positive'\n      OR j.entity_kind IS NULL OR j.entity_kind <> m.entity_kind\n      OR j.evidence_grade IS NULL OR j.evidence_grade <> m.evidence_grade\n      OR j.method_version IS NULL OR j.method_version <> m.method_version\n      OR NOT (\n           (j.left_source_system = CASE m.source_system WHEN 'irs_eo' THEN 'ein' ELSE m.source_system END AND j.left_source_identifier = m.source_key)\n        OR (j.right_source_system = CASE m.source_system WHEN 'irs_eo' THEN 'ein' ELSE m.source_system END AND j.right_source_identifier = m.source_key)\n      )\n   ))",
+          "mustBe": 0
+        },
+        {
           "name": "guard:split-successors",
           "description": "A split entity names at least two successors through split lifecycle events, each a current entity; no other entity has split events.",
           "type": "sql",

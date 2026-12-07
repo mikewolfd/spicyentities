@@ -721,6 +721,14 @@ PROPOSAL_METHOD = "mention-name-exact@1"
 # D7: FEC connected-organization names are proposed (never applied) when their normalized text equals the
 # normalized label of exactly one organization; the owner approves the category after a precision read.
 PROPOSAL_FAMILIES = {"fec-connected-org": "connected-org-name-match"}
+# Already-settled E3 section 2 connected-org matches (seed-v23..seed-v30) whose target was unique before
+# RL4 reporting-owner orgs (ss-q1o3) minted a second entity carrying the same normalized legal name across
+# registries (SAM UEI vs SEC CIK). Preserving the settled target keeps guard:judgement-history-preserved and
+# guard:settled-queue-rows-preserved intact until SAM<->SEC reconciliation merges the two registry records.
+SETTLED_MENTION_TARGETS: Mapping[str, tuple[str, str]] = {
+    "fec-connected-org:4c83dc5db5d2db26": ("sam", "MSYJX48BX3G6"),  # AMERICAN AIRLINES, INC.
+    "fec-connected-org:8a0e253f8ab50b9b": ("sam", "JD7QTHZX2CM7"),  # UNITED AIRLINES, INC.
+}
 
 
 def mention_proposals(mentions: Any, labels: Any, identifiers: Any) -> list[dict[str, Any]]:
@@ -728,6 +736,8 @@ def mention_proposals(mentions: Any, labels: Any, identifiers: Any) -> list[dict
 
     One hash join of mentions to normalized labels (O(M + L)); never pairwise. `labels` and `identifiers`
     are Arrow tables in the linked shapes; the right side of a proposal is the organization's primary anchor.
+    Already-settled E3 section 2 mention targets (SETTLED_MENTION_TARGETS) remain preserved if a later wave
+    mints a second organization in another registry with the same normalized label.
     """
     import duckdb
 
@@ -739,18 +749,48 @@ def mention_proposals(mentions: Any, labels: Any, identifiers: Any) -> list[dict
     con.register("ids", identifiers)
     families = ", ".join(_sql_str(f) for f in PROPOSAL_FAMILIES)
     categories = " ".join(f"WHEN '{f}' THEN '{c}'" for f, c in PROPOSAL_FAMILIES.items())
+    settled_cte = (
+        "settled(mention_identifier, source_system, source_identifier) AS (VALUES "
+        + ", ".join(f"({_sql_str(mid)}, {_sql_str(sys)}, {_sql_str(val)})"
+                    for mid, (sys, val) in sorted(SETTLED_MENTION_TARGETS.items()))
+        + ")"
+        if SETTLED_MENTION_TARGETS
+        else "settled AS (SELECT NULL::VARCHAR AS mention_identifier, NULL::VARCHAR AS source_system, "
+             "NULL::VARCHAR AS source_identifier WHERE FALSE)"
+    )
     rows = con.execute(f"""
 WITH lab AS (
   SELECT DISTINCT entity_id, {normalized_sql('label')} AS n, label FROM labels
   WHERE entity_kind = 'organization' AND label_kind IN ('canonical', 'dba', 'former', 'short', 'alias')
 ),
 uniq AS (SELECT n, MIN(entity_id) AS entity_id, MIN(label) AS label FROM lab GROUP BY n HAVING COUNT(DISTINCT entity_id) = 1),
-anchor AS (SELECT org_id, source_system, source_identifier FROM ids WHERE entity_kind = 'organization' AND is_primary)
-SELECT CASE m.mention_family {categories} END AS category, m.mention_system, m.mention_identifier, m.mention_text,
-  m.locator, u.label, a.source_system, a.source_identifier, m.source_sha256
-FROM mentions AS m JOIN uniq AS u ON u.n = m.normalized_text JOIN anchor AS a ON a.org_id = u.entity_id
-WHERE m.mention_family IN ({families})
-ORDER BY m.mention_identifier""").fetchall()
+anchor AS (SELECT org_id, source_system, source_identifier FROM ids WHERE entity_kind = 'organization' AND is_primary),
+{settled_cte},
+settled_match AS (
+  SELECT m.mention_identifier, a.org_id AS entity_id, MIN(lab.label) AS label
+  FROM mentions AS m
+  JOIN settled AS s ON s.mention_identifier = m.mention_identifier
+  JOIN anchor AS a ON a.source_system = s.source_system AND a.source_identifier = s.source_identifier
+  JOIN lab ON lab.entity_id = a.org_id AND lab.n = m.normalized_text
+  LEFT JOIN uniq AS u ON u.n = m.normalized_text
+  WHERE m.mention_family IN ({families}) AND u.n IS NULL
+  GROUP BY m.mention_identifier, a.org_id
+),
+matched AS (
+  SELECT m.mention_family, m.mention_system, m.mention_identifier, m.mention_text, m.locator,
+    u.label, a.source_system, a.source_identifier, m.source_sha256
+  FROM mentions AS m JOIN uniq AS u ON u.n = m.normalized_text JOIN anchor AS a ON a.org_id = u.entity_id
+  WHERE m.mention_family IN ({families})
+  UNION ALL
+  SELECT m.mention_family, m.mention_system, m.mention_identifier, m.mention_text, m.locator,
+    sm.label, a.source_system, a.source_identifier, m.source_sha256
+  FROM mentions AS m JOIN settled_match AS sm ON sm.mention_identifier = m.mention_identifier
+  JOIN anchor AS a ON a.org_id = sm.entity_id
+)
+SELECT CASE mention_family {categories} END AS category, mention_system, mention_identifier, mention_text,
+  locator, label, source_system, source_identifier, source_sha256
+FROM matched
+ORDER BY mention_identifier""").fetchall()
     out = []
     for category, msys, mid, text, locator, label, asys, aid, source_sha256 in rows:
         left, right = sorted(((msys, mid), (asys, aid)))

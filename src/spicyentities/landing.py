@@ -167,6 +167,20 @@ def person_issuance(name: str, *, org_holds_cik: bool, issued: bool) -> tuple[li
     return doubts, issued or not doubts
 
 
+def rl4_org_owner_classification(name: str) -> tuple[str, str]:
+    """ss-q1o3: classify an unminted RL4 organization reporting owner into ``(org_kind, audience)``.
+
+    Verified institutional corporate SEC EDGAR filers (funds, LPs, LLCs, corporations, holding companies)
+    mint as ``sec_registrant`` with ``audience="publishable"`` under ``rulings.PUBLIC_FEDERAL_RECORDS``
+    (ss-abet). Trust/GRAT reporting owners (``rulings.TRUST_MARKERS``) include private family, marital,
+    revocable, irrevocable, and FBO trusts naming natural-person beneficiaries, so they mint as
+    ``sec_reporting_trust`` with ``audience="internal_evidence_only"`` (fail-closed privacy).
+    """
+    if TRUST_TITLE.search(name):
+        return "sec_reporting_trust", INTERNAL
+    return "sec_registrant", PUBLIC
+
+
 def dime_surname(rationale: str) -> str:
     """The surname DIME gives a rid, from P2's rationale ("... under bonica.rid cand1 (surname, first ...")."""
     match = re.search(r"under bonica\.rid [a-z0-9]+ \(([^,]+), ", rationale)
@@ -1734,15 +1748,17 @@ class _Lander:
                        COURT_LABEL_METHOD if r["kind"].startswith("fjc-label") else "pcl-derive@v1",
                        f"review_queue.parquet key={r['key']}", r["detail"], "gb-court-queue", ruling=ruling)
 
-    # -- SEC insiders (RL4: plans/relationships.md; ss-wjng 2026-12-05 dispositions) ----------------
+    # -- SEC insiders (RL4: plans/relationships.md; ss-wjng 2026-12-05 dispositions; ss-q1o3) -------
     def sec_insiders(self) -> None:
-        """Mint the RL4 issuers as sec organizations and the person owners as sec_person people.
+        """Mint RL4 issuers and organization reporting owners as sec organizations, and person owners as sec_person.
 
         Issuers: every issuer CIK no landed sec organization holds, with its latest SEC name (once_per_entity
-        anchor plus a non-blank name; disposition a). People: owners the name-token rule makes people, internal
-        (D4). Organization owners are not minted: their edges land and answer only where the owner CIK is
-        itself a landed sec organization. Ambiguous owners, 'other'-flag edges and edges without a usable
-        period go to the queue (dispositions b, c).
+        anchor plus a non-blank name; disposition a). Organization owners (ss-q1o3): every organization reporting
+        owner CIK no landed sec organization already holds (GLEIF, issuer, or E3 s8 re-kind) mints on its
+        once_per_entity sec CIK anchor — verified institutional corporate filers as publishable ``sec_registrant``
+        (rulings.PUBLIC_FEDERAL_RECORDS) and trust/GRAT reporting owners (rulings.TRUST_MARKERS) as internal
+        ``sec_reporting_trust``. People: owners the name-token rule makes people stay internal ``sec_person``
+        (D4). Ambiguous owners, 'other'-flag edges and edges without a usable period go to the queue (b, c).
         """
         insiders = landed_insiders(self.pins)
         if insiders is None:
@@ -1805,6 +1821,33 @@ class _Lander:
                                 "identifiers": [(*anchor, True, None, None)],
                                 "labels": [("canonical", name, None, None)]})
                 stats["people minted"] += 1
+            elif row["kind"] == "organization":
+                cik = row["cik"]
+                if cik in SEED_FIXTURE_CIKS:
+                    raise ValueError(f"RL4 names the constructed fixture CIK {cik}")
+                anchor = ("sec", cik)
+                if idx.entity_of("organization", anchor) is not None:
+                    stats["org owners already landed"] += 1
+                    continue
+                name = (row["name"] or "").strip()
+                if not name or not grammar_ok(*anchor):
+                    category = "grammar-misfit" if not grammar_ok(*anchor) else "upstream-hold"
+                    reason = ("value fails the sec definition's pattern" if category == "grammar-misfit"
+                              else "the record has a blank name; an entity needs a canonical name")
+                    self.queue(category, reason, "organization", anchor, None, "identifier", None, method,
+                               f"rl4_standing_role_edges.parquet owner_cik={cik}", name or None, "rl4-standing-edges")
+                    stats["org owners unmintable"] += 1
+                    continue
+                org_kind, audience = rl4_org_owner_classification(name)
+                self.claim("rl4-standing-edges", "sec", cik, "organization", method,
+                           f"rl4_standing_role_edges.parquet owner_cik={cik}")
+                idx.add_entity({"kind": "organization", "anchor": anchor,
+                                "row": {"canonical_name": name, "org_kind": org_kind, "state": None,
+                                        "country": None, "status": "active", "audience": audience},
+                                "identifiers": [(*anchor, True, None, None)],
+                                "labels": [("canonical", name, None, None)], "parent": None, "events": []})
+                stats["org owners minted"] += 1
+                stats[f"org owners minted ({audience})"] += 1
             elif row["kind"] == "ambiguous":
                 self.queue("sec-owner-kind", "the owner-kind rule cannot tell a person from an organization (a "
                            "weak organization marker, several names, or a CIK that is also an issuer)", "person",

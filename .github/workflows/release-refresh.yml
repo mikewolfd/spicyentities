@@ -1,0 +1,185 @@
+name: Release Refresh
+
+on:
+  schedule:
+    - cron: '17 9 * * 1'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Execution mode: dry-run (checks + tests only) or publish (fail-closed R2 release publish)'
+        type: choice
+        options:
+          - dry-run
+          - publish
+        default: dry-run
+      check_network:
+        description: 'Probe live upstream source endpoints (warn-only on transient upstream errors)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-refresh-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  refresh-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Install locked dependencies
+        run: uv sync --frozen
+
+      - name: Run refresh pre-flight check
+        env:
+          CHECK_NETWORK: ${{ github.event_name == 'schedule' || inputs.check_network }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "${CHECK_NETWORK}" = "true" ]; then
+            EXTRA_ARGS+=(--check-network)
+          fi
+          uv run --frozen python -m spicyentities.refresh check \
+            --json-report refresh-check.json \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Run offline test suite
+        run: uv run --frozen pytest -q
+
+      - name: Upload refresh check receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: refresh-check-${{ github.run_id }}-${{ github.run_attempt }}
+          path: refresh-check.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Append refresh check summary
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -f refresh-check.json ]; then
+            uv run --frozen python -m spicyentities.refresh summary \
+              --json-report refresh-check.json >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "## SpicyEntities Release Refresh: refresh-check.json was not generated" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+  publish-release:
+    needs: refresh-check
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'publish'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Install locked dependencies
+        run: uv sync --frozen
+
+      - name: Verify required R2 secrets and catalog/DocSpec configuration (fail-closed)
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          SPICYENTITIES_DOCSPEC_BIN: ${{ vars.SPICYENTITIES_DOCSPEC_BIN }}
+          SPICYENTITIES_BUNDLES_ROOT: ${{ vars.SPICYENTITIES_BUNDLES_ROOT }}
+          SPICYENTITIES_LEDGER_STORE: ${{ vars.SPICYENTITIES_LEDGER_STORE }}
+          SPICYENTITIES_CATALOG_DIR: ${{ vars.SPICYENTITIES_CATALOG_DIR }}
+        run: |
+          set -euo pipefail
+          MISSING_SECRETS=()
+          for VAR_NAME in R2_ENDPOINT R2_BUCKET_NAME R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY; do
+            if [ -z "${!VAR_NAME:-}" ]; then
+              MISSING_SECRETS+=("${VAR_NAME}")
+            fi
+          done
+
+          MISSING_CONFIG=()
+          DOCSPEC_OK="false"
+          if [ -n "${SPICYENTITIES_DOCSPEC_BIN:-}" ] && [ -x "${SPICYENTITIES_DOCSPEC_BIN}" ]; then
+            DOCSPEC_OK="true"
+          elif command -v docspec >/dev/null 2>&1; then
+            DOCSPEC_OK="true"
+          fi
+          if [ "${DOCSPEC_OK}" != "true" ]; then
+            MISSING_CONFIG+=("SPICYENTITIES_DOCSPEC_BIN (executable DocSpec runtime binary)")
+          fi
+          if [ -z "${SPICYENTITIES_BUNDLES_ROOT:-}" ] || [ ! -d "${SPICYENTITIES_BUNDLES_ROOT}" ]; then
+            MISSING_CONFIG+=("SPICYENTITIES_BUNDLES_ROOT (directory holding pinned Phase 2 bundles)")
+          fi
+          if [ -z "${SPICYENTITIES_LEDGER_STORE:-}" ] || [ ! -d "${SPICYENTITIES_LEDGER_STORE}" ]; then
+            MISSING_CONFIG+=("SPICYENTITIES_LEDGER_STORE (directory holding sealed entity ID ledger shards)")
+          fi
+
+          if [ "${#MISSING_SECRETS[@]}" -gt 0 ] || [ "${#MISSING_CONFIG[@]}" -gt 0 ]; then
+            echo "::error::Publish refused fail-closed: missing required secrets or catalog/DocSpec configuration."
+            if [ "${#MISSING_SECRETS[@]}" -gt 0 ]; then
+              echo "Missing required GitHub Secrets (configure under Settings -> Secrets and variables -> Actions -> Secrets):"
+              for S in "${MISSING_SECRETS[@]}"; do
+                echo "  - ${S}"
+              done
+            fi
+            if [ "${#MISSING_CONFIG[@]}" -gt 0 ]; then
+              echo "Missing required runner/repository configuration (Variables or mounted artifacts):"
+              for C in "${MISSING_CONFIG[@]}"; do
+                echo "  - ${C}"
+              done
+            fi
+            exit 1
+          fi
+          echo "All required R2 secrets and DocSpec/catalog prerequisites verified."
+
+      - name: Build, verify, and publish release to R2
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          SPICYENTITIES_DOCSPEC_BIN: ${{ vars.SPICYENTITIES_DOCSPEC_BIN }}
+          SPICYENTITIES_BUNDLES_ROOT: ${{ vars.SPICYENTITIES_BUNDLES_ROOT }}
+          SPICYENTITIES_LEDGER_STORE: ${{ vars.SPICYENTITIES_LEDGER_STORE }}
+          SPICYENTITIES_PUBLIC_URL: ${{ vars.SPICYENTITIES_PUBLIC_URL }}
+        run: |
+          set -euo pipefail
+          uv run --frozen python -m spicyentities.refresh run \
+            --mode full \
+            --publish \
+            --json-report refresh-publish.json
+
+      - name: Upload publish receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: refresh-publish-${{ github.run_id }}-${{ github.run_attempt }}
+          path: refresh-publish.json
+          if-no-files-found: warn
+          retention-days: 90
+
+      - name: Append publish summary
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -f refresh-publish.json ]; then
+            uv run --frozen python -m spicyentities.refresh summary \
+              --json-report refresh-publish.json >> "${GITHUB_STEP_SUMMARY}"
+          fi

@@ -1,0 +1,888 @@
+"""Unit, fail-closed, workflow-contract, and live smoke tests for `spicyentities.refresh`."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+import types
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any
+
+import boto3
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import yaml
+from moto import mock_aws
+
+from spicyentities import build, bundles, ledger, precision, publish_public, refresh, report, sources
+from spicyentities.fixtures import write_fixture_ledger
+from spicyentities.paths import REPO_ROOT
+
+WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "release-refresh.yml"
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _write_pq(path: Path, table: pa.Table) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(table, path)
+    return _sha256_file(path)
+
+
+def _make_synthetic_release(
+    root: Path,
+    *,
+    release_id: str = "urn:spicyentities:release:seed-v30:feedface0001",
+    fixture_only: bool = True,
+    summary_extra: dict[str, Any] | None = None,
+) -> build.SeedReleaseResult:
+    """Create a minimal valid compiled catalog with both publishable and internal rows."""
+    cat_dir = root / "catalog"
+    data_dir = root / "data"
+    cat_dir.mkdir(parents=True, exist_ok=True)
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    people = pa.table(
+        {
+            "person_id": ["person:0000000000000001", "person:9999999999999999"],
+            "canonical_name": ["Pelosi, Nancy", "Private Witness"],
+            "normalized_name": ["nancy pelosi", "private witness"],
+            "birth_year": pa.array([1940, 1981], type=pa.int32()),
+            "primary_role": ["legislator", "witness"],
+            "status": ["active", "active"],
+            "audience": ["publishable", "internal_evidence_only"],
+        }
+    )
+    organizations = pa.table(
+        {
+            "org_id": ["org:0000000000000001", "org:0000000000000002", "org:9999999999999999"],
+            "canonical_name": ["Alpha Corp", "Beta Sub LLC", "Private Trust"],
+            "org_kind": ["corporation", "corporation", "corporation"],
+            "parent_org_id": [None, "org:0000000000000001", None],
+            "state": ["DE", "CA", "NV"],
+            "country": ["US", "US", "US"],
+            "status": ["active", "active", "active"],
+            "audience": ["publishable", "publishable", "internal_evidence_only"],
+        }
+    )
+    entity_resolution = pa.table(
+        {
+            "entity_id": [
+                "person:0000000000000001",
+                "org:0000000000000001",
+                "org:0000000000000002",
+                "person:9999999999999999",
+            ],
+            "entity_kind": ["person", "organization", "organization", "person"],
+            "status": ["active", "active", "active", "active"],
+            "resolution_status": ["current", "current", "current", "current"],
+            "current_entity_id": [
+                "person:0000000000000001",
+                "org:0000000000000001",
+                "org:0000000000000002",
+                "person:9999999999999999",
+            ],
+            "successor_entity_ids": pa.array([None, None, None, None], type=pa.string()),
+            "current_successor_entity_ids": pa.array([None, None, None, None], type=pa.string()),
+            "audience": ["publishable", "publishable", "publishable", "internal_evidence_only"],
+            "as_of": [date(2026, 12, 6)] * 4,
+        }
+    )
+    person_crosswalk = pa.table(
+        {
+            "person_id": ["person:0000000000000001", "person:9999999999999999"],
+            "canonical_name": ["Pelosi, Nancy", "Private Witness"],
+            "status": ["active", "active"],
+            "bioguide_id": ["P000197", None],
+            "audience": ["publishable", "internal_evidence_only"],
+        }
+    )
+    organization_crosswalk = pa.table(
+        {
+            "org_id": ["org:0000000000000001", "org:0000000000000002", "org:9999999999999999"],
+            "canonical_name": ["Alpha Corp", "Beta Sub LLC", "Private Trust"],
+            "org_kind": ["corporation", "corporation", "corporation"],
+            "parent_org_id": [None, "org:0000000000000001", None],
+            "status": ["active", "active", "active"],
+            "audience": ["publishable", "publishable", "internal_evidence_only"],
+        }
+    )
+    entity_identifiers = pa.table(
+        {
+            "entity_kind": ["person", "person", "person", "organization", "organization"],
+            "source_system": ["bioguide", "wikidata", "ct_witness_appearance", "sec_cik", "lda_registrant"],
+            "source_identifier": ["P000197", "Q170581", "ct:wit:priv", "0000123456", "R-200"],
+            "person_id": ["person:0000000000000001", "person:0000000000000001", "person:9999999999999999", None, None],
+            "org_id": [None, None, None, "org:0000000000000001", "org:0000000000000002"],
+            "is_primary": [True, False, True, True, True],
+            "valid_from": pa.array([None] * 5, type=pa.date32()),
+            "valid_through": pa.array([None] * 5, type=pa.date32()),
+        }
+    )
+    entity_labels = pa.table(
+        {
+            "entity_id": ["person:0000000000000001", "org:0000000000000001", "person:9999999999999999"],
+            "label_kind": ["canonical", "canonical", "canonical"],
+            "label": ["Pelosi, Nancy", "Alpha Corp", "Private Witness"],
+            "tenure": ["", "", ""],
+            "entity_kind": ["person", "organization", "person"],
+            "valid_from": pa.array([None] * 3, type=pa.date32()),
+            "valid_through": pa.array([None] * 3, type=pa.date32()),
+        }
+    )
+    entity_lifecycle_events = pa.table(
+        {
+            "event_id": ["ev:1"],
+            "entity_id": ["org:0000000000000001"],
+            "entity_kind": ["organization"],
+            "event_kind": ["created"],
+            "effective_on": [date(2020, 1, 1)],
+            "related_entity_id": pa.array([None], type=pa.string()),
+            "evidence": ["seed:test#1"],
+        }
+    )
+    entity_redirects = pa.table(
+        {
+            "superseded_id": pa.array([], type=pa.string()),
+            "entity_kind": pa.array([], type=pa.string()),
+            "current_id": pa.array([], type=pa.string()),
+            "reason": pa.array([], type=pa.string()),
+            "since": pa.array([], type=pa.date32()),
+        }
+    )
+    now_ts = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+    ej_schema = pa.schema(
+        [
+            ("judgement_id", pa.string()),
+            ("entity_kind", pa.string()),
+            ("left_source_system", pa.string()),
+            ("left_source_identifier", pa.string()),
+            ("right_source_system", pa.string()),
+            ("right_source_identifier", pa.string()),
+            ("judgement", pa.string()),
+            ("evidence_grade", pa.string()),
+            ("method_version", pa.string()),
+            ("actor", pa.string()),
+            ("created_at", pa.timestamp("us", tz="UTC")),
+            ("retracted_at", pa.timestamp("us", tz="UTC")),
+            ("rationale", pa.string()),
+            ("audience", pa.string()),
+        ]
+    )
+    entity_judgements = pa.Table.from_pylist(
+        [
+            {
+                "judgement_id": "j:1",
+                "entity_kind": "person",
+                "left_source_system": "bioguide",
+                "left_source_identifier": "P000197",
+                "right_source_system": "wikidata",
+                "right_source_identifier": "Q170581",
+                "judgement": "positive",
+                "evidence_grade": "E3",
+                "method_version": "wikidata@2026-12-04",
+                "actor": "pipeline",
+                "created_at": now_ts,
+                "retracted_at": None,
+                "rationale": "matched",
+                "audience": "publishable",
+            },
+            {
+                "judgement_id": "j:2",
+                "entity_kind": "person",
+                "left_source_system": "bioguide",
+                "left_source_identifier": "P000197",
+                "right_source_system": "ct_witness_appearance",
+                "right_source_identifier": "ct:wit:priv",
+                "judgement": "negative",
+                "evidence_grade": "E4",
+                "method_version": "review@1",
+                "actor": "owner:adjudication",
+                "created_at": now_ts,
+                "retracted_at": None,
+                "rationale": "distinct",
+                "audience": "internal_evidence_only",
+            },
+        ],
+        schema=ej_schema,
+    )
+    projected_relationships = pa.table(
+        {
+            "relationship_key": ["rk:1", "rk:priv"],
+            "as_of": [date(2026, 12, 6), date(2026, 12, 6)],
+            "relationship_type": ["ultimate_parent", "employed_by"],
+            "subject_kind": ["organization", "person"],
+            "subject_system": ["lda_registrant", "ct_witness_appearance"],
+            "subject_identifier": ["R-200", "ct:wit:priv"],
+            "subject_entity_id": ["org:0000000000000002", "person:9999999999999999"],
+            "object_kind": ["organization", "organization"],
+            "object_system": ["sec_cik", "sec_cik"],
+            "object_identifier": ["0000123456", "0000123456"],
+            "object_entity_id": ["org:0000000000000001", "org:0000000000000001"],
+            "role_detail": ["subsidiary", "staff"],
+            "valid_from": [date(2022, 1, 1), date(2023, 1, 1)],
+            "valid_through": pa.array([None, None], type=pa.date32()),
+            "is_current": [True, True],
+            "assumed_open": [True, True],
+            "asserted_by": ["sec:ex21", "ct:witness_title"],
+            "episode_count": [1, 1],
+            "conflict": [False, False],
+            "audience": ["publishable", "internal_evidence_only"],
+        }
+    )
+    witness_appearance_decisions = pa.table(
+        {
+            "decision_event_id": pa.array(["wd:priv"], type=pa.string()),
+            "as_of": [date(2026, 12, 6)],
+            "decision": ["quarantined"],
+            "rule": ["hold_v1"],
+            "witness_key": ["ct:wit:priv"],
+            "lda_lobbyist_id": pa.array([None], type=pa.string()),
+            "audience": ["internal_evidence_only"],
+        }
+    )
+
+    tables = [
+        ("linked", "people.parquet", people),
+        ("linked", "organizations.parquet", organizations),
+        ("answers", "entity-resolution.parquet", entity_resolution),
+        ("answers", "person-crosswalk.parquet", person_crosswalk),
+        ("answers", "organization-crosswalk.parquet", organization_crosswalk),
+        ("linked", "entity-identifiers.parquet", entity_identifiers),
+        ("linked", "entity-labels.parquet", entity_labels),
+        ("linked", "entity-lifecycle-events.parquet", entity_lifecycle_events),
+        ("linked", "entity-redirects.parquet", entity_redirects),
+        ("linked", "entity-judgements.parquet", entity_judgements),
+        ("answers", "projected-relationships.parquet", projected_relationships),
+        ("answers", "witness-appearance-decisions.parquet", witness_appearance_decisions),
+    ]
+    versions: list[dict[str, Any]] = []
+    bindings: dict[str, str] = {}
+    row_counts: dict[str, int] = {}
+    for layer, fname, tbl in tables:
+        dest = data_dir / "tables" / layer / fname
+        digest = _write_pq(dest, tbl)
+        alias = f"{layer}/{fname.removesuffix('.parquet')}"
+        versions.append({"dataset": alias, "reference": {"value": {"sha256": digest}}})
+        bindings[alias] = f"urn:spicyentities:version:{alias.replace('/', ':')}:{digest[:16]}"
+        row_counts[alias] = tbl.num_rows
+
+    ddk_path = cat_dir / "catalog.ddk.json"
+    ddk_path.write_text(json.dumps({"releases": [{"id": release_id}], "versions": versions}, indent=2), encoding="utf-8")
+    ddk_sha = _sha256_file(ddk_path)
+
+    lock_path = cat_dir / "catalog.lock.json"
+    lock_path.write_text(
+        json.dumps(
+            {
+                "schemaVersion": "1.0",
+                "files": [],
+                "extensions": {"urn:ddk:catalog:output-set": [{"path": "catalog.ddk.json", "sha256": ddk_sha}]},
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    lock_sha = _sha256_file(lock_path)
+
+    summary_doc: dict[str, Any] = {
+        "catalogId": build.CATALOG_URN,
+        "releaseId": release_id,
+        "lockSha256": lock_sha,
+        **({"fixtureOnly": True} if fixture_only else {}),
+        **(summary_extra or {}),
+    }
+    (data_dir / "release-summary.json").write_text(json.dumps(summary_doc, indent=2), encoding="utf-8")
+
+    return build.SeedReleaseResult(
+        catalog_dir=cat_dir,
+        data_dir=data_dir,
+        lock_sha256=lock_sha,
+        catalog_sha256=ddk_sha,
+        release_id=release_id,
+        bindings=bindings,
+        row_counts=row_counts,
+        report={"decision": "passed"},
+        catalog_selector=cat_dir,
+        data_selector=data_dir,
+    )
+
+
+def _populate_synthetic_external_artifacts(root: Path) -> tuple[Path, Path]:
+    """Create stub files for every pinned Phase 2 bundle and sealed ledger shard under `root`."""
+    bundles_root = root / "bundles"
+    pin_doc = json.loads(bundles.PIN_PATH.read_bytes())
+    for entry in pin_doc["files"]:
+        target = bundles_root / entry["path"]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"")
+
+    ledger_store = root / "ledger-store"
+    manifest = ledger.read_manifest(ledger.LEDGER_PATH)
+    for shard in manifest.shards:
+        target = ledger_store / "shards" / shard.file_name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"")
+    return bundles_root, ledger_store
+
+
+def _stub_ddk_pass(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "status": "passed",
+        "decision": "passed",
+        "checksTotal": 1,
+        "failedChecks": [],
+        "operationalErrors": [],
+    }
+
+
+# -- `check` subcommand tests --------------------------------------------------------------------
+
+
+def test_check_zero_artifacts_mode_succeeds_with_structured_receipt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("SPICYENTITIES_BUNDLES_ROOT", "/nonexistent")
+    monkeypatch.setenv("SPICYENTITIES_LEDGER_STORE", "/nonexistent")
+    report_path = tmp_path / "check-zero.json"
+
+    rc = refresh.main(["check", "--json-report", str(report_path)])
+
+    assert rc == 0
+    assert report_path.is_file()
+    receipt = json.loads(report_path.read_text(encoding="utf-8"))
+    stdout_doc = json.loads(capsys.readouterr().out)
+    assert receipt == stdout_doc
+    assert receipt["command"] == "check"
+    assert receipt["schemaVersion"] == refresh.SCHEMA_VERSION
+    assert receipt["ok"] is True
+    assert receipt["externalArtifactsAvailable"] is False
+    assert receipt["checks"]["ddk"]["ok"] is True
+    assert receipt["checks"]["retiredHosts"]["ok"] is True
+    assert receipt["checks"]["retiredHosts"]["hits"] == []
+    assert receipt["checks"]["acquisitionsAndPins"]["ok"] is True
+    assert receipt["checks"]["acquisitionsAndPins"]["registeredSources"] >= 15
+    assert len(receipt["checks"]["acquisitionsAndPins"]["fixturePins"]) >= 2
+    assert receipt["checks"]["upstreamNetwork"]["status"] == "skipped"
+    assert receipt["checks"]["externalArtifacts"]["ok"] is True
+    assert receipt["checks"]["externalArtifacts"]["externalArtifactsAvailable"] is False
+
+
+def test_check_local_artifacts_mode_succeeds_and_reports_available(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bundles_root, ledger_store = _populate_synthetic_external_artifacts(tmp_path)
+    monkeypatch.setenv("SPICYENTITIES_BUNDLES_ROOT", str(bundles_root))
+    monkeypatch.setenv("SPICYENTITIES_LEDGER_STORE", str(ledger_store))
+    report_path = tmp_path / "check-local.json"
+
+    rc = refresh.main(["check", "--json-report", str(report_path)])
+
+    assert rc == 0
+    receipt = json.loads(report_path.read_text(encoding="utf-8"))
+    assert json.loads(capsys.readouterr().out) == receipt
+    assert receipt["ok"] is True
+    assert receipt["externalArtifactsAvailable"] is True
+    ext = receipt["checks"]["externalArtifacts"]
+    assert ext["bundles"]["missing"] == 0
+    assert ext["bundles"]["present"] == ext["bundles"]["total"]
+    assert ext["ledgerShards"]["missing"] == 0
+    assert ext["ledgerShards"]["present"] == ext["ledgerShards"]["total"]
+
+
+def test_check_network_warn_only_vs_strict_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SPICYENTITIES_BUNDLES_ROOT", "/nonexistent")
+    monkeypatch.setenv("SPICYENTITIES_LEDGER_STORE", "/nonexistent")
+    monkeypatch.setattr(refresh, "check_ddk_project", _stub_ddk_pass)
+
+    def flaky_503(method: str, url: str, headers: Any, data: Any) -> sources.Response:
+        return sources.Response(status=503, headers={"content-type": "text/plain"}, body=b"Service Unavailable", url=url)
+
+    warn_receipt = refresh.run_check(check_network=True, strict_network=False, fetch=flaky_503)
+    assert warn_receipt["ok"] is True
+    assert warn_receipt["checks"]["upstreamNetwork"]["status"] == "warn"
+    assert warn_receipt["checks"]["upstreamNetwork"]["baselineMode"] == "reachability-only"
+    assert warn_receipt["checks"]["upstreamNetwork"]["alerts"]
+    assert warn_receipt["warnings"]
+
+    strict_receipt = refresh.run_check(check_network=True, strict_network=True, fetch=flaky_503)
+    assert strict_receipt["ok"] is False
+    assert strict_receipt["checks"]["upstreamNetwork"]["status"] == "failed"
+
+    def healthy_fetch(method: str, url: str, headers: Any, data: Any) -> sources.Response:
+        if "sparql" in url:
+            body = json.dumps({"results": {"bindings": [{"n": {"value": "13063"}}]}}).encode("utf-8")
+            if data and b"DeprecatedRank" in data:
+                body = json.dumps({"results": {"bindings": [{"n": {"value": "3"}}]}}).encode("utf-8")
+            elif data and b"P12000" in data:
+                body = json.dumps({"results": {"bindings": [{"n": {"value": "4029"}}]}}).encode("utf-8")
+            elif data and b"P1839" in data:
+                body = json.dumps({"results": {"bindings": [{"n": {"value": "1349"}}]}}).encode("utf-8")
+            elif data and b"P6782" in data:
+                body = json.dumps({"results": {"bindings": [{"n": {"value": "3226"}}]}}).encode("utf-8")
+            elif data and b"P1771" in data:
+                body = json.dumps({"results": {"bindings": [{"n": {"value": "3860"}}]}}).encode("utf-8")
+            return sources.Response(status=200, headers={"content-type": "application/sparql-results+json"}, body=body, url=url)
+        return sources.Response(status=200, headers={"content-type": "application/json"}, body=b"{}", url=url)
+
+    ok_receipt = refresh.run_check(check_network=True, strict_network=True, fetch=healthy_fetch)
+    assert ok_receipt["ok"] is True
+    assert ok_receipt["checks"]["upstreamNetwork"]["status"] == "passed"
+    assert ok_receipt["checks"]["upstreamNetwork"]["alerts"] == []
+
+
+# -- `run` subcommand & fail-closed behavior tests -----------------------------------------------
+
+
+def test_run_fixture_dry_run_with_real_public_audit_and_optional_sidecar(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    release = _make_synthetic_release(tmp_path / "built", fixture_only=True)
+    monkeypatch.setenv("SPICYENTITIES_BUNDLES_ROOT", "/nonexistent")
+    monkeypatch.setenv("SPICYENTITIES_LEDGER_STORE", "/nonexistent")
+    monkeypatch.setattr(refresh, "check_ddk_project", _stub_ddk_pass)
+    monkeypatch.setattr(build, "resolve_docspec_binary", lambda explicit=None: "/mock/docspec")
+    monkeypatch.setattr(build, "build_seed_release", lambda *args, **kwargs: release)
+
+    sidecar_calls: list[dict[str, Any]] = []
+    fake_sidecar = types.ModuleType("spicyentities.ddk_sidecar")
+
+    def _fake_publish_sidecar(
+        catalog_dir: Path,
+        *,
+        bucket: str,
+        prefix: str,
+        dry_run: bool = False,
+        expected_lock_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        sidecar_calls.append(
+            {
+                "catalog_dir": catalog_dir,
+                "bucket": bucket,
+                "prefix": prefix,
+                "dry_run": dry_run,
+                "expected_lock_sha256": expected_lock_sha256,
+            }
+        )
+        return {"dryRun": dry_run, "prefix": prefix, "plannedKeys": [f"{prefix}/catalog.lock.json"]}
+
+    fake_sidecar.publish_sidecar = _fake_publish_sidecar  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "spicyentities.ddk_sidecar", fake_sidecar)
+
+    report_path = tmp_path / "run-dry.json"
+    rc = refresh.main(
+        ["run", "--mode", "fixture", "--skip-failcases", "--output", str(tmp_path / "out-cat"), "--json-report", str(report_path)]
+    )
+
+    assert rc == 0
+    receipt = json.loads(report_path.read_text(encoding="utf-8"))
+    assert json.loads(capsys.readouterr().out) == receipt
+    assert receipt["ok"] is True
+    assert receipt["dryRun"] is True
+    assert receipt["published"] is False
+    assert receipt["stages"]["preflight"]["status"] == "passed"
+    assert receipt["stages"]["build"]["status"] == "passed"
+    assert receipt["stages"]["verify"]["status"] == "passed"
+    audit = receipt["stages"]["verify"]["checks"]["publicExportAudit"]
+    assert audit["tablesExported"] == 12
+    assert audit["publishablePeople"] == 1
+    assert audit["publishableOrganizations"] == 2
+    assert audit["publishableRelationships"] == 1
+    assert audit["internalRowsDropped"] > 0
+    pub = receipt["stages"]["publish"]
+    assert pub["status"] == "dry-run"
+    assert pub["published"] is False
+    assert pub["publicRelease"]["plannedManifestKey"] == "spicyentities/publication.v1.json"
+    assert pub["ddkSidecar"]["available"] is True
+    assert pub["ddkSidecar"]["status"] == "dry-run"
+    assert pub["ddkSidecar"]["prefix"] == "ddk-catalogs/spicyentities"
+    assert len(sidecar_calls) == 1
+    assert sidecar_calls[0]["dry_run"] is True
+
+
+def test_run_fail_closed_on_preflight_failure_never_calls_build_or_publish(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        refresh,
+        "check_ddk_project",
+        lambda **kwargs: {
+            "ok": False,
+            "status": "failed",
+            "decision": "failed",
+            "checksTotal": 1,
+            "failedChecks": ["core.policies/planted"],
+            "operationalErrors": [],
+        },
+    )
+
+    def _forbid(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("Downstream stage must never run after preflight failure")
+
+    monkeypatch.setattr(build, "build_seed_release", _forbid)
+    monkeypatch.setattr(publish_public, "publish_catalog", _forbid)
+    monkeypatch.setattr(publish_public, "publish_export_to_r2", _forbid)
+
+    report_path = tmp_path / "fail-preflight.json"
+    rc = refresh.main(
+        ["run", "--mode", "fixture", "--skip-failcases", "--publish", "--json-report", str(report_path)]
+    )
+
+    assert rc == 1
+    receipt = json.loads(report_path.read_text(encoding="utf-8"))
+    assert receipt["ok"] is False
+    assert receipt["published"] is False
+    assert receipt["stages"]["preflight"]["status"] == "failed"
+    assert receipt["stages"]["build"]["status"] == "skipped"
+    assert receipt["stages"]["verify"]["status"] == "skipped"
+    assert receipt["stages"]["publish"]["status"] == "skipped"
+
+
+def test_run_fail_closed_on_audit_failure_never_calls_publish(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = _make_synthetic_release(tmp_path / "built", fixture_only=True)
+    monkeypatch.setenv("SPICYENTITIES_BUNDLES_ROOT", "/nonexistent")
+    monkeypatch.setenv("SPICYENTITIES_LEDGER_STORE", "/nonexistent")
+    monkeypatch.setattr(refresh, "check_ddk_project", _stub_ddk_pass)
+    monkeypatch.setattr(build, "resolve_docspec_binary", lambda explicit=None: "/mock/docspec")
+    monkeypatch.setattr(build, "build_seed_release", lambda *args, **kwargs: release)
+
+    def _fail_audit(*args: Any, **kwargs: Any) -> Any:
+        raise publish_public.PrivacyAuditError("planted internal_evidence_only leak")
+
+    def _forbid_publish(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("publish must never be called when privacy audit fails")
+
+    monkeypatch.setattr(publish_public, "audit_export_dir", _fail_audit)
+    monkeypatch.setattr(publish_public, "publish_catalog", _forbid_publish)
+    monkeypatch.setattr(publish_public, "publish_export_to_r2", _forbid_publish)
+
+    report_path = tmp_path / "fail-audit.json"
+    rc = refresh.main(
+        ["run", "--mode", "fixture", "--skip-failcases", "--publish", "--json-report", str(report_path)]
+    )
+
+    assert rc == 1
+    receipt = json.loads(report_path.read_text(encoding="utf-8"))
+    assert receipt["ok"] is False
+    assert receipt["published"] is False
+    assert receipt["stages"]["preflight"]["status"] == "passed"
+    assert receipt["stages"]["build"]["status"] == "passed"
+    assert receipt["stages"]["verify"]["status"] == "failed"
+    assert "PrivacyAuditError" in receipt["stages"]["verify"]["error"]
+    assert receipt["stages"]["publish"]["status"] == "skipped"
+
+
+def test_run_refuses_publish_when_r2_env_missing_without_leaking_values(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    release = _make_synthetic_release(tmp_path / "built", fixture_only=True)
+    monkeypatch.setenv("SPICYENTITIES_BUNDLES_ROOT", "/nonexistent")
+    monkeypatch.setenv("SPICYENTITIES_LEDGER_STORE", "/nonexistent")
+    monkeypatch.setattr(refresh, "check_ddk_project", _stub_ddk_pass)
+    monkeypatch.setattr(build, "resolve_docspec_binary", lambda explicit=None: "/mock/docspec")
+    monkeypatch.setattr(build, "build_seed_release", lambda *args, **kwargs: release)
+
+    secret_endpoint = "https://acct-super-secret-endpoint-999.r2.cloudflarestorage.com"
+    secret_key_id = "R2KEY_SUPER_SECRET_VALUE_DO_NOT_LEAK"
+    monkeypatch.setenv("R2_ENDPOINT", secret_endpoint)
+    monkeypatch.setenv("R2_ACCESS_KEY_ID", secret_key_id)
+    monkeypatch.delenv("R2_BUCKET_NAME", raising=False)
+    monkeypatch.delenv("R2_SECRET_ACCESS_KEY", raising=False)
+
+    def _forbid_client(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("make_r2_client must never be called when required R2_* vars are missing")
+
+    monkeypatch.setattr(publish_public, "make_r2_client", _forbid_client)
+
+    report_path = tmp_path / "missing-r2.json"
+    rc = refresh.main(
+        ["run", "--mode", "fixture", "--skip-failcases", "--publish", "--json-report", str(report_path)]
+    )
+
+    assert rc == 1
+    captured = capsys.readouterr()
+    report_text = report_path.read_text(encoding="utf-8")
+    receipt = json.loads(report_text)
+    assert receipt["ok"] is False
+    assert receipt["published"] is False
+    assert receipt["stages"]["publish"]["status"] == "failed"
+    err = receipt["stages"]["publish"]["error"]
+    assert "R2_BUCKET_NAME" in err
+    assert "R2_SECRET_ACCESS_KEY" in err
+
+    for blob in (captured.out, captured.err, report_text):
+        assert secret_endpoint not in blob
+        assert secret_key_id not in blob
+
+
+def test_run_publish_succeeds_with_moto_r2_and_optional_sidecar(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = _make_synthetic_release(tmp_path / "built", fixture_only=True)
+    monkeypatch.setenv("SPICYENTITIES_BUNDLES_ROOT", "/nonexistent")
+    monkeypatch.setenv("SPICYENTITIES_LEDGER_STORE", "/nonexistent")
+    monkeypatch.setattr(refresh, "check_ddk_project", _stub_ddk_pass)
+    monkeypatch.setattr(build, "resolve_docspec_binary", lambda explicit=None: "/mock/docspec")
+    monkeypatch.setattr(build, "build_seed_release", lambda *args, **kwargs: release)
+
+    secret_key = "AKIA_TEST_SECRET_KEY_VALUE"
+    secret_access = "SUPER_SECRET_ACCESS_TOKEN_VALUE"
+    env = {
+        "R2_ENDPOINT": "https://fake.r2.example.invalid",
+        "R2_BUCKET_NAME": "spicygov-public-test",
+        "R2_ACCESS_KEY_ID": secret_key,
+        "R2_SECRET_ACCESS_KEY": secret_access,
+    }
+
+    sidecar_uploads: list[dict[str, Any]] = []
+    fake_sidecar = types.ModuleType("spicyentities.ddk_sidecar")
+
+    def _publish_sidecar(catalog_dir: Path, *, client: Any, bucket: str, prefix: str, dry_run: bool = False) -> dict[str, Any]:
+        assert not dry_run
+        assert client is not None
+        sidecar_uploads.append({"bucket": bucket, "prefix": prefix})
+        return {"dryRun": False, "prefix": prefix, "uploaded": [f"{prefix}/catalog.lock.json"]}
+
+    fake_sidecar.publish_sidecar = _publish_sidecar  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "spicyentities.ddk_sidecar", fake_sidecar)
+
+    with mock_aws():
+        s3 = boto3.client("s3", region_name="us-east-1")
+        s3.create_bucket(Bucket="spicygov-public-test")
+        monkeypatch.setattr(publish_public, "make_r2_client", lambda *args, **kwargs: s3)
+
+        receipt = refresh.run_refresh(
+            mode="fixture",
+            output=tmp_path / "out-cat",
+            publish=True,
+            skip_failcases=True,
+            environ=env,
+        )
+
+        assert receipt["ok"] is True
+        assert receipt["published"] is True
+        assert receipt["dryRun"] is False
+        assert receipt["stages"]["publish"]["status"] == "published"
+        assert receipt["stages"]["publish"]["ddkSidecar"]["status"] == "published"
+        assert sidecar_uploads == [{"bucket": "spicygov-public-test", "prefix": "ddk-catalogs/spicyentities"}]
+
+        objs = s3.list_objects_v2(Bucket="spicygov-public-test", Prefix="spicyentities/")
+        keys = {item["Key"] for item in objs.get("Contents", ())}
+        assert "spicyentities/publication.v1.json" in keys
+        assert any(k.endswith("/people.parquet") for k in keys)
+
+        serialized = json.dumps(receipt)
+        assert secret_key not in serialized
+        assert secret_access not in serialized
+        assert "https://fake.r2.example.invalid" not in serialized
+
+
+def test_run_full_mode_gates_fail_closed_and_pass_when_verified(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Missing external artifacts aborts full mode in preflight
+    monkeypatch.setenv("SPICYENTITIES_BUNDLES_ROOT", "/nonexistent")
+    monkeypatch.setenv("SPICYENTITIES_LEDGER_STORE", "/nonexistent")
+    monkeypatch.setattr(refresh, "check_ddk_project", _stub_ddk_pass)
+    no_ext = refresh.run_refresh(mode="full", publish=False)
+    assert no_ext["ok"] is False
+    assert no_ext["stages"]["preflight"]["status"] == "failed"
+    assert no_ext["stages"]["build"]["status"] == "skipped"
+
+    # 2. Populate external artifacts + valid fixture ledger copy to exercise full-mode verify gates
+    bundles_root, ledger_store = _populate_synthetic_external_artifacts(tmp_path / "ext")
+    monkeypatch.setenv("SPICYENTITIES_BUNDLES_ROOT", str(bundles_root))
+    monkeypatch.setenv("SPICYENTITIES_LEDGER_STORE", str(ledger_store))
+    tail_ledger = write_fixture_ledger(tmp_path / "ledger")
+
+    release = _make_synthetic_release(tmp_path / "full-built", fixture_only=False)
+    monkeypatch.setattr(build, "resolve_docspec_binary", lambda explicit=None: "/mock/docspec")
+    monkeypatch.setattr(build, "build_seed_release", lambda *args, **kwargs: release)
+    expected_items = len(report.load_challenge())
+    monkeypatch.setattr(
+        report,
+        "check_challenge",
+        lambda rel, *, lock=None, path=report.CHALLENGE_PATH: ({"items": expected_items, "violations": 0}, []),
+    )
+    monkeypatch.setattr(
+        precision,
+        "precision_gate",
+        lambda *args, **kwargs: {"threshold": 0.99, "one_sided_lower": 0.996, "point": 0.999, "strata": 8, "release_rows": 100},
+    )
+
+    ok_full = refresh.run_refresh(mode="full", output=tmp_path / "out-full", publish=False, ledger_path=tail_ledger)
+    assert ok_full["ok"] is True
+    assert ok_full["stages"]["verify"]["checks"]["challenge"]["items"] == expected_items
+    assert ok_full["stages"]["verify"]["checks"]["precisionGate"]["oneSidedLower"] == 0.996
+    assert ok_full["stages"]["verify"]["checks"]["ledgerIntegrity"]["pinBehind"] is False
+    assert ok_full["stages"]["publish"]["status"] == "dry-run"
+
+    # 3. Challenge violation aborts before publish
+    monkeypatch.setattr(
+        report,
+        "check_challenge",
+        lambda rel, *, lock=None, path=report.CHALLENGE_PATH: (
+            {"items": expected_items, "violations": 1},
+            [{"item_id": "ch-1", "violation": "merged"}],
+        ),
+    )
+    bad_challenge = refresh.run_refresh(mode="full", output=tmp_path / "out-full-2", publish=True, ledger_path=tail_ledger)
+    assert bad_challenge["ok"] is False
+    assert bad_challenge["stages"]["verify"]["status"] == "failed"
+    assert bad_challenge["stages"]["publish"]["status"] == "skipped"
+
+    # 4. Failing precisionGate in release-summary.json aborts before publish
+    monkeypatch.setattr(
+        report,
+        "check_challenge",
+        lambda rel, *, lock=None, path=report.CHALLENGE_PATH: ({"items": expected_items, "violations": 0}, []),
+    )
+    bad_pg_release = _make_synthetic_release(
+        tmp_path / "full-bad-pg",
+        fixture_only=False,
+        summary_extra={"precisionGate": {"passed": False, "one_sided_lower": 0.91}},
+    )
+    monkeypatch.setattr(build, "build_seed_release", lambda *args, **kwargs: bad_pg_release)
+    bad_pg = refresh.run_refresh(mode="full", output=tmp_path / "out-full-3", publish=True, ledger_path=tail_ledger)
+    assert bad_pg["ok"] is False
+    assert bad_pg["stages"]["verify"]["status"] == "failed"
+    assert bad_pg["stages"]["publish"]["status"] == "skipped"
+
+
+def test_sidecar_prefix_validator_refuses_unsafe_prefixes() -> None:
+    assert refresh.validate_sidecar_r2_prefix("ddk-catalogs/spicyentities") == "ddk-catalogs/spicyentities"
+    assert refresh.validate_sidecar_r2_prefix("/ddk-catalogs/spicyentities/v1/") == "ddk-catalogs/spicyentities/v1"
+    for bad in ("", "/", ".", "generations", "spicyentities", "ddk-catalogs/spicy-regs", "ddk-catalogs/spicyentities/../x"):
+        with pytest.raises(ValueError):
+            refresh.validate_sidecar_r2_prefix(bad)
+
+
+def test_markdown_summary_formats_check_and_run_receipts(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sample = {
+        "command": "check",
+        "seedVersion": "seed-v30",
+        "checkedAt": "2026-12-07T12:00:00Z",
+        "ok": True,
+        "externalArtifactsAvailable": False,
+        "docspecAvailable": True,
+        "warnings": ["Upstream network alerts (warn-only): ipeds-hd"],
+        "checks": {
+            "ddk": {"ok": True, "status": "passed", "decision": "passed", "checksTotal": 90},
+            "retiredHosts": {"ok": True, "status": "passed", "filesScanned": 64, "hits": []},
+            "acquisitionsAndPins": {"ok": True, "status": "passed", "registeredSources": 16, "fixturePins": [{}, {}], "errors": []},
+            "upstreamNetwork": {"ok": True, "status": "warn", "baselineMode": "reachability-only", "live": ["a"], "changed": [], "alerts": ["ipeds-hd"]},
+            "externalArtifacts": {"ok": True, "status": "passed", "bundles": {"present": 0, "total": 80}, "ledgerShards": {"present": 0, "total": 10}},
+        },
+    }
+    report_path = tmp_path / "summary-input.json"
+    report_path.write_text(json.dumps(sample), encoding="utf-8")
+
+    assert refresh.main(["summary", "--json-report", str(report_path)]) == 0
+    md = capsys.readouterr().out
+    assert "SpicyEntities Release Refresh (`check`): PASS" in md
+    assert "| `ddk` | `passed` |" in md
+    assert "### Warnings" in md
+    assert "ipeds-hd" in md
+
+
+# -- GitHub Actions workflow contract test -------------------------------------------------------
+
+
+def test_release_refresh_workflow_yaml_contract() -> None:
+    raw = WORKFLOW_PATH.read_text(encoding="utf-8")
+    doc = yaml.safe_load(raw)
+    assert isinstance(doc, dict)
+    assert doc["name"] == "Release Refresh"
+    assert doc["permissions"] == {"contents": "read"}
+
+    concurrency = doc["concurrency"]
+    assert concurrency["group"] == "release-refresh-${{ github.ref }}"
+    assert concurrency["cancel-in-progress"] is False
+
+    # PyYAML 1.1 parses unquoted `on:` as boolean True.
+    triggers = doc["on"] if "on" in doc else doc[True]
+    assert triggers["schedule"] == [{"cron": "17 9 * * 1"}]
+
+    dispatch_inputs = triggers["workflow_dispatch"]["inputs"]
+    assert dispatch_inputs["mode"]["type"] == "choice"
+    assert dispatch_inputs["mode"]["options"] == ["dry-run", "publish"]
+    assert dispatch_inputs["mode"]["default"] == "dry-run"
+    assert dispatch_inputs["check_network"]["type"] == "boolean"
+    assert dispatch_inputs["check_network"]["default"] is True
+
+    jobs = doc["jobs"]
+    check_job = jobs["refresh-check"]
+    assert check_job["runs-on"] == "ubuntu-latest"
+    assert check_job["timeout-minutes"] == 20
+    check_steps_text = "\n".join(str(step) for step in check_job["steps"])
+    assert "actions/checkout@v4" in check_steps_text
+    assert "astral-sh/setup-uv@v5" in check_steps_text
+    assert "uv sync --frozen" in check_steps_text
+    assert "spicyentities.refresh check" in check_steps_text
+    assert "refresh-check.json" in check_steps_text
+    assert "pytest -q" in check_steps_text
+    assert "GITHUB_STEP_SUMMARY" in check_steps_text
+
+    pub_job = jobs["publish-release"]
+    assert pub_job["needs"] == "refresh-check"
+    assert pub_job["runs-on"] == "ubuntu-latest"
+    assert pub_job["timeout-minutes"] == 30
+    assert "workflow_dispatch" in pub_job["if"]
+    assert "inputs.mode == 'publish'" in pub_job["if"]
+    pub_steps_text = "\n".join(str(step) for step in pub_job["steps"])
+    for secret_name in refresh.REQUIRED_R2_ENV:
+        assert secret_name in pub_steps_text
+    assert "spicyentities.refresh run" in pub_steps_text
+    assert "--publish" in pub_steps_text
+
+
+# -- Live DocSpec fixture integration test -------------------------------------------------------
+
+
+@pytest.mark.ddk_integration("SPICYENTITIES_DOCSPEC_BIN")
+def test_live_fixture_refresh_run_with_docspec(tmp_path: Path) -> None:
+    report_path = tmp_path / "live-fixture-receipt.json"
+    out_dir = tmp_path / "fixture-cat"
+    rc = refresh.main(
+        [
+            "run",
+            "--mode",
+            "fixture",
+            "--output",
+            str(out_dir),
+            "--skip-failcases",
+            "--json-report",
+            str(report_path),
+        ]
+    )
+    assert rc == 0
+    receipt = json.loads(report_path.read_text(encoding="utf-8"))
+    assert receipt["ok"] is True
+    assert receipt["dryRun"] is True
+    assert receipt["published"] is False
+    assert receipt["stages"]["build"]["fixtureOnly"] is True
+    assert receipt["stages"]["verify"]["checks"]["publicExportAudit"]["tablesExported"] == 12
+    assert receipt["stages"]["publish"]["status"] == "dry-run"

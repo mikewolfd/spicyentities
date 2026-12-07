@@ -13,12 +13,16 @@ import pyarrow.compute as pc
 from spicyentities.guards import (
     ASSERTION_BASES,
     AUDIENCES,
+    DIRECT_ANCHOR_EVIDENCE_GRADE,
+    DIRECT_ANCHOR_METHOD_VERSION,
     DISCRIMINATED_SOURCES,
     EVIDENCE_GRADES,
+    EVIDENCE_GRADE_RANK,
     evidence_locator_description,
     JUDGEMENTS,
     LABEL_KINDS,
     LIFECYCLE_EVENT_KINDS,
+    MATCH_IDENTIFIER_SYSTEMS,
     MENTION_IDENTIFIER_PATTERN,
     MENTION_SYSTEMS,
     METHOD_VERSION_PATTERN,
@@ -34,6 +38,7 @@ from spicyentities.guards import (
     TIME_SCOPED_SYSTEMS,
     VALIDITY_BASES,
     anchor_recovery_systems,
+    confidence_for_grade,
     crosswalk_agreement_rules,
     entity_resolution_guards,
     judgement_id,
@@ -752,17 +757,20 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             "entity-matches",
             role="derived",
             origin="rule",
-            granularity="One deterministic or human-adjudicated resolution decision linking a source record to an entity.",
-            description="Auditable entity resolution ledger recording match_method, confidence, and optional human override provenance.",
+            granularity="One deterministic or judgement-backed resolution decision linking a source record to an entity.",
+            description="Auditable entity resolution ledger recording match_method, deterministic grade-derived confidence, optional human override provenance, and REF-035 judgement references (judgement_id, evidence_grade, method_version).",
             properties=[
                 _col("match_id", "string", "Deterministic match decision identifier.", pk_pos=1),
                 _col("entity_id", "string", "Resolved person_id or org_id.", required=True),
                 _col("entity_kind", "string", "Entity kind ('person' or 'organization').", required=True),
                 _col("source_system", "string", "Originating L1 registry name.", required=True),
                 _col("source_key", "string", "Originating L1 primary key.", required=True),
-                _col("match_method", "string", "Deterministic match method or human_override.", required=True),
-                _col("confidence", "number", "Match confidence in [0.0, 1.0].", required=True),
+                _col("match_method", "string", "Deterministic match method, judgement_reference, or human_override.", required=True),
+                _col("confidence", "number", "Deterministic match confidence in [0.0, 1.0] derived from evidence_grade.", required=True),
                 _col("override_id", "string", "Reference to entity-overrides.override_id when adjudicated by human review."),
+                _col("judgement_id", "string", "Reference to linked/entity-judgements.judgement_id when backed by a cross-system judgement; null for direct primary-anchor matches.", pattern=r"^jdg-[0-9a-f]{16}$"),
+                _col("evidence_grade", "string", f"RefSpec REF-035 evidence tier, one of {', '.join(EVIDENCE_GRADES)}; derived from the referenced judgement or E1 for direct primary registry anchors.", required=True),
+                _col("method_version", "string", "Structured method@version provenance, derived from the referenced judgement or anchor:direct@v1 for primary anchors.", required=True, pattern=METHOD_VERSION_PATTERN),
             ],
         ),
         _table(
@@ -1126,6 +1134,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         *_by_kind("entity-lifecycle-events-related", "entity-lifecycle-events", "related_entity_id", "A lifecycle event's related entity exists", nulls="skip"),
         _rel("entity-matches-normalized-names", "entity-matches", ["source_system", "source_key"], "/extracted/normalized-entity-names", ["source_system", "source_key"], nulls="reject", resolution="required", meaning="Every entity match decision resolves one normalized L2 entity name record."),
         _rel("entity-matches-overrides", "entity-matches", ["override_id"], "entity-overrides", ["override_id"], meaning="Links human-adjudicated match decisions to their evidence override record."),
+        _rel("entity-matches-judgements", "entity-matches", ["judgement_id"], "entity-judgements", ["judgement_id"], resolution="required", meaning="Links judgement-backed match decisions to their backing positive judgement record in linked/entity-judgements."),
         _rel("entity-matches-person-target", "entity-matches", ["entity_id"], "people", ["person_id"], source_when={"field": "entity_kind", "equals": "person"}, nulls="reject", resolution="required", meaning="Discriminated person entity_id join to linked/people."),
         _rel("entity-matches-org-target", "entity-matches", ["entity_id"], "organizations", ["org_id"], source_when={"field": "entity_kind", "equals": "organization"}, nulls="reject", resolution="required", meaning="Discriminated organization entity_id join to linked/organizations."),
         _rel("entity-matches-bioguide", "entity-matches", ["source_key"], "/source/bioguide-members-ref", ["bioguide_id"], source_when={"field": "source_system", "equals": "bioguide"}, nulls="reject", meaning="Discriminated entity-matches source_key join to Bioguide members."),
@@ -1915,6 +1924,87 @@ def _lda_episodes_agree(rows: list[dict[str, Any]], edges: Any) -> list[dict[str
     return rows
 
 
+def _build_entity_matches(
+    match_targets: Mapping[tuple[str, str], tuple[str, str]],
+    match_prefix: Mapping[str, str],
+    identifiers: Sequence[Mapping[str, Any]],
+    judgements: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build linked/entity-matches rows backed by REF-035 judgement references or direct primary anchors (ss-4sa2)."""
+    primary_anchors: set[tuple[str, str, str, str]] = set()
+    primary_by_entity: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    for row in identifiers:
+        if not row.get("is_primary"):
+            continue
+        ent_id = row.get("person_id") if row["entity_kind"] == "person" else row.get("org_id")
+        if ent_id is None:
+            continue
+        primary_anchors.add((row["entity_kind"], row["source_system"], row["source_identifier"], ent_id))
+        primary_by_entity.setdefault((row["entity_kind"], ent_id), set()).add(
+            (row["source_system"], row["source_identifier"])
+        )
+
+    positive_by_side: dict[tuple[str, str, str], list[Mapping[str, Any]]] = {}
+    for j in judgements:
+        if j.get("retracted_at") is not None or j.get("judgement") != "positive":
+            continue
+        kind = j["entity_kind"]
+        positive_by_side.setdefault((kind, j["left_source_system"], j["left_source_identifier"]), []).append(j)
+        positive_by_side.setdefault((kind, j["right_source_system"], j["right_source_identifier"]), []).append(j)
+
+    matches: list[dict[str, Any]] = []
+    for (system, key), (kind, entity_id) in match_targets.items():
+        id_system = MATCH_IDENTIFIER_SYSTEMS.get(system, system)
+        if (kind, id_system, key, entity_id) in primary_anchors:
+            grade = DIRECT_ANCHOR_EVIDENCE_GRADE
+            matches.append({
+                "match_id": f"m-{match_prefix[system]}-{key}",
+                "entity_id": entity_id,
+                "entity_kind": kind,
+                "source_system": system,
+                "source_key": key,
+                "match_method": "exact_authority_key",
+                "confidence": confidence_for_grade(grade),
+                "override_id": None,
+                "judgement_id": None,
+                "evidence_grade": grade,
+                "method_version": DIRECT_ANCHOR_METHOD_VERSION,
+            })
+            continue
+
+        candidates = positive_by_side.get((kind, id_system, key), ())
+        if not candidates:
+            raise ValueError(
+                f"Non-primary entity-matches row ({kind}, {system}:{key}) -> {entity_id} "
+                "has no current positive judgement in linked/entity-judgements"
+            )
+        entity_primaries = primary_by_entity.get((kind, entity_id), set())
+
+        def _rank(j: Mapping[str, Any]) -> tuple[int, int, str]:
+            left = (j["left_source_system"], j["left_source_identifier"])
+            right = (j["right_source_system"], j["right_source_identifier"])
+            other = right if left == (id_system, key) else left
+            hits_primary = 0 if other in entity_primaries else 1
+            return (hits_primary, EVIDENCE_GRADE_RANK[j["evidence_grade"]], j["judgement_id"])
+
+        backing = min(candidates, key=_rank)
+        grade = backing["evidence_grade"]
+        matches.append({
+            "match_id": f"m-{match_prefix[system]}-{key}",
+            "entity_id": entity_id,
+            "entity_kind": kind,
+            "source_system": system,
+            "source_key": key,
+            "match_method": "judgement_reference",
+            "confidence": confidence_for_grade(grade),
+            "override_id": None,
+            "judgement_id": backing["judgement_id"],
+            "evidence_grade": grade,
+            "method_version": backing["method_version"],
+        })
+    return matches
+
+
 def _seed_rows_by_dataset(
     sha_by_system: Mapping[str, str],
     agencies: Sequence[Mapping[str, Any]],
@@ -2111,10 +2201,5 @@ def _seed_rows_by_dataset(
         "source/bundle-identifier-claims": BulkRows([*gov["claims"], *landing.claims, *witnesses.claims], reg.claims),
         "source/agency-fiscal-codes": gov["fiscal"],
         "source/irs527-ein-attributes": BulkRows([], reg.ein_attributes),
-        "linked/entity-matches": [
-            {"match_id": f"m-{match_prefix[system]}-{key}", "entity_id": entity_id, "entity_kind": kind,
-             "source_system": system, "source_key": key, "match_method": "exact_authority_key",
-             "confidence": 1.0, "override_id": None}
-            for (system, key), (kind, entity_id) in match_targets.items()
-        ],
+        "linked/entity-matches": _build_entity_matches(match_targets, match_prefix, identifiers, all_judgements),
     }

@@ -3277,6 +3277,35 @@
         "meaning": "Links human-adjudicated match decisions to their evidence override record."
       },
       {
+        "id": "urn:spicyentities:relationship:entity-matches-judgements",
+        "source": {
+          "dataset": "entity-matches",
+          "paths": [
+            [
+              {
+                "field": "judgement_id"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "entity-judgements",
+          "paths": [
+            [
+              {
+                "field": "judgement_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "skip",
+        "meaning": "Links judgement-backed match decisions to their backing positive judgement record in linked/entity-judgements."
+      },
+      {
         "id": "urn:spicyentities:relationship:entity-matches-person-target",
         "source": {
           "dataset": "entity-matches",

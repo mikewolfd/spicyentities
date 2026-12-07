@@ -239,10 +239,21 @@ def test_rewriting_a_prior_release_judgement_is_refused(tmp_path, monkeypatch) -
         from datetime import UTC, datetime
 
         from spicyentities._seed_data import _judgement
+        from spicyentities.guards import confidence_for_grade
+        old_jid = rows["linked/entity-judgements"][0]["judgement_id"]
         rows["linked/entity-judgements"][0]["retracted_at"] = datetime(2026, 11, 21, tzinfo=UTC)
-        rows["linked/entity-judgements"].append(_judgement(
+        replacement = _judgement(
             "person", ("bioguide", "X999991"), ("fec_candidate", "H8CA99991"), "positive", "E3",
-            created_at=datetime(2026, 11, 21, tzinfo=UTC)))
+            created_at=datetime(2026, 11, 21, tzinfo=UTC))
+        rows["linked/entity-judgements"].append(replacement)
+        for match in rows["linked/entity-matches"]:
+            if match["judgement_id"] == old_jid:
+                match.update(
+                    judgement_id=replacement["judgement_id"],
+                    evidence_grade=replacement["evidence_grade"],
+                    method_version=replacement["method_version"],
+                    confidence=confidence_for_grade(replacement["evidence_grade"]),
+                )
 
     monkeypatch.undo()
     _mutate(monkeypatch, retract_and_append)
@@ -441,9 +452,14 @@ def test_privacy_correction_path_and_its_refusals(tmp_path, monkeypatch) -> None
         for row in rows["linked/people"]:
             if row["person_id"] == avery:
                 row["audience"] = "internal_evidence_only"
+        retracted_ids: set[str] = set()
         for row in rows["linked/entity-judgements"]:
             if "X999991" in (row["left_source_identifier"], row["right_source_identifier"]):
                 row.update(retracted_at=datetime(2026, 11, 21, tzinfo=UTC), audience="internal_evidence_only")
+                retracted_ids.add(row["judgement_id"])
+        rows["linked/entity-matches"][:] = [
+            row for row in rows["linked/entity-matches"] if row["judgement_id"] not in retracted_ids
+        ]
 
     _mutate(monkeypatch, correct)
     corrected = build_seed_release(catalog, backend=_BACKEND, overwrite=True)

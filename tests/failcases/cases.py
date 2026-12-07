@@ -290,6 +290,7 @@ def unindexed_match(rows: Rows, ledger: Ledger) -> None:
         "match_id": "m-npi-1999999935", "entity_id": ledger.id_for("person", "nppes", "1999999919"),
         "entity_kind": "person", "source_system": "nppes", "source_key": "1999999935",
         "match_method": "exact_authority_key", "confidence": 1.0, "override_id": None,
+        "judgement_id": None, "evidence_grade": "E1", "method_version": "anchor:direct@v1",
     })
 
 

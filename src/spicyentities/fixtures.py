@@ -28,6 +28,7 @@ from spicyentities._seed_data import (
     SEED_SPONSOR_MENTION,
     _agency_rows,
     _agency_spec,
+    _build_entity_matches,
     _judgement,
     _org,
     _person,
@@ -943,17 +944,5 @@ def fixture_seed_rows(
         "source/bundle-identifier-claims": [*gov["claims"], *standins["claims"], *witnesses["claims"]],
         "source/agency-fiscal-codes": gov["fiscal"],
         "source/irs527-ein-attributes": standins["ein_attributes"],
-        "linked/entity-matches": [
-            {
-                "match_id": f"m-{match_prefix[system]}-{key}",
-                "entity_id": entity_id,
-                "entity_kind": kind,
-                "source_system": system,
-                "source_key": key,
-                "match_method": "exact_authority_key",
-                "confidence": 1.0,
-                "override_id": None,
-            }
-            for (system, key), (kind, entity_id) in match_targets.items()
-        ],
+        "linked/entity-matches": _build_entity_matches(match_targets, match_prefix, identifiers, all_judgements),
     }

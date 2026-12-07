@@ -61,6 +61,7 @@ from spicyentities.fixtures import (
     fixture_source_bytes,
 )
 from spicyentities.precision import precision_gate
+from spicyentities.spine_brake import check_spine_churn
 from spicyentities.guards import DISCRIMINATED_SOURCES, SYSTEM_SOURCES, anchor_recovery_systems, witness_guards
 from spicyentities.ledger import Ledger, load_ledger
 from spicyentities.paths import CATALOG_PROJECT_PATH, DATAMAP_ROOT, FIXTURES_DIR, REPO_ROOT
@@ -753,13 +754,14 @@ def _prune_generations(generations: Path, selector: Path, *, keep: int = GENERAT
 
 @dataclass(frozen=True, slots=True)
 class _PriorRelease:
-    """The accepted release's judgements and review queue, verified against that release's own lock; None bootstraps
+    """The accepted release's judgements, review queue, and data dir, verified against its own lock; None bootstraps
     (a release that pinned no review queue gives an empty one)."""
 
     body: bytes | None
     lock_sha256: str | None
     version: str | None
     queue: bytes | None = None
+    data_dir: Path | None = None
 
 
 def _accepted_history(
@@ -794,7 +796,7 @@ def _accepted_history(
 
         if (judgements := pinned("linked/entity-judgements", "judgements")) is not None:
             queue = pinned("linked/review-queue", "review-queue rows")
-            return _PriorRelease(judgements[0], lock_sha, judgements[1], queue[0] if queue else None)
+            return _PriorRelease(judgements[0], lock_sha, judgements[1], queue[0] if queue else None, accepted / "data")
     if not first_release:
         raise ValueError("No accepted release carries judgement history; pass first_release=True "
                          "(--first-release) to bootstrap one")
@@ -953,6 +955,7 @@ def build_seed_release(
     overwrite: bool = False,
     first_release: bool = False,
     fixture_only: bool = False,
+    max_spine_churn_pct: float | None = None,
 ) -> SeedReleaseResult:
     """Build and validate an illustrative release before selecting its generation.
 
@@ -1016,6 +1019,11 @@ def build_seed_release(
             materialized = _materialize_seed(
                 backing, schemas_by_alias, recipes, backend, docspec_bin, prior=prior, fixture_only=fixture_only,
             )
+            spine_churn = (
+                check_spine_churn(prior.data_dir, backing, max_churn_pct=max_spine_churn_pct)
+                if prior.data_dir is not None
+                else {"ok": True, "passed": True, "status": "skipped", "reason": "first_release"}
+            )
             staged_project = backing / "project"
             shutil.copytree(proj_root, staged_project, symlinks=False)
             staged_proj_file = staged_project / proj_file.name
@@ -1068,6 +1076,7 @@ def build_seed_release(
                     "releaseId": result.release_id,
                     "bindings": bindings,
                     "rowCounts": dict(sorted(row_counts.items())),
+                    "spineChurnBrake": spine_churn,
                 },
             )
             _select_generation(generation, selector, catalog_dir, backing_dir, replacing=replacing)
@@ -1738,6 +1747,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="Bootstrap judgement history when no accepted release carries one (recorded in the release)")
     parser.add_argument("--fixture-only", action="store_true",
                         help="Build a compact synthetic fixture catalog with zero dependency on external Phase 2 artifacts or ledger shards")
+    parser.add_argument("--max-spine-churn-pct", type=float, default=None,
+                        help="Override maximum allowed caused spine churn ratio in [0.0, 1.0] (default 0.02 or SPICYENTITIES_MAX_SPINE_CHURN_PCT)")
     args = parser.parse_args(argv)
 
     if args.write_declarations:
@@ -1755,6 +1766,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             overwrite=args.overwrite,
             first_release=args.first_release or args.fixture_only,
             fixture_only=args.fixture_only,
+            max_spine_churn_pct=args.max_spine_churn_pct,
         )
         print(
             json.dumps(

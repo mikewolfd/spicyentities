@@ -38,6 +38,25 @@ JUDGEMENTS = ("positive", "negative", "unsure")
 # vocabularies) through E5 (graph closure). Lower rank = stronger evidence.
 EVIDENCE_GRADES = ("E1", "E2", "E3", "E4", "E5")
 EVIDENCE_GRADE_RANK: Mapping[str, int] = {grade: rank for rank, grade in enumerate(EVIDENCE_GRADES, start=1)}
+# Deterministic match confidence derived from REF-035 evidence_grade (ss-4sa2); never hand-typed.
+EVIDENCE_GRADE_CONFIDENCE: Mapping[str, float] = {
+    "E1": 1.0,
+    "E2": 0.95,
+    "E3": 0.85,
+    "E4": 0.75,
+    "E5": 0.60,
+}
+DIRECT_ANCHOR_EVIDENCE_GRADE = "E1"
+DIRECT_ANCHOR_METHOD_VERSION = "anchor:direct@v1"
+
+
+def confidence_for_grade(evidence_grade: str) -> float:
+    """Return the deterministic consumer-facing confidence mapped from a REF-035 evidence grade."""
+    if evidence_grade not in EVIDENCE_GRADE_CONFIDENCE:
+        raise ValueError(
+            f"Unknown REF-035 evidence_grade {evidence_grade!r}; expected one of {', '.join(EVIDENCE_GRADES)}"
+        )
+    return EVIDENCE_GRADE_CONFIDENCE[evidence_grade]
 # alias: another published name; matching_alias: a free-text token kept for matching, never displayed (P5 D6).
 LABEL_KINDS = ("canonical", "dba", "former", "short", "alias", "matching_alias")
 LIFECYCLE_EVENT_KINDS = ("renamed", "merged", "split", "duplicate", "withdrawn", "deactivated", "reactivated", "rekinded")
@@ -768,6 +787,44 @@ LEFT JOIN idx ON idx.entity_kind = m.entity_kind AND idx.source_system = {match_
 LEFT JOIN spine AS s ON s.entity_kind = idx.entity_kind AND s.entity_id = idx.entity_id
 WHERE idx.entity_id IS NULL OR m.entity_id <> idx.entity_id
    OR s.status IS NULL OR s.status NOT IN ({_in(CURRENT_STATUSES)})
+""",
+    ))
+    grade_conf_sql = " ".join(
+        f"WHEN '{grade}' THEN CAST({conf} AS DOUBLE)"
+        for grade, conf in EVIDENCE_GRADE_CONFIDENCE.items()
+    )
+    rules.append(_rule(
+        "guard:match-judgement-references-valid",
+        "Every entity-matches row carries a REF-035 evidence_grade (E1..E5), deterministic grade-derived confidence, "
+        "and a non-blank method@version identifier; when judgement_id is set, it resolves to a current (unretracted) "
+        "positive judgement in entity_judgements agreeing on entity_kind, evidence_grade, and method_version, and "
+        "referencing the row's (source_system, source_key) on its left or right side.",
+        f"""
+SELECT COUNT(*) AS violations
+FROM entity_matches AS m
+LEFT JOIN entity_judgements AS j ON j.judgement_id = m.judgement_id
+WHERE m.evidence_grade IS NULL
+   OR m.evidence_grade NOT IN ({_in(EVIDENCE_GRADES)})
+   OR m.method_version IS NULL
+   OR TRIM(m.method_version) = ''
+   OR m.method_version <> TRIM(m.method_version)
+   OR m.method_version NOT LIKE '_%@_%'
+   OR m.method_version LIKE '% %'
+   OR m.method_version LIKE '%@%@%'
+   OR m.confidence IS NULL
+   OR ABS(m.confidence - CASE m.evidence_grade {grade_conf_sql} END) > 1e-9
+   OR (m.judgement_id IS NOT NULL AND (
+         j.judgement_id IS NULL
+      OR j.retracted_at IS NOT NULL
+      OR j.judgement IS NULL OR j.judgement <> 'positive'
+      OR j.entity_kind IS NULL OR j.entity_kind <> m.entity_kind
+      OR j.evidence_grade IS NULL OR j.evidence_grade <> m.evidence_grade
+      OR j.method_version IS NULL OR j.method_version <> m.method_version
+      OR NOT (
+           (j.left_source_system = {match_system} AND j.left_source_identifier = m.source_key)
+        OR (j.right_source_system = {match_system} AND j.right_source_identifier = m.source_key)
+      )
+   ))
 """,
     ))
 

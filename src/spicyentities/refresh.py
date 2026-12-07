@@ -34,7 +34,7 @@ from uuid import uuid4
 import pyarrow.parquet as pq
 from refspec.registry.uei_cage_identifiers import SAM_ENTITY_3M_PUBLIC_PIN, parse_sam_entity_public_response
 
-from spicyentities import agencies, build, bundles, ledger, precision, publish_public, report, sources
+from spicyentities import agencies, build, bundles, ledger, precision, publish_public, report, sources, spine_brake
 from spicyentities.acquisitions.registry import REGISTRY as ACQUISITIONS_REGISTRY
 from spicyentities.ddk_backend import DdkSeedCatalogBackend
 from spicyentities.paths import CATALOG_PROJECT_PATH, DATAMAP_ROOT, FIXTURES_DIR, REPO_ROOT
@@ -695,6 +695,71 @@ def _verify_precision_gate(data_dir: Path, *, expected_lock_sha256: str, expecte
     }
 
 
+def _detect_prior_data_dir(catalog_output: Path) -> Path | None:
+    """Resolve the currently selected prior generation's data directory before `--overwrite` replaces it."""
+    generations = catalog_output.with_name(f".{catalog_output.name}.generations")
+    selector = generations / "current"
+    if not selector.is_symlink():
+        return None
+    try:
+        prior_data = selector.resolve(strict=True) / "data"
+    except OSError:
+        return None
+    if (prior_data / "tables" / "answers" / "entity-resolution.parquet").is_file():
+        return prior_data
+    return None
+
+
+def _verify_spine_churn_brake(
+    data_dir: Path,
+    *,
+    prior_data_dir: Path | None,
+    max_churn_pct: float | None = None,
+    environ: Mapping[str, str] | None = None,
+    first_release: bool = False,
+) -> dict[str, Any]:
+    """Fail-closed spine churn brake verification against the prior accepted release (ss-5flh)."""
+    summary_path = data_dir / "release-summary.json"
+    if not summary_path.is_file():
+        raise FileNotFoundError(f"Missing release-summary.json under {data_dir}")
+    summary = json.loads(summary_path.read_bytes())
+
+    recorded = summary.get("spineChurnBrake")
+    if recorded is False:
+        raise spine_brake.SpineChurnError(
+            "release-summary.json records spineChurnBrake=False",
+            report={"ok": False, "passed": False, "status": "failed"},
+        )
+    if isinstance(recorded, Mapping) and (recorded.get("passed") is False or recorded.get("ok") is False):
+        raise spine_brake.SpineChurnError(
+            "release-summary.json records failing spineChurnBrake",
+            report=dict(recorded),
+        )
+
+    effective_prior = prior_data_dir
+    if effective_prior is None and isinstance(recorded, Mapping) and recorded.get("priorDataDir"):
+        candidate = Path(str(recorded["priorDataDir"]))
+        if (candidate / "tables" / "answers" / "entity-resolution.parquet").is_file() or (
+            candidate / "answers" / "entity-resolution.parquet"
+        ).is_file():
+            effective_prior = candidate
+
+    if effective_prior is None:
+        return {
+            "ok": True,
+            "passed": True,
+            "status": "skipped",
+            "reason": "first_release" if first_release else "no_prior_release",
+        }
+
+    return spine_brake.check_spine_churn(
+        effective_prior,
+        data_dir,
+        max_churn_pct=max_churn_pct,
+        environ=environ,
+    )
+
+
 def _origin_base_url(url: str) -> str:
     """Extract `scheme://netloc` origin from a public URL (e.g. `https://data.spicygov.ai/spicyentities`)."""
     parsed = urllib.parse.urlsplit(url.strip())
@@ -847,6 +912,8 @@ def run_refresh(
     fetch: sources.Fetch = sources.http_fetch,
     environ: Mapping[str, str] | None = None,
     ledger_path: Path = ledger.LEDGER_PATH,
+    prior_data_dir: Path | None = None,
+    max_spine_churn_pct: float | None = None,
 ) -> dict[str, Any]:
     """Execute the fail-closed refresh pipeline: preflight -> build -> verify -> publish."""
     if mode not in ("fixture", "full"):
@@ -917,18 +984,23 @@ def run_refresh(
         return _finish(ok=False, published=False, failed_stage="preflight")
 
     # Stage 2: build
+    effective_prior_data_dir: Path | None = Path(prior_data_dir) if prior_data_dir is not None else None
     try:
         docspec_bin = build.resolve_docspec_binary(docspec)
         catalog_output = _resolve_clean_output_dir(output, mode=mode)
+        if effective_prior_data_dir is None and overwrite:
+            effective_prior_data_dir = _detect_prior_data_dir(catalog_output)
         effective_backend = backend or DdkSeedCatalogBackend()
-        release = build.build_seed_release(
-            catalog_output,
-            backend=effective_backend,
-            docspec=docspec_bin,
-            overwrite=overwrite,
-            first_release=first_release or (mode == "fixture"),
-            fixture_only=(mode == "fixture"),
-        )
+        build_kwargs: dict[str, Any] = {
+            "backend": effective_backend,
+            "docspec": docspec_bin,
+            "overwrite": overwrite,
+            "first_release": first_release or (mode == "fixture"),
+            "fixture_only": (mode == "fixture"),
+        }
+        if max_spine_churn_pct is not None:
+            build_kwargs["max_spine_churn_pct"] = max_spine_churn_pct
+        release = build.build_seed_release(catalog_output, **build_kwargs)
         stages["build"] = {
             "ok": True,
             "status": "passed",
@@ -1006,7 +1078,23 @@ def run_refresh(
                     expected_lock_sha256=release.lock_sha256,
                     expected_release_id=release.release_id,
                 )
+                verify_checks["spineChurnBrake"] = _verify_spine_churn_brake(
+                    release.data_dir,
+                    prior_data_dir=effective_prior_data_dir,
+                    max_churn_pct=max_spine_churn_pct,
+                    environ=env,
+                    first_release=first_release,
+                )
                 verify_checks["ledgerIntegrity"] = _verify_ledger_integrity(ledger_path)
+
+            if mode == "fixture" and effective_prior_data_dir is not None:
+                verify_checks["spineChurnBrake"] = _verify_spine_churn_brake(
+                    release.data_dir,
+                    prior_data_dir=effective_prior_data_dir,
+                    max_churn_pct=max_spine_churn_pct,
+                    environ=env,
+                    first_release=first_release,
+                )
 
             verify_checks["publicExportAudit"] = _verify_public_export(
                 release.catalog_dir,
@@ -1261,6 +1349,18 @@ def _build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Bootstrap judgement history when replacing no prior release in full mode",
     )
+    run.add_argument(
+        "--prior-data-dir",
+        type=Path,
+        default=None,
+        help="Optional prior release data directory for the spine churn brake (auto-detected on --overwrite)",
+    )
+    run.add_argument(
+        "--max-spine-churn-pct",
+        type=float,
+        default=None,
+        help="Override maximum allowed caused spine churn ratio in [0.0, 1.0] (default 0.02 or SPICYENTITIES_MAX_SPINE_CHURN_PCT)",
+    )
     run.add_argument("--base-url", help="Public base URL for publication.v1.json")
     run.add_argument("--r2-prefix", default=publish_public.DEFAULT_R2_PREFIX, help="Public R2 prefix (under spicyentities/)")
     run.add_argument(
@@ -1304,6 +1404,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             base_url=args.base_url,
             r2_prefix=args.r2_prefix,
             sidecar_prefix=args.sidecar_prefix,
+            prior_data_dir=args.prior_data_dir,
+            max_spine_churn_pct=args.max_spine_churn_pct,
         )
 
     if args.json_report is not None:

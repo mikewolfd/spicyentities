@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import os
 import re
+import subprocess
+import sys
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -522,10 +526,87 @@ def test_export_audit_verify_and_duckdb_query(tmp_path: Path) -> None:
     assert manifest["privacyAudit"]["publishablePeople"] == 2
     assert manifest["privacyAudit"]["publishableOrganizations"] == 2
     assert manifest["privacyAudit"]["publishableRelationships"] == 2
+    assert manifest["privacyAudit"]["publishableSearchEntities"] == 6
+    assert manifest["privacyAudit"]["searchEntitiesAudited"] is True
     assert manifest["privacyAudit"]["internalRowsDropped"] > 0
     assert "52 U.S.C. 30111(a)(4)" in manifest["statutoryNotice"]
     assert "5 U.S.C. 13107" in manifest["statutoryNotice"]
-    assert len(manifest["duckdbExamples"]) >= 3
+    assert len(manifest["duckdbExamples"]) >= 4
+
+    # Verify additive searchEntities pack metadata, Parquet page index, ZSTD-3, sort order, and dataset.json
+    se = manifest["searchEntities"]
+    assert se["collection"] == "spicy_entities"
+    assert se["audience"] == "publishable"
+    assert se["compression"] == "zstd"
+    assert se["compressionLevel"] == 3
+    assert se["writePageIndex"] is True
+    assert se["sortKey"] == ["source_id", "member_key"]
+    assert se["keyEncoding"] == {"organizations": "raw", "entity_labels": "at", "people": "raw"}
+    assert se["sources"] == ["entity_labels", "organizations", "people"]
+    assert se["rows"] == 6
+    assert se["rowsBySource"] == {"entity_labels": 2, "organizations": 2, "people": 2}
+    assert se["buildStats"] == {"droppedOverlongKeys": 0, "droppedInvalidRows": 0, "dedupedRows": 0}
+    se_pq_path = out_dir / se["path"]
+    assert se_pq_path.is_file()
+    assert se_pq_path.name == f"part-{se['sha256'][:12]}.parquet"
+    assert se["sha256"] == _sha256_file(se_pq_path)
+    assert se["bytes"] == se_pq_path.stat().st_size
+    se_pf = pq.ParquetFile(se_pq_path)
+    assert se_pf.metadata.num_row_groups == se["rowGroups"] >= 1
+    se_rg0 = se_pf.metadata.row_group(0)
+    for col_i in range(se_rg0.num_columns):
+        c_meta = se_rg0.column(col_i)
+        assert c_meta.compression == "ZSTD"
+        assert c_meta.has_column_index is True
+        assert c_meta.has_offset_index is True
+    se_tbl = pq.read_table(se_pq_path)
+    assert se_tbl.column_names == [
+        "source_id",
+        "member_key",
+        "title",
+        "canonical_name",
+        "label",
+        "entity_kind",
+        "org_kind",
+        "state",
+        "entity_id",
+    ]
+    se_rows = se_tbl.to_pylist()
+    assert [(r["source_id"], r["member_key"]) for r in se_rows] == [
+        ("entity_labels", "org:0000000000000001@canonical@Alpha Holdings Corp@"),
+        ("entity_labels", "person:0000000000000002@canonical@Pelosi, Nancy@"),
+        ("organizations", "org:0000000000000001"),
+        ("organizations", "org:0000000000000002"),
+        ("people", "person:0000000000000001"),
+        ("people", "person:0000000000000002"),
+    ]
+    assert se_rows[0]["title"] == "Alpha Holdings Corp"
+    assert se_rows[0]["canonical_name"] == "Alpha Holdings Corp"
+    assert se_rows[0]["label"] == "Alpha Holdings Corp"
+    assert se_rows[0]["entity_kind"] == ["label"]
+    assert se_rows[0]["org_kind"] == ["canonical"]
+    assert se_rows[0]["state"] == []
+    assert se_rows[2]["label"] is None
+    assert se_rows[2]["entity_kind"] == ["organization"]
+    assert se_rows[2]["org_kind"] == ["corporation"]
+    assert se_rows[2]["state"] == ["DE"]
+    assert se_rows[4]["label"] is None
+    assert se_rows[4]["entity_kind"] == ["person"]
+    assert se_rows[4]["org_kind"] == ["lobbyist"]
+    assert se_rows[4]["state"] == []
+
+    dm = se["datasetManifest"]
+    dm_path = out_dir / dm["path"]
+    assert dm_path.is_file()
+    assert dm["sha256"] == _sha256_file(dm_path)
+    assert dm["bytes"] == dm_path.stat().st_size
+    dm_doc = json.loads(dm_path.read_text(encoding="utf-8"))
+    assert dm_doc["text_storage"] == "auto"
+    assert dm_doc["input"]["parquet"] == se["url"]
+    assert dm_doc["release_id"] == manifest["releaseId"]
+    assert dm_doc["fields"]["title"] == "title"
+    assert dm_doc["fields"]["text"] == ["canonical_name", "label"]
+    assert dm_doc["fields"]["identifiers"] == "entity_id"
 
     # Verify manifest tables, exact counts, ZSTD compression, stats, and ascending sort
     assert set(manifest["tables"]) == set(pp.ALLOWED_PUBLIC_TABLE_NAMES)
@@ -996,8 +1077,10 @@ def test_moto_r2_publish_ordering_idempotency_and_sibling_isolation(tmp_path: Pa
     # Dry-run makes ZERO S3 calls (works with client=None)
     dry = pp.publish_export_to_r2(out_dir, client=None, bucket=bucket, prefix="spicyentities", dry_run=True)
     assert dry["dryRun"] is True
-    assert len(dry["plannedParquetKeys"]) == len(pp.PUBLIC_TABLES)
+    assert len(dry["plannedParquetKeys"]) == len(pp.PUBLIC_TABLES) + 1
     assert all(k.startswith(f"spicyentities/{manifest['prefix']}/") for k in dry["plannedParquetKeys"])
+    assert any(f"/{pp.SEARCH_ENTITIES_DIR}/part-" in k for k in dry["plannedParquetKeys"])
+    assert dry["plannedDatasetManifestKey"] == f"spicyentities/{manifest['searchEntities']['datasetManifest']['path']}"
     assert dry["plannedManifestKey"] == "spicyentities/publication.v1.json"
 
     # Spy on put_object call order
@@ -1013,13 +1096,18 @@ def test_moto_r2_publish_ordering_idempotency_and_sibling_isolation(tmp_path: Pa
     res1 = pp.publish_export_to_r2(out_dir, client=s3, bucket=bucket, prefix="spicyentities")
     assert res1["dryRun"] is False
     assert res1["skipped"] == []
-    assert len(res1["uploaded"]) == len(pp.PUBLIC_TABLES) + 1
+    # 12 public tables + 1 search_entities Parquet + 1 dataset.json + 1 publication.v1.json
+    assert len(res1["uploaded"]) == len(pp.PUBLIC_TABLES) + 3
 
-    # CRITICAL: EVERY Parquet file MUST be uploaded BEFORE publication.v1.json!
+    # CRITICAL: EVERY immutable release file MUST be uploaded BEFORE publication.v1.json!
     assert put_order[-1] == "spicyentities/publication.v1.json"
-    parquet_puts = put_order[:-1]
-    assert len(parquet_puts) == len(pp.PUBLIC_TABLES)
-    assert all(k.startswith("spicyentities/releases/") and k.endswith(".parquet") for k in parquet_puts)
+    immutable_puts = put_order[:-1]
+    assert len(immutable_puts) == len(pp.PUBLIC_TABLES) + 2
+    parquet_puts = [k for k in immutable_puts if k.endswith(".parquet")]
+    dataset_json_puts = [k for k in immutable_puts if k.endswith("/dataset.json")]
+    assert len(parquet_puts) == len(pp.PUBLIC_TABLES) + 1
+    assert len(dataset_json_puts) == 1
+    assert all(k.startswith("spicyentities/releases/") for k in immutable_puts)
 
     # Verify Cache-Control, Content-Type, and Metadata on uploaded objects
     for pq_key in parquet_puts:
@@ -1029,6 +1117,11 @@ def test_moto_r2_publish_ordering_idempotency_and_sibling_isolation(tmp_path: Pa
         assert head["Metadata"]["audience"] == "publishable"
         assert head["Metadata"]["release-id"] == manifest["releaseId"]
 
+    dm_head = s3.head_object(Bucket=bucket, Key=dataset_json_puts[0])
+    assert dm_head["CacheControl"] == pp.CACHE_CONTROL_IMMUTABLE
+    assert dm_head["ContentType"] == "application/json"
+    assert dm_head["Metadata"]["audience"] == "publishable"
+
     m_head = s3.head_object(Bucket=bucket, Key="spicyentities/publication.v1.json")
     assert m_head["CacheControl"] == pp.CACHE_CONTROL_MANIFEST
     assert m_head["ContentType"] == "application/json"
@@ -1037,10 +1130,10 @@ def test_moto_r2_publish_ordering_idempotency_and_sibling_isolation(tmp_path: Pa
     )
     assert uploaded_manifest == manifest
 
-    # Second idempotent publish MUST skip all immutable Parquet files and only refresh manifest
+    # Second idempotent publish MUST skip all immutable release files and only refresh manifest
     put_order.clear()
     res2 = pp.publish_export_to_r2(out_dir, client=s3, bucket=bucket, prefix="spicyentities")
-    assert len(res2["skipped"]) == len(pp.PUBLIC_TABLES)
+    assert len(res2["skipped"]) == len(pp.PUBLIC_TABLES) + 2
     assert res2["uploaded"] == ["spicyentities/publication.v1.json"]
     assert put_order == ["spicyentities/publication.v1.json"]
 
@@ -1195,3 +1288,546 @@ def test_vectorized_audit_allows_empty_and_multispaced_successor_ids_and_validat
     pp._write_optimized_parquet(pa.Table.from_pylist(rows, schema=er.schema), er_path, ("entity_id",))
     report = pp.audit_export_dir(rel_dir)
     assert report["passed"] is True
+
+
+# ---------------------------------------------------------------------------
+# Unified search_entities pack (ss-dtum): encoding, bounds, privacy, & spicyengine contract
+# ---------------------------------------------------------------------------
+
+
+def _locate_sibling_spicyengine_src() -> Path | None:
+    """Resolve sibling spicyengine/src without hardcoding developer paths."""
+    env_override = os.environ.get("SPICYENGINE_SRC")
+    if env_override:
+        cand = Path(env_override).resolve()
+        if (cand / "spicyengine" / "indexing" / "dataset.py").is_file():
+            return cand
+    repo_root = Path(__file__).resolve().parents[1]
+    candidates: list[Path] = [
+        repo_root.parent / "spicy-stack" / "spicyengine" / "src",
+        repo_root.parent / "spicyengine" / "src",
+    ]
+    # Worktrees under /private/tmp still point back to the main repo via git-common-dir.
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            common_git = Path(proc.stdout.strip())
+            if not common_git.is_absolute():
+                common_git = (repo_root / common_git).resolve()
+            else:
+                common_git = common_git.resolve()
+            work_parent = common_git.parent.parent
+            candidates.append(work_parent / "spicy-stack" / "spicyengine" / "src")
+            candidates.append(work_parent / "spicyengine" / "src")
+    except OSError:
+        pass
+    for cand in candidates:
+        if (cand / "spicyengine" / "indexing" / "dataset.py").is_file():
+            return cand.resolve()
+    return None
+
+
+def test_search_entities_at_encoding_overlong_guard_null_tenure_dedup_and_determinism(tmp_path: Path) -> None:
+    """ss-dtum: '@' keyEncoding, >1000-char guard, deterministic NULL-tenure dedup, blank list suppression, determinism."""
+    orgs = pa.table(
+        {
+            "org_id": ["org:0000000000000002", "org:0000000000000001"],
+            "canonical_name": ["Beta Org", "Alpha Corp"],
+            "org_kind": ["   ", "corporation"],
+            "state": [None, "DC"],
+            "audience": ["publishable", "publishable"],
+        }
+    )
+    people = pa.table(
+        {
+            "person_id": ["person:0000000000000001"],
+            "canonical_name": ["Doe, Jane"],
+            "primary_role": [""],
+            "audience": ["publishable"],
+        }
+    )
+    # Mix int tenure (0, 1), NULL-tenure duplicate collision, and >1000-char label key
+    overlong_label = "L" * 990
+    labels = pa.table(
+        {
+            "entity_id": [
+                "org:0000000000000001",
+                "org:0000000000000001",
+                "org:0000000000000002",
+                "org:0000000000000002",
+                "org:0000000000000001",
+                "person:0000000000000001",
+            ],
+            "label_kind": ["canonical", "canonical", "dba", "dba", "alias", "former"],
+            "label": ["Alpha Corp", "Alpha Corp", "Beta Trading", "Beta Trading", overlong_label, "Smith, Jane"],
+            "tenure": pa.array([0, 1, None, None, 0, None], type=pa.int64()),
+        }
+    )
+
+    tbl, stats = pp.build_search_entities_table(orgs, labels, people)
+    assert stats["droppedOverlongKeys"] == 1
+    assert stats["droppedInvalidRows"] == 0
+    assert stats["dedupedRows"] == 1
+    assert stats["rowsBySource"] == {"entity_labels": 4, "organizations": 2, "people": 1}
+    assert stats["rowsTotal"] == tbl.num_rows == 7
+
+    # Also verify NULL vs "" string-typed tenure collision deduplicates cleanly to 1 row
+    str_labels = pa.table(
+        {
+            "entity_id": ["org:0000000000000001", "org:0000000000000001"],
+            "label_kind": ["alias", "alias"],
+            "label": ["Alpha", "Alpha"],
+            "tenure": pa.array([None, ""], type=pa.string()),
+        }
+    )
+    tbl_str, stats_str = pp.build_search_entities_table(orgs, str_labels, people)
+    assert stats_str["dedupedRows"] == 1
+    assert stats_str["rowsBySource"]["entity_labels"] == 1
+    assert tbl_str.num_rows == 4
+
+    # Verify '@' delimiter (zero ':' collisions with org:*/person:*), blank-list suppression, and uniqueness
+    rows = tbl.to_pylist()
+    keys = [(r["source_id"], r["member_key"]) for r in rows]
+    assert len(keys) == len(set(keys))
+    assert all(1 <= len(r["member_key"]) <= 1000 for r in rows)
+    label_rows = [r for r in rows if r["source_id"] == "entity_labels"]
+    assert [r["member_key"] for r in label_rows] == [
+        "org:0000000000000001@canonical@Alpha Corp@0",
+        "org:0000000000000001@canonical@Alpha Corp@1",
+        "org:0000000000000002@dba@Beta Trading@",
+        "person:0000000000000001@former@Smith, Jane@",
+    ]
+    org_by_id = {r["entity_id"]: r for r in rows if r["source_id"] == "organizations"}
+    assert org_by_id["org:0000000000000001"]["org_kind"] == ["corporation"]
+    assert org_by_id["org:0000000000000001"]["state"] == ["DC"]
+    assert org_by_id["org:0000000000000002"]["org_kind"] == []  # whitespace-only suppressed!
+    assert org_by_id["org:0000000000000002"]["state"] == []
+    ppl_row = next(r for r in rows if r["source_id"] == "people")
+    assert ppl_row["org_kind"] == []  # blank primary_role suppressed!
+    assert ppl_row["state"] == []
+
+    # Writing twice into fresh dirs produces byte-for-byte identical content-addressed Parquet files
+    w1 = pp._write_search_entities_parquet(tbl, tmp_path / "run1")
+    w2 = pp._write_search_entities_parquet(tbl, tmp_path / "run2")
+    assert w1["filename"] == w2["filename"]
+    assert w1["sha256"] == w2["sha256"]
+    assert w1["path"].read_bytes() == w2["path"].read_bytes()
+
+
+def test_search_entities_bounded_row_groups_rows_and_uncompressed_bytes(tmp_path: Path) -> None:
+    """PyArrow writer enforces ZSTD-3, write_page_index=True, <=32,768 rows/RG, and <=max_bytes uncompressed/RG."""
+    # 1. Row-count ceiling: 40,000 rows -> 2 row groups (32,768 + 7,232) with page index & disjoint sorted stats
+    n = 40_000
+    orgs = pa.table(
+        {
+            "org_id": [f"org:{i:016d}" for i in reversed(range(n))],
+            "canonical_name": [f"Org {i}" for i in reversed(range(n))],
+            "org_kind": ["corporation"] * n,
+            "state": ["DE"] * n,
+            "audience": ["publishable"] * n,
+        }
+    )
+    empty_labels = pa.table(
+        {
+            "entity_id": pa.array([], type=pa.string()),
+            "label_kind": pa.array([], type=pa.string()),
+            "label": pa.array([], type=pa.string()),
+            "tenure": pa.array([], type=pa.int64()),
+        }
+    )
+    empty_people = pa.table(
+        {
+            "person_id": pa.array([], type=pa.string()),
+            "canonical_name": pa.array([], type=pa.string()),
+            "primary_role": pa.array([], type=pa.string()),
+            "audience": pa.array([], type=pa.string()),
+        }
+    )
+    tbl, _ = pp.build_search_entities_table(orgs, empty_labels, empty_people)
+    written = pp._write_search_entities_parquet(tbl, tmp_path / "rows_cap")
+    assert written["rowGroups"] == 2
+    assert written["maxRowGroupRows"] == pp.SEARCH_PARQUET_ROW_GROUP_SIZE
+    assert written["maxRowGroupUncompressedBytes"] <= pp.SEARCH_PARQUET_ROW_GROUP_MAX_BYTES
+
+    pf = pq.ParquetFile(written["path"])
+    assert pf.metadata.row_group(0).num_rows == pp.SEARCH_PARQUET_ROW_GROUP_SIZE
+    assert pf.metadata.row_group(1).num_rows == n - pp.SEARCH_PARQUET_ROW_GROUP_SIZE
+    for rg_i in range(pf.metadata.num_row_groups):
+        rg = pf.metadata.row_group(rg_i)
+        for col_i in range(rg.num_columns):
+            c = rg.column(col_i)
+            assert c.compression == "ZSTD"
+            assert c.has_column_index is True
+            assert c.has_offset_index is True
+    # Disjoint member_key ranges across row groups (sorted ascending)
+    mk_idx = pf.schema_arrow.names.index("member_key")
+    assert pf.metadata.row_group(0).column(mk_idx).statistics.max < pf.metadata.row_group(1).column(mk_idx).statistics.min
+
+    # 2. Uncompressed byte ceiling: force small max_row_group_bytes and confirm every RG stays <= ceiling
+    wide_n = 400
+    wide_orgs = pa.table(
+        {
+            "org_id": [f"org:{i:016d}" for i in range(wide_n)],
+            "canonical_name": [f"Wide Entity Name {i:04d} " + ("X" * 300) for i in range(wide_n)],
+            "org_kind": ["corporation"] * wide_n,
+            "state": ["CA"] * wide_n,
+            "audience": ["publishable"] * wide_n,
+        }
+    )
+    wide_tbl, _ = pp.build_search_entities_table(wide_orgs, empty_labels, empty_people)
+    byte_cap = 32 * 1024
+    written_bytes = pp._write_search_entities_parquet(
+        wide_tbl,
+        tmp_path / "bytes_cap",
+        max_row_group_rows=32_768,
+        max_row_group_bytes=byte_cap,
+    )
+    assert written_bytes["rowGroups"] > 1
+    assert written_bytes["maxRowGroupUncompressedBytes"] <= byte_cap
+
+
+def test_search_entities_privacy_audit_fails_closed_on_every_violation(tmp_path: Path) -> None:
+    """Every privacy leak, delimiter regression, duplicate key, hash mismatch, or missing page index fails closed."""
+    # 1. Direct builder refuses internal_evidence_only rows and non-publishable label references
+    pub_orgs = pa.table(
+        {
+            "org_id": ["org:0000000000000001"],
+            "canonical_name": ["Alpha Corp"],
+            "org_kind": ["corporation"],
+            "state": ["DC"],
+            "audience": ["publishable"],
+        }
+    )
+    priv_orgs = pa.table(
+        {
+            "org_id": ["org:9999999999999999"],
+            "canonical_name": ["Private Trust"],
+            "org_kind": ["corporation"],
+            "state": ["NV"],
+            "audience": ["internal_evidence_only"],
+        }
+    )
+    pub_people = pa.table(
+        {
+            "person_id": ["person:0000000000000001"],
+            "canonical_name": ["Adams, John"],
+            "primary_role": ["lobbyist"],
+            "audience": ["publishable"],
+        }
+    )
+    empty_labels = pa.table(
+        {
+            "entity_id": pa.array([], type=pa.string()),
+            "label_kind": pa.array([], type=pa.string()),
+            "label": pa.array([], type=pa.string()),
+            "tenure": pa.array([], type=pa.int64()),
+        }
+    )
+    with pytest.raises(pp.PrivacyAuditError, match="audience != 'publishable'"):
+        pp.build_search_entities_table(priv_orgs, empty_labels, pub_people)
+
+    leaked_labels = pa.table(
+        {
+            "entity_id": ["person:9999999999999999"],
+            "label_kind": ["canonical"],
+            "label": ["Private Citizen"],
+            "tenure": pa.array([0], type=pa.int64()),
+        }
+    )
+    with pytest.raises(pp.PrivacyAuditError, match="non-publishable entity_id"):
+        pp.build_search_entities_table(pub_orgs, leaked_labels, pub_people)
+
+    def _rewrite_search_pack(rel_dir: Path, table: pa.Table, *, keep_old_name: bool = False, write_page_index: bool = True, compression: str = "zstd") -> Path:
+        sdir = rel_dir / pp.SEARCH_ENTITIES_DIR
+        old = next(sdir.glob("part-*.parquet"))
+        tmp = sdir / ".tamper.parquet"
+        pq.write_table(
+            table,
+            tmp,
+            compression=compression,
+            compression_level=3 if compression == "zstd" else None,
+            use_dictionary=True,
+            write_statistics=True,
+            write_page_index=write_page_index,
+        )
+        if keep_old_name:
+            tmp.replace(old)
+            return old
+        new_name = f"part-{_sha256_file(tmp)[:12]}.parquet"
+        old.unlink()
+        dest = sdir / new_name
+        tmp.replace(dest)
+        return dest
+
+    # 2. Planted private entity inside search_entities fails audit_export_dir even with matching sha12 filename
+    _, rel_dir = _fresh_release_dir(tmp_path / "case_priv")
+    orig_se = pq.read_table(next((rel_dir / pp.SEARCH_ENTITIES_DIR).glob("part-*.parquet")))
+    leaked_row = pa.table(
+        {
+            "source_id": ["entity_labels"],
+            "member_key": ["person:9999999999999999@canonical@Private Citizen@0"],
+            "title": ["Private Citizen"],
+            "canonical_name": ["Private Citizen"],
+            "label": ["Private Citizen"],
+            "entity_kind": [["label"]],
+            "org_kind": [["canonical"]],
+            "state": [[]],
+            "entity_id": ["person:9999999999999999"],
+        },
+        schema=pp.SEARCH_ENTITIES_SCHEMA,
+    )
+    merged = pa.concat_tables([orig_se, leaked_row]).sort_by([("source_id", "ascending"), ("member_key", "ascending")])
+    _rewrite_search_pack(rel_dir, merged)
+    with pytest.raises(pp.PrivacyAuditError, match="non-publishable entity_id"):
+        pp.audit_export_dir(rel_dir)
+
+    # 3. Colon-delimited entity_labels member_key (regression from '@' to ':') fails audit_export_dir
+    _, rel_dir_colon = _fresh_release_dir(tmp_path / "case_colon")
+    se_rows = pq.read_table(next((rel_dir_colon / pp.SEARCH_ENTITIES_DIR).glob("part-*.parquet"))).to_pylist()
+    for r in se_rows:
+        if r["source_id"] == "entity_labels":
+            r["member_key"] = r["member_key"].replace("@", ":")
+            break
+    colon_tbl = pa.Table.from_pylist(se_rows, schema=pp.SEARCH_ENTITIES_SCHEMA).sort_by(
+        [("source_id", "ascending"), ("member_key", "ascending")]
+    )
+    _rewrite_search_pack(rel_dir_colon, colon_tbl)
+    with pytest.raises(pp.PrivacyAuditError, match="keyEncoding='at'"):
+        pp.audit_export_dir(rel_dir_colon)
+
+    # 4. Duplicate (source_id, member_key) fails audit_export_dir
+    _, rel_dir_dup = _fresh_release_dir(tmp_path / "case_dup_key")
+    base_se = pq.read_table(next((rel_dir_dup / pp.SEARCH_ENTITIES_DIR).glob("part-*.parquet")))
+    dup_se = pa.concat_tables([base_se, base_se.slice(0, 1)]).sort_by(
+        [("source_id", "ascending"), ("member_key", "ascending")]
+    )
+    _rewrite_search_pack(rel_dir_dup, dup_se)
+    with pytest.raises(pp.PrivacyAuditError, match="duplicate \\(source_id, member_key\\)"):
+        pp.audit_export_dir(rel_dir_dup)
+
+    # 5. Missing page index (e.g. bare DuckDB COPY or write_page_index=False) fails audit_export_dir
+    _, rel_dir_nopi = _fresh_release_dir(tmp_path / "case_nopi")
+    base_nopi = pq.read_table(next((rel_dir_nopi / pp.SEARCH_ENTITIES_DIR).glob("part-*.parquet")))
+    _rewrite_search_pack(rel_dir_nopi, base_nopi, write_page_index=False)
+    with pytest.raises(pp.PrivacyAuditError, match="missing Parquet page index"):
+        pp.audit_export_dir(rel_dir_nopi)
+
+    # 6. Snappy compression (DuckDB COPY default) fails audit_export_dir
+    _, rel_dir_snappy = _fresh_release_dir(tmp_path / "case_snappy")
+    base_snappy = pq.read_table(next((rel_dir_snappy / pp.SEARCH_ENTITIES_DIR).glob("part-*.parquet")))
+    _rewrite_search_pack(rel_dir_snappy, base_snappy, compression="snappy")
+    with pytest.raises(pp.PrivacyAuditError, match="expected ZSTD"):
+        pp.audit_export_dir(rel_dir_snappy)
+
+    # 7. Content-addressed filename hash mismatch fails audit_export_dir & verify_export_dir
+    out_tamper, rel_tamper = _fresh_release_dir(tmp_path / "case_hash")
+    base_tamper = pq.read_table(next((rel_tamper / pp.SEARCH_ENTITIES_DIR).glob("part-*.parquet")))
+    _rewrite_search_pack(rel_tamper, base_tamper, keep_old_name=True, write_page_index=False)
+    with pytest.raises(pp.PrivacyAuditError, match="content-addressed hash prefix"):
+        pp.audit_export_dir(rel_tamper)
+    with pytest.raises(ValueError, match="byte size|SHA-256"):
+        pp.verify_export_dir(out_tamper)
+
+    # 8. Tampering with search_entities/dataset.json fails verify_export_dir
+    out_dm, rel_dm = _fresh_release_dir(tmp_path / "case_dm")
+    dm_path = rel_dm / pp.SEARCH_ENTITIES_DIR / pp.SEARCH_ENTITIES_DATASET_FILENAME
+    dm_path.write_text('{"tampered": true}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="dataset\\.json"):
+        pp.verify_export_dir(out_dm)
+
+
+def test_search_entities_zero_row_export_and_legacy_manifest_compat(tmp_path: Path) -> None:
+    """Zero-row search_entities exports cleanly, and legacy manifests without searchEntities still verify."""
+    # 1. Zero-row build + write + schema preservation
+    empty_orgs = pa.table(
+        {
+            "org_id": pa.array([], type=pa.string()),
+            "canonical_name": pa.array([], type=pa.string()),
+            "org_kind": pa.array([], type=pa.string()),
+            "state": pa.array([], type=pa.string()),
+            "audience": pa.array([], type=pa.string()),
+        }
+    )
+    empty_labels = pa.table(
+        {
+            "entity_id": pa.array([], type=pa.string()),
+            "label_kind": pa.array([], type=pa.string()),
+            "label": pa.array([], type=pa.string()),
+            "tenure": pa.array([], type=pa.int64()),
+        }
+    )
+    empty_people = pa.table(
+        {
+            "person_id": pa.array([], type=pa.string()),
+            "canonical_name": pa.array([], type=pa.string()),
+            "primary_role": pa.array([], type=pa.string()),
+            "audience": pa.array([], type=pa.string()),
+        }
+    )
+    tbl, stats = pp.build_search_entities_table(empty_orgs, empty_labels, empty_people)
+    assert tbl.num_rows == 0
+    assert tbl.schema == pp.SEARCH_ENTITIES_SCHEMA
+    assert stats["rowsTotal"] == 0
+    written = pp._write_search_entities_parquet(tbl, tmp_path / "empty_search")
+    assert written["rows"] == 0
+    assert pq.read_table(written["path"]).schema.names == pp.SEARCH_ENTITIES_SCHEMA.names
+
+    # 2. Legacy 12-table manifest without searchEntities still passes verify_export_dir & audit_export_dir
+    out_dir, rel_dir = _fresh_release_dir(tmp_path / "legacy")
+    se_dir = rel_dir / pp.SEARCH_ENTITIES_DIR
+    for p in list(se_dir.iterdir()):
+        p.unlink()
+    se_dir.rmdir()
+    m_path = out_dir / "publication.v1.json"
+    m_doc = json.loads(m_path.read_text(encoding="utf-8"))
+    m_doc.pop("searchEntities")
+    m_path.write_text(json.dumps(m_doc, indent=2), encoding="utf-8")
+    ver = pp.verify_export_dir(out_dir)
+    assert ver["audit"]["passed"] is True
+    assert ver["audit"]["searchEntitiesAudited"] is False
+
+
+def test_search_entities_duckdb_standalone_row_validation(tmp_path: Path) -> None:
+    """Standalone DuckDB validation mirrors spicyengine DESCRIBE + validate_rows (runs in CI without sibling repos)."""
+    cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled")
+    out_dir = tmp_path / "public_export"
+    manifest = pp.export_public_release(cat_dir, out_dir)
+    pq_path = (out_dir / manifest["searchEntities"]["path"]).resolve()
+
+    con = duckdb.connect()
+    try:
+        cols = {
+            row[0]: row[1]
+            for row in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{pq_path.as_posix()}')").fetchall()
+        }
+        assert cols == {
+            "source_id": "VARCHAR",
+            "member_key": "VARCHAR",
+            "title": "VARCHAR",
+            "canonical_name": "VARCHAR",
+            "label": "VARCHAR",
+            "entity_kind": "VARCHAR[]",
+            "org_kind": "VARCHAR[]",
+            "state": "VARCHAR[]",
+            "entity_id": "VARCHAR",
+        }
+        row = con.execute(
+            f"""
+            SELECT
+              sum(duplicates) AS duplicates,
+              sum(invalid) AS invalid,
+              sum(cnt) AS total
+            FROM (
+              SELECT
+                count(*) AS cnt,
+                count(*) - count(DISTINCT member_key) AS duplicates,
+                sum(CASE WHEN
+                  source_id IS NULL OR NOT regexp_full_match(source_id, '[a-z][a-z0-9_-]{{0,63}}')
+                  OR member_key IS NULL OR length(member_key) NOT BETWEEN 1 AND 1000
+                  OR length(entity_id) > 1000
+                  OR (coalesce(strlen(title), 0) + coalesce(strlen(canonical_name), 0) + coalesce(strlen(label), 0)) > 16777216
+                  OR array_length(entity_kind) > 4096
+                  OR EXISTS (SELECT 1 FROM unnest(entity_kind) AS v(val) WHERE val IS NULL OR length(val) NOT BETWEEN 1 AND 1000)
+                  OR array_length(org_kind) > 4096
+                  OR EXISTS (SELECT 1 FROM unnest(org_kind) AS v(val) WHERE val IS NULL OR length(val) NOT BETWEEN 1 AND 1000)
+                  OR array_length(state) > 4096
+                  OR EXISTS (SELECT 1 FROM unnest(state) AS v(val) WHERE val IS NULL OR length(val) NOT BETWEEN 1 AND 1000)
+                THEN 1 ELSE 0 END) AS invalid
+              FROM read_parquet('{pq_path.as_posix()}')
+              GROUP BY source_id
+            ) checked
+            """
+        ).fetchone()
+        assert row is not None
+        dups, invalid, total = row
+        assert total == 6
+        assert dups == 0
+        assert invalid == 0
+    finally:
+        con.close()
+
+
+def test_search_entities_spicyengine_contract_validation(tmp_path: Path) -> None:
+    """Cross-repo contract validation directly against sibling spicyengine dataset.manifest, prepared_fields, and validate_rows."""
+    se_src = _locate_sibling_spicyengine_src()
+    if se_src is None:
+        pytest.skip("sibling spicyengine/src not available; set SPICYENGINE_SRC to enable")
+
+    added_to_path = False
+    src_str = str(se_src)
+    if src_str not in sys.path:
+        sys.path.insert(0, src_str)
+        added_to_path = True
+    try:
+        from spicyengine import prepared_fields  # type: ignore[import-not-found]
+        from spicyengine.indexing import dataset as se_dataset  # type: ignore[import-not-found]
+
+        cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled")
+        out_dir = tmp_path / "public_export"
+        manifest = pp.export_public_release(cat_dir, out_dir)
+        se = manifest["searchEntities"]
+        pq_path = (out_dir / se["path"]).resolve()
+        dm_path = (out_dir / se["datasetManifest"]["path"]).resolve()
+        dm_doc = json.loads(dm_path.read_text(encoding="utf-8"))
+
+        # 1. Validate emitted HTTPS dataset.json directly with spicyengine.indexing.dataset.manifest()
+        validated_manifest = se_dataset.manifest(dm_doc)
+        assert validated_manifest["text_storage"] == "auto"
+
+        # 2. Also validate explicit r2:// URI override via search_input_uri
+        r2_out = tmp_path / "public_export_r2"
+        r2_manifest = pp.export_public_release(
+            cat_dir,
+            r2_out,
+            search_input_uri="r2://spicy-regs/spicyentities/releases/seed-v30/search_entities/part-*.parquet",
+        )
+        r2_dm_doc = json.loads(
+            (r2_out / r2_manifest["searchEntities"]["datasetManifest"]["path"]).read_text(encoding="utf-8")
+        )
+        assert se_dataset.manifest(r2_dm_doc)["input"]["parquet"].startswith("r2://spicy-regs/")
+
+        # 3. Run real DuckDB DESCRIBE -> prepared_fields.from_schema() -> dataset.fields_from_columns() -> validate_rows()
+        con = duckdb.connect()
+        try:
+            async def _run(sql: str) -> list[dict[str, Any]]:
+                # SereneDB supports Postgres octet_length(VARCHAR); standalone DuckDB spells it strlen(VARCHAR).
+                duck_sql = re.sub(r"\boctet_length\(", "strlen(", sql)
+                cur = con.execute(duck_sql)
+                col_names = [desc[0] for desc in cur.description]
+                return [dict(zip(col_names, r, strict=True)) for r in cur.fetchall()]
+
+            local_source = {"parquet": str(pq_path)}
+            fields = asyncio.run(se_dataset.describe(_run, local_source, validated_manifest["fields"]))
+            assert fields.key == "member_key"
+            assert fields.title == "title"
+            assert fields.text == ["canonical_name", "label"]
+            assert fields.identifiers == "entity_id"
+            assert sorted(fields.filters) == ["entity_kind", "org_kind", "state"]
+            assert fields.columns["canonical_name"] == "VARCHAR"
+
+            # Direct prepared_fields.from_schema() parity check
+            desc_rows = asyncio.run(_run(f"DESCRIBE SELECT * FROM {se_dataset.reader(local_source)}"))
+            schema_cols = {r["column_name"]: r["column_type"] for r in desc_rows}
+            pf_desc = prepared_fields.from_schema(schema_cols, validated_manifest["fields"])
+            assert pf_desc["title"] == "title"
+            assert pf_desc["text"] == ["canonical_name", "label"]
+            assert pf_desc["identifiers"] == "entity_id"
+
+            # Verify generated view_sql executes cleanly in DuckDB
+            view_query = se_dataset.view_sql(local_source, fields)
+            view_rows = asyncio.run(_run(view_query))
+            assert len(view_rows) == 6
+
+            # Full native spicyengine.indexing.dataset.validate_rows() check
+            asyncio.run(se_dataset.validate_rows(_run, se_dataset.reader(local_source), fields))
+        finally:
+            con.close()
+    finally:
+        if added_to_path and src_str in sys.path:
+            sys.path.remove(src_str)
+

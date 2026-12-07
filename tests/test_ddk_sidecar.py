@@ -405,6 +405,31 @@ def test_build_sidecar_wire_parity_odcs_iceberg_and_discovery(tmp_path: Path) ->
         for e in lks
     )
 
+    # Verify urn:ddk:search:source-map matches Wave 2C ('at' encoding for entity_labels + shared title snippetSourceFields)
+    smap = cat["extensions"][ds.SEARCH_SOURCE_MAP_EXT]
+    assert set(smap) == {"organizations", "entity_labels", "people"}
+    assert smap["organizations"] == {
+        "dataset": "organizations",
+        "keyFields": ["org_id"],
+        "keyEncoding": "raw",
+        "directTextFields": ["canonical_name"],
+        "snippetSourceFields": {"title": ["canonical_name"]},
+    }
+    assert smap["entity_labels"] == {
+        "dataset": "entity-labels",
+        "keyFields": ["entity_id", "label_kind", "label", "tenure"],
+        "keyEncoding": "at",
+        "directTextFields": ["label"],
+        "snippetSourceFields": {"title": ["label"]},
+    }
+    assert smap["people"] == {
+        "dataset": "people",
+        "keyFields": ["person_id"],
+        "keyEncoding": "raw",
+        "directTextFields": ["canonical_name"],
+        "snippetSourceFields": {"title": ["canonical_name"]},
+    }
+
     # Verify origin corrections on public catalog datasets
     ds_by_alias = {d["alias"]: d for d in cat["datasets"]}
     assert ds_by_alias["entity-judgements"]["origin"] == "rule"
@@ -572,6 +597,38 @@ def test_refuses_missing_required_public_table(tmp_path: Path) -> None:
     del tampered["tables"]["witness_appearance_decisions"]
     with pytest.raises(ds.SidecarError, match="missing required public table"):
         ds.validate_publication_manifest(tampered)
+
+
+def test_sidecar_validates_search_entities_entry_and_accepts_legacy_manifest(tmp_path: Path) -> None:
+    export_dir, manifest = _build_realistic_12_table_export(tmp_path)
+    assert "searchEntities" in manifest
+    assert ds.validate_publication_manifest(manifest, public_dir=export_dir).release_id == manifest["releaseId"]
+
+    # Backward compatibility: pre-ss-dtum publication.v1.json without searchEntities still validates cleanly
+    legacy = deepcopy(manifest)
+    legacy.pop("searchEntities")
+    assert ds.validate_publication_manifest(legacy, public_dir=export_dir).release_id == manifest["releaseId"]
+
+    # Fail-closed refusals on tampered searchEntities metadata
+    bad_aud = deepcopy(manifest)
+    bad_aud["searchEntities"]["audience"] = "internal_evidence_only"
+    with pytest.raises(ds.SidecarError, match="expected 'publishable'"):
+        ds.validate_publication_manifest(bad_aud)
+
+    bad_src = deepcopy(manifest)
+    bad_src["searchEntities"]["sources"] = ["organizations", "review_queue"]
+    with pytest.raises(ds.SidecarError, match="disallowed searchEntities source"):
+        ds.validate_publication_manifest(bad_src)
+
+    bad_enc = deepcopy(manifest)
+    bad_enc["searchEntities"]["keyEncoding"]["entity_labels"] = "colon"
+    with pytest.raises(ds.SidecarError, match="keyEncoding.entity_labels must be 'at'"):
+        ds.validate_publication_manifest(bad_enc)
+
+    bad_url = deepcopy(manifest)
+    bad_url["searchEntities"]["url"] = "https://data.spicygov.ai/generations/search_entities/part-000000000000.parquet"
+    with pytest.raises(ds.SidecarError, match="must start with"):
+        ds.validate_publication_manifest(bad_url)
 
 
 # ---------------------------------------------------------------------------

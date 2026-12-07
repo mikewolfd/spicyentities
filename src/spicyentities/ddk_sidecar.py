@@ -81,6 +81,7 @@ CACHE_CONTROL_POINTER = "no-store"
 CACHE_CONTROL_IMMUTABLE = "public, max-age=31536000, immutable"
 
 LOOKUP_KEYS_EXT = "urn:ddk:catalog:lookup-keys"
+SEARCH_SOURCE_MAP_EXT = "urn:ddk:search:source-map"
 DISCOVERY_EXT = "urn:ddk:publisher:discovery"
 DERIVATIONS_EXT = "urn:ddk:lineage:derivations"
 READ_PRESETS_EXT = "urn:ddk:read-presets"
@@ -1576,6 +1577,30 @@ _PUBLIC_LOOKUP_KEYS: tuple[dict[str, Any], ...] = (
     },
 )
 
+_PUBLIC_SEARCH_SOURCE_MAP: Mapping[str, dict[str, Any]] = {
+    "organizations": {
+        "dataset": "organizations",
+        "keyFields": ["org_id"],
+        "keyEncoding": "raw",
+        "directTextFields": ["canonical_name"],
+        "snippetSourceFields": {"title": ["canonical_name"]},
+    },
+    "entity_labels": {
+        "dataset": "entity-labels",
+        "keyFields": ["entity_id", "label_kind", "label", "tenure"],
+        "keyEncoding": "at",
+        "directTextFields": ["label"],
+        "snippetSourceFields": {"title": ["label"]},
+    },
+    "people": {
+        "dataset": "people",
+        "keyFields": ["person_id"],
+        "keyEncoding": "raw",
+        "directTextFields": ["canonical_name"],
+        "snippetSourceFields": {"title": ["canonical_name"]},
+    },
+}
+
 _PUBLIC_READ_PRESETS: tuple[dict[str, Any], ...] = (
     {
         "id": "public-legislators",
@@ -2888,6 +2913,55 @@ def validate_publication_manifest(
             local_path=local_path,
         )
 
+    # Optional additive `searchEntities` pack (ss-dtum): validate fail-closed when present
+    # while keeping backward compatibility with pre-ss-dtum publication.v1.json manifests.
+    search_entities = manifest.get("searchEntities")
+    if search_entities is not None:
+        if not isinstance(search_entities, Mapping):
+            raise SidecarError("publication.v1.json searchEntities must be a JSON object")
+        if search_entities.get("audience") != "publishable":
+            raise SidecarError(
+                f"Fail-closed privacy refusal: searchEntities has audience={search_entities.get('audience')!r}, "
+                "expected 'publishable'"
+            )
+        se_sha = search_entities.get("sha256")
+        if not isinstance(se_sha, str) or not _HEX64_RE.fullmatch(se_sha):
+            raise SidecarError(f"searchEntities has invalid sha256: {se_sha!r}")
+        se_bytes = search_entities.get("bytes")
+        se_rows = search_entities.get("rows")
+        if isinstance(se_bytes, bool) or not isinstance(se_bytes, int) or se_bytes <= 0:
+            raise SidecarError(f"searchEntities has invalid byte size: {se_bytes!r}")
+        if isinstance(se_rows, bool) or not isinstance(se_rows, int) or se_rows < 0:
+            raise SidecarError(f"searchEntities has invalid row count: {se_rows!r}")
+        se_url = _validate_http_url(
+            str(search_entities.get("url") or "").strip(),
+            allow_insecure_http=allow_insecure_http,
+            allow_path=True,
+        )
+        if not se_url.startswith(required_url_prefix):
+            raise SidecarError(
+                f"Fail-closed URL refusal: searchEntities URL {se_url!r} must start with {required_url_prefix!r}"
+            )
+        expected_suffix = f"/{pp.SEARCH_ENTITIES_DIR}/part-{se_sha[:12]}.parquet"
+        if not se_url.endswith(expected_suffix):
+            raise SidecarError(
+                f"searchEntities URL {se_url!r} must end with {expected_suffix!r}"
+            )
+        raw_sources = search_entities.get("sources")
+        if raw_sources is not None:
+            if not isinstance(raw_sources, list) or not all(isinstance(s, str) for s in raw_sources):
+                raise SidecarError("searchEntities.sources must be a list of source IDs")
+            for src in raw_sources:
+                if _is_forbidden_table_name(src) or src not in pp.SEARCH_ENTITIES_SOURCES:
+                    raise SidecarError(
+                        f"Fail-closed privacy refusal: disallowed searchEntities source {src!r}"
+                    )
+        raw_enc = search_entities.get("keyEncoding")
+        if isinstance(raw_enc, Mapping) and raw_enc.get("entity_labels") not in (None, "at"):
+            raise SidecarError(
+                f"searchEntities.keyEncoding.entity_labels must be 'at', got {raw_enc.get('entity_labels')!r}"
+            )
+
     return ValidatedPublication(
         release_id=release_id.strip(),
         lock_sha256=lock_sha256,
@@ -3587,6 +3661,27 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
     if not found_discovery:
         violations.append("catalog.ddk.json is missing urn:ddk:publisher:discovery project extension")
 
+    # Verify urn:ddk:search:source-map strictly maps allowlisted public tables with Wave 2C encoding
+    search_map = (cat_doc.get("extensions") or {}).get(SEARCH_SOURCE_MAP_EXT)
+    if not isinstance(search_map, Mapping) or set(search_map) != set(pp.SEARCH_ENTITIES_SOURCES):
+        violations.append(
+            f"catalog.ddk.json {SEARCH_SOURCE_MAP_EXT} must map exact public search sources "
+            f"{sorted(pp.SEARCH_ENTITIES_SOURCES)}"
+        )
+    else:
+        for sid, target in search_map.items():
+            if not isinstance(target, Mapping):
+                violations.append(f"{SEARCH_SOURCE_MAP_EXT}.{sid} must be an object")
+                continue
+            ds_alias = str(target.get("dataset") or "")
+            if ds_alias not in hosted_aliases or _is_forbidden_table_name(ds_alias):
+                violations.append(f"{SEARCH_SOURCE_MAP_EXT}.{sid} references non-hosted dataset {ds_alias!r}")
+            snips = target.get("snippetSourceFields")
+            if not isinstance(snips, Mapping) or not snips.get("title"):
+                violations.append(f"{SEARCH_SOURCE_MAP_EXT}.{sid} must declare snippetSourceFields.title")
+        if search_map.get("entity_labels", {}).get("keyEncoding") != "at":
+            violations.append(f"{SEARCH_SOURCE_MAP_EXT}.entity_labels must declare keyEncoding='at'")
+
     # 3. Inspect pointer (current.json) and release.manifest.json
     pointer_doc = json.loads(sidecar.bundle.plan.pointer_bytes)
     manifest_doc = json.loads(sidecar.bundle.plan.manifest_bytes)
@@ -3915,6 +4010,7 @@ def build_sidecar_bundle(
         "derivations": list(_PUBLIC_DERIVATIONS),
         "read_presets": list(_PUBLIC_READ_PRESETS),
         "lookup_keys": list(_PUBLIC_LOOKUP_KEYS),
+        "search_source_map": deepcopy(dict(_PUBLIC_SEARCH_SOURCE_MAP)),
         "discovery": discovery_ext,
         "product": product_doc,
         "upstream_product": upstream_product_doc,
@@ -4098,6 +4194,7 @@ def build_sidecar_bundle(
 
         project_extensions = {
             LOOKUP_KEYS_EXT: list(_PUBLIC_LOOKUP_KEYS),
+            SEARCH_SOURCE_MAP_EXT: deepcopy(dict(_PUBLIC_SEARCH_SOURCE_MAP)),
             DERIVATIONS_EXT: list(_PUBLIC_DERIVATIONS),
             READ_PRESETS_EXT: list(_PUBLIC_READ_PRESETS),
             DISCOVERY_EXT: discovery_ext,

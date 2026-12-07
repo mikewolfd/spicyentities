@@ -56,6 +56,44 @@ PARQUET_ROW_GROUP_SIZE = 32_768
 PARQUET_USE_DICTIONARY = True
 PARQUET_WRITE_STATISTICS = True
 
+# Unified search_entities pack parameters (ss-dtum): PyArrow ZSTD level 3,
+# page index enabled, deterministic (source_id, member_key) sort order, and
+# bounded row groups (<= 32,768 rows and <= 32 MiB uncompressed).
+SEARCH_ENTITIES_DIR = "search_entities"
+SEARCH_ENTITIES_COLLECTION = "spicy_entities"
+SEARCH_ENTITIES_DATASET_FILENAME = "dataset.json"
+SEARCH_ENTITIES_SORT_KEYS: tuple[str, ...] = ("source_id", "member_key")
+SEARCH_ENTITIES_SOURCES: frozenset[str] = frozenset({"organizations", "entity_labels", "people"})
+SEARCH_ENTITIES_KEY_ENCODING: Mapping[str, str] = {
+    "organizations": "raw",
+    "entity_labels": "at",
+    "people": "raw",
+}
+SEARCH_PARQUET_COMPRESSION = "zstd"
+SEARCH_PARQUET_COMPRESSION_LEVEL = 3
+SEARCH_PARQUET_ROW_GROUP_SIZE = 32_768
+SEARCH_PARQUET_ROW_GROUP_MAX_BYTES = 32 * 1024 * 1024
+SEARCH_PARQUET_WRITE_PAGE_INDEX = True
+SEARCH_MAX_KEY_CHARS = 1_000
+SEARCH_MAX_LIST_ELEMENTS = 4_096
+SEARCH_MAX_ROW_TEXT_BYTES = 16 * 1024 * 1024
+_SEARCH_PART_FILENAME_RE = re.compile(r"^part-([0-9a-f]{12})\.parquet$")
+_SEARCH_SOURCE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+
+SEARCH_ENTITIES_SCHEMA = pa.schema(
+    [
+        pa.field("source_id", pa.string(), nullable=False),
+        pa.field("member_key", pa.string(), nullable=False),
+        pa.field("title", pa.string(), nullable=True),
+        pa.field("canonical_name", pa.string(), nullable=True),
+        pa.field("label", pa.string(), nullable=True),
+        pa.field("entity_kind", pa.list_(pa.string()), nullable=False),
+        pa.field("org_kind", pa.list_(pa.string()), nullable=False),
+        pa.field("state", pa.list_(pa.string()), nullable=False),
+        pa.field("entity_id", pa.string(), nullable=False),
+    ]
+)
+
 CACHE_CONTROL_IMMUTABLE = "public, max-age=31536000, immutable"
 CACHE_CONTROL_MANIFEST = "public, max-age=300"
 
@@ -429,6 +467,473 @@ def _write_optimized_parquet(table: pa.Table, dest: Path, sort_keys: Sequence[st
     return actual_keys, num_row_groups
 
 
+def _constant_string_array(value: str, n: int) -> pa.Array:
+    if n == 0:
+        return pa.array([], type=pa.string())
+    return pa.repeat(pa.scalar(value, type=pa.string()), n)
+
+
+def _constant_singleton_list_array(value: str, n: int) -> pa.Array:
+    if n == 0:
+        return pa.array([], type=pa.list_(pa.string()))
+    offsets = pa.array(range(n + 1), type=pa.int32())
+    values = _constant_string_array(value, n)
+    return pa.ListArray.from_arrays(offsets, values, type=pa.list_(pa.string()))
+
+
+def _empty_list_array(n: int) -> pa.Array:
+    if n == 0:
+        return pa.array([], type=pa.list_(pa.string()))
+    offsets = pa.repeat(pa.scalar(0, type=pa.int32()), n + 1)
+    values = pa.array([], type=pa.string())
+    return pa.ListArray.from_arrays(offsets, values, type=pa.list_(pa.string()))
+
+
+def _scalar_to_singleton_list(col: pa.ChunkedArray | pa.Array | None, n: int) -> pa.Array:
+    """Project a scalar string column to `[val]` when non-blank and <= 1000 chars, else `[]`."""
+    if col is None or n == 0:
+        return _empty_list_array(n)
+    s = _as_string_col(col)
+    if isinstance(s, pa.ChunkedArray):
+        s = s.combine_chunks()
+    trimmed_len = pc.utf8_length(pc.utf8_trim_whitespace(s))
+    raw_len = pc.utf8_length(s)
+    keep = pc.fill_null(
+        pc.and_kleene(
+            pc.is_valid(s),
+            pc.and_kleene(pc.greater(trimmed_len, 0), pc.less_equal(raw_len, SEARCH_MAX_KEY_CHARS)),
+        ),
+        False,
+    )
+    values = pc.filter(s, keep)
+    cum = pc.cumulative_sum(keep.cast(pa.int32()))
+    offsets = pa.concat_arrays([pa.array([0], type=pa.int32()), cum])
+    return pa.ListArray.from_arrays(offsets, values, type=pa.list_(pa.string()))
+
+
+def _assert_publishable_input(table: pa.Table, label: str) -> None:
+    """Fail closed if any input table passed to the search pack contains non-publishable rows."""
+    if "audience" in table.column_names and table.num_rows > 0:
+        bad = pc.or_kleene(pc.is_null(table["audience"]), pc.not_equal(table["audience"], "publishable"))
+        if pc.any(bad).as_py():
+            raise PrivacyAuditError(
+                f"search_entities builder refused {label}: contains row(s) with audience != 'publishable'"
+            )
+
+
+def _assert_valid_spine_ids(ids: pa.Array, label: str) -> None:
+    """Verify spine entity IDs are non-null, non-blank, <= 1000 chars, and unique."""
+    n = len(ids)
+    if n == 0:
+        return
+    if ids.null_count > 0:
+        raise PrivacyAuditError(f"search_entities builder refused {label}: NULL entity ID present")
+    trimmed_len = pc.utf8_length(pc.utf8_trim_whitespace(ids))
+    raw_len = pc.utf8_length(ids)
+    bad = pc.or_kleene(pc.less(trimmed_len, 1), pc.greater(raw_len, SEARCH_MAX_KEY_CHARS))
+    if pc.any(bad).as_py():
+        raise PrivacyAuditError(
+            f"search_entities builder refused {label}: blank or over-{SEARCH_MAX_KEY_CHARS}-char entity ID present"
+        )
+    if len(pc.unique(ids)) != n:
+        raise PrivacyAuditError(f"search_entities builder refused {label}: duplicate entity ID present")
+
+
+def build_search_entities_table(
+    organizations: pa.Table,
+    entity_labels: pa.Table,
+    people: pa.Table,
+) -> tuple[pa.Table, dict[str, Any]]:
+    """Build the unified, deterministically sorted `search_entities` table from publishable spine & label tables.
+
+    Enforces strict `audience == 'publishable'` privacy invariants, uses `@` encoding for
+    `entity_labels` (`entity_id@label_kind@label@COALESCE(tenure, '')`) to avoid `:` collisions
+    with `org:*` / `person:*` IDs (Wave 2C `keyEncoding='at'`), guards `1 <= len(member_key) <= 1000`,
+    and deterministically deduplicates any NULL-tenure collisions while recording exact stats.
+    """
+    _assert_publishable_input(organizations, "organizations")
+    _assert_publishable_input(entity_labels, "entity_labels")
+    _assert_publishable_input(people, "people")
+
+    # 1. organizations
+    n_orgs = organizations.num_rows
+    org_id = _as_string_col(organizations["org_id"]).combine_chunks() if n_orgs else pa.array([], type=pa.string())
+    _assert_valid_spine_ids(org_id, "organizations")
+    org_name = (
+        _as_string_col(organizations["canonical_name"]).combine_chunks()
+        if n_orgs
+        else pa.array([], type=pa.string())
+    )
+    orgs_part = pa.table(
+        {
+            "source_id": _constant_string_array("organizations", n_orgs),
+            "member_key": org_id,
+            "title": org_name,
+            "canonical_name": org_name,
+            "label": pa.nulls(n_orgs, type=pa.string()),
+            "entity_kind": _constant_singleton_list_array("organization", n_orgs),
+            "org_kind": _scalar_to_singleton_list(
+                organizations["org_kind"] if "org_kind" in organizations.column_names else None,
+                n_orgs,
+            ),
+            "state": _scalar_to_singleton_list(
+                organizations["state"] if "state" in organizations.column_names else None,
+                n_orgs,
+            ),
+            "entity_id": org_id,
+        },
+        schema=SEARCH_ENTITIES_SCHEMA,
+    )
+
+    # 2. people
+    n_people = people.num_rows
+    person_id = _as_string_col(people["person_id"]).combine_chunks() if n_people else pa.array([], type=pa.string())
+    _assert_valid_spine_ids(person_id, "people")
+    person_name = (
+        _as_string_col(people["canonical_name"]).combine_chunks()
+        if n_people
+        else pa.array([], type=pa.string())
+    )
+    people_part = pa.table(
+        {
+            "source_id": _constant_string_array("people", n_people),
+            "member_key": person_id,
+            "title": person_name,
+            "canonical_name": person_name,
+            "label": pa.nulls(n_people, type=pa.string()),
+            "entity_kind": _constant_singleton_list_array("person", n_people),
+            "org_kind": _scalar_to_singleton_list(
+                people["primary_role"] if "primary_role" in people.column_names else None,
+                n_people,
+            ),
+            "state": _empty_list_array(n_people),
+            "entity_id": person_id,
+        },
+        schema=SEARCH_ENTITIES_SCHEMA,
+    )
+
+    # 3. entity_labels (strictly publishable entity_id references, '@' encoding, <= 1000 chars, deterministic dedup)
+    pub_entities_arr = (
+        pc.unique(pa.chunked_array([org_id, person_id]))
+        if (n_orgs + n_people) > 0
+        else pa.array([], type=pa.string())
+    )
+    n_labels_in = entity_labels.num_rows
+    dropped_invalid = 0
+    dropped_overlong = 0
+    deduped_rows = 0
+
+    if n_labels_in == 0:
+        labels_part = pa.table(
+            {field.name: pa.array([], type=field.type) for field in SEARCH_ENTITIES_SCHEMA},
+            schema=SEARCH_ENTITIES_SCHEMA,
+        )
+    else:
+        raw_eid = _as_string_col(entity_labels["entity_id"]).combine_chunks()
+        if raw_eid.null_count < n_labels_in:
+            non_pub_lbl = pc.and_kleene(
+                pc.is_valid(raw_eid),
+                pc.invert(pc.is_in(raw_eid, value_set=pub_entities_arr)),
+            )
+            if pc.any(non_pub_lbl).as_py():
+                bad_ids = sorted(pc.unique(pc.filter(raw_eid, non_pub_lbl)).to_pylist())[:5]
+                raise PrivacyAuditError(
+                    f"search_entities builder refused entity_labels referencing non-publishable entity_id(s): {bad_ids}"
+                )
+
+        raw_lkind = _as_string_col(entity_labels["label_kind"]).combine_chunks()
+        raw_lbl = _as_string_col(entity_labels["label"]).combine_chunks()
+        if "tenure" in entity_labels.column_names:
+            raw_tenure = entity_labels["tenure"].combine_chunks()
+            tenure_is_null = pc.is_null(raw_tenure)
+            tenure_s = pc.fill_null(_as_string_col(raw_tenure), "")
+        else:
+            tenure_is_null = pa.repeat(pa.scalar(True, type=pa.bool_()), n_labels_in)
+            tenure_s = _constant_string_array("", n_labels_in)
+
+        eid_ok = pc.fill_null(
+            pc.and_kleene(
+                pc.is_valid(raw_eid),
+                pc.and_kleene(
+                    pc.greater(pc.utf8_length(pc.utf8_trim_whitespace(raw_eid)), 0),
+                    pc.less_equal(pc.utf8_length(raw_eid), SEARCH_MAX_KEY_CHARS),
+                ),
+            ),
+            False,
+        )
+        base_valid = pc.fill_null(
+            pc.and_kleene(eid_ok, pc.and_kleene(pc.is_valid(raw_lkind), pc.is_valid(raw_lbl))),
+            False,
+        )
+        valid_count = int(pc.sum(base_valid).as_py() or 0)
+        dropped_invalid = n_labels_in - valid_count
+
+        if valid_count == 0:
+            labels_part = pa.table(
+                {field.name: pa.array([], type=field.type) for field in SEARCH_ENTITIES_SCHEMA},
+                schema=SEARCH_ENTITIES_SCHEMA,
+            )
+        else:
+            if dropped_invalid > 0:
+                f_eid = pc.filter(raw_eid, base_valid)
+                f_lkind = pc.filter(raw_lkind, base_valid)
+                f_lbl = pc.filter(raw_lbl, base_valid)
+                f_tnull = pc.filter(tenure_is_null, base_valid)
+                f_tstr = pc.filter(tenure_s, base_valid)
+            else:
+                f_eid, f_lkind, f_lbl, f_tnull, f_tstr = raw_eid, raw_lkind, raw_lbl, tenure_is_null, tenure_s
+
+            mk = pc.binary_join_element_wise(f_eid, f_lkind, f_lbl, f_tstr, "@")
+            mk_len = pc.utf8_length(mk)
+            len_ok = pc.fill_null(
+                pc.and_kleene(pc.greater_equal(mk_len, 1), pc.less_equal(mk_len, SEARCH_MAX_KEY_CHARS)),
+                False,
+            )
+            len_ok_count = int(pc.sum(len_ok).as_py() or 0)
+            dropped_overlong = valid_count - len_ok_count
+
+            if len_ok_count == 0:
+                labels_part = pa.table(
+                    {field.name: pa.array([], type=field.type) for field in SEARCH_ENTITIES_SCHEMA},
+                    schema=SEARCH_ENTITIES_SCHEMA,
+                )
+            else:
+                work = pa.table(
+                    {
+                        "member_key": mk,
+                        "entity_id": f_eid,
+                        "label_kind": f_lkind,
+                        "label": f_lbl,
+                        "tenure_is_null": f_tnull,
+                        "tenure_s": f_tstr,
+                    }
+                )
+                if dropped_overlong > 0:
+                    work = work.filter(len_ok)
+
+                # Deterministic sort before deduplicating so non-null tenure precedes NULL tenure
+                # on any NULL-tenure collision and output order is byte-for-byte reproducible.
+                if work.num_rows > 1:
+                    work = work.sort_by(
+                        [
+                            ("member_key", "ascending", "at_end"),
+                            ("entity_id", "ascending", "at_end"),
+                            ("label_kind", "ascending", "at_end"),
+                            ("label", "ascending", "at_end"),
+                            ("tenure_is_null", "ascending", "at_end"),
+                            ("tenure_s", "ascending", "at_end"),
+                        ]
+                    )
+                    mk_sorted = work["member_key"].combine_chunks()
+                    is_new = pc.not_equal(mk_sorted.slice(1), mk_sorted.slice(0, work.num_rows - 1))
+                    keep_first = pa.concat_arrays([pa.array([True], type=pa.bool_()), is_new])
+                    kept_count = int(pc.sum(keep_first).as_py() or 0)
+                    deduped_rows = work.num_rows - kept_count
+                    if deduped_rows > 0:
+                        work = work.filter(keep_first)
+
+                n_lab = work.num_rows
+                w_mk = work["member_key"].combine_chunks()
+                w_eid = work["entity_id"].combine_chunks()
+                w_lkind = work["label_kind"].combine_chunks()
+                w_lbl = work["label"].combine_chunks()
+                labels_part = pa.table(
+                    {
+                        "source_id": _constant_string_array("entity_labels", n_lab),
+                        "member_key": w_mk,
+                        "title": w_lbl,
+                        "canonical_name": w_lbl,
+                        "label": w_lbl,
+                        "entity_kind": _constant_singleton_list_array("label", n_lab),
+                        "org_kind": _scalar_to_singleton_list(w_lkind, n_lab),
+                        "state": _empty_list_array(n_lab),
+                        "entity_id": w_eid,
+                    },
+                    schema=SEARCH_ENTITIES_SCHEMA,
+                )
+
+    unified = pa.concat_tables([orgs_part, labels_part, people_part])
+    if unified.num_rows > 1:
+        unified = unified.sort_by([(col, "ascending", "at_end") for col in SEARCH_ENTITIES_SORT_KEYS])
+
+    # Final fail-closed assertions: unique (source_id, member_key), valid lengths, bounded text.
+    if unified.num_rows > 0:
+        sid_col = unified["source_id"].combine_chunks()
+        mk_col = unified["member_key"].combine_chunks()
+        if sid_col.null_count > 0 or mk_col.null_count > 0:
+            raise PrivacyAuditError("search_entities produced NULL source_id or member_key")
+        mk_lens = pc.utf8_length(mk_col)
+        if pc.any(pc.or_kleene(pc.less(mk_lens, 1), pc.greater(mk_lens, SEARCH_MAX_KEY_CHARS))).as_py():
+            raise PrivacyAuditError(
+                f"search_entities produced member_key outside 1..{SEARCH_MAX_KEY_CHARS} characters"
+            )
+        if unified.num_rows > 1:
+            same_sid = pc.equal(sid_col.slice(1), sid_col.slice(0, unified.num_rows - 1))
+            same_mk = pc.equal(mk_col.slice(1), mk_col.slice(0, unified.num_rows - 1))
+            if pc.any(pc.and_(same_sid, same_mk)).as_py():
+                raise PrivacyAuditError("search_entities contains duplicate (source_id, member_key) identity")
+
+    stats = {
+        "rowsTotal": unified.num_rows,
+        "rowsBySource": {
+            "entity_labels": labels_part.num_rows,
+            "organizations": orgs_part.num_rows,
+            "people": people_part.num_rows,
+        },
+        "droppedOverlongKeys": dropped_overlong,
+        "droppedInvalidRows": dropped_invalid,
+        "dedupedRows": deduped_rows,
+    }
+    return unified, stats
+
+
+def _write_search_entities_parquet(
+    table: pa.Table,
+    search_dir: Path,
+    *,
+    max_row_group_rows: int = SEARCH_PARQUET_ROW_GROUP_SIZE,
+    max_row_group_bytes: int = SEARCH_PARQUET_ROW_GROUP_MAX_BYTES,
+) -> dict[str, Any]:
+    """Write content-addressed `part-<sha12>.parquet` via PyArrow (ZSTD-3, page index, bounded row groups)."""
+    if max_row_group_rows < 1:
+        raise ValueError("max_row_group_rows must be >= 1")
+    if max_row_group_bytes < 1:
+        raise ValueError("max_row_group_bytes must be >= 1")
+    if table.num_rows > 1:
+        table = table.sort_by([(col, "ascending", "at_end") for col in SEARCH_ENTITIES_SORT_KEYS])
+
+    search_dir.mkdir(parents=True, exist_ok=True)
+    staged = search_dir / ".part.parquet.tmp"
+    # Use a 5% headroom margin on Arrow buffer nbytes so Parquet uncompressed row-group size stays <= ceiling.
+    target_arrow_bytes = max(1, int(max_row_group_bytes * 0.95)) if max_row_group_bytes >= 1024 else max_row_group_bytes
+
+    with pq.ParquetWriter(
+        staged,
+        table.schema,
+        compression=SEARCH_PARQUET_COMPRESSION,
+        compression_level=SEARCH_PARQUET_COMPRESSION_LEVEL,
+        use_dictionary=PARQUET_USE_DICTIONARY,
+        write_statistics=PARQUET_WRITE_STATISTICS,
+        write_page_index=SEARCH_PARQUET_WRITE_PAGE_INDEX,
+    ) as writer:
+        n = table.num_rows
+        if n == 0:
+            writer.write_table(table)
+        else:
+            offset = 0
+            while offset < n:
+                take = min(max_row_group_rows, n - offset)
+                chunk = table.slice(offset, take)
+                while take > 1 and chunk.nbytes > target_arrow_bytes:
+                    est = max(1, int(take * (target_arrow_bytes / chunk.nbytes) * 0.9))
+                    take = min(take // 2, est) if est >= take else est
+                    chunk = table.slice(offset, take)
+                writer.write_table(chunk, row_group_size=take)
+                offset += take
+
+    digest = _sha256_file(staged)
+    filename = f"part-{digest[:12]}.parquet"
+    dest = search_dir / filename
+    for stale in search_dir.glob("part-*.parquet"):
+        if stale.name != filename:
+            stale.unlink()
+    os.replace(staged, dest)
+
+    pf = pq.ParquetFile(dest)
+    meta = pf.metadata
+    num_rgs = meta.num_row_groups
+    max_rg_rows = max((meta.row_group(i).num_rows for i in range(num_rgs)), default=0)
+    max_rg_uncompressed = max((meta.row_group(i).total_byte_size for i in range(num_rgs)), default=0)
+    return {
+        "path": dest,
+        "filename": filename,
+        "sha256": digest,
+        "bytes": dest.stat().st_size,
+        "rows": meta.num_rows,
+        "rowGroups": num_rgs,
+        "maxRowGroupRows": max_rg_rows,
+        "maxRowGroupUncompressedBytes": max_rg_uncompressed,
+        "sortKey": list(SEARCH_ENTITIES_SORT_KEYS),
+    }
+
+
+def _validate_spicyengine_input_location(location: str) -> str:
+    """Validate `input.parquet` against `spicyengine.indexing.dataset.manifest()` rules."""
+    if not isinstance(location, str) or not location or len(location) > 4096:
+        raise ValueError("search_entities dataset.json input.parquet must be a non-empty path or URL (<= 4096 chars)")
+    parsed = urllib.parse.urlsplit(location)
+    if parsed.scheme:
+        if parsed.scheme not in {"https", "s3", "r2"}:
+            raise ValueError(
+                f"search_entities dataset.json input.parquet scheme {parsed.scheme!r} must be https, s3, or r2"
+            )
+        if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+            raise ValueError("search_entities dataset.json input.parquet must not contain credentials, query, or fragment")
+        if not parsed.hostname:
+            raise ValueError("search_entities dataset.json input.parquet remote URL requires a host or bucket")
+    elif not Path(location).is_absolute():
+        raise ValueError("search_entities dataset.json input.parquet must be an absolute path or https/s3/r2 URL")
+    return location
+
+
+def build_search_entities_dataset_manifest(
+    parquet_location: str,
+    *,
+    release_id: str,
+    release_slug: str,
+) -> dict[str, Any]:
+    """Build a `spicyengine`-compatible `search_entities/dataset.json` manifest (`text_storage: 'auto'`)."""
+    clean_loc = _validate_spicyengine_input_location(parquet_location)
+    if (
+        not isinstance(release_id, str)
+        or not 0 < len(release_id) <= 200
+        or not release_id.strip()
+        or not release_id.isprintable()
+    ):
+        raise ValueError("search_entities dataset.json release_id must be a printable 1..200 character string")
+    label = f"SpicyEntities ({release_slug})"[:200]
+    return {
+        "input": {"parquet": clean_loc},
+        "label": label,
+        "release_id": release_id,
+        "text_storage": "auto",
+        "fields": {
+            "title": "title",
+            "text": ["canonical_name", "label"],
+            "identifiers": "entity_id",
+            "labels": {
+                "entity_kind": "Entity kind",
+                "org_kind": "Organization / role kind",
+                "state": "State",
+            },
+        },
+    }
+
+
+def _validate_search_dataset_manifest_doc(doc: Any) -> None:
+    """Validate a parsed `search_entities/dataset.json` document against the SpicyEngine contract."""
+    if not isinstance(doc, Mapping):
+        raise ValueError("search_entities/dataset.json must be a JSON object")
+    inp = doc.get("input")
+    if not isinstance(inp, Mapping) or set(inp) != {"parquet"}:
+        raise ValueError("search_entities/dataset.json input must specify only 'parquet'")
+    _validate_spicyengine_input_location(str(inp["parquet"]))
+    if doc.get("text_storage") != "auto":
+        raise ValueError(f"search_entities/dataset.json text_storage must be 'auto', got {doc.get('text_storage')!r}")
+    fields = doc.get("fields")
+    if not isinstance(fields, Mapping):
+        raise ValueError("search_entities/dataset.json fields must be an object")
+    if fields.get("title") != "title":
+        raise ValueError(f"search_entities/dataset.json fields.title must be 'title', got {fields.get('title')!r}")
+    text_cols = fields.get("text")
+    if not isinstance(text_cols, list) or "canonical_name" not in text_cols:
+        raise ValueError("search_entities/dataset.json fields.text must include 'canonical_name'")
+    if fields.get("identifiers") != "entity_id":
+        raise ValueError(
+            f"search_entities/dataset.json fields.identifiers must be 'entity_id', got {fields.get('identifiers')!r}"
+        )
+
+
 def _filter_publishable_audience(table: pa.Table) -> pa.Table:
     if "audience" not in table.column_names:
         return table
@@ -534,9 +1039,14 @@ def _relationship_statutory_violations(table: pa.Table, label: str) -> list[str]
     return violations
 
 
-def _build_duckdb_examples(base_url: str, prefix: str) -> list[dict[str, str]]:
+def _build_duckdb_examples(
+    base_url: str,
+    prefix: str,
+    *,
+    search_entities_filename: str | None = None,
+) -> list[dict[str, str]]:
     root_url = f"{base_url.rstrip('/')}/{prefix.strip('/')}"
-    return [
+    examples = [
         {
             "title": "Point lookup of one person by canonical ID (uses Parquet row-group pruning over HTTPS)",
             "sql": (
@@ -563,6 +1073,18 @@ def _build_duckdb_examples(base_url: str, prefix: str) -> list[dict[str, str]]:
             ),
         },
     ]
+    if search_entities_filename:
+        examples.append(
+            {
+                "title": "Count unified publishable search_entities rows by source_id",
+                "sql": (
+                    f"SELECT source_id, count(*) AS rows "
+                    f"FROM read_parquet('{root_url}/{SEARCH_ENTITIES_DIR}/{search_entities_filename}') "
+                    "GROUP BY source_id ORDER BY source_id;"
+                ),
+            }
+        )
+    return examples
 
 
 def _as_string_col(col: pa.ChunkedArray | pa.Array) -> pa.ChunkedArray | pa.Array:
@@ -689,10 +1211,243 @@ def _check_sorted_and_stats(path: Path, table: pa.Table, sort_keys: Sequence[str
     return violations
 
 
+def _audit_search_entities_parquet(
+    path: Path,
+    *,
+    pub_orgs_arr: pa.Array,
+    pub_people_arr: pa.Array,
+    pub_entities_arr: pa.Array,
+    orgs_rows: int,
+    people_rows: int,
+    labels_rows: int | None,
+    require_zstd_and_sort: bool,
+) -> tuple[int, list[str]]:
+    """Fail-closed privacy, schema, key-uniqueness, and Parquet optimization audit for `search_entities/part-*.parquet`."""
+    violations: list[str] = []
+    label = f"{SEARCH_ENTITIES_DIR}/{path.name}"
+
+    m = _SEARCH_PART_FILENAME_RE.fullmatch(path.name)
+    if m is None:
+        violations.append(
+            f"{label}: filename must match 'part-<sha12>.parquet' content-addressed naming"
+        )
+    else:
+        actual_sha12 = _sha256_file(path)[:12]
+        if m.group(1) != actual_sha12:
+            violations.append(
+                f"{label}: content-addressed hash prefix {m.group(1)!r} != actual SHA-256 prefix {actual_sha12!r}"
+            )
+
+    tbl = pq.read_table(path)
+    expected_cols = [f.name for f in SEARCH_ENTITIES_SCHEMA]
+    if tbl.column_names != expected_cols:
+        violations.append(
+            f"{label}: columns {tbl.column_names} != expected {expected_cols}"
+        )
+        return tbl.num_rows, violations
+
+    for field in SEARCH_ENTITIES_SCHEMA:
+        actual_type = tbl.schema.field(field.name).type
+        if pa.types.is_list(field.type):
+            if not (pa.types.is_list(actual_type) and pa.types.is_string(actual_type.value_type)):
+                violations.append(f"{label}: column {field.name!r} has type {actual_type}, expected list<string>")
+        elif not pa.types.is_string(actual_type):
+            violations.append(f"{label}: column {field.name!r} has type {actual_type}, expected string")
+    if violations:
+        return tbl.num_rows, violations
+
+    n = tbl.num_rows
+    if n > 0:
+        sid = _as_string_col(tbl["source_id"]).combine_chunks()
+        mk = _as_string_col(tbl["member_key"]).combine_chunks()
+        eid = _as_string_col(tbl["entity_id"]).combine_chunks()
+
+        if sid.null_count > 0:
+            violations.append(f"{label}: contains NULL source_id values")
+        else:
+            distinct_sids = set(pc.unique(sid).to_pylist())
+            bad_sids = sorted(distinct_sids - SEARCH_ENTITIES_SOURCES)
+            if bad_sids:
+                violations.append(f"{label}: unexpected source_id value(s): {bad_sids}")
+
+        if mk.null_count > 0:
+            violations.append(f"{label}: contains NULL member_key values")
+        else:
+            mk_lens = pc.utf8_length(mk)
+            mk_trim_lens = pc.utf8_length(pc.utf8_trim_whitespace(mk))
+            if pc.any(pc.or_kleene(pc.less(mk_trim_lens, 1), pc.greater(mk_lens, SEARCH_MAX_KEY_CHARS))).as_py():
+                violations.append(
+                    f"{label}: contains blank or over-{SEARCH_MAX_KEY_CHARS}-character member_key"
+                )
+
+        if eid.null_count > 0:
+            violations.append(f"{label}: contains NULL entity_id values")
+        else:
+            eid_lens = pc.utf8_length(eid)
+            if pc.any(pc.or_kleene(pc.less(eid_lens, 1), pc.greater(eid_lens, SEARCH_MAX_KEY_CHARS))).as_py():
+                violations.append(
+                    f"{label}: contains blank or over-{SEARCH_MAX_KEY_CHARS}-character entity_id"
+                )
+
+        if sid.null_count == 0 and mk.null_count == 0:
+            composite = _composite_keys(tbl, ("source_id", "member_key"))
+            if len(pc.unique(composite)) != n:
+                violations.append(f"{label}: duplicate (source_id, member_key) identity present")
+
+        # Per-source privacy & encoding invariants
+        if sid.null_count == 0 and eid.null_count == 0 and mk.null_count == 0:
+            lbl_col = _as_string_col(tbl["label"]).combine_chunks()
+            ek_col = tbl["entity_kind"].combine_chunks()
+
+            org_mask = pc.equal(sid, "organizations")
+            org_count = int(pc.sum(org_mask).as_py() or 0)
+            if org_count != orgs_rows:
+                violations.append(
+                    f"{label}: organizations row count {org_count} != publishable organizations.parquet {orgs_rows}"
+                )
+            if org_count > 0:
+                org_eids = pc.filter(eid, org_mask)
+                org_mks = pc.filter(mk, org_mask)
+                org_lbls = pc.filter(lbl_col, org_mask)
+                org_eks = pc.filter(ek_col, org_mask)
+                bad_org = pc.invert(pc.is_in(org_eids, value_set=pub_orgs_arr))
+                if pc.any(bad_org).as_py():
+                    bad = sorted(pc.unique(pc.filter(org_eids, bad_org)).to_pylist())[:5]
+                    violations.append(f"{label}: organizations rows reference non-publishable org_id(s): {bad}")
+                if pc.any(pc.not_equal(org_mks, org_eids)).as_py():
+                    violations.append(f"{label}: organizations member_key must equal entity_id (org_id)")
+                if org_lbls.null_count != org_count:
+                    violations.append(f"{label}: organizations rows must have NULL label")
+                if pc.any(pc.not_equal(pc.list_value_length(org_eks), 1)).as_py() or pc.any(
+                    pc.not_equal(pc.list_element(org_eks, 0), "organization")
+                ).as_py():
+                    violations.append(f"{label}: organizations rows must have entity_kind=['organization']")
+
+            ppl_mask = pc.equal(sid, "people")
+            ppl_count = int(pc.sum(ppl_mask).as_py() or 0)
+            if ppl_count != people_rows:
+                violations.append(
+                    f"{label}: people row count {ppl_count} != publishable people.parquet {people_rows}"
+                )
+            if ppl_count > 0:
+                ppl_eids = pc.filter(eid, ppl_mask)
+                ppl_mks = pc.filter(mk, ppl_mask)
+                ppl_lbls = pc.filter(lbl_col, ppl_mask)
+                ppl_eks = pc.filter(ek_col, ppl_mask)
+                bad_ppl = pc.invert(pc.is_in(ppl_eids, value_set=pub_people_arr))
+                if pc.any(bad_ppl).as_py():
+                    bad = sorted(pc.unique(pc.filter(ppl_eids, bad_ppl)).to_pylist())[:5]
+                    violations.append(f"{label}: people rows reference non-publishable person_id(s): {bad}")
+                if pc.any(pc.not_equal(ppl_mks, ppl_eids)).as_py():
+                    violations.append(f"{label}: people member_key must equal entity_id (person_id)")
+                if ppl_lbls.null_count != ppl_count:
+                    violations.append(f"{label}: people rows must have NULL label")
+                if pc.any(pc.not_equal(pc.list_value_length(ppl_eks), 1)).as_py() or pc.any(
+                    pc.not_equal(pc.list_element(ppl_eks, 0), "person")
+                ).as_py():
+                    violations.append(f"{label}: people rows must have entity_kind=['person']")
+
+            lbl_mask = pc.equal(sid, "entity_labels")
+            lbl_count = int(pc.sum(lbl_mask).as_py() or 0)
+            if labels_rows is not None and lbl_count > labels_rows:
+                violations.append(
+                    f"{label}: entity_labels row count {lbl_count} exceeds publishable entity_labels.parquet {labels_rows}"
+                )
+            if lbl_count > 0:
+                lbl_eids = pc.filter(eid, lbl_mask)
+                lbl_mks = pc.filter(mk, lbl_mask)
+                lbl_eks = pc.filter(ek_col, lbl_mask)
+                bad_lbl = pc.invert(pc.is_in(lbl_eids, value_set=pub_entities_arr))
+                if pc.any(bad_lbl).as_py():
+                    bad = sorted(pc.unique(pc.filter(lbl_eids, bad_lbl)).to_pylist())[:5]
+                    violations.append(f"{label}: entity_labels rows reference non-publishable entity_id(s): {bad}")
+                sp1 = pc.split_pattern(lbl_mks, "@", max_splits=1)
+                sp3 = pc.split_pattern(lbl_mks, "@", max_splits=3)
+                prefix_ok = pc.and_kleene(
+                    pc.equal(pc.list_value_length(sp1), 2),
+                    pc.and_kleene(
+                        pc.equal(pc.list_element(sp1, 0), lbl_eids),
+                        pc.equal(pc.list_value_length(sp3), 4),
+                    ),
+                )
+                if pc.any(pc.invert(pc.fill_null(prefix_ok, False))).as_py():
+                    violations.append(
+                        f"{label}: entity_labels member_key must use '@' delimiter starting with '<entity_id>@' (keyEncoding='at')"
+                    )
+                if pc.any(pc.not_equal(pc.list_value_length(lbl_eks), 1)).as_py() or pc.any(
+                    pc.not_equal(pc.list_element(lbl_eks, 0), "label")
+                ).as_py():
+                    violations.append(f"{label}: entity_labels rows must have entity_kind=['label']")
+
+        # Bounded VARCHAR[] filter array validation (matches spicyengine.indexing.dataset.validate_rows)
+        for list_col in ("entity_kind", "org_kind", "state"):
+            arr = tbl[list_col].combine_chunks()
+            if arr.null_count > 0:
+                violations.append(f"{label}: list column {list_col!r} contains NULL list(s)")
+                continue
+            lens = pc.list_value_length(arr)
+            if pc.any(pc.greater(lens, SEARCH_MAX_LIST_ELEMENTS)).as_py():
+                violations.append(f"{label}: list column {list_col!r} exceeds {SEARCH_MAX_LIST_ELEMENTS} elements")
+            flat = pc.list_flatten(arr)
+            if len(flat) > 0:
+                if flat.null_count > 0:
+                    violations.append(f"{label}: list column {list_col!r} contains NULL element(s)")
+                else:
+                    elens = pc.utf8_length(flat)
+                    if pc.any(pc.or_kleene(pc.less(elens, 1), pc.greater(elens, SEARCH_MAX_KEY_CHARS))).as_py():
+                        violations.append(
+                            f"{label}: list column {list_col!r} contains element outside 1..{SEARCH_MAX_KEY_CHARS} chars"
+                        )
+
+        # Bounded row text bytes (matches spicyengine.indexing.dataset.MAX_ROW_BYTES)
+        row_bytes: pa.Array | None = None
+        for tcol in ("title", "canonical_name", "label"):
+            b = pc.fill_null(pc.binary_length(_as_string_col(tbl[tcol]).combine_chunks()), 0).cast(pa.int64())
+            row_bytes = b if row_bytes is None else pc.add(row_bytes, b)
+        if row_bytes is not None and pc.any(pc.greater(row_bytes, SEARCH_MAX_ROW_TEXT_BYTES)).as_py():
+            violations.append(f"{label}: row text size exceeds {SEARCH_MAX_ROW_TEXT_BYTES} bytes")
+    else:
+        if orgs_rows > 0:
+            violations.append(
+                f"{label}: empty search_entities pack missing {orgs_rows} publishable organization row(s)"
+            )
+        if people_rows > 0:
+            violations.append(
+                f"{label}: empty search_entities pack missing {people_rows} publishable people row(s)"
+            )
+
+    if require_zstd_and_sort:
+        violations.extend(_check_sorted_and_stats(path, tbl, SEARCH_ENTITIES_SORT_KEYS, label))
+        pf = pq.ParquetFile(path)
+        meta = pf.metadata
+        for rg_idx in range(meta.num_row_groups):
+            rg = meta.row_group(rg_idx)
+            if rg.num_rows > SEARCH_PARQUET_ROW_GROUP_SIZE:
+                violations.append(
+                    f"{label}: row group {rg_idx} has {rg.num_rows} rows, exceeding ceiling {SEARCH_PARQUET_ROW_GROUP_SIZE}"
+                )
+            if rg.num_rows > 1 and rg.total_byte_size > SEARCH_PARQUET_ROW_GROUP_MAX_BYTES:
+                violations.append(
+                    f"{label}: row group {rg_idx} uncompressed size {rg.total_byte_size} bytes exceeds "
+                    f"{SEARCH_PARQUET_ROW_GROUP_MAX_BYTES} bytes"
+                )
+            for col_idx in range(rg.num_columns):
+                c_meta = rg.column(col_idx)
+                if not (c_meta.has_column_index and c_meta.has_offset_index):
+                    violations.append(
+                        f"{label}: row group {rg_idx} column {c_meta.path_in_schema} missing Parquet page index "
+                        "(must be written via PyArrow write_page_index=True)"
+                    )
+                    break
+
+    return n, violations
+
+
 def audit_export_dir(
     export_dir: Path,
     *,
     require_zstd_and_sort: bool = True,
+    require_search_entities: bool = False,
 ) -> dict[str, Any]:
     """Fail-closed privacy, referential-integrity, statutory-wall, and Parquet audit of an export dir.
 
@@ -706,16 +1461,34 @@ def audit_export_dir(
 
     violations: list[str] = []
     by_name: dict[str, Path] = {}
+    search_parquet_files: list[Path] = []
     for path in parquet_files:
+        rel = path.relative_to(root)
+        rel_posix = rel.as_posix()
         stem = path.stem
         low_stem = stem.lower()
         if low_stem in FORBIDDEN_INTERNAL_TABLES or any(low_stem.startswith(pref) for pref in FORBIDDEN_TABLE_PREFIXES):
-            violations.append(f"Forbidden internal/quarantine table present in export: {path.relative_to(root).as_posix()}")
+            violations.append(f"Forbidden internal/quarantine table present in export: {rel_posix}")
+            continue
+        if len(rel.parts) == 2 and rel.parts[0] == SEARCH_ENTITIES_DIR:
+            search_parquet_files.append(path)
+            continue
+        if len(rel.parts) != 1:
+            violations.append(f"Unexpected nested Parquet file in export: {rel_posix}")
             continue
         if stem in by_name:
-            violations.append(f"Duplicate Parquet table {stem!r} found at {path.relative_to(root).as_posix()}")
+            violations.append(f"Duplicate Parquet table {stem!r} found at {rel_posix}")
             continue
         by_name[stem] = path
+
+    if len(search_parquet_files) > 1:
+        violations.append(
+            f"Multiple Parquet shards found under {SEARCH_ENTITIES_DIR}/: "
+            + ", ".join(p.name for p in search_parquet_files)
+        )
+    search_parquet_path: Path | None = search_parquet_files[0] if len(search_parquet_files) == 1 else None
+    if search_parquet_path is None and (require_search_entities or (root / SEARCH_ENTITIES_DIR).exists()):
+        violations.append(f"Missing required unified search pack under {SEARCH_ENTITIES_DIR}/part-<sha12>.parquet")
 
     if "people" not in by_name:
         violations.append("Missing required publishable spine table: people.parquet")
@@ -1043,6 +1816,21 @@ def audit_export_dir(
             if spec is not None:
                 violations.extend(_check_sorted_and_stats(path, tables[name], spec.sort_keys, f"{name}.parquet"))
 
+    # 7. Unified search_entities pack audit (strict publishable privacy + key encoding + page index)
+    search_entities_rows = 0
+    if search_parquet_path is not None:
+        search_entities_rows, se_violations = _audit_search_entities_parquet(
+            search_parquet_path,
+            pub_orgs_arr=pub_orgs_arr,
+            pub_people_arr=pub_people_arr,
+            pub_entities_arr=pub_entities_arr,
+            orgs_rows=orgs_tbl.num_rows,
+            people_rows=people_tbl.num_rows,
+            labels_rows=tables["entity_labels"].num_rows if "entity_labels" in tables else None,
+            require_zstd_and_sort=require_zstd_and_sort,
+        )
+        violations.extend(se_violations)
+
     if violations:
         raise PrivacyAuditError("Privacy audit failed:\n- " + "\n- ".join(violations))
 
@@ -1051,6 +1839,8 @@ def audit_export_dir(
         "publishablePeople": len(pub_people_arr),
         "publishableOrganizations": len(pub_orgs_arr),
         "publishableRelationships": rel_count,
+        "publishableSearchEntities": search_entities_rows,
+        "searchEntitiesAudited": search_parquet_path is not None,
         "tablesAudited": sorted(by_name),
         "verifiedAt": _utc_now_iso(),
     }
@@ -1064,6 +1854,7 @@ def export_public_release(
     base_url: str = DEFAULT_BASE_URL,
     expected_lock_sha256: str | None = None,
     published_at: str | None = None,
+    search_input_uri: str | None = None,
 ) -> dict[str, Any]:
     """Export a compiled catalog's `publishable`-only tables, run fail-closed audit, and write `publication.v1.json`."""
     verified = verify_compiled_catalog(
@@ -1250,8 +2041,79 @@ def export_public_release(
             "audience": "publishable",
         }
 
+    # 4b. Emit unified content-addressed search_entities/part-<sha12>.parquet + dataset.json
+    # strictly from the already privacy-filtered publishable organizations, entity_labels, and people.
+    search_tbl, search_stats = build_search_entities_table(orgs_pub, lab_pub, people_pub)
+    search_dir = release_dir / SEARCH_ENTITIES_DIR
+    search_written = _write_search_entities_parquet(search_tbl, search_dir)
+    search_rel_path = f"{rel_prefix}/{SEARCH_ENTITIES_DIR}/{search_written['filename']}"
+    search_url = f"{clean_base}/{search_rel_path}"
+
+    if search_input_uri is not None:
+        dataset_input_location = _validate_spicyengine_input_location(search_input_uri)
+    else:
+        parsed_search_url = urllib.parse.urlsplit(search_url)
+        if (
+            parsed_search_url.scheme in {"https", "s3", "r2"}
+            and parsed_search_url.hostname
+            and parsed_search_url.username is None
+            and parsed_search_url.password is None
+            and not parsed_search_url.query
+            and not parsed_search_url.fragment
+        ):
+            dataset_input_location = search_url
+        else:
+            dataset_input_location = str(search_written["path"].resolve())
+
+    dataset_manifest_doc = build_search_entities_dataset_manifest(
+        dataset_input_location,
+        release_id=verified.release_id,
+        release_slug=release_slug,
+    )
+    dataset_manifest_path = search_dir / SEARCH_ENTITIES_DATASET_FILENAME
+    staged_dataset_manifest = dataset_manifest_path.with_name(f".{SEARCH_ENTITIES_DATASET_FILENAME}.tmp")
+    dataset_manifest_bytes = (json.dumps(dataset_manifest_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    staged_dataset_manifest.write_bytes(dataset_manifest_bytes)
+    os.replace(staged_dataset_manifest, dataset_manifest_path)
+    dataset_manifest_rel_path = f"{rel_prefix}/{SEARCH_ENTITIES_DIR}/{SEARCH_ENTITIES_DATASET_FILENAME}"
+
+    search_entities_manifest: dict[str, Any] = {
+        "collection": SEARCH_ENTITIES_COLLECTION,
+        "audience": "publishable",
+        "path": search_rel_path,
+        "url": search_url,
+        "sha256": search_written["sha256"],
+        "bytes": search_written["bytes"],
+        "rows": search_written["rows"],
+        "rowGroups": search_written["rowGroups"],
+        "maxRowGroupRows": search_written["maxRowGroupRows"],
+        "maxRowGroupUncompressedBytes": search_written["maxRowGroupUncompressedBytes"],
+        "compression": SEARCH_PARQUET_COMPRESSION,
+        "compressionLevel": SEARCH_PARQUET_COMPRESSION_LEVEL,
+        "writePageIndex": SEARCH_PARQUET_WRITE_PAGE_INDEX,
+        "sortKey": search_written["sortKey"],
+        "keyEncoding": dict(SEARCH_ENTITIES_KEY_ENCODING),
+        "sources": sorted(SEARCH_ENTITIES_SOURCES),
+        "rowsBySource": dict(search_stats["rowsBySource"]),
+        "buildStats": {
+            "droppedOverlongKeys": search_stats["droppedOverlongKeys"],
+            "droppedInvalidRows": search_stats["droppedInvalidRows"],
+            "dedupedRows": search_stats["dedupedRows"],
+        },
+        "datasetManifest": {
+            "path": dataset_manifest_rel_path,
+            "url": f"{clean_base}/{dataset_manifest_rel_path}",
+            "sha256": sha256(dataset_manifest_bytes).hexdigest(),
+            "bytes": len(dataset_manifest_bytes),
+        },
+    }
+
     # 5. FAIL-CLOSED PRIVACY AUDIT before writing publication.v1.json!
-    audit_report = audit_export_dir(release_dir, require_zstd_and_sort=True)
+    audit_report = audit_export_dir(
+        release_dir,
+        require_zstd_and_sort=True,
+        require_search_entities=True,
+    )
 
     manifest = {
         "schemaVersion": SCHEMA_VERSION,
@@ -1261,16 +2123,23 @@ def export_public_release(
         "baseUrl": clean_base,
         "prefix": rel_prefix,
         "tables": tables_manifest,
+        "searchEntities": search_entities_manifest,
         "privacyAudit": {
             "passed": True,
             "publishablePeople": audit_report["publishablePeople"],
             "publishableOrganizations": audit_report["publishableOrganizations"],
             "publishableRelationships": audit_report["publishableRelationships"],
+            "publishableSearchEntities": audit_report["publishableSearchEntities"],
+            "searchEntitiesAudited": audit_report["searchEntitiesAudited"],
             "internalRowsDropped": internal_rows_dropped,
             "verifiedAt": audit_report["verifiedAt"],
         },
         "statutoryNotice": STATUTORY_NOTICE,
-        "duckdbExamples": _build_duckdb_examples(clean_base, rel_prefix),
+        "duckdbExamples": _build_duckdb_examples(
+            clean_base,
+            rel_prefix,
+            search_entities_filename=search_written["filename"],
+        ),
     }
 
     manifest_path = out_root / "publication.v1.json"
@@ -1348,6 +2217,69 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
         if pf.metadata.num_rows != entry["rows"]:
             raise ValueError(f"Table {name!r} row count {pf.metadata.num_rows} != manifest {entry['rows']}")
 
+    search_entry = manifest.get("searchEntities")
+    if search_entry is not None:
+        if not isinstance(search_entry, Mapping):
+            raise ValueError("publication.v1.json searchEntities entry must be a JSON object")
+        if search_entry.get("audience") != "publishable":
+            raise PrivacyAuditError(
+                f"searchEntities has audience={search_entry.get('audience')!r}, expected 'publishable'"
+            )
+        se_rel_path = _validate_manifest_rel_path("searchEntities", search_entry.get("path"))
+        se_path = (root / se_rel_path).resolve()
+        try:
+            se_path.relative_to(release_dir)
+        except ValueError as exc:
+            raise ValueError(f"Manifest searchEntities path {search_entry['path']!r} escapes release dir") from exc
+        if not se_path.is_file():
+            raise FileNotFoundError(f"Manifest searchEntities Parquet missing on disk: {search_entry['path']}")
+        se_match = _SEARCH_PART_FILENAME_RE.fullmatch(se_path.name)
+        if se_match is None or se_path.parent != (release_dir / SEARCH_ENTITIES_DIR):
+            raise ValueError(
+                f"Manifest searchEntities path {se_rel_path!r} must point to {SEARCH_ENTITIES_DIR}/part-<sha12>.parquet"
+            )
+        manifest_paths.add(se_path)
+        se_size = se_path.stat().st_size
+        if se_size != search_entry["bytes"]:
+            raise ValueError(f"searchEntities byte size {se_size} != manifest {search_entry['bytes']}")
+        se_digest = _sha256_file(se_path)
+        if se_digest != search_entry["sha256"]:
+            raise ValueError(f"searchEntities SHA-256 {se_digest} != manifest {search_entry['sha256']}")
+        if se_match.group(1) != se_digest[:12]:
+            raise ValueError(
+                f"searchEntities filename hash {se_match.group(1)!r} != SHA-256 prefix {se_digest[:12]!r}"
+            )
+        se_pf = pq.ParquetFile(se_path)
+        if se_pf.metadata.num_rows != search_entry["rows"]:
+            raise ValueError(f"searchEntities row count {se_pf.metadata.num_rows} != manifest {search_entry['rows']}")
+
+        dm_entry = search_entry.get("datasetManifest")
+        if not isinstance(dm_entry, Mapping):
+            raise ValueError("publication.v1.json searchEntities is missing datasetManifest object")
+        dm_rel_path = _validate_manifest_rel_path("searchEntities.datasetManifest", dm_entry.get("path"))
+        dm_path = (root / dm_rel_path).resolve()
+        try:
+            dm_path.relative_to(release_dir)
+        except ValueError as exc:
+            raise ValueError(
+                f"Manifest searchEntities.datasetManifest path {dm_entry['path']!r} escapes release dir"
+            ) from exc
+        if not dm_path.is_file():
+            raise FileNotFoundError(
+                f"Manifest searchEntities dataset.json missing on disk: {dm_entry['path']}"
+            )
+        dm_bytes = dm_path.read_bytes()
+        if len(dm_bytes) != dm_entry["bytes"]:
+            raise ValueError(
+                f"searchEntities dataset.json byte size {len(dm_bytes)} != manifest {dm_entry['bytes']}"
+            )
+        dm_digest = sha256(dm_bytes).hexdigest()
+        if dm_digest != dm_entry["sha256"]:
+            raise ValueError(
+                f"searchEntities dataset.json SHA-256 {dm_digest} != manifest {dm_entry['sha256']}"
+            )
+        _validate_search_dataset_manifest_doc(json.loads(dm_bytes.decode("utf-8")))
+
     extra_files = sorted(p.resolve() for p in release_dir.rglob("*.parquet") if p.resolve() not in manifest_paths)
     if extra_files:
         raise PrivacyAuditError(
@@ -1355,7 +2287,11 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
             + ", ".join(p.relative_to(root).as_posix() for p in extra_files)
         )
 
-    audit_report = audit_export_dir(release_dir, require_zstd_and_sort=True)
+    audit_report = audit_export_dir(
+        release_dir,
+        require_zstd_and_sort=True,
+        require_search_entities=search_entry is not None,
+    )
     return {"manifest": manifest, "audit": audit_report}
 
 
@@ -1416,12 +2352,48 @@ def publish_export_to_r2(
     manifest_bytes = manifest_path.read_bytes()
     manifest_sha = sha256(manifest_bytes).hexdigest()
 
-    planned_tables: list[tuple[str, str, Path, dict[str, Any]]] = []
+    planned_immutable: list[tuple[str, str, Path, int, str, str]] = []
+    planned_parquet_keys: list[str] = []
     for name in sorted(manifest["tables"]):
         entry = manifest["tables"][name]
         clean_rel_path = _validate_manifest_rel_path(name, entry.get("path"))
         key = f"{clean_prefix}/{clean_rel_path}"
-        planned_tables.append((name, key, root / clean_rel_path, entry))
+        planned_parquet_keys.append(key)
+        planned_immutable.append(
+            (name, key, root / clean_rel_path, int(entry["bytes"]), str(entry["sha256"]), "application/vnd.apache.parquet")
+        )
+
+    planned_dataset_manifest_key: str | None = None
+    search_entry = manifest.get("searchEntities")
+    if isinstance(search_entry, Mapping):
+        se_rel_path = _validate_manifest_rel_path("searchEntities", search_entry.get("path"))
+        se_key = f"{clean_prefix}/{se_rel_path}"
+        planned_parquet_keys.append(se_key)
+        planned_immutable.append(
+            (
+                "search_entities",
+                se_key,
+                root / se_rel_path,
+                int(search_entry["bytes"]),
+                str(search_entry["sha256"]),
+                "application/vnd.apache.parquet",
+            )
+        )
+        dm_entry = search_entry.get("datasetManifest")
+        if isinstance(dm_entry, Mapping):
+            dm_rel_path = _validate_manifest_rel_path("searchEntities.datasetManifest", dm_entry.get("path"))
+            planned_dataset_manifest_key = f"{clean_prefix}/{dm_rel_path}"
+            planned_immutable.append(
+                (
+                    "search_entities_dataset_manifest",
+                    planned_dataset_manifest_key,
+                    root / dm_rel_path,
+                    int(dm_entry["bytes"]),
+                    str(dm_entry["sha256"]),
+                    "application/json",
+                )
+            )
+
     manifest_key = f"{clean_prefix}/publication.v1.json"
 
     if dry_run:
@@ -1431,7 +2403,8 @@ def publish_export_to_r2(
             "prefix": clean_prefix,
             "releaseId": manifest["releaseId"],
             "lockSha256": manifest["lockSha256"],
-            "plannedParquetKeys": [key for _, key, _, _ in planned_tables],
+            "plannedParquetKeys": planned_parquet_keys,
+            "plannedDatasetManifestKey": planned_dataset_manifest_key,
             "plannedManifestKey": manifest_key,
             "uploaded": [],
             "skipped": [],
@@ -1443,10 +2416,8 @@ def publish_export_to_r2(
     uploaded: list[str] = []
     skipped: list[str] = []
 
-    # 1. Upload immutable versioned Parquet files first, verifying each via HEAD
-    for _name, key, local_path, entry in planned_tables:
-        expected_bytes = int(entry["bytes"])
-        expected_sha = str(entry["sha256"])
+    # 1. Upload immutable versioned Parquet files and dataset.json first, verifying each via HEAD
+    for _name, key, local_path, expected_bytes, expected_sha, content_type in planned_immutable:
         expected_md5 = _md5_file(local_path)
 
         existing = _head_object_or_none(client, bucket, key)
@@ -1464,7 +2435,7 @@ def publish_export_to_r2(
                 Bucket=bucket,
                 Key=key,
                 Body=fh,
-                ContentType="application/vnd.apache.parquet",
+                ContentType=content_type,
                 CacheControl=CACHE_CONTROL_IMMUTABLE,
                 Metadata={
                     "sha256": expected_sha,
@@ -1474,10 +2445,10 @@ def publish_export_to_r2(
             )
         head = _head_object_or_none(client, bucket, key)
         if head is None or head.get("ContentLength") != expected_bytes:
-            raise RuntimeError(f"Uploaded Parquet object {key} failed HEAD size verification")
+            raise RuntimeError(f"Uploaded immutable release object {key} failed HEAD size verification")
         etag = str(head.get("ETag") or "").strip('"')
         if not etag or ("-" not in etag and etag != expected_md5):
-            raise RuntimeError(f"Uploaded Parquet object {key} failed HEAD ETag verification ({etag!r})")
+            raise RuntimeError(f"Uploaded immutable release object {key} failed HEAD ETag verification ({etag!r})")
         uploaded.append(key)
 
     # 2. ONLY AFTER every immutable Parquet file is verified in R2, update publication.v1.json
@@ -1520,6 +2491,7 @@ def publish_catalog(
     prefix: str = DEFAULT_R2_PREFIX,
     base_url: str = DEFAULT_BASE_URL,
     expected_lock_sha256: str | None = None,
+    search_input_uri: str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """End-to-end export + fail-closed audit + atomic R2 publish under `spicyentities/`."""
@@ -1531,6 +2503,7 @@ def publish_catalog(
             data_dir=data_dir,
             base_url=base_url,
             expected_lock_sha256=expected_lock_sha256,
+            search_input_uri=search_input_uri,
         )
         return publish_export_to_r2(staging_dir, client=client, bucket=bucket, prefix=prefix, dry_run=dry_run)
 
@@ -1542,6 +2515,7 @@ def publish_catalog(
             data_dir=data_dir,
             base_url=base_url,
             expected_lock_sha256=expected_lock_sha256,
+            search_input_uri=search_input_uri,
         )
         return publish_export_to_r2(stage, client=client, bucket=bucket, prefix=prefix, dry_run=dry_run)
 
@@ -1560,6 +2534,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     exp.add_argument("--output-dir", type=Path, required=True, help="Destination export directory")
     exp.add_argument("--base-url", default=os.environ.get("SPICYENTITIES_PUBLIC_URL") or DEFAULT_BASE_URL)
     exp.add_argument("--expected-lock-sha256", help="Optional expected catalog.lock.json SHA-256 pin")
+    exp.add_argument("--search-input-uri", help="Optional explicit input.parquet URI for search_entities/dataset.json")
 
     aud = sub.add_parser("audit", help="Run fail-closed privacy & statutory audit on an export directory")
     aud.add_argument("--export-dir", type=Path, required=True, help="Export directory or release subdirectory")
@@ -1576,6 +2551,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     pub.add_argument("--prefix", default=DEFAULT_R2_PREFIX, help="R2 key prefix (must be 'spicyentities' or 'spicyentities/...')")
     pub.add_argument("--base-url", default=os.environ.get("SPICYENTITIES_PUBLIC_URL") or DEFAULT_BASE_URL)
     pub.add_argument("--expected-lock-sha256", help="Optional expected catalog.lock.json SHA-256 pin")
+    pub.add_argument("--search-input-uri", help="Optional explicit input.parquet URI for search_entities/dataset.json")
     pub.add_argument("--dry-run", action="store_true", help="Export and audit locally without uploading to R2")
 
     args = parser.parse_args(argv)
@@ -1586,6 +2562,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             data_dir=args.data_dir,
             base_url=args.base_url,
             expected_lock_sha256=args.expected_lock_sha256,
+            search_input_uri=args.search_input_uri,
         )
         print(json.dumps(manifest, indent=2, sort_keys=True))
         return 0
@@ -1618,6 +2595,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         prefix=args.prefix,
         base_url=args.base_url,
         expected_lock_sha256=args.expected_lock_sha256,
+        search_input_uri=args.search_input_uri,
         dry_run=args.dry_run,
     )
     print(json.dumps(result, indent=2, sort_keys=True))

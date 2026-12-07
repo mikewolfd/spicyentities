@@ -602,13 +602,11 @@ j_ok_kind AS (
   WHERE NOT COALESCE({_MENTION_KIND_MISMATCH}, FALSE)
 ),
 j_sides AS (
-  SELECT rn, 0 AS side, is_neg, l_mention, r_mention,
-    entity_kind, left_source_system AS source_system, left_source_identifier AS source_identifier
-  FROM j_ok_kind
-  UNION ALL
-  SELECT rn, 1 AS side, is_neg, l_mention, r_mention,
-    entity_kind, right_source_system AS source_system, right_source_identifier AS source_identifier
-  FROM j_ok_kind
+  SELECT j.rn, s.side, j.is_neg, j.l_mention, j.r_mention, j.entity_kind,
+    CASE WHEN s.side = 0 THEN j.left_source_system ELSE j.right_source_system END AS source_system,
+    CASE WHEN s.side = 0 THEN j.left_source_identifier ELSE j.right_source_identifier END AS source_identifier
+  FROM j_ok_kind AS j
+  CROSS JOIN (SELECT 0 AS side UNION ALL SELECT 1 AS side) AS s
 ),
 bad_judgement_rns AS (
   SELECT s.rn
@@ -851,7 +849,10 @@ WHERE idx.entity_id IS NULL OR m.entity_id <> idx.entity_id
 SELECT COUNT(*) AS violations
 FROM entity_matches AS m
 LEFT JOIN entity_judgements AS j ON j.judgement_id = m.judgement_id
-WHERE m.evidence_grade IS NULL
+WHERE m.entity_kind IS NULL
+   OR m.source_system IS NULL
+   OR m.source_key IS NULL
+   OR m.evidence_grade IS NULL
    OR m.evidence_grade NOT IN ({_in(EVIDENCE_GRADES)})
    OR m.method_version IS NULL
    OR TRIM(m.method_version) = ''
@@ -860,17 +861,19 @@ WHERE m.evidence_grade IS NULL
    OR m.method_version LIKE '% %'
    OR m.method_version LIKE '%@%@%'
    OR m.confidence IS NULL
-   OR ABS(m.confidence - CASE m.evidence_grade {grade_conf_sql} END) > 1e-9
+   OR NOT COALESCE(ABS(m.confidence - CASE m.evidence_grade {grade_conf_sql} END) <= 1e-9, FALSE)
+   OR (m.match_method = 'judgement_reference' AND m.judgement_id IS NULL)
    OR (m.judgement_id IS NOT NULL AND (
          j.judgement_id IS NULL
       OR j.retracted_at IS NOT NULL
       OR j.judgement IS NULL OR j.judgement <> 'positive'
-      OR j.entity_kind IS NULL OR j.entity_kind <> m.entity_kind
+      OR j.entity_kind IS DISTINCT FROM m.entity_kind
       OR j.evidence_grade IS NULL OR j.evidence_grade <> m.evidence_grade
       OR j.method_version IS NULL OR j.method_version <> m.method_version
-      OR NOT (
+      OR NOT COALESCE(
            (j.left_source_system = {match_system} AND j.left_source_identifier = m.source_key)
-        OR (j.right_source_system = {match_system} AND j.right_source_identifier = m.source_key)
+        OR (j.right_source_system = {match_system} AND j.right_source_identifier = m.source_key),
+           FALSE
       )
    ))
 """,

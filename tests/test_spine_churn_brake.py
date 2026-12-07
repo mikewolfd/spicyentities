@@ -765,3 +765,270 @@ def test_build_seed_release_spine_churn_brake_protects_accepted_selector(
     # Accepted catalog selector remains untouched!
     assert catalog.resolve(strict=True) == second.catalog_dir
 
+
+# --- Blind-review hardening regression tests (B3, W1, W3) -----------------------------
+
+
+def test_intra_entity_judgement_spoof_and_null_related_merge_event_are_refused(tmp_path: Path) -> None:
+    """B3 + W3: moving an identifier off a superseded entity cannot spoof a cross-entity judgement,
+    and a merged lifecycle event with NULL related_entity_id cannot justify a merge."""
+    prior_data = _base_dataset()
+    superseded = _oid(5)
+    target = _oid(1)
+    # Prior: superseded owns BOTH sec:0000000005 and sec:9000000005.
+    prior_data["entity_identifiers"].append({
+        "entity_kind": "organization",
+        "source_system": "sec",
+        "source_identifier": "9000000005",
+        "person_id": None,
+        "org_id": superseded,
+        "is_primary": False,
+        "valid_from": None,
+        "valid_through": None,
+    })
+
+    # Case 1: Intra-entity judgement (0000000005 ~ 9000000005) + moving 9000000005 to target in current
+    curr_spoof = _base_dataset()
+    curr_spoof["entity_identifiers"].append({
+        "entity_kind": "organization",
+        "source_system": "sec",
+        "source_identifier": "9000000005",
+        "person_id": None,
+        "org_id": target,
+        "is_primary": False,
+        "valid_from": None,
+        "valid_through": None,
+    })
+    for row in curr_spoof["organizations"]:
+        if row["org_id"] == superseded:
+            row["status"] = "merged"
+    for row in curr_spoof["entity_resolution"]:
+        if row["entity_id"] == superseded:
+            row["status"] = "merged"
+            row["resolution_status"] = "redirected"
+            row["current_entity_id"] = target
+    curr_spoof["entity_redirects"].append({
+        "superseded_id": superseded,
+        "entity_kind": "organization",
+        "current_id": target,
+        "reason": "merged",
+        "since": date(2026, 12, 7),
+    })
+    curr_spoof["entity_judgements"].append({
+        "judgement_id": "jdg-spoof-intra-entity",
+        "entity_kind": "organization",
+        "left_source_system": "sec",
+        "left_source_identifier": "0000000005",
+        "right_source_system": "sec",
+        "right_source_identifier": "9000000005",
+        "judgement": "positive",
+        "evidence_grade": "E3",
+        "method_version": "intra-entity@1",
+        "actor": "matcher:test",
+        "created_at": datetime(2026, 12, 6, tzinfo=UTC),
+        "retracted_at": None,
+        "rationale": "Intra-entity link originally on superseded.",
+        "audience": "internal_evidence_only",
+    })
+
+    prior = _write_release_dir(tmp_path / "prior", prior_data)
+    current_spoof = _write_release_dir(tmp_path / "current-spoof", curr_spoof)
+    with pytest.raises(SpineChurnError, match="unexplained spine churn") as exc_spoof:
+        check_spine_churn(prior, current_spoof)
+    assert exc_spoof.value.report["unexplainedMergedCount"] == 1
+    assert superseded in exc_spoof.value.report["samples"]["unexplainedMerged"]
+    assert _sql_guard_violations(prior, current_spoof) == 1
+
+    # Case 2: Redirect + merged lifecycle event with related_entity_id=None -> refused as unexplained_merged
+    curr_null_rel = _base_dataset()
+    for row in curr_null_rel["organizations"]:
+        if row["org_id"] == superseded:
+            row["status"] = "merged"
+    for row in curr_null_rel["entity_resolution"]:
+        if row["entity_id"] == superseded:
+            row["status"] = "merged"
+            row["resolution_status"] = "redirected"
+            row["current_entity_id"] = target
+    curr_null_rel["entity_redirects"].append({
+        "superseded_id": superseded,
+        "entity_kind": "organization",
+        "current_id": target,
+        "reason": "merged",
+        "since": date(2026, 12, 7),
+    })
+    curr_null_rel["entity_lifecycle_events"].append({
+        "event_id": f"{superseded}/merged/2026-12-07/null",
+        "entity_id": superseded,
+        "entity_kind": "organization",
+        "event_kind": "merged",
+        "effective_on": date(2026, 12, 7),
+        "related_entity_id": None,
+        "evidence": "missing target entity id",
+    })
+    current_null_rel = _write_release_dir(tmp_path / "current-null-rel", curr_null_rel)
+    with pytest.raises(SpineChurnError, match="unexplained spine churn") as exc_null_rel:
+        check_spine_churn(prior, current_null_rel)
+    assert exc_null_rel.value.report["unexplainedMergedCount"] == 1
+    assert _sql_guard_violations(prior, current_null_rel) == 1
+
+
+def test_silent_split_successor_wipe_is_refused_as_unexplained_split(tmp_path: Path) -> None:
+    """B3: silently wiping successor_entity_ids/current_successor_entity_ids on a prior split entity trips the brake."""
+    split_org = _oid(3)
+    succ_a, succ_b = _oid(1), _oid(2)
+    prior_data = _base_dataset()
+    for row in prior_data["organizations"]:
+        if row["org_id"] == split_org:
+            row["status"] = "split"
+    for row in prior_data["entity_resolution"]:
+        if row["entity_id"] == split_org:
+            row["status"] = "split"
+            row["resolution_status"] = "split"
+            row["current_entity_id"] = None
+            row["successor_entity_ids"] = f"{succ_a} {succ_b}"
+            row["current_successor_entity_ids"] = f"{succ_a} {succ_b}"
+
+    curr_data = _base_dataset()
+    for row in curr_data["organizations"]:
+        if row["org_id"] == split_org:
+            row["status"] = "split"
+    for row in curr_data["entity_resolution"]:
+        if row["entity_id"] == split_org:
+            row["status"] = "split"
+            row["resolution_status"] = "split"
+            row["current_entity_id"] = None
+            row["successor_entity_ids"] = None
+            row["current_successor_entity_ids"] = None
+    # Even if historical split events still sit in entity_lifecycle_events, wiping successors is unexplained!
+    for succ in (succ_a, succ_b):
+        curr_data["entity_lifecycle_events"].append({
+            "event_id": f"{split_org}/split/2026-12-01/{succ}",
+            "entity_id": split_org,
+            "entity_kind": "organization",
+            "event_kind": "split",
+            "effective_on": date(2026, 12, 1),
+            "related_entity_id": succ,
+            "evidence": "historical split",
+        })
+
+    prior = _write_release_dir(tmp_path / "prior", prior_data)
+    current = _write_release_dir(tmp_path / "current", curr_data)
+    with pytest.raises(SpineChurnError, match="unexplained spine churn") as exc_info:
+        check_spine_churn(prior, current)
+    assert exc_info.value.report["unexplainedSplitCount"] == 1
+    assert split_org in exc_info.value.report["samples"]["unexplainedSplit"]
+    assert _sql_guard_violations(prior, current) == 1
+
+
+def test_silent_withdrawn_entity_resurrection_is_refused(tmp_path: Path) -> None:
+    """B3: silently resurrecting a previously withdrawn (current_entity_id IS NULL) entity is unexplained churn."""
+    withdrawn_org = _oid(4)
+    prior_data = _base_dataset()
+    for row in prior_data["organizations"]:
+        if row["org_id"] == withdrawn_org:
+            row["status"] = "withdrawn"
+    for row in prior_data["entity_resolution"]:
+        if row["entity_id"] == withdrawn_org:
+            row["status"] = "withdrawn"
+            row["resolution_status"] = "withdrawn"
+            row["current_entity_id"] = None
+
+    # Current silently turns the withdrawn org back into an active self-resolving entity.
+    curr_data = _base_dataset()
+
+    prior = _write_release_dir(tmp_path / "prior", prior_data)
+    current = _write_release_dir(tmp_path / "current", curr_data)
+    with pytest.raises(SpineChurnError, match="unexplained spine churn") as exc_info:
+        check_spine_churn(prior, current)
+    assert exc_info.value.report["unexplainedChurnCount"] == 1
+    assert _sql_guard_violations(prior, current) == 1
+
+
+def test_unbacked_extra_split_successor_token_is_refused(tmp_path: Path) -> None:
+    """W3: every newly added successor token in a split must be explicitly backed by a split/transfer event."""
+    split_org = _oid(3)
+    succ_a, succ_b, unbacked_succ = _oid(1), _oid(2), _oid(9)
+    prior_data = _base_dataset()
+    curr_data = _base_dataset()
+    for row in curr_data["organizations"]:
+        if row["org_id"] == split_org:
+            row["status"] = "split"
+    for row in curr_data["entity_resolution"]:
+        if row["entity_id"] == split_org:
+            row["status"] = "split"
+            row["resolution_status"] = "split"
+            row["current_entity_id"] = None
+            row["successor_entity_ids"] = f"{succ_a} {succ_b} {unbacked_succ}"
+            row["current_successor_entity_ids"] = f"{succ_a} {succ_b} {unbacked_succ}"
+    # Only succ_a and succ_b have split events; unbacked_succ has NO lifecycle event!
+    for succ in (succ_a, succ_b):
+        curr_data["entity_lifecycle_events"].append({
+            "event_id": f"{split_org}/split/2026-12-07/{succ}",
+            "entity_id": split_org,
+            "entity_kind": "organization",
+            "event_kind": "split",
+            "effective_on": date(2026, 12, 7),
+            "related_entity_id": succ,
+            "evidence": "statutory split",
+        })
+
+    prior = _write_release_dir(tmp_path / "prior", prior_data)
+    current = _write_release_dir(tmp_path / "current", curr_data)
+    with pytest.raises(SpineChurnError, match="unexplained spine churn") as exc_info:
+        check_spine_churn(prior, current)
+    assert exc_info.value.report["unexplainedSplitCount"] == 1
+    assert split_org in exc_info.value.report["samples"]["unexplainedSplit"]
+    assert _sql_guard_violations(prior, current) == 1
+
+
+def test_refresh_forwards_env_max_spine_churn_pct_into_stage2_build(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """W1: custom environ SPICYENTITIES_MAX_SPINE_CHURN_PCT reaches Stage 2 build_seed_release."""
+    from test_refresh import _make_synthetic_release, _populate_synthetic_external_artifacts, _stub_ddk_pass
+
+    bundles_root, ledger_store = _populate_synthetic_external_artifacts(tmp_path / "ext")
+    monkeypatch.setenv("SPICYENTITIES_BUNDLES_ROOT", str(bundles_root))
+    monkeypatch.setenv("SPICYENTITIES_LEDGER_STORE", str(ledger_store))
+    monkeypatch.setattr(refresh, "check_ddk_project", _stub_ddk_pass)
+    monkeypatch.setattr(build, "resolve_docspec_binary", lambda explicit=None: "/mock/docspec")
+    tail_ledger = write_fixture_ledger(tmp_path / "ledger")
+
+    expected_items = len(report.load_challenge())
+    monkeypatch.setattr(
+        report,
+        "check_challenge",
+        lambda rel, *, lock=None, path=report.CHALLENGE_PATH: ({"items": expected_items, "violations": 0}, []),
+    )
+    monkeypatch.setattr(
+        precision,
+        "precision_gate",
+        lambda *args, **kwargs: {"threshold": 0.99, "one_sided_lower": 0.996, "point": 0.999, "strata": 8, "release_rows": 100},
+    )
+
+    prior_rel = _make_synthetic_release(tmp_path / "prior-rel", fixture_only=False)
+    curr_rel = _make_synthetic_release(tmp_path / "curr-rel", fixture_only=False)
+    seen_kwargs: list[dict[str, Any]] = []
+
+    def _capture_build(*args: Any, **kwargs: Any) -> Any:
+        seen_kwargs.append(dict(kwargs))
+        return curr_rel
+
+    monkeypatch.setattr(build, "build_seed_release", _capture_build)
+
+    custom_env = {SPINE_CHURN_ENV_VAR: "0.075"}
+    receipt = refresh.run_refresh(
+        mode="full",
+        output=tmp_path / "out-env",
+        publish=False,
+        ledger_path=tail_ledger,
+        prior_data_dir=prior_rel.data_dir,
+        environ=custom_env,
+    )
+    assert receipt["ok"] is True
+    assert len(seen_kwargs) == 1
+    assert seen_kwargs[0]["max_spine_churn_pct"] == pytest.approx(0.075)
+    assert receipt["stages"]["verify"]["checks"]["spineChurnBrake"]["maxSpineChurnPct"] == pytest.approx(0.075)
+
+

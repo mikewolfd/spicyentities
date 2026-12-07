@@ -123,43 +123,200 @@ changed_merges AS (
   SELECT p.entity_id AS superseded_id, c.current_entity_id AS target_id
   FROM prior_spine AS p
   JOIN current_spine AS c ON c.entity_id = p.entity_id
-  WHERE p.current_entity_id IS NOT NULL
+  WHERE (
+    p.current_entity_id IS NOT NULL
     AND c.current_entity_id IS NOT NULL
     AND c.current_entity_id <> p.current_entity_id
+  ) OR (
+    p.current_entity_id IS NULL
+    AND c.current_entity_id IS NOT NULL
+    AND c.current_entity_id <> p.entity_id
+  )
 ),
 merge_ids AS (
   SELECT superseded_id AS entity_id FROM changed_merges
   UNION
   SELECT target_id AS entity_id FROM changed_merges
 ),
-all_identifiers AS (
-  SELECT entity_kind, source_system, source_identifier, COALESCE(person_id, org_id) AS entity_id
-  FROM prior_entity_identifiers
-  WHERE COALESCE(person_id, org_id) IS NOT NULL
-  UNION
-  SELECT entity_kind, source_system, source_identifier, COALESCE(person_id, org_id) AS entity_id
-  FROM current_entity_identifiers
-  WHERE COALESCE(person_id, org_id) IS NOT NULL
+prior_relevant_ids AS (
+  SELECT DISTINCT i.entity_kind, i.source_system, i.source_identifier, COALESCE(i.person_id, i.org_id) AS entity_id
+  FROM prior_entity_identifiers AS i
+  JOIN merge_ids AS m ON m.entity_id = COALESCE(i.person_id, i.org_id)
 ),
-relevant_ids AS (
-  SELECT i.entity_kind, i.source_system, i.source_identifier, i.entity_id
-  FROM all_identifiers AS i
-  JOIN merge_ids AS m ON m.entity_id = i.entity_id
+current_target_ids AS (
+  SELECT DISTINCT i.entity_kind, i.source_system, i.source_identifier, COALESCE(i.person_id, i.org_id) AS entity_id
+  FROM current_entity_identifiers AS i
+  JOIN (SELECT DISTINCT target_id AS entity_id FROM changed_merges) AS m
+    ON m.entity_id = COALESCE(i.person_id, i.org_id)
+),
+merge_target_ids AS (
+  -- Target identifiers must be owned by target_id in prior_entity_identifiers, OR owned by target_id
+  -- in current_entity_identifiers ONLY when not previously owned by superseded_id (blocks intra-entity spoof).
+  SELECT cm.superseded_id, cm.target_id, i.entity_kind, i.source_system, i.source_identifier
+  FROM changed_merges AS cm
+  JOIN prior_relevant_ids AS i ON i.entity_id = cm.target_id
+  UNION
+  SELECT cm.superseded_id, cm.target_id, i.entity_kind, i.source_system, i.source_identifier
+  FROM changed_merges AS cm
+  JOIN current_target_ids AS i ON i.entity_id = cm.target_id
+  WHERE NOT EXISTS (
+    SELECT 1 FROM prior_relevant_ids AS ps
+    WHERE ps.entity_id = cm.superseded_id
+      AND ps.entity_kind = i.entity_kind
+      AND ps.source_system = i.source_system
+      AND ps.source_identifier = i.source_identifier
+  )
 ),
 merge_judgement_pairs AS (
-  SELECT DISTINCT l.entity_id AS entity_a, r.entity_id AS entity_b
+  SELECT DISTINCT s.entity_id AS superseded_id, t.target_id
   FROM current_entity_judgements AS j
-  JOIN relevant_ids AS l
-    ON l.entity_kind = j.entity_kind
-   AND l.source_system = j.left_source_system
-   AND l.source_identifier = j.left_source_identifier
-  JOIN relevant_ids AS r
-    ON r.entity_kind = j.entity_kind
-   AND r.source_system = j.right_source_system
-   AND r.source_identifier = j.right_source_identifier
+  JOIN prior_relevant_ids AS s
+    ON s.entity_kind = j.entity_kind
+   AND s.source_system = j.left_source_system
+   AND s.source_identifier = j.left_source_identifier
+  JOIN merge_target_ids AS t
+    ON t.superseded_id = s.entity_id
+   AND t.entity_kind = j.entity_kind
+   AND t.source_system = j.right_source_system
+   AND t.source_identifier = j.right_source_identifier
   WHERE j.retracted_at IS NULL
     AND j.judgement = 'positive'
-    AND l.entity_id <> r.entity_id
+  UNION
+  SELECT DISTINCT s.entity_id AS superseded_id, t.target_id
+  FROM current_entity_judgements AS j
+  JOIN prior_relevant_ids AS s
+    ON s.entity_kind = j.entity_kind
+   AND s.source_system = j.right_source_system
+   AND s.source_identifier = j.right_source_identifier
+  JOIN merge_target_ids AS t
+    ON t.superseded_id = s.entity_id
+   AND t.entity_kind = j.entity_kind
+   AND t.source_system = j.left_source_system
+   AND t.source_identifier = j.left_source_identifier
+  WHERE j.retracted_at IS NULL
+    AND j.judgement = 'positive'
+),
+split_candidates AS (
+  SELECT
+    p.entity_id,
+    p.status AS p_status,
+    c.status AS c_status,
+    p.successor_entity_ids AS p_succ,
+    c.successor_entity_ids AS c_succ,
+    p.current_successor_entity_ids AS p_curr_succ,
+    c.current_successor_entity_ids AS c_curr_succ
+  FROM prior_spine AS p
+  JOIN current_spine AS c ON c.entity_id = p.entity_id
+  WHERE c.current_successor_entity_ids IS DISTINCT FROM p.current_successor_entity_ids
+     OR c.successor_entity_ids IS DISTINCT FROM p.successor_entity_ids
+     OR (c.status = 'split' AND p.status IS DISTINCT FROM 'split')
+     OR (p.status = 'split' AND c.status IS DISTINCT FROM 'split')
+),
+prior_direct_split_tokens AS (
+  SELECT DISTINCT entity_id, tok
+  FROM (
+    SELECT entity_id, UNNEST(regexp_split_to_array(TRIM(p_succ), '\\s+')) AS tok
+    FROM split_candidates
+    WHERE p_succ IS NOT NULL AND TRIM(p_succ) <> ''
+  ) AS t
+  WHERE tok <> ''
+),
+current_direct_split_tokens AS (
+  SELECT DISTINCT entity_id, tok
+  FROM (
+    SELECT entity_id, UNNEST(regexp_split_to_array(TRIM(c_succ), '\\s+')) AS tok
+    FROM split_candidates
+    WHERE c_succ IS NOT NULL AND TRIM(c_succ) <> ''
+  ) AS t
+  WHERE tok <> ''
+),
+prior_curr_split_tokens AS (
+  SELECT DISTINCT entity_id, tok
+  FROM (
+    SELECT entity_id, UNNEST(regexp_split_to_array(TRIM(p_curr_succ), '\\s+')) AS tok
+    FROM split_candidates
+    WHERE p_curr_succ IS NOT NULL AND TRIM(p_curr_succ) <> ''
+  ) AS t
+  WHERE tok <> ''
+),
+current_curr_split_tokens AS (
+  SELECT DISTINCT entity_id, tok
+  FROM (
+    SELECT entity_id, UNNEST(regexp_split_to_array(TRIM(c_curr_succ), '\\s+')) AS tok
+    FROM split_candidates
+    WHERE c_curr_succ IS NOT NULL AND TRIM(c_curr_succ) <> ''
+  ) AS t
+  WHERE tok <> ''
+),
+prior_all_split_tokens AS (
+  SELECT entity_id, tok FROM prior_direct_split_tokens
+  UNION
+  SELECT entity_id, tok FROM prior_curr_split_tokens
+),
+current_all_split_tokens AS (
+  SELECT entity_id, tok FROM current_direct_split_tokens
+  UNION
+  SELECT entity_id, tok FROM current_curr_split_tokens
+),
+new_split_tokens AS (
+  SELECT ct.entity_id, ct.tok
+  FROM current_all_split_tokens AS ct
+  WHERE NOT EXISTS (
+    SELECT 1 FROM prior_all_split_tokens AS pt
+    WHERE pt.entity_id = ct.entity_id AND pt.tok = ct.tok
+  )
+),
+unbacked_split_entities AS (
+  -- Every newly added successor token in successor_entity_ids or current_successor_entity_ids
+  -- must be explicitly backed by a split/transfer lifecycle event naming that successor
+  -- (or, for non-split transfer/walk updates where successor_entity_ids is unchanged, a
+  -- split/transfer/deactivated/merged event naming that successor).
+  SELECT DISTINCT nst.entity_id
+  FROM new_split_tokens AS nst
+  JOIN split_candidates AS sc ON sc.entity_id = nst.entity_id
+  WHERE NOT EXISTS (
+    SELECT 1 FROM current_entity_lifecycle_events AS ev
+    WHERE ev.entity_id = nst.entity_id
+      AND ev.related_entity_id IS NOT NULL
+      AND ev.related_entity_id = nst.tok
+      AND (
+        ev.event_kind IN ('split', 'transfer')
+        OR (
+          COALESCE(sc.c_status, '') <> 'split'
+          AND sc.c_succ IS NOT DISTINCT FROM sc.p_succ
+          AND ev.event_kind IN ('deactivated', 'merged')
+        )
+      )
+  )
+),
+unexplained_wiped_split_entities AS (
+  -- Prior split status or direct successor tokens must not be silently wiped/dropped,
+  -- and current_successor_entity_ids tokens must not vanish without a lifecycle step on that token.
+  SELECT entity_id FROM split_candidates
+  WHERE (p_status = 'split' AND COALESCE(c_status, '') <> 'split')
+     OR (c_status = 'split' AND (c_succ IS NULL OR TRIM(c_succ) = ''))
+     OR (p_succ IS NOT NULL AND TRIM(p_succ) <> '' AND (c_succ IS NULL OR TRIM(c_succ) = ''))
+     OR (p_curr_succ IS NOT NULL AND TRIM(p_curr_succ) <> '' AND (c_curr_succ IS NULL OR TRIM(c_curr_succ) = ''))
+  UNION
+  SELECT pt.entity_id
+  FROM prior_direct_split_tokens AS pt
+  WHERE NOT EXISTS (
+    SELECT 1 FROM current_direct_split_tokens AS ct
+    WHERE ct.entity_id = pt.entity_id AND ct.tok = pt.tok
+  )
+  UNION
+  SELECT pt.entity_id
+  FROM prior_curr_split_tokens AS pt
+  WHERE NOT EXISTS (
+    SELECT 1 FROM current_curr_split_tokens AS ct
+    WHERE ct.entity_id = pt.entity_id AND ct.tok = pt.tok
+  )
+    AND NOT EXISTS (
+      SELECT 1 FROM current_entity_lifecycle_events AS ev
+      WHERE ev.entity_id = pt.tok
+        AND ev.event_kind IN ('merged', 'split', 'transfer', 'deactivated')
+        AND ev.related_entity_id IS NOT NULL
+    )
 ),
 classified AS (
   SELECT
@@ -189,52 +346,69 @@ classified AS (
           ELSE 'unexplained_vanished'
         END
 
-      WHEN p.current_entity_id IS NOT NULL
+      WHEN (
+        p.current_entity_id IS NOT NULL
         AND c.current_entity_id IS NOT NULL
         AND c.current_entity_id <> p.current_entity_id
+      ) OR (
+        p.current_entity_id IS NULL
+        AND c.current_entity_id IS NOT NULL
+      )
       THEN
         CASE
-          WHEN EXISTS (
-            SELECT 1 FROM current_entity_redirects AS rd
-            WHERE rd.superseded_id = p.entity_id
-              AND rd.current_id = c.current_entity_id
-          ) AND (
-            EXISTS (
-              SELECT 1 FROM current_entity_lifecycle_events AS ev
-              WHERE ev.entity_id = p.entity_id
-                AND ev.event_kind IN ('merged', 'duplicate', 'rekinded')
-                AND (ev.related_entity_id IS NULL OR ev.related_entity_id = c.current_entity_id)
-            ) OR EXISTS (
-              SELECT 1 FROM merge_judgement_pairs AS mp
-              WHERE (mp.entity_a = p.entity_id AND mp.entity_b = c.current_entity_id)
-                 OR (mp.entity_b = p.entity_id AND mp.entity_a = c.current_entity_id)
+          WHEN c.current_entity_id <> p.entity_id
+            AND EXISTS (
+              SELECT 1 FROM current_entity_redirects AS rd
+              WHERE rd.superseded_id = p.entity_id
+                AND rd.current_id = c.current_entity_id
+                AND rd.superseded_id <> rd.current_id
+            ) AND (
+              EXISTS (
+                SELECT 1 FROM current_entity_lifecycle_events AS ev
+                WHERE ev.entity_id = p.entity_id
+                  AND ev.event_kind IN ('merged', 'duplicate', 'rekinded')
+                  AND ev.related_entity_id IS NOT NULL
+                  AND ev.related_entity_id = c.current_entity_id
+              ) OR EXISTS (
+                SELECT 1 FROM merge_judgement_pairs AS mp
+                WHERE mp.superseded_id = p.entity_id
+                  AND mp.target_id = c.current_entity_id
+              )
             )
-          )
           THEN 'caused_merged'
           ELSE 'unexplained_merged'
         END
 
-      WHEN (c.current_successor_entity_ids IS NOT NULL AND c.current_successor_entity_ids IS DISTINCT FROM p.current_successor_entity_ids)
-        OR (c.successor_entity_ids IS NOT NULL AND c.successor_entity_ids IS DISTINCT FROM p.successor_entity_ids)
+      WHEN c.current_successor_entity_ids IS DISTINCT FROM p.current_successor_entity_ids
+        OR c.successor_entity_ids IS DISTINCT FROM p.successor_entity_ids
         OR (c.status = 'split' AND p.status IS DISTINCT FROM 'split')
+        OR (p.status = 'split' AND c.status IS DISTINCT FROM 'split')
       THEN
         CASE
-          WHEN (
-            (c.status = 'split' OR (c.successor_entity_ids IS NOT NULL AND c.successor_entity_ids IS DISTINCT FROM p.successor_entity_ids))
-            AND EXISTS (
-              SELECT 1 FROM current_entity_lifecycle_events AS ev
-              WHERE ev.entity_id = p.entity_id
-                AND ev.event_kind IN ('split', 'transfer')
-                AND ev.related_entity_id IS NOT NULL
-            )
-          ) OR (
-            COALESCE(c.status, '') <> 'split'
-            AND NOT (c.successor_entity_ids IS NOT NULL AND c.successor_entity_ids IS DISTINCT FROM p.successor_entity_ids)
-            AND EXISTS (
-              SELECT 1 FROM current_entity_lifecycle_events AS ev
-              WHERE ev.entity_id = p.entity_id
-                AND ev.event_kind IN ('split', 'transfer', 'deactivated', 'merged')
-                AND ev.related_entity_id IS NOT NULL
+          WHEN NOT EXISTS (
+            SELECT 1 FROM unexplained_wiped_split_entities AS w
+            WHERE w.entity_id = p.entity_id
+          ) AND NOT EXISTS (
+            SELECT 1 FROM unbacked_split_entities AS u
+            WHERE u.entity_id = p.entity_id
+          ) AND (
+            (
+              (c.status = 'split' OR c.successor_entity_ids IS DISTINCT FROM p.successor_entity_ids)
+              AND EXISTS (
+                SELECT 1 FROM current_entity_lifecycle_events AS ev
+                WHERE ev.entity_id = p.entity_id
+                  AND ev.event_kind IN ('split', 'transfer')
+                  AND ev.related_entity_id IS NOT NULL
+              )
+            ) OR (
+              COALESCE(c.status, '') <> 'split'
+              AND c.successor_entity_ids IS NOT DISTINCT FROM p.successor_entity_ids
+              AND EXISTS (
+                SELECT 1 FROM current_entity_lifecycle_events AS ev
+                WHERE ev.entity_id = p.entity_id
+                  AND ev.event_kind IN ('split', 'transfer', 'deactivated', 'merged')
+                  AND ev.related_entity_id IS NOT NULL
+              )
             )
           )
           THEN 'caused_split'

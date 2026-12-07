@@ -220,7 +220,7 @@ def test_synthetic_rl4_owner_orgs_mint_join_dedupe_and_keep_persons_and_trusts_i
         counts={"landed": edges.num_rows},
     )
 
-    monkeypatch.setattr(landing_mod, "landed_insiders", lambda _pins=None: fake_insiders)
+    monkeypatch.setattr(landing_mod, "landed_insiders", lambda _pins: fake_insiders)
     monkeypatch.setattr(landing_mod, "S8_REKINDED", {})
 
     lander = _Lander(issued=(), pins=pins)
@@ -340,7 +340,7 @@ def test_synthetic_rl4_org_owner_refuses_seed_fixture_cik(
         sources=frozenset(),
         counts={},
     )
-    monkeypatch.setattr(landing_mod, "landed_insiders", lambda _pins=None: fake_insiders)
+    monkeypatch.setattr(landing_mod, "landed_insiders", lambda _pins: fake_insiders)
     monkeypatch.setattr(landing_mod, "S8_REKINDED", {})
 
     lander = _Lander(issued=(), pins=pins)
@@ -457,13 +457,19 @@ def test_real_rl4_org_owners_mint_counts_privacy_and_no_duplicates() -> None:
     assert {s["row"]["audience"] for s in trust_specs} == {INTERNAL}
     assert all(TRUST_TITLE.search(s["row"]["canonical_name"]) for s in trust_specs)
 
-    # Zero newly minted RL4 org owners matching TRUST_MARKERS are publishable.
+    # Zero newly minted RL4 org owners matching TRUST_TITLE are publishable (exclude only pre-existing GLEIF
+    # mutual-fund trust 0000914036 that was already landed before RL4).
+    pre_existing_gleif_trusts = frozenset({"0000914036"})
     issuer_ciks = set(insiders.issuers["cik"].to_pylist())
     spec_by_cik = {i[1]: s for s in sec_specs for i in s["identifiers"] if i[0] == "sec"}
-    for cik in org_owner_ciks - issuer_ciks:
+    checked_trusts = 0
+    for cik in org_owner_ciks - issuer_ciks - pre_existing_gleif_trusts:
         spec = spec_by_cik[cik]
-        if TRUST_TITLE.search(spec["row"]["canonical_name"]) and spec["row"]["org_kind"] == "sec_reporting_trust":
-            assert spec["row"]["audience"] == INTERNAL
+        if TRUST_TITLE.search(spec["row"]["canonical_name"]):
+            assert spec["row"]["org_kind"] == "sec_reporting_trust", f"{cik}: {spec['row']}"
+            assert spec["row"]["audience"] == INTERNAL, f"{cik}: {spec['row']}"
+            checked_trusts += 1
+    assert checked_trusts == 174
 
 
 def test_real_rl4_org_owners_project_public_institutional_edges_and_preserve_settled_mentions() -> None:

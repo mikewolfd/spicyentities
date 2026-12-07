@@ -990,6 +990,7 @@ def run_refresh(
         catalog_output = _resolve_clean_output_dir(output, mode=mode)
         if effective_prior_data_dir is None and overwrite:
             effective_prior_data_dir = _detect_prior_data_dir(catalog_output)
+        effective_max_churn = spine_brake.resolve_max_spine_churn_pct(max_spine_churn_pct, environ=env)
         effective_backend = backend or DdkSeedCatalogBackend()
         build_kwargs: dict[str, Any] = {
             "backend": effective_backend,
@@ -997,9 +998,8 @@ def run_refresh(
             "overwrite": overwrite,
             "first_release": first_release or (mode == "fixture"),
             "fixture_only": (mode == "fixture"),
+            "max_spine_churn_pct": effective_max_churn,
         }
-        if max_spine_churn_pct is not None:
-            build_kwargs["max_spine_churn_pct"] = max_spine_churn_pct
         release = build.build_seed_release(catalog_output, **build_kwargs)
         stages["build"] = {
             "ok": True,

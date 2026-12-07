@@ -124,7 +124,7 @@ OWNER_VERDICT_EVIDENCE: Mapping[tuple[str, Node, Node], tuple[str, str]] = {
 def capture_digest(a: Assertion, *, source_sha256: str | None = None) -> str:
     """Content digest of one capture beyond its pair, method and locator: capture time, grade, rationale and
     source identity (pinned file name and, when supplied, its bytes digest)."""
-    return _sha16(a.created_at.isoformat(), a.grade, a.rationale, a.source, source_sha256)
+    return _sha16(a.created_at.astimezone(UTC).isoformat(), a.grade, a.rationale, a.source, source_sha256)
 
 
 def capture_detail(a: Assertion) -> str:

@@ -1170,3 +1170,28 @@ def test_vectorized_audit_rejects_null_duplicate_ids_and_orphan_successors_and_w
     )
     with pytest.raises(pp.PrivacyAuditError, match="lda_lobbyist_id.*outside publishable"):
         pp.audit_export_dir(rel_dir3)
+
+
+def test_vectorized_audit_allows_empty_and_multispaced_successor_ids_and_validates_batch_size(tmp_path: Path) -> None:
+    """W2 + N2: empty/multi-spaced successor_entity_ids pass without false positives; batch_size < 2 raises ValueError."""
+    # N2: batch_size < 2 is refused fail-closed even on small tables
+    tbl = pa.table({"k1": pa.array(["a", "b"], pa.string())})
+    for bad_bs in (1, 0, -5):
+        with pytest.raises(ValueError, match="batch_size must be >= 2"):
+            pp._first_unsorted_row(tbl, ("k1",), batch_size=bad_bs)
+
+    # W2: empty, whitespace-only, and multi-spaced valid successor_entity_ids do not emit false positives
+    _, rel_dir = _fresh_release_dir(tmp_path / "case_ws_succ")
+    er_path = rel_dir / "entity_resolution.parquet"
+    er = pq.read_table(er_path)
+    pub_orgs = pq.read_table(rel_dir / "organizations.parquet")["org_id"].to_pylist()
+    assert len(pub_orgs) >= 1
+    rows = er.to_pylist()
+    rows[0]["successor_entity_ids"] = ""
+    rows[0]["current_successor_entity_ids"] = "   "
+    if len(rows) > 1:
+        rows[1]["successor_entity_ids"] = f"  {pub_orgs[0]}   {pub_orgs[0]}  "
+        rows[1]["current_successor_entity_ids"] = f"\t{pub_orgs[0]}  "
+    pp._write_optimized_parquet(pa.Table.from_pylist(rows, schema=er.schema), er_path, ("entity_id",))
+    report = pp.audit_export_dir(rel_dir)
+    assert report["passed"] is True

@@ -381,3 +381,33 @@ def test_guard_refuses_judgement_not_referencing_match_source_key() -> None:
     # Match is for H8CA99991, but cites Morgan's judgement (X999992 ~ S8NY99992)
     m = _judgement_backed_match(j, source_system="fec_candidate", source_key="H8CA99991")
     assert _violations([m], [j]) == 1
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("source_key", None),
+        ("entity_kind", None),
+        ("source_system", None),
+    ],
+)
+def test_guard_refuses_null_key_or_kind_3vl_bypasses(field: str, value: Any) -> None:
+    j = _sample_judgement()
+    m_judged = _judgement_backed_match(j, **{field: value})
+    assert _violations([m_judged], [j]) == 1
+    m_direct = _direct_match(**{field: value})
+    assert _violations([m_direct], []) == 1
+
+
+def test_guard_refuses_judgement_reference_match_with_null_judgement_id() -> None:
+    m = _direct_match(match_method="judgement_reference", judgement_id=None)
+    assert _violations([m], []) == 1
+
+
+@pytest.mark.parametrize("bad_float", [float("nan"), float("inf"), float("-inf")])
+def test_guard_refuses_nan_and_infinite_confidence(bad_float: float) -> None:
+    j = _sample_judgement(evidence_grade="E4")
+    m = _judgement_backed_match(j, confidence=bad_float)
+    assert _violations([m], [j]) == 1
+    m_direct = _direct_match(confidence=bad_float)
+    assert _violations([m_direct], []) == 1

@@ -591,6 +591,8 @@ def _first_unsorted_row(table: pa.Table, sort_keys: Sequence[str], *, batch_size
     Uses chunked adjacent PyArrow vector comparisons (bounded O(batch_size) temporary memory) matching
     `table.sort_by([(col, 'ascending', 'at_end') for col in sort_keys])`.
     """
+    if batch_size < 2:
+        raise ValueError("batch_size must be >= 2")
     n = table.num_rows
     if n <= 1 or not sort_keys:
         return None
@@ -860,6 +862,7 @@ def audit_export_dir(
             if col in er.column_names and er.num_rows > 0 and er[col].null_count < er.num_rows:
                 non_null = pc.drop_null(_as_string_col(er[col]))
                 tokens = pc.list_flatten(pc.utf8_split_whitespace(non_null))
+                tokens = tokens.filter(pc.not_equal(tokens, ""))
                 if len(tokens) > 0:
                     bad_tok_mask = pc.and_kleene(
                         pc.is_valid(tokens), pc.invert(pc.is_in(tokens, value_set=pub_entities_arr))

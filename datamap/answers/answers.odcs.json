@@ -517,6 +517,13 @@
           "mustBe": 0
         },
         {
+          "name": "guard:closed-list:people.primary_role",
+          "description": "people.primary_role takes only legislator, judge, non_article_iii_judge, executive_official, lobbyist, federal_candidate, candidate, witness, hearing_witness, clinician, sec_insider.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM people WHERE primary_role IS NULL OR primary_role NOT IN ('legislator', 'judge', 'non_article_iii_judge', 'executive_official', 'lobbyist', 'federal_candidate', 'candidate', 'witness', 'hearing_witness', 'clinician', 'sec_insider')",
+          "mustBe": 0
+        },
+        {
           "name": "guard:closed-list:people.status",
           "description": "people.status takes only active, merged, split, duplicate, withdrawn, inactive, rekinded.",
           "type": "sql",

@@ -1273,6 +1273,7 @@ dependencies = [
     { name = "pyarrow" },
     { name = "pyyaml" },
     { name = "refspec" },
+    { name = "splink" },
 ]
 
 [package.dev-dependencies]
@@ -1294,6 +1295,7 @@ requires-dist = [
     { name = "pyarrow", specifier = ">=18.0" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "refspec", git = "https://github.com/Formspec-Labs/RefSpec.git?rev=aa0fbf5e27333cbdb2e17a511ae79cc080df5cbf" },
+    { name = "splink", specifier = ">=4.0" },
 ]
 
 [package.metadata.requires-dev]
@@ -1303,6 +1305,29 @@ dev = [
     { name = "pytest", specifier = ">=8.0" },
 ]
 eval = [{ name = "er-evaluation", specifier = "==2.3.0" }]
+
+[[package]]
+name = "splink"
+version = "5.0.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "duckdb" },
+    { name = "pyarrow" },
+    { name = "sqlglot" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/02/06/2d08a2091a559ff31d0ec36e194fbbeb84cadc934e3b35a3bf27ef2186d2/splink-5.0.0.tar.gz", hash = "sha256:389dfc2669b08889324571d5ef19a068bc8901e3a6ea1cc5c23af95fbe021177", size = 2102971, upload-time = "2026-09-28T14:24:19.446Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/bb/a3/65b2a7aeec049a4b5657c238d7e8e29e11e3803bb8ffae4a5ae538e6aa3e/splink-5.0.0-py3-none-any.whl", hash = "sha256:4b4b99a9d9d59f313a6bee766832d5632d33ff39083d153f5e9a5ab505325a1c", size = 2192907, upload-time = "2026-09-28T14:24:17.751Z" },
+]
+
+[[package]]
+name = "sqlglot"
+version = "30.38.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/99/3b/ea921fa41c82a717beef9f16be9f0760338965f22ddb4ec755805b8806ce/sqlglot-30.38.0.tar.gz", hash = "sha256:ceb92eb0718d698417327b3b00c5490f20ba5e3f2915a1835f55d1d4d35fcf30", size = 6344915, upload-time = "2026-12-04T14:48:49.115Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/12/48/86d2ae4d5a581ab9f01c2b9bcfe5e53dcd40392c2bb165e51d0401119d29/sqlglot-30.38.0-py3-none-any.whl", hash = "sha256:14821a4d618c2882fee96dd10cf96ec04b6a6acc34eba01ed83292a06b47feb1", size = 871983, upload-time = "2026-12-04T14:48:47.063Z" },
+]
 
 [[package]]
 name = "sse-starlette"

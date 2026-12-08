@@ -56,7 +56,7 @@
           "name": "primary_role",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Primary civic role (legislator, judge, candidate, clinician, official).",
+          "description": "Primary civic role, one of legislator, judge, non_article_iii_judge, executive_official, lobbyist, federal_candidate, candidate, witness, hearing_witness, clinician, sec_insider.",
           "required": true
         },
         {

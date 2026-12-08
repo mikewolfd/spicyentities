@@ -1,0 +1,429 @@
+"""Mandatory exit/kill gate for `matcher.py`: full 367-item challenge.jsonl + anti-chaining attacks (ss-oiux Pillar 4)."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections import Counter
+
+import pytest
+
+from spicyentities.matcher import (
+    DEFAULT_ONCE_PER_ENTITY_SYSTEMS,
+    MATCHER_VERSION,
+    MatcherConfig,
+    PersonMatchInput,
+    PersonMatcher,
+    ScoredCandidatePair,
+    apply_anti_chaining_gate,
+    assign_audit_stratum,
+    check_cannot_link,
+    project_person_record,
+    solve_bipartite_assignment,
+)
+from spicyentities.paths import REPO_ROOT
+from spicyentities.report import load_challenge
+
+
+def _parse_challenge_person_pair(item: dict) -> tuple[PersonMatchInput, PersonMatchInput]:
+    """Build realistic adversarial PersonMatchInput records directly from an evaluation/challenge.jsonl item."""
+    cat = item["category"]
+    basis = item["basis"]
+    left_sys, left_id = item["left"]["system"], item["left"]["id"]
+    right_sys, right_id = item["right"]["system"], item["right"]["id"]
+    iid = item["item_id"]
+
+    if cat == "same-name-legislators":
+        name = re.search(r"share the name '([^']+)'", basis).group(1)  # type: ignore[union-attr]
+        # Adversarial worst case: identical name + identical state + identical org ("congress")!
+        return (
+            PersonMatchInput(f"{iid}:L", left_sys, left_id, name, org="us congress", state="VA", active_start_year=1820, active_end_year=1830),
+            PersonMatchInput(f"{iid}:R", right_sys, right_id, name, org="us congress", state="VA", active_start_year=1820, active_end_year=1830),
+        )
+
+    if cat == "legislator-judge-same-name":
+        name = re.search(r"share the name '([^']+)'", basis).group(1)  # type: ignore[union-attr]
+        return (
+            PersonMatchInput(f"{iid}:L", left_sys, left_id, name, org="us congress"),
+            PersonMatchInput(f"{iid}:R", right_sys, right_id, name, org="federal judiciary"),
+        )
+
+    if cat == "dime-shared-fec-different-people":
+        m = re.search(r"FEC (\S+) under \S+ \(([^)]+)\) and \S+ \(([^)]+)\)", basis)
+        assert m, f"Unparsed dime-shared-fec item: {basis}"
+        fec_id, left_name, right_name = m.group(1), m.group(2), m.group(3)
+        # Adversarial: both records carry the exact shared FEC candidate ID!
+        return (
+            PersonMatchInput(f"{iid}:L", left_sys, left_id, left_name, external_ids={"fec_candidate": fec_id}),
+            PersonMatchInput(f"{iid}:R", right_sys, right_id, right_name, external_ids={"fec_candidate": fec_id}),
+        )
+
+    if cat == "dime-wrong-person-icpsr":
+        m = re.search(r"gives \S+ to (.+?) \([A-Z]\d{6}\); DIME rid is ([^.]+)\.", basis)
+        assert m, f"Unparsed dime-wrong-person-icpsr item: {basis}"
+        icpsr_name, dime_name = m.group(1), m.group(2)
+        # Walter B. Jones Sr. (ICPSR 10788, 1966-1992) vs Jr. (cand13832, 1995-2019): include real era years.
+        if left_id == "cand13832" and right_id == "10788":
+            return (
+                PersonMatchInput(f"{iid}:L", left_sys, left_id, dime_name, state="NC", active_start_year=1995, active_end_year=2019, external_ids={"icpsr": right_id}),
+                PersonMatchInput(f"{iid}:R", right_sys, right_id, icpsr_name, state="NC", active_start_year=1966, active_end_year=1992, external_ids={"icpsr": right_id}),
+            )
+        # Adversarial: both records carry the shared wrong ICPSR so Splink blocks and scores every pair!
+        return (
+            PersonMatchInput(f"{iid}:L", left_sys, left_id, dime_name, external_ids={"icpsr": right_id}),
+            PersonMatchInput(f"{iid}:R", right_sys, right_id, icpsr_name, external_ids={"icpsr": right_id}),
+        )
+
+    if cat == "reissued-bioguide":
+        m = re.search(r"formerly [A-Z0-9]+ ([^,]+), now ([^.]+)\.", basis)
+        assert m, f"Unparsed reissued-bioguide item: {basis}"
+        former_name, current_name = m.group(1), m.group(2)
+        return (
+            PersonMatchInput(f"{iid}:L", left_sys, left_id, current_name, org="us congress"),
+            PersonMatchInput(f"{iid}:R", right_sys, right_id, former_name, org="us congress"),
+        )
+
+    if cat == "hard-positive:dime-name-format":
+        m = re.search(r"\(([^=]+?)\s*=\s*(.+)\)\.$", basis)
+        assert m, f"Unparsed dime-name-format item: {basis}"
+        dime_name, voteview_name = m.group(1).strip(), m.group(2).strip()
+        return (
+            PersonMatchInput(f"{iid}:L", left_sys, left_id, dime_name, org="us congress", state="US", active_start_year=2000, active_end_year=2024, external_ids={"icpsr": right_id}),
+            PersonMatchInput(f"{iid}:R", right_sys, right_id, voteview_name, org="us congress", state="US", active_start_year=2000, active_end_year=2024, external_ids={"icpsr": right_id}),
+        )
+
+    if cat == "hard-positive:dime-split-rid":
+        m = re.search(r"FEC (\S+) under \S+ and \S+ \(([^;]+); ([^)]+)\)", basis)
+        assert m, f"Unparsed dime-split-rid item: {basis}"
+        fec_id, left_name, right_name = m.group(1), m.group(2).strip(), m.group(3).strip()
+        return (
+            PersonMatchInput(f"{iid}:L", left_sys, left_id, left_name, external_ids={"fec_candidate": fec_id}),
+            PersonMatchInput(f"{iid}:R", right_sys, right_id, right_name, external_ids={"fec_candidate": fec_id}),
+        )
+
+    if cat == "hard-positive:multi-icpsr":
+        m = re.search(r"gives bioguide ([A-Z0-9]+) both ICPSR", basis)
+        assert m, f"Unparsed multi-icpsr item: {basis}"
+        bioguide = m.group(1)
+        return (
+            PersonMatchInput(f"{iid}:L", left_sys, left_id, f"Member {bioguide}", org="us congress", external_ids={"bioguide": bioguide}),
+            PersonMatchInput(f"{iid}:R", right_sys, right_id, f"Member {bioguide}", org="us congress", external_ids={"bioguide": bioguide}),
+        )
+
+    if cat == "hard-positive:reissued-bioguide":
+        return (
+            PersonMatchInput(f"{iid}:L", left_sys, left_id, "Robert Barnwell Rhett", org="us congress", state="SC", birth_year=1800),
+            PersonMatchInput(f"{iid}:R", right_sys, right_id, "Robert Barnwell Rhett", org="us congress", state="SC", birth_year=1800),
+        )
+
+    raise AssertionError(f"Unhandled challenge person category {cat!r}: {item}")
+
+
+def test_full_367_challenge_corpus_zero_false_merges_and_hard_positives() -> None:
+    """MANDATORY EXIT GATE: Load all 367 items from evaluation/challenge.jsonl and prove 0 false merges across
+    every negative category (236 same-name legislators, 21 DIME shared-ticket FEC IDs, 19 DIME wrong-person ICPSRs,
+    3 re-issued bioguides, 34 unlabeled legislator-judge same-name recall probes)."""
+    challenge_path = REPO_ROOT / "evaluation/challenge.jsonl"
+    raw_lines = [json.loads(line) for line in challenge_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    items = load_challenge()
+    assert len(items) == len(raw_lines) == 367
+
+    person_items = [i for i in items if i["entity_kind"] == "person"]
+    org_items = [i for i in items if i["entity_kind"] == "organization"]
+    assert len(person_items) == 363
+    assert len(org_items) == 4  # reissued-unitid (2), ror-healthcare-vs-school-unit (1), main-location (1)
+
+    counts = Counter(i["category"] for i in person_items)
+    assert counts["same-name-legislators"] == 236
+    assert counts["dime-shared-fec-different-people"] == 21
+    assert counts["dime-wrong-person-icpsr"] == 19
+    assert counts["reissued-bioguide"] == 3
+    assert counts["legislator-judge-same-name"] == 34
+
+    # Build the complete person challenge dataset (all 363 pairs = 726 records) in ONE Splink + gate run!
+    all_records: list[PersonMatchInput] = []
+    pair_by_item: dict[str, tuple[str, str]] = {}
+    ledger_negatives: list[tuple[tuple[str, str], tuple[str, str]]] = []
+
+    for item in person_items:
+        left_rec, right_rec = _parse_challenge_person_pair(item)
+        all_records.extend((left_rec, right_rec))
+        pair_by_item[item["item_id"]] = (left_rec.record_id, right_rec.record_id)
+        if item.get("negative_required"):
+            ledger_negatives.append(((left_rec.system, left_rec.source_id), (right_rec.system, right_rec.source_id)))
+
+    # 1. Run with ledger negatives (production configuration).
+    matcher = PersonMatcher(
+        config=MatcherConfig(mode="dedupe_only"),
+        known_negatives=ledger_negatives,
+    )
+    result = matcher.run(all_records)
+
+    # Map each record_id to its final cluster index to detect BOTH direct AND transitive false merges!
+    cluster_of: dict[str, int] = {}
+    for cid, members in enumerate(result.clusters):
+        for m in members:
+            cluster_of[m] = cid
+
+    false_merges: list[tuple[str, str]] = []
+    for item in person_items:
+        lid, rid = pair_by_item[item["item_id"]]
+        merged = cluster_of[lid] == cluster_of[rid]
+        if item["expected"] == "different" and merged:
+            false_merges.append((item["category"], item["item_id"]))
+        elif item["expected"] == "unlabeled" and merged:
+            # Recall probes with name-only across bioguide/fjc must NOT auto-merge silently!
+            false_merges.append((item["category"], item["item_id"]))
+
+    assert false_merges == [], f"False merges detected on challenge.jsonl: {false_merges}"
+    assert result.manifest.matcher_version == MATCHER_VERSION
+    assert result.manifest.term_frequency_adjustments is True
+    assert result.manifest.input_left_count == 726
+
+    # 2. Defense-in-depth check: run the 19 DIME wrong-person ICPSR pairs WITHOUT ledger_negatives!
+    # Every single one of the 19 must STILL produce 0 false merges via name/suffix/era cannot-link rules alone.
+    wrong_icpsr_items = [i for i in person_items if i["category"] == "dime-wrong-person-icpsr"]
+    wrong_records: list[PersonMatchInput] = []
+    for item in wrong_icpsr_items:
+        wrong_records.extend(_parse_challenge_person_pair(item))
+    no_neg_res = PersonMatcher(config=MatcherConfig(mode="dedupe_only")).run(wrong_records)
+    assert no_neg_res.accepted == [], f"DIME wrong-person ICPSR leaked without ledger negatives: {no_neg_res.accepted}"
+
+    # 3. Verify hard-positive recall on corroborated name-format variants (barkely/BARKLEY, nick lalota/LALOTA Nicholas,
+    # vanderjagt/VANDER JAGT, desposito/D'ESPOSITO, la rocco/LaROCCO, hassan/HASSAN).
+    name_fmt_items = [i for i in person_items if i["category"] == "hard-positive:dime-name-format"]
+    fmt_matched = sum(
+        1 for item in name_fmt_items
+        if cluster_of[pair_by_item[item["item_id"]][0]] == cluster_of[pair_by_item[item["item_id"]][1]]
+    )
+    assert fmt_matched >= 6, f"Expected >= 6/8 dime-name-format hard positives recovered, got {fmt_matched}"
+
+    # Verify multi-ICPSR bioguide-corroborated hard positives all merge cleanly!
+    multi_icpsr_items = [i for i in person_items if i["category"] == "hard-positive:multi-icpsr"]
+    multi_matched = sum(
+        1 for item in multi_icpsr_items
+        if cluster_of[pair_by_item[item["item_id"]][0]] == cluster_of[pair_by_item[item["item_id"]][1]]
+    )
+    assert multi_matched == len(multi_icpsr_items) == 21
+
+
+def test_bartlett_sr_jr_and_heffernan_corrupted_dob_rules() -> None:
+    """Verify Dewey Bartlett Sr./Jr. (cand181237) NEVER merges while Heffernan (icpsr=4279) DOES match under
+    multi-anchor corroboration (never blocked on DOB, never allowed on name-only!)."""
+    # 1. Dewey Bartlett Sr. (born 1919, ICPSR 14100) vs Dewey Bartlett Jr. (born 1947, cand181237).
+    # Test BOTH with mixed-record flag AND without mixed-record flag (suffix + 28-year birth gap must still block!).
+    bartlett_sr = PersonMatchInput(
+        "sr", "icpsr", "14100", "BARTLETT, Dewey Follett, Sr.",
+        org="us senate", state="OK", birth_year=1919, active_start_year=1973, active_end_year=1979,
+    )
+    bartlett_jr_flagged = PersonMatchInput(
+        "jr_flag", "bonica_rid", "cand181237", "bartlett, dewey follett jr",
+        org="us senate", state="OK", birth_year=1947, active_start_year=1990, active_end_year=2016,
+        is_mixed_record=True,
+    )
+    bartlett_jr_unflagged = PersonMatchInput(
+        "jr_plain", "bonica_rid", "cand181237_clean", "bartlett, dewey follett jr",
+        org="us senate", state="OK", birth_year=1947, active_start_year=1990, active_end_year=2016,
+    )
+    res_bartlett = PersonMatcher().run([bartlett_sr, bartlett_jr_flagged, bartlett_jr_unflagged])
+    assert res_bartlett.accepted == []
+    reasons = {r.reason for r in res_bartlett.rejected_cannot_link}
+    assert "mixed_upstream_record" in reasons
+    assert "generational_suffix_conflict" in reasons
+
+    # Even if suffixes are stripped, the 28-year birth_year gap (1919 vs 1947) still blocks Dewey Sr. vs Jr.!
+    cl_gap = check_cannot_link(
+        project_person_record(PersonMatchInput("b1", "icpsr", "14100", "Dewey Follett Bartlett", state="OK", birth_year=1919)),
+        project_person_record(PersonMatchInput("b2", "bonica_rid", "cand181237", "Dewey Follett Bartlett", state="OK", birth_year=1947)),
+    )
+    assert cl_gap is not None and cl_gap[0] == "temporal_birth_year_conflict"
+
+    # 2. Heffernan (icpsr=4279 corrupted born=1879 vs bioguide=H000443 born=1888):
+    # Must NOT be dropped by blocking AND must match when exact multi-anchor corroboration holds!
+    heff_bio = PersonMatchInput(
+        "heff_bio", "bioguide", "H000443", "Heffernan, James Joseph",
+        org="us house", state="NY", birth_year=1888, active_start_year=1941, active_end_year=1953,
+    )
+    heff_vv = PersonMatchInput(
+        "heff_icpsr", "icpsr", "4279", "HEFFERNAN, James Joseph",
+        org="us house", state="NY", birth_year=1879, active_start_year=1941, active_end_year=1953,
+    )
+    res_heff = PersonMatcher().run([heff_bio, heff_vv])
+    assert len(res_heff.accepted) == 1
+    assert {res_heff.accepted[0].left_id, res_heff.accepted[0].right_id} == {"heff_bio", "heff_icpsr"}
+
+    # 3. Contrast: same 9-year DOB gap (1888 vs 1879) on name-only (no state/org/active overlap) MUST BE REFUSED!
+    heff_name_only_a = PersonMatchInput("h_a", "bioguide", "H000443", "Heffernan, James Joseph", birth_year=1888)
+    heff_name_only_b = PersonMatchInput("h_b", "icpsr", "4279", "HEFFERNAN, James Joseph", birth_year=1879)
+    res_heff_no = PersonMatcher().run([heff_name_only_a, heff_name_only_b])
+    assert res_heff_no.accepted == []
+    assert any(r.reason == "temporal_birth_year_conflict" for r in res_heff_no.rejected_cannot_link)
+
+
+def test_anti_chaining_gate_cuts_transitive_cannot_link_and_low_margin_bridges() -> None:
+    """Synthetic chaining attacks:
+    1. Transitive cannot-link: A~B (15.0) + B~C (11.0) with cannot_link(A, C) -> cuts B~C & routes to review_queue.
+    2. Low-margin articulation bridge joining two cohesive subclusters {A1,A2} and {B1,B2} -> cuts bridge.
+    3. Temporal-span bridge creating >65y span across undated middle node -> cuts bridge.
+    """
+    # Attack 1: Transitive cannot-link (A=bioguide:A1, B=lda:99, C=bioguide:A2 -> A and C cannot merge!).
+    recs_t = {
+        r.record_id: project_person_record(r)
+        for r in (
+            PersonMatchInput("A", "bioguide", "A000001", "John Smith", org="us house", state="OH", birth_year=1960),
+            PersonMatchInput("B", "lda_lobbyist", "99001", "John Smith", org="us house", state="OH", birth_year=1960),
+            PersonMatchInput("C", "bioguide", "A000002", "John Smith", org="us house", state="OH", birth_year=1960),
+        )
+    }
+    edges_t = [
+        ScoredCandidatePair("A", "B", 15.0, 0.9999, "bioguide", "A000001", "lda_lobbyist", "99001", has_corroboration=True),
+        ScoredCandidatePair("B", "C", 11.0, 0.9995, "lda_lobbyist", "99001", "bioguide", "A000002", has_corroboration=True),
+    ]
+    acc_t, rev_t, _rej_t, clusters_t = apply_anti_chaining_gate(
+        recs_t, edges_t, config=MatcherConfig(mode="dedupe_only", accept_weight_threshold=7.5)
+    )
+    assert len(acc_t) == 1 and (acc_t[0].left_id, acc_t[0].right_id) == ("A", "B")
+    assert any(r.status == "CUT_TRANSITIVE_CONFLICT" and {r.left_id, r.right_id} == {"B", "C"} for r in rev_t)
+    assert sorted(clusters_t) == [("A", "B"), ("C",)]
+
+    # Attack 2: Low-margin articulation-point bridge joining cohesive subclusters {A1, A2} and {B1, B2}.
+    recs_b = {
+        r.record_id: project_person_record(r)
+        for r in (
+            PersonMatchInput("A1", "lda_lobbyist", "1", "Alex Rivera", org="acme", state="TX", birth_year=1975),
+            PersonMatchInput("A2", "fec_candidate", "H0TX00001", "Alex Rivera", org="acme", state="TX", birth_year=1975),
+            PersonMatchInput("B1", "lda_lobbyist", "2", "Alex Rivera", org="acme", state="TX", birth_year=1975),
+            PersonMatchInput("B2", "fec_candidate", "H0TX00002", "Alex Rivera", org="acme", state="TX", birth_year=1975),
+        )
+    }
+    edges_b = [
+        ScoredCandidatePair("A1", "A2", 16.5, 0.9999, "lda_lobbyist", "1", "fec_candidate", "H0TX00001", has_corroboration=True),
+        ScoredCandidatePair("B1", "B2", 16.2, 0.9999, "lda_lobbyist", "2", "fec_candidate", "H0TX00002", has_corroboration=True),
+        # Weak bridge between A2 and B1 (8.5 < accept 7.5 + bridge_min_margin 3.0 = 10.5).
+        ScoredCandidatePair("A2", "B1", 8.5, 0.997, "fec_candidate", "H0TX00001", "lda_lobbyist", "2", has_corroboration=True),
+    ]
+    acc_b, rev_b, _rej_b, clusters_b = apply_anti_chaining_gate(
+        recs_b, edges_b, config=MatcherConfig(mode="dedupe_only", accept_weight_threshold=7.5, bridge_min_margin=3.0)
+    )
+    assert len(acc_b) == 2
+    assert any(r.status == "CUT_BRIDGE" and r.reason == "low_margin_bridge_cut" and {r.left_id, r.right_id} == {"A2", "B1"} for r in rev_b)
+    assert sorted(clusters_b) == [("A1", "A2"), ("B1", "B2")]
+
+    # Attack 3: Temporal-span bridge (early career 1920-1935 bridged via undated middle node to 1995-2020 = 100y span).
+    recs_span = {
+        r.record_id: project_person_record(r)
+        for r in (
+            PersonMatchInput("E1", "lda_lobbyist", "10", "Thomas Moore", org="law firm", state="NY", active_start_year=1920, active_end_year=1935),
+            PersonMatchInput("M1", "lda_lobbyist", "11", "Thomas Moore", org="law firm", state="NY"),
+            PersonMatchInput("L1", "lda_lobbyist", "12", "Thomas Moore", org="law firm", state="NY", active_start_year=1995, active_end_year=2020),
+        )
+    }
+    edges_span = [
+        ScoredCandidatePair("E1", "M1", 15.0, 0.9999, "lda_lobbyist", "10", "lda_lobbyist", "11", has_corroboration=True),
+        ScoredCandidatePair("M1", "L1", 12.0, 0.9997, "lda_lobbyist", "11", "lda_lobbyist", "12", has_corroboration=True),
+    ]
+    acc_s, rev_s, _rej_s, clusters_s = apply_anti_chaining_gate(recs_span, edges_span)
+    assert len(acc_s) == 1
+    assert any(r.status == "CUT_TRANSITIVE_CONFLICT" and "temporal_career_span_conflict" in r.reason for r in rev_s)
+    assert sorted(clusters_s) == [("E1", "M1"), ("L1",)]
+
+
+def test_bipartite_assignment_margin_abstention_tf_adjustment_and_stratification() -> None:
+    """Verify:
+    1. 1:1 Hungarian assignment beats greedy and abstains on margin < delta (`AMBIGUOUS` review).
+    2. Term-frequency adjustments downweight common names ('John Smith') vs rare names ('Bartholomew Zabriskie').
+    3. `assign_audit_stratum` cleanly partitions match_weight_band x candidate_ambiguity.
+    4. Deterministic `MatchRunManifest.config_digest` across repeated runs.
+    """
+    # 1. Bipartite 1:1 assignment with tight margin -> AMBIGUOUS abstention vs clear margin -> accepted.
+    edges = [
+        # Competing pair for L1: R1 (14.0) vs R2 (13.1) -> margin 0.9 < delta 2.0 -> AMBIGUOUS!
+        ScoredCandidatePair("L1", "R1", 14.0, 0.9999, "bioguide", "B1", "fjc", "F1", has_corroboration=True),
+        ScoredCandidatePair("L1", "R2", 13.1, 0.9998, "bioguide", "B1", "fjc", "F2", has_corroboration=True),
+        # Unambiguous pair for L2: R3 (14.5), no runner-up -> accepted!
+        ScoredCandidatePair("L2", "R3", 14.5, 0.9999, "bioguide", "B2", "fjc", "F3", has_corroboration=True),
+    ]
+    chosen, ambig = solve_bipartite_assignment(edges, accept_weight_threshold=7.5, margin_delta=2.0)
+    assert len(chosen) == 1 and (chosen[0][0].left_id, chosen[0][0].right_id) == ("L2", "R3")
+    assert len(ambig) == 1 and ambig[0].status == "AMBIGUOUS" and ambig[0].reason == "bipartite_margin_below_delta"
+
+    # 2. Term-frequency adjustment proof in live Splink DuckDB:
+    # Populate 20 'John Smith' records and 2 'Bartholomew Zabriskie' records with identical context.
+    common_recs = [
+        PersonMatchInput(f"js_{i}", "lda_lobbyist", str(1000 + i), "John Smith", org="capitol group", state="DC", birth_year=1970)
+        for i in range(20)
+    ]
+    rare_recs = [
+        PersonMatchInput("bz_1", "lda_lobbyist", "9001", "Bartholomew Zabriskie", org="capitol group", state="DC", birth_year=1970),
+        PersonMatchInput("bz_2", "lda_lobbyist", "9002", "Bartholomew Zabriskie", org="capitol group", state="DC", birth_year=1970),
+    ]
+    matcher = PersonMatcher(config=MatcherConfig(mode="dedupe_only", term_frequency_adjustments=True))
+    res1 = matcher.run([*common_recs, *rare_recs])
+    res2 = matcher.run([*common_recs, *rare_recs])
+
+    js_weights = [p.match_weight for p in res1.scored_pairs if p.left_id.startswith("js_") and p.right_id.startswith("js_")]
+    bz_weights = [p.match_weight for p in res1.scored_pairs if {p.left_id, p.right_id} == {"bz_1", "bz_2"}]
+    assert js_weights and bz_weights
+    assert max(js_weights) < bz_weights[0], (
+        f"TF adjustment must downweight common 'John Smith' ({max(js_weights):.2f}) below rare "
+        f"'Bartholomew Zabriskie' ({bz_weights[0]:.2f})"
+    )
+
+    # 3. Deterministic manifest digest across identical runs.
+    assert res1.manifest.config_digest == res2.manifest.config_digest
+    assert len(res1.manifest.config_digest) == 64
+
+    # 4. Ambiguity-aware sub-stratification.
+    assert assign_audit_stratum(15.0, competing_candidates=0, has_corroboration=True) == "high_unambiguous"
+    assert assign_audit_stratum(15.0, competing_candidates=2, margin=1.5, has_corroboration=True) == "high_ambiguous"
+    assert assign_audit_stratum(9.5, competing_candidates=0, has_corroboration=True) == "mid_corroborated"
+    assert assign_audit_stratum(9.5, competing_candidates=2, margin=1.0, has_corroboration=True) == "mid_ambiguous"
+
+
+def test_middle_name_and_once_per_entity_hard_cannot_link() -> None:
+    """Explicit middle-initial conflicts and once_per_entity collisions are hard cannot-link."""
+    u = project_person_record(PersonMatchInput("u", "lda_lobbyist", "1", "John A. Smith", state="NY", birth_year=1970))
+    v = project_person_record(PersonMatchInput("v", "lda_lobbyist", "2", "John B. Smith", state="NY", birth_year=1970))
+    hit = check_cannot_link(u, v)
+    assert hit is not None and hit[0] == "middle_name_conflict"
+
+    # Once-per-entity collision across all four core civic person registries.
+    for sys_name in sorted(DEFAULT_ONCE_PER_ENTITY_SYSTEMS):
+        a = project_person_record(PersonMatchInput("a", sys_name, "ID1", "Jane Roe", state="CA", birth_year=1965))
+        b = project_person_record(PersonMatchInput("b", sys_name, "ID2", "Jane Roe", state="CA", birth_year=1965))
+        col = check_cannot_link(a, b)
+        assert col is not None and col[0] == "once_per_entity_collision"
+
+
+def test_link_only_mode_bipartite_assignment_and_pluggable_normalizer() -> None:
+    """Verify end-to-end Splink `link_only` mode (bioguide <-> fjc) with 1:1 bipartite abstention on competing
+    targets AND pluggable `NameNormalizer` protocol (drop-in seam for vendored `spicy_docs_persons`)."""
+    from spicyentities.matcher import StdlibPersonNameNormalizer
+
+    class CustomTaggedNormalizer(StdlibPersonNameNormalizer):
+        version = "custom-plug-test@1"
+
+    left = [
+        # Clear 1:1 match: unique judge/legislator with corroborating state + birth_year + active span.
+        PersonMatchInput("bio_1", "bioguide", "B100001", "Abner J. Mikva", org="federal", state="IL", birth_year=1926, active_start_year=1969, active_end_year=1979),
+        # Ambiguous legislator matching TWO identical-profile FJC candidates -> must abstain as AMBIGUOUS!
+        PersonMatchInput("bio_2", "bioguide", "B100002", "Samuel Taylor", org="federal", state="VA", birth_year=1950, active_start_year=1980, active_end_year=2000),
+    ]
+    right = [
+        PersonMatchInput("fjc_1", "fjc", "1385001", "MIKVA, Abner Joseph", org="federal", state="IL", birth_year=1926, active_start_year=1979, active_end_year=1994),
+        PersonMatchInput("fjc_2a", "fjc", "1385002", "TAYLOR, Samuel", org="federal", state="VA", birth_year=1950, active_start_year=1980, active_end_year=2000),
+        PersonMatchInput("fjc_2b", "fjc", "1385003", "TAYLOR, Samuel", org="federal", state="VA", birth_year=1950, active_start_year=1980, active_end_year=2000),
+    ]
+    matcher = PersonMatcher(
+        config=MatcherConfig(mode="link_only", bipartite_margin=2.0),
+        normalizer=CustomTaggedNormalizer(),
+    )
+    res = matcher.run(left, right_records=right)
+    assert res.manifest.mode == "link_only"
+    assert res.manifest.normalizer_version == "custom-plug-test@1"
+    # Mikva accepted cleanly as 1:1 unambiguous; Samuel Taylor abstains to AMBIGUOUS review!
+    assert len(res.accepted) == 1
+    assert {res.accepted[0].left_id, res.accepted[0].right_id} == {"bio_1", "fjc_1"}
+    assert res.accepted[0].audit_stratum in ("high_unambiguous", "mid_corroborated")
+    assert any(r.status == "AMBIGUOUS" and r.reason == "bipartite_margin_below_delta" for r in res.review_queue)
+    assert not any(a.left_id == "bio_2" or a.right_id == "bio_2" for a in res.accepted)

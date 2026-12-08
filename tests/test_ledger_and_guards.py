@@ -354,3 +354,39 @@ def test_generation_pruning_keeps_the_newest_three_and_the_selected_one(tmp_path
     assert GENERATIONS_KEPT == 3
     assert sorted(p.name for p in pruned) == ["gen0", "gen2"]
     assert sorted(p.name for p in generations.iterdir()) == [".gen9.selecting", "current", "gen1", "gen3", "gen4", "gen5"]
+
+
+def test_person_primary_roles_closed_list_guard_accepts_valid_and_refuses_unknown() -> None:
+    """ss-oiux Pillar 1: people.primary_role is enforced as a closed list in guards.CLOSED_LISTS."""
+    import duckdb
+    import pyarrow as pa
+
+    from spicyentities.guards import CLOSED_LISTS, PERSON_PRIMARY_ROLES, entity_resolution_guards
+
+    assert ("people", "primary_role", PERSON_PRIMARY_ROLES) in CLOSED_LISTS
+    for required in (
+        "legislator",
+        "judge",
+        "non_article_iii_judge",
+        "executive_official",
+        "lobbyist",
+        "federal_candidate",
+        "witness",
+        "hearing_witness",
+        "clinician",
+        "candidate",
+        "sec_insider",
+    ):
+        assert required in PERSON_PRIMARY_ROLES
+
+    rule, = (r for r in entity_resolution_guards() if r["name"] == "guard:closed-list:people.primary_role")
+    assert rule["mustBe"] == 0
+
+    con = duckdb.connect(":memory:")
+    valid_tbl = pa.table({"primary_role": pa.array(list(PERSON_PRIMARY_ROLES), type=pa.string())})
+    con.register("people", valid_tbl)
+    assert con.execute(rule["query"]).fetchone()[0] == 0
+
+    invalid_tbl = pa.table({"primary_role": pa.array(["legislator", "rogue_role", "", None], type=pa.string())})
+    con.register("people", invalid_tbl)
+    assert con.execute(rule["query"]).fetchone()[0] == 3

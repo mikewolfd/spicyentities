@@ -26,6 +26,7 @@ from spicyentities.guards import (
     MENTION_IDENTIFIER_PATTERN,
     MENTION_SYSTEMS,
     METHOD_VERSION_PATTERN,
+    PERSON_PRIMARY_ROLES,
     REDIRECT_REASONS,
     RELATIONSHIP_ASSERTERS,
     RELATIONSHIP_ID_PATTERN,
@@ -51,6 +52,11 @@ from spicyentities.agencies import AgencyView, agency_records, load_agency_view
 from spicyentities.bundles import Pins, load_pins
 from spicyentities.discovery import profile_recipes
 from spicyentities.landing import _pattern, landed
+from spicyentities.landing_people import (
+    PeopleLanding,
+    empty_people_landing,
+    materialize_people_bulk,
+)
 from spicyentities.landing_registrants import BULK_SYSTEMS, RegistrantLanding, landed_registrants
 from spicyentities.ledger import EntityClaim, Ledger
 from spicyentities.names import NAME_RULE
@@ -683,7 +689,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("canonical_name", "string", "Display name; equals the entity's current canonical label.", required=True),
                 _col("normalized_name", "string", "Normalized person name key. Not an identity key: same-name people stay distinct.", required=True),
                 _col("birth_year", "integer", "Four-digit birth year when published in public authority records."),
-                _col("primary_role", "string", "Primary civic role (legislator, judge, candidate, clinician, official).", required=True),
+                _col("primary_role", "string", f"Primary civic role, one of {', '.join(PERSON_PRIMARY_ROLES)}.", required=True),
                 status_col,
                 audience_col,
             ],
@@ -1792,10 +1798,19 @@ def _registrants(specs: Sequence[Mapping[str, Any]], pins: Pins) -> RegistrantLa
     return landed_registrants(tuple((system, _pattern(system).pattern) for system in BULK_SYSTEMS), reserved, pins)
 
 
+def _bulk_people(specs: Sequence[Mapping[str, Any]], pins: Pins) -> PeopleLanding:
+    """Column-wise Arrow/DuckDB people landing hook for Wave 2/3/4 civic registries (ss-oiux Pillar 3).
+
+    Returns an empty `PeopleLanding` for seed-v31 so zero existing rows change while wiring the
+    `BulkRows` seam through `_claims()` and `_seed_rows_by_dataset()`.
+    """
+    return empty_people_landing()
+
+
 def _claims(specs: Sequence[Mapping[str, Any]], pins: Pins) -> list[EntityClaim]:
     """Ledger claims: an entity recovers its ID through any identifier it has held,
     except an ended value of a time-scoped system, which may now name another entity.
-    The column-wise registrants hold only their anchor, so it is their whole claim."""
+    The column-wise registrants and bulk people hold their anchors as their claims."""
     claims = [EntityClaim(spec["kind"], spec["anchor"], tuple(
         (system, value) for system, value, _, _, valid_through in spec["identifiers"]
         if valid_through is None or system not in TIME_SCOPED_SYSTEMS))
@@ -1803,6 +1818,11 @@ def _claims(specs: Sequence[Mapping[str, Any]], pins: Pins) -> list[EntityClaim]
     reg = _registrants(specs, pins)
     claims += [EntityClaim("organization", anchor, (anchor,)) for anchor in zip(
         reg.entities["anchor_system"].to_pylist(), reg.entities["anchor_identifier"].to_pylist(), strict=True)]
+    bulk_ppl = _bulk_people(specs, pins)
+    if bulk_ppl.entities.num_rows > 0:
+        claims += [EntityClaim("person", anchor, (anchor,)) for anchor in zip(
+            bulk_ppl.entities["anchor_system"].to_pylist(), bulk_ppl.entities["anchor_identifier"].to_pylist(),
+            strict=True)]
     return claims
 
 
@@ -2093,6 +2113,12 @@ def _seed_rows_by_dataset(
         "entity_kind": pa.array(["organization"] * m), "valid_from": pa.nulls(m, pa.date32()),
         "valid_through": pa.nulls(m, pa.date32())})
     bulk_sources = frozenset(reg.sources)
+    bulk_ppl_landing = _bulk_people(specs, pins)
+    bulk_ppl = materialize_people_bulk(bulk_ppl_landing, ids)
+    if bulk_ppl.people.num_rows > 0:
+        bulk_ids = pa.concat_tables([bulk_ids, bulk_ppl.entity_identifiers.cast(bulk_ids.schema)])
+        bulk_labels = pa.concat_tables([bulk_labels, bulk_ppl.entity_labels.cast(bulk_labels.schema)])
+        bulk_sources = bulk_sources | bulk_ppl.sources
 
     avery, morgan = pid("bioguide", "X999991"), pid("bioguide", "X999992")
     sage = pid("nppes", "1999999919")
@@ -2123,6 +2149,11 @@ def _seed_rows_by_dataset(
             "person_id": pa.array([row["person_id"] for row in people], pa.string()),
             "audience": pa.array([row["audience"] for row in people], pa.string()),
         })
+        if bulk_ppl.people.num_rows > 0:
+            people_aud = pa.concat_tables([
+                people_aud,
+                bulk_ppl.people.select(["person_id", "audience"]).cast(people_aud.schema),
+            ])
         orgs_aud = pa.concat_tables([
             pa.table({
                 "org_id": pa.array([row["org_id"] for row in organizations], pa.string()),
@@ -2169,7 +2200,11 @@ def _seed_rows_by_dataset(
     return {
         "source/federal-agencies": agency_rows,
         "source/sam-entities-ref": [sam_row],
-        "linked/people": people,
+        "linked/people": BulkRows(
+            people,
+            bulk_ppl.people if bulk_ppl.people.num_rows > 0 else None,
+            bulk_ppl.sources,
+        ),
         "linked/organizations": BulkRows(organizations, bulk_orgs, bulk_sources),
         "linked/entity-relationships": BulkRows(
             [{**{k: v for k, v in edge.items() if k != "source"}, "source_sha256": sha_by_system[edge["source"]]}
@@ -2188,7 +2223,7 @@ def _seed_rows_by_dataset(
         "linked/entity-lifecycle-events": events,
         "linked/entity-overrides": [],
         "linked/review-queue": sorted(_lda_episodes_agree(rule_queue(
-            [*gov["queue"], *landing.queue, *reg.queue, *proposals, *rels.review,
+            [*gov["queue"], *landing.queue, *reg.queue, *bulk_ppl_landing.queue, *proposals, *rels.review,
              *(parents.review if (parents := landed_ultimate_parents(pins)) else ()), *witnesses.queue,
              *(row for row, _ in SETTLED_RECORDS)],
             {**gov["decided"], **landing.decided, **name_decided, **witnesses.decided,

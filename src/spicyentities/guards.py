@@ -27,6 +27,23 @@ from spicyentities.agencies import OPEN_SUCCESSIONS
 from spicyentities.rulings import PUBLIC_FEDERAL_RECORDS, WITHDRAWN_QUEUE_ROWS, WITNESS_PUBLICATION
 
 ENTITY_KINDS = ("person", "organization")
+# Closed vocabulary of civic person primary roles (ss-oiux): covers all live seed-v31 roles
+# (`legislator`, `judge`, `hearing_witness`, `clinician`, `candidate`, `sec_insider`) plus
+# Wave 2/3/4 civic person resolution roles (`non_article_iii_judge`, `executive_official`,
+# `lobbyist`, `federal_candidate`, `witness`).
+PERSON_PRIMARY_ROLES = (
+    "legislator",
+    "judge",
+    "non_article_iii_judge",
+    "executive_official",
+    "lobbyist",
+    "federal_candidate",
+    "candidate",
+    "witness",
+    "hearing_witness",
+    "clinician",
+    "sec_insider",
+)
 # "rekinded" (E3 section 8, owner contract change 2026-12-05): an entity minted under the wrong kind (an organization
 # minted as a person) is retired and redirects, in one hop, to the entity of the other kind that replaces it.
 STATUSES = ("active", "merged", "split", "duplicate", "withdrawn", "inactive", "rekinded")
@@ -379,6 +396,7 @@ LINKED_PRIMARY_KEYS: Mapping[str, tuple[str, ...]] = {
 }
 
 CLOSED_LISTS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("people", "primary_role", PERSON_PRIMARY_ROLES),
     ("people", "status", STATUSES),
     ("people", "audience", AUDIENCES),
     ("organizations", "status", STATUSES),

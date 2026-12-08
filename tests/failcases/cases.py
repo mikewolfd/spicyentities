@@ -106,6 +106,11 @@ def bad_judgement(rows: Rows, ledger: Ledger) -> None:
     rows["linked/entity-judgements"][0]["judgement"] = "probable"
 
 
+@case("person-primary-role-outside-the-closed-list", "guard:closed-list:people.primary_role")
+def bad_person_primary_role(rows: Rows, ledger: Ledger) -> None:
+    rows["linked/people"][0]["primary_role"] = "unknown_civic_role"
+
+
 @case("evidence-grade-as-a-score", "guard:closed-list:entity_judgements.evidence_grade")
 def float_grade(rows: Rows, ledger: Ledger) -> None:
     rows["linked/entity-judgements"][0]["evidence_grade"] = "0.97"

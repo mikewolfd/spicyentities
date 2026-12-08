@@ -165,3 +165,146 @@ def test_the_precision_gate_refuses_labels_or_audit_pins_that_disagree() -> None
     diff["identity_field_changes_count"] = 1
     with pytest.raises(ValueError, match=f"pinned {VOTEVIEW_R2_DIFF_PIN} does not match"):
         precision_gate(Swapped({VOTEVIEW_R2_DIFF_PIN: json.dumps(diff).encode()}))  # type: ignore[arg-type]
+
+
+def test_post_estimate_audit_registry_folds_new_strata_and_rejects_digest_mismatch() -> None:
+    """ss-oiux Pillar 2: generalized digest-pinned post-estimate audit registry folds new strata into pooled_lower()
+    and refuses any mismatched SHA-256 or tampered JSON audit payload."""
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    from spicyentities.precision import (
+        POST_ESTIMATE_AUDIT_REGISTRY,
+        PostEstimateAuditEntry,
+        make_json_audit_validator,
+    )
+
+    require_phase2_bundles(ESTIMATE_PIN, WITNESS_AUDIT_PIN, VOTEVIEW_R2_DIFF_PIN, "est-labels-a", "est-labels-b")
+    pins = load_pins()
+
+    new_stratum = "person:fec_candidate~lda_lobbyist@splink-person@v1"
+    audit_payload = json.dumps({
+        "stratum": new_stratum,
+        "N_h": 4_000,
+        "n": 40,
+        "successes": 40,
+        "errors": 0,
+        "census": False,
+    }).encode("utf-8")
+    audit_sha = sha256(audit_payload).hexdigest()
+
+    class AugmentedPins:
+        def __init__(self, extra_bytes: dict[str, bytes], extra_sha: dict[str, str]) -> None:
+            self._extra_bytes = extra_bytes
+            self._extra_sha = extra_sha
+
+        def __contains__(self, name: str) -> bool:
+            return name in self._extra_bytes or name in pins
+
+        def __getitem__(self, name: str):  # noqa: ANN204
+            if name in self._extra_sha:
+                return SimpleNamespace(sha256=self._extra_sha[name])
+            return pins[name]
+
+        def bytes(self, name: str) -> bytes:
+            if name in self._extra_bytes:
+                return self._extra_bytes[name]
+            return pins.bytes(name)
+
+    entry = PostEstimateAuditEntry(
+        stratum=new_stratum,
+        evidence_pin="wave2-lobbyist-audit",
+        N_h=4_000,
+        n=40,
+        successes=40,
+        census=False,
+        expected_sha256=audit_sha,
+        validator=make_json_audit_validator(stratum=new_stratum, N_h=4_000, n=40, successes=40),
+    )
+    extended_registry = (*POST_ESTIMATE_AUDIT_REGISTRY, entry)
+    aug_pins = AugmentedPins({"wave2-lobbyist-audit": audit_payload}, {"wave2-lobbyist-audit": audit_sha})
+
+    res = precision_gate(aug_pins, post_estimate_registry=extended_registry)  # type: ignore[arg-type]
+    assert res["n"] == 454 + 40
+    assert res["one_sided_lower"] >= THRESHOLD
+    assert res["covered_strata"][new_stratum] == {"N_h": 4_000, "n": 40, "successes": 40, "census": False}
+    assert res["audit_pins"]["wave2-lobbyist-audit"] == audit_sha
+
+    # Mismatched raw bytes (tampered artifact) refuses with digest mismatch.
+    tampered = AugmentedPins({"wave2-lobbyist-audit": b'{"tampered": true}'}, {"wave2-lobbyist-audit": audit_sha})
+    with pytest.raises(ValueError, match="digest mismatch"):
+        precision_gate(tampered, post_estimate_registry=extended_registry)  # type: ignore[arg-type]
+
+    # Mismatched pin manifest SHA-256 also refuses with digest mismatch.
+    wrong_pin_sha = AugmentedPins({"wave2-lobbyist-audit": audit_payload}, {"wave2-lobbyist-audit": "f" * 64})
+    with pytest.raises(ValueError, match="digest mismatch"):
+        precision_gate(wrong_pin_sha, post_estimate_registry=extended_registry)  # type: ignore[arg-type]
+
+
+def test_plan_stratum_sample_size_reproduces_kish_neff_cliff_and_plans_budgets() -> None:
+    """ss-oiux Pillar 2: Kish n_eff cliff demonstration and exact minimum blind-audit sample size planning."""
+    from spicyentities.precision import ProposedStratum, plan_stratum_sample_size, simulate_pooled_lower
+
+    require_phase2_bundles(ESTIMATE_PIN, WITNESS_AUDIT_PIN, VOTEVIEW_R2_DIFF_PIN, "est-labels-a", "est-labels-b")
+    baseline_gate = precision_gate()
+    baseline = list(baseline_gate["covered_strata"].values())
+
+    # Reproduce exact baseline pooled_lower() via simulate_pooled_lower().
+    base_sim = simulate_pooled_lower(baseline)
+    assert base_sim["n_eff"] == pytest.approx(383.00766342374203, abs=1e-12)
+    assert base_sim["one_sided_lower"] == pytest.approx(0.9922089103270595, abs=1e-12)
+    assert base_sim["clears_threshold"] is True
+
+    # Kish n_eff cliff: adding a large new stratum N_h = 51,755 with 0 errors fails at n_h=40 and n_h=100!
+    sim_40 = simulate_pooled_lower(baseline, [("wave3-large", 51_755, 0, 40)])
+    sim_100 = simulate_pooled_lower(baseline, [("wave3-large", 51_755, 0, 100)])
+    assert sim_40["clears_threshold"] is False and sim_40["one_sided_lower"] < THRESHOLD
+    assert sim_100["clears_threshold"] is False and sim_100["one_sided_lower"] < THRESHOLD
+
+    # Planner finds the exact minimum n_h clearing 0.99 (and confirms n_h - 1 fails!).
+    plan_99 = plan_stratum_sample_size(baseline, ("wave3-large", 51_755, 0), target_lower=THRESHOLD)
+    assert plan_99["feasible"] is True
+    n_req = plan_99["n_h"]
+    assert n_req == 111
+    assert plan_99["n_eff"] == pytest.approx(299.51019180709113, abs=1e-6)
+    assert plan_99["one_sided_lower"] >= THRESHOLD
+    sim_below = simulate_pooled_lower(baseline, [("wave3-large", 51_755, 0, n_req - 1)])
+    assert sim_below["one_sided_lower"] < THRESHOLD
+
+    # Tolerating 1 error in the new stratum pushes the required sample above 220 (and >270 at 0.992 margin).
+    plan_err1 = plan_stratum_sample_size(baseline, ("wave3-large", 51_755, 1), target_lower=THRESHOLD)
+    assert plan_err1["feasible"] is True and plan_err1["n_h"] == 223
+    assert plan_err1["one_sided_lower"] >= THRESHOLD
+    plan_err1_992 = plan_stratum_sample_size(baseline, ("wave3-large", 51_755, 1), target_lower=0.992)
+    assert plan_err1_992["feasible"] is True and plan_err1_992["n_h"] >= 270
+    assert plan_err1_992["one_sided_lower"] >= 0.992
+
+    # Standalone (unpooled) stratum N_h = 51,755 at 0 errors requires n_h = 299 (classic 3/n rule of thumb).
+    plan_solo = plan_stratum_sample_size([], ("wave3-large", 51_755, 0), target_lower=THRESHOLD)
+    assert plan_solo["feasible"] is True and plan_solo["n_h"] == 299
+    assert plan_solo["one_sided_lower"] >= THRESHOLD
+
+    # Higher safety margin (0.992) requires strictly more blind-audit labels.
+    plan_992 = plan_stratum_sample_size(
+        baseline, ProposedStratum("wave3-large", 51_755, expected_errors=0), target_lower=0.992
+    )
+    assert plan_992["feasible"] is True and plan_992["n_h"] == 145 > n_req
+    assert plan_992["one_sided_lower"] >= 0.992
+
+    # Multi-stratum Kish-optimal planning across two new strata (unambiguous vs ambiguous).
+    multi = plan_stratum_sample_size(
+        baseline,
+        [
+            ProposedStratum("high_unambiguous", 35_000, expected_errors=0),
+            ProposedStratum("high_ambiguous", 16_755, expected_errors=0),
+        ],
+        target_lower=THRESHOLD,
+    )
+    assert multi["feasible"] is True
+    assert multi["one_sided_lower"] >= THRESHOLD
+    by_id = {row["stratum_id"]: row for row in multi["per_stratum"]}
+    assert by_id["high_unambiguous"]["n_h"] > by_id["high_ambiguous"]["n_h"]
+
+    # Budget cap too small returns feasible=False cleanly.
+    capped = plan_stratum_sample_size(baseline, ("wave3-large", 51_755, 0), target_lower=THRESHOLD, max_n=100)
+    assert capped["feasible"] is False and capped["required_n"] is None and capped["one_sided_lower"] < THRESHOLD

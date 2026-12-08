@@ -751,6 +751,14 @@ class MatcherConfig:
     em_seed: int = 42
     probability_two_random_records_match: float = 0.001
     term_frequency_adjustments: bool = True
+    enable_community_refinement: bool = False
+    community_min_component_size: int = 4
+    community_resolution: float = 1.0
+    community_min_modularity_gain: float = 1e-6
+    community_min_split_modularity: float = 0.0
+    community_min_internal_density_ratio: float = 0.25
+    community_max_levels: int = 8
+    community_max_iterations: int = 32
 
 
 @dataclass(frozen=True, slots=True)
@@ -798,9 +806,27 @@ class ReviewQueueItem:
     right_source_id: str
     match_weight: float
     match_probability: float
-    status: Literal["AMBIGUOUS", "REVIEW", "CUT_BRIDGE", "CUT_TRANSITIVE_CONFLICT", "BLOCKED_CANNOT_LINK"]
+    status: Literal[
+        "AMBIGUOUS",
+        "REVIEW",
+        "CUT_BRIDGE",
+        "CUT_TRANSITIVE_CONFLICT",
+        "CUT_COMMUNITY",
+        "BLOCKED_CANNOT_LINK",
+    ]
     reason: str
     detail: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class CommunityRefinementResult:
+    """Result of deterministic pure-Python Louvain/Leiden modularity & connectedness refinement."""
+
+    communities: tuple[tuple[str, ...], ...]
+    cut_edges: tuple[tuple[str, str], ...]
+    modularity_before: float
+    modularity_after: float
+    levels_run: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -1582,6 +1608,491 @@ def _component_temporal_implausible(
     return None
 
 
+def _compute_partition_modularity(
+    communities: Sequence[Sequence[str]],
+    weights: Mapping[tuple[str, str], float],
+    deg: Mapping[str, float],
+    two_m: float,
+    resolution: float,
+) -> float:
+    """Compute exact undirected modularity Q(P) with resolution gamma on the original graph."""
+    if two_m <= 0.0:
+        return 0.0
+    comm_of: dict[str, int] = {}
+    sigma_tot: list[float] = [0.0] * len(communities)
+    sigma_in: list[float] = [0.0] * len(communities)
+    for idx, comm in enumerate(communities):
+        tot = 0.0
+        for node in comm:
+            comm_of[node] = idx
+            tot += deg.get(node, 0.0)
+        sigma_tot[idx] = tot
+    for (u, v), w in weights.items():
+        cu = comm_of.get(u)
+        if cu is not None and cu == comm_of.get(v):
+            sigma_in[cu] += 2.0 * w
+    inv_2m = 1.0 / two_m
+    total = 0.0
+    for idx in range(len(communities)):
+        s_tot = sigma_tot[idx]
+        total += sigma_in[idx] - resolution * (s_tot * s_tot * inv_2m)
+    return total * inv_2m
+
+
+def _connected_subcomponents_in_set(
+    nodes: Sequence[str],
+    adj: Mapping[str, Sequence[str]],
+) -> list[list[str]]:
+    """Deterministic iterative BFS splitting `nodes` into connected sub-components of the induced subgraph."""
+    node_set = set(nodes)
+    seen: set[str] = set()
+    comps: list[list[str]] = []
+    for start in sorted(node_set):
+        if start in seen:
+            continue
+        comp: list[str] = []
+        q: deque[str] = deque([start])
+        seen.add(start)
+        while q:
+            cur = q.popleft()
+            comp.append(cur)
+            for nxt in adj.get(cur, ()):
+                if nxt in node_set and nxt not in seen:
+                    seen.add(nxt)
+                    q.append(nxt)
+        comps.append(sorted(comp))
+    return comps
+
+
+def _leiden_refine_connected_communities(
+    communities: Sequence[Sequence[str]],
+    orig_weights: Mapping[tuple[str, str], float],
+    orig_adj: Mapping[str, tuple[str, ...]],
+    orig_deg: Mapping[str, float],
+    two_m: float,
+    config: MatcherConfig,
+) -> tuple[list[tuple[str, ...]], bool]:
+    """Phase 2 (Leiden well-connectedness refinement, Traag et al. 2019):
+
+    1. Split every disconnected community via deterministic BFS on G[C] (eliminating Louvain's
+       disconnected-community defect).
+    2. For every community |C| >= 4, run iterative Tarjan `_find_bridges`: if a bridge splits C
+       into two sub-communities of size >= 2 whose bridge weight is strictly below
+       `community_min_internal_density_ratio * mean_internal_weight(C)` AND separating them yields
+       `Q_after >= Q_before - 1e-4`, cut the bridge and split C iteratively.
+    """
+    refined: list[list[str]] = []
+    did_split = False
+
+    # Step 2a: Guarantee every community is connected in G_0.
+    for comm in communities:
+        if not comm:
+            continue
+        sub_comps = _connected_subcomponents_in_set(comm, orig_adj)
+        if len(sub_comps) > 1:
+            did_split = True
+        refined.extend(sub_comps)
+
+    # Step 2b: Weak-bridge splitting inside communities of size >= 4.
+    resolution = config.community_resolution
+    density_ratio = config.community_min_internal_density_ratio
+    while True:
+        q_before = _compute_partition_modularity(refined, orig_weights, orig_deg, two_m, resolution)
+        split_in_pass = False
+        for idx, comm in enumerate(refined):
+            if len(comm) < 4:
+                continue
+            comm_set = set(comm)
+            sub_adj: dict[str, list[str]] = {
+                n: [nb for nb in orig_adj.get(n, ()) if nb in comm_set] for n in comm
+            }
+            bridges = _find_bridges(comm, sub_adj)
+            if not bridges:
+                continue
+            comm_edges = [
+                (ek, w)
+                for ek, w in orig_weights.items()
+                if ek[0] in comm_set and ek[1] in comm_set
+            ]
+            if len(comm_edges) < 2:
+                continue
+
+            best_cut: tuple[float, tuple[str, str], list[list[str]]] | None = None
+            for b_ek in bridges:
+                b_w = orig_weights[b_ek]
+                other_weights = [w for ek, w in comm_edges if ek != b_ek]
+                if not other_weights:
+                    continue
+                mean_internal = sum(other_weights) / len(other_weights)
+                if b_w >= density_ratio * mean_internal:
+                    continue
+
+                cut_adj: dict[str, list[str]] = {
+                    n: [
+                        nb
+                        for nb in sub_adj[n]
+                        if not ((n == b_ek[0] and nb == b_ek[1]) or (n == b_ek[1] and nb == b_ek[0]))
+                    ]
+                    for n in comm
+                }
+                sub_parts = _connected_subcomponents_in_set(comm, cut_adj)
+                if len(sub_parts) != 2 or min(len(p) for p in sub_parts) < 2:
+                    continue
+
+                trial_partition = [*refined[:idx], *sub_parts, *refined[idx + 1 :]]
+                q_trial = _compute_partition_modularity(trial_partition, orig_weights, orig_deg, two_m, resolution)
+                if q_trial >= q_before - 1e-4:
+                    cand = (b_w, b_ek, sub_parts)
+                    if best_cut is None or (cand[0], cand[1]) < (best_cut[0], best_cut[1]):
+                        best_cut = cand
+
+            if best_cut is not None:
+                _, _, sub_parts = best_cut
+                refined = [*refined[:idx], *sub_parts, *refined[idx + 1 :]]
+                did_split = True
+                split_in_pass = True
+                break
+
+        if not split_in_pass:
+            break
+
+    normalized = sorted((tuple(sorted(c)) for c in refined if c), key=lambda t: t[0])
+    return normalized, did_split
+
+
+def refine_components_louvain_leiden(
+    comp_nodes: Sequence[str],
+    comp_edges: Mapping[tuple[str, str], ScoredCandidatePair],
+    records_by_id: Mapping[str, ProjectedPersonRecord],
+    *,
+    known_negatives: frozenset[tuple[tuple[str, str], tuple[str, str]]] = frozenset(),
+    config: MatcherConfig | None = None,
+) -> CommunityRefinementResult:
+    """Zero-dependency pure-Python Louvain/Leiden modularity & connectedness refinement.
+
+    Combines deterministic Louvain local moving (Blondel et al. 2008) with inline hard
+    cannot-link & temporal-span enforcement, Leiden well-connectedness & weak-bridge refinement
+    (Traag et al. 2019), and coarsening aggregation up to `config.community_max_levels`.
+    100% stdlib Python (zero GPL/AGPL dependencies) and deterministic across input permutations.
+    """
+    cfg = MatcherConfig() if config is None else config
+    norm_negatives = _canonicalize_negatives(known_negatives)
+    sorted_nodes = tuple(sorted(set(comp_nodes)))
+    if not sorted_nodes:
+        return CommunityRefinementResult(
+            communities=(),
+            cut_edges=(),
+            modularity_before=0.0,
+            modularity_after=0.0,
+            levels_run=0,
+        )
+
+    node_set = set(sorted_nodes)
+    raw_weights: dict[tuple[str, str], float] = {}
+    for (u, v), pair in comp_edges.items():
+        if u == v or u not in node_set or v not in node_set:
+            continue
+        ek = (u, v) if u < v else (v, u)
+        w = max(0.05, float(pair.match_weight) - cfg.review_weight_threshold + 1.0)
+        prev = raw_weights.get(ek)
+        if prev is None or w > prev:
+            raw_weights[ek] = w
+
+    orig_weights: dict[tuple[str, str], float] = dict(sorted(raw_weights.items()))
+    if len(sorted_nodes) == 1 or not orig_weights:
+        return CommunityRefinementResult(
+            communities=tuple((n,) for n in sorted_nodes),
+            cut_edges=(),
+            modularity_before=0.0,
+            modularity_after=0.0,
+            levels_run=0,
+        )
+
+    orig_adj_lists: dict[str, list[str]] = {n: [] for n in sorted_nodes}
+    orig_deg: dict[str, float] = {n: 0.0 for n in sorted_nodes}
+    m = 0.0
+    for (u, v), w in orig_weights.items():
+        orig_adj_lists[u].append(v)
+        orig_adj_lists[v].append(u)
+        orig_deg[u] += w
+        orig_deg[v] += w
+        m += w
+    two_m = 2.0 * m
+    orig_adj: dict[str, tuple[str, ...]] = {n: tuple(sorted(nbrs)) for n, nbrs in orig_adj_lists.items()}
+
+    gamma = cfg.community_resolution
+    min_gain = cfg.community_min_modularity_gain
+    modularity_before = _compute_partition_modularity([sorted_nodes], orig_weights, orig_deg, two_m, gamma)
+
+    cl_cache: dict[tuple[str, str], bool] = {}
+
+    def _pair_cannot_link(a: str, b: str) -> bool:
+        if a == b:
+            return False
+        key = (a, b) if a < b else (b, a)
+        cached = cl_cache.get(key)
+        if cached is not None:
+            return cached
+        hit = check_cannot_link(
+            records_by_id[key[0]],
+            records_by_id[key[1]],
+            known_negatives=norm_negatives,
+            config=cfg,
+        )
+        blocked = hit is not None
+        cl_cache[key] = blocked
+        return blocked
+
+    # Pre-index per-node temporal bounds for O(1) community temporal plausibility checks.
+    node_birth: dict[str, int | None] = {n: records_by_id[n].birth_year for n in sorted_nodes}
+    node_start: dict[str, int | None] = {n: records_by_id[n].active_start_year for n in sorted_nodes}
+    node_end: dict[str, int | None] = {n: records_by_id[n].active_end_year for n in sorted_nodes}
+
+    def _group_bounds(nodes: Iterable[str]) -> tuple[int | None, int | None, int | None, int | None]:
+        min_b: int | None = None
+        max_b: int | None = None
+        min_s: int | None = None
+        max_e: int | None = None
+        for n in nodes:
+            b = node_birth[n]
+            if b is not None:
+                if min_b is None or b < min_b:
+                    min_b = b
+                if max_b is None or b > max_b:
+                    max_b = b
+            s = node_start[n]
+            if s is not None and (min_s is None or s < min_s):
+                min_s = s
+            e = node_end[n]
+            if e is not None and (max_e is None or e > max_e):
+                max_e = e
+        return min_b, max_b, min_s, max_e
+
+    def _merged_bounds_implausible(
+        b1: tuple[int | None, int | None, int | None, int | None],
+        b2: tuple[int | None, int | None, int | None, int | None],
+    ) -> bool:
+        min_b1, max_b1, min_s1, max_e1 = b1
+        min_b2, max_b2, min_s2, max_e2 = b2
+        lo_b = min_b1 if min_b2 is None else (min_b2 if min_b1 is None else (min_b1 if min_b1 < min_b2 else min_b2))
+        hi_b = max_b1 if max_b2 is None else (max_b2 if max_b1 is None else (max_b1 if max_b1 > max_b2 else max_b2))
+        if lo_b is not None and hi_b is not None and hi_b - lo_b > cfg.corrupted_dob_max_diff:
+            return True
+        lo_s = min_s1 if min_s2 is None else (min_s2 if min_s1 is None else (min_s1 if min_s1 < min_s2 else min_s2))
+        hi_e = max_e1 if max_e2 is None else (max_e2 if max_e1 is None else (max_e1 if max_e1 > max_e2 else max_e2))
+        if lo_s is not None and hi_e is not None and hi_e - lo_s > cfg.max_career_span_years:
+            return True
+        return False
+
+    # Pre-check component-wide conflict graph once so conflict-free components (the common case in Stage 4c)
+    # skip O(|A|*|B|) cannot-link loops inside every local move!
+    conflict_neighbors: dict[str, set[str]] = defaultdict(set)
+    for i in range(len(sorted_nodes)):
+        ni = sorted_nodes[i]
+        for j in range(i + 1, len(sorted_nodes)):
+            nj = sorted_nodes[j]
+            if _pair_cannot_link(ni, nj):
+                conflict_neighbors[ni].add(nj)
+                conflict_neighbors[nj].add(ni)
+    has_any_cl_conflict = bool(conflict_neighbors)
+
+    def _louvain_local_move(
+        snodes_orig: Sequence[tuple[str, ...]],
+        s_adj: Mapping[int, Mapping[int, float]],
+        s_deg: Sequence[float],
+    ) -> list[tuple[str, ...]]:
+        """Phase 1: Deterministic Louvain local moving with inline hard cannot-link & temporal checks."""
+        n_s = len(snodes_orig)
+        s_bounds = [_group_bounds(group) for group in snodes_orig]
+        s_conflicts: list[set[str]] = [
+            set().union(*(conflict_neighbors[n] for n in group if n in conflict_neighbors))
+            if has_any_cl_conflict
+            else set()
+            for group in snodes_orig
+        ]
+        comm_of: list[int] = list(range(n_s))
+        comm_snodes: dict[int, set[int]] = {i: {i} for i in range(n_s)}
+        comm_orig: dict[int, set[str]] = {i: set(snodes_orig[i]) for i in range(n_s)}
+        comm_bounds: dict[int, tuple[int | None, int | None, int | None, int | None]] = {
+            i: s_bounds[i] for i in range(n_s)
+        }
+        comm_min_id: dict[int, str] = {i: snodes_orig[i][0] for i in range(n_s)}
+        sigma_tot: dict[int, float] = {i: s_deg[i] for i in range(n_s)}
+        next_cid = n_s
+        inv_m = 1.0 / m
+        gamma_over_2m2 = gamma / (2.0 * m * m)
+
+        for _ in range(max(1, cfg.community_max_iterations)):
+            moved = False
+            for i in range(n_s):
+                c_old = comm_of[i]
+                k_i = s_deg[i]
+                if k_i <= 0.0:
+                    continue
+                nbrs = s_adj.get(i)
+                if not nbrs:
+                    continue
+
+                k_to_comm: dict[int, float] = defaultdict(float)
+                for nb, w in nbrs.items():
+                    if nb != i:
+                        k_to_comm[comm_of[nb]] += w
+
+                k_i_old = k_to_comm.get(c_old, 0.0)
+                sigma_old_minus_i = sigma_tot[c_old] - k_i
+
+                candidates: list[tuple[int, float, float, str]] = []
+                for c_new, k_i_new in k_to_comm.items():
+                    if c_new == c_old:
+                        continue
+                    s_new = sigma_tot[c_new]
+                    dq = (k_i_new - k_i_old) * inv_m - gamma_over_2m2 * k_i * (s_new - sigma_old_minus_i)
+                    if dq > min_gain:
+                        candidates.append((c_new, dq, s_new, comm_min_id[c_new]))
+
+                if len(comm_snodes[c_old]) > 1:
+                    dq_iso = (-k_i_old) * inv_m - gamma_over_2m2 * k_i * (-sigma_old_minus_i)
+                    if dq_iso > min_gain:
+                        candidates.append((-1, dq_iso, 0.0, snodes_orig[i][0]))
+
+                if not candidates:
+                    continue
+
+                candidates.sort(key=lambda item: (-round(item[1], 12), item[3]))
+                chosen_c: int | None = None
+                i_conf = s_conflicts[i]
+                i_bnd = s_bounds[i]
+                for c_new, _dq, _s_new, _min_id in candidates:
+                    if c_new == -1:
+                        chosen_c = -1
+                        break
+                    if i_conf and not i_conf.isdisjoint(comm_orig[c_new]):
+                        continue
+                    if _merged_bounds_implausible(i_bnd, comm_bounds[c_new]):
+                        continue
+                    chosen_c = c_new
+                    break
+
+                if chosen_c is None:
+                    continue
+
+                comm_snodes[c_old].remove(i)
+                sigma_tot[c_old] -= k_i
+                comm_orig[c_old].difference_update(snodes_orig[i])
+                if not comm_snodes[c_old]:
+                    del comm_snodes[c_old]
+                    del sigma_tot[c_old]
+                    del comm_orig[c_old]
+                    del comm_bounds[c_old]
+                    del comm_min_id[c_old]
+                else:
+                    comm_min_id[c_old] = min(comm_orig[c_old])
+                    comm_bounds[c_old] = _group_bounds(comm_orig[c_old])
+
+                if chosen_c == -1:
+                    chosen_c = next_cid
+                    next_cid += 1
+                    comm_snodes[chosen_c] = {i}
+                    sigma_tot[chosen_c] = k_i
+                    comm_orig[chosen_c] = set(snodes_orig[i])
+                    comm_bounds[chosen_c] = i_bnd
+                    comm_min_id[chosen_c] = snodes_orig[i][0]
+                else:
+                    comm_snodes[chosen_c].add(i)
+                    sigma_tot[chosen_c] += k_i
+                    comm_orig[chosen_c].update(snodes_orig[i])
+                    cb = comm_bounds[chosen_c]
+                    comm_bounds[chosen_c] = (
+                        cb[0] if i_bnd[0] is None else (i_bnd[0] if cb[0] is None else min(cb[0], i_bnd[0])),
+                        cb[1] if i_bnd[1] is None else (i_bnd[1] if cb[1] is None else max(cb[1], i_bnd[1])),
+                        cb[2] if i_bnd[2] is None else (i_bnd[2] if cb[2] is None else min(cb[2], i_bnd[2])),
+                        cb[3] if i_bnd[3] is None else (i_bnd[3] if cb[3] is None else max(cb[3], i_bnd[3])),
+                    )
+                    if snodes_orig[i][0] < comm_min_id[chosen_c]:
+                        comm_min_id[chosen_c] = snodes_orig[i][0]
+                comm_of[i] = chosen_c
+                moved = True
+
+            if not moved:
+                break
+
+        return sorted((tuple(sorted(nodes)) for nodes in comm_orig.values() if nodes), key=lambda t: t[0])
+
+    cur_partition: list[tuple[str, ...]] = [(n,) for n in sorted_nodes]
+    cur_q = _compute_partition_modularity(cur_partition, orig_weights, orig_deg, two_m, gamma)
+    levels_run = 0
+    any_leiden_split = False
+
+    max_levels = max(1, cfg.community_max_levels)
+    for level in range(max_levels):
+        levels_run = level + 1
+        node_to_s: dict[str, int] = {}
+        for s_idx, group in enumerate(cur_partition):
+            for n in group:
+                node_to_s[n] = s_idx
+        s_adj: dict[int, dict[int, float]] = {i: {} for i in range(len(cur_partition))}
+        s_deg: list[float] = [sum(orig_deg[n] for n in group) for group in cur_partition]
+        for (u, v), w in orig_weights.items():
+            su, sv = node_to_s[u], node_to_s[v]
+            if su != sv:
+                s_adj[su][sv] = s_adj[su].get(sv, 0.0) + w
+                s_adj[sv][su] = s_adj[sv].get(su, 0.0) + w
+
+        moved_partition = _louvain_local_move(cur_partition, s_adj, s_deg)
+        refined_partition, did_split = _leiden_refine_connected_communities(
+            moved_partition, orig_weights, orig_adj, orig_deg, two_m, cfg
+        )
+        if did_split:
+            any_leiden_split = True
+        next_q = _compute_partition_modularity(refined_partition, orig_weights, orig_deg, two_m, gamma)
+
+        if level == 0:
+            cur_partition = refined_partition
+            cur_q = next_q
+            if len(cur_partition) <= 1:
+                break
+        else:
+            if refined_partition == cur_partition or next_q <= cur_q + min_gain:
+                if next_q > cur_q:
+                    cur_partition = refined_partition
+                    cur_q = next_q
+                break
+            cur_partition = refined_partition
+            cur_q = next_q
+            if len(cur_partition) <= 1:
+                break
+
+    if len(cur_partition) > 1 and not any_leiden_split and cur_q <= modularity_before + min_gain:
+        whole_connected = len(_connected_subcomponents_in_set(sorted_nodes, orig_adj)) == 1
+        whole_has_conflict = _component_temporal_implausible(sorted_nodes, records_by_id, cfg) is not None
+        if whole_connected and not whole_has_conflict:
+            for i in range(len(sorted_nodes)):
+                for j in range(i + 1, len(sorted_nodes)):
+                    if _pair_cannot_link(sorted_nodes[i], sorted_nodes[j]):
+                        whole_has_conflict = True
+                        break
+                if whole_has_conflict:
+                    break
+        if whole_connected and not whole_has_conflict:
+            cur_partition = [sorted_nodes]
+            cur_q = modularity_before
+
+    final_comm_of: dict[str, int] = {}
+    for cid, comm in enumerate(cur_partition):
+        for n in comm:
+            final_comm_of[n] = cid
+    cut_edges = tuple(
+        ek for ek in sorted(orig_weights) if final_comm_of[ek[0]] != final_comm_of[ek[1]]
+    )
+    return CommunityRefinementResult(
+        communities=tuple(cur_partition),
+        cut_edges=cut_edges,
+        modularity_before=modularity_before,
+        modularity_after=cur_q,
+        levels_run=levels_run,
+    )
+
+
 def assign_audit_stratum(
     match_weight: float,
     *,
@@ -1918,6 +2429,70 @@ def apply_anti_chaining_gate(
         if not cut_happened:
             break
 
+    # Stage 4c: Optional pure-Python Louvain/Leiden modularity & connectedness refinement
+    # (opt-in via `enable_community_refinement=True`; default False preserves 100% legacy behavior).
+    if cfg.enable_community_refinement and candidate_edges:
+        ref_comps = _connected_components(active_nodes, candidate_edges)
+        community_cuts = False
+        for comp in ref_comps:
+            if len(comp) < cfg.community_min_component_size:
+                continue
+            comp_set = set(comp)
+            sub_edges = {
+                ek: pair
+                for ek, pair in candidate_edges.items()
+                if ek[0] in comp_set and ek[1] in comp_set
+            }
+            res = refine_components_louvain_leiden(
+                comp,
+                sub_edges,
+                records_by_id,
+                known_negatives=norm_negatives,
+                config=cfg,
+            )
+            split_threshold = max(cfg.community_min_modularity_gain, cfg.community_min_split_modularity)
+            if len(res.communities) > 1 and (
+                res.modularity_after > res.modularity_before + split_threshold
+            ):
+                for cut_ek in res.cut_edges:
+                    cut_pair = candidate_edges.pop(cut_ek, None)
+                    if cut_pair is None:
+                        continue
+                    review_queue.append(ReviewQueueItem(
+                        left_id=cut_pair.left_id,
+                        right_id=cut_pair.right_id,
+                        left_system=cut_pair.left_system,
+                        left_source_id=cut_pair.left_source_id,
+                        right_system=cut_pair.right_system,
+                        right_source_id=cut_pair.right_source_id,
+                        match_weight=cut_pair.match_weight,
+                        match_probability=cut_pair.match_probability,
+                        status="CUT_COMMUNITY",
+                        reason="louvain_leiden_community_split",
+                        detail=(
+                            f"Q {res.modularity_before:.4f}->{res.modularity_after:.4f} "
+                            f"({len(res.communities)} communities)"
+                        ),
+                    ))
+                    community_cuts = True
+
+        # Final Stage 4a cannot-link verification asserting 0 remaining conflicts in every surviving cluster.
+        if community_cuts:
+            final_check_comps = _connected_components(active_nodes, candidate_edges)
+            for comp in final_check_comps:
+                if len(comp) < 2:
+                    continue
+                for i in range(len(comp)):
+                    u_rec = records_by_id[comp[i]]
+                    for j in range(i + 1, len(comp)):
+                        v_rec = records_by_id[comp[j]]
+                        cl_hit = check_cannot_link(u_rec, v_rec, known_negatives=norm_negatives, config=cfg)
+                        if cl_hit is not None:
+                            raise AssertionError(
+                                f"Post-community refinement cannot-link violation {cl_hit[0]} "
+                                f"between {comp[i]} and {comp[j]}"
+                            )
+
     # Stage 5: Emit surviving accepted matches with ambiguity-aware audit sub-strata and final clusters.
     accepted: list[AcceptedMatch] = []
     for ek in sorted(candidate_edges):
@@ -2110,6 +2685,15 @@ class PersonMatcher:
             "em_trained": em_trained,
             "splink_model": stable_model,
         }
+        if self.config.enable_community_refinement:
+            manifest_payload["enable_community_refinement"] = True
+            manifest_payload["community_min_component_size"] = self.config.community_min_component_size
+            manifest_payload["community_resolution"] = self.config.community_resolution
+            manifest_payload["community_min_modularity_gain"] = self.config.community_min_modularity_gain
+            manifest_payload["community_min_split_modularity"] = self.config.community_min_split_modularity
+            manifest_payload["community_min_internal_density_ratio"] = self.config.community_min_internal_density_ratio
+            manifest_payload["community_max_levels"] = self.config.community_max_levels
+            manifest_payload["community_max_iterations"] = self.config.community_max_iterations
         config_digest = sha256(
             json.dumps(manifest_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()

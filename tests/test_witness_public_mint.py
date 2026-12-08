@@ -592,6 +592,248 @@ def test_reserved_witness_keys_reanchor_split_mst_hub_and_sync_admissions(tmp_pa
     assert len(land_c.judgements) == 0
 
 
+def test_reserved_witness_keys_drops_stale_tier2d_repeat_singleton_and_recomputes_basis(tmp_path: Path) -> None:
+    """P1-1 regression: when `reserved_witness_keys` splits a `tier_2d_repeat_witness` cluster,
+    any surviving 1-hearing non-official non-bio singleton MUST be dropped (never admitted with stale
+    `repeat_hearings:N`), while surviving >=2-hearing sub-clusters MUST recompute `repeat_hearings:K`.
+    """
+    # 4-appearance non-official repeat witness chain across 4 distinct hearings:
+    # _wk(1) -- _wk(2) -- _wk(3) -- _wk(4) (all via org_a/org_b/org_c bridged by distinct hearings).
+    raw_dir = _write_synthetic_ct_raw(
+        tmp_path / "raw",
+        witnesses=[
+            _wrow(1, "Elena Morales", position="Fellow", organization="Civic Policy Lab", event_id=7001),
+            _wrow(2, "Elena Morales", position="Fellow", organization="Civic Policy Lab", event_id=7002),
+            _wrow(3, "Elena Morales", position="Director", organization="Civic Policy Lab", event_id=7003),
+            _wrow(4, "Elena Morales", position="Director", organization="Civic Policy Lab", event_id=7004),
+        ],
+        meetings=[
+            {"event_id": 7001, "meeting_date": date(2016, 2, 10), "congress": 114},
+            {"event_id": 7002, "meeting_date": date(2017, 5, 14), "congress": 115},
+            {"event_id": 7003, "meeting_date": date(2018, 9, 22), "congress": 115},
+            {"event_id": 7004, "meeting_date": date(2020, 3, 18), "congress": 116},
+        ],
+        witness_orgs=[
+            {"witness_key": _wk(1), "field": "organization", "org_id": "o_civic"},
+            {"witness_key": _wk(2), "field": "organization", "org_id": "o_civic"},
+            {"witness_key": _wk(3), "field": "organization", "org_id": "o_civic"},
+            {"witness_key": _wk(4), "field": "organization", "org_id": "o_civic"},
+        ],
+        orgs=[{"org_id": "o_civic", "display_name": "Civic Policy Lab", "kind": "nonprofit"}],
+    )
+    bdir = tmp_path / "WPM"
+    mod.build_witness_public_mint_bundle(raw_dir, bdir / "out", receipts_path=bdir / "RECEIPTS.json", verify_pins=False)
+    bundle = mod.load_witness_public_mint_bundle(bdir, verify_receipts=True)
+    assert bundle is not None and bundle.people.num_rows == 1
+    assert bundle.people["admission_tier"].to_pylist() == [mod.TIER_2D_REPEAT_WITNESS]
+    assert bundle.people["admission_basis"].to_pylist() == ["repeat_hearings:4"]
+
+    # Find the degree-2 MST hub that connects a singleton leaf to a 2-node branch (or reserve 2 nodes so
+    # 1 singleton survives in one scenario and a 2-hearing subcluster survives in another).
+    edges = [
+        (r["left_source_identifier"], r["right_source_identifier"]) for r in bundle.dedupe_links.to_pylist()
+    ]
+    assert len(edges) == 3
+    deg: dict[str, int] = {_wk(i): 0 for i in (1, 2, 3, 4)}
+    for u, v in edges:
+        deg[u] += 1
+        deg[v] += 1
+    hubs = sorted(w for w, d in deg.items() if d >= 2)
+    assert hubs
+
+    # Case 1: Reserve 3 of the 4 nodes -> single surviving non-official leaf MUST be dropped (0 admitted)!
+    land_drop = mod.build_witness_public_mint_landing(bundle, reserved_witness_keys={_wk(1), _wk(2), _wk(3)})
+    assert land_drop.people_landing.entities.num_rows == 0
+    assert land_drop.admissions.num_rows == 0
+    assert land_drop.stats["net_new_people:dropped_sub_repeat_singleton"] == 1
+
+    # Case 2: Reserve one leaf (_wk(4)) and check if reserving a hub splits into singleton + 2-node branch
+    # OR reserve 2 nodes leaving one connected pair -> surviving 2-hearing subcluster MUST recompute `repeat_hearings:2`!
+    connected_pair = edges[0]
+    other_two = {_wk(1), _wk(2), _wk(3), _wk(4)} - set(connected_pair)
+    land_pair = mod.build_witness_public_mint_landing(bundle, reserved_witness_keys=other_two)
+    assert land_pair.people_landing.entities.num_rows == 1
+    assert land_pair.admissions.num_rows == 1
+    assert land_pair.admissions["admission_tier"].to_pylist() == [mod.TIER_2D_REPEAT_WITNESS]
+    assert land_pair.admissions["admission_basis"].to_pylist() == ["repeat_hearings:2"]
+    assert land_pair.admissions["distinct_hearing_count"].to_pylist() == [2]
+    assert len(land_pair.judgements) == 1
+
+    # Case 3: If the MST is a path (a-b-c-d), reserving b leaves {a} (dropped!) + {c, d} (recomputed repeat_hearings:2!).
+    adj: dict[str, set[str]] = {_wk(i): set() for i in (1, 2, 3, 4)}
+    for u, v in edges:
+        adj[u].add(v)
+        adj[v].add(u)
+    path_hub = next((w for w in hubs if any(deg[nb] == 1 for nb in adj[w]) and any(deg[nb] >= 2 for nb in adj[w])), None)
+    if path_hub is not None:
+        land_split = mod.build_witness_public_mint_landing(bundle, reserved_witness_keys={path_hub})
+        assert land_split.people_landing.entities.num_rows == 1
+        assert land_split.admissions.num_rows == 1
+        assert land_split.admissions["admission_basis"].to_pylist() == ["repeat_hearings:2"]
+        assert land_split.stats["net_new_people:dropped_sub_repeat_singleton"] == 1
+
+
+def test_p0_mega_org_inverted_ct_names_and_2token_overlap_and_shifted_org_guards(tmp_path: Path) -> None:
+    """Round-1 blind-review P0-1, P0-2, P0-3, and P1-2 regressions:
+    - P0-1: Zero dead entries in `MEGA_ORG_STRINGS`; all 15 Cabinet depts + 6 military branches
+      (including inverted CT `Health and Human Services Department` / `Veterans Affairs Department`)
+      block `Commander Jonathan White` (USPHS/HHS) <-> `Dr. Jon White` (ONC/HHS) false merge.
+    - P0-2: `GENERIC_TOKEN_PAIRS` + 2-token `ct_org_kind` guard block `William Smith` (NIHB) <->
+      `William Smith` (IHS); bare `of Nevada` normalizes into `GENERIC_ORGS`.
+    - P0-3: Non-person orgs (`Gold Star Wives of America`, `Independent Community Bankers of America`,
+      `CarriageOaks Partners`, `Port of New Orleans`, `Bread for the World`, `Homes For Our Troops`,
+      `Commercial Space Transportation`), single-token `Corrigan-Curay`, `Bryan Hubbell Memorandum`,
+      and shifted-column `position="Inc."` / `<bullet>` rows are quarantined cleanly, while
+      `INVITED - Ms. Maureen Wylie` cleans to `Maureen Wylie`.
+    - P1-2: Embedded mid-roles (`Bob Principal Americas Cyber Leader Sydow`, `Hilda Gay of Somerset Legg`),
+      duplicated surnames (`Thomas S. Blanton Blanton`, `Jainey Jainey Bavishi`, `Edward R. Reese, Jr. Jr`),
+      asterisks (`Alejandro Moreno*`), unpaired quotes (`Michael "Mac McCurry`), expanded prefixes & creds
+      (`Deputy Chief`, `Chairman`, `Attorney General`, `First Class`, `Special Agent`, `MPP`, `MA`, `PT, DPT`,
+      `PE, PLS`, `REHS`, `R. Ph.`, `MHSA`, `PWLF`, `CCM`), while protecting `Fiona Ma`, `Chi Chi Wu`, `Hassan Hassan`.
+    """
+    # P0-1: Zero dead entries in MEGA_ORG_STRINGS & all 3 canonical forms covered.
+    for entry in mod.MEGA_ORG_STRINGS:
+        assert mod.normalize_witness_org(entry) == entry, f"Dead MEGA_ORG_STRINGS entry: {entry!r}"
+    for form in (
+        "U.S. Department of Health and Human Services",
+        "Department of Health and Human Services",
+        "Health and Human Services Department",
+        "Veterans Affairs Department",
+        "U.S. Space Force",
+        "Space Force Department",
+    ):
+        assert mod.normalize_witness_org(form) in mod.MEGA_ORG_STRINGS
+
+    # P0-2: Bare "of Nevada" -> GENERIC_ORGS; NIHB/IHS blocked from 2-token overlap.
+    assert mod.normalize_witness_org("of Nevada") in mod.GENERIC_ORGS
+    assert mod._distinctive_org_tokens(mod.normalize_witness_org("National Indian Health Board")) == frozenset()
+    assert mod._distinctive_org_tokens(mod.normalize_witness_org("Indian Health Service")) == frozenset()
+    assert frozenset({"california", "university"}) in mod.GENERIC_TOKEN_PAIRS
+    assert frozenset({"new", "york"}) in mod.GENERIC_TOKEN_PAIRS
+
+    # P0-3 + P1-2 name hygiene & cleaning assertions.
+    for bad in (
+        "Gold Star Wives of America",
+        "Independent Community Bankers of America",
+        "CarriageOaks Partners",
+        "Port of New Orleans",
+        "Bread for the World",
+        "Homes For Our Troops",
+        "Commercial Space Transportation",
+        "Corrigan-Curay",
+        "Bryan Hubbell Memorandum",
+        "Gerald CEO Archipelago Putnam",
+        "Bill CEO McQueary Henry",
+        "Bob Principal Americas Cyber Leader Sydow",
+        "Juan Carlos Senior Advisor Zarate",
+        "Hilda Gay of Somerset Legg",
+        "Mark of Canton Rey",
+    ):
+        assert mod.clean_witness_name(bad).display_name is None, f"Failed to quarantine {bad!r}"
+
+    for raw_name, expected_name in (
+        ("INVITED - Ms. Maureen Wylie", "Maureen Wylie"),
+        ("Alejandro Moreno (Invited)*", "Alejandro Moreno"),
+        ('Michael "Mac McCurry', "Michael McCurry"),
+        ('Withelma "T" Ortiz Walker Pettigrew', "Withelma Ortiz Walker Pettigrew"),
+        ("Thomas S. Blanton Blanton", "Thomas S. Blanton"),
+        ("Denis McDonough McDonough", "Denis McDonough"),
+        ("Jainey Jainey Bavishi", "Jainey Bavishi"),
+        ("Edward R. Reese, Jr. Jr", "Edward R. Reese, Jr."),
+        ("Chi Chi Wu", "Chi Chi Wu"),
+        ("Hassan Hassan", "Hassan Hassan"),
+        ("Fiona Ma", "Fiona Ma"),
+        ("Abigail Echo-Hawk MA", "Abigail Echo-Hawk"),
+        ("Sandra Norby, PT, DPT", "Sandra Norby"),
+        ("Robert F. Scott PE, PLS", "Robert F. Scott"),
+        ("Jane Doe MPP", "Jane Doe"),
+        ("John Doe REHS", "John Doe"),
+        ("Mary Smith R. Ph.", "Mary Smith"),
+        ("Paul Brown MHSA", "Paul Brown"),
+        ("Sam Lee PWLF", "Sam Lee"),
+        ("Dennis Milsten, CCM", "Dennis Milsten"),
+        ("Deputy Chief Jane Roe", "Jane Roe"),
+        ("Chairman Robert Smith", "Robert Smith"),
+        ("Attorney General Merrick Garland", "Merrick Garland"),
+        ("First Class Michael Horwath", "Michael Horwath"),
+        ("Special Agent Terry Bohan", "Terry Bohan"),
+    ):
+        got = mod.clean_witness_name(raw_name)
+        assert got.display_name == expected_name, f"{raw_name!r} -> {got.display_name!r} != {expected_name!r}"
+
+    # End-to-end synthetic bundle check for P0-1, P0-2, P0-3, and P1-2 canonical selection!
+    raw_dir = _write_synthetic_ct_raw(
+        tmp_path / "raw_p0",
+        witnesses=[
+            # P0-1: Two distinct HHS witnesses (Jonathan White USPHS vs Jon White ONC) -> MUST NOT MERGE!
+            _wrow(1, "Jonathan White", rank="Commander", position=None,
+                  organization="United States Public Health Service Commissioned Corps, U.S. Department of Health and Human Services", event_id=8001),
+            _wrow(2, "Jon White", position="Deputy National Coordinator for Health Information Technology",
+                  organization="Office of the National Coordinator, U.S. Department of Health and Human Services, Washington, DC", event_id=8002),
+            # P0-2: Two distinct William Smiths (NIHB vs IHS) -> MUST NOT MERGE!
+            _wrow(3, "William Smith", position="Chairman and Alaska Area Representative",
+                  organization="National Indian Health Board", event_id=8003),
+            _wrow(4, "William Smith", position="Deputy Director",
+                  organization="Indian Health Service", event_id=8004),
+            # P0-2: Two-token org overlap across different ct_org_kind (nonprofit vs government) without middle/role -> MUST NOT MERGE!
+            _wrow(5, "Karen Miller", position="Policy Analyst", organization="Appalachian Forestry Alliance", event_id=8005),
+            _wrow(6, "Karen Miller", position="Regional Officer", organization="Appalachian Forestry Bureau", event_id=8006),
+            # P0-3: Shifted-column org rows (`Inc.` and `<bullet>`) -> MUST BE QUARANTINED!
+            _wrow(7, "Gold Star Wives of America", position="Inc.", organization="Kathryn A. Witt", event_id=8007),
+            _wrow(8, "Commercial Space Transportation", position="Federal Aviation Administration <bullet>Heather Krause",
+                  organization="Director, GAO", event_id=8008),
+            # P0-3: INVITED - Ms. Maureen Wylie -> cleaned to Maureen Wylie!
+            _wrow(9, "INVITED - Ms. Maureen Wylie", position="Chief", organization="NOAA", event_id=8009),
+            # P1-2: Bob Sydow clean rows + corrupted mid-role splice -> clean "Bob Sydow" minted, splice quarantined!
+            _wrow(10, "Bob Sydow", position="Principal", organization="Ernst & Young LLP", event_id=8010),
+            _wrow(11, "Bob Principal Americas Cyber Leader Sydow", position=None, organization="Ernst & Young LLP", event_id=8011),
+            _wrow(12, "Bob Sydow", position="Principal", organization="Ernst & Young LLP", event_id=8012),
+        ],
+        meetings=[{"event_id": 8000 + i, "meeting_date": date(2016 + (i % 5), 4, 10), "congress": 115} for i in range(1, 13)],
+        witness_orgs=[
+            {"witness_key": _wk(1), "field": "organization", "org_id": "o_hhs"},
+            {"witness_key": _wk(2), "field": "organization", "org_id": "o_hhs"},
+            {"witness_key": _wk(3), "field": "organization", "org_id": "o_nihb"},
+            {"witness_key": _wk(4), "field": "organization", "org_id": "o_ihs"},
+            {"witness_key": _wk(5), "field": "organization", "org_id": "o_br_np"},
+            {"witness_key": _wk(6), "field": "organization", "org_id": "o_br_gov"},
+            {"witness_key": _wk(7), "field": "organization", "org_id": "o_gsw"},
+            {"witness_key": _wk(8), "field": "organization", "org_id": "o_faa"},
+            {"witness_key": _wk(9), "field": "organization", "org_id": "o_noaa"},
+            {"witness_key": _wk(10), "field": "organization", "org_id": "o_ey"},
+            {"witness_key": _wk(11), "field": "organization", "org_id": "o_ey"},
+            {"witness_key": _wk(12), "field": "organization", "org_id": "o_ey"},
+        ],
+        orgs=[
+            {"org_id": "o_hhs", "display_name": "Health and Human Services Department", "kind": "government"},
+            {"org_id": "o_nihb", "display_name": "National Indian Health Board", "kind": None},
+            {"org_id": "o_ihs", "display_name": "Indian Health Service", "kind": "government"},
+            {"org_id": "o_br_np", "display_name": "Appalachian Forestry Alliance", "kind": "nonprofit"},
+            {"org_id": "o_br_gov", "display_name": "Appalachian Forestry Bureau", "kind": "government"},
+            {"org_id": "o_gsw", "display_name": "Gold Star Wives of America", "kind": "nonprofit"},
+            {"org_id": "o_faa", "display_name": "Federal Aviation Administration", "kind": "government"},
+            {"org_id": "o_noaa", "display_name": "National Oceanic and Atmospheric Administration", "kind": "government"},
+            {"org_id": "o_ey", "display_name": "Ernst & Young LLP", "kind": "private"},
+        ],
+    )
+    bdir = tmp_path / "WPM_P0"
+    mod.build_witness_public_mint_bundle(raw_dir, bdir / "out", receipts_path=bdir / "RECEIPTS.json", verify_pins=False)
+    bundle = mod.load_witness_public_mint_bundle(bdir, verify_receipts=True)
+    assert bundle is not None
+
+    links = {(r["left_source_identifier"], r["right_source_identifier"]) for r in bundle.dedupe_links.to_pylist()}
+    # ONLY Bob Sydow (_wk(10) <-> _wk(12)) should merge! Zero false merges on Jonathan/Jon White, William Smith, or Karen Miller!
+    assert links == {(_wk(10), _wk(12))}
+    canon_names = set(bundle.people["canonical_name"].to_pylist())
+    assert "Maureen Wylie" in canon_names
+    assert "Bob Sydow" in canon_names
+    assert "Bob Principal Americas Cyber Leader Sydow" not in canon_names
+    assert "Gold Star Wives of America" not in canon_names
+    assert "Commercial Space Transportation" not in canon_names
+    held_ids = set(bundle.held_candidates["left_source_identifier"].to_pylist())
+    assert {_wk(7), _wk(8), _wk(11)}.issubset(held_ids)
+
+
 # --- 5. Fail-Closed Bundle Loader & Receipt Verification Tests ------------------------------------
 
 
@@ -736,8 +978,42 @@ def test_live_bundle_receipts_audits_admissions_zero_pii_and_tracemalloc() -> No
     assert "Gene L. Dodaro" in all_names
     assert "Anthony S. Fauci" in all_names
     assert "Max Stier" in all_names
-    assert "Pending Nominations" not in all_names
-    assert "Congressional Research Service" not in all_names
+    for forbidden_name in (
+        "Pending Nominations",
+        "Congressional Research Service",
+        "Gold Star Wives of America",
+        "Independent Community Bankers of America",
+        "CarriageOaks Partners",
+        "Port of New Orleans",
+        "Bread for the World",
+        "Homes For Our Troops",
+        "Commercial Space Transportation",
+        "Corrigan-Curay",
+        "Bryan Hubbell Memorandum",
+        "Bob Principal Americas Cyber Leader Sydow",
+    ):
+        assert forbidden_name not in all_names, f"Forbidden non-person/corrupted name leaked: {forbidden_name!r}"
+    # Verify zero asterisks, zero broken quotes, and zero duplicated trailing surnames in live canonical names!
+    for cn in bundle.people["canonical_name"].to_pylist():
+        assert "*" not in cn and '"' not in cn, f"Corrupted punctuation in live canonical_name: {cn!r}"
+        toks = cn.split()
+        assert len(toks) >= 2, f"Single-token live canonical_name: {cn!r}"
+        if len(toks) >= 3:
+            t_last = re.sub(r"[^a-z]", "", toks[-1].lower())
+            t_prev = re.sub(r"[^a-z]", "", toks[-2].lower())
+            assert not (t_last and t_last == t_prev), f"Duplicated trailing token in live canonical_name: {cn!r}"
+
+    # Verify Round-1 P0-1 and P0-2 confirmed false merges are ABSENT from live dedupe_links!
+    live_link_pairs = {
+        (li, ri)
+        for li, ri in zip(
+            bundle.dedupe_links["left_source_identifier"].to_pylist(),
+            bundle.dedupe_links["right_source_identifier"].to_pylist(),
+            strict=True,
+        )
+    }
+    assert ("2b73c3e364c71aa5", "c5b9cf821a2c5154") not in live_link_pairs  # Jonathan White USPHS vs Jon White ONC
+    assert ("01164ed752763caa", "726713d0e1a57547") not in live_link_pairs  # William Smith NIHB vs IHS
 
     # If sibling WITNESS-LINKS-V2 is present, assert zero witness_key overlap.
     wl2_dir = live_dir.parent / "WITNESS-LINKS-V2"

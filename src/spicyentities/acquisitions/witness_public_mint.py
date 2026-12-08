@@ -192,21 +192,21 @@ AUDIT_FILENAMES: Mapping[str, str] = {
     "repeat_dedupe_audit": "wpm_repeat_dedupe_audit.json",
 }
 
-AUDIT_SAMPLE_SEED = "wave2b-witness-public-mint-audit-2026-12-08-v1"
+AUDIT_SAMPLE_SEED = "wave2b-witness-public-mint-audit-2026-12-08-v2"
 AUDIT_SCHEMA_VERSION = "witness-public-mint-precision-audit@1"
 AUDIT_OFFICIAL_DEDUPE_N = 75
 AUDIT_REPEAT_DEDUPE_N = 100
 AUDIT_SINGLE_OFFICIAL_SPOTCHECK_N = 30
 
-# Digest-pinned from live WITNESS-PUBLIC-MINT bundle + genuine 175-pair blind audit (2026-12-08).
-OFFICIAL_DEDUPE_AUDIT_SHA256: str = "9af846baa7f9222f95e43fe1ca3da1760c0d732fbf4a36942bb0d7d6bade58ba"
-REPEAT_DEDUPE_AUDIT_SHA256: str = "3de860ac5de2d05ac0ad86e4150ae9f0bc581f040874e0da7aebb67e6daadba6"
+# Digest-pinned from live WITNESS-PUBLIC-MINT Round 2 bundle + genuine 175-pair blind audit (2026-12-08).
+OFFICIAL_DEDUPE_AUDIT_SHA256: str = "a1ed6af6ea53bbdc7af8a3fa5dac145387585c0c0b4124285019bbf86293646d"
+REPEAT_DEDUPE_AUDIT_SHA256: str = "0438d8101220203ca8cba034abd0f019eb8b7a4b0f688bfb2d7f488db778de69"
 
 AUDIT_PINNED_META: dict[str, dict[str, Any]] = {
     "official_dedupe_audit": {
         "stratum": STRATUM_OFFICIAL_DEDUPE,
         "evidence_pin": WPM_AUDIT_PIN_KEYS["official_dedupe_audit"],
-        "N_h": 15542,
+        "N_h": 15064,
         "n": AUDIT_OFFICIAL_DEDUPE_N,
         "successes": 75,
         "census": False,
@@ -215,7 +215,7 @@ AUDIT_PINNED_META: dict[str, dict[str, Any]] = {
     "repeat_dedupe_audit": {
         "stratum": STRATUM_REPEAT_DEDUPE,
         "evidence_pin": WPM_AUDIT_PIN_KEYS["repeat_dedupe_audit"],
-        "N_h": 17484,
+        "N_h": 17462,
         "n": AUDIT_REPEAT_DEDUPE_N,
         "successes": 100,
         "census": False,
@@ -405,15 +405,33 @@ _DIRTY_DOC_ORG_RE = re.compile(
     r"\bbuilding\s+council\b|"
     r"\bveterans\s+council\b|"
     r"\bcouncil\s+(?:of|on)\b|"
+    r"\bof\s+america\b|"
+    r"\bport\s+of\b|"
+    r"\bfor\s+the\b|"
+    r"\bfor\s+our\b|"
+    r"\bpartners\b|"
+    r"\bbankers\b|"
+    r"\bspace\s+transportation\b|"
     r"^(?:committee\s+on|department\s+of|office\s+of|nomination\s+of|pending\s+nominations?|accompanying\s+|federal\s+witnesses\b|local\s+witnesses\b|ranking\s+member\b|u\.?s\.?\s+(?:green|house|senate|department|chamber))\b|"
     r"\bto\s+be\s+(?:an?\s+|the\s+)?(?:administrator|assistant|associate|chair|chief|commissioner|controller|deputy|director|general|governor|inspector|judge|member|secretary|under)\b|"
     r"\bto\s+be\b|"
     r"\bnominations?\b|"
     r"^(?:dated|page|part\s+\d|article|articles|hearing\s+held|listening\s+session|resolution|memorandum|memo|report|table|chart|exhibit|appendix|attachment|internet\s+address|program\s+year|class\s+action|recommendations?\s+for|various|unknown|panel|witnesses?)\b|"
     r"\b(?:fact\s+sheet|resource\s+guide|hearing\s+held|members?\s+of\s+the\s+\d|congressman\s+of\s+the|senator\s+from|nominee\s+for|acting\s+assistant\s+secretary|chief\s+administrator|congressional\s+delegation)\b|"
-    r"\b(?:report|memo|article|articles|brochure|chart|table|agreement|settlement|minutes|transcript|schedule|agenda|statement|testimony|comments|remarks|briefing|summary|guide|plan|proposal|act|bill|resolution|treaty|nominations?|witnesses?)\s*$"
+    r"\b(?:report|memorandum|memo|article|articles|brochure|chart|table|agreement|settlement|minutes|transcript|schedule|agenda|statement|testimony|comments|remarks|briefing|summary|guide|plan|proposal|act|bill|resolution|treaty|nominations?|witnesses?)\s*$"
     r")"
 )
+
+# Shifted-column org rows where `position` starts with a legal entity suffix (e.g. "Inc.", "LLC ...")
+# or carries a bullet splice ("Federal Aviation Administration •Heather Krause" / "<bullet>").
+_SHIFTED_LEGAL_POS_RE = re.compile(
+    r"(?i)^\s*(?:inc\.?|incorporated|llc|l\.l\.c\.|llp|l\.l\.p\.|corp\.?|corporation|"
+    r"ltd\.?|limited|p\.?c\.?|pllc|l\.?p\.)(?:\b|$)"
+)
+_SHIFTED_BULLET_POS_RE = re.compile(r"(?i)(?:•|<bullet>)")
+
+# Leading "INVITED - " / "Invited:" hearing-roster status prefix (stripped before honorific prefix stripping).
+_LEADING_INVITED_RE = re.compile(r"(?i)^invited\s*[-–—:]\s*")
 
 _ORG_ENTITY_NAME_RE = re.compile(
     r"(?i)\b(?:"
@@ -429,15 +447,22 @@ _ORG_ENTITY_NAME_RE = re.compile(
     r")\b"
 )
 
-# Catches CT HTML parser title splices between First and Last name (e.g. "Douglas President Holtz-Eakin",
-# "Janet Chair Yellen", "Daleep Senior Fellow Singh", "Kevin Partner Wolf") while leaving real surnames
-# at the end of a name ("Kathryn Judge", "Mara Mayor", "Wayne Justice", "LaVerne Council") 100% untouched!
+# Catches CT HTML parser title/place splices embedded BETWEEN given name and surname
+# (e.g. "Douglas President Holtz-Eakin", "Gerald CEO Archipelago Putnam", "Bill CEO McQueary Henry",
+# "Bob Principal Americas Cyber Leader Sydow", "Juan Carlos Senior Advisor Zarate",
+# "Hilda Gay of Somerset Legg", "Mark of Canton Rey") while leaving real surnames at the END
+# of a name ("Kathryn Judge", "Mara Mayor", "Wayne Justice", "LaVerne Council", "Charles A. Vice") untouched!
 _EMBEDDED_MID_ROLE_RE = re.compile(
-    r"(?i)^[A-Za-z.'-]{2,}(?:\s+[A-Za-z.]{1,4})?\s+"
-    r"(?:(?:Adjunct\s+|Associate\s+|Assistant\s+|Senior\s+|Section\s+|Vice\s+|Co-?|"
-    r"Managing\s+|Executive\s+|Principal\s+|Chief\s+){0,2}"
+    r"^[A-Za-z.'-]{2,}(?:\s+[A-Za-z.'-]{1,12})?\s+"
+    r"(?:"
+    r"(?i:(?:(?:Adjunct|Associate|Assistant|Senior|Section|Vice|Co-?|Managing|Executive|Principal|Chief|Acting|Former|Deputy|General|National|Americas)\s+){0,2}"
     r"(?:President(?:-Elect)?|Director|Chairman|Chairwoman|Chair|Chief|Fellow|Professor|"
-    r"Partner|Founder|CEO|Member|Comptroller|Leader|Administrator|Commissioner|Secretary))\s+"
+    r"Partner|Principal|Founder|CEO|CFO|COO|CTO|CIO|Member|Comptroller|Leader|Administrator|"
+    r"Commissioner|Secretary|Advisor|Adviser|Counsel|Counselor|Attorney|Economist|"
+    r"Manager|Officer|Analyst|Scientist|Engineer|Superintendent|Commandant)"
+    r"(?:\s+[A-Za-z.'-]{2,}){0,4})"
+    r"|of\s+[A-Z][a-zA-Z.'-]+(?:\s+[A-Z][a-zA-Z.'-]+)?"
+    r")\s+"
     r"[A-Za-z][A-Za-z.'-]{1,}(?:\s+(?:Jr\.?|Sr\.?|II|III|IV))?$"
 )
 
@@ -466,15 +491,18 @@ _LEADING_PREFIX_RE = re.compile(
     r"Captain|Capt\.|CAPT\b|"
     r"Master\s+Chief\s+Special\s+Warfare\s+Operator(?:\s*\(SEAL\))?|"
     r"Master\s+Chief\s+Petty\s+Officer|Chief\s+Master\s+Sergeant|Master\s+Gunnery\s+Sergeant|"
-    r"Master\s+Chief|Battalion\s+Chief|Section\s+Chief|Acting\s+Comptroller|"
+    r"Master\s+Chief|Battalion\s+Chief|Section\s+Chief|Deputy\s+Chief|Acting\s+Comptroller|"
     r"Command\s+Sergeant\s+Major|Sergeant\s+Major|Sgt\.?\s*Maj\.?|"
-    r"First\s+Sergeant|Master\s+Sergeant|Staff\s+Sergeant|Sergeant|Sgt\.|"
+    r"Sergeant\s+First\s+Class|First\s+Class|First\s+Sergeant|Master\s+Sergeant|Staff\s+Sergeant|Sergeant|Sgt\.|"
+    r"Special\s+Agent(?:\s+in\s+Charge)?|"
+    r"Attorney\s+General|"
     r"Maj\.|Major(?=\s+[A-Z][a-z]+\s+(?!Jr\.?$|Sr\.?$|II$|III$|IV$|V$)[A-Z])|"
     r"YN[123]|HM[123]|PO[123]|E-?[1-9]|"
+    r"The\s+Most\s+Reverend|Most\s+Reverend|His\s+Excellency|"
     r"The\s+Honorable|Honorable|Hon\.|"
     r"Ambassador|Amb\.|Governor|Gov\.|Mayor|Judge|Justice|Sheriff|Reverend|Rev\.|"
     r"Professor|Prof\.|Doctor|Dr\.|Rabbi|Bishop|Pastor|Father|Fr\.|"
-    r"(?:Managing\s+Director|Secretary|Director|Commissioner|Administrator|Supervisor|Chief|Officer|Manager)(?=\s+[A-Z][a-zA-Z.'-]+)|"
+    r"(?:Chairman|Chairwoman|Chairperson|Managing\s+Director|Secretary|Director|Commissioner|Administrator|Supervisor|Chief|Officer|Manager)(?=\s+[A-Z][a-zA-Z.'-]+\s+[A-Z])|"
     r"Mr\.|Mrs\.|Ms\.|Miss)"
     r")(?:\s*\(Ret\.?\))?\s+",
     re.IGNORECASE,
@@ -488,17 +516,27 @@ _TRAILING_MIL_PAREN_RE = re.compile(
 )
 
 # Trailing academic/professional credentials & military branch/retirement suffixes (strict word boundaries!).
+# Short 2-letter tokens that can collide with real surnames ("Ma", "Pe", "Pt") are stripped case-sensitively
+# by `_TRAILING_CRED_UPPER_RE` below so "Fiona Ma" / "Yo-Yo Ma" are NEVER corrupted.
 _TRAILING_CRED_RE = re.compile(
     r"(?:[\s,]+)(?:"
     r"Ph\.?\s*D\.?|Ed\.?\s*D\.?|M\.?\s*D\.?|J\.?\s*D\.?|D\.?\s*D\.?\s*S\.?|D\.?\s*V\.?\s*M\.?|"
-    r"D\.?\s*O\.?|D\.?\s*P\.?\s*M\.?|M\.?\s*P\.?\s*H\.?|M\.?\s*B\.?\s*A\.?|M\.?\s*S\.?\s*W\.?|"
-    r"M\.?\s*P\.?\s*A\.?|M\.?\s*S\.?\s*N\.?|M\.?\s*S\.?|R\.?\s*N\.?|L\.?\s*P\.?\s*N\.?|"
-    r"C\.?\s*P\.?\s*A\.?|P\.?\s*E\.?|C\.?\s*F\.?\s*A\.?|F\.?\s*A\.?\s*C\.?\s*[SP]\.?|"
-    r"Pharm\.?\s*D\.?|Psy\.?\s*D\.?|Dr\.?\s*P\.?\s*H\.?|OB/GYN|Esq\.?|Esquire|"
+    r"D\.?\s*O\.?|D\.?\s*P\.?\s*M\.?|D\.?\s*P\.?\s*T\.?|M\.?\s*P\.?\s*H\.?|M\.?\s*P\.?\s*P\.?|"
+    r"M\.?\s*B\.?\s*A\.?|M\.?\s*S\.?\s*W\.?|M\.?\s*P\.?\s*A\.?|M\.?\s*S\.?\s*N\.?|"
+    r"M\.?\s*H\.?\s*S\.?\s*A\.?|P\.?\s*W\.?\s*L\.?\s*F\.?|R\.?\s*E\.?\s*H\.?\s*S\.?|"
+    r"R\.?\s*Ph\.?|L\.?\s*C\.?\s*S\.?\s*W\.?(?:-C)?|A\.?\s*I\.?\s*C\.?\s*P\.?|"
+    r"F\.?\s*A\.?\s*C\.?\s*[SPC]\.?|F\.?\s*A\.?\s*A\.?\s*P\.?|"
+    r"C\.?\s*P\.?\s*A\.?|C\.?\s*F\.?\s*A\.?|C\.?\s*C\.?\s*M\.?|P\.?\s*L\.?\s*S\.?|"
+    r"L\.?\s*P\.?\s*N\.?|Pharm\.?\s*D\.?|Psy\.?\s*D\.?|Dr\.?\s*P\.?\s*H\.?|OB/GYN|Esq\.?|Esquire|"
     r"U\.?S\.?A\.?F\.?|U\.?S\.?N\.?|U\.?S\.?M\.?C\.?|U\.?S\.?C\.?G\.?|U\.?S\.?A\.?|USAR|USNR|"
     r"Retired|Ret\.?"
     r")\s*$",
     re.IGNORECASE,
+)
+
+# Case-sensitive ALL-CAPS short 2-letter credentials (only stripped when >= 2 name tokens remain before them!).
+_TRAILING_CRED_UPPER_RE = re.compile(
+    r"(?:[\s,]+)(?:M\.?\s*A\.?|M\.?\s*S\.?|P\.?\s*E\.?|P\.?\s*T\.?|R\.?\s*N\.?)\s*$"
 )
 
 _ORDINAL_SUFFIX_CLEAN_RE: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -508,7 +546,8 @@ _ORDINAL_SUFFIX_CLEAN_RE: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 _PAREN_NICK_RE = re.compile(r"\s*\([^)]*\)")
-_QUOTE_SINGLE_WORD_RE = re.compile(r'\s*"[A-Za-z][A-Za-z.\'-]{1,20}"\s*')
+_QUOTE_SINGLE_WORD_RE = re.compile(r'\s*"[A-Za-z][A-Za-z.\'-]{0,20}"\s*')
+_UNPAIRED_QUOTE_NICK_RE = re.compile(r'\s+["\u201c][A-Za-z][A-Za-z.\'-]{0,20}(?=\s+[A-Za-z])')
 
 # --- Organization & Corroboration Normalization Constants -----------------------------------------
 
@@ -549,39 +588,101 @@ GENERIC_ORGS: frozenset[str] = frozenset({
     "tennessee", "texas", "utah", "vermont", "virginia", "west virginia", "wisconsin", "wyoming",
 })
 
+def _normalize_org_text(raw_org: str | None) -> str:
+    """Core org text normalizer shared by `normalize_witness_org()` and `MEGA_ORG_STRINGS` construction."""
+    s = " ".join(str(raw_org).split()) if raw_org is not None else ""
+    if not s:
+        return ""
+    s = _ORG_TRAILING_LOC_RE.sub("", s)
+    s = _ORG_PAREN_ACRONYM_RE.sub(" ", s)
+    s = _ORG_LEGAL_SUFFIX_RE.sub("", s).strip()
+    s = s.lower().replace("&", " and ")
+    s = re.sub(r"\bu\.?\s*s\.?\b", "united states", s)
+    s = re.sub(r"[^a-z0-9]+", " ", s).strip()
+    if s.startswith("the "):
+        s = s[4:].strip()
+    return s
+
+
 # Mega-departments & military branches (100K+ personnel): require middle initial/name OR sub-unit/position overlap!
-MEGA_ORG_STRINGS: frozenset[str] = frozenset({
-    "department of defense", "u s department of defense", "united states department of defense",
-    "defense department", "dod",
-    "u s army", "united states army", "department of the army", "army",
-    "u s navy", "united states navy", "department of the navy", "navy",
-    "u s air force", "united states air force", "department of the air force", "air force",
-    "u s marine corps", "united states marine corps", "marine corps",
-    "u s coast guard", "united states coast guard", "coast guard",
-    "department of veterans affairs", "u s department of veterans affairs", "veterans affairs",
-    "department of justice", "u s department of justice", "justice department",
-    "department of homeland security", "u s department of homeland security", "homeland security",
-    "department of health and human services", "u s department of health and human services",
-    "department of state", "u s department of state", "state department",
-    "department of agriculture", "u s department of agriculture", "usda",
-    "department of the interior", "u s department of the interior", "department of interior",
-    "department of the treasury", "u s department of the treasury", "department of treasury",
-    "department of commerce", "u s department of commerce",
-    "department of energy", "u s department of energy",
-    "department of labor", "u s department of labor",
-    "department of transportation", "u s department of transportation",
-    "department of education", "u s department of education",
-    "department of housing and urban development", "u s department of housing and urban development",
-})
+# Every entry is passed through `_normalize_org_text()` so zero dead `"u s ..."` entries can ever exist,
+# and covers all 3 canonical forms ("united states department of X", "department of X", inverted CT "X department")
+# for all 15 federal Cabinet departments + all 6 military branches.
+_CABINET_DEPARTMENT_CORES: tuple[str, ...] = (
+    "defense",
+    "veterans affairs",
+    "justice",
+    "homeland security",
+    "health and human services",
+    "state",
+    "agriculture",
+    "interior",
+    "the interior",
+    "treasury",
+    "the treasury",
+    "commerce",
+    "energy",
+    "labor",
+    "transportation",
+    "education",
+    "housing and urban development",
+)
+
+_MILITARY_BRANCH_CORES: tuple[str, ...] = (
+    "army",
+    "navy",
+    "air force",
+    "marine corps",
+    "coast guard",
+    "space force",
+)
+
+_RAW_MEGA_ORG_STRINGS: set[str] = {
+    "dod", "usda", "doj", "dhs", "hhs", "va", "dos", "doi", "dot", "doe", "dol", "doc", "hud",
+    "usaf", "usn", "usmc", "uscg", "ussf",
+    "veterans affairs", "homeland security", "health and human services",
+    "united states armed forces", "armed forces", "department of the armed forces",
+    "united states marines", "marines",
+}
+for _dept in _CABINET_DEPARTMENT_CORES:
+    _RAW_MEGA_ORG_STRINGS.add(f"department of {_dept}")
+    _RAW_MEGA_ORG_STRINGS.add(f"united states department of {_dept}")
+    _bare = _dept.removeprefix("the ").strip()
+    _RAW_MEGA_ORG_STRINGS.add(f"{_bare} department")
+    _RAW_MEGA_ORG_STRINGS.add(f"united states {_bare} department")
+for _branch in _MILITARY_BRANCH_CORES:
+    _RAW_MEGA_ORG_STRINGS.add(_branch)
+    _RAW_MEGA_ORG_STRINGS.add(f"united states {_branch}")
+    _RAW_MEGA_ORG_STRINGS.add(f"department of the {_branch}")
+    _RAW_MEGA_ORG_STRINGS.add(f"united states department of the {_branch}")
+    _RAW_MEGA_ORG_STRINGS.add(f"{_branch} department")
+
+MEGA_ORG_STRINGS: frozenset[str] = frozenset(_normalize_org_text(s) for s in _RAW_MEGA_ORG_STRINGS if _normalize_org_text(s))
+
+_SINGLE_WORD_US_STATES: tuple[str, ...] = (
+    "alabama", "alaska", "arizona", "arkansas", "california", "colorado", "connecticut",
+    "delaware", "florida", "georgia", "hawaii", "idaho", "illinois", "indiana", "iowa",
+    "kansas", "kentucky", "louisiana", "maine", "maryland", "massachusetts", "michigan",
+    "minnesota", "mississippi", "missouri", "montana", "nebraska", "nevada", "ohio",
+    "oklahoma", "oregon", "pennsylvania", "tennessee", "texas", "utah", "vermont",
+    "virginia", "washington", "wisconsin", "wyoming",
+)
 
 GENERIC_TOKEN_PAIRS: frozenset[frozenset[str]] = frozenset({
     frozenset({"air", "force"}),
+    frozenset({"space", "force"}),
     frozenset({"credit", "union"}),
     frozenset({"credit", "unions"}),
     frozenset({"school", "law"}),
     frozenset({"medical", "center"}),
     frozenset({"health", "care"}),
     frozenset({"health", "system"}),
+    frozenset({"indian", "health"}),
+    frozenset({"health", "human"}),
+    frozenset({"general", "inspector"}),
+    frozenset({"environmental", "protection"}),
+    frozenset({"emergency", "management"}),
+    frozenset({"consumer", "protection"}),
     frozenset({"real", "estate"}),
     frozenset({"human", "rights"}),
     frozenset({"civil", "rights"}),
@@ -601,6 +702,31 @@ GENERIC_TOKEN_PAIRS: frozenset[frozenset[str]] = frozenset({
     frozenset({"coast", "guard"}),
     frozenset({"attorney", "general"}),
     frozenset({"district", "attorney"}),
+    frozenset({"new", "york"}),
+    frozenset({"los", "angeles"}),
+    frozenset({"san", "francisco"}),
+    frozenset({"san", "diego"}),
+    frozenset({"san", "antonio"}),
+    frozenset({"new", "orleans"}),
+    frozenset({"new", "jersey"}),
+    frozenset({"new", "mexico"}),
+    frozenset({"new", "hampshire"}),
+    frozenset({"north", "carolina"}),
+    frozenset({"south", "carolina"}),
+    frozenset({"north", "dakota"}),
+    frozenset({"south", "dakota"}),
+    frozenset({"west", "virginia"}),
+    frozenset({"rhode", "island"}),
+    frozenset({"las", "vegas"}),
+    frozenset({"salt", "lake"}),
+    frozenset({"kansas", "city"}),
+    frozenset({"saint", "louis"}),
+    frozenset({"fort", "worth"}),
+    frozenset({"palm", "beach"}),
+    frozenset({"orange", "county"}),
+    frozenset({"cook", "county"}),
+    frozenset({"king", "county"}),
+    *(frozenset({st, "university"}) for st in _SINGLE_WORD_US_STATES),
 })
 
 _POSITION_STOP_TOKENS: frozenset[str] = frozenset({
@@ -614,8 +740,9 @@ _POSITION_STOP_TOKENS: frozenset[str] = frozenset({
     "board", "commission", "national", "federal", "state", "local", "public", "policy",
     "affairs", "operations", "management", "administration", "program", "programs",
     "service", "services", "center", "institute", "agency", "inc", "llc",
-    # Exclude mega-department / military branch self-tokens so "U.S. Army" never self-corroborates.
-    "army", "navy", "marine", "marines", "corps", "force", "forces", "guard", "coast",
+    "washington", "district", "columbia",
+    # Exclude mega-department / military branch self-tokens so "U.S. Army" / "U.S. Space Force" never self-corroborate.
+    "army", "navy", "marine", "marines", "corps", "force", "forces", "guard", "coast", "space",
     "defense", "veterans", "justice", "homeland", "security", "health", "human",
     "agriculture", "interior", "treasury", "commerce", "energy", "labor",
     "transportation", "education", "housing", "urban", "development", "military", "armed",
@@ -843,13 +970,40 @@ def _smart_title_case_if_all_caps(name: str) -> str:
     return " ".join(out)
 
 
+def _dedup_consecutive_name_tokens(text: str) -> str:
+    """Collapse consecutive duplicated tokens caused by CT parser errors
+    (e.g. 'Thomas S. Blanton Blanton' -> 'Thomas S. Blanton', 'Jainey Jainey Bavishi' -> 'Jainey Bavishi',
+    'Edward R. Reese, Jr. Jr' -> 'Edward R. Reese, Jr.') while preserving 2-token names ('Hassan Hassan')
+    and legitimate short repeated leading given names ('Chi Chi Wu').
+    """
+    toks = text.split()
+    if len(toks) < 3:
+        return text
+    out: list[str] = []
+    for idx, tok in enumerate(toks):
+        if out:
+            prev_key = re.sub(r"[^a-z]", "", out[-1].lower())
+            cur_key = re.sub(r"[^a-z]", "", tok.lower())
+            if prev_key and prev_key == cur_key:
+                # Preserve short <=3-char repeated leading given names like "Chi Chi Wu".
+                if idx == 1 and len(cur_key) <= 3 and "." not in tok and "." not in out[-1]:
+                    out.append(tok)
+                else:
+                    continue
+            else:
+                out.append(tok)
+        else:
+            out.append(tok)
+    return " ".join(out)
+
+
 def clean_witness_name(raw_name: str | None) -> CleanedWitnessName:
     """Apply strict dirty/org/multi-person/PII hygiene checks and trailing credential stripping
     BEFORE ``spicy_docs_persons.normalize_person_name()``.
 
     Preserves real witnesses such as ``Annette Parker Ed. D.`` (strips ``Ed. D.`` -> ``Annette Parker``)
     and ``LaVerne Council`` (never bans bare ``"council"``), while refusing embedded PII, multi-person
-    rows, org strings, document headings, and unnormalizable/initial-only single names.
+    rows, org strings, document headings, and unnormalizable/initial-only/single-token names.
     """
     raw = _clean_str(raw_name)
     if not raw:
@@ -887,8 +1041,9 @@ def clean_witness_name(raw_name: str | None) -> CleanedWitnessName:
             quarantine_reason="dirty_document_or_org_heading",
         )
 
-    # Strip parenthetical military/retirement suffixes and trailing credentials BEFORE slash/digit checks.
-    cleaned = _TRAILING_MIL_PAREN_RE.sub("", raw).strip()
+    # Strip leading "INVITED - " roster tag, parenthetical military/retirement suffixes, and trailing footnotes.
+    cleaned = _LEADING_INVITED_RE.sub("", raw).strip()
+    cleaned = _TRAILING_MIL_PAREN_RE.sub("", cleaned).strip()
     cleaned = re.sub(r",?\s*\bOB/GYN\b\.?", "", cleaned, flags=re.IGNORECASE).strip()
 
     if "/" in cleaned:
@@ -906,9 +1061,19 @@ def clean_witness_name(raw_name: str | None) -> CleanedWitnessName:
             break
         cleaned = nxt
 
-    # Strip trailing credentials & military branch/retirement tokens iteratively (max 5 passes).
-    for _ in range(5):
-        nxt = _TRAILING_CRED_RE.sub("", cleaned).strip().rstrip(",").strip()
+    # Strip trailing footnote markers (*, †, ‡) and parenthetical notes before credential stripping.
+    cleaned = _PAREN_NICK_RE.sub("", cleaned).strip().rstrip("*†‡ ")
+
+    # Strip trailing credentials & military branch/retirement tokens iteratively (max 6 passes).
+    # Short 2-letter uppercase credentials (MA, MS, PE, PT, RN) are stripped case-sensitively ONLY when
+    # at least 2 name tokens remain before them so surnames like "Fiona Ma" are never harmed.
+    for _ in range(6):
+        nxt = _TRAILING_CRED_RE.sub("", cleaned).strip().rstrip(",*†‡ ").strip()
+        if nxt == cleaned:
+            if m_up := _TRAILING_CRED_UPPER_RE.search(cleaned):
+                cand = cleaned[: m_up.start()].strip().rstrip(",").strip()
+                if len(cand.split()) >= 2:
+                    nxt = cand
         if nxt == cleaned or not nxt:
             break
         cleaned = nxt
@@ -923,14 +1088,27 @@ def clean_witness_name(raw_name: str | None) -> CleanedWitnessName:
         if len(candidate_trim.split()) >= 2:
             cleaned = candidate_trim
 
-    # Strip parenthetical nicknames/notes and single-word quoted nicknames (`J.E. "Eddie" Guerra`, `Len “Loni” Anderson`).
-    cleaned = _PAREN_NICK_RE.sub("", cleaned)
+    # Strip quoted single-word nicknames (`J.E. "Eddie" Guerra`, `Withelma "T" Ortiz`, `Len “Loni” Anderson`)
+    # and broken unpaired-quote nicknames (`Michael "Mac McCurry` -> `Michael McCurry`).
     cleaned = _QUOTE_SINGLE_WORD_RE.sub(" ", cleaned)
-    cleaned = re.sub(r'\s*[\u201c\u201d][A-Za-z][A-Za-z.\'-]{1,20}[\u201c\u201d]\s*', " ", cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip().strip(",.-–— ")
+    cleaned = re.sub(r'\s*[\u201c\u201d][A-Za-z][A-Za-z.\'-]{0,20}[\u201c\u201d]\s*', " ", cleaned)
+    if (cleaned.count('"') % 2 == 1) or ("\u201c" in cleaned and "\u201d" not in cleaned):
+        cleaned = _UNPAIRED_QUOTE_NICK_RE.sub("", cleaned)
+    cleaned = cleaned.replace('"', "").replace("\u201c", "").replace("\u201d", "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().strip(",.-–—*†‡ ")
+    cleaned = _dedup_consecutive_name_tokens(cleaned)
 
     if not cleaned:
         return CleanedWitnessName(raw_name=raw, display_name=None, normalized=None, quarantine_reason="empty_after_strip")
+
+    # Reject single-token names (including hyphenated surnames like "Corrigan-Curay") BEFORE sdp!
+    if " " not in cleaned:
+        return CleanedWitnessName(
+            raw_name=raw,
+            display_name=None,
+            normalized=None,
+            quarantine_reason="single_token_name",
+        )
 
     if _EMBEDDED_MID_ROLE_RE.match(cleaned):
         return CleanedWitnessName(
@@ -1015,21 +1193,15 @@ def clean_witness_name(raw_name: str | None) -> CleanedWitnessName:
 
 def normalize_witness_org(raw_org: str | None) -> str:
     """Normalize a witness organization string for corroborated matching (strips legal suffixes & city/state tails)."""
-    s = _clean_str(raw_org)
+    s = _normalize_org_text(raw_org)
     if not s:
         return ""
-    s = _ORG_TRAILING_LOC_RE.sub("", s)
-    s = _ORG_PAREN_ACRONYM_RE.sub(" ", s)
-    s = _ORG_LEGAL_SUFFIX_RE.sub("", s).strip()
-    s = s.lower().replace("&", " and ")
-    s = re.sub(r"\bu\.?\s*s\.?\b", "united states", s)
-    s = re.sub(r"[^a-z0-9]+", " ", s).strip()
-    if s.startswith("the "):
-        s = s[4:].strip()
     if s.startswith("state of ") and s[9:].strip() in GENERIC_ORGS:
         return s[9:].strip()
     if s.startswith("commonwealth of ") and s[16:].strip() in GENERIC_ORGS:
         return s[16:].strip()
+    if s.startswith("of ") and s[3:].strip() in GENERIC_ORGS:
+        return s[3:].strip()
     return s
 
 
@@ -1273,37 +1445,65 @@ def _corroborate_and_score_pair(
             basis = "corroborated_bio_signal"
             corrob_weight = 10.0
 
+    # Pre-normalize CT org names on BOTH sides so mega-departments & generic orgs are checked symmetrically.
+    u_ct_norm = normalize_witness_org(u.ct_org_name)
+    v_ct_norm = normalize_witness_org(v.ct_org_name)
+    both_orgs_mega = (
+        u.norm_org in MEGA_ORG_STRINGS
+        or v.norm_org in MEGA_ORG_STRINGS
+        or u_ct_norm in MEGA_ORG_STRINGS
+        or v_ct_norm in MEGA_ORG_STRINGS
+    )
+    both_orgs_generic = (
+        u.norm_org in GENERIC_ORGS
+        or v.norm_org in GENERIC_ORGS
+        or u_ct_norm in GENERIC_ORGS
+        or v_ct_norm in GENERIC_ORGS
+    )
+    has_role_or_middle = bool(
+        same_mid_initial or same_full_middle or len(shared_pos_tokens) >= 1 or bool(shared_roles)
+    )
+
     # Cue 2: Same CT `org_id` (mega-departments require middle match OR sub-unit/position overlap!).
     if basis is None and u.ct_org_id and u.ct_org_id == v.ct_org_id:
-        is_mega = (u.norm_org in MEGA_ORG_STRINGS) or (normalize_witness_org(u.ct_org_name) in MEGA_ORG_STRINGS)
-        is_generic = (u.norm_org in GENERIC_ORGS) or (normalize_witness_org(u.ct_org_name) in GENERIC_ORGS)
-        if not is_generic:
-            if not is_mega:
+        if not both_orgs_generic:
+            if not both_orgs_mega:
                 basis = "same_ct_org"
                 corrob_weight = 7.0
-            elif same_mid_initial or same_full_middle or len(shared_pos_tokens) >= 1 or bool(shared_roles):
+            elif has_role_or_middle:
                 basis = "same_mega_org_with_role_or_middle"
                 corrob_weight = 6.5
 
     # Cue 3: Exact normalized non-generic organization string match.
     if basis is None and u.norm_org and len(u.norm_org) >= 5 and u.norm_org == v.norm_org:
-        if u.norm_org not in GENERIC_ORGS:
-            if u.norm_org not in MEGA_ORG_STRINGS:
+        if not both_orgs_generic:
+            if not both_orgs_mega:
                 basis = "exact_norm_org"
                 corrob_weight = 7.0
-            elif same_mid_initial or same_full_middle or len(shared_pos_tokens) >= 1 or bool(shared_roles):
+            elif has_role_or_middle:
                 basis = "exact_mega_org_with_role_or_middle"
                 corrob_weight = 6.5
 
     # Cue 4: High-Jaccard distinctive org token overlap (>= 2 core tokens, Jaccard >= 0.65, non-generic pair).
+    # When only 2 core tokens overlap across different `ct_org_kind` values (e.g. nonprofit vs federal agency),
+    # require shared middle initial/name or an INDEPENDENT distinctive position/role token outside `shared_ot`.
     if basis is None and u.org_tokens and v.org_tokens:
         shared_ot = u.org_tokens & v.org_tokens
         if len(shared_ot) >= 2 and frozenset(shared_ot) not in GENERIC_TOKEN_PAIRS:
-            union_ot = u.org_tokens | v.org_tokens
-            jacc = len(shared_ot) / len(union_ot)
-            if jacc >= 0.65 or (len(shared_ot) >= 3 and (shared_ot == u.org_tokens or shared_ot == v.org_tokens)):
-                basis = "org_token_overlap"
-                corrob_weight = 6.5
+            has_indep_corrob = bool(
+                same_mid_initial
+                or same_full_middle
+                or bool(shared_roles)
+                or len(shared_pos_tokens - shared_ot) >= 1
+            )
+            if len(shared_ot) == 2 and u.ct_org_kind != v.ct_org_kind and not has_indep_corrob:
+                pass
+            else:
+                union_ot = u.org_tokens | v.org_tokens
+                jacc = len(shared_ot) / len(union_ot)
+                if jacc >= 0.65 or (len(shared_ot) >= 3 and (shared_ot == u.org_tokens or shared_ot == v.org_tokens)):
+                    basis = "org_token_overlap"
+                    corrob_weight = 6.5
 
     # Cue 5: Bridged live federal agency lineage (requires middle match OR sub-unit/position overlap!).
     if basis is None and catalog_ref is not None and u.bridged_se_org_id and v.bridged_se_org_id:
@@ -1480,8 +1680,8 @@ def _choose_cluster_canonical_name(apps: Sequence[WitnessAppearance]) -> tuple[s
     best = max(
         apps,
         key=lambda a: (
-            1 if len(a.normalized.middle) >= 2 else 0,
-            1 if a.normalized.middle else 0,
+            1 if (len(a.normalized.middle) >= 2 and " " not in a.normalized.middle and len(a.display_name.split()) <= 4) else 0,
+            1 if (a.normalized.middle and " " not in a.normalized.middle and len(a.display_name.split()) <= 4) else 0,
             1 if a.normalized.suffix else 0,
             name_counts[a.display_name],
             a.hearing_year or 0,
@@ -1699,6 +1899,30 @@ def build_witness_public_mint_bundle(
         seen_wks.add(wk_valid)
 
         locator = f"ct-release-{CT_RELEASE[:8]}/witnesses.parquet#witness_key={wk_valid}"
+        pos_pre = _clean_str(pos_raw)
+        if pos_pre and (_SHIFTED_LEGAL_POS_RE.search(pos_pre) or _SHIFTED_BULLET_POS_RE.search(pos_pre)):
+            reason = "shifted_column_org_or_bullet_splice"
+            stats[f"held_dirty:{reason}"] += 1
+            held_rows.append({
+                "entity_kind": "person",
+                "category": CATEGORY_DIRTY_EXCLUDED,
+                "ruling": RULING_DIRTY_EXCLUDED,
+                "reason": reason,
+                "left_source_system": SYSTEM_WITNESS,
+                "left_source_identifier": wk_valid,
+                "right_source_system": None,
+                "right_source_identifier": None,
+                "proposed": "identifier",
+                "evidence_grade": None,
+                "method_version": METHOD_MINT,
+                "locator": locator,
+                "detail": (
+                    f"excluded shifted-column org/bullet witness row: "
+                    f"name={redact_pii_for_detail(name_raw)!r}, pos={redact_pii_for_detail(pos_pre)[:80]!r}"
+                ),
+            })
+            continue
+
         cleaned = clean_witness_name(name_raw)
         if cleaned.normalized is None or cleaned.display_name is None:
             reason = cleaned.quarantine_reason or "dirty_witness_name"
@@ -2624,6 +2848,34 @@ def build_witness_public_mint_landing(
                 okind = orig_ppl["ct_org_kind"] if orig_ppl else surv_by_wk[new_anc]["ct_org_kind"]
                 src_sha = orig_adm["source_sha256"] if orig_adm else bundle.source_sha_by_table["people"]
 
+                # P1-1: Never admit a stale 1-hearing `tier_2d_repeat_witness` singleton after reserved splits,
+                # and always recompute `repeat_hearings:{comp_hearings}` for surviving multi-hearing sub-clusters.
+                if tier == TIER_2D_REPEAT_WITNESS:
+                    if comp_hearings < 2:
+                        has_official_kind = any(
+                            surv_by_wk[w]["ct_org_kind"] in PUBLIC_OFFICIAL_CT_ORG_KINDS for w in comp
+                        )
+                        has_bio_member = any(
+                            surv_by_wk[w]["admission_tier"] == TIER_2D_BIO_CORROBORATED for w in comp
+                        )
+                        if has_official_kind:
+                            tier = TIER_2C_PUBLIC_OFFICIAL
+                            off_kind = next(
+                                surv_by_wk[w]["ct_org_kind"]
+                                for w in comp
+                                if surv_by_wk[w]["ct_org_kind"] in PUBLIC_OFFICIAL_CT_ORG_KINDS
+                            )
+                            okind = off_kind
+                            basis = f"ct_org_kind:{off_kind}"
+                        elif has_bio_member:
+                            tier = TIER_2D_BIO_CORROBORATED
+                            basis = "bio_corroborated"
+                        else:
+                            result.stats["net_new_people:dropped_sub_repeat_singleton"] += 1
+                            continue
+                    else:
+                        basis = f"repeat_hearings:{comp_hearings}"
+
                 rebuilt_people_rows.append({
                     "anchor_system": SYSTEM_WITNESS,
                     "anchor_identifier": new_anc,
@@ -2670,8 +2922,8 @@ def build_witness_public_mint_landing(
                         "valid_from": m["valid_from"],
                         "valid_through": m["valid_through"],
                         "scrubbed_name": m["scrubbed_name"],
-                        "admission_tier": m["admission_tier"],
-                        "admission_basis": m["admission_basis"],
+                        "admission_tier": tier,
+                        "admission_basis": basis,
                         "hearing_key": m["hearing_key"],
                         "hearing_year": m["hearing_year"],
                         "ct_org_kind": m["ct_org_kind"],

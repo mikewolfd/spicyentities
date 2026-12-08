@@ -176,6 +176,65 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
     "cl-scdb-held": ("CL-SCDB", "CL-SCDB/out/held_candidates.parquet", _P4_STACK_URL, "2026-12-08T08:12:18Z"),
     "wit-ct-people": ("WIT-S1", "WIT-S1/raw/ct-people-679a3112.parquet", _CT_RELEASE_URL, "2026-12-08T08:05:00Z"),
     "wit-audit-v2": ("WIT-S1", "WIT-S1/audit/person-identity-review-v2-audit.json", None, "2026-12-08T08:05:00Z"),
+    # Wave 3A (ss-uwj0, seed-v33): Civilian U.S. Senate Presidential Nominations, spine links, executive officials,
+    # confirmed appointed_to edges, and 4 blind-audit JSON files.
+    "nom-receipts": ("NOMINATIONS", "NOMINATIONS/RECEIPTS.json", _P4_STACK_URL, "2026-12-08T11:20:00Z"),
+    "nom-parsed": ("NOMINATIONS", "NOMINATIONS/out/parsed_nominations.parquet", _P4_STACK_URL, "2026-12-08T11:20:00Z"),
+    "nom-intra-links": ("NOMINATIONS", "NOMINATIONS/out/nom_intra_links.parquet", _P4_STACK_URL, "2026-12-08T11:20:00Z"),
+    "nom-fjc-links": ("NOMINATIONS", "NOMINATIONS/out/nom_fjc_links.parquet", _P4_STACK_URL, "2026-12-08T11:20:00Z"),
+    "nom-bio-links": ("NOMINATIONS", "NOMINATIONS/out/nom_bio_links.parquet", _P4_STACK_URL, "2026-12-08T11:20:00Z"),
+    "nom-non-a3-links": ("NOMINATIONS", "NOMINATIONS/out/nom_non_a3_links.parquet", _P4_STACK_URL, "2026-12-08T11:20:00Z"),
+    "nom-executive-officials": ("NOMINATIONS", "NOMINATIONS/out/executive_officials.parquet", _P4_STACK_URL,
+                                "2026-12-08T11:20:00Z"),
+    "nom-appointed-to-edges": ("NOMINATIONS", "NOMINATIONS/out/appointed_to_edges.parquet", _P4_STACK_URL,
+                               "2026-12-08T11:20:00Z"),
+    "nom-appointed-to-mentions": ("NOMINATIONS", "NOMINATIONS/out/appointed_to_mentions.parquet", _P4_STACK_URL,
+                                  "2026-12-08T11:20:00Z"),
+    "nom-held-candidates": ("NOMINATIONS", "NOMINATIONS/out/held_candidates.parquet", _P4_STACK_URL,
+                            "2026-12-08T11:20:00Z"),
+    "nom-audit-intra": ("NOMINATIONS", "NOMINATIONS/audit/nom_intra_audit.json", None, "2026-12-08T11:20:00Z"),
+    "nom-audit-fjc": ("NOMINATIONS", "NOMINATIONS/audit/nom_fjc_audit.json", None, "2026-12-08T11:20:00Z"),
+    "nom-audit-bio": ("NOMINATIONS", "NOMINATIONS/audit/nom_bio_audit.json", None, "2026-12-08T11:20:00Z"),
+    "nom-audit-nona3": ("NOMINATIONS", "NOMINATIONS/audit/nom_nona3_audit.json", None, "2026-12-08T11:20:00Z"),
+    # Wave 3B (ss-uwj0, seed-v33): Full Registered Senate LDA Lobbyists, revolving-door former_official_of edges,
+    # multi-anchor 1-hop redirects, and 3 blind-audit JSON files.
+    "lda-lobbyists-receipts": ("LDA-LOBBYISTS", "LDA-LOBBYISTS/RECEIPTS.json", _P4_STACK_URL, "2026-12-08T11:17:37Z"),
+    "lda-lobbyists-people": ("LDA-LOBBYISTS", "LDA-LOBBYISTS/out/lda_lobbyist_people.parquet", _P4_STACK_URL,
+                             "2026-12-08T11:17:37Z"),
+    "lda-lobbyists-memberships": ("LDA-LOBBYISTS", "LDA-LOBBYISTS/out/lda_lobbyist_memberships.parquet",
+                                  _P4_STACK_URL, "2026-12-08T11:17:37Z"),
+    "lda-lobbyists-dedupe-corrob": ("LDA-LOBBYISTS", "LDA-LOBBYISTS/out/lda_dedupe_corrob.parquet", _P4_STACK_URL,
+                                    "2026-12-08T11:17:37Z"),
+    "lda-lobbyists-dedupe-midname": ("LDA-LOBBYISTS", "LDA-LOBBYISTS/out/lda_dedupe_midname.parquet", _P4_STACK_URL,
+                                     "2026-12-08T11:17:37Z"),
+    "lda-lobbyists-bioguide-moc": ("LDA-LOBBYISTS", "LDA-LOBBYISTS/out/lda_bioguide_moc.parquet", _P4_STACK_URL,
+                                   "2026-12-08T11:17:37Z"),
+    "lda-lobbyists-errors": ("LDA-LOBBYISTS", "LDA-LOBBYISTS/out/error_lobbyists.parquet", _P4_STACK_URL,
+                             "2026-12-08T11:17:37Z"),
+    "lda-lobbyists-held": ("LDA-LOBBYISTS", "LDA-LOBBYISTS/out/held_candidates.parquet", _P4_STACK_URL,
+                           "2026-12-08T11:17:37Z"),
+    "lda-lobbyists-former-official-edges": ("LDA-LOBBYISTS", "LDA-LOBBYISTS/out/former_official_edges.parquet",
+                                            _P4_STACK_URL, "2026-12-08T11:17:37Z"),
+    "lda-lobbyists-former-official-mentions": ("LDA-LOBBYISTS", "LDA-LOBBYISTS/out/former_official_mentions.parquet",
+                                               _P4_STACK_URL, "2026-12-08T11:17:37Z"),
+    "lda-audit-corrob-high": ("LDA-LOBBYISTS", "LDA-LOBBYISTS/audit/lda_corrob_high_audit.json", None,
+                              "2026-12-08T11:17:37Z"),
+    "lda-audit-full-mid": ("LDA-LOBBYISTS", "LDA-LOBBYISTS/audit/lda_full_mid_audit.json", None,
+                           "2026-12-08T11:17:37Z"),
+    "lda-audit-bio-moc": ("LDA-LOBBYISTS", "LDA-LOBBYISTS/audit/lda_bio_moc_audit.json", None,
+                          "2026-12-08T11:17:37Z"),
+    # Wave 3C (ss-uwj0, seed-v33): Link-only CT Federal Civilian Official Witnesses (+0 new ledger IDs) and
+    # 3 blind-audit JSON files.
+    "ct-officials-receipts": ("CT-OFFICIALS", "CT-OFFICIALS/RECEIPTS.json", _CT_RELEASE_URL, "2026-12-08T11:02:13Z"),
+    "ct-officials-bio-links": ("CT-OFFICIALS", "CT-OFFICIALS/out/ct_bio_links.parquet", _CT_RELEASE_URL,
+                               "2026-12-08T11:02:13Z"),
+    "ct-officials-fjc-links": ("CT-OFFICIALS", "CT-OFFICIALS/out/ct_fjc_links.parquet", _CT_RELEASE_URL,
+                               "2026-12-08T11:02:13Z"),
+    "ct-officials-nom-links": ("CT-OFFICIALS", "CT-OFFICIALS/out/ct_nom_links.parquet", _CT_RELEASE_URL,
+                               "2026-12-08T11:02:13Z"),
+    "ct-officials-bio-audit": ("CT-OFFICIALS", "CT-OFFICIALS/audit/ct_bio_audit.json", None, "2026-12-08T11:02:13Z"),
+    "ct-officials-fjc-audit": ("CT-OFFICIALS", "CT-OFFICIALS/audit/ct_fjc_audit.json", None, "2026-12-08T11:02:13Z"),
+    "ct-officials-nom-audit": ("CT-OFFICIALS", "CT-OFFICIALS/audit/ct_nom_audit.json", None, "2026-12-08T11:02:13Z"),
 }
 
 
@@ -184,6 +243,11 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
 OWNER_FILES: Mapping[str, str] = {
     "est-a-reverify": "owner_adjudication_file", "est-estimate-md": "owner_adjudication_file",
     "wit-audit-20": "owner_adjudication_file", "wit-audit-v2": "owner_adjudication_file",
+    **dict.fromkeys((
+        "nom-audit-intra", "nom-audit-fjc", "nom-audit-bio", "nom-audit-nona3",
+        "lda-audit-corrob-high", "lda-audit-full-mid", "lda-audit-bio-moc",
+        "ct-officials-bio-audit", "ct-officials-fjc-audit", "ct-officials-nom-audit",
+    ), "owner_adjudication_file"),
     **dict.fromkeys(("est-v3", "est-labels-a", "est-labels-b", "est-b2-labels-a", "est-b2-labels-b"),
                     "estimation_artifact"),
     "wit-quarantine": "retained_upstream_output",
@@ -331,7 +395,7 @@ _BYTES: dict[str, OneSlot] = {}
 
 def write_pin(root: str = DEFAULT_ROOT, path: Path = PIN_PATH) -> Path:
     """Pin every bundle file in BUNDLE_FILES at its current bytes."""
-    base = (REPO_ROOT / root).resolve()
+    base = _root({"root": root})
     files = []
     for name, (bundle, rel, url, fetched_at) in BUNDLE_FILES.items():
         body = (base / rel).read_bytes()

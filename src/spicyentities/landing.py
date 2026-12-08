@@ -296,6 +296,8 @@ class Landing:
     attributes: list[dict[str, Any]] = field(default_factory=list)
     # Wave 2 (ss-szz0): CourtListener + SCDB judicial landing (non-A3 bulk people & claims consumed by _seed_data).
     cl_scdb: Any = None
+    # Wave 3A (ss-uwj0): Civilian Senate Presidential Nominations landing (exec bulk people, edges, mentions, claims).
+    nominations: Any = None
 
 
 class Index:
@@ -2020,6 +2022,196 @@ class _Lander:
 
         self.landing.stats["cl-scdb"].update(cl.stats)
 
+    # -- Civilian U.S. Senate Presidential Nominations (Wave 3A, ss-uwj0) -------------------------------
+    def nominations(self) -> None:
+        """Attach verified ``senate_nomination`` identifiers onto existing ``fjc``, ``bioguide``, and
+        ``courtlistener_person`` (non-Article-III) judges, emit bridge and intra-nomination judgements,
+        queue held name-only witness/spine overlaps, and prepare the net-new ``executive_official``
+        ``BulkRows`` landing plus confirmed ``appointed_to`` relationships."""
+        from spicyentities.acquisitions.nominations import (
+            NOMINATIONS_PIN_KEYS,
+            build_nominations_landing,
+            load_nominations_bundle,
+        )
+
+        required_pins = tuple(NOMINATIONS_PIN_KEYS.values())
+        present = [k for k in required_pins if k in self.pins]
+        if not present:
+            return
+        if len(present) != len(required_pins):
+            missing = sorted(set(required_pins) - set(present))
+            raise ValueError(f"NOMINATIONS bundle pins incomplete; missing {missing}")
+
+        bundle = load_nominations_bundle(self.pins, verify_receipts=True)
+        idx = self.index
+        existing_fjc_nids: set[str] = set()
+        existing_bioguide_ids: set[str] = set()
+        existing_non_a3_ids: set[str] = set()
+        person_audience_by_key: dict[tuple[str, str], str] = {}
+        reserved_identifiers: set[tuple[str, str]] = set()
+
+        for spec in idx.specs.values():
+            if spec["kind"] != "person":
+                continue
+            aud = spec["row"]["audience"]
+            for sys_name, val, _, _, _ in spec["identifiers"]:
+                reserved_identifiers.add((sys_name, val))
+                if sys_name == "fjc":
+                    existing_fjc_nids.add(val)
+                    person_audience_by_key[(sys_name, val)] = aud
+                elif sys_name == "bioguide":
+                    existing_bioguide_ids.add(val)
+                    person_audience_by_key[(sys_name, val)] = aud
+
+        cl_scdb = self.landing.cl_scdb
+        if cl_scdb is not None and cl_scdb.non_a3_people_landing.entities.num_rows > 0:
+            ent_tbl = cl_scdb.non_a3_people_landing.entities
+            for anc_sys, anc_id, aud in zip(
+                ent_tbl["anchor_system"].to_pylist(),
+                ent_tbl["anchor_identifier"].to_pylist(),
+                ent_tbl["audience"].to_pylist(),
+                strict=True,
+            ):
+                reserved_identifiers.add((anc_sys, anc_id))
+                if anc_sys == "courtlistener_person":
+                    existing_non_a3_ids.add(anc_id)
+                    person_audience_by_key[(anc_sys, anc_id)] = aud
+
+        # Leave `existing_org_identifiers=None`; `_seed_data.py` computes live `audience` for every
+        # `appointed_to` edge via `apply_relationship_audience_policy()` without reloading agency_view.
+        nom = build_nominations_landing(
+            bundle,
+            existing_fjc_nids=existing_fjc_nids,
+            existing_bioguide_ids=existing_bioguide_ids,
+            existing_non_a3_ids=existing_non_a3_ids,
+            existing_org_identifiers=None,
+            reserved_identifiers=reserved_identifiers,
+            person_audience_by_key=person_audience_by_key,
+        )
+        self.landing.nominations = nom
+
+        # Partition bridge L1 claims strictly between Python `landing.claims` (spine FJC/Bioguide attachments)
+        # and Arrow `claims_bulk` in `_seed_data.py` (bulk non-A3 courtlistener_person attachments).
+        for claim in nom.bridge_claims:
+            if claim["holder_system"] == "courtlistener_person":
+                continue
+            cid = claim["claim_id"]
+            if cid not in self.claim_ids:
+                self.claim_ids.add(cid)
+                self.landing.claims.append(claim)
+
+        for id_row in (*nom.fjc_identifiers, *nom.bio_identifiers):
+            anchor = idx.entity_of("person", (id_row["target_system"], id_row["target_identifier"]))
+            if anchor is None:
+                raise ValueError(
+                    f"NOMINATIONS spine target {id_row['target_system']}:{id_row['target_identifier']} "
+                    "not found in landed spine"
+                )
+            ok = idx.attach(
+                "person",
+                anchor,
+                (id_row["source_system"], id_row["source_identifier"]),
+                source=id_row["source_name"],
+                method=id_row["method_version"],
+                locator=id_row["locator"],
+                valid_from=id_row["valid_from"],
+                valid_through=id_row["valid_through"],
+            )
+            if not ok:
+                raise ValueError(
+                    f"NOMINATIONS identifier {id_row['source_system']}:{id_row['source_identifier']} "
+                    f"failed to attach to {anchor}"
+                )
+
+        for j in (*nom.fjc_judgements, *nom.bio_judgements):
+            left_anchor = idx.entity_of("person", j["left"])
+            right_anchor = idx.entity_of("person", j["right"])
+            if left_anchor is None or left_anchor != right_anchor:
+                raise ValueError(f"NOMINATIONS spine judgement {j['left']} ~ {j['right']} did not land on one entity")
+            target_aud = idx.specs[left_anchor]["row"]["audience"]
+            self.landing.judgements.append({
+                "kind": "person",
+                "left": j["left"],
+                "right": j["right"],
+                "judgement": j["judgement"],
+                "grade": j["grade"],
+                "method": j["method"],
+                "created_at": j["created_at"],
+                "rationale": j["rationale"],
+                "audience": target_aud,
+                "actor": j["actor"],
+            })
+            self.landing.stats["judgements:landed"][j["method"]] += 1
+
+        # Non-A3 judgements live on `non_a3_people_landing` (bulk); verify target landed and inherit audience.
+        non_a3_noms = {row["source_identifier"]: row["target_identifier"] for row in nom.non_a3_identifiers}
+        for j in nom.non_a3_judgements:
+            left_sys, left_id = j["left"]
+            right_sys, right_id = j["right"]
+            if left_sys == "courtlistener_person" and right_sys == "senate_nomination":
+                cl_id, nom_id = left_id, right_id
+            elif right_sys == "courtlistener_person" and left_sys == "senate_nomination":
+                cl_id, nom_id = right_id, left_id
+            else:
+                raise ValueError(f"Unexpected NOMINATIONS non-A3 judgement pair {j['left']} ~ {j['right']}")
+            if cl_id not in existing_non_a3_ids or non_a3_noms.get(nom_id) != cl_id:
+                raise ValueError(f"NOMINATIONS non-A3 judgement {j['left']} ~ {j['right']} target not landed")
+            self.landing.judgements.append({
+                "kind": "person",
+                "left": j["left"],
+                "right": j["right"],
+                "judgement": j["judgement"],
+                "grade": j["grade"],
+                "method": j["method"],
+                "created_at": j["created_at"],
+                "rationale": j["rationale"],
+                "audience": person_audience_by_key[("courtlistener_person", cl_id)],
+                "actor": j["actor"],
+            })
+            self.landing.stats["judgements:landed"][j["method"]] += 1
+
+        # Intra-nomination judgements live on `exec_people_landing` (bulk); verify both IDs share an anchor.
+        exec_id_to_anchor = dict(zip(
+            nom.exec_people_landing.identifiers["source_identifier"].to_pylist(),
+            nom.exec_people_landing.identifiers["anchor_identifier"].to_pylist(),
+            strict=True,
+        ))
+        exec_aud_by_anchor = dict(zip(
+            nom.exec_people_landing.entities["anchor_identifier"].to_pylist(),
+            nom.exec_people_landing.entities["audience"].to_pylist(),
+            strict=True,
+        ))
+        for j in nom.intra_judgements:
+            l_anc = exec_id_to_anchor.get(j["left"][1])
+            r_anc = exec_id_to_anchor.get(j["right"][1])
+            if l_anc is None or l_anc != r_anc:
+                raise ValueError(f"NOMINATIONS intra judgement {j['left']} ~ {j['right']} did not land on one entity")
+            self.landing.judgements.append({
+                "kind": "person",
+                "left": j["left"],
+                "right": j["right"],
+                "judgement": j["judgement"],
+                "grade": j["grade"],
+                "method": j["method"],
+                "created_at": j["created_at"],
+                "rationale": j["rationale"],
+                "audience": exec_aud_by_anchor[l_anc],
+                "actor": j["actor"],
+            })
+            self.landing.stats["judgements:landed"][j["method"]] += 1
+
+        for qrow in nom.held_queue:
+            qid = qrow["queue_id"]
+            if qid in nom.held_decided:
+                self.landing.decided[qid] = nom.held_decided[qid]
+            if qid in self.queued:
+                continue
+            self.queued.add(qid)
+            self.landing.queue.append(qrow)
+            self.landing.stats[f"queue:{qrow['category']}"]["nominations"] += 1
+
+        self.landing.stats["nominations"].update(nom.stats)
+
 
 def _iso_date(text: str | None) -> date | None:
     """The UTC calendar date of a congress.gov history timestamp."""
@@ -2054,6 +2246,8 @@ def land(ledger: Ledger, pins: Pins) -> Landing:
     lander.voteview_r2()
     lander.freeze_assertions()
     lander.courtlistener_scdb()
+    lander.freeze_assertions()
+    lander.nominations()
     lander.freeze_assertions()
     audience = {anchor: spec["row"]["audience"] for anchor, spec in lander.index.specs.items()}
     # A P5 pair with a side outside the spine (a branch OPEID, a department's ROR) is counted, not queued.

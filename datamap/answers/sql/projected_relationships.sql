@@ -1,19 +1,17 @@
 -- Standing relationships projected to current entities at $as_of: one row per relationship key whose two
 -- endpoints resolve. An identifier resolves when current at $as_of (one redirect hop); a mention key resolves
--- only through a current positive judgement whose other side is such an identifier, in any system. One hash join
--- resolves both ends of every episode (direct endpoints through the index narrowed to the identifiers edges name;
--- mentions through the few judgements naming one, looked up in the full index), then aggregations; no recursion.
-WITH endpoint_keys AS (
-  SELECT subject_system AS source_system, subject_identifier AS source_identifier FROM entity_relationships
-  UNION
-  SELECT object_system, object_identifier FROM entity_relationships
+-- only through a current positive judgement whose other side is such an identifier, in any system.
+-- Stage 1 resolves object endpoints first (~36K landed keys) and prunes all unlanded object episodes (such as
+-- ~743K latent LDA registrant/client edges) immediately before resolving subject endpoints on only the surviving
+-- rows, keeping DataFusion peak_pool lean without any GROUP BY over all relationship_ids.
+WITH obj_keys AS (
+  SELECT DISTINCT object_system AS source_system, object_identifier AS source_identifier
+  FROM entity_relationships
 ),
--- The index narrowed to the identifiers edges name (RL5 put the whole sam scheme on edges: narrowing by system
--- alone hashed ~0.8M UEIs and exhausted the 512 MB pool).
-idx AS (
+obj_idx AS (
   SELECT i.source_system, i.source_identifier,
     COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id
-  FROM endpoint_keys AS k
+  FROM obj_keys AS k
   JOIN entity_identifiers AS i ON i.source_system = k.source_system AND i.source_identifier = k.source_identifier
   LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)
   WHERE (i.valid_from IS NULL OR i.valid_from <= CAST($as_of AS DATE))
@@ -33,9 +31,6 @@ mention_judgement AS (
   WHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND j.left_source_system IN ('org_mention', 'person_mention')
 ),
 -- One row per (mention, entity): two judgements naming two identifiers of one entity must not double its episodes (R4).
--- Since RL5 the per-side MIN in `paired` already collapses a duplicate (mention, entity) row, so this DISTINCT is
--- defense-in-depth behind the MIN pairing (F8): kept so the CTE states its own grain, and so a later pairing that
--- drops the MIN cannot reintroduce the double count.
 mention AS (
   SELECT DISTINCT m.source_system, m.source_identifier,
     COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id
@@ -45,34 +40,46 @@ mention AS (
   WHERE (i.valid_from IS NULL OR i.valid_from <= CAST($as_of AS DATE))
     AND (i.valid_through IS NULL OR i.valid_through >= CAST($as_of AS DATE))
 ),
-endpoint AS (
-  SELECT source_system, source_identifier, entity_id FROM idx
-  UNION ALL
-  SELECT source_system, source_identifier, entity_id FROM mention
+obj_endpoint AS (
+  SELECT source_system, source_identifier, MIN(entity_id) AS entity_id
+  FROM (
+    SELECT source_system, source_identifier, entity_id FROM obj_idx
+    UNION ALL
+    SELECT source_system, source_identifier, entity_id FROM mention
+  ) AS u
+  GROUP BY source_system, source_identifier
 ),
--- Resolve each episode's endpoints first, so only resolvable edges aggregate. Both ends go through ONE join against
--- ONE copy of endpoint and pair back by relationship_id (the primary key): joining endpoint once per side inlined it
--- twice (two key aggregates, two identifier hash tables), peaked at ~470 MB of the 512 MB pool, and the spill that
--- followed hung DocSpec until the job timeout in ~1 of 6 RL5 builds. One copy peaks at ~350 MB; same rows.
-ends AS (
-  SELECT relationship_id, 0 AS side, subject_system AS source_system, subject_identifier AS source_identifier
-  FROM entity_relationships
-  UNION ALL
-  SELECT relationship_id, 1, object_system, object_identifier FROM entity_relationships
+obj_resolved AS (
+  SELECT e.*, o.entity_id AS object_entity_id
+  FROM entity_relationships AS e
+  JOIN obj_endpoint AS o ON o.source_system = e.object_system AND o.source_identifier = e.object_identifier
 ),
-paired AS (
-  SELECT n.relationship_id,
-    MIN(CASE WHEN n.side = 0 THEN p.entity_id END) AS subject_entity_id,
-    MIN(CASE WHEN n.side = 1 THEN p.entity_id END) AS object_entity_id
-  FROM ends AS n
-  JOIN endpoint AS p ON p.source_system = n.source_system AND p.source_identifier = n.source_identifier
-  GROUP BY n.relationship_id
+subj_keys AS (
+  SELECT DISTINCT subject_system AS source_system, subject_identifier AS source_identifier
+  FROM obj_resolved
+),
+subj_idx AS (
+  SELECT i.source_system, i.source_identifier,
+    COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id
+  FROM subj_keys AS k
+  JOIN entity_identifiers AS i ON i.source_system = k.source_system AND i.source_identifier = k.source_identifier
+  LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)
+  WHERE (i.valid_from IS NULL OR i.valid_from <= CAST($as_of AS DATE))
+    AND (i.valid_through IS NULL OR i.valid_through >= CAST($as_of AS DATE))
+),
+subj_endpoint AS (
+  SELECT source_system, source_identifier, MIN(entity_id) AS entity_id
+  FROM (
+    SELECT source_system, source_identifier, entity_id FROM subj_idx
+    UNION ALL
+    SELECT source_system, source_identifier, entity_id FROM mention
+  ) AS u
+  GROUP BY source_system, source_identifier
 ),
 resolved AS (
-  SELECT e.*, pr.subject_entity_id, pr.object_entity_id
-  FROM paired AS pr
-  JOIN entity_relationships AS e ON e.relationship_id = pr.relationship_id
-  WHERE pr.subject_entity_id IS NOT NULL AND pr.object_entity_id IS NOT NULL
+  SELECT e.*, s.entity_id AS subject_entity_id
+  FROM obj_resolved AS e
+  JOIN subj_endpoint AS s ON s.source_system = e.subject_system AND s.source_identifier = e.subject_identifier
 ),
 -- One row per (key, asserter): its span, whether as_of falls in an episode, and its episodes.
 per_asserter AS (

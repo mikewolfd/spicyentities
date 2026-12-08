@@ -218,21 +218,35 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # Security Wall while holding 118 elevated/duplicate/upstream candidates, recovers 522/553 quarantined witness pairs
 # under person-identity-review/2 (50/50 blind audit, Robert A. Armitage 1-hop merge redirect), classifies 169/212
 # sec-owner-kind reporting owners with strict fail-closed trust/family-vehicle/slash-person privacy, and projects
-# courtlistener_person_id and scdb_justice_id on answers/person-crosswalk.
-SEED_VERSION = "seed-v32"
+# courtlistener_person_id and scdb_justice_id on answers/person-crosswalk; seed-v33 (ss-uwj0, Wave 3 Civic Person
+# Resolution) lands civilian U.S. Senate presidential nominations (Stream 3A: 6,196 net-new executive_official people,
+# 1,453 FJC + 219 Bioguide + 78 non-A3 judge links, 3,126 intra-nomination links, 7,381 confirmed appointed_to edges),
+# full registered Senate LDA lobbyists & revolving-door disclosures (Stream 3B: 76,962 net-new canonical lobbyist people,
+# 7,909 corroborated + 1,622 full-middle dedupe links, 474 former-MoC Bioguide links, 23 1-hop merge redirects, 18,068
+# former_official_of edges, 235 closed error names, 119 held ambiguous/cut rows), and link-only CT federal civilian
+# official witnesses (Stream 3C: +0 new ledger IDs, 7,907 Bioguide + 369 FJC + 9,242 Senate nominee witness links across
+# 10 newly blind-audited precision strata totaling 25 strata), pruning projected_relationships and organization_crosswalk
+# for bounded DataFusion peak RAM and sealing Ledger Shard 11.
+SEED_VERSION = "seed-v33"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
-    "linked/people": ("wit-ct-people", "cl-scdb-receipts"),
+    "linked/people": ("wit-ct-people", "cl-scdb-receipts", "nom-receipts", "lda-lobbyists-receipts"),
     "linked/entity-labels": ("gb-committee-labels", "gb-court-fjc-labels"),
     # F5: the owner memo decides the owner judgements, the UAB Medicine split and Delta Career Institute's
     # corrected organization row, and its deactivation event.
     "linked/entity-judgements": ("gb-committee-era", "est-a-reverify", "rl-committee-cycles", "est-estimate-md",
-                                 "wit-audit-20", "wit-audit-v2", "wit-ct-people", "cl-scdb-receipts"),
+                                 "wit-audit-20", "wit-audit-v2", "wit-ct-people", "cl-scdb-receipts",
+                                 "nom-receipts", "nom-audit-intra", "nom-audit-fjc", "nom-audit-bio", "nom-audit-nona3",
+                                 "lda-lobbyists-receipts", "lda-audit-corrob-high", "lda-audit-full-mid",
+                                 "lda-audit-bio-moc", "ct-officials-receipts", "ct-officials-bio-audit",
+                                 "ct-officials-fjc-audit", "ct-officials-nom-audit"),
     "linked/organizations": ("est-a-reverify",),
-    "linked/entity-lifecycle-events": ("est-a-reverify", "wit-ct-people"),
+    "linked/entity-lifecycle-events": ("est-a-reverify", "wit-ct-people", "lda-lobbyists-receipts"),
+    "linked/entity-redirects": ("wit-ct-people", "lda-lobbyists-receipts"),
     # E3 section 7's landing gate decides which UnitID reuse rows close.
     "linked/review-queue": ("land3-unitid-locations", "rl-committee-cycles", "est-estimate-md", "wit-ct-witnesses",
-                            "wit-ct-witness-key-map", "wit-ct-manifest", "wit-ct-people", "cl-scdb-receipts"),
+                            "wit-ct-witness-key-map", "wit-ct-manifest", "wit-ct-people", "cl-scdb-receipts",
+                            "nom-receipts", "lda-lobbyists-receipts"),
     # Witness S1: the CT release decides each decision's witness_key status; the index and receipts tie the decisions
     # file to its spicy-regs generation.
     "source/identity-review-events": ("wit-ct-witnesses", "wit-ct-witness-key-map", "wit-ct-manifest",
@@ -240,7 +254,8 @@ DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "source/ct-witness-appearances": ("wit-ct-manifest",),
     "source/ct-meetings": ("wit-ct-manifest",),
     "linked/entity-relationships": ("rl4-filing-edges", "rl4-receipts", "rl-receipts", "rl-publication-index",
-                                    "rl5-receipts", "rl5-held", "rl5-endpoints", "rl5-summary"),
+                                    "rl5-receipts", "rl5-held", "rl5-endpoints", "rl5-summary",
+                                    "nom-receipts", "nom-parsed", "lda-lobbyists-receipts"),
 }
 # The view members retained as originals beside the organizations and events.
 AGENCY_VIEW_SOURCES = {"federal_agency_bridges": BRIDGES_MEMBER, "federal_agency_fiscal_codes": FISCAL_CODES_MEMBER,

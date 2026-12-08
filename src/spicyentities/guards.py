@@ -291,6 +291,7 @@ def once_per_entity_systems() -> tuple[str, ...]:
 RECOVERY_OVERRIDES: Mapping[str, str] = {
     "lda_lobbyist": "owner ruling 5, 2026-12-06 (ss-37fx): one person per Senate-issued lobbyist ID",
     "ct_witness_appearance": "owner ruling 5, 2026-12-06 (ss-37fx): one person per CT hearing appearance",
+    "senate_nomination": "one person per single-named Senate presidential nomination (ss-uwj0)",
 }
 
 
@@ -986,25 +987,45 @@ WHERE (resolution_status IN ('split', 'withdrawn') AND current_entity_id IS NOT 
     return rules
 
 
+def _official_witness_predicate(alias: str = "") -> str:
+    """SQL predicate matching ONLY the three blind-audited Stream 3C public-official link-only witness strata
+    (``ct-official-witnesses@v1`` pairing ``ct_witness_appearance`` with ``bioguide``, ``fjc``, or
+    ``senate_nomination`` at each stratum's exact method_version and evidence_grade)."""
+    p = f"{alias}." if alias else ""
+    return (
+        f"({p}actor = 'ct-official-witnesses@v1' AND ("
+        f"({p}left_source_system = 'bioguide' AND {p}right_source_system = 'ct_witness_appearance'"
+        f" AND {p}method_version = 'ct-official-witness-bioguide@v1' AND {p}evidence_grade = 'E2')"
+        f" OR ({p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'fjc'"
+        f" AND {p}method_version = 'ct-official-witness-judicial@v1' AND {p}evidence_grade = 'E4')"
+        f" OR ({p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'senate_nomination'"
+        f" AND {p}method_version = 'ct-official-witness-nominee@v1' AND {p}evidence_grade = 'E4')"
+        f"))"
+    )
+
+
 def witness_guards(expected_events: int, expected_quarantined: int) -> list[dict[str, Any]]:
-    """The witness bridge guards (plans/witness-s1.md T6; parent plan S4), as ODCS SQL quality rules on
-    answers/witness-appearance-decisions. Each is linear or one hash join. They read the recipe inputs
+    """The witness bridge guards (plans/witness-s1.md T6; parent plan S4; Wave 3C ss-uwj0), as ODCS SQL quality
+    rules on answers/witness-appearance-decisions. Each is linear or one hash join. They read the recipe inputs
     identity_review_events, ct_witness_appearances, review_queue, entity_judgements, entity_identifiers and people,
     and the recipe output (${object}). The import counts come from the pinned bytes (witnesses.EXPECTED)."""
     system = "'ct_witness_appearance'"
     names = f"({system} IN (left_source_system, right_source_system))"
+    official_bare = _official_witness_predicate()
+    official_j = _official_witness_predicate("j")
     return [
         _rule(
             "guard:witness-positive-owner-only",
-            "No current positive judgement names a ct_witness_appearance unless the owner recorded it (actor owner:...): a model or matcher never merges witnesses.",
-            f"SELECT COUNT(*) AS violations FROM entity_judgements WHERE retracted_at IS NULL AND judgement = 'positive' AND {names} AND NOT starts_with(actor, 'owner:')",
+            "No current positive judgement names a ct_witness_appearance unless the owner recorded it (actor owner:...) or it belongs to one of the three audited Stream 3C public-official link-only strata (ct-official-witnesses@v1 on bioguide, fjc, or senate_nomination): an unratified model or matcher never merges witnesses.",
+            f"SELECT COUNT(*) AS violations FROM entity_judgements WHERE retracted_at IS NULL AND judgement = 'positive' AND {names} AND NOT starts_with(actor, 'owner:') AND NOT {official_bare}",
         ),
         _rule(
             "guard:witness-positive-is-ratified",
-            "Every current positive naming a ct_witness_appearance is either an accepted identity_review decision's own pair (person-identity-review/1) or an owner-ratified E5 closed quarantine recovery pair (person-identity-review/2, owner-witness-v2-ratified-minted): any unratified quarantined pair, pair of two appearances, or other unratified pair never merges witnesses.",
+            "Every current positive naming a ct_witness_appearance is an accepted identity_review decision's own pair (person-identity-review/1), an owner-ratified E5 closed quarantine recovery pair (person-identity-review/2, owner-witness-v2-ratified-minted), or one of the three audited Stream 3C public-official link-only strata (ct-official-witnesses@v1 on bioguide, fjc, or senate_nomination): any unratified quarantined pair, pair of two appearances, or other unratified pair never merges witnesses.",
             f"""
 SELECT COUNT(*) AS violations FROM entity_judgements AS j
 WHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND {system} IN (j.left_source_system, j.right_source_system)
+  AND NOT {official_j}
   AND NOT EXISTS (
     SELECT 1 FROM identity_review_events AS e
     WHERE e.decision = 'accepted' AND j.left_source_system = {system} AND j.left_source_identifier = e.witness_key
@@ -1022,7 +1043,7 @@ WHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND {system} IN (j.lef
         ),
         _rule(
             "guard:witness-publication-ratified-only",
-            f"The owner's publication rule ({WITNESS_PUBLICATION}) publishes ratified witness links only: a publishable judgement naming a ct_witness_appearance is a current owner E5 positive no unratified quarantined pair touches; a publishable person holding a witness or lobbyist value holds none an unratified quarantined pair names and is named by such a positive; an answer row is publishable only with its pair's publishable positive; the imported events and CT appearances stay internal_evidence_only.",
+            f"The owner's publication rule ({WITNESS_PUBLICATION}) publishes ratified witness links and audited Stream 3C public-official witness links only: a publishable judgement naming a ct_witness_appearance is a current owner E5 positive or an audited Stream 3C official-witness positive no unratified quarantined pair touches; a publishable person holding a ct_witness_appearance value holds none an unratified quarantined pair names and is named by such a positive; an answer row is publishable only with its pair's publishable owner E5 positive; the imported events and CT appearances stay internal_evidence_only.",
             f"""
 WITH quarantined AS (
   SELECT left_source_system AS s, left_source_identifier AS v FROM review_queue
@@ -1039,11 +1060,12 @@ sides AS (
 ),
 witness_people AS (
   SELECT DISTINCT p.person_id FROM people AS p JOIN entity_identifiers AS i ON i.person_id = p.person_id
-  WHERE p.audience <> 'internal_evidence_only' AND i.source_system IN ({system}, 'lda_lobbyist')
+  WHERE p.audience <> 'internal_evidence_only' AND i.source_system = {system}
 )
 SELECT
   (SELECT COUNT(*) FROM published
-   WHERE retracted_at IS NOT NULL OR judgement <> 'positive' OR evidence_grade <> 'E5' OR NOT starts_with(actor, 'owner:'))
+   WHERE retracted_at IS NOT NULL OR judgement <> 'positive'
+     OR NOT ((evidence_grade = 'E5' AND starts_with(actor, 'owner:')) OR {official_bare}))
   + (SELECT COUNT(DISTINCT sides.judgement_id) FROM sides JOIN quarantined AS q ON q.s = sides.s AND q.v = sides.v)
   + (SELECT COUNT(DISTINCT w.person_id) FROM witness_people AS w
      JOIN entity_identifiers AS i ON i.person_id = w.person_id JOIN quarantined AS q
@@ -1053,6 +1075,8 @@ SELECT
        WHERE i.person_id = w.person_id))
   + (SELECT COUNT(*) FROM ${{object}} AS x WHERE x.audience IS NULL OR (x.audience <> 'internal_evidence_only'
        AND NOT EXISTS (SELECT 1 FROM published AS j WHERE j.retracted_at IS NULL AND j.judgement = 'positive'
+         AND j.evidence_grade = 'E5' AND starts_with(j.actor, 'owner:')
+         AND j.left_source_system = {system} AND j.right_source_system = 'lda_lobbyist'
          AND j.left_source_identifier = x.witness_key AND j.right_source_identifier = x.lda_lobbyist_id)))
   + (SELECT COUNT(*) FROM identity_review_events WHERE audience IS NULL OR audience <> 'internal_evidence_only')
   + (SELECT COUNT(*) FROM ct_witness_appearances WHERE audience IS NULL OR audience <> 'internal_evidence_only')
@@ -1157,6 +1181,17 @@ RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "former_insider_role_of": (("sec_person", "sec"), ("sec",)),
     # USAspending's ultimate parent (RL5): the child UEI names the parent UEI USAspending reports as its top parent.
     "ultimate_parent": (("sam",), ("sam",)),
+    # Wave 3A (ss-uwj0): Senate-confirmed presidential appointments to federal agencies and federal courts
+    # (Daniel Anderl compliant: official judicial/executive appointments only).
+    "appointed_to": (
+        ("bioguide", "fjc", "courtlistener_person", "senate_nomination"),
+        ("federal_agencies", "courtlistener_court", "org_mention"),
+    ),
+    # Wave 3B (ss-uwj0): Senate LDA covered-position revolving-door disclosures (registered lobbyist -> federal office).
+    "former_official_of": (
+        ("bioguide", "lda_lobbyist"),
+        ("federal_agencies", "house_committee", "org_mention"),
+    ),
 }
 # Owner audience-rule records (ss-abet): relationship_type -> the owner decision that lets edges of that
 # type be publishable when both endpoints resolve to publishable entities at as_of (guard:relationship-audience).
@@ -1184,6 +1219,9 @@ RELATIONSHIP_AUDIENCE_RULES: Mapping[str, str] = {
     "director_of": PUBLIC_FEDERAL_RECORDS,
     "officer_of": PUBLIC_FEDERAL_RECORDS,
     "ten_percent_owner_of": PUBLIC_FEDERAL_RECORDS,
+    # Wave 3 (ss-uwj0): Senate-confirmed presidential appointments & Senate LDA revolving-door covered positions
+    "appointed_to": PUBLIC_FEDERAL_RECORDS,
+    "former_official_of": PUBLIC_FEDERAL_RECORDS,
 }
 VALIDITY_BASES = ("stated", "observed_span", "cycle", "congress", "filing_period", "tax_year", "snapshot")
 ASSERTION_BASES = ("publisher_stated", "publisher_stated_name_endpoint", "derived")
@@ -1197,9 +1235,11 @@ RELATIONSHIP_ASSERTERS: Mapping[str, str | None] = {
     "fec:leadership-pac": "fec_relationships",
     "lda:filing": "lobbying_filings",
     "lda:filing-lobbyists": "lobbying_activity_lobbyists",
+    "lda:covered-position": "lobbying_activity_lobbyists",
     "lda:affiliated-organizations": "lobbying_affiliated_organizations",
     "lda:foreign-entities": "lobbying_foreign_entities",
     "congress:committee-assignments": "committee_assignments",
+    "congress:nominations": "nominations",
     # SEC DERA insider data sets (SUBMISSION + REPORTINGOWNER only; no transaction or holding table is read).
     "sec:forms345": "insider_transactions_form345",
     # USAspending (RL5): the recipient profile API and the prime-transaction bulk download, read by ACQ-RL5.

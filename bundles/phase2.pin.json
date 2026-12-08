@@ -784,6 +784,312 @@
       "sha256": "72f0136155d5565af9ead0f38eac132e8cf0f37d00535d01c846a4da6a4496a7",
       "sourceUrl": null,
       "fetchedAt": "2026-12-08T08:05:00Z"
+    },
+    {
+      "name": "nom-receipts",
+      "bundle": "NOMINATIONS",
+      "path": "NOMINATIONS/RECEIPTS.json",
+      "bytes": 5832,
+      "sha256": "6182bd4ed511cbcf19ba1a7fa9379fddd77ef50ff176973d7499518ffc16957d",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T11:20:00Z"
+    },
+    {
+      "name": "nom-parsed",
+      "bundle": "NOMINATIONS",
+      "path": "NOMINATIONS/out/parsed_nominations.parquet",
+      "bytes": 631351,
+      "sha256": "9dda8b16eddb9ebf4311a5cc803610416bd8117e1d861a6d26c1ed2e8dad6a5c",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T11:20:00Z"
+    },
+    {
+      "name": "nom-intra-links",
+      "bundle": "NOMINATIONS",
+      "path": "NOMINATIONS/out/nom_intra_links.parquet",
+      "bytes": 245191,
+      "sha256": "65df558c47edf7d76b68997468783c3a2d7f46b3fa52b9e89607f4ec490cd81d",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T11:20:00Z"
+    },
+    {
+      "name": "nom-fjc-links",
+      "bundle": "NOMINATIONS",
+      "path": "NOMINATIONS/out/nom_fjc_links.parquet",
+      "bytes": 107281,
+      "sha256": "9d0263f2cd69e84da545f03769339733b6c68d3f351b00fe5865d7f6a2c6555b",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T11:20:00Z"
+    },
+    {
+      "name": "nom-bio-links",
+      "bundle": "NOMINATIONS",
+      "path": "NOMINATIONS/out/nom_bio_links.parquet",
+      "bytes": 27002,
+      "sha256": "e4c68cc0a2e9b9dab88e61ee849c8d341459a3d022b01f27c974659ae51bbb6a",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T11:20:00Z"
+    },
+    {
+      "name": "nom-non-a3-links",
+      "bundle": "NOMINATIONS",
+      "path": "NOMINATIONS/out/nom_non_a3_links.parquet",
+      "bytes": 14386,
+      "sha256": "9f7285e475e4b2a601500eed61d63b80bd2127e6f3a3384e960044f1cae84282",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T11:20:00Z"
+    },
+    {
+      "name": "nom-executive-officials",
+      "bundle": "NOMINATIONS",
+      "path": "NOMINATIONS/out/executive_officials.parquet",
+      "bytes": 235169,
+      "sha256": "82db6e850e8ef6882ee9d7827c13967e89b8bb1f409751df6a4ca52d4136839e",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T11:20:00Z"
+    },
+    {
+      "name": "nom-appointed-to-edges",
+      "bundle": "NOMINATIONS",
+      "path": "NOMINATIONS/out/appointed_to_edges.parquet",
+      "bytes": 463241,
+      "sha256": "5659b7bfa4a172e7cfd2f603328b493f141f14bdab5beaf0cf9055001a746a3a",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T11:20:00Z"
+    },
+    {
+      "name": "nom-appointed-to-mentions",
+      "bundle": "NOMINATIONS",
+      "path": "NOMINATIONS/out/appointed_to_mentions.parquet",
+      "bytes": 5700,
+      "sha256": "154bc15cb5f3239ee6b0b0abbb209585df833ef47576a93c8680b128a83e8011",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T11:20:00Z"
+    },
+    {
+      "name": "nom-held-candidates",
+      "bundle": "NOMINATIONS",
+      "path": "NOMINATIONS/out/held_candidates.parquet",
+      "bytes": 10052,
+      "sha256": "d00c34746bf8854171d876affa5f06bc3e8c02d5cb8afbd9bb3a48f1bbf6f407",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T11:20:00Z"
+    },
+    {
+      "name": "nom-audit-intra",
+      "bundle": "NOMINATIONS",
+      "path": "NOMINATIONS/audit/nom_intra_audit.json",
+      "bytes": 43102,
+      "sha256": "a786b0d026a51ed9a586f190472e3399a7f0c002a07f2aa6bf7a458c340f17d2",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-08T11:20:00Z"
+    },
+    {
+      "name": "nom-audit-fjc",
+      "bundle": "NOMINATIONS",
+      "path": "NOMINATIONS/audit/nom_fjc_audit.json",
+      "bytes": 19249,
+      "sha256": "291a50a6abd82b7ba544ea55f5b3365c65a00b6373056847bf64a79f84e043a9",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-08T11:20:00Z"
+    },
+    {
+      "name": "nom-audit-bio",
+      "bundle": "NOMINATIONS",
+      "path": "NOMINATIONS/audit/nom_bio_audit.json",
+      "bytes": 20054,
+      "sha256": "d3fa9a677b906d0b31c853a6679b599847d3b5177c87d1b81ff6eadd715a9476",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-08T11:20:00Z"
+    },
+    {
+      "name": "nom-audit-nona3",
+      "bundle": "NOMINATIONS",
+      "path": "NOMINATIONS/audit/nom_nona3_audit.json",
+      "bytes": 105994,
+      "sha256": "ee1e29c29e90e07bd689053299a0c7b03e8454c5f14ee930fd5a1bf321022560",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-08T11:20:00Z"
+    },
+    {
+      "name": "lda-lobbyists-receipts",
+      "bundle": "LDA-LOBBYISTS",
+      "path": "LDA-LOBBYISTS/RECEIPTS.json",
+      "bytes": 4874,
+      "sha256": "8a9fa620acb8246ac0ce0a774d364bf89a82f7f0092895a35cbf754f80e57e71",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T11:17:37Z"
+    },
+    {
+      "name": "lda-lobbyists-people",
+      "bundle": "LDA-LOBBYISTS",
+      "path": "LDA-LOBBYISTS/out/lda_lobbyist_people.parquet",
+      "bytes": 1571647,
+      "sha256": "c5f8b61d593b180aafb3f738cd9848f905654272e65b7a3cf4976c258b894b52",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T11:17:37Z"
+    },
+    {
+      "name": "lda-lobbyists-memberships",
+      "bundle": "LDA-LOBBYISTS",
+      "path": "LDA-LOBBYISTS/out/lda_lobbyist_memberships.parquet",
+      "bytes": 1586779,
+      "sha256": "f31f6a65c214b24673b8a5f936e9dc88494f3b6638c46dfdc62f5a1850313f8e",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T11:17:37Z"
+    },
+    {
+      "name": "lda-lobbyists-dedupe-corrob",
+      "bundle": "LDA-LOBBYISTS",
+      "path": "LDA-LOBBYISTS/out/lda_dedupe_corrob.parquet",
+      "bytes": 839436,
+      "sha256": "323a22bd51a6e6b71060b00f655805df24a75f32ca1b4b3a11a4d3e0f21053c2",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T11:17:37Z"
+    },
+    {
+      "name": "lda-lobbyists-dedupe-midname",
+      "bundle": "LDA-LOBBYISTS",
+      "path": "LDA-LOBBYISTS/out/lda_dedupe_midname.parquet",
+      "bytes": 168038,
+      "sha256": "7580baf3b1b3eeb5377daa78f11ce95924d2261160ad139cbf7b3f9dd77eae5d",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T11:17:37Z"
+    },
+    {
+      "name": "lda-lobbyists-bioguide-moc",
+      "bundle": "LDA-LOBBYISTS",
+      "path": "LDA-LOBBYISTS/out/lda_bioguide_moc.parquet",
+      "bytes": 47557,
+      "sha256": "fe30c48fe238bc7472e182831c18a6f4f73997ca667f3633397d47d0ba90e3a4",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T11:17:37Z"
+    },
+    {
+      "name": "lda-lobbyists-errors",
+      "bundle": "LDA-LOBBYISTS",
+      "path": "LDA-LOBBYISTS/out/error_lobbyists.parquet",
+      "bytes": 16555,
+      "sha256": "0b894c05695ef47cb0263a34fca5f51ff36b30bcf5fe74cd2c66030e69ff4861",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T11:17:37Z"
+    },
+    {
+      "name": "lda-lobbyists-held",
+      "bundle": "LDA-LOBBYISTS",
+      "path": "LDA-LOBBYISTS/out/held_candidates.parquet",
+      "bytes": 13182,
+      "sha256": "d38d88f368ef2ae1f2a4c1ed0abc08e735121a1365404e670898964adf8bbac4",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T11:17:37Z"
+    },
+    {
+      "name": "lda-lobbyists-former-official-edges",
+      "bundle": "LDA-LOBBYISTS",
+      "path": "LDA-LOBBYISTS/out/former_official_edges.parquet",
+      "bytes": 1229133,
+      "sha256": "df14f50db8b8ca391ce9484bd6e43088ec3d19d7fe58fc54699bc3e20368f081",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T11:17:37Z"
+    },
+    {
+      "name": "lda-lobbyists-former-official-mentions",
+      "bundle": "LDA-LOBBYISTS",
+      "path": "LDA-LOBBYISTS/out/former_official_mentions.parquet",
+      "bytes": 4403,
+      "sha256": "7d6880e3910a43e2537603c58037bb9568bd956e7a1436dcf7e9b010fd77448b",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T11:17:37Z"
+    },
+    {
+      "name": "lda-audit-corrob-high",
+      "bundle": "LDA-LOBBYISTS",
+      "path": "LDA-LOBBYISTS/audit/lda_corrob_high_audit.json",
+      "bytes": 70406,
+      "sha256": "bbfb132bd9ee06c7e3a6adc7936407d7e92cb529cd4a585117f4e335455b2c6a",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-08T11:17:37Z"
+    },
+    {
+      "name": "lda-audit-full-mid",
+      "bundle": "LDA-LOBBYISTS",
+      "path": "LDA-LOBBYISTS/audit/lda_full_mid_audit.json",
+      "bytes": 18006,
+      "sha256": "4b045b1cbe0947c37697dd730edbde5566a8ff50717795b7c27f0494899ac36b",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-08T11:17:37Z"
+    },
+    {
+      "name": "lda-audit-bio-moc",
+      "bundle": "LDA-LOBBYISTS",
+      "path": "LDA-LOBBYISTS/audit/lda_bio_moc_audit.json",
+      "bytes": 13087,
+      "sha256": "f15e03613234ca29b719a8541b3bf04cdf472a159d4ce199694dfb0a3aa0d9bf",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-08T11:17:37Z"
+    },
+    {
+      "name": "ct-officials-receipts",
+      "bundle": "CT-OFFICIALS",
+      "path": "CT-OFFICIALS/RECEIPTS.json",
+      "bytes": 7346,
+      "sha256": "f8fb25449f0bc4ffce44f480d0310c40d0b2b20e8cc2e61348888a3464c7da93",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-08T11:02:13Z"
+    },
+    {
+      "name": "ct-officials-bio-links",
+      "bundle": "CT-OFFICIALS",
+      "path": "CT-OFFICIALS/out/ct_bio_links.parquet",
+      "bytes": 485507,
+      "sha256": "61352fe1db6d8a07ccb3240aea0f372bac2fcd9eca78ce0d53cadbbfd3765a47",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-08T11:02:13Z"
+    },
+    {
+      "name": "ct-officials-fjc-links",
+      "bundle": "CT-OFFICIALS",
+      "path": "CT-OFFICIALS/out/ct_fjc_links.parquet",
+      "bytes": 49060,
+      "sha256": "2f84f69c7cfb7cffb33f8bc4fd36296bcfd1fa974afecd04265b44ea0fc5e237",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-08T11:02:13Z"
+    },
+    {
+      "name": "ct-officials-nom-links",
+      "bundle": "CT-OFFICIALS",
+      "path": "CT-OFFICIALS/out/ct_nom_links.parquet",
+      "bytes": 953667,
+      "sha256": "75b3b5ca12244b927dc1cb0f86a2f7e8e0f4b6486df7f67c748c79677f956b56",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-08T11:02:13Z"
+    },
+    {
+      "name": "ct-officials-bio-audit",
+      "bundle": "CT-OFFICIALS",
+      "path": "CT-OFFICIALS/audit/ct_bio_audit.json",
+      "bytes": 38482,
+      "sha256": "293f57e05cdb3d106a0a75263c5b9492188c4b9ae776a028427ba32801790522",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-08T11:02:13Z"
+    },
+    {
+      "name": "ct-officials-fjc-audit",
+      "bundle": "CT-OFFICIALS",
+      "path": "CT-OFFICIALS/audit/ct_fjc_audit.json",
+      "bytes": 13125,
+      "sha256": "78b829e228fb4d5eea0fe744c5405e6a8c07f805d3d645535ee440b0a426320e",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-08T11:02:13Z"
+    },
+    {
+      "name": "ct-officials-nom-audit",
+      "bundle": "CT-OFFICIALS",
+      "path": "CT-OFFICIALS/audit/ct_nom_audit.json",
+      "bytes": 88911,
+      "sha256": "f9d0b1513a9116935a6ddc7464970fadc3323ca3b5c3a628496f4e2e310cb4c6",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-08T11:02:13Z"
     }
   ]
 }

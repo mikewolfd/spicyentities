@@ -50,6 +50,37 @@ SCDB_SCOTUS_STRATUM = "person:fjc~scdb_justice@scdb-scotus-bridge@2026-12-03"
 CL_FJC_BRIDGE_SHA256 = "8a5c3b4272c4dd75ced747bdbaf300a22a7e4627cc0dd5d14ba29575e7701ab0"
 SCDB_SCOTUS_BRIDGE_SHA256 = "a6789ec465856ca70079b8a934a8c2f7aefc8b77f0fa54d4c9215d5e244fddf7"
 WITNESS_V2_AUDIT_SHA256 = "72f0136155d5565af9ead0f38eac132e8cf0f37d00535d01c846a4da6a4496a7"
+# Wave 3 (ss-uwj0) digest-pinned blind-audit strata (4 nominations + 3 LDA lobbyists + 3 CT official witnesses).
+NOM_INTRA_AUDIT_PIN = "nom-audit-intra"
+NOM_FJC_AUDIT_PIN = "nom-audit-fjc"
+NOM_BIO_AUDIT_PIN = "nom-audit-bio"
+NOM_NON_A3_AUDIT_PIN = "nom-audit-nona3"
+LDA_CORROB_AUDIT_PIN = "lda-audit-corrob-high"
+LDA_MIDNAME_AUDIT_PIN = "lda-audit-full-mid"
+LDA_BIO_MOC_AUDIT_PIN = "lda-audit-bio-moc"
+CT_OFFICIALS_BIO_AUDIT_PIN = "ct-officials-bio-audit"
+CT_OFFICIALS_FJC_AUDIT_PIN = "ct-officials-fjc-audit"
+CT_OFFICIALS_NOM_AUDIT_PIN = "ct-officials-nom-audit"
+NOM_INTRA_STRATUM = "person:senate_nomination~senate_nomination@nominations-intra-cluster@2026-12-08"
+NOM_FJC_STRATUM = "person:fjc~senate_nomination@nominations-fjc-link@2026-12-08"
+NOM_BIO_STRATUM = "person:bioguide~senate_nomination@nominations-bioguide-link@2026-12-08"
+NOM_NON_A3_STRATUM = "person:courtlistener_person~senate_nomination@nominations-non-a3-link@2026-12-08"
+LDA_CORROB_STRATUM = "person:lda_lobbyist~lda_lobbyist@lda-lobbyist-dedupe-corrob@v1"
+LDA_MIDNAME_STRATUM = "person:lda_lobbyist~lda_lobbyist@lda-lobbyist-dedupe-midname@v1"
+LDA_BIO_MOC_STRATUM = "person:bioguide~lda_lobbyist@lda-lobbyist-bioguide-moc@v1"
+CT_OFFICIALS_BIO_STRATUM = "person:bioguide~ct_witness_appearance@ct-official-witness-bioguide@v1"
+CT_OFFICIALS_FJC_STRATUM = "person:ct_witness_appearance~fjc@ct-official-witness-judicial@v1"
+CT_OFFICIALS_NOM_STRATUM = "person:ct_witness_appearance~senate_nomination@ct-official-witness-nominee@v1"
+NOM_INTRA_AUDIT_SHA256 = "a786b0d026a51ed9a586f190472e3399a7f0c002a07f2aa6bf7a458c340f17d2"
+NOM_FJC_AUDIT_SHA256 = "291a50a6abd82b7ba544ea55f5b3365c65a00b6373056847bf64a79f84e043a9"
+NOM_BIO_AUDIT_SHA256 = "d3fa9a677b906d0b31c853a6679b599847d3b5177c87d1b81ff6eadd715a9476"
+NOM_NON_A3_AUDIT_SHA256 = "ee1e29c29e90e07bd689053299a0c7b03e8454c5f14ee930fd5a1bf321022560"
+LDA_CORROB_AUDIT_SHA256 = "bbfb132bd9ee06c7e3a6adc7936407d7e92cb529cd4a585117f4e335455b2c6a"
+LDA_MIDNAME_AUDIT_SHA256 = "4b045b1cbe0947c37697dd730edbde5566a8ff50717795b7c27f0494899ac36b"
+LDA_BIO_MOC_AUDIT_SHA256 = "f15e03613234ca29b719a8541b3bf04cdf472a159d4ce199694dfb0a3aa0d9bf"
+CT_OFFICIALS_BIO_AUDIT_SHA256 = "293f57e05cdb3d106a0a75263c5b9492188c4b9ae776a028427ba32801790522"
+CT_OFFICIALS_FJC_AUDIT_SHA256 = "78b829e228fb4d5eea0fe744c5405e6a8c07f805d3d645535ee440b0a426320e"
+CT_OFFICIALS_NOM_AUDIT_SHA256 = "f9d0b1513a9116935a6ddc7464970fadc3323ca3b5c3a628496f4e2e310cb4c6"
 # Individual E4 human adjudications (Heffernan, Bartlett) are per-pair owner verdicts, not automated/rule strata.
 # Rule ratifications (`owner:rule-ratification@...`) are NOT exempted: they cover bulk rule output and must be audited.
 OWNER_ADJUDICATION_ACTOR = "owner:adjudication"
@@ -426,6 +457,179 @@ POST_ESTIMATE_AUDIT_REGISTRY: tuple[PostEstimateAuditEntry, ...] = (
             N_h=522,
             n=50,
             successes=50,
+            census=False,
+        ),
+    ),
+    # Wave 3A (ss-uwj0): Civilian U.S. Senate Presidential Nominations (4 audited strata).
+    PostEstimateAuditEntry(
+        stratum=NOM_INTRA_STRATUM,
+        evidence_pin=NOM_INTRA_AUDIT_PIN,
+        N_h=3126,
+        n=30,
+        successes=30,
+        census=False,
+        optional=True,
+        expected_sha256=NOM_INTRA_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=NOM_INTRA_STRATUM,
+            N_h=3126,
+            n=30,
+            successes=30,
+            census=False,
+        ),
+    ),
+    PostEstimateAuditEntry(
+        stratum=NOM_FJC_STRATUM,
+        evidence_pin=NOM_FJC_AUDIT_PIN,
+        N_h=1453,
+        n=15,
+        successes=15,
+        census=False,
+        optional=True,
+        expected_sha256=NOM_FJC_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=NOM_FJC_STRATUM,
+            N_h=1453,
+            n=15,
+            successes=15,
+            census=False,
+        ),
+    ),
+    PostEstimateAuditEntry(
+        stratum=NOM_BIO_STRATUM,
+        evidence_pin=NOM_BIO_AUDIT_PIN,
+        N_h=219,
+        n=15,
+        successes=15,
+        census=False,
+        optional=True,
+        expected_sha256=NOM_BIO_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=NOM_BIO_STRATUM,
+            N_h=219,
+            n=15,
+            successes=15,
+            census=False,
+        ),
+    ),
+    PostEstimateAuditEntry(
+        stratum=NOM_NON_A3_STRATUM,
+        evidence_pin=NOM_NON_A3_AUDIT_PIN,
+        N_h=78,
+        n=78,
+        successes=78,
+        census=True,
+        optional=True,
+        expected_sha256=NOM_NON_A3_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=NOM_NON_A3_STRATUM,
+            N_h=78,
+            n=78,
+            successes=78,
+            census=True,
+        ),
+    ),
+    # Wave 3B (ss-uwj0): Full Registered Senate LDA Lobbyists (3 audited strata).
+    PostEstimateAuditEntry(
+        stratum=LDA_CORROB_STRATUM,
+        evidence_pin=LDA_CORROB_AUDIT_PIN,
+        N_h=7909,
+        n=62,
+        successes=62,
+        census=False,
+        optional=True,
+        expected_sha256=LDA_CORROB_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=LDA_CORROB_STRATUM,
+            N_h=7909,
+            n=62,
+            successes=62,
+            census=False,
+        ),
+    ),
+    PostEstimateAuditEntry(
+        stratum=LDA_MIDNAME_STRATUM,
+        evidence_pin=LDA_MIDNAME_AUDIT_PIN,
+        N_h=1622,
+        n=18,
+        successes=18,
+        census=False,
+        optional=True,
+        expected_sha256=LDA_MIDNAME_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=LDA_MIDNAME_STRATUM,
+            N_h=1622,
+            n=18,
+            successes=18,
+            census=False,
+        ),
+    ),
+    PostEstimateAuditEntry(
+        stratum=LDA_BIO_MOC_STRATUM,
+        evidence_pin=LDA_BIO_MOC_AUDIT_PIN,
+        N_h=474,
+        n=15,
+        successes=15,
+        census=False,
+        optional=True,
+        expected_sha256=LDA_BIO_MOC_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=LDA_BIO_MOC_STRATUM,
+            N_h=474,
+            n=15,
+            successes=15,
+            census=False,
+        ),
+    ),
+    # Wave 3C (ss-uwj0): Link-only CT Federal Civilian Official Witnesses (3 audited strata).
+    PostEstimateAuditEntry(
+        stratum=CT_OFFICIALS_BIO_STRATUM,
+        evidence_pin=CT_OFFICIALS_BIO_AUDIT_PIN,
+        N_h=7907,
+        n=63,
+        successes=63,
+        census=False,
+        optional=True,
+        expected_sha256=CT_OFFICIALS_BIO_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=CT_OFFICIALS_BIO_STRATUM,
+            N_h=7907,
+            n=63,
+            successes=63,
+            census=False,
+        ),
+    ),
+    PostEstimateAuditEntry(
+        stratum=CT_OFFICIALS_FJC_STRATUM,
+        evidence_pin=CT_OFFICIALS_FJC_AUDIT_PIN,
+        N_h=369,
+        n=15,
+        successes=15,
+        census=False,
+        optional=True,
+        expected_sha256=CT_OFFICIALS_FJC_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=CT_OFFICIALS_FJC_STRATUM,
+            N_h=369,
+            n=15,
+            successes=15,
+            census=False,
+        ),
+    ),
+    PostEstimateAuditEntry(
+        stratum=CT_OFFICIALS_NOM_STRATUM,
+        evidence_pin=CT_OFFICIALS_NOM_AUDIT_PIN,
+        N_h=9242,
+        n=68,
+        successes=68,
+        census=False,
+        optional=True,
+        expected_sha256=CT_OFFICIALS_NOM_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=CT_OFFICIALS_NOM_STRATUM,
+            N_h=9242,
+            n=68,
+            successes=68,
             census=False,
         ),
     ),

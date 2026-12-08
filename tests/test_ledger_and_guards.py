@@ -162,10 +162,15 @@ def test_a_witness_whose_component_gains_a_lower_lobbyist_id_keeps_its_issued_id
     the new anchor is unissued, and the claim recovers the same person through the lobbyist ID it was issued for."""
     from spicyentities.guards import RECOVERY_OVERRIDES, system_multiplicity
 
-    assert set(RECOVERY_OVERRIDES) == {"lda_lobbyist", "ct_witness_appearance"} <= set(anchor_recovery_systems())
-    # Neither becomes once_per_entity: both ct_witness_appearance and lda_lobbyist stay RefSpec `multiple` (REF-086).
-    assert {s: system_multiplicity(s) for s in RECOVERY_OVERRIDES} == {"lda_lobbyist": "multiple",
-                                                                       "ct_witness_appearance": "multiple"}
+    assert set(RECOVERY_OVERRIDES) == {
+        "lda_lobbyist", "ct_witness_appearance", "senate_nomination"
+    } <= set(anchor_recovery_systems())
+    # None becomes once_per_entity: all three stay RefSpec `multiple`.
+    assert {s: system_multiplicity(s) for s in RECOVERY_OVERRIDES} == {
+        "lda_lobbyist": "multiple",
+        "ct_witness_appearance": "multiple",
+        "senate_nomination": "multiple",
+    }
     assert not set(RECOVERY_OVERRIDES) & set(once_per_entity_systems())
     require_ledger_shards()
     ledger = load_ledger()

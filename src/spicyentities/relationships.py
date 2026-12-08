@@ -57,6 +57,7 @@ SOURCE_TABLES: Mapping[str, str] = {
     "lobbying_affiliated_organizations": "lobbying-filings",
     "lobbying_foreign_entities": "lobbying-filings",
     "committee_assignments": "committee-rosters",
+    "nominations": "nominations",
 }
 # rl-extract@2 (fix round): reads bound to the verified receipt path, LDA terminations kept as stated,
 # committee title and rank kept apart, the shared name rule (names.NAME_RULE) and the review file.

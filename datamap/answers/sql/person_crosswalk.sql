@@ -26,11 +26,11 @@ projected AS (
 person_edges AS (
   SELECT relationship_key, subject_system AS source_system, subject_identifier AS source_identifier
   FROM entity_relationships
-  WHERE object_kind = 'organization' AND subject_system IN ('bioguide', 'fec_candidate', 'lda_lobbyist', 'sec_person')
+  WHERE object_kind = 'organization' AND subject_system IN ('bioguide', 'courtlistener_person', 'fec_candidate', 'fjc', 'lda_lobbyist', 'sec_person', 'senate_nomination')
   UNION ALL
   SELECT relationship_key, object_system, object_identifier
   FROM entity_relationships
-  WHERE subject_kind = 'organization' AND object_system IN ('bioguide', 'fec_candidate', 'lda_lobbyist', 'sec_person')
+  WHERE subject_kind = 'organization' AND object_system IN ('bioguide', 'courtlistener_person', 'fec_candidate', 'fjc', 'lda_lobbyist', 'sec_person', 'senate_nomination')
 ),
 affil AS (
   SELECT DISTINCT c.person_id, e.relationship_key

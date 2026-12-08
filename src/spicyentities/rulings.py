@@ -110,6 +110,10 @@ RULINGS: Mapping[str, Ruling] = {
     "owner-witness-quarantine-held": Ruling(0, "held", "pair the rule quarantined (gap over 5 years, undated, initial-only first name): never decided, held for an individual read (owner 2026-12-05)"),
     # Wave 2 judicial resolution (ss-szz0, Section 6 Open Decision #1, 2026-12-08): elevated or colliding CourtListener candidates stay held.
     "owner-cl-elevated-judge-held": Ruling(0, "held", "CourtListener non-Article-III judge candidate collides with an existing FJC/bioguide spine person or un-aliased same-court duplicate (Section 6 Open Decision #1, 2026-12-08): held out of fresh minting"),
+    # Wave 3B registered Senate LDA lobbyists (ss-uwj0, 2026-12-08): junk/error names closed, ambiguous MoC matches and anti-chaining cuts held.
+    "owner-lda-error-lobbyist-closed": Ruling(0, "closed", "junk, placeholder, or registered-in-error Senate LDA lobbyist entry (ss-uwj0): excluded and closed without minting"),
+    "owner-lda-bioguide-moc-held": Ruling(0, "held", "ambiguous multi-candidate former Member of Congress match on Senate LDA covered_position (ss-uwj0): held for individual read"),
+    "owner-lda-dedupe-cut-held": Ruling(0, "held", "candidate Senate LDA lobbyist merge cut by anti-chaining or bridge conflict gate (ss-uwj0): held split"),
     # 15 unnormalizable mentions
     "e3-s15-no-information": Ruling(15, "closed", "placeholder name with no information: no mention, no edge"),
 }
@@ -264,6 +268,9 @@ CATEGORY_RULINGS: Mapping[str, str] = {
     "sec-role-no-period": "e3-s5-no-period-held",
     "lda-termination-before-first-period": "e3-s4-no-episode-held",
     "cl-elevated-judge-held": "owner-cl-elevated-judge-held",
+    "lda-error-lobbyist-name": "owner-lda-error-lobbyist-closed",
+    "lda-bioguide-moc-ambiguous": "owner-lda-bioguide-moc-held",
+    "lda-dedupe-anti-chain-cut": "owner-lda-dedupe-cut-held",
 }
 
 

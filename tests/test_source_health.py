@@ -55,7 +55,8 @@ def captures():
 
 def test_the_merged_receipts_cover_every_registered_source(captures) -> None:
     assert {c["bundle"] for c in captures} == {
-        "P1", "P2", "P3", "P4", "P5", "RL0", "GOV-B", "ACQ-RL4", "WIT-S1", "VOTEVIEW-R2", "CL-SCDB"}
+        "P1", "P2", "P3", "P4", "P5", "RL0", "GOV-B", "ACQ-RL4", "WIT-S1", "VOTEVIEW-R2", "CL-SCDB",
+        "NOMINATIONS", "LDA-LOBBYISTS", "CT-OFFICIALS"}
     assert all(c["url"] and c["sha256"] for c in captures)
     assert not retired_hits(((c["bundle"], c["url"]) for c in captures), load_registry())
 

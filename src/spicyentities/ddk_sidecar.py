@@ -151,9 +151,10 @@ PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
         origin="rule",
         title="Publishable civic people",
         purpose=(
-            "Canonical person spine for publishable public officials, legislators, Article III and "
-            "non-Article-III federal judges, and owner-ratified congressional witnesses keyed by opaque "
-            "issued person_id values."
+            "Canonical person spine for publishable public officials, legislators, Senate-nominated "
+            "executive officials, Article III and non-Article-III federal judges, registered Senate "
+            "LDA lobbyists, and owner-ratified or audited official congressional witnesses keyed by "
+            "opaque issued person_id values."
         ),
         usage=(
             "Look up a person by person_id (sorted ascending for fast HTTPS Parquet range pruning) "
@@ -164,7 +165,7 @@ PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
             f"quarantined witnesses, SEC reporting owners, commenters, and clinicians are withheld. "
             f"{STATUTORY_BOUNDARIES_DISCLOSURE}"
         ),
-        caution_summary="Publishable public officials and ratified witnesses only; private individuals are omitted.",
+        caution_summary="Publishable public officials, registered lobbyists, and ratified/official witnesses only; private individuals are omitted.",
     ),
     "organizations": PublicTableMeta(
         table_name="organizations",
@@ -392,14 +393,16 @@ PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
         origin="rule",
         title="Publishable standing civic and corporate relationships",
         purpose=(
-            "Standing role, membership, committee, lobbying representation, sponsorship, and "
-            "corporate parent relationships projected onto current publishable entity IDs with "
-            "validity intervals, asserters, and conflict flags."
+            "Standing role, membership, Senate-confirmed appointment, revolving-door covered-position, "
+            "committee, lobbying representation, sponsorship, and corporate parent relationships "
+            "projected onto current publishable entity IDs with validity intervals, asserters, and "
+            "conflict flags."
         ),
         usage=(
             "Filter by subject_entity_id, object_entity_id, relationship_type, or is_current to "
-            "trace standing structural links such as committee memberships, campaign committees, "
-            "connected organizations, lobbying clients, and SAM ultimate parents."
+            "trace standing structural links such as committee memberships, Senate-confirmed "
+            "appointments (appointed_to), former official revolving-door links (former_official_of), "
+            "campaign committees, connected organizations, lobbying clients, and SAM ultimate parents."
         ),
         limitations=(
             f"Standing structural relationships only—zero money flows or transaction records. "

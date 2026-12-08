@@ -268,6 +268,8 @@ def test_audience_policy_constants_and_discovery_classification() -> None:
         "director_of",
         "officer_of",
         "ten_percent_owner_of",
+        "appointed_to",
+        "former_official_of",
     }
     assert set(RELATIONSHIP_AUDIENCE_RULES) == expected_types
     assert set(RELATIONSHIP_AUDIENCE_RULES) <= set(RELATIONSHIP_TYPES)
@@ -599,17 +601,22 @@ def test_assembled_people_and_judgements_preserve_private_individual_boundaries(
     # Private clinicians and constructed duplicate candidates stay strictly internal_evidence_only.
     assert by_role_aud[("clinician", "publishable")] == 0
     assert by_role_aud[("candidate", "publishable")] == 0
-    # Wave 2 witness v2: 1,457 publishable witnesses; 6 active held-touched + 1 merged Armitage stay internal.
-    assert by_role_aud[("hearing_witness", "publishable")] == 1_457
-    assert by_role_aud[("hearing_witness", "internal_evidence_only")] == 7
-    # Public officials (legislators, Article III judges, non-Article-III federal judges) are publishable;
-    # constructed fixtures stay internal.
+    # Wave 3B merged 23 witness-lobbyist entities into surviving bioguide/lda_lobbyist anchors:
+    # 1,434 publishable witnesses; 30 internal (6 active held-touched + 1 Armitage + 23 3B merged redirects).
+    assert by_role_aud[("hearing_witness", "publishable")] == 1_434
+    assert by_role_aud[("hearing_witness", "internal_evidence_only")] == 30
+    # Public officials (legislators, Article III judges, non-Article-III federal judges, Senate-nominated
+    # executive officials) and registered Senate LDA lobbyists are publishable; constructed fixtures stay internal.
     assert by_role_aud[("legislator", "publishable")] == 13_063
     assert by_role_aud[("legislator", "internal_evidence_only")] == 2
     assert by_role_aud[("judge", "publishable")] == 3_772
     assert by_role_aud[("judge", "internal_evidence_only")] == 2
     assert by_role_aud[("non_article_iii_judge", "publishable")] == 1_555
     assert by_role_aud[("non_article_iii_judge", "internal_evidence_only")] == 0
+    assert by_role_aud[("executive_official", "publishable")] == 6_196
+    assert by_role_aud[("executive_official", "internal_evidence_only")] == 0
+    assert by_role_aud[("lobbyist", "publishable")] == 76_962
+    assert by_role_aud[("lobbyist", "internal_evidence_only")] == 0
 
     # Every negative judgement stays internal_evidence_only.
     neg_audiences = {j["audience"] for j in assembled_release["linked/entity-judgements"] if j["judgement"] == "negative"}
@@ -644,9 +651,11 @@ def test_assembled_relationships_publish_public_institutional_edges_and_pass_gua
         "ultimate_parent",
         "director_of",
         "ten_percent_owner_of",
+        "appointed_to",
+        "former_official_of",
     ):
         assert by_type.get(expected_pub, 0) > 0, f"expected publishable {expected_pub} edges"
-    assert sum(by_type.values()) > 49_000
+    assert sum(by_type.values()) > 65_000
 
     # Strict exclusions: zero private SEC individuals, zero unlisted types, zero constructed edges.
     assert con.execute("""
@@ -662,10 +671,16 @@ def test_assembled_relationships_publish_public_institutional_edges_and_pass_gua
     assert set(by_type) <= set(RELATIONSHIP_AUDIENCE_RULES)
 
     # Execute the actual ODCS SQL guards against the full assembled dataset in DuckDB.
+    people_bulk = assembled_release["linked/people"]
     people_tbl = pa.table({
-        "person_id": pa.array([p["person_id"] for p in assembled_release["linked/people"]], pa.string()),
-        "audience": pa.array([p["audience"] for p in assembled_release["linked/people"]], pa.string()),
+        "person_id": pa.array([p["person_id"] for p in people_bulk], pa.string()),
+        "audience": pa.array([p["audience"] for p in people_bulk], pa.string()),
     })
+    if getattr(people_bulk, "bulk", None) is not None and people_bulk.bulk.num_rows > 0:
+        people_tbl = pa.concat_tables([
+            people_tbl,
+            people_bulk.bulk.select(["person_id", "audience"]).cast(people_tbl.schema),
+        ])
     orgs_bulk = assembled_release["linked/organizations"]
     orgs_tbl = pa.concat_tables([
         pa.table({

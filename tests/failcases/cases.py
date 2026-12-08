@@ -582,6 +582,30 @@ def witness_v2_positive_on_held_quarantine(rows: Rows, ledger: Ledger) -> None:
                    method="spicy-regs-person-identity-review@2"))
 
 
+@case("forged-official-witness-bioguide-link", "guard:witness-positive-owner-only", "guard:witness-positive-is-ratified")
+def forged_official_witness_bioguide_link(rows: Rows, ledger: Ledger) -> None:
+    # Wave 3C only exempts the exact audited ct-official-witnesses@v1 actor/method/grade triples: a forged
+    # ct_witness_appearance ~ bioguide positive outside that allowlist must still fail both witness guards.
+    event = _witness_event(rows)
+    rows["linked/entity-judgements"].append(
+        _judgement("person", ("bioguide", "X999991"), ("ct_witness_appearance", event["witness_key"]),
+                   "positive", "E2", created_at=_at(2026, 12, 8, 13),
+                   actor="agent:forged-official-witness", method="forged-official-witness@1"))
+
+
+@case("unratified-lobbyist-witness-dressed-as-3c", "guard:witness-positive-owner-only", "guard:witness-positive-is-ratified")
+def unratified_lobbyist_witness_dressed_as_3c(rows: Rows, ledger: Ledger) -> None:
+    # Stream 3C's allowlist covers strictly bioguide, fjc, and senate_nomination: an unratified
+    # ct_witness_appearance ~ lda_lobbyist pair dressed with the 3C actor and method must still fail both guards.
+    held = next(row for row in rows["linked/review-queue"]
+                if row["category"] == "identity-review-quarantine" and row["disposition"] == "held")
+    rows["linked/entity-judgements"].append(
+        _judgement("person", (held["left_source_system"], held["left_source_identifier"]),
+                   (held["right_source_system"], held["right_source_identifier"]), "positive", "E2",
+                   created_at=_at(2026, 12, 8, 13), actor="ct-official-witnesses@v1",
+                   method="ct-official-witness-bioguide@v1"))
+
+
 # The owner's publication rule (owner-witness-publication@2026-12-06) publishes ratified links only; the boundary holds.
 @case("witness-source-event-published", "guard:witness-publication-ratified-only")
 def witness_published(rows: Rows, ledger: Ledger) -> None:

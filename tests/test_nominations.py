@@ -1431,6 +1431,10 @@ def test_live_nominations_bundle_counts_audits_and_precision_gate() -> None:
             fetched_at="2026-12-08T10:50:00Z",
         )
     aug_pins = Pins(extra_pins, (base_pins.key, "test-nominations-audits"))
-    aug_registry = (*precision.POST_ESTIMATE_AUDIT_REGISTRY, *entries)
+    existing_strata = {e.stratum for e in precision.POST_ESTIMATE_AUDIT_REGISTRY}
+    aug_registry = (
+        *precision.POST_ESTIMATE_AUDIT_REGISTRY,
+        *(e for e in entries if e.stratum not in existing_strata),
+    )
     gate_res = precision.precision_gate(aug_pins, post_estimate_registry=aug_registry)
     assert gate_res["one_sided_lower"] >= precision.THRESHOLD

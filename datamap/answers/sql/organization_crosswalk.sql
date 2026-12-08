@@ -48,35 +48,45 @@ person_ids AS (
   SELECT person_id, source_system, source_identifier
   FROM entity_identifiers
   WHERE entity_kind = 'person'
-    AND source_system IN ('bioguide', 'fec_candidate', 'lda_lobbyist', 'sec_person')
+    AND source_system IN ('bioguide', 'courtlistener_person', 'fec_candidate', 'fjc', 'lda_lobbyist', 'sec_person', 'senate_nomination')
     AND (valid_from IS NULL OR valid_from <= CAST($as_of AS DATE))
     AND (valid_through IS NULL OR valid_through >= CAST($as_of AS DATE))
 ),
 -- Person/organization edges as (person side, organization side). Endpoint systems are listed literally
--- (filters, not hash tables over the edges; tests pin the lists to guards.RELATIONSHIP_TYPES). An edge
--- first meets the person identifiers, which few edges match, then the organization identifiers.
+-- (filters, not hash tables over the edges; tests pin the lists to guards.RELATIONSHIP_TYPES).
+-- Semi-join the organization side against landed org identifiers BEFORE joining person_ids so unlanded
+-- latent LDA registrant/client edges (~743K rows) are pruned immediately and never enter a large hash aggregate.
 pair_edges AS (
   SELECT subject_system AS p_system, subject_identifier AS p_identifier,
     object_system AS o_system, object_identifier AS o_identifier
   FROM entity_relationships
-  WHERE subject_system IN ('bioguide', 'fec_candidate', 'lda_lobbyist', 'sec_person')
-    AND object_system IN ('fec_committee', 'lda_client', 'lda_registrant', 'sam', 'sec')
+  WHERE subject_system IN ('bioguide', 'courtlistener_person', 'fec_candidate', 'fjc', 'lda_lobbyist', 'sec_person', 'senate_nomination')
+    AND object_system IN ('courtlistener_court', 'fec_committee', 'federal_agencies', 'house_committee', 'lda_client', 'lda_registrant', 'sam', 'sec')
   UNION ALL
   SELECT object_system, object_identifier, subject_system, subject_identifier
   FROM entity_relationships
-  WHERE object_system IN ('bioguide', 'fec_candidate', 'lda_lobbyist', 'sec_person')
-    AND subject_system IN ('fec_committee', 'lda_client', 'lda_registrant', 'sam', 'sec')
+  WHERE object_system IN ('bioguide', 'courtlistener_person', 'fec_candidate', 'fjc', 'lda_lobbyist', 'sec_person', 'senate_nomination')
+    AND subject_system IN ('courtlistener_court', 'fec_committee', 'federal_agencies', 'house_committee', 'lda_client', 'lda_registrant', 'sam', 'sec')
 ),
-person_pairs AS (
-  SELECT DISTINCT p.person_id, e.o_system, e.o_identifier
-  FROM person_ids AS p
-  JOIN pair_edges AS e ON e.p_system = p.source_system AND e.p_identifier = p.source_identifier
+pair_org_keys AS (
+  SELECT DISTINCT o_system, o_identifier
+  FROM pair_edges
+),
+landed_pair_orgs AS (
+  SELECT c.org_id, c.source_system, c.source_identifier
+  FROM pair_org_keys AS k
+  JOIN current_ids AS c ON c.source_system = k.o_system AND c.source_identifier = k.o_identifier
+  WHERE c.source_system IN ('courtlistener_court', 'fec_committee', 'federal_agencies', 'house_committee', 'lda_client', 'lda_registrant', 'sam', 'sec')
+),
+org_pairs AS (
+  SELECT DISTINCT o.org_id, e.p_system, e.p_identifier
+  FROM landed_pair_orgs AS o
+  JOIN pair_edges AS e ON e.o_system = o.source_system AND e.o_identifier = o.source_identifier
 ),
 distinct_org_people AS (
-  SELECT DISTINCT c.org_id, pp.person_id
-  FROM person_pairs AS pp
-  JOIN current_ids AS c ON c.source_system = pp.o_system AND c.source_identifier = pp.o_identifier
-  WHERE c.source_system IN ('fec_committee', 'lda_client', 'lda_registrant', 'sam', 'sec')
+  SELECT DISTINCT op.org_id, p.person_id
+  FROM org_pairs AS op
+  JOIN person_ids AS p ON p.source_system = op.p_system AND p.source_identifier = op.p_identifier
 ),
 people_counts AS (
   SELECT

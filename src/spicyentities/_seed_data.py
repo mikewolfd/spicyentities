@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from hashlib import sha256
 from typing import Any
@@ -54,6 +56,11 @@ from spicyentities.discovery import profile_recipes
 from spicyentities.landing import _pattern, landed
 from spicyentities.landing_people import (
     PeopleLanding,
+    _PRE_ENTITIES_SCHEMA,
+    _PRE_IDENTIFIERS_SCHEMA,
+    _PRE_LABELS_SCHEMA,
+    _PRE_NAMES_SCHEMA,
+    _enforce_schema,
     empty_people_landing,
     materialize_people_bulk,
 )
@@ -1808,21 +1815,470 @@ def _registrants(specs: Sequence[Mapping[str, Any]], pins: Pins) -> RegistrantLa
     return landed_registrants(tuple((system, _pattern(system).pattern) for system in BULK_SYSTEMS), reserved, pins)
 
 
+def _combine_people_landings(
+    parts: Sequence[PeopleLanding],
+    extra_identifiers: Sequence[tuple[pa.Table, frozenset[str]]] = (),
+) -> PeopleLanding:
+    """Concatenate column-wise `PeopleLanding` tables across Wave 2/3 civic registries deterministically."""
+    non_empty = [p for p in parts if p.entities.num_rows > 0]
+    if not non_empty:
+        return empty_people_landing()
+    entities = _enforce_schema(pa.concat_tables([p.entities for p in non_empty]), _PRE_ENTITIES_SCHEMA)
+    id_tables = [p.identifiers for p in non_empty]
+    sources: set[str] = set().union(*(p.sources for p in non_empty))
+    for tbl, tbl_sources in extra_identifiers:
+        if tbl.num_rows > 0:
+            id_tables.append(_enforce_schema(tbl, _PRE_IDENTIFIERS_SCHEMA))
+            sources |= tbl_sources
+    identifiers = _enforce_schema(pa.concat_tables(id_tables), _PRE_IDENTIFIERS_SCHEMA)
+    entity_names = _enforce_schema(pa.concat_tables([p.entity_names for p in non_empty]), _PRE_NAMES_SCHEMA)
+    labels = _enforce_schema(pa.concat_tables([p.labels for p in non_empty]), _PRE_LABELS_SCHEMA)
+    queue = [row for p in non_empty for row in p.queue]
+    stats: Counter[str] = Counter()
+    for p in non_empty:
+        stats.update(p.stats)
+    return PeopleLanding(
+        entities=entities,
+        identifiers=identifiers,
+        entity_names=entity_names,
+        labels=labels,
+        sources=frozenset(sources),
+        queue=queue,
+        stats=stats,
+    )
+
+
+def _rows_to_claims_table(rows: Sequence[Mapping[str, Any]], schema: pa.Schema) -> pa.Table:
+    if not rows:
+        return pa.table([pa.array([], type=f.type) for f in schema], schema=schema)
+    return _enforce_schema(
+        pa.table({f.name: pa.array([row.get(f.name) for row in rows], type=f.type) for f in schema}, schema=schema),
+        schema,
+    )
+
+
+def _replace_source_sha256(table: pa.Table, digest: str) -> pa.Table:
+    idx = table.schema.get_field_index("source_sha256")
+    col = pa.array([digest] * table.num_rows, type=pa.string())
+    return table.set_column(idx, pa.field("source_sha256", pa.string(), nullable=False), col)
+
+
+@dataclass(slots=True)
+class _Wave3Overlay:
+    """Pure Wave 3 (3A nominations + 3B LDA lobbyists + 3C CT official witnesses) overlay on spine specs."""
+
+    specs: list[dict[str, Any]]
+    bulk_people: PeopleLanding
+    extra_claims_py: list[dict[str, Any]] = field(default_factory=list)
+    extra_claims_bulk: list[pa.Table] = field(default_factory=list)
+    extra_claims_sources: frozenset[str] = frozenset()
+    extra_judgements: list[dict[str, Any]] = field(default_factory=list)
+    extra_edges_bulk: list[pa.Table] = field(default_factory=list)
+    extra_edges_sources: frozenset[str] = frozenset()
+    extra_mentions_bulk: list[pa.Table] = field(default_factory=list)
+    extra_mentions_sources: frozenset[str] = frozenset()
+    extra_queue: list[dict[str, Any]] = field(default_factory=list)
+    extra_decided: dict[str, str] = field(default_factory=dict)
+
+
+def _apply_wave3_overlay(
+    specs: Sequence[Mapping[str, Any]],
+    landing: Any,
+    witnesses: Any,
+    ledger: Ledger | None,
+    pins: Pins,
+) -> _Wave3Overlay:
+    """Apply Streams 3A (bulk exec officials + non-A3 links + edges), 3B (LDA lobbyists + 1-hop redirects),
+    and 3C (link-only CT official witnesses) without mutating cached `landing.specs` or `witnesses.specs`."""
+    from spicyentities.acquisitions.ct_official_witnesses import (
+        build_ct_official_witnesses_landing,
+        load_ct_official_witnesses_bundle,
+    )
+    from spicyentities.acquisitions.lda_lobbyists import (
+        BUNDLE_CLAIMS_SCHEMA,
+        LDA_PIN_KEYS,
+        build_lda_lobbyists_landing,
+        load_lda_lobbyists_bundle,
+    )
+
+    out_specs: list[dict[str, Any]] = list(specs)  # type: ignore[arg-type]
+    person_idx_by_anchor: dict[tuple[str, str], int] = {
+        spec["anchor"]: i for i, spec in enumerate(out_specs) if spec["kind"] == "person"
+    }
+    cloned_anchors: set[tuple[str, str]] = set()
+
+    def _clone_spec(anchor: tuple[str, str]) -> dict[str, Any]:
+        i = person_idx_by_anchor[anchor]
+        if anchor not in cloned_anchors:
+            orig = out_specs[i]
+            out_specs[i] = {
+                **orig,
+                "row": dict(orig["row"]),
+                "identifiers": list(orig["identifiers"]),
+                "labels": list(orig["labels"]),
+                **({"events": list(orig["events"])} if "events" in orig else {}),
+            }
+            cloned_anchors.add(anchor)
+        return out_specs[i]
+
+    extra_claims_py: list[dict[str, Any]] = []
+    extra_claims_bulk: list[pa.Table] = []
+    extra_claims_sources: set[str] = set()
+    extra_judgements: list[dict[str, Any]] = []
+    extra_edges_bulk: list[pa.Table] = []
+    extra_edges_sources: set[str] = set()
+    extra_mentions_bulk: list[pa.Table] = []
+    extra_mentions_sources: set[str] = set()
+    extra_queue: list[dict[str, Any]] = []
+    extra_decided: dict[str, str] = {}
+
+    cl_scdb = getattr(landing, "cl_scdb", None)
+    nom = getattr(landing, "nominations", None)
+
+    non_a3_extra_rows: list[dict[str, Any]] = []
+    exec_extra_rows: list[dict[str, Any]] = []
+    extra_id_tables: list[tuple[pa.Table, frozenset[str]]] = []
+
+    # --- Stream 3A bulk contributions (non-A3 extra IDs + claims, exec claims, appointed_to edges/mentions) ---
+    if nom is not None:
+        if nom.non_a3_identifiers:
+            for id_row in nom.non_a3_identifiers:
+                non_a3_extra_rows.append({
+                    "anchor_system": id_row["target_system"],
+                    "anchor_identifier": id_row["target_identifier"],
+                    "source_system": id_row["source_system"],
+                    "source_identifier": id_row["source_identifier"],
+                    "is_primary": False,
+                    "valid_from": id_row["valid_from"],
+                    "valid_through": id_row["valid_through"],
+                })
+            non_a3_claims = [c for c in nom.bridge_claims if c["holder_system"] == "courtlistener_person"]
+            if non_a3_claims:
+                extra_claims_bulk.append(_rows_to_claims_table(non_a3_claims, BUNDLE_CLAIMS_SCHEMA))
+                extra_claims_sources |= nom.sources
+        if nom.exec_claims.num_rows > 0:
+            extra_claims_bulk.append(nom.exec_claims)
+            extra_claims_sources |= nom.sources
+        if nom.appointed_to_edges.num_rows > 0:
+            extra_edges_bulk.append(nom.appointed_to_edges)
+            extra_edges_sources |= nom.sources
+        if nom.appointed_to_mentions.num_rows > 0:
+            extra_mentions_bulk.append(nom.appointed_to_mentions)
+            extra_mentions_sources |= nom.sources
+
+    # Collect open witness quarantine identifiers once (used by both 3B taint and 3C witness_key reservation).
+    open_quarantine_lda_ids: set[str] = set()
+    open_quarantine_wks: set[str] = set()
+    for qrow in getattr(witnesses, "queue", ()):
+        if getattr(witnesses, "decided", {}).get(qrow["queue_id"]) != "owner-witness-quarantine-held":
+            continue
+        for sys_col, id_col in (
+            ("left_source_system", "left_source_identifier"),
+            ("right_source_system", "right_source_identifier"),
+        ):
+            if qrow.get(sys_col) == "lda_lobbyist" and qrow.get(id_col):
+                open_quarantine_lda_ids.add(qrow[id_col])
+            elif qrow.get(sys_col) == "ct_witness_appearance" and qrow.get(id_col):
+                open_quarantine_wks.add(qrow[id_col])
+
+    # --- Stream 3B: Full Registered Senate LDA Lobbyists & 1-Hop Redirects ---
+    lda_people_landing = empty_people_landing()
+    lda_required_pins = tuple(LDA_PIN_KEYS.values())
+    lda_present_pins = [k for k in lda_required_pins if k in pins]
+    if not lda_present_pins:
+        lda_bundle = None
+    elif len(lda_present_pins) != len(lda_required_pins):
+        missing_lda = sorted(set(lda_required_pins) - set(lda_present_pins))
+        raise ValueError(f"LDA-LOBBYISTS bundle pins incomplete; missing {missing_lda}")
+    else:
+        lda_bundle = load_lda_lobbyists_bundle(pins, verify_receipts=True)
+    if lda_bundle is not None:
+        existing_spine_entities = [
+            {
+                "anchor": spec["anchor"],
+                "canonical_name": spec["row"]["canonical_name"],
+                "primary_role": spec["row"]["primary_role"],
+                "audience": spec["row"]["audience"],
+                "identifiers": [(s, v) for s, v, *_ in spec["identifiers"]],
+            }
+            for spec in out_specs
+            if spec["kind"] == "person" and spec["row"]["status"] == "active"
+        ]
+        lda = build_lda_lobbyists_landing(
+            lda_bundle,
+            existing_spine_entities=existing_spine_entities,
+            ledger=ledger,
+            open_quarantine_lda_ids=open_quarantine_lda_ids,
+        )
+        lda_people_landing = lda.people_landing
+
+        # Guard 1-hop invariant: no newly retired anchor may already be the target of a prior redirect.
+        prior_redirect_targets = {
+            spec["redirect"][0] for spec in out_specs if spec["kind"] == "person" and spec.get("redirect") is not None
+        }
+        for ret_spec in lda.retired_specs:
+            sup_anchor = ret_spec["anchor"]
+            if sup_anchor in prior_redirect_targets:
+                raise ValueError(
+                    f"Wave 3B redirect for {sup_anchor} would create a 2-hop redirect chain; flatten first"
+                )
+            if sup_anchor not in person_idx_by_anchor:
+                raise ValueError(f"Wave 3B retired spec anchor {sup_anchor} not found in landed spine")
+            out_specs[person_idx_by_anchor[sup_anchor]] = ret_spec
+            cloned_anchors.add(sup_anchor)
+
+        for target_anchor, new_aud in lda.entity_audience_overrides.items():
+            if target_anchor not in person_idx_by_anchor:
+                raise ValueError(f"Wave 3B audience override target {target_anchor} not found in landed spine")
+            _clone_spec(target_anchor)["row"]["audience"] = new_aud
+
+        for att in lda.existing_attachments:
+            target_anchor = att["target_anchor"]
+            if target_anchor not in person_idx_by_anchor:
+                raise ValueError(f"Wave 3B attachment target {target_anchor} not found in landed spine")
+            target_spec = _clone_spec(target_anchor)
+            existing_pairs = {(s, v) for s, v, *_ in target_spec["identifiers"]}
+            if (att["source_system"], att["source_identifier"]) not in existing_pairs:
+                target_spec["identifiers"].append((att["source_system"], att["source_identifier"], False, None, None))
+
+        # Partition 3B L1 claims cleanly between Python (spine lda_lobbyist holders) and Arrow (bulk net-new lobbyists)
+        # so both build.py's Python L1 provenance check and _seed_data's bulk L1 check pass with zero duplicate claim_ids.
+        spine_lda_ids = sorted({
+            val
+            for spec in out_specs
+            if spec["kind"] == "person"
+            for sys_name, val, *_ in spec["identifiers"]
+            if sys_name == "lda_lobbyist"
+        })
+        if lda.claims_bulk.num_rows > 0:
+            if spine_lda_ids:
+                spine_arr = pa.array(spine_lda_ids, type=pa.string())
+                in_spine_mask = pc.is_in(lda.claims_bulk["source_identifier"], value_set=spine_arr)
+                extra_claims_py.extend(lda.claims_bulk.filter(in_spine_mask).to_pylist())
+                bulk_part = lda.claims_bulk.filter(pc.invert(in_spine_mask))
+            else:
+                bulk_part = lda.claims_bulk
+            if bulk_part.num_rows > 0:
+                extra_claims_bulk.append(bulk_part)
+                extra_claims_sources |= lda.sources
+
+        extra_judgements.extend(lda.judgements)
+        if lda.relationships_bulk.num_rows > 0:
+            edges_sha = lda_bundle.source_sha_by_table["former_official_edges"]
+            extra_edges_bulk.append(_replace_source_sha256(lda.relationships_bulk, edges_sha))
+            extra_edges_sources |= {edges_sha}
+        if lda.mentions_bulk.num_rows > 0:
+            mentions_sha = lda_bundle.source_sha_by_table["former_official_mentions"]
+            extra_mentions_bulk.append(_replace_source_sha256(lda.mentions_bulk, mentions_sha))
+            extra_mentions_sources |= {mentions_sha}
+        extra_queue.extend(lda.held_queue)
+        extra_decided.update(lda.held_decided)
+
+    # --- Stream 3C: Link-only CT Federal Civilian Official Witnesses (+0 new ledger IDs) ---
+    ct_bundle = load_ct_official_witnesses_bundle(pins, verify_receipts=True)
+    if ct_bundle is not None:
+        spine_owner_by_ident: dict[tuple[str, str], tuple[str, str]] = {}
+        non_a3_owner_by_ident: dict[tuple[str, str], tuple[str, str]] = {}
+        exec_owner_by_ident: dict[tuple[str, str], tuple[str, str]] = {}
+        existing_targets: set[tuple[str, str]] = set()
+        target_audience_by_key: dict[tuple[str, str], str] = {}
+        reserved_wks: set[str] = set(open_quarantine_wks)
+        nomination_anchor_by_id: dict[str, str] = {}
+
+        for spec in out_specs:
+            if spec["kind"] != "person" or spec["row"]["status"] != "active":
+                continue
+            anchor = spec["anchor"]
+            aud = spec["row"]["audience"]
+            for sys_name, val, *_ in spec["identifiers"]:
+                key = (sys_name, val)
+                spine_owner_by_ident[key] = anchor
+                existing_targets.add(key)
+                target_audience_by_key[key] = aud
+                if sys_name == "ct_witness_appearance":
+                    reserved_wks.add(val)
+
+        if cl_scdb is not None and cl_scdb.non_a3_people_landing.entities.num_rows > 0:
+            non_a3_ent = cl_scdb.non_a3_people_landing.entities
+            non_a3_aud = dict(zip(
+                zip(non_a3_ent["anchor_system"].to_pylist(), non_a3_ent["anchor_identifier"].to_pylist(), strict=True),
+                non_a3_ent["audience"].to_pylist(),
+                strict=True,
+            ))
+            non_a3_ids = cl_scdb.non_a3_people_landing.identifiers
+            for anc_sys, anc_id, src_sys, src_id in zip(
+                non_a3_ids["anchor_system"].to_pylist(),
+                non_a3_ids["anchor_identifier"].to_pylist(),
+                non_a3_ids["source_system"].to_pylist(),
+                non_a3_ids["source_identifier"].to_pylist(),
+                strict=True,
+            ):
+                anc = (anc_sys, anc_id)
+                key = (src_sys, src_id)
+                non_a3_owner_by_ident[key] = anc
+                existing_targets.add(key)
+                target_audience_by_key[key] = non_a3_aud[anc]
+            for row in non_a3_extra_rows:
+                anc = (row["anchor_system"], row["anchor_identifier"])
+                key = (row["source_system"], row["source_identifier"])
+                non_a3_owner_by_ident[key] = anc
+                existing_targets.add(key)
+                target_audience_by_key[key] = non_a3_aud[anc]
+
+        if nom is not None and nom.exec_people_landing.entities.num_rows > 0:
+            exec_ent = nom.exec_people_landing.entities
+            exec_aud = dict(zip(
+                zip(exec_ent["anchor_system"].to_pylist(), exec_ent["anchor_identifier"].to_pylist(), strict=True),
+                exec_ent["audience"].to_pylist(),
+                strict=True,
+            ))
+            exec_ids = nom.exec_people_landing.identifiers
+            for anc_sys, anc_id, src_sys, src_id in zip(
+                exec_ids["anchor_system"].to_pylist(),
+                exec_ids["anchor_identifier"].to_pylist(),
+                exec_ids["source_system"].to_pylist(),
+                exec_ids["source_identifier"].to_pylist(),
+                strict=True,
+            ):
+                anc = (anc_sys, anc_id)
+                key = (src_sys, src_id)
+                exec_owner_by_ident[key] = anc
+                existing_targets.add(key)
+                target_audience_by_key[key] = exec_aud[anc]
+                if src_sys == "senate_nomination" and anc_sys == "senate_nomination":
+                    nomination_anchor_by_id[src_id] = anc_id
+
+        ct = build_ct_official_witnesses_landing(
+            ct_bundle,
+            existing_targets=existing_targets,
+            target_audience_by_key=target_audience_by_key,
+            reserved_witness_keys=reserved_wks,
+            nomination_anchor_by_id=nomination_anchor_by_id,
+        )
+        if ct.new_person_specs:
+            raise ValueError(f"Wave 3C CT-OFFICIALS must be strictly link-only; got {len(ct.new_person_specs)} specs")
+
+        ct_bulk_wks: set[str] = set()
+        for id_row in ct.ct_identifiers:
+            tkey = (id_row["target_system"], id_row["target_identifier"])
+            wk = id_row["source_identifier"]
+            if tkey in spine_owner_by_ident:
+                target_spec = _clone_spec(spine_owner_by_ident[tkey])
+                existing_pairs = {(s, v) for s, v, *_ in target_spec["identifiers"]}
+                if ("ct_witness_appearance", wk) not in existing_pairs:
+                    target_spec["identifiers"].append(("ct_witness_appearance", wk, False, None, None))
+            elif tkey in exec_owner_by_ident:
+                anc = exec_owner_by_ident[tkey]
+                exec_extra_rows.append({
+                    "anchor_system": anc[0],
+                    "anchor_identifier": anc[1],
+                    "source_system": "ct_witness_appearance",
+                    "source_identifier": wk,
+                    "is_primary": False,
+                    "valid_from": None,
+                    "valid_through": None,
+                })
+                ct_bulk_wks.add(wk)
+            elif tkey in non_a3_owner_by_ident:
+                anc = non_a3_owner_by_ident[tkey]
+                non_a3_extra_rows.append({
+                    "anchor_system": anc[0],
+                    "anchor_identifier": anc[1],
+                    "source_system": "ct_witness_appearance",
+                    "source_identifier": wk,
+                    "is_primary": False,
+                    "valid_from": None,
+                    "valid_through": None,
+                })
+                ct_bulk_wks.add(wk)
+            else:
+                raise ValueError(f"Wave 3C CT-OFFICIALS target {tkey} not found in landed spine or bulk people")
+
+        ct_bulk_claims: list[dict[str, Any]] = []
+        for claim in ct.claims:
+            if claim["source_identifier"] in ct_bulk_wks:
+                ct_bulk_claims.append(claim)
+            else:
+                extra_claims_py.append(claim)
+        if ct_bulk_claims:
+            extra_claims_bulk.append(_rows_to_claims_table(ct_bulk_claims, BUNDLE_CLAIMS_SCHEMA))
+            extra_claims_sources |= ct.sources
+        extra_judgements.extend(ct.ct_judgements)
+
+    if non_a3_extra_rows:
+        non_a3_extra_sources: set[str] = set()
+        if nom is not None and nom.non_a3_identifiers:
+            non_a3_extra_sources |= nom.sources
+        if ct_bundle is not None:
+            non_a3_extra_sources |= ct_bundle.sources
+        extra_id_tables.append((
+            _enforce_schema(
+                pa.table(
+                    {f.name: pa.array([r[f.name] for r in non_a3_extra_rows], type=f.type) for f in _PRE_IDENTIFIERS_SCHEMA},
+                    schema=_PRE_IDENTIFIERS_SCHEMA,
+                ),
+                _PRE_IDENTIFIERS_SCHEMA,
+            ),
+            frozenset(non_a3_extra_sources),
+        ))
+    if exec_extra_rows:
+        extra_id_tables.append((
+            _enforce_schema(
+                pa.table(
+                    {f.name: pa.array([r[f.name] for r in exec_extra_rows], type=f.type) for f in _PRE_IDENTIFIERS_SCHEMA},
+                    schema=_PRE_IDENTIFIERS_SCHEMA,
+                ),
+                _PRE_IDENTIFIERS_SCHEMA,
+            ),
+            ct_bundle.sources if ct_bundle is not None else frozenset(),
+        ))
+
+    bulk_parts: list[PeopleLanding] = []
+    if cl_scdb is not None and cl_scdb.non_a3_people_landing.entities.num_rows > 0:
+        bulk_parts.append(cl_scdb.non_a3_people_landing)
+    if nom is not None and nom.exec_people_landing.entities.num_rows > 0:
+        bulk_parts.append(nom.exec_people_landing)
+    if lda_people_landing.entities.num_rows > 0:
+        bulk_parts.append(lda_people_landing)
+    bulk_people = _combine_people_landings(bulk_parts, extra_identifiers=extra_id_tables)
+
+    return _Wave3Overlay(
+        specs=out_specs,
+        bulk_people=bulk_people,
+        extra_claims_py=extra_claims_py,
+        extra_claims_bulk=extra_claims_bulk,
+        extra_claims_sources=frozenset(extra_claims_sources),
+        extra_judgements=extra_judgements,
+        extra_edges_bulk=extra_edges_bulk,
+        extra_edges_sources=frozenset(extra_edges_sources),
+        extra_mentions_bulk=extra_mentions_bulk,
+        extra_mentions_sources=frozenset(extra_mentions_sources),
+        extra_queue=extra_queue,
+        extra_decided=extra_decided,
+    )
+
+
 def _bulk_people(specs: Sequence[Mapping[str, Any]], pins: Pins, *, landing: Any = None,
-                 ledger: Ledger | None = None) -> PeopleLanding:
-    """Column-wise Arrow/DuckDB people landing for Wave 2+ civic registries (CourtListener non-Article-III judges)."""
+                 ledger: Ledger | None = None, wave3: _Wave3Overlay | None = None) -> PeopleLanding:
+    """Column-wise Arrow/DuckDB people landing for Wave 2+ civic registries (non-A3 judges, executive officials, LDA lobbyists)."""
+    if wave3 is not None:
+        return wave3.bulk_people
     cur_landing = landed(ledger, pins) if landing is None else landing
+    parts: list[PeopleLanding] = []
     cl_scdb = getattr(cur_landing, "cl_scdb", None)
     if cl_scdb is not None and cl_scdb.non_a3_people_landing.entities.num_rows > 0:
-        return cl_scdb.non_a3_people_landing
-    return empty_people_landing()
+        parts.append(cl_scdb.non_a3_people_landing)
+    nom = getattr(cur_landing, "nominations", None)
+    if nom is not None and nom.exec_people_landing.entities.num_rows > 0:
+        parts.append(nom.exec_people_landing)
+    return _combine_people_landings(parts)
 
 
 def _claims(specs: Sequence[Mapping[str, Any]], pins: Pins, *, landing: Any = None,
-            ledger: Ledger | None = None) -> list[EntityClaim]:
+            ledger: Ledger | None = None, wave3: _Wave3Overlay | None = None) -> list[EntityClaim]:
     """Ledger claims: an entity recovers its ID through any identifier it has held,
     except an ended value of a time-scoped system, which may now name another entity.
-    The column-wise registrants and bulk people hold their anchors as their claims."""
+    The column-wise registrants and bulk people hold their anchors and non-expired identifiers as claims."""
     claims = [EntityClaim(spec["kind"], spec["anchor"], tuple(
         (system, value) for system, value, _, _, valid_through in spec["identifiers"]
         if valid_through is None or system not in TIME_SCOPED_SYSTEMS))
@@ -1830,11 +2286,27 @@ def _claims(specs: Sequence[Mapping[str, Any]], pins: Pins, *, landing: Any = No
     reg = _registrants(specs, pins)
     claims += [EntityClaim("organization", anchor, (anchor,)) for anchor in zip(
         reg.entities["anchor_system"].to_pylist(), reg.entities["anchor_identifier"].to_pylist(), strict=True)]
-    bulk_ppl = _bulk_people(specs, pins, landing=landing, ledger=ledger)
+    bulk_ppl = _bulk_people(specs, pins, landing=landing, ledger=ledger, wave3=wave3)
     if bulk_ppl.entities.num_rows > 0:
-        claims += [EntityClaim("person", anchor, (anchor,)) for anchor in zip(
-            bulk_ppl.entities["anchor_system"].to_pylist(), bulk_ppl.entities["anchor_identifier"].to_pylist(),
-            strict=True)]
+        idents_by_anchor: dict[tuple[str, str], list[tuple[str, str]]] = {}
+        for anc_sys, anc_id, src_sys, src_id, vt in zip(
+            bulk_ppl.identifiers["anchor_system"].to_pylist(),
+            bulk_ppl.identifiers["anchor_identifier"].to_pylist(),
+            bulk_ppl.identifiers["source_system"].to_pylist(),
+            bulk_ppl.identifiers["source_identifier"].to_pylist(),
+            bulk_ppl.identifiers["valid_through"].to_pylist(),
+            strict=True,
+        ):
+            if vt is None or src_sys not in TIME_SCOPED_SYSTEMS:
+                idents_by_anchor.setdefault((anc_sys, anc_id), []).append((src_sys, src_id))
+        claims += [
+            EntityClaim("person", anchor, tuple(idents_by_anchor.get(anchor, (anchor,))))
+            for anchor in zip(
+                bulk_ppl.entities["anchor_system"].to_pylist(),
+                bulk_ppl.entities["anchor_identifier"].to_pylist(),
+                strict=True,
+            )
+        ]
     return claims
 
 
@@ -1845,9 +2317,10 @@ def seed_claims(agencies: Sequence[Mapping[str, Any]], uei: str, legal_business_
     pins = load_pins() if pins is None else pins
     cur_landing = landed(ledger, pins)
     cur_witnesses = landed_witnesses(pins, ledger=ledger)
-    specs = _entity_specs(agencies, uei, legal_business_name, ledger, pins,
-                          landing=cur_landing, witnesses=cur_witnesses)
-    return _claims(specs, pins, landing=cur_landing, ledger=ledger)
+    base_specs = _entity_specs(agencies, uei, legal_business_name, ledger, pins,
+                               landing=cur_landing, witnesses=cur_witnesses)
+    wave3 = _apply_wave3_overlay(base_specs, cur_landing, cur_witnesses, ledger, pins)
+    return _claims(wave3.specs, pins, landing=cur_landing, ledger=ledger, wave3=wave3)
 
 
 def _judgement(kind: str, left: Anchor, right: Anchor, judgement: str, grade: str, *, created_at: datetime,
@@ -2056,9 +2529,11 @@ def _seed_rows_by_dataset(
     gov = agency_records(load_agency_view() if agency_view is None else agency_view, list(agencies), pins)
     landing = landed(ledger, pins)
     witnesses = landed_witnesses(pins, ledger=ledger)
-    specs = _entity_specs(agencies, sam_row["uei"], sam_row["legal_business_name"], ledger, pins,
-                          landing=landing, witnesses=witnesses)
-    ids, missing = ledger.resolve(_claims(specs, pins, landing=landing, ledger=ledger),
+    base_specs = _entity_specs(agencies, sam_row["uei"], sam_row["legal_business_name"], ledger, pins,
+                               landing=landing, witnesses=witnesses)
+    wave3 = _apply_wave3_overlay(base_specs, landing, witnesses, ledger, pins)
+    specs = wave3.specs
+    ids, missing = ledger.resolve(_claims(specs, pins, landing=landing, ledger=ledger, wave3=wave3),
                                   recovery_systems=anchor_recovery_systems())
     if missing:
         raise KeyError(f"No entity ID issued for {[claim.anchor for claim in missing]}; "
@@ -2130,17 +2605,24 @@ def _seed_rows_by_dataset(
     id_label_bulk_sources = org_bulk_sources
     claims_bulk = reg.claims
     claims_bulk_sources = set(reg.sources)
-    bulk_ppl_landing = _bulk_people(specs, pins, landing=landing, ledger=ledger)
+    bulk_ppl_landing = _bulk_people(specs, pins, landing=landing, ledger=ledger, wave3=wave3)
     bulk_ppl = materialize_people_bulk(bulk_ppl_landing, ids)
     if bulk_ppl.people.num_rows > 0:
         bulk_ids = pa.concat_tables([bulk_ids, bulk_ppl.entity_identifiers.cast(bulk_ids.schema)])
         bulk_labels = pa.concat_tables([bulk_labels, bulk_ppl.entity_labels.cast(bulk_labels.schema)])
         id_label_bulk_sources = org_bulk_sources | bulk_ppl.sources
     cl_scdb = getattr(landing, "cl_scdb", None)
+    bulk_claim_tables: list[pa.Table] = [claims_bulk]
     if cl_scdb is not None and cl_scdb.non_a3_claims.num_rows > 0:
-        non_a3_claims = cl_scdb.non_a3_claims.select(reg.claims.column_names).cast(reg.claims.schema)
-        claims_bulk = pa.concat_tables([claims_bulk, non_a3_claims])
+        bulk_claim_tables.append(cl_scdb.non_a3_claims.select(reg.claims.column_names).cast(reg.claims.schema))
         claims_bulk_sources |= bulk_ppl.sources
+    for extra_claims_tbl in wave3.extra_claims_bulk:
+        if extra_claims_tbl.num_rows > 0:
+            bulk_claim_tables.append(extra_claims_tbl.select(reg.claims.column_names).cast(reg.claims.schema))
+    if wave3.extra_claims_sources:
+        claims_bulk_sources |= wave3.extra_claims_sources
+    if len(bulk_claim_tables) > 1:
+        claims_bulk = pa.concat_tables(bulk_claim_tables)
     # Every bulk identifier (registrant orgs and bulk civic people) is carried by its own L1 claim.
     claimed = pc.binary_join_element_wise(claims_bulk["source_system"], claims_bulk["source_identifier"], "\x1f")
     held = pc.binary_join_element_wise(bulk_ids["source_system"], bulk_ids["source_identifier"], "\x1f")
@@ -2167,9 +2649,41 @@ def _seed_rows_by_dataset(
                    retracted_at=j.get("retracted_at"), actor=j["actor"], method=j["method"],
                    rationale=j["rationale"], audience=j["audience"])
         for j in (*gov["judgements"], *landing.judgements, *committee_judgements, *name_judgements,
-                  *witnesses.judgements)
+                  *witnesses.judgements, *wave3.extra_judgements)
     ]
     edges_bulk, edge_sources = _with_insider_edges(rels, pins)
+    if wave3.extra_edges_bulk:
+        edge_parts: list[pa.Table] = []
+        edge_sources_set = set(edge_sources) | set(wave3.extra_edges_sources)
+        if edges_bulk is not None:
+            edge_parts.append(edges_bulk)
+            target_edge_cols, target_edge_schema = edges_bulk.column_names, edges_bulk.schema
+        else:
+            target_edge_cols = wave3.extra_edges_bulk[0].column_names
+            target_edge_schema = wave3.extra_edges_bulk[0].schema
+        for extra_e in wave3.extra_edges_bulk:
+            if extra_e.num_rows > 0:
+                edge_parts.append(extra_e.select(target_edge_cols).cast(target_edge_schema))
+        if edge_parts:
+            edges_bulk = pa.concat_tables(edge_parts)
+            edge_sources = frozenset(edge_sources_set)
+
+    mentions_bulk = rels.mentions
+    mention_sources = set(rels.sources)
+    if wave3.extra_mentions_bulk:
+        mention_parts: list[pa.Table] = []
+        mention_sources |= set(wave3.extra_mentions_sources)
+        if mentions_bulk is not None:
+            mention_parts.append(mentions_bulk)
+            target_m_cols, target_m_schema = mentions_bulk.column_names, mentions_bulk.schema
+        else:
+            target_m_cols = wave3.extra_mentions_bulk[0].column_names
+            target_m_schema = wave3.extra_mentions_bulk[0].schema
+        for extra_m in wave3.extra_mentions_bulk:
+            if extra_m.num_rows > 0:
+                mention_parts.append(extra_m.select(target_m_cols).cast(target_m_schema))
+        if mention_parts:
+            mentions_bulk = pa.concat_tables(mention_parts)
     if edges_bulk is not None and edges_bulk.num_rows > 0:
         people_aud = pa.table({
             "person_id": pa.array([row["person_id"] for row in people], pa.string()),
@@ -2241,7 +2755,7 @@ def _seed_rows_by_dataset(
             "normalized_text": "example medical association", "rule_version": NAME_RULE, "edge_count": 1,
             "locator": 'seed:fec-committees-ref#{"committee_id":"C99999993"}',
             "source_sha256": sha_by_system["fec_committee"],
-        }], rels.mentions, rels.sources),
+        }], mentions_bulk, frozenset(mention_sources)),
         "linked/entity-identifiers": BulkRows(identifiers, bulk_ids, id_label_bulk_sources),
         "linked/entity-judgements": all_judgements,
         "linked/entity-redirects": redirects,
@@ -2251,8 +2765,8 @@ def _seed_rows_by_dataset(
         "linked/review-queue": sorted(_lda_episodes_agree(rule_queue(
             [*gov["queue"], *landing.queue, *reg.queue, *bulk_ppl_landing.queue, *proposals, *rels.review,
              *(parents.review if (parents := landed_ultimate_parents(pins)) else ()), *witnesses.queue,
-             *(row for row, _ in SETTLED_RECORDS)],
-            {**gov["decided"], **landing.decided, **name_decided, **witnesses.decided,
+             *wave3.extra_queue, *(row for row, _ in SETTLED_RECORDS)],
+            {**gov["decided"], **landing.decided, **name_decided, **witnesses.decided, **wave3.extra_decided,
              **{row["queue_id"]: ruling for row, ruling in SETTLED_RECORDS}}), rels.edges),
             key=lambda row: row["queue_id"]),
         "source/identity-review-events": witnesses.events,
@@ -2261,7 +2775,7 @@ def _seed_rows_by_dataset(
         "linked/identifier-attributes": sorted(landing.attributes, key=lambda row: (
             row["entity_kind"], row["source_system"], row["source_identifier"], row["attribute"], row["value"])),
         "source/bundle-identifier-claims": BulkRows(
-            [*gov["claims"], *landing.claims, *witnesses.claims],
+            [*gov["claims"], *landing.claims, *witnesses.claims, *wave3.extra_claims_py],
             claims_bulk,
             frozenset(claims_bulk_sources),
         ),

@@ -213,10 +213,10 @@ AUDIT_PINNED_META: Mapping[str, Mapping[str, Any]] = {
     "corrob_high": {
         "stratum": STRATUM_CORROB,
         "evidence_pin": AUDIT_PIN_CORROB,
-        "N_h": 7908,
+        "N_h": 7909,
         "n": 62,
         "successes": 62,
-        "expected_sha256": "4fed69d18067457d746f4723a4e19b43d7c591f6112e83388c12049235a866b1",
+        "expected_sha256": "bbfb132bd9ee06c7e3a6adc7936407d7e92cb529cd4a585117f4e335455b2c6a",
     },
     "full_mid": {
         "stratum": STRATUM_MIDNAME,
@@ -433,7 +433,7 @@ FORMER_OFFICIAL_EDGES_SCHEMA: pa.Schema = pa.schema([
     pa.field("first_observed_on", pa.date32(), nullable=True),
     pa.field("last_observed_on", pa.date32(), nullable=True),
     pa.field("observation_count", pa.int64(), nullable=False),
-    pa.field("role_detail", pa.string(), nullable=False),
+    pa.field("role_detail", pa.string(), nullable=True),
     pa.field("asserted_by", pa.string(), nullable=False),
     pa.field("method_version", pa.string(), nullable=False),
     pa.field("evidence_locator", pa.string(), nullable=False),
@@ -476,6 +476,10 @@ BUNDLE_CLAIMS_SCHEMA: pa.Schema = pa.schema([
 PLACEHOLDER_NAME_PARTS: frozenset[str] = frozenset({
     "n/a",
     "na",
+    "n a",
+    "n/ a",
+    "n /a",
+    "n / a",
     "none",
     "non",
     "null",
@@ -487,6 +491,8 @@ PLACEHOLDER_NAME_PARTS: frozenset[str] = frozenset({
     "",
 })
 
+_NA_PLACEHOLDER_PART_RE = re.compile(r"(?i)^\s*n\s*/?\s*a\b")
+
 ERROR_NAME_MARKER_RE = re.compile(
     r"(?i)(?:"
     r"\bregistered\s+in\s+error\b|"
@@ -496,7 +502,7 @@ ERROR_NAME_MARKER_RE = re.compile(
     r"\bin\s+error\b|"
     r"\bno\s+lobbying\b|"
     r"\bnot\s+an?\s+employee\b|"
-    r"\(continued\)|"
+    r"^\s*\(\s*continued\s*\)\s*$|"
     r"\*{2,}\s*continued\s*\*{2,}|"
     r"\bnever\s+(?:a\s+)?lobbyist\b|"
     r"\bnever\s+lobbied\b|"
@@ -511,7 +517,7 @@ ERROR_NAME_MARKER_RE = re.compile(
     r"\bvacant\s+position\b|"
     r"\bfara\s+exemption\b|"
     r"\bexpenses\s+of\s+\$|"
-    r"\berror\)\s*$"
+    r"\berror\)"
     r")"
 )
 
@@ -532,7 +538,7 @@ EXACT_JUNK_FIRST_LAST: frozenset[tuple[str, str]] = frozenset({
     ("reid", "lobbyist"),
 })
 
-_CONTRACTOR_PAREN_RE = re.compile(r"(?i)\(\s*(?:contractor|contract\s+lobbyist)\s*\)")
+_CONTRACTOR_PAREN_RE = re.compile(r"(?i)\(\s*(?:contractor|contract\s+lobbyist|continued)\s*\)")
 
 _BAD_MIDDLE_TOKENS: frozenset[str] = frozenset({
     "jr", "sr", "ii", "iii", "iv", "v", "vi", "esq", "md", "phd", "jd", "dr",
@@ -737,8 +743,8 @@ WHITE_HOUSE_EOP_RE = re.compile(
     r"white\s+house|executive\s+office\s+of\s+the\s+president|\beop\b|\bomb\b|"
     r"office\s+of\s+management\s+(?:and|&)\s+budget|"
     r"\bnsc\b|national\s+security\s+council|\bnec\b|national\s+economic\s+council|"
-    r"\bdpc\b|domestic\s+policy\s+council|\bustr\b|"
-    r"(?:u\.?\s*s\.?\s*|united\s+states\s+)?trade\s+representative|"
+    r"(?<!senate\s)(?<!sen\.\s)\bdpc\b|domestic\s+policy\s+council|\bustr\b|"
+    r"(?:u\.?\s*s\.?\s*|united\s+states\s+)?trade\s+rep(?:resentative|\.)?|"
     r"\bceq\b|council\s+on\s+environmental\s+quality|"
     r"council\s+of\s+economic\s+advis[eo]rs|\bostp\b|"
     r"office\s+of\s+science\s+(?:and|&)\s+technology\s+policy|\bondcp\b|"
@@ -748,12 +754,12 @@ WHITE_HOUSE_EOP_RE = re.compile(
     r"(?:deputy\s+|special\s+)?assistant\s+to\s+the\s+president|"
     r"counsel(?:or)?\s+to\s+the\s+president|presidential\s+(?:personnel|advisor|assistant|appointee)|"
     r"west\s+wing|first\s+lady|cabinet\s+affairs"
-    r")\b"
+    r")(?:\b|(?<=\.)(?=\W|$))"
 )
 
 CONG_COMMITTEE_RE = re.compile(
     r"(?i)\b(?:"
-    r"(?:u\.?\s*s\.?\s*|united\s+states\s+)?(?:senate|house|congressional|joint)\s+(?:select\s+|special\s+|permanent\s+|standing\s+)?(?:sub)?comm(?:ittee|\.)?\b|"
+    r"(?:u\.?\s*s\.?\s*|united\s+states\s+)?(?:senate|house|congressional|joint)\s+(?:select\s+|special\s+|permanent\s+|standing\s+)?(?:sub)?comm(?:ittee|\.)?|"
     r"(?:sub)?committee\s+on\s+(?:appropriations|armed\s+services|banking|budget|commerce|"
     r"education|energy|environment|ethics|finance|financial\s+services|foreign\s+(?:affairs|relations)|"
     r"health|homeland\s+security|house\s+administration|indian\s+affairs|intelligence|judiciary|"
@@ -771,28 +777,29 @@ CONG_COMMITTEE_RE = re.compile(
     r"jct|joint\s+committee\s+on\s+taxation|joint\s+economic\s+committee|"
     r"ways\s+(?:and|&)\s+means|energy\s+(?:and|&)\s+commerce|"
     r"hsgac|hasc|sasc|hpsci|ssci|hfsc|hfac|sfrc"
-    r")\b"
+    r")(?:\b|(?<=\.)(?=\W|$))"
 )
 
 CONG_OFFICE_RE = re.compile(
     r"(?i)\b(?:"
     r"u\.?\s*s\.?\s*senate|united\s+states\s+senate|"
     r"u\.?\s*s\.?\s*house(?:\s+of\s+representatives)?|united\s+states\s+house(?:\s+of\s+representatives)?|"
-    r"house\s+of\s+representatives|u\.?\s*s\.?\s*congress|united\s+states\s+congress|"
+    r"(?<!state\s)house\s+of\s+representatives|u\.?\s*s\.?\s*congress|united\s+states\s+congress|"
     r"(?:senate|house)\s+(?:majority|minority)\s+(?:leader|whip|conference|caucus|policy|office|staff|floor|counsel|leadership)|"
     r"speaker\s+of\s+the\s+house|office\s+of\s+the\s+speaker|"
     r"(?:house|senate)\s+(?:republican|democratic)\s+(?:conference|caucus|policy|steering)|"
-    r"(?:u\.?\s*s\.?\s*)?(?:senator|congressman|congresswoman|congressperson)\s+[A-Z]|"
-    r"(?:u\.?\s*s\.?\s*)?sen\.\s+[A-Za-z]|"
-    r"(?:u\.?\s*s\.?\s*)?rep\.\s+[A-Z][a-zA-Z\.'-]+|"
-    r"(?:u\.?\s*s\.?\s*)?cong\.\s+[A-Za-z]|"
-    r"office\s+of\s+(?:the\s+)?(?:u\.?\s*s\.?\s*)?(?:sen(?:ator|\.)?|rep(?:resentative|\.)?|cong(?:ress(?:man|woman|person)|\.)?)|"
+    r"senate\s+dpc|senate\s+dpcc|\bsdpc\b|"
+    r"(?<!state\s)(?:u\.?\s*s\.?\s*)?(?:senator|congressman|congresswoman|congressperson)\s+[A-Z]|"
+    r"(?<!state\s)(?:u\.?\s*s\.?\s*)?sen\.\s+[A-Za-z]|"
+    r"(?<!state\s)(?:u\.?\s*s\.?\s*)?rep\.\s+[A-Z][a-zA-Z\.'-]+|"
+    r"(?<!state\s)(?:u\.?\s*s\.?\s*)?cong\.\s+[A-Za-z]|"
+    r"office\s+of\s+(?:the\s+)?(?<!state\s)(?:u\.?\s*s\.?\s*)?(?<!state\s)(?:sen(?:ator|\.)?|rep(?:resentative|\.)?|cong(?:ress(?:man|woman|person)?|\.)?)|"
     r"(?:chief\s+of\s+staff|leg(?:islative|\.)?\s*(?:dir(?:ector|\.)?|asst\.?|assistant|aide|correspondent|counsel)|"
     r"press\s+sec(?:retary|\.)?|comm(?:unications|\.)?\s*dir(?:ector|\.)?|district\s+dir(?:ector|\.)?|"
     r"state\s+dir(?:ector|\.)?|scheduler|floor\s+(?:dir|asst|assistant|counsel)|policy\s+(?:dir|advisor)|"
     r"sr\.?\s+l\.?a\.?|counsel|staff\s+dir(?:ector|\.)?|professional\s+staff|staff\s+asst\.?|staff\s+assistant|"
-    r"admin(?:istrative)?\s+asst\.?|aide|staffer).{0,45}\b(?:sen(?:ator|\.)?|rep\.|cong(?:ress(?:man|woman|person)?|\.)?|"
-    r"u\.?\s*s\.?\s*house|u\.?\s*s\.?\s*senate|capitol\s+hill)\b|"
+    r"admin(?:istrative)?\s+asst\.?|aide|staffer).{0,45}(?<!state\s)\b(?:sen(?:ator|\.)?|rep(?:\.|resentative)?|cong(?:ress(?:man|woman|person)?|\.)?|"
+    r"u\.?\s*s\.?\s*house|u\.?\s*s\.?\s*senate|capitol\s+hill)(?:\b|(?<=\.)(?=\W|$))|"
     r"(?:senate|house|congressional)\s+(?:staff|office|aide|counsel|fellow|intern|clerk|leadership|"
     r"budget|parliamentarian|sergeant\s+at\s+arms|secretary\s+of\s+the\s+senate|legislative)|"
     r"cbo|congressional\s+budget\s+office|gao|government\s+accountability\s+office|"
@@ -800,16 +807,16 @@ CONG_OFFICE_RE = re.compile(
     r"architect\s+of\s+the\s+capitol|library\s+of\s+congress|gpo|"
     r"government\s+(?:printing|publishing)\s+office|capitol\s+police|medpac|macpac|"
     r"helsinki\s+commission|u\.?s\.?-china\s+economic"
-    r")\b"
+    r")(?:\b|(?<=\.)(?=\W|$))"
 )
 
 EXEC_AGENCY_RE = re.compile(
     r"(?i)\b(?:"
-    r"(?:u\.?\s*s\.?\s*|united\s+states\s+)?dep(?:artmen)?t\.?\s+of\s+(?:the\s+)?"
+    r"(?<!state\s)(?:u\.?\s*s\.?\s*|united\s+states\s+)?dep(?:artmen)?t\.?\s+of\s+(?:the\s+)?"
     r"(?:agriculture|commerce|defense|education|energy|health\s+(?:and|&)\s+human\s+services|"
     r"homeland\s+security|housing\s+(?:and|&)\s+urban\s+development|interior|justice|labor|"
     r"state|transportation|treasury|veterans\s+affairs|war|navy|army|air\s+force)|"
-    r"(?:defense|justice|state|treasury|commerce|agriculture|labor|energy|education|interior|"
+    r"(?:defense|justice|state(?!\s+dep(?:artmen)?t\.?\s+of\b)|treasury|commerce|agriculture|labor|energy|education|interior|"
     r"transportation|health\s+(?:and|&)\s+human\s+services|homeland\s+security|"
     r"housing\s+(?:and|&)\s+urban\s+development|veterans\s+affairs)\s+dep(?:artmen)?t\.?|"
     r"usda|dod|doj|hhs|dhs|hud|usaid|epa|fda|fcc|ftc|ferc|fdic|cfpb|cftc|cms|cdc|nih|fema|tsa|"
@@ -860,7 +867,7 @@ EXEC_AGENCY_RE = re.compile(
     r"defense\s+intelligence|national\s+security\s+agency|central\s+intelligence\s+agency|"
     r"u\.?\s*s\.?\s*attorney(?:'s)?\s+office|solicitor\s+general|assistant\s+u\.?\s*s\.?\s*attorney|"
     r"schedule\s+c|senior\s+executive\s+service|executive\s+level\s+(?:i|ii|iii|iv|v)"
-    r")\b"
+    r")(?:\b|(?<=\.)(?=\W|$))"
 )
 
 FED_JUDICIARY_RE = re.compile(
@@ -889,7 +896,7 @@ _FEDERAL_BUCKET_PRIORITY: Mapping[str, int] = {
 _AGENCY_RESOLVE_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     # White House / EOP
     (re.compile(r"(?i)\b(?:office\s+of\s+management\s+(?:and|&)\s+budget|omb)\b"), "management-and-budget-office"),
-    (re.compile(r"(?i)\b(?:ustr|(?:u\.?\s*s\.?\s*|united\s+states\s+)?trade\s+representative)\b"), "trade-representative-office-of-united-states"),
+    (re.compile(r"(?i)\b(?:ustr|(?:u\.?\s*s\.?\s*|united\s+states\s+)?trade\s+rep(?:resentative|\.)?)(?:\b|(?<=\.)(?=\W|$))"), "trade-representative-office-of-united-states"),
     (re.compile(r"(?i)\b(?:national\s+security\s+council|nsc)\b"), "national-security-council"),
     (re.compile(r"(?i)\b(?:national\s+economic\s+council|nec)\b"), "national-economic-council"),
     (re.compile(r"(?i)\b(?:council\s+on\s+environmental\s+quality|ceq)\b"), "council-on-environmental-quality"),
@@ -1000,21 +1007,21 @@ _AGENCY_RESOLVE_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)\b(?:department\s+of\s+the\s+navy|u\.?\s*s\.?\s*navy)\b"), "navy-department"),
     (re.compile(r"(?i)\b(?:department\s+of\s+the\s+air\s+force|u\.?\s*s\.?\s*air\s+force)\b"), "air-force-department"),
     # Cabinet Departments
-    (re.compile(r"(?i)\b(?:dep(?:artmen)?t\.?\s+of\s+defense|defense\s+dep(?:artmen)?t\.?|dod|pentagon|secretary\s+of\s+defense)\b"), "defense-department"),
-    (re.compile(r"(?i)\b(?:dep(?:artmen)?t\.?\s+of\s+justice|justice\s+dep(?:artmen)?t\.?|doj|u\.?\s*s\.?\s*attorney|solicitor\s+general)\b"), "justice-department"),
-    (re.compile(r"(?i)\b(?:dep(?:artmen)?t\.?\s+of\s+state|state\s+dep(?:artmen)?t\.?|secretary\s+of\s+state|u\.?\s*s\.?\s*ambassador|u\.?\s*s\.?\s*embassy)\b"), "state-department"),
-    (re.compile(r"(?i)\b(?:dep(?:artmen)?t\.?\s+of\s+(?:the\s+)?treasury|treasury\s+dep(?:artmen)?t\.?|secretary\s+of\s+(?:the\s+)?treasury)\b"), "treasury-department"),
-    (re.compile(r"(?i)\b(?:dep(?:artmen)?t\.?\s+of\s+commerce|commerce\s+dep(?:artmen)?t\.?|secretary\s+of\s+commerce)\b"), "commerce-department"),
-    (re.compile(r"(?i)\b(?:dep(?:artmen)?t\.?\s+of\s+agriculture|agriculture\s+dep(?:artmen)?t\.?|usda|secretary\s+of\s+agriculture)\b"), "agriculture-department"),
-    (re.compile(r"(?i)\b(?:dep(?:artmen)?t\.?\s+of\s+labor|labor\s+dep(?:artmen)?t\.?|secretary\s+of\s+labor)\b"), "labor-department"),
-    (re.compile(r"(?i)\b(?:dep(?:artmen)?t\.?\s+of\s+energy|energy\s+dep(?:artmen)?t\.?|secretary\s+of\s+energy)\b"), "energy-department"),
-    (re.compile(r"(?i)\b(?:dep(?:artmen)?t\.?\s+of\s+education|education\s+dep(?:artmen)?t\.?|secretary\s+of\s+education)\b"), "education-department"),
-    (re.compile(r"(?i)\b(?:dep(?:artmen)?t\.?\s+of\s+(?:the\s+)?interior|interior\s+dep(?:artmen)?t\.?|secretary\s+of\s+(?:the\s+)?interior)\b"), "interior-department"),
-    (re.compile(r"(?i)\b(?:dep(?:artmen)?t\.?\s+of\s+transportation|transportation\s+dep(?:artmen)?t\.?|secretary\s+of\s+transportation)\b"), "transportation-department"),
-    (re.compile(r"(?i)\b(?:dep(?:artmen)?t\.?\s+of\s+health\s+(?:and|&)\s+human\s+services|health\s+(?:and|&)\s+human\s+services|hhs)\b"), "health-and-human-services-department"),
-    (re.compile(r"(?i)\b(?:dep(?:artmen)?t\.?\s+of\s+homeland\s+security|homeland\s+security\s+dep(?:artmen)?t\.?|dhs)\b"), "homeland-security-department"),
-    (re.compile(r"(?i)\b(?:dep(?:artmen)?t\.?\s+of\s+housing\s+(?:and|&)\s+urban\s+development|housing\s+(?:and|&)\s+urban\s+development|hud)\b"), "housing-and-urban-development-department"),
-    (re.compile(r"(?i)\b(?:dep(?:artmen)?t\.?\s+of\s+veterans\s+affairs|veterans\s+affairs\s+dep(?:artmen)?t\.?)\b"), "veterans-affairs-department"),
+    (re.compile(r"(?i)\b(?:(?<!state\s)dep(?:artmen)?t\.?\s+of\s+defense|defense\s+dep(?:artmen)?t\.?|dod|pentagon|secretary\s+of\s+defense)(?:\b|(?<=\.)(?=\W|$))"), "defense-department"),
+    (re.compile(r"(?i)\b(?:(?<!state\s)dep(?:artmen)?t\.?\s+of\s+justice|justice\s+dep(?:artmen)?t\.?|doj|u\.?\s*s\.?\s*attorney|solicitor\s+general)(?:\b|(?<=\.)(?=\W|$))"), "justice-department"),
+    (re.compile(r"(?i)\b(?:(?<!state\s)dep(?:artmen)?t\.?\s+of\s+state|state(?!\s+dep(?:artmen)?t\.?\s+of\b)\s+dep(?:artmen)?t\.?|secretary\s+of\s+state|u\.?\s*s\.?\s*ambassador|u\.?\s*s\.?\s*embassy)(?:\b|(?<=\.)(?=\W|$))"), "state-department"),
+    (re.compile(r"(?i)\b(?:(?<!state\s)dep(?:artmen)?t\.?\s+of\s+(?:the\s+)?treasury|treasury\s+dep(?:artmen)?t\.?|secretary\s+of\s+(?:the\s+)?treasury)(?:\b|(?<=\.)(?=\W|$))"), "treasury-department"),
+    (re.compile(r"(?i)\b(?:(?<!state\s)dep(?:artmen)?t\.?\s+of\s+commerce|commerce\s+dep(?:artmen)?t\.?|secretary\s+of\s+commerce)(?:\b|(?<=\.)(?=\W|$))"), "commerce-department"),
+    (re.compile(r"(?i)\b(?:(?<!state\s)dep(?:artmen)?t\.?\s+of\s+agriculture|agriculture\s+dep(?:artmen)?t\.?|usda|secretary\s+of\s+agriculture)(?:\b|(?<=\.)(?=\W|$))"), "agriculture-department"),
+    (re.compile(r"(?i)\b(?:(?<!state\s)dep(?:artmen)?t\.?\s+of\s+labor|labor\s+dep(?:artmen)?t\.?|secretary\s+of\s+labor)(?:\b|(?<=\.)(?=\W|$))"), "labor-department"),
+    (re.compile(r"(?i)\b(?:(?<!state\s)dep(?:artmen)?t\.?\s+of\s+energy|energy\s+dep(?:artmen)?t\.?|secretary\s+of\s+energy)(?:\b|(?<=\.)(?=\W|$))"), "energy-department"),
+    (re.compile(r"(?i)\b(?:(?<!state\s)dep(?:artmen)?t\.?\s+of\s+education|education\s+dep(?:artmen)?t\.?|secretary\s+of\s+education)(?:\b|(?<=\.)(?=\W|$))"), "education-department"),
+    (re.compile(r"(?i)\b(?:(?<!state\s)dep(?:artmen)?t\.?\s+of\s+(?:the\s+)?interior|interior\s+dep(?:artmen)?t\.?|secretary\s+of\s+(?:the\s+)?interior)(?:\b|(?<=\.)(?=\W|$))"), "interior-department"),
+    (re.compile(r"(?i)\b(?:(?<!state\s)dep(?:artmen)?t\.?\s+of\s+transportation|transportation\s+dep(?:artmen)?t\.?|secretary\s+of\s+transportation)(?:\b|(?<=\.)(?=\W|$))"), "transportation-department"),
+    (re.compile(r"(?i)\b(?:(?<!state\s)dep(?:artmen)?t\.?\s+of\s+health\s+(?:and|&)\s+human\s+services|health\s+(?:and|&)\s+human\s+services|hhs)(?:\b|(?<=\.)(?=\W|$))"), "health-and-human-services-department"),
+    (re.compile(r"(?i)\b(?:(?<!state\s)dep(?:artmen)?t\.?\s+of\s+homeland\s+security|homeland\s+security\s+dep(?:artmen)?t\.?|dhs)(?:\b|(?<=\.)(?=\W|$))"), "homeland-security-department"),
+    (re.compile(r"(?i)\b(?:(?<!state\s)dep(?:artmen)?t\.?\s+of\s+housing\s+(?:and|&)\s+urban\s+development|housing\s+(?:and|&)\s+urban\s+development|hud)(?:\b|(?<=\.)(?=\W|$))"), "housing-and-urban-development-department"),
+    (re.compile(r"(?i)\b(?:(?<!state\s)dep(?:artmen)?t\.?\s+of\s+veterans\s+affairs|veterans\s+affairs\s+dep(?:artmen)?t\.?)(?:\b|(?<=\.)(?=\W|$))"), "veterans-affairs-department"),
 )
 
 # Standing / select / joint congressional committee resolution -> `house_committee` codes.
@@ -1204,8 +1211,15 @@ def classify_junk_lobbyist_name(
 
     if sdp.is_non_person_or_error_name(full) or sdp.is_non_person_or_error_name(fl):
         return True, "spicy_docs_persons non-person or error name"
-    if fn_low in PLACEHOLDER_NAME_PARTS or ln_low in PLACEHOLDER_NAME_PARTS:
+    if (
+        fn_low in PLACEHOLDER_NAME_PARTS
+        or ln_low in PLACEHOLDER_NAME_PARTS
+        or bool(_NA_PLACEHOLDER_PART_RE.match(fn))
+        or bool(_NA_PLACEHOLDER_PART_RE.match(ln))
+    ):
         return True, f"placeholder or missing name part (first={fn!r}, last={ln!r})"
+    if fn.startswith("*") or ln.startswith("*"):
+        return True, f"asterisk note marker in lobbyist name ({full!r})"
     if ERROR_NAME_MARKER_RE.search(full):
         return True, "explicit error or non-lobbyist marker in lobbyist name"
     if (fn_low, ln.lower()) in EXACT_JUNK_FIRST_LAST:
@@ -1305,8 +1319,10 @@ def resolve_covered_position_target(
         return "org_mention", _mention_id(norm), label
 
     if bucket == "former_moc":
-        has_senate = bool(re.search(r"(?i)\b(?:senator|sen\.?|senate)\b", s))
-        has_house = bool(re.search(r"(?i)\b(?:house|rep(?:resentative)?|congress(?:man|woman|person)|delegate)\b", s))
+        has_senate = bool(re.search(r"(?i)\b(?:senate\b|senator\b|sen(?:\.|\b))", s))
+        has_house = bool(
+            re.search(r"(?i)\b(?:house\b|rep(?:\.|resentative\b|\b)|congress(?:man|woman|person)\b|cong(?:\.|\b)|delegate\b)", s)
+        )
         if has_house and not has_senate and "u-s-house-of-representatives" in valid_agencies:
             return "federal_agencies", "u-s-house-of-representatives", None
         if has_senate and not has_house:
@@ -1337,8 +1353,13 @@ def resolve_covered_position_target(
         return _mention("Executive Office of the President")
 
     if bucket == "congressional_office":
-        has_senate = bool(re.search(r"(?i)\b(?:senate|senator|sen\.)\b", s))
-        has_house = bool(re.search(r"(?i)\b(?:house|rep\.|representative|congressman|congresswoman|speaker)\b", s))
+        has_senate = bool(re.search(r"(?i)(?<!state\s)\b(?:senate\b|senator\b|sen(?:\.|\b)|sdpc\b)", s))
+        has_house = bool(
+            re.search(
+                r"(?i)(?<!state\s)\b(?:house\b|rep(?:\.|resentative\b|\b)|congress(?:man|woman|person)\b|cong(?:\.|\b)|speaker\b)",
+                s,
+            )
+        )
         if has_house and not has_senate and "u-s-house-of-representatives" in valid_agencies:
             return "federal_agencies", "u-s-house-of-representatives", None
         if has_senate and not has_house:
@@ -1367,11 +1388,11 @@ def _render_canonical_name(
 
 def _choose_cluster_canonical_name(members: Sequence[Mapping[str, Any]]) -> tuple[str, list[str]]:
     """Pick the most informative canonical name across a cluster and return distinct aliases."""
-    def _score(rec: Mapping[str, Any]) -> tuple[int, int, int, int, str]:
-        has_mid = 1 if rec["full_mid"] else (0 if not rec["mn_raw"] else 0)
+    def _score(rec: Mapping[str, Any]) -> tuple[int, int, int, int, int]:
+        has_mid = 1 if rec["full_mid"] else 0
         has_any_mid = 1 if rec["mn_raw"] else 0
-        has_contractor = 1 if _CONTRACTOR_PAREN_RE.search(rec["full"]) else 0
-        return (has_contractor, -has_mid, -has_any_mid, -int(rec["row_count"]), int(rec["lid"]))
+        has_annotation = 1 if _CONTRACTOR_PAREN_RE.search(rec["full"]) else 0
+        return (has_annotation, -has_mid, -has_any_mid, -int(rec["row_count"]), int(rec["lid"]))
 
     best = min(members, key=_score)
     canonical = best["full"]
@@ -1661,11 +1682,11 @@ WITH joined AS (
 )
 SELECT
   lid,
-  ANY_VALUE(first_name) AS first_name,
-  ANY_VALUE(middle_name) AS middle_name,
-  ANY_VALUE(last_name) AS last_name,
-  ANY_VALUE(suffix) AS suffix,
-  ANY_VALUE(nickname) AS nickname,
+  MIN(first_name) AS first_name,
+  MIN(middle_name) AS middle_name,
+  MIN(last_name) AS last_name,
+  MIN(suffix) AS suffix,
+  MIN(nickname) AS nickname,
   COUNT(*) AS filing_count,
   MIN(filing_year) AS min_year,
   MAX(filing_year) AS max_year,
@@ -2699,8 +2720,8 @@ def _build_claims_bulk_arrow(
 SELECT
   'clm-' || substr(
     sha256(
-      '{src_name_sql}' || chr(31) || locator || chr(31) || source_system || chr(31) || source_identifier
-      || chr(31) || '' || chr(31) || '' || chr(31) || ''
+      '{src_name_sql}' || '|' || locator || '|' || source_system || '|' || source_identifier
+      || '|' || '' || '|' || '' || '|' || ''
     ), 1, 16
   ) AS claim_id,
   source_system,

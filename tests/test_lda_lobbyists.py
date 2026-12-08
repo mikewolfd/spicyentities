@@ -16,6 +16,7 @@ import pytest
 from spicyentities.acquisitions import lda_lobbyists as mod
 from spicyentities.acquisitions.manifest import sha256_bytes
 from spicyentities.guards import anchor_recovery_systems, relationship_id, relationship_key
+from spicyentities.landing import _sha16 as landing_sha16
 from spicyentities.ledger import EntityClaim, Ledger
 from spicyentities.rulings import PUBLIC_FEDERAL_RECORDS
 
@@ -70,6 +71,7 @@ def test_classify_junk_lobbyist_name_blocks_errors_and_preserves_real_names() ->
     junk_cases = [
         ("N/A", None, "N/A", None),
         ("NA", None, "NA", None),
+        ("N A", "/ N /", "A", None),  # P0-1: slash-placeholder N A / N / A
         ("None", None, "None", None),
         ("X", None, "X", None),
         ("Deleted", None, "Lobbyist", None),
@@ -77,8 +79,13 @@ def test_classify_junk_lobbyist_name_blocks_errors_and_preserves_real_names() ->
         ("John", None, "Smith (ADDED AS AN ERROR)", None),
         ("NO LOBBYING", None, "NO LOBBYING", None),
         ("Robert", None, "Jones IN ERROR)", None),
+        ("SANDLIN  ERROR)", None, "WEBER", None),  # P0-1: unanchored error)
+        ("**NOTE**", None, "**CHANGES**", None),  # P0-1: leading-asterisk note marker
+        ("*VOLUNTARILY", "DID", "MEMBERS OF", None),  # P0-1: leading-asterisk note marker
         ("Mary", None, "White (NOT AN EMPLOYEE)", None),
-        ("Alice", None, "Brown (CONTINUED)", None),
+        (None, None, "(CONTINUED)", None),  # P0-1: standalone (CONTINUED)
+        ("", None, "(CONTINUED)", None),
+        ("***CONTINUED***", None, "***CONTINUED***", None),
         ("Vacant", None, "Position", None),
         ("Never", None, "A Lobbyist", None),
     ]
@@ -92,6 +99,7 @@ def test_classify_junk_lobbyist_name_blocks_errors_and_preserves_real_names() ->
         ("Sarah", None, "Smith (FORMERLY SALVAGNO)", None),
         ("Maria", None, "Jones (FORMERLY BONICELLI)", None),
         ("Joe (CONTRACTOR)", None, "Barton", None),
+        ("Teddy", None, "Eynon (CONTINUED)", None),  # P0-1: real lobbyist 59902 preserved!
     ]
     for fn, mn, ln, suf in real_cases:
         is_junk, reason = mod.classify_junk_lobbyist_name(fn, mn, ln, suf)
@@ -579,8 +587,196 @@ def test_landing_redirects_ledger_resolve_and_wit_quarantine_privacy(tmp_path: P
     assert len(resolved) == len(existing_spine_entities)
     assert len(missing) == 1 and missing[0].anchor == ("lda_lobbyist", "77777")
 
-    # Verify L1 claims_bulk covers EVERY clean admitted lda_lobbyist identifier!
+    # Verify L1 claims_bulk covers EVERY clean admitted lda_lobbyist identifier
+    # AND claim_id matches `landing._sha16` bit-for-bit (P0-3)!
     assert landing.claims_bulk.num_rows == bundle.memberships.num_rows
+    mem_src = bundle.source_name_by_table["memberships"]
+    for row in landing.claims_bulk.to_pylist():
+        expected_cid = f"clm-{landing_sha16(mem_src, row['locator'], row['source_system'], row['raw_value'], None, None, None)}"
+        assert row["claim_id"] == expected_cid
+
+
+# --- 4b. Explicit regression tests for P0-1, P0-2, P0-3, P1-4, P1-5, and P2 -----------------------
+
+
+def test_p0_2_and_p1_5_dot_boundary_ustr_senate_dpc_and_state_guards() -> None:
+    valid_agencies = frozenset({
+        "u-s-house-of-representatives",
+        "trade-representative-office-of-united-states",
+        "state-department",
+        "defense-department",
+        "health-and-human-services-department",
+        "the-white-house-office",
+    })
+    valid_committees = frozenset({"hswm00", "ssfi00"})
+
+    # P0-2: literal-dot abbreviations (`Rep.`, `Sen.`, `Cong.`, `Dept.`, `Comm.`) must route cleanly!
+    assert mod.resolve_covered_position_target(
+        "Chief of Staff, Rep. John Smith",
+        "congressional_office",
+        valid_agencies=valid_agencies,
+        valid_committees=valid_committees,
+    ) == ("federal_agencies", "u-s-house-of-representatives", None)
+    assert mod.resolve_covered_position_target(
+        "Intern, Cong. Morella",
+        "congressional_office",
+        valid_agencies=valid_agencies,
+        valid_committees=valid_committees,
+    ) == ("federal_agencies", "u-s-house-of-representatives", None)
+    sys_s, _id_s, mtext_s = mod.resolve_covered_position_target(
+        "Legislative Assistant, Sen. Jane Doe",
+        "congressional_office",
+        valid_agencies=valid_agencies,
+        valid_committees=valid_committees,
+    )
+    assert sys_s == "org_mention" and mtext_s == "United States Senate"
+    assert mod.resolve_covered_position_target(
+        "Senior Advisor, State Dept.",
+        "executive_agency",
+        valid_agencies=valid_agencies,
+        valid_committees=valid_committees,
+    ) == ("federal_agencies", "state-department", None)
+    assert mod.resolve_covered_position_target(
+        "Deputy Assistant Secretary, Defense Dept.",
+        "executive_agency",
+        valid_agencies=valid_agencies,
+        valid_committees=valid_committees,
+    ) == ("federal_agencies", "defense-department", None)
+    assert mod.classify_covered_position_bucket("Counsel, House Ways and Means Comm.", "doe") == "congressional_committee"
+    assert mod.classify_covered_position_bucket("Staff Assistant to Rep.", "doe") == "congressional_office"
+
+    # P1-5: Abbreviated USTR `Trade Rep.` / `Trade Rep` routes to USTR (white_house_eop) before CONG_OFFICE_RE.
+    for ustr_raw in (
+        "Domestic Policy, US Trade Rep. 1985-89",
+        "ASST US TRADE REP",
+        "U.S. Trade Rep., Asst. U.S. Trade Rep.",
+        "Legislative Director (Fred Upton R-MI), Asst US Trade Rep",
+    ):
+        bucket = mod.classify_covered_position_bucket(ustr_raw, "doe")
+        assert bucket == "white_house_eop", f"Expected white_house_eop for {ustr_raw!r}, got {bucket!r}"
+        assert mod.resolve_covered_position_target(
+            ustr_raw,
+            bucket,
+            valid_agencies=valid_agencies,
+            valid_committees=valid_committees,
+        ) == ("federal_agencies", "trade-representative-office-of-united-states", None)
+
+    # P1-5: `Senate DPC` / `SDPC` must route to congressional_office (NOT white_house_eop!).
+    assert mod.classify_covered_position_bucket(
+        "PS Rep. Mink; DPA, Senate DPC; LA, LD, Senator Akaka", "hampe"
+    ) == "congressional_office"
+    assert mod.classify_covered_position_bucket(
+        "Senate DPC, Policy Advisor (2002-2007)", "hickey"
+    ) == "congressional_office"
+    assert mod.classify_covered_position_bucket(
+        "WH Sr. Pol. Advisor/Special Assistant, DPC 19-20", "doe"
+    ) == "white_house_eop"
+
+    # P1-5: State-level titles & state departments must NEVER bypass STATE_LOCAL_ONLY_RE!
+    for state_only in (
+        "State Senator Smith",
+        "Chief of Staff, State Senator John Smith",
+        "Office of State Rep. Jane Doe",
+        "State Department of Health",
+        "State Dept. of Transportation",
+        "State Representative John Doe",
+    ):
+        assert mod.classify_covered_position_bucket(state_only, "doe") is None, f"Should exclude {state_only!r}"
+
+    # Federal U.S. State Department must still classify & resolve cleanly!
+    assert mod.classify_covered_position_bucket("Senior Advisor, US State Dept.", "doe") == "executive_agency"
+    assert mod.classify_covered_position_bucket("Legislative Management Officer, State Department", "doe") == "executive_agency"
+
+
+def test_p0_1_continued_merges_and_p1_4_concat_tables_schema_parity(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "raw"
+    out_dir = tmp_path / "out"
+    _write_synthetic_raw(
+        raw_dir,
+        lobbyist_rows=[
+            {"filing_uuid": "f1", "lobbyist_id": "1969", "first_name": "TEDDY", "middle_name": None, "last_name": "EYNON", "suffix": None, "nickname": None, "covered_position": "N/A"},
+            {"filing_uuid": "f2", "lobbyist_id": "59902", "first_name": "TEDDY", "middle_name": None, "last_name": "EYNON (CONTINUED)", "suffix": None, "nickname": None, "covered_position": "Deputy Chief of Staff, Rep. Shadegg"},
+        ],
+        filing_rows=[
+            {"filing_uuid": "f1", "filing_year": 2010, "dt_posted": "2010-07-20T00:00:00Z", "registrant_name": "Davidson & Co", "client_name": "Banner Health"},
+            {"filing_uuid": "f2", "filing_year": 2012, "dt_posted": "2012-07-20T00:00:00Z", "registrant_name": "Greenberg Traurig", "client_name": "Banner Health"},
+        ],
+    )
+    mod.build_lda_lobbyists_bundle(
+        raw_dir,
+        out_dir,
+        valid_agencies=frozenset({"u-s-house-of-representatives"}),
+        receipts_path=tmp_path / "RECEIPTS.json",
+        verify_pins=False,
+    )
+    bundle = mod.load_lda_lobbyists_bundle(tmp_path, verify_receipts=True)
+    # 59902 TEDDY EYNON (CONTINUED) merges into cluster 1969 with clean canonical name 'TEDDY EYNON'!
+    assert bundle.error_lobbyists.num_rows == 0
+    assert bundle.people.num_rows == 1
+    assert bundle.people.to_pylist()[0]["anchor_identifier"] == "1969"
+    assert bundle.people.to_pylist()[0]["canonical_name"] == "TEDDY EYNON"
+
+    # P0-2 check on Rep. Shadegg -> federal_agencies:u-s-house-of-representatives (NOT org_mention Congress!)
+    landing = mod.build_lda_lobbyists_landing(bundle)
+    edges = landing.relationships_bulk.to_pylist()
+    assert len(edges) == 1
+    assert edges[0]["object_system"] == "federal_agencies"
+    assert edges[0]["object_identifier"] == "u-s-house-of-representatives"
+
+    # P1-4: `pa.concat_tables([seed_rels, landing.relationships_bulk])` succeeds directly without re-casting!
+    seed_rel_schema = pa.schema([
+        pa.field("relationship_id", pa.string(), nullable=False),
+        pa.field("relationship_key", pa.string(), nullable=False),
+        pa.field("relationship_type", pa.string(), nullable=False),
+        pa.field("subject_kind", pa.string(), nullable=False),
+        pa.field("subject_system", pa.string(), nullable=False),
+        pa.field("subject_identifier", pa.string(), nullable=False),
+        pa.field("object_kind", pa.string(), nullable=False),
+        pa.field("object_system", pa.string(), nullable=False),
+        pa.field("object_identifier", pa.string(), nullable=False),
+        pa.field("valid_from", pa.date32(), nullable=False),
+        pa.field("valid_through", pa.date32(), nullable=True),
+        pa.field("validity_basis", pa.string(), nullable=False),
+        pa.field("first_observed_on", pa.date32(), nullable=True),
+        pa.field("last_observed_on", pa.date32(), nullable=True),
+        pa.field("observation_count", pa.int64(), nullable=False),
+        pa.field("role_detail", pa.string(), nullable=True),
+        pa.field("asserted_by", pa.string(), nullable=False),
+        pa.field("method_version", pa.string(), nullable=False),
+        pa.field("evidence_locator", pa.string(), nullable=False),
+        pa.field("assertion_basis", pa.string(), nullable=False),
+        pa.field("audience", pa.string(), nullable=False),
+        pa.field("source_sha256", pa.string(), nullable=False),
+    ])
+    seed_rels = pa.Table.from_pylist(
+        [{
+            "relationship_id": "rel-0000000000000001",
+            "relationship_key": "lda_lobbyist:1|lobbies_for|sam:123456789012",
+            "relationship_type": "lobbies_for",
+            "subject_kind": "person",
+            "subject_system": "lda_lobbyist",
+            "subject_identifier": "1",
+            "object_kind": "organization",
+            "object_system": "sam",
+            "object_identifier": "123456789012",
+            "valid_from": date(2020, 1, 1),
+            "valid_through": None,
+            "validity_basis": "observed_span",
+            "first_observed_on": date(2020, 1, 1),
+            "last_observed_on": None,
+            "observation_count": 1,
+            "role_detail": None,
+            "asserted_by": "lda:filing",
+            "method_version": "rl-extract@2",
+            "evidence_locator": "spicy-regs:lobbying_filings@sha256:0#1",
+            "assertion_basis": "publisher_stated",
+            "audience": "internal_evidence_only",
+            "source_sha256": "0" * 64,
+        }],
+        schema=seed_rel_schema,
+    )
+    combined = pa.concat_tables([seed_rels, landing.relationships_bulk])
+    assert combined.num_rows == 2
 
 
 # --- 5. Audit registry entries & validator contract -----------------------------------------------

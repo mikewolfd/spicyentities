@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
 
+from _artifacts import require_phase2_bundles
 from spicyentities.bundles import load_pins
+from spicyentities.landing import _sha16
+from spicyentities.paths import REPO_ROOT
+from spicyentities.relationships import RL4_EDGES, RL4_METHOD
 from spicyentities.rulings import S8_CONFIRMED_PERSONS
 from spicyentities.sec_owner_kind import (
     INTERNAL,
@@ -16,16 +21,28 @@ from spicyentities.sec_owner_kind import (
     KIND_TRUST,
     PORTUGUESE_SA_TRAP_CIKS,
     PUBLISHABLE,
+    RL4_STANDING_EDGES_SHA256,
     RULING_CORP_LANDED,
     RULING_OWNER_KIND_HELD,
     RULING_SLASH_PERSON_LANDED,
     RULING_TRUST_LANDED,
     classify_pinned_sec_owner_kind,
     classify_sec_owner,
+    make_rl4_owner_claim,
+    rl4_owner_org_classification,
 )
-from _artifacts import require_phase2_bundles
 
-_LIVE_CAT_DIR = Path("/Users/mikewolfd/Work/artifacts/spicyentities-cat-20261204/spicyentities-cat-data/tables/linked")
+
+def _resolve_live_cat_dir() -> Path:
+    """Resolve `spicyentities-cat-data/tables/linked` via env var, bundles sibling, or REPO_ROOT."""
+    if override := os.environ.get("SPICYENTITIES_CAT_DATA_DIR"):
+        return Path(override)
+    if bundles_root := os.environ.get("SPICYENTITIES_BUNDLES_ROOT"):
+        # e.g. <artifacts>/spicyentities-phase2-20261204/acquisitions -> <artifacts>/spicyentities-cat-20261204/...
+        candidate = Path(bundles_root).resolve().parent.parent / "spicyentities-cat-20261204/spicyentities-cat-data/tables/linked"
+        if candidate.is_dir():
+            return candidate
+    return (REPO_ROOT / "../artifacts/spicyentities-cat-20261204/spicyentities-cat-data/tables/linked").resolve()
 
 
 # --- Synthetic unit tests: fail-closed precedence & privacy guards --------------------------------
@@ -40,13 +57,22 @@ _LIVE_CAT_DIR = Path("/Users/mikewolfd/Work/artifacts/spicyentities-cat-20261204
         ("0001496916", "Radoff Family Foundation", ["other"], set()),
         ("0002087825", "Maurice Marciano Family Foundation", ["other"], set()),
         ("0002146175", "Rice Family Foundation", ["other"], set()),
-        # CRITICAL precedence check: Family Limited Partnership MUST hit Tier 1 (trust/internal), NOT Tier 3 (LP/publishable)!
+        # CRITICAL precedence check: Family LP / Partners / Capital / Holdings / LLC / Estate / Irrevocable / FBO
         ("0002133650", "E.J. Elliott Family Limited Partnership", ["ten_percent_owner_of"], set()),
         ("0009999901", "Smith Family Trust", ["ten_percent_owner_of"], {"0009999901"}),
         ("0009999902", "Jane Doe Revocable Agreement U/T/A 2022", ["other"], set()),
+        ("0009999903", "SMITH FAMILY PARTNERS", ["ten_percent_owner_of"], set()),
+        ("0009999904", "SMITH FAMILY CAPITAL", ["ten_percent_owner_of"], set()),
+        ("0009999905", "SMITH FAMILY HOLDINGS", ["ten_percent_owner_of"], set()),
+        ("0009999906", "SMITH FAMILY LLC", ["ten_percent_owner_of"], set()),
+        ("0009999907", "ESTATE OF JOHN DOE GROUP", ["ten_percent_owner_of"], set()),
+        ("0009999908", "JOHN DOE IRREVOCABLE CAPITAL LP", ["ten_percent_owner_of"], set()),
+        ("0009999909", "FBO JANE DOE HOLDINGS", ["ten_percent_owner_of"], set()),
+        ("0009999910", "F/B/O JANE DOE PARTNERS", ["ten_percent_owner_of"], set()),
+        ("0009999911", "DOE 2024 CRUT", ["ten_percent_owner_of"], set()),
     ],
 )
-def test_tier1_trusts_grats_and_family_vehicles_never_publishable(
+def test_tier1_trusts_grats_estates_and_family_vehicles_never_publishable(
     cik: str, name: str, rels: list[str], known_issuers: set[str]
 ) -> None:
     res = classify_sec_owner(
@@ -63,6 +89,8 @@ def test_tier1_trusts_grats_and_family_vehicles_never_publishable(
     assert res.audience == INTERNAL
     assert res.ruling == RULING_TRUST_LANDED
     assert res.disposition == "closed"
+    # Shared helper agrees 100%
+    assert rl4_owner_org_classification(name) == (KIND_TRUST, INTERNAL)
 
 
 @pytest.mark.parametrize(
@@ -75,6 +103,9 @@ def test_tier1_trusts_grats_and_family_vehicles_never_publishable(
         ("0001106145", "MCCONNELL JOHN P/OH"),
         ("0001222699", "FREEMAN KENNETH W/NJ"),
         ("0001228380", "JONES WILLIAM D /CA/"),
+        # P1-3 & P2: bare surname `CO` MUST NOT override `/ST/`, and `/ca/` is case-insensitive!
+        ("0009998801", "DAVID CO /CA/"),
+        ("0009998802", "david co /ca/"),
     ],
 )
 def test_tier2_slash_state_natural_persons_land_internal_sec_person(cik: str, name: str) -> None:
@@ -144,6 +175,15 @@ def test_confirmed_s8_holding_surname_persons_never_publishable(cik: str, name: 
 @pytest.mark.parametrize(
     "cik,names,rels",
     [
+        # P1-3 adversarial fail-open regex probes
+        ("0009997701", ["HENRY CO"], ["ten_percent_owner_of"]),
+        ("0009997702", ["DAVID A CO"], ["ten_percent_owner_of"]),
+        ("0009997703", ["ROBERT BANK"], ["ten_percent_owner_of"]),
+        ("0009997704", ["ROBERT A BANK"], ["ten_percent_owner_of"]),
+        ("0009997705", ["KIM SE"], ["ten_percent_owner_of"]),
+        ("0009997706", ["JONES JOHN NV"], ["ten_percent_owner_of"]),
+        ("0009997707", ["JONES JOHN A NV"], ["ten_percent_owner_of"]),
+        ("0009997708", ["JOHN HOLDING II"], ["ten_percent_owner_of"]),
         # Multi-name individuals (distinct_names > 1)
         ("0001321557", ["Bohl Kathryn V", "Roedel Kathryn V"], ["director_of"]),
         ("0002035862", ["Price Craig C", "Price Michael Craig"], ["officer_of"]),
@@ -195,7 +235,9 @@ def test_privacy_guards_hold_ambiguous_individuals_and_foundations(
         ("0000009631", "BANK OF NOVA SCOTIA"),
         ("0000312069", "BARCLAYS PLC"),
         ("0000940418", "SIEMENS AG"),
+        ("0000947263", "TORONTO DOMINION BANK"),
         ("0001187388", "GAPCO GMBH & CO KG"),
+        ("0001206715", "Enterprise Products Co"),
         ("0001434265", "GENMAB A/S"),
         ("0001569821", "OrbiMed Israel BioFund GP Limited Partnership"),
         ("0001606683", "BP4 S.r.l."),
@@ -208,6 +250,7 @@ def test_privacy_guards_hold_ambiguous_individuals_and_foundations(
         ("0002000835", "KKR Associates North America XIII SCSp"),
         ("0002008723", "Southern Region Workers United/SEIU"),
         ("0002049832", "Tether Investments, S.A. de C.V."),
+        ("0002099035", "HB&Q NV (HB&Q COMPARTMENT III)"),
         ("0002138248", "AI Alpine Parent & Cy S.C.A."),
     ],
 )
@@ -228,13 +271,36 @@ def test_tier3_institutional_corporate_markers_land_publishable_sec_registrant(c
     assert res.disposition == "closed"
 
 
+def test_l1_claim_recipe_matches_landing_py_verbatim() -> None:
+    cik = "0000205695"
+    claim = make_rl4_owner_claim(cik, entity_kind="organization", source_system="sec")
+    locator = f"rl4_standing_role_edges.parquet owner_cik={cik}"
+    expected_id = f"clm-{_sha16(RL4_EDGES, locator, 'sec', cik, None, None, None)}"
+    assert claim == {
+        "claim_id": expected_id,
+        "source_system": "sec",
+        "source_identifier": cik,
+        "raw_value": cik,
+        "entity_kind": "organization",
+        "holder_system": None,
+        "holder_identifier": None,
+        "claim_source": RL4_METHOD,
+        "upstream_status": None,
+        "valid_from": None,
+        "valid_through": None,
+        "locator": locator,
+        "source_sha256": RL4_STANDING_EDGES_SHA256,
+    }
+
+
 # --- Live pinned-bundle verification across all 212 `sec-owner-kind` rows -------------------------
 
 
 def test_live_pinned_sec_owner_kind_212_rows_and_100pct_privacy_audit() -> None:
     require_phase2_bundles("rl4-standing-edges", "rl4-issuer-ciks")
-    rq_path = _LIVE_CAT_DIR / "review-queue.parquet"
-    eid_path = _LIVE_CAT_DIR / "entity-identifiers.parquet"
+    cat_dir = _resolve_live_cat_dir()
+    rq_path = cat_dir / "review-queue.parquet"
+    eid_path = cat_dir / "entity-identifiers.parquet"
     if not (rq_path.is_file() and eid_path.is_file()):
         pytest.skip("requires local spicyentities-cat-data linked tables")
 
@@ -253,15 +319,31 @@ def test_live_pinned_sec_owner_kind_212_rows_and_100pct_privacy_audit() -> None:
     assert landing.counts["internal_slash_person"] == 7
     assert landing.counts["held"] == 43
     assert landing.counts["closed_total"] == 169
+    assert landing.counts["claims"] == 151
     assert landing.counts["audience_publishable"] == 150
     assert landing.counts["audience_internal"] == 62
 
-    # Specs emitted match newly minted entities (132 new corps + 12 trusts = 144 orgs; 7 slash persons)
+    # P0-3: Every newly minted org/person spec has its exact L1 claim (144 orgs + 7 persons = 151 claims)
     assert len(landing.org_specs) == 144
     assert len(landing.person_specs) == 7
-    assert sum(s["row"]["audience"] == PUBLISHABLE for s in landing.org_specs) == 132
-    assert sum(s["row"]["audience"] == INTERNAL for s in landing.org_specs) == 12
-    assert all(s["row"]["audience"] == INTERNAL for s in landing.person_specs)
+    assert len(landing.claims) == 151
+    claim_keys = {(c["entity_kind"], c["source_system"], c["source_identifier"]) for c in landing.claims}
+    spec_keys = {
+        (s["kind"], s["anchor"][0], s["anchor"][1])
+        for s in (*landing.org_specs, *landing.person_specs)
+    }
+    assert claim_keys == spec_keys
+
+    # P0-3: Lockstep maps (`owner_kind_by_cik`, `org_classification_by_cik`, `rl4_owner_org_classification`)
+    assert len(landing.owner_kind_by_cik) == 212
+    assert sum(v == "organization" for v in landing.owner_kind_by_cik.values()) == 162
+    assert sum(v == "person" for v in landing.owner_kind_by_cik.values()) == 7
+    assert sum(v == "ambiguous" for v in landing.owner_kind_by_cik.values()) == 43
+    assert len(landing.org_classification_by_cik) == 162
+    for cik, (okind, aud) in landing.org_classification_by_cik.items():
+        name = landing.by_cik[cik].canonical_name
+        assert name is not None
+        assert rl4_owner_org_classification(name) == (okind, aud)
 
     # Mandatory privacy guard: ALL 5 Portuguese SA trap individuals are strictly non-publishable
     for cik, expected_name in PORTUGUESE_SA_TRAP_CIKS.items():
@@ -283,6 +365,7 @@ def test_live_pinned_sec_owner_kind_212_rows_and_100pct_privacy_audit() -> None:
             assert "grat" not in lowered
             assert "foundation" not in lowered
             assert "family" not in lowered
+            assert "estate" not in lowered
             assert "u/a/d" not in lowered
             assert "dtd." not in lowered
             assert c.owner_cik not in PORTUGUESE_SA_TRAP_CIKS

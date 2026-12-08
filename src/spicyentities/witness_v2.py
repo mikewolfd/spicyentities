@@ -5,27 +5,39 @@ Recovers verified high-precision pairs from the pinned 553-row `wit-quarantine` 
 corroboration against the pinned CT release `679a3112` (`people.parquet`, `witnesses.parquet`,
 `witness_key_map.parquet`) and `spicy_docs_persons` name/middle/suffix guards:
 
-1. `temporal_gap_exceeds_5y`: cleared when CT<->LDA organization corroboration is non-empty on
-   both sides (`org_key` and `lda_matched_org`) with zero middle-name or suffix conflict.
-2. `undated_uncorroborated`: cleared iff `witness_key` resolves (via live or one-hop redirected
-   `witnesses.parquet` -> `person_key` -> `people.parquet` `679a3112`) to a non-null
-   `first_seen_date`.
-3. `initial_only_first_name`: cleared iff both names satisfy the `F. Middle Last` pattern via
-   `spicy_docs_persons.normalize_person_name`: neither side is `is_initial_only_given`, both
-   share a 1-character `first` initial, both share a spelled-out `effective_given` (len >= 2)
-   and non-conflicting middle name, and both share the exact normalized `last` surname.
-   True initial-only rows (e.g. `C. Patti`, `C. Webb`, `J. Grossman`) remain `held`.
-
-Every quarantine reason on a row MUST be cleared for the row to recover; any unknown reason,
-middle/suffix conflict, missing org corroboration, or non-person parse stays safely `held`.
+1. Global self-contained guards on EVERY quarantined row:
+   - Valid `witness_key` + `lda_lobbyist:<id>` grammar and non-empty `quarantine_reasons`.
+   - `middle_guard != 'conflict'` and `suffix_guard != 'conflict'`.
+   - Non-empty CT `org_key` AND non-empty `lda_matched_org`.
+   - Non-person parse rejected; true initial-only given names (`is_initial_only_given`) rejected;
+     `given_names_compatible(wn.effective_given, ln.effective_given)` and surname compatibility
+     required across ALL buckets; zero pairwise middle-name or suffix conflict.
+2. Per-reason clearance (ALL reasons on a row must clear; unknown reasons fail closed):
+   - `temporal_gap_exceeds_5y`: cleared iff `temporal_gap_years` is present and bounded by
+     `0 <= temporal_gap_years <= MAX_TEMPORAL_GAP_YEARS` (`20`), with exact CT<->LDA org
+     corroboration (prevents cross-generation father-son false positives such as James A.
+     Williams Sr./Jr., 26y gap).
+   - `undated_uncorroborated`: cleared iff `witness_key` resolves via CT `witnesses.parquet` ->
+     `people.parquet` (`679a3112`) to `first_seen_date IS NOT NULL`, AND `lda_filing_years` is
+     non-empty with `min(abs(first_seen_date.year - y)) <= MAX_TEMPORAL_GAP_YEARS`.
+   - `initial_only_first_name`: cleared iff both names satisfy `F. Middle Last` via
+     `spicy_docs_persons.normalize_person_name` (`not is_initial_only_given`, matching 1-letter
+     `first`, matching spelled-out `effective_given` + non-conflicting `middle` of len >= 2, and
+     matching `last`). True initial-only rows (`C. Patti`, `C. Webb`, `J. Grossman`) stay `held`.
+3. Iterative component-level consistency gate (`filter_component_conflicts`):
+   - Evaluates the combined `v1_accepted + v2_recovered` graph (including `v1` `event_json.candidate`
+     LDA names/middles/suffixes) and rejects any `v2` candidate that introduces an intra-component
+     suffix or middle-name conflict (catching father-son merges where one appearance omits a suffix,
+     such as David Lloyd Mallino Sr. `lda_lobbyist:54117` vs David Mallino Jr. `lda_lobbyist:51864`).
 
 Multi-anchor merge detection (CRITICAL for `ledger.resolve()`):
 When recovered v2 pairs bridge two already-issued v1 witness entities (e.g. Robert A. Armitage:
 `lda_lobbyist:62862` `person:f7e7638c076b4ab1` merged into lowest-ID surviving anchor
 `lda_lobbyist:23181` `person:0ebf7c7d46ae849b`), this module emits explicit 1-hop `RedirectPlan`
-descriptors and retired `status="merged"` person specs (`identifiers=[]`, `redirect`, `events`)
-so `ledger.resolve()` resolves every previously issued ID without conflict and preserves
-append-only entity history.
+descriptors (defaulting `since = date(2026, 11, 21) <= as_of = 2026-11-22`) and retired
+`status="merged"` person specs (`identifiers=[]`, `redirect`, `events`), plus `withheld`,
+`component_audience`, and `refresh_v1_judgements()` so `ledger.resolve()`, `entity_resolution.sql`,
+and `guard:judgement-audience-within-participants` remain in lockstep.
 """
 
 from __future__ import annotations
@@ -50,7 +62,7 @@ from spicyentities.bundles import Pins, load_pins
 from spicyentities.landing import _normalized_name, _sha16
 from spicyentities.ledger import Ledger
 from spicyentities.precision import PostEstimateAuditEntry, make_json_audit_validator
-from spicyentities.rulings import WITNESS_PUBLICATION
+from spicyentities.rulings import S8_REKIND_SINCE, WITNESS_PUBLICATION
 from spicyentities.witnesses import (
     CT_RELEASE,
     INTERNAL,
@@ -78,10 +90,17 @@ METHOD_V2 = "spicy-regs-person-identity-review@2"
 STRATUM_V2 = f"person:{SYSTEM}~{LOBBYIST}@{METHOD_V2}"
 RATIFIED_ACTOR_V2 = "owner:rule-ratification@2026-12-08"
 RATIFIED_AT_V2 = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
-MERGE_SINCE_V2 = date(2026, 12, 8)
+# Align default merge date with `rulings.S8_REKIND_SINCE` ("2026-11-21", day before `as_of="2026-11-22"`)
+# so `entity_resolution.sql` (`effective_on <= as_of`) always resolves `current_successor_entity_ids`.
+DEFAULT_MERGE_SINCE = date.fromisoformat(S8_REKIND_SINCE)
+MERGE_SINCE_V2 = DEFAULT_MERGE_SINCE
 GRADE_V2 = "E5"
 MINTED_RULING_V2 = "owner-witness-v2-ratified-minted"
 HELD_RULING_V2 = "owner-witness-quarantine-held"
+
+# Principled upper bound on CT<->LDA temporal gap to block cross-generation father-son false positives
+# (e.g. James A. Williams Sr. 1999 LDA vs James A. Williams Jr. 2025 testimony, 26y gap).
+MAX_TEMPORAL_GAP_YEARS = 20
 
 # Pinned CT release `679a3112` people.parquet facts (verified against wit-ct-manifest).
 CT_PEOPLE_PIN = "wit-ct-people"
@@ -90,14 +109,14 @@ CT_PEOPLE_SHA256 = "1a110311252fe16b35869e4246909b3c62f7bf610e105f3e9699eac2af81
 CT_PEOPLE_BYTES = 7_706_521
 CT_PEOPLE_ROWS = 102_353
 
-# Pinned quarantine partition and v2 blind-audit artifact metadata.
+# Pinned quarantine partition and v2 blind-audit artifact metadata (updated after P0-1/P0-2 audit regen).
 QUARANTINE_SHA256 = "d70dbf4ad57179aa711fe32b1b04f70dd1e78af2f358c287c2341621c4d965e6"
 AUDIT_PIN_V2 = "wit-audit-v2"
 AUDIT_REL_PATH = "WIT-S1/audit/person-identity-review-v2-audit.json"
 AUDIT_SCHEMA_VERSION = "person-identity-review-audit@1"
-AUDIT_SHA256_V2 = "ab838f47c2501824b52b4b6b5c0602b966f238976de63fb8da682a1a1db01c07"
-AUDIT_BYTES_V2 = 77_844
-AUDIT_N_H = 527
+AUDIT_SHA256_V2 = "72f0136155d5565af9ead0f38eac132e8cf0f37d00535d01c846a4da6a4496a7"
+AUDIT_BYTES_V2 = 75_982
+AUDIT_N_H = 522
 AUDIT_SAMPLE_SIZE = 50
 AUDIT_SUCCESSES = 50
 
@@ -112,14 +131,16 @@ AUDIT_BUCKET_QUOTAS: Mapping[str, int] = {
     BUCKET_UNDATED: 12,
     BUCKET_INITIAL_MIDDLE: 3,
 }
-AUDIT_SAMPLE_SEED = "ss-szz0-witness-v2-audit-2026-12-08"
+AUDIT_SAMPLE_SEED = "ss-szz0-witness-v2-audit-2026-12-08-r2"
 
 EXPECTED_V2: Mapping[str, int] = {
     "quarantined_total": 553,
-    "recovered": 527,
-    "held": 26,
+    "recovered": 522,
+    "held": 31,
     "held_undated": 23,
     "held_initial_only": 3,
+    "held_temporal_gap_gt_20y": 3,
+    "held_component_conflict": 2,
 }
 
 
@@ -153,8 +174,20 @@ class RedirectPlan:
     merged_anchors: tuple[tuple[str, str], ...]
     reason: str = "merged"
     superseded_anchor: tuple[str, str] | None = None
-    since: date = MERGE_SINCE_V2
+    since: date = DEFAULT_MERGE_SINCE
     evidence: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class _NameSignal:
+    """Normalized name signal extracted from one v1 or v2 witness/LDA side for component conflict checks."""
+
+    source_tag: str  # "v1" | "v2"
+    candidate_id: str
+    v1_comp_id: int | None
+    raw_name: str
+    middle: str | None
+    suffix: str | None
 
 
 @dataclass(slots=True)
@@ -171,6 +204,8 @@ class WitnessV2Landing:
     decided: dict[str, str] = field(default_factory=dict)
     redirect_plans: list[RedirectPlan] = field(default_factory=list)
     reanchored_components: list[dict[str, Any]] = field(default_factory=list)
+    withheld: frozenset[tuple[str, str]] = field(default_factory=frozenset)
+    component_audience: dict[tuple[str, str], str] = field(default_factory=dict)
     reconcile: dict[str, Any] = field(default_factory=dict)
 
 
@@ -185,13 +220,7 @@ def load_ct_people_first_seen(
     expected_bytes: int = CT_PEOPLE_BYTES,
     expected_rows: int = CT_PEOPLE_ROWS,
 ) -> dict[str, date | None]:
-    """Read and digest-verify CT `people.parquet` (`679a3112`), returning `person_key -> first_seen_date`.
-
-    Checks bytes against `expected_sha256` and `expected_bytes` (and against `wit-ct-manifest` when
-    `pins` is supplied), plus exact row count `expected_rows`. Uses the `wit-ct-people` pin when
-    registered in `pins`, otherwise falls back to `ct_people_path` or the relative `WIT-S1` path
-    under the pins root.
-    """
+    """Read and digest-verify CT `people.parquet` (`679a3112`), returning `person_key -> first_seen_date`."""
     if ct_people_path is not None:
         raw = ct_people_path.read_bytes()
         source_label = str(ct_people_path)
@@ -261,16 +290,28 @@ def resolve_witness_person_date(
 # --- Deterministic recovery predicate -------------------------------------------------------------
 
 
-def _f_middle_last_cleared(wn: sdp.NormalizedPersonName, ln: sdp.NormalizedPersonName) -> bool:
-    """Return True iff both names satisfy the `F. Middle Last` pattern via `spicy_docs_persons`.
+def _surnames_compatible(wn: sdp.NormalizedPersonName, ln: sdp.NormalizedPersonName) -> bool:
+    """Return True iff two normalized civic person names share a compatible surname.
 
-    Requires:
-    - Neither side is true initial-only (`not is_initial_only_given`).
-    - Both sides share the same 1-letter `first` initial (`len(first) == 1`).
-    - Both sides share the same spelled-out `effective_given` (`len >= 2`) and non-empty
-      non-conflicting `middle` name (`len >= 2`).
-    - Both sides share the exact normalized `last` surname.
+    Accepts exact normalized `last` equality plus hyphen-stripped compound surname forms
+    (e.g. `Marcia Johnson-Blanco` vs `MARCIA JOHNSON BLANCO`) where the terminal surname token
+    agrees and every surname token of each side appears in the other side's token sequence.
     """
+    if not wn.last or not ln.last:
+        return False
+    if wn.last == ln.last:
+        return True
+    if not wn.family_tokens or not ln.family_tokens:
+        return False
+    return (
+        wn.family_tokens[-1] == ln.family_tokens[-1]
+        and set(wn.family_tokens).issubset(set(ln.tokens))
+        and set(ln.family_tokens).issubset(set(wn.tokens))
+    )
+
+
+def _f_middle_last_cleared(wn: sdp.NormalizedPersonName, ln: sdp.NormalizedPersonName) -> bool:
+    """Return True iff both names satisfy the `F. Middle Last` pattern via `spicy_docs_persons`."""
     if wn.is_initial_only_given or ln.is_initial_only_given:
         return False
     if len(wn.first) != 1 or wn.first != ln.first:
@@ -280,6 +321,19 @@ def _f_middle_last_cleared(wn: sdp.NormalizedPersonName, ln: sdp.NormalizedPerso
     if len(wn.middle) < 2 or len(ln.middle) < 2 or sdp.middle_names_conflict(wn.middle, ln.middle):
         return False
     return bool(wn.last) and wn.last == ln.last
+
+
+def _nearest_lda_year_gap(target_year: int, lda_filing_years: Sequence[Any] | None) -> int | None:
+    """Return minimum `abs(target_year - int(y))` over `lda_filing_years`, or None if unavailable."""
+    years: list[int] = []
+    for raw_year in lda_filing_years or ():
+        try:
+            years.append(int(raw_year))
+        except (TypeError, ValueError):
+            continue
+    if not years:
+        return None
+    return min(abs(target_year - y) for y in years)
 
 
 def _assign_bucket(reasons: Sequence[str]) -> str:
@@ -300,11 +354,12 @@ def evaluate_quarantined_candidate(
     ct: CtRelease | None = None,
     people_first_seen: Mapping[str, date | None] | None = None,
     witness_first_seen: Mapping[str, tuple[str | None, date | None]] | None = None,
+    max_temporal_gap_years: int = MAX_TEMPORAL_GAP_YEARS,
 ) -> RecoveryDecision:
     """Evaluate one quarantined candidate under `person-identity-review/2` (fail-closed).
 
-    Supply either `(ct, people_first_seen)` or a precomputed `witness_first_seen` mapping
-    (`witness_key -> (ct_person_key, first_seen_date)`).
+    Enforces self-contained name, initial-only, given/surname, middle-name, suffix, org
+    corroboration, and bounded temporal-gap (`<= max_temporal_gap_years`) guards across ALL buckets.
     """
     cid = str(cand.get("candidate_id") or "")
     wkey = str(cand.get("witness_key") or "")
@@ -312,7 +367,13 @@ def evaluate_quarantined_candidate(
     lid = lobbyist_id(ext)
     reasons = tuple(cand.get("quarantine_reasons") or ())
 
-    def _hold(why: str, uncleared: Sequence[str] = (), *, pk: str | None = None, fsd: date | None = None) -> RecoveryDecision:
+    def _hold(
+        why: str,
+        uncleared: Sequence[str] = (),
+        *,
+        pk: str | None = None,
+        fsd: date | None = None,
+    ) -> RecoveryDecision:
         return RecoveryDecision(
             candidate_id=cid,
             witness_key=wkey,
@@ -344,7 +405,7 @@ def evaluate_quarantined_candidate(
     if not org_key or not lda_org:
         return _hold("missing_org_corroboration")
 
-    # Guard 3: spicy_docs_persons structured name, middle-name, and suffix guards
+    # Guard 3: spicy_docs_persons self-contained name, initial-only, given/surname, middle, suffix guards
     stated_name = (cand.get("stated_name") or "").strip()
     lda_name = (cand.get("lda_stated_name") or "").strip()
     if not stated_name or not lda_name:
@@ -353,6 +414,13 @@ def evaluate_quarantined_candidate(
     ln = sdp.normalize_person_name(lda_name)
     if wn.is_non_person or ln.is_non_person:
         return _hold("non_person_name")
+
+    if wn.is_initial_only_given or ln.is_initial_only_given:
+        return _hold("true_initial_only_given")
+    if not _surnames_compatible(wn, ln):
+        return _hold("surname_mismatch")
+    if not sdp.given_names_compatible(wn.effective_given, ln.effective_given):
+        return _hold("given_name_mismatch")
 
     w_mid_raw = (cand.get("witness_middle_initial") or "").strip() or None
     l_mid_raw = (cand.get("lda_middle_initial") or "").strip() or None
@@ -380,21 +448,36 @@ def evaluate_quarantined_candidate(
     elif ct is not None and people_first_seen is not None:
         ct_pk, ct_fsd = resolve_witness_person_date(wkey, ct, people_first_seen)
 
-    # Every quarantine reason on this row must be cleared
+    # Guard 4: Every quarantine reason on this row must be individually cleared
     cleared: list[str] = []
     uncleared: list[str] = []
     hold_tags: list[str] = []
 
     for reason in reasons:
         if reason == BUCKET_TEMPORAL_GAP:
-            # Exact CT<->LDA org corroboration + zero middle/suffix conflict already verified above.
-            cleared.append(reason)
-        elif reason == BUCKET_UNDATED:
-            if ct_fsd is not None:
-                cleared.append(reason)
+            gap = cand.get("temporal_gap_years")
+            if isinstance(gap, bool) or not isinstance(gap, int | float) or gap < 0:
+                uncleared.append(reason)
+                hold_tags.append("missing_or_invalid_temporal_gap")
+            elif gap > max_temporal_gap_years:
+                uncleared.append(reason)
+                hold_tags.append(f"temporal_gap_exceeds_{max_temporal_gap_years}y")
             else:
+                cleared.append(reason)
+        elif reason == BUCKET_UNDATED:
+            if ct_fsd is None:
                 uncleared.append(reason)
                 hold_tags.append("ct_first_seen_date_null")
+            else:
+                gap = _nearest_lda_year_gap(ct_fsd.year, cand.get("lda_filing_years"))
+                if gap is None:
+                    uncleared.append(reason)
+                    hold_tags.append("missing_lda_filing_years")
+                elif gap > max_temporal_gap_years:
+                    uncleared.append(reason)
+                    hold_tags.append(f"undated_temporal_gap_exceeds_{max_temporal_gap_years}y")
+                else:
+                    cleared.append(reason)
         elif reason == BUCKET_INITIAL_MIDDLE:
             if _f_middle_last_cleared(wn, ln):
                 cleared.append(reason)
@@ -435,6 +518,174 @@ def evaluate_quarantined_candidate(
     )
 
 
+# --- Component-level suffix & middle-name conflict gate (P0-1) ------------------------------------
+
+
+def _extract_row_name_signals(
+    row: Mapping[str, Any],
+    *,
+    source_tag: str,
+    v1_comp_id: int | None,
+) -> list[_NameSignal]:
+    """Extract normalized CT and LDA middle/suffix signals from a v1 event or v2 candidate."""
+    cand_payload: Mapping[str, Any] = row
+    if source_tag == "v1" and isinstance(row.get("event_json"), str):
+        try:
+            parsed = json.loads(row["event_json"])
+            if isinstance(parsed, Mapping) and isinstance(parsed.get("candidate"), Mapping):
+                cand_payload = parsed["candidate"]
+        except ValueError:
+            cand_payload = row
+
+    cid = str(row.get("candidate_id") or cand_payload.get("candidate_id") or row.get("event_id") or "")
+    out: list[_NameSignal] = []
+
+    stated = (cand_payload.get("stated_name") or row.get("stated_name") or "").strip()
+    if stated:
+        wn = sdp.normalize_person_name(stated)
+        w_mid = wn.middle or (cand_payload.get("witness_middle_initial") or "").strip() or None
+        w_suf = wn.suffix or (cand_payload.get("witness_suffix") or "").strip() or None
+        out.append(_NameSignal(source_tag, cid, v1_comp_id, stated, w_mid, w_suf))
+
+    lda_stated = (cand_payload.get("lda_stated_name") or "").strip()
+    if lda_stated:
+        ln = sdp.normalize_person_name(lda_stated)
+        l_mid = ln.middle or (cand_payload.get("lda_middle_initial") or "").strip() or None
+        l_suf = ln.suffix or (cand_payload.get("lda_suffix") or "").strip() or None
+        out.append(_NameSignal(source_tag, cid, v1_comp_id, lda_stated, l_mid, l_suf))
+
+    return out
+
+
+def _signals_conflict_kind(a: _NameSignal, b: _NameSignal) -> str | None:
+    """Return `'component_suffix_conflict'` or `'component_middle_conflict'` if signals disagree."""
+    if sdp.suffixes_conflict(a.suffix, b.suffix):
+        return "component_suffix_conflict"
+    if sdp.middle_names_conflict(a.middle, b.middle):
+        return "component_middle_conflict"
+    return None
+
+
+def _component_v2_conflicts(
+    v1_accepted: Sequence[Mapping[str, Any]],
+    admitted_v2: Sequence[Mapping[str, Any]],
+    status: Mapping[str, tuple[str, str | None]],
+) -> dict[str, str]:
+    """Identify v2 `candidate_id -> conflict_reason` introducing any intra-component suffix or middle
+    conflict across `v1_accepted + admitted_v2` (including redirected `current` witness_keys).
+
+    Ignores pre-existing intra-component pairs wholly inside a single v1-only component (e.g. a
+    single v1 row whose double surname parses differently across CT and LDA) while strictly catching:
+    1. Any `v2` signal conflicting with any `v1` signal in the same combined component (e.g. David
+       Lloyd Mallino Sr. `v2` vs David Mallino Jr. `v1`).
+    2. Any `v2` signal conflicting with another `v2` signal in the same combined component.
+    3. Two `v1` signals from DIFFERENT v1-only components newly bridged by `v2` (even if the
+       bridging `v2` candidate itself omits suffixes/middles!).
+    """
+    if not admitted_v2:
+        return {}
+
+    v1_comps = components((r["witness_key"], lobbyist_id(r["external_native_id"])) for r in v1_accepted)
+    v1_comp_of: dict[tuple[str, str], int] = {
+        (SYSTEM, k): i for i, (keys, _) in enumerate(v1_comps) for k in keys
+    }
+    v1_comp_of.update({(LOBBYIST, v): i for i, (_, ids) in enumerate(v1_comps) for v in ids})
+
+    all_pairs = [
+        (r["witness_key"], lobbyist_id(r["external_native_id"]))
+        for r in (*v1_accepted, *admitted_v2)
+    ]
+    comps = components(all_pairs)
+    owner: dict[tuple[str, str], int] = {
+        (SYSTEM, k): i for i, (keys, _) in enumerate(comps) for k in keys
+    }
+    owner.update({(LOBBYIST, v): i for i, (_, ids) in enumerate(comps) for v in ids})
+
+    # Include redirected witness_keys in component grouping if a redirected key points into an owned component
+    for row in (*v1_accepted, *admitted_v2):
+        key = row["witness_key"]
+        st, current = status.get(key, ("live", key))
+        if st == "redirected" and current is not None:
+            owner.setdefault((SYSTEM, current), owner[(SYSTEM, key)])
+
+    signals_by_comp: dict[int, list[_NameSignal]] = defaultdict(list)
+    v2_cids_by_comp: dict[int, list[str]] = defaultdict(list)
+
+    for row in v1_accepted:
+        comp_idx = owner[(SYSTEM, row["witness_key"])]
+        v1_cid = v1_comp_of[(SYSTEM, row["witness_key"])]
+        signals_by_comp[comp_idx].extend(
+            _extract_row_name_signals(row, source_tag="v1", v1_comp_id=v1_cid)
+        )
+
+    for cand in admitted_v2:
+        comp_idx = owner[(SYSTEM, cand["witness_key"])]
+        v2_cids_by_comp[comp_idx].append(cand["candidate_id"])
+        signals_by_comp[comp_idx].extend(
+            _extract_row_name_signals(cand, source_tag="v2", v1_comp_id=None)
+        )
+
+    rejected: dict[str, str] = {}
+    for comp_idx, v2_cids in v2_cids_by_comp.items():
+        if not v2_cids:
+            continue
+        sigs = signals_by_comp[comp_idx]
+        direct_v2_conflicts: dict[str, str] = {}
+        bridged_v1_conflict: str | None = None
+
+        for i in range(len(sigs)):
+            a = sigs[i]
+            for j in range(i + 1, len(sigs)):
+                b = sigs[j]
+                if a.source_tag == "v1" and b.source_tag == "v1" and a.v1_comp_id == b.v1_comp_id:
+                    continue  # Pre-existing v1-only pair inside one v1 component
+                kind = _signals_conflict_kind(a, b)
+                if kind is None:
+                    continue
+                if a.source_tag == "v2":
+                    prev = direct_v2_conflicts.get(a.candidate_id)
+                    if prev != "component_suffix_conflict":
+                        direct_v2_conflicts[a.candidate_id] = kind
+                if b.source_tag == "v2":
+                    prev = direct_v2_conflicts.get(b.candidate_id)
+                    if prev != "component_suffix_conflict":
+                        direct_v2_conflicts[b.candidate_id] = kind
+                if a.source_tag == "v1" and b.source_tag == "v1" and a.v1_comp_id != b.v1_comp_id:
+                    if bridged_v1_conflict != "component_suffix_conflict":
+                        bridged_v1_conflict = kind
+
+        if direct_v2_conflicts:
+            rejected.update(direct_v2_conflicts)
+        elif bridged_v1_conflict is not None:
+            for cid in v2_cids:
+                rejected[cid] = bridged_v1_conflict
+
+    return rejected
+
+
+def filter_component_conflicts(
+    v1_accepted: Sequence[Mapping[str, Any]],
+    v2_candidates: Sequence[Mapping[str, Any]],
+    status: Mapping[str, tuple[str, str | None]],
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Iteratively reject any v2 candidate introducing an intra-component suffix or middle conflict.
+
+    Returns `(admitted_v2, rejected_by_candidate_id)` at fixed point, guaranteeing zero v2-induced
+    suffix or middle-name conflicts across every combined component.
+    """
+    admitted = [dict(c) for c in sorted(v2_candidates, key=lambda c: c["candidate_id"])]
+    rejected: dict[str, str] = {}
+
+    while True:
+        batch = _component_v2_conflicts(v1_accepted, admitted, status)
+        if not batch:
+            break
+        rejected.update(batch)
+        admitted = [c for c in admitted if c["candidate_id"] not in batch]
+
+    return admitted, rejected
+
+
 # --- Multi-anchor merge detection & combined v1+v2 minting ----------------------------------------
 
 
@@ -452,19 +703,9 @@ def detect_multi_anchor_merges(
     ledger: Ledger,
     *,
     bridging_candidates_by_component: Mapping[int, Sequence[str]] | None = None,
-    since: date = MERGE_SINCE_V2,
+    since: date = DEFAULT_MERGE_SINCE,
 ) -> tuple[list[RedirectPlan], list[dict[str, Any]]]:
-    """Detect every v1+v2 witness component touching >1 issued ledger anchor (or re-anchored lower).
-
-    For any component containing multiple previously issued person anchors in `ledger` (e.g.
-    Robert A. Armitage bridging `lda_lobbyist:23181` `person:0ebf7c7d46ae849b` and
-    `lda_lobbyist:62862` `person:f7e7638c076b4ab1`), emits one 1-hop `RedirectPlan` per
-    superseded anchor pointing to the lowest-ID surviving anchor (`reason='merged'`).
-
-    Also returns `reanchored_components` diagnostics for single-anchor components whose lowest
-    `lda_lobbyist` ID shifted lower (resolved automatically by `ledger.resolve()` through
-    `RECOVERY_OVERRIDES`).
-    """
+    """Detect every v1+v2 witness component touching >1 issued ledger anchor (or re-anchored lower)."""
     issued_person_anchors: dict[tuple[str, str], str] = {
         (sys_name, ident): entity_id
         for (kind, sys_name, ident), entity_id in ledger.by_anchor.items()
@@ -585,6 +826,32 @@ def _quarantine_queue_row(
     return row, ruling
 
 
+def refresh_v1_judgements(
+    v1_judgements: Sequence[Mapping[str, Any]],
+    component_audience: Mapping[tuple[str, str], str],
+) -> list[dict[str, Any]]:
+    """Refresh active (unretracted) v1 witness judgements to match combined v1+v2 component audience.
+
+    Retracted v1 rows (e.g. historical E4 rows) remain untouched (`internal_evidence_only`). Active
+    unretracted E5 rows take the combined component audience (failing closed to `internal_evidence_only`
+    if either side is missing or differs) so `guard:judgement-audience-within-participants` always holds.
+    """
+    refreshed: list[dict[str, Any]] = []
+    for row in v1_judgements:
+        copy = dict(row)
+        if copy.get("retracted_at") is not None:
+            refreshed.append(copy)
+            continue
+        left = copy["left"]
+        right = copy["right"]
+        left_aud = component_audience.get(left, INTERNAL)
+        right_aud = component_audience.get(right, INTERNAL)
+        tier = PUBLISHABLE if (left_aud == PUBLISHABLE and right_aud == PUBLISHABLE) else INTERNAL
+        copy["audience"] = tier
+        refreshed.append(copy)
+    return refreshed
+
+
 def mint_combined_v2(
     v1_accepted: Sequence[Mapping[str, Any]],
     v2_recovered: Sequence[Mapping[str, Any]],
@@ -594,7 +861,7 @@ def mint_combined_v2(
     *,
     withheld: frozenset[tuple[str, str]] = frozenset(),
     ledger: Ledger | None = None,
-    merge_since: date = MERGE_SINCE_V2,
+    merge_since: date = DEFAULT_MERGE_SINCE,
 ) -> tuple[
     list[dict[str, Any]],
     list[dict[str, Any]],
@@ -602,14 +869,22 @@ def mint_combined_v2(
     list[dict[str, Any]],
     list[RedirectPlan],
     list[dict[str, Any]],
+    dict[tuple[str, str], str],
 ]:
     """Mint combined v1+v2 active witness person specs, retired merged specs for multi-anchor merges,
-    v2 E5 positive judgements, v2 L1 claims, oversize flags, and `RedirectPlan` descriptors.
+    v2 E5 positive judgements, v2 L1 claims, oversize flags, `RedirectPlan` descriptors, and
+    `component_audience` node map.
 
-    Active specs follow `witnesses.mint` verbatim; retired specs for superseded v1 anchors follow
-    `_seed_data.py`'s `status="merged"` + `identifiers=[]` + `redirect` + `events` convention so
-    every previously issued ID resolves directly in `ledger.resolve()` and redirects in 1 hop.
+    Refuses to mint if any v2 candidate introduces an intra-component suffix or middle-name conflict
+    (call `filter_component_conflicts` first).
     """
+    if unresolved_conflicts := _component_v2_conflicts(v1_accepted, v2_recovered, status):
+        sample = sorted(unresolved_conflicts.items())[:5]
+        raise ValueError(
+            f"Refusing to mint v2 witness components with {len(unresolved_conflicts)} intra-component "
+            f"suffix/middle conflict(s): {sample}"
+        )
+
     all_pairs = [
         (row["witness_key"], lobbyist_id(row["external_native_id"]))
         for row in (*v1_accepted, *v2_recovered)
@@ -637,8 +912,9 @@ def mint_combined_v2(
             f"{sorted(big, reverse=True)[:5]}; refusing to mint"
         )
 
+    # Align oversize queue flag method_version with v1 (`METHOD_V1`) so queue_id stays stable across versions.
     flags = [{
-        "queue_id": f"rq-{_sha16(OVERSIZE_CATEGORY, 'person', LOBBYIST, ids[0], None, None, METHOD_V2, None)}",
+        "queue_id": f"rq-{_sha16(OVERSIZE_CATEGORY, 'person', LOBBYIST, ids[0], None, None, METHOD_V1, None)}",
         "category": OVERSIZE_CATEGORY,
         "reason": f"ratified witness component over {OVERSIZE_FLAG_NODES} nodes (owner ruling 6): minted, "
                   "held for an owner read of its size",
@@ -649,7 +925,7 @@ def mint_combined_v2(
         "right_source_identifier": None,
         "proposed": "positive",
         "evidence_grade": None,
-        "method_version": METHOD_V2,
+        "method_version": METHOD_V1,
         "locator": None,
         "detail": json.dumps({
             "anchor": f"{LOBBYIST}:{ids[0]}",
@@ -660,7 +936,6 @@ def mint_combined_v2(
         "source_sha256": quarantine_sha256,
     } for i, (_, ids) in enumerate(comps) if len(held_keys[i]) + len(ids) > OVERSIZE_FLAG_NODES]
 
-    # Most-common hearing-record stated_name per component (and per v1 anchor for merged specs)
     names: dict[int, Counter[str]] = {i: Counter() for i in range(len(comps))}
     names_by_lda: dict[str, Counter[str]] = defaultdict(Counter)
     for row in (*v1_accepted, *v2_recovered):
@@ -691,6 +966,14 @@ def mint_combined_v2(
         for i, (_, ids) in enumerate(comps)
     }
 
+    component_audience: dict[tuple[str, str], str] = {}
+    for i, (_, ids) in enumerate(comps):
+        tier = audience[i]
+        for v in ids:
+            component_audience[(LOBBYIST, v)] = tier
+        for k in held_keys[i]:
+            component_audience[(SYSTEM, k)] = tier
+
     specs: list[dict[str, Any]] = []
     comp_name_by_anchor: dict[tuple[str, str], str] = {}
     for i, (_, ids) in enumerate(comps):
@@ -715,8 +998,6 @@ def mint_combined_v2(
             "labels": [("canonical", name, None, None)],
         })
 
-    # Append retired `status="merged"` specs for every superseded v1 anchor so `ledger.resolve()`
-    # keeps every issued ID without conflict and emits 1-hop redirects + merged lifecycle events.
     for plan in redirect_plans:
         sup_anchor = plan.superseded_anchor
         if sup_anchor is None:
@@ -743,7 +1024,6 @@ def mint_combined_v2(
             "events": [("merged", plan.since, plan.surviving_anchor, plan.evidence)],
         })
 
-    # Emit v2 E5 positive judgements and L1 claims for the recovered pairs
     judgements: list[dict[str, Any]] = []
     claims: list[dict[str, Any]] = []
     for cand in sorted(v2_recovered, key=lambda c: c["candidate_id"]):
@@ -804,7 +1084,7 @@ def mint_combined_v2(
                 "source_sha256": quarantine_sha256,
             })
 
-    return specs, judgements, claims, flags, redirect_plans, reanchored
+    return specs, judgements, claims, flags, redirect_plans, reanchored, component_audience
 
 
 # --- Full pinned-bundle entrypoint ----------------------------------------------------------------
@@ -815,10 +1095,13 @@ def recover_quarantined_witnesses(
     *,
     ledger: Ledger | None = None,
     ct_people_path: Path | None = None,
+    merge_since: date = DEFAULT_MERGE_SINCE,
+    max_temporal_gap_years: int = MAX_TEMPORAL_GAP_YEARS,
     check_expected_counts: bool = True,
 ) -> WitnessV2Landing:
-    """Evaluate all 553 pinned `wit-quarantine` pairs under `person-identity-review/2`, combine with
-    v1 accepted pairs, detect multi-anchor merges against `ledger`, and return `WitnessV2Landing`.
+    """Evaluate all 553 pinned `wit-quarantine` pairs under `person-identity-review/2`, apply the
+    iterative component-level suffix/middle conflict gate, combine with v1 accepted pairs, detect
+    multi-anchor merges against `ledger`, and return `WitnessV2Landing`.
     """
     pins = load_pins() if pins is None else pins
     v1_rows = pq.read_table(io.BytesIO(pins.bytes("wit-decisions"))).to_pylist()
@@ -838,13 +1121,45 @@ def recover_quarantined_witnesses(
     all_keys = {r["witness_key"] for r in v1_rows} | {c["witness_key"] for c in quarantined}
     status = {k: classify(k, ct) for k in all_keys}
 
+    # Pass 1: per-candidate fail-closed predicate
+    sorted_quarantined = sorted(quarantined, key=lambda c: c["candidate_id"])
+    initial_decisions: dict[str, RecoveryDecision] = {}
+    pass1_recovered: list[dict[str, Any]] = []
+    for cand in sorted_quarantined:
+        dec = evaluate_quarantined_candidate(
+            cand,
+            ct=ct,
+            people_first_seen=people_first_seen,
+            max_temporal_gap_years=max_temporal_gap_years,
+        )
+        initial_decisions[cand["candidate_id"]] = dec
+        if dec.recovered:
+            pass1_recovered.append(cand)
+
+    # Pass 2 (P0-1): iterative component-level suffix & middle-name conflict gate across v1 + v2
+    _, component_rejected = filter_component_conflicts(v1_accepted, pass1_recovered, status)
+
     out = WitnessV2Landing()
     decisions_by_id: dict[str, RecoveryDecision] = {}
-
-    for cand in sorted(quarantined, key=lambda c: c["candidate_id"]):
-        dec = evaluate_quarantined_candidate(cand, ct=ct, people_first_seen=people_first_seen)
+    for cand in sorted_quarantined:
+        cid = cand["candidate_id"]
+        dec = initial_decisions[cid]
+        if cid in component_rejected:
+            dec = RecoveryDecision(
+                candidate_id=dec.candidate_id,
+                witness_key=dec.witness_key,
+                external_native_id=dec.external_native_id,
+                lda_lobbyist_id=dec.lda_lobbyist_id,
+                recovered=False,
+                bucket=None,
+                cleared_reasons=(),
+                uncleared_reasons=tuple(cand.get("quarantine_reasons") or ()),
+                hold_reason=component_rejected[cid],
+                ct_person_key=dec.ct_person_key,
+                ct_first_seen_date=dec.ct_first_seen_date,
+            )
         out.decisions.append(dec)
-        decisions_by_id[cand["candidate_id"]] = dec
+        decisions_by_id[cid] = dec
         if dec.recovered:
             out.recovered.append(cand)
         else:
@@ -867,8 +1182,17 @@ def recover_quarantined_witnesses(
         )
         if node[1] is not None
     )
+    out.withheld = withheld
 
-    out.specs, out.judgements, out.claims, flags, out.redirect_plans, out.reanchored_components = mint_combined_v2(
+    (
+        out.specs,
+        out.judgements,
+        out.claims,
+        flags,
+        out.redirect_plans,
+        out.reanchored_components,
+        out.component_audience,
+    ) = mint_combined_v2(
         v1_accepted,
         out.recovered,
         decisions_by_id,
@@ -876,6 +1200,7 @@ def recover_quarantined_witnesses(
         quarantine_sha,
         withheld=withheld,
         ledger=ledger,
+        merge_since=merge_since,
     )
     out.queue += flags
     out.decided.update(dict.fromkeys((f["queue_id"] for f in flags), OVERSIZE_RULING))
@@ -891,6 +1216,10 @@ def recover_quarantined_witnesses(
         "held": len(out.held),
         "held_undated": held_reason_counts.get("ct_first_seen_date_null", 0),
         "held_initial_only": held_reason_counts.get("true_initial_only_given", 0),
+        "held_temporal_gap_gt_20y": held_reason_counts.get(f"temporal_gap_exceeds_{max_temporal_gap_years}y", 0)
+        + held_reason_counts.get(f"undated_temporal_gap_exceeds_{max_temporal_gap_years}y", 0),
+        "held_component_conflict": held_reason_counts.get("component_suffix_conflict", 0)
+        + held_reason_counts.get("component_middle_conflict", 0),
     }
     if check_expected_counts and counts != dict(EXPECTED_V2):
         raise ValueError(f"Witness v2 counts {counts} differ from expected {dict(EXPECTED_V2)}")
@@ -902,6 +1231,8 @@ def recover_quarantined_witnesses(
         "ct_release": CT_RELEASE,
         "ct_people_sha256": CT_PEOPLE_SHA256,
         "quarantine_sha256": quarantine_sha,
+        "max_temporal_gap_years": max_temporal_gap_years,
+        "merge_since": merge_since.isoformat(),
         "counts": counts,
         "recovered_by_bucket": {b: bucket_counts.get(b, 0) for b in RECOVERY_BUCKETS},
         "held_by_reason": dict(sorted(held_reason_counts.items())),
@@ -928,7 +1259,7 @@ def recover_quarantined_witnesses(
     return out
 
 
-# --- Stratified blind-audit sampler ---------------------------------------------------------------
+# --- Stratified blind-audit sampler & precision registry helper -----------------------------------
 
 
 def draw_stratified_audit_sample(
@@ -938,11 +1269,7 @@ def draw_stratified_audit_sample(
     quotas: Mapping[str, int] = AUDIT_BUCKET_QUOTAS,
     seed: str = AUDIT_SAMPLE_SEED,
 ) -> list[dict[str, Any]]:
-    """Draw a deterministic seeded stratified random sample across the 3 recovery buckets.
-
-    Sorts each bucket deterministically by `candidate_id` before sampling with an isolated
-    `random.Random(seed)` RNG so the sample is 100% reproducible across Python versions and hosts.
-    """
+    """Draw a deterministic seeded stratified random sample across the 3 recovery buckets."""
     by_bucket: dict[str, list[Mapping[str, Any]]] = {b: [] for b in RECOVERY_BUCKETS}
     for cand in sorted(recovered, key=lambda c: c["candidate_id"]):
         dec = decisions_by_id[cand["candidate_id"]]
@@ -1004,7 +1331,7 @@ def audit_registry_entry(
         successes=AUDIT_SUCCESSES,
         census=False,
         optional=optional,
-        expected_sha256=expected_sha256,
+        expected_sha256=expected_sha256 or None,
         validator=make_json_audit_validator(
             stratum=STRATUM_V2,
             N_h=AUDIT_N_H,
@@ -1013,4 +1340,3 @@ def audit_registry_entry(
             census=False,
         ),
     )
-

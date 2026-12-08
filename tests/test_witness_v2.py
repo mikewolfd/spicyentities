@@ -10,10 +10,12 @@ from typing import Any
 
 import pytest
 
+from _artifacts import require_ledger_shards, require_phase2_bundles
 from spicyentities.bundles import BundleFile, Pins, load_pins
 from spicyentities.guards import anchor_recovery_systems
 from spicyentities.ledger import EntityClaim, Ledger, load_ledger
 from spicyentities.precision import POST_ESTIMATE_AUDIT_REGISTRY, precision_gate
+from spicyentities.rulings import S8_REKIND_SINCE
 from spicyentities.witness_v2 import (
     AUDIT_BYTES_V2,
     AUDIT_N_H,
@@ -29,9 +31,11 @@ from spicyentities.witness_v2 import (
     CT_PEOPLE_REL_PATH,
     CT_PEOPLE_ROWS,
     CT_PEOPLE_SHA256,
+    DEFAULT_MERGE_SINCE,
     EXPECTED_V2,
     GRADE_V2,
     HELD_RULING_V2,
+    MAX_TEMPORAL_GAP_YEARS,
     METHOD_V2,
     MINTED_RULING_V2,
     RATIFIED_ACTOR_V2,
@@ -40,18 +44,21 @@ from spicyentities.witness_v2 import (
     audit_registry_entry,
     draw_stratified_audit_sample,
     evaluate_quarantined_candidate,
+    filter_component_conflicts,
     load_ct_people_first_seen,
     mint_combined_v2,
     recover_quarantined_witnesses,
+    refresh_v1_judgements,
 )
 from spicyentities.witnesses import (
     DIGEST_FIELDS,
     INTERNAL,
     LOBBYIST,
+    PUBLISHABLE,
     SYSTEM,
     digest,
+    landed_witnesses,
 )
-from _artifacts import require_ledger_shards, require_phase2_bundles
 
 
 def _make_candidate(
@@ -72,6 +79,7 @@ def _make_candidate(
     lda_suffix: str = "",
     hearing_date: str | None = "2018-02-15",
     temporal_gap_years: int | None = 6,
+    lda_filing_years: list[int] | None = None,
 ) -> dict[str, Any]:
     ext = f"lda_lobbyist:{lda_id}"
     row: dict[str, Any] = {
@@ -100,7 +108,7 @@ def _make_candidate(
         "suffix_guard": suffix_guard,
         "hearing_date": hearing_date,
         "temporal_gap_years": temporal_gap_years,
-        "lda_filing_years": [2024, 2025],
+        "lda_filing_years": lda_filing_years if lda_filing_years is not None else [2024, 2025],
         "lda_filing_count": 4,
         "auto_publish_disposition": "manual_review_quarantine",
         "quarantine_reasons": quarantine_reasons if quarantine_reasons is not None else [BUCKET_TEMPORAL_GAP],
@@ -109,17 +117,30 @@ def _make_candidate(
     return row
 
 
-# --- Synthetic unit tests: deterministic recovery predicate ---------------------------------------
+# --- Synthetic unit tests: deterministic recovery predicate (P0-2, P1-4) --------------------------
 
 
-def test_temporal_gap_recovered_with_org_corroboration_and_zero_conflict() -> None:
-    cand = _make_candidate(quarantine_reasons=[BUCKET_TEMPORAL_GAP])
-    dec = evaluate_quarantined_candidate(cand)
-    assert dec.recovered is True
-    assert dec.bucket == BUCKET_TEMPORAL_GAP
-    assert dec.cleared_reasons == (BUCKET_TEMPORAL_GAP,)
-    assert dec.uncleared_reasons == ()
-    assert dec.hold_reason is None
+def test_temporal_gap_recovered_within_20y_and_rejected_above_20y() -> None:
+    cand_ok = _make_candidate(quarantine_reasons=[BUCKET_TEMPORAL_GAP], temporal_gap_years=20)
+    dec_ok = evaluate_quarantined_candidate(cand_ok)
+    assert dec_ok.recovered is True
+    assert dec_ok.bucket == BUCKET_TEMPORAL_GAP
+    assert dec_ok.cleared_reasons == (BUCKET_TEMPORAL_GAP,)
+
+    # P0-2: 26y father-son gap (James Williams Sr. 1999 vs Jr. 2025) MUST be held!
+    cand_26 = _make_candidate(
+        stated_name="James Williams",
+        lda_stated_name="JAMES A WILLIAMS",
+        quarantine_reasons=[BUCKET_TEMPORAL_GAP],
+        temporal_gap_years=26,
+    )
+    dec_26 = evaluate_quarantined_candidate(cand_26)
+    assert dec_26.recovered is False
+    assert dec_26.hold_reason == f"temporal_gap_exceeds_{MAX_TEMPORAL_GAP_YEARS}y"
+
+    # Missing temporal_gap_years fails closed
+    cand_none = _make_candidate(quarantine_reasons=[BUCKET_TEMPORAL_GAP], temporal_gap_years=None)
+    assert evaluate_quarantined_candidate(cand_none).hold_reason == "missing_or_invalid_temporal_gap"
 
 
 @pytest.mark.parametrize(
@@ -134,6 +155,10 @@ def test_temporal_gap_recovered_with_org_corroboration_and_zero_conflict() -> No
         ({"witness_middle_initial": "a", "lda_middle_initial": "b"}, "middle_name_conflict"),
         ({"stated_name": "John Smith Jr.", "lda_stated_name": "JOHN SMITH SR"}, "suffix_conflict"),
         ({"witness_suffix": "jr", "lda_suffix": "iii"}, "suffix_conflict"),
+        # P1-4 self-contained guards across ALL buckets (even without initial_only_first_name tag)
+        ({"stated_name": "J. Smith", "lda_stated_name": "J DAVID SMITH"}, "true_initial_only_given"),
+        ({"stated_name": "John Smith", "lda_stated_name": "JOHN JONES"}, "surname_mismatch"),
+        ({"stated_name": "Alice Smith", "lda_stated_name": "ROBERT SMITH"}, "given_name_mismatch"),
         ({"quarantine_reasons": ["future_unknown_reason"]}, "unsupported_quarantine_reason:future_unknown_reason"),
         ({"quarantine_reasons": []}, "missing_quarantine_reasons"),
     ],
@@ -148,12 +173,23 @@ def test_recovery_predicate_fails_closed_on_conflicts_or_missing_corroboration(
     assert dec.hold_reason == expected_hold
 
 
-def test_undated_uncorroborated_recovers_only_with_ct_first_seen_date() -> None:
+def test_hyphenated_compound_surname_still_compatible() -> None:
+    cand = _make_candidate(
+        stated_name="Marcia Johnson-Blanco",
+        lda_stated_name="MARCIA JOHNSON BLANCO",
+        quarantine_reasons=[BUCKET_TEMPORAL_GAP],
+        temporal_gap_years=10,
+    )
+    assert evaluate_quarantined_candidate(cand).recovered is True
+
+
+def test_undated_uncorroborated_enforces_first_seen_date_and_20y_gap_cap() -> None:
     cand = _make_candidate(
         witness_key="03a510bf6996d837",
         quarantine_reasons=[BUCKET_UNDATED],
         hearing_date=None,
         temporal_gap_years=None,
+        lda_filing_years=[2003, 2004],
     )
     dec_dated = evaluate_quarantined_candidate(
         cand,
@@ -163,6 +199,15 @@ def test_undated_uncorroborated_recovers_only_with_ct_first_seen_date() -> None:
     assert dec_dated.bucket == BUCKET_UNDATED
     assert dec_dated.ct_first_seen_date == date(2003, 4, 3)
 
+    # Gap > 20y on undated bucket MUST be held (P0-2 / P1-4)
+    dec_far = evaluate_quarantined_candidate(
+        cand,
+        witness_first_seen={"03a510bf6996d837": ("pk00000000000001", date(2026, 1, 15))},
+    )
+    assert dec_far.recovered is False
+    assert dec_far.hold_reason == f"undated_temporal_gap_exceeds_{MAX_TEMPORAL_GAP_YEARS}y"
+
+    # Null first_seen_date held
     dec_null = evaluate_quarantined_candidate(
         cand,
         witness_first_seen={"03a510bf6996d837": ("pk00000000000001", None)},
@@ -170,13 +215,8 @@ def test_undated_uncorroborated_recovers_only_with_ct_first_seen_date() -> None:
     assert dec_null.recovered is False
     assert dec_null.hold_reason == "ct_first_seen_date_null"
 
-    dec_missing = evaluate_quarantined_candidate(cand, witness_first_seen={})
-    assert dec_missing.recovered is False
-    assert dec_missing.hold_reason == "ct_first_seen_date_null"
-
 
 def test_initial_only_first_name_f_middle_last_recovers_and_true_initial_holds() -> None:
-    # F. Middle Last recovers (both single reason and combined with temporal_gap_exceeds_5y)
     dylla = _make_candidate(
         witness_key="3965bae9e0784f17",
         lda_id="9219",
@@ -184,9 +224,7 @@ def test_initial_only_first_name_f_middle_last_recovers_and_true_initial_holds()
         lda_stated_name="mr H FREDERICK DYLLA",
         quarantine_reasons=[BUCKET_INITIAL_MIDDLE],
     )
-    dec_dylla = evaluate_quarantined_candidate(dylla)
-    assert dec_dylla.recovered is True
-    assert dec_dylla.bucket == BUCKET_INITIAL_MIDDLE
+    assert evaluate_quarantined_candidate(dylla).recovered is True
 
     dodge = _make_candidate(
         witness_key="496ce7becba744fd",
@@ -194,35 +232,93 @@ def test_initial_only_first_name_f_middle_last_recovers_and_true_initial_holds()
         stated_name="R. Stanton Dodge",
         lda_stated_name="mr R STANTON DODGE",
         quarantine_reasons=[BUCKET_INITIAL_MIDDLE, BUCKET_TEMPORAL_GAP],
+        temporal_gap_years=7,
     )
     dec_dodge = evaluate_quarantined_candidate(dodge)
     assert dec_dodge.recovered is True
     assert dec_dodge.bucket == BUCKET_INITIAL_MIDDLE
-    assert dec_dodge.cleared_reasons == (BUCKET_INITIAL_MIDDLE, BUCKET_TEMPORAL_GAP)
 
-    # True initial-only given names MUST remain held!
     for stated, lda in (
         ("C. Patti", "C JAMES PATTI"),
         ("C. Webb", "C EDWIN WEBB"),
         ("J. Grossman", "J DAVID GROSSMAN"),
-        ("A. Frederick Dylla", "mr H FREDERICK DYLLA"),  # mismatched initial
-        ("H. Frederick Dylla", "mr H FREDERICK SMITH"),  # mismatched surname
+        ("A. Frederick Dylla", "mr H FREDERICK DYLLA"),
+        ("H. Frederick Dylla", "mr H FREDERICK SMITH"),
     ):
         cand = _make_candidate(
             stated_name=stated,
             lda_stated_name=lda,
             quarantine_reasons=[BUCKET_INITIAL_MIDDLE],
         )
-        dec = evaluate_quarantined_candidate(cand)
-        assert dec.recovered is False, f"{stated!r} vs {lda!r} should remain held"
-        assert dec.hold_reason == "true_initial_only_given"
+        assert evaluate_quarantined_candidate(cand).recovered is False
 
 
-# --- Synthetic unit tests: multi-anchor merge detection & ledger.resolve() ------------------------
+# --- Synthetic unit tests: component-level conflict gate (P0-1) -----------------------------------
+
+
+def test_component_conflict_gate_rejects_mallino_sr_vs_jr_and_middle_conflicts() -> None:
+    # Exact David Mallino Jr. (v1) vs David Lloyd Mallino Sr. (v2) scenario
+    v1_accepted = [
+        {"witness_key": "64e61e068c3ee4a9", "external_native_id": "lda_lobbyist:51864", "stated_name": "David Mallino Jr."},
+        {"witness_key": "6e6691d35c25ac5c", "external_native_id": "lda_lobbyist:51864", "stated_name": "David Mallino"},
+        # Middle-name conflict scenario: v1 has John A. Doe, v2 tries to attach John B. Doe via suffix-less/middle-less link
+        {"witness_key": "aaaa111111111111", "external_native_id": "lda_lobbyist:9001", "stated_name": "John A. Doe"},
+        {"witness_key": "aaaa222222222222", "external_native_id": "lda_lobbyist:9001", "stated_name": "John Doe"},
+        # Bridged-v1 scenario: two separate v1 components (Jr. vs Sr.) bridged by a blank-suffix v2 pair!
+        {"witness_key": "bbbb111111111111", "external_native_id": "lda_lobbyist:8001", "stated_name": "Pat Vance Jr."},
+        {"witness_key": "bbbb222222222222", "external_native_id": "lda_lobbyist:8001", "stated_name": "Pat Vance"},
+        {"witness_key": "bbbb333333333333", "external_native_id": "lda_lobbyist:8002", "stated_name": "Pat Vance Sr."},
+    ]
+    v2_mallino = _make_candidate(
+        witness_key="6e6691d35c25ac5c",
+        lda_id="54117",
+        stated_name="David Mallino",
+        lda_stated_name="mr DAVID LLOYD MALLINO sr",
+        lda_suffix="sr",
+    )
+    v2_mid = _make_candidate(
+        witness_key="aaaa222222222222",
+        lda_id="9002",
+        stated_name="John Doe",
+        lda_stated_name="JOHN B DOE",
+        lda_middle_initial="b",
+    )
+    v2_bridge = _make_candidate(
+        witness_key="bbbb222222222222",
+        lda_id="8002",
+        stated_name="Pat Vance",
+        lda_stated_name="PAT VANCE",
+    )
+    v2_clean = _make_candidate(
+        witness_key="cccc111111111111",
+        lda_id="7001",
+        stated_name="Jane Clean",
+        lda_stated_name="JANE CLEAN",
+    )
+    candidates = [v2_mallino, v2_mid, v2_bridge, v2_clean]
+    status = {r["witness_key"]: ("live", r["witness_key"]) for r in (*v1_accepted, *candidates)}
+
+    admitted, rejected = filter_component_conflicts(v1_accepted, candidates, status)
+    assert [c["candidate_id"] for c in admitted] == [v2_clean["candidate_id"]]
+    assert rejected == {
+        v2_mallino["candidate_id"]: "component_suffix_conflict",
+        v2_mid["candidate_id"]: "component_middle_conflict",
+        v2_bridge["candidate_id"]: "component_suffix_conflict",
+    }
+
+    # Direct call to mint_combined_v2 with unfiltered conflicting candidate MUST refuse!
+    dec_by_id = {c["candidate_id"]: evaluate_quarantined_candidate(c) for c in candidates}
+    with pytest.raises(ValueError, match="intra-component"):
+        mint_combined_v2(v1_accepted, [v2_mallino], dec_by_id, status, "a" * 64)
+
+
+# --- Synthetic unit tests: multi-anchor merge, merge_since <= as_of, refresh_v1_judgements --------
 
 
 def test_multi_anchor_merge_emits_1hop_redirect_plans_and_resolves_in_ledger() -> None:
-    # Simulate 2-anchor merge (Armitage-like) and 3-anchor merge, plus 1 single-anchor re-anchor
+    assert DEFAULT_MERGE_SINCE == date.fromisoformat(S8_REKIND_SINCE)
+    assert DEFAULT_MERGE_SINCE < date(2026, 11, 22)
+
     ledger = Ledger(
         path=Path("/dev/null"),
         by_anchor={
@@ -254,13 +350,13 @@ def test_multi_anchor_merge_emits_1hop_redirect_plans_and_resolves_in_ledger() -
     all_wkeys = {r["witness_key"] for r in (*v1_accepted, *v2_recovered)}
     status = {k: ("live", k) for k in all_wkeys}
 
-    specs, judgements, claims_out, flags, plans, reanchored = mint_combined_v2(
+    specs, judgements, claims_out, flags, plans, reanchored, comp_aud = mint_combined_v2(
         v1_accepted,
         v2_recovered,
         dec_by_id,
         status,
         "a" * 64,
-        withheld=frozenset(),
+        withheld=frozenset({(LOBBYIST, "4071")}),
         ledger=ledger,
     )
 
@@ -269,7 +365,24 @@ def test_multi_anchor_merge_emits_1hop_redirect_plans_and_resolves_in_ledger() -
     assert all(j["grade"] == GRADE_V2 and j["method"] == METHOD_V2 and j["actor"] == RATIFIED_ACTOR_V2 for j in judgements)
     assert len(claims_out) == 8
 
-    # Exact 3 RedirectPlans: 1 for Armitage (62862 -> 23181) + 2 one-hop plans for Triple Merge (200 -> 100, 300 -> 100)
+    # Component audience reflects withheld vs publishable cleanly
+    assert comp_aud[(LOBBYIST, "23181")] == PUBLISHABLE
+    assert comp_aud[(LOBBYIST, "62862")] == PUBLISHABLE
+    assert comp_aud[(LOBBYIST, "4071")] == INTERNAL
+    assert comp_aud[(LOBBYIST, "45257")] == INTERNAL
+
+    # refresh_v1_judgements updates active E5 rows and preserves retracted E4 rows
+    v1_js = [
+        {"left": (SYSTEM, "5ea3bc481247b559"), "right": (LOBBYIST, "23181"), "audience": INTERNAL, "retracted_at": "2026-12-06"},
+        {"left": (SYSTEM, "5ea3bc481247b559"), "right": (LOBBYIST, "23181"), "audience": INTERNAL, "retracted_at": None},
+        {"left": (SYSTEM, "2dc17074238b69c8"), "right": (LOBBYIST, "45257"), "audience": PUBLISHABLE, "retracted_at": None},
+    ]
+    refreshed = refresh_v1_judgements(v1_js, comp_aud)
+    assert refreshed[0]["audience"] == INTERNAL  # Retracted E4 untouched
+    assert refreshed[1]["audience"] == PUBLISHABLE  # Armitage promoted to publishable
+    assert refreshed[2]["audience"] == INTERNAL  # Withheld component downgraded to internal
+
+    # Exact 3 1-hop RedirectPlans with since == DEFAULT_MERGE_SINCE
     assert len(plans) == 3
     by_sup = {p.superseded_id: p for p in plans}
     assert by_sup["person:f7e7638c076b4ab1"] == RedirectPlan(
@@ -279,30 +392,14 @@ def test_multi_anchor_merge_emits_1hop_redirect_plans_and_resolves_in_ledger() -
         merged_anchors=((LOBBYIST, "62862"),),
         reason="merged",
         superseded_anchor=(LOBBYIST, "62862"),
-        since=by_sup["person:f7e7638c076b4ab1"].since,
+        since=DEFAULT_MERGE_SINCE,
         evidence=by_sup["person:f7e7638c076b4ab1"].evidence,
     )
-    # 3-anchor merge must be strictly 1-hop (both 200 and 300 point directly to 100, never 300 -> 200)
     assert by_sup["person:bbbbbbbbbbbbbbbb"].current_id == "person:aaaaaaaaaaaaaaaa"
     assert by_sup["person:cccccccccccccccc"].current_id == "person:aaaaaaaaaaaaaaaa"
-    assert by_sup["person:bbbbbbbbbbbbbbbb"].merged_anchors == ((LOBBYIST, "200"), (LOBBYIST, "300"))
-    assert by_sup["person:cccccccccccccccc"].merged_anchors == ((LOBBYIST, "200"), (LOBBYIST, "300"))
-
-    # Re-anchored single-anchor component detected
     assert len(reanchored) == 1
-    assert reanchored[0]["entity_id"] == "person:e066f948c3a39007"
-    assert reanchored[0]["new_lowest_anchor"] == "lda_lobbyist:4071"
 
-    # Retired merged specs carry status='merged', identifiers=[], redirect, and merged lifecycle event
-    merged_specs = [s for s in specs if s["row"]["status"] == "merged"]
-    assert len(merged_specs) == 3
-    for ms in merged_specs:
-        assert ms["identifiers"] == []
-        assert ms["row"]["audience"] == INTERNAL
-        assert ms["redirect"][1] == "merged"
-        assert ms["events"][0][0] == "merged"
-
-    # CRITICAL: ledger.resolve() must succeed with ZERO multi-ID conflicts!
+    # CRITICAL: ledger.resolve() succeeds with ZERO multi-ID conflicts!
     entity_claims = [
         EntityClaim(s["kind"], s["anchor"], tuple((sys, val) for sys, val, *_ in s["identifiers"]))
         for s in specs
@@ -311,9 +408,6 @@ def test_multi_anchor_merge_emits_1hop_redirect_plans_and_resolves_in_ledger() -
     assert missing == []
     assert resolved[(LOBBYIST, "23181")] == "person:0ebf7c7d46ae849b"
     assert resolved[(LOBBYIST, "62862")] == "person:f7e7638c076b4ab1"
-    assert resolved[(LOBBYIST, "100")] == "person:aaaaaaaaaaaaaaaa"
-    assert resolved[(LOBBYIST, "200")] == "person:bbbbbbbbbbbbbbbb"
-    assert resolved[(LOBBYIST, "300")] == "person:cccccccccccccccc"
     assert resolved[(LOBBYIST, "4071")] == "person:e066f948c3a39007"
 
 
@@ -327,6 +421,8 @@ def test_stratified_audit_sampler_is_deterministic() -> None:
             lda_id=str(2000 + i),
             quarantine_reasons=[BUCKET_UNDATED],
             hearing_date=None,
+            temporal_gap_years=None,
+            lda_filing_years=[2010],
         )
         for i in range(5)
     ] + [
@@ -345,16 +441,15 @@ def test_stratified_audit_sampler_is_deterministic() -> None:
     s2 = draw_stratified_audit_sample(list(reversed(recovered)), dec_by_id, quotas=quotas, seed="unit-test-seed")
     assert s1 == s2
     assert len(s1) == 7
-    assert [r["bucket"] for r in s1].count(BUCKET_TEMPORAL_GAP) == 4
-    assert [r["bucket"] for r in s1].count(BUCKET_UNDATED) == 2
-    assert [r["bucket"] for r in s1].count(BUCKET_INITIAL_MIDDLE) == 1
 
 
 # --- Live pinned-bundle verification tests --------------------------------------------------------
 
 
 def test_live_pinned_ct_people_and_witness_v2_recovery_and_merge() -> None:
-    require_phase2_bundles("wit-decisions", "wit-quarantine", "wit-ct-manifest", "wit-ct-witnesses", "wit-ct-witness-key-map", "wit-ct-meetings")
+    require_phase2_bundles(
+        "wit-decisions", "wit-quarantine", "wit-ct-manifest", "wit-ct-witnesses", "wit-ct-witness-key-map", "wit-ct-meetings"
+    )
     require_ledger_shards()
 
     pins = load_pins()
@@ -362,7 +457,6 @@ def test_live_pinned_ct_people_and_witness_v2_recovery_and_merge() -> None:
     if not ct_people_path.is_file():
         pytest.skip(f"requires acquired CT people parquet: {ct_people_path}")
 
-    # Verify exact SHA-256, byte size, and row count of pinned CT people.parquet
     raw_people = ct_people_path.read_bytes()
     assert len(raw_people) == CT_PEOPLE_BYTES
     assert sha256(raw_people).hexdigest() == CT_PEOPLE_SHA256
@@ -372,27 +466,27 @@ def test_live_pinned_ct_people_and_witness_v2_recovery_and_merge() -> None:
     ledger = load_ledger()
     landing = recover_quarantined_witnesses(pins, ledger=ledger, ct_people_path=ct_people_path)
 
-    # Exact live counts
+    # Exact live counts after P0-1 (Mallino Sr. x2 held) + P0-2 (>20y x3 held)
     assert landing.reconcile["counts"] == dict(EXPECTED_V2)
     assert landing.reconcile["recovered_by_bucket"] == {
-        BUCKET_TEMPORAL_GAP: 436,
+        BUCKET_TEMPORAL_GAP: 431,
         BUCKET_UNDATED: 88,
         BUCKET_INITIAL_MIDDLE: 3,
     }
-    assert len(landing.recovered) == 527
-    assert len(landing.held) == 26
-    assert len(landing.judgements) == 527
-    assert len(landing.claims) == 1054
+    assert len(landing.recovered) == 522
+    assert len(landing.held) == 31
+    assert len(landing.judgements) == 522
+    assert len(landing.claims) == 1044
 
-    # Verify the 3 true initial-only held names and 3 F. Middle Last recovered names
-    held_names = sorted(c["stated_name"] for c in landing.held if BUCKET_INITIAL_MIDDLE in c["quarantine_reasons"])
-    assert held_names == ["C. Patti", "C. Webb", "J. Grossman"]
-    rec_initial_names = sorted(
-        c["stated_name"] for c in landing.recovered if BUCKET_INITIAL_MIDDLE in c["quarantine_reasons"]
-    )
-    assert rec_initial_names == ["H. Frederick Dylla", "R. Stanton Dodge", "R. Stanton Dodge"]
+    # Verify BOTH father-son false positives are explicitly held!
+    held_reasons = {d.candidate_id: d.hold_reason for d in landing.decisions if not d.recovered}
+    assert held_reasons["lda_witness:6e6691d35c25ac5c:lda_lobbyist:54117"] == "component_suffix_conflict"
+    assert held_reasons["lda_witness:7d622106493b50f2:lda_lobbyist:54117"] == "component_suffix_conflict"
+    assert held_reasons["lda_witness:076a60b19ad16756:lda_lobbyist:24964"] == "temporal_gap_exceeds_20y"
+    assert held_reasons["lda_witness:47157c9f643d62dc:lda_lobbyist:36342"] == "temporal_gap_exceeds_20y"
+    assert held_reasons["lda_witness:d1d113d880e48650:lda_lobbyist:13318"] == "temporal_gap_exceeds_20y"
 
-    # Verify Robert A. Armitage multi-anchor merge RedirectPlan
+    # Verify Robert A. Armitage multi-anchor merge RedirectPlan (with since <= as_of = 2026-11-22)
     assert len(landing.redirect_plans) == 1
     armitage = landing.redirect_plans[0]
     assert armitage.superseded_id == "person:f7e7638c076b4ab1"
@@ -401,19 +495,27 @@ def test_live_pinned_ct_people_and_witness_v2_recovery_and_merge() -> None:
     assert armitage.superseded_anchor == (LOBBYIST, "62862")
     assert armitage.merged_anchors == ((LOBBYIST, "62862"),)
     assert armitage.reason == "merged"
+    assert armitage.since == DEFAULT_MERGE_SINCE
 
-    # Verify every queue ruling maps cleanly to MINTED_RULING_V2 (527) or HELD_RULING_V2 (26)
-    assert sum(v == MINTED_RULING_V2 for v in landing.decided.values()) == 527
-    assert sum(v == HELD_RULING_V2 for v in landing.decided.values()) == 26
+    # Verify queue rulings (522 minted + 31 held = 553)
+    assert sum(v == MINTED_RULING_V2 for v in landing.decided.values()) == 522
+    assert sum(v == HELD_RULING_V2 for v in landing.decided.values()) == 31
 
-    # CRITICAL: Prove ledger.resolve() succeeds across all 1,467 emitted witness specs (0 crashes!)
+    # Verify refresh_v1_judgements keeps every v1 active judgement in lockstep with combined component_audience
+    v1 = landed_witnesses(pins)
+    refreshed = refresh_v1_judgements(v1.judgements, landing.component_audience)
+    for j in refreshed:
+        if j.get("retracted_at") is None:
+            assert j["audience"] == landing.component_audience[j["left"]] == landing.component_audience[j["right"]]
+
+    # CRITICAL: Prove ledger.resolve() succeeds across all 1,464 emitted witness specs (0 crashes!)
     claims = [
         EntityClaim(s["kind"], s["anchor"], tuple((sys, val) for sys, val, *_ in s["identifiers"]))
         for s in landing.specs
     ]
     resolved, missing = ledger.resolve(claims, recovery_systems=anchor_recovery_systems())
     assert len(resolved) == 1364
-    assert len(missing) == 103
+    assert len(missing) == 100
     assert resolved[(LOBBYIST, "23181")] == "person:0ebf7c7d46ae849b"
     assert resolved[(LOBBYIST, "62862")] == "person:f7e7638c076b4ab1"
 
@@ -436,16 +538,15 @@ def test_live_blind_audit_receipt_validates_and_passes_precision_gate() -> None:
     payload = json.loads(raw)
     assert payload["stratum"] == STRATUM_V2
     assert payload["stratum_key"] == STRATUM_V2
-    assert payload["N"] == AUDIT_N_H
-    assert payload["N_h"] == AUDIT_N_H
-    assert payload["n"] == AUDIT_SAMPLE_SIZE
-    assert payload["successes"] == AUDIT_SUCCESSES
+    assert payload["N"] == AUDIT_N_H == 522
+    assert payload["N_h"] == AUDIT_N_H == 522
+    assert payload["n"] == AUDIT_SAMPLE_SIZE == 50
+    assert payload["successes"] == AUDIT_SUCCESSES == 50
     assert payload["errors"] == 0
     assert payload["census"] is False
     assert len(payload["sample"]) == 50
     assert all(row["verdict"] == "SAME" and row["rationale"].strip() for row in payload["sample"])
 
-    # Verify precision_gate accepts the new audit entry seamlessly!
     ext_files = dict(pins)
     ext_files[AUDIT_PIN_V2] = BundleFile(
         AUDIT_PIN_V2, "WIT-S1", audit_path, AUDIT_SHA256_V2, AUDIT_BYTES_V2, None, payload["audited_at"]

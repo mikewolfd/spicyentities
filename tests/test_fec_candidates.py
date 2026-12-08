@@ -736,8 +736,18 @@ def test_bulk_landing_binds_source_sha256_and_enforces_reserved_ids(tmp_path: Pa
     assert "Nadia R. Solomon" in label_texts and "Nadia Solomon" in label_texts
 
     # Clean source_sha256 binding on L1 claims_bulk, spine_claims, spine_attachments, judgements, held_queue
+    # AND primary identifier valid_from parity with claims_bulk (P2-1)!
     assert landing.claims_bulk.num_rows == 2
     assert set(landing.claims_bulk["source_sha256"].to_pylist()) == {bundle.source_sha_by_table["memberships"]}
+    id_vf = {
+        r["source_identifier"]: r["valid_from"]
+        for r in pl.identifiers.to_pylist()
+    }
+    clm_vf = {
+        r["source_identifier"]: r["valid_from"]
+        for r in landing.claims_bulk.to_pylist()
+    }
+    assert id_vf == clm_vf and all(v is not None for v in id_vf.values())
     assert len(landing.spine_attachments) == 1
     assert landing.spine_attachments[0]["source_sha256"] == bundle.source_sha_by_table["spine_links"]
     assert len(landing.spine_claims) == 1
@@ -827,13 +837,31 @@ def test_receipt_strict_loader_fail_closed_on_missing_keys_tampering_and_partial
         mod.load_fec_candidates_bundle(bundle_dir, verify_receipts=True)
     people_file.write_bytes(orig_people_bytes)
 
-    # 5. Tampered audit JSON -> MUST fail closed!
+    # 5. Tampered audit JSON -> MUST fail closed (both Path and Pins)!
     dedupe_audit_file = audit_dir / mod.AUDIT_FILENAMES["dedupe_audit"]
     orig_audit_bytes = dedupe_audit_file.read_bytes()
     dedupe_audit_file.write_bytes(orig_audit_bytes + b" ")
     with pytest.raises(ValueError, match="digest verification failed"):
         mod.load_fec_candidates_bundle(bundle_dir, verify_receipts=True)
+    # In Pins mode, even if Pins points to tampered audit file bytes, RECEIPTS.json disagrees -> ValueError!
+    with pytest.raises(ValueError, match="disagrees with RECEIPTS.json"):
+        mod.load_fec_candidates_bundle(_make_pins_from_bundle_dir(bundle_dir), verify_receipts=True)
     dedupe_audit_file.write_bytes(orig_audit_bytes)
+
+    # 6. Missing audit key in RECEIPTS.json['audits'] on Pins -> MUST fail closed!
+    tampered_aud = json.loads(orig_receipts)
+    tampered_aud["audits"] = [a for a in tampered_aud["audits"] if a["name"] != "spine_link_audit"]
+    receipts_path.write_text(json.dumps(tampered_aud), encoding="utf-8")
+    with pytest.raises(ValueError, match="missing required audit key 'spine_link_audit'"):
+        mod.load_fec_candidates_bundle(_make_pins_from_bundle_dir(bundle_dir), verify_receipts=True)
+
+    # 7. Null `bytes` in RECEIPTS.json -> MUST raise ValueError (never TypeError)!
+    tampered_null_bytes = json.loads(orig_receipts)
+    tampered_null_bytes["outputs"][0]["bytes"] = None
+    receipts_path.write_text(json.dumps(tampered_null_bytes), encoding="utf-8")
+    with pytest.raises(ValueError, match="disagrees with RECEIPTS.json"):
+        mod.load_fec_candidates_bundle(_make_pins_from_bundle_dir(bundle_dir), verify_receipts=True)
+    receipts_path.write_text(orig_receipts, encoding="utf-8")
 
 
 def test_audit_registry_entries_and_validator() -> None:
@@ -846,13 +874,13 @@ def test_audit_registry_entries_and_validator() -> None:
     dedupe_entry = by_stratum[mod.STRATUM_DEDUPE]
     assert dedupe_entry.n == 100
     assert dedupe_entry.successes == 100
-    assert dedupe_entry.N_h == 2802
+    assert dedupe_entry.N_h == 2730
     assert dedupe_entry.census is False
     assert dedupe_entry.validator is not None
 
     valid_json = json.dumps({
         "stratum": mod.STRATUM_DEDUPE,
-        "N_h": 2802,
+        "N_h": 2730,
         "n": 100,
         "successes": 100,
         "errors": 0,
@@ -862,7 +890,7 @@ def test_audit_registry_entries_and_validator() -> None:
 
     tampered_json = json.dumps({
         "stratum": mod.STRATUM_DEDUPE,
-        "N_h": 2802,
+        "N_h": 2730,
         "n": 100,
         "successes": 99,
         "errors": 1,
@@ -872,19 +900,217 @@ def test_audit_registry_entries_and_validator() -> None:
         dedupe_entry.validator(tampered_json)
 
 
-# --- 7. Live Materialized Bundle Contract & Zero-PII Verification ---------------------------------
+# --- 7. Round 1 Blind-Review Regression Tests (P0-1, P0-2, P0-3, P1-1, P1-2, P2-2) ----------------
+
+
+def test_regression_p0_1_shared_pcc_blocks_middle_as_surname_and_dormant_hijack(tmp_path: Path) -> None:
+    """P0-1: John Dennis McQuaid (1980-84, hijacked PCC in 2022) MUST NOT merge with John Dennis (2010-26)."""
+    raw_parquet = _write_synthetic_fec_parquet(
+        tmp_path / "raw.parquet",
+        [
+            _fec_row("H0CA05016", "MCQUAID, JOHN DENNIS", cycle=1980, party="REP", office="H", office_state="CA", office_district="05", pcc="C00114280"),
+            _fec_row("H0CA05016", "MCQUAID, JOHN DENNIS", cycle=1982, party="REP", office="H", office_state="CA", office_district="06", pcc="C00150037"),
+            _fec_row("H0CA05016", "MCQUAID, JOHN DENNIS", cycle=2022, party="REP", office="H", office_state="CA", office_district="06", pcc="C00766493"),
+            _fec_row("H2CA12174", "DENNIS, JOHN MR.", cycle=2022, party="REP", office="H", office_state="CA", office_district="11", pcc="C00766493"),
+            _fec_row("H0CA08069", "DENNIS, JOHN", cycle=2010, party="REP", office="H", office_state="CA", office_district="08", pcc="C00465914"),
+        ],
+    )
+    bundle_dir = tmp_path / "FEC-CANDIDATES"
+    mod.build_fec_candidates_bundle(
+        raw_parquet,
+        bundle_dir / "out",
+        receipts_path=bundle_dir / "RECEIPTS.json",
+        verify_pin=False,
+    )
+    links = pq.read_table(bundle_dir / "out" / "fec_candidate_dedupe_links.parquet").to_pylist()
+    merged = {(r["left_source_identifier"], r["right_source_identifier"]) for r in links}
+    assert not any("H0CA05016" in pair for pair in merged), f"H0CA05016 falsely merged: {merged}"
+
+
+def test_regression_p0_2_same_state_cross_office_common_surname_12y_gap_blocked(tmp_path: Path) -> None:
+    """P0-2: Brian Sullivan (2012 WA-01 DEM) MUST NOT merge with Brian Joseph Sullivan (2000 WA-S DEM)
+    when surname is common (sfreq > 50) and gap is 12y without middle-initial match.
+    """
+    rows = [
+        _fec_row("H2WA01211", "SULLIVAN, BRIAN", cycle=2012, party="DEM", office="H", office_state="WA", office_district="01"),
+        _fec_row("S0WA00134", "SULLIVAN, BRIAN JOSEPH", cycle=2000, party="DEM", office="S", office_state="WA", office_district="00"),
+        # Populate 55 distinct Sullivan candidates across other states to reflect live corpus sfreq > 50.
+        *[
+            _fec_row(f"H4TX01{i:03d}", f"SULLIVAN, CANDIDATE{chr(65 + i % 26)}{chr(65 + i // 26)}", cycle=2024, party="IND", office="H", office_state="TX", office_district="01")
+            for i in range(1, 56)
+        ],
+    ]
+    raw_parquet = _write_synthetic_fec_parquet(tmp_path / "raw.parquet", rows)
+    bundle_dir = tmp_path / "FEC-CANDIDATES"
+    mod.build_fec_candidates_bundle(
+        raw_parquet,
+        bundle_dir / "out",
+        receipts_path=bundle_dir / "RECEIPTS.json",
+        verify_pin=False,
+    )
+    links = pq.read_table(bundle_dir / "out" / "fec_candidate_dedupe_links.parquet").to_pylist()
+    merged = {(r["left_source_identifier"], r["right_source_identifier"]) for r in links}
+    assert ("H2WA01211", "S0WA00134") not in merged
+
+
+def test_regression_p0_3_intra_id_reissued_conflicts_quarantined_and_nicknames_preserved(tmp_path: Path) -> None:
+    """P0-3: Structured per-row detector quarantines re-issued IDs (H6NC05117, H2WV01037, H6LA07081,
+    H2CA46073, H2IN07047) while preserving genuine single-person nickname/married-name shifts.
+    """
+    raw_parquet = _write_synthetic_fec_parquet(
+        tmp_path / "raw.parquet",
+        [
+            # Re-issued different people (previously missed via "mark"[:3] == "margaret"[:3]):
+            _fec_row("H6NC05117", "GLENN, MARK DULANEY", cycle=2006, party="DEM", office="H", office_state="NC", office_district="05"),
+            _fec_row("H6NC05117", "CURRAN, PATRICIA MARGARET", cycle=2016, party="REP", office="H", office_state="NC", office_district="05", pcc="C00574590"),
+            # Suffix conflict Jr vs III on same ID:
+            _fec_row("H2WV01037", "GAINER, GLEN B JR", cycle=1982, party="DEM", office="H", office_state="WV", office_district="01", pcc="C00153056"),
+            _fec_row("H2WV01037", "GAINER, GLEN III", cycle=2014, party="DEM", office="H", office_state="WV", office_district="01", pcc="C00551663"),
+            # Given conflict + party conflict + 28y gap:
+            _fec_row("H6LA07081", "BELL, PHILIP H", cycle=1986, party="DEM", office="H", office_state="LA", office_district="07", pcc="C00203026"),
+            _fec_row("H6LA07081", "BELL, ROBERT (BOB) CAPT", cycle=2014, party="REP", office="H", office_state="LA", office_district="06", pcc="C00553693"),
+            # Surname + middle + party conflict:
+            _fec_row("H2CA46073", "NEWHOUSE, RICHARD G", cycle=1992, party="LIB", office="H", office_state="CA", office_district="46"),
+            _fec_row("H2CA46073", "OWENS, RICHARD B.", cycle=2002, party="REP", office="H", office_state="CA", office_district="39"),
+            # Suffix conflict Sr vs Jr on same ID:
+            _fec_row("H2IN07047", "RILEY, JOHN WILLIAM SR", cycle=1992, party="DEM", office="H", office_state="IN", office_district="07", pcc="C00266262"),
+            _fec_row("H2IN07047", "RILEY, JOHN WM JR", cycle=1996, party="DEM", office="H", office_state="IN", office_district="07", pcc="C00266262"),
+            # Genuine single-person parenthetical nickname (Jay Nixon) -> MUST BE PRESERVED:
+            _fec_row("S8MO00012", "NIXON, JAY", cycle=1988, party="DEM", office="S", office_state="MO", office_district="00", pcc="C00218222"),
+            _fec_row("S8MO00012", "NIXON, JEREMIAH W (JAY)", cycle=1998, party="DEM", office="S", office_state="MO", office_district="00", pcc="C00326520"),
+            # Genuine single-person married-name change sharing PCC -> MUST BE PRESERVED:
+            _fec_row("H2FL24037", "OLIVO, CHRISTINE ALEXANDRIA", cycle=2020, party="DEM", office="H", office_state="FL", office_district="24", pcc="C00691832"),
+            _fec_row("H2FL24037", "SANON-JULES, CHRISTINE ALEXANDRIA", cycle=2026, party="DEM", office="H", office_state="FL", office_district="24", pcc="C00691832"),
+        ],
+    )
+    bundle_dir = tmp_path / "FEC-CANDIDATES"
+    mod.build_fec_candidates_bundle(
+        raw_parquet,
+        bundle_dir / "out",
+        receipts_path=bundle_dir / "RECEIPTS.json",
+        verify_pin=False,
+    )
+    held = pq.read_table(bundle_dir / "out" / "held_candidates.parquet").to_pylist()
+    held_reissued = {r["left_source_identifier"] for r in held if r["category"] == mod.CATEGORY_REISSUED_MIXED}
+    assert {"H6NC05117", "H2WV01037", "H6LA07081", "H2CA46073", "H2IN07047"} <= held_reissued
+
+    people_ids = set(pq.read_table(bundle_dir / "out" / "fec_candidate_people.parquet")["anchor_identifier"].to_pylist())
+    assert {"S8MO00012", "H2FL24037"} <= people_ids
+
+
+def test_regression_p1_1_and_p2_2_junk_ranks_encoding_mac_and_dup_tokens() -> None:
+    """P1-1 + P2-2: Comma-inverted jokes/profanity/single-letter surnames quarantined; inline military ranks
+    stripped; encoding '?' mapped accurately; non-Scottish Mac* unmangled; consecutive duplicate tokens collapsed.
+    """
+    for junk in (
+        "FAKE, THIS IS",
+        "PRESIDENT, HIPHOP FOR",
+        "PRYCE, DICTATOR QUINCI",
+        "NUTS, SUCK MY",
+        "NUTS, CEEDEEZ",
+        "PLEASE, BITCH",
+        "SUCK, PONZI SCHEMES",
+        "PREZ, YODA FOR",
+        "STARWARS, YODA",
+        "GRYFFINDOR, HAIRY PAWTER OF",
+        "BILLIONAIRE, SHELBY PIKACHU",
+        "KNOWLES, BEYONC? GISELLE",
+        "MANDELA, BARACK OBAMA",
+        "COBAIN, KURT DONALD",
+        "X, MALCOLM",
+        "B, B B",
+        "T, DON J",
+        "GARRET, SAMMY NO MIDDLE NAME",
+    ):
+        sc = mod.pre_normalize_fec_name(junk)
+        assert sc.normalized is None and sc.display_name is None, f"Expected quarantine for {junk!r}, got {sc.display_name!r}"
+
+    # Inline military ranks & chained credentials stripped cleanly without breaking surname "Captain" or real "Mandela Barnes"
+    assert mod.pre_normalize_fec_name("MASTRIANO, DOUGLAS COL").display_name == "Douglas Mastriano"
+    assert mod.pre_normalize_fec_name("WEAVER, JOHN GLEN LT COL").display_name == "John Glen Weaver"
+    assert mod.pre_normalize_fec_name("CAPTAIN, MICHAEL T. SGT").display_name == "Michael T. Captain"
+    assert mod.pre_normalize_fec_name("SALAS, ANDREW E. BRIG GEN").display_name == "Andrew E. Salas"
+    assert mod.pre_normalize_fec_name("BARNES, MANDELA").display_name == "Mandela Barnes"
+
+    # Encoding '?' accuracy (P2-2)
+    assert mod.pre_normalize_fec_name("MU?OZ, HEATHER DR.").display_name == "Heather Munoz"
+    assert mod.pre_normalize_fec_name("D?AMICO, SAMUEL NICHOLAS MR").display_name == "Samuel Nicholas D'Amico"
+    assert mod.pre_normalize_fec_name("TREVI?O, AARON DAVID").display_name == "Aaron David Trevino"
+    assert mod.pre_normalize_fec_name("BOLA?OS SCOW, ADAM").display_name == "Adam Bolanos Scow"
+
+    # Mac* title-casing (P2-2)
+    assert mod.pre_normalize_fec_name("MACIEJEWSKI, JAN").display_name == "Jan Maciejewski"
+    assert mod.pre_normalize_fec_name("MACKLIN, THOMAS").display_name == "Thomas Macklin"
+    assert mod.pre_normalize_fec_name("MACARENO, LUIS").display_name == "Luis Macareno"
+    assert mod.pre_normalize_fec_name("MACDONALD, IAN").display_name == "Ian MacDonald"
+    assert mod.pre_normalize_fec_name("MACNAUGHTON, GLENN").display_name == "Glenn MacNaughton"
+
+    # Consecutive duplicate tokens collapsed on 3+ tokens, while preserving 2-word reduplicated names (P2-2)
+    assert mod.pre_normalize_fec_name("WELDAY, PAUL F F").display_name == "Paul F. Welday"
+    assert mod.pre_normalize_fec_name("HOOPER, ALEXANDER HOOPER").display_name == "Alexander Hooper"
+    assert mod.pre_normalize_fec_name("TUIKA, TUIKA").display_name == "Tuika Tuika"
+
+
+def test_regression_p1_2_reserved_fec_ids_reanchor_and_split_mst_hub_cleanly(tmp_path: Path) -> None:
+    """P1-2: When reserved_fec_ids overlaps (a) a cluster anchor or (b) a degree-2 MST hub,
+    build_fec_candidates_landing MUST re-anchor / sub-partition surviving unreserved IDs so ZERO unreserved
+    IDs are silently dropped and ZERO multi-ID entities are emitted with 0 positive judgements.
+    """
+    # Construct a 3-node chain cluster A -- B -- C where B is a degree-2 MST hub (A-B shares PCC1, B-C shares PCC2).
+    raw_parquet = _write_synthetic_fec_parquet(
+        tmp_path / "raw.parquet",
+        [
+            _fec_row("H0OR01001", "DELGADO, CARMEN", cycle=2020, party="DEM", office="H", office_state="OR", office_district="01", pcc="C00910001"),
+            _fec_row("H2OR01002", "DELGADO, CARMEN", cycle=2022, party="DEM", office="H", office_state="OR", office_district="01", pcc="C00910001"),
+            _fec_row("H2OR01002", "DELGADO, CARMEN", cycle=2024, party="DEM", office="H", office_state="OR", office_district="01", pcc="C00910002"),
+            _fec_row("S4OR00003", "DELGADO, CARMEN", cycle=2024, party="DEM", office="S", office_state="OR", office_district="00", pcc="C00910002"),
+        ],
+    )
+    bundle_dir = tmp_path / "FEC-CANDIDATES"
+    mod.build_fec_candidates_bundle(
+        raw_parquet,
+        bundle_dir / "out",
+        receipts_path=bundle_dir / "RECEIPTS.json",
+        verify_pin=False,
+    )
+    bundle = mod.load_fec_candidates_bundle(bundle_dir, verify_receipts=True)
+    assert bundle is not None and bundle.people.num_rows == 1 and bundle.dedupe_links.num_rows == 2
+
+    # Case A: Anchor H0OR01001 is reserved -> remaining {H2OR01002, S4OR00003} stay connected via (H2OR01002, S4OR00003),
+    # re-anchored on H2OR01002 with 1 entity, 2 identifiers, 2 claims, and 1 positive judgement!
+    land_a = mod.build_fec_candidates_landing(bundle, reserved_fec_ids={"H0OR01001"})
+    assert land_a.people_landing.entities.num_rows == 1
+    assert land_a.people_landing.entities["anchor_identifier"].to_pylist() == ["H2OR01002"]
+    assert set(land_a.people_landing.identifiers["source_identifier"].to_pylist()) == {"H2OR01002", "S4OR00003"}
+    assert land_a.claims_bulk.num_rows == 2
+    assert len(land_a.judgements) == 1
+    assert {land_a.judgements[0]["left"][1], land_a.judgements[0]["right"][1]} == {"H2OR01002", "S4OR00003"}
+    assert len(land_a.people_landing.queue) == 0
+
+    # Case B: Degree-2 MST hub H2OR01002 is reserved -> remaining {H0OR01001, S4OR00003} have NO direct surviving edge,
+    # so they partition cleanly into TWO singleton entities (ZERO dropped IDs, ZERO 0-judgement multi-ID entities)!
+    land_b = mod.build_fec_candidates_landing(bundle, reserved_fec_ids={"H2OR01002"})
+    assert land_b.people_landing.entities.num_rows == 2
+    assert set(land_b.people_landing.entities["anchor_identifier"].to_pylist()) == {"H0OR01001", "S4OR00003"}
+    assert set(land_b.people_landing.identifiers["source_identifier"].to_pylist()) == {"H0OR01001", "S4OR00003"}
+    assert land_b.claims_bulk.num_rows == 2
+    assert len(land_b.judgements) == 0
+    assert len(land_b.people_landing.queue) == 0
+
+
+# --- 8. Live Materialized Bundle Contract & Zero-PII Verification ---------------------------------
 
 
 @pytest.mark.skipif(not (LIVE_BUNDLE_DIR / "RECEIPTS.json").is_file(), reason="Live FEC-CANDIDATES bundle not materialized")
 def test_live_bundle_receipts_audits_determinism_and_zero_pii() -> None:
     bundle = mod.load_fec_candidates_bundle(LIVE_BUNDLE_DIR, verify_receipts=True)
     assert bundle is not None
-    assert bundle.people.num_rows == 49_089
-    assert bundle.memberships.num_rows == 51_891
-    assert bundle.dedupe_links.num_rows == 2_802
-    assert bundle.spine_links.num_rows == 39
+    assert bundle.people.num_rows == 49_078
+    assert bundle.memberships.num_rows == 51_808
+    assert bundle.dedupe_links.num_rows == 2_730
+    assert bundle.spine_links.num_rows == 37
 
-    # Zero digits or PII patterns in ANY emitted canonical_name or alias across all 49,089 people.
+    # Zero digits or PII patterns in ANY emitted canonical_name or alias across all 49,078 people.
     digit_re = re.compile(r"\d")
     for cn, aliases in zip(
         bundle.people["canonical_name"].to_pylist(),
@@ -909,9 +1135,9 @@ def test_live_bundle_receipts_audits_determinism_and_zero_pii() -> None:
         assert entry.validator is not None
         entry.validator(raw)
 
-    # Blind-audit sampler is deterministic and meets 30/40/30 + 39-census quotas.
+    # Blind-audit sampler is deterministic and meets 30/40/30 + 37-census quotas.
     s1 = mod.draw_blind_audit_samples(bundle)
     s2 = mod.draw_blind_audit_samples(bundle)
     assert s1 == s2
     assert len(s1["dedupe_audit"]) == 100
-    assert len(s1["spine_link_audit"]) == 39
+    assert len(s1["spine_link_audit"]) == 37

@@ -101,7 +101,6 @@ from spicyentities.matcher import (
     ScoredCandidatePair,
     _given_names_compatible,
     _jaro_winkler,
-    _surnames_compatible,
     apply_anti_chaining_gate,
     project_person_record,
 )
@@ -233,18 +232,18 @@ DEDUPE_AUDIT_QUOTAS: Mapping[str, int] = {
     "cross_office_splink": 30,
 }
 
-AUDIT_SAMPLE_SEED = "ss-si6u-fec-candidates-audit-2026-12-08-v1"
+AUDIT_SAMPLE_SEED = "ss-si6u-fec-candidates-audit-2026-12-08-v2"
 AUDIT_SCHEMA_VERSION = "fec-candidates-precision-audit@1"
 
-# Populated from live bundle build + genuine blind audit completion (2026-12-08).
-DEDUPE_AUDIT_SHA256 = "acbb9f8d2694c20e8207e7404230e507ac2394d14b8910927411d95e5fb2f343"
-SPINE_LINK_AUDIT_SHA256 = "574917f6af82d024350a87d574f6b923fa044e3072bb7e97f2ea427667ebb1eb"
+# Populated from live bundle build + genuine Round 2 blind audit completion (2026-12-08).
+DEDUPE_AUDIT_SHA256 = "e848a27148138df3ba8a9a95e5046d369ecea7c703bb1c309a232e48b1070b73"
+SPINE_LINK_AUDIT_SHA256 = "90a122ff095e721ec024466e7f06cedc274d96d8622808931a9a7a173d7e2936"
 
 AUDIT_PINNED_META: dict[str, dict[str, Any]] = {
     "dedupe_audit": {
         "stratum": STRATUM_DEDUPE,
         "evidence_pin": FEC_AUDIT_PIN_KEYS["dedupe_audit"],
-        "N_h": 2802,
+        "N_h": 2730,
         "n": 100,
         "successes": 100,
         "census": False,
@@ -253,9 +252,9 @@ AUDIT_PINNED_META: dict[str, dict[str, Any]] = {
     "spine_link_audit": {
         "stratum": STRATUM_SPINE_LINK,
         "evidence_pin": FEC_AUDIT_PIN_KEYS["spine_link_audit"],
-        "N_h": 39,
-        "n": 39,
-        "successes": 39,
+        "N_h": 37,
+        "n": 37,
+        "successes": 37,
         "census": True,
         "expected_sha256": SPINE_LINK_AUDIT_SHA256,
     },
@@ -467,42 +466,73 @@ _TRAILING_DIGIT_ON_NAME_RE = re.compile(r"(?<=[A-Za-z]{3})1\b")
 
 _JUNK_CAND_RE = re.compile(
     r"(?i)(?:"
-    r"\bCMTE\s+TO\s+ELECT\b|\bCOMMITTEE\s+TO\s+ELECT\b|\bFOR\s+(?:CONGRESS|SENATE|PRESIDENT|HOUSE)\b|"
+    r"\bCMTE\s+TO\s+ELECT\b|\bCOMMITTEE\s+TO\s+ELECT\b|\bFOR\s+(?:CONGRESS|SENATE|PRESIDENT|PREZ|HOUSE)\b|"
     r"\bJEWISH\s+FOUNDATION\b|\bREPUBLICAN\s+PARTY\b|\bOF\s+THE\s+UNITED\s+STATES\s+OF\b|"
-    r"\bPRESIDENT\s+QUINCI\b|\bCANDIDATE\s+PAGE\b|\bNONE\s+OF\s+THE\b|\bLITERALLY\s+ANYBODY\b|"
-    r"\bTHIS\s+IS\s+FAKE\b|\bXXX+\b|\bDEEZ\s*NUT|\bNUTS,\s*KAREN\s+DEEZ\b|\bCUTEST\s+DOG\s+EVER\b|"
-    r"\bNOTBRUCEWAYNE\b|\bTHE\s+COCKROACH\b|\bTHE\s+PUPPET\b|\bDOG,\s*(?:MOOSE|SEVEN)\s+THE\b|"
-    r"\bDOG\s+EA\b|\bHAMSTER,\s*LUCILLE\b|\bCLAUS,\s*SANTA\b|\bCHRIST,\s*JESUS\b|\bJESUS\s+CHRIST\b|"
-    r"\bANTICHRIST\b|\bSKELETAL,\s*MR,\s*THANK\b|\bGOD\s+100%|\bL'EFFETPAP\b|\bRACEBAITER\b|"
-    r"\bHEY\s+HE\s+STOLE\b|\bULTRA-MC\b|\bIRON\s+MAN\b|\bBARSIK\s*\(CAT\)|\bMAX\s+CAT\b|"
-    r"\bLILYBEE\s+CAT\b|\bGO\s+VEGAN\b|\bPRO-LIFE\b|\bVOTE\s+FOR\b|\bDOCTOR\s+FN\b|"
-    r"\bBODDIE,\s*PRESIDENT\b|\bR19\s+BODDIE\b|\bREALITY,\s*CANDIDATE\b|\bFIEND,\s*THE\b|"
+    r"\bPRESIDENT\s+QUINCI\b|\bQUINCI\s+PRYCE\b|\bPRYCE,\s*[^\n]*\bQUINCI\b|"
+    r"\bCANDIDATE\s+PAGE\b|\bNONE\s+OF\s+THE\b|\bLITERALLY\s+ANYBODY\b|"
+    r"\bTHIS\s+IS\s+FAKE\b|\bXXX+\b|\bDEEZ\s*NUT|\bCEEDEEZ\s+NUTS\b|\bNUTS,\s*KAREN\s+DEEZ\b|"
+    r"\bSUCK\s+MY\s+NUTS\b|\bBITCH\s+PLEASE\b|\bPONZI\s+SCHEMES?\s+SUCK\b|\bFUCK\b|\bSHIT\b|\bASSHOLE\b|"
+    r"\bCUTEST\s+DOG\s+EVER\b|\bNOTBRUCEWAYNE\b|\bTHE\s+COCKROACH\b|\bTHE\s+PUPPET\b|"
+    r"\bDOG,\s*(?:MOOSE|SEVEN)\s+THE\b|\bDOG\s+EA\b|\bHAMSTER,\s*LUCILLE\b|\bCLAUS,\s*SANTA\b|"
+    r"\bCHRIST,\s*JESUS\b|\bJESUS\s+CHRIST\b|\bANTICHRIST\b|\bSKELETAL,\s*MR,\s*THANK\b|"
+    r"\bGOD\s+100%|\bL'EFFETPAP\b|\bRACEBAITER\b|\bHEY\s+HE\s+STOLE\b|\bULTRA-MC\b|\bIRON\s+MAN\b|"
+    r"\bBARSIK\s*\(CAT\)|\bMAX\s+CAT\b|\bLILYBEE\s+CAT\b|\bGO\s+VEGAN\b|\bPRO-LIFE\b|\bVOTE\s+FOR\b|"
+    r"\bDOCTOR\s+FN\b|\bBODDIE,\s*PRESIDENT\b|\bR19\s+BODDIE\b|\bREALITY,\s*CANDIDATE\b|\bFIEND,\s*THE\b|"
     r"\bLOLMYNAMEISJON\b|\bBUSHDID\b|\bROBOT,\s*RALLY\b|\bWIZARD,\s*HARVEY\b|\bPOTATO,\s*PAUL\b|"
     r"\bTHE\s+SAVAGE,\s*WALT\b|\bMATTFLORES,\s*THE\b|\bWMC,\s*REECE\s+WMC\b|\bANNA,\s*SANTA\b|"
     r"\bREP\s+PARTY\s+REP\b|\bFOGGYBOTTOM,\s*MRS\b|\bJEKYLL,\s*DR\.|\bCAESAR,\s*PRESIDENT\s+EMPEROR\b|"
     r"\bMESSIAH,\s*\(|\bPOTUS,\s*FUTURE\s+MADAM\b|\bFRIENDS\s+OF\b|\bPOLITICAL\s+ACTION\b|"
-    r"\bVICTORY\s+FUND\b|\bLEADERSHIP\s+FUND\b|\bCITIZENS\s+FOR\b|\bAMERICANS\s+FOR\b"
+    r"\bVICTORY\s+FUND\b|\bLEADERSHIP\s+FUND\b|\bCITIZENS\s+FOR\b|\bAMERICANS\s+FOR\b|"
+    r"\bYODA\b|\bSTARWARS\b|\bGRYFFINDOR\b|\bPIKACHU\b|\bKERMIT\s+FROG\b|\bFROG,\s*KERMIT\b|"
+    r"\bNO\s+MIDDLE\s+NAME\b|\bAKA\s+BATMAN\b|\bTHE\s+PRINCE\s+OF\s+LOVE\b|\bSCHOOL\s+SCHOOL\b|"
+    r"\bHIP-?HOP\s+FOR\s+PRESIDENT\b|\bBARACK\s+OBAMA\s+MANDELA\b|\bMANDELA,\s*BARACK\s+OBAMA\b|"
+    r"\bKURT\s+(?:DONALD\s+)?COBAIN\b|\bCOBAIN,\s*KURT\b|\bBEYONC[EÉ\?]?\s+GISELLE\s+KNOWLES\b|"
+    r"\bKNOWLES,\s*BEYONC|\bMALCOLM\s+X\b|\bX,\s*MALCOLM\b|"
+    r"\b(?:KARDASHIAN|ZEN|WOODMEN|AFRICACANA|FRANCO|TEDASTAIN|SUAVE|TORSANNNNANNA|BRAZIL|CANADA|DOT|MORMAN|ANDERSON),\s*QUINCI\b"
+    r")"
+)
+_NORMALIZED_JUNK_RE = re.compile(
+    r"(?i)(?:"
+    r"\bTHIS\s+IS\s+FAKE\b|\bHIP-?HOP\s+FOR\s+PRESIDENT\b|\bFOR\s+(?:PREZ|PRESIDENT|CONGRESS|SENATE|HOUSE)\b|"
+    r"\bQUINCI\s+PRYCE\b|\bQUINCI\s+(?:PRESTON\s+KARDASHIAN|ZEN|WOODMEN|AFRICACANA|FRANCO|TEDASTAIN|SUAVE|TORSANNNNANNA|BRAZIL|CANADA|DOT|MORMAN|ANDERSON)\b|"
+    r"\bSUCK\s+MY\s+NUTS\b|\bCEEDEEZ\s+NUTS\b|\bBITCH\s+PLEASE\b|\bPONZI\s+SCHEMES?\s+SUCK\b|"
+    r"\bYODA\b|\bSTARWARS\b|\bGRYFFINDOR\b|\bPIKACHU\b|\bKERMIT\s+FROG\b|"
+    r"\bBEYONC[EÉ]?\s+GISELLE\s+KNOWLES\b|\bBARACK\s+OBAMA\s+MANDELA\b|\bKURT\s+(?:DONALD\s+)?COBAIN\b|"
+    r"\bMALCOLM\s+X\.?\b|\bNO\s+MIDDLE\s+NAME\b|\bAKA\s+BATMAN\b|\bTHE\s+PRINCE\s+OF\s+LOVE\b|"
+    r"\bKURIOS\s+(?:INSPECTOR\s+)?I\.?\b|\bJOE\s+NOBODY\s+MAGEE\b|\bHORACE\s+GODZILLA\s+ASHLEY\b"
     r")"
 )
 
 _PLACEHOLDER_TAIL_RE = re.compile(r"(?i)(?:\s*-\s*NONE\s*-|\bN\s*/\s*A\b|\bNONE\b|\bPOTUS\b|\bSUFFIX\b)")
 _TWO_COMMA_SUF_RE = re.compile(r"^([^,]+),\s*(JR|SR|II|III|IV|V)\.?\s*,\s*(.+)$", re.IGNORECASE)
 _TWO_COMMA_CRED_RE = re.compile(
-    r"^([^,]+),\s*((?:ESQ|MD|PHD|JD|DDS|DVM|DO|CPA|RN)\.?(?:\s+(?:ESQ|MD|PHD|JD|DDS|DVM|DO|CPA|RN)\.?)*)\s*,\s*(.+)$",
+    r"^([^,]+),\s*((?:ESQ|MD|PHD|JD|DDS|DVM|DO|CPA|RN|MSPH|MPH|MBA|DPM)\.?(?:\s+(?:ESQ|MD|PHD|JD|DDS|DVM|DO|CPA|RN|MSPH|MPH|MBA|DPM)\.?)*)\s*,\s*(.+)$",
     re.IGNORECASE,
 )
 _ONE_COMMA_LEAD_SUF_RE = re.compile(r"^([^,]+),\s*(JR|SR|II|III|IV)(?:\.\s*|\s+)([A-Za-z].+)$", re.IGNORECASE)
-_BEFORE_COMMA_CRED_RE = re.compile(r"(?i)\s+(?:D\.?V\.?M\.?|M\.?D\.?|PH\.?D\.?|ESQ\.?|J\.?D\.?|D\.?D\.?S\.?)\s*$")
+_BEFORE_COMMA_CRED_RE = re.compile(r"(?i)\s+(?:D\.?V\.?M\.?|M\.?D\.?|PH\.?D\.?|ESQ\.?|J\.?D\.?|D\.?D\.?S\.?|M\.?S\.?P\.?H\.?|M\.?P\.?H\.?|D\.?P\.?M\.?)\s*$")
 _DOT_SUF_BEFORE_COMMA_RE = re.compile(r"(?i)\.(JR|SR|II|III|IV)\.?\s*$")
+_COMPOUND_MIL_RANK_RE = re.compile(
+    r"(?i)\b(?:LT\.?\s*COL\.?|LTCOL\.?|BRIG\.?\s*GEN\.?|MAJ\.?\s*GEN\.?|LT\.?\s*GEN\.?|"
+    r"REAR\s+ADM\.?|VICE\s+ADM\.?|SGT\.?\s*MAJ\.?|M\.?SGT\.?|T\.?SGT\.?|S\.?SGT\.?)\b\.?"
+)
 _INLINE_HON_CRED_RE = re.compile(
     r"(?i)\b(?:MR\.?|MRS\.?|MS\.?|MISS|DR\.?|MISTER|REV\.?|REVEREND|HON\.?|HONORABLE|SIR|"
     r"CONGRESSMAN|CONGRESSWOMAN|SEN\.?|SENATOR|REP\.?|PROF\.?|ESQ\.?|ESQUIRE|"
     r"M\.?D\.?|PH\.?D\.?|D\.?D\.?S\.?|D\.?V\.?M\.?|F\.?A\.?C\.?S\.?|L\.?T\.?C\.?|"
-    r"USN|USAF|USA|USMC|USCG|COMMANDER|RET\.?|RETIRED|LLC|DRMIL|ADMM|UNREG)\b\.?"
+    r"M\.?S\.?P\.?H\.?|M\.?P\.?H\.?|M\.?B\.?A\.?|D\.?P\.?M\.?|PHARMD|PSYD|C\.?P\.?A\.?|"
+    r"USN|USAF|USA|USMC|USCG|COMMANDER|CMDR\.?|CDR\.?|RET\.?|RETIRED|LLC|DRMIL|ADMM|UNREG)\b\.?"
+)
+# Single-word military ranks & medical/professional suffixes stripped ONLY in the given/middle
+# portion when at least one non-rank alphabetic given token remains (protects surnames like
+# "Captain" and real first names like "Major R. Owens" or "Gen Olson", and protects "O'D" via negative lookbehind).
+_AFTER_ONLY_RANK_CRED_RE = re.compile(
+    r"(?i)(?<!')\b(?:COL\.?|CAPT\.?|SGT\.?|MAJ\.?|ADM\.?|GEN\.?|FR\.?|D\.?C\.?|O\.?D\.?|R\.?N\.?)\b\.?(?!')"
 )
 _LEAD_AFTER_COMMA_TITLE_RE = re.compile(
     r"(?i)^(?:MR\.?|MRS\.?|MS\.?|MISS|DR\.?|MD|M\.D\.|ESQ\.?|BISHOP|CHIEF|REV\.?|REVEREND|"
-    r"COLONEL|PRESIDENT|PASTOR|FATHER|COL\.?|CAPT\.?|PROF\.?)\s+(?=[A-Za-z])"
+    r"COLONEL|PRESIDENT|PASTOR|FATHER|LT\.?\s*COL\.?|LTCOL\.?|BRIG\.?\s*GEN\.?|"
+    r"COL\.?|CAPT\.?|SGT\.?|CDR\.?|CMDR\.?|ADM\.?|PROF\.?)\s+(?=[A-Za-z])"
 )
 _LEAD_V_INITIAL_RE = re.compile(r"^(V\.?)\s+([A-Za-z].*)$", re.IGNORECASE)
 _PAREN_NICK_RE = re.compile(r"\([^)]*\)")
@@ -546,6 +576,20 @@ _SUFFIX_DISPLAY: Mapping[str, str] = {
 
 _LOWER_SURNAME_PARTICLES: frozenset[str] = frozenset({
     "de", "del", "della", "der", "den", "da", "di", "du", "la", "le", "van", "von", "dos", "das", "los", "las",
+})
+
+# Explicit Scottish/Irish Mac* surnames taking internal CamelCase (prevents mangling non-Scottish names
+# like Maciejewski, Macareno, Maclovio, Maciel, Machek, Macklin, Machado, Macias).
+_SCOTTISH_MAC_SURNAMES: frozenset[str] = frozenset({
+    "macallister", "macarthur", "macaulay", "macauley", "macbain", "macbride", "maccabe",
+    "maccallum", "maccartney", "maccormack", "maccormick", "macculloch", "maccutcheon",
+    "macdermaid", "macdermott", "macdonald", "macdonnell", "macdougall", "macduff",
+    "macewen", "macfarlane", "macgillivray", "macglaflin", "macgovern", "macgowan",
+    "macgregor", "macguffie", "macinnes", "macintyre", "macivor", "mackell", "mackintosh",
+    "maclachlan", "maclaren", "maclean", "macleay", "maclellan", "macleod", "macmillan",
+    "macmullen", "macnair", "macnaughton", "macnaul", "macneal", "macnealy", "macneil",
+    "macneill", "macnicol", "macphee", "macpherson", "macqueen", "macrae", "macruari",
+    "mactaggart", "mactavish", "macvicar",
 })
 
 _NON_INFORMATIVE_PARTIES: frozenset[str] = frozenset({"", "UNK", "UN", "NNE", "OTH", "NONE", "NPA"})
@@ -602,6 +646,7 @@ class CandidateProfile:
     suffix: str
     min_cycle: int
     max_cycle: int
+    max_internal_cycle_gap: int
     cycles: frozenset[int]
     offices: frozenset[str]
     states: frozenset[str]
@@ -762,9 +807,26 @@ def _title_case_token(tok: str, *, is_surname_part: bool = False, is_first_surna
         return f"{head[:1].upper()}{head[1:]}'{tail[:1].upper()}{tail[1:]}"
     if low.startswith("mc") and len(low) >= 4:
         return f"Mc{low[2:3].upper()}{low[3:]}"
-    if low.startswith("mac") and len(low) >= 6 and low not in ("machado", "mackay", "mackey", "mackenzie", "macias"):
+    if low in _SCOTTISH_MAC_SURNAMES:
         return f"Mac{low[3:4].upper()}{low[4:]}"
     return f"{low[:1].upper()}{low[1:]}"
+
+
+def _dedupe_consecutive_tokens(parts: list[str]) -> list[str]:
+    """Collapse consecutive duplicate tokens (e.g. ``Paul F. F. Welday`` -> ``Paul F. Welday``),
+    preserving genuine 2-word reduplicated names (``Tuika Tuika``) when ``len(parts) == 2``.
+    """
+    if len(parts) < 3:
+        return parts
+    out: list[str] = []
+    prev_key = ""
+    for tok in parts:
+        key = re.sub(r"[^a-z]", "", tok.lower())
+        if key and key == prev_key:
+            continue
+        out.append(tok)
+        prev_key = key
+    return out
 
 
 def _format_display_name(
@@ -800,7 +862,7 @@ def _format_display_name(
         for i, st in enumerate(norm.last.split()):
             surname_parts.append(_title_case_token(st, is_surname_part=True, is_first_surname_tok=(i == 0)))
 
-    out_parts = [*given_parts, *surname_parts]
+    out_parts = _dedupe_consecutive_tokens([*given_parts, *surname_parts])
     if norm.suffix:
         out_parts.append(_SUFFIX_DISPLAY.get(norm.suffix.lower(), norm.suffix.upper()))
     display = re.sub(r"\s+", " ", " ".join(p for p in out_parts if p)).strip()
@@ -958,9 +1020,15 @@ def pre_normalize_fec_name(raw_name: str | None) -> ScrubbedFecName:
     s = re.sub(r"[*]+", " ", s)
     s = re.sub(r"(?i)\bMS\.?/MR\.?", " ", s)
     s = re.sub(r"(?i)\bMR/", " ", s)
-    # FEC Latin-1->ASCII replacement '?' inside alphabetic names (e.g. V?RONIQUE, MU?OZ, D?AMICO).
-    s_for_parse = re.sub(r"(?<=[A-Za-z])\?(?=[A-Za-z])", "E", s)
-    s_for_parse = re.sub(r"\?", " ", s_for_parse)
+    # FEC Latin-1->ASCII replacement '?' inside alphabetic names:
+    # - D?AMICO / O?CONNOR -> apostrophe ("D'AMICO", "O'CONNOR")
+    # - MU?OZ / BOLA?OS / TREVI?O -> Spanish 'ñ' ASCII transliteration ("MUNOZ", "BOLANOS", "TREVINO")
+    # - V?RONIQUE / CARR?T -> acute/circumflex vowel 'E' ("VERONIQUE", "CARRET")
+    # - remaining '?' -> stripped cleanly without inventing arbitrary letters.
+    s_for_parse = re.sub(r"(?i)\b([DLO])\?(?=[AEIOU])", r"\1'", s)
+    s_for_parse = re.sub(r"(?i)(?<=[AEIOU])\?(?=O(?:\b|S\b|Z\b|R\b))", "N", s_for_parse)
+    s_for_parse = re.sub(r"(?i)(?<=[BCDFGHJKLMNPQRSTVWXYZ])\?(?=[BCDFGHJKLMNPQRSTVWXYZ])", "E", s_for_parse)
+    s_for_parse = re.sub(r"\?", "", s_for_parse)
     s_for_parse = re.sub(r"\s+", " ", s_for_parse).strip()
     s_for_parse = re.sub(r",\s*,+", ", ", s_for_parse)
     s_for_parse = re.sub(r"(?:,\s*)+$", "", s_for_parse).strip()
@@ -1022,7 +1090,14 @@ def pre_normalize_fec_name(raw_name: str | None) -> ScrubbedFecName:
                 after = cand_after
             else:
                 break
-        cleaned_after = re.sub(r"\s+", " ", _INLINE_HON_CRED_RE.sub(" ", after)).strip()
+        cleaned_after = _COMPOUND_MIL_RANK_RE.sub(" ", after)
+        cleaned_after = _INLINE_HON_CRED_RE.sub(" ", cleaned_after)
+        # Strip inline single-word military ranks & credentials ONLY when another non-rank token remains
+        # (protects real given names like "Major R. Owens" and "Gen Olson").
+        rank_stripped = re.sub(r"\s+", " ", _AFTER_ONLY_RANK_CRED_RE.sub(" ", cleaned_after)).strip()
+        if rank_stripped and any(len(t) >= 2 for t in re.findall(r"[A-Za-z]+", rank_stripped)):
+            cleaned_after = rank_stripped
+        cleaned_after = re.sub(r"\s+", " ", cleaned_after).strip()
         if cleaned_after:
             after = cleaned_after
         # Protect two-letter given initials ("HAYWORTH, JD", "CARY, CJ L") before sdp credential collapse.
@@ -1067,7 +1142,8 @@ def pre_normalize_fec_name(raw_name: str | None) -> ScrubbedFecName:
                         family_tokens=parsed.family_tokens,
                     )
     else:
-        prepped = re.sub(r"\s+", " ", _INLINE_HON_CRED_RE.sub(" ", s_for_parse)).strip() or s_for_parse
+        prepped = _COMPOUND_MIL_RANK_RE.sub(" ", s_for_parse)
+        prepped = re.sub(r"\s+", " ", _INLINE_HON_CRED_RE.sub(" ", prepped)).strip() or s_for_parse
         parsed = sdp.normalize_person_name(prepped, surname_first=False)
 
     if parsed.is_non_person or not parsed.first or not parsed.last:
@@ -1085,7 +1161,34 @@ def pre_normalize_fec_name(raw_name: str | None) -> ScrubbedFecName:
             quarantine_reason=reason,
         )
 
+    # Quarantine single-letter surnames ("B. B. B.", "Don J. T.", "Tom T.", "Malcolm X.").
+    if len(re.sub(r"[^a-z]", "", parsed.last)) <= 1:
+        return ScrubbedFecName(
+            raw_name=raw_str,
+            scrubbed_prepped=prepped,
+            display_name=None,
+            normalized=None,
+            pii_tags=tuple(dict.fromkeys(pii_tags)),
+            has_vp_marker=has_vp_marker,
+            is_joint_ticket=is_joint_ticket,
+            quarantine_category=CATEGORY_NON_CANDIDATE,
+            quarantine_reason="single_letter_surname",
+        )
+
     display = _format_display_name(before_for_display, after_for_display, parsed)
+    # Run junk/spam/profanity/fictional filter on normalized display name too (catches comma-inverted fakes).
+    if _NORMALIZED_JUNK_RE.search(display):
+        return ScrubbedFecName(
+            raw_name=raw_str,
+            scrubbed_prepped=prepped,
+            display_name=None,
+            normalized=None,
+            pii_tags=tuple(dict.fromkeys(pii_tags)),
+            has_vp_marker=has_vp_marker,
+            is_joint_ticket=is_joint_ticket,
+            quarantine_category=CATEGORY_NON_CANDIDATE,
+            quarantine_reason="non_person_or_committee_or_joke",
+        )
     assert_no_emitted_pii(display, context=f"pre_normalize_fec_name({raw_str[:40]!r})")
 
     return ScrubbedFecName(
@@ -1327,25 +1430,208 @@ def fetch_pinned_fec_parquet(
 # --- Profile Aggregation, Splink Scoring, & Anti-Chaining Deduplication ---------------------------
 
 
-def _is_disjoint_multi_person_history(parsed_entries: Sequence[sdp.NormalizedPersonName]) -> bool:
-    """Detect a single ``candidate_id`` re-issued/overwritten across cycles to completely unrelated people."""
-    if len(parsed_entries) < 2:
+def _is_disjoint_multi_person_history(
+    parsed_rows: Sequence[tuple[Mapping[str, Any], ScrubbedFecName]],
+) -> bool:
+    """Detect a single ``candidate_id`` re-issued/overwritten across cycles to different people.
+
+    Uses structured per-row name compatibility (rather than bag-of-tokens or 3-char prefix overlap)
+    so genuine married-name shifts, nicknames, and middle-name-as-given filings are preserved while
+    re-issued multi-person IDs (e.g. ``H6NC05117``, ``H2CA46073``, ``H2WA03019``, ``H4FL16088``,
+    ``H6LA07081``, ``H6VA08104``, ``H0TX10042``, ``H2WV01037``, ``H2IN07047``) are quarantined.
+    """
+    if len(parsed_rows) < 2:
         return False
-    tok_sets: list[tuple[set[str], str, str]] = []
-    for p in parsed_entries:
-        ts = {t for t in (*p.last.split(), p.effective_given, *p.middle.split()) if len(t) >= 2}
-        if ts:
-            tok_sets.append((ts, re.sub(r"\s+", "", p.last), p.effective_given))
-    for i in range(len(tok_sets)):
-        ts_i, last_i, giv_i = tok_sets[i]
-        for j in range(i + 1, len(tok_sets)):
-            ts_j, last_j, giv_j = tok_sets[j]
-            if ts_i & ts_j:
+
+    # Aggregate unique parsed name variants with their active cycles, parties, PCCs, and parenthetical/quoted nicknames.
+    variants: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    for h, sc in parsed_rows:
+        np = sc.normalized
+        if np is None:
+            continue
+        key = (np.last, np.effective_given, np.middle, np.suffix)
+        rec = variants.get(key)
+        if rec is None:
+            rec = {
+                "norm": np,
+                "last_compact": re.sub(r"\s+", "", np.last),
+                "cycles": set(),
+                "parties": set(),
+                "pccs": set(),
+                "districts": set(),
+                "nick_toks": set(),
+            }
+            variants[key] = rec
+        if h.get("cycle") is not None:
+            rec["cycles"].add(int(h["cycle"]))
+        pty = str(h.get("party") or "").strip().upper()
+        if pty and pty not in _NON_INFORMATIVE_PARTIES:
+            rec["parties"].add(pty)
+        if (vpcc := validate_fec_committee_id(h.get("pcc"))) is not None:
+            rec["pccs"].add(vpcc)
+        dist = str(h.get("office_district") or "").strip().zfill(2)
+        if dist and dist != "00":
+            rec["districts"].add(dist)
+        for m_nick in (*_PAREN_NICK_RE.findall(sc.raw_name), *_QUOTE_NICK_RE.findall(sc.raw_name)):
+            for nt in re.findall(r"[A-Za-z]{2,}", m_nick):
+                rec["nick_toks"].add(nt.lower())
+
+    uniq = list(variants.values())
+    if len(uniq) < 2:
+        return False
+
+    def _given_variants_compatible(
+        n1: sdp.NormalizedPersonName,
+        n2: sdp.NormalizedPersonName,
+        nicks1: set[str],
+        nicks2: set[str],
+        *,
+        shared_pcc: bool,
+    ) -> bool:
+        g1_set = (
+            {n1.first, n1.effective_given}
+            | nicks1
+            | sdp.canonical_given_names(n1.first)
+            | sdp.canonical_given_names(n1.effective_given)
+            | {c for nt in nicks1 for c in sdp.canonical_given_names(nt)}
+        )
+        g2_set = (
+            {n2.first, n2.effective_given}
+            | nicks2
+            | sdp.canonical_given_names(n2.first)
+            | sdp.canonical_given_names(n2.effective_given)
+            | {c for nt in nicks2 for c in sdp.canonical_given_names(nt)}
+        )
+        g1_set.discard("")
+        g2_set.discard("")
+        if g1_set & g2_set:
+            return True
+        m1_toks = [t for t in n1.middle.split() if len(t) >= 2]
+        m2_toks = [t for t in n2.middle.split() if len(t) >= 2]
+        m1_set = {c for t in m1_toks for c in ({t} | sdp.canonical_given_names(t))}
+        m2_set = {c for t in m2_toks for c in ({t} | sdp.canonical_given_names(t))}
+        if (g1_set & m2_set) or (g2_set & m1_set):
+            return True
+        # Shared-PCC corroboration when one row uses middle initial as given (e.g. "James M. Harman" <-> "Mike Harman" on C00317156)
+        # or shares an unambiguous full middle name (e.g. "Vicente Tomas Garrido Blaz" <-> "Ben Garrido Blaz" on C00186825).
+        if shared_pcc:
+            if (m1_set & m2_set):
+                return True
+            if (n1.middle and n2.effective_given.startswith(n1.middle[0])) or (
+                n2.middle and n1.effective_given.startswith(n2.middle[0])
+            ):
+                return True
+        # Initial-to-name match (e.g. "W. G. Hefner" <-> "Bill Hefner" via initial / "E. G. Bud Shuster")
+        inits1 = {t[0] for t in (n1.first, *n1.middle.split()) if t}
+        inits2 = {t[0] for t in (n2.first, *n2.middle.split()) if t}
+        if (len(n1.first) == 1 and n1.first in inits2) or (len(n2.first) == 1 and n2.first in inits1):
+            return True
+        if n1.is_initial_only_given or n2.is_initial_only_given:
+            if inits1 & inits2:
+                return True
+        # Substring nickname or close spelling typo across given/middle tokens (e.g. Gus/Augustus, Yomi/Oluyomi, Vangie/Lavangelene, Willeam/William)
+        all1 = {t for t in (n1.first, n1.effective_given, *m1_toks) if len(t) >= 3}
+        all2 = {t for t in (n2.first, n2.effective_given, *m2_toks) if len(t) >= 3}
+        for a in all1:
+            for b in all2:
+                if a in b or b in a or _jaro_winkler(a, b) >= 0.84:
+                    return True
+        if _jaro_winkler(n1.effective_given, n2.effective_given) >= 0.80:
+            return True
+        return False
+
+    for i in range(len(uniq)):
+        u = uniq[i]
+        n1: sdp.NormalizedPersonName = u["norm"]
+        l1: str = u["last_compact"]
+        for j in range(i + 1, len(uniq)):
+            v = uniq[j]
+            n2: sdp.NormalizedPersonName = v["norm"]
+            l2: str = v["last_compact"]
+
+            # 1. Generational suffix conflict within the same candidate_id (e.g. Jr. vs III, Sr. vs Jr.).
+            if sdp.suffixes_conflict(n1.suffix, n2.suffix):
+                return True
+
+            # Skip exact name-order permutations / >=2-token shared multi-word re-orderings (e.g. "Johnson Sam" <-> "Sam Johnson",
+            # "Lenard Brenda Shivon" <-> "Brenda Shivon Lenard", "Soli Aumoeualogo Salanoa", "Padraig Lynch", "Caesar Augustine").
+            toks1 = {t for t in (n1.first, *n1.middle.split(), *n1.last.split()) if len(t) >= 2}
+            toks2 = {t for t in (n2.first, *n2.middle.split(), *n2.last.split()) if len(t) >= 2}
+            if toks1 and toks2 and (toks1 <= toks2 or toks2 <= toks1):
                 continue
-            if _jaro_winkler(last_i, last_j) >= 0.78 or _jaro_winkler(giv_i, giv_j) >= 0.78:
+            if len({t for t in toks1 & toks2 if len(t) >= 3}) >= 2 and not sdp.middle_names_conflict(
+                n1.middle, n2.middle, allow_nicknames=True
+            ):
                 continue
-            if any(a[:3] == b[:3] for a in ts_i for b in ts_j if len(a) >= 3 and len(b) >= 3):
+            if (l1 == n2.effective_given and l2 == n1.effective_given) or (l1 == n2.first and l2 == n1.first):
                 continue
+
+            shared_pcc = bool(u["pccs"] & v["pccs"])
+            lt1 = {t for t in n1.last.split() if len(t) >= 3}
+            lt2 = {t for t in n2.last.split() if len(t) >= 3}
+            surn_ok = (
+                l1 == l2
+                or bool(lt1 & lt2)
+                or (len(l1) >= 4 and len(l2) >= 4 and _jaro_winkler(l1, l2) >= 0.82)
+                or l1 in n2.middle.split()
+                or l2 in n1.middle.split()
+            )
+            giv_ok = _given_variants_compatible(n1, n2, u["nick_toks"], v["nick_toks"], shared_pcc=shared_pcc)
+            party_conflict = bool(u["parties"] and v["parties"] and not (u["parties"] & v["parties"]))
+            mid_conflict = sdp.middle_names_conflict(n1.middle, n2.middle, allow_nicknames=True)
+            gap = (
+                max(min(u["cycles"]), min(v["cycles"])) - min(max(u["cycles"]), max(v["cycles"]))
+                if u["cycles"] and v["cycles"]
+                else 0
+            )
+
+            # 2. Both surname AND given incompatible -> definite re-issued mixed ID!
+            if not surn_ok and not giv_ok:
+                return True
+
+            # 3. Surname incompatible with compatible given -> allow ONLY corroborated married/legal name change
+            #    (shared PCC or shared full middle token without middle conflict).
+            if not surn_ok:
+                m1_full = {t for t in n1.middle.split() if len(t) >= 3}
+                m2_full = {t for t in n2.middle.split() if len(t) >= 3}
+                full_mid_same = bool(m1_full & m2_full)
+                if mid_conflict or (not shared_pcc and not full_mid_same):
+                    return True
+
+            # 4. Given incompatible on same surname -> quarantine if corroborated by middle conflict,
+            #    party switch, or long multi-cycle gap (>= 10y), OR different non-empty PCCs with gap >= 6y.
+            if not giv_ok:
+                if mid_conflict or party_conflict or gap >= 10:
+                    return True
+                if u["pccs"] and v["pccs"] and not shared_pcc and gap >= 6:
+                    return True
+
+    return False
+
+
+def _strict_surnames_compatible(
+    a: CandidateProfile,
+    b: CandidateProfile,
+    *,
+    has_shared_pcc: bool,
+    given_compatible: bool,
+) -> bool:
+    """Strict surname-only compatibility check (NEVER matches one person's middle name against another's surname)."""
+    if a.last_compact == b.last_compact:
+        return True
+    if len(a.last_compact) >= 4 and len(b.last_compact) >= 4 and _jaro_winkler(a.last_compact, b.last_compact) >= 0.88:
+        return True
+    # Exact reversed (first, last) swap (e.g. "Nnabu Eze" <-> "Eze Nnabu", "Jenkins Doug" <-> "Doug Jenkins").
+    if (a.last_compact == b.first and b.last_compact == a.first) or (
+        a.last_compact == b.effective_given and b.last_compact == a.effective_given
+    ):
+        return True
+    if has_shared_pcc and given_compatible:
+        # True multi-word / hyphenated surname token overlap ONLY (e.g. Johnson <-> Lemons-Johnson,
+        # Bush <-> Bush-Boyd, Ekpete Kama <-> Ekpete), requiring a shared >=3-char surname token.
+        atoks = {t for t in a.normalized.last.split() if len(t) >= 3}
+        btoks = {t for t in b.normalized.last.split() if len(t) >= 3}
+        if atoks & btoks:
             return True
     return False
 
@@ -1744,7 +2030,7 @@ ORDER BY candidate_id
             continue
 
         # Detect re-issued / overwritten candidate_ids carrying completely unrelated people across cycles.
-        if cid not in fec_to_spine and _is_disjoint_multi_person_history([sc.normalized for _, sc in parsed_ok if sc.normalized]):
+        if cid not in fec_to_spine and _is_disjoint_multi_person_history(parsed_ok):
             stats["quarantined:reissued_mixed_id"] += 1
             uniq_disp = sorted({sc.display_name for _, sc in parsed_ok if sc.display_name})
             held_rows.append({
@@ -1829,6 +2115,12 @@ ORDER BY candidate_id
             assert_no_emitted_pii(al, context=f"candidate_alias:{cid}")
 
         cycles = frozenset(int(h["cycle"]) for h in hist if h["cycle"] is not None)
+        sorted_cycs = sorted(cycles)
+        max_internal_gap = (
+            max((sorted_cycs[i + 1] - sorted_cycs[i] for i in range(len(sorted_cycs) - 1)), default=0)
+            if len(sorted_cycs) >= 2
+            else 0
+        )
         offices = frozenset(str(h["office"]).strip().upper() for h in hist if h["office"] and str(h["office"]).strip())
         states = frozenset(
             str(h["office_state"]).strip().upper()
@@ -1879,6 +2171,7 @@ ORDER BY candidate_id
             suffix=best_suf,
             min_cycle=min(cycles),
             max_cycle=max(cycles),
+            max_internal_cycle_gap=max_internal_gap,
             cycles=cycles,
             offices=offices,
             states=states,
@@ -1993,19 +2286,13 @@ ORDER BY candidate_id
             continue
 
         ua, vb = projected_by_id[u], projected_by_id[v]
-        # Surname compatibility (ALWAYS required — even on shared PCC!).
-        surn_ok = _surnames_compatible(ua, vb)
-        if not surn_ok and has_shared_pcc:
-            # Allow hyphenated/maiden surname token overlap (e.g. JOHNSON <-> LEMONS-JOHNSON, LAMBERT <-> LINCOLN)
-            # strictly when given name ALSO matches and PCC is shared.
-            atoks = set(a.normalized.last.split())
-            btoks = set(b.normalized.last.split())
-            if (atoks & btoks) and _given_names_compatible(ua, vb):
-                surn_ok = True
-        if not surn_ok:
+        giv_ok = _given_names_compatible(ua, vb)
+        # Strict surname-only compatibility (ALWAYS required — even on shared PCC; NEVER matches
+        # one person's middle name against another person's surname!).
+        if not _strict_surnames_compatible(a, b, has_shared_pcc=has_shared_pcc, given_compatible=giv_ok):
             stats["rejected:incompatible_surname"] += 1
             continue
-        if not _given_names_compatible(ua, vb):
+        if not giv_ok:
             stats["rejected:incompatible_given"] += 1
             continue
 
@@ -2090,6 +2377,12 @@ ORDER BY candidate_id
 
         tier: str | None = None
         if has_shared_pcc:
+            # Guard against 26+y dormant-ID PCC hijacks (e.g. 1980 ID reassigned to another candidate's PCC in 2022).
+            if (gap >= 26 or a.max_internal_cycle_gap >= 26 or b.max_internal_cycle_gap >= 26) and not (
+                exact_last and exact_canon and (full_mid_match or mid_init_match or (not a.middle and not b.middle and sfreq <= 80))
+            ):
+                stats["rejected:dormant_pcc_hijack"] += 1
+                continue
             tier = "shared_pcc"
         elif same_state:
             if init_only:
@@ -2121,12 +2414,20 @@ ORDER BY candidate_id
                 if not same_party and not (full_mid_match and gap <= 6):
                     stats["rejected:same_state_no_party"] += 1
                     continue
-                if not same_dist and not mid_init_match and sfreq > 120:
-                    stats["rejected:same_state_common_surname_no_mid"] += 1
-                    continue
-                if not same_dist and not full_mid_match and sfreq > 300:
-                    stats["rejected:same_state_top_surname_no_full_mid"] += 1
-                    continue
+                if not same_dist:
+                    if not mid_init_match:
+                        # Cross-office / Senate same-state without middle-initial confirmation:
+                        # block common surnames (> 50) and > 8y gaps (except rare <= 10 exact-name surnames up to 12y).
+                        if not (
+                            (gap <= 8 and sfreq <= 50 and (gap <= 4 or (exact_first and nfreq <= 6)))
+                            or (gap <= 12 and sfreq <= 10 and exact_first and nfreq <= 4)
+                        ):
+                            stats["rejected:same_state_cross_office_no_mid"] += 1
+                            continue
+                    elif not full_mid_match:
+                        if sfreq > 200 or (sfreq > 80 and gap > 10):
+                            stats["rejected:same_state_top_surname_no_full_mid"] += 1
+                            continue
             if mw < 7.5:
                 stats["rejected:splink_weight_below_threshold"] += 1
                 continue
@@ -2592,6 +2893,12 @@ def refresh_receipts_with_audits(bundle_dir: Path) -> dict[str, Any]:
 # --- Receipt-Strict Fail-Closed Bundle Loader -----------------------------------------------------
 
 
+def _receipt_bytes_match(exp: Mapping[str, Any], actual_len: int) -> bool:
+    """Strictly verify receipt ``bytes`` field is an int matching ``actual_len`` (never ``TypeError`` on ``None``)."""
+    raw_bytes = exp.get("bytes")
+    return isinstance(raw_bytes, int) and not isinstance(raw_bytes, bool) and raw_bytes == actual_len
+
+
 def load_fec_candidates_bundle(
     source: Pins | Path,
     *,
@@ -2642,7 +2949,7 @@ def load_fec_candidates_bundle(
                         f"FEC-CANDIDATES RECEIPTS.json missing required output key {key!r}"
                     )
                 exp = by_out_name[key]
-                if actual_sha != exp.get("sha256") or len(body) != int(exp.get("bytes", -1)):
+                if actual_sha != exp.get("sha256") or not _receipt_bytes_match(exp, len(body)):
                     raise ValueError(
                         f"FEC-CANDIDATES pin {pin_key!r} disagrees with RECEIPTS.json for {key!r}"
                     )
@@ -2664,7 +2971,7 @@ def load_fec_candidates_bundle(
                         f"FEC-CANDIDATES RECEIPTS.json missing required audit key {akey!r}"
                     )
                 exp = by_audit_name[akey]
-                if asha != exp.get("sha256") or len(abody) != int(exp.get("bytes", -1)):
+                if asha != exp.get("sha256") or not _receipt_bytes_match(exp, len(abody)):
                     raise ValueError(
                         f"FEC-CANDIDATES audit pin {apin_key!r} disagrees with RECEIPTS.json for {akey!r}"
                     )
@@ -2702,7 +3009,7 @@ def load_fec_candidates_bundle(
             actual_sha = sha256_bytes(body)
             if verify_receipts:
                 exp = by_out_name[key]
-                if actual_sha != exp.get("sha256") or len(body) != int(exp.get("bytes", -1)):
+                if actual_sha != exp.get("sha256") or not _receipt_bytes_match(exp, len(body)):
                     raise ValueError(
                         f"FEC-CANDIDATES file out/{fname} disagrees with RECEIPTS.json for {key!r}"
                     )
@@ -2727,7 +3034,7 @@ def load_fec_candidates_bundle(
                             f"FEC-CANDIDATES RECEIPTS.json missing audit entry for existing audit/{afname}"
                         )
                     exp = by_audit_name[akey]
-                    if asha != exp.get("sha256") or len(abody) != int(exp.get("bytes", -1)):
+                    if asha != exp.get("sha256") or not _receipt_bytes_match(exp, len(abody)):
                         raise ValueError(
                             f"FEC-CANDIDATES audit/{afname} disagrees with RECEIPTS.json for {akey!r}"
                         )
@@ -2948,7 +3255,138 @@ def build_fec_candidates_landing(
             })
             result.stats["spine_links:ready"] += 1
 
-    # 2. Columnar `land_people_bulk` for all net-new `federal_candidate` clusters!
+    # 2. Re-anchor / MST-partition any net-new cluster colliding with `reserved_fec_ids` so NO unreserved
+    #    member is silently dropped and NO multi-ID entity is ever emitted with 0 positive judgements!
+    work_people = bundle.people
+    work_memberships = bundle.memberships
+    if reserved_fec and work_memberships.num_rows > 0:
+        res_arr = pa.array(sorted(reserved_fec), type=pa.string())
+        res_mask = pc.is_in(work_memberships["source_identifier"], value_set=res_arr)
+        overlap_count = int(pc.sum(res_mask).as_py() or 0)
+    else:
+        overlap_count = 0
+
+    if overlap_count > 0:
+        affected_anchors = sorted(set(work_memberships.filter(res_mask)["anchor_identifier"].to_pylist()))
+        aff_arr = pa.array(affected_anchors, type=pa.string())
+        keep_ppl_mask = pc.invert(pc.is_in(work_people["anchor_identifier"], value_set=aff_arr))
+        keep_mem_mask = pc.invert(pc.is_in(work_memberships["anchor_identifier"], value_set=aff_arr))
+
+        unaffected_people = work_people.filter(keep_ppl_mask)
+        unaffected_memberships = work_memberships.filter(keep_mem_mask)
+        aff_people_by_anc = {
+            r["anchor_identifier"]: r
+            for r in work_people.filter(pc.invert(keep_ppl_mask)).to_pylist()
+        }
+        aff_mems_by_anc: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        aff_member_ids: set[str] = set()
+        for mr in work_memberships.filter(pc.invert(keep_mem_mask)).to_pylist():
+            aff_mems_by_anc[mr["anchor_identifier"]].append(mr)
+            aff_member_ids.add(mr["source_identifier"])
+
+        # Build surviving undirected adjacency over unreserved members of affected clusters from dedupe_links.
+        surv_adj: dict[str, set[str]] = defaultdict(set)
+        if bundle.dedupe_links.num_rows > 0:
+            for li, ri in zip(
+                bundle.dedupe_links["left_source_identifier"].to_pylist(),
+                bundle.dedupe_links["right_source_identifier"].to_pylist(),
+                strict=True,
+            ):
+                if li in aff_member_ids and ri in aff_member_ids and li not in reserved_fec and ri not in reserved_fec:
+                    surv_adj[li].add(ri)
+                    surv_adj[ri].add(li)
+
+        rebuilt_people_rows: list[dict[str, Any]] = []
+        rebuilt_mem_rows: list[dict[str, Any]] = []
+        for orig_anc in affected_anchors:
+            orig_ppl = aff_people_by_anc.get(orig_anc)
+            orig_mems = aff_mems_by_anc.get(orig_anc, [])
+            surv_by_id = {m["source_identifier"]: m for m in orig_mems if m["source_identifier"] not in reserved_fec}
+            result.stats["net_new_people:reserved_member_skipped"] += len(orig_mems) - len(surv_by_id)
+            if not surv_by_id:
+                continue
+
+            # Partition surviving unreserved members into connected components under surviving dedupe edges.
+            visited: set[str] = set()
+            for start_cid in sorted(surv_by_id):
+                if start_cid in visited:
+                    continue
+                comp: list[str] = []
+                stack = [start_cid]
+                visited.add(start_cid)
+                while stack:
+                    cur = stack.pop()
+                    comp.append(cur)
+                    for nb in sorted(surv_adj.get(cur, ())):
+                        if nb in surv_by_id and nb not in visited:
+                            visited.add(nb)
+                            stack.append(nb)
+                comp.sort()
+                new_anc = comp[0]
+                # Select cleanest scrubbed canonical name among surviving component members.
+                best_mem = max(
+                    (surv_by_id[c] for c in comp),
+                    key=lambda m: (len(m["scrubbed_name"] or ""), int(m["max_cycle"] or 0), m["source_identifier"]),
+                )
+                canon_name = best_mem["scrubbed_name"]
+                comp_aliases = sorted({
+                    surv_by_id[c]["scrubbed_name"]
+                    for c in comp
+                    if surv_by_id[c]["scrubbed_name"] and surv_by_id[c]["scrubbed_name"] != canon_name
+                })
+                rebuilt_people_rows.append({
+                    "anchor_system": "fec_candidate",
+                    "anchor_identifier": new_anc,
+                    "source_identifier_raw": new_anc,
+                    "canonical_name": canon_name,
+                    "birth_year": orig_ppl["birth_year"] if orig_ppl else None,
+                    "primary_role": orig_ppl["primary_role"] if orig_ppl else FEDERAL_CANDIDATE_PRIMARY_ROLE,
+                    "status": orig_ppl["status"] if orig_ppl else "active",
+                    "audience": orig_ppl["audience"] if orig_ppl else PUBLIC_AUDIENCE,
+                    "audience_ruling": orig_ppl["audience_ruling"] if orig_ppl else PUBLIC_FEDERAL_CANDIDATES,
+                    "aliases": comp_aliases,
+                    "cluster_size": len(comp),
+                    "min_cycle": min(int(surv_by_id[c]["min_cycle"]) for c in comp),
+                    "max_cycle": max(int(surv_by_id[c]["max_cycle"]) for c in comp),
+                    "offices": orig_ppl["offices"] if orig_ppl else "",
+                    "states": orig_ppl["states"] if orig_ppl else "US",
+                    "parties": orig_ppl["parties"] if orig_ppl else "UNK",
+                    "locator": surv_by_id[new_anc]["locator"],
+                })
+                for c in comp:
+                    m = surv_by_id[c]
+                    rebuilt_mem_rows.append({
+                        "anchor_system": "fec_candidate",
+                        "anchor_identifier": new_anc,
+                        "source_system": m["source_system"],
+                        "source_identifier": c,
+                        "is_primary": c == new_anc,
+                        "valid_from": m["valid_from"],
+                        "valid_through": m["valid_through"],
+                        "scrubbed_name": m["scrubbed_name"],
+                        "min_cycle": m["min_cycle"],
+                        "max_cycle": m["max_cycle"],
+                        "locator": m["locator"],
+                    })
+                result.stats["net_new_people:reanchored_subclusters"] += 1
+
+        if rebuilt_people_rows:
+            rebuilt_ppl_tbl = pa.table(
+                {f.name: [r[f.name] for r in rebuilt_people_rows] for f in work_people.schema},
+                schema=work_people.schema,
+            )
+            rebuilt_mem_tbl = pa.table(
+                {f.name: [r[f.name] for r in rebuilt_mem_rows] for f in work_memberships.schema},
+                schema=work_memberships.schema,
+            )
+            work_people = pa.concat_tables([unaffected_people, rebuilt_ppl_tbl])
+            work_memberships = pa.concat_tables([unaffected_memberships, rebuilt_mem_tbl])
+        else:
+            work_people = unaffected_people
+            work_memberships = unaffected_memberships
+
+    # 3. Columnar `land_people_bulk` for all net-new `federal_candidate` clusters (with primary `valid_from`
+    #    projected onto `candidates_tbl` so primary `identifiers.valid_from` matches `claims_bulk`)!
     cand_cols = [
         "anchor_system",
         "anchor_identifier",
@@ -2961,8 +3399,13 @@ def build_fec_candidates_landing(
         "aliases",
         "locator",
     ]
-    candidates_tbl = bundle.people.select(cand_cols)
-    secondary_mem = bundle.memberships.filter(pc.invert(bundle.memberships["is_primary"]))
+    candidates_tbl = work_people.select(cand_cols)
+    if work_people.num_rows > 0 and work_memberships.num_rows > 0:
+        primary_mem = work_memberships.filter(work_memberships["is_primary"])
+        pm_idx = pc.index_in(work_people["anchor_identifier"], value_set=primary_mem["anchor_identifier"])
+        candidates_tbl = candidates_tbl.append_column("valid_from", pc.take(primary_mem["valid_from"], pm_idx))
+        candidates_tbl = candidates_tbl.append_column("valid_through", pc.take(primary_mem["valid_through"], pm_idx))
+    secondary_mem = work_memberships.filter(pc.invert(work_memberships["is_primary"]))
     extra_ids_tbl = secondary_mem.select([
         "anchor_system",
         "anchor_identifier",
@@ -2992,8 +3435,8 @@ def build_fec_candidates_landing(
 
     # Filter memberships strictly to admitted net-new identifiers before emitting columnar L1 claims.
     admitted_ids_arr = people_landing.identifiers["source_identifier"]
-    admitted_mem = bundle.memberships.filter(
-        pc.is_in(bundle.memberships["source_identifier"], value_set=admitted_ids_arr)
+    admitted_mem = work_memberships.filter(
+        pc.is_in(work_memberships["source_identifier"], value_set=admitted_ids_arr)
     )
     result.claims_bulk = _build_claims_bulk_arrow(
         admitted_mem,

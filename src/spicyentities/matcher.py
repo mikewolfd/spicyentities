@@ -41,6 +41,7 @@ from typing import Any, Literal, Protocol
 
 import duckdb
 import pyarrow as pa
+import spicy_docs_persons as sdp
 import splink.comparison_level_library as cll
 import splink.comparison_library as cl
 from splink import DuckDBAPI, Linker, SettingsCreator, block_on
@@ -50,18 +51,12 @@ from spicyentities.guards import PERSON_SYSTEMS, once_per_entity_systems
 
 MATCHER_VERSION = "spicyentities-splink-person@1"
 
-# Forward Wave 2/3/4 once_per_entity person registries not yet in RefSpec's installed pin.
-_FORWARD_ONCE_PER_ENTITY_PERSON_SYSTEMS: frozenset[str] = frozenset({
-    "courtlistener_person",
-    "scdb_justice",
-})
-
 # Core registries whose IDs strictly denote one person each and may never merge two distinct values.
-# Derived dynamically from guards.once_per_entity_systems() & guards.PERSON_SYSTEMS (excluding bonica_rid
-# so DIME split-rid reconciliation stays opt-in) union forward judicial registries.
+# Derived dynamically from RefSpec-backed guards.once_per_entity_systems() & guards.PERSON_SYSTEMS
+# (includes bioguide, fjc, courtlistener_person, scdb_justice, nppes, sec_person, wikidata, etc.;
+# excludes bonica_rid so DIME split-rid reconciliation stays opt-in).
 DEFAULT_ONCE_PER_ENTITY_SYSTEMS: frozenset[str] = frozenset(
-    ((set(once_per_entity_systems()) & set(PERSON_SYSTEMS)) - {"bonica_rid"})
-    | _FORWARD_ONCE_PER_ENTITY_PERSON_SYSTEMS
+    (set(once_per_entity_systems()) & set(PERSON_SYSTEMS)) - {"bonica_rid"}
 )
 
 # Unambiguous generational suffixes (never middle initials).
@@ -300,6 +295,7 @@ class NormalizedPersonName:
     suffix: str
     is_initial_only_given: bool
     has_ticket_role_marker: bool = False
+    is_non_person: bool = False
     all_tokens: tuple[str, ...] = ()
 
     @property
@@ -465,9 +461,91 @@ class StdlibPersonNameNormalizer:
         )
 
 
+_DIME_LEADING_SUFFIX_RE = re.compile(
+    r"^([^,]+),\s*(jr|sr|ii|iii|iv)\.?(?:,\s*|\s+)([A-Za-z].*)$",
+    re.IGNORECASE,
+)
+
+
+def _canonical_given_via_sdp(token: str) -> str:
+    """Canonicalize unambiguous nicknames via `spicy_docs_persons` without collapsing ambiguous nicknames.
+
+    For unambiguous nicknames (`"bob"` -> `{"robert"}`), returns the unique formal target.
+    For ambiguous nicknames (`"ted"` -> `{"edward", "theodore"}`, `"chris"` -> `{"christina", ...}`),
+    keeps the folded token so sibling nicknames (`"ted"` vs `"ned"`) never falsely equate on `given_canon`.
+    """
+    if not token:
+        return ""
+    cands = sdp.canonical_given_names(token)
+    if len(cands) == 1:
+        return next(iter(cands))
+    return token
+
+
+class SpicyDocsPersonsNormalizer:
+    """Default civic person-name normalizer delegating to vendored `spicy-docs-persons` (ss-oiux Wave 1).
+
+    Preserves P0/P1 invariants:
+    - Middle initial `"V."` stays in `middle` (`"John V. Smith"`, `"John V. Smith Jr."`, `"Smith, John V."`).
+    - When `effective_given` promotes the leading middle token (`"J. Edgar Hoover"` -> `effective_given='edgar'`),
+      the promoted token is shifted out of `middle` so `"J. Edgar Hoover"` vs `"Edgar A. Hoover"` never conflicts.
+    - DIME comma-leading generational suffixes (`"humphrey, iii hubert h"`) and running-mate role markers
+      (`"bentsen, lloyd m jr vice president"`) normalize cleanly while preserving `has_ticket_role_marker`.
+    """
+
+    version: str = f"spicy-docs-persons@0.1.0:{sdp.nickname_table_sha256()[:12]}"
+
+    def normalize(self, raw_name: str) -> NormalizedPersonName:
+        text = (raw_name or "").strip()
+        has_ticket_marker = bool(_TICKET_ROLE_RE.search(text))
+        prepped = _TICKET_ROLE_RE.sub(" ", text).strip()
+        if m := _DIME_LEADING_SUFFIX_RE.match(prepped):
+            prepped = f"{m.group(1)}, {m.group(3)}, {m.group(2)}"
+
+        parsed = sdp.normalize_person_name(prepped)
+        is_non_person = bool(parsed.is_non_person or sdp.is_non_person_or_error_name(prepped))
+
+        first = parsed.first
+        effective_given = parsed.effective_given
+        middle_parts = parsed.middle.split() if parsed.middle else []
+        if len(first) == 1 and middle_parts and middle_parts[0] == effective_given and len(effective_given) > 1:
+            remaining_middle_parts = middle_parts[1:]
+            middle = " ".join(remaining_middle_parts)
+        else:
+            remaining_middle_parts = middle_parts
+            middle = parsed.middle
+
+        last = parsed.last
+        last_compact = re.sub(r"\s+", "", last)
+        given_canon = _canonical_given_via_sdp(effective_given)
+        last_canon = _canonical_given_via_sdp(last_compact)
+        all_tokens = tuple(
+            dict.fromkeys(
+                t
+                for t in (*first.split(), effective_given, *remaining_middle_parts, *last.split(), last_compact)
+                if t
+            )
+        )
+
+        return NormalizedPersonName(
+            first=first,
+            middle=middle,
+            effective_given=effective_given,
+            given_canon=given_canon,
+            last=last,
+            last_compact=last_compact,
+            last_canon=last_canon,
+            suffix=parsed.suffix,
+            is_initial_only_given=parsed.is_initial_only_given,
+            has_ticket_role_marker=has_ticket_marker,
+            is_non_person=is_non_person,
+            all_tokens=all_tokens,
+        )
+
+
 def load_default_normalizer() -> NameNormalizer:
-    """Return the active person-name normalizer (clean drop-in seam for vendored `spicy_docs_persons`)."""
-    return StdlibPersonNameNormalizer()
+    """Return the active person-name normalizer (`SpicyDocsPersonsNormalizer` backed by `spicy-docs-persons`)."""
+    return SpicyDocsPersonsNormalizer()
 
 
 @dataclass(frozen=True, slots=True)
@@ -512,6 +590,7 @@ class ProjectedPersonRecord:
     suffix: str
     is_initial_only_given: bool
     has_ticket_role_marker: bool
+    is_non_person: bool
     all_tokens: tuple[str, ...]
     org_norm: str
     state: str
@@ -608,6 +687,7 @@ def project_person_record(
         suffix=parsed.suffix,
         is_initial_only_given=parsed.is_initial_only_given,
         has_ticket_role_marker=parsed.has_ticket_role_marker,
+        is_non_person=parsed.is_non_person,
         all_tokens=parsed.all_tokens,
         org_norm=org_norm,
         state=state,
@@ -989,10 +1069,12 @@ def _surnames_compatible(u: ProjectedPersonRecord, v: ProjectedPersonRecord) -> 
 
 
 def _given_names_compatible(u: ProjectedPersonRecord, v: ProjectedPersonRecord) -> bool:
-    """Check whether given names are compatible (exact, nickname, initial match, reversed, or JW >= 0.85)."""
+    """Check whether given names are compatible (exact, nickname via spicy_docs_persons, initial, reversed, or JW)."""
     if not u.given_canon or not v.given_canon:
         return False
     if u.given_canon == v.given_canon:
+        return True
+    if sdp.given_names_compatible(u.effective_given, v.effective_given, allow_nicknames=True, allow_initial=True):
         return True
     if u.given_canon == v.last_canon and u.last_canon == v.given_canon:
         return True
@@ -1061,9 +1143,11 @@ def check_cannot_link(
             f"re-issued bioguide {u.source_id} (bioguide vs bioguide_previous) denotes distinct holders",
         )
 
-    # (f) Mixed upstream record or shared-ticket running-mate guard (Dewey Bartlett cand181237, DIME shared FEC).
+    # (f) Mixed upstream record, non-person placeholder, or shared-ticket running-mate guard.
     if u.is_mixed_record or v.is_mixed_record:
         return ("mixed_upstream_record", f"mixed upstream record flagged ({u.record_id}, {v.record_id})")
+    if u.is_non_person or v.is_non_person:
+        return ("non_person_name_guard", f"non-person or placeholder name refused ({u.raw_name!r}, {v.raw_name!r})")
     if (u.is_shared_ticket or v.is_shared_ticket or u.has_ticket_role_marker or v.has_ticket_role_marker) and (
         u.last_compact != v.last_compact
     ):
@@ -1083,7 +1167,7 @@ def check_cannot_link(
     if not _given_names_compatible(u, v):
         return ("incompatible_given_name", f"given names incompatible ({u.effective_given!r} vs {v.effective_given!r})")
 
-    # (d) Explicit middle-name / middle-initial conflicts (`John A. Smith` vs `John B. Smith`).
+    # (d) Explicit middle-name / middle-initial conflicts (`John A. Smith` vs `John B. Smith`, `H. W.` vs `H. C.`).
     if u.middle_initial and v.middle_initial:
         # Ignore maiden/compound surname token carried in middle slot.
         u_mid_is_v_last = u.middle.replace(" ", "") == v.last_compact or v.last_compact in u.middle.split()
@@ -1094,13 +1178,25 @@ def check_cannot_link(
                     "middle_name_conflict",
                     f"conflicting middle initials ({u.middle_initial!r} != {v.middle_initial!r})",
                 )
-            u_m0 = u.middle.split()[0]
-            v_m0 = v.middle.split()[0]
-            if len(u_m0) > 1 and len(v_m0) > 1 and not (u_m0.startswith(v_m0) or v_m0.startswith(u_m0)):
-                if _jaro_winkler(u_m0, v_m0) < 0.80:
+            if sdp.middle_names_conflict(u.middle, v.middle, allow_nicknames=True):
+                u_mtoks = u.middle.split()
+                v_mtoks = v.middle.split()
+                # Tolerate minor single-token spelling typos (e.g. "micheal" vs "michael") when initials match.
+                minor_typo = (
+                    len(u_mtoks) == 1
+                    and len(v_mtoks) == 1
+                    and len(u_mtoks[0]) > 1
+                    and len(v_mtoks[0]) > 1
+                    and (
+                        u_mtoks[0].startswith(v_mtoks[0])
+                        or v_mtoks[0].startswith(u_mtoks[0])
+                        or _jaro_winkler(u_mtoks[0], v_mtoks[0]) >= 0.88
+                    )
+                )
+                if not minor_typo:
                     return (
                         "middle_name_conflict",
-                        f"conflicting middle names ({u_m0!r} != {v_m0!r})",
+                        f"conflicting middle names ({u.middle!r} != {v.middle!r})",
                     )
 
     # (e) Impossible temporal / birth-year gaps (corrupted-DOB tolerance ONLY under exact multi-anchor corroboration).

@@ -2781,6 +2781,117 @@
         "meaning": "Discriminated ct_witness_appearance identifier join to an L1 record in source/bundle-identifier-claims that carries it."
       },
       {
+        "id": "urn:spicyentities:relationship:entity-identifiers-courtlistener-person",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "courtlistener_person"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "courtlistener_person"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated courtlistener_person identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-scdb-justice",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "scdb_justice"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "scdb_justice"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated scdb_justice identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-senate-nomination",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "senate_nomination"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "senate_nomination"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated senate_nomination identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
         "id": "urn:spicyentities:relationship:entity-judgements-left",
         "source": {
           "dataset": "entity-judgements",

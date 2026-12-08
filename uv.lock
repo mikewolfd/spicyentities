@@ -1009,7 +1009,7 @@ wheels = [
 [[package]]
 name = "refspec"
 version = "0.1.0.dev31"
-source = { git = "https://github.com/Formspec-Labs/RefSpec.git?rev=aa0fbf5e27333cbdb2e17a511ae79cc080df5cbf#aa0fbf5e27333cbdb2e17a511ae79cc080df5cbf" }
+source = { git = "https://github.com/Formspec-Labs/RefSpec.git?rev=914527dccd1c673d9ed96ba1b007ca4ace89196e#914527dccd1c673d9ed96ba1b007ca4ace89196e" }
 dependencies = [
     { name = "backports-zstd" },
     { name = "duckdb" },
@@ -1263,6 +1263,14 @@ wheels = [
 ]
 
 [[package]]
+name = "spicy-docs-persons"
+version = "0.1.0"
+source = { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/914527dccd1c673d9ed96ba1b007ca4ace89196e/vendor/spicy_docs_persons-0.1.0-py3-none-any.whl" }
+wheels = [
+    { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/914527dccd1c673d9ed96ba1b007ca4ace89196e/vendor/spicy_docs_persons-0.1.0-py3-none-any.whl", hash = "sha256:c5c6735d504dc026cdcb160c8e6ac87749f542d60c603316f272ef83cec983b8" },
+]
+
+[[package]]
 name = "spicyentities"
 version = "0.1.0"
 source = { editable = "." }
@@ -1273,6 +1281,7 @@ dependencies = [
     { name = "pyarrow" },
     { name = "pyyaml" },
     { name = "refspec" },
+    { name = "spicy-docs-persons" },
     { name = "splink" },
 ]
 
@@ -1294,7 +1303,8 @@ requires-dist = [
     { name = "duckdb", specifier = ">=1.5" },
     { name = "pyarrow", specifier = ">=18.0" },
     { name = "pyyaml", specifier = ">=6.0" },
-    { name = "refspec", git = "https://github.com/Formspec-Labs/RefSpec.git?rev=aa0fbf5e27333cbdb2e17a511ae79cc080df5cbf" },
+    { name = "refspec", git = "https://github.com/Formspec-Labs/RefSpec.git?rev=914527dccd1c673d9ed96ba1b007ca4ace89196e" },
+    { name = "spicy-docs-persons", url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/914527dccd1c673d9ed96ba1b007ca4ace89196e/vendor/spicy_docs_persons-0.1.0-py3-none-any.whl" },
     { name = "splink", specifier = ">=4.0" },
 ]
 

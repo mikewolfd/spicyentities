@@ -15,6 +15,7 @@ dependencies = [
     "pyarrow>=18.0",
     "pyyaml>=6.0",
     "refspec>=0.1.0.dev31",
+    "spicy-docs-persons==0.1.0",
     "splink>=4.0",
 ]
 
@@ -57,7 +58,8 @@ override-dependencies = [
 
 [tool.uv.sources]
 data-design-kit = { git = "https://github.com/mikewolfd/data-design-kit.git", rev = "b3c1bde964a9a5a2860ede71c4cc5752fee5272a" }
-refspec = { git = "https://github.com/Formspec-Labs/RefSpec.git", rev = "aa0fbf5e27333cbdb2e17a511ae79cc080df5cbf" }
+refspec = { git = "https://github.com/Formspec-Labs/RefSpec.git", rev = "914527dccd1c673d9ed96ba1b007ca4ace89196e" }
+spicy-docs-persons = { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/914527dccd1c673d9ed96ba1b007ca4ace89196e/vendor/spicy_docs_persons-0.1.0-py3-none-any.whl" }
 spicy-docs = { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/aa0fbf5e27333cbdb2e17a511ae79cc080df5cbf/vendor/spicy_docs-0.85.0%2Breaders.20261203.5-py3-none-any.whl" }
 spicy-docs-citations = { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/aa0fbf5e27333cbdb2e17a511ae79cc080df5cbf/vendor/spicy_docs_citations-1.2.3-py3-none-any.whl" }
 rulespec-artifacts = { url = "https://raw.githubusercontent.com/Formspec-Labs/RefSpec/aa0fbf5e27333cbdb2e17a511ae79cc080df5cbf/vendor/rulespec_artifacts-1.1.3-py3-none-any.whl" }

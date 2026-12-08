@@ -105,9 +105,10 @@ def _parse_challenge_person_pair(item: dict) -> tuple[PersonMatchInput, PersonMa
         m = re.search(r"gives bioguide ([A-Z0-9]+) both ICPSR", basis)
         assert m, f"Unparsed multi-icpsr item: {basis}"
         bioguide = m.group(1)
+        # Use a real two-token synthetic name (not "Member ...", which is a civic title stripped by spicy-docs-persons).
         return (
-            PersonMatchInput(f"{iid}:L", left_sys, left_id, f"Member {bioguide}", org="us congress", external_ids={"bioguide": bioguide}),
-            PersonMatchInput(f"{iid}:R", right_sys, right_id, f"Member {bioguide}", org="us congress", external_ids={"bioguide": bioguide}),
+            PersonMatchInput(f"{iid}:L", left_sys, left_id, f"Jordan {bioguide}", org="us congress", external_ids={"bioguide": bioguide}),
+            PersonMatchInput(f"{iid}:R", right_sys, right_id, f"Jordan {bioguide}", org="us congress", external_ids={"bioguide": bioguide}),
         )
 
     if cat == "hard-positive:reissued-bioguide":
@@ -595,3 +596,102 @@ def test_train_em_small_dataset_fallback_and_deterministic_em_training() -> None
     assert r1.manifest.em_trained is True
     assert r1.manifest.config_digest == r2.manifest.config_digest
     assert len(r1.accepted) == len(r2.accepted) == 500
+
+
+def test_spicy_docs_persons_default_normalizer_and_guards() -> None:
+    """Verify `SpicyDocsPersonsNormalizer` is the default normalizer and preserves all P0/P1/DIME/nickname guards."""
+    from spicyentities.matcher import SpicyDocsPersonsNormalizer, load_default_normalizer
+
+    default_norm = load_default_normalizer()
+    assert isinstance(default_norm, SpicyDocsPersonsNormalizer)
+    assert default_norm.version.startswith("spicy-docs-persons@0.1.0:")
+    assert isinstance(PersonMatcher().normalizer, SpicyDocsPersonsNormalizer)
+
+    # P0 #1: Middle initial "V." preserved on default normalizer.
+    assert (default_norm.normalize("John V. Smith").first, default_norm.normalize("John V. Smith").middle,
+            default_norm.normalize("John V. Smith").last, default_norm.normalize("John V. Smith").suffix) == (
+        "john", "v", "smith", ""
+    )
+    assert (default_norm.normalize("John V. Smith Jr.").first, default_norm.normalize("John V. Smith Jr.").middle,
+            default_norm.normalize("John V. Smith Jr.").last, default_norm.normalize("John V. Smith Jr.").suffix) == (
+        "john", "v", "smith", "jr"
+    )
+    assert (default_norm.normalize("Smith, John V.").first, default_norm.normalize("Smith, John V.").middle,
+            default_norm.normalize("Smith, John V.").last, default_norm.normalize("Smith, John V.").suffix) == (
+        "john", "v", "smith", ""
+    )
+    assert (default_norm.normalize("John Smith V").first, default_norm.normalize("John Smith V").middle,
+            default_norm.normalize("John Smith V").last, default_norm.normalize("John Smith V").suffix) == (
+        "john", "", "smith", "v"
+    )
+
+    # P1 #6: J. Edgar Hoover promotes "edgar" and shifts it out of middle.
+    jeh = default_norm.normalize("J. Edgar Hoover")
+    assert (jeh.first, jeh.effective_given, jeh.middle, jeh.last) == ("j", "edgar", "", "hoover")
+    assert check_cannot_link(
+        project_person_record(PersonMatchInput("h1", "lda_lobbyist", "1", "J. Edgar Hoover")),
+        project_person_record(PersonMatchInput("h2", "lda_lobbyist", "2", "Edgar A. Hoover")),
+    ) is None
+
+    # DIME & comma-leading suffixes + running-mate role markers.
+    bartlett = default_norm.normalize("BARTLETT JR, ROSCOE G")
+    assert (bartlett.first, bartlett.middle, bartlett.last, bartlett.suffix) == ("roscoe", "g", "bartlett", "jr")
+    smith3 = default_norm.normalize("SMITH, JOHN 3")
+    assert (smith3.first, smith3.last, smith3.suffix) == ("john", "smith", "iii")
+    humphrey = default_norm.normalize("humphrey, iii hubert h")
+    assert (humphrey.first, humphrey.middle, humphrey.last, humphrey.suffix) == ("hubert", "h", "humphrey", "iii")
+    smith_comma_iii = default_norm.normalize("SMITH, III, JOHN")
+    assert (smith_comma_iii.first, smith_comma_iii.last, smith_comma_iii.suffix) == ("john", "smith", "iii")
+    bentsen = default_norm.normalize("bentsen, lloyd m jr vice president")
+    assert (bentsen.first, bentsen.middle, bentsen.last, bentsen.suffix, bentsen.has_ticket_role_marker) == (
+        "lloyd", "m", "bentsen", "jr", True
+    )
+
+    # Nicknames compatible via spicy_docs_persons without ambiguous sibling chaining ("Ted" != "Ned").
+    assert check_cannot_link(
+        project_person_record(PersonMatchInput("n1", "lda_lobbyist", "1", "Bob Smith")),
+        project_person_record(PersonMatchInput("n2", "fec_candidate", "H0NY00001", "Robert Smith")),
+    ) is None
+    assert check_cannot_link(
+        project_person_record(PersonMatchInput("n3", "lda_lobbyist", "3", "Ted Kennedy")),
+        project_person_record(PersonMatchInput("n4", "fec_candidate", "S0MA00001", "Edward Kennedy")),
+    ) is None
+    assert check_cannot_link(
+        project_person_record(PersonMatchInput("n5", "lda_lobbyist", "5", "Ted Roosevelt")),
+        project_person_record(PersonMatchInput("n6", "fec_candidate", "P0NY00001", "Theodore Roosevelt")),
+    ) is None
+    cl_ted_ned = check_cannot_link(
+        project_person_record(PersonMatchInput("n7", "lda_lobbyist", "7", "Ted Smith")),
+        project_person_record(PersonMatchInput("n8", "fec_candidate", "H0NY00002", "Ned Smith")),
+    )
+    assert cl_ted_ned is not None and cl_ted_ned[0] == "incompatible_given_name"
+
+    # Multi-token middle initials ("H. W." vs "H. C." conflict; "H. W." vs "Herbert Walker" match).
+    cl_bush = check_cannot_link(
+        project_person_record(PersonMatchInput("b1", "lda_lobbyist", "10", "George H. W. Bush")),
+        project_person_record(PersonMatchInput("b2", "lda_lobbyist", "11", "George H. C. Bush")),
+    )
+    assert cl_bush is not None and cl_bush[0] == "middle_name_conflict"
+    assert check_cannot_link(
+        project_person_record(PersonMatchInput("b3", "lda_lobbyist", "12", "George H. W. Bush")),
+        project_person_record(PersonMatchInput("b4", "lda_lobbyist", "13", "George Herbert Walker Bush")),
+    ) is None
+
+    # Non-person / placeholder / org names refused by hard cannot-link guard.
+    for bad in ("UNKNOWN", "N/A", "Acme LLC", "Committee to Elect John Smith"):
+        parsed_bad = default_norm.normalize(bad)
+        assert parsed_bad.is_non_person is True, f"Expected non-person flag for {bad!r}"
+        cl_bad = check_cannot_link(
+            project_person_record(PersonMatchInput("np1", "lda_lobbyist", "20", bad)),
+            project_person_record(PersonMatchInput("np2", "fec_candidate", "H0NY00003", bad)),
+        )
+        assert cl_bad is not None and cl_bad[0] == "non_person_name_guard"
+
+    # Title-only surname ("Member Smith") strips civic title and refuses auto-merge without a given name.
+    title_only = default_norm.normalize("Member Smith")
+    assert (title_only.first, title_only.last) == ("", "smith")
+    cl_title = check_cannot_link(
+        project_person_record(PersonMatchInput("t1", "lda_lobbyist", "30", "Member Smith")),
+        project_person_record(PersonMatchInput("t2", "fec_candidate", "H0NY00004", "Senator Smith")),
+    )
+    assert cl_title is not None and cl_title[0] == "incompatible_given_name"

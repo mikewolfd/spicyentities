@@ -1025,7 +1025,7 @@
           "name": "source_system",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Canonical identifier system, one of bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies, federal_register_agency, bioguide_previous, ballotpedia, bonica_rid, cspan, google_entity_id, govtrack, house_history, icpsr, lis, maplight, opensecrets, pictorial, thomas, votesmart, wikidata, wikipedia, fdic_cert, ipeds_system, ipeds_unitid, ipeds_unitid_previous, lei, opeid, ror, sec_series, wikidata_org, lda_lobbyist, federal_hierarchy_org, fpds_agency, ecfr_agency, opm_subelement, lcnaf, house_committee, thomas_committee, courtlistener_court, pacer_pcl_court, fjc_court_label, sec_person, ct_witness_appearance.",
+          "description": "Canonical identifier system, one of bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies, federal_register_agency, bioguide_previous, ballotpedia, bonica_rid, cspan, google_entity_id, govtrack, house_history, icpsr, lis, maplight, opensecrets, pictorial, thomas, votesmart, wikidata, wikipedia, fdic_cert, ipeds_system, ipeds_unitid, ipeds_unitid_previous, lei, opeid, ror, sec_series, wikidata_org, lda_lobbyist, federal_hierarchy_org, fpds_agency, ecfr_agency, opm_subelement, lcnaf, house_committee, thomas_committee, courtlistener_court, pacer_pcl_court, fjc_court_label, sec_person, ct_witness_appearance, courtlistener_person, scdb_justice, senate_nomination.",
           "required": true
         },
         {

@@ -60,7 +60,7 @@ import pyarrow.parquet as pq
 from refspec.spicyentities.keys import WITNESS_KEY_PATTERN
 
 from spicyentities.bundles import Pins, load_pins
-from spicyentities.guards import LOCAL_GRAMMARS
+from spicyentities.guards import system_pattern
 from spicyentities.landing import _normalized_name, _sha16
 from spicyentities.rulings import WITNESS_PUBLICATION
 
@@ -136,7 +136,8 @@ def _lookup(event: Mapping[str, Any], path: Sequence[str]) -> Any:
 def lobbyist_id(external_native_id: str) -> str | None:
     """The LDA lobbyist ID of `lda_lobbyist:<id>`, or None for any other scheme or a misfit."""
     scheme, _, value = external_native_id.partition(":")
-    return value if scheme == LOBBYIST and re.fullmatch(LOCAL_GRAMMARS[LOBBYIST], value) else None
+    pattern = system_pattern(LOBBYIST)
+    return value if scheme == LOBBYIST and pattern is not None and re.fullmatch(pattern, value) else None
 
 
 def replay_problems(rows: Sequence[Mapping[str, Any]]) -> list[str]:
@@ -176,7 +177,7 @@ def replay_problems(rows: Sequence[Mapping[str, Any]]) -> list[str]:
         if not isinstance(row["witness_key"], str) or not re.fullmatch(WITNESS_KEY_PATTERN, row["witness_key"]):
             problems.append(f"{where}: witness_key misfits the RefSpec ct-witness-appearance-key grammar")
         if not isinstance(row["external_native_id"], str) or lobbyist_id(row["external_native_id"]) is None:
-            problems.append(f"{where}: external ID is not lda_lobbyist:<LOCAL_GRAMMARS lda_lobbyist>")
+            problems.append(f"{where}: external ID is not lda_lobbyist:<lda-lobbyist-id grammar>")
         if row["decision"] not in ("accepted", "rejected", "revoked"):
             problems.append(f"{where}: unknown decision {row['decision']!r}")
     return problems

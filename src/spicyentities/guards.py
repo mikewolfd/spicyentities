@@ -129,9 +129,8 @@ SYSTEM_DEFINITIONS: Mapping[str, str | None] = {
     "ror": "ror-id",
     "sec_series": "sec-series-id",
     "wikidata_org": "wikidata-qid",
-    # Relationship endpoints no entity holds yet (plans/relationships.md: edges land on any
-    # registered system). RefSpec has no lda-lobbyist-id definition yet (RL0c deferral).
-    "lda_lobbyist": None,
+    # Relationship endpoints (RefSpec REF-086 lda-lobbyist-id, multiplicity `multiple`).
+    "lda_lobbyist": "lda-lobbyist-id",
     # Government bodies (plans/gov-bodies.md GB3/GB4; RefSpec 8b48132b GB1 definitions). eCFR agency
     # slugs, OPM EHRI subelement codes and FJC court labels have no RefSpec definition: local grammars.
     "federal_hierarchy_org": "federal-hierarchy-org-id",
@@ -150,11 +149,15 @@ SYSTEM_DEFINITIONS: Mapping[str, str | None] = {
     # A congressional-tech hearing appearance (CT `witness_key`, RefSpec REF-085; plans/witness-s1.md T3): spicy-regs'
     # own subject_kind. Multiplicity `multiple` (a person holds many appearances), so it never anchors or merges alone.
     "ct_witness_appearance": "ct-witness-appearance-key",
+    # Civic person resolution registries (RefSpec REF-086, ss-oiux Wave 1): CourtListener people and SCDB Supreme
+    # Court justices are `once_per_entity`; Senate presidential nominations are `multiple` event keys (never anchors).
+    "courtlistener_person": "courtlistener-person-id",
+    "scdb_justice": "scdb-justice-id",
+    "senate_nomination": "senate-nomination-id",
 }
-# Grammars for registered systems with no RefSpec definition (the RL0 lda_lobbyist precedent); the landing,
+# Grammars for registered systems with no RefSpec definition; the landing,
 # the relationship extraction and guard:relationship-endpoint-registered read them with the definitions'.
 LOCAL_GRAMMARS: Mapping[str, str] = {
-    "lda_lobbyist": r"^[0-9]{1,10}$",
     "federal_register_agency": r"^[1-9][0-9]{0,4}$",
     "ecfr_agency": r"^[a-z0-9]+(-[a-z0-9]+)*$",
     "opm_subelement": r"^[A-Z0-9]{2,4}$",
@@ -165,6 +168,7 @@ PERSON_SYSTEMS = (
     "bioguide", "fjc", "fec_candidate", "nppes", "bioguide_previous", "ballotpedia", "bonica_rid", "cspan",
     "google_entity_id", "govtrack", "house_history", "icpsr", "lis", "maplight", "opensecrets", "pictorial",
     "thomas", "votesmart", "wikidata", "wikipedia", "lda_lobbyist", "sec_person", "ct_witness_appearance",
+    "courtlistener_person", "scdb_justice", "senate_nomination",
 )
 # Name-only relationship endpoints (plans/relationships.md "mention keys"): `<family>:<sha16 of the
 # normalized text>`. Never anchors, never merge keys, never in the identifier index; a mention resolves

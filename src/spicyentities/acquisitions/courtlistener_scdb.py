@@ -25,20 +25,25 @@ deterministic, audit-verified judicial bridge and candidate tables:
 
 3. **Non-Article-III Federal Judges** (``courtlistener-non-a3@2026-12-03``):
    - Strictly non-alias, excluded from FJC-bridged rows, and excluded from un-FJC-tagged ``F``/``FD``
-     Article III judges (``position_type IN ('jud', 'c-jud', 'ret-senior-jud', 'jus', 'ret-jus')``).
+     Article III judges (``position_type IN ('jud', 'c-jud', 'ret-senior-jud', 'jus', 'ret-jus', 'c-jus', 'ass-jus')``).
    - Strictly allowlists federal non-Article-III judicial roles: Magistrate Judges (``FD``/``F``),
-     Bankruptcy Judges (``FB``/``FBP``), Federal Special Courts (``FS``), Military Appeals (``MA``),
-     and exact-agency federal ALJs (``ad-law-jud`` with blank ``court_id`` and ``organization_name`` in
-     ``FEDERAL_ALJ_AGENCIES``).
-   - Applies the FJC-elevation anti-duplication guard (``spicy_docs_persons`` normalized name + plausible
-     birth/service era) to route elevated judges already in ``fjc_judges`` to ``held_candidates`` under
-     ``owner-cl-elevated-judge-held`` without suppressing 18th/19th-century namesakes.
+     Bankruptcy Judges (``FB``/``FBP``), Federal Special Courts (``FS``, excluding ``olc`` and ``fisc``),
+     Military Appeals (``MA``), and exact-agency federal ALJs (``ad-law-jud`` with blank ``court_id`` and
+     ``organization_name`` in ``FEDERAL_ALJ_AGENCIES``).
+   - Applies BOTH:
+     * the FJC-elevation anti-duplication guard (``spicy_docs_persons`` normalized name + plausible
+       birth/service era against ``fjc_judges``, plus spine-wide ``existing_spine_people`` checking all
+       existing ``fjc`` + ``bioguide`` spine people at landing time), and
+     * the intra-CourtListener same-court duplicate guard (holding all members of colliding un-aliased
+       same-court duplicate pairs in ``held_candidates`` under ``owner-cl-elevated-judge-held``),
+     without suppressing 18th/19th-century historical namesakes.
    - Normalizes numeric suffixes (e.g. ``'3' -> 'III'``, ``'2' -> 'II'``) via
      ``spicy_docs_persons.normalize_structured_person_name``.
    - **Daniel Anderl Judicial Security Wall**: projects and emits ONLY official judicial identity
-     (``courtlistener_person``, ``canonical_name``, 4-digit ``birth_year``, ``primary_role``,
-     ``audience='publishable'``, ``audience_ruling='owner-federal-judicial-records@2026-12-08'``);
-     zero personal, residential, financial, full-DOB, religion, or location fields are ever read or emitted.
+     (``courtlistener_person``, ``canonical_name``, 4-digit ``birth_year``, official ``min_start_year``,
+     official federal ``qualifying_courts``, ``primary_role``, ``audience='publishable'``,
+     ``audience_ruling='owner-federal-judicial-records@2026-12-08'``); zero personal, residential,
+     financial, full-DOB, religion, or location fields are ever read or emitted.
 
 Nothing in this module performs network or filesystem I/O at import time.
 """
@@ -63,6 +68,7 @@ from refspec.spicyentities import CourtListenerPersonIdKey, KeyErrorDiagnostic, 
 from spicy_docs_persons import (
     given_names_compatible,
     middle_names_conflict,
+    normalize_person_name,
     normalize_structured_person_name,
     suffixes_conflict,
 )
@@ -94,6 +100,7 @@ CL_NON_A3_METHOD = "courtlistener-non-a3@2026-12-03"
 
 NON_A3_PRIMARY_ROLE = "non_article_iii_judge"
 PUBLIC_AUDIENCE = "publishable"
+INTERNAL_AUDIENCE = "internal_evidence_only"
 JUDICIAL_AUDIENCE_RULING = "owner-federal-judicial-records@2026-12-08"
 
 ELEVATED_HOLD_CATEGORY = "cl-elevated-judge-held"
@@ -120,6 +127,7 @@ NON_A3_BANKRUPTCY_JURISDICTIONS: frozenset[str] = frozenset({"FB", "FBP"})
 NON_A3_BANKRUPTCY_TYPES: frozenset[str] = frozenset({"jud", "c-jud", "ret-senior-jud", "act-jud"})
 
 NON_A3_SPECIAL_JURISDICTIONS: frozenset[str] = frozenset({"FS"})
+NON_A3_SPECIAL_EXCLUDED_COURTS: frozenset[str] = frozenset({"olc", "fisc"})
 NON_A3_SPECIAL_TYPES: frozenset[str] = frozenset({
     "jud",
     "c-jud",
@@ -133,7 +141,15 @@ NON_A3_MILITARY_TYPES: frozenset[str] = frozenset({"jud", "c-jud", "ret-senior-j
 
 # Un-FJC-tagged Article III positions to exclude strictly from non-A3 minting.
 ARTICLE_III_JURISDICTIONS: frozenset[str] = frozenset({"F", "FD"})
-ARTICLE_III_POSITION_TYPES: frozenset[str] = frozenset({"jud", "c-jud", "ret-senior-jud", "jus", "ret-jus"})
+ARTICLE_III_POSITION_TYPES: frozenset[str] = frozenset({
+    "jud",
+    "c-jud",
+    "ret-senior-jud",
+    "jus",
+    "ret-jus",
+    "c-jus",
+    "ass-jus",
+})
 
 # Non-consecutive SCDB justice tenures: end-date the historical tenure so at most one SCDB ID
 # is current at `as_of` and `guard:merge-gives-two-once-per-entity-values` passes with 0 violations.
@@ -307,6 +323,8 @@ NON_A3_PEOPLE_SCHEMA: pa.Schema = pa.schema([
     pa.field("canonical_name", pa.string(), nullable=False),
     pa.field("normalized_person_key", pa.string(), nullable=False),
     pa.field("birth_year", pa.int64(), nullable=True),
+    pa.field("min_start_year", pa.int64(), nullable=True),
+    pa.field("qualifying_courts", pa.string(), nullable=False),
     pa.field("primary_role", pa.string(), nullable=False),
     pa.field("status", pa.string(), nullable=False),
     pa.field("audience", pa.string(), nullable=False),
@@ -368,18 +386,23 @@ class CourtListenerScdbLanding:
     """Integrator-ready records for ``landing.py`` and ``_seed_data.py`` (``BulkRows``).
 
     - ``fjc_cl_identifiers`` / ``fjc_cl_judgements``: deterministic E1 bridges attaching
-      ``courtlistener_person`` onto existing ``fjc`` entities.
+      ``courtlistener_person`` onto existing ``fjc`` entities. Each identifier dict carries
+      ``target_system='fjc'`` and ``target_identifier=fjc_nid``; Integrator 2 MUST resolve the
+      live entity anchor via ``idx.entity_of("person", (row["target_system"], row["target_identifier"]))``
+      because former Members of Congress who became judges are anchored on ``bioguide`` rather than ``fjc``.
     - ``fjc_scdb_identifiers`` / ``fjc_scdb_judgements``: deterministic E1 bridges attaching
       ``scdb_justice`` onto existing ``fjc`` SCOTUS entities (with Hughes ``63`` end-dated
-      ``1910-10-10``..``1916-06-10`` and ``75`` current ``1930-02-24``..``None``).
+      ``1910-10-10``..``1916-06-10`` and ``75`` current ``1930-02-24``..``None``). Resolve live
+      entity anchor via ``idx.entity_of("person", (row["target_system"], row["target_identifier"]))``.
     - ``non_a3_candidates``: ``BulkRows``-ready PyArrow table of ``non_article_iii_judge`` candidates
       for ``landing_people.land_people_bulk``.
     - ``non_a3_people_landing``: materialized ``PeopleLanding`` produced via
       ``landing_people.land_people_bulk``.
     - ``bridge_claims`` & ``non_a3_claims``: ``source/bundle-identifier-claims`` rows covering every
       bridged and minted identifier.
-    - ``held_queue`` & ``held_decided``: ``linked/review-queue`` rows and explicit rulings
-      (including ``owner-cl-elevated-judge-held`` for elevated judges held from fresh minting).
+    - ``held_queue`` & ``held_decided``: ``linked/review-queue`` rows strictly for ``bundle.held_candidates``
+      plus spine-overlap holds (NOT duplicating ``non_a3_people_landing.queue``), together with
+      explicit rulings (``owner-cl-elevated-judge-held``).
     """
 
     fjc_cl_identifiers: list[dict[str, Any]] = field(default_factory=list)
@@ -419,6 +442,10 @@ def _sql_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def _sql_in_set(values: Iterable[str]) -> str:
+    return ", ".join(_sql_literal(v) for v in sorted(values))
+
+
 def _clean_str(value: Any) -> str:
     if value is None:
         return ""
@@ -427,6 +454,28 @@ def _clean_str(value: Any) -> str:
 
 def _alpha_only(value: str | None) -> str:
     return re.sub(r"[^A-Za-z]", "", value or "")
+
+
+def _edit_distance_bounded(a: str, b: str, max_dist: int = 2) -> int:
+    """Compute Levenshtein edit distance between ``a`` and ``b``; returns ``max_dist + 1`` when exceeding bound."""
+    if abs(len(a) - len(b)) > max_dist:
+        return max_dist + 1
+    if a == b:
+        return 0
+    prev = list(range(len(b) + 1))
+    for i, ch_a in enumerate(a, 1):
+        curr = [i] + [0] * len(b)
+        row_min = i
+        for j, ch_b in enumerate(b, 1):
+            cost = 0 if ch_a == ch_b else 1
+            val = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+            curr[j] = val
+            if val < row_min:
+                row_min = val
+        if row_min > max_dist:
+            return max_dist + 1
+        prev = curr
+    return prev[-1]
 
 
 def _extract_year(raw: str | None) -> int | None:
@@ -470,7 +519,9 @@ def format_judicial_canonical_name(
     """Return ``(canonical_name, normalized_person_key)`` for a structured CourtListener judge name.
 
     Normalizes numeric and lowercase CourtListener suffixes (``'3' -> 'III'``, ``'2' -> 'II'``,
-    ``'4' -> 'IV'``, ``'jr' -> 'Jr.'``, ``'sr' -> 'Sr.'``) via ``spicy_docs_persons.normalize_structured_person_name``.
+    ``'4' -> 'IV'``, ``'jr' -> 'Jr.'``, ``'sr' -> 'Sr.'``) via ``spicy_docs_persons.normalize_structured_person_name``,
+    and checks the trailing word of ``last_name`` so suffixes already embedded in ``last_name``
+    (e.g. ``last_name='Smith Jr.'``, ``suffix='jr'``) are never duplicated.
     """
     norm = normalize_structured_person_name(
         first_name=first_name,
@@ -482,7 +533,8 @@ def format_judicial_canonical_name(
     raw_suffix = _clean_str(suffix)
     if raw_suffix:
         display_suffix = _SUFFIX_DISPLAY.get(norm.suffix, raw_suffix)
-        last_token = parts[-1].rstrip(".,").casefold() if parts else ""
+        tail_tokens = parts[-1].split() if parts else []
+        last_token = tail_tokens[-1].rstrip(".,").casefold() if tail_tokens else ""
         if display_suffix and last_token != display_suffix.rstrip(".").casefold():
             parts.append(display_suffix)
     canonical = " ".join(" ".join(parts).split())
@@ -514,19 +566,20 @@ def _era_plausible_for_elevation(
     fjc_birth_year: int | None,
     fjc_death_year: int | None,
     fjc_appt_year: int | None,
+    max_service_age: int = 95,
 ) -> tuple[bool, str]:
-    """Check whether a CourtListener non-A3 candidate and an FJC judge inhabit a plausible shared era.
+    """Check whether a CourtListener non-A3 candidate and an existing spine/FJC person inhabit a plausible era.
 
     Avoids false suppression of 18th/19th-century namesakes (e.g. 1790 James Hawkins Peck or
     1774 John Boyle) while reliably flagging modern elevated magistrates, bankruptcy judges,
-    and special-court judges already present in ``fjc_judges``.
+    special-court judges, and former Members of Congress.
     """
     if cl_birth_year is not None and fjc_birth_year is not None:
         ok = abs(cl_birth_year - fjc_birth_year) <= 5
         return ok, f"birth_year({cl_birth_year}~{fjc_birth_year})"
     if cl_start_year is not None and fjc_birth_year is not None:
         lo = fjc_birth_year + 22
-        hi = fjc_death_year if fjc_death_year is not None else fjc_birth_year + 95
+        hi = fjc_death_year if fjc_death_year is not None else fjc_birth_year + max_service_age
         ok = lo <= cl_start_year <= hi
         return ok, f"service_start({cl_start_year} in [{lo},{hi}])"
     if cl_start_year is not None and fjc_appt_year is not None:
@@ -536,7 +589,7 @@ def _era_plausible_for_elevation(
         ok = (fjc_birth_year is not None and fjc_birth_year >= 1915) or (
             fjc_appt_year is not None and fjc_appt_year >= 1960
         )
-        return ok, f"undated_cl_modern_fjc(fjc_birth={fjc_birth_year},fjc_appt={fjc_appt_year})"
+        return ok, f"undated_cl_modern(birth={fjc_birth_year},appt={fjc_appt_year})"
     return False, "insufficient_era_overlap"
 
 
@@ -733,11 +786,11 @@ def _build_cl_fjc_bridge(
         if nid:
             fjc_by_nid[nid].append((nid, jid_raw))
 
-    fjc_pattern = re.compile(system_pattern("fjc") or r"^[0-9]{5,10}$")
+    fjc_pattern = re.compile(system_pattern("fjc") or r"^[0-9]{4,10}$")
 
     raw_candidates = con.execute("""
 SELECT
-  trim(cp.person_id) AS person_id,
+  trim(COALESCE(cp.person_id, '')) AS person_id,
   trim(cp.fjc_id) AS fjc_id,
   trim(COALESCE(cp.name_first, '')) AS name_first,
   trim(COALESCE(cp.name_last, '')) AS name_last,
@@ -746,33 +799,35 @@ SELECT
 FROM court_people cp
 WHERE (cp.is_alias_of_id IS NULL OR trim(cp.is_alias_of_id) = '')
   AND cp.fjc_id IS NOT NULL AND trim(cp.fjc_id) <> ''
-ORDER BY TRY_CAST(trim(cp.person_id) AS BIGINT) NULLS LAST, trim(cp.person_id)
+ORDER BY TRY_CAST(trim(cp.person_id) AS BIGINT) NULLS LAST, trim(COALESCE(cp.person_id, ''))
 """).fetchall()
     stats["cl_non_alias_with_fjc_id"] = len(raw_candidates)
 
     held_rows: list[dict[str, Any]] = []
     excluded_cl_ids: set[str] = set()
-    provisional: list[tuple[str, str, str, str, str, str | None]] = []  # (pid, fjc_id, nid, jid_raw, matched_via, dump_date)
+    provisional: list[tuple[str, str, str, str, str, str | None]] = []
     nids_seen: dict[str, list[str]] = defaultdict(list)
 
     for raw_pid, raw_fjc_id, first_name, last_name, dump_date, pos_count in raw_candidates:
-        excluded_cl_ids.add(raw_pid)
+        if raw_pid:
+            excluded_cl_ids.add(raw_pid)
         cl_id, cl_err = _validate_cl_person_id(raw_pid)
         if cl_id is None:
             stats["cl_fjc_grammar_misfits"] += 1
+            safe_pid = raw_pid or "<null>"
             held_rows.append({
                 "entity_kind": "person",
                 "category": GRAMMAR_MISFIT_CATEGORY,
                 "ruling": None,
                 "reason": f"courtlistener_person value fails RefSpec CourtListenerPersonIdKey grammar: {cl_err}",
                 "left_source_system": "courtlistener_person",
-                "left_source_identifier": raw_pid,
+                "left_source_identifier": safe_pid,
                 "right_source_system": None,
                 "right_source_identifier": None,
                 "proposed": "identifier",
                 "evidence_grade": None,
                 "method_version": CL_FJC_METHOD,
-                "locator": f"court_people.parquet#person_id={raw_pid}&fjc_id={raw_fjc_id}",
+                "locator": f"court_people.parquet#person_id={safe_pid}&fjc_id={raw_fjc_id}",
                 "detail": f"raw person_id={raw_pid!r}, fjc_id={raw_fjc_id!r}",
             })
             continue
@@ -971,10 +1026,11 @@ WHERE trim(COALESCE(pos.court_id, '')) = 'scotus'
   AND (cp.is_alias_of_id IS NULL OR trim(cp.is_alias_of_id) = '')
   AND pos.position_type IS NOT NULL AND trim(pos.position_type) <> ''
   AND lower(trim(pos.position_type)) <> 'clerk'
+ORDER BY TRY_CAST(trim(cp.person_id) AS BIGINT) NULLS LAST, trim(cp.person_id), trim(fj.nid)
 """).fetchall()
     for cl_pid, fjc_nid in cl_scotus_rows:
         cl_id, _err = _validate_cl_person_id(cl_pid)
-        if cl_id is not None:
+        if cl_id is not None and fjc_nid not in cl_scotus_by_nid:
             cl_scotus_by_nid[fjc_nid] = cl_id
     stats["cl_scotus_non_clerk_justices"] = len(cl_scotus_by_nid)
 
@@ -1094,19 +1150,22 @@ def _build_non_a3_federal_judges(
     excluded_cl_ids: set[str],
     stats: Counter[str],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Select clean Non-Article-III federal judges and apply the FJC-elevation anti-duplication guard.
+    """Select clean Non-Article-III federal judges and apply FJC-elevation + intra-CL duplicate guards.
 
     Returns ``(admitted_non_a3_rows, held_rows)``.
     """
+    a3_jur_in = _sql_in_set(ARTICLE_III_JURISDICTIONS)
+    a3_types_in = _sql_in_set(ARTICLE_III_POSITION_TYPES)
+
     # 1. Identify un-FJC-tagged F/FD Article III judges to strictly exclude from non-A3 minting.
-    untagged_a3_rows = con.execute("""
+    untagged_a3_rows = con.execute(f"""
 SELECT DISTINCT trim(cp.person_id) AS person_id
 FROM court_people cp
 JOIN court_people_positions pos ON trim(cp.person_id) = trim(pos.person_id)
 JOIN court_courts cc ON trim(pos.court_id) = trim(cc.court_id)
 WHERE (cp.is_alias_of_id IS NULL OR trim(cp.is_alias_of_id) = '')
-  AND trim(COALESCE(cc.jurisdiction, '')) IN ('F', 'FD')
-  AND trim(COALESCE(pos.position_type, '')) IN ('jud', 'c-jud', 'ret-senior-jud', 'jus', 'ret-jus')
+  AND trim(COALESCE(cc.jurisdiction, '')) IN ({a3_jur_in})
+  AND trim(COALESCE(pos.position_type, '')) IN ({a3_types_in})
 """).fetchall()
     untagged_a3_ids = {row[0] for row in untagged_a3_rows if row[0] not in excluded_cl_ids}
     stats["cl_untagged_a3_excluded"] = len(untagged_a3_ids)
@@ -1114,47 +1173,62 @@ WHERE (cp.is_alias_of_id IS NULL OR trim(cp.is_alias_of_id) = '')
     all_excluded = excluded_cl_ids | untagged_a3_ids
 
     # 2. Query strictly allowlisted federal non-Article-III judicial positions.
-    alj_sql_in = ", ".join(_sql_literal(agency) for agency in sorted(FEDERAL_ALJ_AGENCIES))
+    mag_jur_in = _sql_in_set(NON_A3_MAGISTRATE_JURISDICTIONS)
+    mag_types_in = _sql_in_set(NON_A3_MAGISTRATE_TYPES)
+    bk_jur_in = _sql_in_set(NON_A3_BANKRUPTCY_JURISDICTIONS)
+    bk_types_in = _sql_in_set(NON_A3_BANKRUPTCY_TYPES)
+    fs_jur_in = _sql_in_set(NON_A3_SPECIAL_JURISDICTIONS)
+    fs_excl_courts_in = _sql_in_set(NON_A3_SPECIAL_EXCLUDED_COURTS)
+    fs_types_in = _sql_in_set(NON_A3_SPECIAL_TYPES)
+    ma_jur_in = _sql_in_set(NON_A3_MILITARY_JURISDICTIONS)
+    ma_types_in = _sql_in_set(NON_A3_MILITARY_TYPES)
+    alj_sql_in = _sql_in_set(FEDERAL_ALJ_AGENCIES)
+
     candidate_rows = con.execute(f"""
 WITH qualifying_pos AS (
   SELECT
-    trim(pos.person_id) AS person_id,
+    trim(COALESCE(pos.person_id, '')) AS person_id,
     CASE
-      WHEN trim(COALESCE(cc.jurisdiction, '')) IN ('FD', 'F')
-           AND trim(COALESCE(pos.position_type, '')) IN ('mag', 'c-mag')
+      WHEN trim(COALESCE(cc.jurisdiction, '')) IN ({mag_jur_in})
+           AND trim(COALESCE(pos.position_type, '')) IN ({mag_types_in})
         THEN 'magistrate'
-      WHEN trim(COALESCE(cc.jurisdiction, '')) IN ('FB', 'FBP')
-           AND trim(COALESCE(pos.position_type, '')) IN ('jud', 'c-jud', 'ret-senior-jud', 'act-jud')
+      WHEN trim(COALESCE(cc.jurisdiction, '')) IN ({bk_jur_in})
+           AND trim(COALESCE(pos.position_type, '')) IN ({bk_types_in})
         THEN 'bankruptcy'
-      WHEN trim(COALESCE(cc.jurisdiction, '')) = 'FS'
-           AND trim(COALESCE(pos.position_type, '')) IN ('jud', 'c-jud', 'ret-senior-jud', 'spec-tr-jud', 'c-spec-tr-jud')
+      WHEN trim(COALESCE(cc.jurisdiction, '')) IN ({fs_jur_in})
+           AND trim(COALESCE(pos.court_id, '')) NOT IN ({fs_excl_courts_in})
+           AND trim(COALESCE(pos.position_type, '')) IN ({fs_types_in})
         THEN 'federal_special'
-      WHEN trim(COALESCE(cc.jurisdiction, '')) = 'MA'
-           AND trim(COALESCE(pos.position_type, '')) IN ('jud', 'c-jud', 'ret-senior-jud')
+      WHEN trim(COALESCE(cc.jurisdiction, '')) IN ({ma_jur_in})
+           AND trim(COALESCE(pos.position_type, '')) IN ({ma_types_in})
         THEN 'military_appeals'
       WHEN trim(COALESCE(pos.position_type, '')) = 'ad-law-jud'
            AND (pos.court_id IS NULL OR trim(pos.court_id) = '')
            AND trim(COALESCE(pos.organization_name, '')) IN ({alj_sql_in})
         THEN 'federal_alj'
     END AS bucket,
+    NULLIF(trim(pos.court_id), '') AS court_id,
     NULLIF(trim(pos.date_start), '') AS date_start
   FROM court_people_positions pos
   LEFT JOIN court_courts cc ON trim(pos.court_id) = trim(cc.court_id)
 )
 SELECT
-  trim(cp.person_id) AS person_id,
+  trim(COALESCE(cp.person_id, '')) AS person_id,
   cp.name_first,
   cp.name_middle,
   cp.name_last,
   cp.name_suffix,
   cp.date_dob,
   MIN(qp.date_start) AS min_start,
-  list(DISTINCT qp.bucket ORDER BY qp.bucket) AS buckets
+  list(DISTINCT qp.bucket ORDER BY qp.bucket) AS buckets,
+  list(DISTINCT qp.court_id ORDER BY qp.court_id) FILTER (WHERE qp.court_id IS NOT NULL) AS courts,
+  list(DISTINCT qp.court_id || '|' || COALESCE(qp.date_start, '') ORDER BY qp.court_id || '|' || COALESCE(qp.date_start, ''))
+    FILTER (WHERE qp.court_id IS NOT NULL) AS court_starts
 FROM court_people cp
-JOIN qualifying_pos qp ON trim(cp.person_id) = qp.person_id AND qp.bucket IS NOT NULL
+JOIN qualifying_pos qp ON trim(COALESCE(cp.person_id, '')) = qp.person_id AND qp.bucket IS NOT NULL
 WHERE (cp.is_alias_of_id IS NULL OR trim(cp.is_alias_of_id) = '')
 GROUP BY 1, 2, 3, 4, 5, 6
-ORDER BY TRY_CAST(trim(cp.person_id) AS BIGINT) NULLS LAST, trim(cp.person_id)
+ORDER BY TRY_CAST(trim(COALESCE(cp.person_id, '')) AS BIGINT) NULLS LAST, 1
 """).fetchall()
 
     # 3. Build FJC-elevation lookup index over all `fjc_judges` + earliest appointment year.
@@ -1185,10 +1259,10 @@ ORDER BY nid
         if norm_fjc.last:
             fjc_by_last[norm_fjc.last].append((fjc_row, norm_fjc))
 
-    admitted: list[dict[str, Any]] = []
+    post_fjc_candidates: list[dict[str, Any]] = []
     held_rows: list[dict[str, Any]] = []
 
-    for raw_pid, fn, mn, ln, suf, dob, min_start, buckets in candidate_rows:
+    for raw_pid, fn, mn, ln, suf, dob, min_start, buckets, courts, court_starts in candidate_rows:
         if raw_pid in all_excluded:
             continue
         stats["cl_non_a3_raw_candidates"] += 1
@@ -1196,19 +1270,20 @@ ORDER BY nid
         cl_id, cl_err = _validate_cl_person_id(raw_pid)
         if cl_id is None:
             stats["cl_non_a3_grammar_misfits"] += 1
+            safe_pid = raw_pid or "<null>"
             held_rows.append({
                 "entity_kind": "person",
                 "category": GRAMMAR_MISFIT_CATEGORY,
                 "ruling": None,
                 "reason": f"courtlistener_person value fails RefSpec CourtListenerPersonIdKey grammar: {cl_err}",
                 "left_source_system": "courtlistener_person",
-                "left_source_identifier": raw_pid,
+                "left_source_identifier": safe_pid,
                 "right_source_system": None,
                 "right_source_identifier": None,
                 "proposed": "identifier",
                 "evidence_grade": None,
                 "method_version": CL_NON_A3_METHOD,
-                "locator": f"court_people.parquet#person_id={raw_pid}",
+                "locator": f"court_people.parquet#person_id={safe_pid}",
                 "detail": f"raw person_id={raw_pid!r}",
             })
             continue
@@ -1247,7 +1322,7 @@ ORDER BY nid
         cl_birth_year = _extract_year(dob)
         cl_start_year = _extract_year(min_start)
 
-        # FJC-Elevation Anti-Duplication Guard.
+        # FJC-Elevation Anti-Duplication Guard against raw `fjc_judges`.
         elevated_matches: list[tuple[str, str, str]] = []
         for fjc_row, norm_fjc in fjc_by_last.get(cand_norm.last, ()):
             fjc_nid, f_fn, f_mn, f_ln, f_suf, f_by, f_dy, f_appt = fjc_row
@@ -1279,7 +1354,9 @@ ORDER BY nid
                 and cand_norm.first[0] == norm_fjc.first[0]
             )
             if exact_fl or nick_ok or full_mid_first_init:
-                fjc_display = " ".join(p for p in (_clean_str(f_fn), _clean_str(f_mn), _clean_str(f_ln), _clean_str(f_suf)) if p)
+                fjc_display = " ".join(
+                    p for p in (_clean_str(f_fn), _clean_str(f_mn), _clean_str(f_ln), _clean_str(f_suf)) if p
+                )
                 elevated_matches.append((fjc_nid, fjc_display, era_detail))
 
         if elevated_matches:
@@ -1312,24 +1389,141 @@ ORDER BY nid
             })
             continue
 
-        bucket_label = ",".join(buckets)
-        for bucket in buckets:
-            stats[f"cl_non_a3_bucket:{bucket}"] += 1
-        admitted.append({
-            "anchor_system": "courtlistener_person",
-            "anchor_identifier": cl_id,
-            "source_identifier_raw": raw_pid,
-            "canonical_name": canonical_name,
-            "normalized_person_key": norm_key,
-            "birth_year": cl_birth_year,
-            "primary_role": NON_A3_PRIMARY_ROLE,
-            "status": "active",
-            "audience": PUBLIC_AUDIENCE,
-            "audience_ruling": JUDICIAL_AUDIENCE_RULING,
-            "judicial_bucket": bucket_label,
-            "method_version": CL_NON_A3_METHOD,
-            "locator": f"court_people.parquet#person_id={cl_id}",
+        court_list = list(courts) if courts else []
+        court_start_pairs: dict[str, set[str]] = defaultdict(set)
+        for token in (court_starts or ()):
+            cid, start_s = token.split("|", 1)
+            if start_s:
+                court_start_pairs[cid].add(start_s)
+
+        post_fjc_candidates.append({
+            "row": {
+                "anchor_system": "courtlistener_person",
+                "anchor_identifier": cl_id,
+                "source_identifier_raw": raw_pid,
+                "canonical_name": canonical_name,
+                "normalized_person_key": norm_key,
+                "birth_year": cl_birth_year,
+                "min_start_year": cl_start_year,
+                "qualifying_courts": ",".join(court_list),
+                "primary_role": NON_A3_PRIMARY_ROLE,
+                "status": "active",
+                "audience": PUBLIC_AUDIENCE,
+                "audience_ruling": JUDICIAL_AUDIENCE_RULING,
+                "judicial_bucket": ",".join(buckets),
+                "method_version": CL_NON_A3_METHOD,
+                "locator": f"court_people.parquet#person_id={cl_id}",
+            },
+            "norm": cand_norm,
+            "buckets": list(buckets),
+            "courts": court_list,
+            "court_starts": court_start_pairs,
         })
+
+    # 4. Intra-CourtListener same-court duplicate non-A3 judge guard (P0-2).
+    # Group by (qualifying_court_id, norm.last) and hold ALL members of any colliding duplicate group
+    # in `held_candidates` under `owner-cl-elevated-judge-held` so zero duplicate person IDs mint.
+    by_court_last: dict[tuple[str, str], list[int]] = defaultdict(list)
+    for idx, item in enumerate(post_fjc_candidates):
+        last_key = item["norm"].last
+        if not last_key:
+            continue
+        for cid in item["courts"]:
+            by_court_last[(cid, last_key)].append(idx)
+
+    dup_edges: dict[tuple[int, int], tuple[str, str]] = {}
+    for (cid, _last_key), indices in sorted(by_court_last.items()):
+        if len(indices) < 2:
+            continue
+        for i in range(len(indices)):
+            for j in range(i + 1, len(indices)):
+                idx_a, idx_b = sorted((indices[i], indices[j]))
+                cand_a, cand_b = post_fjc_candidates[idx_a], post_fjc_candidates[idx_b]
+                na, nb = cand_a["norm"], cand_b["norm"]
+                if suffixes_conflict(na.suffix, nb.suffix):
+                    continue
+                given_match = (
+                    (bool(na.first) and na.first == nb.first)
+                    or (
+                        bool(na.effective_given)
+                        and bool(nb.effective_given)
+                        and given_names_compatible(na.effective_given, nb.effective_given)
+                    )
+                )
+                shared_starts = sorted(cand_a["court_starts"].get(cid, set()) & cand_b["court_starts"].get(cid, set()))
+                exact_start_match = bool(shared_starts) and _middle_compatible_for_elevation(na.middle, nb.middle)
+                if given_match or exact_start_match:
+                    basis = (
+                        f"same court={cid} + compatible given/surname"
+                        if given_match
+                        else f"same court={cid} + surname + exact date_start={shared_starts[0]}"
+                    )
+                    dup_edges.setdefault((idx_a, idx_b), (cid, basis))
+
+    # Build connected components of intra-CL duplicates so every member is cleanly held.
+    adj: dict[int, set[int]] = defaultdict(set)
+    for idx_a, idx_b in dup_edges:
+        adj[idx_a].add(idx_b)
+        adj[idx_b].add(idx_a)
+
+    dup_held_indices: set[int] = set()
+    visited: set[int] = set()
+    for start_idx in sorted(adj):
+        if start_idx in visited:
+            continue
+        comp: list[int] = []
+        stack = [start_idx]
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            comp.append(cur)
+            stack.extend(adj[cur] - visited)
+        comp.sort(key=lambda idx: int(post_fjc_candidates[idx]["row"]["anchor_identifier"]))
+        dup_held_indices.update(comp)
+        anchor_idx = comp[0]
+        anchor_row = post_fjc_candidates[anchor_idx]["row"]
+        for peer_idx in comp[1:]:
+            peer_row = post_fjc_candidates[peer_idx]["row"]
+            edge_key = tuple(sorted((anchor_idx, peer_idx)))
+            cid, basis = dup_edges.get(edge_key, (anchor_row["qualifying_courts"], "same-court duplicate component"))
+            left_id, right_id = sorted(
+                (anchor_row["anchor_identifier"], peer_row["anchor_identifier"]),
+            )
+            stats["cl_non_a3_intra_cl_dup_pairs"] += 1
+            held_rows.append({
+                "entity_kind": "person",
+                "category": ELEVATED_HOLD_CATEGORY,
+                "ruling": ELEVATED_HOLD_RULING,
+                "reason": (
+                    "Un-aliased intra-CourtListener same-court duplicate non-Article-III judge pair; "
+                    "both records held to prevent duplicate person minting"
+                ),
+                "left_source_system": "courtlistener_person",
+                "left_source_identifier": left_id,
+                "right_source_system": "courtlistener_person",
+                "right_source_identifier": right_id,
+                "proposed": "positive",
+                "evidence_grade": None,
+                "method_version": CL_NON_A3_METHOD,
+                "locator": f"court_people.parquet#person_id={left_id}<->person_id={right_id}&court={cid}",
+                "detail": (
+                    f"{anchor_row['canonical_name']} (id={anchor_row['anchor_identifier']}, start={anchor_row['min_start_year']}) "
+                    f"<-> {peer_row['canonical_name']} (id={peer_row['anchor_identifier']}, start={peer_row['min_start_year']}); "
+                    f"{basis}"
+                ),
+            })
+
+    stats["cl_non_a3_intra_cl_dup_held"] = len(dup_held_indices)
+
+    admitted: list[dict[str, Any]] = []
+    for idx, item in enumerate(post_fjc_candidates):
+        if idx in dup_held_indices:
+            continue
+        for bucket in item["buckets"]:
+            stats[f"cl_non_a3_bucket:{bucket}"] += 1
+        admitted.append(item["row"])
 
     admitted.sort(key=lambda row: int(row["anchor_identifier"]))
     stats["cl_non_a3_admitted"] = len(admitted)
@@ -1463,7 +1657,8 @@ def load_courtlistener_scdb_bundle(
 
     When ``source`` is a ``Pins`` snapshot:
     - Returns ``None`` if none of ``CL_SCDB_PIN_KEYS`` are pinned yet (graceful pre-pin fallback).
-    - Raises ``ValueError`` if only a subset of ``CL_SCDB_PIN_KEYS`` are present.
+    - Raises ``ValueError`` if only a subset of ``CL_SCDB_PIN_KEYS`` are present or if
+      ``RECEIPTS.json`` output digests disagree with the pinned Parquet files.
 
     When ``source`` is a ``Path``, accepts either the bundle root (containing ``out/`` and
     optionally ``RECEIPTS.json``) or the ``out/`` directory directly.
@@ -1519,7 +1714,11 @@ def load_courtlistener_scdb_bundle(
 
     bundle_path = Path(source)
     out_dir = bundle_path / "out" if (bundle_path / "out").is_dir() else bundle_path
-    receipts_path = bundle_path / "RECEIPTS.json" if (bundle_path / "RECEIPTS.json").is_file() else out_dir.parent / "RECEIPTS.json"
+    receipts_path = (
+        bundle_path / "RECEIPTS.json"
+        if (bundle_path / "RECEIPTS.json").is_file()
+        else out_dir.parent / "RECEIPTS.json"
+    )
     fetched_at = datetime(2026, 12, 8, 0, 0, tzinfo=UTC)
     if receipts_path.is_file():
         receipts_doc = json.loads(receipts_path.read_text(encoding="utf-8"))
@@ -1587,11 +1786,200 @@ def _claim_row(
     }
 
 
+def _normalize_spine_people(
+    existing_spine_people: Iterable[tuple[str, str, str, int | None] | Mapping[str, Any]] | pa.Table | None,
+) -> tuple[dict[str, list[tuple[str, str, str, int | None, Any]]], list[tuple[str, str, str, int | None, Any]]]:
+    """Index existing ``fjc`` and ``bioguide`` spine people by normalized surname."""
+    if existing_spine_people is None:
+        return {}, []
+    raw_items: Iterable[Any]
+    if isinstance(existing_spine_people, pa.Table):
+        required = {"source_system", "source_identifier", "canonical_name", "birth_year"}
+        if missing := sorted(required - set(existing_spine_people.column_names)):
+            raise ValueError(f"existing_spine_people Arrow table missing columns: {', '.join(missing)}")
+        raw_items = existing_spine_people.select(
+            ["source_system", "source_identifier", "canonical_name", "birth_year"]
+        ).to_pylist()
+    else:
+        raw_items = existing_spine_people
+
+    by_last: dict[str, list[tuple[str, str, str, int | None, Any]]] = defaultdict(list)
+    fjc_all: list[tuple[str, str, str, int | None, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in raw_items:
+        if isinstance(item, Mapping):
+            sys_name = _clean_str(item.get("source_system"))
+            sys_id = _clean_str(item.get("source_identifier"))
+            cname = _clean_str(item.get("canonical_name"))
+            by_raw = item.get("birth_year")
+        else:
+            sys_name, sys_id, cname, by_raw = item
+            sys_name, sys_id, cname = _clean_str(sys_name), _clean_str(sys_id), _clean_str(cname)
+        if sys_name not in ("fjc", "bioguide") or not sys_id or not cname:
+            continue
+        if (sys_name, sys_id) in seen:
+            continue
+        seen.add((sys_name, sys_id))
+        birth_year = int(by_raw) if by_raw is not None and str(by_raw).strip() != "" else None
+        norm = normalize_person_name(cname)
+        if not norm.last:
+            continue
+        rec = (sys_name, sys_id, cname, birth_year, norm)
+        by_last[norm.last].append(rec)
+        if sys_name == "fjc":
+            fjc_all.append(rec)
+
+    # Sort each bucket deterministically: `fjc` before `bioguide`, then by identifier.
+    for recs in by_last.values():
+        recs.sort(key=lambda r: (0 if r[0] == "fjc" else 1, r[1]))
+    fjc_all.sort(key=lambda r: r[1])
+    return by_last, fjc_all
+
+
+def _match_existing_spine_person(
+    cand_row: Mapping[str, Any],
+    *,
+    spine_by_last: Mapping[str, Sequence[tuple[str, str, str, int | None, Any]]],
+    spine_fjc_all: Sequence[tuple[str, str, str, int | None, Any]],
+    bridged_fjc_nids: frozenset[str],
+) -> tuple[str, str, str, str] | None:
+    """Check whether a ``non_a3_people`` candidate matches an existing ``fjc`` or ``bioguide`` spine person.
+
+    Returns ``(source_system, source_identifier, spine_canonical_name, match_detail)`` or ``None``.
+    """
+    cand_name = cand_row["canonical_name"]
+    cand_norm = normalize_person_name(cand_name)
+    if not cand_norm.last:
+        return None
+    cl_by = cand_row.get("birth_year")
+    cl_sy = cand_row.get("min_start_year")
+    courts = {c for c in _clean_str(cand_row.get("qualifying_courts")).split(",") if c}
+    is_uscfc = "uscfc" in courts
+
+    candidates: list[tuple[str, str, str, int | None, Any]] = list(spine_by_last.get(cand_norm.last, ()))
+    if is_uscfc and len(cand_norm.last) >= 6:
+        for rec in spine_fjc_all:
+            if rec[4].last != cand_norm.last and len(rec[4].last) >= 6:
+                if _edit_distance_bounded(cand_norm.last, rec[4].last, 2) <= 2:
+                    candidates.append(rec)
+
+    for sys_name, sys_id, spine_cname, spine_by, spine_norm in candidates:
+        if suffixes_conflict(cand_norm.suffix, spine_norm.suffix):
+            continue
+        if not _middle_compatible_for_elevation(cand_norm.middle, spine_norm.middle):
+            continue
+
+        same_last = cand_norm.last == spine_norm.last
+        exact_fl = same_last and bool(cand_norm.first_last_key) and cand_norm.first_last_key == spine_norm.first_last_key
+        nick_ok = (
+            same_last
+            and bool(cand_norm.effective_given)
+            and bool(spine_norm.effective_given)
+            and given_names_compatible(cand_norm.effective_given, spine_norm.effective_given)
+        )
+        full_mid_init = (
+            same_last
+            and bool(cand_norm.middle)
+            and len(cand_norm.middle) > 1
+            and cand_norm.middle == spine_norm.middle
+            and bool(cand_norm.first)
+            and bool(spine_norm.first)
+            and cand_norm.first[0] == spine_norm.first[0]
+        )
+        first_fuzzy_fjc = (
+            sys_name == "fjc"
+            and same_last
+            and len(cand_norm.first) >= 4
+            and len(spine_norm.first) >= 4
+            and _edit_distance_bounded(cand_norm.first, spine_norm.first, 1) <= 1
+            and bool(cand_norm.middle_initial)
+            and cand_norm.middle_initial == spine_norm.middle_initial
+        )
+        uscfc_surname_fuzzy = (
+            sys_name == "fjc"
+            and is_uscfc
+            and not same_last
+            and len(cand_norm.last) >= 6
+            and len(spine_norm.last) >= 6
+            and _edit_distance_bounded(cand_norm.last, spine_norm.last, 2) <= 2
+            and bool(cand_norm.first)
+            and cand_norm.first == spine_norm.first
+            and bool(cand_norm.middle_initial)
+            and cand_norm.middle_initial == spine_norm.middle_initial
+        )
+        if not (exact_fl or nick_ok or full_mid_init or first_fuzzy_fjc or uscfc_surname_fuzzy):
+            continue
+
+        if sys_name == "fjc":
+            if spine_by is None:
+                # Undated FJC spine entries that were already bridged/cleared against `raw/fjc_judges.parquet`
+                # already underwent exact birth/death/appointment era checks during bundle build; do not
+                # falsely suppress historical namesakes (e.g. 1774 John Boyle, 1945 Charles R. Simpson).
+                if sys_id in bridged_fjc_nids:
+                    continue
+                era_detail = "unbridged_spine_fjc"
+            else:
+                era_ok, era_detail = _era_plausible_for_elevation(
+                    cl_birth_year=cl_by,
+                    cl_start_year=cl_sy,
+                    fjc_birth_year=spine_by,
+                    fjc_death_year=None,
+                    fjc_appt_year=None,
+                    max_service_age=95,
+                )
+                if not era_ok:
+                    continue
+            match_kind = (
+                "name_match"
+                if (exact_fl or nick_ok or full_mid_init)
+                else ("uscfc_fuzzy_surname" if uscfc_surname_fuzzy else "first_fuzzy")
+            )
+            return sys_name, sys_id, spine_cname, f"{match_kind}; {era_detail}"
+
+        # `bioguide`: require birth_year + plausible era (max service start age 80 cleanly excludes
+        # 18th/19th-century historical namesakes and father/son age-88 collisions while catching all
+        # former Members of Congress who became non-A3 federal judges).
+        if spine_by is None:
+            continue
+        era_ok, era_detail = _era_plausible_for_elevation(
+            cl_birth_year=cl_by,
+            cl_start_year=cl_sy,
+            fjc_birth_year=spine_by,
+            fjc_death_year=None,
+            fjc_appt_year=None,
+            max_service_age=80,
+        )
+        if not era_ok:
+            continue
+        return sys_name, sys_id, spine_cname, f"bioguide_spine_overlap; {era_detail}"
+
+    return None
+
+
+def _resolve_target_audience(
+    fjc_nid: str,
+    default_audience: str,
+    default_ruling: str,
+    fjc_audience_by_nid: Mapping[str, str | tuple[str, str]] | None,
+) -> tuple[str, str]:
+    """Derive judgement ``(audience, audience_ruling)`` from live target FJC entity audience when supplied."""
+    if fjc_audience_by_nid is None:
+        return default_audience, default_ruling
+    entry = fjc_audience_by_nid.get(fjc_nid)
+    if entry is None:
+        return INTERNAL_AUDIENCE, default_ruling
+    if isinstance(entry, tuple):
+        return entry[0], entry[1]
+    return entry, default_ruling
+
+
 def build_courtlistener_scdb_landing(
     bundle: CourtListenerScdbBundle,
     *,
     existing_fjc_nids: Iterable[str] | None = None,
     reserved_identifiers: Iterable[tuple[str, str]] = (),
+    existing_spine_people: Iterable[tuple[str, str, str, int | None] | Mapping[str, Any]] | pa.Table | None = None,
+    fjc_audience_by_nid: Mapping[str, str | tuple[str, str]] | None = None,
     actor: str = ACTOR,
 ) -> CourtListenerScdbLanding:
     """Transform a loaded ``CourtListenerScdbBundle`` into Integrator-ready landing & BulkRows objects.
@@ -1608,6 +1996,16 @@ def build_courtlistener_scdb_landing(
         Existing ``(source_system, source_identifier)`` pairs already owned in the spine; combined
         with all bridged ``courtlistener_person`` IDs and passed to ``land_people_bulk`` so no
         bridged Article III judge can ever be double-minted as a non-A3 judge.
+    existing_spine_people:
+        Optional spine-wide ``(source_system, source_identifier, canonical_name, birth_year)`` rows
+        (or Arrow table) for existing ``fjc`` and ``bioguide`` spine people. Any ``non_a3_people``
+        candidate colliding with an existing ``fjc`` (including Wikidata-only USCFC/elevated judges
+        absent from ``raw/fjc_judges.parquet``) or ``bioguide`` former Member of Congress is routed
+        to ``held_queue`` under ``owner-cl-elevated-judge-held`` instead of being double-minted.
+    fjc_audience_by_nid:
+        Optional mapping ``fjc_nid -> (audience, audience_ruling)`` (or ``fjc_nid -> audience``) from
+        the live spine so bridge judgements inherit the target FJC entity's audience, protecting
+        ``guard:judgement-audience-within-participants``.
     actor:
         Judgement actor recorded on E1 bridge judgements (defaults to ``reconciler:ss-szz0``).
     """
@@ -1615,8 +2013,12 @@ def build_courtlistener_scdb_landing(
     result = CourtListenerScdbLanding(sources=bundle.sources)
     seen_claim_ids: set[str] = set()
     bridged_cl_reserved: set[tuple[str, str]] = set()
+    bridged_fjc_nids: set[str] = set()
 
     # 1. CourtListener -> FJC Article III E1 bridge records.
+    # NOTE (P1-4): Each record names `target_system='fjc'`, `target_identifier=fjc_nid`. Integrator 2
+    # resolves the live entity anchor via `idx.entity_of("person", (row["target_system"], row["target_identifier"]))`
+    # because former Members of Congress who became federal judges are anchored on `bioguide`, not `fjc`.
     cl_source_name = bundle.source_name_by_table["cl_fjc_bridge"]
     cl_source_sha = bundle.source_sha_by_table["cl_fjc_bridge"]
     for row in bundle.cl_fjc_bridge.to_pylist():
@@ -1625,6 +2027,7 @@ def build_courtlistener_scdb_landing(
         if cl_id is None:
             raise ValueError(f"Invalid courtlistener_person_id in cl_fjc_bridge bundle: {cl_err}")
         bridged_cl_reserved.add(("courtlistener_person", cl_id))
+        bridged_fjc_nids.add(fjc_nid)
 
         claim = _claim_row(
             source_name=cl_source_name,
@@ -1646,10 +2049,13 @@ def build_courtlistener_scdb_landing(
             result.stats["cl_fjc_bridge:fjc_not_in_spine"] += 1
             continue
 
+        judgement_aud, judgement_ruling = _resolve_target_audience(
+            fjc_nid, row["audience"], row["audience_ruling"], fjc_audience_by_nid
+        )
         result.fjc_cl_identifiers.append({
             "entity_kind": "person",
-            "anchor_system": "fjc",
-            "anchor_identifier": fjc_nid,
+            "target_system": "fjc",
+            "target_identifier": fjc_nid,
             "source_system": "courtlistener_person",
             "source_identifier": cl_id,
             "valid_from": row["valid_from"],
@@ -1672,8 +2078,8 @@ def build_courtlistener_scdb_landing(
             "rationale": row["rationale"],
             "locator": row["locator"],
             "source": cl_source_name,
-            "audience": row["audience"],
-            "audience_ruling": row["audience_ruling"],
+            "audience": judgement_aud,
+            "audience_ruling": judgement_ruling,
         })
         result.stats["cl_fjc_bridge:ready"] += 1
 
@@ -1710,10 +2116,13 @@ def build_courtlistener_scdb_landing(
             result.stats["scdb_scotus_bridge:fjc_not_in_spine"] += 1
             continue
 
+        judgement_aud, judgement_ruling = _resolve_target_audience(
+            fjc_nid, row["audience"], row["audience_ruling"], fjc_audience_by_nid
+        )
         result.fjc_scdb_identifiers.append({
             "entity_kind": "person",
-            "anchor_system": "fjc",
-            "anchor_identifier": fjc_nid,
+            "target_system": "fjc",
+            "target_identifier": fjc_nid,
             "source_system": "scdb_justice",
             "source_identifier": scdb_id,
             "valid_from": row["valid_from"],
@@ -1736,19 +2145,71 @@ def build_courtlistener_scdb_landing(
             "rationale": row["rationale"],
             "locator": row["locator"],
             "source": scdb_source_name,
-            "audience": row["audience"],
-            "audience_ruling": row["audience_ruling"],
+            "audience": judgement_aud,
+            "audience_ruling": judgement_ruling,
         })
         result.stats["scdb_scotus_bridge:ready"] += 1
 
     if scdb_clashes := {nid: ids for nid, ids in current_scdb_by_fjc.items() if len(ids) > 1}:
-        raise ValueError(
-            f"SCDB once_per_entity guard failed on loaded bundle: {scdb_clashes}"
-        )
+        raise ValueError(f"SCDB once_per_entity guard failed on loaded bundle: {scdb_clashes}")
 
-    # 3. Non-Article-III federal judges (`BulkRows`-ready PyArrow table + `land_people_bulk`).
+    # 3. Spine-wide anti-duplication guard (P0-1 + P1-3) over `non_a3_people` against existing `fjc` + `bioguide`.
     non_a3_source_name = bundle.source_name_by_table["non_a3_people"]
     non_a3_source_sha = bundle.source_sha_by_table["non_a3_people"]
+    spine_by_last, spine_fjc_all = _normalize_spine_people(existing_spine_people)
+    bridged_fjc_frozen = frozenset(bridged_fjc_nids)
+
+    non_a3_rows = bundle.non_a3_people.to_pylist()
+    surviving_non_a3_rows: list[dict[str, Any]] = []
+    spine_held_queue_rows: list[tuple[dict[str, Any], str]] = []
+
+    for row in non_a3_rows:
+        if spine_by_last or spine_fjc_all:
+            hit = _match_existing_spine_person(
+                row,
+                spine_by_last=spine_by_last,
+                spine_fjc_all=spine_fjc_all,
+                bridged_fjc_nids=bridged_fjc_frozen,
+            )
+            if hit is not None:
+                spine_sys, spine_id, spine_cname, match_detail = hit
+                pid = row["anchor_identifier"]
+                left, right = sorted((("courtlistener_person", pid), (spine_sys, spine_id)))
+                locator = f"court_people.parquet#person_id={pid}->spine#{spine_sys}:{spine_id}"
+                queue_id = f"rq-{_sha16(ELEVATED_HOLD_CATEGORY, 'person', *left, *right, CL_NON_A3_METHOD, locator)}"
+                spine_held_queue_rows.append(
+                    (
+                        {
+                            "queue_id": queue_id,
+                            "category": ELEVATED_HOLD_CATEGORY,
+                            "reason": (
+                                f"CourtListener non-Article-III judge candidate matches existing spine "
+                                f"{spine_sys} person by normalized name and plausible era; held to prevent duplicate minting"
+                            ),
+                            "entity_kind": "person",
+                            "left_source_system": left[0],
+                            "left_source_identifier": left[1],
+                            "right_source_system": right[0],
+                            "right_source_identifier": right[1],
+                            "proposed": "positive",
+                            "evidence_grade": None,
+                            "method_version": CL_NON_A3_METHOD,
+                            "locator": locator,
+                            "detail": (
+                                f"{row['canonical_name']} ({row['judicial_bucket']}, courts={row.get('qualifying_courts', '')}, "
+                                f"start={row.get('min_start_year')}, birth={row.get('birth_year')}) "
+                                f"~ spine {spine_sys}:{spine_id} ({spine_cname}); {match_detail}"
+                            ),
+                            "source_sha256": non_a3_source_sha,
+                        },
+                        ELEVATED_HOLD_RULING,
+                    )
+                )
+                result.stats[f"non_a3_people:spine_overlap_held:{spine_sys}"] += 1
+                continue
+        surviving_non_a3_rows.append(row)
+
+    # 4. Non-Article-III federal judges (`BulkRows`-ready PyArrow table + `land_people_bulk`).
     bulk_cols = [
         "anchor_system",
         "anchor_identifier",
@@ -1760,7 +2221,8 @@ def build_courtlistener_scdb_landing(
         "audience",
         "locator",
     ]
-    result.non_a3_candidates = bundle.non_a3_people.select(bulk_cols)
+    surviving_table = _table_from_rows(surviving_non_a3_rows, NON_A3_PEOPLE_SCHEMA)
+    result.non_a3_candidates = surviving_table.select(bulk_cols)
 
     cl_pattern = system_pattern("courtlistener_person") or r"^[1-9][0-9]*$"
     all_reserved = set(reserved_identifiers) | bridged_cl_reserved
@@ -1769,7 +2231,7 @@ def build_courtlistener_scdb_landing(
         patterns={"courtlistener_person": cl_pattern},
         reserved=all_reserved,
         allowed_roles=PERSON_PRIMARY_ROLES,
-        default_audience="internal_evidence_only",
+        default_audience=INTERNAL_AUDIENCE,
         source_sha256=non_a3_source_sha,
         method_version=CL_NON_A3_METHOD,
     )
@@ -1790,13 +2252,15 @@ def build_courtlistener_scdb_landing(
             claim_source=row["method_version"],
             locator=row["locator"],
         )
-        for row in bundle.non_a3_people.to_pylist()
+        for row in surviving_non_a3_rows
         if row["anchor_identifier"] in admitted_ids
     ]
     non_a3_claim_rows.sort(key=lambda row: row["claim_id"])
     result.non_a3_claims = _table_from_rows(non_a3_claim_rows, BUNDLE_CLAIMS_SCHEMA)
 
-    # 4. Held candidates queue rows + explicit rulings (`owner-cl-elevated-judge-held`, `upstream-hold`, etc.).
+    # 5. Held candidates queue rows + explicit rulings (`owner-cl-elevated-judge-held`, `upstream-hold`, etc.).
+    # NOTE (P1-5): Strictly emits `bundle.held_candidates` + spine-overlap holds and does NOT duplicate
+    # `people_landing.queue`, which `_seed_data.py` already collects via `*bulk_ppl_landing.queue`.
     held_source_sha = bundle.source_sha_by_table["held_candidates"]
     seen_queue_ids: set[str] = set()
     for row in bundle.held_candidates.to_pylist():
@@ -1832,10 +2296,11 @@ def build_courtlistener_scdb_landing(
             result.held_decided[queue_id] = row["ruling"]
         result.stats[f"held_queue:{row['category']}"] += 1
 
-    for qrow in people_landing.queue:
+    for qrow, ruling in spine_held_queue_rows:
         if qrow["queue_id"] not in seen_queue_ids:
             seen_queue_ids.add(qrow["queue_id"])
             result.held_queue.append(qrow)
+            result.held_decided[qrow["queue_id"]] = ruling
             result.stats[f"held_queue:{qrow['category']}"] += 1
 
     result.held_queue.sort(key=lambda row: row["queue_id"])

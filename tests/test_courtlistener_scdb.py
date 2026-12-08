@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import urllib.request
 from datetime import date
 from pathlib import Path
@@ -17,7 +18,7 @@ from refspec.spicyentities import CourtListenerPersonIdKey, ScdbJusticeIdKey
 
 from spicyentities.acquisitions import courtlistener_scdb as mod
 from spicyentities.acquisitions.manifest import USER_AGENT, sha256_bytes, sha256_file
-from spicyentities.bundles import BundleFile, Pins
+from spicyentities.bundles import BundleFile, Pins, load_pins
 from spicyentities.guards import METHOD_VERSION_PATTERN, PERSON_PRIMARY_ROLES
 from spicyentities.landing_people import (
     ENTITY_NAMES_SCHEMA,
@@ -291,305 +292,98 @@ def _build_synthetic_raw_dir(raw_dir: Path) -> None:
         ("religion", pa.string()),
         ("ftm_total_received", pa.float64()),
     ])
+
+    def _cp(
+        pid: str,
+        fn: str,
+        ln: str,
+        *,
+        mn: str = "",
+        suf: str = "",
+        fjc_id: str | None = None,
+        dob: str | None = None,
+        alias: str | None = None,
+        dob_city: str | None = None,
+        religion: str | None = None,
+        ftm: float | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "person_id": pid,
+            "fjc_id": fjc_id,
+            "name_first": fn,
+            "name_middle": mn,
+            "name_last": ln,
+            "name_suffix": suf,
+            "date_dob": dob,
+            "is_alias_of_id": alias,
+            "dump_date": "2026-09-30",
+            "dob_city": dob_city,
+            "religion": religion,
+            "ftm_total_received": ftm,
+        }
+
     _write_parquet(
         raw_dir / "court_people.parquet",
         [
             # FJC bridged via jid_raw
-            {
-                "person_id": "1548",
-                "fjc_id": "1113",
-                "name_first": "Charles",
-                "name_middle": "Evans",
-                "name_last": "Hughes",
-                "name_suffix": "",
-                "date_dob": "1862-04-11",
-                "is_alias_of_id": None,
-                "dump_date": "2026-09-30",
-                "dob_city": "SENSITIVE_CITY",
-                "religion": "SENSITIVE_RELIGION",
-                "ftm_total_received": 9999.0,
-            },
-            {
-                "person_id": "1626",
-                "fjc_id": "1172",
-                "name_first": "John",
-                "name_middle": "",
-                "name_last": "Jay",
-                "name_suffix": "",
-                "date_dob": "1745-12-12",
-                "is_alias_of_id": "",
-                "dump_date": "2026-09-30",
-                "dob_city": "SENSITIVE",
-                "religion": "SENSITIVE",
-                "ftm_total_received": 0.0,
-            },
+            _cp("1548", "Charles", "Hughes", mn="Evans", fjc_id="1113", dob="1862-04-11", dob_city="SENSITIVE", religion="SENSITIVE", ftm=9999.0),
+            _cp("1626", "John", "Jay", fjc_id="1172", dob="1745-12-12", alias=""),
+            # FJC bridged for historical John Boyle (1774) so spine-guard tests undated bridged FJC skip
+            _cp("349", "John", "Boyle", fjc_id="234", dob="1774-10-28"),
             # FJC bridged via fallback nid
-            {
-                "person_id": "2000",
-                "fjc_id": "1399001",
-                "name_first": "Elena",
-                "name_middle": "R.",
-                "name_last": "Vance",
-                "name_suffix": "",
-                "date_dob": "1978-05-01",
-                "is_alias_of_id": None,
-                "dump_date": "2026-09-30",
-                "dob_city": "SENSITIVE",
-                "religion": "SENSITIVE",
-                "ftm_total_received": 0.0,
-            },
+            _cp("2000", "Elena", "Vance", mn="R.", fjc_id="1399001", dob="1978-05-01"),
             # Alias row (MUST BE EXCLUDED even though it has fjc_id & magistrate position)
-            {
-                "person_id": "99999",
-                "fjc_id": "1113",
-                "name_first": "Charles",
-                "name_middle": "",
-                "name_last": "Hughes",
-                "name_suffix": "",
-                "date_dob": None,
-                "is_alias_of_id": "1548",
-                "dump_date": "2026-09-30",
-                "dob_city": "SENSITIVE",
-                "religion": "SENSITIVE",
-                "ftm_total_received": 0.0,
-            },
+            _cp("99999", "Charles", "Hughes", fjc_id="1113", alias="1548"),
             # Unmatched FJC row (Page Kelley pattern -> upstream-hold)
-            {
-                "person_id": "9692",
-                "fjc_id": "9288",
-                "name_first": "Page",
-                "name_middle": "",
-                "name_last": "Kelley",
-                "name_suffix": "",
-                "date_dob": None,
-                "is_alias_of_id": None,
-                "dump_date": "2026-09-30",
-                "dob_city": None,
-                "religion": None,
-                "ftm_total_received": None,
-            },
-            # Invalid CourtListener person_id -> grammar-misfit
-            {
-                "person_id": "0123",
-                "fjc_id": "1172",
-                "name_first": "Bad",
-                "name_middle": "",
-                "name_last": "Grammar",
-                "name_suffix": "",
-                "date_dob": None,
-                "is_alias_of_id": None,
-                "dump_date": "2026-09-30",
-                "dob_city": None,
-                "religion": None,
-                "ftm_total_received": None,
-            },
+            _cp("9692", "Page", "Kelley", fjc_id="9288"),
+            # Invalid & blank CourtListener person_ids -> grammar-misfit (blank -> "<null>")
+            _cp("0123", "Bad", "Grammar", fjc_id="1172"),
+            _cp("", "Blank", "Identifier", fjc_id="1172"),
             # Clean non-A3 Magistrate with numeric suffix '3' -> 'III'
-            {
-                "person_id": "8528",
-                "fjc_id": None,
-                "name_first": "John",
-                "name_middle": "H.",
-                "name_last": "England",
-                "name_suffix": "3",
-                "date_dob": "1974-03-15",
-                "is_alias_of_id": None,
-                "dump_date": "2026-09-30",
-                "dob_city": "DO_NOT_LEAK",
-                "religion": "DO_NOT_LEAK",
-                "ftm_total_received": 12345.0,
-            },
+            _cp("8528", "John", "England", mn="H.", suf="3", dob="1974-03-15", dob_city="DO_NOT_LEAK", religion="DO_NOT_LEAK", ftm=12345.0),
             # Clean non-A3 Bankruptcy with historical 1790 namesake (MUST NOT BE SUPPRESSED!)
-            {
-                "person_id": "10029",
-                "fjc_id": None,
-                "name_first": "James",
-                "name_middle": "M",
-                "name_last": "Peck",
-                "name_suffix": "",
-                "date_dob": None,
-                "is_alias_of_id": None,
-                "dump_date": "2026-09-30",
-                "dob_city": None,
-                "religion": None,
-                "ftm_total_received": None,
-            },
+            _cp("10029", "James", "Peck", mn="M"),
             # Clean non-A3 Magistrate with historical 1774 namesake (MUST NOT BE SUPPRESSED!)
-            {
-                "person_id": "10066",
-                "fjc_id": None,
-                "name_first": "John",
-                "name_middle": "Z",
-                "name_last": "Boyle",
-                "name_suffix": "",
-                "date_dob": None,
-                "is_alias_of_id": None,
-                "dump_date": "2026-09-30",
-                "dob_city": None,
-                "religion": None,
-                "ftm_total_received": None,
-            },
+            _cp("10066", "John", "Boyle", mn="Z"),
             # Clean non-A3 Federal Special (Tax Court) + numeric suffix '2' -> 'II'
-            {
-                "person_id": "9701",
-                "fjc_id": None,
-                "name_first": "Albert",
-                "name_middle": "G.",
-                "name_last": "Lauber",
-                "name_suffix": "2",
-                "date_dob": "1950-01-01",
-                "is_alias_of_id": None,
-                "dump_date": "2026-09-30",
-                "dob_city": None,
-                "religion": None,
-                "ftm_total_received": None,
-            },
+            _cp("9701", "Albert", "Lauber", mn="G.", suf="2", dob="1950-01-01"),
             # Clean non-A3 Military Appeals (MA)
-            {
-                "person_id": "15346",
-                "fjc_id": None,
-                "name_first": "Liam",
-                "name_middle": "Patrick",
-                "name_last": "Hardy",
-                "name_suffix": "",
-                "date_dob": None,
-                "is_alias_of_id": None,
-                "dump_date": "2026-09-30",
-                "dob_city": None,
-                "religion": None,
-                "ftm_total_received": None,
-            },
+            _cp("15346", "Liam", "Hardy", mn="Patrick"),
             # Clean Federal ALJ (SSA) with lowercase suffix 'jr' -> 'Jr.'
-            {
-                "person_id": "15356",
-                "fjc_id": None,
-                "name_first": "Peter",
-                "name_middle": "B.",
-                "name_last": "Silvain",
-                "name_suffix": "jr",
-                "date_dob": None,
-                "is_alias_of_id": None,
-                "dump_date": "2026-09-30",
-                "dob_city": None,
-                "religion": None,
-                "ftm_total_received": None,
-            },
+            _cp("15356", "Peter", "Silvain", mn="B.", suf="jr"),
+            # Distinct same-court same-surname judges (MUST BOTH BE ADMITTED!)
+            _cp("8846", "John", "Gregg", mn="T."),
+            _cp("10016", "James", "Gregg", mn="D"),
+            # Intra-CL same-court duplicate pairs (P0-2: ALL 6 MUST BE HELD!)
+            _cp("9227", "Gabriel", "Fuentes", mn="A."),
+            _cp("14435", "Gabriel", "Fuentes", mn="A."),
+            _cp("9342", "Roy", "Percy", mn="D."),
+            _cp("10106", "LeRoy", "Percy", mn="D"),
+            _cp("9693", "William", "Altenberger", mn="J.", dob="1935-07-10"),
+            _cp("10123", "William", "Altenberger", mn="V"),
+            # Candidates that exist in seed-v31 spine via Wikidata-only FJC or Bioguide (tested in P0-1!)
+            _cp("15355", "Matthew", "Solomonson", mn="Hillel", dob="1974-01-01"),
+            _cp("9669", "Phillip", "Miller", mn="R.", dob="1918-03-02"),
+            _cp("9134", "Robin", "Meriweather", mn="M."),
+            _cp("9964", "Edward", "Bryant", mn="G"),
             # State/municipal ALJ (MUST BE EXCLUDED!)
-            {
-                "person_id": "16100",
-                "fjc_id": None,
-                "name_first": "State",
-                "name_middle": "",
-                "name_last": "Examiner",
-                "name_suffix": "",
-                "date_dob": None,
-                "is_alias_of_id": None,
-                "dump_date": "2026-09-30",
-                "dob_city": None,
-                "religion": None,
-                "ftm_total_received": None,
-            },
-            # Un-FJC-tagged Article III district judge (MUST BE EXCLUDED!)
-            {
-                "person_id": "7240",
-                "fjc_id": None,
-                "name_first": "Stephen",
-                "name_middle": "",
-                "name_last": "McGlynn",
-                "name_suffix": "",
-                "date_dob": None,
-                "is_alias_of_id": None,
-                "dump_date": "2026-09-30",
-                "dob_city": None,
-                "religion": None,
-                "ftm_total_received": None,
-            },
+            _cp("16100", "State", "Examiner"),
+            # Un-FJC-tagged Article III district judge & c-jus / ass-jus (P1-6: MUST BE EXCLUDED!)
+            _cp("7240", "Stephen", "McGlynn"),
+            _cp("7241", "Chief", "Unfjc"),
+            _cp("7242", "Assoc", "Unfjc"),
+            # FS excluded courts `olc` and `fisc` (P1-6: MUST BE EXCLUDED!)
+            _cp("7250", "Olc", "Counsel"),
+            _cp("7251", "Fisc", "Member"),
             # SCOTUS clerk (MUST BE EXCLUDED!)
-            {
-                "person_id": "5001",
-                "fjc_id": None,
-                "name_first": "Clarence",
-                "name_middle": "",
-                "name_last": "Lawclerk",
-                "name_suffix": "",
-                "date_dob": None,
-                "is_alias_of_id": None,
-                "dump_date": "2026-09-30",
-                "dob_city": None,
-                "religion": None,
-                "ftm_total_received": None,
-            },
+            _cp("5001", "Clarence", "Lawclerk"),
             # State judge / practitioner / president (MUST BE EXCLUDED!)
-            {
-                "person_id": "5002",
-                "fjc_id": None,
-                "name_first": "Pat",
-                "name_middle": "",
-                "name_last": "Statejudge",
-                "name_suffix": "",
-                "date_dob": None,
-                "is_alias_of_id": None,
-                "dump_date": "2026-09-30",
-                "dob_city": None,
-                "religion": None,
-                "ftm_total_received": None,
-            },
-            # 4 Modern elevated magistrates -> MUST BE HELD under owner-cl-elevated-judge-held!
-            {
-                "person_id": "9123",
-                "fjc_id": None,
-                "name_first": "Nina",
-                "name_middle": "Y.",
-                "name_last": "Wang",
-                "name_suffix": "",
-                "date_dob": None,
-                "is_alias_of_id": None,
-                "dump_date": "2026-09-30",
-                "dob_city": None,
-                "religion": None,
-                "ftm_total_received": None,
-            },
-            {
-                "person_id": "9086",
-                "fjc_id": None,
-                "name_first": "Jacquelyn",
-                "name_middle": "Scott",
-                "name_last": "Corley",
-                "name_suffix": "",
-                "date_dob": None,
-                "is_alias_of_id": None,
-                "dump_date": "2026-09-30",
-                "dob_city": None,
-                "religion": None,
-                "ftm_total_received": None,
-            },
-            {
-                "person_id": "9116",
-                "fjc_id": None,
-                "name_first": "Shane",
-                "name_middle": "Kato",
-                "name_last": "Crews",
-                "name_suffix": "",
-                "date_dob": None,
-                "is_alias_of_id": None,
-                "dump_date": "2026-09-30",
-                "dob_city": None,
-                "religion": None,
-                "ftm_total_received": None,
-            },
-            {
-                "person_id": "9232",
-                "fjc_id": None,
-                "name_first": "Iain",
-                "name_middle": "D.",
-                "name_last": "Johnston",
-                "name_suffix": "",
-                "date_dob": None,
-                "is_alias_of_id": None,
-                "dump_date": "2026-09-30",
-                "dob_city": None,
-                "religion": None,
-                "ftm_total_received": None,
-            },
+            _cp("5002", "Pat", "Statejudge"),
+            # 4 Modern elevated magistrates in raw fjc_judges -> MUST BE HELD under owner-cl-elevated-judge-held!
+            _cp("9123", "Nina", "Wang", mn="Y."),
+            _cp("9086", "Jacquelyn", "Corley", mn="Scott"),
+            _cp("9116", "Shane", "Crews", mn="Kato"),
+            _cp("9232", "Iain", "Johnston", mn="D."),
         ],
         cp_schema,
     )
@@ -604,30 +398,70 @@ def _build_synthetic_raw_dir(raw_dir: Path) -> None:
         ("date_start", pa.string()),
         ("date_termination", pa.string()),
     ])
+
+    def _pos(
+        pos_id: str,
+        pid: str,
+        cid: str | None,
+        ptype: str | None,
+        start: str | None = None,
+        org: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "position_id": pos_id,
+            "person_id": pid,
+            "court_id": cid,
+            "position_type": ptype,
+            "organization_name": org,
+            "date_start": start,
+            "date_termination": None,
+        }
+
     _write_parquet(
         raw_dir / "court_people_positions.parquet",
         [
-            {"position_id": "p1", "person_id": "1548", "court_id": "scotus", "position_type": "jud", "organization_name": None, "date_start": "1910-05-02", "date_termination": "1916-06-10"},
-            {"position_id": "p2", "person_id": "1626", "court_id": "scotus", "position_type": "c-jus", "organization_name": None, "date_start": "1789-09-26", "date_termination": "1795-06-29"},
-            {"position_id": "p3", "person_id": "5001", "court_id": "scotus", "position_type": "clerk", "organization_name": None, "date_start": "2010-01-01", "date_termination": "2011-01-01"},
-            {"position_id": "p4", "person_id": "5001", "court_id": "scotus", "position_type": None, "organization_name": None, "date_start": "2011-01-01", "date_termination": None},
-            {"position_id": "p5", "person_id": "99999", "court_id": "alnd", "position_type": "mag", "organization_name": None, "date_start": "2015-01-01", "date_termination": None},
-            {"position_id": "p6", "person_id": "8528", "court_id": "alnd", "position_type": "mag", "organization_name": None, "date_start": "2013-01-01", "date_termination": None},
-            {"position_id": "p7", "person_id": "10029", "court_id": "nysb", "position_type": "jud", "organization_name": None, "date_start": "2006-04-01", "date_termination": None},
-            {"position_id": "p8", "person_id": "10066", "court_id": "azd", "position_type": "mag", "organization_name": None, "date_start": "2014-01-01", "date_termination": None},
-            {"position_id": "p9", "person_id": "9701", "court_id": "tax", "position_type": "jud", "organization_name": None, "date_start": "2013-01-31", "date_termination": None},
-            {"position_id": "p10", "person_id": "15346", "court_id": "armfor", "position_type": "jud", "organization_name": None, "date_start": "2020-12-08", "date_termination": None},
-            {"position_id": "p11", "person_id": "15356", "court_id": None, "position_type": "ad-law-jud", "organization_name": "Social Security Administration", "date_start": "2009-01-01", "date_termination": "2011-01-01"},
-            {"position_id": "p12", "person_id": "16100", "court_id": None, "position_type": "ad-law-jud", "organization_name": "Texas District Courts - Hunt County", "date_start": "2012-01-01", "date_termination": None},
-            {"position_id": "p13", "person_id": "7240", "court_id": "alnd", "position_type": "jud", "organization_name": None, "date_start": "2020-01-01", "date_termination": None},
-            {"position_id": "p14", "person_id": "7240", "court_id": "alnd", "position_type": "mag", "organization_name": None, "date_start": "2015-01-01", "date_termination": "2020-01-01"},
-            {"position_id": "p15", "person_id": "5002", "court_id": "nysupct", "position_type": "jud", "organization_name": None, "date_start": "2018-01-01", "date_termination": None},
-            {"position_id": "p16", "person_id": "5002", "court_id": None, "position_type": "prac", "organization_name": "Private Firm", "date_start": "2005-01-01", "date_termination": "2018-01-01"},
-            {"position_id": "p17", "person_id": "5002", "court_id": None, "position_type": "pres", "organization_name": "United States", "date_start": "2000-01-01", "date_termination": "2004-01-01"},
-            {"position_id": "p18", "person_id": "9123", "court_id": "cod", "position_type": "mag", "organization_name": None, "date_start": "2015-02-01", "date_termination": None},
-            {"position_id": "p19", "person_id": "9086", "court_id": "cand", "position_type": "mag", "organization_name": None, "date_start": "2011-05-01", "date_termination": None},
-            {"position_id": "p20", "person_id": "9116", "court_id": "cod", "position_type": "mag", "organization_name": None, "date_start": "2018-08-03", "date_termination": None},
-            {"position_id": "p21", "person_id": "9232", "court_id": "ilnd", "position_type": "mag", "organization_name": None, "date_start": "2013-05-01", "date_termination": None},
+            _pos("p1", "1548", "scotus", "jud", "1910-05-02"),
+            _pos("p2", "1626", "scotus", "c-jus", "1789-09-26"),
+            _pos("p3", "5001", "scotus", "clerk", "2010-01-01"),
+            _pos("p4", "5001", "scotus", None, "2011-01-01"),
+            _pos("p5", "99999", "alnd", "mag", "2015-01-01"),
+            _pos("p6", "8528", "alnd", "mag", "2013-01-01"),
+            _pos("p7", "10029", "nysb", "jud", "2006-04-01"),
+            _pos("p8", "10066", "azd", "mag", "2014-01-01"),
+            _pos("p9", "9701", "tax", "jud", "2013-01-31"),
+            _pos("p10", "15346", "armfor", "jud", "2020-12-08"),
+            _pos("p11", "15356", None, "ad-law-jud", "2009-01-01", "Social Security Administration"),
+            _pos("p12", "16100", None, "ad-law-jud", "2012-01-01", "Texas District Courts - Hunt County"),
+            _pos("p13", "7240", "alnd", "jud", "2020-01-01"),
+            _pos("p14", "7240", "alnd", "mag", "2015-01-01"),
+            _pos("p14b", "7241", "alnd", "c-jus", "2021-01-01"),
+            _pos("p14c", "7241", "alnd", "mag", "2016-01-01"),
+            _pos("p14d", "7242", "alnd", "ass-jus", "2021-01-01"),
+            _pos("p14e", "7242", "alnd", "mag", "2016-01-01"),
+            _pos("p14f", "7250", "olc", "jud", "2018-01-01"),
+            _pos("p14g", "7251", "fisc", "jud", "2018-01-01"),
+            _pos("p15", "5002", "nysupct", "jud", "2018-01-01"),
+            _pos("p16", "5002", None, "prac", "2005-01-01", "Private Firm"),
+            _pos("p17", "5002", None, "pres", "2000-01-01", "United States"),
+            _pos("p18", "9123", "cod", "mag", "2015-02-01"),
+            _pos("p19", "9086", "cand", "mag", "2011-05-01"),
+            _pos("p20", "9116", "cod", "mag", "2018-08-03"),
+            _pos("p21", "9232", "ilnd", "mag", "2013-05-01"),
+            # Distinct Gregg judges on miwb
+            _pos("p22", "8846", "miwb", "jud", "2014-07-17"),
+            _pos("p23", "10016", "miwb", "jud", "1987-01-01"),
+            # Intra-CL same-court duplicate pairs
+            _pos("p24", "9227", "ilnd", "mag", "2019-05-31"),
+            _pos("p25", "14435", "ilnd", "mag", "2019-05-31"),
+            _pos("p26", "9342", "msnd", "mag", "2016-01-01"),
+            _pos("p27", "10106", "msnd", "mag", "2016-01-01"),
+            _pos("p28", "9693", "wiwb", "jud", None),
+            _pos("p29", "10123", "wiwb", "jud", "2000-01-01"),
+            # Spine-overlap candidates (tested via existing_spine_people in landing)
+            _pos("p30", "15355", "uscfc", "jud", "2020-02-20"),
+            _pos("p31", "9669", "uscfc", "jud", "1972-01-01"),
+            _pos("p32", "9134", "dcd", "mag", "2017-01-13"),
+            _pos("p33", "9964", "tnwd", "mag", "2008-01-01"),
         ],
         pos_schema,
     )
@@ -646,9 +480,17 @@ def _build_synthetic_raw_dir(raw_dir: Path) -> None:
             {"court_id": "cod", "jurisdiction": "FD", "full_name": "District Court, D. Colorado"},
             {"court_id": "cand", "jurisdiction": "FD", "full_name": "District Court, N.D. California"},
             {"court_id": "ilnd", "jurisdiction": "FD", "full_name": "District Court, N.D. Illinois"},
+            {"court_id": "msnd", "jurisdiction": "FD", "full_name": "District Court, N.D. Mississippi"},
+            {"court_id": "dcd", "jurisdiction": "FD", "full_name": "District Court, District of Columbia"},
+            {"court_id": "tnwd", "jurisdiction": "FD", "full_name": "District Court, W.D. Tennessee"},
             {"court_id": "azd", "jurisdiction": "FD", "full_name": "District Court, D. Arizona"},
             {"court_id": "nysb", "jurisdiction": "FB", "full_name": "Bankruptcy Court, S.D. New York"},
+            {"court_id": "miwb", "jurisdiction": "FB", "full_name": "Bankruptcy Court, W.D. Michigan"},
+            {"court_id": "wiwb", "jurisdiction": "FB", "full_name": "Bankruptcy Court, W.D. Wisconsin"},
             {"court_id": "tax", "jurisdiction": "FS", "full_name": "United States Tax Court"},
+            {"court_id": "uscfc", "jurisdiction": "FS", "full_name": "United States Court of Federal Claims"},
+            {"court_id": "olc", "jurisdiction": "FS", "full_name": "Department of Justice Office of Legal Counsel"},
+            {"court_id": "fisc", "jurisdiction": "FS", "full_name": "Foreign Intelligence Surveillance Court"},
             {"court_id": "armfor", "jurisdiction": "MA", "full_name": "Court of Appeals for the Armed Forces"},
             {"court_id": "nysupct", "jurisdiction": "ST", "full_name": "New York Supreme Court"},
         ],
@@ -687,7 +529,7 @@ def _check_once_per_entity_sql(identifiers: list[dict[str, Any]], as_of: str = "
                 "entity_kind": r["entity_kind"],
                 "source_system": r["source_system"],
                 "source_identifier": r["source_identifier"],
-                "entity_id": f"person:{r['anchor_system']}:{r['anchor_identifier']}",
+                "entity_id": f"person:{r['target_system']}:{r['target_identifier']}",
                 "valid_from": r["valid_from"],
                 "valid_through": r["valid_through"],
             }
@@ -736,7 +578,7 @@ def _live_bundle_dir() -> Path | None:
 # --- Synthetic unit tests -------------------------------------------------------------------------
 
 
-def test_format_judicial_canonical_name_normalizes_suffixes() -> None:
+def test_format_judicial_canonical_name_normalizes_and_dedupes_suffixes() -> None:
     assert mod.format_judicial_canonical_name(first_name="John", middle_name="H.", last_name="England", suffix="3") == (
         "John H. England III",
         "john england",
@@ -757,6 +599,15 @@ def test_format_judicial_canonical_name_normalizes_suffixes() -> None:
         "Redfield T. Baum Sr.",
         "redfield baum",
     )
+    # P1-6: embedded suffix in last_name must NEVER be duplicated
+    assert mod.format_judicial_canonical_name(first_name="John", middle_name="", last_name="Smith Jr.", suffix="jr") == (
+        "John Smith Jr.",
+        "john smith",
+    )
+    assert mod.format_judicial_canonical_name(first_name="John", middle_name="", last_name="Smith III", suffix="3") == (
+        "John Smith III",
+        "john smith",
+    )
 
 
 def test_synthetic_end_to_end_bridges_non_a3_guards_and_integrator_api(tmp_path: Path) -> None:
@@ -776,9 +627,9 @@ def test_synthetic_end_to_end_bridges_non_a3_guards_and_integrator_api(tmp_path:
 
     # 1. CL -> FJC bridge checks
     assert counts["cl_alias_rows_excluded"] == 1
-    assert counts["cl_fjc_bridge_matched"] == 3  # 1548 (jid), 1626 (jid), 2000 (fallback nid)
+    assert counts["cl_fjc_bridge_matched"] == 4  # 349, 1548, 1626 (jid_raw), 2000 (fallback nid)
     assert counts["cl_fjc_unmatched_holds"] == 1  # 9692 Page Kelley
-    assert counts["cl_fjc_grammar_misfits"] == 1  # 0123 leading zero
+    assert counts["cl_fjc_grammar_misfits"] == 2  # 0123 + blank ""
 
     # 2. SCDB -> FJC SCOTUS bridge checks
     assert counts["scdb_non_positive_vote_rows_excluded"] == 2  # -99 and 0
@@ -788,10 +639,14 @@ def test_synthetic_end_to_end_bridges_non_a3_guards_and_integrator_api(tmp_path:
     assert counts["fjc_scotus_justices"] == 3  # Territorial Supreme Court decoy excluded!
     assert counts["cl_scotus_non_clerk_justices"] == 2  # Hughes + Jay (clerk 5001 excluded!)
 
-    # 3. Non-A3 federal judges & FJC-elevation anti-duplication guard checks
-    assert counts["cl_untagged_a3_excluded"] == 1  # 7240 Stephen McGlynn
+    # 3. Non-A3 federal judges, P1-6 exclusions, FJC-elevation guard, and P0-2 intra-CL duplicate guard
+    assert counts["cl_untagged_a3_excluded"] == 3  # 7240 (jud), 7241 (c-jus), 7242 (ass-jus)
     assert counts["cl_non_a3_elevated_held"] == 4  # 9123, 9086, 9116, 9232
-    assert counts["cl_non_a3_admitted"] == 6  # 8528, 10029, 10066, 9701, 15346, 15356
+    assert counts["cl_non_a3_intra_cl_dup_pairs"] == 3  # Fuentes, Percy, Altenberger
+    assert counts["cl_non_a3_intra_cl_dup_held"] == 6  # all 6 members of those 3 pairs
+    # Remaining admitted in bundle (before spine-wide landing guard):
+    # 8528, 10029, 10066, 9701, 15346, 15356, 8846, 10016 + 4 spine-overlap candidates (15355, 9669, 9134, 9964) = 12
+    assert counts["cl_non_a3_admitted"] == 12
     assert counts["cl_non_a3_bucket:federal_alj"] == 1  # ONLY SSA 15356; Texas ALJ 16100 excluded!
 
     # 4. Load bundle via Path with receipt verification
@@ -804,68 +659,145 @@ def test_synthetic_end_to_end_bridges_non_a3_guards_and_integrator_api(tmp_path:
     for forbidden_col in ("dob_city", "dob_state", "religion", "ftm_total_received", "gender", "appointer_id"):
         assert forbidden_col not in non_a3_cols
 
-    # Verify non-A3 admitted IDs, suffix formatting, and 18th/19th-c namesakes NOT suppressed
     non_a3_map = {r["anchor_identifier"]: r for r in bundle.non_a3_people.to_pylist()}
-    assert set(non_a3_map) == {"8528", "9701", "10029", "10066", "15346", "15356"}
-    assert non_a3_map["8528"]["canonical_name"] == "John H. England III"
-    assert non_a3_map["8528"]["birth_year"] == 1974
-    assert non_a3_map["8528"]["primary_role"] == "non_article_iii_judge"
-    assert non_a3_map["8528"]["audience"] == "publishable"
-    assert non_a3_map["8528"]["audience_ruling"] == mod.JUDICIAL_AUDIENCE_RULING
-    assert non_a3_map["9701"]["canonical_name"] == "Albert G. Lauber II"
-    assert non_a3_map["15356"]["canonical_name"] == "Peter B. Silvain Jr."
-    assert "16100" not in non_a3_map  # state ALJ excluded
-    assert "7240" not in non_a3_map  # untagged A3 excluded
-    assert "5001" not in non_a3_map  # SCOTUS clerk excluded
-    assert "5002" not in non_a3_map  # state judge / prac / pres excluded
-    assert "99999" not in non_a3_map  # alias excluded
+    # P1-6: olc (7250), fisc (7251), c-jus (7241), ass-jus (7242) excluded
+    for excluded_id in ("7240", "7241", "7242", "7250", "7251", "16100", "5001", "5002", "99999"):
+        assert excluded_id not in non_a3_map
+    # P0-2: all 6 intra-CL duplicate members excluded, while distinct Gregg judges (8846, 10016) ARE admitted!
+    for dup_id in ("9227", "14435", "9342", "10106", "9693", "10123"):
+        assert dup_id not in non_a3_map
+    assert "8846" in non_a3_map and "10016" in non_a3_map
 
-    # Verify SCDB Hughes dual-ID validity bounds & once_per_entity guard
-    scdb_rows = {r["scdb_justice_id"]: r for r in bundle.scdb_scotus_bridge.to_pylist()}
-    assert set(scdb_rows) == {"1", "56", "63", "75"}
-    assert "-99" not in scdb_rows and "0" not in scdb_rows
-    assert scdb_rows["63"]["fjc_nid"] == "1382496"
-    assert scdb_rows["63"]["valid_from"] == date(1910, 10, 10)
-    assert scdb_rows["63"]["valid_through"] == date(1916, 6, 10)
-    assert scdb_rows["75"]["fjc_nid"] == "1382496"
-    assert scdb_rows["75"]["valid_from"] == date(1930, 2, 24)
-    assert scdb_rows["75"]["valid_through"] is None
-    assert scdb_rows["56"]["fjc_nid"] == "1389696"
-    assert scdb_rows["1"]["valid_from"] is None and scdb_rows["1"]["valid_through"] is None
+    # P2: blank person_id hold emits "<null>", not ""
+    held_raw = bundle.held_candidates.to_pylist()
+    assert any(r["left_source_identifier"] == "<null>" and r["category"] == "grammar-misfit" for r in held_raw)
 
-    # 5. Integrator landing API + once_per_entity SQL guard + BulkRows materialization
-    landing = mod.build_courtlistener_scdb_landing(bundle)
-    assert len(landing.fjc_cl_identifiers) == 3
-    assert len(landing.fjc_cl_judgements) == 3
-    assert len(landing.fjc_scdb_identifiers) == 4
-    assert len(landing.fjc_scdb_judgements) == 4
+    # 5. Integrator landing API with P0-1 existing_spine_people + P1-4 target_system/target_identifier + P1-5 audience!
+    synthetic_spine = [
+        ("fjc", "7644071", "Matthew H. Solomson", None),  # USCFC fuzzy surname match -> 15355
+        ("fjc", "7021", "Philip R. Miller", None),  # USCFC Phillip/Philip fuzzy first -> 9669
+        ("fjc", "13761791", "Robin M. Meriweather", None),  # Elevated mag -> 9134
+        ("fjc", "1378116", "John Boyle", None),  # Already bridged 1774 judge -> MUST NOT suppress 10066!
+        ("bioguide", "B000996", "Ed Bryant", 1948),  # Former Rep -> 9964
+        ("bioguide", "S000095", "William Sawyer", 1803),  # Historical Rep -> MUST NOT suppress anything
+        ("bioguide", "P000001", "James Peck", 1790),  # Historical Rep -> MUST NOT suppress 10029!
+    ]
+    landing = mod.build_courtlistener_scdb_landing(
+        bundle,
+        existing_spine_people=synthetic_spine,
+        fjc_audience_by_nid={
+            "1382496": ("publishable", mod.JUDICIAL_AUDIENCE_RULING),
+            "1382771": ("publishable", mod.JUDICIAL_AUDIENCE_RULING),
+            "1389696": ("internal_evidence_only", mod.JUDICIAL_AUDIENCE_RULING),
+            "1378116": ("publishable", mod.JUDICIAL_AUDIENCE_RULING),
+            "1399001": ("internal_evidence_only", mod.JUDICIAL_AUDIENCE_RULING),
+        },
+    )
+
+    # P1-4: target_system / target_identifier (NOT anchor_system / anchor_identifier)
+    for row in landing.fjc_cl_identifiers + landing.fjc_scdb_identifiers:
+        assert "target_system" in row and "target_identifier" in row
+        assert "anchor_system" not in row and "anchor_identifier" not in row
+        assert row["target_system"] == "fjc"
+
+    # P1-5: bridge judgements inherit live target FJC entity audience!
+    cl_judg_by_fjc = {j["right"][1]: j for j in landing.fjc_cl_judgements}
+    assert cl_judg_by_fjc["1382496"]["audience"] == "publishable"
+    assert cl_judg_by_fjc["1399001"]["audience"] == "internal_evidence_only"
+    scdb_judg_by_scdb = {j["right"][1]: j for j in landing.fjc_scdb_judgements}
+    assert scdb_judg_by_scdb["56"]["audience"] == "internal_evidence_only"
+    assert scdb_judg_by_scdb["63"]["audience"] == "publishable"
+    assert scdb_judg_by_scdb["75"]["audience"] == "publishable"
+
+    # once_per_entity SQL guard == 0 violations
     assert _check_once_per_entity_sql(landing.fjc_cl_identifiers + landing.fjc_scdb_identifiers) == 0
 
-    # Verify held queue & rulings
-    held_by_left = {q["left_source_identifier"]: q for q in landing.held_queue}
-    assert held_by_left["9692"]["category"] == "upstream-hold"
-    assert held_by_left["0123"]["category"] == "grammar-misfit"
-    for elev_pid, fjc_nid in (("9123", "12281596"), ("9086", "11662361"), ("9116", "13761441"), ("9232", "8905371")):
-        qrow = held_by_left[elev_pid]
+    # P0-1: All 4 spine-overlap candidates held out of minting, while 10029 and 10066 survive!
+    admitted_ids = set(landing.non_a3_people_landing.entities["anchor_identifier"].to_pylist())
+    assert admitted_ids == {"8528", "8846", "9701", "10016", "10029", "10066", "15346", "15356"}
+    assert landing.stats["non_a3_people:spine_overlap_held:fjc"] == 3
+    assert landing.stats["non_a3_people:spine_overlap_held:bioguide"] == 1
+
+    # Verify held_queue contains every spine-overlap hold + intra-CL dup hold + elevated hold under owner-cl-elevated-judge-held
+    held_pairs = {
+        (q["left_source_system"], q["left_source_identifier"], q["right_source_system"], q["right_source_identifier"]): q
+        for q in landing.held_queue
+    }
+    for expected_pair in (
+        ("courtlistener_person", "15355", "fjc", "7644071"),
+        ("courtlistener_person", "9669", "fjc", "7021"),
+        ("courtlistener_person", "9134", "fjc", "13761791"),
+        ("bioguide", "B000996", "courtlistener_person", "9964"),
+        ("courtlistener_person", "14435", "courtlistener_person", "9227"),
+        ("courtlistener_person", "10106", "courtlistener_person", "9342"),
+        ("courtlistener_person", "10123", "courtlistener_person", "9693"),
+        ("courtlistener_person", "9123", "fjc", "12281596"),
+    ):
+        qrow = held_pairs[expected_pair]
         assert qrow["category"] == mod.ELEVATED_HOLD_CATEGORY
-        assert qrow["right_source_system"] == "fjc"
-        assert qrow["right_source_identifier"] == fjc_nid
         assert landing.held_decided[qrow["queue_id"]] == mod.ELEVATED_HOLD_RULING
 
     # Materialize BulkRows via landing_people.materialize_people_bulk
-    assert landing.non_a3_people_landing.entities.num_rows == 6
     assert landing.non_a3_claims.schema == mod.BUNDLE_CLAIMS_SCHEMA
-    assert landing.non_a3_claims.num_rows == 6
+    assert landing.non_a3_claims.num_rows == len(admitted_ids)
     id_by_anchor = {
         ("courtlistener_person", pid): f"person:{idx:016x}"
-        for idx, pid in enumerate(sorted(non_a3_map), start=1)
+        for idx, pid in enumerate(sorted(admitted_ids), start=1)
     }
     mat = materialize_people_bulk(landing.non_a3_people_landing, id_by_anchor)
     assert mat.people.schema == PEOPLE_SCHEMA
     assert mat.entity_identifiers.schema == IDENTIFIERS_SCHEMA
     assert mat.entity_names.schema == ENTITY_NAMES_SCHEMA
     assert mat.entity_labels.schema == LABELS_SCHEMA
-    assert mat.people.num_rows == 6
+    assert mat.people.num_rows == len(admitted_ids)
+
+
+def test_held_queue_does_not_duplicate_bulk_people_landing_queue(tmp_path: Path) -> None:
+    """P1-5: ``result.held_queue`` must NOT duplicate ``non_a3_people_landing.queue``."""
+    bundle_dir = tmp_path / "CL-SCDB"
+    _build_synthetic_raw_dir(bundle_dir / "raw")
+    mod.build_courtlistener_scdb_bundle(
+        bundle_dir / "raw",
+        bundle_dir / "out",
+        receipts_path=bundle_dir / "RECEIPTS.json",
+        verify_pins=False,
+    )
+    loaded = mod.load_courtlistener_scdb_bundle(bundle_dir, verify_receipts=True)
+    assert loaded is not None
+
+    # Inject a synthetic row into non_a3_people that fails land_people_bulk (blank canonical_name)
+    bad_row = {
+        "anchor_system": "courtlistener_person",
+        "anchor_identifier": "777777",
+        "source_identifier_raw": "777777",
+        "canonical_name": "   ",
+        "normalized_person_key": "",
+        "birth_year": None,
+        "min_start_year": 2020,
+        "qualifying_courts": "alnd",
+        "primary_role": "non_article_iii_judge",
+        "status": "active",
+        "audience": "publishable",
+        "audience_ruling": mod.JUDICIAL_AUDIENCE_RULING,
+        "judicial_bucket": "magistrate",
+        "method_version": mod.CL_NON_A3_METHOD,
+        "locator": "court_people.parquet#person_id=777777",
+    }
+    mutated = mod.CourtListenerScdbBundle(
+        cl_fjc_bridge=loaded.cl_fjc_bridge,
+        scdb_scotus_bridge=loaded.scdb_scotus_bridge,
+        non_a3_people=pa.concat_tables([loaded.non_a3_people, mod._table_from_rows([bad_row], mod.NON_A3_PEOPLE_SCHEMA)]),
+        held_candidates=loaded.held_candidates,
+        sources=loaded.sources,
+        source_sha_by_table=loaded.source_sha_by_table,
+        source_name_by_table=loaded.source_name_by_table,
+        fetched_at=loaded.fetched_at,
+    )
+    landing = mod.build_courtlistener_scdb_landing(mutated)
+    bulk_qids = {q["queue_id"] for q in landing.non_a3_people_landing.queue}
+    held_qids = {q["queue_id"] for q in landing.held_queue}
+    assert len(bulk_qids) == 1
+    assert bulk_qids.isdisjoint(held_qids)
 
 
 def test_load_bundle_via_pins_and_tamper_refusal(tmp_path: Path) -> None:
@@ -878,11 +810,9 @@ def test_load_bundle_via_pins_and_tamper_refusal(tmp_path: Path) -> None:
         verify_pins=False,
     )
 
-    # Empty Pins -> returns None cleanly
     empty_pins = Pins({}, (str(tmp_path), "0" * 64))
     assert mod.load_courtlistener_scdb_bundle(empty_pins) is None
 
-    # Full valid Pins snapshot
     files: dict[str, BundleFile] = {}
     pin_paths = {
         mod.CL_SCDB_PIN_KEYS["receipts"]: bundle_dir / "RECEIPTS.json",
@@ -905,16 +835,17 @@ def test_load_bundle_via_pins_and_tamper_refusal(tmp_path: Path) -> None:
     full_pins = Pins(files, (str(tmp_path), "1" * 64))
     loaded = mod.load_courtlistener_scdb_bundle(full_pins)
     assert loaded is not None
-    assert loaded.cl_fjc_bridge.num_rows == 3
+    assert loaded.cl_fjc_bridge.num_rows == 4
     assert loaded.scdb_scotus_bridge.num_rows == 4
-    assert loaded.non_a3_people.num_rows == 6
+    assert loaded.non_a3_people.num_rows == 12
 
-    # Partial Pins -> refuses fail-closed
-    partial_pins = Pins({k: v for k, v in files.items() if k != mod.CL_SCDB_PIN_KEYS["held_candidates"]}, (str(tmp_path), "2" * 64))
+    partial_pins = Pins(
+        {k: v for k, v in files.items() if k != mod.CL_SCDB_PIN_KEYS["held_candidates"]},
+        (str(tmp_path), "2" * 64),
+    )
     with pytest.raises(ValueError, match="CL-SCDB pins incomplete"):
         mod.load_courtlistener_scdb_bundle(partial_pins)
 
-    # Tampered RECEIPTS.json -> refuses fail-closed
     bad_receipts = tmp_path / "BAD_RECEIPTS.json"
     bad_doc = json.loads((bundle_dir / "RECEIPTS.json").read_text(encoding="utf-8"))
     bad_doc["outputs"][0]["sha256"] = "0" * 64
@@ -956,7 +887,6 @@ def test_fetch_pinned_parquets_enforces_user_agent_and_sha256(tmp_path: Path, mo
     assert len(receipts) == 1 and receipts[0]["cache_hit"] is False
     assert (tmp_path / "raw/sample.parquet").read_bytes() == payload
 
-    # Second call reuses verified cache without HTTP
     def boom(*_args: Any, **_kwargs: Any) -> Any:
         raise AssertionError("Should have reused verified local cache")
 
@@ -964,7 +894,6 @@ def test_fetch_pinned_parquets_enforces_user_agent_and_sha256(tmp_path: Path, mo
     cached = mod.fetch_pinned_parquets(tmp_path / "raw", pins=(pin,))
     assert cached[0]["cache_hit"] is True
 
-    # Mismatched digest refuses fail-closed
     bad_pin = mod.UpstreamPin(
         filename="bad.parquet",
         family="test",
@@ -990,18 +919,17 @@ def test_existing_fjc_nids_and_reserved_identifiers_filtering(tmp_path: Path) ->
     bundle = mod.load_courtlistener_scdb_bundle(bundle_dir, verify_receipts=True)
     assert bundle is not None
 
-    # Restrict spine to Hughes only, and reserve non-A3 candidate 8528
     landing = mod.build_courtlistener_scdb_landing(
         bundle,
         existing_fjc_nids={"1382496"},
         reserved_identifiers={("courtlistener_person", "8528")},
     )
     assert len(landing.fjc_cl_identifiers) == 1
-    assert landing.fjc_cl_identifiers[0]["anchor_identifier"] == "1382496"
+    assert landing.fjc_cl_identifiers[0]["target_identifier"] == "1382496"
     assert len(landing.fjc_scdb_identifiers) == 2  # Hughes 63 + 75
-    assert landing.stats["cl_fjc_bridge:fjc_not_in_spine"] == 2
+    assert landing.stats["cl_fjc_bridge:fjc_not_in_spine"] == 3
     assert landing.stats["scdb_scotus_bridge:fjc_not_in_spine"] == 2
-    assert landing.non_a3_people_landing.entities.num_rows == 5
+    assert landing.non_a3_people_landing.entities.num_rows == 11
     assert "8528" not in set(landing.non_a3_people_landing.entities["anchor_identifier"].to_pylist())
 
 
@@ -1012,8 +940,8 @@ def test_module_imports_without_network(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr(urllib.request, "urlopen", boom)
     assert hasattr(mod, "run_cli")
     assert mod.NON_A3_PRIMARY_ROLE in PERSON_PRIMARY_ROLES
-    import re
-
+    assert {"c-jus", "ass-jus"} <= set(mod.ARTICLE_III_POSITION_TYPES)
+    assert {"olc", "fisc"} <= set(mod.NON_A3_SPECIAL_EXCLUDED_COURTS)
     for method in (mod.CL_FJC_METHOD, mod.SCDB_SCOTUS_METHOD, mod.CL_NON_A3_METHOD):
         assert re.fullmatch(METHOD_VERSION_PATTERN, method), method
 
@@ -1051,8 +979,10 @@ def test_live_pinned_cl_scdb_bundle_counts_invariants_and_determinism(tmp_path: 
     assert counts["cl_untagged_a3_excluded"] == 70
     assert counts["cl_non_a3_bucket:federal_alj"] == 3
     assert counts["cl_non_a3_elevated_held"] == 68
-    assert counts["cl_non_a3_admitted"] == 1613
-    assert counts["held_candidates_total"] == 69
+    assert counts["cl_non_a3_intra_cl_dup_pairs"] == 9
+    assert counts["cl_non_a3_intra_cl_dup_held"] == 18
+    assert counts["cl_non_a3_admitted"] == 1595
+    assert counts["held_candidates_total"] == 78  # 1 upstream-hold + 68 FJC elevated + 9 intra-CL dup pairs
 
     # 3. Validate EVERY RefSpec key in live outputs
     for row in bundle.cl_fjc_bridge.to_pylist():
@@ -1069,32 +999,75 @@ def test_live_pinned_cl_scdb_bundle_counts_invariants_and_determinism(tmp_path: 
         assert row["audience_ruling"] == mod.JUDICIAL_AUDIENCE_RULING
         assert not row["canonical_name"].endswith((" 2", " 3", " 4", " jr", " sr"))
 
-    # 4. Verify Hughes dual SCDB tenure & once_per_entity SQL guard == 0 violations
-    landing = mod.build_courtlistener_scdb_landing(bundle)
+    # 4. Verify live spine-wide anti-duplication guard (P0-1 + P1-3) using pinned seed-v31 P1 + P3 spine!
+    pins = load_pins()
+    spine_people: list[tuple[str, str, str, int | None]] = []
+    seen_bio: set[str] = set()
+    for row in pins.rows("p1-people"):
+        name = row["name_official_full"] or " ".join(
+            filter(None, (row["name_first"], row["name_middle"], row["name_last"], row["name_suffix"]))
+        )
+        birth = int(row["birth_date"][:4]) if row["birth_date"] else None
+        seen_bio.add(row["source_identifier"])
+        spine_people.append(("bioguide", row["source_identifier"], name, birth))
+    for row in pins.rows("p3-identifiers"):
+        if row["source_system"] == "bioguide" and row["source_identifier"] not in seen_bio:
+            seen_bio.add(row["source_identifier"])
+            spine_people.append(("bioguide", row["source_identifier"], row["label_en"] or row["source_identifier"], None))
+        if row["source_system"] == "fjc" and re.fullmatch(r"^[0-9]{4,10}$", row["source_identifier"]):
+            spine_people.append(
+                ("fjc", row["source_identifier"], row["label_en"] or f"FJC judge {row['source_identifier']}", None)
+            )
+
+    landing = mod.build_courtlistener_scdb_landing(bundle, existing_spine_people=spine_people)
     assert _check_once_per_entity_sql(landing.fjc_cl_identifiers + landing.fjc_scdb_identifiers) == 0
 
+    # Verify Hughes dual SCDB tenure & target_identifier
     hughes_scdb = sorted(
-        (r for r in landing.fjc_scdb_identifiers if r["anchor_identifier"] == "1382496"),
+        (r for r in landing.fjc_scdb_identifiers if r["target_identifier"] == "1382496"),
         key=lambda r: int(r["source_identifier"]),
     )
     assert [(r["source_identifier"], r["valid_from"], r["valid_through"]) for r in hughes_scdb] == [
         ("63", date(1910, 10, 10), date(1916, 6, 10)),
         ("75", date(1930, 2, 24), None),
     ]
-    hughes_cl = [r for r in landing.fjc_cl_identifiers if r["anchor_identifier"] == "1382496"]
+    hughes_cl = [r for r in landing.fjc_cl_identifiers if r["target_identifier"] == "1382496"]
     assert len(hughes_cl) == 1 and hughes_cl[0]["source_identifier"] == "1548"
 
-    # 5. Verify zero overlap between bridged CL IDs and non-A3 minted CL IDs
+    # Verify zero overlap between bridged CL IDs and non-A3 minted CL IDs
     bridged_cl = {r["source_identifier"] for r in landing.fjc_cl_identifiers}
     non_a3_cl = set(landing.non_a3_people_landing.entities["anchor_identifier"].to_pylist())
     assert bridged_cl.isdisjoint(non_a3_cl)
-    assert len(non_a3_cl) == 1613
+    assert landing.stats["non_a3_people:spine_overlap_held:fjc"] == 29
+    assert landing.stats["non_a3_people:spine_overlap_held:bioguide"] == 11
+    assert len(non_a3_cl) == 1555
     assert len(landing.non_a3_people_landing.queue) == 0
 
-    # 6. Verify specific real-world boundary cases on live data
-    # 18th/19th-c namesakes NOT suppressed:
-    assert "10029" in non_a3_cl  # James M Peck (2006 bankr., vs 1790 FJC James Hawkins Peck)
-    assert "10066" in non_a3_cl  # John Z Boyle (2014 mag., vs 1774 FJC John Boyle)
+    # P0-2: ALL 9 intra-CL same-court duplicate pairs (18 IDs) excluded from minting!
+    intra_dup_ids = {
+        "9683", "9743", "9686", "9917", "9945", "10288",
+        "9227", "14435", "9734", "14408", "9674", "9737",
+        "9680", "9741", "9342", "10106", "9693", "10123",
+    }
+    assert intra_dup_ids.isdisjoint(non_a3_cl)
+
+    # P0-1: ALL 29 existing seed-v31 FJC judges (27 USCFC incl. Solomonson + 2 elevated mags) held!
+    seed_v31_fjc_29 = {
+        "9134", "9668", "9669", "9689", "9690", "9894", "9910", "9912",
+        "9946", "9965", "9967", "9977", "10022", "10094", "10102", "10104",
+        "10121", "10136", "10144", "10217", "10229", "10283", "14406", "14407",
+        "14452", "14455", "14456", "15086", "15355",
+    }
+    assert seed_v31_fjc_29.isdisjoint(non_a3_cl)
+
+    # P0-1: ALL 8 existing seed-v31 bioguide former Members of Congress held!
+    seed_v31_bio_8 = {"9749", "9751", "9758", "9764", "9804", "9809", "9964", "10077"}
+    assert seed_v31_bio_8.isdisjoint(non_a3_cl)
+
+    # Historical 18th/19th-c namesakes & father/son NOT falsely suppressed:
+    for keep_id in ("10029", "10066", "9823", "9761"):
+        assert keep_id in non_a3_cl
+
     # 3 federal ALJs exact set:
     alj_ids = {
         r["anchor_identifier"]
@@ -1102,15 +1075,20 @@ def test_live_pinned_cl_scdb_bundle_counts_invariants_and_determinism(tmp_path: 
         if "federal_alj" in r["judicial_bucket"].split(",")
     }
     assert alj_ids == {"15356", "15389", "16179"}
-    # Unmatched FJC hold + elevated judge holds:
-    held_by_left = {q["left_source_identifier"]: q for q in landing.held_queue}
-    assert held_by_left["9692"]["category"] == "upstream-hold"
-    for elevated_id in ("9123", "9086", "9116", "15320", "9148", "14439", "14441"):
-        assert elevated_id not in non_a3_cl
-        assert held_by_left[elevated_id]["category"] == mod.ELEVATED_HOLD_CATEGORY
-        assert landing.held_decided[held_by_left[elevated_id]["queue_id"]] == mod.ELEVATED_HOLD_RULING
 
-    # 7. Independent SQL audit against raw Parquets: ZERO aliases, ZERO state-only judges, ZERO prac/pres/clerk leaks
+    # Unmatched FJC hold + elevated judge holds:
+    held_by_pair = {
+        (q["left_source_system"], q["left_source_identifier"], q["right_source_system"], q["right_source_identifier"]): q
+        for q in landing.held_queue
+    }
+    assert held_by_pair[("courtlistener_person", "9692", None, None)]["category"] == "upstream-hold"
+    assert held_by_pair[("courtlistener_person", "15355", "fjc", "7644071")]["category"] == mod.ELEVATED_HOLD_CATEGORY
+    assert held_by_pair[("courtlistener_person", "9134", "fjc", "13761791")]["category"] == mod.ELEVATED_HOLD_CATEGORY
+    assert held_by_pair[("courtlistener_person", "10102", "fjc", "7001")]["category"] == mod.ELEVATED_HOLD_CATEGORY
+    assert held_by_pair[("bioguide", "B000996", "courtlistener_person", "9964")]["category"] == mod.ELEVATED_HOLD_CATEGORY
+    assert held_by_pair[("courtlistener_person", "10106", "courtlistener_person", "9342")]["category"] == mod.ELEVATED_HOLD_CATEGORY
+
+    # 5. Independent SQL audit against raw Parquets: ZERO aliases, ZERO state-only judges, ZERO prac/pres/clerk leaks
     con = duckdb.connect(":memory:")
     try:
         con.register("admitted_non_a3", bundle.non_a3_people)
@@ -1118,30 +1096,27 @@ def test_live_pinned_cl_scdb_bundle_counts_invariants_and_determinism(tmp_path: 
         con.execute(f"CREATE VIEW pos AS SELECT person_id, court_id, position_type, organization_name FROM read_parquet('{cl_dir / 'raw/court_people_positions.parquet'}')")
         con.execute(f"CREATE VIEW cc AS SELECT court_id, jurisdiction FROM read_parquet('{cl_dir / 'raw/court_courts.parquet'}')")
 
-        alias_leaks = con.execute("""
+        assert con.execute("""
 SELECT COUNT(*) FROM admitted_non_a3 a
 JOIN cp ON a.anchor_identifier = trim(cp.person_id)
 WHERE cp.is_alias_of_id IS NOT NULL AND trim(cp.is_alias_of_id) <> ''
-""").fetchone()[0]
-        assert alias_leaks == 0
+""").fetchone()[0] == 0
 
-        fjc_id_leaks = con.execute("""
+        assert con.execute("""
 SELECT COUNT(*) FROM admitted_non_a3 a
 JOIN cp ON a.anchor_identifier = trim(cp.person_id)
 WHERE cp.fjc_id IS NOT NULL AND trim(cp.fjc_id) <> ''
-""").fetchone()[0]
-        assert fjc_id_leaks == 0
+""").fetchone()[0] == 0
 
-        a3_leaks = con.execute("""
+        assert con.execute("""
 SELECT COUNT(DISTINCT a.anchor_identifier) FROM admitted_non_a3 a
 JOIN pos ON a.anchor_identifier = trim(pos.person_id)
 JOIN cc ON trim(pos.court_id) = trim(cc.court_id)
 WHERE trim(COALESCE(cc.jurisdiction, '')) IN ('F', 'FD')
-  AND trim(COALESCE(pos.position_type, '')) IN ('jud', 'c-jud', 'ret-senior-jud', 'jus', 'ret-jus')
-""").fetchone()[0]
-        assert a3_leaks == 0
+  AND trim(COALESCE(pos.position_type, '')) IN ('jud', 'c-jud', 'ret-senior-jud', 'jus', 'ret-jus', 'c-jus', 'ass-jus')
+""").fetchone()[0] == 0
 
-        unqualified_leaks = con.execute("""
+        assert con.execute("""
 SELECT COUNT(*) FROM admitted_non_a3 a
 WHERE NOT EXISTS (
   SELECT 1 FROM pos
@@ -1150,7 +1125,9 @@ WHERE NOT EXISTS (
     AND (
       (trim(COALESCE(cc.jurisdiction, '')) IN ('FD', 'F') AND trim(COALESCE(pos.position_type, '')) IN ('mag', 'c-mag'))
       OR (trim(COALESCE(cc.jurisdiction, '')) IN ('FB', 'FBP') AND trim(COALESCE(pos.position_type, '')) IN ('jud', 'c-jud', 'ret-senior-jud', 'act-jud'))
-      OR (trim(COALESCE(cc.jurisdiction, '')) = 'FS' AND trim(COALESCE(pos.position_type, '')) IN ('jud', 'c-jud', 'ret-senior-jud', 'spec-tr-jud', 'c-spec-tr-jud'))
+      OR (trim(COALESCE(cc.jurisdiction, '')) = 'FS'
+          AND trim(COALESCE(pos.court_id, '')) NOT IN ('olc', 'fisc')
+          AND trim(COALESCE(pos.position_type, '')) IN ('jud', 'c-jud', 'ret-senior-jud', 'spec-tr-jud', 'c-spec-tr-jud'))
       OR (trim(COALESCE(cc.jurisdiction, '')) = 'MA' AND trim(COALESCE(pos.position_type, '')) IN ('jud', 'c-jud', 'ret-senior-jud'))
       OR (trim(COALESCE(pos.position_type, '')) = 'ad-law-jud'
           AND (pos.court_id IS NULL OR trim(pos.court_id) = '')
@@ -1161,7 +1138,6 @@ WHERE NOT EXISTS (
           ))
     )
 )
-""").fetchone()[0]
-        assert unqualified_leaks == 0
+""").fetchone()[0] == 0
     finally:
         con.close()

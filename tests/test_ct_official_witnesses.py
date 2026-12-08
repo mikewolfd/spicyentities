@@ -1155,3 +1155,129 @@ def test_live_ct_officials_bundle_receipts_audits_and_invariants() -> None:
     assert receipts["new_ledger_ids"] == 0
     assert set(CT_OFFICIALS_PIN_KEYS) == {"receipts", "ct_bio_links", "ct_fjc_links", "ct_nom_links"}
     assert {m for m in receipts["methods"].values()} == {METHOD_CT_BIO, METHOD_CT_FJC, METHOD_CT_NOM}
+
+
+def test_bioguide_check_runs_before_org_kind_and_non_person_filters(tmp_path: Path) -> None:
+    """Regression test for the :1431 check-order fix (Wave 2A):
+
+    Sitting Members carrying verified bioguide_id / matched_bioguide_id MUST land on 3C:ct_bio
+    even when CT classifies their org as state_local_government (e.g. 'State of Georgia') or
+    when a MODS committee prefix trips is_non_person_or_error_name, while non-bioguide rows
+    with state_local_government or non-person names remain strictly excluded.
+    """
+    raw_dir = tmp_path / "raw"
+    out_dir = tmp_path / "out"
+    cat = CatalogReference(
+        active_publishable_bioguides={
+            "W000790": ("person:bio-warnock", "Raphael Warnock"),
+            "S000244": ("person:bio-sensenbrenner", "F. James Sensenbrenner, Jr."),
+        },
+        active_fjc_judges=[],
+        existing_witness_keys=frozenset(),
+        held_quarantine_witness_keys=frozenset(),
+        fr_agency_to_se_org={},
+        wikidata_to_se_org={},
+        se_org_parent={},
+        se_org_name={},
+        se_org_kind={},
+        se_org_slug_to_id={},
+        se_org_name_variants={},
+    )
+    _write_parquet(
+        raw_dir / "meetings.parquet",
+        [{"event_id": 3001, "meeting_date": dt.date(2022, 5, 10), "congress": 117}],
+        _MEETINGS_SCHEMA,
+    )
+    _write_parquet(
+        raw_dir / "people.parquet",
+        [
+            {"person_key": "1111111111111111", "name": "Raphael Warnock", "first_seen_date": dt.date(2022, 5, 10), "last_seen_date": dt.date(2022, 5, 10)},
+            {"person_key": "2222222222222222", "name": "F. James Sensenbrenner", "first_seen_date": dt.date(2022, 5, 10), "last_seen_date": dt.date(2022, 5, 10)},
+            {"person_key": "3333333333333333", "name": "Jane State Official", "first_seen_date": dt.date(2022, 5, 10), "last_seen_date": dt.date(2022, 5, 10)},
+        ],
+        _PEOPLE_SCHEMA,
+    )
+    _write_parquet(
+        raw_dir / "organizations.parquet",
+        [
+            {"org_id": "ct-ga", "display_name": "State of Georgia", "kind": "state_local_government"},
+            {"org_id": "ct-corp", "display_name": "House Rural Caucus", "kind": "corporation"},
+        ],
+        _ORGS_SCHEMA,
+    )
+    _write_parquet(raw_dir / "organization_ids.parquet", [], _ORG_IDS_SCHEMA)
+    _write_parquet(raw_dir / "nominations.parquet", [], _NOMINATIONS_SCHEMA)
+    _write_parquet(
+        raw_dir / "witnesses.parquet",
+        [
+            # Sitting Senator tagged with state_local_government ("State of Georgia") -> MUST MATCH 3C:ct_bio!
+            {
+                "witness_key": "b000000000000001", "occasion": "meeting:3001", "event_id": 3001, "package_id": None,
+                "name": "Raphael Warnock", "rank": None, "position": "U.S. Senator", "organization": "State of Georgia",
+                "witness_type": "member_appearance", "bioguide_id": "W000790", "superseded_by": None,
+                "matched_bioguide_id": "W000790", "match_basis": "publisher_id", "person_key": "1111111111111111",
+                "last_listed_on": dt.date(2022, 5, 10),
+            },
+            # Sitting Member whose name carries MODS committee prefix tripping is_non_person_or_error_name -> MUST MATCH 3C:ct_bio!
+            {
+                "witness_key": "b000000000000002", "occasion": "meeting:3001", "event_id": 3001, "package_id": None,
+                "name": "Committee on the Judiciary, Hon. F. James Sensenbrenner", "rank": None,
+                "position": "Member of Congress", "organization": "House Rural Caucus",
+                "witness_type": "member_appearance", "bioguide_id": None, "superseded_by": None,
+                "matched_bioguide_id": "S000244", "match_basis": "name_chamber", "person_key": "2222222222222222",
+                "last_listed_on": dt.date(2022, 5, 10),
+            },
+            # Non-bioguide state official -> MUST STAY EXCLUDED!
+            {
+                "witness_key": "b000000000000003", "occasion": "meeting:3001", "event_id": 3001, "package_id": None,
+                "name": "Jane State Official", "rank": None, "position": "Commissioner", "organization": "State of Georgia",
+                "witness_type": "Government - State", "bioguide_id": None, "superseded_by": None,
+                "matched_bioguide_id": None, "match_basis": None, "person_key": "3333333333333333",
+                "last_listed_on": dt.date(2022, 5, 10),
+            },
+            # Non-bioguide committee report string -> MUST STAY EXCLUDED!
+            {
+                "witness_key": "b000000000000004", "occasion": "meeting:3001", "event_id": 3001, "package_id": None,
+                "name": "Committee on the Judiciary Report", "rank": None, "position": None, "organization": None,
+                "witness_type": None, "bioguide_id": None, "superseded_by": None,
+                "matched_bioguide_id": None, "match_basis": None, "person_key": "3333333333333333",
+                "last_listed_on": dt.date(2022, 5, 10),
+            },
+        ],
+        _WITNESSES_SCHEMA,
+    )
+    _write_parquet(
+        raw_dir / "witness_organizations.parquet",
+        [
+            {"witness_key": "b000000000000001", "field": "organization", "org_id": "ct-ga"},
+            {"witness_key": "b000000000000002", "field": "organization", "org_id": "ct-corp"},
+            {"witness_key": "b000000000000003", "field": "organization", "org_id": "ct-ga"},
+        ],
+        _WIT_ORGS_SCHEMA,
+    )
+
+    summary = build_ct_official_witnesses_bundle(
+        raw_dir,
+        out_dir,
+        catalog_ref=cat,
+        receipts_path=tmp_path / "RECEIPTS.json",
+        verify_pins=False,
+    )
+    counts = summary["counts"]
+    assert counts["3C:ct_bio:matched"] == 2
+    assert counts["witnesses:excluded_non_federal_org"] == 1
+    assert counts["witnesses:excluded_non_person_name"] == 1
+
+    bundle = load_ct_official_witnesses_bundle(tmp_path, verify_receipts=True)
+    assert bundle is not None
+    got = dict(
+        zip(
+            bundle.ct_bio_links["witness_key"].to_pylist(),
+            bundle.ct_bio_links["target_identifier"].to_pylist(),
+            strict=True,
+        )
+    )
+    assert got == {
+        "b000000000000001": "W000790",
+        "b000000000000002": "S000244",
+    }

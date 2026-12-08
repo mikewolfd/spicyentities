@@ -1424,19 +1424,7 @@ def build_ct_official_witnesses_bundle(
             stats["witnesses:excluded_blank_name"] += 1
             continue
 
-        if has_military_rank(rank_raw, name):
-            stats["witnesses:excluded_military_rank"] += 1
-            continue
-
-        if ct_okind not in ALLOWED_CT_ORG_KINDS:
-            stats["witnesses:excluded_non_federal_org"] += 1
-            continue
-
-        if sdp.is_non_person_or_error_name(name):
-            stats["witnesses:excluded_non_person_name"] += 1
-            continue
-
-        # Validate CT witness_key grammar & enforce `guard:no-person-key-as-witness-key`.
+        # Validate CT witness_key grammar & enforce `guard:no-person-key-as-witness-key` BEFORE any stratum.
         try:
             wk_valid = validate_witness_key(wk)
         except KeyErrorDiagnostic:
@@ -1450,20 +1438,9 @@ def build_ct_official_witnesses_bundle(
             stats["witnesses:excluded_duplicate_witness_key"] += 1
             continue
 
-        stats["witnesses:public_federal_candidates"] += 1
-
-        hyear = extract_hearing_year(
-            meeting_date=meeting_date,
-            congress=congress,
-            package_id=pkg_raw,
-            occasion=occasion_raw,
-            person_first_seen=p_first_seen,
-            person_last_seen=p_last_seen,
-            last_listed_on=last_listed_on,
-        )
-        locator = f"ct-release-{CT_RELEASE[:8]}/witnesses.parquet#witness_key={wk_valid}"
-
         # --- Stratum 1: 3C:ct_bio (direct bioguide_id -> fallback matched_bioguide_id -> active publishable bioguide) ---
+        # Checked BEFORE military-rank, ALLOWED_CT_ORG_KINDS, and is_non_person_or_error_name filters so sitting
+        # Members tagged with a state/university/caucus org or MODS committee prefix are not falsely dropped.
         bio_direct_s = _clean_str(bio_direct)
         bio_matched_s = _clean_str(bio_matched)
         if bio_direct_s or bio_matched_s:
@@ -1473,6 +1450,17 @@ def build_ct_official_witnesses_bundle(
             elif bio_matched_s and bio_matched_s in bio_targets:
                 bio_cand = bio_matched_s
             if bio_cand:
+                stats["witnesses:public_federal_candidates"] += 1
+                hyear = extract_hearing_year(
+                    meeting_date=meeting_date,
+                    congress=congress,
+                    package_id=pkg_raw,
+                    occasion=occasion_raw,
+                    person_first_seen=p_first_seen,
+                    person_last_seen=p_last_seen,
+                    last_listed_on=last_listed_on,
+                )
+                locator = f"ct-release-{CT_RELEASE[:8]}/witnesses.parquet#witness_key={wk_valid}"
                 bio_id = validate_bioguide_id(bio_cand)
                 _pid, target_cname = bio_targets[bio_id]
                 seen_output_wks.add(wk_valid)
@@ -1501,6 +1489,31 @@ def build_ct_official_witnesses_bundle(
             else:
                 stats["3C:ct_bio:unresolved_or_non_publishable"] += 1
             continue
+
+        if has_military_rank(rank_raw, name):
+            stats["witnesses:excluded_military_rank"] += 1
+            continue
+
+        if ct_okind not in ALLOWED_CT_ORG_KINDS:
+            stats["witnesses:excluded_non_federal_org"] += 1
+            continue
+
+        if sdp.is_non_person_or_error_name(name):
+            stats["witnesses:excluded_non_person_name"] += 1
+            continue
+
+        stats["witnesses:public_federal_candidates"] += 1
+
+        hyear = extract_hearing_year(
+            meeting_date=meeting_date,
+            congress=congress,
+            package_id=pkg_raw,
+            occasion=occasion_raw,
+            person_first_seen=p_first_seen,
+            person_last_seen=p_last_seen,
+            last_listed_on=last_listed_on,
+        )
+        locator = f"ct-release-{CT_RELEASE[:8]}/witnesses.parquet#witness_key={wk_valid}"
 
         wn = sdp.normalize_person_name(name)
         if wn.is_initial_only_given or not (wn.first and wn.last):

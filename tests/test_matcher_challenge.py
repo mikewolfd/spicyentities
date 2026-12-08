@@ -427,3 +427,171 @@ def test_link_only_mode_bipartite_assignment_and_pluggable_normalizer() -> None:
     assert res.accepted[0].audit_stratum in ("high_unambiguous", "mid_corroborated")
     assert any(r.status == "AMBIGUOUS" and r.reason == "bipartite_margin_below_delta" for r in res.review_queue)
     assert not any(a.left_id == "bio_2" or a.right_id == "bio_2" for a in res.accepted)
+
+
+def test_blind_review_p0_and_p1_matcher_regressions() -> None:
+    """Explicit regression suite for every P0/P1/P2 blind review finding on matcher.py."""
+    from spicyentities.matcher import (
+        StdlibPersonNameNormalizer,
+        _find_bridges,
+        _has_non_name_corroboration,
+        _hungarian_max_weight,
+    )
+
+    norm = StdlibPersonNameNormalizer()
+
+    # P0 #1: Middle initial "V." must NOT be swallowed as suffix "v".
+    jv = norm.normalize("John V. Smith")
+    assert (jv.first, jv.middle, jv.last, jv.suffix) == ("john", "v", "smith", "")
+    jv_comma = norm.normalize("Smith, John V.")
+    assert (jv_comma.first, jv_comma.middle, jv_comma.last, jv_comma.suffix) == ("john", "v", "smith", "")
+    jv_jr = norm.normalize("John V. Smith Jr.")
+    assert (jv_jr.first, jv_jr.middle, jv_jr.last, jv_jr.suffix) == ("john", "v", "smith", "jr")
+    js_v = norm.normalize("John Smith V")
+    assert (js_v.first, js_v.middle, js_v.last, js_v.suffix) == ("john", "", "smith", "v")
+
+    cl_vb = check_cannot_link(
+        project_person_record(PersonMatchInput("v1", "lda_lobbyist", "1", "John V. Smith")),
+        project_person_record(PersonMatchInput("v2", "lda_lobbyist", "2", "John B. Smith")),
+    )
+    assert cl_vb is not None and cl_vb[0] == "middle_name_conflict"
+    assert check_cannot_link(
+        project_person_record(PersonMatchInput("vj1", "lda_lobbyist", "1", "John V. Smith Jr.")),
+        project_person_record(PersonMatchInput("vj2", "lda_lobbyist", "2", "John Smith Jr.")),
+    ) is None
+
+    # P1 #6: Middle-token shift on effective_given promotion ("J. Edgar Hoover" vs "Edgar A. Hoover").
+    jeh = norm.normalize("J. Edgar Hoover")
+    assert (jeh.first, jeh.effective_given, jeh.middle, jeh.last) == ("j", "edgar", "", "hoover")
+    assert check_cannot_link(
+        project_person_record(PersonMatchInput("h1", "lda_lobbyist", "1", "J. Edgar Hoover")),
+        project_person_record(PersonMatchInput("h2", "lda_lobbyist", "2", "Edgar A. Hoover")),
+    ) is None
+
+    # P0 #2: Strictly iterative _find_bridges() handles 1,500-node chain with zero RecursionError.
+    chain_nodes = [f"n{i:04d}" for i in range(1500)]
+    chain_adj: dict[str, list[str]] = {n: [] for n in chain_nodes}
+    for i in range(1499):
+        chain_adj[chain_nodes[i]].append(chain_nodes[i + 1])
+        chain_adj[chain_nodes[i + 1]].append(chain_nodes[i])
+    bridges = _find_bridges(chain_nodes, chain_adj)
+    assert len(bridges) == 1499
+
+    # P0 #3: 2-edge-connected temporal-implausibility triangle A-B-C-A (partial start/end years!).
+    tri_recs = {
+        r.record_id: project_person_record(r)
+        for r in (
+            PersonMatchInput("A", "lda_lobbyist", "1", "Henry Adams", org="gov", state="MA", active_start_year=1920),
+            PersonMatchInput("B", "lda_lobbyist", "2", "Henry Adams", org="gov", state="MA"),
+            PersonMatchInput("C", "lda_lobbyist", "3", "Henry Adams", org="gov", state="MA", active_end_year=2020),
+        )
+    }
+    cl_ac = check_cannot_link(tri_recs["A"], tri_recs["C"])
+    assert cl_ac is not None and cl_ac[0] == "temporal_career_span_conflict"
+    tri_edges = [
+        ScoredCandidatePair("A", "B", 15.0, 0.9999, "lda_lobbyist", "1", "lda_lobbyist", "2", has_corroboration=True),
+        ScoredCandidatePair("B", "C", 14.0, 0.9998, "lda_lobbyist", "2", "lda_lobbyist", "3", has_corroboration=True),
+        ScoredCandidatePair("A", "C", 13.0, 0.9997, "lda_lobbyist", "1", "lda_lobbyist", "3", has_corroboration=True),
+    ]
+    _acc_tri, rev_tri, rej_tri, clusters_tri = apply_anti_chaining_gate(tri_recs, tri_edges)
+    # A and C must NEVER end up in the same cluster!
+    c_of = {m: idx for idx, c in enumerate(clusters_tri) for m in c}
+    assert c_of["A"] != c_of["C"]
+    assert any(r.reason == "temporal_career_span_conflict" for r in rej_tri)
+    assert any(r.status == "CUT_TRANSITIVE_CONFLICT" for r in rev_tri)
+
+    # P0 #4: Unsorted known_negatives checked across external_ids too!
+    unsorted_negs = frozenset({(("fjc", "12345"), ("bioguide", "A000001"))})
+    u_ext = project_person_record(
+        PersonMatchInput("u", "icpsr", "999", "John Adams", external_ids={"bioguide": "A000001"})
+    )
+    v_fjc = project_person_record(PersonMatchInput("v", "fjc", "12345", "John Adams"))
+    cl_neg = check_cannot_link(u_ext, v_fjc, known_negatives=unsorted_negs)
+    assert cl_neg is not None and cl_neg[0] == "ledger_negative_pair"
+    acc_neg, _rev_neg, rej_neg, _cl_neg = apply_anti_chaining_gate(
+        {"u": u_ext, "v": v_fjc},
+        [ScoredCandidatePair("u", "v", 15.0, 0.9999, "icpsr", "999", "fjc", "12345", has_corroboration=True)],
+        known_negatives=unsorted_negs,
+    )
+    assert acc_neg == [] and len(rej_neg) == 1 and rej_neg[0].reason == "ledger_negative_pair"
+
+    # P1 #2: link_only routes unchosen high-weight competing edges to review_queue (AMBIGUOUS), never silently drops!
+    recs_lo = {
+        r.record_id: project_person_record(r)
+        for r in (
+            PersonMatchInput("L1", "bioguide", "B1", "Alice Green", state="NY", birth_year=1970),
+            PersonMatchInput("L2", "bioguide", "B2", "Alice Green", state="NY", birth_year=1970),
+            PersonMatchInput("R1", "fjc", "F1", "Alice Green", state="NY", birth_year=1970),
+            PersonMatchInput("R2", "fjc", "F2", "Alice Green", state="NY", birth_year=1970),
+        )
+    }
+    lo_edges = [
+        # Optimal 1:1 chooses (L1, R2)=15.0 and (L2, R1)=16.0; (L1, R1)=14.0 is unchosen but >= accept_threshold!
+        ScoredCandidatePair("L1", "R2", 18.0, 0.9999, "bioguide", "B1", "fjc", "F2", has_corroboration=True),
+        ScoredCandidatePair("L2", "R1", 18.5, 0.9999, "bioguide", "B2", "fjc", "F1", has_corroboration=True),
+        ScoredCandidatePair("L1", "R1", 14.0, 0.9998, "bioguide", "B1", "fjc", "F1", has_corroboration=True),
+    ]
+    acc_lo, rev_lo, _rej_lo, _cl_lo = apply_anti_chaining_gate(
+        recs_lo, lo_edges, config=MatcherConfig(mode="link_only", accept_weight_threshold=7.5, bipartite_margin=2.0)
+    )
+    assert len(acc_lo) == 2
+    assert any(
+        r.status == "AMBIGUOUS" and r.reason == "bipartite_unchosen_competing_edge"
+        and {r.left_id, r.right_id} == {"L1", "R1"}
+        for r in rev_lo
+    )
+
+    # P1 #4: DEFAULT_ONCE_PER_ENTITY_SYSTEMS includes nppes, sec_person, wikidata, bioguide, fjc, etc. (not bonica_rid).
+    for sys_name in ("bioguide", "fjc", "nppes", "sec_person", "wikidata", "courtlistener_person", "scdb_justice"):
+        assert sys_name in DEFAULT_ONCE_PER_ENTITY_SYSTEMS
+    assert "bonica_rid" not in DEFAULT_ONCE_PER_ENTITY_SYSTEMS
+
+    # P1 #5: Primary (system, source_id) corroborates against external_ids across multiple keys (not first-key-only).
+    p_left = project_person_record(
+        PersonMatchInput("pl", "bioguide", "B123456", "Pat Lane", external_ids={"fec_candidate": "H0NY00001"})
+    )
+    p_right = project_person_record(
+        PersonMatchInput("pr", "icpsr", "55555", "Pat Lane", external_ids={"bioguide": "B123456"})
+    )
+    assert _has_non_name_corroboration(p_left, p_right) is True
+
+    # P2: _hungarian_max_weight guards k == 0 cleanly.
+    assert _hungarian_max_weight([[], []]) == [-1, -1]
+
+
+def test_train_em_small_dataset_fallback_and_deterministic_em_training() -> None:
+    """Blind review regression (P1 #3): train_em=True safely falls back to priors below min_em_records (1,000)
+    and runs deterministic EM with identical config_digest when record count >= min_em_records."""
+    # 1. Small dataset (< 1,000 rows): falls back cleanly to priors (em_trained=False), preserving recall!
+    small = [
+        PersonMatchInput("a1", "bioguide", "H000443", "Heffernan, James Joseph", org="us house", state="NY", birth_year=1888, active_start_year=1941, active_end_year=1953),
+        PersonMatchInput("a2", "icpsr", "4279", "HEFFERNAN, James Joseph", org="us house", state="NY", birth_year=1879, active_start_year=1941, active_end_year=1953),
+    ]
+    res_small = PersonMatcher(config=MatcherConfig(train_em=True)).run(small)
+    assert res_small.manifest.em_trained is False
+    assert len(res_small.accepted) == 1
+
+    # 2. Deterministic EM on a realistic 1,000-row civic corpus (default min_em_records=1,000, em_seed=42).
+    states = [f"{chr(65 + i // 26)}{chr(65 + i % 26)}" for i in range(50)]
+    orgs = [f"civic_org_{i}" for i in range(25)]
+    em_records: list[PersonMatchInput] = []
+    for i in range(500):
+        st = states[i % len(states)]
+        og = orgs[(i * 7) % len(orgs)]
+        by = 1935 + (i % 55)
+        s_yr = by + 28 + (i % 10)
+        e_yr = s_yr + 6 + (i % 12)
+        em_records.append(PersonMatchInput(
+            f"em_l_{i}", "lda_lobbyist", str(10_000 + i), f"Given{i} M{i % 26} Family{i}",
+            org=og, state=st, birth_year=by, active_start_year=s_yr, active_end_year=e_yr,
+        ))
+        em_records.append(PersonMatchInput(
+            f"em_r_{i}", "fec_candidate", f"H0{st}{i:05d}", f"Given{i} M{i % 26} Family{i}",
+            org=og, state=st, birth_year=by, active_start_year=s_yr, active_end_year=e_yr,
+        ))
+    em_cfg = MatcherConfig(train_em=True)
+    r1 = PersonMatcher(config=em_cfg).run(em_records)
+    r2 = PersonMatcher(config=em_cfg).run(em_records)
+    assert r1.manifest.em_trained is True
+    assert r1.manifest.config_digest == r2.manifest.config_digest
+    assert len(r1.accepted) == len(r2.accepted) == 500

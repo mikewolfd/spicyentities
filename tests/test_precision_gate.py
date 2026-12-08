@@ -308,3 +308,105 @@ def test_plan_stratum_sample_size_reproduces_kish_neff_cliff_and_plans_budgets()
     # Budget cap too small returns feasible=False cleanly.
     capped = plan_stratum_sample_size(baseline, ("wave3-large", 51_755, 0), target_lower=THRESHOLD, max_n=100)
     assert capped["feasible"] is False and capped["required_n"] is None and capped["one_sided_lower"] < THRESHOLD
+
+
+def test_precision_planner_validation_monotonicity_and_unconditional_digest_checks() -> None:
+    """Blind review regressions (P0 #6, P1 #1, P1 #8, P2): strict int/bool validation, infeasible bounds,
+    monotone multi-stratum divisor allocator + total max_n cap, and unconditional SHA-256 check."""
+    from types import SimpleNamespace
+
+    from spicyentities.precision import (
+        PostEstimateAuditEntry,
+        ProposedStratum,
+        _allocate_budget,
+        _post_estimate_strata,
+        make_json_audit_validator,
+        plan_stratum_sample_size,
+    )
+
+    base = [{"N_h": 10_000, "census": False, "n": 400, "successes": 400}]
+
+    # P0 #6: Reject bool/float silently truncating expected_errors / N_h / n_h / max_n, and invalid max_n <= 0.
+    with pytest.raises(TypeError, match="expected_errors"):
+        plan_stratum_sample_size(base, ("s", 5000, 0.005))  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="expected_errors"):
+        ProposedStratum("s", 5000, expected_errors=True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="max_n"):
+        plan_stratum_sample_size(base, ("s", 5000, 0), max_n=True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="max_n"):
+        plan_stratum_sample_size(base, ("s", 5000, 0), max_n=10.5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_n must be >= 1"):
+        plan_stratum_sample_size(base, ("s", 5000, 0), max_n=0)
+    with pytest.raises(ValueError, match="max_n must be >= 1"):
+        plan_stratum_sample_size(base, ("s", 5000, 0), max_n=-3)
+    with pytest.raises(ValueError, match="expected_errors=11 must be in"):
+        ProposedStratum("s", 10, expected_errors=11)
+
+    # P0 #6: max_n < expected_errors or infeasible fixed stratum returns feasible=False, required_n=None.
+    infeas_cap = plan_stratum_sample_size(base, ("s", 5000, 5), max_n=3)
+    assert infeas_cap["feasible"] is False and infeas_cap["required_n"] is None and infeas_cap["n_h"] is None
+    infeas_fixed = plan_stratum_sample_size(
+        base, ProposedStratum("fixed", 50_000, expected_errors=2, n_h=20), target_lower=0.99
+    )
+    assert infeas_fixed["feasible"] is False and infeas_fixed["required_n"] is None and infeas_fixed["n_h"] is None
+
+    # P1 #1: Multi-stratum allocator is strictly componentwise monotone (no Alabama paradox) across budgets.
+    specs = [ProposedStratum("a", 100), ProposedStratum("b", 100), ProposedStratum("c", 14)]
+    lows = [1, 1, 1]
+    highs = [100, 100, 14]
+    prev = _allocate_budget(specs, lows, highs, 3)
+    for b in range(4, 120):
+        cur = _allocate_budget(specs, lows, highs, b)
+        assert sum(cur) == b
+        assert all(cur[i] >= prev[i] for i in range(len(specs))), f"non-monotone at B={b}: {prev} -> {cur}"
+        prev = cur
+
+    # P1 #1: Multi-stratum max_n caps TOTAL incremental budget across all unsized strata.
+    capped_multi = plan_stratum_sample_size(
+        base,
+        [ProposedStratum("s1", 30_000, 0), ProposedStratum("s2", 30_000, 0)],
+        target_lower=0.99,
+        max_n=80,
+    )
+    assert capped_multi["feasible"] is False
+    assert sum(row["n_h"] for row in capped_multi["per_stratum"]) <= 80
+
+    # P1 #8: Invalid 64-hex expected_sha256 rejected; missing required pin raises ValueError (not KeyError);
+    # unconditional SHA-256 verification refuses mismatched pin digest even when expected_sha256 is None!
+    with pytest.raises(ValueError, match="expected_sha256"):
+        PostEstimateAuditEntry("s", "p", 10, 10, 10, expected_sha256="not-a-sha")
+
+    class FakePins:
+        def __init__(self, mapping: dict[str, tuple[bytes, str]]) -> None:
+            self._m = mapping
+
+        def __contains__(self, name: str) -> bool:
+            return name in self._m
+
+        def __getitem__(self, name: str):  # noqa: ANN204
+            return SimpleNamespace(sha256=self._m[name][1])
+
+        def bytes(self, name: str) -> bytes:
+            return self._m[name][0]
+
+    req_entry = PostEstimateAuditEntry("s:req", "missing-pin", 10, 10, 10, optional=False)
+    with pytest.raises(ValueError, match="is missing from pins"):
+        _post_estimate_strata(FakePins({}), registry=(req_entry,))  # type: ignore[arg-type]
+
+    # Even with expected_sha256=None and a passing validator, mismatched bytes vs pin sha256 MUST refuse!
+    good_json = json.dumps({"stratum": "s:x", "N_h": 10, "n": 10, "successes": 10, "census": True}).encode()
+    entry_no_exp = PostEstimateAuditEntry(
+        "s:x", "pin-x", 10, 10, 10, census=True,
+        validator=make_json_audit_validator(stratum="s:x", N_h=10, n=10, successes=10, census=True),
+    )
+    with pytest.raises(ValueError, match="digest mismatch"):
+        _post_estimate_strata(
+            FakePins({"pin-x": (good_json, "0" * 64)}), registry=(entry_no_exp,)  # type: ignore[arg-type]
+        )
+
+    # P2: make_json_audit_validator rejects bool/string/float types for integer/boolean fields.
+    v = make_json_audit_validator(stratum="s:x", N_h=1, n=1, successes=1, census=True)
+    with pytest.raises(ValueError, match="must be int"):
+        v(json.dumps({"stratum": "s:x", "N_h": True, "n": 1, "successes": 1, "census": True}).encode())
+    with pytest.raises(ValueError, match="must be bool"):
+        v(json.dumps({"stratum": "s:x", "N_h": 1, "n": 1, "successes": 1, "census": 1}).encode())

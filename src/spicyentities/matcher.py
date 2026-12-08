@@ -46,33 +46,55 @@ import splink.comparison_library as cl
 from splink import DuckDBAPI, Linker, SettingsCreator, block_on
 from splink.blocking_rule_library import CustomRule
 
+from spicyentities.guards import PERSON_SYSTEMS, once_per_entity_systems
+
 MATCHER_VERSION = "spicyentities-splink-person@1"
 
-# Core registries whose IDs strictly denote one person each and may never merge two distinct values.
-DEFAULT_ONCE_PER_ENTITY_SYSTEMS: frozenset[str] = frozenset({
-    "bioguide",
-    "fjc",
+# Forward Wave 2/3/4 once_per_entity person registries not yet in RefSpec's installed pin.
+_FORWARD_ONCE_PER_ENTITY_PERSON_SYSTEMS: frozenset[str] = frozenset({
     "courtlistener_person",
     "scdb_justice",
 })
 
-# Suffix normalization map for generational disambiguation (Jr/Sr/II/III/IV/V).
-_SUFFIX_MAP: Mapping[str, str] = {
+# Core registries whose IDs strictly denote one person each and may never merge two distinct values.
+# Derived dynamically from guards.once_per_entity_systems() & guards.PERSON_SYSTEMS (excluding bonica_rid
+# so DIME split-rid reconciliation stays opt-in) union forward judicial registries.
+DEFAULT_ONCE_PER_ENTITY_SYSTEMS: frozenset[str] = frozenset(
+    ((set(once_per_entity_systems()) & set(PERSON_SYSTEMS)) - {"bonica_rid"})
+    | _FORWARD_ONCE_PER_ENTITY_PERSON_SYSTEMS
+)
+
+# Unambiguous generational suffixes (never middle initials).
+_EXPLICIT_SUFFIX_MAP: Mapping[str, str] = {
     "jr": "jr",
     "junior": "jr",
     "sr": "sr",
     "senior": "sr",
-    "ii": "ii",
     "2nd": "ii",
-    "2": "ii",
-    "iii": "iii",
     "3rd": "iii",
-    "3": "iii",
-    "iv": "iv",
     "4th": "iv",
-    "4": "iv",
-    "v": "v",
     "5th": "v",
+}
+
+# Multi-character Roman numeral suffixes safe in trailing or comma-leading DIME position ("humphrey, iii hubert h").
+_ROMAN_MULTI_SUFFIX_MAP: Mapping[str, str] = {
+    "ii": "ii",
+    "iii": "iii",
+    "iv": "iv",
+}
+
+# Trailing-only suffixes that could collide with middle initials ("V.") or street/unit numbers if parsed mid-name.
+_TRAILING_ONLY_SUFFIX_MAP: Mapping[str, str] = {
+    "v": "v",
+    "2": "ii",
+    "3": "iii",
+    "4": "iv",
+}
+
+_ALL_TRAILING_SUFFIX_MAP: Mapping[str, str] = {
+    **_EXPLICIT_SUFFIX_MAP,
+    **_ROMAN_MULTI_SUFFIX_MAP,
+    **_TRAILING_ONLY_SUFFIX_MAP,
 }
 
 _HONORIFIC_TOKENS: frozenset[str] = frozenset({
@@ -324,51 +346,72 @@ class StdlibPersonNameNormalizer:
         last = ""
 
         if "," in no_paren:
-            # Handle "LAST, FIRST MIDDLE, SUFFIX" or "LAST, SUFFIX FIRST MIDDLE" (DIME style).
+            # Handle "LAST, FIRST MIDDLE, SUFFIX", "LAST, FIRST MIDDLE SUFFIX", or DIME "LAST, SUFFIX FIRST MIDDLE".
             parts = [p.strip() for p in no_paren.split(",") if p.strip()]
-            last_tokens = _clean_text_tokens(parts[0])
-            rest_tokens: list[str] = []
-            for p in parts[1:]:
-                rest_tokens.extend(_clean_text_tokens(p))
+            raw_last_tokens = _clean_text_tokens(parts[0])
 
-            # Extract suffixes from both trailing and leading positions (handles "humphrey, iii hubert h"
-            # and "barnard, david j jr jr").
-            filtered_rest: list[str] = []
-            for tok in rest_tokens:
-                if tok in _SUFFIX_MAP:
+            # Trailing comma parts beyond part 1 (e.g. "BARTLETT, Dewey Follett, Sr." or "Smith, John V., Jr.")
+            # sit in explicit suffix position.
+            comma_suffix_tokens: list[str] = []
+            for p in parts[2:]:
+                comma_suffix_tokens.extend(_clean_text_tokens(p))
+            for tok in comma_suffix_tokens:
+                if tok in _ALL_TRAILING_SUFFIX_MAP:
                     if not suffix:
-                        suffix = _SUFFIX_MAP[tok]
-                elif tok in _HONORIFIC_TOKENS:
-                    continue
-                else:
-                    filtered_rest.append(tok)
+                        suffix = _ALL_TRAILING_SUFFIX_MAP[tok]
 
-            filtered_last: list[str] = []
-            for tok in last_tokens:
-                if tok in _SUFFIX_MAP:
-                    if not suffix:
-                        suffix = _SUFFIX_MAP[tok]
-                elif tok in _HONORIFIC_TOKENS:
-                    continue
-                else:
-                    filtered_last.append(tok)
+            # Filter honorifics from surname tokens; only pop trailing explicit/multi-Roman suffixes on surname.
+            filtered_last = [tok for tok in raw_last_tokens if tok not in _HONORIFIC_TOKENS]
+            while len(filtered_last) > 1 and filtered_last[-1] in _EXPLICIT_SUFFIX_MAP:
+                tok = filtered_last.pop()
+                if not suffix:
+                    suffix = _EXPLICIT_SUFFIX_MAP[tok]
+
+            # Process parts[1] (given + middle + optional leading/trailing suffix).
+            # Never swallow single-letter middle initial "V." / "v" inside parts[1]!
+            raw_given_part = parts[1] if len(parts) > 1 else ""
+            given_tokens = [tok for tok in _clean_text_tokens(raw_given_part) if tok not in _HONORIFIC_TOKENS]
+
+            # DIME comma-leading suffix (e.g. "humphrey, iii hubert h"): only explicit or multi-char Roman numerals.
+            comma_leading_map = {**_EXPLICIT_SUFFIX_MAP, **_ROMAN_MULTI_SUFFIX_MAP}
+            while len(given_tokens) > 1 and given_tokens[0] in comma_leading_map:
+                tok = given_tokens.pop(0)
+                if not suffix:
+                    suffix = comma_leading_map[tok]
+
+            # Trailing suffixes at the end of parts[1] (e.g. "barnard, david j jr jr", "jones, walter b iii").
+            # Exclude single-letter "v" here so "Smith, John V." / "Smith, John V" keeps V as middle initial!
+            while len(given_tokens) > 1 and given_tokens[-1] in comma_leading_map:
+                tok = given_tokens.pop()
+                if not suffix:
+                    suffix = comma_leading_map[tok]
 
             last = " ".join(filtered_last)
-            if filtered_rest:
-                first = filtered_rest[0]
-                if len(filtered_rest) > 1:
-                    middle = " ".join(filtered_rest[1:])
+            if given_tokens:
+                first = given_tokens[0]
+                if len(given_tokens) > 1:
+                    middle = " ".join(given_tokens[1:])
         else:
-            raw_tokens = _clean_text_tokens(no_paren)
-            tokens: list[str] = []
-            for tok in raw_tokens:
-                if tok in _SUFFIX_MAP and tokens:
+            # Non-comma "FIRST [MIDDLE...] LAST [SUFFIX...]":
+            # Only recognize generational suffixes in trailing position AFTER the surname (never mid-name, so
+            # "John V. Smith" and "John V. Smith Jr." ALWAYS preserve "v" as middle initial!).
+            raw_stripped = no_paren.strip()
+            ends_with_period = raw_stripped.endswith(".")
+            tokens = [tok for tok in _clean_text_tokens(raw_stripped) if tok not in _HONORIFIC_TOKENS]
+
+            while len(tokens) >= 3:
+                tail = tokens[-1]
+                if tail in _EXPLICIT_SUFFIX_MAP or tail in _ROMAN_MULTI_SUFFIX_MAP:
+                    tokens.pop()
                     if not suffix:
-                        suffix = _SUFFIX_MAP[tok]
-                elif tok in _HONORIFIC_TOKENS:
-                    continue
+                        suffix = _ALL_TRAILING_SUFFIX_MAP[tail]
+                elif tail in _TRAILING_ONLY_SUFFIX_MAP and not ends_with_period and not suffix:
+                    # Bare "V" / "2" / "3" / "4" strictly at end without a trailing period (e.g. "John Smith V").
+                    tokens.pop()
+                    suffix = _TRAILING_ONLY_SUFFIX_MAP[tail]
                 else:
-                    tokens.append(tok)
+                    break
+                ends_with_period = False
 
             if len(tokens) == 1:
                 last = tokens[0]
@@ -383,19 +426,29 @@ class StdlibPersonNameNormalizer:
                     middle = " ".join(tokens[1:last_start])
 
         # Effective given name: if first is a single-letter initial and middle has a full name ("J. Edgar Hoover"),
-        # promote the first non-initial middle token as effective_given.
+        # promote the first non-initial middle token to effective_given AND shift it out of middle so
+        # "J. Edgar Hoover" vs "Edgar A. Hoover" does not produce a false middle_name_conflict (P1 #6).
         middle_parts = middle.split() if middle else []
         if len(first) == 1 and middle_parts and len(middle_parts[0]) > 1:
             effective_given = middle_parts[0]
+            remaining_middle_parts = middle_parts[1:]
+            middle = " ".join(remaining_middle_parts)
             is_initial_only = False
         else:
             effective_given = first
+            remaining_middle_parts = middle_parts
             is_initial_only = bool(effective_given) and len(effective_given) == 1
 
         given_canon = _NICKNAME_MAP.get(effective_given, effective_given)
         last_compact = re.sub(r"\s+", "", last)
         last_canon = _NICKNAME_MAP.get(last_compact, last_compact)
-        all_tokens = tuple(dict.fromkeys(t for t in (*first.split(), *middle_parts, *last.split(), last_compact) if t))
+        all_tokens = tuple(
+            dict.fromkeys(
+                t
+                for t in (*first.split(), effective_given, *remaining_middle_parts, *last.split(), last_compact)
+                if t
+            )
+        )
 
         return NormalizedPersonName(
             first=first,
@@ -432,7 +485,7 @@ class PersonMatchInput:
     active_end_year: int | None = None
     birth_year: int | None = None
     external_ids: Mapping[str, str] = field(default_factory=dict)
-    once_per_entity_systems: frozenset[str] = field(default_factory=lambda: DEFAULT_ONCE_PER_ENTITY_SYSTEMS)
+    once_per_entity_systems: frozenset[str] = field(default_factory=frozenset)
     is_mixed_record: bool = False
     is_shared_ticket: bool = False
 
@@ -467,37 +520,79 @@ class ProjectedPersonRecord:
     birth_year: int | None
     shared_corrob_id: str | None
     shared_authority_id: str | None
+    corroboration_keys: frozenset[tuple[str, str]]
     external_ids: Mapping[str, str]
     once_per_entity_systems: frozenset[str]
     is_mixed_record: bool
     is_shared_ticket: bool
 
 
+_CORROB_BLOCK_PRIORITY: tuple[str, ...] = (
+    "fec_candidate",
+    "bioguide",
+    "icpsr",
+    "fjc",
+    "courtlistener_person",
+    "scdb_justice",
+    "nppes",
+    "sec_person",
+)
+_AUTH_PRIORITY: tuple[str, ...] = (
+    "bioguide",
+    "fjc",
+    "courtlistener_person",
+    "scdb_justice",
+)
+
+
 def project_person_record(
     record: PersonMatchInput,
     normalizer: NameNormalizer | None = None,
+    *,
+    once_per_entity_systems: frozenset[str] | None = None,
 ) -> ProjectedPersonRecord:
     """Project a `PersonMatchInput` into Splink + anti-chaining features."""
     norm = load_default_normalizer() if normalizer is None else normalizer
     parsed = norm.normalize(record.name)
     org_norm = _normalize_org(record.org, record.chamber)
     state = _normalize_state(record.state)
-    # Optional non-empty secondary corroboration key (e.g. FEC candidate ID or bioguide) for disjunctive blocking;
-    # NEVER trusted without name/cannot-link verification (guards DIME shared-ticket FEC IDs).
+    norm_sys = record.system.strip().lower()
+    norm_src_id = record.source_id.strip()
+    norm_ext: dict[str, str] = {
+        k.strip().lower(): v.strip()
+        for k, v in record.external_ids.items()
+        if k and k.strip() and v and v.strip()
+    }
+    rec_once = frozenset(s.strip().lower() for s in record.once_per_entity_systems if s and s.strip())
+    effective_once = (
+        (DEFAULT_ONCE_PER_ENTITY_SYSTEMS if once_per_entity_systems is None else once_per_entity_systems) | rec_once
+    )
+
+    # Include primary `(system, source_id)` alongside `external_ids` for multi-key corroboration and blocking (P1 #5).
+    id_map: dict[str, str] = {**norm_ext}
+    if norm_sys and norm_src_id:
+        id_map.setdefault(norm_sys, norm_src_id)
+    corrob_keys: set[tuple[str, str]] = set(norm_ext.items())
+    if norm_sys and norm_src_id:
+        corrob_keys.add((norm_sys, norm_src_id))
+
+    # Optional secondary/primary blocking key; NEVER trusted without name/cannot-link verification.
     shared_corrob: str | None = None
-    for key_sys in ("fec_candidate", "bioguide", "icpsr", "fjc"):
-        if val := record.external_ids.get(key_sys):
+    for key_sys in _CORROB_BLOCK_PRIORITY:
+        if val := id_map.get(key_sys):
             shared_corrob = f"{key_sys}:{val}"
             break
     shared_authority: str | None = None
-    for key_sys in sorted(record.once_per_entity_systems):
-        if val := record.external_ids.get(key_sys):
+    ordered_auth = (*_AUTH_PRIORITY, *sorted(effective_once - set(_AUTH_PRIORITY)))
+    for key_sys in ordered_auth:
+        if key_sys in effective_once and (val := id_map.get(key_sys)):
             shared_authority = f"{key_sys}:{val}"
             break
+
     return ProjectedPersonRecord(
         record_id=record.record_id,
-        system=record.system,
-        source_id=record.source_id,
+        system=norm_sys,
+        source_id=norm_src_id,
         raw_name=record.name,
         first=parsed.first,
         middle=parsed.middle,
@@ -521,8 +616,9 @@ def project_person_record(
         birth_year=record.birth_year,
         shared_corrob_id=shared_corrob,
         shared_authority_id=shared_authority,
-        external_ids=dict(record.external_ids),
-        once_per_entity_systems=record.once_per_entity_systems,
+        corroboration_keys=frozenset(corrob_keys),
+        external_ids=norm_ext,
+        once_per_entity_systems=rec_once,
         is_mixed_record=record.is_mixed_record,
         is_shared_ticket=record.is_shared_ticket,
     )
@@ -571,6 +667,8 @@ class MatcherConfig:
     enforce_bipartite_in_link_only: bool = True
     require_corroboration_for_auto_accept: bool = True
     train_em: bool = False
+    min_em_records: int = 1_000
+    em_seed: int = 42
     probability_two_random_records_match: float = 0.001
     term_frequency_adjustments: bool = True
 
@@ -719,10 +817,17 @@ def _build_splink_settings(config: MatcherConfig) -> SettingsCreator:
     )
 
     # Composite correlated context comparison: bundles once_per_entity authority key + state + org/chamber jointly.
+    # Cross-system authority IDs (e.g. bioguide vs fjc) do NOT count as a mismatch penalty when state/org are null.
     context_comparison = cl.CustomComparison(
         output_column_name="context_composite",
         comparison_levels=[
-            cll.And(cll.NullLevel("shared_authority_id"), cll.NullLevel("state"), cll.NullLevel("org_norm")),
+            cll.CustomLevel(
+                "(shared_authority_id_l IS NULL OR shared_authority_id_r IS NULL "
+                "OR shared_authority_id_l <> shared_authority_id_r) "
+                "AND (state_l IS NULL OR state_r IS NULL) "
+                "AND (org_norm_l IS NULL OR org_norm_r IS NULL)",
+                label_for_charts="Context null",
+            ).configure(is_null_level=True),
             cll.ExactMatchLevel("shared_authority_id").configure(m_probability=0.35, u_probability=0.0001),
             cll.And(
                 cll.ExactMatchLevel("state"),
@@ -801,7 +906,25 @@ def _pair_key(
     left: tuple[str, str],
     right: tuple[str, str],
 ) -> tuple[tuple[str, str], tuple[str, str]]:
-    return (left, right) if left <= right else (right, left)
+    nl = (left[0].strip().lower(), left[1].strip())
+    nr = (right[0].strip().lower(), right[1].strip())
+    return (nl, nr) if nl <= nr else (nr, nl)
+
+
+def _canonicalize_negatives(
+    known_negatives: Iterable[tuple[tuple[str, str], tuple[str, str]]],
+) -> frozenset[tuple[tuple[str, str], tuple[str, str]]]:
+    return frozenset(_pair_key(left, right) for left, right in known_negatives)
+
+
+def _record_system_ids(rec: ProjectedPersonRecord) -> set[tuple[str, str]]:
+    ids: set[tuple[str, str]] = set()
+    if rec.system and rec.source_id:
+        ids.add((rec.system.strip().lower(), rec.source_id.strip()))
+    for k, v in rec.external_ids.items():
+        if k and k.strip() and v and v.strip():
+            ids.add((k.strip().lower(), v.strip()))
+    return ids
 
 
 def _has_active_span_overlap(u: ProjectedPersonRecord, v: ProjectedPersonRecord) -> bool:
@@ -816,7 +939,7 @@ def _has_active_span_overlap(u: ProjectedPersonRecord, v: ProjectedPersonRecord)
 
 
 def _has_non_name_corroboration(u: ProjectedPersonRecord, v: ProjectedPersonRecord) -> bool:
-    """True when two records agree on at least one independent non-name civic cue."""
+    """True when two records agree on at least one independent non-name civic cue (multi-key aware, P1 #5)."""
     if u.birth_year is not None and v.birth_year is not None and abs(u.birth_year - v.birth_year) <= 2:
         return True
     if u.state and v.state and u.state == v.state and u.org_norm and v.org_norm and u.org_norm == v.org_norm:
@@ -825,7 +948,7 @@ def _has_non_name_corroboration(u: ProjectedPersonRecord, v: ProjectedPersonReco
         return True
     if u.state and v.state and u.state == v.state and _has_active_span_overlap(u, v):
         return True
-    if u.shared_corrob_id and v.shared_corrob_id and u.shared_corrob_id == v.shared_corrob_id:
+    if u.corroboration_keys & v.corroboration_keys:
         return True
     return False
 
@@ -895,10 +1018,19 @@ def check_cannot_link(
     """Hard Cannot-Link Layer: return `(reason_code, detail)` if `(u, v)` can NEVER merge, else `None`."""
     cfg = MatcherConfig() if config is None else config
 
-    # (a) Known ledger negative pairs.
-    pk = _pair_key((u.system, u.source_id), (v.system, v.source_id))
-    if pk in known_negatives:
-        return ("ledger_negative_pair", f"negated pair {pk[0][0]}:{pk[0][1]} != {pk[1][0]}:{pk[1][1]}")
+    # (a) Known ledger negative pairs across primary (system, source_id) AND all carried external_ids,
+    # checking both directions so unsorted caller sets are handled safely (P0 #4).
+    if known_negatives:
+        u_ids = _record_system_ids(u)
+        v_ids = _record_system_ids(v)
+        for uid in sorted(u_ids):
+            for vid in sorted(v_ids):
+                pk = _pair_key(uid, vid)
+                if pk in known_negatives or (uid, vid) in known_negatives or (vid, uid) in known_negatives:
+                    return (
+                        "ledger_negative_pair",
+                        f"negated pair {pk[0][0]}:{pk[0][1]} != {pk[1][0]}:{pk[1][1]}",
+                    )
 
     # (b) once_per_entity system collisions (both primary system and carried external_ids).
     once_systems = cfg.once_per_entity_systems | u.once_per_entity_systems | v.once_per_entity_systems
@@ -996,18 +1128,24 @@ def check_cannot_link(
             f"career ended ({u.active_end_year}) before adult age from birth_year {v.birth_year}",
         )
 
+    # Cross-record active career span plausibility works even with partial start/end fields (P0 #3).
+    starts_uv = [y for y in (u.active_start_year, v.active_start_year) if y is not None]
+    ends_uv = [y for y in (u.active_end_year, v.active_end_year) if y is not None]
+    if starts_uv and ends_uv:
+        total_span = max(ends_uv) - min(starts_uv)
+        if total_span > cfg.max_career_span_years:
+            return (
+                "temporal_career_span_conflict",
+                f"combined active span {total_span}y exceeds {cfg.max_career_span_years}y "
+                f"({min(starts_uv)}..{max(ends_uv)})",
+            )
+
     if (
         u.active_start_year is not None
         and u.active_end_year is not None
         and v.active_start_year is not None
         and v.active_end_year is not None
     ):
-        total_span = max(u.active_end_year, v.active_end_year) - min(u.active_start_year, v.active_start_year)
-        if total_span > cfg.max_career_span_years:
-            return (
-                "temporal_career_span_conflict",
-                f"combined active span {total_span}y exceeds {cfg.max_career_span_years}y",
-            )
         gap = max(u.active_start_year, v.active_start_year) - min(u.active_end_year, v.active_end_year)
         same_birth = u.birth_year is not None and v.birth_year is not None and abs(u.birth_year - v.birth_year) <= 2
         if gap > cfg.max_career_gap_years and not same_birth:
@@ -1034,6 +1172,8 @@ def _hungarian_max_weight(weights: list[list[float]]) -> list[int]:
     if m == 0:
         return []
     k = len(weights[0])
+    if k == 0:
+        return [-1] * m
     transposed = False
     if m > k:
         weights = [[weights[r][c] for r in range(m)] for c in range(k)]
@@ -1250,30 +1390,39 @@ def _connected_components(
 
 
 def _find_bridges(comp_nodes: Sequence[str], adj: Mapping[str, Sequence[str]]) -> list[tuple[str, str]]:
-    """Tarjan's linear-time bridge-finding algorithm on a connected component (iterative-safe recursion depth)."""
+    """Strictly iterative Tarjan linear-time bridge-finding algorithm (zero recursion; safe on 10K+ chains, P0 #2)."""
     disc: dict[str, int] = {}
     low: dict[str, int] = {}
     bridges: list[tuple[str, str]] = []
     timer = 0
 
-    def dfs(u: str, parent: str | None) -> None:
-        nonlocal timer
-        disc[u] = low[u] = timer
+    for root in comp_nodes:
+        if root in disc:
+            continue
+        disc[root] = low[root] = timer
         timer += 1
-        for v in sorted(adj[u]):
-            if v == parent:
-                continue
-            if v not in disc:
-                dfs(v, u)
-                low[u] = min(low[u], low[v])
-                if low[v] > disc[u]:
-                    bridges.append((u, v) if u < v else (v, u))
+        # Explicit call stack: (node, parent, sorted_neighbors, next_neighbor_index)
+        stack: list[tuple[str, str | None, list[str], int]] = [(root, None, sorted(adj[root]), 0)]
+        while stack:
+            u, parent, nbrs, idx = stack[-1]
+            if idx < len(nbrs):
+                stack[-1] = (u, parent, nbrs, idx + 1)
+                v = nbrs[idx]
+                if v == parent:
+                    continue
+                if v not in disc:
+                    disc[v] = low[v] = timer
+                    timer += 1
+                    stack.append((v, u, sorted(adj[v]), 0))
+                elif disc[v] < low[u]:
+                    low[u] = disc[v]
             else:
-                low[u] = min(low[u], disc[v])
-
-    for node in comp_nodes:
-        if node not in disc:
-            dfs(node, None)
+                stack.pop()
+                if parent is not None:
+                    if low[u] < low[parent]:
+                        low[parent] = low[u]
+                    if low[u] > disc[parent]:
+                        bridges.append((parent, u) if parent < u else (u, parent))
     return sorted(set(bridges))
 
 
@@ -1309,14 +1458,31 @@ def _component_temporal_implausible(
     nodes: Sequence[str],
     records_by_id: Mapping[str, ProjectedPersonRecord],
     config: MatcherConfig,
-) -> str | None:
-    births = [records_by_id[n].birth_year for n in nodes if records_by_id[n].birth_year is not None]
-    if len(births) >= 2 and max(births) - min(births) > config.corrupted_dob_max_diff:
-        return f"birth_year spread {min(births)}..{max(births)} exceeds {config.corrupted_dob_max_diff}y"
-    starts = [records_by_id[n].active_start_year for n in nodes if records_by_id[n].active_start_year is not None]
-    ends = [records_by_id[n].active_end_year for n in nodes if records_by_id[n].active_end_year is not None]
-    if starts and ends and max(ends) - min(starts) > config.max_career_span_years:
-        return f"active span {min(starts)}..{max(ends)} exceeds {config.max_career_span_years}y"
+) -> tuple[str, str, str] | None:
+    """Return `(description, extreme_node_a, extreme_node_b)` if `nodes` spans an implausible birth/active range."""
+    births = [(records_by_id[n].birth_year, n) for n in nodes if records_by_id[n].birth_year is not None]
+    if len(births) >= 2:
+        min_b, min_bn = min(births)
+        max_b, max_bn = max(births)
+        assert min_b is not None and max_b is not None
+        if max_b - min_b > config.corrupted_dob_max_diff:
+            return (
+                f"birth_year spread {min_b}..{max_b} exceeds {config.corrupted_dob_max_diff}y",
+                min_bn,
+                max_bn,
+            )
+    starts = [(records_by_id[n].active_start_year, n) for n in nodes if records_by_id[n].active_start_year is not None]
+    ends = [(records_by_id[n].active_end_year, n) for n in nodes if records_by_id[n].active_end_year is not None]
+    if starts and ends:
+        min_s, min_sn = min(starts)
+        max_e, max_en = max(ends)
+        assert min_s is not None and max_e is not None
+        if max_e - min_s > config.max_career_span_years:
+            return (
+                f"active span {min_s}..{max_e} exceeds {config.max_career_span_years}y",
+                min_sn,
+                max_en,
+            )
     return None
 
 
@@ -1360,6 +1526,7 @@ def apply_anti_chaining_gate(
     5. Ambiguity-aware sub-stratification of surviving accepted pairs.
     """
     cfg = MatcherConfig() if config is None else config
+    norm_negatives = _canonicalize_negatives(known_negatives)
 
     rejected_cannot_link: list[ReviewQueueItem] = []
     review_queue: list[ReviewQueueItem] = []
@@ -1369,7 +1536,7 @@ def apply_anti_chaining_gate(
     for pair in sorted(scored_pairs, key=lambda p: (p.left_id, p.right_id)):
         u = records_by_id[pair.left_id]
         v = records_by_id[pair.right_id]
-        cl_hit = check_cannot_link(u, v, known_negatives=known_negatives, config=cfg)
+        cl_hit = check_cannot_link(u, v, known_negatives=norm_negatives, config=cfg)
         if cl_hit is not None:
             reason_code, detail = cl_hit
             rejected_cannot_link.append(ReviewQueueItem(
@@ -1439,16 +1606,39 @@ def apply_anti_chaining_gate(
         )
         review_queue.extend(ambig_items)
         chosen_keys: set[tuple[str, str]] = set()
+        ambig_keys: set[tuple[str, str]] = {
+            (r.left_id, r.right_id) if r.left_id < r.right_id else (r.right_id, r.left_id)
+            for r in ambig_items
+        }
         for pair, margin, comp_n in chosen_list:
             ek = (pair.left_id, pair.right_id) if pair.left_id < pair.right_id else (pair.right_id, pair.left_id)
             candidate_edges[ek] = pair
             edge_margin[ek] = margin
             edge_competing[ek] = comp_n
             chosen_keys.add(ek)
-        # Mid-band pairs below accept threshold go to review queue.
+        # Route BOTH unchosen high-weight competing edges (P1 #2) and mid-band pairs to review_queue!
         for pair in feasible_all:
             ek = (pair.left_id, pair.right_id) if pair.left_id < pair.right_id else (pair.right_id, pair.left_id)
-            if ek not in chosen_keys and pair.match_weight < cfg.accept_weight_threshold:
+            if ek in chosen_keys or ek in ambig_keys:
+                continue
+            if pair.match_weight >= cfg.accept_weight_threshold:
+                review_queue.append(ReviewQueueItem(
+                    left_id=pair.left_id,
+                    right_id=pair.right_id,
+                    left_system=pair.left_system,
+                    left_source_id=pair.left_source_id,
+                    right_system=pair.right_system,
+                    right_source_id=pair.right_source_id,
+                    match_weight=pair.match_weight,
+                    match_probability=pair.match_probability,
+                    status="AMBIGUOUS",
+                    reason="bipartite_unchosen_competing_edge",
+                    detail=(
+                        f"high-weight competing edge ({pair.match_weight:.2f} >= {cfg.accept_weight_threshold:.2f}) "
+                        "not selected by 1:1 bipartite assignment"
+                    ),
+                ))
+            else:
                 review_queue.append(ReviewQueueItem(
                     left_id=pair.left_id,
                     right_id=pair.right_id,
@@ -1524,7 +1714,7 @@ def apply_anti_chaining_gate(
                 u_rec = records_by_id[comp[i]]
                 for j in range(i + 1, len(comp)):
                     v_rec = records_by_id[comp[j]]
-                    cl_hit = check_cannot_link(u_rec, v_rec, known_negatives=known_negatives, config=cfg)
+                    cl_hit = check_cannot_link(u_rec, v_rec, known_negatives=norm_negatives, config=cfg)
                     if cl_hit is not None:
                         conflict_found = (comp[i], comp[j], cl_hit[0], cl_hit[1])
                         break
@@ -1556,7 +1746,7 @@ def apply_anti_chaining_gate(
                 cut_happened = True
                 break
 
-            # 4b. Bridge / articulation-point gate: cut low-margin bridges or bridges creating implausible spans.
+            # 4b. Bridge / articulation-point gate (plus cycle fallback for 2-edge-connected temporal implausibility, P0 #3).
             temporal_problem = _component_temporal_implausible(comp, records_by_id, cfg)
             offending_bridges: list[tuple[float, tuple[str, str], str, str]] = []
             for b_ek in sorted(bridges):
@@ -1580,7 +1770,7 @@ def apply_anti_chaining_gate(
                         b_pair.match_weight,
                         b_ek,
                         "temporal_span_bridge_cut",
-                        f"bridge creates implausible cluster span ({temporal_problem})",
+                        f"bridge creates implausible cluster span ({temporal_problem[0]})",
                     ))
                 elif low_margin_bridge or weak_relative_bridge:
                     offending_bridges.append((
@@ -1592,6 +1782,22 @@ def apply_anti_chaining_gate(
                             f"margin gate (threshold+{cfg.bridge_min_margin:.1f}, subclusters={sub_sizes})"
                         ),
                     ))
+
+            # If the component is temporally implausible and 2-edge-connected (no bridges), cut the weakest edge
+            # along the path between the extreme-year nodes (mirroring Stage 4a cycle cutting; P0 #3).
+            if not offending_bridges and temporal_problem is not None:
+                desc, ext_a, ext_b = temporal_problem
+                cycle_path = _shortest_path_edges(ext_a, ext_b, adj) or comp_edges
+                weakest_ek = min(
+                    cycle_path,
+                    key=lambda ek: (candidate_edges[ek].match_weight, ek[0], ek[1]),
+                )
+                offending_bridges.append((
+                    candidate_edges[weakest_ek].match_weight,
+                    weakest_ek,
+                    "temporal_span_cycle_cut",
+                    f"cut weakest cycle edge between {ext_a} and {ext_b} ({desc})",
+                ))
 
             if offending_bridges:
                 offending_bridges.sort(key=lambda item: (item[0], item[1][0], item[1][1]))
@@ -1675,7 +1881,8 @@ class PersonMatcher:
         """Run Splink 5.x on DuckDB over Arrow projections and return scored candidate pairs + model dict."""
         settings = _build_splink_settings(self.config)
         con = duckdb.connect(":memory:")
-        con.execute("SET threads = 4")
+        # Single-threaded DuckDB during EM training keeps sampling and float reductions deterministic (P1 #3).
+        con.execute(f"SET threads = {1 if self.config.train_em else 4}")
         con.execute("SET memory_limit = '2GB'")
         db_api = DuckDBAPI(connection=con)
         em_trained = False
@@ -1699,10 +1906,23 @@ class PersonMatcher:
 
             if self.config.train_em:
                 n_total = len(left_proj) + (len(right_proj) if right_proj else 0)
-                if n_total >= 50:
-                    linker.training.estimate_u_using_random_sampling(max_pairs=min(50_000, n_total * 20))
-                    linker.training.estimate_parameters_using_expectation_maximisation(block_on("last_compact"))
-                    em_trained = True
+                if n_total >= self.config.min_em_records:
+                    linker.training.estimate_u_using_random_sampling(
+                        max_pairs=min(100_000, n_total * 20),
+                        seed=self.config.em_seed,
+                    )
+                    # Train EM across two orthogonal blocking rules so each comparison's m-probabilities
+                    # are estimated on pairs not blocked on that comparison itself (P1 #3).
+                    for em_rule in (block_on("last_compact"), block_on("state", "org_norm")):
+                        try:
+                            linker.training.estimate_parameters_using_expectation_maximisation(
+                                em_rule,
+                                fix_u_probabilities=True,
+                            )
+                            em_trained = True
+                        except Exception:  # noqa: BLE001
+                            # If an orthogonal block has zero pairs in a slice, retain calibrated priors.
+                            continue
 
             preds_arrow = linker.inference.predict().as_pyarrow_table()
             model_dict = linker.misc.save_model_to_json()
@@ -1742,9 +1962,15 @@ class PersonMatcher:
         right_records: Sequence[PersonMatchInput] | None = None,
     ) -> MatchResult:
         """Project records, score candidates in Splink DuckDB, apply anti-chaining gate, and emit manifest."""
-        left_proj = [project_person_record(r, self.normalizer) for r in records]
+        left_proj = [
+            project_person_record(r, self.normalizer, once_per_entity_systems=self.config.once_per_entity_systems)
+            for r in records
+        ]
         right_proj = (
-            [project_person_record(r, self.normalizer) for r in right_records]
+            [
+                project_person_record(r, self.normalizer, once_per_entity_systems=self.config.once_per_entity_systems)
+                for r in right_records
+            ]
             if right_records is not None
             else None
         )
@@ -1763,8 +1989,17 @@ class PersonMatcher:
             config=self.config,
         )
 
-        # Strip volatile Splink random `linker_uid` before hashing so config_digest is 100% deterministic!
-        stable_model = {k: v for k, v in model_dict.items() if k != "linker_uid"}
+        # Strip volatile Splink random `linker_uid` and round floats to 8 decimals so config_digest is deterministic.
+        def _canonicalize_json(obj: Any) -> Any:
+            if isinstance(obj, float):
+                return round(obj, 8)
+            if isinstance(obj, dict):
+                return {k: _canonicalize_json(v) for k, v in obj.items()}
+            if isinstance(obj, list):
+                return [_canonicalize_json(v) for v in obj]
+            return obj
+
+        stable_model = _canonicalize_json({k: v for k, v in model_dict.items() if k != "linker_uid"})
         manifest_payload = {
             "matcher_version": MATCHER_VERSION,
             "normalizer_version": self.normalizer.version,

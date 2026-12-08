@@ -2112,13 +2112,14 @@ def _seed_rows_by_dataset(
         "label_kind": reg.labels["label_kind"], "label": reg.labels["label"], "tenure": pa.array([0] * m, pa.int64()),
         "entity_kind": pa.array(["organization"] * m), "valid_from": pa.nulls(m, pa.date32()),
         "valid_through": pa.nulls(m, pa.date32())})
-    bulk_sources = frozenset(reg.sources)
+    org_bulk_sources = frozenset(reg.sources)
+    id_label_bulk_sources = org_bulk_sources
     bulk_ppl_landing = _bulk_people(specs, pins)
     bulk_ppl = materialize_people_bulk(bulk_ppl_landing, ids)
     if bulk_ppl.people.num_rows > 0:
         bulk_ids = pa.concat_tables([bulk_ids, bulk_ppl.entity_identifiers.cast(bulk_ids.schema)])
         bulk_labels = pa.concat_tables([bulk_labels, bulk_ppl.entity_labels.cast(bulk_labels.schema)])
-        bulk_sources = bulk_sources | bulk_ppl.sources
+        id_label_bulk_sources = org_bulk_sources | bulk_ppl.sources
 
     avery, morgan = pid("bioguide", "X999991"), pid("bioguide", "X999992")
     sage = pid("nppes", "1999999919")
@@ -2205,7 +2206,7 @@ def _seed_rows_by_dataset(
             bulk_ppl.people if bulk_ppl.people.num_rows > 0 else None,
             bulk_ppl.sources,
         ),
-        "linked/organizations": BulkRows(organizations, bulk_orgs, bulk_sources),
+        "linked/organizations": BulkRows(organizations, bulk_orgs, org_bulk_sources),
         "linked/entity-relationships": BulkRows(
             [{**{k: v for k, v in edge.items() if k != "source"}, "source_sha256": sha_by_system[edge["source"]]}
              for edge in seed_relationships()], edges_bulk, edge_sources),
@@ -2216,10 +2217,10 @@ def _seed_rows_by_dataset(
             "locator": 'seed:fec-committees-ref#{"committee_id":"C99999993"}',
             "source_sha256": sha_by_system["fec_committee"],
         }], rels.mentions, rels.sources),
-        "linked/entity-identifiers": BulkRows(identifiers, bulk_ids, bulk_sources),
+        "linked/entity-identifiers": BulkRows(identifiers, bulk_ids, id_label_bulk_sources),
         "linked/entity-judgements": all_judgements,
         "linked/entity-redirects": redirects,
-        "linked/entity-labels": BulkRows(labels, bulk_labels, bulk_sources),
+        "linked/entity-labels": BulkRows(labels, bulk_labels, id_label_bulk_sources),
         "linked/entity-lifecycle-events": events,
         "linked/entity-overrides": [],
         "linked/review-queue": sorted(_lda_episodes_agree(rule_queue(

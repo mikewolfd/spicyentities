@@ -19,8 +19,10 @@ merge-bearing person judgements (ss-i77f / blind review F4):
 
 from __future__ import annotations
 
+import heapq
 import json
 import math
+import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -159,6 +161,15 @@ def person_merge_bearing_counts(judgements: Sequence[Mapping[str, Any]]) -> dict
     return dict(sorted(counts.items()))
 
 
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _require_int(value: Any, name: str) -> int:
+    if type(value) is not int:
+        raise TypeError(f"{name} must be an int (not {type(value).__name__}): {value!r}")
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class PostEstimateAuditEntry:
     """One digest-pinned post-estimate audit stratum folded into the people precision gate."""
@@ -174,6 +185,13 @@ class PostEstimateAuditEntry:
     validator: Callable[[bytes], None] | None = None
 
     def __post_init__(self) -> None:
+        _require_int(self.N_h, f"PostEstimateAuditEntry({self.stratum!r}).N_h")
+        _require_int(self.n, f"PostEstimateAuditEntry({self.stratum!r}).n")
+        _require_int(self.successes, f"PostEstimateAuditEntry({self.stratum!r}).successes")
+        if type(self.census) is not bool:
+            raise TypeError(f"PostEstimateAuditEntry({self.stratum!r}).census must be bool")
+        if type(self.optional) is not bool:
+            raise TypeError(f"PostEstimateAuditEntry({self.stratum!r}).optional must be bool")
         if self.N_h < 1:
             raise ValueError(f"PostEstimateAuditEntry({self.stratum!r}): N_h must be >= 1, got {self.N_h}")
         if self.n < 1 or self.n > self.N_h:
@@ -182,6 +200,12 @@ class PostEstimateAuditEntry:
             raise ValueError(
                 f"PostEstimateAuditEntry({self.stratum!r}): successes={self.successes} must be in [0, {self.n}]"
             )
+        if self.expected_sha256 is not None:
+            if not isinstance(self.expected_sha256, str) or not _SHA256_RE.fullmatch(self.expected_sha256):
+                raise ValueError(
+                    f"PostEstimateAuditEntry({self.stratum!r}): expected_sha256 must be 64 lowercase hex chars, "
+                    f"got {self.expected_sha256!r}"
+                )
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,11 +219,18 @@ class ProposedStratum:
     census: bool = False
 
     def __post_init__(self) -> None:
+        _require_int(self.N_h, f"ProposedStratum({self.stratum_id!r}).N_h")
+        _require_int(self.expected_errors, f"ProposedStratum({self.stratum_id!r}).expected_errors")
+        if self.n_h is not None:
+            _require_int(self.n_h, f"ProposedStratum({self.stratum_id!r}).n_h")
+        if type(self.census) is not bool:
+            raise TypeError(f"ProposedStratum({self.stratum_id!r}).census must be bool")
         if self.N_h < 1:
             raise ValueError(f"ProposedStratum({self.stratum_id!r}): N_h must be >= 1, got {self.N_h}")
-        if self.expected_errors < 0:
+        if self.expected_errors < 0 or self.expected_errors > self.N_h:
             raise ValueError(
-                f"ProposedStratum({self.stratum_id!r}): expected_errors must be >= 0, got {self.expected_errors}"
+                f"ProposedStratum({self.stratum_id!r}): expected_errors={self.expected_errors} "
+                f"must be in [0, {self.N_h}]"
             )
         if self.n_h is not None and (self.n_h < 1 or self.n_h > self.N_h):
             raise ValueError(
@@ -243,24 +274,37 @@ def make_json_audit_validator(
             raise ValueError(f"Precision gate: audit artifact for {stratum!r} is not valid JSON") from exc
         if not isinstance(payload, Mapping):
             raise ValueError(f"Precision gate: audit artifact for {stratum!r} must be a JSON object")
+        for key in ("N_h", "n", "successes"):
+            if type(payload.get(key)) is not int:
+                raise ValueError(
+                    f"Precision gate: pinned JSON audit for {stratum!r} field {key!r} must be int, "
+                    f"got {type(payload.get(key)).__name__}"
+                )
+        raw_census = payload.get("census", False)
+        if type(raw_census) is not bool:
+            raise ValueError(
+                f"Precision gate: pinned JSON audit for {stratum!r} field 'census' must be bool, "
+                f"got {type(raw_census).__name__}"
+            )
         expected = {"stratum": stratum, "N_h": N_h, "n": n, "successes": successes, "census": census}
         actual = {
             "stratum": payload.get("stratum"),
             "N_h": payload.get("N_h"),
             "n": payload.get("n"),
             "successes": payload.get("successes"),
-            "census": bool(payload.get("census", False)),
+            "census": raw_census,
         }
         if actual != expected:
             raise ValueError(
                 f"Precision gate: pinned JSON audit for {stratum!r} disagrees with registry "
                 f"(expected {expected}, got {actual})"
             )
-        if "errors" in payload and payload["errors"] != n - successes:
-            raise ValueError(
-                f"Precision gate: pinned JSON audit for {stratum!r} has inconsistent errors={payload['errors']} "
-                f"vs n - successes={n - successes}"
-            )
+        if "errors" in payload:
+            if type(payload["errors"]) is not int or payload["errors"] != n - successes:
+                raise ValueError(
+                    f"Precision gate: pinned JSON audit for {stratum!r} has inconsistent errors={payload['errors']!r} "
+                    f"vs n - successes={n - successes}"
+                )
 
     return _validate
 
@@ -301,12 +345,17 @@ def _post_estimate_strata(
     for entry in registry:
         if entry.stratum in out:
             raise ValueError(f"Precision gate: duplicate post-estimate audit registry stratum {entry.stratum!r}")
-        if entry.optional and entry.evidence_pin not in pins:
-            continue
+        if entry.evidence_pin not in pins:
+            if entry.optional:
+                continue
+            raise ValueError(
+                f"Precision gate: required post-estimate audit pin {entry.evidence_pin!r} "
+                f"for stratum {entry.stratum!r} is missing from pins"
+            )
         raw = pins.bytes(entry.evidence_pin)
+        pin_sha = pins[entry.evidence_pin].sha256
+        raw_sha = sha256(raw).hexdigest()
         if entry.expected_sha256 is not None:
-            pin_sha = pins[entry.evidence_pin].sha256
-            raw_sha = sha256(raw).hexdigest()
             if pin_sha != entry.expected_sha256 or raw_sha != entry.expected_sha256:
                 raise ValueError(
                     f"Precision gate: digest mismatch for post-estimate audit pin {entry.evidence_pin!r} "
@@ -314,6 +363,13 @@ def _post_estimate_strata(
                 )
         if entry.validator is not None:
             entry.validator(raw)
+        # Unconditional byte-to-pin digest verification even when expected_sha256 is None (fail-closed against
+        # any Pins implementation or substituted bytes that bypass pins.bytes() verification).
+        if raw_sha != pin_sha:
+            raise ValueError(
+                f"Precision gate: digest mismatch for post-estimate audit pin {entry.evidence_pin!r} "
+                f"(pin {pin_sha[:12]}, bytes {raw_sha[:12]})"
+            )
         out[entry.stratum] = {
             "N_h": entry.N_h,
             "census": entry.census,
@@ -330,38 +386,51 @@ def _coerce_proposed(item: ProposedStratum | Mapping[str, Any] | tuple[Any, ...]
     if isinstance(item, tuple):
         if len(item) == 3:
             stratum_id, n_frame, expected_errors = item
-            return ProposedStratum(str(stratum_id), int(n_frame), int(expected_errors))
+            return ProposedStratum(
+                str(stratum_id),
+                _require_int(n_frame, "N_h"),
+                _require_int(expected_errors, "expected_errors"),
+            )
         if len(item) == 4:
             stratum_id, n_frame, expected_errors, n_sample = item
-            return ProposedStratum(str(stratum_id), int(n_frame), int(expected_errors),
-                                   None if n_sample is None else int(n_sample))
+            return ProposedStratum(
+                str(stratum_id),
+                _require_int(n_frame, "N_h"),
+                _require_int(expected_errors, "expected_errors"),
+                None if n_sample is None else _require_int(n_sample, "n_h"),
+            )
         raise ValueError(f"Expected 3- or 4-tuple for proposed stratum, got length {len(item)}")
     if isinstance(item, Mapping):
         stratum_id = str(item.get("stratum_id", item.get("stratum", "proposed")))
-        n_frame = int(item["N_h"])
+        n_frame = _require_int(item["N_h"], "N_h")
         raw_n = item.get("n_h", item.get("n"))
-        n_sample = None if raw_n is None else int(raw_n)
-        census = bool(item.get("census", False))
+        n_sample = None if raw_n is None else _require_int(raw_n, "n_h")
+        raw_census = item.get("census", False)
+        if type(raw_census) is not bool:
+            raise TypeError(f"census must be bool, got {type(raw_census).__name__}")
         if "expected_errors" in item:
-            expected_errors = int(item["expected_errors"])
+            expected_errors = _require_int(item["expected_errors"], "expected_errors")
         elif "successes" in item and n_sample is not None:
-            expected_errors = n_sample - int(item["successes"])
+            expected_errors = n_sample - _require_int(item["successes"], "successes")
         else:
             expected_errors = 0
-        return ProposedStratum(stratum_id, n_frame, expected_errors, n_sample, census)
+        return ProposedStratum(stratum_id, n_frame, expected_errors, n_sample, raw_census)
     raise TypeError(f"Unsupported proposed stratum spec: {type(item).__name__}")
 
 
 def _normalize_baseline_stratum(row: Mapping[str, Any]) -> dict[str, Any]:
-    n_frame = int(row["N_h"])
-    n_sample = int(row["n"])
+    n_frame = _require_int(row["N_h"], "N_h")
+    n_sample = _require_int(row["n"], "n")
     if "successes" in row:
-        successes = int(row["successes"])
+        successes = _require_int(row["successes"], "successes")
     elif "expected_errors" in row:
-        successes = n_sample - int(row["expected_errors"])
+        successes = n_sample - _require_int(row["expected_errors"], "expected_errors")
     else:
         raise KeyError("Baseline stratum must carry 'successes' or 'expected_errors'")
-    return {"N_h": n_frame, "census": bool(row.get("census", False)), "n": n_sample, "successes": successes}
+    raw_census = row.get("census", False)
+    if type(raw_census) is not bool:
+        raise TypeError(f"census must be bool, got {type(raw_census).__name__}")
+    return {"N_h": n_frame, "census": raw_census, "n": n_sample, "successes": successes}
 
 
 def simulate_pooled_lower(
@@ -407,36 +476,74 @@ def _allocate_budget(
     highs: Sequence[int],
     total_budget: int,
 ) -> list[int]:
-    """Kish-optimal proportional allocation (`n_h ∝ N_h`) of `total_budget` within `[lows, highs]`."""
+    """Strictly monotone, integer-exact Kish-optimal allocator (`alloc(B+1) >= alloc(B)` componentwise).
+
+    Incrementing stratum `i` from `k` to `k + 1` reduces Kish variance `sum N_i^2 (1/n_i - 1/N_i)` by
+    `delta_i(k) = N_i^2 / (k * (k + 1))`, which is strictly decreasing in `k` (Huntington-Hill divisor
+    sequence). Because the global increment priority order does not depend on `total_budget`, the resulting
+    allocation is guaranteed componentwise monotone in `total_budget` (zero Alabama paradox) and globally
+    minimizes integer Kish variance within `[lows, highs]`.
+    """
     alloc = list(lows)
     remaining = total_budget - sum(alloc)
     if remaining <= 0:
         return alloc
-    while remaining > 0:
-        free = [i for i in range(len(specs)) if alloc[i] < highs[i]]
-        if not free:
-            break
-        weight_sum = sum(specs[i].N_h for i in free)
-        raw_shares = [(i, remaining * specs[i].N_h / weight_sum) for i in free]
-        floors = {i: min(highs[i] - alloc[i], int(math.floor(share))) for i, share in raw_shares}
-        added = sum(floors.values())
-        for i, delta in floors.items():
-            alloc[i] += delta
-        remaining -= added
-        if remaining == 0:
-            break
-        # Distribute integer rounding remainders deterministically by largest fractional part, then larger N_h.
-        still_free = [
-            (share - math.floor(share), specs[i].N_h, -i, i)
-            for i, share in raw_shares
-            if alloc[i] < highs[i]
-        ]
-        if not still_free:
-            break
-        still_free.sort(reverse=True)
-        for _, _, _, idx in still_free[:remaining]:
-            alloc[idx] += 1
-            remaining -= 1
+
+    # Fast divisor jump when `remaining` is large: find largest threshold `tau` such that taking all
+    # increments with `N_i^2 / (k*(k+1)) > tau` stays <= `total_budget`, leaving <= O(len(specs)) heap steps.
+    k_strata = len(specs)
+    if remaining > 4 * k_strata:
+        max_n_sq = max(s.N_h * s.N_h for s in specs)
+        lo_tau = 0.0
+        hi_tau = float(max_n_sq) + 1.0
+
+        def _count_strictly_above(tau: float) -> list[int]:
+            out = list(lows)
+            if tau <= 0.0:
+                return list(highs)
+            for idx, spec in enumerate(specs):
+                # Solve N^2 / (k*(k+1)) > tau  <=>  k*(k+1) < N^2 / tau.
+                rhs = (spec.N_h * spec.N_h) / tau
+                k_max = int(math.floor((math.sqrt(1.0 + 4.0 * rhs) - 1.0) / 2.0))
+                # Step back if floating-point rounding hit equality.
+                while k_max > 0 and spec.N_h * spec.N_h <= tau * k_max * (k_max + 1):
+                    k_max -= 1
+                # k_max increments above k=0 means alloc reaches k_max + 1, clamped to [lows[idx], highs[idx]].
+                target = max(lows[idx], min(highs[idx], k_max + 1))
+                out[idx] = target
+            return out
+
+        for _ in range(90):
+            mid_tau = (lo_tau + hi_tau) / 2.0
+            cand = _count_strictly_above(mid_tau)
+            if sum(cand) > total_budget:
+                lo_tau = mid_tau
+            else:
+                hi_tau = mid_tau
+        alloc = _count_strictly_above(hi_tau)
+        remaining = total_budget - sum(alloc)
+
+    if remaining <= 0:
+        return alloc
+
+    # Finish exact remaining increments in strict descending `(N_i^2 / (k*(k+1)), N_i, -i)` priority order.
+    heap: list[tuple[float, int, int]] = []
+    for idx, spec in enumerate(specs):
+        k = alloc[idx]
+        if k < highs[idx]:
+            gain = (spec.N_h * spec.N_h) / (k * (k + 1))
+            heapq.heappush(heap, (-gain, -spec.N_h, idx))
+
+    while remaining > 0 and heap:
+        _, _, idx = heapq.heappop(heap)
+        alloc[idx] += 1
+        remaining -= 1
+        k = alloc[idx]
+        if k < highs[idx]:
+            spec = specs[idx]
+            gain = (spec.N_h * spec.N_h) / (k * (k + 1))
+            heapq.heappush(heap, (-gain, -spec.N_h, idx))
+
     return alloc
 
 
@@ -457,13 +564,18 @@ def plan_stratum_sample_size(
 
     Accepts a single proposed stratum (`ProposedStratum`, dict, or `(stratum_id, N_h, expected_errors)` tuple)
     or a sequence of proposed strata. Single-stratum planning finds the exact minimum integer `n_h` via binary
-    search; multi-stratum planning allocates total budget proportionally to `N_h` (Kish-optimal for minimizing
-    `sum W_h^2 / n_h`) and binary-searches the minimum total incremental sample size.
+    search; multi-stratum planning uses a strictly monotone Kish-optimal divisor allocator and caps the total
+    incremental budget at `max_n` when specified.
     """
-    if not (0.0 < target_lower < 1.0):
-        raise ValueError(f"target_lower must be in (0, 1), got {target_lower}")
+    if isinstance(target_lower, bool) or not isinstance(target_lower, (int, float)) or not (0.0 < float(target_lower) < 1.0):
+        raise ValueError(f"target_lower must be a number in (0, 1), got {target_lower!r}")
+    _require_int(min_n, "min_n")
     if min_n < 1:
         raise ValueError(f"min_n must be >= 1, got {min_n}")
+    if max_n is not None:
+        _require_int(max_n, "max_n")
+        if max_n < 1:
+            raise ValueError(f"max_n must be >= 1 when specified, got {max_n}")
 
     single_input = (
         isinstance(proposed, (ProposedStratum, Mapping))
@@ -507,11 +619,12 @@ def plan_stratum_sample_size(
             }
             for spec in fixed
         ]
+        feasible = sim["one_sided_lower"] >= target_lower
         return {
-            "feasible": sim["one_sided_lower"] >= target_lower,
+            "feasible": feasible,
             "target_lower": target_lower,
-            "required_n": 0,
-            "n_h": per[0]["n_h"] if len(per) == 1 else 0,
+            "required_n": 0 if feasible else None,
+            "n_h": (per[0]["n_h"] if len(per) == 1 else 0) if feasible else None,
             "per_stratum": per,
             **sim,
             "total_N": sum(s["N_h"] for s in (*base, *fixed_rows)),
@@ -520,30 +633,20 @@ def plan_stratum_sample_size(
 
     lows: list[int] = []
     highs: list[int] = []
+    structural_infeasible = False
     for spec in unsized:
         lo_i = max(min_n, spec.expected_errors + 1 if spec.expected_errors > 0 else 1)
         hi_i = spec.N_h if max_n is None else min(spec.N_h, max_n)
-        if lo_i > hi_i:
-            lo_i = hi_i
-        lows.append(lo_i)
+        if hi_i < spec.expected_errors or lo_i > hi_i:
+            structural_infeasible = True
+        lows.append(min(lo_i, hi_i))
         highs.append(hi_i)
 
-    def _eval_budget(budget: int) -> tuple[list[int], dict[str, float]]:
-        alloc = _allocate_budget(unsized, lows, highs, budget)
-        rows = [*base, *fixed_rows]
-        for spec, n_val in zip(unsized, alloc, strict=True):
-            successes = max(0, n_val - spec.expected_errors)
-            rows.append({
-                "N_h": spec.N_h,
-                "census": n_val >= spec.N_h,
-                "n": n_val,
-                "successes": successes,
-            })
-        return alloc, pooled_lower(rows)
-
+    total_n_frame = sum(s["N_h"] for s in base) + sum(spec.N_h for spec in items)
     lo_budget = sum(lows)
-    hi_budget = sum(highs)
-    hi_alloc, hi_res = _eval_budget(hi_budget)
+    hi_budget = sum(highs) if max_n is None else min(sum(highs), max_n)
+    if hi_budget < lo_budget:
+        structural_infeasible = True
 
     def _build_per_stratum(alloc: Sequence[int]) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -568,7 +671,42 @@ def plan_stratum_sample_size(
             })
         return out
 
-    total_n_frame = sum(s["N_h"] for s in base) + sum(spec.N_h for spec in items)
+    def _eval_budget(budget: int) -> tuple[list[int], dict[str, float]]:
+        alloc = _allocate_budget(unsized, lows, highs, budget)
+        rows = [*base, *fixed_rows]
+        for spec, n_val in zip(unsized, alloc, strict=True):
+            successes = max(0, n_val - spec.expected_errors)
+            rows.append({
+                "N_h": spec.N_h,
+                "census": n_val >= spec.N_h,
+                "n": n_val,
+                "successes": successes,
+            })
+        return alloc, pooled_lower(rows)
+
+    if structural_infeasible:
+        cap_alloc = _allocate_budget(unsized, [min(1, h) for h in highs], highs, max(len(unsized), hi_budget))
+        cap_rows = [*base, *fixed_rows]
+        for spec, n_val in zip(unsized, cap_alloc, strict=True):
+            cap_rows.append({
+                "N_h": spec.N_h,
+                "census": n_val >= spec.N_h,
+                "n": n_val,
+                "successes": max(0, n_val - spec.expected_errors),
+            })
+        cap_res = pooled_lower(cap_rows)
+        return {
+            "feasible": False,
+            "target_lower": target_lower,
+            "required_n": None,
+            "n_h": None,
+            "per_stratum": _build_per_stratum(cap_alloc),
+            **cap_res,
+            "total_N": total_n_frame,
+            "strata": len(base) + len(items),
+        }
+
+    hi_alloc, hi_res = _eval_budget(hi_budget)
     if hi_res["one_sided_lower"] < target_lower:
         return {
             "feasible": False,

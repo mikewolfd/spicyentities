@@ -246,3 +246,83 @@ def test_bulk_people_100k_benchmark_low_memory_and_deterministic_ordering() -> N
     assert materialized.entity_identifiers.equals(mat_rev.entity_identifiers)
     assert materialized.entity_labels.equals(mat_rev.entity_labels)
     assert materialized.entity_names.equals(mat_rev.entity_names)
+
+
+def test_land_and_materialize_people_bulk_rejects_nulls_duplicate_pk_and_bad_anchor_maps() -> None:
+    """Blind review regressions (P0 #5, P1 #7, P2): NULL/blank anchor & extra IDs never crash `_enforce_schema`,
+    cross-anchor duplicate secondary IDs & primary collisions produce 0 PK duplicates, invalid date intervals are
+    queued, and duplicate/null `id_by_anchor` tables raise `ValueError`."""
+    candidates = pa.table({
+        "anchor_system": ["lda_lobbyist", "lda_lobbyist", None, "lda_lobbyist", "lda_lobbyist"],
+        "anchor_identifier": ["30001", "30002", "30003", None, "30005"],
+        "canonical_name": ["Alice One", "Bob Two", "Null Sys", "Null Id", "Bad Dates"],
+        "primary_role": ["lobbyist", "lobbyist", "lobbyist", "lobbyist", "lobbyist"],
+        "valid_from": pa.array([None, None, None, None, date(2025, 1, 1)], type=pa.date32()),
+        "valid_through": pa.array([None, None, None, None, date(2020, 1, 1)], type=pa.date32()),
+    })
+    extra_ids = pa.table({
+        "anchor_system": [
+            "lda_lobbyist",  # unique valid secondary for 30001
+            "lda_lobbyist",  # intra-anchor duplicate for 30001 (should dedup to 1)
+            "lda_lobbyist",  # cross-anchor conflict claimed by 30001 AND 30002 -> both rejected & queued!
+            "lda_lobbyist",
+            "lda_lobbyist",  # collides with 30002's primary anchor -> rejected & queued!
+            "lda_lobbyist",  # NULL source_identifier -> rejected & queued (no crash when pattern is None!)
+            "lda_lobbyist",  # valid_from > valid_through -> rejected & queued!
+        ],
+        "anchor_identifier": ["30001", "30001", "30001", "30002", "30001", "30001", "30002"],
+        "source_system": ["bonica_rid", "bonica_rid", "bonica_rid", "bonica_rid", "lda_lobbyist", "bonica_rid", "bonica_rid"],
+        "source_identifier": ["cand_ok", "cand_ok", "cand_shared", "cand_shared", "30002", None, "cand_baddate"],
+        "valid_from": pa.array([None, None, None, None, None, None, date(2026, 1, 1)], type=pa.date32()),
+        "valid_through": pa.array([None, None, None, None, None, None, date(2021, 1, 1)], type=pa.date32()),
+    })
+
+    # Deliberately pass empty patterns={} so grammar is NULL (exercises NULL-identifier guard directly!).
+    landing = land_people_bulk(candidates, patterns={}, extra_identifiers=extra_ids, source_sha256="c" * 64)
+    assert landing.entities.num_rows == 2  # only 30001 & 30002 admitted
+
+    # Strictly unique (source_system, source_identifier) across all landed identifiers (2 primaries + 1 unique secondary).
+    id_pairs = list(zip(
+        landing.identifiers["source_system"].to_pylist(),
+        landing.identifiers["source_identifier"].to_pylist(),
+        strict=True,
+    ))
+    assert len(id_pairs) == len(set(id_pairs)) == 3
+    assert set(id_pairs) == {
+        ("lda_lobbyist", "30001"),
+        ("lda_lobbyist", "30002"),
+        ("bonica_rid", "cand_ok"),
+    }
+    queue_cats = {q["category"] for q in landing.queue}
+    assert {"upstream-hold", "invalid-date-order", "duplicate-secondary-identifier"} <= queue_cats
+
+    # P2: empty allowed_roles and missing extra_identifiers columns refuse explicitly.
+    with pytest.raises(ValueError, match="allowed_roles"):
+        land_people_bulk(candidates, patterns={}, allowed_roles=())
+    with pytest.raises(ValueError, match="extra_identifiers missing required columns"):
+        land_people_bulk(candidates, patterns={}, extra_identifiers=pa.table({"anchor_system": ["a"]}))
+
+    # P1 #7: duplicate (anchor_system, anchor_identifier), duplicate person_id, or NULL person_id in id_by_anchor refuses!
+    dup_anchor_ids = pa.table({
+        "anchor_system": ["lda_lobbyist", "lda_lobbyist", "lda_lobbyist"],
+        "anchor_identifier": ["30001", "30001", "30002"],
+        "person_id": ["person:0000000000000001", "person:0000000000000002", "person:0000000000000003"],
+    })
+    with pytest.raises(ValueError, match="duplicate"):
+        materialize_people_bulk(landing, dup_anchor_ids)
+
+    dup_pid = pa.table({
+        "anchor_system": ["lda_lobbyist", "lda_lobbyist"],
+        "anchor_identifier": ["30001", "30002"],
+        "person_id": ["person:0000000000000001", "person:0000000000000001"],
+    })
+    with pytest.raises(ValueError, match="same person_id"):
+        materialize_people_bulk(landing, dup_pid)
+
+    null_pid = pa.table({
+        "anchor_system": ["lda_lobbyist", "lda_lobbyist"],
+        "anchor_identifier": ["30001", "30002"],
+        "person_id": ["person:0000000000000001", None],
+    })
+    with pytest.raises(ValueError, match="NULL or blank"):
+        materialize_people_bulk(landing, null_pid)

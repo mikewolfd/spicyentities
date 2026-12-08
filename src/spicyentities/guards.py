@@ -1001,7 +1001,7 @@ def witness_guards(expected_events: int, expected_quarantined: int) -> list[dict
         ),
         _rule(
             "guard:witness-positive-is-ratified",
-            "Every current positive naming a ct_witness_appearance is either an accepted identity_review decision's own pair (person-identity-review/1) or an owner-ratified closed quarantine recovery pair (person-identity-review/2, owner-witness-v2-ratified-minted): any still-held quarantined pair, pair of two appearances, or other unratified pair never merges witnesses.",
+            "Every current positive naming a ct_witness_appearance is either an accepted identity_review decision's own pair (person-identity-review/1) or an owner-ratified E5 closed quarantine recovery pair (person-identity-review/2, owner-witness-v2-ratified-minted): any unratified quarantined pair, pair of two appearances, or other unratified pair never merges witnesses.",
             f"""
 SELECT COUNT(*) AS violations FROM entity_judgements AS j
 WHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND {system} IN (j.left_source_system, j.right_source_system)
@@ -1013,6 +1013,7 @@ WHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND {system} IN (j.lef
     SELECT 1 FROM review_queue AS q
     WHERE q.category = 'identity-review-quarantine' AND q.disposition = 'closed'
       AND q.ruling = 'owner-witness-v2-ratified-minted'
+      AND starts_with(j.actor, 'owner:') AND j.evidence_grade = 'E5'
       AND j.method_version = 'spicy-regs-person-identity-review@2'
       AND q.left_source_system = {system} AND q.right_source_system = 'lda_lobbyist'
       AND j.left_source_system = {system} AND j.left_source_identifier = q.left_source_identifier
@@ -1021,13 +1022,15 @@ WHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND {system} IN (j.lef
         ),
         _rule(
             "guard:witness-publication-ratified-only",
-            f"The owner's publication rule ({WITNESS_PUBLICATION}) publishes ratified witness links only: a publishable judgement naming a ct_witness_appearance is a current owner E5 positive no held quarantined pair touches; a publishable person holding a witness or lobbyist value holds none a held quarantined pair names and is named by such a positive; an answer row is publishable only with its pair's publishable positive; the imported events and CT appearances stay internal_evidence_only.",
+            f"The owner's publication rule ({WITNESS_PUBLICATION}) publishes ratified witness links only: a publishable judgement naming a ct_witness_appearance is a current owner E5 positive no unratified quarantined pair touches; a publishable person holding a witness or lobbyist value holds none an unratified quarantined pair names and is named by such a positive; an answer row is publishable only with its pair's publishable positive; the imported events and CT appearances stay internal_evidence_only.",
             f"""
 WITH quarantined AS (
   SELECT left_source_system AS s, left_source_identifier AS v FROM review_queue
-  WHERE category = 'identity-review-quarantine' AND disposition = 'held'
+  WHERE category = 'identity-review-quarantine'
+    AND (disposition IS DISTINCT FROM 'closed' OR ruling IS DISTINCT FROM 'owner-witness-v2-ratified-minted')
   UNION SELECT right_source_system, right_source_identifier FROM review_queue
-  WHERE category = 'identity-review-quarantine' AND disposition = 'held'
+  WHERE category = 'identity-review-quarantine'
+    AND (disposition IS DISTINCT FROM 'closed' OR ruling IS DISTINCT FROM 'owner-witness-v2-ratified-minted')
 ),
 published AS (SELECT * FROM entity_judgements WHERE audience <> 'internal_evidence_only' AND {names}),
 sides AS (

@@ -16,7 +16,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from spicyentities.bundles import load_pins
-from _artifacts import require_phase2_bundles
+from _artifacts import require_ledger_shards, require_phase2_bundles
 from spicyentities.witnesses import (
     DIGEST_FIELDS,
     EXPECTED,
@@ -56,8 +56,10 @@ def rows() -> list[dict]:
 def landing():
     require_phase2_bundles(
         "wit-decisions", "wit-quarantine", "wit-ct-witnesses", "wit-ct-witness-key-map",
-        "wit-ct-manifest", "wit-publication-index", "wit-receipts",
+        "wit-ct-manifest", "wit-ct-meetings", "wit-ct-people", "wit-audit-v2",
+        "wit-publication-index", "wit-receipts",
     )
+    require_ledger_shards()
     return landed_witnesses()
 
 
@@ -297,3 +299,19 @@ def test_a_quarantine_touched_component_stays_internal_with_its_positives() -> N
     assert [(j["right"][1], j["grade"], j["audience"], j.get("retracted_at") is None) for j in judgements] == [
         ("1", "E4", "internal_evidence_only", False), ("1", "E5", "publishable", True),
         ("2", "E4", "internal_evidence_only", False), ("2", "E5", "internal_evidence_only", True)]
+
+
+def test_partial_wave2_witness_pins_refuse_fail_closed() -> None:
+    """P1-2: landed_witnesses() refuses when only one of wit-ct-people / wit-audit-v2 is pinned."""
+    from spicyentities.bundles import Pins
+
+    require_phase2_bundles(
+        "wit-decisions", "wit-quarantine", "wit-ct-witnesses", "wit-ct-witness-key-map",
+        "wit-ct-manifest", "wit-ct-meetings", "wit-ct-people", "wit-audit-v2",
+        "wit-publication-index", "wit-receipts",
+    )
+    pins = load_pins()
+    for drop in ("wit-ct-people", "wit-audit-v2"):
+        partial = Pins({k: v for k, v in pins.items() if k != drop}, pins.key)
+        with pytest.raises(ValueError, match=f"Partial Wave 2 witness pin set.*{drop}"):
+            landed_witnesses(partial)

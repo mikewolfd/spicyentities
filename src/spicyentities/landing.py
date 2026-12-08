@@ -1808,9 +1808,13 @@ class _Lander:
             cik = row["cik"]
             sec_ok_res = sec_ok_by_cik.get(cik)
             if sec_ok_res is not None:
-                detail = f"{row['name']!r}; {row['edges']} standing edges held"
                 if sec_ok_res.disposition == "closed":
-                    detail = f"{detail}; classified as {sec_ok_res.classification} ({sec_ok_res.reason})"
+                    detail = (
+                        f"{row['name']!r}; {row['edges']} standing edges; "
+                        f"classified as {sec_ok_res.classification} ({sec_ok_res.reason})"
+                    )
+                else:
+                    detail = f"{row['name']!r}; {row['edges']} standing edges held"
                 self.queue("sec-owner-kind", "the owner-kind rule cannot tell a person from an organization (a "
                            "weak organization marker, several names, or a CIK that is also an issuer)", "person",
                            ("sec_person", cik), None, "identifier", None, method,

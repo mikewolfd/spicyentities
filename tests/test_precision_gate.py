@@ -154,7 +154,11 @@ def test_the_precision_gate_refuses_stratum_count_drift_beyond_audited_frame() -
 
 
 def test_the_precision_gate_refuses_labels_or_audit_pins_that_disagree() -> None:
-    require_phase2_bundles(ESTIMATE_PIN, WITNESS_AUDIT_PIN, VOTEVIEW_R2_DIFF_PIN, "est-labels-a", "est-labels-b")
+    require_phase2_bundles(
+        ESTIMATE_PIN, WITNESS_AUDIT_PIN, VOTEVIEW_R2_DIFF_PIN,
+        CL_FJC_BRIDGE_PIN, SCDB_SCOTUS_BRIDGE_PIN, WITNESS_V2_AUDIT_PIN,
+        "est-labels-a", "est-labels-b",
+    )
     pins = load_pins()
 
     class Swapped:
@@ -196,7 +200,11 @@ def test_post_estimate_audit_registry_folds_new_strata_and_rejects_digest_mismat
         make_json_audit_validator,
     )
 
-    require_phase2_bundles(ESTIMATE_PIN, WITNESS_AUDIT_PIN, VOTEVIEW_R2_DIFF_PIN, "est-labels-a", "est-labels-b")
+    require_phase2_bundles(
+        ESTIMATE_PIN, WITNESS_AUDIT_PIN, VOTEVIEW_R2_DIFF_PIN,
+        CL_FJC_BRIDGE_PIN, SCDB_SCOTUS_BRIDGE_PIN, WITNESS_V2_AUDIT_PIN,
+        "est-labels-a", "est-labels-b",
+    )
     pins = load_pins()
 
     new_stratum = "person:fec_candidate~lda_lobbyist@splink-person@v1"
@@ -262,7 +270,11 @@ def test_plan_stratum_sample_size_reproduces_kish_neff_cliff_and_plans_budgets()
     """ss-oiux Pillar 2: Kish n_eff cliff demonstration and exact minimum blind-audit sample size planning."""
     from spicyentities.precision import ProposedStratum, plan_stratum_sample_size, simulate_pooled_lower
 
-    require_phase2_bundles(ESTIMATE_PIN, WITNESS_AUDIT_PIN, VOTEVIEW_R2_DIFF_PIN, "est-labels-a", "est-labels-b")
+    require_phase2_bundles(
+        ESTIMATE_PIN, WITNESS_AUDIT_PIN, VOTEVIEW_R2_DIFF_PIN,
+        CL_FJC_BRIDGE_PIN, SCDB_SCOTUS_BRIDGE_PIN, WITNESS_V2_AUDIT_PIN,
+        "est-labels-a", "est-labels-b",
+    )
     baseline_gate = precision_gate()
     baseline = list(baseline_gate["covered_strata"].values())
 

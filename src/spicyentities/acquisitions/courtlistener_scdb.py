@@ -88,6 +88,7 @@ from spicyentities.bundles import Pins
 from spicyentities.guards import PERSON_PRIMARY_ROLES, system_pattern
 from spicyentities.landing import _sha16
 from spicyentities.landing_people import PeopleLanding, empty_people_landing, land_people_bulk
+from spicyentities.rulings import FEDERAL_JUDICIAL_RECORDS
 
 DATA_BASE_URL = "https://data.spicygov.ai/"
 BUNDLE_NAME = "CL-SCDB"
@@ -101,7 +102,7 @@ CL_NON_A3_METHOD = "courtlistener-non-a3@2026-12-03"
 NON_A3_PRIMARY_ROLE = "non_article_iii_judge"
 PUBLIC_AUDIENCE = "publishable"
 INTERNAL_AUDIENCE = "internal_evidence_only"
-JUDICIAL_AUDIENCE_RULING = "owner-federal-judicial-records@2026-12-08"
+JUDICIAL_AUDIENCE_RULING = FEDERAL_JUDICIAL_RECORDS
 
 ELEVATED_HOLD_CATEGORY = "cl-elevated-judge-held"
 ELEVATED_HOLD_RULING = "owner-cl-elevated-judge-held"

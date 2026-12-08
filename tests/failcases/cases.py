@@ -558,14 +558,28 @@ def witness_positive_by_model(rows: Rows, ledger: Ledger) -> None:
 
 @case("quarantined-witness-pair-merged-under-the-ratification", "guard:witness-positive-is-ratified")
 def quarantined_pair_merged(rows: Rows, ledger: Ledger) -> None:
-    # The ratification covers the accepted pairs only: a quarantined pair landed by the owner's ratification actor
+    # The ratification covers the accepted pairs only: a held quarantined pair landed by the owner's ratification actor
     # (the actor passes guard:witness-positive-owner-only) still never merges witnesses (owner ruling 3, 2026-12-06).
-    held = next(row for row in rows["linked/review-queue"] if row["category"] == "identity-review-quarantine")
+    held = next(row for row in rows["linked/review-queue"]
+                if row["category"] == "identity-review-quarantine" and row["disposition"] == "held")
     rows["linked/entity-judgements"].append(
         _judgement("person", (held["left_source_system"], held["left_source_identifier"]),
                    (held["right_source_system"], held["right_source_identifier"]), "positive", "E4",
                    created_at=_at(2026, 12, 5, 12), actor="owner:rule-ratification@2026-12-05",
                    method="spicy-regs-person-identity-review@1"))
+
+
+@case("witness-v2-positive-on-held-quarantine", "guard:witness-positive-is-ratified")
+def witness_v2_positive_on_held_quarantine(rows: Rows, ledger: Ledger) -> None:
+    # Wave 2 witness v2 recovery only admits pairs closed under owner-witness-v2-ratified-minted: a v2 E5 positive
+    # judgement planted on a still-held quarantine row must refuse even with owner actor and E5 grade.
+    held = next(row for row in rows["linked/review-queue"]
+                if row["category"] == "identity-review-quarantine" and row["disposition"] == "held")
+    rows["linked/entity-judgements"].append(
+        _judgement("person", (held["left_source_system"], held["left_source_identifier"]),
+                   (held["right_source_system"], held["right_source_identifier"]), "positive", "E5",
+                   created_at=_at(2026, 12, 8, 12), actor="owner:rule-ratification@2026-12-08",
+                   method="spicy-regs-person-identity-review@2"))
 
 
 # The owner's publication rule (owner-witness-publication@2026-12-06) publishes ratified links only; the boundary holds.
@@ -578,7 +592,8 @@ def witness_published(rows: Rows, ledger: Ledger) -> None:
 @case("quarantined-witness-pair-published", "guard:witness-positive-is-ratified", "guard:witness-publication-ratified-only")
 def quarantined_pair_published(rows: Rows, ledger: Ledger) -> None:
     # An unratified pair dressed as a ratified link: owner actor, E5, publishable. It is neither ratified nor published.
-    held = next(row for row in rows["linked/review-queue"] if row["category"] == "identity-review-quarantine")
+    held = next(row for row in rows["linked/review-queue"]
+                if row["category"] == "identity-review-quarantine" and row["disposition"] == "held")
     rows["linked/entity-judgements"].append(
         _judgement("person", (held["left_source_system"], held["left_source_identifier"]),
                    (held["right_source_system"], held["right_source_identifier"]), "positive", "E5",
@@ -591,8 +606,52 @@ def touched_person_published(rows: Rows, ledger: Ledger) -> None:
     # A minted witness a quarantined pair touches stays internal with its positives; publishing the person alone
     # (its judgements stay internal, so guard:judgement-audience-within-participants has nothing to say) refuses.
     person = next(row for row in rows["linked/people"]
-                  if row["primary_role"] == "hearing_witness" and row["audience"] == "internal_evidence_only")
+                  if row["primary_role"] == "hearing_witness" and row["status"] == "active"
+                  and row["audience"] == "internal_evidence_only")
     person["audience"] = "publishable"
+
+
+def _publish_held_witness_with_quarantine_rewrite(rows: Rows, *, disposition: str, ruling: str | None) -> None:
+    """Rewrite every held quarantine row touching an internal active witness and publish the witness + its E5 positives."""
+    person = next(row for row in rows["linked/people"]
+                  if row["primary_role"] == "hearing_witness" and row["status"] == "active"
+                  and row["audience"] == "internal_evidence_only")
+    pid = person["person_id"]
+    person_nodes = {
+        (row["source_system"], row["source_identifier"])
+        for row in rows["linked/entity-identifiers"]
+        if row["entity_kind"] == "person" and row["person_id"] == pid
+    }
+    touched_q = [
+        q for q in rows["linked/review-queue"]
+        if q["category"] == "identity-review-quarantine" and q["disposition"] == "held"
+        and ((q["left_source_system"], q["left_source_identifier"]) in person_nodes
+             or (q["right_source_system"], q["right_source_identifier"]) in person_nodes)
+    ]
+    assert touched_q, f"expected held quarantine rows touching internal witness {pid}"
+    for q in touched_q:
+        q["disposition"] = disposition
+        q["ruling"] = ruling
+    person["audience"] = "publishable"
+    for j in rows["linked/entity-judgements"]:
+        if (j["retracted_at"] is None and j["judgement"] == "positive" and j["evidence_grade"] == "E5"
+                and ((j["left_source_system"], j["left_source_identifier"]) in person_nodes
+                     or (j["right_source_system"], j["right_source_identifier"]) in person_nodes)):
+            j["audience"] = "publishable"
+
+
+@case("witness-open-quarantine-published", "guard:witness-publication-ratified-only")
+def open_quarantine_published(rows: Rows, ledger: Ledger) -> None:
+    # Fail-closed quarantine allowlist: flipping a held quarantine row to disposition='open'
+    # (even carrying the ratified ruling name) must NEVER allow its touched witness or E5 positives to publish.
+    _publish_held_witness_with_quarantine_rewrite(rows, disposition="open", ruling="owner-witness-v2-ratified-minted")
+
+
+@case("witness-non-ratified-closed-quarantine-published", "guard:witness-publication-ratified-only")
+def non_ratified_closed_quarantine_published(rows: Rows, ledger: Ledger) -> None:
+    # Fail-closed quarantine allowlist: closing a quarantine row under a non-ratification ruling
+    # (e.g. e3-s15-no-information) must NEVER allow its touched witness or E5 positives to publish.
+    _publish_held_witness_with_quarantine_rewrite(rows, disposition="closed", ruling="e3-s15-no-information")
 
 
 @case("identity-review-event-dropped", "guard:identity-review-import-complete")

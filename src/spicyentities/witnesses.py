@@ -472,7 +472,12 @@ def landed_witnesses(pins: Pins | None = None, *, ledger: Any = None) -> Witness
         out.decided[queued["queue_id"]] = MINTED_RULING
 
     v2_reconcile: dict[str, Any] | None = None
-    if "wit-ct-people" in pins and "wit-audit-v2" in pins:
+    has_v2_people = "wit-ct-people" in pins
+    has_v2_audit = "wit-audit-v2" in pins
+    if has_v2_people != has_v2_audit:
+        missing = [key for key in ("wit-ct-people", "wit-audit-v2") if key not in pins]
+        raise ValueError(f"Partial Wave 2 witness pin set: missing {missing}")
+    if has_v2_people and has_v2_audit:
         from spicyentities.ledger import load_ledger
         from spicyentities.witness_v2 import (
             MINTED_RULING_V2,

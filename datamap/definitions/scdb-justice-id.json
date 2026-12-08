@@ -1,0 +1,40 @@
+{
+  "description": "Supreme Court Database (SCDB) numeric justice identifier from the Penn State / Washington University Supreme Court Database (scdb_justice_votes.justice), e.g. 1, 78, 118.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^[1-9][0-9]*$"
+  },
+  "examples": [
+    "1",
+    "78",
+    "118"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:judicial:concept:scdb-justice-id"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "once_per_entity"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "Closed roster of U.S. Supreme Court justices assigned sequentially by SCDB across non-consecutive tenures (IDs 1-118 cover 116 distinct individuals; 117 positive IDs appear in scdb_justice_votes across SCDB_Legacy_07 and SCDB_2026_01 representing 116 individuals). Two justices hold two non-consecutive tenure IDs: Charles Evans Hughes holds 63 (CEHughes1, Associate Justice 1910-1916) and 75 (CEHughes2, Chief Justice 1930-1941), and John Rutledge holds 2 (JRutledge1, Associate Justice 1789-1791, absent from recorded votes) and 9 (JRutledge2, Chief Justice 1795). Under multiplicity once_per_entity, consumers must end-date the earlier non-consecutive tenure (63 with historical valid_through, e.g. 1916-06-10, and 2 if ever loaded) so at most one ID is current at as_of and guard:merge-gives-two-once-per-entity-values passes. The SCDB_Legacy_07 sentinel -99 (25 rows, terms 1896-1931, missing justice) and 0 in first_agreement/second_agreement (no agreement) are publisher placeholders, never justices, and are refused by the grammar."
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://scdb.la.psu.edu/"
+    }
+  ]
+}

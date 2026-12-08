@@ -61,9 +61,12 @@ RULINGS: Mapping[str, Ruling] = {
     "e3-s7-ownership-change": Ruling(7, "closed", "not a re-issue: same campus, ownership changed (one city and state in every HD year)"),
     "e3-s7-state-gate-held": Ruling(7, "held", "the campus's city or state changed across HD years (the landing gate): read for a re-issue"),
     "e3-s7-merge-target-held": Ruling(7, "held", "IPEDS names a combine target the directory lacks, or a self-cycle"),
-    # 8 SEC owner kind (contract change: re-kind by retire + redirect + mint)
+    # 8 SEC owner kind (contract change: re-kind by retire + redirect + mint; Wave 2 ss-szz0 fail-closed triage)
     "e3-s8-rekinded": Ruling(8, "closed", "an organization minted as a person: re-kinded (person retired, redirected, organization minted)"),
     "e3-s8-person-confirmed": Ruling(8, "closed", "a personal name the marker rule flagged: confirmed a person"),
+    "e3-s8-corp-landed": Ruling(8, "closed", "ambiguous SEC reporting owner verified as an institutional corporate organization (Section 6 Open Decision #1, 2026-12-08): landed as publishable sec_registrant"),
+    "e3-s8-trust-landed": Ruling(8, "closed", "ambiguous SEC reporting owner verified as a trust, GRAT, estate, or family vehicle (Section 6 Open Decision #1, 2026-12-08): landed strictly as internal_evidence_only sec_reporting_trust"),
+    "e3-s8-slash-person-landed": Ruling(8, "closed", "ambiguous SEC reporting owner with a natural-person /ST/ state suffix (Section 6 Open Decision #1, 2026-12-08): landed strictly as internal_evidence_only sec_person"),
     "e3-s8-owner-kind-held": Ruling(8, "held", "owner kind undecided: ss-q1o3; a trust or GRAT is never linked to individuals in its title"),
     # 9 DIME
     # The sheet's "different surname: negative" (49) is not applied: one rid in each ticket group is the candidate, so
@@ -100,10 +103,13 @@ RULINGS: Mapping[str, Ruling] = {
     # and closes each row it landed under owner-witness-ratified-minted. The held ruling names no row now; it stays
     # so the generations that shipped it remain explicable.
     "owner-witness-ratified-minted": Ruling(0, "closed", "ratified spicy-regs decision (person-identity-review/1, owner 2026-12-05): landed as a positive by owner:rule-ratification@2026-12-05 on the person minted for its ratified component (mint on demand, owner 2026-12-06)"),
+    "owner-witness-v2-ratified-minted": Ruling(0, "closed", "ratified spicy-regs quarantined-pair recovery (person-identity-review/2, Section 6 Open Decision #2, owner 2026-12-08; 50/50 blind audit): landed as an E5 positive by owner:rule-ratification@2026-12-08 on the combined witness component"),
     "owner-witness-ratified-awaits-entities": Ruling(0, "held", "ratified spicy-regs decision (person-identity-review/1, owner 2026-12-05): lands as a positive by owner:rule-ratification@2026-12-05 once both sides sit on one entity; witness minting deferred"),
     # Owner ruling 6 (2026-12-06, ss-37fx): a ratified component over 60 nodes is minted and flagged for a read.
     "owner-witness-component-oversize-held": Ruling(0, "held", "ratified witness component over 60 nodes: minted (the refusal cap is 150), held for an owner read of its size (owner ruling 6, 2026-12-06)"),
     "owner-witness-quarantine-held": Ruling(0, "held", "pair the rule quarantined (gap over 5 years, undated, initial-only first name): never decided, held for an individual read (owner 2026-12-05)"),
+    # Wave 2 judicial resolution (ss-szz0, Section 6 Open Decision #1, 2026-12-08): elevated or colliding CourtListener candidates stay held.
+    "owner-cl-elevated-judge-held": Ruling(0, "held", "CourtListener non-Article-III judge candidate collides with an existing FJC/bioguide spine person or un-aliased same-court duplicate (Section 6 Open Decision #1, 2026-12-08): held out of fresh minting"),
     # 15 unnormalizable mentions
     "e3-s15-no-information": Ruling(15, "closed", "placeholder name with no information: no mention, no edge"),
 }
@@ -111,7 +117,9 @@ RULINGS: Mapping[str, Ruling] = {
 # Owner audience rulings: decisions that make a class of rows publishable (person-level publication needs an
 # affirmative rule in the decision record; private individuals stay internal_evidence_only).
 WITNESS_PUBLICATION = "owner-witness-publication@2026-12-06"
+WITNESS_PUBLICATION_V2 = "owner-witness-publication@2026-12-08"
 PUBLIC_FEDERAL_RECORDS = "owner-public-federal-records@2026-12-07"
+FEDERAL_JUDICIAL_RECORDS = "owner-federal-judicial-records@2026-12-08"
 AUDIENCE_RULINGS: Mapping[str, str] = {
     # Owner ruling 4 (2026-12-06): "don't keep it internal only, it still offers user value". The ratified witness links
     # publish: the E5 positives, the people minted for them, their identifiers and labels (which carry their person's
@@ -119,6 +127,13 @@ AUDIENCE_RULINGS: Mapping[str, str] = {
     # the quarantined pairs, the held same-name rows, and any person or claim they touch (a person holding a value a
     # quarantined pair names stays internal with its positives); the imported events and CT rows stay source-only.
     WITNESS_PUBLICATION: "ratified witness links publish; quarantined pairs and anything they touch stay internal",
+    # Wave 2 (ss-szz0, Section 6 Open Decision #2, 2026-12-08): person-identity-review/2 extends witness publication
+    # to the 522 owner-ratified recovered pairs (50/50 blind audit); the 31 remaining held quarantine pairs and any
+    # component they touch stay strictly internal_evidence_only.
+    WITNESS_PUBLICATION_V2: (
+        "owner-ratified person-identity-review/2 recovered witness links publish alongside v1 ratified links; "
+        "remaining held quarantine pairs and any person or positive they touch stay internal_evidence_only"
+    ),
     # ss-abet (2026-12-07): public federal organization registries (SAM.gov registrants, SEC EDGAR issuers, FEC
     # committees, FDIC-insured institutions, agencies, congressional committees, courts, accredited schools) and public
     # institutional relationships publish by default when both endpoints are publishable. Private individuals
@@ -127,6 +142,14 @@ AUDIENCE_RULINGS: Mapping[str, str] = {
     PUBLIC_FEDERAL_RECORDS: (
         "public federal organization registries and public institutional relationships publish when both endpoints "
         "are publishable; private individuals, provisional sub-units, restricted sources, and fixtures stay internal"
+    ),
+    # Wave 2 (ss-szz0, Section 6 Open Decision #1, 2026-12-08): federal judicial identity records (CourtListener -> FJC
+    # bridges, SCDB Supreme Court justice bridges, and non-Article-III federal magistrate, bankruptcy, special-court,
+    # military-appeals, and federal ALJ judges) publish official judicial identity fields only under the Daniel Anderl
+    # Judicial Security Wall.
+    FEDERAL_JUDICIAL_RECORDS: (
+        "federal judicial identity bridges (CourtListener, SCDB) and non-Article-III federal judges publish official "
+        "judicial identity fields only under the Daniel Anderl Judicial Security Wall; elevated/ambiguous candidates stay held"
     ),
 }
 
@@ -240,6 +263,7 @@ CATEGORY_RULINGS: Mapping[str, str] = {
     "mention-unnormalizable": "e3-s15-no-information",
     "sec-role-no-period": "e3-s5-no-period-held",
     "lda-termination-before-first-period": "e3-s4-no-episode-held",
+    "cl-elevated-judge-held": "owner-cl-elevated-judge-held",
 }
 
 

@@ -20,6 +20,7 @@ merge-bearing person judgements (ss-i77f / blind review F4):
 from __future__ import annotations
 
 import heapq
+import io
 import json
 import math
 import re
@@ -37,9 +38,18 @@ GATE_CLASS = "people_merge_bearing"
 GATE_SCENARIO = "primary"  # the estimate's primary scenario: owner adjudications counted by their verdicts
 ESTIMATE_PIN = "est-v3"
 WITNESS_AUDIT_PIN = "wit-audit-20"
+WITNESS_V2_AUDIT_PIN = "wit-audit-v2"
 VOTEVIEW_R2_DIFF_PIN = "voteview-r2-diff"
+CL_FJC_BRIDGE_PIN = "cl-scdb-fjc-bridge"
+SCDB_SCOTUS_BRIDGE_PIN = "cl-scdb-scotus-bridge"
 WITNESS_STRATUM = "person:ct_witness_appearance~lda_lobbyist@spicy-regs-person-identity-review@1"
+WITNESS_V2_STRATUM = "person:ct_witness_appearance~lda_lobbyist@spicy-regs-person-identity-review@2"
 VOTEVIEW_R2_STRATUM = "person:bioguide~icpsr@voteview@2026-12-06"
+CL_FJC_STRATUM = "person:courtlistener_person~fjc@courtlistener-fjc-bridge@2026-12-03"
+SCDB_SCOTUS_STRATUM = "person:fjc~scdb_justice@scdb-scotus-bridge@2026-12-03"
+CL_FJC_BRIDGE_SHA256 = "8a5c3b4272c4dd75ced747bdbaf300a22a7e4627cc0dd5d14ba29575e7701ab0"
+SCDB_SCOTUS_BRIDGE_SHA256 = "a6789ec465856ca70079b8a934a8c2f7aefc8b77f0fa54d4c9215d5e244fddf7"
+WITNESS_V2_AUDIT_SHA256 = "72f0136155d5565af9ead0f38eac132e8cf0f37d00535d01c846a4da6a4496a7"
 # Individual E4 human adjudications (Heffernan, Bartlett) are per-pair owner verdicts, not automated/rule strata.
 # Rule ratifications (`owner:rule-ratification@...`) are NOT exempted: they cover bulk rule output and must be audited.
 OWNER_ADJUDICATION_ACTOR = "owner:adjudication"
@@ -309,6 +319,46 @@ def make_json_audit_validator(
     return _validate
 
 
+def _make_parquet_census_validator(
+    *,
+    stratum: str,
+    expected_rows: int,
+    expected_method: str,
+    expected_grade: str = "E1",
+) -> Callable[[bytes], None]:
+    """Return a byte validator for a digest-pinned E1 deterministic bridge Parquet census table."""
+
+    def _validate(raw: bytes) -> None:
+        import pyarrow.parquet as pq
+
+        try:
+            tbl = pq.read_table(
+                io.BytesIO(raw),
+                columns=["entity_kind", "judgement", "evidence_grade", "method_version"],
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"Precision gate: pinned Parquet census for {stratum!r} is unreadable") from exc
+        if tbl.num_rows != expected_rows:
+            raise ValueError(
+                f"Precision gate: pinned Parquet census for {stratum!r} has {tbl.num_rows} rows "
+                f"(expected {expected_rows})"
+            )
+        for col, expected_val in (
+            ("entity_kind", "person"),
+            ("judgement", "positive"),
+            ("evidence_grade", expected_grade),
+            ("method_version", expected_method),
+        ):
+            vals = set(tbl[col].to_pylist())
+            if vals != {expected_val}:
+                raise ValueError(
+                    f"Precision gate: pinned Parquet census for {stratum!r} column {col!r} has {sorted(vals)!r}, "
+                    f"expected [{expected_val!r}]"
+                )
+
+    return _validate
+
+
 # Explicit, digest-pinned registry of post-estimate audit strata folded on top of `est-v3`.
 # Wave 2/3/4 blind audits register new PostEstimateAuditEntry rows here (with expected_sha256 + validator).
 POST_ESTIMATE_AUDIT_REGISTRY: tuple[PostEstimateAuditEntry, ...] = (
@@ -331,6 +381,53 @@ POST_ESTIMATE_AUDIT_REGISTRY: tuple[PostEstimateAuditEntry, ...] = (
         census=True,
         optional=True,
         validator=_validate_voteview_r2_diff,
+    ),
+    PostEstimateAuditEntry(
+        stratum=CL_FJC_STRATUM,
+        evidence_pin=CL_FJC_BRIDGE_PIN,
+        N_h=3710,
+        n=3710,
+        successes=3710,
+        census=True,
+        optional=True,
+        expected_sha256=CL_FJC_BRIDGE_SHA256,
+        validator=_make_parquet_census_validator(
+            stratum=CL_FJC_STRATUM,
+            expected_rows=3710,
+            expected_method="courtlistener-fjc-bridge@2026-12-03",
+        ),
+    ),
+    PostEstimateAuditEntry(
+        stratum=SCDB_SCOTUS_STRATUM,
+        evidence_pin=SCDB_SCOTUS_BRIDGE_PIN,
+        N_h=117,
+        n=117,
+        successes=117,
+        census=True,
+        optional=True,
+        expected_sha256=SCDB_SCOTUS_BRIDGE_SHA256,
+        validator=_make_parquet_census_validator(
+            stratum=SCDB_SCOTUS_STRATUM,
+            expected_rows=117,
+            expected_method="scdb-scotus-bridge@2026-12-03",
+        ),
+    ),
+    PostEstimateAuditEntry(
+        stratum=WITNESS_V2_STRATUM,
+        evidence_pin=WITNESS_V2_AUDIT_PIN,
+        N_h=522,
+        n=50,
+        successes=50,
+        census=False,
+        optional=True,
+        expected_sha256=WITNESS_V2_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=WITNESS_V2_STRATUM,
+            N_h=522,
+            n=50,
+            successes=50,
+            census=False,
+        ),
     ),
 )
 

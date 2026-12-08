@@ -413,10 +413,11 @@ def test_insider_roles_reconcile_with_the_bundle_and_hold_what_the_dispositions_
     # 87,302 standing edges (BUNDLE.md) = landed + held: self-edges dropped, 'other' and owner-kind queued.
     assert sum(n for k, n in counts.items() if not k.startswith(("owners:", "other:"))) == 87_302
     assert counts["self-edge"] == 29  # two 'other' rows are self-edges
-    # E3 section 5: 'other' roles by bucket (A self-describing, B pointer/blank, C former) and outcome.
+    # E3 section 5 + Wave 2 sec-owner-kind: 'other' roles by bucket (A self-describing, B pointer/blank, C former)
+    # and outcome (19 previously ambiguous owner-kind 'other' rows now resolve cleanly to landed edges).
     assert {k: n for k, n in counts.items() if k.startswith("other:")} == {
-        "other:A:landed": 2_030, "other:A:owner-kind": 17, "other:A:self-edge": 2, "other:B:other-flag": 586,
-        "other:C:landed": 262, "other:C:owner-kind": 4}
+        "other:A:landed": 2_045, "other:A:owner-kind": 2, "other:A:self-edge": 2, "other:B:other-flag": 586,
+        "other:C:landed": 266}
     assert counts["other-flag"] == 586 and sum(n for k, n in counts.items() if k.startswith("other:")) == 2_901
     con = duckdb.connect()
     con.register("e", insiders.edges)

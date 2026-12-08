@@ -586,20 +586,30 @@ def test_assembled_people_and_judgements_preserve_private_individual_boundaries(
 ) -> None:
     people = assembled_release["linked/people"]
     by_role_aud = Counter((p["primary_role"], p["audience"]) for p in people)
-    # All SEC Form 3/4/5 reporting-owner individuals stay strictly internal_evidence_only.
+    if getattr(people, "bulk", None) is not None and people.bulk.num_rows > 0:
+        for role, aud in zip(
+            people.bulk["primary_role"].to_pylist(),
+            people.bulk["audience"].to_pylist(),
+            strict=True,
+        ):
+            by_role_aud[(role, aud)] += 1
+    # All SEC Form 3/4/5 reporting-owner individuals (including 7 /ST/ slash-persons) stay strictly internal_evidence_only.
     assert by_role_aud[("sec_insider", "publishable")] == 0
-    assert by_role_aud[("sec_insider", "internal_evidence_only")] == 58_489
+    assert by_role_aud[("sec_insider", "internal_evidence_only")] == 58_496
     # Private clinicians and constructed duplicate candidates stay strictly internal_evidence_only.
     assert by_role_aud[("clinician", "publishable")] == 0
     assert by_role_aud[("candidate", "publishable")] == 0
-    # Ratified public witnesses vs 163 quarantine-touched witnesses remain unchanged.
-    assert by_role_aud[("hearing_witness", "publishable")] == 1_201
-    assert by_role_aud[("hearing_witness", "internal_evidence_only")] == 163
-    # Public officials (legislators & judges) are publishable; constructed fixtures stay internal.
+    # Wave 2 witness v2: 1,457 publishable witnesses; 6 active held-touched + 1 merged Armitage stay internal.
+    assert by_role_aud[("hearing_witness", "publishable")] == 1_457
+    assert by_role_aud[("hearing_witness", "internal_evidence_only")] == 7
+    # Public officials (legislators, Article III judges, non-Article-III federal judges) are publishable;
+    # constructed fixtures stay internal.
     assert by_role_aud[("legislator", "publishable")] == 13_063
     assert by_role_aud[("legislator", "internal_evidence_only")] == 2
     assert by_role_aud[("judge", "publishable")] == 3_772
     assert by_role_aud[("judge", "internal_evidence_only")] == 2
+    assert by_role_aud[("non_article_iii_judge", "publishable")] == 1_555
+    assert by_role_aud[("non_article_iii_judge", "internal_evidence_only")] == 0
 
     # Every negative judgement stays internal_evidence_only.
     neg_audiences = {j["audience"] for j in assembled_release["linked/entity-judgements"] if j["judgement"] == "negative"}

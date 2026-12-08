@@ -211,20 +211,28 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # cross-release spine churn brake in build/refresh (ss-5flh), enforces single-snapshot I1 pins by signature and single
 # agency_view load (ss-98gw), aligns the registrant cache to 1 slot and disambiguates owner-pair queue captures
 # (ss-xkvv), rewrites organization_crosswalk, entity_resolution, and guard:identity-targets-resolve for memory safety
-# (ss-ipw7), and declares duckdb/pyyaml deps while vectorizing the PyArrow audit in publish_public (N1/N4).
-SEED_VERSION = "seed-v31"
+# (ss-ipw7), and declares duckdb/pyyaml deps while vectorizing the PyArrow audit in publish_public (N1/N4);
+# seed-v32 (ss-szz0, Wave 2 Civic Person Resolution) bridges CourtListener people onto FJC Article III judges
+# (3,710 E1 links) and SCDB justices onto SCOTUS judges (117 E1 links, with Charles Evans Hughes 63 end-dated so 75
+# projects cleanly), mints 1,555 clean non-Article-III federal judges via BulkRows under the Daniel Anderl Judicial
+# Security Wall while holding 118 elevated/duplicate/upstream candidates, recovers 522/553 quarantined witness pairs
+# under person-identity-review/2 (50/50 blind audit, Robert A. Armitage 1-hop merge redirect), classifies 169/212
+# sec-owner-kind reporting owners with strict fail-closed trust/family-vehicle/slash-person privacy, and projects
+# courtlistener_person_id and scdb_justice_id on answers/person-crosswalk.
+SEED_VERSION = "seed-v32"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
+    "linked/people": ("wit-ct-people", "cl-scdb-receipts"),
     "linked/entity-labels": ("gb-committee-labels", "gb-court-fjc-labels"),
     # F5: the owner memo decides the owner judgements, the UAB Medicine split and Delta Career Institute's
     # corrected organization row, and its deactivation event.
     "linked/entity-judgements": ("gb-committee-era", "est-a-reverify", "rl-committee-cycles", "est-estimate-md",
-                                 "wit-audit-20"),
+                                 "wit-audit-20", "wit-audit-v2", "wit-ct-people", "cl-scdb-receipts"),
     "linked/organizations": ("est-a-reverify",),
-    "linked/entity-lifecycle-events": ("est-a-reverify",),
+    "linked/entity-lifecycle-events": ("est-a-reverify", "wit-ct-people"),
     # E3 section 7's landing gate decides which UnitID reuse rows close.
     "linked/review-queue": ("land3-unitid-locations", "rl-committee-cycles", "est-estimate-md", "wit-ct-witnesses",
-                            "wit-ct-witness-key-map", "wit-ct-manifest"),
+                            "wit-ct-witness-key-map", "wit-ct-manifest", "wit-ct-people", "cl-scdb-receipts"),
     # Witness S1: the CT release decides each decision's witness_key status; the index and receipts tie the decisions
     # file to its spicy-regs generation.
     "source/identity-review-events": ("wit-ct-witnesses", "wit-ct-witness-key-map", "wit-ct-manifest",
@@ -265,6 +273,7 @@ FIXTURE_DOCSPEC_LIMITS: dict[str, int] = {**DEFAULT_DOCSPEC_LIMITS, "compute_thr
 CATALOG_USED_DEFINITIONS: tuple[str, ...] = (
     "bioguide-id",
     "courtlistener-court-id",
+    "courtlistener-person-id",
     "ct-witness-appearance-key",
     "ein",
     "fec-candidate-id",
@@ -277,6 +286,7 @@ CATALOG_USED_DEFINITIONS: tuple[str, ...] = (
     "person-id",
     "publisher-date-text",
     "regulations-gov-agency-code",
+    "scdb-justice-id",
     "sec-cik",
     "uei",
 )

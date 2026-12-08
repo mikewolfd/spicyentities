@@ -1,0 +1,40 @@
+{
+  "description": "CourtListener numeric person identifier from the Free Law Project people database (court_people.person_id), e.g. 1, 1492, 8543.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^[1-9][0-9]*$"
+  },
+  "examples": [
+    "1",
+    "1492",
+    "8543"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:judicial:concept:courtlistener-person-id"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "once_per_entity"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "Canonical CourtListener person identifier; alias rows where is_alias_of_id IS NOT NULL (394 of 16,191 rows in court_people) must be excluded or resolved one hop to their target person_id before entity issuance. court_people.fjc_id carries the legacy FJC jid retired in July 2016 (3,580 rows, 1-4 digits) mixed with 131 post-2016 7-8 digit FJC nids, NOT pure fjc-nid; map it in data, never join fjc_id directly to fjc-nid. court_people_positions.appointer_id references court_people_positions.position_id, NOT court_people.person_id; never parse or join appointer_id as a courtlistener-person-id."
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://www.courtlistener.com/"
+    }
+  ]
+}

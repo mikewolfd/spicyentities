@@ -721,13 +721,15 @@ PROPOSAL_METHOD = "mention-name-exact@1"
 # D7: FEC connected-organization names are proposed (never applied) when their normalized text equals the
 # normalized label of exactly one organization; the owner approves the category after a precision read.
 PROPOSAL_FAMILIES = {"fec-connected-org": "connected-org-name-match"}
-# Already-settled E3 section 2 connected-org matches (seed-v23..seed-v30) whose target was unique before
-# RL4 reporting-owner orgs (ss-q1o3) minted a second entity carrying the same normalized legal name across
-# registries (SAM UEI vs SEC CIK). Preserving the settled target keeps guard:judgement-history-preserved and
-# guard:settled-queue-rows-preserved intact until SAM<->SEC reconciliation merges the two registry records.
+# Already-settled E3 section 2 connected-org matches (seed-v23..seed-v31) whose target was unique before
+# RL4 reporting-owner orgs (ss-q1o3) and Wave 2 sec-owner-kind orgs (seed-v32) minted a second entity
+# carrying the same normalized legal name across registries (SAM UEI vs SEC CIK). Preserving the settled
+# target keeps guard:judgement-history-preserved and guard:settled-queue-rows-preserved intact until
+# SAM<->SEC reconciliation merges the two registry records.
 SETTLED_MENTION_TARGETS: Mapping[str, tuple[str, str]] = {
     "fec-connected-org:4c83dc5db5d2db26": ("sam", "MSYJX48BX3G6"),  # AMERICAN AIRLINES, INC.
     "fec-connected-org:8a0e253f8ab50b9b": ("sam", "JD7QTHZX2CM7"),  # UNITED AIRLINES, INC.
+    "fec-connected-org:d179d74130d37e01": ("sam", "LV3QB6H9MJQ9"),  # LIBERTY MUTUAL INSURANCE CO
 }
 
 
@@ -978,20 +980,24 @@ class InsiderLanding:
     held: Any  # pyarrow.Table: held edges (other flag, ambiguous owner, no usable period) with a reason
     sources: frozenset[str]
     counts: dict[str, int]
+    sec_owner_kind: Any = None  # SecOwnerKindLanding over the initially ambiguous sec-owner-kind CIKs
 
 
 @pinned_once  # H3/I1: keyed by, and read through, one pin snapshot
 def landed_insiders(pins: Pins) -> InsiderLanding | None:
     """The pinned RL4 bundle, column-wise: owner kinds, landable edges and the held rest (BUNDLE.md reconciled)."""
     import duckdb
+    import pyarrow as pa
 
     if RL4_EDGES not in pins:
         return None
     require_base_edges(pins, "ACQ-RL4")
     edges_sha = pins[RL4_EDGES].sha256
+    edges_table = pins.table(RL4_EDGES)
+    issuers_table = pins.table(RL4_ISSUERS)
     con = duckdb.connect()
-    con.register("s", pins.table(RL4_EDGES))
-    con.register("i", pins.table(RL4_ISSUERS))
+    con.register("s", edges_table)
+    con.register("i", issuers_table)
     got = dict(zip(("edges", "other", "self", "issuers"), con.execute(
         "SELECT COUNT(*), COUNT(*) FILTER (relationship_type = 'other'), COUNT(*) FILTER (self_edge), "
         "(SELECT COUNT(*) FROM i) FROM s").fetchone(), strict=True))
@@ -1018,6 +1024,26 @@ SELECT subject_identifier AS cik, MAX(owner_name) AS name, COUNT(*) AS edges,
          OR NOT regexp_full_match(subject_identifier, {cik}) THEN 'ambiguous'
        ELSE 'person' END AS kind
 FROM s WHERE NOT self_edge GROUP BY subject_identifier""")
+    # Wave 2 (ss-szz0): fail-closed triage of the initially ambiguous `sec-owner-kind` owners.
+    # Lockstep with landing.py: newly resolved organizations/persons land their edges and update `sec-role-other`.
+    from spicyentities.sec_owner_kind import classify_sec_owners_from_edges
+
+    amb_ciks = frozenset(r[0] for r in con.execute("SELECT cik FROM owners WHERE kind = 'ambiguous'").fetchall())
+    known_issuers = frozenset(issuers_table["source_identifier"].to_pylist())
+    sec_ok = classify_sec_owners_from_edges(
+        edges_table,
+        known_issuer_ciks=known_issuers,
+        known_sec_org_ciks=frozenset(),
+        target_ciks=amb_ciks,
+        source_sha256=edges_sha,
+    )
+    resolved_pairs = [(c, k) for c, k in sec_ok.owner_kind_by_cik.items() if k != "ambiguous"]
+    if resolved_pairs:
+        con.register("owner_kind_updates", pa.table({
+            "cik": pa.array([c for c, _ in resolved_pairs], pa.string()),
+            "new_kind": pa.array([k for _, k in resolved_pairs], pa.string()),
+        }))
+        con.execute("UPDATE owners SET kind = u.new_kind FROM owner_kind_updates AS u WHERE owners.cik = u.cik")
     loc = f"'sec-dera:insider_transactions_form345@sha256:{edges_sha}#'"
     # E3 section 5: an 'other' role whose text describes itself lands verbatim as insider_other_role_of; a former or
     # ceased one lands as former_insider_role_of (ended at last-seen, never assumed open); a pointer ("see remarks")
@@ -1076,7 +1102,8 @@ FROM (
         edges=edges,
         owners=con.execute("SELECT * FROM owners ORDER BY cik").to_arrow_table(),
         issuers=con.execute("SELECT source_identifier AS cik, issuer_name FROM i ORDER BY 1").to_arrow_table(),
-        held=held, sources=frozenset({edges_sha, pins[RL4_ISSUERS].sha256}), counts=counts)
+        held=held, sources=frozenset({edges_sha, pins[RL4_ISSUERS].sha256}), counts=counts,
+        sec_owner_kind=sec_ok)
 
 
 # --- RL5: USAspending ultimate parents -------------------------------------------------------------

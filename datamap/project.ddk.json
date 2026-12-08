@@ -28,6 +28,10 @@
       "kind": "definition",
       "path": "definitions/courtlistener-court-id.json"
     },
+    "courtlistener-person-id": {
+      "kind": "definition",
+      "path": "definitions/courtlistener-person-id.json"
+    },
     "ct-witness-appearance-key": {
       "kind": "definition",
       "path": "definitions/ct-witness-appearance-key.json"
@@ -75,6 +79,10 @@
     "regulations-gov-agency-code": {
       "kind": "definition",
       "path": "definitions/regulations-gov-agency-code.json"
+    },
+    "scdb-justice-id": {
+      "kind": "definition",
+      "path": "definitions/scdb-justice-id.json"
     },
     "sec-cik": {
       "kind": "definition",

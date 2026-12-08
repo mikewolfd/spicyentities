@@ -87,12 +87,19 @@ def test_every_decision_is_queued_and_nothing_is_published(landing) -> None:
     queued = {category: [q for q in landing.queue if q["category"] == category]
               for category in (IMPORT_CATEGORY, QUARANTINE_CATEGORY)}
     assert (len(queued[IMPORT_CATEGORY]), len(queued[QUARANTINE_CATEGORY])) == (3370, 553)
-    # Ratified pairs close under the mint ruling; the quarantined pairs stay held.
+    # Ratified v1 pairs close under the v1 mint ruling; Wave 2 witness v2 closes 522/553 quarantine rows
+    # under owner-witness-v2-ratified-minted and keeps 31 held under owner-witness-quarantine-held.
     assert {landing.decided[q["queue_id"]] for q in queued[IMPORT_CATEGORY]} == {MINTED_RULING}
-    assert {landing.decided[q["queue_id"]] for q in queued[QUARANTINE_CATEGORY]} == {"owner-witness-quarantine-held"}
+    assert Counter(landing.decided[q["queue_id"]] for q in queued[QUARANTINE_CATEGORY]) == {
+        "owner-witness-v2-ratified-minted": 522,
+        "owner-witness-quarantine-held": 31,
+    }
     for q in landing.queue:
         assert (q["left_source_system"], q["right_source_system"], q["proposed"]) == (SYSTEM, "lda_lobbyist", "positive")
-        assert q["method_version"] == "spicy-regs-person-identity-review@1"
+        assert q["method_version"] in (
+            "spicy-regs-person-identity-review@1",
+            "spicy-regs-person-identity-review@2",
+        )
     # One queue row per accepted event, named by its locator; cross-source decisions name witness_keys only.
     assert {q["locator"] for q in queued[IMPORT_CATEGORY]} == {
         f"spicy-regs:person_identity_decisions#{e['event_id']}" for e in landing.events}
@@ -173,30 +180,39 @@ def test_classification_follows_one_hop_only() -> None:
 
 
 def test_mint_on_demand_lands_one_person_per_ratified_component(landing) -> None:
-    """Owner ruling 3: 1,364 components (plans/witness-s1.md measured), every key and lobbyist ID on exactly one
-    person, one owner-ratified positive per accepted event with both sides on that person. Owner ruling 4: each
-    positive is its E4 row retracted at the re-grade plus an E5 successor; the publication rule publishes a person and
-    its E5 positives unless a quarantined pair names one of its values (163 people, 718 positives stay internal)."""
+    """Owner rulings 3, 4 & Wave 2 witness v2 (seed-v32): 1,464 specs (1,463 active components + 1 retired
+    merged Robert A. Armitage anchor), every key and lobbyist ID on exactly one active person, one owner-ratified
+    positive per accepted event (3,370 v1 E4 retracted + 3,370 v1 E5 + 522 v2 E5 = 7,262 judgements). The
+    publication rule publishes a person and its E5 positives unless one of the 31 remaining held quarantined
+    pairs names one of its values (6 active + 1 merged = 7 people, 14 v1 + 4 v2 = 18 active positives stay internal)."""
     from datetime import UTC, datetime
 
-    assert len(landing.specs) == 1364
-    held = [(spec["anchor"], i[0], i[1]) for spec in landing.specs for i in spec["identifiers"]]
+    assert len(landing.specs) == 1464
+    active_specs = [s for s in landing.specs if s["row"]["status"] == "active"]
+    merged_specs = [s for s in landing.specs if s["row"]["status"] == "merged"]
+    assert len(active_specs) == 1463 and len(merged_specs) == 1
+    held = [(spec["anchor"], i[0], i[1]) for spec in active_specs for i in spec["identifiers"]]
     assert len({(s, v) for _, s, v in held}) == len(held)  # one owner per value
-    assert {s: sum(1 for _, x, _ in held if x == s) for s in (SYSTEM, LOBBYIST)} == {SYSTEM: 3288, LOBBYIST: 1408}
-    audience = {spec["anchor"]: spec["row"]["audience"] for spec in landing.specs}
-    assert Counter(audience.values()) == {"publishable": 1201, "internal_evidence_only": 163}
+    assert {s: sum(1 for _, x, _ in held if x == s) for s in (SYSTEM, LOBBYIST)} == {SYSTEM: 3744, LOBBYIST: 1528}
+    audience = {spec["anchor"]: spec["row"]["audience"] for spec in active_specs}
+    assert Counter(audience.values()) == {"publishable": 1457, "internal_evidence_only": 6}
     assert all(spec["anchor"][0] == LOBBYIST and spec["anchor"] == (LOBBYIST, min(
-        (i[1] for i in spec["identifiers"] if i[0] == LOBBYIST), key=int)) for spec in landing.specs)
+        (i[1] for i in spec["identifiers"] if i[0] == LOBBYIST), key=int)) for spec in active_specs)
     owner = {(s, v): anchor for anchor, s, v in held}
-    quarantined = {(q["left_source_system"], q["left_source_identifier"]) for q in landing.queue
-                   if q["category"] == QUARANTINE_CATEGORY} | {
+    held_quarantined = {(q["left_source_system"], q["left_source_identifier"]) for q in landing.queue
+                        if q["category"] == QUARANTINE_CATEGORY
+                        and landing.decided[q["queue_id"]] == "owner-witness-quarantine-held"} | {
         (q["right_source_system"], q["right_source_identifier"]) for q in landing.queue
-        if q["category"] == QUARANTINE_CATEGORY}
-    touched = {owner[node] for node in quarantined if node in owner}
+        if q["category"] == QUARANTINE_CATEGORY
+        and landing.decided[q["queue_id"]] == "owner-witness-quarantine-held"}
+    touched = {owner[node] for node in held_quarantined if node in owner}
     assert {a for a, tier in audience.items() if tier == "internal_evidence_only"} == touched
-    assert len(landing.judgements) == 6740
+    assert len(landing.judgements) == 7262
     regrade = datetime(2026, 12, 6, 12, tzinfo=UTC)
-    old, new = landing.judgements[0::2], landing.judgements[1::2]
+    v1_judgements = [j for j in landing.judgements if j["method"] == "spicy-regs-person-identity-review@1"]
+    v2_judgements = [j for j in landing.judgements if j["method"] == "spicy-regs-person-identity-review@2"]
+    assert len(v1_judgements) == 6740 and len(v2_judgements) == 522
+    old, new = v1_judgements[0::2], v1_judgements[1::2]
     for e4, e5 in zip(old, new, strict=True):
         assert owner[e4["left"]] == owner[e4["right"]] and (e4["left"], e4["right"]) == (e5["left"], e5["right"])
         assert (e4["actor"], e4["method"], e4["grade"], e4["audience"], e4["retracted_at"]) == (
@@ -205,13 +221,21 @@ def test_mint_on_demand_lands_one_person_per_ratified_component(landing) -> None
         assert (e5["actor"], e5["method"], e5["grade"], e5["created_at"], e5.get("retracted_at")) == (
             e4["actor"], e4["method"], "E5", regrade, None)
         assert e5["audience"] == audience[owner[e5["left"]]]  # never more public than its person
-    assert Counter(j["audience"] for j in new) == {"publishable": 2652, "internal_evidence_only": 718}
-    assert max(len(spec["identifiers"]) for spec in landing.specs) <= MAX_COMPONENT_NODES
+    for e5 in v2_judgements:
+        assert owner[e5["left"]] == owner[e5["right"]]
+        assert e5["grade"] == "E5" and e5.get("retracted_at") is None
+        assert e5["audience"] == audience[owner[e5["left"]]]
+    assert Counter(j["audience"] for j in new) == {"publishable": 3356, "internal_evidence_only": 14}
+    assert Counter(j["audience"] for j in v2_judgements) == {"publishable": 518, "internal_evidence_only": 4}
+    assert max(len(spec["identifiers"]) for spec in active_specs) <= MAX_COMPONENT_NODES
     assert not [q for q in landing.queue if q["category"] == "witness-component-oversize"]  # largest is 54 nodes
-    # The 553 quarantined pairs never become judgements.
-    quarantined = {(q["left_source_identifier"], q["right_source_identifier"])
-                   for q in landing.queue if q["category"] == QUARANTINE_CATEGORY}
-    assert not quarantined & {(j["left"][1], j["right"][1]) for j in landing.judgements}
+    # The 31 remaining held quarantined pairs never become judgements.
+    held_pairs = {(q["left_source_identifier"], q["right_source_identifier"])
+                  for q in landing.queue
+                  if q["category"] == QUARANTINE_CATEGORY
+                  and landing.decided[q["queue_id"]] == "owner-witness-quarantine-held"}
+    assert len(held_pairs) == 31
+    assert not held_pairs & {(j["left"][1], j["right"][1]) for j in landing.judgements}
 
 
 def _event(key: str, lobbyist: str, name: str = "A Witness") -> dict:

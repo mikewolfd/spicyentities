@@ -721,6 +721,69 @@
       "sha256": "3e45ba9f47a60df6152a205096b516ea324c44b54db654415b94ea3ef6af8aa7",
       "sourceUrl": "https://voteview.com/static/data/out/members/HSall_members.csv",
       "fetchedAt": "2026-12-06T11:39:52Z"
+    },
+    {
+      "name": "cl-scdb-receipts",
+      "bundle": "CL-SCDB",
+      "path": "CL-SCDB/RECEIPTS.json",
+      "bytes": 5504,
+      "sha256": "2915b39966dd33b1d94153a15f2040a35409a1f303e5a0092b8bb42976115435",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T08:12:18Z"
+    },
+    {
+      "name": "cl-scdb-fjc-bridge",
+      "bundle": "CL-SCDB",
+      "path": "CL-SCDB/out/cl_fjc_bridge.parquet",
+      "bytes": 142987,
+      "sha256": "8a5c3b4272c4dd75ced747bdbaf300a22a7e4627cc0dd5d14ba29575e7701ab0",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T08:12:18Z"
+    },
+    {
+      "name": "cl-scdb-scotus-bridge",
+      "bundle": "CL-SCDB",
+      "path": "CL-SCDB/out/scdb_scotus_bridge.parquet",
+      "bytes": 17939,
+      "sha256": "a6789ec465856ca70079b8a934a8c2f7aefc8b77f0fa54d4c9215d5e244fddf7",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T08:12:18Z"
+    },
+    {
+      "name": "cl-scdb-non-a3-people",
+      "bundle": "CL-SCDB",
+      "path": "CL-SCDB/out/non_a3_people.parquet",
+      "bytes": 53947,
+      "sha256": "6913a08e2a25e9d8b2f7546708142e38128744ac004147a689f1a329f5602162",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T08:12:18Z"
+    },
+    {
+      "name": "cl-scdb-held",
+      "bundle": "CL-SCDB",
+      "path": "CL-SCDB/out/held_candidates.parquet",
+      "bytes": 10365,
+      "sha256": "c7e9465eacbddb0249d004b4a6285c1491716edcb921b97fc479d84b25691bf2",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T08:12:18Z"
+    },
+    {
+      "name": "wit-ct-people",
+      "bundle": "WIT-S1",
+      "path": "WIT-S1/raw/ct-people-679a3112.parquet",
+      "bytes": 7706521,
+      "sha256": "1a110311252fe16b35869e4246909b3c62f7bf610e105f3e9699eac2af81cba4",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-08T08:05:00Z"
+    },
+    {
+      "name": "wit-audit-v2",
+      "bundle": "WIT-S1",
+      "path": "WIT-S1/audit/person-identity-review-v2-audit.json",
+      "bytes": 75982,
+      "sha256": "72f0136155d5565af9ead0f38eac132e8cf0f37d00535d01c846a4da6a4496a7",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-08T08:05:00Z"
     }
   ]
 }

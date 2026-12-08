@@ -483,7 +483,7 @@ def all_public_edge(rows: Rows, ledger: Ledger) -> None:
 
 @case("malformed-lobbyist-id-on-an-edge", "guard:relationship-endpoint-registered")
 def malformed_lobbyist(rows: Rows, ledger: Ledger) -> None:
-    # lda_lobbyist has a local grammar only (LOCAL_GRAMMARS, no RefSpec definition yet); the release boundary checks it.
+    # lda_lobbyist is governed by RefSpec lda-lobbyist-id; the release boundary checks its grammar on edges.
     _add_edge(rows, _edge("lobbyist_at", ("lda_lobbyist", "L-0042"), ("lda_registrant", "999999901"),
                           datetime(2020, 1, 1).date(), "fec_committee", "lda-filings#{}"))
 

@@ -11,6 +11,8 @@ projected AS (
     person_id,
     MIN(CASE WHEN source_system = 'bioguide' THEN source_identifier END) AS bioguide_id,
     MIN(CASE WHEN source_system = 'fjc' THEN source_identifier END) AS fjc_nid,
+    MIN(CASE WHEN source_system = 'courtlistener_person' THEN source_identifier END) AS courtlistener_person_id,
+    MIN(CASE WHEN source_system = 'scdb_justice' THEN source_identifier END) AS scdb_justice_id,
     MIN(CASE WHEN source_system = 'fec_candidate' THEN source_identifier END) AS fec_candidate_id,
     MIN(CASE WHEN source_system = 'nppes' THEN source_identifier END) AS npi,
     COUNT(source_identifier) AS identifier_count
@@ -50,6 +52,8 @@ SELECT
   p.audience,
   x.bioguide_id,
   x.fjc_nid,
+  x.courtlistener_person_id,
+  x.scdb_justice_id,
   x.fec_candidate_id,
   x.npi,
   COALESCE(x.identifier_count, CAST(0 AS BIGINT)) AS identifier_count,

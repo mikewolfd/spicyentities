@@ -50,7 +50,7 @@
           "name": "primary_role",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Primary civic role.",
+          "description": "Primary civic role, one of legislator, judge, non_article_iii_judge, executive_official, lobbyist, federal_candidate, candidate, witness, hearing_witness, clinician, sec_insider.",
           "required": true
         },
         {
@@ -94,6 +94,30 @@
             {
               "type": "definition",
               "url": "../definitions/fjc-nid.json"
+            }
+          ]
+        },
+        {
+          "name": "courtlistener_person_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "CourtListener numeric person identifier for Article III and non-Article-III federal judges.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/courtlistener-person-id.json"
+            }
+          ]
+        },
+        {
+          "name": "scdb_justice_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Supreme Court Database (SCDB) current numeric justice identifier.",
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/scdb-justice-id.json"
             }
           ]
         },
@@ -149,6 +173,20 @@
           "description": "fjc_nid is a fjc identifier of the row's entity current at the row's as_of date, and is filled whenever one exists.",
           "type": "sql",
           "query": "SELECT\n  (SELECT COUNT(*) FROM ${object} AS x\n   LEFT JOIN entity_identifiers AS i ON i.person_id = x.person_id AND i.source_system = 'fjc'\n     AND i.source_identifier = x.fjc_nid AND (i.valid_from IS NULL OR i.valid_from <= x.as_of) AND (i.valid_through IS NULL OR i.valid_through >= x.as_of)\n   WHERE x.fjc_nid IS NOT NULL AND i.source_identifier IS NULL)\n  + (SELECT COUNT(*) FROM ${object} AS x\n     JOIN entity_identifiers AS i ON i.person_id = x.person_id AND i.source_system = 'fjc'\n       AND (i.valid_from IS NULL OR i.valid_from <= x.as_of) AND (i.valid_through IS NULL OR i.valid_through >= x.as_of)\n     WHERE x.fjc_nid IS NULL)\n  AS violations",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:crosswalk-agrees:courtlistener_person_id",
+          "description": "courtlistener_person_id is a courtlistener_person identifier of the row's entity current at the row's as_of date, and is filled whenever one exists.",
+          "type": "sql",
+          "query": "SELECT\n  (SELECT COUNT(*) FROM ${object} AS x\n   LEFT JOIN entity_identifiers AS i ON i.person_id = x.person_id AND i.source_system = 'courtlistener_person'\n     AND i.source_identifier = x.courtlistener_person_id AND (i.valid_from IS NULL OR i.valid_from <= x.as_of) AND (i.valid_through IS NULL OR i.valid_through >= x.as_of)\n   WHERE x.courtlistener_person_id IS NOT NULL AND i.source_identifier IS NULL)\n  + (SELECT COUNT(*) FROM ${object} AS x\n     JOIN entity_identifiers AS i ON i.person_id = x.person_id AND i.source_system = 'courtlistener_person'\n       AND (i.valid_from IS NULL OR i.valid_from <= x.as_of) AND (i.valid_through IS NULL OR i.valid_through >= x.as_of)\n     WHERE x.courtlistener_person_id IS NULL)\n  AS violations",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:crosswalk-agrees:scdb_justice_id",
+          "description": "scdb_justice_id is a scdb_justice identifier of the row's entity current at the row's as_of date, and is filled whenever one exists.",
+          "type": "sql",
+          "query": "SELECT\n  (SELECT COUNT(*) FROM ${object} AS x\n   LEFT JOIN entity_identifiers AS i ON i.person_id = x.person_id AND i.source_system = 'scdb_justice'\n     AND i.source_identifier = x.scdb_justice_id AND (i.valid_from IS NULL OR i.valid_from <= x.as_of) AND (i.valid_through IS NULL OR i.valid_through >= x.as_of)\n   WHERE x.scdb_justice_id IS NOT NULL AND i.source_identifier IS NULL)\n  + (SELECT COUNT(*) FROM ${object} AS x\n     JOIN entity_identifiers AS i ON i.person_id = x.person_id AND i.source_system = 'scdb_justice'\n       AND (i.valid_from IS NULL OR i.valid_from <= x.as_of) AND (i.valid_through IS NULL OR i.valid_through >= x.as_of)\n     WHERE x.scdb_justice_id IS NULL)\n  AS violations",
           "mustBe": 0
         },
         {
@@ -1316,16 +1354,16 @@
         },
         {
           "name": "guard:witness-positive-is-ratified",
-          "description": "Every current positive naming a ct_witness_appearance is an accepted identity_review decision's own pair (witness_key ~ lda_lobbyist, as the event names them): the owner's ratification covers those pairs only, so a quarantined pair, a pair of two appearances or any other pair never merges witnesses (mint on demand, owner 2026-12-06).",
+          "description": "Every current positive naming a ct_witness_appearance is either an accepted identity_review decision's own pair (person-identity-review/1) or an owner-ratified closed quarantine recovery pair (person-identity-review/2, owner-witness-v2-ratified-minted): any still-held quarantined pair, pair of two appearances, or other unratified pair never merges witnesses.",
           "type": "sql",
-          "query": "SELECT COUNT(*) AS violations FROM entity_judgements AS j\nWHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND 'ct_witness_appearance' IN (j.left_source_system, j.right_source_system)\n  AND NOT EXISTS (\n    SELECT 1 FROM identity_review_events AS e\n    WHERE e.decision = 'accepted' AND j.left_source_system = 'ct_witness_appearance' AND j.left_source_identifier = e.witness_key\n      AND j.right_source_system = 'lda_lobbyist' AND 'lda_lobbyist:' || j.right_source_identifier = e.external_native_id)",
+          "query": "SELECT COUNT(*) AS violations FROM entity_judgements AS j\nWHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND 'ct_witness_appearance' IN (j.left_source_system, j.right_source_system)\n  AND NOT EXISTS (\n    SELECT 1 FROM identity_review_events AS e\n    WHERE e.decision = 'accepted' AND j.left_source_system = 'ct_witness_appearance' AND j.left_source_identifier = e.witness_key\n      AND j.right_source_system = 'lda_lobbyist' AND 'lda_lobbyist:' || j.right_source_identifier = e.external_native_id)\n  AND NOT EXISTS (\n    SELECT 1 FROM review_queue AS q\n    WHERE q.category = 'identity-review-quarantine' AND q.disposition = 'closed'\n      AND q.ruling = 'owner-witness-v2-ratified-minted'\n      AND j.method_version = 'spicy-regs-person-identity-review@2'\n      AND q.left_source_system = 'ct_witness_appearance' AND q.right_source_system = 'lda_lobbyist'\n      AND j.left_source_system = 'ct_witness_appearance' AND j.left_source_identifier = q.left_source_identifier\n      AND j.right_source_system = 'lda_lobbyist' AND j.right_source_identifier = q.right_source_identifier)",
           "mustBe": 0
         },
         {
           "name": "guard:witness-publication-ratified-only",
-          "description": "The owner's publication rule (owner-witness-publication@2026-12-06) publishes ratified witness links only: a publishable judgement naming a ct_witness_appearance is a current owner E5 positive no quarantined pair touches; a publishable person holding a witness or lobbyist value holds none a quarantined pair names and is named by such a positive; an answer row is publishable only with its pair's publishable positive; the imported events and CT appearances stay internal_evidence_only.",
+          "description": "The owner's publication rule (owner-witness-publication@2026-12-06) publishes ratified witness links only: a publishable judgement naming a ct_witness_appearance is a current owner E5 positive no held quarantined pair touches; a publishable person holding a witness or lobbyist value holds none a held quarantined pair names and is named by such a positive; an answer row is publishable only with its pair's publishable positive; the imported events and CT appearances stay internal_evidence_only.",
           "type": "sql",
-          "query": "WITH quarantined AS (\n  SELECT left_source_system AS s, left_source_identifier AS v FROM review_queue\n  WHERE category = 'identity-review-quarantine'\n  UNION SELECT right_source_system, right_source_identifier FROM review_queue\n  WHERE category = 'identity-review-quarantine'\n),\npublished AS (SELECT * FROM entity_judgements WHERE audience <> 'internal_evidence_only' AND ('ct_witness_appearance' IN (left_source_system, right_source_system))),\nsides AS (\n  SELECT judgement_id, left_source_system AS s, left_source_identifier AS v FROM published\n  UNION ALL SELECT judgement_id, right_source_system, right_source_identifier FROM published\n),\nwitness_people AS (\n  SELECT DISTINCT p.person_id FROM people AS p JOIN entity_identifiers AS i ON i.person_id = p.person_id\n  WHERE p.audience <> 'internal_evidence_only' AND i.source_system IN ('ct_witness_appearance', 'lda_lobbyist')\n)\nSELECT\n  (SELECT COUNT(*) FROM published\n   WHERE retracted_at IS NOT NULL OR judgement <> 'positive' OR evidence_grade <> 'E5' OR NOT starts_with(actor, 'owner:'))\n  + (SELECT COUNT(DISTINCT sides.judgement_id) FROM sides JOIN quarantined AS q ON q.s = sides.s AND q.v = sides.v)\n  + (SELECT COUNT(DISTINCT w.person_id) FROM witness_people AS w\n     JOIN entity_identifiers AS i ON i.person_id = w.person_id JOIN quarantined AS q\n       ON q.s = i.source_system AND q.v = i.source_identifier)\n  + (SELECT COUNT(*) FROM witness_people AS w WHERE NOT EXISTS (\n       SELECT 1 FROM entity_identifiers AS i JOIN sides ON sides.s = i.source_system AND sides.v = i.source_identifier\n       WHERE i.person_id = w.person_id))\n  + (SELECT COUNT(*) FROM ${object} AS x WHERE x.audience IS NULL OR (x.audience <> 'internal_evidence_only'\n       AND NOT EXISTS (SELECT 1 FROM published AS j WHERE j.retracted_at IS NULL AND j.judgement = 'positive'\n         AND j.left_source_identifier = x.witness_key AND j.right_source_identifier = x.lda_lobbyist_id)))\n  + (SELECT COUNT(*) FROM identity_review_events WHERE audience IS NULL OR audience <> 'internal_evidence_only')\n  + (SELECT COUNT(*) FROM ct_witness_appearances WHERE audience IS NULL OR audience <> 'internal_evidence_only')\n  AS violations",
+          "query": "WITH quarantined AS (\n  SELECT left_source_system AS s, left_source_identifier AS v FROM review_queue\n  WHERE category = 'identity-review-quarantine' AND disposition = 'held'\n  UNION SELECT right_source_system, right_source_identifier FROM review_queue\n  WHERE category = 'identity-review-quarantine' AND disposition = 'held'\n),\npublished AS (SELECT * FROM entity_judgements WHERE audience <> 'internal_evidence_only' AND ('ct_witness_appearance' IN (left_source_system, right_source_system))),\nsides AS (\n  SELECT judgement_id, left_source_system AS s, left_source_identifier AS v FROM published\n  UNION ALL SELECT judgement_id, right_source_system, right_source_identifier FROM published\n),\nwitness_people AS (\n  SELECT DISTINCT p.person_id FROM people AS p JOIN entity_identifiers AS i ON i.person_id = p.person_id\n  WHERE p.audience <> 'internal_evidence_only' AND i.source_system IN ('ct_witness_appearance', 'lda_lobbyist')\n)\nSELECT\n  (SELECT COUNT(*) FROM published\n   WHERE retracted_at IS NOT NULL OR judgement <> 'positive' OR evidence_grade <> 'E5' OR NOT starts_with(actor, 'owner:'))\n  + (SELECT COUNT(DISTINCT sides.judgement_id) FROM sides JOIN quarantined AS q ON q.s = sides.s AND q.v = sides.v)\n  + (SELECT COUNT(DISTINCT w.person_id) FROM witness_people AS w\n     JOIN entity_identifiers AS i ON i.person_id = w.person_id JOIN quarantined AS q\n       ON q.s = i.source_system AND q.v = i.source_identifier)\n  + (SELECT COUNT(*) FROM witness_people AS w WHERE NOT EXISTS (\n       SELECT 1 FROM entity_identifiers AS i JOIN sides ON sides.s = i.source_system AND sides.v = i.source_identifier\n       WHERE i.person_id = w.person_id))\n  + (SELECT COUNT(*) FROM ${object} AS x WHERE x.audience IS NULL OR (x.audience <> 'internal_evidence_only'\n       AND NOT EXISTS (SELECT 1 FROM published AS j WHERE j.retracted_at IS NULL AND j.judgement = 'positive'\n         AND j.left_source_identifier = x.witness_key AND j.right_source_identifier = x.lda_lobbyist_id)))\n  + (SELECT COUNT(*) FROM identity_review_events WHERE audience IS NULL OR audience <> 'internal_evidence_only')\n  + (SELECT COUNT(*) FROM ct_witness_appearances WHERE audience IS NULL OR audience <> 'internal_evidence_only')\n  AS violations",
           "mustBe": 0
         },
         {

@@ -514,14 +514,17 @@ def test_live_pinned_ct_people_and_witness_v2_recovery_and_merge() -> None:
         for s in landing.specs
     ]
     resolved, missing = ledger.resolve(claims, recovery_systems=anchor_recovery_systems())
-    assert len(resolved) == 1364
-    assert len(missing) == 100
+    assert len(resolved) == 1464
+    assert len(missing) == 0
     assert resolved[(LOBBYIST, "23181")] == "person:0ebf7c7d46ae849b"
     assert resolved[(LOBBYIST, "62862")] == "person:f7e7638c076b4ab1"
 
 
 def test_live_blind_audit_receipt_validates_and_passes_precision_gate() -> None:
-    require_phase2_bundles("est-v3", "est-labels-a", "est-labels-b", "est-b2-labels-a", "est-b2-labels-b", "wit-audit-20")
+    require_phase2_bundles(
+        "est-v3", "est-labels-a", "est-labels-b", "est-b2-labels-a", "est-b2-labels-b",
+        "wit-audit-20", AUDIT_PIN_V2,
+    )
     pins = load_pins()
     audit_path = Path(pins.key[0]) / AUDIT_REL_PATH
     if not audit_path.is_file():
@@ -547,12 +550,7 @@ def test_live_blind_audit_receipt_validates_and_passes_precision_gate() -> None:
     assert len(payload["sample"]) == 50
     assert all(row["verdict"] == "SAME" and row["rationale"].strip() for row in payload["sample"])
 
-    ext_files = dict(pins)
-    ext_files[AUDIT_PIN_V2] = BundleFile(
-        AUDIT_PIN_V2, "WIT-S1", audit_path, AUDIT_SHA256_V2, AUDIT_BYTES_V2, None, payload["audited_at"]
-    )
-    ext_pins = Pins(ext_files, pins.key)
-
-    res = precision_gate(ext_pins, post_estimate_registry=(*POST_ESTIMATE_AUDIT_REGISTRY, entry))
-    assert res["one_sided_lower"] >= 0.992
+    assert any(e.evidence_pin == AUDIT_PIN_V2 and e.stratum == STRATUM_V2 for e in POST_ESTIMATE_AUDIT_REGISTRY)
+    res = precision_gate(pins)
+    assert res["one_sided_lower"] >= 0.993
     assert res["audit_pins"][AUDIT_PIN_V2] == AUDIT_SHA256_V2

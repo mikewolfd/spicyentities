@@ -166,7 +166,7 @@ def _minimal_registrant_landing() -> RegistrantLanding:
 def _stub_empty_phase2(monkeypatch: pytest.MonkeyPatch) -> None:
     """Stub Phase 2 bundle landings to minimal objects so _materialize_seed runs fast without external artifacts."""
     monkeypatch.setattr(_seed_data, "landed", lambda ledger, pins: Landing())
-    monkeypatch.setattr(_seed_data, "landed_witnesses", lambda pins: WitnessLanding())
+    monkeypatch.setattr(_seed_data, "landed_witnesses", lambda pins, ledger=None: WitnessLanding())
     monkeypatch.setattr(_seed_data, "landed_registrants", lambda patterns, reserved, pins: _minimal_registrant_landing())
     monkeypatch.setattr(_seed_data, "landed_relationships", lambda pins: RelationshipLanding(None, None, frozenset()))
     monkeypatch.setattr(_seed_data, "landed_insiders", lambda pins: None)

@@ -98,6 +98,8 @@ def _build_realistic_12_table_export(
             "audience": pa.array(["publishable"], type=pa.string()),
             "bioguide_id": pa.array(["S000148"], type=pa.string()),
             "fjc_nid": pa.array([None], type=pa.string()),
+            "courtlistener_person_id": pa.array([None], type=pa.string()),
+            "scdb_justice_id": pa.array([None], type=pa.string()),
             "fec_candidate_id": pa.array(["S8NY00082"], type=pa.string()),
             "npi": pa.array([None], type=pa.string()),
             "identifier_count": pa.array([3], type=pa.int64()),

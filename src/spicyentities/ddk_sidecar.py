@@ -151,8 +151,9 @@ PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
         origin="rule",
         title="Publishable civic people",
         purpose=(
-            "Canonical person spine for publishable public officials, legislators, federal judges, "
-            "and owner-ratified congressional witnesses keyed by opaque issued person_id values."
+            "Canonical person spine for publishable public officials, legislators, Article III and "
+            "non-Article-III federal judges, and owner-ratified congressional witnesses keyed by opaque "
+            "issued person_id values."
         ),
         usage=(
             "Look up a person by person_id (sorted ascending for fast HTTPS Parquet range pruning) "
@@ -221,11 +222,13 @@ PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
         title="Person cross-registry identifier crosswalk",
         purpose=(
             "Ready-to-join projection placing each publishable person's current Bioguide ID, "
-            "FJC judge NID, FEC candidate ID, and NPI alongside their canonical person_id."
+            "FJC judge NID, CourtListener person ID, SCDB justice ID, FEC candidate ID, and NPI "
+            "alongside their canonical person_id."
         ),
         usage=(
-            "Filter by bioguide_id, fjc_nid, fec_candidate_id, primary_role, or person_id to map "
-            "public officials across legislative, judicial, and campaign-committee registries."
+            "Filter by bioguide_id, fjc_nid, courtlistener_person_id, scdb_justice_id, "
+            "fec_candidate_id, primary_role, or person_id to map public officials across "
+            "legislative, federal judicial, and campaign-committee registries."
         ),
         limitations=(
             f"Projects direct identifiers current at as_of for publishable people only; when a "
@@ -1402,7 +1405,7 @@ _PUBLIC_DERIVATIONS: tuple[dict[str, str], ...] = (
         "upstream": "entity-identifiers",
         "downstream": "person-crosswalk",
         "label": "Current person identifiers",
-        "meaning": "Join active Bioguide, FJC, FEC candidate, and NPI identifiers as of the release date.",
+        "meaning": "Join active Bioguide, FJC, CourtListener person, SCDB justice, FEC candidate, and NPI identifiers as of the release date.",
     },
     {
         "upstream": "organizations",
@@ -1487,6 +1490,18 @@ _PUBLIC_LOOKUP_KEYS: tuple[dict[str, Any], ...] = (
     },
     {
         "dataset": "person-crosswalk",
+        "fields": ["courtlistener_person_id"],
+        "cardinality": "partial",
+        "meaning": "CourtListener numeric person ID identifying Article III and non-Article-III federal judges.",
+    },
+    {
+        "dataset": "person-crosswalk",
+        "fields": ["scdb_justice_id"],
+        "cardinality": "partial",
+        "meaning": "Supreme Court Database (SCDB) current numeric justice ID identifying U.S. Supreme Court justices.",
+    },
+    {
+        "dataset": "person-crosswalk",
         "fields": ["fec_candidate_id"],
         "cardinality": "partial",
         "meaning": "FEC candidate identifier (e.g. P80001571) projected when current at as_of.",
@@ -1525,7 +1540,7 @@ _PUBLIC_LOOKUP_KEYS: tuple[dict[str, Any], ...] = (
         "dataset": "entity-identifiers",
         "fields": ["source_system", "source_identifier"],
         "cardinality": "one-to-many",
-        "meaning": "Universal cross-registry lookup across bioguide, sam (UEI), sec (CIK), fec_committee, regulations_gov_agency (agency_code), and ct_witness_appearance (witness_key).",
+        "meaning": "Universal cross-registry lookup across bioguide, fjc, courtlistener_person, scdb_justice, sam (UEI), sec (CIK), fec_committee, regulations_gov_agency (agency_code), and ct_witness_appearance (witness_key).",
     },
     {
         "dataset": "entity-identifiers",

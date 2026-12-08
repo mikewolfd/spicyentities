@@ -176,17 +176,17 @@ def person_issuance(name: str, *, org_holds_cik: bool, issued: bool) -> tuple[li
 
 
 def rl4_org_owner_classification(name: str) -> tuple[str, str]:
-    """ss-q1o3: classify an unminted RL4 organization reporting owner into ``(org_kind, audience)``.
+    """ss-q1o3 / ss-szz0: classify an unminted RL4 organization reporting owner into ``(org_kind, audience)``.
 
-    Verified institutional corporate SEC EDGAR filers (funds, LPs, LLCs, corporations, holding companies)
-    mint as ``sec_registrant`` with ``audience="publishable"`` under ``rulings.PUBLIC_FEDERAL_RECORDS``
-    (ss-abet). Trust/GRAT reporting owners (``rulings.TRUST_MARKERS``) include private family, marital,
-    revocable, irrevocable, and FBO trusts naming natural-person beneficiaries, so they mint as
-    ``sec_reporting_trust`` with ``audience="internal_evidence_only"`` (fail-closed privacy).
+    Delegates to ``sec_owner_kind.rl4_owner_org_classification`` so verified institutional corporate SEC EDGAR
+    filers mint as ``sec_registrant`` with ``audience="publishable"`` under ``rulings.PUBLIC_FEDERAL_RECORDS``,
+    while trusts, GRATs, dated trust instruments, estates, and family private vehicles (family foundations,
+    family LPs, family LLCs, family holdings/offices) ALWAYS mint as ``sec_reporting_trust`` with
+    ``audience="internal_evidence_only"`` (fail-closed privacy).
     """
-    if TRUST_TITLE.search(name):
-        return "sec_reporting_trust", INTERNAL
-    return "sec_registrant", PUBLIC
+    from spicyentities.sec_owner_kind import rl4_owner_org_classification
+
+    return rl4_owner_org_classification(name)
 
 
 def dime_surname(rationale: str) -> str:
@@ -294,6 +294,8 @@ class Landing:
     # E3 (rulings.py): queue_id -> the ruling the landing applied to that row, and the identifier attributes it set.
     decided: dict[str, str] = field(default_factory=dict)
     attributes: list[dict[str, Any]] = field(default_factory=list)
+    # Wave 2 (ss-szz0): CourtListener + SCDB judicial landing (non-A3 bulk people & claims consumed by _seed_data).
+    cl_scdb: Any = None
 
 
 class Index:
@@ -1798,31 +1800,45 @@ class _Lander:
             minted += 1
         stats["issuers already landed"], stats["issuers minted"] = landed_before, minted
         owners = insiders.owners.to_pylist()
+        sec_ok = getattr(insiders, "sec_owner_kind", None)
+        sec_ok_by_cik = sec_ok.by_cik if sec_ok is not None else {}
+        sec_ok_org_class = sec_ok.org_classification_by_cik if sec_ok is not None else {}
         self.rekind_owners(owners, method)
         for row in owners:
+            cik = row["cik"]
+            sec_ok_res = sec_ok_by_cik.get(cik)
+            if sec_ok_res is not None:
+                detail = f"{row['name']!r}; {row['edges']} standing edges held"
+                if sec_ok_res.disposition == "closed":
+                    detail = f"{detail}; classified as {sec_ok_res.classification} ({sec_ok_res.reason})"
+                self.queue("sec-owner-kind", "the owner-kind rule cannot tell a person from an organization (a "
+                           "weak organization marker, several names, or a CIK that is also an issuer)", "person",
+                           ("sec_person", cik), None, "identifier", None, method,
+                           f"rl4_standing_role_edges.parquet owner_cik={cik}",
+                           detail, "rl4-standing-edges", ruling=sec_ok_res.ruling)
             if row["kind"] == "person" and TRUST_TITLE.search(row["name"] or ""):
                 # E3 s8 class rule: a trust or GRAT is an organization, never linked to individuals its title names.
-                raise ValueError(f"E3 s8: SEC owner {row['cik']} {row['name']!r} is a trust or GRAT, not a person")
+                raise ValueError(f"E3 s8: SEC owner {cik} {row['name']!r} is a trust or GRAT, not a person")
             if row["kind"] == "person":
-                anchor = ("sec_person", row["cik"])
+                anchor = ("sec_person", cik)
                 name = (row["name"] or "").strip()
                 doubts, mint = person_issuance(
-                    name, org_holds_cik=idx.entity_of("organization", ("sec", row["cik"])) is not None,
+                    name, org_holds_cik=idx.entity_of("organization", ("sec", cik)) is not None,
                     issued=("person", *anchor) in self.issued)
                 if doubts:
                     self.queue("sec-person-review", "an SEC reporting owner the token rule made a person, without "
                                "affirmative person evidence", "person", anchor, None, "identifier", None, method,
-                               f"rl4_standing_role_edges.parquet owner_cik={row['cik']}",
+                               f"rl4_standing_role_edges.parquet owner_cik={cik}",
                                f"{row['name']!r}: {'; '.join(doubts)}; "
                                f"{'already issued, kept pending review' if mint else 'not minted'}",
                                "rl4-standing-edges",
-                               ruling="e3-s8-person-confirmed" if row["cik"] in S8_CONFIRMED_PERSONS else None)
+                               ruling="e3-s8-person-confirmed" if cik in S8_CONFIRMED_PERSONS else None)
                     stats["people held for review"] += 1
                 if not mint:
                     continue
-                name = name or f"SEC reporting owner {row['cik']}"
-                self.claim("rl4-standing-edges", "sec_person", row["cik"], "person", method,
-                           f"rl4_standing_role_edges.parquet owner_cik={row['cik']}")
+                name = name or f"SEC reporting owner {cik}"
+                self.claim("rl4-standing-edges", "sec_person", cik, "person", method,
+                           f"rl4_standing_role_edges.parquet owner_cik={cik}")
                 idx.add_entity({"kind": "person", "anchor": anchor,
                                 "row": {"canonical_name": name, "normalized_name": _normalized_name(name),
                                         "birth_year": None, "primary_role": "sec_insider", "status": "active",
@@ -1831,7 +1847,6 @@ class _Lander:
                                 "labels": [("canonical", name, None, None)]})
                 stats["people minted"] += 1
             elif row["kind"] == "organization":
-                cik = row["cik"]
                 if cik in SEED_FIXTURE_CIKS:
                     raise ValueError(f"RL4 names the constructed fixture CIK {cik}")
                 anchor = ("sec", cik)
@@ -1848,6 +1863,11 @@ class _Lander:
                     stats["org owners unmintable"] += 1
                     continue
                 org_kind, audience = rl4_org_owner_classification(name)
+                if cik in sec_ok_org_class and sec_ok_org_class[cik] != (org_kind, audience):
+                    raise ValueError(
+                        f"sec-owner-kind lockstep violation for {cik} {name!r}: "
+                        f"{(org_kind, audience)} != {sec_ok_org_class[cik]}"
+                    )
                 self.claim("rl4-standing-edges", "sec", cik, "organization", method,
                            f"rl4_standing_role_edges.parquet owner_cik={cik}")
                 idx.add_entity({"kind": "organization", "anchor": anchor,
@@ -1857,11 +1877,11 @@ class _Lander:
                                 "labels": [("canonical", name, None, None)], "parent": None, "events": []})
                 stats["org owners minted"] += 1
                 stats[f"org owners minted ({audience})"] += 1
-            elif row["kind"] == "ambiguous":
+            elif row["kind"] == "ambiguous" and sec_ok_res is None:
                 self.queue("sec-owner-kind", "the owner-kind rule cannot tell a person from an organization (a "
                            "weak organization marker, several names, or a CIK that is also an issuer)", "person",
-                           ("sec_person", row["cik"]), None, "identifier", None, method,
-                           f"rl4_standing_role_edges.parquet owner_cik={row['cik']}",
+                           ("sec_person", cik), None, "identifier", None, method,
+                           f"rl4_standing_role_edges.parquet owner_cik={cik}",
                            f"{row['name']!r}; {row['edges']} standing edges held", "rl4-standing-edges")
         kind_of = {row["cik"]: row["kind"] for row in owners}
         for row in insiders.held.to_pylist():
@@ -1885,6 +1905,116 @@ class _Lander:
                        f"{row['owner_name']} -> {row['issuer_name']}; role {row['role_details']}; "
                        f"seen {row['first_seen']}..{row['last_seen']}", "rl4-standing-edges", ruling=ruling)
         stats.update({f"edges {k}": v for k, v in insiders.counts.items()})
+
+    # -- CourtListener + SCDB judicial bridges & non-Article-III federal judges (Wave 2, ss-szz0) ---
+    def courtlistener_scdb(self) -> None:
+        """Attach CourtListener and SCDB identifiers onto existing FJC spine entities (including former
+        Members of Congress anchored on ``bioguide``), emit E1 bridge judgements and L1 claims, hold
+        elevated/duplicate candidates under ``owner-cl-elevated-judge-held``, and prepare the
+        ``non_article_iii_judge`` BulkRows landing."""
+        from spicyentities.acquisitions.courtlistener_scdb import (
+            CL_SCDB_PIN_KEYS,
+            build_courtlistener_scdb_landing,
+            load_courtlistener_scdb_bundle,
+        )
+
+        required_pins = tuple(CL_SCDB_PIN_KEYS.values())
+        present = [k for k in required_pins if k in self.pins]
+        if not present:
+            return
+        if len(present) != len(required_pins):
+            missing = sorted(set(required_pins) - set(present))
+            raise ValueError(f"CL-SCDB bundle pins incomplete; missing {missing}")
+
+        bundle = load_courtlistener_scdb_bundle(self.pins, verify_receipts=True)
+        idx = self.index
+        existing_fjc_nids: set[str] = set()
+        existing_spine_people: list[tuple[str, str, str, int | None]] = []
+        fjc_audience_by_nid: dict[str, str] = {}
+        reserved_identifiers: set[tuple[str, str]] = set()
+        for spec in idx.specs.values():
+            if spec["kind"] != "person":
+                continue
+            cname = spec["row"]["canonical_name"]
+            by = spec["row"]["birth_year"]
+            aud = spec["row"]["audience"]
+            for sys_name, val, _, _, vt in spec["identifiers"]:
+                reserved_identifiers.add((sys_name, val))
+                if sys_name in ("fjc", "bioguide") and vt is None:
+                    existing_spine_people.append((sys_name, val, cname, by))
+                if sys_name == "fjc":
+                    existing_fjc_nids.add(val)
+                    fjc_audience_by_nid[val] = aud
+
+        cl = build_courtlistener_scdb_landing(
+            bundle,
+            existing_fjc_nids=existing_fjc_nids,
+            reserved_identifiers=reserved_identifiers,
+            existing_spine_people=existing_spine_people,
+            fjc_audience_by_nid=fjc_audience_by_nid,
+        )
+        self.landing.cl_scdb = cl
+
+        for claim in cl.bridge_claims:
+            cid = claim["claim_id"]
+            if cid not in self.claim_ids:
+                self.claim_ids.add(cid)
+                self.landing.claims.append(claim)
+
+        for id_row in (*cl.fjc_cl_identifiers, *cl.fjc_scdb_identifiers):
+            anchor = idx.entity_of("person", (id_row["target_system"], id_row["target_identifier"]))
+            if anchor is None:
+                raise ValueError(
+                    f"CL-SCDB bridge target {id_row['target_system']}:{id_row['target_identifier']} "
+                    "not found in landed spine"
+                )
+            ok = idx.attach(
+                "person",
+                anchor,
+                (id_row["source_system"], id_row["source_identifier"]),
+                source=id_row["source_name"],
+                method=id_row["method_version"],
+                locator=id_row["locator"],
+                valid_from=id_row["valid_from"],
+                valid_through=id_row["valid_through"],
+            )
+            if not ok:
+                raise ValueError(
+                    f"CL-SCDB bridge identifier {id_row['source_system']}:{id_row['source_identifier']} "
+                    f"failed to attach to {anchor}"
+                )
+
+        for j in (*cl.fjc_cl_judgements, *cl.fjc_scdb_judgements):
+            left_anchor = idx.entity_of("person", j["left"])
+            right_anchor = idx.entity_of("person", j["right"])
+            if left_anchor is None or left_anchor != right_anchor:
+                raise ValueError(f"CL-SCDB bridge judgement {j['left']} ~ {j['right']} did not land on one entity")
+            target_aud = idx.specs[left_anchor]["row"]["audience"]
+            self.landing.judgements.append({
+                "kind": "person",
+                "left": j["left"],
+                "right": j["right"],
+                "judgement": j["judgement"],
+                "grade": j["grade"],
+                "method": j["method"],
+                "created_at": j["created_at"],
+                "rationale": j["rationale"],
+                "audience": target_aud,
+                "actor": j["actor"],
+            })
+            self.landing.stats["judgements:landed"][j["method"]] += 1
+
+        for qrow in cl.held_queue:
+            qid = qrow["queue_id"]
+            if qid in cl.held_decided:
+                self.landing.decided[qid] = cl.held_decided[qid]
+            if qid in self.queued:
+                continue
+            self.queued.add(qid)
+            self.landing.queue.append(qrow)
+            self.landing.stats[f"queue:{qrow['category']}"]["cl-scdb"] += 1
+
+        self.landing.stats["cl-scdb"].update(cl.stats)
 
 
 def _iso_date(text: str | None) -> date | None:
@@ -1918,6 +2048,8 @@ def land(ledger: Ledger, pins: Pins) -> Landing:
     lander.sec_insiders()
     lander.freeze_assertions()
     lander.voteview_r2()
+    lander.freeze_assertions()
+    lander.courtlistener_scdb()
     lander.freeze_assertions()
     audience = {anchor: spec["row"]["audience"] for anchor, spec in lander.index.specs.items()}
     # A P5 pair with a side outside the spine (a branch OPEID, a department's ROR) is counted, not queued.

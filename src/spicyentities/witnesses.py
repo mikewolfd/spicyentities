@@ -426,8 +426,9 @@ def mint(accepted: Sequence[Mapping[str, Any]], status: Mapping[str, tuple[str, 
     return specs, judgements, claims, flags
 
 
-def landed_witnesses(pins: Pins | None = None) -> WitnessLanding:
-    """The S1 rows from the pinned bytes; refuses any replay, publication, grammar or count mismatch."""
+def landed_witnesses(pins: Pins | None = None, *, ledger: Any = None) -> WitnessLanding:
+    """The S1 rows (and S2 `person-identity-review/2` quarantined-pair recovery when `wit-ct-people` and
+    `wit-audit-v2` are pinned); refuses any replay, publication, grammar or count mismatch."""
     pins = load_pins() if pins is None else pins
     decisions = pins["wit-decisions"]
     rows = pq.read_table(io.BytesIO(pins.bytes("wit-decisions"))).to_pylist()
@@ -469,33 +470,70 @@ def landed_witnesses(pins: Pins | None = None) -> WitnessLanding:
                             row["witness_key"], row["external_native_id"], locator, detail, decisions.sha256)
         out.queue.append(queued)
         out.decided[queued["queue_id"]] = MINTED_RULING
-    quarantine_sha = pins["wit-quarantine"].sha256
-    for cand in sorted(quarantined, key=lambda c: c["candidate_id"]):
-        state, _ = status[cand["witness_key"]]
-        reasons = ", ".join(cand["quarantine_reasons"])
-        detail = json.dumps({"quarantine_reasons": cand["quarantine_reasons"], "content_digest": cand["content_digest"],
-                             "hearing_date": cand.get("hearing_date"), "temporal_gap_years": cand.get("temporal_gap_years"),
-                             "lda_filing_years": cand.get("lda_filing_years"), "witness_key_status": state},
-                            sort_keys=True)
-        queued = _queue_row(QUARANTINE_CATEGORY, f"the rule quarantined this pair for manual review ({reasons}); never "
-                            "decided, so held for an individual read (owner 2026-12-05)", cand["witness_key"],
-                            cand["external_native_id"], f"spicy-regs:ss-39zl-quarantined-v2#{cand['candidate_id']}",
-                            detail, quarantine_sha)
-        out.queue.append(queued)
-        out.decided[queued["queue_id"]] = "owner-witness-quarantine-held"
-    if len(out.decided) != len(out.queue):
-        raise ValueError("Two witness queue rows share an id")
-    # Owner publication rule: a value an unratified (quarantined) pair names, as published or as its current key,
-    # keeps the person holding it internal.
-    withheld = frozenset(node for cand in quarantined for node in (
-        (SYSTEM, cand["witness_key"]), (SYSTEM, status[cand["witness_key"]][1]),
-        (LOBBYIST, lobbyist_id(cand["external_native_id"]))) if node[1] is not None)
-    out.specs, out.judgements, out.claims, flags = mint([r for r in rows if r["decision"] == "accepted"], status,
-                                                        decisions.sha256, withheld)
-    out.queue += flags
-    out.decided.update(dict.fromkeys((flag["queue_id"] for flag in flags), OVERSIZE_RULING))
-    if sum(j["grade"] == REGRADED_GRADE for j in out.judgements) != sum(q == MINTED_RULING for q in out.decided.values()):
-        raise ValueError("Every closed ratified queue row needs its landed positive")
+
+    v2_reconcile: dict[str, Any] | None = None
+    if "wit-ct-people" in pins and "wit-audit-v2" in pins:
+        from spicyentities.ledger import load_ledger
+        from spicyentities.witness_v2 import (
+            MINTED_RULING_V2,
+            recover_quarantined_witnesses,
+            refresh_v1_judgements,
+        )
+
+        active_ledger = load_ledger() if ledger is None else ledger
+        v2 = recover_quarantined_witnesses(pins, ledger=active_ledger)
+        out.queue.extend(v2.queue)
+        out.decided.update(v2.decided)
+        if len(out.decided) != len(out.queue):
+            raise ValueError("Two witness queue rows share an id")
+        _, v1_judgements, v1_claims, _ = mint(
+            [r for r in rows if r["decision"] == "accepted"], status, decisions.sha256, v2.withheld,
+        )
+        refreshed_v1 = refresh_v1_judgements(v1_judgements, v2.component_audience)
+        for row_j in refreshed_v1:
+            if row_j.get("retracted_at") is None and row_j["audience"] == INTERNAL:
+                row_j["rationale"] = row_j["rationale"].replace(
+                    f"publishable under {WITNESS_PUBLICATION}.",
+                    f"held internal under {WITNESS_PUBLICATION}: a remaining quarantined pair names this person.",
+                )
+        out.specs = v2.specs
+        out.judgements = refreshed_v1 + v2.judgements
+        out.claims = v1_claims + v2.claims
+        if sum(j.get("retracted_at") is None and j["method"] == METHOD for j in out.judgements) != sum(
+                q == MINTED_RULING for q in out.decided.values()):
+            raise ValueError("Every closed v1 ratified queue row needs its landed positive")
+        if sum(j.get("retracted_at") is None and j["method"] != METHOD for j in out.judgements) != sum(
+                q == MINTED_RULING_V2 for q in out.decided.values()):
+            raise ValueError("Every closed v2 ratified queue row needs its landed positive")
+        v2_reconcile = v2.reconcile
+    else:
+        quarantine_sha = pins["wit-quarantine"].sha256
+        for cand in sorted(quarantined, key=lambda c: c["candidate_id"]):
+            state, _ = status[cand["witness_key"]]
+            reasons = ", ".join(cand["quarantine_reasons"])
+            detail = json.dumps({"quarantine_reasons": cand["quarantine_reasons"], "content_digest": cand["content_digest"],
+                                 "hearing_date": cand.get("hearing_date"), "temporal_gap_years": cand.get("temporal_gap_years"),
+                                 "lda_filing_years": cand.get("lda_filing_years"), "witness_key_status": state},
+                                sort_keys=True)
+            queued = _queue_row(QUARANTINE_CATEGORY, f"the rule quarantined this pair for manual review ({reasons}); never "
+                                "decided, so held for an individual read (owner 2026-12-05)", cand["witness_key"],
+                                cand["external_native_id"], f"spicy-regs:ss-39zl-quarantined-v2#{cand['candidate_id']}",
+                                detail, quarantine_sha)
+            out.queue.append(queued)
+            out.decided[queued["queue_id"]] = "owner-witness-quarantine-held"
+        if len(out.decided) != len(out.queue):
+            raise ValueError("Two witness queue rows share an id")
+        # Owner publication rule: a value an unratified (quarantined) pair names, as published or as its current key,
+        # keeps the person holding it internal.
+        withheld = frozenset(node for cand in quarantined for node in (
+            (SYSTEM, cand["witness_key"]), (SYSTEM, status[cand["witness_key"]][1]),
+            (LOBBYIST, lobbyist_id(cand["external_native_id"]))) if node[1] is not None)
+        out.specs, out.judgements, out.claims, flags = mint([r for r in rows if r["decision"] == "accepted"], status,
+                                                            decisions.sha256, withheld)
+        out.queue += flags
+        out.decided.update(dict.fromkeys((flag["queue_id"] for flag in flags), OVERSIZE_RULING))
+        if sum(j["grade"] == REGRADED_GRADE for j in out.judgements) != sum(q == MINTED_RULING for q in out.decided.values()):
+            raise ValueError("Every closed ratified queue row needs its landed positive")
 
     # The join surface: the pinned CT rows of every current key, and the chamber of each meeting they name.
     current = sorted({c for _, c in status.values() if c is not None})
@@ -531,7 +569,8 @@ def landed_witnesses(pins: Pins | None = None) -> WitnessLanding:
                    "judgement_rows": len(out.judgements), "claims": len(out.claims),
                    "audience": dict(Counter(spec["row"]["audience"] for spec in out.specs)),
                    "identifiers": dict(Counter(i[0] for spec in out.specs for i in spec["identifiers"])),
-                   "largest_person_identifiers": max(len(spec["identifiers"]) for spec in out.specs)},
+                   "largest_person_identifiers": max((len(spec["identifiers"]) for spec in out.specs), default=0)},
+        **({"v2": v2_reconcile} if v2_reconcile is not None else {}),
     }
     if sum(out.reconcile["witness_key_status"].values()) != EXPECTED["witness_keys"]:
         raise ValueError("The witness_key status partition does not sum to the distinct keys")

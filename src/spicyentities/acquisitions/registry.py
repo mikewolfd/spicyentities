@@ -334,7 +334,34 @@ REGISTRY: Mapping[str, SourceSpec] = {
         statutory_notes="Private individuals testifying before Congress are strictly protected; quarantined pairs are never published or merged.",
         pinned_bundle_keys=(
             "wit-receipts", "wit-decisions", "wit-publication-index", "wit-ct-manifest",
-            "wit-ct-witnesses", "wit-ct-witness-key-map", "wit-ct-meetings", "wit-quarantine",
+            "wit-ct-witnesses", "wit-ct-witness-key-map", "wit-ct-meetings", "wit-ct-people",
+            "wit-quarantine", "wit-audit-v2",
+        ),
+    ),
+    "courtlistener_scdb": SourceSpec(
+        source_id="courtlistener_scdb",
+        family="CL-SCDB",
+        bundle="CL-SCDB",
+        title="CourtListener + SCDB Judicial Bridges and Non-Article-III Federal Judges",
+        module="spicyentities.acquisitions.courtlistener_scdb",
+        upstream_urls=(
+            "https://data.spicygov.ai/generations/fjc-judicial-careers/688feb4b20d744f41c57fbdc6c2b537099192a3d6fada3d518c850b21dc698e6/",
+            "https://data.spicygov.ai/generations/courtlistener-reference/783c90b9f02f9a6ed68fa78e967921f9b730ff1af8956456ca74001181e9083d/",
+            "https://data.spicygov.ai/generations/scdb-supreme-court/4929a2e245b58dc67f940472229f0d6360738af731d742c6c527887587b23c0c/",
+        ),
+        pinning_policy="Seven upstream Parquets verified by byte size and SHA-256 in CL-SCDB/RECEIPTS.json; four output Parquets pinned in bundles/phase2.pin.json.",
+        expected_outputs=(
+            "CL-SCDB/RECEIPTS.json",
+            "CL-SCDB/out/cl_fjc_bridge.parquet",
+            "CL-SCDB/out/scdb_scotus_bridge.parquet",
+            "CL-SCDB/out/non_a3_people.parquet",
+            "CL-SCDB/out/held_candidates.parquet",
+        ),
+        audience_policy="publishable (Article III bridges and federal non-Article-III judges under owner-federal-judicial-records@2026-12-08); elevated/ambiguous candidates stay held.",
+        statutory_notes="Daniel Anderl Judicial Security and Privacy Act: official judicial identity fields only (name, birth year, federal court, role); zero personal, residential, financial, full-DOB, or location fields.",
+        pinned_bundle_keys=(
+            "cl-scdb-receipts", "cl-scdb-fjc-bridge", "cl-scdb-scotus-bridge",
+            "cl-scdb-non-a3-people", "cl-scdb-held",
         ),
     ),
     "wit-audit": SourceSpec(

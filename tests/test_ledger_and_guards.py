@@ -42,17 +42,22 @@ def _seed_claims(agencies=None):
 
 
 def test_committed_ledger_issues_every_seed_anchor_an_opaque_id() -> None:
+    from spicyentities.guards import anchor_recovery_systems
+
     require_phase2_bundles()
     require_ledger_shards()
     ledger = load_ledger()
     assert seed_entity_anchors() == []
-    anchors = [(claim.kind, *claim.anchor) for claim in _seed_claims()]
-    ids = [ledger.id_for(*anchor) for anchor in anchors]
+    claims = _seed_claims()
+    resolved, missing = ledger.resolve(claims, recovery_systems=anchor_recovery_systems())
+    assert missing == []
+    ids = [resolved[claim.anchor] for claim in claims]
     assert len(set(ids)) == len(ids) == len(ledger.by_anchor)
     assert all(ID_PATTERN.fullmatch(entity_id) for entity_id in ids)
     # Opaque: no ID carries an identifier it was issued for. (Short values such as a 2-digit FDIC cert
     # turn up in 16 random hex digits by chance across ~0.9M IDs; from 8 characters that is < 1%.)
-    for (_, _, identifier), entity_id in zip(anchors, ids, strict=True):
+    for claim, entity_id in zip(claims, ids, strict=True):
+        identifier = claim.anchor[1]
         assert len(identifier) < 8 or identifier.lower() not in entity_id
 
 

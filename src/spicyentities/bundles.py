@@ -166,6 +166,16 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
     "voteview-r2-members": ("VOTEVIEW-R2", "VOTEVIEW-R2/raw/fetch-20261206/HSall_members.csv", _P2_URL,
                             "2026-12-06T11:39:52Z"),
     "voteview-r2-diff": ("VOTEVIEW-R2", "VOTEVIEW-R2/diff-vs-pin.json", _P2_URL, "2026-12-06T11:39:52Z"),
+    # Wave 2 (ss-szz0, seed-v32): CourtListener + SCDB judicial identity bridges and non-Article-III federal judges,
+    # plus CT release 679a3112 people.parquet and the 50-pair stratified blind audit for person-identity-review/2.
+    "cl-scdb-receipts": ("CL-SCDB", "CL-SCDB/RECEIPTS.json", _P4_STACK_URL, "2026-12-08T08:12:18Z"),
+    "cl-scdb-fjc-bridge": ("CL-SCDB", "CL-SCDB/out/cl_fjc_bridge.parquet", _P4_STACK_URL, "2026-12-08T08:12:18Z"),
+    "cl-scdb-scotus-bridge": ("CL-SCDB", "CL-SCDB/out/scdb_scotus_bridge.parquet", _P4_STACK_URL,
+                              "2026-12-08T08:12:18Z"),
+    "cl-scdb-non-a3-people": ("CL-SCDB", "CL-SCDB/out/non_a3_people.parquet", _P4_STACK_URL, "2026-12-08T08:12:18Z"),
+    "cl-scdb-held": ("CL-SCDB", "CL-SCDB/out/held_candidates.parquet", _P4_STACK_URL, "2026-12-08T08:12:18Z"),
+    "wit-ct-people": ("WIT-S1", "WIT-S1/raw/ct-people-679a3112.parquet", _CT_RELEASE_URL, "2026-12-08T08:05:00Z"),
+    "wit-audit-v2": ("WIT-S1", "WIT-S1/audit/person-identity-review-v2-audit.json", None, "2026-12-08T08:05:00Z"),
 }
 
 
@@ -173,7 +183,7 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
 # by name -> provenance the release records. None has a publisher URL or a fetched_at.
 OWNER_FILES: Mapping[str, str] = {
     "est-a-reverify": "owner_adjudication_file", "est-estimate-md": "owner_adjudication_file",
-    "wit-audit-20": "owner_adjudication_file",
+    "wit-audit-20": "owner_adjudication_file", "wit-audit-v2": "owner_adjudication_file",
     **dict.fromkeys(("est-v3", "est-labels-a", "est-labels-b", "est-b2-labels-a", "est-b2-labels-b"),
                     "estimation_artifact"),
     "wit-quarantine": "retained_upstream_output",

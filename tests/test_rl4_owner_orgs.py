@@ -429,10 +429,10 @@ def test_real_rl4_org_owners_mint_counts_privacy_and_no_duplicates() -> None:
     land = landed(ledger, pins)
 
     stats = land.stats["sec-insiders"]
-    assert stats["org owners already landed"] == 185
-    assert stats["org owners minted"] == 3_644
-    assert stats[f"org owners minted ({PUBLIC})"] == 3_470
-    assert stats[f"org owners minted ({INTERNAL})"] == 174
+    assert stats["org owners already landed"] == 203
+    assert stats["org owners minted"] == 3_788
+    assert stats[f"org owners minted ({PUBLIC})"] == 3_587
+    assert stats[f"org owners minted ({INTERNAL})"] == 201
     assert stats["org owners unmintable"] == 0
 
     # Every organization-kind RL4 owner now resolves to exactly one landed sec organization.
@@ -441,35 +441,36 @@ def test_real_rl4_org_owners_mint_counts_privacy_and_no_duplicates() -> None:
     assert len(sec_ciks) == len(set(sec_ciks)), "duplicate sec CIK in landed organizations"
 
     org_owner_ciks = {r["cik"] for r in insiders.owners.to_pylist() if r["kind"] == "organization"}
-    assert len(org_owner_ciks) == 3_829
+    assert len(org_owner_ciks) == 3_991
     assert org_owner_ciks <= set(sec_ciks)
 
-    # Privacy boundary: ZERO sec_person individuals are minted as orgs or made publishable.
+    # Privacy boundary: ZERO sec_person individuals (incl. 7 /ST/ slash-persons) are minted as orgs or made publishable.
     person_owner_ciks = {r["cik"] for r in insiders.owners.to_pylist() if r["kind"] == "person"}
     assert not (person_owner_ciks & set(sec_ciks) - {"0001268476"})  # 0001268476 is pre-existing GLEIF dual-CIK person
     sec_people = [s for s in land.specs if s["kind"] == "person" and s["anchor"][0] == "sec_person"]
-    assert len(sec_people) == 58_489
+    assert len(sec_people) == 58_496
     assert {s["row"]["audience"] for s in sec_people} == {INTERNAL}
 
-    # Privacy boundary: all 174 trust reporting owners stay internal_evidence_only.
+    # Privacy boundary: all 201 trust/GRAT/family-vehicle reporting owners stay internal_evidence_only.
     trust_specs = [s for s in sec_specs if s["row"]["org_kind"] == "sec_reporting_trust"]
-    assert len(trust_specs) == 174
+    assert len(trust_specs) == 201
     assert {s["row"]["audience"] for s in trust_specs} == {INTERNAL}
-    assert all(TRUST_TITLE.search(s["row"]["canonical_name"]) for s in trust_specs)
+    assert all(rl4_org_owner_classification(s["row"]["canonical_name"]) == ("sec_reporting_trust", INTERNAL)
+               for s in trust_specs)
 
-    # Zero newly minted RL4 org owners matching TRUST_TITLE are publishable (exclude only pre-existing GLEIF
-    # mutual-fund trust 0000914036 that was already landed before RL4).
+    # Zero newly minted RL4 org owners matching TRUST_TITLE (or family/trust rules) are publishable
+    # (exclude only pre-existing GLEIF mutual-fund trust 0000914036 that was already landed before RL4).
     pre_existing_gleif_trusts = frozenset({"0000914036"})
     issuer_ciks = set(insiders.issuers["cik"].to_pylist())
     spec_by_cik = {i[1]: s for s in sec_specs for i in s["identifiers"] if i[0] == "sec"}
     checked_trusts = 0
     for cik in org_owner_ciks - issuer_ciks - pre_existing_gleif_trusts:
         spec = spec_by_cik[cik]
-        if TRUST_TITLE.search(spec["row"]["canonical_name"]):
+        if rl4_org_owner_classification(spec["row"]["canonical_name"])[0] == "sec_reporting_trust":
             assert spec["row"]["org_kind"] == "sec_reporting_trust", f"{cik}: {spec['row']}"
             assert spec["row"]["audience"] == INTERNAL, f"{cik}: {spec['row']}"
             checked_trusts += 1
-    assert checked_trusts == 174
+    assert checked_trusts == 201
 
 
 def test_real_rl4_org_owners_project_public_institutional_edges_and_preserve_settled_mentions() -> None:
@@ -494,19 +495,20 @@ def test_real_rl4_org_owners_project_public_institutional_edges_and_preserve_set
     }
     rows = _seed_rows_by_dataset(sha_by_system, agencies, sam_row, ledger, pins)
 
-    # Both previously settled connected-org-name-match rows remain present and closed.
+    # All previously settled connected-org-name-match rows remain present and closed.
     queue_by_id = {q["queue_id"]: q for q in rows["linked/review-queue"]}
-    for qid in ("rq-7864d5a5bb7e9360", "rq-63e9ddb903aa9b56"):
+    for qid in ("rq-7864d5a5bb7e9360", "rq-63e9ddb903aa9b56", "rq-8e6bfe1b8f096a32"):
         assert qid in queue_by_id
         assert queue_by_id[qid]["disposition"] == "closed"
         assert queue_by_id[qid]["ruling"] == "e3-s2-a-landed"
 
     # Run answers/projected-relationships SQL in DuckDB.
     con = duckdb.connect()
+    ppl = rows["linked/people"]
     orgs = rows["linked/organizations"]
     ids = rows["linked/entity-identifiers"]
     rels = rows["linked/entity-relationships"]
-    con.register("people", pa.Table.from_pylist(rows["linked/people"]))
+    con.register("people", pa.concat_tables([pa.Table.from_pylist(list(ppl), schema=ppl.bulk.schema), ppl.bulk]))
     con.register("organizations", pa.concat_tables([pa.Table.from_pylist(list(orgs), schema=orgs.bulk.schema), orgs.bulk]))
     con.register("entity_identifiers", pa.concat_tables([pa.Table.from_pylist(list(ids), schema=ids.bulk.schema), ids.bulk]))
     con.register("entity_relationships", pa.concat_tables([pa.Table.from_pylist(list(rels), schema=rels.bulk.schema), rels.bulk]))
@@ -525,10 +527,10 @@ def test_real_rl4_org_owners_project_public_institutional_edges_and_preserve_set
         for _ in range(n)
     )
 
-    # Institutional SEC standing-role edges project cleanly as publishable.
-    assert by_type_aud[("ten_percent_owner_of", PUBLIC)] == 4_474  # 286 prior + 4,188 newly minted institutional orgs
-    assert by_type_aud[("director_of", PUBLIC)] == 1_061  # 112 prior + 949 newly minted institutional orgs
-    assert by_type_aud[("officer_of", PUBLIC)] == 29  # 0 prior + 29 newly minted institutional orgs
+    # Institutional SEC standing-role edges project cleanly as publishable (Wave 2 adds 150 corporate orgs).
+    assert by_type_aud[("ten_percent_owner_of", PUBLIC)] == 4_662
+    assert by_type_aud[("director_of", PUBLIC)] == 1_093
+    assert by_type_aud[("officer_of", PUBLIC)] == 29
 
     # Zero publishable edges touch any sec_person or sec_reporting_trust entity.
     assert con.execute("""

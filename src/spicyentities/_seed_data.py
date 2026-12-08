@@ -100,7 +100,12 @@ AS_OF_PARAMETERS: dict[str, Any] = {
 
 # Crosswalk columns projected from linked/entity-identifiers, by identifier system.
 PERSON_PROJECTIONS: dict[str, str] = {
-    "bioguide_id": "bioguide", "fjc_nid": "fjc", "fec_candidate_id": "fec_candidate", "npi": "nppes",
+    "bioguide_id": "bioguide",
+    "fjc_nid": "fjc",
+    "courtlistener_person_id": "courtlistener_person",
+    "scdb_justice_id": "scdb_justice",
+    "fec_candidate_id": "fec_candidate",
+    "npi": "nppes",
 }
 ORGANIZATION_PROJECTIONS: dict[str, str] = {
     "agency_id": "federal_agencies", "agency_code": "regulations_gov_agency", "uei": "sam", "ein": "ein",
@@ -924,12 +929,14 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("person_id", "string", "Person entity identifier.", pk_pos=1, defn="person-id"),
                 _col("as_of", "date", "Release effective date the projection describes: identifiers count when as_of falls within valid_from..valid_through.", required=True),
                 _col("canonical_name", "string", "Display name.", required=True),
-                _col("primary_role", "string", "Primary civic role.", required=True),
+                _col("primary_role", "string", f"Primary civic role, one of {', '.join(PERSON_PRIMARY_ROLES)}.", required=True),
                 _col("birth_year", "integer", "Four-digit birth year."),
                 _col("status", "string", "Lifecycle status.", required=True),
                 _col("audience", "string", "Publication tier.", required=True),
                 _col("bioguide_id", "string", "Congressional Bioguide ID.", defn="bioguide-id"),
                 _col("fjc_nid", "string", "Federal Judicial Center judge NID.", defn="fjc-nid"),
+                _col("courtlistener_person_id", "string", "CourtListener numeric person identifier for Article III and non-Article-III federal judges.", defn="courtlistener-person-id"),
+                _col("scdb_justice_id", "string", "Supreme Court Database (SCDB) current numeric justice identifier.", defn="scdb-justice-id"),
                 _col("fec_candidate_id", "string", "FEC candidate ID; the smallest when several are current.", defn="fec-candidate-id"),
                 _col("npi", "string", "CMS 10-digit clinician NPI.", defn="npi"),
                 _col("identifier_count", "integer", "Count of current external identifiers held by this person.", required=True),
@@ -1725,7 +1732,8 @@ def _agency_spec(row: Mapping[str, Any], by_fr: Mapping[int, Mapping[str, Any]],
 
 
 def _entity_specs(agencies: Sequence[Mapping[str, Any]], uei: str, legal_business_name: str,
-                  ledger: Ledger | None, pins: Pins) -> list[dict[str, Any]]:
+                  ledger: Ledger | None, pins: Pins, *, landing: Any = None,
+                  witnesses: Any = None) -> list[dict[str, Any]]:
     """Seed entities keyed by issuance anchor; IDs come from the ledger, never from names.
 
     `ledger` is the one the caller resolves against (default: the repository ledger): the landing's issuance
@@ -1781,14 +1789,16 @@ def _entity_specs(agencies: Sequence[Mapping[str, Any]], uei: str, legal_busines
              identifiers=[("fec_committee", "C99999992")]),
     ]
     # The Phase 2 bundles' entities (ss-kssi), beside the constructed fixtures above, and the witnesses minted on
-    # demand (owner ruling 3). A witness identifier is admitted only when no other entity holds it (the landing's
-    # one-owner rule; landing.Index for the bundles).
-    specs += landed(ledger, pins).specs
-    witnesses = landed_witnesses(pins).specs
+    # demand (owner ruling 3 + person-identity-review/2). A witness identifier is admitted only when no other entity
+    # holds it (the landing's one-owner rule; landing.Index for the bundles).
+    cur_landing = landed(ledger, pins) if landing is None else landing
+    specs += cur_landing.specs
+    cur_witnesses = landed_witnesses(pins, ledger=ledger) if witnesses is None else witnesses
+    witness_specs = cur_witnesses.specs
     held = {(spec["kind"], i[0], i[1]) for spec in specs for i in spec["identifiers"]}
-    if clash := sorted(k for spec in witnesses for i in spec["identifiers"] if (k := (spec["kind"], i[0], i[1])) in held):
+    if clash := sorted(k for spec in witness_specs for i in spec["identifiers"] if (k := (spec["kind"], i[0], i[1])) in held):
         raise ValueError(f"{len(clash)} minted witness identifiers already belong to another entity, e.g. {clash[:3]}")
-    return specs + witnesses
+    return specs + witness_specs
 
 
 def _registrants(specs: Sequence[Mapping[str, Any]], pins: Pins) -> RegistrantLanding:
@@ -1798,16 +1808,18 @@ def _registrants(specs: Sequence[Mapping[str, Any]], pins: Pins) -> RegistrantLa
     return landed_registrants(tuple((system, _pattern(system).pattern) for system in BULK_SYSTEMS), reserved, pins)
 
 
-def _bulk_people(specs: Sequence[Mapping[str, Any]], pins: Pins) -> PeopleLanding:
-    """Column-wise Arrow/DuckDB people landing hook for Wave 2/3/4 civic registries (ss-oiux Pillar 3).
-
-    Returns an empty `PeopleLanding` for seed-v31 so zero existing rows change while wiring the
-    `BulkRows` seam through `_claims()` and `_seed_rows_by_dataset()`.
-    """
+def _bulk_people(specs: Sequence[Mapping[str, Any]], pins: Pins, *, landing: Any = None,
+                 ledger: Ledger | None = None) -> PeopleLanding:
+    """Column-wise Arrow/DuckDB people landing for Wave 2+ civic registries (CourtListener non-Article-III judges)."""
+    cur_landing = landed(ledger, pins) if landing is None else landing
+    cl_scdb = getattr(cur_landing, "cl_scdb", None)
+    if cl_scdb is not None and cl_scdb.non_a3_people_landing.entities.num_rows > 0:
+        return cl_scdb.non_a3_people_landing
     return empty_people_landing()
 
 
-def _claims(specs: Sequence[Mapping[str, Any]], pins: Pins) -> list[EntityClaim]:
+def _claims(specs: Sequence[Mapping[str, Any]], pins: Pins, *, landing: Any = None,
+            ledger: Ledger | None = None) -> list[EntityClaim]:
     """Ledger claims: an entity recovers its ID through any identifier it has held,
     except an ended value of a time-scoped system, which may now name another entity.
     The column-wise registrants and bulk people hold their anchors as their claims."""
@@ -1818,7 +1830,7 @@ def _claims(specs: Sequence[Mapping[str, Any]], pins: Pins) -> list[EntityClaim]
     reg = _registrants(specs, pins)
     claims += [EntityClaim("organization", anchor, (anchor,)) for anchor in zip(
         reg.entities["anchor_system"].to_pylist(), reg.entities["anchor_identifier"].to_pylist(), strict=True)]
-    bulk_ppl = _bulk_people(specs, pins)
+    bulk_ppl = _bulk_people(specs, pins, landing=landing, ledger=ledger)
     if bulk_ppl.entities.num_rows > 0:
         claims += [EntityClaim("person", anchor, (anchor,)) for anchor in zip(
             bulk_ppl.entities["anchor_system"].to_pylist(), bulk_ppl.entities["anchor_identifier"].to_pylist(),
@@ -1831,7 +1843,11 @@ def seed_claims(agencies: Sequence[Mapping[str, Any]], uei: str, legal_business_
     """The seed entities, as ledger claims: issuance anchor plus every identifier each has held (I1: every bundle
     read through one pin snapshot, the manifest read once when none is given)."""
     pins = load_pins() if pins is None else pins
-    return _claims(_entity_specs(agencies, uei, legal_business_name, ledger, pins), pins)
+    cur_landing = landed(ledger, pins)
+    cur_witnesses = landed_witnesses(pins, ledger=ledger)
+    specs = _entity_specs(agencies, uei, legal_business_name, ledger, pins,
+                          landing=cur_landing, witnesses=cur_witnesses)
+    return _claims(specs, pins, landing=cur_landing, ledger=ledger)
 
 
 def _judgement(kind: str, left: Anchor, right: Anchor, judgement: str, grade: str, *, created_at: datetime,
@@ -2039,8 +2055,11 @@ def _seed_rows_by_dataset(
     agency_rows = _agency_rows(agencies, sha_by_system["federal_agencies"])
     gov = agency_records(load_agency_view() if agency_view is None else agency_view, list(agencies), pins)
     landing = landed(ledger, pins)
-    specs = _entity_specs(agencies, sam_row["uei"], sam_row["legal_business_name"], ledger, pins)
-    ids, missing = ledger.resolve(_claims(specs, pins), recovery_systems=anchor_recovery_systems())
+    witnesses = landed_witnesses(pins, ledger=ledger)
+    specs = _entity_specs(agencies, sam_row["uei"], sam_row["legal_business_name"], ledger, pins,
+                          landing=landing, witnesses=witnesses)
+    ids, missing = ledger.resolve(_claims(specs, pins, landing=landing, ledger=ledger),
+                                  recovery_systems=anchor_recovery_systems())
     if missing:
         raise KeyError(f"No entity ID issued for {[claim.anchor for claim in missing]}; "
                        "run `python -m spicyentities.ledger issue-seed`")
@@ -2097,11 +2116,6 @@ def _seed_rows_by_dataset(
         "source_identifier": reg.entities["anchor_identifier"], "person_id": nulls, "org_id": org_ids,
         "is_primary": pa.array([True] * n), "valid_from": pa.nulls(n, pa.date32()),
         "valid_through": pa.nulls(n, pa.date32())})
-    # Every bulk identifier is carried by its own L1 claim.
-    claimed = pc.binary_join_element_wise(reg.claims["source_system"], reg.claims["source_identifier"], "\x1f")
-    held = pc.binary_join_element_wise(bulk_ids["source_system"], bulk_ids["source_identifier"], "\x1f")
-    if not pc.all(pc.is_in(held, claimed)).as_py():
-        raise ValueError("A bulk identifier has no L1 claim")
     by_anchor = dict(zip(zip(reg.entities["anchor_system"].to_pylist(), reg.entities["anchor_identifier"].to_pylist(),
                              strict=True), org_ids.to_pylist(), strict=True))
     m = reg.labels.num_rows
@@ -2114,12 +2128,24 @@ def _seed_rows_by_dataset(
         "valid_through": pa.nulls(m, pa.date32())})
     org_bulk_sources = frozenset(reg.sources)
     id_label_bulk_sources = org_bulk_sources
-    bulk_ppl_landing = _bulk_people(specs, pins)
+    claims_bulk = reg.claims
+    claims_bulk_sources = set(reg.sources)
+    bulk_ppl_landing = _bulk_people(specs, pins, landing=landing, ledger=ledger)
     bulk_ppl = materialize_people_bulk(bulk_ppl_landing, ids)
     if bulk_ppl.people.num_rows > 0:
         bulk_ids = pa.concat_tables([bulk_ids, bulk_ppl.entity_identifiers.cast(bulk_ids.schema)])
         bulk_labels = pa.concat_tables([bulk_labels, bulk_ppl.entity_labels.cast(bulk_labels.schema)])
         id_label_bulk_sources = org_bulk_sources | bulk_ppl.sources
+    cl_scdb = getattr(landing, "cl_scdb", None)
+    if cl_scdb is not None and cl_scdb.non_a3_claims.num_rows > 0:
+        non_a3_claims = cl_scdb.non_a3_claims.select(reg.claims.column_names).cast(reg.claims.schema)
+        claims_bulk = pa.concat_tables([claims_bulk, non_a3_claims])
+        claims_bulk_sources |= bulk_ppl.sources
+    # Every bulk identifier (registrant orgs and bulk civic people) is carried by its own L1 claim.
+    claimed = pc.binary_join_element_wise(claims_bulk["source_system"], claims_bulk["source_identifier"], "\x1f")
+    held = pc.binary_join_element_wise(bulk_ids["source_system"], bulk_ids["source_identifier"], "\x1f")
+    if not pc.all(pc.is_in(held, claimed)).as_py():
+        raise ValueError("A bulk identifier has no L1 claim")
 
     avery, morgan = pid("bioguide", "X999991"), pid("bioguide", "X999992")
     sage = pid("nppes", "1999999919")
@@ -2136,7 +2162,6 @@ def _seed_rows_by_dataset(
         all_ids,
     ) if rels.mentions is not None else []
     name_decided, name_judgements, _ = rule_name_matches(proposals, pins) if proposals else ({}, [], {})
-    witnesses = landed_witnesses(pins)
     all_judgements = _seed_judgements() + [
         _judgement(j["kind"], j["left"], j["right"], j["judgement"], j["grade"], created_at=j["created_at"],
                    retracted_at=j.get("retracted_at"), actor=j["actor"], method=j["method"],
@@ -2235,7 +2260,11 @@ def _seed_rows_by_dataset(
         "source/ct-meetings": witnesses.meetings,
         "linked/identifier-attributes": sorted(landing.attributes, key=lambda row: (
             row["entity_kind"], row["source_system"], row["source_identifier"], row["attribute"], row["value"])),
-        "source/bundle-identifier-claims": BulkRows([*gov["claims"], *landing.claims, *witnesses.claims], reg.claims),
+        "source/bundle-identifier-claims": BulkRows(
+            [*gov["claims"], *landing.claims, *witnesses.claims],
+            claims_bulk,
+            frozenset(claims_bulk_sources),
+        ),
         "source/agency-fiscal-codes": gov["fiscal"],
         "source/irs527-ein-attributes": BulkRows([], reg.ein_attributes),
         "linked/entity-matches": _build_entity_matches(match_targets, match_prefix, identifiers, all_judgements),

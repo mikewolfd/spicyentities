@@ -81,6 +81,13 @@ LDA_BIO_MOC_AUDIT_SHA256 = "f15e03613234ca29b719a8541b3bf04cdf472a159d4ce199694d
 CT_OFFICIALS_BIO_AUDIT_SHA256 = "293f57e05cdb3d106a0a75263c5b9492188c4b9ae776a028427ba32801790522"
 CT_OFFICIALS_FJC_AUDIT_SHA256 = "78b829e228fb4d5eea0fe744c5405e6a8c07f805d3d645535ee440b0a426320e"
 CT_OFFICIALS_NOM_AUDIT_SHA256 = "f9d0b1513a9116935a6ddc7464970fadc3323ca3b5c3a628496f4e2e310cb4c6"
+# Wave 4A-1 (ss-si6u) digest-pinned blind-audit strata (FEC federal candidate dedupe + spine-link census).
+FEC_DEDUPE_AUDIT_PIN = "fec-candidates-dedupe-audit"
+FEC_SPINE_LINK_AUDIT_PIN = "fec-candidates-spine-link-audit"
+FEC_DEDUPE_STRATUM = "person:fec_candidate~fec_candidate@fec-candidate-dedupe@v1"
+FEC_SPINE_LINK_STRATUM = "person:fec_candidate~fec_candidate@fec-candidate-spine-link@v1"
+FEC_DEDUPE_AUDIT_SHA256 = "e848a27148138df3ba8a9a95e5046d369ecea7c703bb1c309a232e48b1070b73"
+FEC_SPINE_LINK_AUDIT_SHA256 = "90a122ff095e721ec024466e7f06cedc274d96d8622808931a9a7a173d7e2936"
 # Individual E4 human adjudications (Heffernan, Bartlett) are per-pair owner verdicts, not automated/rule strata.
 # Rule ratifications (`owner:rule-ratification@...`) are NOT exempted: they cover bulk rule output and must be audited.
 OWNER_ADJUDICATION_ACTOR = "owner:adjudication"
@@ -631,6 +638,41 @@ POST_ESTIMATE_AUDIT_REGISTRY: tuple[PostEstimateAuditEntry, ...] = (
             n=68,
             successes=68,
             census=False,
+        ),
+    ),
+    # Wave 4A-1 (ss-si6u): Public FEC Federal Candidates (2 audited strata: 100-pair stratified dedupe + 37-pair spine-link census).
+    PostEstimateAuditEntry(
+        stratum=FEC_DEDUPE_STRATUM,
+        evidence_pin=FEC_DEDUPE_AUDIT_PIN,
+        N_h=2730,
+        n=100,
+        successes=100,
+        census=False,
+        optional=True,
+        expected_sha256=FEC_DEDUPE_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=FEC_DEDUPE_STRATUM,
+            N_h=2730,
+            n=100,
+            successes=100,
+            census=False,
+        ),
+    ),
+    PostEstimateAuditEntry(
+        stratum=FEC_SPINE_LINK_STRATUM,
+        evidence_pin=FEC_SPINE_LINK_AUDIT_PIN,
+        N_h=37,
+        n=37,
+        successes=37,
+        census=True,
+        optional=True,
+        expected_sha256=FEC_SPINE_LINK_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=FEC_SPINE_LINK_STRATUM,
+            N_h=37,
+            n=37,
+            successes=37,
+            census=True,
         ),
     ),
 )

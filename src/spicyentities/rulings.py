@@ -114,6 +114,11 @@ RULINGS: Mapping[str, Ruling] = {
     "owner-lda-error-lobbyist-closed": Ruling(0, "closed", "junk, placeholder, or registered-in-error Senate LDA lobbyist entry (ss-uwj0): excluded and closed without minting"),
     "owner-lda-bioguide-moc-held": Ruling(0, "held", "ambiguous multi-candidate former Member of Congress match on Senate LDA covered_position (ss-uwj0): held for individual read"),
     "owner-lda-dedupe-cut-held": Ruling(0, "held", "candidate Senate LDA lobbyist merge cut by anti-chaining or bridge conflict gate (ss-uwj0): held split"),
+    # Wave 4A-1 public FEC federal candidates (ss-si6u, 2026-12-08): non-candidate/junk closed, embedded-PII/reissued/cut rows held.
+    "owner-fec-non-candidate-closed": Ruling(0, "closed", "FEC candidate row is blank, explicitly marked (NOT A CANDIDATE), or a non-person/committee/joke string (ss-si6u): excluded without minting"),
+    "owner-fec-embedded-pii-held": Ruling(0, "held", "FEC candidate name field has its surname overwritten by embedded PII (street address) leaving no recoverable legal name (ss-si6u): held without publishing PII"),
+    "owner-fec-reissued-mixed-held": Ruling(0, "held", "FEC candidate_id carries incompatible multi-person names across cycles indicating an upstream re-issued or overwritten ID (ss-si6u): held without conflating people"),
+    "owner-fec-dedupe-cut-held": Ruling(0, "held", "FEC candidate merge pair cut by anti-chaining, bridge, or competing same-name legislator ambiguity gate (ss-si6u): held split"),
     # 15 unnormalizable mentions
     "e3-s15-no-information": Ruling(15, "closed", "placeholder name with no information: no mention, no edge"),
 }
@@ -124,6 +129,7 @@ WITNESS_PUBLICATION = "owner-witness-publication@2026-12-06"
 WITNESS_PUBLICATION_V2 = "owner-witness-publication@2026-12-08"
 PUBLIC_FEDERAL_RECORDS = "owner-public-federal-records@2026-12-07"
 FEDERAL_JUDICIAL_RECORDS = "owner-federal-judicial-records@2026-12-08"
+PUBLIC_FEDERAL_CANDIDATES = "owner-public-federal-candidates@2026-12-08"
 AUDIENCE_RULINGS: Mapping[str, str] = {
     # Owner ruling 4 (2026-12-06): "don't keep it internal only, it still offers user value". The ratified witness links
     # publish: the E5 positives, the people minted for them, their identifiers and labels (which carry their person's
@@ -154,6 +160,15 @@ AUDIENCE_RULINGS: Mapping[str, str] = {
     FEDERAL_JUDICIAL_RECORDS: (
         "federal judicial identity bridges (CourtListener, SCDB) and non-Article-III federal judges publish official "
         "judicial identity fields only under the Daniel Anderl Judicial Security Wall; elevated/ambiguous candidates stay held"
+    ),
+    # Wave 4A-1 (ss-si6u, 2026-12-08): public FEC federal candidate registrations (House, Senate, Presidential)
+    # publish scrubbed official candidate identity fields only under a hard 11-column PII allowlist; residential
+    # addresses, embedded PII tokens, contributor edges (52 U.S.C. 30111(a)(4)), financial disclosures (5 U.S.C. 13107),
+    # and held/reissued/junk candidates are excluded.
+    PUBLIC_FEDERAL_CANDIDATES: (
+        "public FEC federal candidate registrations publish scrubbed official candidate identity fields only under a "
+        "hard 11-column PII allowlist; residential addresses, embedded PII tokens, contributor edges "
+        "(52 U.S.C. 30111(a)(4)), financial disclosures (5 U.S.C. 13107), and held/reissued/junk candidates are excluded"
     ),
 }
 
@@ -271,6 +286,10 @@ CATEGORY_RULINGS: Mapping[str, str] = {
     "lda-error-lobbyist-name": "owner-lda-error-lobbyist-closed",
     "lda-bioguide-moc-ambiguous": "owner-lda-bioguide-moc-held",
     "lda-dedupe-anti-chain-cut": "owner-lda-dedupe-cut-held",
+    "fec-non-candidate-or-junk": "owner-fec-non-candidate-closed",
+    "fec-embedded-pii-held": "owner-fec-embedded-pii-held",
+    "fec-reissued-mixed-id": "owner-fec-reissued-mixed-held",
+    "fec-dedupe-anti-chain-cut": "owner-fec-dedupe-cut-held",
 }
 
 

@@ -153,7 +153,7 @@ def test_a_shared_ein_never_recovers_another_entitys_id() -> None:
     claim = EntityClaim("organization", ("sec", "9999999977"), (("sec", "9999999977"), ("ein", "999999902")))
     resolved, missing = load_ledger().resolve([claim], recovery_systems=anchor_recovery_systems())
     assert (resolved, missing) == ({}, [claim])
-    assert "ein" not in anchor_recovery_systems() and "fec_candidate" not in anchor_recovery_systems()
+    assert "ein" not in anchor_recovery_systems() and "opeid" not in anchor_recovery_systems()
 
 
 def test_a_witness_whose_component_gains_a_lower_lobbyist_id_keeps_its_issued_id() -> None:
@@ -163,13 +163,14 @@ def test_a_witness_whose_component_gains_a_lower_lobbyist_id_keeps_its_issued_id
     from spicyentities.guards import RECOVERY_OVERRIDES, system_multiplicity
 
     assert set(RECOVERY_OVERRIDES) == {
-        "lda_lobbyist", "ct_witness_appearance", "senate_nomination"
+        "lda_lobbyist", "ct_witness_appearance", "senate_nomination", "fec_candidate"
     } <= set(anchor_recovery_systems())
-    # None becomes once_per_entity: all three stay RefSpec `multiple`.
+    # None becomes once_per_entity: all four stay RefSpec `multiple`.
     assert {s: system_multiplicity(s) for s in RECOVERY_OVERRIDES} == {
         "lda_lobbyist": "multiple",
         "ct_witness_appearance": "multiple",
         "senate_nomination": "multiple",
+        "fec_candidate": "multiple",
     }
     assert not set(RECOVERY_OVERRIDES) & set(once_per_entity_systems())
     require_ledger_shards()

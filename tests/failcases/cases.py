@@ -606,6 +606,40 @@ def unratified_lobbyist_witness_dressed_as_3c(rows: Rows, ledger: Ledger) -> Non
                    method="ct-official-witness-bioguide@v1"))
 
 
+@case("quarantined-witness-dressed-as-3c-official", "guard:witness-positive-is-ratified")
+def quarantined_witness_dressed_as_3c_official(rows: Rows, ledger: Ledger) -> None:
+    # Wave 3 blind-review P2 defense-in-depth: even an internal_evidence_only Stream 3C official-witness positive
+    # (which passes witness-positive-owner-only and witness-publication-ratified-only) must refuse when its
+    # ct_witness_appearance touches an unratified quarantine row in review_queue.
+    held = next(row for row in rows["linked/review-queue"]
+                if row["category"] == "identity-review-quarantine" and row["disposition"] == "held")
+    wk = held["left_source_identifier"] if held["left_source_system"] == "ct_witness_appearance" else held["right_source_identifier"]
+    rows["linked/entity-judgements"].append(
+        _judgement("person", ("bioguide", "X999991"), ("ct_witness_appearance", wk), "positive", "E2",
+                   created_at=_at(2026, 12, 8, 14), actor="ct-official-witnesses@v1",
+                   method="ct-official-witness-bioguide@v1", audience="internal_evidence_only"))
+
+
+@case("fec-candidate-malformed-id-with-pii", "guard:identifier-grammar")
+def fec_candidate_malformed_id_with_pii(rows: Rows, ledger: Ledger) -> None:
+    # Wave 4A-1: an FEC candidate identifier carrying embedded PII / non-grammar text fails guard:identifier-grammar.
+    rows["linked/entity-identifiers"].append({
+        "entity_kind": "person", "source_system": "fec_candidate", "source_identifier": "H8CA99991-5551234",
+        "person_id": ledger.id_for("person", "bioguide", "X999991"), "org_id": None,
+        "is_primary": False, "valid_from": None, "valid_through": None,
+    })
+
+
+@case("fec-candidate-person-mention-contributor-edge", "guard:no-contributor-edges")
+def fec_candidate_person_mention_contributor_edge(rows: Rows, ledger: Ledger) -> None:
+    # Wave 4A-1 / 52 U.S.C. 30111(a)(4): an FEC edge naming a private donor via person_mention is refused fail-closed.
+    donor = ("person_mention", "fec-donor:" + "0" * 16)
+    edge = _edge("principal_campaign_committee", ("fec_candidate", "H8CA99991"), donor,
+                 date(2024, 1, 1), "fec_candidate", "x")
+    _add_edge(rows, edge, asserted_by="fec:candidate-master",
+              evidence_locator="spicy-regs:fec_candidate_history@sha256:" + "0" * 64 + '#{"candidate_id":"H8CA99991"}')
+
+
 # The owner's publication rule (owner-witness-publication@2026-12-06) publishes ratified links only; the boundary holds.
 @case("witness-source-event-published", "guard:witness-publication-ratified-only")
 def witness_published(rows: Rows, ledger: Ledger) -> None:

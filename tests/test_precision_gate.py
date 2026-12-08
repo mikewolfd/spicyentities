@@ -21,6 +21,10 @@ from spicyentities.precision import (
     CT_OFFICIALS_NOM_AUDIT_PIN,
     CT_OFFICIALS_NOM_STRATUM,
     ESTIMATE_PIN,
+    FEC_DEDUPE_AUDIT_PIN,
+    FEC_DEDUPE_STRATUM,
+    FEC_SPINE_LINK_AUDIT_PIN,
+    FEC_SPINE_LINK_STRATUM,
     LDA_BIO_MOC_AUDIT_PIN,
     LDA_BIO_MOC_STRATUM,
     LDA_CORROB_AUDIT_PIN,
@@ -75,13 +79,14 @@ def test_the_precision_gate_recomputes_the_pinned_bound_and_refuses_below_99() -
         NOM_INTRA_AUDIT_PIN, NOM_FJC_AUDIT_PIN, NOM_BIO_AUDIT_PIN, NOM_NON_A3_AUDIT_PIN,
         LDA_CORROB_AUDIT_PIN, LDA_MIDNAME_AUDIT_PIN, LDA_BIO_MOC_AUDIT_PIN,
         CT_OFFICIALS_BIO_AUDIT_PIN, CT_OFFICIALS_FJC_AUDIT_PIN, CT_OFFICIALS_NOM_AUDIT_PIN,
+        FEC_DEDUPE_AUDIT_PIN, FEC_SPINE_LINK_AUDIT_PIN,
         "est-labels-a", "est-labels-b",
     )
     result = precision_gate()
     assert result["base_one_sided_lower"] == pytest.approx(0.9919561245342268, abs=1e-12)
-    assert result["n"] == 4710
-    assert result["n_eff"] == pytest.approx(731.9618524521674, abs=1e-12)
-    assert result["one_sided_lower"] == pytest.approx(0.9959156201431427, abs=1e-12)
+    assert result["n"] == 4847
+    assert result["n_eff"] == pytest.approx(778.5520600230309, abs=1e-12)
+    assert result["one_sided_lower"] == pytest.approx(0.9961595681455535, abs=1e-12)
     assert result["one_sided_lower"] >= THRESHOLD and "report-only" in result["description"]
     assert result["covered_strata"][WITNESS_STRATUM] == {"N_h": 3370, "n": 20, "successes": 20, "census": False}
     assert result["covered_strata"][VOTEVIEW_R2_STRATUM] == {"N_h": 1, "n": 1, "successes": 1, "census": True}
@@ -98,6 +103,8 @@ def test_the_precision_gate_recomputes_the_pinned_bound_and_refuses_below_99() -
     assert result["covered_strata"][CT_OFFICIALS_BIO_STRATUM] == {"N_h": 7907, "n": 63, "successes": 63, "census": False}
     assert result["covered_strata"][CT_OFFICIALS_FJC_STRATUM] == {"N_h": 369, "n": 15, "successes": 15, "census": False}
     assert result["covered_strata"][CT_OFFICIALS_NOM_STRATUM] == {"N_h": 9242, "n": 68, "successes": 68, "census": False}
+    assert result["covered_strata"][FEC_DEDUPE_STRATUM] == {"N_h": 2730, "n": 100, "successes": 100, "census": False}
+    assert result["covered_strata"][FEC_SPINE_LINK_STRATUM] == {"N_h": 37, "n": 37, "successes": 37, "census": True}
     # The witness stratum alone added to est-v3 (N=40,366, n=453) clears 0.99 honestly.
     estimate = json.loads(load_pins().bytes(ESTIMATE_PIN))
     strata = [{"N_h": s["N_h"], "census": s["census"], **s["primary"]}
@@ -112,8 +119,8 @@ def test_the_precision_gate_recomputes_the_pinned_bound_and_refuses_below_99() -
 
 
 def test_the_precision_gate_checks_actual_release_strata_including_witnesses_and_voteview_r2() -> None:
-    """ss-i77f + Wave 2/3 (seed-v33): the gate reads the actual release's active positive merge-bearing person
-    judgements, covers all 25 strata (15 seed-v32 + 4 nominations + 3 LDA lobbyists + 3 CT official witnesses),
+    """ss-i77f + Wave 2/3/4 (seed-v34): the gate reads the actual release's active positive merge-bearing person
+    judgements, covers all 27 strata (25 seed-v33 + 2 FEC federal candidates strata),
     exempts individual owner:adjudication E4 verdicts, and recomputes the lower bound over actual release counts."""
     require_phase2_bundles()
     require_ledger_shards()
@@ -121,7 +128,7 @@ def test_the_precision_gate_checks_actual_release_strata_including_witnesses_and
     judgements = _release_judgements()
     result = precision_gate(pins, judgements=judgements)
     assert result["release_checked"] is True
-    assert result["strata"] == 25
+    assert result["strata"] == 27
     assert result["release_strata"][WITNESS_STRATUM] == 3370
     assert result["release_strata"][VOTEVIEW_R2_STRATUM] == 1
     assert result["release_strata"][CL_FJC_STRATUM] == 3710
@@ -137,8 +144,10 @@ def test_the_precision_gate_checks_actual_release_strata_including_witnesses_and
     assert result["release_strata"][CT_OFFICIALS_BIO_STRATUM] == 7907
     assert result["release_strata"][CT_OFFICIALS_FJC_STRATUM] == 369
     assert result["release_strata"][CT_OFFICIALS_NOM_STRATUM] == 9242
-    assert result["release_rows"] == 77_113  # 44,714 seed-v32 + 4,876 3A + 10,005 3B + 17,518 3C
-    assert result["n"] == 4710 and result["one_sided_lower"] >= THRESHOLD
+    assert result["release_strata"][FEC_DEDUPE_STRATUM] == 2730
+    assert result["release_strata"][FEC_SPINE_LINK_STRATUM] == 37
+    assert result["release_rows"] == 79_880  # 77,113 seed-v33 + 2,730 FEC dedupe + 37 FEC spine links
+    assert result["n"] == 4847 and result["one_sided_lower"] >= THRESHOLD
     # Individual owner:adjudication verdicts (Heffernan, Bartlett) are not gated strata; rule ratifications ARE.
     counts = person_merge_bearing_counts(judgements)
     assert not any("owner-adjudication@" in s for s in counts)
@@ -296,7 +305,7 @@ def test_post_estimate_audit_registry_folds_new_strata_and_rejects_digest_mismat
     aug_pins = AugmentedPins({"wave2-lobbyist-audit": audit_payload}, {"wave2-lobbyist-audit": audit_sha})
 
     res = precision_gate(aug_pins, post_estimate_registry=extended_registry)  # type: ignore[arg-type]
-    assert res["n"] == 4710 + 40
+    assert res["n"] == 4847 + 40
     assert res["one_sided_lower"] >= THRESHOLD
     assert res["covered_strata"][new_stratum] == {"N_h": 4_000, "n": 40, "successes": 40, "census": False}
     assert res["audit_pins"]["wave2-lobbyist-audit"] == audit_sha
@@ -326,8 +335,8 @@ def test_plan_stratum_sample_size_reproduces_kish_neff_cliff_and_plans_budgets()
 
     # Reproduce exact baseline pooled_lower() via simulate_pooled_lower().
     base_sim = simulate_pooled_lower(baseline)
-    assert base_sim["n_eff"] == pytest.approx(731.9618524521674, abs=1e-12)
-    assert base_sim["one_sided_lower"] == pytest.approx(0.9959156201431427, abs=1e-12)
+    assert base_sim["n_eff"] == pytest.approx(778.5520600230309, abs=1e-12)
+    assert base_sim["one_sided_lower"] == pytest.approx(0.9961595681455535, abs=1e-12)
     assert base_sim["clears_threshold"] is True
 
     # Kish n_eff cliff: adding a large new stratum N_h = 51,755 with 0 errors fails at n_h=40 and n_h=50!
@@ -340,18 +349,18 @@ def test_plan_stratum_sample_size_reproduces_kish_neff_cliff_and_plans_budgets()
     plan_99 = plan_stratum_sample_size(baseline, ("wave3-large", 51_755, 0), target_lower=THRESHOLD)
     assert plan_99["feasible"] is True
     n_req = plan_99["n_h"]
-    assert n_req == 57
-    assert plan_99["n_eff"] == pytest.approx(301.5928548870494, abs=1e-6)
+    assert n_req == 54
+    assert plan_99["n_eff"] == pytest.approx(300.06541753786104, abs=1e-6)
     assert plan_99["one_sided_lower"] >= THRESHOLD
     sim_below = simulate_pooled_lower(baseline, [("wave3-large", 51_755, 0, n_req - 1)])
     assert sim_below["one_sided_lower"] < THRESHOLD
 
-    # Tolerating 1 error in the new stratum pushes the required sample well above 130 (and >170 at 0.992 margin).
+    # Tolerating 1 error in the new stratum pushes the required sample well above 125 (and >=170 at 0.992 margin).
     plan_err1 = plan_stratum_sample_size(baseline, ("wave3-large", 51_755, 1), target_lower=THRESHOLD)
-    assert plan_err1["feasible"] is True and plan_err1["n_h"] == 135
+    assert plan_err1["feasible"] is True and plan_err1["n_h"] == 130
     assert plan_err1["one_sided_lower"] >= THRESHOLD
     plan_err1_992 = plan_stratum_sample_size(baseline, ("wave3-large", 51_755, 1), target_lower=0.992)
-    assert plan_err1_992["feasible"] is True and plan_err1_992["n_h"] == 177
+    assert plan_err1_992["feasible"] is True and plan_err1_992["n_h"] == 170
     assert plan_err1_992["one_sided_lower"] >= 0.992
 
     # Standalone (unpooled) stratum N_h = 51,755 at 0 errors requires n_h = 299 (classic 3/n rule of thumb).
@@ -363,7 +372,7 @@ def test_plan_stratum_sample_size_reproduces_kish_neff_cliff_and_plans_budgets()
     plan_992 = plan_stratum_sample_size(
         baseline, ProposedStratum("wave3-large", 51_755, expected_errors=0), target_lower=0.992
     )
-    assert plan_992["feasible"] is True and plan_992["n_h"] == 74 > n_req
+    assert plan_992["feasible"] is True and plan_992["n_h"] == 70 > n_req
     assert plan_992["one_sided_lower"] >= 0.992
 
     # Multi-stratum Kish-optimal planning across two new strata (unambiguous vs ambiguous).

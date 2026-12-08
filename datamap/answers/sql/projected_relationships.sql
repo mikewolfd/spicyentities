@@ -1,9 +1,8 @@
 -- Standing relationships projected to current entities at $as_of: one row per relationship key whose two
 -- endpoints resolve. An identifier resolves when current at $as_of (one redirect hop); a mention key resolves
 -- only through a current positive judgement whose other side is such an identifier, in any system.
--- Stage 1 resolves object endpoints first (~36K landed keys) and prunes all unlanded object episodes (such as
--- ~743K latent LDA registrant/client edges) immediately before resolving subject endpoints on only the surviving
--- rows, keeping DataFusion peak_pool lean without any GROUP BY over all relationship_ids.
+-- Object and subject endpoints resolve independently, attach spine publishability once per unique endpoint,
+-- and build small hash tables on the resolved endpoints while streaming entity_relationships.
 WITH obj_keys AS (
   SELECT DISTINCT object_system AS source_system, object_identifier AS source_identifier
   FROM entity_relationships
@@ -40,7 +39,12 @@ mention AS (
   WHERE (i.valid_from IS NULL OR i.valid_from <= CAST($as_of AS DATE))
     AND (i.valid_through IS NULL OR i.valid_through >= CAST($as_of AS DATE))
 ),
-obj_endpoint AS (
+pub_spine AS (
+  SELECT person_id AS entity_id FROM people WHERE audience = 'publishable'
+  UNION ALL
+  SELECT org_id AS entity_id FROM organizations WHERE audience = 'publishable'
+),
+obj_endpoint_raw AS (
   SELECT source_system, source_identifier, MIN(entity_id) AS entity_id
   FROM (
     SELECT source_system, source_identifier, entity_id FROM obj_idx
@@ -49,14 +53,37 @@ obj_endpoint AS (
   ) AS u
   GROUP BY source_system, source_identifier
 ),
+obj_endpoint AS (
+  SELECT o.source_system, o.source_identifier, o.entity_id,
+    CASE WHEN a.entity_id IS NOT NULL THEN 1 ELSE 0 END AS is_pub
+  FROM obj_endpoint_raw AS o
+  LEFT JOIN pub_spine AS a ON a.entity_id = o.entity_id
+),
 obj_resolved AS (
-  SELECT e.*, o.entity_id AS object_entity_id
-  FROM entity_relationships AS e
-  JOIN obj_endpoint AS o ON o.source_system = e.object_system AND o.source_identifier = e.object_identifier
+  SELECT
+    e.relationship_key,
+    e.relationship_type,
+    e.subject_kind,
+    e.subject_system,
+    e.subject_identifier,
+    e.object_kind,
+    e.object_system,
+    e.object_identifier,
+    e.valid_from,
+    e.valid_through,
+    e.first_observed_on,
+    e.last_observed_on,
+    e.role_detail,
+    e.asserted_by,
+    e.audience,
+    o.entity_id AS object_entity_id,
+    o.is_pub AS object_pub
+  FROM obj_endpoint AS o
+  JOIN entity_relationships AS e ON e.object_system = o.source_system AND e.object_identifier = o.source_identifier
 ),
 subj_keys AS (
   SELECT DISTINCT subject_system AS source_system, subject_identifier AS source_identifier
-  FROM obj_resolved
+  FROM entity_relationships
 ),
 subj_idx AS (
   SELECT i.source_system, i.source_identifier,
@@ -67,7 +94,7 @@ subj_idx AS (
   WHERE (i.valid_from IS NULL OR i.valid_from <= CAST($as_of AS DATE))
     AND (i.valid_through IS NULL OR i.valid_through >= CAST($as_of AS DATE))
 ),
-subj_endpoint AS (
+subj_endpoint_raw AS (
   SELECT source_system, source_identifier, MIN(entity_id) AS entity_id
   FROM (
     SELECT source_system, source_identifier, entity_id FROM subj_idx
@@ -76,19 +103,53 @@ subj_endpoint AS (
   ) AS u
   GROUP BY source_system, source_identifier
 ),
+subj_endpoint AS (
+  SELECT s.source_system, s.source_identifier, s.entity_id,
+    CASE WHEN a.entity_id IS NOT NULL THEN 1 ELSE 0 END AS is_pub
+  FROM subj_endpoint_raw AS s
+  LEFT JOIN pub_spine AS a ON a.entity_id = s.entity_id
+),
+-- E3 section 2, rule B: a committee naming itself as its connected organization carries no information, so once its
+-- mention resolves (another committee named the same organization) that self-reference projects no edge.
 resolved AS (
-  SELECT e.*, s.entity_id AS subject_entity_id
-  FROM obj_resolved AS e
-  JOIN subj_endpoint AS s ON s.source_system = e.subject_system AND s.source_identifier = e.subject_identifier
+  SELECT
+    e.relationship_key,
+    e.relationship_type,
+    e.subject_kind,
+    e.subject_system,
+    e.subject_identifier,
+    s.entity_id AS subject_entity_id,
+    e.object_kind,
+    e.object_system,
+    e.object_identifier,
+    e.object_entity_id,
+    e.valid_from,
+    e.valid_through,
+    e.first_observed_on,
+    e.last_observed_on,
+    e.role_detail,
+    e.asserted_by,
+    CASE WHEN e.audience = 'publishable' AND s.is_pub = 1 AND e.object_pub = 1 THEN 1 ELSE 0 END AS is_pub
+  FROM subj_endpoint AS s
+  JOIN obj_resolved AS e ON e.subject_system = s.source_system AND e.subject_identifier = s.source_identifier
+  WHERE NOT (e.relationship_type = 'connected_organization' AND s.entity_id = e.object_entity_id)
 ),
 -- One row per (key, asserter): its span, whether as_of falls in an episode, and its episodes.
+-- Endpoint columns are functionally determined by relationship_key; keeping them in GROUP BY avoids
+-- heap-allocated Utf8 MIN accumulators across per_asserter + per_key in DataFusion's fair memory pool.
 per_asserter AS (
-  SELECT relationship_key, asserted_by,
-    MIN(relationship_type) AS relationship_type,
-    MIN(subject_kind) AS subject_kind, MIN(subject_system) AS subject_system,
-    MIN(subject_identifier) AS subject_identifier, MIN(subject_entity_id) AS subject_entity_id,
-    MIN(object_kind) AS object_kind, MIN(object_system) AS object_system,
-    MIN(object_identifier) AS object_identifier, MIN(object_entity_id) AS object_entity_id,
+  SELECT
+    relationship_key,
+    asserted_by,
+    relationship_type,
+    subject_kind,
+    subject_system,
+    subject_identifier,
+    subject_entity_id,
+    object_kind,
+    object_system,
+    object_identifier,
+    object_entity_id,
     MIN(valid_from) AS span_from,
     MAX(COALESCE(valid_through, DATE '9999-12-31')) AS span_through,
     MAX(CASE WHEN valid_from <= CAST($as_of AS DATE)
@@ -107,17 +168,33 @@ per_asserter AS (
              THEN 1 ELSE 0 END) AS assumed_flag,
     COUNT(*) AS episodes,
     MAX(role_detail) AS role_detail,
-    MIN(audience) AS edge_audience
+    MIN(is_pub) AS is_pub
   FROM resolved
-  GROUP BY relationship_key, asserted_by
+  GROUP BY
+    relationship_key,
+    asserted_by,
+    relationship_type,
+    subject_kind,
+    subject_system,
+    subject_identifier,
+    subject_entity_id,
+    object_kind,
+    object_system,
+    object_identifier,
+    object_entity_id
 ),
 per_key AS (
-  SELECT relationship_key,
-    MIN(relationship_type) AS relationship_type,
-    MIN(subject_kind) AS subject_kind, MIN(subject_system) AS subject_system,
-    MIN(subject_identifier) AS subject_identifier, MIN(subject_entity_id) AS subject_entity_id,
-    MIN(object_kind) AS object_kind, MIN(object_system) AS object_system,
-    MIN(object_identifier) AS object_identifier, MIN(object_entity_id) AS object_entity_id,
+  SELECT
+    relationship_key,
+    relationship_type,
+    subject_kind,
+    subject_system,
+    subject_identifier,
+    subject_entity_id,
+    object_kind,
+    object_system,
+    object_identifier,
+    object_entity_id,
     MAX(role_detail) AS role_detail,
     MIN(span_from) AS valid_from,
     CASE WHEN MAX(span_through) < DATE '9999-12-31' THEN MAX(span_through) END AS valid_through,
@@ -126,9 +203,19 @@ per_key AS (
     array_to_string(array_sort(array_agg(asserted_by)), '; ') AS asserted_by,
     SUM(episodes) AS episode_count,
     COUNT(*) > 1 AND (MIN(span_from) <> MAX(span_from) OR MIN(span_through) <> MAX(span_through)) AS conflict,
-    MIN(edge_audience) AS edge_audience
+    MIN(is_pub) AS is_pub
   FROM per_asserter
-  GROUP BY relationship_key
+  GROUP BY
+    relationship_key,
+    relationship_type,
+    subject_kind,
+    subject_system,
+    subject_identifier,
+    subject_entity_id,
+    object_kind,
+    object_system,
+    object_identifier,
+    object_entity_id
 ),
 -- E3 section 3 (owner rulings 2026-12-05): one asserter is preferred for what is current, per type. USAspending's
 -- recipient profile names a child's current ultimate parent whenever it names one; the candidate's own Form 2
@@ -141,11 +228,6 @@ preferred AS (
      OR (relationship_type = 'principal_campaign_committee' AND asserted_by = 'fec:candidate-master'
          AND valid_from <= CAST($as_of AS DATE)
          AND (valid_through IS NULL OR valid_through >= CAST($as_of AS DATE)))
-),
-aud AS (
-  SELECT person_id AS entity_id, audience FROM people
-  UNION ALL
-  SELECT org_id AS entity_id, audience FROM organizations
 )
 SELECT
   k.relationship_key,
@@ -162,20 +244,22 @@ SELECT
   k.role_detail,
   k.valid_from,
   k.valid_through,
-  k.is_current AND pf.subject_identifier IS NULL AS is_current,
-  k.assumed_open AND pf.subject_identifier IS NULL AS assumed_open,
+  k.is_current AND (
+    pf.subject_identifier IS NULL
+    OR (k.relationship_type = 'ultimate_parent' AND k.asserted_by LIKE '%usaspending:recipient-profile%')
+    OR (k.relationship_type = 'principal_campaign_committee' AND k.asserted_by LIKE '%fec:candidate-master%')
+  ) AS is_current,
+  k.assumed_open AND (
+    pf.subject_identifier IS NULL
+    OR (k.relationship_type = 'ultimate_parent' AND k.asserted_by LIKE '%usaspending:recipient-profile%')
+    OR (k.relationship_type = 'principal_campaign_committee' AND k.asserted_by LIKE '%fec:candidate-master%')
+  ) AS assumed_open,
   k.asserted_by,
   k.episode_count,
   k.conflict,
-  CASE WHEN k.edge_audience = 'publishable' AND sa.audience = 'publishable' AND oa.audience = 'publishable'
-       THEN 'publishable' ELSE 'internal_evidence_only' END AS audience
-FROM per_key AS k
-LEFT JOIN aud AS sa ON sa.entity_id = k.subject_entity_id
-LEFT JOIN aud AS oa ON oa.entity_id = k.object_entity_id
-LEFT JOIN preferred AS pf ON pf.relationship_type = k.relationship_type
+  CASE WHEN k.is_pub = 1 THEN 'publishable' ELSE 'internal_evidence_only' END AS audience
+-- Pure equi-join with preferred on the build (left) side avoids DataFusion 53's tiny-batch compaction storm
+-- from non-equi LIKE filters inside ON while streaming per_key without collecting it into memory.
+FROM preferred AS pf
+RIGHT JOIN per_key AS k ON pf.relationship_type = k.relationship_type
   AND pf.subject_system = k.subject_system AND pf.subject_identifier = k.subject_identifier
-  AND NOT (k.relationship_type = 'ultimate_parent' AND k.asserted_by LIKE '%usaspending:recipient-profile%')
-  AND NOT (k.relationship_type = 'principal_campaign_committee' AND k.asserted_by LIKE '%fec:candidate-master%')
--- E3 section 2, rule B: a committee naming itself as its connected organization carries no information, so once its
--- mention resolves (another committee named the same organization) that self-reference projects no edge.
-WHERE NOT (k.relationship_type = 'connected_organization' AND k.subject_entity_id = k.object_entity_id)

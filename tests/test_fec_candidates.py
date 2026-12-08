@@ -5,6 +5,7 @@ Wave 4A-1 Public FEC Candidates (``acquisitions/fec_candidates.py``, ticket ``ss
 from __future__ import annotations
 
 import json
+import os
 import re
 from hashlib import sha256
 from pathlib import Path
@@ -18,9 +19,13 @@ from spicyentities.acquisitions import fec_candidates as mod
 from spicyentities.acquisitions.manifest import atomic_write_json, sha256_bytes
 from spicyentities.bundles import BundleFile, Pins
 
-LIVE_BUNDLE_DIR = Path(
-    "/Users/mikewolfd/Work/artifacts/spicyentities-phase2-20261204/acquisitions/FEC-CANDIDATES"
-)
+
+def _live_bundle_dir() -> Path | None:
+    bundles_root = os.environ.get("SPICYENTITIES_BUNDLES_ROOT")
+    if not bundles_root:
+        return None
+    candidate = Path(bundles_root) / mod.BUNDLE_NAME
+    return candidate if (candidate / "RECEIPTS.json").is_file() else None
 
 
 # --- Helpers for synthetic 16-column FEC Parquet & synthetic spine fixtures -----------------------
@@ -1101,9 +1106,11 @@ def test_regression_p1_2_reserved_fec_ids_reanchor_and_split_mst_hub_cleanly(tmp
 # --- 8. Live Materialized Bundle Contract & Zero-PII Verification ---------------------------------
 
 
-@pytest.mark.skipif(not (LIVE_BUNDLE_DIR / "RECEIPTS.json").is_file(), reason="Live FEC-CANDIDATES bundle not materialized")
 def test_live_bundle_receipts_audits_determinism_and_zero_pii() -> None:
-    bundle = mod.load_fec_candidates_bundle(LIVE_BUNDLE_DIR, verify_receipts=True)
+    live_bundle_dir = _live_bundle_dir()
+    if live_bundle_dir is None:
+        pytest.skip("SPICYENTITIES_BUNDLES_ROOT not set or FEC-CANDIDATES bundle not materialized")
+    bundle = mod.load_fec_candidates_bundle(live_bundle_dir, verify_receipts=True)
     assert bundle is not None
     assert bundle.people.num_rows == 49_078
     assert bundle.memberships.num_rows == 51_808
@@ -1130,7 +1137,7 @@ def test_live_bundle_receipts_audits_determinism_and_zero_pii() -> None:
             if entry.stratum == mod.STRATUM_DEDUPE
             else mod.AUDIT_FILENAMES["spine_link_audit"]
         )
-        raw = (LIVE_BUNDLE_DIR / "audit" / fname).read_bytes()
+        raw = (live_bundle_dir / "audit" / fname).read_bytes()
         assert sha256(raw).hexdigest() == entry.expected_sha256
         assert entry.validator is not None
         entry.validator(raw)
@@ -1141,3 +1148,41 @@ def test_live_bundle_receipts_audits_determinism_and_zero_pii() -> None:
     assert s1 == s2
     assert len(s1["dedupe_audit"]) == 100
     assert len(s1["spine_link_audit"]) == 37
+
+
+def test_wave4_shared_module_wiring_stays_in_sync() -> None:
+    """Verify rulings, precision registry, bundle pins, guards, and acquisitions registry match fec_candidates."""
+    from spicyentities import bundles, guards, precision, rulings
+    from spicyentities.acquisitions.registry import REGISTRY
+
+    assert "fec_candidates" in REGISTRY
+    spec = REGISTRY["fec_candidates"]
+    expected_pins = (*mod.FEC_PIN_KEYS.values(), *mod.FEC_AUDIT_PIN_KEYS.values())
+    assert set(spec.pinned_bundle_keys) == set(expected_pins)
+    for pin_key in expected_pins:
+        assert pin_key in bundles.BUNDLE_FILES
+    for audit_pin in mod.FEC_AUDIT_PIN_KEYS.values():
+        assert bundles.OWNER_FILES.get(audit_pin) == "owner_adjudication_file"
+
+    assert rulings.PUBLIC_FEDERAL_CANDIDATES == mod.PUBLIC_FEDERAL_CANDIDATES
+    assert mod.PUBLIC_FEDERAL_CANDIDATES in rulings.AUDIENCE_RULINGS
+    for ruling_id, (disp, text) in mod.FEC_RULING_SPECS.items():
+        assert ruling_id in rulings.RULINGS
+        assert rulings.RULINGS[ruling_id].disposition == disp
+        assert rulings.RULINGS[ruling_id].text == text
+    for cat, ruling_id in mod.FEC_CATEGORY_RULINGS.items():
+        assert rulings.CATEGORY_RULINGS.get(cat) == ruling_id
+
+    assert "fec_candidate" in guards.RECOVERY_OVERRIDES
+    assert "fec_candidate" in guards.anchor_recovery_systems()
+    assert "fec_candidate" not in guards.once_per_entity_systems()
+
+    by_stratum = {e.stratum: e for e in precision.POST_ESTIMATE_AUDIT_REGISTRY}
+    for entry in mod.audit_registry_entries():
+        reg_entry = by_stratum[entry.stratum]
+        assert reg_entry.evidence_pin == entry.evidence_pin
+        assert reg_entry.N_h == entry.N_h
+        assert reg_entry.n == entry.n
+        assert reg_entry.successes == entry.successes
+        assert reg_entry.census == entry.census
+        assert reg_entry.expected_sha256 == entry.expected_sha256

@@ -44,7 +44,7 @@ from spicyentities.relationships import (
     apply_relationship_audience_policy,
     require_allowed,
 )
-from spicyentities.rulings import AUDIENCE_RULINGS, PUBLIC_FEDERAL_RECORDS
+from spicyentities.rulings import AUDIENCE_RULINGS, PUBLIC_FEDERAL_CANDIDATES, PUBLIC_FEDERAL_RECORDS
 
 
 def _guard_sql(name: str, as_of: str = "2026-11-22", object_table: str = "projected_relationships") -> str:
@@ -249,6 +249,7 @@ def _synthetic_graph() -> dict[str, pa.Table]:
 
 def test_audience_policy_constants_and_discovery_classification() -> None:
     assert PUBLIC_FEDERAL_RECORDS in AUDIENCE_RULINGS
+    assert PUBLIC_FEDERAL_CANDIDATES in AUDIENCE_RULINGS
     assert ANCHORED["sam"] == ("sam_registrant", "publishable")
     assert ANCHORED["fec_committee"] == ("political_committee", "publishable")
     expected_types = {
@@ -617,6 +618,8 @@ def test_assembled_people_and_judgements_preserve_private_individual_boundaries(
     assert by_role_aud[("executive_official", "internal_evidence_only")] == 0
     assert by_role_aud[("lobbyist", "publishable")] == 76_962
     assert by_role_aud[("lobbyist", "internal_evidence_only")] == 0
+    assert by_role_aud[("federal_candidate", "publishable")] == 49_078
+    assert by_role_aud[("federal_candidate", "internal_evidence_only")] == 0
 
     # Every negative judgement stays internal_evidence_only.
     neg_audiences = {j["audience"] for j in assembled_release["linked/entity-judgements"] if j["judgement"] == "negative"}

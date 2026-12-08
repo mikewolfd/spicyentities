@@ -1090,6 +1090,78 @@
       "sha256": "f9d0b1513a9116935a6ddc7464970fadc3323ca3b5c3a628496f4e2e310cb4c6",
       "sourceUrl": null,
       "fetchedAt": "2026-12-08T11:02:13Z"
+    },
+    {
+      "name": "fec-candidates-receipts",
+      "bundle": "FEC-CANDIDATES",
+      "path": "FEC-CANDIDATES/RECEIPTS.json",
+      "bytes": 6383,
+      "sha256": "96a640d128e8eebef42557840eaa8b27d2ca6af03468ed63ff67417bd982c1de",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T14:00:00Z"
+    },
+    {
+      "name": "fec-candidates-people",
+      "bundle": "FEC-CANDIDATES",
+      "path": "FEC-CANDIDATES/out/fec_candidate_people.parquet",
+      "bytes": 1319064,
+      "sha256": "e687828f5ebe2948223ef588ec256cd25a17fc9edd41d0e5b6bfe70ab9461771",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T14:00:00Z"
+    },
+    {
+      "name": "fec-candidates-memberships",
+      "bundle": "FEC-CANDIDATES",
+      "path": "FEC-CANDIDATES/out/fec_candidate_memberships.parquet",
+      "bytes": 1334228,
+      "sha256": "bcc167af6c2d9083751408ffc2143a44293ccd3064de52c71df4100993d55d59",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T14:00:00Z"
+    },
+    {
+      "name": "fec-candidates-dedupe-links",
+      "bundle": "FEC-CANDIDATES",
+      "path": "FEC-CANDIDATES/out/fec_candidate_dedupe_links.parquet",
+      "bytes": 247816,
+      "sha256": "aaa864c68b6f84fbb6cf73e37ba61be02abacc971d9dcae87b8cbccb12835e3f",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T14:00:00Z"
+    },
+    {
+      "name": "fec-candidates-spine-links",
+      "bundle": "FEC-CANDIDATES",
+      "path": "FEC-CANDIDATES/out/fec_candidate_spine_links.parquet",
+      "bytes": 16392,
+      "sha256": "52b086a872da9d783d245cec9a2434367183217ada6fc0f5dfd2435329e6b685",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T14:00:00Z"
+    },
+    {
+      "name": "fec-candidates-held",
+      "bundle": "FEC-CANDIDATES",
+      "path": "FEC-CANDIDATES/out/held_candidates.parquet",
+      "bytes": 12723,
+      "sha256": "b4b93a17a9153e7946c386fe781d69c1428b1bb296e5edd5fc97cfaee7cec337",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-08T14:00:00Z"
+    },
+    {
+      "name": "fec-candidates-dedupe-audit",
+      "bundle": "FEC-CANDIDATES",
+      "path": "FEC-CANDIDATES/audit/fec-dedupe-audit.json",
+      "bytes": 73951,
+      "sha256": "e848a27148138df3ba8a9a95e5046d369ecea7c703bb1c309a232e48b1070b73",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-08T14:00:00Z"
+    },
+    {
+      "name": "fec-candidates-spine-link-audit",
+      "bundle": "FEC-CANDIDATES",
+      "path": "FEC-CANDIDATES/audit/fec-spine-link-audit.json",
+      "bytes": 27604,
+      "sha256": "90a122ff095e721ec024466e7f06cedc274d96d8622808931a9a7a173d7e2936",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-08T14:00:00Z"
     }
   ]
 }

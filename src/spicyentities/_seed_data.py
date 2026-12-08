@@ -1894,6 +1894,10 @@ def _apply_wave3_overlay(
         build_ct_official_witnesses_landing,
         load_ct_official_witnesses_bundle,
     )
+    from spicyentities.acquisitions.fec_candidates import (
+        build_fec_candidates_landing,
+        load_fec_candidates_bundle,
+    )
     from spicyentities.acquisitions.lda_lobbyists import (
         BUNDLE_CLAIMS_SCHEMA,
         LDA_PIN_KEYS,
@@ -2205,6 +2209,52 @@ def _apply_wave3_overlay(
             extra_claims_sources |= ct.sources
         extra_judgements.extend(ct.ct_judgements)
 
+    # --- Stream 4A-1: Public FEC Federal Candidates (11-col PII allowlist, Splink dedupe, spine links) ---
+    fec_people_landing = empty_people_landing()
+    fec_bundle = load_fec_candidates_bundle(pins, verify_receipts=True)
+    if fec_bundle is not None:
+        fec_spine_entities: list[dict[str, Any]] = []
+        fec_reserved_ids: set[str] = set()
+        for spec in out_specs:
+            if spec["kind"] != "person":
+                continue
+            if spec["anchor"][0] == "fec_candidate":
+                fec_reserved_ids.add(spec["anchor"][1])
+            for sys_name, val, *_ in spec["identifiers"]:
+                if sys_name == "fec_candidate":
+                    fec_reserved_ids.add(val)
+            if spec["row"]["status"] == "active":
+                fec_spine_entities.append({
+                    "anchor": spec["anchor"],
+                    "canonical_name": spec["row"]["canonical_name"],
+                    "primary_role": spec["row"]["primary_role"],
+                    "audience": spec["row"]["audience"],
+                    "identifiers": [(s, v) for s, v, *_ in spec["identifiers"]],
+                })
+        fec = build_fec_candidates_landing(
+            fec_bundle,
+            existing_spine_entities=fec_spine_entities,
+            reserved_fec_ids=fec_reserved_ids,
+        )
+        fec_people_landing = fec.people_landing
+        for att in fec.spine_attachments:
+            target_anchor = att["target_anchor"]
+            if target_anchor not in person_idx_by_anchor:
+                raise ValueError(f"Wave 4A-1 FEC spine-link target {target_anchor} not found in landed spine")
+            target_spec = _clone_spec(target_anchor)
+            existing_pairs = {(s, v) for s, v, *_ in target_spec["identifiers"]}
+            if (att["source_system"], att["source_identifier"]) not in existing_pairs:
+                target_spec["identifiers"].append(
+                    (att["source_system"], att["source_identifier"], False, att["valid_from"], att["valid_through"])
+                )
+        extra_claims_py.extend(fec.spine_claims)
+        if fec.claims_bulk.num_rows > 0:
+            extra_claims_bulk.append(fec.claims_bulk)
+            extra_claims_sources |= fec.sources
+        extra_judgements.extend(fec.judgements)
+        extra_queue.extend(fec.held_queue)
+        extra_decided.update(fec.held_decided)
+
     if non_a3_extra_rows:
         non_a3_extra_sources: set[str] = set()
         if nom is not None and nom.non_a3_identifiers:
@@ -2240,6 +2290,8 @@ def _apply_wave3_overlay(
         bulk_parts.append(nom.exec_people_landing)
     if lda_people_landing.entities.num_rows > 0:
         bulk_parts.append(lda_people_landing)
+    if fec_people_landing.entities.num_rows > 0:
+        bulk_parts.append(fec_people_landing)
     bulk_people = _combine_people_landings(bulk_parts, extra_identifiers=extra_id_tables)
 
     return _Wave3Overlay(

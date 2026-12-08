@@ -226,11 +226,18 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # former_official_of edges, 235 closed error names, 119 held ambiguous/cut rows), and link-only CT federal civilian
 # official witnesses (Stream 3C: +0 new ledger IDs, 7,907 Bioguide + 369 FJC + 9,242 Senate nominee witness links across
 # 10 newly blind-audited precision strata totaling 25 strata), pruning projected_relationships and organization_crosswalk
-# for bounded DataFusion peak RAM and sealing Ledger Shard 11.
-SEED_VERSION = "seed-v33"
+# for bounded DataFusion peak RAM and sealing Ledger Shard 11; seed-v34 (ss-si6u, Wave 4A-1 Civic Person Resolution)
+# lands public FEC federal candidates under a hard 11-column PII allowlist and embedded-PII scrubber (49,078 net-new
+# federal_candidate people via BulkRows, 51,808 memberships, 2,730 Splink + anti-chaining cross-campaign dedupe links,
+# 37 seed-v33 spine links across 2 newly blind-audited precision strata totaling 27 strata, and 234 held/closed review
+# queue rows), activating +42K newly publishable FEC candidate-committee projected_relationships against existing
+# fec_committee organizations, adding fec_candidate to RECOVERY_OVERRIDES, and tightening guard:witness-positive-is-ratified
+# with inline unratified-quarantine exclusion on official_j.
+SEED_VERSION = "seed-v34"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
-    "linked/people": ("wit-ct-people", "cl-scdb-receipts", "nom-receipts", "lda-lobbyists-receipts"),
+    "linked/people": ("wit-ct-people", "cl-scdb-receipts", "nom-receipts", "lda-lobbyists-receipts",
+                      "fec-candidates-receipts"),
     "linked/entity-labels": ("gb-committee-labels", "gb-court-fjc-labels"),
     # F5: the owner memo decides the owner judgements, the UAB Medicine split and Delta Career Institute's
     # corrected organization row, and its deactivation event.
@@ -239,14 +246,17 @@ DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
                                  "nom-receipts", "nom-audit-intra", "nom-audit-fjc", "nom-audit-bio", "nom-audit-nona3",
                                  "lda-lobbyists-receipts", "lda-audit-corrob-high", "lda-audit-full-mid",
                                  "lda-audit-bio-moc", "ct-officials-receipts", "ct-officials-bio-audit",
-                                 "ct-officials-fjc-audit", "ct-officials-nom-audit"),
+                                 "ct-officials-fjc-audit", "ct-officials-nom-audit",
+                                 "fec-candidates-receipts", "fec-candidates-dedupe-links",
+                                 "fec-candidates-spine-links", "fec-candidates-dedupe-audit",
+                                 "fec-candidates-spine-link-audit"),
     "linked/organizations": ("est-a-reverify",),
     "linked/entity-lifecycle-events": ("est-a-reverify", "wit-ct-people", "lda-lobbyists-receipts"),
     "linked/entity-redirects": ("wit-ct-people", "lda-lobbyists-receipts"),
     # E3 section 7's landing gate decides which UnitID reuse rows close.
     "linked/review-queue": ("land3-unitid-locations", "rl-committee-cycles", "est-estimate-md", "wit-ct-witnesses",
                             "wit-ct-witness-key-map", "wit-ct-manifest", "wit-ct-people", "cl-scdb-receipts",
-                            "nom-receipts", "lda-lobbyists-receipts"),
+                            "nom-receipts", "lda-lobbyists-receipts", "fec-candidates-receipts"),
     # Witness S1: the CT release decides each decision's witness_key status; the index and receipts tie the decisions
     # file to its spicy-regs generation.
     "source/identity-review-events": ("wit-ct-witnesses", "wit-ct-witness-key-map", "wit-ct-manifest",

@@ -454,6 +454,32 @@ REGISTRY: Mapping[str, SourceSpec] = {
             "ct-officials-nom-audit",
         ),
     ),
+    "fec_candidates": SourceSpec(
+        source_id="fec_candidates",
+        family="FEC-CANDIDATES",
+        bundle="FEC-CANDIDATES",
+        title="Public FEC Federal Candidate Registrations & Cross-Campaign Deduplication",
+        module="spicyentities.acquisitions.fec_candidates",
+        upstream_urls=(
+            "https://data.spicygov.ai/generations/fec-candidate-history/9b46012b2f206ec5c2ea46a2765c9eca866fa58eee38a22de68c013ffdf341ec/fec_candidate_history.parquet",
+        ),
+        pinning_policy="Upstream fec_candidate_history.parquet verified by byte size and SHA-256 in FEC-CANDIDATES/RECEIPTS.json; 5 output Parquets and 2 blind-audit JSON files pinned in bundles/phase2.pin.json.",
+        expected_outputs=(
+            "FEC-CANDIDATES/RECEIPTS.json",
+            "FEC-CANDIDATES/out/fec_candidate_people.parquet",
+            "FEC-CANDIDATES/out/fec_candidate_memberships.parquet",
+            "FEC-CANDIDATES/out/fec_candidate_dedupe_links.parquet",
+            "FEC-CANDIDATES/out/fec_candidate_spine_links.parquet",
+            "FEC-CANDIDATES/out/held_candidates.parquet",
+        ),
+        audience_policy="publishable (public FEC federal candidate registrations under owner-public-federal-candidates@2026-12-08); junk, embedded-PII-corrupted, re-issued mixed-person IDs, and anti-chaining cuts stay held/closed.",
+        statutory_notes="Hard 11-column PII allowlist (never reads street_1, street_2, city, state, zip) plus embedded-PII name scrubber; strictly excludes campaign contribution records (52 U.S.C. 30111(a)(4)) and financial disclosures (5 U.S.C. 13107).",
+        pinned_bundle_keys=(
+            "fec-candidates-receipts", "fec-candidates-people", "fec-candidates-memberships",
+            "fec-candidates-dedupe-links", "fec-candidates-spine-links", "fec-candidates-held",
+            "fec-candidates-dedupe-audit", "fec-candidates-spine-link-audit",
+        ),
+    ),
     "wit-audit": SourceSpec(
         source_id="wit-audit",
         family="WIT",

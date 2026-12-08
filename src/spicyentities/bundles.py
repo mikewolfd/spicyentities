@@ -235,6 +235,23 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
     "ct-officials-bio-audit": ("CT-OFFICIALS", "CT-OFFICIALS/audit/ct_bio_audit.json", None, "2026-12-08T11:02:13Z"),
     "ct-officials-fjc-audit": ("CT-OFFICIALS", "CT-OFFICIALS/audit/ct_fjc_audit.json", None, "2026-12-08T11:02:13Z"),
     "ct-officials-nom-audit": ("CT-OFFICIALS", "CT-OFFICIALS/audit/ct_nom_audit.json", None, "2026-12-08T11:02:13Z"),
+    # Wave 4A-1 (ss-si6u, seed-v34): Public FEC Federal Candidates (hard 11-column PII allowlist, Splink +
+    # anti-chaining cross-campaign dedupe, seed-v33 spine alignment, and 2 blind-audit JSON files).
+    "fec-candidates-receipts": ("FEC-CANDIDATES", "FEC-CANDIDATES/RECEIPTS.json", _P4_STACK_URL, "2026-12-08T14:00:00Z"),
+    "fec-candidates-people": ("FEC-CANDIDATES", "FEC-CANDIDATES/out/fec_candidate_people.parquet", _P4_STACK_URL,
+                              "2026-12-08T14:00:00Z"),
+    "fec-candidates-memberships": ("FEC-CANDIDATES", "FEC-CANDIDATES/out/fec_candidate_memberships.parquet",
+                                   _P4_STACK_URL, "2026-12-08T14:00:00Z"),
+    "fec-candidates-dedupe-links": ("FEC-CANDIDATES", "FEC-CANDIDATES/out/fec_candidate_dedupe_links.parquet",
+                                    _P4_STACK_URL, "2026-12-08T14:00:00Z"),
+    "fec-candidates-spine-links": ("FEC-CANDIDATES", "FEC-CANDIDATES/out/fec_candidate_spine_links.parquet",
+                                   _P4_STACK_URL, "2026-12-08T14:00:00Z"),
+    "fec-candidates-held": ("FEC-CANDIDATES", "FEC-CANDIDATES/out/held_candidates.parquet", _P4_STACK_URL,
+                            "2026-12-08T14:00:00Z"),
+    "fec-candidates-dedupe-audit": ("FEC-CANDIDATES", "FEC-CANDIDATES/audit/fec-dedupe-audit.json", None,
+                                    "2026-12-08T14:00:00Z"),
+    "fec-candidates-spine-link-audit": ("FEC-CANDIDATES", "FEC-CANDIDATES/audit/fec-spine-link-audit.json", None,
+                                        "2026-12-08T14:00:00Z"),
 }
 
 
@@ -247,6 +264,7 @@ OWNER_FILES: Mapping[str, str] = {
         "nom-audit-intra", "nom-audit-fjc", "nom-audit-bio", "nom-audit-nona3",
         "lda-audit-corrob-high", "lda-audit-full-mid", "lda-audit-bio-moc",
         "ct-officials-bio-audit", "ct-officials-fjc-audit", "ct-officials-nom-audit",
+        "fec-candidates-dedupe-audit", "fec-candidates-spine-link-audit",
     ), "owner_adjudication_file"),
     **dict.fromkeys(("est-v3", "est-labels-a", "est-labels-b", "est-b2-labels-a", "est-b2-labels-b"),
                     "estimation_artifact"),

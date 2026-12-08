@@ -292,6 +292,7 @@ RECOVERY_OVERRIDES: Mapping[str, str] = {
     "lda_lobbyist": "owner ruling 5, 2026-12-06 (ss-37fx): one person per Senate-issued lobbyist ID",
     "ct_witness_appearance": "owner ruling 5, 2026-12-06 (ss-37fx): one person per CT hearing appearance",
     "senate_nomination": "one person per single-named Senate presidential nomination (ss-uwj0)",
+    "fec_candidate": "one person per clean FEC federal candidate registration ID (ss-si6u); re-issued mixed-person IDs are held out",
 }
 
 
@@ -1025,7 +1026,20 @@ def witness_guards(expected_events: int, expected_quarantined: int) -> list[dict
             f"""
 SELECT COUNT(*) AS violations FROM entity_judgements AS j
 WHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND {system} IN (j.left_source_system, j.right_source_system)
-  AND NOT {official_j}
+  AND NOT (
+    {official_j}
+    AND NOT EXISTS (
+      SELECT 1 FROM review_queue AS q
+      WHERE q.category = 'identity-review-quarantine'
+        AND (q.disposition IS DISTINCT FROM 'closed' OR q.ruling IS DISTINCT FROM 'owner-witness-v2-ratified-minted')
+        AND (
+          (q.left_source_system = j.left_source_system AND q.left_source_identifier = j.left_source_identifier)
+          OR (q.right_source_system = j.left_source_system AND q.right_source_identifier = j.left_source_identifier)
+          OR (q.left_source_system = j.right_source_system AND q.left_source_identifier = j.right_source_identifier)
+          OR (q.right_source_system = j.right_source_system AND q.right_source_identifier = j.right_source_identifier)
+        )
+    )
+  )
   AND NOT EXISTS (
     SELECT 1 FROM identity_review_events AS e
     WHERE e.decision = 'accepted' AND j.left_source_system = {system} AND j.left_source_identifier = e.witness_key

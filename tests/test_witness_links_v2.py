@@ -136,6 +136,8 @@ def _synthetic_catalog_ref() -> CatalogReference:
             "org:doj": "Justice Department",
             "org:state": "State Department",
             "org:epa": "Environmental Protection Agency",
+            "org:ssa": "Social Security Administration",
+            "org:dot": "Transportation Department",
         },
         se_org_kind={
             "org:dod": "federal_agency",
@@ -143,6 +145,8 @@ def _synthetic_catalog_ref() -> CatalogReference:
             "org:doj": "federal_agency",
             "org:state": "federal_agency",
             "org:epa": "federal_agency",
+            "org:ssa": "federal_agency",
+            "org:dot": "federal_agency",
         },
         se_org_slug_to_id={
             "defense-department": "org:dod",
@@ -150,6 +154,8 @@ def _synthetic_catalog_ref() -> CatalogReference:
             "justice-department": "org:doj",
             "state-department": "org:state",
             "environmental-protection-agency": "org:epa",
+            "social-security-administration": "org:ssa",
+            "transportation-department": "org:dot",
         },
         se_org_name_variants={
             "defense department": {"org:dod"},
@@ -614,8 +620,8 @@ def _write_synthetic_ct_raw(raw_dir: Path, *, inject_pk_collision: bool = False)
         # G6. FEC common-surname 18y-gap minor-party homonym (Mark Johnson NC 2020 vs Mark Andrew Johnson LIB 2002) -> BLOCKED!
         {
             "witness_key": "e000000000000006", "occasion": "meeting:3", "event_id": 3, "package_id": None,
-            "name": "Mark Johnson", "rank": None, "position": "Superintendent of Public Instruction",
-            "organization": "North Carolina Department of Public Instruction",
+            "name": "Mark Johnson", "rank": None, "position": "Governor",
+            "organization": "State of North Carolina",
             "on_behalf_of": None, "location": None, "witness_type": "Government - State",
             "bioguide_id": None, "superseded_by": None, "matched_bioguide_id": None, "match_basis": None,
             "person_key": "7777777777777777", "last_listed_on": dt.date(2020, 6, 1),
@@ -859,6 +865,462 @@ def test_audit_registry_entries_all_six_strata_and_validators() -> None:
             entry.validator(bad_doc)
 
 
+def test_round1_blind_review_p0_p1_p2_regression_guards(tmp_path: Path) -> None:
+    """Regression suite covering every P0/P1/P2 false-merge and guard hole from Round 1 blind review."""
+    import spicy_docs_persons as sdp
+    from spicyentities.acquisitions.ct_official_witnesses import NominationRecord
+
+    cat_ref = _synthetic_catalog_ref()
+
+    # P1-1: Municipal departments must NEVER infer federal Cabinet slugs.
+    assert mod.infer_federal_office_se_org(
+        "Commissioner", "New York City Department of Transportation", None, catalog_ref=cat_ref
+    )[0] is None
+    assert mod.infer_federal_office_se_org(
+        "Director", "City of Chicago Department of Transportation", None, catalog_ref=cat_ref
+    )[0] is None
+    assert mod.infer_federal_office_se_org(
+        "Commissioner", "County Department of Transportation", None, catalog_ref=cat_ref
+    )[0] is None
+
+    # P0-2a & P0-2b: Generic trade-association / bare AFL-CIO pairs and 2-token national-vs-state / cross-state guards.
+    assert mod.match_lda_org_strings(
+        ["american medical association"], {"medical association of georgia"}, role_tag="registrant"
+    ) is None
+    assert mod.match_lda_org_strings(
+        ["afl cio"], {"union label and service dept afl cio"}, role_tag="client"
+    ) is None
+    # Exact AFL-CIO HQ match is still preserved!
+    exact_afl = mod.match_lda_org_strings(["afl cio"], {"afl cio"}, role_tag="registrant")
+    assert exact_afl is not None and exact_afl[0] == "exact_registrant"
+    assert mod.match_lda_org_strings(
+        ["american widget council"], {"georgia widget council"}, role_tag="registrant"
+    ) is None
+    assert mod.match_lda_org_strings(
+        ["texas widget council"], {"georgia widget council"}, role_tag="registrant"
+    ) is None
+
+    # Quoted-nickname extractor sanity (handles quotes, TeX quotes, unclosed TeX quotes, preserves O'Shea).
+    assert mod.extract_quoted_nicknames('Joseph R. "Beau" Biden') == {"beau"}
+    assert mod.extract_quoted_nicknames("Robert ``Bob'' A. Taft") == {"bob"}
+    assert mod.extract_quoted_nicknames("C.L. ``Butch Otter") == {"butch"}
+    assert mod.extract_quoted_nicknames("Matthew O'Shea") == set()
+
+    # End-to-end synthetic check of ALL P0-1, P0-2, P0-3, and P1-2 cases + positive controls!
+    raw_dir = tmp_path / "r1_raw"
+    _write_parquet(
+        raw_dir / "meetings.parquet",
+        [
+            {"event_id": 10, "meeting_date": dt.date(2023, 5, 1), "congress": 118},
+            {"event_id": 11, "meeting_date": dt.date(2012, 6, 1), "congress": 112},
+            {"event_id": 12, "meeting_date": dt.date(2005, 4, 1), "congress": 109},
+            {"event_id": 13, "meeting_date": dt.date(1999, 3, 1), "congress": 106},
+            {"event_id": 14, "meeting_date": dt.date(2020, 9, 1), "congress": 116},
+            {"event_id": 15, "meeting_date": dt.date(2013, 2, 26), "congress": 113},
+            {"event_id": 16, "meeting_date": dt.date(2007, 5, 1), "congress": 110},
+        ],
+        _MEETINGS_SCHEMA,
+    )
+    _write_parquet(raw_dir / "people.parquet", [], _PEOPLE_SCHEMA)
+    _write_parquet(raw_dir / "organizations.parquet", [], _ORGS_SCHEMA)
+    _write_parquet(raw_dir / "organization_ids.parquet", [], _ORG_IDS_SCHEMA)
+    _write_parquet(raw_dir / "witness_organizations.parquet", [], _WIT_ORGS_SCHEMA)
+
+    _write_parquet(
+        raw_dir / "witnesses.parquet",
+        [
+            # P0-3: SSA OIG Deputy AIG Jeffrey Brown vs SSAB nominee Jeffrey Robert Brown -> BLOCKED!
+            {
+                "witness_key": "f000000000000001", "occasion": "meeting:10", "event_id": 10, "package_id": None,
+                "name": "Jeffrey Brown", "rank": None, "position": "Deputy Assistant Inspector General",
+                "organization": "Office of the Inspector General, Social Security Administration",
+                "on_behalf_of": None, "location": None, "witness_type": None,
+                "bioguide_id": None, "superseded_by": None, "matched_bioguide_id": None, "match_basis": None,
+                "person_key": None, "last_listed_on": dt.date(2023, 5, 1),
+            },
+            # P0-2: Dr. Donald J. Palmisano (AMA) vs Donald Jerome Palmisano Jr. (Medical Assoc of GA) -> BLOCKED!
+            {
+                "witness_key": "f000000000000002", "occasion": "meeting:12", "event_id": 12, "package_id": None,
+                "name": "Donald J. Palmisano", "rank": None, "position": "President",
+                "organization": "American Medical Association",
+                "on_behalf_of": None, "location": None, "witness_type": None,
+                "bioguide_id": None, "superseded_by": None, "matched_bioguide_id": None, "match_basis": None,
+                "person_key": None, "last_listed_on": dt.date(2005, 4, 1),
+            },
+            # P0-2: AFGE Local Steward Jimmy F. Sims Jr. (comma-split AFL-CIO) -> BLOCKED!
+            {
+                "witness_key": "f000000000000003", "occasion": "meeting:11", "event_id": 11, "package_id": None,
+                "name": "Jimmy F. Sims Jr.", "rank": None, "position": "AFGE Local 1738 Steward",
+                "organization": "American Federation of Government Employees, AFL-CIO",
+                "on_behalf_of": None, "location": None, "witness_type": None,
+                "bioguide_id": None, "superseded_by": None, "matched_bioguide_id": None, "match_basis": None,
+                "person_key": None, "last_listed_on": dt.date(2012, 6, 1),
+            },
+            # P0-1a: Beau Biden (DE AG) vs Joseph R. Biden Jr. -> BLOCKED!
+            {
+                "witness_key": "f000000000000004", "occasion": "meeting:11", "event_id": 11, "package_id": None,
+                "name": 'Joseph R. "Beau" Biden', "rank": None, "position": "Attorney General",
+                "organization": "State of Delaware",
+                "on_behalf_of": None, "location": None, "witness_type": None,
+                "bioguide_id": None, "superseded_by": None, "matched_bioguide_id": None, "match_basis": None,
+                "person_key": None, "last_listed_on": dt.date(2012, 6, 1),
+            },
+            # P0-1b: Gov. Thomas Kean Sr. (2005) vs Thomas H. Kean Jr. (b. 1968) -> BLOCKED!
+            {
+                "witness_key": "f000000000000005", "occasion": "meeting:12", "event_id": 12, "package_id": None,
+                "name": "Thomas Kean", "rank": None, "position": "Former Governor of New Jersey",
+                "organization": None,
+                "on_behalf_of": None, "location": None, "witness_type": None,
+                "bioguide_id": None, "superseded_by": None, "matched_bioguide_id": None, "match_basis": None,
+                "person_key": None, "last_listed_on": dt.date(2005, 4, 1),
+            },
+            # P0-1b: Gov. Bob Taft (1999) vs Sen. Robert Taft Jr. (1980, gap=19) -> BLOCKED!
+            {
+                "witness_key": "f000000000000006", "occasion": "meeting:13", "event_id": 13, "package_id": None,
+                "name": "Robert ``Bob'' A. Taft", "rank": None, "position": "Governor of Ohio",
+                "organization": None,
+                "on_behalf_of": None, "location": None, "witness_type": None,
+                "bioguide_id": None, "superseded_by": None, "matched_bioguide_id": None, "match_basis": None,
+                "person_key": None, "last_listed_on": dt.date(1999, 3, 1),
+            },
+            # P0-1b/c: Undated Floyd Davidson Spence Jr. vs deceased Rep. Floyd Spence -> BLOCKED!
+            {
+                "witness_key": "f000000000000007", "occasion": "pkg:1", "event_id": None, "package_id": None,
+                "name": "Floyd Davidson Spence Jr.", "rank": None, "position": "Owner & Instructor",
+                "organization": "Lake Murray Fitness Cycle, LLC, South Carolina",
+                "on_behalf_of": None, "location": None, "witness_type": None,
+                "bioguide_id": None, "superseded_by": None, "matched_bioguide_id": None, "match_basis": None,
+                "person_key": None, "last_listed_on": None,
+            },
+            # P0-1d: Alderman Matthew O'Shea (2020) vs Matthew C. O'Shea (2004-2006, gap=14) -> BLOCKED!
+            {
+                "witness_key": "f000000000000008", "occasion": "meeting:14", "event_id": 14, "package_id": None,
+                "name": "Matthew O'Shea", "rank": None, "position": "Alderman, 19th Ward",
+                "organization": "City of Chicago, Illinois",
+                "on_behalf_of": None, "location": None, "witness_type": None,
+                "bioguide_id": None, "superseded_by": None, "matched_bioguide_id": None, "match_basis": None,
+                "person_key": None, "last_listed_on": dt.date(2020, 9, 1),
+            },
+            # P1-2: Staffer / on-behalf-of political office leak -> BLOCKED!
+            {
+                "witness_key": "f000000000000009", "occasion": "meeting:15", "event_id": 15, "package_id": None,
+                "name": "Jane Roe", "rank": None,
+                "position": "Special Assistant to the Governor of Idaho, testifying on behalf of Hon. C.L. Otter",
+                "organization": "Office of the Governor, Idaho",
+                "on_behalf_of": "Governor of Idaho", "location": None, "witness_type": None,
+                "bioguide_id": None, "superseded_by": None, "matched_bioguide_id": None, "match_basis": None,
+                "person_key": None, "last_listed_on": dt.date(2013, 2, 26),
+            },
+            # Positive control 1: C.L. "Butch" Otter (Governor of Idaho, 2013) -> MATCHES H0ID01139!
+            {
+                "witness_key": "f000000000000010", "occasion": "meeting:15", "event_id": 15, "package_id": None,
+                "name": "C.L. ``Butch'' Otter", "rank": None, "position": "Governor",
+                "organization": "State of Idaho",
+                "on_behalf_of": None, "location": None, "witness_type": None,
+                "bioguide_id": None, "superseded_by": None, "matched_bioguide_id": None, "match_basis": None,
+                "person_key": None, "last_listed_on": dt.date(2013, 2, 26),
+            },
+            # Positive control 2: H.E. "Bud" Cummins III (former U.S. Attorney, AR, 2007) -> MATCHES H6AR02179!
+            {
+                "witness_key": "f000000000000011", "occasion": "meeting:16", "event_id": 16, "package_id": None,
+                "name": "H.E. ``Bud'' Cummins III", "rank": None, "position": "former U.S. Attorney",
+                "organization": "Little Rock, Arkansas",
+                "on_behalf_of": None, "location": None, "witness_type": None,
+                "bioguide_id": None, "superseded_by": None, "matched_bioguide_id": None, "match_basis": None,
+                "person_key": None, "last_listed_on": dt.date(2007, 5, 1),
+            },
+        ],
+        _WITNESSES_SCHEMA,
+    )
+
+    nr_brown = NominationRecord(
+        nomination_id="109-pn-2193",
+        sort_key=(109, 2193, 0),
+        raw_name="Jeffrey Robert Brown",
+        clean_name="Jeffrey Robert Brown",
+        normalized=sdp.normalize_person_name("Jeffrey Robert Brown"),
+        state="Illinois",
+        org_raw="Social Security Administration",
+        se_org_id="org:ssa",
+        nom_year=2006,
+        description="Jeffrey Robert Brown, of Illinois, to be a Member of the Social Security Advisory Board.",
+    )
+    nt_brown = mod.NomineeTarget(
+        person_id="person:nom-brown",
+        anchor_nomination_id="109-pn-7",
+        primary_role="executive_official",
+        canonical_name="Jeffrey Robert Brown",
+        records=[nr_brown],
+        middle_initials={"r"},
+        all_norms=[nr_brown.normalized],
+    )
+    lt_palm = mod.LdaPersonTarget(
+        person_id="person:lda-palm",
+        anchor_lda_id="50612",
+        primary_role="lobbyist",
+        canonical_name="DONALD JEROME PALMISANO jr",
+        last_names={"palmisano"},
+        given_names={"donald"},
+        nicknames=set(),
+        middles={"jerome"},
+        middle_initials={"j"},
+        suffixes={"jr"},
+        registrant_orgs={"medical association of georgia"},
+        client_orgs=set(),
+        covered_se_orgs=set(),
+        min_filing_year=2009,
+        max_filing_year=2024,
+    )
+    lt_sims = mod.LdaPersonTarget(
+        person_id="person:lda-sims",
+        anchor_lda_id="22786",
+        primary_role="lobbyist",
+        canonical_name="JAMES SIMS",
+        last_names={"sims"},
+        given_names={"james"},
+        nicknames=set(),
+        middles=set(),
+        middle_initials=set(),
+        suffixes=set(),
+        registrant_orgs=set(),
+        client_orgs={"union label and service dept afl cio"},
+        covered_se_orgs=set(),
+        min_filing_year=1999,
+        max_filing_year=2000,
+    )
+    ft_biden = mod.FecPersonTarget(
+        person_id="person:bio-biden",
+        anchor_fec_id="P80000722",
+        primary_role="legislator",
+        canonical_name="Joseph R. Biden Jr.",
+        bioguide_id="B000444",
+        birth_year=1942,
+        death_year=None,
+        p1_first_term_start=1973,
+        p1_latest_term_end=2009,
+        given_names={"joseph"},
+        last_names={"biden"},
+        middles={"r"},
+        full_middles=set(),
+        middle_initials={"r"},
+        suffixes={"jr"},
+        states={"DE"},
+        parties={"DEM"},
+        cycles={1980, 2008, 2020},
+        min_cycle=1980,
+        max_cycle=2020,
+        nicknames={"joseph", "joe"},
+    )
+    ft_kean = mod.FecPersonTarget(
+        person_id="person:bio-kean-jr",
+        anchor_fec_id="H0NJ07089",
+        primary_role="legislator",
+        canonical_name="Thomas H. Kean, Jr.",
+        bioguide_id="K000398",
+        birth_year=1968,
+        death_year=None,
+        p1_first_term_start=2023,
+        p1_latest_term_end=2027,
+        given_names={"thomas"},
+        last_names={"kean"},
+        middles={"h"},
+        full_middles=set(),
+        middle_initials={"h"},
+        suffixes={"jr"},
+        states={"NJ"},
+        parties={"REP"},
+        cycles={2000, 2022, 2024},
+        min_cycle=2000,
+        max_cycle=2024,
+        nicknames={"thomas", "tom"},
+    )
+    ft_taft = mod.FecPersonTarget(
+        person_id="person:fec-taft-jr",
+        anchor_fec_id="S6OH00072",
+        primary_role="federal_candidate",
+        canonical_name="Robert Taft Jr.",
+        bioguide_id=None,
+        birth_year=1917,
+        death_year=1993,
+        p1_first_term_start=None,
+        p1_latest_term_end=None,
+        given_names={"robert"},
+        last_names={"taft"},
+        middles=set(),
+        full_middles=set(),
+        middle_initials=set(),
+        suffixes={"jr"},
+        states={"OH"},
+        parties={"REP"},
+        cycles={1980},
+        min_cycle=1980,
+        max_cycle=1980,
+        nicknames={"robert"},
+    )
+    ft_spence = mod.FecPersonTarget(
+        person_id="person:bio-spence",
+        anchor_fec_id="H6SC02043",
+        primary_role="legislator",
+        canonical_name="Floyd Spence",
+        bioguide_id="S000718",
+        birth_year=1928,
+        death_year=2001,
+        p1_first_term_start=1971,
+        p1_latest_term_end=2001,
+        given_names={"floyd"},
+        last_names={"spence"},
+        middles={"davidson"},
+        full_middles={"davidson"},
+        middle_initials={"d"},
+        suffixes=set(),
+        states={"SC"},
+        parties={"REP"},
+        cycles={1980, 2000, 2002},
+        min_cycle=1980,
+        max_cycle=2002,
+        nicknames={"floyd", "davidson"},
+    )
+    ft_oshea = mod.FecPersonTarget(
+        person_id="person:fec-oshea",
+        anchor_fec_id="S4IL00289",
+        primary_role="federal_candidate",
+        canonical_name="Matthew C. O'Shea",
+        bioguide_id=None,
+        birth_year=None,
+        death_year=None,
+        p1_first_term_start=None,
+        p1_latest_term_end=None,
+        given_names={"matthew"},
+        last_names={"oshea"},
+        middles={"c"},
+        full_middles=set(),
+        middle_initials={"c"},
+        suffixes=set(),
+        states={"IL"},
+        parties={"REP"},
+        cycles={2004, 2006},
+        min_cycle=2004,
+        max_cycle=2006,
+        nicknames={"matthew"},
+    )
+    ft_roe = mod.FecPersonTarget(
+        person_id="person:fec-roe",
+        anchor_fec_id="H2ID01001",
+        primary_role="federal_candidate",
+        canonical_name="Jane Roe",
+        bioguide_id=None,
+        birth_year=None,
+        death_year=None,
+        p1_first_term_start=None,
+        p1_latest_term_end=None,
+        given_names={"jane"},
+        last_names={"roe"},
+        middles=set(),
+        full_middles=set(),
+        middle_initials=set(),
+        suffixes=set(),
+        states={"ID"},
+        parties={"REP"},
+        cycles={2012},
+        min_cycle=2012,
+        max_cycle=2012,
+        nicknames={"jane"},
+    )
+    ft_otter = mod.FecPersonTarget(
+        person_id="person:bio-otter",
+        anchor_fec_id="H0ID01139",
+        primary_role="legislator",
+        canonical_name="C.L. Otter",
+        bioguide_id="O000166",
+        birth_year=1942,
+        death_year=None,
+        p1_first_term_start=2001,
+        p1_latest_term_end=2007,
+        given_names={"clement", "butch"},
+        last_names={"otter"},
+        middles={"leroy"},
+        full_middles={"leroy"},
+        middle_initials={"l"},
+        suffixes=set(),
+        states={"ID"},
+        parties={"REP"},
+        cycles={2000, 2006, 2010},
+        min_cycle=2000,
+        max_cycle=2010,
+        nicknames={"clement", "butch"},
+    )
+    ft_cummins = mod.FecPersonTarget(
+        person_id="person:fec-cummins",
+        anchor_fec_id="H6AR02179",
+        primary_role="federal_candidate",
+        canonical_name="H. E. Bud Cummins",
+        bioguide_id=None,
+        birth_year=None,
+        death_year=None,
+        p1_first_term_start=None,
+        p1_latest_term_end=None,
+        given_names={"bud"},
+        last_names={"cummins"},
+        middles=set(),
+        full_middles=set(),
+        middle_initials=set(),
+        suffixes=set(),
+        states={"AR"},
+        parties={"REP"},
+        cycles={1996, 2000},
+        min_cycle=1996,
+        max_cycle=2000,
+        nicknames={"bud"},
+    )
+
+    r1_ctx = mod.WitnessLinksV2Context(
+        catalog_ref=cat_ref,
+        quarantined_person_ids=frozenset(),
+        bioguide_targets={},
+        bioguide_by_last={},
+        nominee_targets_by_last={"brown": [nt_brown]},
+        cl_targets_by_fl={},
+        lda_targets_by_gl={
+            ("donald", "palmisano"): [lt_palm],
+            ("james", "sims"): [lt_sims],
+            ("jimmy", "sims"): [lt_sims],
+        },
+        fec_targets_by_gl={
+            ("joseph", "biden"): [ft_biden],
+            ("thomas", "kean"): [ft_kean],
+            ("robert", "taft"): [ft_taft],
+            ("floyd", "spence"): [ft_spence],
+            ("matthew", "oshea"): [ft_oshea],
+            ("jane", "roe"): [ft_roe],
+            ("butch", "otter"): [ft_otter],
+            ("c", "otter"): [ft_otter],
+            ("bud", "cummins"): [ft_cummins],
+            ("h", "cummins"): [ft_cummins],
+        },
+        spine_fl_middles={},
+        canary_work_domains_by_wk={},
+        input_receipts={},
+    )
+    out_dir = tmp_path / "r1_out"
+    summary = mod.build_witness_links_v2_bundle(
+        raw_dir,
+        out_dir,
+        context=r1_ctx,
+        receipts_path=tmp_path / "RECEIPTS.json",
+        generated_at="2026-12-08T17:35:00Z",
+    )
+    counts = summary["counts"]
+    assert counts["stratum:nominee_position:rows"] == 0
+    assert counts["stratum:lda:rows"] == 0
+    assert counts["stratum:fec_candidate:rows"] == 2
+    assert counts["2A-6:fec:blocked_quoted_nickname_mismatch"] == 1
+    assert counts["2A-6:fec:blocked_undated_deceased"] == 1
+    assert counts["2A-6:fec:blocked_one_sided_gen_suffix"] == 1
+    assert counts["2A-6:fec:blocked_local_blank_middle_gap"] == 1
+    fec_wks = set(pq.read_table(out_dir / mod.OUTPUT_FILENAMES["fec_candidate"])["witness_key"].to_pylist())
+    assert fec_wks == {"f000000000000010", "f000000000000011"}
+
+
 # --- Live WITNESS-LINKS-V2 bundle & pinned blind-audit verification (when BUNDLES_ROOT is set) ----
 
 
@@ -890,7 +1352,15 @@ def test_live_witness_links_v2_bundle_receipts_audits_and_invariants() -> None:
         assert not (all_wks & wk_set), f"overlap between {key} and higher-priority stratum"
         all_wks |= wk_set
 
-    # 2. Zero person_key collisions against live CT people.parquet when sibling CT-OFFICIALS is present.
+    # 2. Zero person_key collisions against live CT people.parquet when sibling CT-OFFICIALS is present,
+    #    and zero recurrence of any Round 1 blind-review false merge witness_keys.
+    r1_false_merge_wks = {
+        "c919a4f8a83f4dcf", "4466149147de53c3", "30476a32d1f5c44f", "af4357b8bc7ceb30",
+        "c5431f59d10965d6", "b35432609d0d4393", "d4aa9ececf380a22",
+        "f3e70cbf07d48b13", "45057e2c64c31627", "c1df584c22bf3bb6", "4fca1c7abfa6fedd",
+        "920d9c22a54c9842", "fc1a9a26dad70fac",
+    }
+    assert not (all_wks & r1_false_merge_wks), f"Round 1 false merge leaked: {all_wks & r1_false_merge_wks}"
     ct_people_path = bundle_dir.parent / "CT-OFFICIALS" / "raw" / "people.parquet"
     if ct_people_path.is_file():
         ct_pks = set(pq.read_table(ct_people_path, columns=["person_key"])["person_key"].to_pylist())

@@ -59,7 +59,6 @@ from refspec.spicyentities import (
 )
 
 from spicyentities.acquisitions.ct_official_witnesses import (
-    _NON_IG_EXEC_NOM_RE,
     _OIG_ROLE_RE,
     _UN_WITNESS_CUE_RE,
     _UNGA_SESSION_NOM_RE,
@@ -246,7 +245,7 @@ STRATUM_TABLE_META: Mapping[str, tuple[str, str, str, str, str]] = {
     ),
 }
 
-AUDIT_SAMPLE_SEED = "wave2a-witness-links-v2-audit-2026-12-08-v2"
+AUDIT_SAMPLE_SEED = "wave2a-witness-links-v2-audit-2026-12-08-v3"
 AUDIT_SAMPLE_QUOTAS: Mapping[str, int | None] = {
     "bioguide_recovery": None,  # 100% census
     "former_moc": 50,
@@ -265,7 +264,7 @@ AUDIT_PINNED_META: dict[str, dict[str, Any]] = {
         "n": 91,
         "successes": 91,
         "census": True,
-        "expected_sha256": "131cf221ba497fdd025cefea97cbb8bd4fb88f54745dae09628f1824a6a190c4",
+        "expected_sha256": "4c5a56c759c60a13e69a313723dbf9a80e8baa0b3d6034fe70d65347d29c1e24",
     },
     "former_moc_audit": {
         "stratum": STRATUM_FORMER_MOC,
@@ -274,16 +273,16 @@ AUDIT_PINNED_META: dict[str, dict[str, Any]] = {
         "n": 50,
         "successes": 50,
         "census": False,
-        "expected_sha256": "960ae1b92877fb085189af8a51ccc6a9960fc1020f0547e566a8ca8c5045b9e1",
+        "expected_sha256": "054498e7fdbf2a3ebedf59e4d7d28d3ec71e2b1bb2b761c34f64dc810f5417d3",
     },
     "nominee_position_audit": {
         "stratum": STRATUM_NOMINEE_POSITION,
         "evidence_pin": WL2_AUDIT_PIN_KEYS["nominee_position_audit"],
-        "N_h": 1746,
+        "N_h": 1744,
         "n": 30,
         "successes": 30,
         "census": False,
-        "expected_sha256": "a0c2497716391e1fe96c67dd1cf10d4d6b6e3b3207088576a4c7a315c0852e86",
+        "expected_sha256": "b160b4b0b42f4306d1f487da2adc5218c85cde900be04c684f37dc50c591b7a1",
     },
     "courtlistener_audit": {
         "stratum": STRATUM_COURTLISTENER,
@@ -292,25 +291,25 @@ AUDIT_PINNED_META: dict[str, dict[str, Any]] = {
         "n": 52,
         "successes": 52,
         "census": True,
-        "expected_sha256": "8e4997be1032412383da334638d7ceccc723ad06798b113c1857b3afe9f1eb60",
+        "expected_sha256": "8a715a979b671a76df82bfbaf952459c60e47a148b4f69c7a45525feb150d9d2",
     },
     "lda_audit": {
         "stratum": STRATUM_LDA,
         "evidence_pin": WL2_AUDIT_PIN_KEYS["lda_audit"],
-        "N_h": 4529,
+        "N_h": 4494,
         "n": 60,
         "successes": 60,
         "census": False,
-        "expected_sha256": "65eb447f457f824ca4a8ba088b80675a8241564208b31d6498b7eea8955ebb83",
+        "expected_sha256": "05907473609dfe0515dad815b60932c6d8ae6cb7b02d4a4591714761ca06cfbd",
     },
     "fec_candidate_audit": {
         "stratum": STRATUM_FEC_CANDIDATE,
         "evidence_pin": WL2_AUDIT_PIN_KEYS["fec_candidate_audit"],
-        "N_h": 529,
+        "N_h": 493,
         "n": 30,
         "successes": 30,
         "census": False,
-        "expected_sha256": "d68d2dbb6ad1bf5fef65ee471837ec4e7a2da3656a36da2f61982896ddd94189",
+        "expected_sha256": "b100fce6a27e297616eff0db84262a0fa0257afd6ebda36a7adc8e9db5850976",
     },
 }
 
@@ -473,6 +472,8 @@ _STATE_OFFICE_GUARD_RE = re.compile(
     r"|\b(?:" + "|".join(re.escape(s) for s in _STATE_NAMES_SORTED) + r")\s+"
     r"(?:attorney\s+general|secretary\s+of\s+state|department\s+of|state\s+treasurer|commissioner\s+of|office\s+of\s+the\s+attorney\s+general)\b"
     r"|\b(?:county|city|municipal|district|local|tribal|territorial)\s+(?:attorney|secretary|treasurer|commissioner|director)\b"
+    r"|\b(?:city|county|municipal|metro(?:politan)?|borough|town|village)\s+department\s+of\b"
+    r"|\b(?:city|county)\s+of\s+[a-z][a-z\s.'-]{1,30}\s+department\s+of\b"
     r"|\bassociation\s+of\s+(?:state|attorneys\s+general|secretaries\s+of\s+state)\b"
     r")",
 )
@@ -777,7 +778,23 @@ GENERIC_TOKEN_PAIRS: frozenset[frozenset[str]] = frozenset({
     frozenset({"environmental", "protection"}),
     frozenset({"natural", "resources"}),
     frozenset({"wildlife", "federation"}),
+    frozenset({"medical", "association"}),
+    frozenset({"hospital", "association"}),
+    frozenset({"dental", "association"}),
+    frozenset({"bankers", "association"}),
+    frozenset({"nurses", "association"}),
+    frozenset({"teachers", "association"}),
+    frozenset({"retail", "association"}),
+    frozenset({"manufacturers", "association"}),
+    frozenset({"trucking", "association"}),
+    frozenset({"afl", "cio"}),
 })
+
+_NATIONAL_ORG_RE = re.compile(r"\b(?:american|national|united\s+states)\b")
+_NORM_STATE_NAME_PATTERNS: tuple[tuple[str, str], ...] = tuple(
+    (f" {re.sub(r'[^a-z0-9]+', ' ', s).strip()} ", code)
+    for s, code in sorted(US_STATE_NAME_TO_CODE.items(), key=lambda kv: len(kv[0]), reverse=True)
+)
 
 _CONSUMER_EMAIL_DOMAINS: frozenset[str] = frozenset({
     "gmail.com", "googlemail.com", "yahoo.com", "ymail.com", "hotmail.com", "outlook.com",
@@ -827,6 +844,38 @@ _FEC_POLITICAL_OFFICE_RE = re.compile(
 _FEC_NON_POLITICAL_CIVIL_SERVICE_RE = re.compile(
     r"(?i)\b(?:detective|police\s+officer|patrolman|trooper|sergeant|corporal|firefighter|paramedic|school\s+teacher|principal|registered\s+nurse)\b"
 )
+_ON_BEHALF_OF_CLAUSE_RE = re.compile(r"(?i)(?:[;,]\s*|\s+)on\s+behalf\s+of\b.*$")
+_FEC_STAFFER_EXCLUSION_RE = re.compile(
+    r"(?i)\b(?:"
+    r"(?:special|executive|deputy|senior|legislative|press|administrative)\s+assistant\s+to\b"
+    r"|chief\s+of\s+staff\s+(?:to|for)\b"
+    r"|office\s+of\s+the\s+(?:governor|mayor|attorney\s+general|lieutenant\s+governor|secretary\s+of\s+state)\b"
+    r"|first\s+lady\b|second\s+lady\b|spouse\s+of\b|aide\s+to\b|advisor\s+to\b|adviser\s+to\b|counsel\s+to\b"
+    r"|director\s+of\s+(?:communications|policy|legislative|intergovernmental)\s+(?:for|to)\s+(?:the\s+)?(?:governor|mayor)\b"
+    r"|representing\s+(?:the\s+)?(?:governor|mayor|senator|representative|hon\.)"
+    r")"
+)
+_FEC_STATEWIDE_OR_MAYOR_RE = re.compile(
+    r"(?i)\b(?:"
+    r"governor|lieutenant\s+governor|lt\.?\s*governor"
+    r"|attorney\s+general|secretary\s+of\s+state"
+    r"|state\s+(?:treasurer|auditor|comptroller)"
+    r"|mayor|vice\s+mayor"
+    r"|u\.?s\.?\s+senator|united\s+states\s+senator|u\.?s\.?\s+representative|united\s+states\s+representative"
+    r")\b"
+)
+_FEC_FORMER_GOV_RE = re.compile(r"(?i)\bformer\s+governor\b")
+_QUOTED_NICKNAME_RE = re.compile(
+    r'(?:``|")([A-Za-z][A-Za-z.\s-]{1,20}?)(?:\'\'|")'
+    r"|``([A-Za-z]{2,18})(?=\s|$)"
+    r"|(?:^|\s)'([A-Za-z]{2,18})'(?=\s|$)"
+)
+_GENERATIONAL_SUFFIXES: frozenset[str] = frozenset({"jr", "sr", "ii", "iii", "iv"})
+_FEC_ALIAS_STOP_TOKENS: frozenset[str] = frozenset({
+    "mr", "mrs", "ms", "miss", "dr", "hon", "honorable", "rev", "reverend",
+    "rep", "sen", "gov", "governor", "senator", "representative", "congressman",
+    "congresswoman", "judge", "mayor", "jr", "sr", "ii", "iii", "iv", "md", "phd", "esq",
+})
 
 # Top-100 US Census surnames requiring tighter anti-homonym corroboration in Stratum 2A-6 (FEC)
 # whenever witness & candidate do not share a middle initial.
@@ -988,6 +1037,7 @@ class FecPersonTarget:
     cycles: set[int]
     min_cycle: int | None
     max_cycle: int | None
+    nicknames: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1072,6 +1122,43 @@ def normalize_witness_name(raw: str) -> sdp.NormalizedPersonName:
     """Strip trailing credentials and normalize one CT witness name."""
     cleaned = strip_trailing_credentials(raw)
     return sdp.normalize_person_name(cleaned or raw)
+
+
+def extract_quoted_nicknames(raw_name: str | None) -> set[str]:
+    """Extract lowercase alpha quoted nicknames (e.g. ``"Beau"``, `` ``Bob'' ``, `` ``Butch ``) from a raw name."""
+    if not raw_name:
+        return set()
+    out: set[str] = set()
+    for m in _QUOTED_NICKNAME_RE.finditer(raw_name):
+        frag = m.group(1) or m.group(2) or m.group(3) or ""
+        for tok in re.findall(r"[A-Za-z]+", frag.lower()):
+            if len(tok) >= 2 and tok not in _FEC_ALIAS_STOP_TOKENS:
+                out.add(tok)
+    return out
+
+
+def _extract_fec_alias_tokens(raw_name: str | None, last_names: set[str]) -> set[str]:
+    """Extract lowercase given/nickname alias tokens from a raw FEC candidate name or alias."""
+    if not raw_name:
+        return set()
+    out = extract_quoted_nicknames(raw_name)
+    for tok in re.findall(r"[A-Za-z]+", raw_name.lower()):
+        if len(tok) >= 2 and tok not in _FEC_ALIAS_STOP_TOKENS and tok not in last_names:
+            out.add(tok)
+    return out
+
+
+def _norm_org_states(norm_org: str) -> set[str]:
+    """Extract US state codes named in an already-normalized LDA org string."""
+    if not norm_org:
+        return set()
+    padded = f" {norm_org} "
+    found: set[str] = set()
+    for pat, code in _NORM_STATE_NAME_PATTERNS:
+        if pat in padded:
+            found.add(code)
+            padded = padded.replace(pat, " ")
+    return found
 
 
 def extract_states_from_text(*texts: str | None) -> set[str]:
@@ -1323,6 +1410,15 @@ def match_lda_org_strings(
             jacc = len(shared) / union_n if union_n else 0.0
             is_subset_3 = len(shared) >= 3 and (w_toks <= l_toks or l_toks <= w_toks)
             if jacc >= 0.67 or is_subset_3:
+                if len(shared) == 2:
+                    w_st = _norm_org_states(w_org)
+                    l_st = _norm_org_states(l_org)
+                    if w_st and l_st and not (w_st & l_st):
+                        continue
+                    if (w_st and not l_st and _NATIONAL_ORG_RE.search(l_org)) or (
+                        l_st and not w_st and _NATIONAL_ORG_RE.search(w_org)
+                    ):
+                        continue
                 cand = (jacc, len(shared), f"tok_{role_tag}", f"{w_org} ~ {l_org} (shared={sorted(shared)})")
                 if best_tok is None or (cand[0], cand[1]) > (best_tok[0], best_tok[1]):
                     best_tok = cand
@@ -1646,8 +1742,8 @@ def load_witness_links_v2_context(
             for bid in sorted(bids):
                 pm = p1_meta.get(bid, {})
                 norm = sdp.normalize_person_name(cname)
-                # Enrich middle/suffix from P1 if canonical_name omitted it
-                if not norm.middle and pm.get("middle"):
+                # Enrich middle/suffix from P1 if canonical_name omitted either.
+                if (not norm.middle and pm.get("middle")) or (not norm.suffix and pm.get("suffix")):
                     full_p1 = " ".join(x for x in (pm.get("first"), pm.get("middle"), pm.get("last"), pm.get("suffix")) if x)
                     if full_p1:
                         norm = sdp.normalize_person_name(full_p1)
@@ -1944,6 +2040,27 @@ def load_witness_links_v2_context(
             bio_id = pid_to_bioguide.get(pid)
             bt = bioguide_targets.get(bio_id) if bio_id else None
             norm = sdp.normalize_person_name(cname)
+            ft_given = {norm.effective_given} if norm.effective_given and not norm.is_initial_only_given else set()
+            ft_last = {norm.last} if norm.last else set()
+            ft_mid = {norm.middle} if norm.middle else set()
+            ft_fmid = {norm.middle} if norm.middle and len(norm.middle) >= 2 else set()
+            ft_mi = set(_middle_initial_set(norm))
+            ft_suf = {norm.suffix} if norm.suffix else set()
+            ft_nicks: set[str] = _extract_fec_alias_tokens(cname, ft_last)
+            if bt is not None:
+                if bt.normalized.effective_given and not bt.normalized.is_initial_only_given:
+                    ft_given.add(bt.normalized.effective_given)
+                if bt.normalized.last:
+                    ft_last.add(bt.normalized.last)
+                if bt.normalized.middle:
+                    ft_mid.add(bt.normalized.middle)
+                    ft_mi |= _middle_initial_set(bt.normalized)
+                    if len(bt.normalized.middle) >= 2:
+                        ft_fmid.add(bt.normalized.middle)
+                if bt.normalized.suffix:
+                    ft_suf.add(bt.normalized.suffix)
+                if bt.nickname:
+                    ft_nicks.add(bt.nickname)
             ft = FecPersonTarget(
                 person_id=pid,
                 anchor_fec_id=anchor_cid,
@@ -1954,17 +2071,18 @@ def load_witness_links_v2_context(
                 death_year=(bt.death_year if bt else None),
                 p1_first_term_start=(bt.first_term_start if bt else None),
                 p1_latest_term_end=(bt.latest_term_end if bt else None),
-                given_names={norm.effective_given} if norm.effective_given and not norm.is_initial_only_given else set(),
-                last_names={norm.last} if norm.last else set(),
-                middles={norm.middle} if norm.middle else set(),
-                full_middles={norm.middle} if norm.middle and len(norm.middle) >= 2 else set(),
-                middle_initials=set(_middle_initial_set(norm)),
-                suffixes={norm.suffix} if norm.suffix else set(),
+                given_names=ft_given,
+                last_names=ft_last,
+                middles=ft_mid,
+                full_middles=ft_fmid,
+                middle_initials=ft_mi,
+                suffixes=ft_suf,
                 states=set(bt.states) if bt else set(),
                 parties=set(),
                 cycles=set(),
                 min_cycle=None,
                 max_cycle=None,
+                nicknames=ft_nicks,
             )
             fec_targets_by_pid[pid] = ft
             for cid in cids:
@@ -2009,6 +2127,7 @@ def load_witness_links_v2_context(
                                 ft.full_middles.add(an.middle)
                         if an.suffix:
                             ft.suffixes.add(an.suffix)
+                        ft.nicknames |= _extract_fec_alias_tokens(str(al), ft.last_names)
 
         if fec_targets_by_pid and fec_raw_history_path is not None and fec_raw_history_path.is_file():
             # HARD PRIVACY WALL: read ONLY the 11 safe columns via `read_fec_safe_table`!
@@ -2059,6 +2178,7 @@ def load_witness_links_v2_context(
                                 ft.full_middles.add(sn.middle)
                         if sn.suffix:
                             ft.suffixes.add(sn.suffix)
+                    ft.nicknames |= _extract_fec_alias_tokens(str(raw_name), ft.last_names)
 
         for ft in fec_targets_by_pid.values():
             if not ft.last_names or not ft.given_names:
@@ -2621,7 +2741,7 @@ def build_witness_links_v2_bundle(
                                 shared_mid = bool(w_mis and nt.middle_initials and (w_mis & nt.middle_initials))
                                 if not shared_mid and not w_has_un_cue:
                                     continue
-                            if w_is_oig and not _OIG_ROLE_RE.search(nr.description) and _NON_IG_EXEC_NOM_RE.search(nr.description):
+                            if w_is_oig and not _OIG_ROLE_RE.search(nr.description):
                                 continue
                             if has_conflicting_ct_mi and not _position_matches_nominated_office(pos, nr.description):
                                 continue
@@ -2869,11 +2989,18 @@ def build_witness_links_v2_bundle(
         # ======================================================================================
         fec_pool = context.fec_targets_by_gl.get((wn.effective_given, wn.last), ())
         if fec_pool:
-            w_text_all = f"{pos or ''} {org_txt or ''} {obo or ''}".strip()
+            pos_fec_clean = _ON_BEHALF_OF_CLAUSE_RE.sub("", _ACCOMPANIED_BY_RE.sub("", pos or "")).strip()
+            org_fec_clean = _ON_BEHALF_OF_CLAUSE_RE.sub("", _ACCOMPANIED_BY_RE.sub("", org_txt or "")).strip()
+            w_text_fec_clean = f"{pos_fec_clean} {org_fec_clean}".strip()
             has_pol_cue = (
-                bool(_FEC_POLITICAL_OFFICE_RE.search(w_text_all))
-                and not bool(_FEC_NON_POLITICAL_CIVIL_SERVICE_RE.search(pos or ""))
+                bool(_FEC_POLITICAL_OFFICE_RE.search(w_text_fec_clean))
+                and not bool(_FEC_NON_POLITICAL_CIVIL_SERVICE_RE.search(pos_fec_clean))
+                and not bool(_FEC_STAFFER_EXCLUSION_RE.search(w_text_fec_clean))
             )
+            w_is_statewide_or_mayor = bool(_FEC_STATEWIDE_OR_MAYOR_RE.search(w_text_fec_clean))
+            w_is_former_gov = bool(_FEC_FORMER_GOV_RE.search(w_text_fec_clean))
+            w_quoted_nicks = extract_quoted_nicknames(name)
+            w_gen_suf = wn.suffix if wn.suffix in _GENERATIONAL_SUFFIXES else None
             w_full_mid = wn.middle if (wn.middle and len(wn.middle) >= 2) else ""
             w_given_canon = _canonical_given_key(wn.effective_given)
             spine_mis_here = (
@@ -2895,7 +3022,20 @@ def build_witness_links_v2_bundle(
                     if not _suffixes_compatible_with_set(wn.suffix, ft.suffixes):
                         continue
 
-                    # Guard 1: P1 sitting-legislator term guard + age/death bounds!
+                    t_gen_sufs = {s for s in ft.suffixes if s in _GENERATIONAL_SUFFIXES}
+                    one_sided_gen_suffix = bool(w_gen_suf) != bool(t_gen_sufs)
+
+                    # Guard 0a: Quoted-nickname anti-homonym guard (e.g. "Beau" Biden vs Joe Biden Jr.).
+                    if w_quoted_nicks and (bool(w_gen_suf) or bool(t_gen_sufs) or ft.bioguide_id is not None):
+                        t_alias_pool = ft.given_names | ft.nicknames | ft.middles
+                        if not any(
+                            qn in t_alias_pool or _given_compatible_with_nicknames(qn, ft.given_names | ft.nicknames)[0]
+                            for qn in w_quoted_nicks
+                        ):
+                            stats["2A-6:fec:blocked_quoted_nickname_mismatch"] += 1
+                            continue
+
+                    # Guard 1: P1 sitting-legislator term guard + age/death/undated-deceased bounds!
                     if ft.bioguide_id is not None and hyear is not None:
                         if (
                             ft.p1_first_term_start is not None
@@ -2911,6 +3051,9 @@ def build_witness_links_v2_bundle(
                             continue
                     if hyear is not None and ft.death_year is not None and hyear > ft.death_year + 1:
                         continue
+                    if hyear is None and ft.death_year is not None:
+                        stats["2A-6:fec:blocked_undated_deceased"] += 1
+                        continue
 
                     # Guard 2: pk_middles & spine_fl_middles homonym guard when witness omits middle!
                     if not wn.middle and ft.middle_initials:
@@ -2921,9 +3064,31 @@ def build_witness_links_v2_bundle(
                             stats["2A-6:fec:blocked_spine_middle_homonym"] += 1
                             continue
 
-                    # Guard 3: Temporal cycle gap <= 20y (and tighter common-surname homonym guard).
+                    # Guard 3: Temporal cycle gap <= 20y + one-sided generational suffix + blank-middle local + common-surname guards.
                     ygap = _temporal_gap(hyear, ft.min_cycle, ft.max_cycle)
                     if ygap is not None and abs(ygap) > FEC_MAX_YEAR_GAP:
+                        continue
+
+                    if one_sided_gen_suffix:
+                        if ygap is not None and abs(ygap) > 10:
+                            stats["2A-6:fec:blocked_one_sided_gen_suffix"] += 1
+                            continue
+                        if t_gen_sufs and not w_gen_suf and not wn.middle:
+                            stats["2A-6:fec:blocked_one_sided_gen_suffix"] += 1
+                            continue
+                        if w_is_former_gov and hyear is not None and ft.birth_year is not None and (hyear - ft.birth_year) < 40:
+                            stats["2A-6:fec:blocked_one_sided_gen_suffix"] += 1
+                            continue
+
+                    if (
+                        not wn.middle
+                        and ft.middle_initials
+                        and ft.bioguide_id is None
+                        and not w_is_statewide_or_mayor
+                        and ygap is not None
+                        and abs(ygap) > 10
+                    ):
+                        stats["2A-6:fec:blocked_local_blank_middle_gap"] += 1
                         continue
 
                     shared_mi = bool(w_mis and ft.middle_initials and (w_mis & ft.middle_initials))
@@ -2948,6 +3113,12 @@ def build_witness_links_v2_bundle(
                         c_basis = "state_and_political_office"
                         c_detail = f"states={shared_states}; cycles={ft.min_cycle}-{ft.max_cycle}; pol_cue=True"
                     elif shared_states and has_full_mid_match:
+                        if one_sided_gen_suffix:
+                            stats["2A-6:fec:blocked_one_sided_gen_suffix"] += 1
+                            continue
+                        if hyear is None and ft.max_cycle is not None and ft.max_cycle <= 2004:
+                            stats["2A-6:fec:blocked_undated_stale_cycle"] += 1
+                            continue
                         c_basis = "state_and_full_middle"
                         c_detail = f"states={shared_states}; full_middle={w_full_mid}; cycles={ft.min_cycle}-{ft.max_cycle}"
                     elif has_full_mid_match and has_pol_cue:

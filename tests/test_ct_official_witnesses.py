@@ -33,6 +33,7 @@ from spicyentities.acquisitions.ct_official_witnesses import (
     METHOD_CT_BIO,
     METHOD_CT_FJC,
     METHOD_CT_NOM,
+    NOM_ORG_SLUG_ALIASES,
     PUBLIC_AUDIENCE,
     STRATUM_CT_BIO,
     STRATUM_CT_FJC,
@@ -257,11 +258,16 @@ def test_federal_judicial_cue_excludes_doj_and_state_courts() -> None:
     # Must NOT match bare "Department of Justice" or "Safety and Justice Program".
     assert not is_federal_judicial_cue("government", "Assistant Director", "Federal Bureau of Investigation, U.S. Department of Justice")[0]
     assert not is_federal_judicial_cue("research_or_university", "Director, RAND Safety and Justice Program", "RAND")[0]
-    # Must NOT match state / local / immigration courts.
+    # Must NOT match state / local / immigration courts (including `<State> Supreme Court` per P1-2).
     assert not is_federal_judicial_cue("judicial", "Chief Justice", "Supreme Court of Texas")[0]
+    assert not is_federal_judicial_cue("judicial", "Judge", "Missouri Supreme Court, Jefferson City, Missouri")[0]
+    assert not is_federal_judicial_cue(None, "Chief Justice", "California Supreme Court")[0]
     assert not is_federal_judicial_cue(None, "Judge", "California Superior Court, San Francisco")[0]
     assert not is_federal_judicial_cue(None, "President Judge", "Court of Common Pleas of Philadelphia County")[0]
     assert not is_federal_judicial_cue("government", "Immigration Judge", "Executive Office for Immigration Review")[0]
+    # Must STILL match SCOTUS with leading "The" or "United States".
+    assert is_federal_judicial_cue("judicial", "Retired Associate Justice", "The Supreme Court of the United States, Washington, DC")[0]
+    assert is_federal_judicial_cue("judicial", "Chief Justice", "United States Supreme Court")[0]
 
 
 def test_parse_and_cluster_nominations_earliest_anchor_and_split_homonyms() -> None:
@@ -742,6 +748,11 @@ def test_synthetic_end_to_end_bundle_filtering_and_landing(tmp_path: Path) -> No
     assert judgements_by_wk["0000000000000005"]["grade"] == GRADE_CT_NOM
     assert judgements_by_wk["0000000000000005"]["audience"] == INTERNAL_AUDIENCE
 
+    # P1-1: When target_audience_by_key is None, landing MUST fail closed to INTERNAL_AUDIENCE.
+    landing_no_aud = build_ct_official_witnesses_landing(bundle)
+    assert len(landing_no_aud.ct_judgements) == 5
+    assert all(j["audience"] == INTERNAL_AUDIENCE for j in landing_no_aud.ct_judgements)
+
     # Reserved witness_keys at landing time skip cleanly.
     landing_reserved = build_ct_official_witnesses_landing(
         bundle,
@@ -750,10 +761,240 @@ def test_synthetic_end_to_end_bundle_filtering_and_landing(tmp_path: Path) -> No
     assert len(landing_reserved.ct_identifiers) == 4
     assert landing_reserved.stats["ct_nom_links:skipped_reserved_witness_key"] == 1
 
+    # P1-3: Missing required output key in RECEIPTS.json fails verification cleanly.
+    receipts_orig = receipts_path.read_text(encoding="utf-8")
+    receipts_bad = json.loads(receipts_orig)
+    receipts_bad["outputs"] = [e for e in receipts_bad["outputs"] if e["name"] != "ct_nom_links"]
+    receipts_path.write_text(json.dumps(receipts_bad), encoding="utf-8")
+    with pytest.raises(ValueError, match="missing required output entries"):
+        load_ct_official_witnesses_bundle(tmp_path, verify_receipts=True)
+    receipts_path.write_text(receipts_orig, encoding="utf-8")
+
     # Tampered output file fails receipt verification cleanly.
     (out_dir / "ct_bio_links.parquet").write_bytes(b"corrupted")
     with pytest.raises(ValueError, match="receipt verification failed"):
         load_ct_official_witnesses_bundle(tmp_path, verify_receipts=True)
+
+
+def test_p0_wrong_person_guards_and_p2_bioguide_fallback(tmp_path: Path) -> None:
+    """Regression suite for all 3 Blind Review P0 structural guards + P2 bioguide fallback."""
+    # P0-1: External part-time boards & trust funds are excluded from NOM_ORG_SLUG_ALIASES.
+    for removed in (
+        "social security advisory board",
+        "national board for education sciences",
+        "national security education board",
+        "federal insurance trust funds",
+        "federal hospital insurance trust fund",
+        "federal supplementary medical insurance trust fund",
+        "federal old age and survivors insurance trust fund",
+        "federal disability insurance trust fund",
+    ):
+        assert removed not in NOM_ORG_SLUG_ALIASES
+
+    raw_dir = tmp_path / "raw"
+    out_dir = tmp_path / "out"
+    cat = CatalogReference(
+        active_publishable_bioguides={
+            "K000395": ("person:bio-keller", "Fred Keller"),
+        },
+        active_fjc_judges=[],
+        existing_witness_keys=frozenset(),
+        held_quarantine_witness_keys=frozenset(),
+        fr_agency_to_se_org={"101": "org:dhs", "102": "org:state", "103": "org:ssa"},
+        wikidata_to_se_org={},
+        se_org_parent={},
+        se_org_name={
+            "org:dhs": "Homeland Security Department",
+            "org:state": "State Department",
+            "org:ssa": "Social Security Administration",
+        },
+        se_org_kind={"org:dhs": "federal_agency", "org:state": "federal_agency", "org:ssa": "federal_agency"},
+        se_org_slug_to_id={
+            "homeland-security-department": "org:dhs",
+            "state-department": "org:state",
+            "social-security-administration": "org:ssa",
+        },
+        se_org_name_variants={
+            "department of homeland security": {"org:dhs"},
+            "homeland security department": {"org:dhs"},
+            "department of state": {"org:state"},
+            "state department": {"org:state"},
+            "social security administration": {"org:ssa"},
+        },
+    )
+
+    _write_parquet(
+        raw_dir / "meetings.parquet",
+        [
+            {"event_id": 2001, "meeting_date": dt.date(2017, 4, 1), "congress": 115},
+            {"event_id": 2002, "meeting_date": dt.date(2019, 6, 1), "congress": 116},
+            {"event_id": 2003, "meeting_date": dt.date(2024, 5, 1), "congress": 118},
+        ],
+        _MEETINGS_SCHEMA,
+    )
+    _write_parquet(
+        raw_dir / "people.parquet",
+        [
+            {"person_key": "1111111111111111", "name": "John Kelly", "first_seen_date": dt.date(2017, 4, 1), "last_seen_date": dt.date(2019, 6, 1)},
+            {"person_key": "2222222222222222", "name": "Christopher Smith", "first_seen_date": dt.date(2024, 5, 1), "last_seen_date": dt.date(2024, 5, 1)},
+            {"person_key": "3333333333333333", "name": "Jeffrey Brown", "first_seen_date": dt.date(2023, 5, 1), "last_seen_date": dt.date(2023, 5, 1)},
+            {"person_key": "4444444444444444", "name": "Fred Keller", "first_seen_date": dt.date(2019, 6, 1), "last_seen_date": dt.date(2019, 6, 1)},
+        ],
+        _PEOPLE_SCHEMA,
+    )
+    _write_parquet(
+        raw_dir / "organizations.parquet",
+        [
+            {"org_id": "ct-dhs", "display_name": "Department of Homeland Security", "kind": "government"},
+            {"org_id": "ct-state", "display_name": "Department of State", "kind": "government"},
+            {"org_id": "ct-ssa", "display_name": "Social Security Administration", "kind": "government"},
+        ],
+        _ORGS_SCHEMA,
+    )
+    _write_parquet(
+        raw_dir / "organization_ids.parquet",
+        [
+            {"org_id": "ct-dhs", "scheme": "fr_agency", "value": "101"},
+            {"org_id": "ct-state", "scheme": "fr_agency", "value": "102"},
+            {"org_id": "ct-ssa", "scheme": "fr_agency", "value": "103"},
+        ],
+        _ORG_IDS_SCHEMA,
+    )
+    _write_parquet(
+        raw_dir / "nominations.parquet",
+        [
+            # DHS Secretary John F. Kelly
+            {
+                "nomination_id": "115-pn-40", "congress": "115", "number": "40", "part_number": "00",
+                "description": "John F. Kelly, of Virginia, to be Secretary of Homeland Security.",
+                "organization": "Department of Homeland Security", "received_date": "2017-01-20",
+                "is_civilian": True, "is_military": False,
+                "update_date": "2017-01-20", "detail_update_date": "2017-01-20", "list_update_date": "2017-01-20",
+                "source_revision_sha256": "k1",
+            },
+            # UNGA delegate Rep. Christopher H. Smith
+            {
+                "nomination_id": "115-pn-916", "congress": "115", "number": "916", "part_number": "00",
+                "description": (
+                    "Christopher H. Smith, of New Jersey, to be Representative of the United States of America "
+                    "to the Seventy-second Session of the General Assembly of the United Nations."
+                ),
+                "organization": "Department of State", "received_date": "2017-09-05",
+                "is_civilian": True, "is_military": False,
+                "update_date": "2017-09-05", "detail_update_date": "2017-09-05", "list_update_date": "2017-09-05",
+                "source_revision_sha256": "c1",
+            },
+            # SSA Trust Fund Trustee Jeffrey Robert Brown (unmapped external trust fund org)
+            {
+                "nomination_id": "110-pn-1319", "congress": "110", "number": "1319", "part_number": "00",
+                "description": (
+                    "Jeffrey Robert Brown, of Illinois, to be a Member of the Board of Trustees of the "
+                    "Federal Old-Age and Survivors Insurance Trust Fund."
+                ),
+                "organization": "Federal Insurance Trust Funds", "received_date": "2008-01-22",
+                "is_civilian": True, "is_military": False,
+                "update_date": "2008-01-22", "detail_update_date": "2008-01-22", "list_update_date": "2008-01-22",
+                "source_revision_sha256": "j1",
+            },
+        ],
+        _NOMINATIONS_SCHEMA,
+    )
+    _write_parquet(
+        raw_dir / "witnesses.parquet",
+        [
+            # DHS Secretary John Kelly (bare name, same person_key as John V. Kelly -> MUST KEEP via exact office match!)
+            {
+                "witness_key": "a000000000000001", "occasion": "meeting:2001", "event_id": 2001, "package_id": None,
+                "name": "John Kelly", "rank": None, "position": "Secretary", "organization": "U.S. Department of Homeland Security",
+                "witness_type": "Government - Federal", "bioguide_id": None, "superseded_by": None,
+                "matched_bioguide_id": None, "match_basis": None, "person_key": "1111111111111111",
+                "last_listed_on": dt.date(2017, 4, 1),
+            },
+            # DHS Secretary John F. Kelly (explicit matching middle initial -> MUST KEEP!)
+            {
+                "witness_key": "a000000000000002", "occasion": "meeting:2001", "event_id": 2001, "package_id": None,
+                "name": "John F. Kelly", "rank": None, "position": "Secretary", "organization": "U.S. Department of Homeland Security",
+                "witness_type": "Government - Federal", "bioguide_id": None, "superseded_by": None,
+                "matched_bioguide_id": None, "match_basis": None, "person_key": "1111111111111111",
+                "last_listed_on": dt.date(2017, 4, 1),
+            },
+            # DHS Acting IG John Kelly (bare name -> MUST BLOCK via OIG guard + conflicting middle initial!)
+            {
+                "witness_key": "a000000000000003", "occasion": "meeting:2002", "event_id": 2002, "package_id": None,
+                "name": "John Kelly", "rank": None, "position": "Acting Inspector General", "organization": "U.S. Department of Homeland Security",
+                "witness_type": "Government - Federal", "bioguide_id": None, "superseded_by": None,
+                "matched_bioguide_id": None, "match_basis": None, "person_key": "1111111111111111",
+                "last_listed_on": dt.date(2019, 6, 1),
+            },
+            # DHS Acting IG John V. Kelly (supplies conflicting middle initial 'v' on person_key & DHS)
+            {
+                "witness_key": "a000000000000004", "occasion": "meeting:2002", "event_id": 2002, "package_id": None,
+                "name": "John V. Kelly", "rank": None, "position": "Acting Inspector General", "organization": "U.S. Department of Homeland Security",
+                "witness_type": "Government - Federal", "bioguide_id": None, "superseded_by": None,
+                "matched_bioguide_id": None, "match_basis": None, "person_key": "1111111111111111",
+                "last_listed_on": dt.date(2019, 6, 1),
+            },
+            # Career FSO Christopher Smith (bare name, Deputy Asst Sec -> MUST BLOCK via UNGA guard + conflicting 'w'!)
+            {
+                "witness_key": "a000000000000005", "occasion": "meeting:2003", "event_id": 2003, "package_id": None,
+                "name": "Christopher Smith", "rank": None, "position": "Deputy Assistant Secretary, Bureau of European Affairs",
+                "organization": "U.S. Department of State", "witness_type": "Government - Federal",
+                "bioguide_id": None, "superseded_by": None, "matched_bioguide_id": None, "match_basis": None,
+                "person_key": "2222222222222222", "last_listed_on": dt.date(2024, 5, 1),
+            },
+            # Career FSO Christopher W. Smith (supplies conflicting middle initial 'w')
+            {
+                "witness_key": "a000000000000006", "occasion": "meeting:2003", "event_id": 2003, "package_id": None,
+                "name": "Christopher W. Smith", "rank": None, "position": "Deputy Assistant Secretary, Bureau of European Affairs",
+                "organization": "U.S. Department of State", "witness_type": "Government - Federal",
+                "bioguide_id": None, "superseded_by": None, "matched_bioguide_id": None, "match_basis": None,
+                "person_key": "2222222222222222", "last_listed_on": dt.date(2024, 5, 1),
+            },
+            # SSA OIG DAIG Jeffrey Brown -> MUST BLOCK via P0-1 unmapped Trust Fund org + OIG guard!
+            {
+                "witness_key": "a000000000000007", "occasion": "meeting:2002", "event_id": 2002, "package_id": None,
+                "name": "Jeffrey Brown", "rank": None, "position": "Deputy Assistant Inspector General",
+                "organization": "Office of the Inspector General, Social Security Administration",
+                "witness_type": "Government - Federal", "bioguide_id": None, "superseded_by": None,
+                "matched_bioguide_id": None, "match_basis": None, "person_key": "3333333333333333",
+                "last_listed_on": dt.date(2019, 6, 1),
+            },
+            # P2: Fred Keller typo bioguide_id 'KOOO395' falls back cleanly to matched_bioguide_id 'K000395'!
+            {
+                "witness_key": "a000000000000008", "occasion": "meeting:2002", "event_id": 2002, "package_id": None,
+                "name": "Fred Keller", "rank": None, "position": "Member of Congress", "organization": None,
+                "witness_type": "member_appearance", "bioguide_id": "KOOO395", "superseded_by": None,
+                "matched_bioguide_id": "K000395", "match_basis": "name_chamber", "person_key": "4444444444444444",
+                "last_listed_on": dt.date(2019, 6, 1),
+            },
+        ],
+        _WITNESSES_SCHEMA,
+    )
+    _write_parquet(
+        raw_dir / "witness_organizations.parquet",
+        [
+            {"witness_key": "a000000000000001", "field": "organization", "org_id": "ct-dhs"},
+            {"witness_key": "a000000000000002", "field": "organization", "org_id": "ct-dhs"},
+            {"witness_key": "a000000000000003", "field": "organization", "org_id": "ct-dhs"},
+            {"witness_key": "a000000000000004", "field": "organization", "org_id": "ct-dhs"},
+            {"witness_key": "a000000000000005", "field": "organization", "org_id": "ct-state"},
+            {"witness_key": "a000000000000006", "field": "organization", "org_id": "ct-state"},
+            {"witness_key": "a000000000000007", "field": "organization", "org_id": "ct-ssa"},
+        ],
+        _WIT_ORGS_SCHEMA,
+    )
+
+    build_ct_official_witnesses_bundle(
+        raw_dir, out_dir, catalog_ref=cat, receipts_path=tmp_path / "RECEIPTS.json", verify_pins=False
+    )
+    bundle = load_ct_official_witnesses_bundle(tmp_path, verify_receipts=True)
+    assert bundle is not None
+
+    # Only the 2 genuine DHS Secretary John F. Kelly appearances survive in ct_nom_links!
+    assert bundle.ct_nom_links["witness_key"].to_pylist() == ["a000000000000001", "a000000000000002"]
+    # Fred Keller recovered cleanly via matched_bioguide_id fallback!
+    assert bundle.ct_bio_links["witness_key"].to_pylist() == ["a000000000000008"]
+    assert bundle.ct_bio_links["target_identifier"].to_pylist() == ["K000395"]
 
 
 def test_guard_no_person_key_as_witness_key_refuses_collision(tmp_path: Path) -> None:
@@ -788,6 +1029,16 @@ def test_nomination_anchor_fallback_and_remap(tmp_path: Path) -> None:
     assert len(landing.ct_identifiers) == 1
     assert landing.ct_identifiers[0]["target_identifier"] == "112-pn-859"
     assert landing.ct_identifiers[0]["source_identifier"] == "0000000000000004"
+
+    # P2: nomination_anchor_by_id remaps cleanly across all cluster nomination_ids.
+    landing_remap = build_ct_official_witnesses_landing(
+        bundle,
+        existing_targets={(SYSTEM_NOMINATION, "114-pn-999")},
+        target_audience_by_key={(SYSTEM_NOMINATION, "114-pn-999"): PUBLIC_AUDIENCE},
+        nomination_anchor_by_id={"112-pn-859": "114-pn-999"},
+    )
+    assert len(landing_remap.ct_identifiers) == 1
+    assert landing_remap.ct_identifiers[0]["target_identifier"] == "114-pn-999"
 
 
 def test_audit_registry_entries_schema_and_validators() -> None:
@@ -842,18 +1093,41 @@ def test_live_ct_officials_bundle_receipts_audits_and_invariants() -> None:
     assert not (bio_wks & nom_wks)
     assert not (fjc_wks & nom_wks)
 
+    # Blind-review P0/P1/P2 live bundle regression assertions:
+    # All 8 confirmed wrong-person rows MUST stay excluded from ct_nom_links!
+    wrong_person_wks = {
+        "04e5bf52343f7275",
+        "468acb35f1e4ae4e",
+        "719eaa90e8d47cf7",
+        "744b4092221532bd",
+        "8995547aea9a1dd9",
+        "9547213fa74c6a91",
+        "d7f340e3500ab7b4",
+        "fc1a9a26dad70fac",
+    }
+    assert not (wrong_person_wks & nom_wks)
+    # DHS Secretary Gen. John F. Kelly's 3 genuine Secretary rows MUST stay matched!
+    assert {"11eeb0d581787c71", "a037530410e8bb5b", "a84f55715b0d225b"} <= nom_wks
+    # Fred Keller recovered via matched_bioguide_id fallback (K000395 despite typo KOOO395);
+    # Missouri Supreme Court Ronnie White excluded from ct_fjc_links!
+    assert "740d538829a209a8" in bio_wks
+    assert "03167254fa22f148" not in fjc_wks
+
     # Zero person_key collisions against live CT people.parquet.
     people_pks = set(pq.read_table(bundle_dir / "raw" / "people.parquet", columns=["person_key"])["person_key"].to_pylist())
     all_wks = bio_wks | fjc_wks | nom_wks
     assert not (all_wks & people_pks)
 
-    # Landing emits +0 new ledger IDs and 1:1 claims/identifiers/judgements.
+    # Landing emits +0 new ledger IDs, fail-closed INTERNAL_AUDIENCE when target_audience_by_key=None, and 1:1 claims.
     landing = build_ct_official_witnesses_landing(bundle)
     assert landing.new_person_specs == ()
     assert len(landing.ct_identifiers) == len(all_wks)
     assert len(landing.ct_judgements) == len(all_wks)
     assert len(landing.claims) == len(all_wks)
-    assert all(j["left"] <= j["right"] and j["actor"] == ACTOR for j in landing.ct_judgements)
+    assert all(
+        j["left"] <= j["right"] and j["actor"] == ACTOR and j["audience"] == INTERNAL_AUDIENCE
+        for j in landing.ct_judgements
+    )
 
     # All 3 pinned blind-audit JSON files match exact digests, validators, and seeded samples.
     entries = audit_registry_entries()

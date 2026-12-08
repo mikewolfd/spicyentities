@@ -138,20 +138,20 @@ AUDIT_SAMPLE_SIZES: Mapping[str, int] = {
 }
 
 # Pinned blind-audit metadata (146/146 inspected SAME across 3 strata; 0 errors).
-AUDIT_CT_BIO_N_H = 7906
+AUDIT_CT_BIO_N_H = 7907
 AUDIT_CT_BIO_N = 63
 AUDIT_CT_BIO_SUCCESSES = 63
-AUDIT_CT_BIO_SHA256 = "7b00bab82f1796f5d8dbf2434fbb31323330c95d715001b861a2af7cc9888520"
+AUDIT_CT_BIO_SHA256 = "293f57e05cdb3d106a0a75263c5b9492188c4b9ae776a028427ba32801790522"
 
-AUDIT_CT_FJC_N_H = 370
+AUDIT_CT_FJC_N_H = 369
 AUDIT_CT_FJC_N = 15
 AUDIT_CT_FJC_SUCCESSES = 15
-AUDIT_CT_FJC_SHA256 = "5e980c692f0e2994b3d072d000f77509a2e566585948b6bdb0f35f3d25e529ed"
+AUDIT_CT_FJC_SHA256 = "78b829e228fb4d5eea0fe744c5405e6a8c07f805d3d645535ee440b0a426320e"
 
-AUDIT_CT_NOM_N_H = 9259
+AUDIT_CT_NOM_N_H = 9242
 AUDIT_CT_NOM_N = 68
 AUDIT_CT_NOM_SUCCESSES = 68
-AUDIT_CT_NOM_SHA256 = "3e6ca697c50dfdcc4e346adab3daafdb9558d7cc8016726ea470fb8e23640e4a"
+AUDIT_CT_NOM_SHA256 = "f9d0b1513a9116935a6ddc7464970fadc3323ca3b5c3a628496f4e2e310cb4c6"
 
 # Age and temporal-gap bounds.
 FJC_MIN_HEARING_AGE = 25
@@ -223,11 +223,29 @@ _EXPLICIT_FEDERAL_COURT_RE = re.compile(
 # State / local / county / non-federal court exclusion pattern.
 _STATE_LOCAL_COURT_RE = re.compile(
     r"\bsupreme\s+court\s+of\s+(?!the\s+united\s+states\b)[a-z]+"
+    r"|\b(?!united\s+states\b|u\.?s\.?\b|the\b)[a-z]+\s+supreme\s+court\b"
     r"|\bstate\s+(?:supreme|appellate|district|circuit|superior|municipal|county)\s+court\b"
     r"|\b(?:county|municipal|probate|family|juvenile|chancery|surrogate)\s+court\b"
     r"|\bcourt\s+of\s+common\s+pleas\b"
     r"|\bsuperior\s+court\b(?!\s+of\s+the\s+district\s+of\s+columbia\b)"
     r"|\b(?:immigration|administrative\s+law|tribal|military)\s+judge\b",
+    re.IGNORECASE,
+)
+
+# Sessional UN General Assembly delegate nominations (often sitting Members of Congress, not career FSOs).
+_UNGA_SESSION_NOM_RE = re.compile(
+    r"Representative\s+of\s+the\s+United\s+States\s+of\s+America\s+to\s+the\s+.+?"
+    r"\s+Session\s+of\s+the\s+General\s+Assembly\s+of\s+the\s+United\s+Nations",
+    re.IGNORECASE,
+)
+_UN_WITNESS_CUE_RE = re.compile(r"\b(?:united\s+nations|general\s+assembly|representative)\b", re.IGNORECASE)
+
+# Inspector General / OIG role-isolation patterns (prevents OIG witnesses from merging onto Cabinet
+# Secretary / Deputy Secretary / Attorney General / Trust Fund nominations).
+_OIG_ROLE_RE = re.compile(r"\b(?:inspector\s+general|oig)\b", re.IGNORECASE)
+_NON_IG_EXEC_NOM_RE = re.compile(
+    r"\bto\s+be\s+(?:the\s+)?(?:Secretary|Deputy\s+Secretary|Attorney\s+General)\s+of\b"
+    r"|\btrust\s+fund\b|\bboard\s+of\s+trustees\b",
     re.IGNORECASE,
 )
 
@@ -258,8 +276,11 @@ _NOM_RANK_PREFIX_RE = re.compile(
 _NOM_MIL_SUFFIX_RE = re.compile(r",\s*(?:USAF|USA|USN|USMC|USCG|NOAA)(?:,?\s*\(Ret\.\))?$", re.IGNORECASE)
 _BULK_NOM_LIST_RE = re.compile(r"^The\s+following[- ]named\b", re.IGNORECASE)
 
-# Explicit high-confidence synonyms from Senate nomination `organization` strings to live
+# Explicit high-confidence 1:1 spelling synonyms from Senate nomination `organization` strings to live
 # `federal_agencies` slugs in SpicyEntities (verified against RefSpec Agency Registry View 1.7).
+# Strictly excludes external part-time advisory boards and trust funds (e.g. SSA Advisory Board,
+# Federal Insurance/OASI/DI/HI/SMI Trust Funds, National Board for Education Sciences, National Security
+# Education Board) whose external trustees are not career officials of the host agency.
 NOM_ORG_SLUG_ALIASES: Mapping[str, str] = {
     "export import bank of the united states": "export-import-bank",
     "export import bank": "export-import-bank",
@@ -274,16 +295,8 @@ NOM_ORG_SLUG_ALIASES: Mapping[str, str] = {
         "morris-k-udall-and-stewart-l-udall-foundation"
     ),
     "national museum and library services board": "institute-of-museum-and-library-services",
-    "social security advisory board": "social-security-administration",
     "amtrak board of directors": "national-railroad-passenger-corporation",
     "reform board amtrak": "national-railroad-passenger-corporation",
-    "national board for education sciences": "education-department",
-    "national security education board": "defense-department",
-    "federal insurance trust funds": "social-security-administration",
-    "federal hospital insurance trust fund": "health-and-human-services-department",
-    "federal supplementary medical insurance trust fund": "health-and-human-services-department",
-    "federal old age and survivors insurance trust fund": "social-security-administration",
-    "federal disability insurance trust fund": "social-security-administration",
 }
 
 
@@ -734,6 +747,73 @@ def parse_civilian_nomination_description(description: str) -> tuple[str, str, s
     sm = _NOM_STATE_RE.search(tail)
     state = sm.group("state").strip() if sm else None
     return raw_name, clean_name, state
+
+
+def _middle_initial_set(norm: sdp.NormalizedPersonName) -> set[str]:
+    """Return single-letter middle initials present on a normalized name (handles compound middles)."""
+    out: set[str] = set()
+    if norm.middle:
+        for tok in norm.middle.split():
+            if tok and tok[0].isalpha():
+                out.add(tok[0])
+    if norm.middle_initial:
+        for ch in norm.middle_initial:
+            if ch.isalpha():
+                out.add(ch)
+    return out
+
+
+def _position_matches_nominated_office(witness_position: str | None, nom_description: str) -> bool:
+    """Return True when the witness position explicitly names the nominated executive office."""
+    pos = _clean_str(witness_position).lower()
+    desc = _clean_str(nom_description).lower()
+    if not pos or not desc:
+        return False
+    # Never treat an OIG / Inspector General witness as matching a non-IG office.
+    if _OIG_ROLE_RE.search(pos) and not _OIG_ROLE_RE.search(desc):
+        return False
+
+    # Extract nominated office clause after "to be " / "to serve ... as ".
+    m = re.search(r"\bto\s+be\s+(?:an?\s+|the\s+)?([^,.;]+)", desc)
+    if not m:
+        m = re.search(r"\bto\s+serve\b[^,.;]*\bas\s+(?:an?\s+|the\s+)?([^,.;]+)", desc)
+    if not m:
+        return False
+    office = m.group(1).strip()
+
+    if re.match(r"^secretary\s+of\b", office) or office == "secretary":
+        return bool(
+            re.search(r"(?<!assistant\s)(?<!deputy\s)(?<!under\s)(?<!associate\s)(?<!press\s)(?<!executive\s)\bsecretary\b", pos)
+        )
+    if re.search(r"\bdeputy\s+secretary\b", office):
+        return bool(re.search(r"\bdeputy\s+secretary\b", pos))
+    if re.search(r"\bunder\s+secretary\b", office):
+        return bool(re.search(r"\bunder\s+secretary\b", pos))
+    if re.search(r"\bassistant\s+secretary\b", office):
+        return bool(re.search(r"(?<!deputy\s)\bassistant\s+secretary\b", pos))
+    if re.match(r"^attorney\s+general\b", office):
+        return bool(re.search(r"(?<!assistant\s)(?<!deputy\s)(?<!associate\s)\battorney\s+general\b", pos))
+    if re.search(r"\b(?:special\s+)?inspector\s+general\b", office):
+        return bool(re.search(r"\binspector\s+general\b", pos))
+    if re.search(r"\bchief\s+financial\s+officer\b", office):
+        return bool(re.search(r"\bchief\s+financial\s+officer\b|\bcfo\b", pos))
+    if re.search(r"\bgeneral\s+counsel\b", office):
+        return bool(re.search(r"\bgeneral\s+counsel\b", pos))
+    if re.search(r"\bcomptroller\b", office):
+        return bool(re.search(r"\bcomptroller\b", pos))
+    if re.search(r"\badministrator\b", office):
+        return bool(re.search(r"\badministrator\b", pos))
+    if re.search(r"\bcommissioner\b", office):
+        return bool(re.search(r"\bcommissioner\b", pos))
+    if re.search(r"\bdirector\b", office):
+        return bool(re.search(r"\bdirector\b", pos))
+    if re.search(r"\bchair(?:man|woman|person)?\b", office):
+        return bool(re.search(r"\bchair(?:man|woman|person)?\b", pos))
+    if re.search(r"\bambassador\b", office):
+        return bool(re.search(r"\bambassador\b", pos))
+    if re.search(r"\bgovernor\b|\bmember\s+of\s+the\s+board\b", office):
+        return bool(re.search(r"\bgovernor\b|\bmember\b|\bchair(?:man|woman|person)?\b", pos))
+    return False
 
 
 # --- Upstream acquisition & verification ----------------------------------------------------------
@@ -1243,10 +1323,44 @@ def build_ct_official_witnesses_bundle(
             LEFT JOIN read_parquet('{worg_p}') wo ON wo.witness_key = w.witness_key AND wo.field = 'organization'
             LEFT JOIN read_parquet('{org_p}') o ON o.org_id = wo.org_id
             WHERE w.superseded_by IS NULL
-            ORDER BY w.witness_key
+            ORDER BY w.witness_key, wo.org_id NULLS LAST
         """).fetchall()
+
+        # Pre-index observed middle initials per CT person_key (including people.name_variants if present)
+        # and per (first, last, bridged_se_org_id) across all active CT witnesses to guard against
+        # same-agency homonyms when an individual appearance omits a middle initial.
+        pk_middles: dict[str, set[str]] = defaultdict(set)
+        org_fl_middles: dict[tuple[str, str, str], set[str]] = defaultdict(set)
+        ppl_cols = {
+            c[0] for c in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{ppl_p}')").fetchall()
+        }
+        if "name_variants" in ppl_cols:
+            for pk_val, p_name_val, variants in con.execute(
+                f"SELECT person_key, name, name_variants FROM read_parquet('{ppl_p}') WHERE person_key IS NOT NULL"
+            ).fetchall():
+                spk = str(pk_val)
+                for nm in (p_name_val, *(variants or ())):
+                    if nm:
+                        pk_middles[spk] |= _middle_initial_set(sdp.normalize_person_name(str(nm)))
     finally:
         con.close()
+
+    for row in wit_rows:
+        w_pk = _clean_str(row[1]) or None
+        w_nm = _clean_str(row[2])
+        w_ct_oid = _clean_str(row[17]) or None
+        if not w_nm:
+            continue
+        w_norm = sdp.normalize_person_name(w_nm)
+        w_mis = _middle_initial_set(w_norm)
+        if not w_mis:
+            continue
+        if w_pk:
+            pk_middles[w_pk] |= w_mis
+        if w_ct_oid and w_ct_oid in ct_org_to_se_org and w_norm.first and w_norm.last:
+            se_oid = ct_org_to_se_org[w_ct_oid]
+            for anc_oid in catalog_ref.ancestors(se_oid):
+                org_fl_middles[(w_norm.first, w_norm.last, anc_oid)] |= w_mis
 
     excluded_wks = catalog_ref.excluded_witness_keys
     bio_targets = catalog_ref.active_publishable_bioguides
@@ -1349,10 +1463,16 @@ def build_ct_official_witnesses_bundle(
         )
         locator = f"ct-release-{CT_RELEASE[:8]}/witnesses.parquet#witness_key={wk_valid}"
 
-        # --- Stratum 1: 3C:ct_bio (direct bioguide_id / matched_bioguide_id -> active publishable bioguide) ---
-        bio_cand = _clean_str(bio_direct) or _clean_str(bio_matched)
-        if bio_cand:
-            if bio_cand in bio_targets:
+        # --- Stratum 1: 3C:ct_bio (direct bioguide_id -> fallback matched_bioguide_id -> active publishable bioguide) ---
+        bio_direct_s = _clean_str(bio_direct)
+        bio_matched_s = _clean_str(bio_matched)
+        if bio_direct_s or bio_matched_s:
+            bio_cand = ""
+            if bio_direct_s and bio_direct_s in bio_targets:
+                bio_cand = bio_direct_s
+            elif bio_matched_s and bio_matched_s in bio_targets:
+                bio_cand = bio_matched_s
+            if bio_cand:
                 bio_id = validate_bioguide_id(bio_cand)
                 _pid, target_cname = bio_targets[bio_id]
                 seen_output_wks.add(wk_valid)
@@ -1450,6 +1570,13 @@ def build_ct_official_witnesses_bundle(
             continue
 
         w_se_org = ct_org_to_se_org[ct_oid]
+        w_pos_org = f"{pos or ''} {org_txt or ''}".strip()
+        w_is_oig = bool(_OIG_ROLE_RE.search(w_pos_org))
+        w_has_un_cue = bool(_UN_WITNESS_CUE_RE.search(w_pos_org))
+        w_mis = _middle_initial_set(wn)
+        obs_pk_mis = pk_middles.get(pk, set()) if pk else set()
+        obs_org_mis = org_fl_middles.get((wn.first, wn.last, w_se_org), set())
+
         matched_clusters: list[tuple[NomineeCluster, NominationRecord, str, int]] = []
         any_name_window_uncorrob = False
 
@@ -1463,6 +1590,20 @@ def build_ct_official_witnesses_bundle(
             if any(NOM_MIN_YEAR_GAP <= (hyear - nr.nom_year) <= NOM_MAX_YEAR_GAP for nr in cl.records):
                 any_name_window_uncorrob = True
 
+            cl_mis: set[str] = set()
+            for nr in cl.records:
+                cl_mis |= _middle_initial_set(nr.normalized)
+            # Guard: when witness omits middle name/initial while nominee has one, detect whether CT
+            # observes a conflicting middle initial on the same person_key or at the same agency.
+            has_conflicting_ct_mi = (
+                not wn.middle
+                and bool(cl_mis)
+                and (
+                    any(mi not in cl_mis for mi in obs_pk_mis)
+                    or any(mi not in cl_mis for mi in obs_org_mis)
+                )
+            )
+
             # Find all same-org-lineage nominations in this cluster inside [-4, +15] years.
             org_hits: list[tuple[NominationRecord, str, int]] = []
             for nr in cl.records:
@@ -1470,8 +1611,27 @@ def build_ct_official_witnesses_bundle(
                 if rel is None:
                     continue
                 gap = hyear - nr.nom_year
-                if NOM_MIN_YEAR_GAP <= gap <= NOM_MAX_YEAR_GAP:
-                    org_hits.append((nr, rel, gap))
+                if not (NOM_MIN_YEAR_GAP <= gap <= NOM_MAX_YEAR_GAP):
+                    continue
+                # P0-2: Sessional UNGA delegate nominations (often Members of Congress) must not match
+                # non-UN State Department witnesses lacking a shared middle initial unless UN/GA/Rep cue present.
+                if _UNGA_SESSION_NOM_RE.search(nr.description):
+                    shared_mid = bool(w_mis and cl_mis and (w_mis & cl_mis))
+                    if not shared_mid and not w_has_un_cue:
+                        stats["3C:ct_nom:abstained_unga_delegate"] += 1
+                        continue
+                # P0-3 (OIG isolation): Never match an OIG/Inspector General witness onto a non-IG
+                # Cabinet Secretary / Deputy Secretary / Attorney General / Trust Fund nomination.
+                if w_is_oig and not _OIG_ROLE_RE.search(nr.description) and _NON_IG_EXEC_NOM_RE.search(nr.description):
+                    stats["3C:ct_nom:abstained_oig_role_mismatch"] += 1
+                    continue
+                # P0-3 (conflicting middle-initial homonym guard): When witness omits middle initial
+                # and CT records a conflicting middle initial for this person_key or same agency,
+                # abstain unless the witness position explicitly matches the nominated office.
+                if has_conflicting_ct_mi and not _position_matches_nominated_office(pos, nr.description):
+                    stats["3C:ct_nom:abstained_conflicting_middle_homonym"] += 1
+                    continue
+                org_hits.append((nr, rel, gap))
             if org_hits:
                 # Prefer exact org match, then smallest |gap|, then earliest nomination sort_key.
                 org_hits.sort(key=lambda item: (0 if item[1] == "exact" else 1, abs(item[2]), item[0].sort_key))
@@ -1684,6 +1844,16 @@ def load_ct_official_witnesses_bundle(
     if receipts_path.is_file():
         receipts_doc = json.loads(receipts_path.read_text(encoding="utf-8"))
         if verify_receipts:
+            outputs_by_name = {
+                entry["name"]: entry
+                for entry in receipts_doc.get("outputs", ())
+                if isinstance(entry, Mapping) and "name" in entry
+            }
+            missing_outputs = sorted(set(OUTPUT_FILENAMES) - set(outputs_by_name))
+            if missing_outputs:
+                raise ValueError(
+                    f"CT-OFFICIALS RECEIPTS.json missing required output entries: {missing_outputs}"
+                )
             all_entries = [
                 *receipts_doc.get("files", ()),
                 *receipts_doc.get("outputs", ()),
@@ -1750,9 +1920,9 @@ def _resolve_target_audience(
     target_key: tuple[str, str],
     target_audience_by_key: Mapping[tuple[str, str], str | tuple[str, str]] | None,
 ) -> tuple[str, str | None]:
-    """Inherit target entity audience so ``guard:judgement-audience-within-participants`` holds."""
+    """Inherit target entity audience fail-closed so ``guard:judgement-audience-within-participants`` holds."""
     if target_audience_by_key is None:
-        return PUBLIC_AUDIENCE, None
+        return INTERNAL_AUDIENCE, None
     entry = target_audience_by_key.get(target_key)
     if entry is None:
         return INTERNAL_AUDIENCE, None
@@ -1820,11 +1990,15 @@ def build_ct_official_witnesses_landing(
             elif target_sys == SYSTEM_NOMINATION:
                 target_id = validate_senate_nomination_id(target_id)
                 if nomination_anchor_by_id is not None:
-                    remapped = nomination_anchor_by_id.get(target_id)
-                    if remapped is None and row.get("matched_nomination_id"):
-                        remapped = nomination_anchor_by_id.get(str(row["matched_nomination_id"]))
-                    if remapped is not None:
-                        target_id = validate_senate_nomination_id(remapped)
+                    remap_candidates = [
+                        target_id,
+                        row.get("matched_nomination_id"),
+                        *(row.get("nomination_ids") or ()),
+                    ]
+                    for cand_nid in remap_candidates:
+                        if cand_nid and str(cand_nid) in nomination_anchor_by_id:
+                            target_id = validate_senate_nomination_id(nomination_anchor_by_id[str(cand_nid)])
+                            break
 
             target_key = (target_sys, target_id)
             if live_targets is not None and target_key not in live_targets:

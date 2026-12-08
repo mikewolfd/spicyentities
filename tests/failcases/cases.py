@@ -620,6 +620,116 @@ def quarantined_witness_dressed_as_3c_official(rows: Rows, ledger: Ledger) -> No
                    method="ct-official-witness-bioguide@v1", audience="internal_evidence_only"))
 
 
+def _add_wpm_witness(
+    rows: Rows,
+    person_id: str,
+    primary_wk: str,
+    *,
+    audience: str = "publishable",
+    secondary_wk: str | None = None,
+    with_admission: bool = True,
+    admission_ruling: str = "owner-witness-publication@2026-12-08-v3",
+    admission_audience: str = "internal_evidence_only",
+) -> None:
+    sha = rows["source/ct-witness-appearances"][0]["source_sha256"]
+    rows["linked/people"].append({
+        "person_id": person_id, "canonical_name": "Jordan Witness Example",
+        "normalized_name": "jordan witness example", "birth_year": None,
+        "primary_role": "hearing_witness", "status": "active", "audience": audience,
+    })
+    rows["linked/entity-labels"].append({
+        "entity_id": person_id, "label_kind": "canonical", "label": "Jordan Witness Example", "tenure": 0,
+        "entity_kind": "person", "valid_from": None, "valid_through": None,
+    })
+    rows["linked/entity-identifiers"].append({
+        "entity_kind": "person", "source_system": "ct_witness_appearance", "source_identifier": primary_wk,
+        "person_id": person_id, "org_id": None, "is_primary": True,
+        "valid_from": date(2021, 1, 1), "valid_through": None,
+    })
+    if secondary_wk is not None:
+        rows["linked/entity-identifiers"].append({
+            "entity_kind": "person", "source_system": "ct_witness_appearance", "source_identifier": secondary_wk,
+            "person_id": person_id, "org_id": None, "is_primary": False,
+            "valid_from": date(2022, 1, 1), "valid_through": None,
+        })
+    if with_admission:
+        rows["source/witness-public-mint-admissions"].append({
+            "anchor_witness_key": primary_wk,
+            "admission_tier": "tier_2c_public_official",
+            "admission_basis": "ct_org_kind:federal_agency",
+            "appearance_count": 2 if secondary_wk else 1,
+            "distinct_hearing_count": 2 if secondary_wk else 1,
+            "ct_org_kind": "federal_agency",
+            "primary_role": "hearing_witness",
+            "method_version": "witness-public-mint@v1",
+            "actor": "witness-public-mint@v1",
+            "ruling": admission_ruling,
+            "audience": admission_audience,
+            "locator": f"ct-release-679a3112/witnesses.parquet#witness_key={primary_wk}",
+            "source_sha256": sha,
+        })
+
+
+@case("witness-mint-forged-unpinned-admission", "guard:witness-publication-ratified-only")
+def witness_mint_forged_unpinned_admission(rows: Rows, ledger: Ledger) -> None:
+    # Wave 2B: minting a publishable hearing_witness with a single ct_witness_appearance WITHOUT a backing row
+    # in source/witness-public-mint-admissions must fail guard:witness-publication-ratified-only.
+    _add_wpm_witness(rows, ROGUE_PERSON, "aa11bb22cc33dd44", audience="publishable", with_admission=False)
+
+
+@case("witness-mint-quarantined-in-admissions", "guard:witness-publication-ratified-only")
+def witness_mint_quarantined_in_admissions(rows: Rows, ledger: Ledger) -> None:
+    # Wave 2B: placing an open quarantined witness_key into source/witness-public-mint-admissions must fail
+    # guard:witness-publication-ratified-only (bad_admissions).
+    held = next(row for row in rows["linked/review-queue"]
+                if row["category"] == "identity-review-quarantine" and row["disposition"] == "held")
+    wk = held["left_source_identifier"] if held["left_source_system"] == "ct_witness_appearance" else held["right_source_identifier"]
+    sha = rows["source/ct-witness-appearances"][0]["source_sha256"]
+    rows["source/witness-public-mint-admissions"].append({
+        "anchor_witness_key": wk,
+        "admission_tier": "tier_2c_public_official",
+        "admission_basis": "ct_org_kind:federal_agency",
+        "appearance_count": 1,
+        "distinct_hearing_count": 1,
+        "ct_org_kind": "federal_agency",
+        "primary_role": "hearing_witness",
+        "method_version": "witness-public-mint@v1",
+        "actor": "witness-public-mint@v1",
+        "ruling": "owner-witness-publication@2026-12-08-v3",
+        "audience": "internal_evidence_only",
+        "locator": f"ct-release-679a3112/witnesses.parquet#witness_key={wk}",
+        "source_sha256": sha,
+    })
+
+
+@case("witness-mint-unbacked-secondary-appearance", "guard:witness-publication-ratified-only")
+def witness_mint_unbacked_secondary_appearance(rows: Rows, ledger: Ledger) -> None:
+    # Wave 2B: attaching a secondary (is_primary=False) ct_witness_appearance onto an admitted publishable
+    # hearing_witness without a backing publishable positive intra-witness judgement must fail.
+    _add_wpm_witness(
+        rows, ROGUE_PERSON, "aa11bb22cc33dd44",
+        audience="publishable", secondary_wk="aa11bb22cc33dd55", with_admission=True,
+    )
+
+
+@case("witness-mint-forged-intra-merge-outside-v3", "guard:witness-positive-owner-only", "guard:witness-positive-is-ratified")
+def witness_mint_forged_intra_merge_outside_v3(rows: Rows, ledger: Ledger) -> None:
+    # Wave 2B: an intra-witness (ct_witness_appearance ~ ct_witness_appearance) positive judgement by
+    # witness-public-mint@v1 whose admission carries a non-v3 ruling (owner-witness-publication@2026-12-08)
+    # must fail both guard:witness-positive-owner-only and guard:witness-positive-is-ratified.
+    wk1, wk2 = "aa11bb22cc33dd66", "aa11bb22cc33dd77"
+    _add_wpm_witness(
+        rows, ROGUE_PERSON, wk1,
+        audience="internal_evidence_only", secondary_wk=wk2, with_admission=True,
+        admission_ruling="owner-witness-publication@2026-12-08",
+    )
+    rows["linked/entity-judgements"].append(
+        _judgement("person", ("ct_witness_appearance", wk1), ("ct_witness_appearance", wk2),
+                   "positive", "E4", created_at=_at(2026, 12, 8, 18),
+                   actor="witness-public-mint@v1", method="witness-public-mint-official-dedupe@v1",
+                   audience="internal_evidence_only"))
+
+
 @case("fec-candidate-malformed-id-with-pii", "guard:identifier-grammar")
 def fec_candidate_malformed_id_with_pii(rows: Rows, ledger: Ledger) -> None:
     # Wave 4A-1: an FEC candidate identifier carrying embedded PII / non-grammar text fails guard:identifier-grammar.

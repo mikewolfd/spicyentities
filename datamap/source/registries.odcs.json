@@ -1718,6 +1718,120 @@
           }
         }
       ]
+    },
+    {
+      "id": "witness_public_mint_admissions",
+      "name": "witness_public_mint_admissions",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One corroborated public-official (Tier 2C) or repeat/bio-corroborated (Tier 2D) congressional hearing witness anchor admitted under owner-witness-publication@2026-12-08-v3.",
+      "description": "Internal admission evidence table backing Wave 2B corroborated hearing witness minting (witness-public-mint@v1) under owner-witness-publication@2026-12-08-v3. Feeds guard:witness-publication-ratified-only and guard:no-person-key-as-witness-key so single-appearance public-official witnesses publish fail-closed without synthetic self-judgements while uncorroborated private witnesses and quarantined appearances stay strictly internal_evidence_only.",
+      "properties": [
+        {
+          "name": "anchor_witness_key",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Primary CT witness_key anchor of the admitted hearing_witness entity (never a CT person_key).",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1,
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/ct-witness-appearance-key.json"
+            }
+          ]
+        },
+        {
+          "name": "admission_tier",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Corroborated admission tier (tier_2c_public_official, tier_2d_repeat_witness, or tier_2d_bio_corroborated).",
+          "required": true
+        },
+        {
+          "name": "admission_basis",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Deterministic admission evidence basis (e.g. ct_org_kind:..., witness_type:..., military_rank, repeat_hearings:N, bio_corroborated).",
+          "required": true
+        },
+        {
+          "name": "appearance_count",
+          "logicalType": "integer",
+          "physicalType": "BIGINT",
+          "description": "Count of active CT hearing appearances in the admitted cluster.",
+          "required": true
+        },
+        {
+          "name": "distinct_hearing_count",
+          "logicalType": "integer",
+          "physicalType": "BIGINT",
+          "description": "Count of distinct active CT hearings in the admitted cluster.",
+          "required": true
+        },
+        {
+          "name": "ct_org_kind",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "CT witness organization kind when present (nullable)."
+        },
+        {
+          "name": "primary_role",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Primary civic role of the admitted person (always hearing_witness).",
+          "required": true
+        },
+        {
+          "name": "method_version",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Admission method version (always witness-public-mint@v1).",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[a-z0-9][a-z0-9_.:-]*@[0-9A-Za-z][0-9A-Za-z_.+-]*$"
+          }
+        },
+        {
+          "name": "actor",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Admission actor (always witness-public-mint@v1).",
+          "required": true
+        },
+        {
+          "name": "ruling",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Owner publication ruling authorizing admission (always owner-witness-publication@2026-12-08-v3).",
+          "required": true
+        },
+        {
+          "name": "audience",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Publication tier: always internal_evidence_only (internal admission evidence; never published in public exports or DDK sidecars).",
+          "required": true
+        },
+        {
+          "name": "locator",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Record locator in the pinned CT release witnesses table.",
+          "required": true
+        },
+        {
+          "name": "source_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "SHA-256 digest of the input bytes in original/originals.",
+          "required": true,
+          "logicalTypeOptions": {
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      ]
     }
   ]
 }

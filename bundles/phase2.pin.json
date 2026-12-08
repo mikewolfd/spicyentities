@@ -1162,6 +1162,195 @@
       "sha256": "90a122ff095e721ec024466e7f06cedc274d96d8622808931a9a7a173d7e2936",
       "sourceUrl": null,
       "fetchedAt": "2026-12-08T14:00:00Z"
+    },
+    {
+      "name": "wl2-receipts",
+      "bundle": "WITNESS-LINKS-V2",
+      "path": "WITNESS-LINKS-V2/RECEIPTS.json",
+      "bytes": 11228,
+      "sha256": "5d643265ac9d470a905dd0acc46cce098733a74ca11aa611352a0b2622b531f0",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-08T17:35:00Z"
+    },
+    {
+      "name": "wl2-bioguide-recovery",
+      "bundle": "WITNESS-LINKS-V2",
+      "path": "WITNESS-LINKS-V2/out/wl2_bioguide_recovery.parquet",
+      "bytes": 18832,
+      "sha256": "b088ca944465459dcd65021bc04a9b1ef34b44130ce79b7145a04e8468122f3b",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-08T17:35:00Z"
+    },
+    {
+      "name": "wl2-former-moc-links",
+      "bundle": "WITNESS-LINKS-V2",
+      "path": "WITNESS-LINKS-V2/out/wl2_former_moc_links.parquet",
+      "bytes": 41465,
+      "sha256": "9d85b5f69a1ecf680ecc4e78e244933a35fa285327eb624a7a08e5fcb4772cfa",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-08T17:35:00Z"
+    },
+    {
+      "name": "wl2-nominee-position-links",
+      "bundle": "WITNESS-LINKS-V2",
+      "path": "WITNESS-LINKS-V2/out/wl2_nominee_position_links.parquet",
+      "bytes": 250970,
+      "sha256": "2ebeeccbef97c4a1c72f9b6539dbd7e25f1787dd3575d982aef11b8d54afa4ba",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-08T17:35:00Z"
+    },
+    {
+      "name": "wl2-courtlistener-links",
+      "bundle": "WITNESS-LINKS-V2",
+      "path": "WITNESS-LINKS-V2/out/wl2_courtlistener_links.parquet",
+      "bytes": 15972,
+      "sha256": "525e06c7f93927469ae92cb1b76e9b6748879dd051e79b827d50117b0d5a5cbe",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-08T17:35:00Z"
+    },
+    {
+      "name": "wl2-lda-links",
+      "bundle": "WITNESS-LINKS-V2",
+      "path": "WITNESS-LINKS-V2/out/wl2_lda_links.parquet",
+      "bytes": 555662,
+      "sha256": "0ab3ae3eb2bbcf7a32f901709d418b8a09afa991162062c88754fc2846de0d7d",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-08T17:35:00Z"
+    },
+    {
+      "name": "wl2-fec-candidate-links",
+      "bundle": "WITNESS-LINKS-V2",
+      "path": "WITNESS-LINKS-V2/out/wl2_fec_candidate_links.parquet",
+      "bytes": 68855,
+      "sha256": "e02e9ac5edc743498e63c09f28f721ae6d09b1e8a2ea6c4dec97e5dcc69b12fb",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-08T17:35:00Z"
+    },
+    {
+      "name": "wl2-bioguide-recovery-audit",
+      "bundle": "WITNESS-LINKS-V2",
+      "path": "WITNESS-LINKS-V2/audit/wl2_bioguide_recovery_audit.json",
+      "bytes": 71773,
+      "sha256": "4c5a56c759c60a13e69a313723dbf9a80e8baa0b3d6034fe70d65347d29c1e24",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-08T17:35:00Z"
+    },
+    {
+      "name": "wl2-former-moc-audit",
+      "bundle": "WITNESS-LINKS-V2",
+      "path": "WITNESS-LINKS-V2/audit/wl2_former_moc_audit.json",
+      "bytes": 38901,
+      "sha256": "054498e7fdbf2a3ebedf59e4d7d28d3ec71e2b1bb2b761c34f64dc810f5417d3",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-08T17:35:00Z"
+    },
+    {
+      "name": "wl2-nominee-position-audit",
+      "bundle": "WITNESS-LINKS-V2",
+      "path": "WITNESS-LINKS-V2/audit/wl2_nominee_position_audit.json",
+      "bytes": 27054,
+      "sha256": "b160b4b0b42f4306d1f487da2adc5218c85cde900be04c684f37dc50c591b7a1",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-08T17:35:00Z"
+    },
+    {
+      "name": "wl2-courtlistener-audit",
+      "bundle": "WITNESS-LINKS-V2",
+      "path": "WITNESS-LINKS-V2/audit/wl2_courtlistener_audit.json",
+      "bytes": 42832,
+      "sha256": "8a715a979b671a76df82bfbaf952459c60e47a148b4f69c7a45525feb150d9d2",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-08T17:35:00Z"
+    },
+    {
+      "name": "wl2-lda-audit",
+      "bundle": "WITNESS-LINKS-V2",
+      "path": "WITNESS-LINKS-V2/audit/wl2_lda_audit.json",
+      "bytes": 49590,
+      "sha256": "05907473609dfe0515dad815b60932c6d8ae6cb7b02d4a4591714761ca06cfbd",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-08T17:35:00Z"
+    },
+    {
+      "name": "wl2-fec-candidate-audit",
+      "bundle": "WITNESS-LINKS-V2",
+      "path": "WITNESS-LINKS-V2/audit/wl2_fec_candidate_audit.json",
+      "bytes": 23860,
+      "sha256": "b100fce6a27e297616eff0db84262a0fa0257afd6ebda36a7adc8e9db5850976",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-08T17:35:00Z"
+    },
+    {
+      "name": "wit-public-mint-receipts",
+      "bundle": "WITNESS-PUBLIC-MINT",
+      "path": "WITNESS-PUBLIC-MINT/RECEIPTS.json",
+      "bytes": 6629,
+      "sha256": "bdf3429888be78122b3f4cd023e9556e96643a0faa020f8f16c743f12c9556aa",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-08T17:55:00Z"
+    },
+    {
+      "name": "wit-public-mint-people",
+      "bundle": "WITNESS-PUBLIC-MINT",
+      "path": "WITNESS-PUBLIC-MINT/out/witness_public_mint_people.parquet",
+      "bytes": 1135640,
+      "sha256": "3ccaef4ffb473d0dcd6b544751d5de1c5eda4fe123323d4e6ff3d033b1c1210d",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-08T17:55:00Z"
+    },
+    {
+      "name": "wit-public-mint-memberships",
+      "bundle": "WITNESS-PUBLIC-MINT",
+      "path": "WITNESS-PUBLIC-MINT/out/witness_public_mint_memberships.parquet",
+      "bytes": 2146365,
+      "sha256": "d89641480a439eb5ab6119ea276e7cdedc99c9794b6e4a0f0436c7c1efb99739",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-08T17:55:00Z"
+    },
+    {
+      "name": "wit-public-mint-dedupe-links",
+      "bundle": "WITNESS-PUBLIC-MINT",
+      "path": "WITNESS-PUBLIC-MINT/out/witness_public_mint_dedupe_links.parquet",
+      "bytes": 3206664,
+      "sha256": "06b22df62164abdb63d90026abce7e66deddd12a14135170502db84fc3069295",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-08T17:55:00Z"
+    },
+    {
+      "name": "wit-public-mint-admissions",
+      "bundle": "WITNESS-PUBLIC-MINT",
+      "path": "WITNESS-PUBLIC-MINT/out/witness_public_mint_admissions.parquet",
+      "bytes": 553712,
+      "sha256": "8d86e0d15e3f68e355d7d1a3a9c8cc91d85719340f76ecec9b845c06f50087d5",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-08T17:55:00Z"
+    },
+    {
+      "name": "wit-public-mint-held",
+      "bundle": "WITNESS-PUBLIC-MINT",
+      "path": "WITNESS-PUBLIC-MINT/out/held_witness_candidates.parquet",
+      "bytes": 160570,
+      "sha256": "14789da31e6393bc55e8557dc3df1d66fed9372872e4cd9da141e255937cfe42",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-08T17:55:00Z"
+    },
+    {
+      "name": "wit-public-mint-official-dedupe-audit",
+      "bundle": "WITNESS-PUBLIC-MINT",
+      "path": "WITNESS-PUBLIC-MINT/audit/wpm_official_dedupe_audit.json",
+      "bytes": 77182,
+      "sha256": "a1ed6af6ea53bbdc7af8a3fa5dac145387585c0c0b4124285019bbf86293646d",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-08T17:55:00Z"
+    },
+    {
+      "name": "wit-public-mint-repeat-dedupe-audit",
+      "bundle": "WITNESS-PUBLIC-MINT",
+      "path": "WITNESS-PUBLIC-MINT/audit/wpm_repeat_dedupe_audit.json",
+      "bytes": 76582,
+      "sha256": "0438d8101220203ca8cba034abd0f019eb8b7a4b0f688bfb2d7f488db778de69",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-08T17:55:00Z"
     }
   ]
 }

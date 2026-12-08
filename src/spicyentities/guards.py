@@ -24,7 +24,12 @@ from typing import Any
 from refspec.spicyentities.definitions import definition_path
 
 from spicyentities.agencies import OPEN_SUCCESSIONS
-from spicyentities.rulings import PUBLIC_FEDERAL_RECORDS, WITHDRAWN_QUEUE_ROWS, WITNESS_PUBLICATION
+from spicyentities.rulings import (
+    PUBLIC_FEDERAL_RECORDS,
+    WITHDRAWN_QUEUE_ROWS,
+    WITNESS_PUBLICATION,
+    WITNESS_PUBLICATION_V3,
+)
 
 ENTITY_KINDS = ("person", "organization")
 # Closed vocabulary of civic person primary roles (ss-oiux): covers all live seed-v31 roles
@@ -988,12 +993,15 @@ WHERE (resolution_status IN ('split', 'withdrawn') AND current_entity_id IS NOT 
     return rules
 
 
-def _official_witness_predicate(alias: str = "") -> str:
-    """SQL predicate matching ONLY the three blind-audited Stream 3C public-official link-only witness strata
-    (``ct-official-witnesses@v1`` pairing ``ct_witness_appearance`` with ``bioguide``, ``fjc``, or
-    ``senate_nomination`` at each stratum's exact method_version and evidence_grade)."""
+def _audited_cross_source_witness_predicate(alias: str = "") -> str:
+    """SQL predicate matching ONLY the 9 blind-audited cross-source link-only witness strata:
+    - 3 Wave 3C CT-OFFICIALS strata (``ct-official-witnesses@v1`` on ``bioguide``, ``fjc``, ``senate_nomination``)
+    - 6 Wave 2A WITNESS-LINKS-V2 strata (``witness-links-v2@v2`` on ``bioguide`` [E2/E4], ``senate_nomination``,
+      ``courtlistener_person``, ``lda_lobbyist``, ``fec_candidate``)."""
     p = f"{alias}." if alias else ""
     return (
+        "("
+        # Wave 3C (CT-OFFICIALS, seed-v33, 3 strata)
         f"({p}actor = 'ct-official-witnesses@v1' AND ("
         f"({p}left_source_system = 'bioguide' AND {p}right_source_system = 'ct_witness_appearance'"
         f" AND {p}method_version = 'ct-official-witness-bioguide@v1' AND {p}evidence_grade = 'E2')"
@@ -1001,43 +1009,152 @@ def _official_witness_predicate(alias: str = "") -> str:
         f" AND {p}method_version = 'ct-official-witness-judicial@v1' AND {p}evidence_grade = 'E4')"
         f" OR ({p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'senate_nomination'"
         f" AND {p}method_version = 'ct-official-witness-nominee@v1' AND {p}evidence_grade = 'E4')"
-        f"))"
+        "))"
+        # Wave 2A (WITNESS-LINKS-V2, seed-v35, 6 strata, +0 ledger IDs)
+        f" OR ({p}actor = 'witness-links-v2@v2' AND ("
+        f"({p}left_source_system = 'bioguide' AND {p}right_source_system = 'ct_witness_appearance'"
+        f" AND {p}method_version = 'witness-links-bioguide-recovery@v2' AND {p}evidence_grade = 'E2')"
+        f" OR ({p}left_source_system = 'bioguide' AND {p}right_source_system = 'ct_witness_appearance'"
+        f" AND {p}method_version = 'witness-links-former-moc@v2' AND {p}evidence_grade = 'E4')"
+        f" OR ({p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'senate_nomination'"
+        f" AND {p}method_version = 'witness-links-nominee-position@v2' AND {p}evidence_grade = 'E4')"
+        f" OR ({p}left_source_system = 'courtlistener_person' AND {p}right_source_system = 'ct_witness_appearance'"
+        f" AND {p}method_version = 'witness-links-courtlistener@v2' AND {p}evidence_grade = 'E4')"
+        f" OR ({p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'lda_lobbyist'"
+        f" AND {p}method_version = 'witness-links-lda@v2' AND {p}evidence_grade = 'E4')"
+        f" OR ({p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'fec_candidate'"
+        f" AND {p}method_version = 'witness-links-fec-candidate@v2' AND {p}evidence_grade = 'E4')"
+        "))"
+        ")"
     )
 
 
+def _wpm_intra_witness_predicate(alias: str = "") -> str:
+    """SQL predicate matching the 2 blind-audited Wave 2B intra-witness dedupe strata
+    (``witness-public-mint@v1`` pairing ``ct_witness_appearance`` ~ ``ct_witness_appearance`` at E4)."""
+    p = f"{alias}." if alias else ""
+    return (
+        f"({p}actor = 'witness-public-mint@v1'"
+        f" AND {p}left_source_system = 'ct_witness_appearance'"
+        f" AND {p}right_source_system = 'ct_witness_appearance'"
+        f" AND {p}evidence_grade = 'E4'"
+        f" AND {p}method_version IN ('witness-public-mint-official-dedupe@v1', 'witness-public-mint-repeat-dedupe@v1'))"
+    )
+
+
+def _audited_witness_predicate(alias: str = "") -> str:
+    """SQL predicate matching all 11 blind-audited automated witness strata
+    (3 Wave 3C + 6 Wave 2A + 2 Wave 2B)."""
+    return f"({_audited_cross_source_witness_predicate(alias)} OR {_wpm_intra_witness_predicate(alias)})"
+
+
 def witness_guards(expected_events: int, expected_quarantined: int) -> list[dict[str, Any]]:
-    """The witness bridge guards (plans/witness-s1.md T6; parent plan S4; Wave 3C ss-uwj0), as ODCS SQL quality
-    rules on answers/witness-appearance-decisions. Each is linear or one hash join. They read the recipe inputs
-    identity_review_events, ct_witness_appearances, review_queue, entity_judgements, entity_identifiers and people,
-    and the recipe output (${object}). The import counts come from the pinned bytes (witnesses.EXPECTED)."""
+    """The witness bridge guards (plans/witness-s1.md T6; parent plan S4; Wave 3C ss-uwj0; Wave 2A/2B seed-v35),
+    as ODCS SQL quality rules on answers/witness-appearance-decisions. Each is linear or one hash join. They read
+    the recipe inputs identity_review_events, ct_witness_appearances, witness_public_mint_admissions, review_queue,
+    entity_judgements, entity_identifiers and people, and the recipe output (${object}). The import counts come
+    from the pinned bytes (witnesses.EXPECTED)."""
     system = "'ct_witness_appearance'"
     names = f"({system} IN (left_source_system, right_source_system))"
-    official_bare = _official_witness_predicate()
-    official_j = _official_witness_predicate("j")
+    cross_j = _audited_cross_source_witness_predicate("j")
+    wpm_j = _wpm_intra_witness_predicate("j")
+    audited_bare = _audited_witness_predicate()
+    v3_tiers = "('tier_2c_public_official', 'tier_2d_repeat_witness', 'tier_2d_bio_corroborated')"
+    quarantined_cte = """quarantined AS (
+  SELECT left_source_system AS s, left_source_identifier AS v FROM review_queue
+  WHERE category = 'identity-review-quarantine'
+    AND (disposition IS DISTINCT FROM 'closed' OR ruling IS DISTINCT FROM 'owner-witness-v2-ratified-minted')
+  UNION SELECT right_source_system, right_source_identifier FROM review_queue
+  WHERE category = 'identity-review-quarantine'
+    AND (disposition IS DISTINCT FROM 'closed' OR ruling IS DISTINCT FROM 'owner-witness-v2-ratified-minted')
+)"""
+    valid_admissions_sql = f"""SELECT anchor_witness_key
+  FROM witness_public_mint_admissions
+  WHERE audience = 'internal_evidence_only'
+    AND ruling = '{WITNESS_PUBLICATION_V3}'
+    AND method_version = 'witness-public-mint@v1'
+    AND actor = 'witness-public-mint@v1'
+    AND primary_role = 'hearing_witness'
+    AND admission_tier IN {v3_tiers}"""
     return [
         _rule(
             "guard:witness-positive-owner-only",
-            "No current positive judgement names a ct_witness_appearance unless the owner recorded it (actor owner:...) or it belongs to one of the three audited Stream 3C public-official link-only strata (ct-official-witnesses@v1 on bioguide, fjc, or senate_nomination): an unratified model or matcher never merges witnesses.",
-            f"SELECT COUNT(*) AS violations FROM entity_judgements WHERE retracted_at IS NULL AND judgement = 'positive' AND {names} AND NOT starts_with(actor, 'owner:') AND NOT {official_bare}",
+            f"No current positive judgement names a ct_witness_appearance unless the owner recorded it (actor owner:...) or it belongs to one of the 11 blind-audited automated witness strata (3 Wave 3C CT-OFFICIALS, 6 Wave 2A WITNESS-LINKS-V2, or 2 Wave 2B WITNESS-PUBLIC-MINT intra-witness dedupe strata backed by an L1 {WITNESS_PUBLICATION_V3} admission): an unratified model or matcher never merges witnesses.",
+            f"""
+WITH valid_admissions AS (
+  {valid_admissions_sql}
+),
+wpm_admitted_people AS (
+  SELECT DISTINCT ia.person_id
+  FROM entity_identifiers AS ia
+  JOIN valid_admissions AS a ON a.anchor_witness_key = ia.source_identifier
+  WHERE ia.entity_kind = 'person'
+    AND ia.source_system = {system}
+    AND ia.is_primary = true
+),
+wpm_admitted_wks AS (
+  SELECT i.source_identifier AS wk, i.person_id
+  FROM entity_identifiers AS i
+  JOIN wpm_admitted_people AS wp ON wp.person_id = i.person_id
+  WHERE i.entity_kind = 'person'
+    AND i.source_system = {system}
+)
+SELECT COUNT(*) AS violations
+FROM entity_judgements AS j
+LEFT JOIN wpm_admitted_wks AS wl
+  ON j.left_source_system = {system} AND wl.wk = j.left_source_identifier
+LEFT JOIN wpm_admitted_wks AS wr
+  ON j.right_source_system = {system} AND wr.wk = j.right_source_identifier
+WHERE j.retracted_at IS NULL
+  AND j.judgement = 'positive'
+  AND {system} IN (j.left_source_system, j.right_source_system)
+  AND NOT starts_with(j.actor, 'owner:')
+  AND NOT {cross_j}
+  AND NOT ({wpm_j} AND wl.person_id IS NOT NULL AND wl.person_id = wr.person_id)
+""",
         ),
         _rule(
             "guard:witness-positive-is-ratified",
-            "Every current positive naming a ct_witness_appearance is an accepted identity_review decision's own pair (person-identity-review/1), an owner-ratified E5 closed quarantine recovery pair (person-identity-review/2, owner-witness-v2-ratified-minted), or one of the three audited Stream 3C public-official link-only strata (ct-official-witnesses@v1 on bioguide, fjc, or senate_nomination): any unratified quarantined pair, pair of two appearances, or other unratified pair never merges witnesses.",
+            f"Every current positive naming a ct_witness_appearance is an accepted identity_review decision's own pair (person-identity-review/1), an owner-ratified E5 closed quarantine recovery pair (person-identity-review/2, owner-witness-v2-ratified-minted), or one of the 11 blind-audited automated witness strata (3 Wave 3C CT-OFFICIALS, 6 Wave 2A WITNESS-LINKS-V2, or 2 Wave 2B WITNESS-PUBLIC-MINT intra-witness dedupe strata backed by an L1 {WITNESS_PUBLICATION_V3} admission) touching no unratified quarantine hold: any unratified quarantined pair or unratified merge never merges witnesses.",
             f"""
-SELECT COUNT(*) AS violations FROM entity_judgements AS j
-WHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND {system} IN (j.left_source_system, j.right_source_system)
-  AND NOT (
-    {official_j}
+WITH {quarantined_cte},
+valid_admissions AS (
+  {valid_admissions_sql}
     AND NOT EXISTS (
-      SELECT 1 FROM review_queue AS q
-      WHERE q.category = 'identity-review-quarantine'
-        AND (q.disposition IS DISTINCT FROM 'closed' OR q.ruling IS DISTINCT FROM 'owner-witness-v2-ratified-minted')
-        AND (
-          (q.left_source_system = j.left_source_system AND q.left_source_identifier = j.left_source_identifier)
-          OR (q.right_source_system = j.left_source_system AND q.right_source_identifier = j.left_source_identifier)
-          OR (q.left_source_system = j.right_source_system AND q.left_source_identifier = j.right_source_identifier)
-          OR (q.right_source_system = j.right_source_system AND q.right_source_identifier = j.right_source_identifier)
-        )
+      SELECT 1 FROM quarantined AS q
+      WHERE q.s = {system} AND q.v = anchor_witness_key
+    )
+),
+wpm_admitted_people AS (
+  SELECT DISTINCT ia.person_id
+  FROM entity_identifiers AS ia
+  JOIN valid_admissions AS a ON a.anchor_witness_key = ia.source_identifier
+  WHERE ia.entity_kind = 'person'
+    AND ia.source_system = {system}
+    AND ia.is_primary = true
+),
+wpm_admitted_wks AS (
+  SELECT i.source_identifier AS wk, i.person_id
+  FROM entity_identifiers AS i
+  JOIN wpm_admitted_people AS wp ON wp.person_id = i.person_id
+  WHERE i.entity_kind = 'person'
+    AND i.source_system = {system}
+)
+SELECT COUNT(*) AS violations
+FROM entity_judgements AS j
+LEFT JOIN wpm_admitted_wks AS wl
+  ON j.left_source_system = {system} AND wl.wk = j.left_source_identifier
+LEFT JOIN wpm_admitted_wks AS wr
+  ON j.right_source_system = {system} AND wr.wk = j.right_source_identifier
+WHERE j.retracted_at IS NULL
+  AND j.judgement = 'positive'
+  AND {system} IN (j.left_source_system, j.right_source_system)
+  AND NOT (
+    ({cross_j} OR ({wpm_j} AND wl.person_id IS NOT NULL AND wl.person_id = wr.person_id))
+    AND NOT EXISTS (
+      SELECT 1 FROM quarantined AS q
+      WHERE (q.s = j.left_source_system AND q.v = j.left_source_identifier)
+         OR (q.s = j.right_source_system AND q.v = j.right_source_identifier)
     )
   )
   AND NOT EXISTS (
@@ -1057,36 +1174,68 @@ WHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND {system} IN (j.lef
         ),
         _rule(
             "guard:witness-publication-ratified-only",
-            f"The owner's publication rule ({WITNESS_PUBLICATION}) publishes ratified witness links and audited Stream 3C public-official witness links only: a publishable judgement naming a ct_witness_appearance is a current owner E5 positive or an audited Stream 3C official-witness positive no unratified quarantined pair touches; a publishable person holding a ct_witness_appearance value holds none an unratified quarantined pair names and is named by such a positive; an answer row is publishable only with its pair's publishable owner E5 positive; the imported events and CT appearances stay internal_evidence_only.",
+            f"The owner's publication rules ({WITNESS_PUBLICATION}, {WITNESS_PUBLICATION_V3}) publish ratified witness links, audited link-only witness strata (Wave 3C + Wave 2A), and corroborated Wave 2B witnesses backed by L1 witness-public-mint-admissions only: every admission row is internal_evidence_only under {WITNESS_PUBLICATION_V3} touching no unratified quarantine hold; every publishable judgement naming a ct_witness_appearance is a current owner E5 positive or one of the 11 audited strata touching no quarantine hold; every publishable ct_witness_appearance identifier is either named by such a publishable positive or is the primary anchor of a hearing_witness in valid_admissions (never an unbacked secondary appearance); no publishable witness person touches any unratified quarantine hold; an answer row is publishable only with its pair's publishable owner E5 positive; the imported events, CT appearances, and admission receipts stay internal_evidence_only.",
             f"""
-WITH quarantined AS (
-  SELECT left_source_system AS s, left_source_identifier AS v FROM review_queue
-  WHERE category = 'identity-review-quarantine'
-    AND (disposition IS DISTINCT FROM 'closed' OR ruling IS DISTINCT FROM 'owner-witness-v2-ratified-minted')
-  UNION SELECT right_source_system, right_source_identifier FROM review_queue
-  WHERE category = 'identity-review-quarantine'
-    AND (disposition IS DISTINCT FROM 'closed' OR ruling IS DISTINCT FROM 'owner-witness-v2-ratified-minted')
+WITH {quarantined_cte},
+valid_admissions AS (
+  {valid_admissions_sql}
+    AND NOT EXISTS (
+      SELECT 1 FROM quarantined AS q
+      WHERE q.s = {system} AND q.v = anchor_witness_key
+    )
+),
+bad_admissions AS (
+  SELECT anchor_witness_key
+  FROM witness_public_mint_admissions
+  WHERE audience IS NULL OR audience <> 'internal_evidence_only'
+     OR ruling IS NULL OR ruling <> '{WITNESS_PUBLICATION_V3}'
+     OR method_version IS NULL OR method_version <> 'witness-public-mint@v1'
+     OR actor IS NULL OR actor <> 'witness-public-mint@v1'
+     OR primary_role IS NULL OR primary_role <> 'hearing_witness'
+     OR admission_tier IS NULL OR admission_tier NOT IN {v3_tiers}
+     OR EXISTS (
+          SELECT 1 FROM quarantined AS q
+          WHERE q.s = {system} AND q.v = anchor_witness_key
+        )
 ),
 published AS (SELECT * FROM entity_judgements WHERE audience <> 'internal_evidence_only' AND {names}),
 sides AS (
   SELECT judgement_id, left_source_system AS s, left_source_identifier AS v FROM published
   UNION ALL SELECT judgement_id, right_source_system, right_source_identifier FROM published
 ),
+published_wks AS (
+  SELECT DISTINCT v AS wk FROM sides WHERE s = {system}
+),
 witness_people AS (
   SELECT DISTINCT p.person_id FROM people AS p JOIN entity_identifiers AS i ON i.person_id = p.person_id
-  WHERE p.audience <> 'internal_evidence_only' AND i.source_system = {system}
+  WHERE p.audience <> 'internal_evidence_only' AND i.entity_kind = 'person' AND i.source_system = {system}
+),
+unbacked_pub_witness_ids AS (
+  SELECT i.person_id, i.source_identifier
+  FROM entity_identifiers AS i
+  JOIN people AS p ON p.person_id = i.person_id
+  LEFT JOIN published_wks AS pw ON pw.wk = i.source_identifier
+  LEFT JOIN valid_admissions AS va ON va.anchor_witness_key = i.source_identifier
+  WHERE i.entity_kind = 'person'
+    AND i.source_system = {system}
+    AND p.audience <> 'internal_evidence_only'
+    AND pw.wk IS NULL
+    AND NOT (
+      i.is_primary = true
+      AND p.primary_role = 'hearing_witness'
+      AND va.anchor_witness_key IS NOT NULL
+    )
 )
 SELECT
-  (SELECT COUNT(*) FROM published
-   WHERE retracted_at IS NOT NULL OR judgement <> 'positive'
-     OR NOT ((evidence_grade = 'E5' AND starts_with(actor, 'owner:')) OR {official_bare}))
+  (SELECT COUNT(*) FROM bad_admissions)
+  + (SELECT COUNT(*) FROM published
+     WHERE retracted_at IS NOT NULL OR judgement <> 'positive'
+       OR NOT ((evidence_grade = 'E5' AND starts_with(actor, 'owner:')) OR {audited_bare}))
   + (SELECT COUNT(DISTINCT sides.judgement_id) FROM sides JOIN quarantined AS q ON q.s = sides.s AND q.v = sides.v)
   + (SELECT COUNT(DISTINCT w.person_id) FROM witness_people AS w
      JOIN entity_identifiers AS i ON i.person_id = w.person_id JOIN quarantined AS q
        ON q.s = i.source_system AND q.v = i.source_identifier)
-  + (SELECT COUNT(*) FROM witness_people AS w WHERE NOT EXISTS (
-       SELECT 1 FROM entity_identifiers AS i JOIN sides ON sides.s = i.source_system AND sides.v = i.source_identifier
-       WHERE i.person_id = w.person_id))
+  + (SELECT COUNT(*) FROM unbacked_pub_witness_ids)
   + (SELECT COUNT(*) FROM ${{object}} AS x WHERE x.audience IS NULL OR (x.audience <> 'internal_evidence_only'
        AND NOT EXISTS (SELECT 1 FROM published AS j WHERE j.retracted_at IS NULL AND j.judgement = 'positive'
          AND j.evidence_grade = 'E5' AND starts_with(j.actor, 'owner:')
@@ -1114,12 +1263,13 @@ SELECT
         ),
         _rule(
             "guard:no-person-key-as-witness-key",
-            "No ct_witness_appearance value anywhere (imported decisions, current keys, CT appearances, queue sides, judgement sides, the index) equals a CT person_key of the pinned appearances: the two share the 16-hex shape (REF-085), so the guard checks values. The landing checks the whole pinned release; this re-checks the carried rows.",
+            "No ct_witness_appearance value anywhere (imported decisions, current keys, CT appearances, witness-public-mint admissions, queue sides, judgement sides, the index) equals a CT person_key of the pinned appearances: the two share the 16-hex shape (REF-085), so the guard checks values. The landing checks the whole pinned release; this re-checks the carried rows.",
             f"""
 WITH v AS (
   SELECT witness_key AS value FROM identity_review_events
   UNION ALL SELECT witness_key_current FROM identity_review_events
   UNION ALL SELECT witness_key FROM ct_witness_appearances
+  UNION ALL SELECT anchor_witness_key FROM witness_public_mint_admissions
   UNION ALL SELECT left_source_identifier FROM review_queue WHERE left_source_system = {system}
   UNION ALL SELECT right_source_identifier FROM review_queue WHERE right_source_system = {system}
   UNION ALL SELECT left_source_identifier FROM entity_judgements WHERE left_source_system = {system}

@@ -119,6 +119,20 @@ RULINGS: Mapping[str, Ruling] = {
     "owner-fec-embedded-pii-held": Ruling(0, "held", "FEC candidate name field has its surname overwritten by embedded PII (street address) leaving no recoverable legal name (ss-si6u): held without publishing PII"),
     "owner-fec-reissued-mixed-held": Ruling(0, "held", "FEC candidate_id carries incompatible multi-person names across cycles indicating an upstream re-issued or overwritten ID (ss-si6u): held without conflating people"),
     "owner-fec-dedupe-cut-held": Ruling(0, "held", "FEC candidate merge pair cut by anti-chaining, bridge, or competing same-name legislator ambiguity gate (ss-si6u): held split"),
+    # Wave 2B corroborated public congressional hearing witnesses (seed-v35): dirty/non-person/embedded-PII closed,
+    # pure-Python Louvain/Leiden community & conflict cuts held.
+    "witness-public-mint-dirty-excluded": Ruling(
+        0,
+        "closed",
+        "CT witness appearance carries a non-person, multi-person, document-heading, or embedded-PII name "
+        "(Wave 2B witness-public-mint@v1): excluded without minting",
+    ),
+    "witness-public-mint-community-cut": Ruling(
+        0,
+        "held",
+        "Intra-witness candidate merge cut by pure-Python Louvain/Leiden community, bridge, or conflict gate "
+        "(Wave 2B witness-public-mint@v1): held split",
+    ),
     # 15 unnormalizable mentions
     "e3-s15-no-information": Ruling(15, "closed", "placeholder name with no information: no mention, no edge"),
 }
@@ -127,6 +141,7 @@ RULINGS: Mapping[str, Ruling] = {
 # affirmative rule in the decision record; private individuals stay internal_evidence_only).
 WITNESS_PUBLICATION = "owner-witness-publication@2026-12-06"
 WITNESS_PUBLICATION_V2 = "owner-witness-publication@2026-12-08"
+WITNESS_PUBLICATION_V3 = "owner-witness-publication@2026-12-08-v3"
 PUBLIC_FEDERAL_RECORDS = "owner-public-federal-records@2026-12-07"
 FEDERAL_JUDICIAL_RECORDS = "owner-federal-judicial-records@2026-12-08"
 PUBLIC_FEDERAL_CANDIDATES = "owner-public-federal-candidates@2026-12-08"
@@ -143,6 +158,17 @@ AUDIENCE_RULINGS: Mapping[str, str] = {
     WITNESS_PUBLICATION_V2: (
         "owner-ratified person-identity-review/2 recovered witness links publish alongside v1 ratified links; "
         "remaining held quarantine pairs and any person or positive they touch stay internal_evidence_only"
+    ),
+    # Wave 2B (seed-v35, 2026-12-08): corroborated public-official (Tier 2C) and repeat/bio-corroborated (Tier 2D)
+    # congressional hearing witnesses minted under witness-public-mint@v1 publish alongside their intra-witness
+    # deduplication links and ct_witness_appearance identifiers, backed fail-closed by L1
+    # source/witness-public-mint-admissions; all 31 held quarantine pairs and uncorroborated 1-hearing private
+    # witnesses stay strictly internal_evidence_only.
+    WITNESS_PUBLICATION_V3: (
+        "corroborated public-official (Tier 2C) and repeat/bio-corroborated (Tier 2D) congressional hearing witnesses "
+        "minted under witness-public-mint@v1 publish with their intra-witness deduplication links and "
+        "ct_witness_appearance identifiers backed by L1 witness-public-mint-admissions; all 31 held quarantine pairs "
+        "and uncorroborated 1-hearing private witnesses stay strictly internal_evidence_only"
     ),
     # ss-abet (2026-12-07): public federal organization registries (SAM.gov registrants, SEC EDGAR issuers, FEC
     # committees, FDIC-insured institutions, agencies, congressional committees, courts, accredited schools) and public
@@ -290,6 +316,8 @@ CATEGORY_RULINGS: Mapping[str, str] = {
     "fec-embedded-pii-held": "owner-fec-embedded-pii-held",
     "fec-reissued-mixed-id": "owner-fec-reissued-mixed-held",
     "fec-dedupe-anti-chain-cut": "owner-fec-dedupe-cut-held",
+    "witness-public-mint-dirty-excluded": "witness-public-mint-dirty-excluded",
+    "witness-public-mint-community-cut": "witness-public-mint-community-cut",
 }
 
 

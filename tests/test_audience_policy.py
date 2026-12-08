@@ -44,7 +44,12 @@ from spicyentities.relationships import (
     apply_relationship_audience_policy,
     require_allowed,
 )
-from spicyentities.rulings import AUDIENCE_RULINGS, PUBLIC_FEDERAL_CANDIDATES, PUBLIC_FEDERAL_RECORDS
+from spicyentities.rulings import (
+    AUDIENCE_RULINGS,
+    PUBLIC_FEDERAL_CANDIDATES,
+    PUBLIC_FEDERAL_RECORDS,
+    WITNESS_PUBLICATION_V3,
+)
 
 
 def _guard_sql(name: str, as_of: str = "2026-11-22", object_table: str = "projected_relationships") -> str:
@@ -248,8 +253,13 @@ def _synthetic_graph() -> dict[str, pa.Table]:
 
 
 def test_audience_policy_constants_and_discovery_classification() -> None:
+    from spicyentities import ddk_sidecar, publish_public
+
     assert PUBLIC_FEDERAL_RECORDS in AUDIENCE_RULINGS
     assert PUBLIC_FEDERAL_CANDIDATES in AUDIENCE_RULINGS
+    assert WITNESS_PUBLICATION_V3 in AUDIENCE_RULINGS
+    assert {"witness_public_mint_admissions", "witness-public-mint-admissions"} <= publish_public.FORBIDDEN_INTERNAL_TABLES
+    assert {"witness_public_mint_admissions", "witness-public-mint-admissions"} <= ddk_sidecar.FORBIDDEN_SIDECAR_NAMES
     assert ANCHORED["sam"] == ("sam_registrant", "publishable")
     assert ANCHORED["fec_committee"] == ("political_committee", "publishable")
     expected_types = {
@@ -278,9 +288,12 @@ def test_audience_policy_constants_and_discovery_classification() -> None:
     assert "former_insider_role_of" not in RELATIONSHIP_AUDIENCE_RULES
     assert all(ruling == PUBLIC_FEDERAL_RECORDS for ruling in RELATIONSHIP_AUDIENCE_RULES.values())
     assert {"linked/entity-relationships", "answers/projected-relationships"} <= discovery._MIXED_AUDIENCE_DATASETS
-    assert {"source/identity-review-events", "source/ct-witness-appearances", "linked/review-queue"} <= (
-        discovery._INTERNAL_ONLY_DATASETS
-    )
+    assert {
+        "source/identity-review-events",
+        "source/ct-witness-appearances",
+        "source/witness-public-mint-admissions",
+        "linked/review-queue",
+    } <= discovery._INTERNAL_ONLY_DATASETS
 
 
 def test_apply_relationship_audience_policy_promotes_only_eligible_public_edges() -> None:
@@ -602,9 +615,10 @@ def test_assembled_people_and_judgements_preserve_private_individual_boundaries(
     # Private clinicians and constructed duplicate candidates stay strictly internal_evidence_only.
     assert by_role_aud[("clinician", "publishable")] == 0
     assert by_role_aud[("candidate", "publishable")] == 0
-    # Wave 3B merged 23 witness-lobbyist entities into surviving bioguide/lda_lobbyist anchors:
-    # 1,434 publishable witnesses; 30 internal (6 active held-touched + 1 Armitage + 23 3B merged redirects).
-    assert by_role_aud[("hearing_witness", "publishable")] == 1_434
+    # Wave 3B merged 23 witness-lobbyist entities into surviving bioguide/lda_lobbyist anchors (1,434 publishable),
+    # and Wave 2B minted 24,721 corroborated public-official & repeat/bio hearing witnesses (26,155 total publishable);
+    # 30 internal (6 active held-touched + 1 Armitage + 23 3B merged redirects).
+    assert by_role_aud[("hearing_witness", "publishable")] == 26_155
     assert by_role_aud[("hearing_witness", "internal_evidence_only")] == 30
     # Public officials (legislators, Article III judges, non-Article-III federal judges, Senate-nominated
     # executive officials) and registered Senate LDA lobbyists are publishable; constructed fixtures stay internal.

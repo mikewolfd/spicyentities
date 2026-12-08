@@ -1055,3 +1055,55 @@ def test_live_bundle_receipts_audits_admissions_zero_pii_and_tracemalloc() -> No
     assert landing.people_landing.identifiers["valid_from"].null_count == 0
     assert landing.admissions.num_rows == bundle.people.num_rows
     assert peak_mib < 50.0, f"tracemalloc peak {peak_mib:.2f} MiB exceeded 50 MiB ceiling"
+
+
+def test_build_witness_public_mint_landing_clamps_post_as_of_valid_from(tmp_path: Path) -> None:
+    """When `as_of` is supplied (e.g. seed catalog `2026-11-22`), hearings dated after `as_of`
+    clamp linked identifier & label `valid_from` to `as_of` (preserving 0 NULLs and passing
+    `guard:one-primary-anchor` / `guard:canonical-label-agrees`) while keeping verbatim upstream
+    `valid_from` in L1 `claims_bulk`."""
+    raw_dir = tmp_path / "raw"
+    out_dir = tmp_path / "WPM" / "out"
+    receipts = tmp_path / "WPM" / "RECEIPTS.json"
+    _write_synthetic_ct_raw(
+        raw_dir,
+        witnesses=[
+            {
+                "witness_key": _wk(701), "person_key": _pk(701),
+                "name": "Erica Khalili", "witness_type": "Government - Federal",
+                "organization": "Nuclear Regulatory Commission", "position": "Commissioner",
+                "occasion": "meeting:900701", "event_id": 900701, "package_id": None,
+                "superseded_by": None,
+            },
+            {
+                "witness_key": _wk(702), "person_key": _pk(701),
+                "name": "Erica Khalili", "witness_type": "Government - Federal",
+                "organization": "Nuclear Regulatory Commission", "position": "Commissioner",
+                "occasion": "meeting:900702", "event_id": 900702, "package_id": None,
+                "superseded_by": None,
+            },
+        ],
+        meetings=[
+            {"event_id": 900701, "meeting_date": date(2026, 12, 1), "congress": 119},
+            {"event_id": 900702, "meeting_date": date(2026, 12, 2), "congress": 119},
+        ],
+        orgs=[
+            {"org_id": "o1", "display_name": "Nuclear Regulatory Commission", "kind": "federal_agency"},
+        ],
+        witness_orgs=[
+            {"witness_key": _wk(701), "field": "organization", "org_id": "o1"},
+            {"witness_key": _wk(702), "field": "organization", "org_id": "o1"},
+        ],
+    )
+    mod.build_witness_public_mint_bundle(raw_dir, out_dir, receipts_path=receipts, verify_pins=False)
+    bundle = mod.load_witness_public_mint_bundle(tmp_path / "WPM", verify_receipts=True)
+    assert bundle is not None
+
+    cutoff = date(2026, 11, 22)
+    landing = mod.build_witness_public_mint_landing(bundle, as_of=cutoff)
+    assert landing.people_landing.entities.num_rows == 1
+    assert landing.people_landing.identifiers["valid_from"].null_count == 0
+    assert all(d <= cutoff for d in landing.people_landing.identifiers["valid_from"].to_pylist())
+    assert all(d <= cutoff for d in landing.people_landing.labels["valid_from"].to_pylist() if d is not None)
+    # L1 claims preserve exact upstream hearing dates verbatim.
+    assert sorted(landing.claims_bulk["valid_from"].to_pylist()) == [date(2026, 12, 1), date(2026, 12, 2)]

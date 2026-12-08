@@ -153,19 +153,21 @@ PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
         purpose=(
             "Canonical person spine for publishable public officials, legislators, Senate-nominated "
             "executive officials, Article III and non-Article-III federal judges, public FEC federal "
-            "candidates, registered Senate LDA lobbyists, and owner-ratified or audited official "
-            "congressional witnesses keyed by opaque issued person_id values."
+            "candidates, registered Senate LDA lobbyists, and owner-ratified, audited official, or "
+            "corroborated public-official and repeat congressional hearing witnesses (hearing_witness, "
+            "owner-witness-publication@2026-12-08-v3) keyed by opaque issued person_id values."
         ),
         usage=(
             "Look up a person by person_id (sorted ascending for fast HTTPS Parquet range pruning) "
             "or join from entity-identifiers and person-crosswalk to resolve external registry IDs."
         ),
         limitations=(
-            f"Contains only audience='publishable' people; private citizens, unratified or "
-            f"quarantined witnesses, SEC reporting owners, commenters, and clinicians are withheld. "
+            f"Contains only audience='publishable' people; private citizens, uncorroborated 1-hearing "
+            f"private witnesses, unratified or quarantined witnesses, SEC reporting owners, commenters, "
+            f"and clinicians are withheld. "
             f"{STATUTORY_BOUNDARIES_DISCLOSURE}"
         ),
-        caution_summary="Publishable public officials, federal candidates, registered lobbyists, and ratified/official witnesses only; private individuals are omitted.",
+        caution_summary="Publishable public officials, federal candidates, registered lobbyists, and ratified/official/corroborated repeat witnesses only; uncorroborated private individuals are omitted.",
     ),
     "organizations": PublicTableMeta(
         table_name="organizations",

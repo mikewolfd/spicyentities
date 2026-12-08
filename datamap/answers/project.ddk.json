@@ -166,6 +166,13 @@
       {
         "product": "answers-product",
         "direction": "input",
+        "port": "witness-public-mint-admissions",
+        "version": "0.1.0",
+        "dataset": "/source/witness-public-mint-admissions"
+      },
+      {
+        "product": "answers-product",
+        "direction": "input",
         "port": "review-queue",
         "version": "0.1.0",
         "dataset": "/linked/review-queue"
@@ -722,6 +729,7 @@
           "identity_review_events": "/source/identity-review-events",
           "ct_witness_appearances": "/source/ct-witness-appearances",
           "ct_meetings": "/source/ct-meetings",
+          "witness_public_mint_admissions": "/source/witness-public-mint-admissions",
           "review_queue": "/linked/review-queue",
           "entity_judgements": "/linked/entity-judgements",
           "entity_identifiers": "/linked/entity-identifiers",

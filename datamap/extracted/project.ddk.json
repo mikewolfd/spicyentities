@@ -161,6 +161,13 @@
       },
       {
         "product": "extracted-product",
+        "direction": "input",
+        "port": "witness-public-mint-admissions",
+        "version": "0.1.0",
+        "dataset": "/source/witness-public-mint-admissions"
+      },
+      {
+        "product": "extracted-product",
         "direction": "output",
         "port": "normalized-entity-names",
         "version": "0.1.0",
@@ -221,7 +228,8 @@
           "relationship_mentions": "/source/relationship-mentions",
           "identity_review_events": "/source/identity-review-events",
           "ct_witness_appearances": "/source/ct-witness-appearances",
-          "ct_meetings": "/source/ct-meetings"
+          "ct_meetings": "/source/ct-meetings",
+          "witness_public_mint_admissions": "/source/witness-public-mint-admissions"
         },
         "relationships": [],
         "parameters": {

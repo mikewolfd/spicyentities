@@ -53,7 +53,7 @@ def test_full_catalog_build_passes_all_guards(tmp_path: Path) -> None:
         fixture_only=False,
     )
     assert release.report["decision"] == "passed"
-    assert len(release.bindings) == 38
+    assert len(release.bindings) == 39
     total_entities = release.row_counts["linked/people"] + release.row_counts["linked/organizations"]
     assert total_entities > 900_000
     assert release.row_counts["answers/entity-resolution"] == total_entities

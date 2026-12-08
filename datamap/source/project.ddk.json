@@ -157,6 +157,14 @@
     "source-product": {
       "kind": "product",
       "path": "product.odps.json"
+    },
+    "witness-public-mint-admissions": {
+      "kind": "dataset",
+      "path": "registries.odcs.json",
+      "object": "witness_public_mint_admissions",
+      "catalogId": "urn:spicyentities:dataset:witness-public-mint-admissions",
+      "role": "source_record",
+      "origin": "third_party"
     }
   },
   "imports": {},
@@ -301,6 +309,13 @@
         "port": "ct-meetings",
         "version": "0.1.0",
         "dataset": "ct-meetings"
+      },
+      {
+        "product": "source-product",
+        "direction": "output",
+        "port": "witness-public-mint-admissions",
+        "version": "0.1.0",
+        "dataset": "witness-public-mint-admissions"
       }
     ],
     "relationships": [
@@ -825,6 +840,35 @@
         "resolution": "unresolved_allowed",
         "nulls": "reject",
         "meaning": "Traces ct-meetings rows to the illustrative input record (retained extract, pinned public response, or complete constructed fixture)."
+      },
+      {
+        "id": "urn:spicyentities:relationship:witness-public-mint-admissions-originals",
+        "source": {
+          "dataset": "witness-public-mint-admissions",
+          "paths": [
+            [
+              {
+                "field": "source_sha256"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/original/originals",
+          "paths": [
+            [
+              {
+                "field": "sha256"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Traces witness-public-mint-admissions rows to the illustrative input record (retained extract, pinned public response, or complete constructed fixture)."
       },
       {
         "id": "urn:spicyentities:relationship:federal-agencies-parent",

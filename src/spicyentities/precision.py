@@ -88,6 +88,32 @@ FEC_DEDUPE_STRATUM = "person:fec_candidate~fec_candidate@fec-candidate-dedupe@v1
 FEC_SPINE_LINK_STRATUM = "person:fec_candidate~fec_candidate@fec-candidate-spine-link@v1"
 FEC_DEDUPE_AUDIT_SHA256 = "e848a27148138df3ba8a9a95e5046d369ecea7c703bb1c309a232e48b1070b73"
 FEC_SPINE_LINK_AUDIT_SHA256 = "90a122ff095e721ec024466e7f06cedc274d96d8622808931a9a7a173d7e2936"
+# Wave 2A (seed-v35) digest-pinned blind-audit strata (WITNESS-LINKS-V2, 6 strata, 313/313 SAME, 0 errors).
+WL2_BIOGUIDE_RECOVERY_AUDIT_PIN = "wl2-bioguide-recovery-audit"
+WL2_FORMER_MOC_AUDIT_PIN = "wl2-former-moc-audit"
+WL2_NOMINEE_POSITION_AUDIT_PIN = "wl2-nominee-position-audit"
+WL2_COURTLISTENER_AUDIT_PIN = "wl2-courtlistener-audit"
+WL2_LDA_AUDIT_PIN = "wl2-lda-audit"
+WL2_FEC_CANDIDATE_AUDIT_PIN = "wl2-fec-candidate-audit"
+WL2_BIOGUIDE_RECOVERY_STRATUM = "person:bioguide~ct_witness_appearance@witness-links-bioguide-recovery@v2"
+WL2_FORMER_MOC_STRATUM = "person:bioguide~ct_witness_appearance@witness-links-former-moc@v2"
+WL2_NOMINEE_POSITION_STRATUM = "person:ct_witness_appearance~senate_nomination@witness-links-nominee-position@v2"
+WL2_COURTLISTENER_STRATUM = "person:courtlistener_person~ct_witness_appearance@witness-links-courtlistener@v2"
+WL2_LDA_STRATUM = "person:ct_witness_appearance~lda_lobbyist@witness-links-lda@v2"
+WL2_FEC_CANDIDATE_STRATUM = "person:ct_witness_appearance~fec_candidate@witness-links-fec-candidate@v2"
+WL2_BIOGUIDE_RECOVERY_AUDIT_SHA256 = "4c5a56c759c60a13e69a313723dbf9a80e8baa0b3d6034fe70d65347d29c1e24"
+WL2_FORMER_MOC_AUDIT_SHA256 = "054498e7fdbf2a3ebedf59e4d7d28d3ec71e2b1bb2b761c34f64dc810f5417d3"
+WL2_NOMINEE_POSITION_AUDIT_SHA256 = "b160b4b0b42f4306d1f487da2adc5218c85cde900be04c684f37dc50c591b7a1"
+WL2_COURTLISTENER_AUDIT_SHA256 = "8a715a979b671a76df82bfbaf952459c60e47a148b4f69c7a45525feb150d9d2"
+WL2_LDA_AUDIT_SHA256 = "05907473609dfe0515dad815b60932c6d8ae6cb7b02d4a4591714761ca06cfbd"
+WL2_FEC_CANDIDATE_AUDIT_SHA256 = "b100fce6a27e297616eff0db84262a0fa0257afd6ebda36a7adc8e9db5850976"
+# Wave 2B (seed-v35) digest-pinned blind-audit strata (WITNESS-PUBLIC-MINT, 2 intra-witness dedupe strata, 175/175 SAME).
+WPM_OFFICIAL_DEDUPE_AUDIT_PIN = "wit-public-mint-official-dedupe-audit"
+WPM_REPEAT_DEDUPE_AUDIT_PIN = "wit-public-mint-repeat-dedupe-audit"
+WPM_OFFICIAL_DEDUPE_STRATUM = "person:ct_witness_appearance~ct_witness_appearance@witness-public-mint-official-dedupe@v1"
+WPM_REPEAT_DEDUPE_STRATUM = "person:ct_witness_appearance~ct_witness_appearance@witness-public-mint-repeat-dedupe@v1"
+WPM_OFFICIAL_DEDUPE_AUDIT_SHA256 = "a1ed6af6ea53bbdc7af8a3fa5dac145387585c0c0b4124285019bbf86293646d"
+WPM_REPEAT_DEDUPE_AUDIT_SHA256 = "0438d8101220203ca8cba034abd0f019eb8b7a4b0f688bfb2d7f488db778de69"
 # Individual E4 human adjudications (Heffernan, Bartlett) are per-pair owner verdicts, not automated/rule strata.
 # Rule ratifications (`owner:rule-ratification@...`) are NOT exempted: they cover bulk rule output and must be audited.
 OWNER_ADJUDICATION_ACTOR = "owner:adjudication"
@@ -673,6 +699,144 @@ POST_ESTIMATE_AUDIT_REGISTRY: tuple[PostEstimateAuditEntry, ...] = (
             n=37,
             successes=37,
             census=True,
+        ),
+    ),
+    # Wave 2A (seed-v35): Link-only CT Witness Expansion (WITNESS-LINKS-V2, 6 strata, 313/313 blind audit, 0 errors).
+    PostEstimateAuditEntry(
+        stratum=WL2_BIOGUIDE_RECOVERY_STRATUM,
+        evidence_pin=WL2_BIOGUIDE_RECOVERY_AUDIT_PIN,
+        N_h=91,
+        n=91,
+        successes=91,
+        census=True,
+        optional=True,
+        expected_sha256=WL2_BIOGUIDE_RECOVERY_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=WL2_BIOGUIDE_RECOVERY_STRATUM,
+            N_h=91,
+            n=91,
+            successes=91,
+            census=True,
+        ),
+    ),
+    PostEstimateAuditEntry(
+        stratum=WL2_FORMER_MOC_STRATUM,
+        evidence_pin=WL2_FORMER_MOC_AUDIT_PIN,
+        N_h=257,
+        n=50,
+        successes=50,
+        census=False,
+        optional=True,
+        expected_sha256=WL2_FORMER_MOC_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=WL2_FORMER_MOC_STRATUM,
+            N_h=257,
+            n=50,
+            successes=50,
+            census=False,
+        ),
+    ),
+    PostEstimateAuditEntry(
+        stratum=WL2_NOMINEE_POSITION_STRATUM,
+        evidence_pin=WL2_NOMINEE_POSITION_AUDIT_PIN,
+        N_h=1744,
+        n=30,
+        successes=30,
+        census=False,
+        optional=True,
+        expected_sha256=WL2_NOMINEE_POSITION_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=WL2_NOMINEE_POSITION_STRATUM,
+            N_h=1744,
+            n=30,
+            successes=30,
+            census=False,
+        ),
+    ),
+    PostEstimateAuditEntry(
+        stratum=WL2_COURTLISTENER_STRATUM,
+        evidence_pin=WL2_COURTLISTENER_AUDIT_PIN,
+        N_h=52,
+        n=52,
+        successes=52,
+        census=True,
+        optional=True,
+        expected_sha256=WL2_COURTLISTENER_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=WL2_COURTLISTENER_STRATUM,
+            N_h=52,
+            n=52,
+            successes=52,
+            census=True,
+        ),
+    ),
+    PostEstimateAuditEntry(
+        stratum=WL2_LDA_STRATUM,
+        evidence_pin=WL2_LDA_AUDIT_PIN,
+        N_h=4494,
+        n=60,
+        successes=60,
+        census=False,
+        optional=True,
+        expected_sha256=WL2_LDA_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=WL2_LDA_STRATUM,
+            N_h=4494,
+            n=60,
+            successes=60,
+            census=False,
+        ),
+    ),
+    PostEstimateAuditEntry(
+        stratum=WL2_FEC_CANDIDATE_STRATUM,
+        evidence_pin=WL2_FEC_CANDIDATE_AUDIT_PIN,
+        N_h=493,
+        n=30,
+        successes=30,
+        census=False,
+        optional=True,
+        expected_sha256=WL2_FEC_CANDIDATE_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=WL2_FEC_CANDIDATE_STRATUM,
+            N_h=493,
+            n=30,
+            successes=30,
+            census=False,
+        ),
+    ),
+    # Wave 2B (seed-v35): Corroborated Public Witness Mint (WITNESS-PUBLIC-MINT, 2 strata, 175/175 blind audit, 0 errors).
+    PostEstimateAuditEntry(
+        stratum=WPM_OFFICIAL_DEDUPE_STRATUM,
+        evidence_pin=WPM_OFFICIAL_DEDUPE_AUDIT_PIN,
+        N_h=15064,
+        n=75,
+        successes=75,
+        census=False,
+        optional=True,
+        expected_sha256=WPM_OFFICIAL_DEDUPE_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=WPM_OFFICIAL_DEDUPE_STRATUM,
+            N_h=15064,
+            n=75,
+            successes=75,
+            census=False,
+        ),
+    ),
+    PostEstimateAuditEntry(
+        stratum=WPM_REPEAT_DEDUPE_STRATUM,
+        evidence_pin=WPM_REPEAT_DEDUPE_AUDIT_PIN,
+        N_h=17462,
+        n=100,
+        successes=100,
+        census=False,
+        optional=True,
+        expected_sha256=WPM_REPEAT_DEDUPE_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=WPM_REPEAT_DEDUPE_STRATUM,
+            N_h=17462,
+            n=100,
+            successes=100,
+            census=False,
         ),
     ),
 )

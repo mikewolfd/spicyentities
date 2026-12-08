@@ -99,6 +99,11 @@
       "name": "ct-meetings",
       "contractId": "urn:spicyentities:source",
       "version": "0.1.0"
+    },
+    {
+      "name": "witness-public-mint-admissions",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
     }
   ],
   "inputPorts": [

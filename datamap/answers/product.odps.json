@@ -108,6 +108,11 @@
       "version": "0.1.0"
     },
     {
+      "name": "witness-public-mint-admissions",
+      "contractId": "urn:spicyentities:source",
+      "version": "0.1.0"
+    },
+    {
       "name": "review-queue",
       "contractId": "urn:spicyentities:linked",
       "version": "0.1.0"

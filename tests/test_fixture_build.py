@@ -265,7 +265,7 @@ def test_build_seed_release_fixture_only_runs_without_artifacts_or_real_ledger(
         first_release=True,
         fixture_only=True,
     )
-    assert len(result.bindings) == 38
+    assert len(result.bindings) == 39
     manifest = json.loads((result.data_dir / "seed-manifest.json").read_bytes())
     assert manifest["fixtureOnly"] is True
     assert "fixture_only=True" in manifest["scope"]

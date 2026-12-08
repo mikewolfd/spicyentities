@@ -211,6 +211,8 @@ FORBIDDEN_INTERNAL_TABLES = frozenset({
     "entity-matches",
     "ct_meetings",
     "ct-meetings",
+    "witness_public_mint_admissions",
+    "witness-public-mint-admissions",
 })
 FORBIDDEN_TABLE_PREFIXES = ("quarantine",)
 

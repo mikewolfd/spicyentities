@@ -32,6 +32,7 @@ _MIXED_AUDIENCE_DATASETS: frozenset[str] = frozenset({
 _INTERNAL_ONLY_DATASETS: frozenset[str] = frozenset({
     "source/identity-review-events",
     "source/ct-witness-appearances",
+    "source/witness-public-mint-admissions",
     "linked/review-queue",
 })
 

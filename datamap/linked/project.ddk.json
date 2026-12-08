@@ -263,6 +263,13 @@
       },
       {
         "product": "linked-product",
+        "direction": "input",
+        "port": "witness-public-mint-admissions",
+        "version": "0.1.0",
+        "dataset": "/source/witness-public-mint-admissions"
+      },
+      {
+        "product": "linked-product",
         "direction": "output",
         "port": "people",
         "version": "0.1.0",

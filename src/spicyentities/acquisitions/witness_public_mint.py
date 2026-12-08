@@ -2730,6 +2730,7 @@ def build_witness_public_mint_landing(
     existing_spine_entities: Sequence[Mapping[str, Any]] = (),
     reserved_witness_keys: Iterable[str] = (),
     actor: str = ACTOR,
+    as_of: date | None = None,
 ) -> WitnessPublicMintLanding:
     """Transform a verified ``WitnessPublicMintBundle`` into Integrator-ready ``BulkRows``,
     synchronized ``admissions``, positive judgements, and L1 claims (``tracemalloc < 50 MiB`` peak).
@@ -2963,7 +2964,10 @@ def build_witness_public_mint_landing(
     if work_people.num_rows > 0 and work_memberships.num_rows > 0:
         primary_mem = work_memberships.filter(work_memberships["is_primary"])
         pm_idx = pc.index_in(work_people["anchor_identifier"], value_set=primary_mem["anchor_identifier"])
-        candidates_tbl = candidates_tbl.append_column("valid_from", pc.take(primary_mem["valid_from"], pm_idx))
+        prim_vf = pc.take(primary_mem["valid_from"], pm_idx)
+        if as_of is not None:
+            prim_vf = pc.min_element_wise(prim_vf, pa.scalar(as_of, type=pa.date32()))
+        candidates_tbl = candidates_tbl.append_column("valid_from", prim_vf)
         candidates_tbl = candidates_tbl.append_column("valid_through", pc.take(primary_mem["valid_through"], pm_idx))
 
     secondary_mem = work_memberships.filter(pc.invert(work_memberships["is_primary"]))
@@ -2975,6 +2979,12 @@ def build_witness_public_mint_landing(
         "valid_from",
         "valid_through",
     ])
+    if as_of is not None and extra_ids_tbl.num_rows > 0:
+        vf_idx = extra_ids_tbl.schema.get_field_index("valid_from")
+        clamped_vf = pc.min_element_wise(extra_ids_tbl["valid_from"], pa.scalar(as_of, type=pa.date32()))
+        extra_ids_tbl = extra_ids_tbl.set_column(
+            vf_idx, extra_ids_tbl.schema.field(vf_idx), clamped_vf
+        )
     wit_pattern = system_pattern(SYSTEM_WITNESS) or r"^[0-9a-f]{16}$"
     reserved_tuples = {(SYSTEM_WITNESS, wk) for wk in reserved_wks}
 

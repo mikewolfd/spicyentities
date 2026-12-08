@@ -940,6 +940,7 @@ def fixture_seed_rows(
         "source/identity-review-events": witnesses["events"],
         "source/ct-witness-appearances": witnesses["appearances"],
         "source/ct-meetings": witnesses["meetings"],
+        "source/witness-public-mint-admissions": [],
         "linked/identifier-attributes": standins["attributes"],
         "source/bundle-identifier-claims": [*gov["claims"], *standins["claims"], *witnesses["claims"]],
         "source/agency-fiscal-codes": gov["fiscal"],

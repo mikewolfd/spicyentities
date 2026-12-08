@@ -201,7 +201,7 @@ def test_profile_recipes_declared_in_answers_and_sql_exists() -> None:
 def test_discovery_extension_satisfies_ddk_viewer_invariants() -> None:
     """Offline parity check mirroring DDK viewer schema.ts, index.ts, and validWorkflows()."""
     metas, props_by_alias = _load_datamap_schemas()
-    assert len(metas) == 38
+    assert len(metas) == 39
 
     owner_record = {"uri": "file:///var/empty/seed-manifest.json", "sha256": "a" * 64}
     sample_rows = {
@@ -267,9 +267,9 @@ def test_discovery_extension_satisfies_ddk_viewer_invariants() -> None:
         for k, v in wf.get("defaults", {}).items():
             assert k in param_props and isinstance(v, str) and v.strip()
 
-    # Records checks (38 dataset + 9 version = 47, unique target keys, rowAction caps & ODCS string columns)
+    # Records checks (39 dataset + 9 version = 48, unique target keys, rowAction caps & ODCS string columns)
     records = discovery["records"]
-    assert len(records) == 38 + 9 <= 1024
+    assert len(records) == 39 + 9 <= 1024
     seen_targets: set[tuple[str, str]] = set()
     version_action_counts: dict[str, int] = {}
     for rec in records:
@@ -448,7 +448,7 @@ def test_staged_project_receives_discovery_without_mutating_source_datamap(tmp_p
     discovery = staged_doc["extensions"][DISCOVERY_EXTENSION]
     assert discovery["schemaVersion"] == 1
     assert len(discovery["workflows"]) == 15
-    assert len(discovery["records"]) == 47
+    assert len(discovery["records"]) == 48
     assert len(discovery["guides"]) == 1
 
     manifest_path = result.data_dir / "seed-manifest.json"
@@ -900,7 +900,7 @@ def test_live_viewer_theme_capabilities_and_zero_publisher_metadata_refusals(liv
         assert verdict["refusals"] == [], f"publisherMetadata refusals: {verdict['refusals']}"
         assert verdict["workflows"] == 15
         assert verdict["guides"] == 1
-        assert verdict["datasets"] == 38
+        assert verdict["datasets"] == 39
         assert verdict["versions"] == 9
         assert all(item["bound"] for item in verdict["bound"]), verdict["bound"]
         assert sum(verdict["versionActions"].values()) == 49

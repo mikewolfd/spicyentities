@@ -189,11 +189,11 @@ PINNED_AUDIT_SPECS: Mapping[str, Mapping[str, Any]] = {
     "nom_intra": {
         "stratum": STRATUM_NOM_INTRA,
         "evidence_pin": AUDIT_PIN_KEYS["nom_intra"],
-        "N_h": 3129,
+        "N_h": 3126,
         "n": 30,
         "successes": 30,
         "census": False,
-        "expected_sha256": "00dc738e6496d19c3da854954e9abb4723778c6db6b35dccb492574f8419cf15",
+        "expected_sha256": "a786b0d026a51ed9a586f190472e3399a7f0c002a07f2aa6bf7a458c340f17d2",
     },
     "nom_fjc": {
         "stratum": STRATUM_NOM_FJC,
@@ -202,16 +202,16 @@ PINNED_AUDIT_SPECS: Mapping[str, Mapping[str, Any]] = {
         "n": 15,
         "successes": 15,
         "census": False,
-        "expected_sha256": "5d8058176bbf080eb97553af913d9b6c9968f2c5ce98a6f98cadc45ebf804051",
+        "expected_sha256": "291a50a6abd82b7ba544ea55f5b3365c65a00b6373056847bf64a79f84e043a9",
     },
     "nom_bio": {
         "stratum": STRATUM_NOM_BIO,
         "evidence_pin": AUDIT_PIN_KEYS["nom_bio"],
-        "N_h": 220,
+        "N_h": 219,
         "n": 15,
         "successes": 15,
         "census": False,
-        "expected_sha256": "633ee65cc0b4a116c014869f4009001afaaa6e41af27d4fbb0d030701a258347",
+        "expected_sha256": "d3fa9a677b906d0b31c853a6679b599847d3b5177c87d1b81ff6eadd715a9476",
     },
     "nom_nona3": {
         "stratum": STRATUM_NOM_NON_A3,
@@ -220,7 +220,7 @@ PINNED_AUDIT_SPECS: Mapping[str, Mapping[str, Any]] = {
         "n": 78,
         "successes": 78,
         "census": True,
-        "expected_sha256": "aa631763cbc7589a3d2ab619fca2329f646f093ebc27d8a7afaed209c51cb74c",
+        "expected_sha256": "ee1e29c29e90e07bd689053299a0c7b03e8454c5f14ee930fd5a1bf321022560",
     },
 }
 
@@ -391,10 +391,12 @@ _VERB_ALT = (
 BULK_HEADER_RE = re.compile(r"^The\s+following[- ]named\b", re.IGNORECASE)
 
 # Branch 1 (ordered first): preserves generational suffixes like ", Jr." / ", Sr." inside <name>.
+# Uses non-greedy optional qualifier `??` so the FIRST appointment verb after <state> always wins
+# (preserving primary offices on multi-clause concurrent nominations such as 115-pn-349 and 117-pn-79-11).
 NOM_WITH_STATE_RE = re.compile(
     rf"^(?P<name>.+?),\s+of\s+(?:the\s+)?(?P<state>{_STATE_ALT})"
     rf"(?:,\s+|\s+(?=a\s+Career\s+Member\b))"
-    rf"(?:(?P<qualifier>.+?)(?:,\s+|\s+))?"
+    rf"(?:(?P<qualifier>.+?)(?:,\s+|\s+))??"
     rf"(?P<verb>{_VERB_ALT})\s+(?P<rest>.+?)\.?\s*$",
     re.IGNORECASE,
 )
@@ -402,17 +404,16 @@ NOM_WITH_STATE_RE = re.compile(
 # Branch 2: no-state form (military/NOAA/current-office qualifier or bare "for the rank of").
 NOM_NO_STATE_RE = re.compile(
     rf"^(?P<name>[^,]+?(?:,\s*(?:Jr\.?|Sr\.?|II|III|IV|V|VI))?),\s+"
-    rf"(?:(?P<qualifier>.+?)(?:,\s+|\s+))?"
+    rf"(?:(?P<qualifier>.+?)(?:,\s+|\s+))??"
     rf"(?P<verb>{_VERB_ALT})\s+(?P<rest>.+?)\.?\s*$",
     re.IGNORECASE,
 )
 
-# Combined regex exported as NOM_RE for direct inspection/consumers (100.00% yield on all 11,072 rows).
+# Combined regex derived directly from NOM_WITH_STATE_RE and NOM_NO_STATE_RE so the two branches
+# can never drift out of sync (100.00% yield on all 11,072 single-named civilian nominations).
+_NOM_NO_STATE_RENAMED_PATTERN = re.sub(r"\(\?P<(\w+)>", r"(?P<\1_ns>", NOM_NO_STATE_RE.pattern)
 NOM_RE = re.compile(
-    rf"(?:{NOM_WITH_STATE_RE.pattern})|"
-    rf"(?:^(?P<name_ns>[^,]+?(?:,\s*(?:Jr\.?|Sr\.?|II|III|IV|V|VI))?),\s+"
-    rf"(?:(?P<qualifier_ns>.+?)(?:,\s+|\s+))?"
-    rf"(?P<verb_ns>{_VERB_ALT})\s+(?P<rest_ns>.+?)\.?\s*$)",
+    rf"(?:{NOM_WITH_STATE_RE.pattern})|(?:{_NOM_NO_STATE_RENAMED_PATTERN})",
     re.IGNORECASE,
 )
 
@@ -439,6 +440,12 @@ VICE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Conservative stated-confirmation matcher: requires explicit confirmation wording in
+# `latest_action_text` ("Confirmed by the Senate...", "Upon reconsideration, confirmed by the Senate...",
+# or a tabled reconsideration motion that explicitly states "... was confirmed ... tabled in Senate",
+# as in 115-pn-25 Rex W. Tillerson). Bare procedural texts such as "Motion to reconsider ... tabled"
+# that omit any confirmation statement (e.g. 115-pn-37 DeVos, 119-pn-11-22 Vought) are conservatively
+# excluded so `appointed_to` never infers confirmation absent explicit stated evidence in the source row.
 CONFIRM_RE = re.compile(
     r"^(?:"
     r"(?:Upon\s+reconsideration,\s+)?Confirmed\s+by\s+the\s+Senate\b"
@@ -446,6 +453,33 @@ CONFIRM_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+
+CABINET_AND_DIPLOMATIC_ORGS: frozenset[str] = frozenset({
+    "department of agriculture",
+    "department of commerce",
+    "department of defense",
+    "department of education",
+    "department of energy",
+    "department of health and human services",
+    "department of homeland security",
+    "department of housing and urban development",
+    "department of justice",
+    "department of labor",
+    "department of state",
+    "department of the interior",
+    "department of the treasury",
+    "department of transportation",
+    "department of veterans affairs",
+    "environmental protection agency",
+    "executive office of the president",
+    "office of management and budget",
+    "office of the director of national intelligence",
+    "office of the united states trade representative",
+    "central intelligence agency",
+    "small business administration",
+    "united nations",
+    "united states agency for international development",
+})
 
 JUDICIAL_ORG_NAMES: frozenset[str] = frozenset({
     "The Judiciary",
@@ -1440,9 +1474,12 @@ ORDER BY 1
 
 
 def _load_bioguide_reference(p1_people_path: Path | None) -> dict[str, list[dict[str, Any]]]:
-    """Load Bioguide legislators with birth year, term span, and state from ``P1/bundle/people.parquet``."""
+    """Load Bioguide legislators with birth year, term span, party, and state from ``P1/bundle/people.parquet``."""
     if p1_people_path is None or not p1_people_path.is_file():
         return {}
+
+    schema_names = set(pq.read_schema(p1_people_path).names)
+    party_expr = "CAST(latest_term_party AS VARCHAR)" if "latest_term_party" in schema_names else "CAST(NULL AS VARCHAR)"
 
     con = duckdb.connect(":memory:")
     try:
@@ -1458,7 +1495,8 @@ SELECT
   TRY_CAST(LEFT(CAST(birth_date AS VARCHAR), 4) AS BIGINT) AS birth_year,
   TRY_CAST(LEFT(CAST(first_term_start AS VARCHAR), 4) AS BIGINT) AS first_term_year,
   TRY_CAST(LEFT(CAST(latest_term_end AS VARCHAR), 4) AS BIGINT) AS last_term_year,
-  CAST(latest_term_state AS VARCHAR) AS latest_term_state
+  CAST(latest_term_state AS VARCHAR) AS latest_term_state,
+  {party_expr} AS latest_term_party
 FROM read_parquet({_sql_literal(str(p1_people_path))})
 WHERE trim(CAST(source_identifier AS VARCHAR)) NOT LIKE 'X999%'
 ORDER BY 1
@@ -1467,7 +1505,7 @@ ORDER BY 1
         con.close()
 
     by_last: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for bio, fn, mn, ln, suf, nick, full, by, fyr, lyr, st in rows:
+    for bio, fn, mn, ln, suf, nick, full, by, fyr, lyr, st, party in rows:
         if not bio:
             continue
         effective_mn = mn
@@ -1488,6 +1526,7 @@ ORDER BY 1
             "first_term_year": int(fyr) if fyr is not None else None,
             "last_term_year": int(lyr) if lyr is not None else None,
             "state_abbr": _clean_str(st).upper(),
+            "party": _clean_str(party),
         })
     return by_last
 
@@ -1616,6 +1655,7 @@ def _cluster_nominations(
 
     scored_pairs: list[matcher.ScoredCandidatePair] = []
     pair_reasons: dict[tuple[str, str], str] = {}
+    known_negatives: set[tuple[tuple[str, str], tuple[str, str]]] = set()
 
     for _fl, group in sorted(by_fl.items()):
         if len(group) < 2:
@@ -1641,14 +1681,21 @@ def _cluster_nominations(
 
                 # Cross-organization suffix-asymmetry guard: prevents father/son collisions in the same
                 # state (e.g. Robert M. Duncan USPS/TVA vs Robert M. Duncan, Jr. DOJ U.S. Attorney)
-                # while keeping same-organization suffix re-nominations eligible for matcher.py checks.
+                # and feeds a hard cannot-link constraint into matcher.apply_anti_chaining_gate so
+                # multi-Congress intermediate edges can never transitively merge the pair.
                 if suffix_asym and not same_org:
                     stats["intra_suffix_asym_cross_org_blocked"] += 1
+                    neg_pair = tuple(
+                        sorted((("senate_nomination", u["nomination_id"]), ("senate_nomination", v["nomination_id"])))
+                    )
+                    known_negatives.add(neg_pair)
                     continue
 
                 # Mega-department concurrent-confirmed guard: prevents merging distinct nominees in the
                 # same Congress from different states to different posts in Department of State/DOJ/DOD/Judiciary
-                # when no middle name or suffix is shared (e.g. concurrent ambassadors to Mexico vs Bosnia).
+                # when no middle name or suffix is shared (e.g. concurrent ambassadors to Mexico vs Bosnia),
+                # and feeds a hard cannot-link constraint into matcher.apply_anti_chaining_gate so prior-Congress
+                # edges (e.g. 115-pn-2557 / 116-pn-129) can NEVER transitively chain the pair together!
                 if (
                     same_org
                     and not same_state
@@ -1664,6 +1711,10 @@ def _cluster_nominations(
                     and (u["is_confirmed"] or v["is_confirmed"])
                 ):
                     stats["intra_mega_dept_concurrent_blocked"] += 1
+                    neg_pair = tuple(
+                        sorted((("senate_nomination", u["nomination_id"]), ("senate_nomination", v["nomination_id"])))
+                    )
+                    known_negatives.add(neg_pair)
                     continue
 
                 reasons: list[str] = []
@@ -1711,6 +1762,7 @@ def _cluster_nominations(
     accepted_matches, review_cuts, blocked_cl, components = matcher.apply_anti_chaining_gate(
         records_by_id,
         scored_pairs,
+        known_negatives=frozenset(known_negatives),
         config=cfg,
     )
     stats["intra_scored_pairs"] = len(scored_pairs)
@@ -1888,14 +1940,20 @@ def _match_cluster_to_fjc(
             continue
 
         if fjc.get("is_p3_only"):
-            # P3-only FJC entries (e.g. Court of Federal Claims judges) have no FJC appointment dates;
-            # match strictly for judicial nominations with exact first name and compatible middle/suffix.
-            if has_a3_jud and exact_first:
+            # P3-only FJC entries (Court of Federal Claims judges absent from CL-SCDB raw FJC tables)
+            # carry no FJC nomination dates; restrict strictly to USCFC nominations with exact first name
+            # AND either a confirmed USCFC nomination or shared middle name so unconfirmed future
+            # namesakes cannot falsely link onto P3-only FJC judges.
+            has_uscfc = any(r["office_object_identifier"] == "uscfc" for r in cluster)
+            any_confirmed_uscfc = any(
+                r["office_object_identifier"] == "uscfc" and r["is_confirmed"] for r in cluster
+            )
+            if has_uscfc and exact_first and (any_confirmed_uscfc or shared_mid):
                 hits.append((
                     fjc,
                     "fjc_p3_judicial",
                     "E3",
-                    "judicial nomination matching live P3 FJC judge (e.g. Court of Federal Claims) by exact first/last + compatible middle/suffix",
+                    "confirmed/corroborated USCFC nomination matching live P3 FJC judge by exact first/last + compatible middle/suffix",
                     1,
                 ))
             continue
@@ -2016,20 +2074,61 @@ def _match_cluster_to_non_a3(
     return hits[0]
 
 
+def _presidential_party_for_nomination(row: Mapping[str, Any]) -> str:
+    """Return the appointing President's party for a 108th–119th Congress Senate nomination."""
+    dt = row.get("received_date") or row.get("latest_action_date")
+    if isinstance(dt, date):
+        if dt < date(2009, 1, 20):
+            return "Republican"
+        if dt < date(2017, 1, 20):
+            return "Democrat"
+        if dt < date(2021, 1, 20):
+            return "Republican"
+        if dt < date(2025, 1, 20):
+            return "Democrat"
+        return "Republican"
+    cong = int(row.get("congress") or 0)
+    if cong in (108, 109, 110, 115, 116, 119):
+        return "Republican"
+    if cong in (111, 112, 113, 114, 117, 118):
+        return "Democrat"
+    return ""
+
+
+def _is_cabinet_or_diplomatic_nomination(row: Mapping[str, Any]) -> bool:
+    """Return True for Cabinet/Cabinet-level, UNGA, or diplomatic-rank nominations."""
+    if row["org_norm"] in CABINET_AND_DIPLOMATIC_ORGS:
+        return True
+    role_low = (row.get("role_text") or "").lower()
+    if "ambassador" in role_low or "general assembly of the united nations" in role_low:
+        return True
+    return False
+
+
 def _match_cluster_to_bioguide(
     cluster: Sequence[dict[str, Any]],
     rep: Mapping[str, Any],
     bio_by_last: Mapping[str, Sequence[Mapping[str, Any]]],
-) -> tuple[Mapping[str, Any], str, str, str] | None:
-    """Match a nominee cluster to at most one existing ``bioguide`` legislator."""
+) -> tuple[tuple[Mapping[str, Any], str, str, str] | None, list[dict[str, Any]]]:
+    """Match a nominee cluster to at most one existing ``bioguide`` legislator.
+
+    Returns ``(match_or_none, held_bioguide_conflicts)``. When a post-service nomination has a blank
+    middle name, the Bioguide legislator carries a middle name/initial, and the nomination is a
+    non-Cabinet / non-UNGA / non-diplomatic-rank independent-commission appointment without suffix
+    or appointing-party corroboration (e.g. ``119-pn-1255-4`` Michael Doyle at OSHRC vs retired
+    Rep. Michael F. Doyle ``D000482``), the pair is conservatively held instead of auto-merged.
+    """
     cn: sdp.NormalizedPersonName = rep["norm"]
     cl_mids = {r["norm"].middle for r in cluster if r["norm"].middle}
     cl_sufs = {r["norm"].suffix for r in cluster if r["norm"].suffix}
     cl_states = {r["state_abbr"] for r in cluster if r["state_abbr"]}
     min_yr = min(r["year"] for r in cluster)
     max_yr = max(r["year"] for r in cluster)
+    is_cabinet_or_diplomatic = any(_is_cabinet_or_diplomatic_nomination(r) for r in cluster)
+    anchor_nid = cluster[0]["nomination_id"]
 
     hits: list[tuple[Mapping[str, Any], str, str, str, int]] = []
+    held_conflicts: list[dict[str, Any]] = []
     for bio in bio_by_last.get(cn.last, ()):
         bn: sdp.NormalizedPersonName = bio["norm"]
         if any(sdp.suffixes_conflict(s, bn.suffix) for s in cl_sufs):
@@ -2052,6 +2151,7 @@ def _match_cluster_to_bioguide(
 
         same_state = bool(bio["state_abbr"]) and bio["state_abbr"] in cl_states
         shared_mid = bool(bn.middle) and any(_middle_compatible(m, bn.middle) for m in cl_mids)
+        shared_suf = bool(bn.suffix) and bn.suffix in cl_sufs
         suffix_asym = bool(cl_sufs) != bool(bn.suffix)
 
         # Guard father/son when nomination carries Jr. and senior legislator is >= 75y older without Jr.
@@ -2074,6 +2174,48 @@ def _match_cluster_to_bioguide(
             continue
 
         if same_state:
+            # Conservative blank-middle post-service independent-commission guard (P0-3):
+            # When a post-service nominee omits middle name, the Bioguide legislator carries a middle
+            # name/initial, the appointment is neither Cabinet/Cabinet-level nor UNGA/diplomatic rank,
+            # and neither generational suffix nor appointing-president party corroborates the match,
+            # route the candidate pair to `held_candidates` rather than auto-merging.
+            post_service = lyr is not None and min_yr > lyr
+            bio_party = bio.get("party") or ""
+            any_same_party = bool(bio_party) and any(
+                _presidential_party_for_nomination(r) == bio_party for r in cluster
+            )
+            if (
+                post_service
+                and not cl_mids
+                and bool(bn.middle)
+                and not shared_suf
+                and not is_cabinet_or_diplomatic
+                and not any_same_party
+            ):
+                held_conflicts.append({
+                    "entity_kind": "person",
+                    "category": IDENTIFIER_CONFLICT_CATEGORY,
+                    "ruling": IDENTIFIER_CONFLICT_RULING,
+                    "reason": (
+                        "Post-service blank-middle independent-commission nomination overlaps Bioguide "
+                        "legislator carrying middle name without suffix or appointing-party corroboration; held"
+                    ),
+                    "left_source_system": "bioguide",
+                    "left_source_identifier": bio["bioguide_id"],
+                    "right_source_system": "senate_nomination",
+                    "right_source_identifier": anchor_nid,
+                    "proposed": "positive",
+                    "evidence_grade": None,
+                    "method_version": NOM_BIO_METHOD,
+                    "locator": f"nominations.parquet#{anchor_nid}<->p1/people.parquet#bioguide={bio['bioguide_id']}",
+                    "detail": (
+                        f"nominee={rep['nominee_name_clean']!r} ({rep['state_abbr']}, {rep['organization']}, "
+                        f"{min_yr}) vs bioguide:{bio['bioguide_id']} ({bio['display']!r}, party={bio_party!r}, "
+                        f"terms={fyr}-{lyr})"
+                    ),
+                })
+                continue
+
             tier = "bioguide_same_state_exact" if exact_first else "bioguide_same_state_variant"
             grade = "E3" if (exact_first or shared_mid) else "E4"
             hits.append((
@@ -2094,13 +2236,13 @@ def _match_cluster_to_bioguide(
             ))
 
     if not hits:
-        return None
+        return None, held_conflicts
     best_rank = min(h[4] for h in hits)
     best = [h for h in hits if h[4] == best_rank]
     if len(best) != 1:
-        return None
+        return None, held_conflicts
     bio, tier, grade, detail, _rank = best[0]
-    return bio, tier, grade, detail
+    return (bio, tier, grade, detail), held_conflicts
 
 
 def _detect_witness_overlaps(
@@ -2403,10 +2545,6 @@ WHERE NOT COALESCE(is_military, FALSE)
     nom_non_a3_links: list[dict[str, Any]] = []
     exec_official_rows: list[dict[str, Any]] = []
 
-    claimed_fjc: dict[str, str] = {}
-    claimed_bio: dict[str, str] = {}
-    claimed_non_a3: dict[str, str] = {}
-
     for cluster in clusters:
         anchor_row = cluster[0]
         anchor_nid = anchor_row["nomination_id"]
@@ -2416,7 +2554,6 @@ WHERE NOT COALESCE(is_military, FALSE)
         if fjc_hit is not None:
             fjc_rec, tier, grade, detail = fjc_hit
             fjc_nid = fjc_rec["nid"]
-            claimed_fjc.setdefault(fjc_nid, anchor_nid)
             stats["clusters_linked_fjc"] += 1
             stats["nominations_linked_fjc"] += len(cluster)
             stats[f"fjc_tier:{tier}"] += 1
@@ -2447,7 +2584,6 @@ WHERE NOT COALESCE(is_military, FALSE)
         if non_a3_hit is not None:
             na_rec, tier, grade, detail = non_a3_hit
             cl_id = na_rec["cl_id"]
-            claimed_non_a3.setdefault(cl_id, anchor_nid)
             stats["clusters_linked_non_a3"] += 1
             stats["nominations_linked_non_a3"] += len(cluster)
             stats[f"non_a3_tier:{tier}"] += 1
@@ -2474,11 +2610,13 @@ WHERE NOT COALESCE(is_military, FALSE)
                 )
             continue
 
-        bio_hit = _match_cluster_to_bioguide(cluster, rep, bio_by_last) if bio_by_last else None
+        bio_hit, bio_holds = _match_cluster_to_bioguide(cluster, rep, bio_by_last) if bio_by_last else (None, [])
+        if bio_holds:
+            held_rows.extend(bio_holds)
+            stats["bioguide_ambiguous_held"] += len(bio_holds)
         if bio_hit is not None:
             bio_rec, tier, grade, detail = bio_hit
             bio_id = bio_rec["bioguide_id"]
-            claimed_bio.setdefault(bio_id, anchor_nid)
             stats["clusters_linked_bioguide"] += 1
             stats["nominations_linked_bioguide"] += len(cluster)
             stats[f"bioguide_tier:{tier}"] += 1

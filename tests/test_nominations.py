@@ -119,6 +119,7 @@ def _build_synthetic_workspace(root: Path) -> tuple[Path, Path]:
             {"source_system": "fjc", "source_identifier": "1390001", "label_en": "Elena Vance"},
             {"source_system": "fjc", "source_identifier": "1390002", "label_en": "Ricardo H. Hinojosa"},
             {"source_system": "fjc", "source_identifier": "6986", "label_en": "Elaine D. Kaplan"},
+            {"source_system": "fjc", "source_identifier": "6999", "label_en": "Casey M. Harper"},
             {"source_system": "fjc", "source_identifier": "1399999", "label_en": "Daniel Anderl Judge"},
         ],
         pa.schema([
@@ -284,6 +285,7 @@ def _build_synthetic_workspace(root: Path) -> tuple[Path, Path]:
                 "first_term_start": "2010-02-04",
                 "latest_term_end": "2013-01-03",
                 "latest_term_state": "MA",
+                "latest_term_party": "Republican",
             },
             {
                 "source_identifier": "D000607",
@@ -297,6 +299,7 @@ def _build_synthetic_workspace(root: Path) -> tuple[Path, Path]:
                 "first_term_start": "2007-01-03",
                 "latest_term_end": "2019-01-03",
                 "latest_term_state": "IN",
+                "latest_term_party": "Democrat",
             },
             {
                 "source_identifier": "L000551",
@@ -310,6 +313,35 @@ def _build_synthetic_workspace(root: Path) -> tuple[Path, Path]:
                 "first_term_start": "1998-04-07",
                 "latest_term_end": "2025-01-03",
                 "latest_term_state": "CA",
+                "latest_term_party": "Democrat",
+            },
+            {
+                "source_identifier": "D000482",
+                "name_first": "Michael",
+                "name_middle": "F.",
+                "name_last": "Doyle",
+                "name_suffix": None,
+                "name_nickname": "Mike",
+                "name_official_full": "Michael F. Doyle",
+                "birth_date": "1953-08-05",
+                "first_term_start": "1995-01-04",
+                "latest_term_end": "2022-12-31",
+                "latest_term_state": "PA",
+                "latest_term_party": "Democrat",
+            },
+            {
+                "source_identifier": "D000185",
+                "name_first": "Dennis",
+                "name_middle": "Webster",
+                "name_last": "DeConcini",
+                "name_suffix": None,
+                "name_nickname": None,
+                "name_official_full": None,
+                "birth_date": "1937-05-08",
+                "first_term_start": "1977-01-04",
+                "latest_term_end": "1995-01-03",
+                "latest_term_state": "AZ",
+                "latest_term_party": "Democrat",
             },
         ],
         pa.schema([
@@ -324,6 +356,7 @@ def _build_synthetic_workspace(root: Path) -> tuple[Path, Path]:
             ("first_term_start", pa.string()),
             ("latest_term_end", pa.string()),
             ("latest_term_state", pa.string()),
+            ("latest_term_party", pa.string()),
         ]),
     )
 
@@ -499,6 +532,17 @@ def _build_synthetic_workspace(root: Path) -> tuple[Path, Path]:
             latest_action_date=date(2024, 11, 15),
             latest_action_text="Confirmed by the Senate by Voice Vote.",
         ),
+        # P1-5 guard: unconfirmed non-USCFC judicial nominee must NOT match P3-only FJC judge 6999 (Casey M. Harper)
+        _nom_row(
+            "118-pn-1800",
+            congress=118,
+            number=1800,
+            description="Casey Harper, of Delaware, to be United States District Judge for the District of Delaware.",
+            organization="The Judiciary",
+            received_date=date(2024, 7, 1),
+            latest_action_date=date(2025, 1, 3),
+            latest_action_text="Returned to the President.",
+        ),
         # Non-A3 Tax Court judge match (9717 Maurice B. Foley)
         _nom_row(
             "111-pn-2379",
@@ -553,7 +597,7 @@ def _build_synthetic_workspace(root: Path) -> tuple[Path, Path]:
             latest_action_date=date(2022, 1, 20),
             latest_action_text="Confirmed by the Senate by Voice Vote.",
         ),
-        # Bioguide same-state exact match (Barbara Lee, CA) + Tillerson-style motion-tabled confirmation
+        # Bioguide same-state exact match (Barbara Lee, CA) + reconsideration confirmation
         _nom_row(
             "114-pn-828",
             congress=114,
@@ -563,6 +607,31 @@ def _build_synthetic_workspace(root: Path) -> tuple[Path, Path]:
             received_date=date(2015, 9, 10),
             latest_action_date=date(2015, 9, 17),
             latest_action_text="Upon reconsideration, confirmed by the Senate by Voice Vote.",
+        ),
+        # P0-3 negative control: blank-middle post-service opposite-party independent-commission nominee
+        # (Michael Doyle OSHRC vs retired Democratic Rep. Michael F. Doyle D000482) -> MUST HOLD, NOT AUTO-MERGE!
+        _nom_row(
+            "119-pn-1255-4",
+            congress=119,
+            number=1255,
+            part_number=4,
+            description="Michael Doyle, of Pennsylvania, to be a Member of the Occupational Safety and Health Review Commission for a term expiring April 27, 2031.",
+            organization="Occupational Safety and Health Review Commission",
+            received_date=date(2026, 8, 7),
+            latest_action_date=date(2026, 8, 7),
+            latest_action_text="Received in the Senate and referred to the Committee on Health, Education, Labor, and Pensions.",
+        ),
+        # P0-3 positive control: blank-middle post-service same-party independent-foundation nominee
+        # (Dennis DeConcini AZ Democrat appointed by Biden -> D000185) -> MUST KEEP LINKED!
+        _nom_row(
+            "117-pn-792",
+            congress=117,
+            number=792,
+            description="Dennis DeConcini, of Arizona, to be a Member of the Board of Trustees of the Barry Goldwater Scholarship and Excellence in Education Foundation.",
+            organization="Barry Goldwater Scholarship and Excellence in Education Foundation",
+            received_date=date(2021, 7, 13),
+            latest_action_date=date(2021, 12, 18),
+            latest_action_text="Confirmed by the Senate by Voice Vote.",
         ),
         # Father / son cross-org suffix-asymmetry trap: MUST STAY SEPARATE!
         _nom_row(
@@ -585,26 +654,48 @@ def _build_synthetic_workspace(root: Path) -> tuple[Path, Path]:
             latest_action_date=date(2017, 11, 9),
             latest_action_text="Confirmed by the Senate by Voice Vote.",
         ),
-        # Mega-department concurrent-confirmed trap: MUST STAY SEPARATE!
+        # P0-2 exact 4-row multi-Congress Ronald Johnson transitive cannot-link topology:
+        # 115 FL + 116 FL + 119 FL MUST cluster together; 119 MA MUST stay strictly separate!
         _nom_row(
-            "119-pn-12-20",
-            congress=119,
-            number=12,
-            part_number=20,
-            description="Ronald Douglas Johnson, of Florida, to be Ambassador Extraordinary and Plenipotentiary of the United States of America to the United Mexican States.",
+            "115-pn-2557",
+            congress=115,
+            number=2557,
+            description="Ronald Douglas Johnson, of Florida, to be Ambassador Extraordinary and Plenipotentiary of the United States of America to the Republic of El Salvador.",
             organization="Department of State",
-            received_date=date(2025, 1, 20),
+            received_date=date(2018, 10, 5),
+            latest_action_date=date(2019, 1, 3),
+            latest_action_text="Returned to the President.",
+        ),
+        _nom_row(
+            "116-pn-129",
+            congress=116,
+            number=129,
+            description="Ronald Douglas Johnson, of Florida, to be Ambassador Extraordinary and Plenipotentiary of the United States of America to the Republic of El Salvador.",
+            organization="Department of State",
+            received_date=date(2019, 1, 16),
+            latest_action_date=date(2019, 6, 27),
+            latest_action_text="Confirmed by the Senate by Voice Vote.",
+        ),
+        _nom_row(
+            "119-pn-25-22",
+            congress=119,
+            number=25,
+            part_number=22,
+            description="Ronald Johnson, of Florida, to be Ambassador Extraordinary and Plenipotentiary of the United States of America to the United Mexican States.",
+            organization="Department of State",
+            received_date=date(2025, 2, 11),
             latest_action_date=date(2025, 4, 9),
             latest_action_text="Confirmed by the Senate by Yea-Nay Vote. 49 - 46.",
         ),
         _nom_row(
-            "119-pn-200",
+            "119-pn-1022-16",
             congress=119,
-            number=200,
+            number=1022,
+            part_number=16,
             description="Ronald Johnson, of Massachusetts, to be Ambassador Extraordinary and Plenipotentiary of the United States of America to Bosnia and Herzegovina.",
             organization="Department of State",
-            received_date=date(2025, 5, 1),
-            latest_action_date=date(2025, 6, 1),
+            received_date=date(2026, 6, 1),
+            latest_action_date=date(2026, 6, 1),
             latest_action_text="Received in the Senate and referred to the Committee on Foreign Relations.",
         ),
         # Transitive anti-chaining trap: A (middle=A) ~ B (no middle) ~ C (middle=Z) in same state & org -> MUST NOT chain A+C!
@@ -794,6 +885,44 @@ def test_nom_re_parses_all_congress_gov_variants() -> None:
         assert parsed.vice_predecessor_raw == exp_vice
 
 
+def test_nom_re_preserves_primary_office_on_multi_clause_nominations() -> None:
+    """P0-1 regression: non-greedy qualifier `??` matches the FIRST verb so primary offices are never dropped."""
+    cases = [
+        (
+            "Scott P. Brown, of New Hampshire, to be Ambassador Extraordinary and Plenipotentiary of the United States of America to New Zealand, and to serve concurrently and without additional compensation as Ambassador Extraordinary and Plenipotentiary of the United States of America to the Independent State of Samoa.",
+            ("New Zealand", "Independent State of Samoa"),
+        ),
+        (
+            "Charles Kushner, of New York, to be Ambassador Extraordinary and Plenipotentiary of the United States of America to the French Republic, and to serve concurrently and without additional compensation as Ambassador Extraordinary and Plenipotentiary of the United States of America to the Principality of Monaco.",
+            ("French Republic", "Principality of Monaco"),
+        ),
+        (
+            "Vivek Hallegere Murthy, of Florida, to be Medical Director in the Regular Corps of the Public Health Service, subject to qualifications therefor as provided by law and regulations, and to be Surgeon General of the Public Health Service for a term of four years, vice Jerome Adams.",
+            ("Medical Director", "Surgeon General"),
+        ),
+        (
+            "Nikki R. Haley, of South Carolina, to be the Representative of the United States of America to the United Nations, with the rank and status of Ambassador Extraordinary and Plenipotentiary, and the Representative of the United States of America in the Security Council of the United Nations.",
+            ("Representative of the United States of America to the United Nations", "Security Council"),
+        ),
+        (
+            "Samantha Power, of Massachusetts, to be Representative of the United States of America to the Sessions of the General Assembly of the United Nations during her tenure of service as Representative of the United States of America to the United Nations.",
+            ("Sessions of the General Assembly", "tenure of service"),
+        ),
+    ]
+    for desc, required_substrings in cases:
+        parsed = mod.parse_nomination_description(desc)
+        assert parsed is not None
+        assert parsed.qualifier is None, f"Primary office leaked into qualifier: {parsed.qualifier!r}"
+        assert parsed.verb == "to be"
+        for substr in required_substrings:
+            assert substr in parsed.role_text, f"Missing {substr!r} in role_text={parsed.role_text!r}"
+        # Combined NOM_RE stays strictly synchronized with NOM_WITH_STATE_RE.
+        m = mod.NOM_RE.match(" ".join(desc.split()))
+        assert m is not None
+        assert m.group("qualifier") is None
+        assert m.group("verb") == "to be"
+
+
 @pytest.mark.parametrize(
     ("action_text", "expected"),
     [
@@ -808,6 +937,7 @@ def test_nom_re_parses_all_congress_gov_variants() -> None:
         ("Senate received message of withdrawal of nomination from President.", False),
         ("Returned to the President under the provisions of Senate Rule XXXI, paragraph 6 of the Standing Rules of the Senate.", False),
         ("Cloture on the nomination invoked in Senate by Yea-Nay Vote. 52 - 47.", False),
+        ("Motion to reconsider the vote by which the nomination was agreed to tabled in Senate.", False),
         ("Committee on the Judiciary. Ordered to be reported favorably.", False),
         (None, False),
         ("", False),
@@ -861,13 +991,13 @@ def test_synthetic_end_to_end_pipeline_and_determinism(tmp_path: Path) -> None:
     )
 
     counts = summary_a["counts"]
-    assert counts["raw_rows"] == 28
-    assert counts["dedup_rows"] == 27
+    assert counts["raw_rows"] == 33
+    assert counts["dedup_rows"] == 32
     assert counts["military_dropped"] == 1
     assert counts["civilian_empty_desc_dropped"] == 1
     assert counts["civilian_bulk_header_dropped"] == 1
     assert counts["grammar_misfits"] == 1
-    assert counts["civilian_single_named_parsed"] == 23
+    assert counts["civilian_single_named_parsed"] == 28
 
     # Determinism across fresh rebuild with identical timestamp & layout
     rebuild_dir = tmp_path / "rebuild_nom"
@@ -896,13 +1026,22 @@ def test_synthetic_end_to_end_pipeline_and_determinism(tmp_path: Path) -> None:
     assert parsed_by_id["118-pn-483"]["cluster_anchor_nomination_id"] == "113-pn-697"
     assert parsed_by_id["113-pn-697"]["vice_predecessor_raw"] == "Robert O. Blake, Jr"
 
+    # P0-1 regression: Scott P. Brown multi-clause concurrent nomination preserves New Zealand + Samoa!
+    assert parsed_by_id["115-pn-349"]["qualifier"] is None
+    assert parsed_by_id["115-pn-349"]["verb"] == "to be"
+    assert "New Zealand" in parsed_by_id["115-pn-349"]["role_text"]
+    assert "Independent State of Samoa" in parsed_by_id["115-pn-349"]["role_text"]
+
     # Check father/son Robert M. Duncan vs Jr. stayed separate
     assert parsed_by_id["109-pn-100"]["cluster_anchor_nomination_id"] == "109-pn-100"
     assert parsed_by_id["115-pn-863"]["cluster_anchor_nomination_id"] == "115-pn-863"
 
-    # Check mega-department concurrent-confirmed Ronald Douglas Johnson (FL) vs Ronald Johnson (MA) stayed separate
-    assert parsed_by_id["119-pn-12-20"]["cluster_anchor_nomination_id"] == "119-pn-12-20"
-    assert parsed_by_id["119-pn-200"]["cluster_anchor_nomination_id"] == "119-pn-200"
+    # P0-2 regression: 4-row multi-Congress Ronald Johnson transitive cannot-link topology!
+    # 115 FL + 116 FL + 119 FL cluster together on 115-pn-2557; 119 MA stays strictly separate!
+    assert parsed_by_id["115-pn-2557"]["cluster_anchor_nomination_id"] == "115-pn-2557"
+    assert parsed_by_id["116-pn-129"]["cluster_anchor_nomination_id"] == "115-pn-2557"
+    assert parsed_by_id["119-pn-25-22"]["cluster_anchor_nomination_id"] == "115-pn-2557"
+    assert parsed_by_id["119-pn-1022-16"]["cluster_anchor_nomination_id"] == "119-pn-1022-16"
 
     # Check transitive anti-chaining guard prevented Chris A. Carter + Chris Z. Carter from merging!
     assert parsed_by_id["112-pn-501"]["cluster_anchor_nomination_id"] != parsed_by_id["112-pn-503"]["cluster_anchor_nomination_id"]
@@ -911,7 +1050,7 @@ def test_synthetic_end_to_end_pipeline_and_determinism(tmp_path: Path) -> None:
     assert parsed_by_id["114-pn-300"]["cluster_anchor_nomination_id"] != parsed_by_id["114-pn-301"]["cluster_anchor_nomination_id"]
 
     # Check FJC links: Elena Vance (exact date), Ricardo Hinojosa (USSC), Elaine Kaplan (P3 USCFC), Daniel Judge (exact date),
-    # and NOT Future Q. Nominee (99999999 absent from P3)!
+    # NOT Future Q. Nominee (99999999 absent from P3), and NOT Casey Harper (118-pn-1800 unconfirmed non-USCFC, P1-5)!
     fjc_targets = {r["nomination_id"]: r["target_identifier"] for r in bundle.nom_fjc_links.to_pylist()}
     assert fjc_targets == {
         "117-pn-1900": "1390001",
@@ -920,6 +1059,7 @@ def test_synthetic_end_to_end_pipeline_and_determinism(tmp_path: Path) -> None:
         "117-pn-200": "1399999",
     }
     assert "118-pn-1700" not in fjc_targets
+    assert "118-pn-1800" not in fjc_targets
 
     # Check non-A3 links: Maurice Foley (2 noms -> 9717) & Steve Kim (116-pn-1300 -> 9053)
     nona3_targets = {r["nomination_id"]: r["target_identifier"] for r in bundle.nom_non_a3_links.to_pylist()}
@@ -929,15 +1069,18 @@ def test_synthetic_end_to_end_pipeline_and_determinism(tmp_path: Path) -> None:
         "116-pn-1300": "9053",
     }
 
-    # Check Bioguide links: Scott Brown (cross-state mid), Joe Donnelly (variant), Barbara Lee (exact)
+    # Check Bioguide links: Scott Brown, Joe Donnelly, Barbara Lee, Dennis DeConcini (same-party post-service)
+    # AND P0-3: Michael Doyle (119-pn-1255-4 OSHRC) is NOT linked to D000482!
     bio_targets = {r["nomination_id"]: (r["target_identifier"], r["match_tier"]) for r in bundle.nom_bio_links.to_pylist()}
     assert bio_targets == {
         "115-pn-349": ("B001268", "bioguide_cross_state_mid"),
         "117-pn-1252": ("D000607", "bioguide_same_state_variant"),
         "114-pn-828": ("L000551", "bioguide_same_state_exact"),
+        "117-pn-792": ("D000185", "bioguide_same_state_exact"),
     }
+    assert "119-pn-1255-4" not in bio_targets
 
-    # Check Witness overlap (Alex Morgan): held in held_candidates AND still minted as executive_official
+    # Check Witness overlap (Alex Morgan), P0-2 anti-chain cuts (Ronald Johnson), and P0-3 Bioguide hold (Michael Doyle)
     held_rows = bundle.held_candidates.to_pylist()
     assert any(
         r["left_source_system"] == "lda_lobbyist"
@@ -947,46 +1090,71 @@ def test_synthetic_end_to_end_pipeline_and_determinism(tmp_path: Path) -> None:
         and r["ruling"] == mod.IDENTIFIER_CONFLICT_RULING
         for r in held_rows
     )
+    assert any(
+        r["left_source_system"] == "bioguide"
+        and r["left_source_identifier"] == "D000482"
+        and r["right_source_identifier"] == "119-pn-1255-4"
+        and r["category"] == mod.IDENTIFIER_CONFLICT_CATEGORY
+        and r["ruling"] == mod.IDENTIFIER_CONFLICT_RULING
+        for r in held_rows
+    )
+    assert any(
+        r["left_source_system"] == "senate_nomination"
+        and r["right_source_identifier"] == "119-pn-1022-16"
+        and "transitive_cannot_link" in r["reason"]
+        for r in held_rows
+    )
     assert any(r["category"] == mod.GRAMMAR_MISFIT_CATEGORY for r in held_rows)
     exec_anchors = set(bundle.executive_officials["anchor_identifier"].to_pylist())
     assert "118-pn-555" in exec_anchors
     assert "113-pn-697" in exec_anchors
+    assert "119-pn-1255-4" in exec_anchors
+    assert "119-pn-1022-16" in exec_anchors
 
-    # Check confirmed-only edges: withdrawn/returned rows (111-pn-2379, 116-pn-1300, 112-pn-502, 119-pn-200) emit ZERO edges
+    # Check confirmed-only edges: unconfirmed rows emit ZERO edges
     edge_subjs = set(bundle.appointed_to_edges["subject_identifier"].to_pylist())
-    for unconfirmed in ("111-pn-2379", "116-pn-1300", "112-pn-502", "119-pn-200"):
+    for unconfirmed in ("111-pn-2379", "116-pn-1300", "112-pn-502", "119-pn-1022-16", "119-pn-1255-4", "118-pn-1800"):
         assert unconfirmed not in edge_subjs
-    for confirmed in ("118-pn-483", "113-pn-697", "117-pn-1900", "112-pn-58", "114-pn-828", "114-pn-300", "114-pn-301"):
+    for confirmed in ("118-pn-483", "113-pn-697", "117-pn-1900", "112-pn-58", "114-pn-828", "114-pn-300", "114-pn-301", "115-pn-349"):
         assert confirmed in edge_subjs
 
     # Test build_nominations_landing with Daniel Anderl protected audience on fjc:1399999
+    # AND P1-6 fail-closed missing-key path: omit ("fjc", "1390002") from person_audience_by_key!
     landing = mod.build_nominations_landing(
         bundle,
         existing_fjc_nids={"1390001", "1390002", "6986", "1399999"},
-        existing_bioguide_ids={"B001268", "D000607", "L000551"},
+        existing_bioguide_ids={"B001268", "D000607", "L000551", "D000185"},
         existing_non_a3_ids={"9717", "9053"},
         person_audience_by_key={
             ("fjc", "1390001"): (mod.PUBLIC_AUDIENCE, PUBLIC_FEDERAL_RECORDS),
-            ("fjc", "1390002"): (mod.PUBLIC_AUDIENCE, PUBLIC_FEDERAL_RECORDS),
+            # ("fjc", "1390002") intentionally omitted -> MUST fail closed to internal_evidence_only!
             ("fjc", "6986"): (mod.PUBLIC_AUDIENCE, PUBLIC_FEDERAL_RECORDS),
             ("fjc", "1399999"): (mod.INTERNAL_AUDIENCE, "daniel-anderl-judicial-privacy"),
             ("bioguide", "B001268"): (mod.PUBLIC_AUDIENCE, PUBLIC_FEDERAL_RECORDS),
             ("bioguide", "D000607"): (mod.PUBLIC_AUDIENCE, PUBLIC_FEDERAL_RECORDS),
             ("bioguide", "L000551"): (mod.PUBLIC_AUDIENCE, PUBLIC_FEDERAL_RECORDS),
+            ("bioguide", "D000185"): (mod.PUBLIC_AUDIENCE, PUBLIC_FEDERAL_RECORDS),
             ("courtlistener_person", "9717"): (mod.PUBLIC_AUDIENCE, PUBLIC_FEDERAL_RECORDS),
             ("courtlistener_person", "9053"): (mod.PUBLIC_AUDIENCE, PUBLIC_FEDERAL_RECORDS),
         },
     )
 
-    # Verify Daniel Anderl audience inheritance on both judgement AND appointed_to edge!
+    # Verify Daniel Anderl audience inheritance AND missing-key fail-closed behavior!
     anderl_j = [j for j in landing.fjc_judgements if ("fjc", "1399999") in (j["left"], j["right"])]
     assert len(anderl_j) == 1
     assert anderl_j[0]["audience"] == mod.INTERNAL_AUDIENCE
     assert anderl_j[0]["audience_ruling"] == "daniel-anderl-judicial-privacy"
 
+    missing_key_j = [j for j in landing.fjc_judgements if ("fjc", "1390002") in (j["left"], j["right"])]
+    assert len(missing_key_j) == 1
+    assert missing_key_j[0]["audience"] == mod.INTERNAL_AUDIENCE
+
     edges_by_subj = {r["subject_identifier"]: r for r in landing.appointed_to_edges.to_pylist()}
     assert edges_by_subj["117-pn-200"]["audience"] == mod.INTERNAL_AUDIENCE
+    assert edges_by_subj["110-pn-1113"]["audience"] == mod.INTERNAL_AUDIENCE
     assert edges_by_subj["117-pn-1900"]["audience"] == mod.PUBLIC_AUDIENCE
+    assert "New Zealand" in edges_by_subj["115-pn-349"]["role_detail"]
+    assert "Independent State of Samoa" in edges_by_subj["115-pn-349"]["role_detail"]
     assert edges_by_subj["114-pn-300"]["object_identifier"] == "postal-regulatory-commission"
     assert edges_by_subj["114-pn-300"]["audience"] == mod.PUBLIC_AUDIENCE
     assert edges_by_subj["114-pn-301"]["object_system"] == "org_mention"
@@ -1083,7 +1251,7 @@ def test_pins_loader_and_tamper_refusal(tmp_path: Path) -> None:
         )
     full_pins = Pins(pin_entries, ("test", "full"))
     loaded = mod.load_nominations_bundle(full_pins)
-    assert loaded.parsed_nominations.num_rows == 23
+    assert loaded.parsed_nominations.num_rows == 28
 
     # Partial Pins refuses loudly
     partial_entries = dict(pin_entries)
@@ -1153,7 +1321,7 @@ def test_run_cli_smoke(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> No
     ])
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["counts"]["civilian_single_named_parsed"] == 23
+    assert out["counts"]["civilian_single_named_parsed"] == 28
     assert (nom_dir / "RECEIPTS.json").is_file()
 
 
@@ -1179,20 +1347,43 @@ def test_live_nominations_bundle_counts_audits_and_precision_gate() -> None:
 
     # Exact live counts from pinned 28,340-row nominations.parquet
     assert bundle.parsed_nominations.num_rows == 11_072
-    assert bundle.nom_intra_links.num_rows == 3_129
+    assert bundle.nom_intra_links.num_rows == 3_126
     assert bundle.nom_fjc_links.num_rows == 1_453
-    assert bundle.nom_bio_links.num_rows == 220
+    assert bundle.nom_bio_links.num_rows == 219
     assert bundle.nom_non_a3_links.num_rows == 78
-    assert bundle.executive_officials.num_rows == 6_192
+    assert bundle.executive_officials.num_rows == 6_196
     assert bundle.appointed_to_edges.num_rows == 7_381
     assert bundle.appointed_to_mentions.num_rows == 37
-    assert bundle.held_candidates.num_rows == 63
+    assert bundle.held_candidates.num_rows == 69
 
     # Verify 118-pn-483 (is_civilian IS NULL AND is_military IS NULL) is recovered
-    parsed_ids = set(bundle.parsed_nominations["nomination_id"].to_pylist())
-    assert "118-pn-483" in parsed_ids
-    for nid in parsed_ids:
+    parsed_rows = bundle.parsed_nominations.to_pylist()
+    parsed_by_id = {r["nomination_id"]: r for r in parsed_rows}
+    assert "118-pn-483" in parsed_by_id
+    for nid in parsed_by_id:
         assert SenateNominationIdKey.parse(nid) is not None
+
+    # P0-1 live regression: ZERO parsed rows may swallow an appointment verb into `qualifier`!
+    bad_qual_re = re.compile(
+        r"\b(?:to\s+be|for\s+the\s+(?:personal\s+)?rank\s+of|as\s+(?:an?\s+)?(?:Alternate\s+)?Representative|to\s+serve\s+concurrently)\b",
+        re.IGNORECASE,
+    )
+    bad_quals = [r["nomination_id"] for r in parsed_rows if r["qualifier"] and bad_qual_re.search(r["qualifier"])]
+    assert bad_quals == [], f"Appointment verb leaked into qualifier: {bad_quals[:10]}"
+    assert "New Zealand" in parsed_by_id["115-pn-349"]["role_text"]
+    assert "Independent State of Samoa" in parsed_by_id["115-pn-349"]["role_text"]
+    assert "French Republic" in parsed_by_id["119-pn-24-4"]["role_text"]
+    assert "Principality of Monaco" in parsed_by_id["119-pn-24-4"]["role_text"]
+    assert "Medical Director" in parsed_by_id["117-pn-79-11"]["role_text"]
+    assert "Surgeon General" in parsed_by_id["117-pn-79-11"]["role_text"]
+
+    # P0-2 live regression: Ronald Johnson MA (119-pn-1022-16) stays strictly separate from Ronald Douglas Johnson FL (115-pn-2557)
+    assert parsed_by_id["119-pn-25-22"]["cluster_anchor_nomination_id"] == "115-pn-2557"
+    assert parsed_by_id["119-pn-1022-16"]["cluster_anchor_nomination_id"] == "119-pn-1022-16"
+
+    # P0-3 live regression: Michael Doyle OSHRC (119-pn-1255-4) is held rather than auto-merged onto bioguide:D000482
+    assert "119-pn-1255-4" not in set(bundle.nom_bio_links["nomination_id"].to_pylist())
+    assert parsed_by_id["119-pn-1255-4"]["resolved_target_system"] == "senate_nomination"
 
     # Verify all 4 audit_registry_entries() match live audit/*.json digests and validators verbatim
     entries = mod.audit_registry_entries()
@@ -1220,10 +1411,10 @@ def test_live_nominations_bundle_counts_audits_and_precision_gate() -> None:
         for j in (*landing.fjc_judgements, *landing.bio_judgements, *landing.non_a3_judgements, *landing.intra_judgements)
     ]
     assert precision.person_merge_bearing_counts(all_j) == {
-        mod.STRATUM_NOM_BIO: 220,
+        mod.STRATUM_NOM_BIO: 219,
         mod.STRATUM_NOM_NON_A3: 78,
         mod.STRATUM_NOM_FJC: 1453,
-        mod.STRATUM_NOM_INTRA: 3129,
+        mod.STRATUM_NOM_INTRA: 3126,
     }
 
     base_pins = load_pins()

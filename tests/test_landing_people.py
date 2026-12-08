@@ -296,6 +296,19 @@ def test_land_and_materialize_people_bulk_rejects_nulls_duplicate_pk_and_bad_anc
     queue_cats = {q["category"] for q in landing.queue}
     assert {"upstream-hold", "invalid-date-order", "duplicate-secondary-identifier"} <= queue_cats
 
+    # Round 2 blind review regression: every queued row (including NULL-anchor and NULL-extra rows) must
+    # serialize cleanly against the real DDK ODCS `review_queue` Arrow schema (left_source_* are nullable=False).
+    review_queue_schema = _odcs_pyarrow_schema("review_queue")
+    assert not review_queue_schema.field("left_source_system").nullable
+    assert not review_queue_schema.field("left_source_identifier").nullable
+    queue_table = pa.Table.from_pylist(
+        [{**row, "disposition": "held", "ruling": "test-hold"} for row in landing.queue],
+        schema=review_queue_schema,
+    )
+    assert queue_table.num_rows == len(landing.queue) > 0
+    assert "<null>" in queue_table["left_source_system"].to_pylist()
+    assert "<null>" in queue_table["left_source_identifier"].to_pylist()
+
     # P2: empty allowed_roles and missing extra_identifiers columns refuse explicitly.
     with pytest.raises(ValueError, match="allowed_roles"):
         land_people_bulk(candidates, patterns={}, allowed_roles=())

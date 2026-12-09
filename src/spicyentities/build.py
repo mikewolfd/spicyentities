@@ -269,14 +269,21 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # external-anchor, context-corroborated, and rare-surname), and recovers +439 additional active CT appearances (+326 Pass 1
 # links including 256 Senate nominations + 112 100%-audited net-new clean human witness profiles covering 113 appearances,
 # 1 dedupe link, 5 held) across 78 audited merge-bearing precision strata (0 PII bytes, 0 2-hop redirects, 0.698% spine
-# churn well below the 2.0% brake, all 31 open identity-review-quarantine holds preserved).
-SEED_VERSION = "seed-v39"
+# churn well below the 2.0% brake, all 31 open identity-review-quarantine holds preserved); seed-v40 (Wave 7
+# WITNESS-ORG-CONSOLIDATION) consolidates remaining Cabinet/former-MoC/exact-context/typo duplicate witness profiles
+# via strictly 1-hop entity-redirects (+0 new ledger IDs, 6 newly blind-audited precision strata totaling 84 strata,
+# 0 2-hop redirects) and lands public standing testified_representing relationships linking active congressional
+# witnesses directly onto canonical active publishable organizations (federal agencies, committees, courts, SAM/SEC
+# entities, universities, banks, and ROR/FEC organizations; excluding former/retired/unconfirmed-nominee appearances;
+# 0 PII bytes, all 31 open identity-review-quarantine holds preserved).
+SEED_VERSION = "seed-v40"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/people": ("wit-ct-people", "cl-scdb-receipts", "nom-receipts", "lda-lobbyists-receipts",
                       "fec-candidates-receipts", "wit-public-mint-receipts", "wit-bio-exp-receipts",
                       "wit-all-mint-receipts", "wit-cleanup-receipts", "wit-cleanup-merge-redirects",
-                      "wit-full-consol-receipts", "wit-full-consol-merge-redirects"),
+                      "wit-full-consol-receipts", "wit-full-consol-merge-redirects",
+                      "wit-org-consol-receipts", "wit-org-consol-merge-redirects"),
     "linked/entity-labels": ("gb-committee-labels", "gb-court-fjc-labels"),
     # F5: the owner memo decides the owner judgements, the UAB Medicine split and Delta Career Institute's
     # corrected organization row, and its deactivation event.
@@ -326,14 +333,20 @@ DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
                                  "wit-full-consol-merge-ext-ct-nom-audit", "wit-full-consol-link-ct-nom-audit",
                                  "wit-full-consol-merge-ext-fjc-lda-audit", "wit-full-consol-merge-ctx-lda-lda-audit",
                                  "wit-full-consol-merge-rare-lda-lda-audit", "wit-full-consol-merge-ext-lda-nom-audit",
-                                 "wit-full-consol-single-hearing-audit"),
+                                 "wit-full-consol-single-hearing-audit",
+                                 "wit-org-consol-receipts", "wit-org-consol-merge-links",
+                                 "wit-org-consol-merge-bio-ct-audit", "wit-org-consol-merge-ctx-ct-ct-audit",
+                                 "wit-org-consol-merge-cab-ct-fjc-audit", "wit-org-consol-merge-cab-ct-lda-audit",
+                                 "wit-org-consol-merge-ctx-ct-lda-audit", "wit-org-consol-merge-cab-ct-nom-audit"),
     "linked/organizations": ("est-a-reverify",),
     "linked/entity-lifecycle-events": ("est-a-reverify", "wit-ct-people", "lda-lobbyists-receipts",
                                        "wit-cleanup-receipts", "wit-cleanup-merge-redirects",
-                                       "wit-full-consol-receipts", "wit-full-consol-merge-redirects"),
+                                       "wit-full-consol-receipts", "wit-full-consol-merge-redirects",
+                                       "wit-org-consol-receipts", "wit-org-consol-merge-redirects"),
     "linked/entity-redirects": ("wit-ct-people", "lda-lobbyists-receipts",
                                 "wit-cleanup-receipts", "wit-cleanup-merge-redirects",
-                                "wit-full-consol-receipts", "wit-full-consol-merge-redirects"),
+                                "wit-full-consol-receipts", "wit-full-consol-merge-redirects",
+                                "wit-org-consol-receipts", "wit-org-consol-merge-redirects"),
     # E3 section 7's landing gate decides which UnitID reuse rows close.
     "linked/review-queue": ("land3-unitid-locations", "rl-committee-cycles", "est-estimate-md", "wit-ct-witnesses",
                             "wit-ct-witness-key-map", "wit-ct-manifest", "wit-ct-people", "cl-scdb-receipts",
@@ -351,7 +364,9 @@ DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
                                               "wit-full-consol-receipts", "wit-ct-manifest"),
     "linked/entity-relationships": ("rl4-filing-edges", "rl4-receipts", "rl-receipts", "rl-publication-index",
                                     "rl5-receipts", "rl5-held", "rl5-endpoints", "rl5-summary",
-                                    "nom-receipts", "nom-parsed", "lda-lobbyists-receipts"),
+                                    "nom-receipts", "nom-parsed", "lda-lobbyists-receipts",
+                                    "wit-org-consol-receipts", "wit-org-consol-witness-org-edges",
+                                    "wit-org-consol-edges-audit", "wit-ct-witnesses"),
 }
 # The view members retained as originals beside the organizations and events.
 AGENCY_VIEW_SOURCES = {"federal_agency_bridges": BRIDGES_MEMBER, "federal_agency_fiscal_codes": FISCAL_CODES_MEMBER,

@@ -1,0 +1,153 @@
+"""Unit tests for Wave 7 WITNESS-ORG-CONSOLIDATION (seed-v40) helpers and fail-closed guards."""
+
+from __future__ import annotations
+
+import pytest
+
+from spicyentities.acquisitions.witness_org_and_final_consolidation import (
+    CanonicalOrgIndex,
+    OrgTarget,
+    _is_one_edit_away,
+    normalize_org_label,
+)
+
+
+def _sample_org_index() -> CanonicalOrgIndex:
+    doe = OrgTarget("org:doe", "federal_agencies", "energy-department", "Energy Department", "federal_agency")
+    epa = OrgTarget(
+        "org:epa", "federal_agencies", "environmental-protection-agency", "Environmental Protection Agency", "federal_agency"
+    )
+    ftc = OrgTarget("org:ftc", "federal_agencies", "federal-trade-commission", "Federal Trade Commission", "federal_agency")
+    dot = OrgTarget(
+        "org:dot", "federal_agencies", "transportation-department", "Transportation Department", "federal_agency"
+    )
+    faa = OrgTarget(
+        "org:faa", "federal_agencies", "federal-aviation-administration", "Federal Aviation Administration", "federal_agency"
+    )
+    gpo = OrgTarget(
+        "org:gpo", "federal_agencies", "government-publishing-office", "Government Publishing Office", "federal_agency"
+    )
+    nasa = OrgTarget(
+        "org:nasa",
+        "federal_agencies",
+        "national-aeronautics-and-space-administration",
+        "National Aeronautics and Space Administration",
+        "federal_agency",
+    )
+    whitman = OrgTarget("org:wsg", "sam", "WSG123456789", "THE WHITMAN STRATEGY GROUP LLC", "sam_registrant")
+    columbia = OrgTarget("org:col", "ipeds_unitid", "190150", "Columbia University in the City of New York", "institution")
+
+    fed_by_slug = {
+        "energy-department": doe,
+        "environmental-protection-agency": epa,
+        "federal-trade-commission": ftc,
+        "transportation-department": dot,
+        "federal-aviation-administration": faa,
+        "government-publishing-office": gpo,
+        "national-aeronautics-and-space-administration": nasa,
+    }
+    fed_alias_map = {
+        "energy department": doe,
+        "department of energy": doe,
+        "u s department of energy": doe,
+        "doe": doe,
+        "environmental protection agency": epa,
+        "u s environmental protection agency": epa,
+        "epa": epa,
+        "federal trade commission": ftc,
+        "ftc": ftc,
+        "transportation department": dot,
+        "department of transportation": dot,
+        "u s department of transportation": dot,
+        "federal aviation administration": faa,
+        "faa": faa,
+        "government printing office": gpo,
+        "government publishing office": gpo,
+        "gpo": gpo,
+        "nasa": nasa,
+        "national aeronautics and space administration": nasa,
+    }
+    pub_unique_norm = {
+        "whitman strategy group": whitman,
+        "columbia university": columbia,
+    }
+    return CanonicalOrgIndex(
+        fed_by_slug=fed_by_slug,
+        fed_alias_map=fed_alias_map,
+        gov_unique_norm={},
+        pub_unique_norm=pub_unique_norm,
+    )
+
+
+def test_normalize_org_label_strips_legal_suffixes_and_parentheticals() -> None:
+    assert normalize_org_label("The Heritage Foundation, Inc. (Washington, D.C.)") == "heritage foundation"
+    assert normalize_org_label("Morgan, Lewis & Bockius LLP") == "morgan lewis and bockius"
+    assert normalize_org_label("  ") == ""
+
+
+def test_is_one_edit_away_exact_typo_and_length_guards() -> None:
+    assert _is_one_edit_away("lichfield group", "litchfield group")
+    assert _is_one_edit_away("trout unlimited", "trout unlimted")
+    assert _is_one_edit_away("barnes and thornburg", "barns and thornburg")
+    assert _is_one_edit_away("national veteran small business", "national veterans small business")
+    assert not _is_one_edit_away("short org", "short orgs")  # < 10 chars rejected
+    assert not _is_one_edit_away("american medical association", "american dental association")
+
+
+def test_org_index_federal_agency_and_state_agency_exclusion() -> None:
+    idx = _sample_org_index()
+    hit = idx.resolve("Office of Policy, U.S. Department of Energy", "Director", exclude_former=True)
+    assert hit is not None
+    assert hit[0].anchor_identifier == "energy-department"
+    assert hit[1] == "federal_agency_org"
+
+    # Cabinet title when org is blank
+    cab = idx.resolve("", "Secretary of Energy", exclude_former=True)
+    assert cab is not None
+    assert cab[0].anchor_identifier == "energy-department"
+    assert cab[1] == "federal_cabinet_title"
+
+    # State agency MUST NOT map to federal agency
+    assert idx.resolve("Texas Department of Transportation", "Director", exclude_former=True) is None
+    assert idx.resolve("State of Maryland Department of Energy", "Secretary", exclude_former=True) is None
+
+
+def test_org_index_strips_accompanied_by_and_excludes_former_or_nominee_on_edges() -> None:
+    idx = _sample_org_index()
+
+    # Accompanied by must never override primary witness agency
+    peters = idx.resolve(
+        "Department of Transportation; accompanied by Hon. Robert A. Sturgell, Acting Administrator, Federal Aviation Administration",
+        "Secretary",
+        exclude_former=True,
+    )
+    assert peters is not None
+    assert peters[0].anchor_identifier == "transportation-department"
+
+    # Former suffix stripped so current agency/org wins
+    carson = idx.resolve(
+        "Office of Inspector General, Government Printing Office and Former Deputy Assistant Inspector General for Audits, NASA",
+        "Assistant Inspector General",
+        exclude_former=True,
+    )
+    assert carson is not None
+    assert carson[0].anchor_identifier == "government-publishing-office"
+
+    whitman = idx.resolve(
+        "The Whitman Strategy Group; Former Governor, State of New Jersey; and Former EPA Administrator",
+        "President",
+        exclude_former=True,
+    )
+    assert whitman is not None
+    assert whitman[0].anchor_system == "sam"
+    assert whitman[0].anchor_identifier == "WSG123456789"
+
+    # Strictly former / retired / unconfirmed nominee positions produce NO testified_representing edge
+    assert idx.resolve("Federal Trade Commission", "Former Chairman and Commissioner", exclude_former=True) is None
+    assert idx.resolve("Department of Energy", "Nominee to be Assistant Secretary of Energy", exclude_former=True) is None
+    assert idx.resolve("", "to be an Assistant Secretary of Energy", exclude_former=True) is None
+
+    # Whereas Stage 1 person dedupe (exclude_former=False) retains former agency signal
+    dedupe_hit = idx.resolve("Federal Trade Commission", "Former Chairman and Commissioner", exclude_former=False)
+    assert dedupe_hit is not None
+    assert dedupe_hit[0].anchor_identifier == "federal-trade-commission"

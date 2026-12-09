@@ -48,7 +48,7 @@ person_ids AS (
   SELECT person_id, source_system, source_identifier
   FROM entity_identifiers
   WHERE entity_kind = 'person'
-    AND source_system IN ('bioguide', 'courtlistener_person', 'fec_candidate', 'fjc', 'lda_lobbyist', 'sec_person', 'senate_nomination')
+    AND source_system IN ('bioguide', 'courtlistener_person', 'ct_witness_appearance', 'fec_candidate', 'fjc', 'lda_lobbyist', 'sec_person', 'senate_nomination')
     AND (valid_from IS NULL OR valid_from <= CAST($as_of AS DATE))
     AND (valid_through IS NULL OR valid_through >= CAST($as_of AS DATE))
 ),
@@ -60,13 +60,13 @@ pair_edges AS (
   SELECT subject_system AS p_system, subject_identifier AS p_identifier,
     object_system AS o_system, object_identifier AS o_identifier
   FROM entity_relationships
-  WHERE subject_system IN ('bioguide', 'courtlistener_person', 'fec_candidate', 'fjc', 'lda_lobbyist', 'sec_person', 'senate_nomination')
-    AND object_system IN ('courtlistener_court', 'fec_committee', 'federal_agencies', 'house_committee', 'lda_client', 'lda_registrant', 'sam', 'sec')
+  WHERE subject_system IN ('bioguide', 'courtlistener_person', 'ct_witness_appearance', 'fec_candidate', 'fjc', 'lda_lobbyist', 'sec_person', 'senate_nomination')
+    AND object_system IN ('courtlistener_court', 'fdic_cert', 'fec_committee', 'federal_agencies', 'house_committee', 'ipeds_system', 'ipeds_unitid', 'lda_client', 'lda_registrant', 'ror', 'sam', 'sec')
   UNION ALL
   SELECT object_system, object_identifier, subject_system, subject_identifier
   FROM entity_relationships
-  WHERE object_system IN ('bioguide', 'courtlistener_person', 'fec_candidate', 'fjc', 'lda_lobbyist', 'sec_person', 'senate_nomination')
-    AND subject_system IN ('courtlistener_court', 'fec_committee', 'federal_agencies', 'house_committee', 'lda_client', 'lda_registrant', 'sam', 'sec')
+  WHERE object_system IN ('bioguide', 'courtlistener_person', 'ct_witness_appearance', 'fec_candidate', 'fjc', 'lda_lobbyist', 'sec_person', 'senate_nomination')
+    AND subject_system IN ('courtlistener_court', 'fdic_cert', 'fec_committee', 'federal_agencies', 'house_committee', 'ipeds_system', 'ipeds_unitid', 'lda_client', 'lda_registrant', 'ror', 'sam', 'sec')
 ),
 pair_org_keys AS (
   SELECT DISTINCT o_system, o_identifier
@@ -76,7 +76,7 @@ landed_pair_orgs AS (
   SELECT c.org_id, c.source_system, c.source_identifier
   FROM pair_org_keys AS k
   JOIN current_ids AS c ON c.source_system = k.o_system AND c.source_identifier = k.o_identifier
-  WHERE c.source_system IN ('courtlistener_court', 'fec_committee', 'federal_agencies', 'house_committee', 'lda_client', 'lda_registrant', 'sam', 'sec')
+  WHERE c.source_system IN ('courtlistener_court', 'fdic_cert', 'fec_committee', 'federal_agencies', 'house_committee', 'ipeds_system', 'ipeds_unitid', 'lda_client', 'lda_registrant', 'ror', 'sam', 'sec')
 ),
 org_pairs AS (
   SELECT DISTINCT o.org_id, e.p_system, e.p_identifier

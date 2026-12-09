@@ -1061,6 +1061,16 @@ def _audited_cross_source_witness_predicate(alias: str = "") -> str:
         f" OR ({p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'senate_nomination'"
         f" AND {p}method_version IN ('witness-consolidation-external@v1', 'witness-consolidation-link-existing@v1'))"
         "))"
+        f" OR ({p}actor = 'witness-org-consolidation@v1' AND {p}evidence_grade = 'E4' AND ("
+        f"({p}left_source_system = 'bioguide' AND {p}right_source_system = 'ct_witness_appearance'"
+        f" AND {p}method_version = 'witness-v40-bioguide@v1')"
+        f" OR ({p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'fjc'"
+        f" AND {p}method_version = 'witness-v40-cabinet-ext@v1')"
+        f" OR ({p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'lda_lobbyist'"
+        f" AND {p}method_version IN ('witness-v40-cabinet-ext@v1', 'witness-v40-ctx-org@v1'))"
+        f" OR ({p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'senate_nomination'"
+        f" AND {p}method_version = 'witness-v40-cabinet-ext@v1')"
+        "))"
         ")"
     )
 
@@ -1084,6 +1094,9 @@ def _audited_ct_to_ct_bridge_predicate(alias: str = "") -> str:
         f" OR ({p}actor = 'witness-full-consolidation@v1' AND {p}evidence_grade = 'E4'"
         f" AND {p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'ct_witness_appearance'"
         f" AND {p}method_version IN ('witness-consolidation-ctx@v1', 'witness-consolidation-rare@v1', 'witness-consolidation-link-existing@v1'))"
+        f" OR ({p}actor = 'witness-org-consolidation@v1' AND {p}evidence_grade = 'E4'"
+        f" AND {p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'ct_witness_appearance'"
+        f" AND {p}method_version = 'witness-v40-ctx-org@v1')"
         ")"
     )
 
@@ -1210,10 +1223,10 @@ wk_eligibility AS (
         " AND wl.is_ct_bridge_eligible = 1 AND wr.is_ct_bridge_eligible = 1)"
     )
     strata_summary = (
-        "49 blind-audited automated witness strata (3 Wave 3C CT-OFFICIALS, 6 Wave 2A WITNESS-LINKS-V2, "
+        "55 blind-audited automated witness strata (3 Wave 3C CT-OFFICIALS, 6 Wave 2A WITNESS-LINKS-V2, "
         f"2 Wave 2B WITNESS-PUBLIC-MINT intra-witness dedupe strata, 6 Wave 3 WITNESS-BIO-EXPANSION strata, "
-        f"5 Wave 4 WITNESS-ALL-PUBLIC-MINT strata, 11 Wave 5 WITNESS-CLEANUP-RECOVERY witness strata, and "
-        f"16 Wave 6 WITNESS-FULL-CONSOLIDATION witness strata; "
+        f"5 Wave 4 WITNESS-ALL-PUBLIC-MINT strata, 11 Wave 5 WITNESS-CLEANUP-RECOVERY witness strata, "
+        f"16 Wave 6 WITNESS-FULL-CONSOLIDATION witness strata, and 6 Wave 7 WITNESS-ORG-CONSOLIDATION witness strata; "
         f"with ct_witness_appearance~ct_witness_appearance bridges requiring a {WITNESS_PUBLICATION_V3} admission "
         "or a non-witness primary anchor)"
     )
@@ -1480,6 +1493,22 @@ RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         ("bioguide", "lda_lobbyist"),
         ("federal_agencies", "house_committee", "org_mention"),
     ),
+    # Wave 7 (seed-v40): Congressional hearing witness -> canonical organization represented at the hearing.
+    "testified_representing": (
+        ("ct_witness_appearance",),
+        (
+            "federal_agencies",
+            "house_committee",
+            "courtlistener_court",
+            "sam",
+            "sec",
+            "ipeds_unitid",
+            "ipeds_system",
+            "fdic_cert",
+            "ror",
+            "fec_committee",
+        ),
+    ),
 }
 # Owner audience-rule records (ss-abet): relationship_type -> the owner decision that lets edges of that
 # type be publishable when both endpoints resolve to publishable entities at as_of (guard:relationship-audience).
@@ -1510,6 +1539,8 @@ RELATIONSHIP_AUDIENCE_RULES: Mapping[str, str] = {
     # Wave 3 (ss-uwj0): Senate-confirmed presidential appointments & Senate LDA revolving-door covered positions
     "appointed_to": PUBLIC_FEDERAL_RECORDS,
     "former_official_of": PUBLIC_FEDERAL_RECORDS,
+    # Wave 7 (seed-v40): Congressional hearing witness -> represented canonical organization
+    "testified_representing": PUBLIC_FEDERAL_RECORDS,
 }
 VALIDITY_BASES = ("stated", "observed_span", "cycle", "congress", "filing_period", "tax_year", "snapshot")
 ASSERTION_BASES = ("publisher_stated", "publisher_stated_name_endpoint", "derived")
@@ -1533,6 +1564,8 @@ RELATIONSHIP_ASSERTERS: Mapping[str, str | None] = {
     # USAspending (RL5): the recipient profile API and the prime-transaction bulk download, read by ACQ-RL5.
     "usaspending:recipient-profile": "recipient_profile",
     "usaspending:prime-transaction-parent": "prime_transaction",
+    # Wave 7 (seed-v40): Congressional-Tech active witness appearances (public hearing record).
+    "congressional-tech:witness-appearances": "witnesses",
     "seed:constructed": None,  # the constructed fixtures; locator `seed:<dataset>#<key>`
 }
 # Owner rule E5 (R12): asserters whose standing roles carry no stated end, and the years past the last-seen filing
@@ -1546,6 +1579,7 @@ LOCATOR_NAMESPACES: Mapping[str, str] = {
     "sec:forms345": "sec-dera",
     "usaspending:recipient-profile": "usaspending",
     "usaspending:prime-transaction-parent": "usaspending",
+    "congressional-tech:witness-appearances": "congressional-tech",
 }
 DEFAULT_LOCATOR_NAMESPACE = "spicy-regs"
 

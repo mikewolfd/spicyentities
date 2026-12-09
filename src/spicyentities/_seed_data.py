@@ -1959,6 +1959,10 @@ def _apply_wave3_overlay(
         build_witness_full_consolidation_landing,
         load_witness_full_consolidation_bundle,
     )
+    from spicyentities.acquisitions.witness_org_and_final_consolidation import (
+        build_witness_org_consolidation_landing,
+        load_witness_org_consolidation_bundle,
+    )
 
     out_specs: list[dict[str, Any]] = list(specs)  # type: ignore[arg-type]
     person_idx_by_anchor: dict[tuple[str, str], int] = {
@@ -3775,6 +3779,277 @@ def _apply_wave3_overlay(
                 | frozenset(wfc.admissions["source_sha256"].unique().to_pylist())
             )
 
+    # --- Stream 7 (seed-v40): Witness-to-Organization Standing Relationships & Final Consolidation ---
+    wfc_extra_rows: list[dict[str, Any]] = []
+    wfc_extra_sources: set[str] = set()
+    woc_bundle = load_witness_org_consolidation_bundle(pins, verify_receipts=True)
+    if woc_bundle is not None:
+        woc_needed_targets: set[tuple[str, str]] = set()
+        for row in woc_bundle.merge_redirects.to_pylist():
+            woc_needed_targets.add((row["superseded_anchor_system"], row["superseded_anchor_identifier"]))
+            woc_needed_targets.add((row["surviving_anchor_system"], row["surviving_anchor_identifier"]))
+
+        woc_quarantined_ids: set[tuple[str, str]] = {
+            ("ct_witness_appearance", w) for w in open_quarantine_wks
+        } | {
+            ("lda_lobbyist", l) for l in open_quarantine_lda_ids
+        }
+        woc_target_index: dict[tuple[str, str], dict[str, Any]] = {}
+        woc_spine_owner: dict[tuple[str, str], tuple[str, str]] = {}
+        woc_non_a3_owner: dict[tuple[str, str], tuple[str, str]] = {}
+        woc_exec_owner: dict[tuple[str, str], tuple[str, str]] = {}
+        woc_lda_owner: dict[tuple[str, str], tuple[str, str]] = {}
+        woc_fec_owner: dict[tuple[str, str], tuple[str, str]] = {}
+        woc_wpm_owner: dict[tuple[str, str], tuple[str, str]] = {}
+        woc_wbe_owner: dict[tuple[str, str], tuple[str, str]] = {}
+        woc_wapm_owner: dict[tuple[str, str], tuple[str, str]] = {}
+        woc_wcr_owner: dict[tuple[str, str], tuple[str, str]] = {}
+        woc_wfc_owner: dict[tuple[str, str], tuple[str, str]] = {}
+        woc_valid_from_by_id: dict[tuple[str, str], date | None] = {}
+
+        for spec in out_specs:
+            if spec["kind"] != "person":
+                continue
+            if spec["row"]["status"] != "active":
+                continue
+            anchor = spec["anchor"]
+            spec_pairs: list[tuple[str, str]] = []
+            matched_keys: list[tuple[str, str]] = []
+            for sys_name, val, _ip, vf, *_ in spec["identifiers"]:
+                pair = (sys_name, val)
+                spec_pairs.append(pair)
+                woc_valid_from_by_id[pair] = vf
+                if pair in woc_needed_targets:
+                    matched_keys.append(pair)
+            if anchor in woc_needed_targets and anchor not in matched_keys:
+                matched_keys.append(anchor)
+            if matched_keys:
+                ent_info = {
+                    "anchor": anchor,
+                    "status": spec["row"]["status"],
+                    "primary_role": spec["row"]["primary_role"],
+                    "audience": spec["row"]["audience"],
+                    "identifiers": spec_pairs,
+                }
+                for mk in matched_keys:
+                    woc_spine_owner[mk] = anchor
+                    woc_target_index[mk] = ent_info
+
+        def _index_bulk_pool_for_woc(
+            pool: PeopleLanding | None,
+            extra_rows: Sequence[Mapping[str, Any]],
+            owner_map: dict[tuple[str, str], tuple[str, str]],
+        ) -> None:
+            if pool is None or pool.entities.num_rows == 0:
+                return
+            matched_anchors: set[tuple[str, str]] = set()
+            key_to_anc: dict[tuple[str, str], tuple[str, str]] = {}
+            ids_tbl = pool.identifiers
+            if ids_tbl.num_rows > 0:
+                for anc_sys, anc_id, src_sys, src_id, vf in zip(
+                    ids_tbl["anchor_system"].to_pylist(),
+                    ids_tbl["anchor_identifier"].to_pylist(),
+                    ids_tbl["source_system"].to_pylist(),
+                    ids_tbl["source_identifier"].to_pylist(),
+                    ids_tbl["valid_from"].to_pylist(),
+                    strict=True,
+                ):
+                    key = (src_sys, src_id)
+                    anc = (anc_sys, anc_id)
+                    if key in woc_needed_targets or anc in woc_needed_targets:
+                        woc_valid_from_by_id[key] = vf
+                        owner_map[key] = anc
+                        owner_map[anc] = anc
+                        key_to_anc[key] = anc
+                        key_to_anc[anc] = anc
+                        matched_anchors.add(anc)
+            for erow in extra_rows:
+                key = (erow["source_system"], erow["source_identifier"])
+                anc = (erow["anchor_system"], erow["anchor_identifier"])
+                if key in woc_needed_targets or anc in woc_needed_targets:
+                    woc_valid_from_by_id[key] = erow["valid_from"]
+                    owner_map[key] = anc
+                    owner_map[anc] = anc
+                    key_to_anc[key] = anc
+                    key_to_anc[anc] = anc
+                    matched_anchors.add(anc)
+            if not matched_anchors:
+                return
+            ids_by_anc: dict[tuple[str, str], list[tuple[str, str]]] = {a: [] for a in matched_anchors}
+            if ids_tbl.num_rows > 0:
+                for anc_sys, anc_id, src_sys, src_id, vf in zip(
+                    ids_tbl["anchor_system"].to_pylist(),
+                    ids_tbl["anchor_identifier"].to_pylist(),
+                    ids_tbl["source_system"].to_pylist(),
+                    ids_tbl["source_identifier"].to_pylist(),
+                    ids_tbl["valid_from"].to_pylist(),
+                    strict=True,
+                ):
+                    anc = (anc_sys, anc_id)
+                    if anc in ids_by_anc:
+                        ids_by_anc[anc].append((src_sys, src_id))
+                        woc_valid_from_by_id[(src_sys, src_id)] = vf
+            for erow in extra_rows:
+                anc = (erow["anchor_system"], erow["anchor_identifier"])
+                if anc in ids_by_anc:
+                    ids_by_anc[anc].append((erow["source_system"], erow["source_identifier"]))
+                    woc_valid_from_by_id[(erow["source_system"], erow["source_identifier"])] = erow["valid_from"]
+            ent = pool.entities
+            ent_by_anc: dict[tuple[str, str], dict[str, Any]] = {}
+            for anc_sys, anc_id, status, role, aud in zip(
+                ent["anchor_system"].to_pylist(),
+                ent["anchor_identifier"].to_pylist(),
+                ent["status"].to_pylist(),
+                ent["primary_role"].to_pylist(),
+                ent["audience"].to_pylist(),
+                strict=True,
+            ):
+                anc = (anc_sys, anc_id)
+                if anc in matched_anchors:
+                    ent_by_anc[anc] = {
+                        "anchor": anc,
+                        "status": status,
+                        "primary_role": role,
+                        "audience": aud,
+                        "identifiers": ids_by_anc[anc],
+                    }
+            for key, anc in key_to_anc.items():
+                if anc in ent_by_anc:
+                    woc_target_index[key] = ent_by_anc[anc]
+
+        _index_bulk_pool_for_woc(
+            cl_scdb.non_a3_people_landing if cl_scdb is not None else None,
+            non_a3_extra_rows,
+            woc_non_a3_owner,
+        )
+        _index_bulk_pool_for_woc(
+            nom.exec_people_landing if nom is not None else None,
+            exec_extra_rows,
+            woc_exec_owner,
+        )
+        _index_bulk_pool_for_woc(lda_people_landing, lda_extra_rows, woc_lda_owner)
+        _index_bulk_pool_for_woc(fec_people_landing, fec_extra_rows, woc_fec_owner)
+        _index_bulk_pool_for_woc(wpm_people_landing, wpm_extra_rows, woc_wpm_owner)
+        _index_bulk_pool_for_woc(wbe_people_landing, wbe_extra_rows, woc_wbe_owner)
+        _index_bulk_pool_for_woc(wapm_people_landing, wapm_extra_rows, woc_wapm_owner)
+        _index_bulk_pool_for_woc(wcr_people_landing, wcr_extra_rows, woc_wcr_owner)
+        _index_bulk_pool_for_woc(wfc_people_landing, wfc_extra_rows, woc_wfc_owner)
+
+        woc = build_witness_org_consolidation_landing(
+            woc_bundle,
+            existing_target_index=woc_target_index,
+            quarantined_identifiers=woc_quarantined_ids,
+            as_of=date.fromisoformat(as_of),
+        )
+
+        # Apply Wave 7 strictly 1-hop duplicate consolidation redirects across out_specs & all 9 bulk pools
+        woc_retired_anchors: set[tuple[str, str]] = {spec["anchor"] for spec in woc.redirect_specs}
+        if woc_retired_anchors:
+            prior_redirect_targets = {
+                spec["redirect"][0] for spec in out_specs if spec["kind"] == "person" and spec.get("redirect") is not None
+            }
+            for sup_anc in woc_retired_anchors:
+                if sup_anc in prior_redirect_targets:
+                    raise ValueError(f"Wave 7 redirect for {sup_anc} would create a 2-hop redirect chain")
+
+            def _drop_woc_retired_from_pool(pool: PeopleLanding) -> PeopleLanding:
+                if pool.entities.num_rows == 0:
+                    return pool
+                def _flt(tbl: pa.Table) -> pa.Table:
+                    if tbl.num_rows == 0:
+                        return tbl
+                    keep = [
+                        (s, i) not in woc_retired_anchors
+                        for s, i in zip(
+                            tbl["anchor_system"].to_pylist(),
+                            tbl["anchor_identifier"].to_pylist(),
+                            strict=True,
+                        )
+                    ]
+                    return tbl if all(keep) else tbl.filter(pa.array(keep, type=pa.bool_()))
+                return PeopleLanding(
+                    entities=_flt(pool.entities),
+                    identifiers=_flt(pool.identifiers),
+                    entity_names=_flt(pool.entity_names),
+                    labels=_flt(pool.labels),
+                    sources=pool.sources,
+                    queue=pool.queue,
+                    stats=pool.stats,
+                )
+
+            if cl_scdb is not None and cl_scdb.non_a3_people_landing.entities.num_rows > 0:
+                cl_scdb.non_a3_people_landing = _drop_woc_retired_from_pool(cl_scdb.non_a3_people_landing)
+            if nom is not None and nom.exec_people_landing.entities.num_rows > 0:
+                nom.exec_people_landing = _drop_woc_retired_from_pool(nom.exec_people_landing)
+            lda_people_landing = _drop_woc_retired_from_pool(lda_people_landing)
+            fec_people_landing = _drop_woc_retired_from_pool(fec_people_landing)
+            wpm_people_landing = _drop_woc_retired_from_pool(wpm_people_landing)
+            wbe_people_landing = _drop_woc_retired_from_pool(wbe_people_landing)
+            wapm_people_landing = _drop_woc_retired_from_pool(wapm_people_landing)
+            wcr_people_landing = _drop_woc_retired_from_pool(wcr_people_landing)
+            wfc_people_landing = _drop_woc_retired_from_pool(wfc_people_landing)
+
+            for rows_list in (
+                non_a3_extra_rows, exec_extra_rows, lda_extra_rows, fec_extra_rows,
+                wpm_extra_rows, wbe_extra_rows, wapm_extra_rows, wcr_extra_rows, wfc_extra_rows,
+            ):
+                if rows_list:
+                    rows_list[:] = [
+                        r for r in rows_list
+                        if (r["anchor_system"], r["anchor_identifier"]) not in woc_retired_anchors
+                    ]
+
+            for ret_spec in woc.redirect_specs:
+                sup_anc = ret_spec["anchor"]
+                if sup_anc in person_idx_by_anchor:
+                    out_specs[person_idx_by_anchor[sup_anc]] = ret_spec
+                    cloned_anchors.add(sup_anc)
+                else:
+                    person_idx_by_anchor[sup_anc] = len(out_specs)
+                    out_specs.append(ret_spec)
+                    cloned_anchors.add(sup_anc)
+
+        def _attach_woc_id(tkey: tuple[str, str], s_sys: str, s_id: str, vf: date | None) -> bool:
+            if tkey in woc_spine_owner:
+                target_spec = _clone_spec(woc_spine_owner[tkey])
+                existing_pairs = {(s, v) for s, v, *_ in target_spec["identifiers"]}
+                if (s_sys, s_id) not in existing_pairs:
+                    target_spec["identifiers"].append((s_sys, s_id, False, vf, None))
+                return True
+            for owner_map, rows_list, src_set in (
+                (woc_non_a3_owner, non_a3_extra_rows, non_a3_extra_sources),
+                (woc_exec_owner, exec_extra_rows, exec_extra_sources),
+                (woc_lda_owner, lda_extra_rows, lda_extra_sources),
+                (woc_fec_owner, fec_extra_rows, fec_extra_sources),
+                (woc_wpm_owner, wpm_extra_rows, wpm_extra_sources),
+                (woc_wbe_owner, wbe_extra_rows, wbe_extra_sources),
+                (woc_wapm_owner, wapm_extra_rows, wapm_extra_sources),
+                (woc_wcr_owner, wcr_extra_rows, wcr_extra_sources),
+                (woc_wfc_owner, wfc_extra_rows, wfc_extra_sources),
+            ):
+                if tkey in owner_map:
+                    anc = owner_map[tkey]
+                    rows_list.append({
+                        "anchor_system": anc[0],
+                        "anchor_identifier": anc[1],
+                        "source_system": s_sys,
+                        "source_identifier": s_id,
+                        "is_primary": False,
+                        "valid_from": vf,
+                        "valid_through": None,
+                    })
+                    src_set |= woc.sources
+                    return False
+            raise ValueError(f"Wave 7 WITNESS-ORG-CONSOLIDATION target {tkey} not found in landed spine or bulk people")
+
+        for att in woc.redirect_attachments:
+            pair = (att["source_system"], att["source_identifier"])
+            _attach_woc_id(att["target_anchor"], pair[0], pair[1], woc_valid_from_by_id.get(pair))
+        extra_judgements.extend(woc.merge_judgements)
+        if woc.witness_org_edges.num_rows > 0:
+            extra_edges_bulk.append(woc.witness_org_edges)
+            extra_edges_sources |= woc.sources
+
     for rows_list, src_set in (
         (non_a3_extra_rows, non_a3_extra_sources),
         (exec_extra_rows, exec_extra_sources),
@@ -3784,6 +4059,7 @@ def _apply_wave3_overlay(
         (wbe_extra_rows, wbe_extra_sources),
         (wapm_extra_rows, wapm_extra_sources),
         (wcr_extra_rows, wcr_extra_sources),
+        (wfc_extra_rows, wfc_extra_sources),
     ):
         if rows_list:
             extra_id_tables.append((

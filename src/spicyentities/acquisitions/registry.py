@@ -726,6 +726,33 @@ REGISTRY: Mapping[str, SourceSpec] = {
             "wit-full-consol-single-hearing-audit",
         ),
     ),
+    "witness-org-consolidation": SourceSpec(
+        source_id="witness-org-consolidation",
+        family="WIT",
+        bundle="WITNESS-ORG-CONSOLIDATION",
+        title="Wave 7 Witness-to-Organization Standing Relationships & Final Cabinet/Exact-Context Consolidation",
+        module="spicyentities.acquisitions.witness_org_and_final_consolidation",
+        upstream_urls=(
+            "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+        ),
+        pinning_policy="SHA-256 verified against CT release 679a3112 + seed-v39 catalog; 6 merge-bearing blind audits + 150-row witness-org edge audit pinned in bundles/phase2.pin.json.",
+        expected_outputs=(
+            "WITNESS-ORG-CONSOLIDATION/RECEIPTS.json",
+            "WITNESS-ORG-CONSOLIDATION/out/woc_merge_redirects.parquet",
+            "WITNESS-ORG-CONSOLIDATION/out/woc_merge_links.parquet",
+            "WITNESS-ORG-CONSOLIDATION/out/woc_witness_org_edges.parquet",
+        ),
+        audience_policy="publishable congressional witnesses and testified_representing edges onto active publishable organizations under owner-public-federal-records@2026-12-07 & owner-witness-publication@2026-12-08-v3; retired duplicate witness profiles stay internal_evidence_only with 1-hop entity-redirects.",
+        statutory_notes="Zero PII bytes verified fail-closed; excludes former/retired/emeritus and unconfirmed-nominee affiliations from testified_representing; preserves all 31 open identity-review-quarantine holds and 0 2-hop redirects.",
+        pinned_bundle_keys=(
+            "wit-org-consol-receipts", "wit-org-consol-merge-redirects", "wit-org-consol-merge-links",
+            "wit-org-consol-witness-org-edges",
+            "wit-org-consol-merge-bio-ct-audit", "wit-org-consol-merge-ctx-ct-ct-audit",
+            "wit-org-consol-merge-cab-ct-fjc-audit", "wit-org-consol-merge-cab-ct-lda-audit",
+            "wit-org-consol-merge-ctx-ct-lda-audit", "wit-org-consol-merge-cab-ct-nom-audit",
+            "wit-org-consol-edges-audit",
+        ),
+    ),
 }
 
 

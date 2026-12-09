@@ -830,7 +830,7 @@ def test_audit_rejects_statutorily_forbidden_relationship(
     tmp_path: Path, bad_field: str, bad_value: str, match: str
 ) -> None:
     assert pp.ALLOWED_RELATIONSHIP_TYPES == frozenset(RELATIONSHIP_AUDIENCE_RULES)
-    assert len(pp.ALLOWED_RELATIONSHIP_TYPES) == 18
+    assert len(pp.ALLOWED_RELATIONSHIP_TYPES) == 19
     assert "insider_other_role_of" not in pp.ALLOWED_RELATIONSHIP_TYPES
     assert "former_insider_role_of" not in pp.ALLOWED_RELATIONSHIP_TYPES
 

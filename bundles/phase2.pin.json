@@ -2071,6 +2071,105 @@
       "sha256": "1108c182a1369e3e1c1720d9cfe8a119f77acd371aaef5fc0afd49d6a5e32067",
       "sourceUrl": null,
       "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-org-consol-receipts",
+      "bundle": "WITNESS-ORG-CONSOLIDATION",
+      "path": "WITNESS-ORG-CONSOLIDATION/RECEIPTS.json",
+      "bytes": 4808,
+      "sha256": "aa7b1679fa68428adb7821d0d413b0b5734fb972b36d5ad54084a2c751175620",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-09T13:15:00Z"
+    },
+    {
+      "name": "wit-org-consol-merge-redirects",
+      "bundle": "WITNESS-ORG-CONSOLIDATION",
+      "path": "WITNESS-ORG-CONSOLIDATION/out/woc_merge_redirects.parquet",
+      "bytes": 62047,
+      "sha256": "77cac9c862a44294b2f2fd5fe79ab48f3b577ee67217678e3087a6166230fefe",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-09T13:15:00Z"
+    },
+    {
+      "name": "wit-org-consol-merge-links",
+      "bundle": "WITNESS-ORG-CONSOLIDATION",
+      "path": "WITNESS-ORG-CONSOLIDATION/out/woc_merge_links.parquet",
+      "bytes": 59816,
+      "sha256": "c28ce7b8473d82d91c0c0f0dbfa75185fb6ce3be54df403a44d0c98879ac5337",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-09T13:15:00Z"
+    },
+    {
+      "name": "wit-org-consol-witness-org-edges",
+      "bundle": "WITNESS-ORG-CONSOLIDATION",
+      "path": "WITNESS-ORG-CONSOLIDATION/out/woc_witness_org_edges.parquet",
+      "bytes": 2635225,
+      "sha256": "f796ef553b523f73927b16e90404262830e574bee343c7d6c7301f399a827fa9",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-09T13:15:00Z"
+    },
+    {
+      "name": "wit-org-consol-merge-bio-ct-audit",
+      "bundle": "WITNESS-ORG-CONSOLIDATION",
+      "path": "WITNESS-ORG-CONSOLIDATION/audit/woc_audit_person_bioguide_ct_witness_appearance_witness_v40_bioguide_v1.json",
+      "bytes": 3769,
+      "sha256": "7f5162be594e3255b894a9dac50785900dadc9cfb8baa5b3519c8c8acd6987fa",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T13:15:00Z"
+    },
+    {
+      "name": "wit-org-consol-merge-ctx-ct-ct-audit",
+      "bundle": "WITNESS-ORG-CONSOLIDATION",
+      "path": "WITNESS-ORG-CONSOLIDATION/audit/woc_audit_person_ct_witness_appearance_ct_witness_appearance_witness_v40_ctx_org_v1.json",
+      "bytes": 52202,
+      "sha256": "73c4f23abdd45191caa6ab03186352dfa6170ec3aa160c10d3d448a5dbee078a",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T13:15:00Z"
+    },
+    {
+      "name": "wit-org-consol-merge-cab-ct-fjc-audit",
+      "bundle": "WITNESS-ORG-CONSOLIDATION",
+      "path": "WITNESS-ORG-CONSOLIDATION/audit/woc_audit_person_ct_witness_appearance_fjc_witness_v40_cabinet_ext_v1.json",
+      "bytes": 560,
+      "sha256": "5e8db7636223ef821f7e1aaea6956cfb814bbca4040b2ce66868e519bae2c08e",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T13:15:00Z"
+    },
+    {
+      "name": "wit-org-consol-merge-cab-ct-lda-audit",
+      "bundle": "WITNESS-ORG-CONSOLIDATION",
+      "path": "WITNESS-ORG-CONSOLIDATION/audit/woc_audit_person_ct_witness_appearance_lda_lobbyist_witness_v40_cabinet_ext_v1.json",
+      "bytes": 11485,
+      "sha256": "55fb28e4317170336cfc8b284da572df8ebdb24bc030311a2b28027eda70ce88",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T13:15:00Z"
+    },
+    {
+      "name": "wit-org-consol-merge-ctx-ct-lda-audit",
+      "bundle": "WITNESS-ORG-CONSOLIDATION",
+      "path": "WITNESS-ORG-CONSOLIDATION/audit/woc_audit_person_ct_witness_appearance_lda_lobbyist_witness_v40_ctx_org_v1.json",
+      "bytes": 8278,
+      "sha256": "4a40e29cb7d342340539c4ca69153bd59570806b7a7bab5812304443284c8f98",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T13:15:00Z"
+    },
+    {
+      "name": "wit-org-consol-merge-cab-ct-nom-audit",
+      "bundle": "WITNESS-ORG-CONSOLIDATION",
+      "path": "WITNESS-ORG-CONSOLIDATION/audit/woc_audit_person_ct_witness_appearance_senate_nomination_witness_v40_cabinet_ext_v1.json",
+      "bytes": 42489,
+      "sha256": "de9091ed7a4284802426fb92e49a6c101ab7b5a48a6be16b1786733acccd5a70",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T13:15:00Z"
+    },
+    {
+      "name": "wit-org-consol-edges-audit",
+      "bundle": "WITNESS-ORG-CONSOLIDATION",
+      "path": "WITNESS-ORG-CONSOLIDATION/audit/woc_witness_org_edges_audit.json",
+      "bytes": 70966,
+      "sha256": "732001ef882763a88fea77563faa81f8cf46742dd028bdc729ef19c7da6eb1b1",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T13:15:00Z"
     }
   ]
 }

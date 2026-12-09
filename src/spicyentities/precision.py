@@ -247,6 +247,25 @@ WFC_MERGE_EXT_FJC_LDA_AUDIT_SHA256 = "0a39e01f5b5e48dafb82e57835dc6e24760fb6ce99
 WFC_MERGE_CTX_LDA_LDA_AUDIT_SHA256 = "c3cd0e59e46479166ae18235dabf10bdc898ae8c100bf8f763397aace4f8aaec"
 WFC_MERGE_RARE_LDA_LDA_AUDIT_SHA256 = "6b8eebb86b0ce29057d8996c11b3dae1bac38e347a177a15e41cda539929399f"
 WFC_MERGE_EXT_LDA_NOM_AUDIT_SHA256 = "f7736d39286d2379e891b03a58ef13df1531a0e961998f662029a0d026dca7c0"
+# Wave 7 (seed-v40) digest-pinned blind-audit strata (WITNESS-ORG-CONSOLIDATION, 6 merge-bearing strata, 347/347 SAME, 0 PII).
+WOC_MERGE_BIO_CT_AUDIT_PIN = "wit-org-consol-merge-bio-ct-audit"
+WOC_MERGE_CTX_CT_CT_AUDIT_PIN = "wit-org-consol-merge-ctx-ct-ct-audit"
+WOC_MERGE_CAB_CT_FJC_AUDIT_PIN = "wit-org-consol-merge-cab-ct-fjc-audit"
+WOC_MERGE_CAB_CT_LDA_AUDIT_PIN = "wit-org-consol-merge-cab-ct-lda-audit"
+WOC_MERGE_CTX_CT_LDA_AUDIT_PIN = "wit-org-consol-merge-ctx-ct-lda-audit"
+WOC_MERGE_CAB_CT_NOM_AUDIT_PIN = "wit-org-consol-merge-cab-ct-nom-audit"
+WOC_MERGE_BIO_CT_STRATUM = "person:bioguide~ct_witness_appearance@witness-v40-bioguide@v1"
+WOC_MERGE_CTX_CT_CT_STRATUM = "person:ct_witness_appearance~ct_witness_appearance@witness-v40-ctx-org@v1"
+WOC_MERGE_CAB_CT_FJC_STRATUM = "person:ct_witness_appearance~fjc@witness-v40-cabinet-ext@v1"
+WOC_MERGE_CAB_CT_LDA_STRATUM = "person:ct_witness_appearance~lda_lobbyist@witness-v40-cabinet-ext@v1"
+WOC_MERGE_CTX_CT_LDA_STRATUM = "person:ct_witness_appearance~lda_lobbyist@witness-v40-ctx-org@v1"
+WOC_MERGE_CAB_CT_NOM_STRATUM = "person:ct_witness_appearance~senate_nomination@witness-v40-cabinet-ext@v1"
+WOC_MERGE_BIO_CT_AUDIT_SHA256 = "7f5162be594e3255b894a9dac50785900dadc9cfb8baa5b3519c8c8acd6987fa"
+WOC_MERGE_CTX_CT_CT_AUDIT_SHA256 = "73c4f23abdd45191caa6ab03186352dfa6170ec3aa160c10d3d448a5dbee078a"
+WOC_MERGE_CAB_CT_FJC_AUDIT_SHA256 = "5e8db7636223ef821f7e1aaea6956cfb814bbca4040b2ce66868e519bae2c08e"
+WOC_MERGE_CAB_CT_LDA_AUDIT_SHA256 = "55fb28e4317170336cfc8b284da572df8ebdb24bc030311a2b28027eda70ce88"
+WOC_MERGE_CTX_CT_LDA_AUDIT_SHA256 = "4a40e29cb7d342340539c4ca69153bd59570806b7a7bab5812304443284c8f98"
+WOC_MERGE_CAB_CT_NOM_AUDIT_SHA256 = "de9091ed7a4284802426fb92e49a6c101ab7b5a48a6be16b1786733acccd5a70"
 # Individual E4 human adjudications (Heffernan, Bartlett) are per-pair owner verdicts, not automated/rule strata.
 # Rule ratifications (`owner:rule-ratification@...`) are NOT exempted: they cover bulk rule output and must be audited.
 OWNER_ADJUDICATION_ACTOR = "owner:adjudication"
@@ -1223,6 +1242,28 @@ POST_ESTIMATE_AUDIT_REGISTRY: tuple[PostEstimateAuditEntry, ...] = (
             (WFC_MERGE_CTX_LDA_LDA_STRATUM, WFC_MERGE_CTX_LDA_LDA_AUDIT_PIN, 3, 3, True, WFC_MERGE_CTX_LDA_LDA_AUDIT_SHA256),
             (WFC_MERGE_RARE_LDA_LDA_STRATUM, WFC_MERGE_RARE_LDA_LDA_AUDIT_PIN, 6, 6, True, WFC_MERGE_RARE_LDA_LDA_AUDIT_SHA256),
             (WFC_MERGE_EXT_LDA_NOM_STRATUM, WFC_MERGE_EXT_LDA_NOM_AUDIT_PIN, 17, 17, True, WFC_MERGE_EXT_LDA_NOM_AUDIT_SHA256),
+        )
+    ],
+    # Wave 7 (seed-v40): Witness-to-Organization & Final Cabinet/Exact-Context Consolidation (6 audited merge-bearing strata, 347/347 SAME).
+    *[
+        PostEstimateAuditEntry(
+            stratum=_s,
+            evidence_pin=_p,
+            N_h=_N,
+            n=_n,
+            successes=_n,
+            census=_c,
+            optional=True,
+            expected_sha256=_sha,
+            validator=make_json_audit_validator(stratum=_s, N_h=_N, n=_n, successes=_n, census=_c),
+        )
+        for _s, _p, _N, _n, _c, _sha in (
+            (WOC_MERGE_BIO_CT_STRATUM, WOC_MERGE_BIO_CT_AUDIT_PIN, 12, 12, True, WOC_MERGE_BIO_CT_AUDIT_SHA256),
+            (WOC_MERGE_CTX_CT_CT_STRATUM, WOC_MERGE_CTX_CT_CT_AUDIT_PIN, 543, 150, False, WOC_MERGE_CTX_CT_CT_AUDIT_SHA256),
+            (WOC_MERGE_CAB_CT_FJC_STRATUM, WOC_MERGE_CAB_CT_FJC_AUDIT_PIN, 1, 1, True, WOC_MERGE_CAB_CT_FJC_AUDIT_SHA256),
+            (WOC_MERGE_CAB_CT_LDA_STRATUM, WOC_MERGE_CAB_CT_LDA_AUDIT_PIN, 35, 35, True, WOC_MERGE_CAB_CT_LDA_AUDIT_SHA256),
+            (WOC_MERGE_CTX_CT_LDA_STRATUM, WOC_MERGE_CTX_CT_LDA_AUDIT_PIN, 25, 25, True, WOC_MERGE_CTX_CT_LDA_AUDIT_SHA256),
+            (WOC_MERGE_CAB_CT_NOM_STRATUM, WOC_MERGE_CAB_CT_NOM_AUDIT_PIN, 124, 124, True, WOC_MERGE_CAB_CT_NOM_AUDIT_SHA256),
         )
     ],
 )

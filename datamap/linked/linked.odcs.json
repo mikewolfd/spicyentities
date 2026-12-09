@@ -183,7 +183,7 @@
           "name": "relationship_type",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "One of principal_campaign_committee, authorized_committee, joint_fundraising_participant, leadership_pac_sponsor, linked_candidate_committee, connected_organization, lobbies_for, lobbyist_at, lobbied_for, affiliated_organization, foreign_entity_interest, committee_member, director_of, officer_of, ten_percent_owner_of, insider_other_role_of, former_insider_role_of, ultimate_parent, appointed_to, former_official_of; each type fixes its subject and object systems.",
+          "description": "One of principal_campaign_committee, authorized_committee, joint_fundraising_participant, leadership_pac_sponsor, linked_candidate_committee, connected_organization, lobbies_for, lobbyist_at, lobbied_for, affiliated_organization, foreign_entity_interest, committee_member, director_of, officer_of, ten_percent_owner_of, insider_other_role_of, former_insider_role_of, ultimate_parent, appointed_to, former_official_of, testified_representing; each type fixes its subject and object systems.",
           "required": true
         },
         {
@@ -277,7 +277,7 @@
           "name": "asserted_by",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Publisher record family asserting the edge, one of fec:candidate-master, fec:committee-master, fec:ccl-linkage, fec:leadership-pac, lda:filing, lda:filing-lobbyists, lda:covered-position, lda:affiliated-organizations, lda:foreign-entities, congress:committee-assignments, congress:nominations, sec:forms345, usaspending:recipient-profile, usaspending:prime-transaction-parent, seed:constructed.",
+          "description": "Publisher record family asserting the edge, one of fec:candidate-master, fec:committee-master, fec:ccl-linkage, fec:leadership-pac, lda:filing, lda:filing-lobbyists, lda:covered-position, lda:affiliated-organizations, lda:foreign-entities, congress:committee-assignments, congress:nominations, sec:forms345, usaspending:recipient-profile, usaspending:prime-transaction-parent, congressional-tech:witness-appearances, seed:constructed.",
           "required": true
         },
         {
@@ -294,7 +294,7 @@
           "name": "evidence_locator",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "<namespace>:<table>@sha256:<file digest>#<native key JSON>, the namespace being the asserter's publisher: sec-dera for sec:forms345; usaspending for usaspending:prime-transaction-parent, usaspending:recipient-profile; spicy-regs for every other asserter. seed:constructed edges carry seed:<dataset>#<key>.",
+          "description": "<namespace>:<table>@sha256:<file digest>#<native key JSON>, the namespace being the asserter's publisher: congressional-tech for congressional-tech:witness-appearances; sec-dera for sec:forms345; usaspending for usaspending:prime-transaction-parent, usaspending:recipient-profile; spicy-regs for every other asserter. seed:constructed edges carry seed:<dataset>#<key>.",
           "required": true
         },
         {

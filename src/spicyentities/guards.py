@@ -994,10 +994,12 @@ WHERE (resolution_status IN ('split', 'withdrawn') AND current_entity_id IS NOT 
 
 
 def _audited_cross_source_witness_predicate(alias: str = "") -> str:
-    """SQL predicate matching ONLY the 9 blind-audited cross-source link-only witness strata:
+    """SQL predicate matching ONLY the 14 blind-audited cross-source / link-only witness strata:
     - 3 Wave 3C CT-OFFICIALS strata (``ct-official-witnesses@v1`` on ``bioguide``, ``fjc``, ``senate_nomination``)
     - 6 Wave 2A WITNESS-LINKS-V2 strata (``witness-links-v2@v2`` on ``bioguide`` [E2/E4], ``senate_nomination``,
-      ``courtlistener_person``, ``lda_lobbyist``, ``fec_candidate``)."""
+      ``courtlistener_person``, ``lda_lobbyist``, ``fec_candidate``)
+    - 5 Wave 3 WITNESS-BIO-EXPANSION Slice 3A link-only strata (``witness-bio-expansion@v1`` on
+      ``ct_witness_appearance`` and ``lda_lobbyist`` at E4)."""
     p = f"{alias}." if alias else ""
     return (
         "("
@@ -1025,26 +1027,41 @@ def _audited_cross_source_witness_predicate(alias: str = "") -> str:
         f" OR ({p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'fec_candidate'"
         f" AND {p}method_version = 'witness-links-fec-candidate@v2' AND {p}evidence_grade = 'E4')"
         "))"
+        # Wave 3 (WITNESS-BIO-EXPANSION Slice 3A, seed-v36, 5 link-only census-audited strata, +0 ledger IDs)
+        f" OR ({p}actor = 'witness-bio-expansion@v1' AND {p}evidence_grade = 'E4' AND ("
+        f"({p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'ct_witness_appearance'"
+        f" AND {p}method_version IN ('witness-bio-contact-hmac@v1', 'witness-bio-domain-bar-orcid@v1', 'witness-bio-3ba-career-org@v1'))"
+        f" OR ({p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'lda_lobbyist'"
+        f" AND {p}method_version IN ('witness-bio-domain-bar-orcid@v1', 'witness-bio-3ba-career-org@v1'))"
+        "))"
         ")"
     )
 
 
 def _wpm_intra_witness_predicate(alias: str = "") -> str:
-    """SQL predicate matching the 2 blind-audited Wave 2B intra-witness dedupe strata
-    (``witness-public-mint@v1`` pairing ``ct_witness_appearance`` ~ ``ct_witness_appearance`` at E4)."""
+    """SQL predicate matching the 3 blind-audited intra-witness dedupe strata
+    (2 Wave 2B ``witness-public-mint@v1`` strata + 1 Wave 3 ``witness-bio-expansion@v1`` stratum
+    pairing ``ct_witness_appearance`` ~ ``ct_witness_appearance`` at E4)."""
     p = f"{alias}." if alias else ""
     return (
+        "("
         f"({p}actor = 'witness-public-mint@v1'"
         f" AND {p}left_source_system = 'ct_witness_appearance'"
         f" AND {p}right_source_system = 'ct_witness_appearance'"
         f" AND {p}evidence_grade = 'E4'"
         f" AND {p}method_version IN ('witness-public-mint-official-dedupe@v1', 'witness-public-mint-repeat-dedupe@v1'))"
+        f" OR ({p}actor = 'witness-bio-expansion@v1'"
+        f" AND {p}left_source_system = 'ct_witness_appearance'"
+        f" AND {p}right_source_system = 'ct_witness_appearance'"
+        f" AND {p}evidence_grade = 'E4'"
+        f" AND {p}method_version = 'witness-bio-hmac-repeat-dedupe@v1')"
+        ")"
     )
 
 
 def _audited_witness_predicate(alias: str = "") -> str:
-    """SQL predicate matching all 11 blind-audited automated witness strata
-    (3 Wave 3C + 6 Wave 2A + 2 Wave 2B)."""
+    """SQL predicate matching all 17 blind-audited automated witness strata
+    (3 Wave 3C + 6 Wave 2A + 2 Wave 2B + 6 Wave 3 WITNESS-BIO-EXPANSION)."""
     return f"({_audited_cross_source_witness_predicate(alias)} OR {_wpm_intra_witness_predicate(alias)})"
 
 
@@ -1060,6 +1077,7 @@ def witness_guards(expected_events: int, expected_quarantined: int) -> list[dict
     wpm_j = _wpm_intra_witness_predicate("j")
     audited_bare = _audited_witness_predicate()
     v3_tiers = "('tier_2c_public_official', 'tier_2d_repeat_witness', 'tier_2d_bio_corroborated')"
+    wbe_tiers = "('tier_3b_bio_hmac_repeat', 'tier_3b_bio_3ba_disclosure')"
     quarantined_cte = """quarantined AS (
   SELECT left_source_system AS s, left_source_identifier AS v FROM review_queue
   WHERE category = 'identity-review-quarantine'
@@ -1072,10 +1090,11 @@ def witness_guards(expected_events: int, expected_quarantined: int) -> list[dict
   FROM witness_public_mint_admissions
   WHERE audience = 'internal_evidence_only'
     AND ruling = '{WITNESS_PUBLICATION_V3}'
-    AND method_version = 'witness-public-mint@v1'
-    AND actor = 'witness-public-mint@v1'
     AND primary_role = 'hearing_witness'
-    AND admission_tier IN {v3_tiers}"""
+    AND (
+      (method_version = 'witness-public-mint@v1' AND actor = 'witness-public-mint@v1' AND admission_tier IN {v3_tiers})
+      OR (method_version = 'witness-bio-expansion@v1' AND actor = 'witness-bio-expansion@v1' AND admission_tier IN {wbe_tiers})
+    )"""
     return [
         _rule(
             "guard:witness-positive-owner-only",
@@ -1088,6 +1107,7 @@ wpm_admitted_people AS (
   SELECT DISTINCT ia.person_id
   FROM entity_identifiers AS ia
   JOIN valid_admissions AS a ON a.anchor_witness_key = ia.source_identifier
+  JOIN people AS p ON p.person_id = ia.person_id AND p.primary_role = 'hearing_witness'
   WHERE ia.entity_kind = 'person'
     AND ia.source_system = {system}
     AND ia.is_primary = true
@@ -1129,6 +1149,7 @@ wpm_admitted_people AS (
   SELECT DISTINCT ia.person_id
   FROM entity_identifiers AS ia
   JOIN valid_admissions AS a ON a.anchor_witness_key = ia.source_identifier
+  JOIN people AS p ON p.person_id = ia.person_id AND p.primary_role = 'hearing_witness'
   WHERE ia.entity_kind = 'person'
     AND ia.source_system = {system}
     AND ia.is_primary = true
@@ -1189,10 +1210,12 @@ bad_admissions AS (
   FROM witness_public_mint_admissions
   WHERE audience IS NULL OR audience <> 'internal_evidence_only'
      OR ruling IS NULL OR ruling <> '{WITNESS_PUBLICATION_V3}'
-     OR method_version IS NULL OR method_version <> 'witness-public-mint@v1'
-     OR actor IS NULL OR actor <> 'witness-public-mint@v1'
      OR primary_role IS NULL OR primary_role <> 'hearing_witness'
-     OR admission_tier IS NULL OR admission_tier NOT IN {v3_tiers}
+     OR method_version IS NULL OR actor IS NULL OR admission_tier IS NULL
+     OR NOT (
+          (method_version = 'witness-public-mint@v1' AND actor = 'witness-public-mint@v1' AND admission_tier IN {v3_tiers})
+          OR (method_version = 'witness-bio-expansion@v1' AND actor = 'witness-bio-expansion@v1' AND admission_tier IN {wbe_tiers})
+        )
      OR EXISTS (
           SELECT 1 FROM quarantined AS q
           WHERE q.s = {system} AND q.v = anchor_witness_key

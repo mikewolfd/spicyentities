@@ -303,18 +303,18 @@ def _witness_tables(sha_col: dict[str, Any]) -> list[dict[str, Any]]:
             "witness-public-mint-admissions",
             role="source_record",
             origin="third_party",
-            granularity="One corroborated public-official (Tier 2C) or repeat/bio-corroborated (Tier 2D) congressional hearing witness anchor admitted under owner-witness-publication@2026-12-08-v3.",
-            description="Internal admission evidence table backing Wave 2B corroborated hearing witness minting (witness-public-mint@v1) under owner-witness-publication@2026-12-08-v3. Feeds guard:witness-publication-ratified-only and guard:no-person-key-as-witness-key so single-appearance public-official witnesses publish fail-closed without synthetic self-judgements while uncorroborated private witnesses and quarantined appearances stay strictly internal_evidence_only.",
+            granularity="One corroborated public-official (Tier 2C), repeat/bio-corroborated (Tier 2D), or bio-expansion / verified 3B-A disclosure (Tier 3B) congressional hearing witness anchor admitted under owner-witness-publication@2026-12-08-v3.",
+            description="Internal admission evidence table backing Wave 2B (witness-public-mint@v1) and Wave 3 (witness-bio-expansion@v1) corroborated hearing witness minting under owner-witness-publication@2026-12-08-v3. Feeds guard:witness-publication-ratified-only and guard:no-person-key-as-witness-key so single-appearance public-official and verified 3B-A disclosure witnesses publish fail-closed without synthetic self-judgements while uncorroborated private witnesses and quarantined appearances stay strictly internal_evidence_only.",
             properties=[
                 _col("anchor_witness_key", s, "Primary CT witness_key anchor of the admitted hearing_witness entity (never a CT person_key).", pk_pos=1, defn=_WITNESS_KEY),
-                _col("admission_tier", s, "Corroborated admission tier (tier_2c_public_official, tier_2d_repeat_witness, or tier_2d_bio_corroborated).", required=True),
-                _col("admission_basis", s, "Deterministic admission evidence basis (e.g. ct_org_kind:..., witness_type:..., military_rank, repeat_hearings:N, bio_corroborated).", required=True),
+                _col("admission_tier", s, "Corroborated admission tier (tier_2c_public_official, tier_2d_repeat_witness, tier_2d_bio_corroborated, tier_3b_bio_hmac_repeat, or tier_3b_bio_3ba_disclosure).", required=True),
+                _col("admission_basis", s, "Deterministic non-PII admission evidence basis (e.g. ct_org_kind:..., witness_type:..., military_rank, repeat_hearings:N, bio_corroborated, bio_hmac_repeat:..., verified_3ba_disclosure:...).", required=True),
                 _col("appearance_count", "integer", "Count of active CT hearing appearances in the admitted cluster.", required=True),
                 _col("distinct_hearing_count", "integer", "Count of distinct active CT hearings in the admitted cluster.", required=True),
                 _col("ct_org_kind", s, "CT witness organization kind when present (nullable)."),
                 _col("primary_role", s, "Primary civic role of the admitted person (always hearing_witness).", required=True),
-                _col("method_version", s, "Admission method version (always witness-public-mint@v1).", required=True, pattern=METHOD_VERSION_PATTERN),
-                _col("actor", s, "Admission actor (always witness-public-mint@v1).", required=True),
+                _col("method_version", s, "Admission method version (witness-public-mint@v1 or witness-bio-expansion@v1).", required=True, pattern=METHOD_VERSION_PATTERN),
+                _col("actor", s, "Admission actor (witness-public-mint@v1 or witness-bio-expansion@v1).", required=True),
                 _col("ruling", s, "Owner publication ruling authorizing admission (always owner-witness-publication@2026-12-08-v3).", required=True),
                 _col("audience", s, "Publication tier: always internal_evidence_only (internal admission evidence; never published in public exports or DDK sidecars).", required=True),
                 _col("locator", s, "Record locator in the pinned CT release witnesses table.", required=True),
@@ -1943,6 +1943,10 @@ def _apply_wave3_overlay(
         build_witness_public_mint_landing,
         load_witness_public_mint_bundle,
     )
+    from spicyentities.acquisitions.witness_bio_expansion import (
+        build_witness_bio_expansion_landing,
+        load_witness_bio_expansion_bundle,
+    )
 
     out_specs: list[dict[str, Any]] = list(specs)  # type: ignore[arg-type]
     person_idx_by_anchor: dict[tuple[str, str], int] = {
@@ -2566,11 +2570,283 @@ def _apply_wave3_overlay(
                 | frozenset(wpm.admissions["source_sha256"].unique().to_pylist())
             )
 
+    # --- Stream 3 (seed-v36): Bio-Signal & Verified 3B-A Witness Expansion (Slice 3A links + Slice 3B mints) ---
+    wbe_people_landing = empty_people_landing()
+    wpm_extra_rows: list[dict[str, Any]] = []
+    wpm_extra_sources: set[str] = set()
+    wbe_bundle = load_witness_bio_expansion_bundle(pins, verify_receipts=True)
+    if wbe_bundle is not None:
+        wbe_needed_targets: set[tuple[str, str]] = set()
+        for tbl in (
+            wbe_bundle.contact_hmac_links,
+            wbe_bundle.domain_bar_orcid_links,
+            wbe_bundle.career_org_links,
+        ):
+            if tbl.num_rows == 0:
+                continue
+            for ts, ti in zip(
+                tbl["target_system"].to_pylist(),
+                tbl["target_identifier"].to_pylist(),
+                strict=True,
+            ):
+                wbe_needed_targets.add((ts, ti))
+
+        wbe_reserved_wks: set[str] = set(open_quarantine_wks) | ct_official_wks | wl2_wks
+        wbe_quarantined_ids: set[tuple[str, str]] = {
+            ("ct_witness_appearance", w) for w in open_quarantine_wks
+        } | {
+            ("lda_lobbyist", l) for l in open_quarantine_lda_ids
+        }
+        wbe_target_index: dict[tuple[str, str], dict[str, Any]] = {}
+        wbe_spine_owner: dict[tuple[str, str], tuple[str, str]] = {}
+        wbe_non_a3_owner: dict[tuple[str, str], tuple[str, str]] = {}
+        wbe_exec_owner: dict[tuple[str, str], tuple[str, str]] = {}
+        wbe_lda_owner: dict[tuple[str, str], tuple[str, str]] = {}
+        wbe_fec_owner: dict[tuple[str, str], tuple[str, str]] = {}
+        wbe_wpm_owner: dict[tuple[str, str], tuple[str, str]] = {}
+
+        for spec in out_specs:
+            if spec["kind"] != "person":
+                continue
+            anchor = spec["anchor"]
+            if anchor[0] == "ct_witness_appearance":
+                wbe_reserved_wks.add(anchor[1])
+            spec_pairs: list[tuple[str, str]] = []
+            matched_keys: list[tuple[str, str]] = []
+            for sys_name, val, *_ in spec["identifiers"]:
+                pair = (sys_name, val)
+                spec_pairs.append(pair)
+                if sys_name == "ct_witness_appearance":
+                    wbe_reserved_wks.add(val)
+                if pair in wbe_needed_targets:
+                    matched_keys.append(pair)
+            if matched_keys:
+                ent_info = {
+                    "anchor": anchor,
+                    "status": spec["row"]["status"],
+                    "primary_role": spec["row"]["primary_role"],
+                    "audience": spec["row"]["audience"],
+                    "identifiers": spec_pairs,
+                }
+                for mk in matched_keys:
+                    wbe_spine_owner[mk] = anchor
+                    wbe_target_index[mk] = ent_info
+
+        def _index_bulk_pool_for_wbe(
+            pool: PeopleLanding | None,
+            extra_rows: Sequence[Mapping[str, Any]],
+            owner_map: dict[tuple[str, str], tuple[str, str]],
+        ) -> None:
+            if pool is None or pool.entities.num_rows == 0:
+                return
+            matched_anchors: set[tuple[str, str]] = set()
+            key_to_anc: dict[tuple[str, str], tuple[str, str]] = {}
+            ids_tbl = pool.identifiers
+            if ids_tbl.num_rows > 0:
+                for anc_sys, anc_id, src_sys, src_id in zip(
+                    ids_tbl["anchor_system"].to_pylist(),
+                    ids_tbl["anchor_identifier"].to_pylist(),
+                    ids_tbl["source_system"].to_pylist(),
+                    ids_tbl["source_identifier"].to_pylist(),
+                    strict=True,
+                ):
+                    if src_sys == "ct_witness_appearance":
+                        wbe_reserved_wks.add(src_id)
+                    key = (src_sys, src_id)
+                    if key in wbe_needed_targets:
+                        anc = (anc_sys, anc_id)
+                        owner_map[key] = anc
+                        key_to_anc[key] = anc
+                        matched_anchors.add(anc)
+            for erow in extra_rows:
+                if erow["source_system"] == "ct_witness_appearance":
+                    wbe_reserved_wks.add(erow["source_identifier"])
+                key = (erow["source_system"], erow["source_identifier"])
+                if key in wbe_needed_targets:
+                    anc = (erow["anchor_system"], erow["anchor_identifier"])
+                    owner_map[key] = anc
+                    key_to_anc[key] = anc
+                    matched_anchors.add(anc)
+            if not matched_anchors:
+                return
+            ids_by_anc: dict[tuple[str, str], list[tuple[str, str]]] = {a: [] for a in matched_anchors}
+            if ids_tbl.num_rows > 0:
+                for anc_sys, anc_id, src_sys, src_id in zip(
+                    ids_tbl["anchor_system"].to_pylist(),
+                    ids_tbl["anchor_identifier"].to_pylist(),
+                    ids_tbl["source_system"].to_pylist(),
+                    ids_tbl["source_identifier"].to_pylist(),
+                    strict=True,
+                ):
+                    anc = (anc_sys, anc_id)
+                    if anc in ids_by_anc:
+                        ids_by_anc[anc].append((src_sys, src_id))
+            for erow in extra_rows:
+                anc = (erow["anchor_system"], erow["anchor_identifier"])
+                if anc in ids_by_anc:
+                    ids_by_anc[anc].append((erow["source_system"], erow["source_identifier"]))
+            ent = pool.entities
+            ent_by_anc: dict[tuple[str, str], dict[str, Any]] = {}
+            for anc_sys, anc_id, status, role, aud in zip(
+                ent["anchor_system"].to_pylist(),
+                ent["anchor_identifier"].to_pylist(),
+                ent["status"].to_pylist(),
+                ent["primary_role"].to_pylist(),
+                ent["audience"].to_pylist(),
+                strict=True,
+            ):
+                anc = (anc_sys, anc_id)
+                if anc in matched_anchors:
+                    ent_by_anc[anc] = {
+                        "anchor": anc,
+                        "status": status,
+                        "primary_role": role,
+                        "audience": aud,
+                        "identifiers": ids_by_anc[anc],
+                    }
+            for key, anc in key_to_anc.items():
+                if anc in ent_by_anc:
+                    wbe_target_index[key] = ent_by_anc[anc]
+
+        _index_bulk_pool_for_wbe(
+            cl_scdb.non_a3_people_landing if cl_scdb is not None else None,
+            non_a3_extra_rows,
+            wbe_non_a3_owner,
+        )
+        _index_bulk_pool_for_wbe(
+            nom.exec_people_landing if nom is not None else None,
+            exec_extra_rows,
+            wbe_exec_owner,
+        )
+        _index_bulk_pool_for_wbe(lda_people_landing, lda_extra_rows, wbe_lda_owner)
+        _index_bulk_pool_for_wbe(fec_people_landing, fec_extra_rows, wbe_fec_owner)
+        _index_bulk_pool_for_wbe(wpm_people_landing, (), wbe_wpm_owner)
+
+        wbe = build_witness_bio_expansion_landing(
+            wbe_bundle,
+            existing_target_index=wbe_target_index,
+            reserved_witness_keys=wbe_reserved_wks,
+            quarantined_identifiers=wbe_quarantined_ids,
+            as_of=date.fromisoformat(as_of),
+        )
+
+        # Slice 3A link-only attachments (+0 ledger IDs)
+        wbe_py_wks: set[str] = set()
+        for id_row in wbe.link_identifiers:
+            tkey = (id_row["target_system"], id_row["target_identifier"])
+            wk = id_row["source_identifier"]
+            vf = id_row["valid_from"]
+            if tkey in wbe_spine_owner:
+                target_spec = _clone_spec(wbe_spine_owner[tkey])
+                existing_pairs = {(s, v) for s, v, *_ in target_spec["identifiers"]}
+                if ("ct_witness_appearance", wk) not in existing_pairs:
+                    target_spec["identifiers"].append(("ct_witness_appearance", wk, False, vf, None))
+                wbe_py_wks.add(wk)
+            elif tkey in wbe_non_a3_owner:
+                anc = wbe_non_a3_owner[tkey]
+                non_a3_extra_rows.append({
+                    "anchor_system": anc[0],
+                    "anchor_identifier": anc[1],
+                    "source_system": "ct_witness_appearance",
+                    "source_identifier": wk,
+                    "is_primary": False,
+                    "valid_from": vf,
+                    "valid_through": None,
+                })
+                non_a3_extra_sources |= wbe.sources
+            elif tkey in wbe_exec_owner:
+                anc = wbe_exec_owner[tkey]
+                exec_extra_rows.append({
+                    "anchor_system": anc[0],
+                    "anchor_identifier": anc[1],
+                    "source_system": "ct_witness_appearance",
+                    "source_identifier": wk,
+                    "is_primary": False,
+                    "valid_from": vf,
+                    "valid_through": None,
+                })
+                exec_extra_sources |= wbe.sources
+            elif tkey in wbe_lda_owner:
+                anc = wbe_lda_owner[tkey]
+                lda_extra_rows.append({
+                    "anchor_system": anc[0],
+                    "anchor_identifier": anc[1],
+                    "source_system": "ct_witness_appearance",
+                    "source_identifier": wk,
+                    "is_primary": False,
+                    "valid_from": vf,
+                    "valid_through": None,
+                })
+                lda_extra_sources |= wbe.sources
+            elif tkey in wbe_fec_owner:
+                anc = wbe_fec_owner[tkey]
+                fec_extra_rows.append({
+                    "anchor_system": anc[0],
+                    "anchor_identifier": anc[1],
+                    "source_system": "ct_witness_appearance",
+                    "source_identifier": wk,
+                    "is_primary": False,
+                    "valid_from": vf,
+                    "valid_through": None,
+                })
+                fec_extra_sources |= wbe.sources
+            elif tkey in wbe_wpm_owner:
+                anc = wbe_wpm_owner[tkey]
+                wpm_extra_rows.append({
+                    "anchor_system": anc[0],
+                    "anchor_identifier": anc[1],
+                    "source_system": "ct_witness_appearance",
+                    "source_identifier": wk,
+                    "is_primary": False,
+                    "valid_from": vf,
+                    "valid_through": None,
+                })
+                wpm_extra_sources |= wbe.sources
+            else:
+                raise ValueError(f"Wave 3 WITNESS-BIO-EXPANSION target {tkey} not found in landed spine or bulk people")
+
+        if wbe.link_claims.num_rows > 0:
+            if wbe_py_wks:
+                py_wk_arr = pa.array(sorted(wbe_py_wks), type=pa.string())
+                in_py_mask = pc.is_in(wbe.link_claims["source_identifier"], value_set=py_wk_arr)
+                py_slice = wbe.link_claims.filter(in_py_mask)
+                bulk_slice = wbe.link_claims.filter(pc.invert(in_py_mask))
+                if py_slice.num_rows > 0:
+                    extra_claims_py.extend(py_slice.to_pylist())
+                if bulk_slice.num_rows > 0:
+                    extra_claims_bulk.append(bulk_slice)
+                    extra_claims_sources |= wbe.sources
+            else:
+                extra_claims_bulk.append(wbe.link_claims)
+                extra_claims_sources |= wbe.sources
+        extra_judgements.extend(wbe.link_judgements)
+
+        # Slice 3B corroborated public witness mints & L1 internal admissions
+        wbe_people_landing = wbe.people_landing
+        if wbe.mint_claims_bulk.num_rows > 0:
+            extra_claims_bulk.append(wbe.mint_claims_bulk)
+            extra_claims_sources |= wbe.sources
+        extra_judgements.extend(wbe.mint_judgements)
+        extra_queue.extend(wbe.held_queue)
+        extra_decided.update(wbe.held_decided)
+        if wbe.admissions.num_rows > 0:
+            if wpm_admissions_bulk is not None and wpm_admissions_bulk.num_rows > 0:
+                combined_adm = pa.concat_tables([wpm_admissions_bulk, wbe.admissions])
+                wpm_admissions_bulk = combined_adm.take(pc.sort_indices(combined_adm["anchor_witness_key"]))
+            else:
+                wpm_admissions_bulk = wbe.admissions
+            wpm_admissions_sources = (
+                frozenset(wpm_admissions_sources)
+                | frozenset(wbe.sources)
+                | frozenset(wbe.admissions["source_sha256"].unique().to_pylist())
+            )
+
     for rows_list, src_set in (
         (non_a3_extra_rows, non_a3_extra_sources),
         (exec_extra_rows, exec_extra_sources),
         (lda_extra_rows, lda_extra_sources),
         (fec_extra_rows, fec_extra_sources),
+        (wpm_extra_rows, wpm_extra_sources),
     ):
         if rows_list:
             extra_id_tables.append((
@@ -2595,6 +2871,8 @@ def _apply_wave3_overlay(
         bulk_parts.append(fec_people_landing)
     if wpm_people_landing.entities.num_rows > 0:
         bulk_parts.append(wpm_people_landing)
+    if wbe_people_landing.entities.num_rows > 0:
+        bulk_parts.append(wbe_people_landing)
     bulk_people = _combine_people_landings(bulk_parts, extra_identifiers=extra_id_tables)
 
     return _Wave3Overlay(

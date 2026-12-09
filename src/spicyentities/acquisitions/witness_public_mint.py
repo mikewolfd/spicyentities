@@ -2966,7 +2966,7 @@ def build_witness_public_mint_landing(
         pm_idx = pc.index_in(work_people["anchor_identifier"], value_set=primary_mem["anchor_identifier"])
         prim_vf = pc.take(primary_mem["valid_from"], pm_idx)
         if as_of is not None:
-            prim_vf = pc.min_element_wise(prim_vf, pa.scalar(as_of, type=pa.date32()))
+            prim_vf = pc.min_element_wise(prim_vf, pa.scalar(as_of, type=pa.date32()), skip_nulls=False)
         candidates_tbl = candidates_tbl.append_column("valid_from", prim_vf)
         candidates_tbl = candidates_tbl.append_column("valid_through", pc.take(primary_mem["valid_through"], pm_idx))
 
@@ -2981,7 +2981,9 @@ def build_witness_public_mint_landing(
     ])
     if as_of is not None and extra_ids_tbl.num_rows > 0:
         vf_idx = extra_ids_tbl.schema.get_field_index("valid_from")
-        clamped_vf = pc.min_element_wise(extra_ids_tbl["valid_from"], pa.scalar(as_of, type=pa.date32()))
+        clamped_vf = pc.min_element_wise(
+            extra_ids_tbl["valid_from"], pa.scalar(as_of, type=pa.date32()), skip_nulls=False
+        )
         extra_ids_tbl = extra_ids_tbl.set_column(
             vf_idx, extra_ids_tbl.schema.field(vf_idx), clamped_vf
         )

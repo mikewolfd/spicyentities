@@ -114,6 +114,25 @@ WPM_OFFICIAL_DEDUPE_STRATUM = "person:ct_witness_appearance~ct_witness_appearanc
 WPM_REPEAT_DEDUPE_STRATUM = "person:ct_witness_appearance~ct_witness_appearance@witness-public-mint-repeat-dedupe@v1"
 WPM_OFFICIAL_DEDUPE_AUDIT_SHA256 = "a1ed6af6ea53bbdc7af8a3fa5dac145387585c0c0b4124285019bbf86293646d"
 WPM_REPEAT_DEDUPE_AUDIT_SHA256 = "0438d8101220203ca8cba034abd0f019eb8b7a4b0f688bfb2d7f488db778de69"
+# Wave 3 (seed-v36) digest-pinned 100%-census blind-audit strata (WITNESS-BIO-EXPANSION, 6 strata, 110/110 SAME, 0 PII).
+WBE_CONTACT_HMAC_CT_AUDIT_PIN = "wit-bio-exp-contact-hmac-audit"
+WBE_DOMAIN_BAR_ORCID_CT_AUDIT_PIN = "wit-bio-exp-domain-bar-orcid-ct-audit"
+WBE_DOMAIN_BAR_ORCID_LDA_AUDIT_PIN = "wit-bio-exp-domain-bar-orcid-lda-audit"
+WBE_3BA_CAREER_ORG_CT_AUDIT_PIN = "wit-bio-exp-3ba-career-org-ct-audit"
+WBE_3BA_CAREER_ORG_LDA_AUDIT_PIN = "wit-bio-exp-3ba-career-org-lda-audit"
+WBE_HMAC_REPEAT_DEDUPE_AUDIT_PIN = "wit-bio-exp-hmac-repeat-dedupe-audit"
+WBE_CONTACT_HMAC_CT_STRATUM = "person:ct_witness_appearance~ct_witness_appearance@witness-bio-contact-hmac@v1"
+WBE_DOMAIN_BAR_ORCID_CT_STRATUM = "person:ct_witness_appearance~ct_witness_appearance@witness-bio-domain-bar-orcid@v1"
+WBE_DOMAIN_BAR_ORCID_LDA_STRATUM = "person:ct_witness_appearance~lda_lobbyist@witness-bio-domain-bar-orcid@v1"
+WBE_3BA_CAREER_ORG_CT_STRATUM = "person:ct_witness_appearance~ct_witness_appearance@witness-bio-3ba-career-org@v1"
+WBE_3BA_CAREER_ORG_LDA_STRATUM = "person:ct_witness_appearance~lda_lobbyist@witness-bio-3ba-career-org@v1"
+WBE_HMAC_REPEAT_DEDUPE_STRATUM = "person:ct_witness_appearance~ct_witness_appearance@witness-bio-hmac-repeat-dedupe@v1"
+WBE_CONTACT_HMAC_CT_AUDIT_SHA256 = "772455173e9e76019d6990074d9230a4881a69ea4bcca30c0bad2587ddf1b8e1"
+WBE_DOMAIN_BAR_ORCID_CT_AUDIT_SHA256 = "b9e193291cc1df3ebfa6263b2599b6d342a33c9951043fce7e203cbad136947c"
+WBE_DOMAIN_BAR_ORCID_LDA_AUDIT_SHA256 = "595d3142a440d5e6f0d9a3b68a083e082c6c6564d06c1b5cc5bb0113b615a6e9"
+WBE_3BA_CAREER_ORG_CT_AUDIT_SHA256 = "d8ba00127286ad573487778b2a929bb3c447806b1a7bc736c56c66b5be4275a1"
+WBE_3BA_CAREER_ORG_LDA_AUDIT_SHA256 = "7f80f0bdd68d8dd6f4584ec156f2ee6144980efe064e3e8c3048085d30274fd3"
+WBE_HMAC_REPEAT_DEDUPE_AUDIT_SHA256 = "3a902b66085d8317c009f17c9f9033c6050c61ffafa3056004ff17eaaacfcae1"
 # Individual E4 human adjudications (Heffernan, Bartlett) are per-pair owner verdicts, not automated/rule strata.
 # Rule ratifications (`owner:rule-ratification@...`) are NOT exempted: they cover bulk rule output and must be audited.
 OWNER_ADJUDICATION_ACTOR = "owner:adjudication"
@@ -837,6 +856,109 @@ POST_ESTIMATE_AUDIT_REGISTRY: tuple[PostEstimateAuditEntry, ...] = (
             n=100,
             successes=100,
             census=False,
+        ),
+    ),
+    # Wave 3 (seed-v36): Bio-Signal & Verified 3B-A Witness Expansion (WITNESS-BIO-EXPANSION, 6 census strata, 110/110 SAME, 0 errors).
+    PostEstimateAuditEntry(
+        stratum=WBE_CONTACT_HMAC_CT_STRATUM,
+        evidence_pin=WBE_CONTACT_HMAC_CT_AUDIT_PIN,
+        N_h=36,
+        n=36,
+        successes=36,
+        census=True,
+        optional=True,
+        expected_sha256=WBE_CONTACT_HMAC_CT_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=WBE_CONTACT_HMAC_CT_STRATUM,
+            N_h=36,
+            n=36,
+            successes=36,
+            census=True,
+        ),
+    ),
+    PostEstimateAuditEntry(
+        stratum=WBE_DOMAIN_BAR_ORCID_CT_STRATUM,
+        evidence_pin=WBE_DOMAIN_BAR_ORCID_CT_AUDIT_PIN,
+        N_h=26,
+        n=26,
+        successes=26,
+        census=True,
+        optional=True,
+        expected_sha256=WBE_DOMAIN_BAR_ORCID_CT_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=WBE_DOMAIN_BAR_ORCID_CT_STRATUM,
+            N_h=26,
+            n=26,
+            successes=26,
+            census=True,
+        ),
+    ),
+    PostEstimateAuditEntry(
+        stratum=WBE_DOMAIN_BAR_ORCID_LDA_STRATUM,
+        evidence_pin=WBE_DOMAIN_BAR_ORCID_LDA_AUDIT_PIN,
+        N_h=2,
+        n=2,
+        successes=2,
+        census=True,
+        optional=True,
+        expected_sha256=WBE_DOMAIN_BAR_ORCID_LDA_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=WBE_DOMAIN_BAR_ORCID_LDA_STRATUM,
+            N_h=2,
+            n=2,
+            successes=2,
+            census=True,
+        ),
+    ),
+    PostEstimateAuditEntry(
+        stratum=WBE_3BA_CAREER_ORG_CT_STRATUM,
+        evidence_pin=WBE_3BA_CAREER_ORG_CT_AUDIT_PIN,
+        N_h=26,
+        n=26,
+        successes=26,
+        census=True,
+        optional=True,
+        expected_sha256=WBE_3BA_CAREER_ORG_CT_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=WBE_3BA_CAREER_ORG_CT_STRATUM,
+            N_h=26,
+            n=26,
+            successes=26,
+            census=True,
+        ),
+    ),
+    PostEstimateAuditEntry(
+        stratum=WBE_3BA_CAREER_ORG_LDA_STRATUM,
+        evidence_pin=WBE_3BA_CAREER_ORG_LDA_AUDIT_PIN,
+        N_h=2,
+        n=2,
+        successes=2,
+        census=True,
+        optional=True,
+        expected_sha256=WBE_3BA_CAREER_ORG_LDA_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=WBE_3BA_CAREER_ORG_LDA_STRATUM,
+            N_h=2,
+            n=2,
+            successes=2,
+            census=True,
+        ),
+    ),
+    PostEstimateAuditEntry(
+        stratum=WBE_HMAC_REPEAT_DEDUPE_STRATUM,
+        evidence_pin=WBE_HMAC_REPEAT_DEDUPE_AUDIT_PIN,
+        N_h=18,
+        n=18,
+        successes=18,
+        census=True,
+        optional=True,
+        expected_sha256=WBE_HMAC_REPEAT_DEDUPE_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=WBE_HMAC_REPEAT_DEDUPE_STRATUM,
+            N_h=18,
+            n=18,
+            successes=18,
+            census=True,
         ),
     ),
 )

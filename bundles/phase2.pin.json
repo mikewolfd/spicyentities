@@ -1351,6 +1351,141 @@
       "sha256": "0438d8101220203ca8cba034abd0f019eb8b7a4b0f688bfb2d7f488db778de69",
       "sourceUrl": null,
       "fetchedAt": "2026-12-08T17:55:00Z"
+    },
+    {
+      "name": "wit-bio-exp-receipts",
+      "bundle": "WITNESS-BIO-EXPANSION",
+      "path": "WITNESS-BIO-EXPANSION/RECEIPTS.json",
+      "bytes": 9319,
+      "sha256": "201990e370ff4c7774aaf2b8fde3871884fd66cabc4fadb70711804e8464aade",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-09T00:00:00Z"
+    },
+    {
+      "name": "wit-bio-exp-contact-hmac-links",
+      "bundle": "WITNESS-BIO-EXPANSION",
+      "path": "WITNESS-BIO-EXPANSION/out/wbe_contact_hmac_links.parquet",
+      "bytes": 10821,
+      "sha256": "918cb25e0fbadfe82cb1b7792aa99650429fd96671107239bcadd7fda0ee65bf",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-09T00:00:00Z"
+    },
+    {
+      "name": "wit-bio-exp-domain-bar-orcid-links",
+      "bundle": "WITNESS-BIO-EXPANSION",
+      "path": "WITNESS-BIO-EXPANSION/out/wbe_domain_bar_orcid_links.parquet",
+      "bytes": 10227,
+      "sha256": "fc7bb1c7617d41b756c3c5212ec9b72224bc1da6aec222450994629542b39bd4",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-09T00:00:00Z"
+    },
+    {
+      "name": "wit-bio-exp-3ba-career-org-links",
+      "bundle": "WITNESS-BIO-EXPANSION",
+      "path": "WITNESS-BIO-EXPANSION/out/wbe_3ba_career_org_links.parquet",
+      "bytes": 9712,
+      "sha256": "d35c902a9f49751d366b7c01e4a81c97b668bf6c5047ac5dc9ab452f8f0804e8",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-09T00:00:00Z"
+    },
+    {
+      "name": "wit-bio-exp-mint-people",
+      "bundle": "WITNESS-BIO-EXPANSION",
+      "path": "WITNESS-BIO-EXPANSION/out/wbe_mint_people.parquet",
+      "bytes": 28030,
+      "sha256": "2ce5526424e01dacc9fe97875335c94b8ae0312519fc7a24411f6971fa21b751",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-09T00:00:00Z"
+    },
+    {
+      "name": "wit-bio-exp-mint-memberships",
+      "bundle": "WITNESS-BIO-EXPANSION",
+      "path": "WITNESS-BIO-EXPANSION/out/wbe_mint_memberships.parquet",
+      "bytes": 29407,
+      "sha256": "063dd1f5dd44ab1a8eac686a2b9ed20a9337b423230f6f0a87057d38c829e81d",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-09T00:00:00Z"
+    },
+    {
+      "name": "wit-bio-exp-hmac-repeat-dedupe-links",
+      "bundle": "WITNESS-BIO-EXPANSION",
+      "path": "WITNESS-BIO-EXPANSION/out/wbe_hmac_repeat_dedupe_links.parquet",
+      "bytes": 12390,
+      "sha256": "92a6a7839aa1bef2491ec167122903b3004f684b0f1b21358cdc5af652bc84e7",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-09T00:00:00Z"
+    },
+    {
+      "name": "wit-bio-exp-mint-admissions",
+      "bundle": "WITNESS-BIO-EXPANSION",
+      "path": "WITNESS-BIO-EXPANSION/out/wbe_mint_admissions.parquet",
+      "bytes": 16059,
+      "sha256": "566a7c5927cdb437f53899df08dca5c27103ea2247db286e34b722c1cc3011c9",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-09T00:00:00Z"
+    },
+    {
+      "name": "wit-bio-exp-held",
+      "bundle": "WITNESS-BIO-EXPANSION",
+      "path": "WITNESS-BIO-EXPANSION/out/wbe_held_candidates.parquet",
+      "bytes": 4952,
+      "sha256": "cdc2884415eda21f2a183d22fe0d517c37c86e360089a0f723ad22809bacb0e3",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-09T00:00:00Z"
+    },
+    {
+      "name": "wit-bio-exp-contact-hmac-audit",
+      "bundle": "WITNESS-BIO-EXPANSION",
+      "path": "WITNESS-BIO-EXPANSION/audit/wbe_contact_hmac_ct_audit.json",
+      "bytes": 31112,
+      "sha256": "772455173e9e76019d6990074d9230a4881a69ea4bcca30c0bad2587ddf1b8e1",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T03:10:00Z"
+    },
+    {
+      "name": "wit-bio-exp-domain-bar-orcid-ct-audit",
+      "bundle": "WITNESS-BIO-EXPANSION",
+      "path": "WITNESS-BIO-EXPANSION/audit/wbe_domain_bar_orcid_ct_audit.json",
+      "bytes": 22330,
+      "sha256": "b9e193291cc1df3ebfa6263b2599b6d342a33c9951043fce7e203cbad136947c",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T03:10:00Z"
+    },
+    {
+      "name": "wit-bio-exp-domain-bar-orcid-lda-audit",
+      "bundle": "WITNESS-BIO-EXPANSION",
+      "path": "WITNESS-BIO-EXPANSION/audit/wbe_domain_bar_orcid_lda_audit.json",
+      "bytes": 2038,
+      "sha256": "595d3142a440d5e6f0d9a3b68a083e082c6c6564d06c1b5cc5bb0113b615a6e9",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T03:10:00Z"
+    },
+    {
+      "name": "wit-bio-exp-3ba-career-org-ct-audit",
+      "bundle": "WITNESS-BIO-EXPANSION",
+      "path": "WITNESS-BIO-EXPANSION/audit/wbe_3ba_career_org_ct_audit.json",
+      "bytes": 22378,
+      "sha256": "d8ba00127286ad573487778b2a929bb3c447806b1a7bc736c56c66b5be4275a1",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T03:10:00Z"
+    },
+    {
+      "name": "wit-bio-exp-3ba-career-org-lda-audit",
+      "bundle": "WITNESS-BIO-EXPANSION",
+      "path": "WITNESS-BIO-EXPANSION/audit/wbe_3ba_career_org_lda_audit.json",
+      "bytes": 1989,
+      "sha256": "7f80f0bdd68d8dd6f4584ec156f2ee6144980efe064e3e8c3048085d30274fd3",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T03:10:00Z"
+    },
+    {
+      "name": "wit-bio-exp-hmac-repeat-dedupe-audit",
+      "bundle": "WITNESS-BIO-EXPANSION",
+      "path": "WITNESS-BIO-EXPANSION/audit/wbe_hmac_repeat_dedupe_audit.json",
+      "bytes": 16259,
+      "sha256": "3a902b66085d8317c009f17c9f9033c6050c61ffafa3056004ff17eaaacfcae1",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T03:10:00Z"
     }
   ]
 }

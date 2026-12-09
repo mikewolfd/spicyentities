@@ -616,9 +616,11 @@ def test_assembled_people_and_judgements_preserve_private_individual_boundaries(
     assert by_role_aud[("clinician", "publishable")] == 0
     assert by_role_aud[("candidate", "publishable")] == 0
     # Wave 3B merged 23 witness-lobbyist entities into surviving bioguide/lda_lobbyist anchors (1,434 publishable),
-    # and Wave 2B minted 24,721 corroborated public-official & repeat/bio hearing witnesses (26,155 total publishable);
+    # Wave 2B minted 24,721 corroborated public-official & repeat/bio hearing witnesses, and Wave 3 (seed-v36)
+    # WITNESS-BIO-EXPANSION minted 509 additional corroborated hearing witnesses (18 bio HMAC repeat clusters +
+    # 491 verified 3B-A disclosure witnesses) -> 26,664 total publishable;
     # 30 internal (6 active held-touched + 1 Armitage + 23 3B merged redirects).
-    assert by_role_aud[("hearing_witness", "publishable")] == 26_155
+    assert by_role_aud[("hearing_witness", "publishable")] == 26_664
     assert by_role_aud[("hearing_witness", "internal_evidence_only")] == 30
     # Public officials (legislators, Article III judges, non-Article-III federal judges, Senate-nominated
     # executive officials) and registered Senate LDA lobbyists are publishable; constructed fixtures stay internal.

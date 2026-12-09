@@ -1724,8 +1724,8 @@
       "name": "witness_public_mint_admissions",
       "logicalType": "object",
       "physicalType": "table",
-      "dataGranularityDescription": "One corroborated public-official (Tier 2C) or repeat/bio-corroborated (Tier 2D) congressional hearing witness anchor admitted under owner-witness-publication@2026-12-08-v3.",
-      "description": "Internal admission evidence table backing Wave 2B corroborated hearing witness minting (witness-public-mint@v1) under owner-witness-publication@2026-12-08-v3. Feeds guard:witness-publication-ratified-only and guard:no-person-key-as-witness-key so single-appearance public-official witnesses publish fail-closed without synthetic self-judgements while uncorroborated private witnesses and quarantined appearances stay strictly internal_evidence_only.",
+      "dataGranularityDescription": "One corroborated public-official (Tier 2C), repeat/bio-corroborated (Tier 2D), or bio-expansion / verified 3B-A disclosure (Tier 3B) congressional hearing witness anchor admitted under owner-witness-publication@2026-12-08-v3.",
+      "description": "Internal admission evidence table backing Wave 2B (witness-public-mint@v1) and Wave 3 (witness-bio-expansion@v1) corroborated hearing witness minting under owner-witness-publication@2026-12-08-v3. Feeds guard:witness-publication-ratified-only and guard:no-person-key-as-witness-key so single-appearance public-official and verified 3B-A disclosure witnesses publish fail-closed without synthetic self-judgements while uncorroborated private witnesses and quarantined appearances stay strictly internal_evidence_only.",
       "properties": [
         {
           "name": "anchor_witness_key",
@@ -1746,14 +1746,14 @@
           "name": "admission_tier",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Corroborated admission tier (tier_2c_public_official, tier_2d_repeat_witness, or tier_2d_bio_corroborated).",
+          "description": "Corroborated admission tier (tier_2c_public_official, tier_2d_repeat_witness, tier_2d_bio_corroborated, tier_3b_bio_hmac_repeat, or tier_3b_bio_3ba_disclosure).",
           "required": true
         },
         {
           "name": "admission_basis",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Deterministic admission evidence basis (e.g. ct_org_kind:..., witness_type:..., military_rank, repeat_hearings:N, bio_corroborated).",
+          "description": "Deterministic non-PII admission evidence basis (e.g. ct_org_kind:..., witness_type:..., military_rank, repeat_hearings:N, bio_corroborated, bio_hmac_repeat:..., verified_3ba_disclosure:...).",
           "required": true
         },
         {
@@ -1787,7 +1787,7 @@
           "name": "method_version",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Admission method version (always witness-public-mint@v1).",
+          "description": "Admission method version (witness-public-mint@v1 or witness-bio-expansion@v1).",
           "required": true,
           "logicalTypeOptions": {
             "pattern": "^[a-z0-9][a-z0-9_.:-]*@[0-9A-Za-z][0-9A-Za-z_.+-]*$"
@@ -1797,7 +1797,7 @@
           "name": "actor",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Admission actor (always witness-public-mint@v1).",
+          "description": "Admission actor (witness-public-mint@v1 or witness-bio-expansion@v1).",
           "required": true
         },
         {

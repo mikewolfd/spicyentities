@@ -238,12 +238,21 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # corroborated WITNESS-PUBLIC-MINT (24,721 net-new Tier 2C public-official & Tier 2D repeat/bio hearing_witness people
 # via BulkRows, 57,247 appearances, 32,526 intra-witness dedupe links across 2 blind-audited strata totaling 35 precision
 # strata, L1 internal source/witness-public-mint-admissions backing fail-closed guard:witness-publication-ratified-only
-# under owner-witness-publication@2026-12-08-v3, 6,091 held/closed review queue rows, sealing Ledger Shard 12).
-SEED_VERSION = "seed-v35"
+# under owner-witness-publication@2026-12-08-v3, 6,091 held/closed review queue rows, sealing Ledger Shard 12);
+# seed-v36 (Wave 3 Bio-Signal & Verified 3B-A Witness Expansion + seed-v35 blind-review P2 fixes) fixes
+# guards.py wpm_admitted_people hearing_witness join and witness_public_mint.py skip_nulls=False clamping, and lands
+# zero-PII WITNESS-BIO-EXPANSION: Slice 3A link-only bridges onto existing active publishable seed-v35 people (+92
+# witness links across 5 100%-census audited strata: 36 contact HMAC + 28 domain/bar/ORCID + 28 3B-A career org,
+# +0 ledger IDs) and Slice 3B corroborated witness minting (+509 net-new hearing_witness ledger IDs, +527
+# ct_witness_appearance identifiers: 18 Louvain/Leiden bio-repeat clusters [36 appearances, 18 census-audited dedupe
+# links] + 491 verified 3B-A disclosure witnesses backed by L1 witness-public-mint-admissions under
+# owner-witness-publication@2026-12-08-v3), driving 3B-A witness join coverage from 50.3% to 99.8% across 41 audited
+# merge-bearing precision strata (0 PII bytes, all 31 quarantine holds preserved).
+SEED_VERSION = "seed-v36"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/people": ("wit-ct-people", "cl-scdb-receipts", "nom-receipts", "lda-lobbyists-receipts",
-                      "fec-candidates-receipts", "wit-public-mint-receipts"),
+                      "fec-candidates-receipts", "wit-public-mint-receipts", "wit-bio-exp-receipts"),
     "linked/entity-labels": ("gb-committee-labels", "gb-court-fjc-labels"),
     # F5: the owner memo decides the owner judgements, the UAB Medicine split and Delta Career Institute's
     # corrected organization row, and its deactivation event.
@@ -262,7 +271,13 @@ DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
                                  "wl2-nominee-position-audit", "wl2-courtlistener-audit", "wl2-lda-audit",
                                  "wl2-fec-candidate-audit",
                                  "wit-public-mint-receipts", "wit-public-mint-dedupe-links",
-                                 "wit-public-mint-official-dedupe-audit", "wit-public-mint-repeat-dedupe-audit"),
+                                 "wit-public-mint-official-dedupe-audit", "wit-public-mint-repeat-dedupe-audit",
+                                 "wit-bio-exp-receipts", "wit-bio-exp-contact-hmac-links",
+                                 "wit-bio-exp-domain-bar-orcid-links", "wit-bio-exp-3ba-career-org-links",
+                                 "wit-bio-exp-hmac-repeat-dedupe-links", "wit-bio-exp-contact-hmac-audit",
+                                 "wit-bio-exp-domain-bar-orcid-ct-audit", "wit-bio-exp-domain-bar-orcid-lda-audit",
+                                 "wit-bio-exp-3ba-career-org-ct-audit", "wit-bio-exp-3ba-career-org-lda-audit",
+                                 "wit-bio-exp-hmac-repeat-dedupe-audit"),
     "linked/organizations": ("est-a-reverify",),
     "linked/entity-lifecycle-events": ("est-a-reverify", "wit-ct-people", "lda-lobbyists-receipts"),
     "linked/entity-redirects": ("wit-ct-people", "lda-lobbyists-receipts"),
@@ -270,14 +285,14 @@ DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/review-queue": ("land3-unitid-locations", "rl-committee-cycles", "est-estimate-md", "wit-ct-witnesses",
                             "wit-ct-witness-key-map", "wit-ct-manifest", "wit-ct-people", "cl-scdb-receipts",
                             "nom-receipts", "lda-lobbyists-receipts", "fec-candidates-receipts",
-                            "wit-public-mint-receipts"),
+                            "wit-public-mint-receipts", "wit-bio-exp-receipts"),
     # Witness S1: the CT release decides each decision's witness_key status; the index and receipts tie the decisions
     # file to its spicy-regs generation.
     "source/identity-review-events": ("wit-ct-witnesses", "wit-ct-witness-key-map", "wit-ct-manifest",
                                       "wit-publication-index", "wit-receipts"),
     "source/ct-witness-appearances": ("wit-ct-manifest",),
     "source/ct-meetings": ("wit-ct-manifest",),
-    "source/witness-public-mint-admissions": ("wit-public-mint-receipts", "wit-ct-manifest"),
+    "source/witness-public-mint-admissions": ("wit-public-mint-receipts", "wit-bio-exp-receipts", "wit-ct-manifest"),
     "linked/entity-relationships": ("rl4-filing-edges", "rl4-receipts", "rl-receipts", "rl-publication-index",
                                     "rl5-receipts", "rl5-held", "rl5-endpoints", "rl5-summary",
                                     "nom-receipts", "nom-parsed", "lda-lobbyists-receipts"),

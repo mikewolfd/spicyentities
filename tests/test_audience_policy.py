@@ -618,11 +618,15 @@ def test_assembled_people_and_judgements_preserve_private_individual_boundaries(
     # Wave 3B merged 23 witness-lobbyist entities into surviving bioguide/lda_lobbyist anchors (1,434 publishable),
     # Wave 2B minted 24,721 corroborated public-official & repeat/bio hearing witnesses, Wave 3 (seed-v36)
     # WITNESS-BIO-EXPANSION minted 509 additional corroborated hearing witnesses (18 bio HMAC repeat clusters +
-    # 491 verified 3B-A disclosure witnesses), and Wave 4 (seed-v37) WITNESS-ALL-PUBLIC-MINT minted 45,937
-    # remaining clean human witnesses (565 Louvain/Leiden dedupe clusters + 45,372 single-hearing witnesses)
-    # -> 72,601 total publishable; 30 internal (6 active held-touched + 1 Armitage + 23 3B merged redirects).
-    assert by_role_aud[("hearing_witness", "publishable")] == 72_601
-    assert by_role_aud[("hearing_witness", "internal_evidence_only")] == 30
+    # 491 verified 3B-A disclosure witnesses), Wave 4 (seed-v37) WITNESS-ALL-PUBLIC-MINT minted 45,937
+    # remaining clean human witnesses (565 Louvain/Leiden dedupe clusters + 45,372 single-hearing witnesses),
+    # and Wave 5 (seed-v38) WITNESS-CLEANUP-RECOVERY consolidated 53 verified duplicate public-figure profiles
+    # (49 hearing_witness + 4 lobbyist -> internal_evidence_only merged redirects) and recovered 847 additional
+    # clean human witnesses (71 deduped clusters + 776 single-hearing) -> 73,399 publishable / 79 internal
+    # hearing_witness (6 active held-touched + 1 Armitage + 23 3B + 49 Wave 5 merged redirects), and
+    # 76,958 publishable / 4 internal lobbyist (4 Wave 5 merged redirects into executive_official anchors).
+    assert by_role_aud[("hearing_witness", "publishable")] == 73_399
+    assert by_role_aud[("hearing_witness", "internal_evidence_only")] == 79
     # Public officials (legislators, Article III judges, non-Article-III federal judges, Senate-nominated
     # executive officials) and registered Senate LDA lobbyists are publishable; constructed fixtures stay internal.
     assert by_role_aud[("legislator", "publishable")] == 13_063
@@ -633,8 +637,8 @@ def test_assembled_people_and_judgements_preserve_private_individual_boundaries(
     assert by_role_aud[("non_article_iii_judge", "internal_evidence_only")] == 0
     assert by_role_aud[("executive_official", "publishable")] == 6_196
     assert by_role_aud[("executive_official", "internal_evidence_only")] == 0
-    assert by_role_aud[("lobbyist", "publishable")] == 76_962
-    assert by_role_aud[("lobbyist", "internal_evidence_only")] == 0
+    assert by_role_aud[("lobbyist", "publishable")] == 76_958
+    assert by_role_aud[("lobbyist", "internal_evidence_only")] == 4
     assert by_role_aud[("federal_candidate", "publishable")] == 49_078
     assert by_role_aud[("federal_candidate", "internal_evidence_only")] == 0
 

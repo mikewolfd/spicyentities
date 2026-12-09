@@ -86,6 +86,30 @@ from spicyentities.precision import (
     WAPM_LINK_EXISTING_NOM_STRATUM,
     WAPM_LINK_EXISTING_CT_STRATUM,
     WAPM_DEDUPE_CT_STRATUM,
+    WCR_LINK_BIO_AUDIT_PIN,
+    WCR_LINK_CL_AUDIT_PIN,
+    WCR_LINK_FEC_AUDIT_PIN,
+    WCR_LINK_LDA_AUDIT_PIN,
+    WCR_LINK_NOM_AUDIT_PIN,
+    WCR_LINK_CT_AUDIT_PIN,
+    WCR_MERGE_CT_AUDIT_PIN,
+    WCR_MERGE_FEC_AUDIT_PIN,
+    WCR_MERGE_LDA_AUDIT_PIN,
+    WCR_MERGE_NOM_AUDIT_PIN,
+    WCR_MERGE_LDA_NOM_AUDIT_PIN,
+    WCR_DEDUPE_CT_AUDIT_PIN,
+    WCR_LINK_BIO_STRATUM,
+    WCR_LINK_CL_STRATUM,
+    WCR_LINK_FEC_STRATUM,
+    WCR_LINK_LDA_STRATUM,
+    WCR_LINK_NOM_STRATUM,
+    WCR_LINK_CT_STRATUM,
+    WCR_MERGE_CT_STRATUM,
+    WCR_MERGE_FEC_STRATUM,
+    WCR_MERGE_LDA_STRATUM,
+    WCR_MERGE_NOM_STRATUM,
+    WCR_MERGE_LDA_NOM_STRATUM,
+    WCR_DEDUPE_CT_STRATUM,
     person_merge_bearing_counts,
     pooled_lower,
     precision_gate,
@@ -127,13 +151,17 @@ def test_the_precision_gate_recomputes_the_pinned_bound_and_refuses_below_99() -
         WAPM_LINK_EXISTING_BIO_AUDIT_PIN, WAPM_LINK_EXISTING_LDA_AUDIT_PIN,
         WAPM_LINK_EXISTING_NOM_AUDIT_PIN, WAPM_LINK_EXISTING_CT_AUDIT_PIN,
         WAPM_DEDUPE_CT_AUDIT_PIN,
+        WCR_LINK_BIO_AUDIT_PIN, WCR_LINK_CL_AUDIT_PIN, WCR_LINK_FEC_AUDIT_PIN,
+        WCR_LINK_LDA_AUDIT_PIN, WCR_LINK_NOM_AUDIT_PIN, WCR_LINK_CT_AUDIT_PIN,
+        WCR_MERGE_CT_AUDIT_PIN, WCR_MERGE_FEC_AUDIT_PIN, WCR_MERGE_LDA_AUDIT_PIN,
+        WCR_MERGE_NOM_AUDIT_PIN, WCR_MERGE_LDA_NOM_AUDIT_PIN, WCR_DEDUPE_CT_AUDIT_PIN,
         "est-labels-a", "est-labels-b",
     )
     result = precision_gate()
     assert result["base_one_sided_lower"] == pytest.approx(0.9919561245342268, abs=1e-12)
-    assert result["n"] == 5707
-    assert result["n_eff"] == pytest.approx(997.2931386668843, abs=1e-12)
-    assert result["one_sided_lower"] == pytest.approx(0.9970006437683798, abs=1e-12)
+    assert result["n"] == 6131
+    assert result["n_eff"] == pytest.approx(1007.1309123280909, abs=1e-12)
+    assert result["one_sided_lower"] == pytest.approx(0.9970298982817067, abs=1e-12)
     assert result["one_sided_lower"] >= THRESHOLD and "report-only" in result["description"]
     assert result["covered_strata"][WITNESS_STRATUM] == {"N_h": 3370, "n": 20, "successes": 20, "census": False}
     assert result["covered_strata"][VOTEVIEW_R2_STRATUM] == {"N_h": 1, "n": 1, "successes": 1, "census": True}
@@ -171,6 +199,18 @@ def test_the_precision_gate_recomputes_the_pinned_bound_and_refuses_below_99() -
     assert result["covered_strata"][WAPM_LINK_EXISTING_NOM_STRATUM] == {"N_h": 60, "n": 60, "successes": 60, "census": True}
     assert result["covered_strata"][WAPM_LINK_EXISTING_CT_STRATUM] == {"N_h": 715, "n": 100, "successes": 100, "census": False}
     assert result["covered_strata"][WAPM_DEDUPE_CT_STRATUM] == {"N_h": 597, "n": 100, "successes": 100, "census": False}
+    assert result["covered_strata"][WCR_LINK_BIO_STRATUM] == {"N_h": 15, "n": 15, "successes": 15, "census": True}
+    assert result["covered_strata"][WCR_LINK_CL_STRATUM] == {"N_h": 3, "n": 3, "successes": 3, "census": True}
+    assert result["covered_strata"][WCR_LINK_FEC_STRATUM] == {"N_h": 2, "n": 2, "successes": 2, "census": True}
+    assert result["covered_strata"][WCR_LINK_LDA_STRATUM] == {"N_h": 47, "n": 47, "successes": 47, "census": True}
+    assert result["covered_strata"][WCR_LINK_NOM_STRATUM] == {"N_h": 35, "n": 35, "successes": 35, "census": True}
+    assert result["covered_strata"][WCR_LINK_CT_STRATUM] == {"N_h": 238, "n": 100, "successes": 100, "census": False}
+    assert result["covered_strata"][WCR_MERGE_CT_STRATUM] == {"N_h": 84, "n": 84, "successes": 84, "census": True}
+    assert result["covered_strata"][WCR_MERGE_FEC_STRATUM] == {"N_h": 2, "n": 2, "successes": 2, "census": True}
+    assert result["covered_strata"][WCR_MERGE_LDA_STRATUM] == {"N_h": 3, "n": 3, "successes": 3, "census": True}
+    assert result["covered_strata"][WCR_MERGE_NOM_STRATUM] == {"N_h": 29, "n": 29, "successes": 29, "census": True}
+    assert result["covered_strata"][WCR_MERGE_LDA_NOM_STRATUM] == {"N_h": 4, "n": 4, "successes": 4, "census": True}
+    assert result["covered_strata"][WCR_DEDUPE_CT_STRATUM] == {"N_h": 135, "n": 100, "successes": 100, "census": False}
     # The witness stratum alone added to est-v3 (N=40,366, n=453) clears 0.99 honestly.
     estimate = json.loads(load_pins().bytes(ESTIMATE_PIN))
     strata = [{"N_h": s["N_h"], "census": s["census"], **s["primary"]}
@@ -185,8 +225,8 @@ def test_the_precision_gate_recomputes_the_pinned_bound_and_refuses_below_99() -
 
 
 def test_the_precision_gate_checks_actual_release_strata_including_witnesses_and_voteview_r2() -> None:
-    """ss-i77f + Wave 2/3/4/2A/2B/3/4 (seed-v37): the gate reads the actual release's active positive merge-bearing person
-    judgements, covers all 46 strata (41 seed-v36 + 5 WITNESS-ALL-PUBLIC-MINT audited strata),
+    """ss-i77f + Wave 2/3/4/2A/2B/3/4/5 (seed-v38): the gate reads the actual release's active positive merge-bearing person
+    judgements, covers all 58 strata (46 seed-v37 + 12 WITNESS-CLEANUP-RECOVERY audited strata),
     exempts individual owner:adjudication E4 verdicts, and recomputes the lower bound over actual release counts."""
     require_phase2_bundles()
     require_ledger_shards()
@@ -194,7 +234,7 @@ def test_the_precision_gate_checks_actual_release_strata_including_witnesses_and
     judgements = _release_judgements()
     result = precision_gate(pins, judgements=judgements)
     assert result["release_checked"] is True
-    assert result["strata"] == 46
+    assert result["strata"] == 58
     assert result["release_strata"][WITNESS_STRATUM] == 3370
     assert result["release_strata"][VOTEVIEW_R2_STRATUM] == 1
     assert result["release_strata"][CL_FJC_STRATUM] == 3710
@@ -231,8 +271,20 @@ def test_the_precision_gate_checks_actual_release_strata_including_witnesses_and
     assert result["release_strata"][WAPM_LINK_EXISTING_NOM_STRATUM] == 60
     assert result["release_strata"][WAPM_LINK_EXISTING_CT_STRATUM] == 715
     assert result["release_strata"][WAPM_DEDUPE_CT_STRATUM] == 597
-    assert result["release_rows"] == 121_021  # 119,647 seed-v36 + 1,374 WITNESS-ALL-PUBLIC-MINT
-    assert result["n"] == 5707 and result["one_sided_lower"] >= THRESHOLD
+    assert result["release_strata"][WCR_LINK_BIO_STRATUM] == 15
+    assert result["release_strata"][WCR_LINK_CL_STRATUM] == 3
+    assert result["release_strata"][WCR_LINK_FEC_STRATUM] == 2
+    assert result["release_strata"][WCR_LINK_LDA_STRATUM] == 47
+    assert result["release_strata"][WCR_LINK_NOM_STRATUM] == 35
+    assert result["release_strata"][WCR_LINK_CT_STRATUM] == 238
+    assert result["release_strata"][WCR_MERGE_CT_STRATUM] == 84
+    assert result["release_strata"][WCR_MERGE_FEC_STRATUM] == 2
+    assert result["release_strata"][WCR_MERGE_LDA_STRATUM] == 3
+    assert result["release_strata"][WCR_MERGE_NOM_STRATUM] == 29
+    assert result["release_strata"][WCR_MERGE_LDA_NOM_STRATUM] == 4
+    assert result["release_strata"][WCR_DEDUPE_CT_STRATUM] == 135
+    assert result["release_rows"] == 121_618  # 121,021 seed-v37 + 597 WITNESS-CLEANUP-RECOVERY
+    assert result["n"] == 6131 and result["one_sided_lower"] >= THRESHOLD
     # Individual owner:adjudication verdicts (Heffernan, Bartlett) are not gated strata; rule ratifications ARE.
     counts = person_merge_bearing_counts(judgements)
     assert not any("owner-adjudication@" in s for s in counts)
@@ -390,7 +442,7 @@ def test_post_estimate_audit_registry_folds_new_strata_and_rejects_digest_mismat
     aug_pins = AugmentedPins({"wave2-lobbyist-audit": audit_payload}, {"wave2-lobbyist-audit": audit_sha})
 
     res = precision_gate(aug_pins, post_estimate_registry=extended_registry)  # type: ignore[arg-type]
-    assert res["n"] == 5707 + 40
+    assert res["n"] == 6131 + 40
     assert res["one_sided_lower"] >= THRESHOLD
     assert res["covered_strata"][new_stratum] == {"N_h": 4_000, "n": 40, "successes": 40, "census": False}
     assert res["audit_pins"]["wave2-lobbyist-audit"] == audit_sha
@@ -420,8 +472,8 @@ def test_plan_stratum_sample_size_reproduces_kish_neff_cliff_and_plans_budgets()
 
     # Reproduce exact baseline pooled_lower() via simulate_pooled_lower().
     base_sim = simulate_pooled_lower(baseline)
-    assert base_sim["n_eff"] == pytest.approx(997.2931386668843, abs=1e-12)
-    assert base_sim["one_sided_lower"] == pytest.approx(0.9970006437683798, abs=1e-12)
+    assert base_sim["n_eff"] == pytest.approx(1007.1309123280909, abs=1e-12)
+    assert base_sim["one_sided_lower"] == pytest.approx(0.9970298982817067, abs=1e-12)
     assert base_sim["clears_threshold"] is True
 
     # Kish n_eff cliff: adding a large new stratum N_h = 51,755 with 0 errors fails at n_h=20 and n_h=30!
@@ -435,17 +487,17 @@ def test_plan_stratum_sample_size_reproduces_kish_neff_cliff_and_plans_budgets()
     assert plan_99["feasible"] is True
     n_req = plan_99["n_h"]
     assert n_req == 32
-    assert plan_99["n_eff"] == pytest.approx(303.55813890739654, abs=1e-6)
+    assert plan_99["n_eff"] == pytest.approx(305.65837708606733, abs=1e-6)
     assert plan_99["one_sided_lower"] >= THRESHOLD
     sim_below = simulate_pooled_lower(baseline, [("wave3-large", 51_755, 0, n_req - 1)])
     assert sim_below["one_sided_lower"] < THRESHOLD
 
     # Tolerating 1 error in the new stratum pushes the required sample well above 85 (and >=115 at 0.992 margin).
     plan_err1 = plan_stratum_sample_size(baseline, ("wave3-large", 51_755, 1), target_lower=THRESHOLD)
-    assert plan_err1["feasible"] is True and plan_err1["n_h"] == 89
+    assert plan_err1["feasible"] is True and plan_err1["n_h"] == 88
     assert plan_err1["one_sided_lower"] >= THRESHOLD
     plan_err1_992 = plan_stratum_sample_size(baseline, ("wave3-large", 51_755, 1), target_lower=0.992)
-    assert plan_err1_992["feasible"] is True and plan_err1_992["n_h"] == 117
+    assert plan_err1_992["feasible"] is True and plan_err1_992["n_h"] == 116
     assert plan_err1_992["one_sided_lower"] >= 0.992
 
     # Standalone (unpooled) stratum N_h = 51,755 at 0 errors requires n_h = 299 (classic 3/n rule of thumb).

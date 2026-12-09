@@ -166,6 +166,13 @@ RULINGS: Mapping[str, Ruling] = {
         "Existing-person witness link matched multiple incompatible active publishable seed-v36 people "
         "(Wave 4 witness-all-public-mint@v1): held without merging distinct entities",
     ),
+    # Wave 5 witness cleanup & dirty-row recovery (seed-v38): remaining post-merge ambiguous targets held.
+    "witness-cleanup-recovery-held": Ruling(
+        0,
+        "held",
+        "Wave 5 witness-cleanup-recovery candidate matched multiple incompatible post-merge active people "
+        "or was cut by anti-chaining/conflict gate: held without merging distinct entities",
+    ),
     # 15 unnormalizable mentions
     "e3-s15-no-information": Ruling(15, "closed", "placeholder name with no information: no mention, no edge"),
 }
@@ -356,6 +363,7 @@ CATEGORY_RULINGS: Mapping[str, str] = {
     "witness-all-public-mint-dirty-excluded": "witness-all-public-mint-dirty-excluded",
     "witness-all-public-mint-community-cut": "witness-all-public-mint-community-cut",
     "witness-all-public-mint-ambiguous-target": "witness-all-public-mint-ambiguous-target",
+    "witness-cleanup-recovery-held": "witness-cleanup-recovery-held",
 }
 
 

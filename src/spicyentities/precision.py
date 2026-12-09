@@ -149,6 +149,43 @@ WAPM_LINK_EXISTING_LDA_AUDIT_SHA256 = "94da8176c648fc44445f8ecb8c31942850de80c11
 WAPM_LINK_EXISTING_NOM_AUDIT_SHA256 = "16c56e21b8b0fbfc011685b540ac89bb33cdb46f6bfbefbdb0029fd0ed9664cf"
 WAPM_LINK_EXISTING_CT_AUDIT_SHA256 = "b9fbfbde1752dca93ca892cb989ecf80c2e59204b57172edc9fcf2f41ca16583"
 WAPM_DEDUPE_CT_AUDIT_SHA256 = "1301f2336dc3ef1e056faeacac58227eedcdc27a9d3ac211a41e8a0a6193cadf"
+# Wave 5 (seed-v38) digest-pinned blind-audit strata (WITNESS-CLEANUP-RECOVERY, 12 merge-bearing strata, 426/426 SAME, 0 PII).
+WCR_LINK_BIO_AUDIT_PIN = "wit-cleanup-link-bio-audit"
+WCR_LINK_CL_AUDIT_PIN = "wit-cleanup-link-cl-audit"
+WCR_LINK_FEC_AUDIT_PIN = "wit-cleanup-link-fec-audit"
+WCR_LINK_LDA_AUDIT_PIN = "wit-cleanup-link-lda-audit"
+WCR_LINK_NOM_AUDIT_PIN = "wit-cleanup-link-nom-audit"
+WCR_LINK_CT_AUDIT_PIN = "wit-cleanup-link-ct-audit"
+WCR_MERGE_CT_AUDIT_PIN = "wit-cleanup-merge-ct-audit"
+WCR_MERGE_FEC_AUDIT_PIN = "wit-cleanup-merge-fec-audit"
+WCR_MERGE_LDA_AUDIT_PIN = "wit-cleanup-merge-lda-audit"
+WCR_MERGE_NOM_AUDIT_PIN = "wit-cleanup-merge-nom-audit"
+WCR_MERGE_LDA_NOM_AUDIT_PIN = "wit-cleanup-merge-lda-nom-audit"
+WCR_DEDUPE_CT_AUDIT_PIN = "wit-cleanup-dedupe-ct-audit"
+WCR_LINK_BIO_STRATUM = "person:bioguide~ct_witness_appearance@witness-cleanup-link-existing@v1"
+WCR_LINK_CL_STRATUM = "person:courtlistener_person~ct_witness_appearance@witness-cleanup-link-existing@v1"
+WCR_LINK_FEC_STRATUM = "person:ct_witness_appearance~fec_candidate@witness-cleanup-link-existing@v1"
+WCR_LINK_LDA_STRATUM = "person:ct_witness_appearance~lda_lobbyist@witness-cleanup-link-existing@v1"
+WCR_LINK_NOM_STRATUM = "person:ct_witness_appearance~senate_nomination@witness-cleanup-link-existing@v1"
+WCR_LINK_CT_STRATUM = "person:ct_witness_appearance~ct_witness_appearance@witness-cleanup-link-existing@v1"
+WCR_MERGE_CT_STRATUM = "person:ct_witness_appearance~ct_witness_appearance@witness-cleanup-merge@v1"
+WCR_MERGE_FEC_STRATUM = "person:ct_witness_appearance~fec_candidate@witness-cleanup-merge@v1"
+WCR_MERGE_LDA_STRATUM = "person:ct_witness_appearance~lda_lobbyist@witness-cleanup-merge@v1"
+WCR_MERGE_NOM_STRATUM = "person:ct_witness_appearance~senate_nomination@witness-cleanup-merge@v1"
+WCR_MERGE_LDA_NOM_STRATUM = "person:lda_lobbyist~senate_nomination@witness-cleanup-merge@v1"
+WCR_DEDUPE_CT_STRATUM = "person:ct_witness_appearance~ct_witness_appearance@witness-cleanup-dedupe@v1"
+WCR_LINK_BIO_AUDIT_SHA256 = "1e6a90198b8c2e32f829be460e7df37e9e9542761c58d0f4d3e57fd6cc15cbad"
+WCR_LINK_CL_AUDIT_SHA256 = "8e8616d0ddead03b1001456b84752b871fc776ff3696ae3e40c6b1b9380f644b"
+WCR_LINK_FEC_AUDIT_SHA256 = "d67d1308cb516429fec9b515b214e023889b7986512010a6ee2af9323b358617"
+WCR_LINK_LDA_AUDIT_SHA256 = "539c48c4cf21b5707448929b3ef3dd6dd6e034b6f2c73b7bd394b638d034b08b"
+WCR_LINK_NOM_AUDIT_SHA256 = "8ac066ee821c2419b4adbbeea2057382809276aa32ef365eef37ab185f12463f"
+WCR_LINK_CT_AUDIT_SHA256 = "2626b68b71e1c876ec26fed568808b511f6bb16bce07c745fa200e95a65e0961"
+WCR_MERGE_CT_AUDIT_SHA256 = "7ad40108540a88e2e2713ac209c0e39cc4d9c8a2716934603cdc7b69c9325138"
+WCR_MERGE_FEC_AUDIT_SHA256 = "5a2fd15f9f324870d1d8dc12b7c37079199ad2f1fad5ecf6d449e3a12245010b"
+WCR_MERGE_LDA_AUDIT_SHA256 = "d1966a62a02d54ac380052f4ad51fd3c90feacf272bca55b3e839747eafa4d4f"
+WCR_MERGE_NOM_AUDIT_SHA256 = "0c70cdf5be2d3dc34e8a3baf9d9629c512d35cfde837af5fd5861094377484d4"
+WCR_MERGE_LDA_NOM_AUDIT_SHA256 = "6c0827c8259d68b170e72b18cdbe7e7975655127251d3017c2ef97a53e512b5c"
+WCR_DEDUPE_CT_AUDIT_SHA256 = "c41cf622504277b847eaed5bce25bee84536bc14d831eee7514b8b24339c711d"
 # Individual E4 human adjudications (Heffernan, Bartlett) are per-pair owner verdicts, not automated/rule strata.
 # Rule ratifications (`owner:rule-ratification@...`) are NOT exempted: they cover bulk rule output and must be audited.
 OWNER_ADJUDICATION_ACTOR = "owner:adjudication"
@@ -1063,6 +1100,34 @@ POST_ESTIMATE_AUDIT_REGISTRY: tuple[PostEstimateAuditEntry, ...] = (
             census=False,
         ),
     ),
+    # Wave 5 (seed-v38): Witness Cleanup, Duplicate Consolidation & Dirty-Row Recovery (12 audited merge-bearing strata, 426/426 SAME).
+    *[
+        PostEstimateAuditEntry(
+            stratum=_s,
+            evidence_pin=_p,
+            N_h=_N,
+            n=_n,
+            successes=_n,
+            census=_c,
+            optional=True,
+            expected_sha256=_sha,
+            validator=make_json_audit_validator(stratum=_s, N_h=_N, n=_n, successes=_n, census=_c),
+        )
+        for _s, _p, _N, _n, _c, _sha in (
+            (WCR_LINK_BIO_STRATUM, WCR_LINK_BIO_AUDIT_PIN, 15, 15, True, WCR_LINK_BIO_AUDIT_SHA256),
+            (WCR_LINK_CL_STRATUM, WCR_LINK_CL_AUDIT_PIN, 3, 3, True, WCR_LINK_CL_AUDIT_SHA256),
+            (WCR_LINK_FEC_STRATUM, WCR_LINK_FEC_AUDIT_PIN, 2, 2, True, WCR_LINK_FEC_AUDIT_SHA256),
+            (WCR_LINK_LDA_STRATUM, WCR_LINK_LDA_AUDIT_PIN, 47, 47, True, WCR_LINK_LDA_AUDIT_SHA256),
+            (WCR_LINK_NOM_STRATUM, WCR_LINK_NOM_AUDIT_PIN, 35, 35, True, WCR_LINK_NOM_AUDIT_SHA256),
+            (WCR_LINK_CT_STRATUM, WCR_LINK_CT_AUDIT_PIN, 238, 100, False, WCR_LINK_CT_AUDIT_SHA256),
+            (WCR_MERGE_CT_STRATUM, WCR_MERGE_CT_AUDIT_PIN, 84, 84, True, WCR_MERGE_CT_AUDIT_SHA256),
+            (WCR_MERGE_FEC_STRATUM, WCR_MERGE_FEC_AUDIT_PIN, 2, 2, True, WCR_MERGE_FEC_AUDIT_SHA256),
+            (WCR_MERGE_LDA_STRATUM, WCR_MERGE_LDA_AUDIT_PIN, 3, 3, True, WCR_MERGE_LDA_AUDIT_SHA256),
+            (WCR_MERGE_NOM_STRATUM, WCR_MERGE_NOM_AUDIT_PIN, 29, 29, True, WCR_MERGE_NOM_AUDIT_SHA256),
+            (WCR_MERGE_LDA_NOM_STRATUM, WCR_MERGE_LDA_NOM_AUDIT_PIN, 4, 4, True, WCR_MERGE_LDA_NOM_AUDIT_SHA256),
+            (WCR_DEDUPE_CT_STRATUM, WCR_DEDUPE_CT_AUDIT_PIN, 135, 100, False, WCR_DEDUPE_CT_AUDIT_SHA256),
+        )
+    ],
 )
 
 

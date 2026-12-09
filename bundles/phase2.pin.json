@@ -1603,6 +1603,204 @@
       "sha256": "842ea7a43395baa6245fddcaf0d3b33dbd446293bc6a6d340af1059a2fffc870",
       "sourceUrl": null,
       "fetchedAt": "2026-12-09T05:30:00Z"
+    },
+    {
+      "name": "wit-cleanup-receipts",
+      "bundle": "WITNESS-CLEANUP-RECOVERY",
+      "path": "WITNESS-CLEANUP-RECOVERY/RECEIPTS.json",
+      "bytes": 10685,
+      "sha256": "1d95c56171c62d8b9ff73262e40e0388b2f7a9bb9094b332213016065170e02c",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-09T06:00:00Z"
+    },
+    {
+      "name": "wit-cleanup-merge-redirects",
+      "bundle": "WITNESS-CLEANUP-RECOVERY",
+      "path": "WITNESS-CLEANUP-RECOVERY/out/wcr_merge_redirects.parquet",
+      "bytes": 12833,
+      "sha256": "23cbf5227e90632bdcd1798282a74fa245744287bdca999c255160210331244d",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-09T06:00:00Z"
+    },
+    {
+      "name": "wit-cleanup-merge-links",
+      "bundle": "WITNESS-CLEANUP-RECOVERY",
+      "path": "WITNESS-CLEANUP-RECOVERY/out/wcr_merge_links.parquet",
+      "bytes": 10565,
+      "sha256": "fe0d871c8ef6c0a893dbdc280df829b1657caf6deb3416d2fdf7a25fddf3f18c",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-09T06:00:00Z"
+    },
+    {
+      "name": "wit-cleanup-existing-links",
+      "bundle": "WITNESS-CLEANUP-RECOVERY",
+      "path": "WITNESS-CLEANUP-RECOVERY/out/wcr_existing_links.parquet",
+      "bytes": 47749,
+      "sha256": "01a3e69e35001a5a218f5d79514ed3765595ae1433ead6c9764f47653af362ba",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-09T06:00:00Z"
+    },
+    {
+      "name": "wit-cleanup-people",
+      "bundle": "WITNESS-CLEANUP-RECOVERY",
+      "path": "WITNESS-CLEANUP-RECOVERY/out/wcr_mint_people.parquet",
+      "bytes": 42589,
+      "sha256": "2dc9958827f717b9cc5b5b440b0965038212bca86fb062a193b1c56de5716f38",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-09T06:00:00Z"
+    },
+    {
+      "name": "wit-cleanup-memberships",
+      "bundle": "WITNESS-CLEANUP-RECOVERY",
+      "path": "WITNESS-CLEANUP-RECOVERY/out/wcr_mint_memberships.parquet",
+      "bytes": 49943,
+      "sha256": "f0023021857ea37c385fb9ec6ee3d548fb85f8004eedbfdf3edb72e561247ffa",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-09T06:00:00Z"
+    },
+    {
+      "name": "wit-cleanup-dedupe-links",
+      "bundle": "WITNESS-CLEANUP-RECOVERY",
+      "path": "WITNESS-CLEANUP-RECOVERY/out/wcr_dedupe_links.parquet",
+      "bytes": 24305,
+      "sha256": "ce935043695b0635fd964fa6b1b07f72ef0b628ed1608236acf66e38a125c909",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-09T06:00:00Z"
+    },
+    {
+      "name": "wit-cleanup-admissions",
+      "bundle": "WITNESS-CLEANUP-RECOVERY",
+      "path": "WITNESS-CLEANUP-RECOVERY/out/wcr_mint_admissions.parquet",
+      "bytes": 22856,
+      "sha256": "88820e41dca6f16e11fe8aef4f52444dffdf6c20355e68e516501e4cee428798",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-09T06:00:00Z"
+    },
+    {
+      "name": "wit-cleanup-held",
+      "bundle": "WITNESS-CLEANUP-RECOVERY",
+      "path": "WITNESS-CLEANUP-RECOVERY/out/wcr_held_candidates.parquet",
+      "bytes": 6389,
+      "sha256": "d60162c7ea819d3f7feab2a858c7f45bd39b8cdf1b19fe8b48cecd83a8133a5a",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-09T06:00:00Z"
+    },
+    {
+      "name": "wit-cleanup-link-bio-audit",
+      "bundle": "WITNESS-CLEANUP-RECOVERY",
+      "path": "WITNESS-CLEANUP-RECOVERY/audit/wcr_audit_person_bioguide_ct_witness_appearance_witness_cleanup_link_existing_v1.json",
+      "bytes": 7442,
+      "sha256": "1e6a90198b8c2e32f829be460e7df37e9e9542761c58d0f4d3e57fd6cc15cbad",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T06:00:00Z"
+    },
+    {
+      "name": "wit-cleanup-link-cl-audit",
+      "bundle": "WITNESS-CLEANUP-RECOVERY",
+      "path": "WITNESS-CLEANUP-RECOVERY/audit/wcr_audit_person_courtlistener_person_ct_witness_appearance_witness_cleanup_link_existing_v1.json",
+      "bytes": 1839,
+      "sha256": "8e8616d0ddead03b1001456b84752b871fc776ff3696ae3e40c6b1b9380f644b",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T06:00:00Z"
+    },
+    {
+      "name": "wit-cleanup-link-fec-audit",
+      "bundle": "WITNESS-CLEANUP-RECOVERY",
+      "path": "WITNESS-CLEANUP-RECOVERY/audit/wcr_audit_person_ct_witness_appearance_fec_candidate_witness_cleanup_link_existing_v1.json",
+      "bytes": 1314,
+      "sha256": "d67d1308cb516429fec9b515b214e023889b7986512010a6ee2af9323b358617",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T06:00:00Z"
+    },
+    {
+      "name": "wit-cleanup-link-lda-audit",
+      "bundle": "WITNESS-CLEANUP-RECOVERY",
+      "path": "WITNESS-CLEANUP-RECOVERY/audit/wcr_audit_person_ct_witness_appearance_lda_lobbyist_witness_cleanup_link_existing_v1.json",
+      "bytes": 23394,
+      "sha256": "539c48c4cf21b5707448929b3ef3dd6dd6e034b6f2c73b7bd394b638d034b08b",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T06:00:00Z"
+    },
+    {
+      "name": "wit-cleanup-link-nom-audit",
+      "bundle": "WITNESS-CLEANUP-RECOVERY",
+      "path": "WITNESS-CLEANUP-RECOVERY/audit/wcr_audit_person_ct_witness_appearance_senate_nomination_witness_cleanup_link_existing_v1.json",
+      "bytes": 18167,
+      "sha256": "8ac066ee821c2419b4adbbeea2057382809276aa32ef365eef37ab185f12463f",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T06:00:00Z"
+    },
+    {
+      "name": "wit-cleanup-link-ct-audit",
+      "bundle": "WITNESS-CLEANUP-RECOVERY",
+      "path": "WITNESS-CLEANUP-RECOVERY/audit/wcr_audit_person_ct_witness_appearance_ct_witness_appearance_witness_cleanup_link_existing_v1.json",
+      "bytes": 53027,
+      "sha256": "2626b68b71e1c876ec26fed568808b511f6bb16bce07c745fa200e95a65e0961",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T06:00:00Z"
+    },
+    {
+      "name": "wit-cleanup-merge-ct-audit",
+      "bundle": "WITNESS-CLEANUP-RECOVERY",
+      "path": "WITNESS-CLEANUP-RECOVERY/audit/wcr_audit_person_ct_witness_appearance_ct_witness_appearance_witness_cleanup_merge_v1.json",
+      "bytes": 31789,
+      "sha256": "7ad40108540a88e2e2713ac209c0e39cc4d9c8a2716934603cdc7b69c9325138",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T06:00:00Z"
+    },
+    {
+      "name": "wit-cleanup-merge-fec-audit",
+      "bundle": "WITNESS-CLEANUP-RECOVERY",
+      "path": "WITNESS-CLEANUP-RECOVERY/audit/wcr_audit_person_ct_witness_appearance_fec_candidate_witness_cleanup_merge_v1.json",
+      "bytes": 1028,
+      "sha256": "5a2fd15f9f324870d1d8dc12b7c37079199ad2f1fad5ecf6d449e3a12245010b",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T06:00:00Z"
+    },
+    {
+      "name": "wit-cleanup-merge-lda-audit",
+      "bundle": "WITNESS-CLEANUP-RECOVERY",
+      "path": "WITNESS-CLEANUP-RECOVERY/audit/wcr_audit_person_ct_witness_appearance_lda_lobbyist_witness_cleanup_merge_v1.json",
+      "bytes": 1378,
+      "sha256": "d1966a62a02d54ac380052f4ad51fd3c90feacf272bca55b3e839747eafa4d4f",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T06:00:00Z"
+    },
+    {
+      "name": "wit-cleanup-merge-nom-audit",
+      "bundle": "WITNESS-CLEANUP-RECOVERY",
+      "path": "WITNESS-CLEANUP-RECOVERY/audit/wcr_audit_person_ct_witness_appearance_senate_nomination_witness_cleanup_merge_v1.json",
+      "bytes": 11072,
+      "sha256": "0c70cdf5be2d3dc34e8a3baf9d9629c512d35cfde837af5fd5861094377484d4",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T06:00:00Z"
+    },
+    {
+      "name": "wit-cleanup-merge-lda-nom-audit",
+      "bundle": "WITNESS-CLEANUP-RECOVERY",
+      "path": "WITNESS-CLEANUP-RECOVERY/audit/wcr_audit_person_lda_lobbyist_senate_nomination_witness_cleanup_merge_v1.json",
+      "bytes": 1688,
+      "sha256": "6c0827c8259d68b170e72b18cdbe7e7975655127251d3017c2ef97a53e512b5c",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T06:00:00Z"
+    },
+    {
+      "name": "wit-cleanup-dedupe-ct-audit",
+      "bundle": "WITNESS-CLEANUP-RECOVERY",
+      "path": "WITNESS-CLEANUP-RECOVERY/audit/wcr_audit_person_ct_witness_appearance_ct_witness_appearance_witness_cleanup_dedupe_v1.json",
+      "bytes": 40356,
+      "sha256": "c41cf622504277b847eaed5bce25bee84536bc14d831eee7514b8b24339c711d",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T06:00:00Z"
+    },
+    {
+      "name": "wit-cleanup-single-hearing-audit",
+      "bundle": "WITNESS-CLEANUP-RECOVERY",
+      "path": "WITNESS-CLEANUP-RECOVERY/audit/wcr_single_hearing_audit.json",
+      "bytes": 18837,
+      "sha256": "b21fe02ae60d128253a26f8fbd1d245ecd3eb499ac2c4009382f796a41ae3c1f",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T06:00:00Z"
     }
   ]
 }

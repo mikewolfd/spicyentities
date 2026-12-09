@@ -652,6 +652,40 @@ REGISTRY: Mapping[str, SourceSpec] = {
             "est-labels-a", "est-labels-b", "est-b2-labels-a", "est-b2-labels-b",
         ),
     ),
+    "witness-cleanup-recovery": SourceSpec(
+        source_id="witness-cleanup-recovery",
+        family="WIT",
+        bundle="WITNESS-CLEANUP-RECOVERY",
+        title="Wave 5 Witness Cleanup, Verified Duplicate Consolidation & Dirty-Row Recovery",
+        module="spicyentities.acquisitions.witness_cleanup_recovery",
+        upstream_urls=(
+            "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+        ),
+        pinning_policy="SHA-256 verified against CT release 679a3112 + seed-v37 catalog; 12 merge-bearing blind audits + hygiene audit pinned in bundles/phase2.pin.json.",
+        expected_outputs=(
+            "WITNESS-CLEANUP-RECOVERY/RECEIPTS.json",
+            "WITNESS-CLEANUP-RECOVERY/out/wcr_merge_redirects.parquet",
+            "WITNESS-CLEANUP-RECOVERY/out/wcr_merge_links.parquet",
+            "WITNESS-CLEANUP-RECOVERY/out/wcr_existing_links.parquet",
+            "WITNESS-CLEANUP-RECOVERY/out/wcr_mint_people.parquet",
+            "WITNESS-CLEANUP-RECOVERY/out/wcr_mint_memberships.parquet",
+            "WITNESS-CLEANUP-RECOVERY/out/wcr_dedupe_links.parquet",
+            "WITNESS-CLEANUP-RECOVERY/out/wcr_mint_admissions.parquet",
+            "WITNESS-CLEANUP-RECOVERY/out/wcr_held_candidates.parquet",
+        ),
+        audience_policy="publishable public congressional witnesses under owner-witness-publication@2026-12-08-v3; retired duplicates internal_evidence_only with 1-hop entity-redirects; L1 admissions internal_evidence_only.",
+        statutory_notes="Zero PII bytes verified fail-closed; all 31 open identity-review-quarantine holds and non-testifying written-record exclusions preserved.",
+        pinned_bundle_keys=(
+            "wit-cleanup-receipts", "wit-cleanup-merge-redirects", "wit-cleanup-merge-links",
+            "wit-cleanup-existing-links", "wit-cleanup-people", "wit-cleanup-memberships",
+            "wit-cleanup-dedupe-links", "wit-cleanup-admissions", "wit-cleanup-held",
+            "wit-cleanup-link-bio-audit", "wit-cleanup-link-cl-audit", "wit-cleanup-link-fec-audit",
+            "wit-cleanup-link-lda-audit", "wit-cleanup-link-nom-audit", "wit-cleanup-link-ct-audit",
+            "wit-cleanup-merge-ct-audit", "wit-cleanup-merge-fec-audit", "wit-cleanup-merge-lda-audit",
+            "wit-cleanup-merge-nom-audit", "wit-cleanup-merge-lda-nom-audit",
+            "wit-cleanup-dedupe-ct-audit", "wit-cleanup-single-hearing-audit",
+        ),
+    ),
 }
 
 

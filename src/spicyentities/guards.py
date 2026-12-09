@@ -1039,13 +1039,20 @@ def _audited_cross_source_witness_predicate(alias: str = "") -> str:
         f"({p}left_source_system = 'bioguide' AND {p}right_source_system = 'ct_witness_appearance')"
         f" OR ({p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system IN ('lda_lobbyist', 'senate_nomination'))"
         "))"
+        # Wave 5 (WITNESS-CLEANUP-RECOVERY Pass 1 & verified duplicate merges, seed-v38, 8 cross-system strata)
+        f" OR ({p}actor = 'witness-cleanup-recovery@v1' AND {p}evidence_grade = 'E4'"
+        f" AND {p}method_version IN ('witness-cleanup-link-existing@v1', 'witness-cleanup-merge@v1') AND ("
+        f"({p}left_source_system IN ('bioguide', 'courtlistener_person') AND {p}right_source_system = 'ct_witness_appearance')"
+        f" OR ({p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system IN ('fec_candidate', 'lda_lobbyist', 'senate_nomination'))"
+        "))"
         ")"
     )
 
 
 def _audited_ct_to_ct_bridge_predicate(alias: str = "") -> str:
-    """SQL predicate matching the 4 blind-audited ``ct_witness_appearance ~ ct_witness_appearance`` link-only
-    bridges onto existing admitted or externally-anchored people (3 Wave 3 Slice 3A strata + 1 Wave 4 Pass 1 stratum at E4)."""
+    """SQL predicate matching the 6 blind-audited ``ct_witness_appearance ~ ct_witness_appearance`` link-only
+    bridges onto existing admitted or externally-anchored people (3 Wave 3 Slice 3A + 1 Wave 4 Pass 1 +
+    2 Wave 5 WITNESS-CLEANUP-RECOVERY strata at E4)."""
     p = f"{alias}." if alias else ""
     return (
         "("
@@ -1055,14 +1062,17 @@ def _audited_ct_to_ct_bridge_predicate(alias: str = "") -> str:
         f" OR ({p}actor = 'witness-all-public-mint@v1' AND {p}evidence_grade = 'E4'"
         f" AND {p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'ct_witness_appearance'"
         f" AND {p}method_version = 'witness-all-link-existing@v1')"
+        f" OR ({p}actor = 'witness-cleanup-recovery@v1' AND {p}evidence_grade = 'E4'"
+        f" AND {p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'ct_witness_appearance'"
+        f" AND {p}method_version IN ('witness-cleanup-link-existing@v1', 'witness-cleanup-merge@v1'))"
         ")"
     )
 
 
 def _wpm_intra_witness_predicate(alias: str = "") -> str:
-    """SQL predicate matching the 4 blind-audited intra-witness dedupe strata
-    (2 Wave 2B ``witness-public-mint@v1`` strata + 1 Wave 3 ``witness-bio-expansion@v1`` stratum +
-    1 Wave 4 ``witness-all-public-mint@v1`` stratum pairing ``ct_witness_appearance`` ~ ``ct_witness_appearance`` at E4)."""
+    """SQL predicate matching the 5 blind-audited intra-witness dedupe strata
+    (2 Wave 2B ``witness-public-mint@v1`` + 1 Wave 3 ``witness-bio-expansion@v1`` +
+    1 Wave 4 ``witness-all-public-mint@v1`` + 1 Wave 5 ``witness-cleanup-recovery@v1`` at E4)."""
     p = f"{alias}." if alias else ""
     return (
         "("
@@ -1081,6 +1091,11 @@ def _wpm_intra_witness_predicate(alias: str = "") -> str:
         f" AND {p}right_source_system = 'ct_witness_appearance'"
         f" AND {p}evidence_grade = 'E4'"
         f" AND {p}method_version = 'witness-all-dedupe@v1')"
+        f" OR ({p}actor = 'witness-cleanup-recovery@v1'"
+        f" AND {p}left_source_system = 'ct_witness_appearance'"
+        f" AND {p}right_source_system = 'ct_witness_appearance'"
+        f" AND {p}evidence_grade = 'E4'"
+        f" AND {p}method_version = 'witness-cleanup-dedupe@v1')"
         ")"
     )
 
@@ -1110,6 +1125,7 @@ def witness_guards(expected_events: int, expected_quarantined: int) -> list[dict
     v3_tiers = "('tier_2c_public_official', 'tier_2d_repeat_witness', 'tier_2d_bio_corroborated')"
     wbe_tiers = "('tier_3b_bio_hmac_repeat', 'tier_3b_bio_3ba_disclosure')"
     wapm_tiers = "('tier_4_deduped_witness', 'tier_4_single_hearing_witness')"
+    wcr_tiers = "('tier_5_recovered_deduped_witness', 'tier_5_recovered_single_witness')"
     quarantined_cte = """quarantined AS (
   SELECT left_source_system AS s, left_source_identifier AS v FROM review_queue
   WHERE category = 'identity-review-quarantine'
@@ -1127,6 +1143,7 @@ def witness_guards(expected_events: int, expected_quarantined: int) -> list[dict
       (method_version = 'witness-public-mint@v1' AND actor = 'witness-public-mint@v1' AND admission_tier IN {v3_tiers})
       OR (method_version = 'witness-bio-expansion@v1' AND actor = 'witness-bio-expansion@v1' AND admission_tier IN {wbe_tiers})
       OR (method_version = 'witness-all-public-mint@v1' AND actor = 'witness-all-public-mint@v1' AND admission_tier IN {wapm_tiers})
+      OR (method_version = 'witness-cleanup-recovery@v1' AND actor = 'witness-cleanup-recovery@v1' AND admission_tier IN {wcr_tiers})
     )"""
     wk_eligibility_cte = f"""wpm_admitted_people AS (
   SELECT DISTINCT ia.person_id
@@ -1164,14 +1181,14 @@ wk_eligibility AS (
     )
     wpm_ok = (
         f"({wpm_j} AND wl.person_id IS NOT NULL AND wl.person_id = wr.person_id"
-        " AND wl.is_wpm_admitted = 1 AND wr.is_wpm_admitted = 1)"
+        " AND wl.is_ct_bridge_eligible = 1 AND wr.is_ct_bridge_eligible = 1)"
     )
     strata_summary = (
-        "22 blind-audited automated witness strata (3 Wave 3C CT-OFFICIALS, 6 Wave 2A WITNESS-LINKS-V2, "
+        "33 blind-audited automated witness strata (3 Wave 3C CT-OFFICIALS, 6 Wave 2A WITNESS-LINKS-V2, "
         f"2 Wave 2B WITNESS-PUBLIC-MINT intra-witness dedupe strata, 6 Wave 3 WITNESS-BIO-EXPANSION strata, "
-        f"and 5 Wave 4 WITNESS-ALL-PUBLIC-MINT strata; with ct_witness_appearance~ct_witness_appearance bridges "
-        f"requiring a {WITNESS_PUBLICATION_V3} admission or a non-witness primary anchor, and intra-witness "
-        "dedupe requiring an L1 admission)"
+        f"5 Wave 4 WITNESS-ALL-PUBLIC-MINT strata, and 11 Wave 5 WITNESS-CLEANUP-RECOVERY witness strata; "
+        f"with ct_witness_appearance~ct_witness_appearance bridges requiring a {WITNESS_PUBLICATION_V3} admission "
+        "or a non-witness primary anchor)"
     )
     return [
         _rule(
@@ -1266,6 +1283,7 @@ bad_admissions AS (
           (method_version = 'witness-public-mint@v1' AND actor = 'witness-public-mint@v1' AND admission_tier IN {v3_tiers})
           OR (method_version = 'witness-bio-expansion@v1' AND actor = 'witness-bio-expansion@v1' AND admission_tier IN {wbe_tiers})
           OR (method_version = 'witness-all-public-mint@v1' AND actor = 'witness-all-public-mint@v1' AND admission_tier IN {wapm_tiers})
+          OR (method_version = 'witness-cleanup-recovery@v1' AND actor = 'witness-cleanup-recovery@v1' AND admission_tier IN {wcr_tiers})
         )
      OR EXISTS (
           SELECT 1 FROM quarantined AS q

@@ -257,13 +257,19 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # (+45,372 tier_4_single_hearing_witness ledger IDs backed by L1 source/witness-public-mint-admissions under
 # owner-witness-publication@2026-12-08-v3; 3,464 closed dirty/org/shifted/placeholder + 51 held ambiguous multi-target rows),
 # driving active CT witness coverage to 96.66% of all active CT appearances (99.83% of clean human witnesses) across 46
-# audited merge-bearing precision strata (0 PII bytes, all 31 quarantine holds preserved).
-SEED_VERSION = "seed-v37"
+# audited merge-bearing precision strata (0 PII bytes, all 31 quarantine holds preserved); seed-v38 (Wave 5
+# WITNESS-CLEANUP-RECOVERY) consolidates 35 verified duplicate public-figure clusters via 53 1-hop merge redirects
+# (122 audited merge links), resolves 51 previously held ambiguous multi-target appearances + WBE Phil Rigdon hold,
+# and deterministically recovers clean human witnesses from upstream GPO MODS / Senate parsing artifacts (+340 Pass 1
+# links onto post-merge active profiles, +71 Louvain/Leiden deduped clusters [206 appearances, 135 dedupe links],
+# +776 recovered single-hearing public witness profiles = +1,322 active CT appearances and +847 net-new ledger IDs
+# across 58 audited merge-bearing precision strata; 0 PII bytes, 0 org-as-person leaks, all 31 quarantine holds preserved).
+SEED_VERSION = "seed-v38"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/people": ("wit-ct-people", "cl-scdb-receipts", "nom-receipts", "lda-lobbyists-receipts",
                       "fec-candidates-receipts", "wit-public-mint-receipts", "wit-bio-exp-receipts",
-                      "wit-all-mint-receipts"),
+                      "wit-all-mint-receipts", "wit-cleanup-receipts", "wit-cleanup-merge-redirects"),
     "linked/entity-labels": ("gb-committee-labels", "gb-court-fjc-labels"),
     # F5: the owner memo decides the owner judgements, the UAB Medicine split and Delta Career Institute's
     # corrected organization row, and its deactivation event.
@@ -292,15 +298,26 @@ DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
                                  "wit-all-mint-receipts", "wit-all-mint-existing-links", "wit-all-mint-dedupe-links",
                                  "wit-all-mint-link-existing-bio-audit", "wit-all-mint-link-existing-lda-audit",
                                  "wit-all-mint-link-existing-nom-audit", "wit-all-mint-link-existing-ct-audit",
-                                 "wit-all-mint-dedupe-ct-audit", "wit-all-mint-single-hearing-audit"),
+                                 "wit-all-mint-dedupe-ct-audit", "wit-all-mint-single-hearing-audit",
+                                 "wit-cleanup-receipts", "wit-cleanup-merge-links", "wit-cleanup-existing-links",
+                                 "wit-cleanup-dedupe-links", "wit-cleanup-link-bio-audit", "wit-cleanup-link-cl-audit",
+                                 "wit-cleanup-link-fec-audit", "wit-cleanup-link-lda-audit",
+                                 "wit-cleanup-link-nom-audit", "wit-cleanup-link-ct-audit",
+                                 "wit-cleanup-merge-ct-audit", "wit-cleanup-merge-fec-audit",
+                                 "wit-cleanup-merge-lda-audit", "wit-cleanup-merge-nom-audit",
+                                 "wit-cleanup-merge-lda-nom-audit", "wit-cleanup-dedupe-ct-audit",
+                                 "wit-cleanup-single-hearing-audit"),
     "linked/organizations": ("est-a-reverify",),
-    "linked/entity-lifecycle-events": ("est-a-reverify", "wit-ct-people", "lda-lobbyists-receipts"),
-    "linked/entity-redirects": ("wit-ct-people", "lda-lobbyists-receipts"),
+    "linked/entity-lifecycle-events": ("est-a-reverify", "wit-ct-people", "lda-lobbyists-receipts",
+                                       "wit-cleanup-receipts", "wit-cleanup-merge-redirects"),
+    "linked/entity-redirects": ("wit-ct-people", "lda-lobbyists-receipts",
+                                "wit-cleanup-receipts", "wit-cleanup-merge-redirects"),
     # E3 section 7's landing gate decides which UnitID reuse rows close.
     "linked/review-queue": ("land3-unitid-locations", "rl-committee-cycles", "est-estimate-md", "wit-ct-witnesses",
                             "wit-ct-witness-key-map", "wit-ct-manifest", "wit-ct-people", "cl-scdb-receipts",
                             "nom-receipts", "lda-lobbyists-receipts", "fec-candidates-receipts",
-                            "wit-public-mint-receipts", "wit-bio-exp-receipts", "wit-all-mint-receipts"),
+                            "wit-public-mint-receipts", "wit-bio-exp-receipts", "wit-all-mint-receipts",
+                            "wit-cleanup-receipts"),
     # Witness S1: the CT release decides each decision's witness_key status; the index and receipts tie the decisions
     # file to its spicy-regs generation.
     "source/identity-review-events": ("wit-ct-witnesses", "wit-ct-witness-key-map", "wit-ct-manifest",
@@ -308,7 +325,7 @@ DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "source/ct-witness-appearances": ("wit-ct-manifest",),
     "source/ct-meetings": ("wit-ct-manifest",),
     "source/witness-public-mint-admissions": ("wit-public-mint-receipts", "wit-bio-exp-receipts",
-                                              "wit-all-mint-receipts", "wit-ct-manifest"),
+                                              "wit-all-mint-receipts", "wit-cleanup-receipts", "wit-ct-manifest"),
     "linked/entity-relationships": ("rl4-filing-edges", "rl4-receipts", "rl-receipts", "rl-publication-index",
                                     "rl5-receipts", "rl5-held", "rl5-endpoints", "rl5-summary",
                                     "nom-receipts", "nom-parsed", "lda-lobbyists-receipts"),

@@ -1045,6 +1045,22 @@ def _audited_cross_source_witness_predicate(alias: str = "") -> str:
         f"({p}left_source_system IN ('bioguide', 'courtlistener_person') AND {p}right_source_system = 'ct_witness_appearance')"
         f" OR ({p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system IN ('fec_candidate', 'lda_lobbyist', 'senate_nomination'))"
         "))"
+        # Wave 6 (WITNESS-FULL-CONSOLIDATION catalog-wide consolidation & final recovery, seed-v39, 12 cross-system strata)
+        f" OR ({p}actor = 'witness-full-consolidation@v1' AND {p}evidence_grade = 'E4' AND ("
+        f"({p}left_source_system = 'bioguide' AND {p}right_source_system = 'ct_witness_appearance'"
+        f" AND {p}method_version IN ('witness-consolidation-bioguide@v1', 'witness-consolidation-link-existing@v1'))"
+        f" OR ({p}left_source_system = 'courtlistener_person' AND {p}right_source_system = 'ct_witness_appearance'"
+        f" AND {p}method_version = 'witness-consolidation-external@v1')"
+        f" OR ({p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'fec_candidate'"
+        f" AND {p}method_version = 'witness-consolidation-external@v1')"
+        f" OR ({p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'fjc'"
+        f" AND {p}method_version IN ('witness-consolidation-external@v1', 'witness-consolidation-link-existing@v1'))"
+        f" OR ({p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'lda_lobbyist'"
+        f" AND {p}method_version IN ('witness-consolidation-ctx@v1', 'witness-consolidation-external@v1',"
+        f" 'witness-consolidation-link-existing@v1', 'witness-consolidation-rare@v1'))"
+        f" OR ({p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'senate_nomination'"
+        f" AND {p}method_version IN ('witness-consolidation-external@v1', 'witness-consolidation-link-existing@v1'))"
+        "))"
         ")"
     )
 
@@ -1065,6 +1081,9 @@ def _audited_ct_to_ct_bridge_predicate(alias: str = "") -> str:
         f" OR ({p}actor = 'witness-cleanup-recovery@v1' AND {p}evidence_grade = 'E4'"
         f" AND {p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'ct_witness_appearance'"
         f" AND {p}method_version IN ('witness-cleanup-link-existing@v1', 'witness-cleanup-merge@v1'))"
+        f" OR ({p}actor = 'witness-full-consolidation@v1' AND {p}evidence_grade = 'E4'"
+        f" AND {p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'ct_witness_appearance'"
+        f" AND {p}method_version IN ('witness-consolidation-ctx@v1', 'witness-consolidation-rare@v1', 'witness-consolidation-link-existing@v1'))"
         ")"
     )
 
@@ -1096,6 +1115,11 @@ def _wpm_intra_witness_predicate(alias: str = "") -> str:
         f" AND {p}right_source_system = 'ct_witness_appearance'"
         f" AND {p}evidence_grade = 'E4'"
         f" AND {p}method_version = 'witness-cleanup-dedupe@v1')"
+        f" OR ({p}actor = 'witness-full-consolidation@v1'"
+        f" AND {p}left_source_system = 'ct_witness_appearance'"
+        f" AND {p}right_source_system = 'ct_witness_appearance'"
+        f" AND {p}evidence_grade = 'E4'"
+        f" AND {p}method_version = 'witness-consolidation-dedupe@v1')"
         ")"
     )
 
@@ -1126,6 +1150,7 @@ def witness_guards(expected_events: int, expected_quarantined: int) -> list[dict
     wbe_tiers = "('tier_3b_bio_hmac_repeat', 'tier_3b_bio_3ba_disclosure')"
     wapm_tiers = "('tier_4_deduped_witness', 'tier_4_single_hearing_witness')"
     wcr_tiers = "('tier_5_recovered_deduped_witness', 'tier_5_recovered_single_witness')"
+    wfc_tiers = "('tier_6_recovered_deduped_witness', 'tier_6_recovered_single_witness')"
     quarantined_cte = """quarantined AS (
   SELECT left_source_system AS s, left_source_identifier AS v FROM review_queue
   WHERE category = 'identity-review-quarantine'
@@ -1144,6 +1169,7 @@ def witness_guards(expected_events: int, expected_quarantined: int) -> list[dict
       OR (method_version = 'witness-bio-expansion@v1' AND actor = 'witness-bio-expansion@v1' AND admission_tier IN {wbe_tiers})
       OR (method_version = 'witness-all-public-mint@v1' AND actor = 'witness-all-public-mint@v1' AND admission_tier IN {wapm_tiers})
       OR (method_version = 'witness-cleanup-recovery@v1' AND actor = 'witness-cleanup-recovery@v1' AND admission_tier IN {wcr_tiers})
+      OR (method_version = 'witness-full-consolidation@v1' AND actor = 'witness-full-consolidation@v1' AND admission_tier IN {wfc_tiers})
     )"""
     wk_eligibility_cte = f"""wpm_admitted_people AS (
   SELECT DISTINCT ia.person_id
@@ -1184,9 +1210,10 @@ wk_eligibility AS (
         " AND wl.is_ct_bridge_eligible = 1 AND wr.is_ct_bridge_eligible = 1)"
     )
     strata_summary = (
-        "33 blind-audited automated witness strata (3 Wave 3C CT-OFFICIALS, 6 Wave 2A WITNESS-LINKS-V2, "
+        "49 blind-audited automated witness strata (3 Wave 3C CT-OFFICIALS, 6 Wave 2A WITNESS-LINKS-V2, "
         f"2 Wave 2B WITNESS-PUBLIC-MINT intra-witness dedupe strata, 6 Wave 3 WITNESS-BIO-EXPANSION strata, "
-        f"5 Wave 4 WITNESS-ALL-PUBLIC-MINT strata, and 11 Wave 5 WITNESS-CLEANUP-RECOVERY witness strata; "
+        f"5 Wave 4 WITNESS-ALL-PUBLIC-MINT strata, 11 Wave 5 WITNESS-CLEANUP-RECOVERY witness strata, and "
+        f"16 Wave 6 WITNESS-FULL-CONSOLIDATION witness strata; "
         f"with ct_witness_appearance~ct_witness_appearance bridges requiring a {WITNESS_PUBLICATION_V3} admission "
         "or a non-witness primary anchor)"
     )
@@ -1284,6 +1311,7 @@ bad_admissions AS (
           OR (method_version = 'witness-bio-expansion@v1' AND actor = 'witness-bio-expansion@v1' AND admission_tier IN {wbe_tiers})
           OR (method_version = 'witness-all-public-mint@v1' AND actor = 'witness-all-public-mint@v1' AND admission_tier IN {wapm_tiers})
           OR (method_version = 'witness-cleanup-recovery@v1' AND actor = 'witness-cleanup-recovery@v1' AND admission_tier IN {wcr_tiers})
+          OR (method_version = 'witness-full-consolidation@v1' AND actor = 'witness-full-consolidation@v1' AND admission_tier IN {wfc_tiers})
         )
      OR EXISTS (
           SELECT 1 FROM quarantined AS q

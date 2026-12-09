@@ -173,6 +173,13 @@ RULINGS: Mapping[str, Ruling] = {
         "Wave 5 witness-cleanup-recovery candidate matched multiple incompatible post-merge active people "
         "or was cut by anti-chaining/conflict gate: held without merging distinct entities",
     ),
+    # Wave 6 catalog-wide witness consolidation & final recovery (seed-v39): remaining post-consolidation ambiguous targets held.
+    "witness-full-consolidation-held": Ruling(
+        0,
+        "held",
+        "Wave 6 witness-full-consolidation candidate matched multiple incompatible post-consolidation active people "
+        "or lacked corroboration: held without merging distinct entities",
+    ),
     # 15 unnormalizable mentions
     "e3-s15-no-information": Ruling(15, "closed", "placeholder name with no information: no mention, no edge"),
 }
@@ -364,6 +371,7 @@ CATEGORY_RULINGS: Mapping[str, str] = {
     "witness-all-public-mint-community-cut": "witness-all-public-mint-community-cut",
     "witness-all-public-mint-ambiguous-target": "witness-all-public-mint-ambiguous-target",
     "witness-cleanup-recovery-held": "witness-cleanup-recovery-held",
+    "witness-full-consolidation-held": "witness-full-consolidation-held",
 }
 
 

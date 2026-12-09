@@ -1801,6 +1801,276 @@
       "sha256": "b21fe02ae60d128253a26f8fbd1d245ecd3eb499ac2c4009382f796a41ae3c1f",
       "sourceUrl": null,
       "fetchedAt": "2026-12-09T06:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-receipts",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/RECEIPTS.json",
+      "bytes": 12429,
+      "sha256": "197890148e6cac92455ae6a3a003f6a7746f37ac8fd7fe0dcab7028abd3e8d5a",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-merge-redirects",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/out/wfc_merge_redirects.parquet",
+      "bytes": 1023915,
+      "sha256": "fa13d5966e8c8a0f00dfb6e9cb7cbd1047538530be51f6f38821ff6116b18441",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-merge-links",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/out/wfc_merge_links.parquet",
+      "bytes": 711646,
+      "sha256": "9d7eecd2a793da9083f4808d84b57e560937c3158dbd9f1956c20290882a6a5c",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-existing-links",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/out/wfc_existing_links.parquet",
+      "bytes": 44560,
+      "sha256": "1588c87df6856d5c2ec32503f7de5cf16c21c0dc2e003fba006b4e6e22077625",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-mint-people",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/out/wfc_mint_people.parquet",
+      "bytes": 11348,
+      "sha256": "b554ad8d0c7893d303125f636a3b54a96e892531784981ae6a4472111f648eb5",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-mint-memberships",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/out/wfc_mint_memberships.parquet",
+      "bytes": 10623,
+      "sha256": "7d140d57b76a0ec55d1f81c10a0c741ec13d3ff7e2252c12887418f2d81a4848",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-dedupe-links",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/out/wfc_dedupe_links.parquet",
+      "bytes": 8847,
+      "sha256": "de2c7b52df8c91e728483e043a3287a0a19a0ef7f967b3c11da8655957894394",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-mint-admissions",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/out/wfc_mint_admissions.parquet",
+      "bytes": 7453,
+      "sha256": "096b4a5dec33d8256c7c1d88c4e637b756aa2e806fe3f5a8e7d14d4fdab31e2a",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-held-candidates",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/out/wfc_held_candidates.parquet",
+      "bytes": 5740,
+      "sha256": "f1e49fa88b17be844bc237a56122d3ac729c1085b2e5c4276b08e8ca7e458bad",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-merge-bio-bio-ct-audit",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/audit/wfc_audit_person_bioguide_ct_witness_appearance_witness_consolidation_bioguide_v1.json",
+      "bytes": 58859,
+      "sha256": "a2f0858f1652ec075b7bb84e9bd30783de2a3ef2e69c8f8d28ab976755b56934",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-link-bio-ct-audit",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/audit/wfc_audit_person_bioguide_ct_witness_appearance_witness_consolidation_link_existing_v1.json",
+      "bytes": 4762,
+      "sha256": "01089df146bee92dbc4077344c2462a515a43d9e81a98494506987aaaef660a5",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-merge-ext-cl-ct-audit",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/audit/wfc_audit_person_courtlistener_person_ct_witness_appearance_witness_consolidation_external_v1.json",
+      "bytes": 1547,
+      "sha256": "3ed7d9cbb891ab9af23da148dd2798ffcbd32dcaaf2a6a32e634162610b5ad69",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-merge-ctx-ct-ct-audit",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/audit/wfc_audit_person_ct_witness_appearance_ct_witness_appearance_witness_consolidation_ctx_v1.json",
+      "bytes": 59738,
+      "sha256": "c4f7e558b9a74254182102d4cc737d891fdb1a63a28d97d2eddff1756f73b0c8",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-dedupe-ct-ct-audit",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/audit/wfc_audit_person_ct_witness_appearance_ct_witness_appearance_witness_consolidation_dedupe_v1.json",
+      "bytes": 762,
+      "sha256": "d5a3e8621d4101fca83ed00ffdcf0e6ed2bb42633e63c78e4b83057c4c0d16e7",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-link-ct-ct-audit",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/audit/wfc_audit_person_ct_witness_appearance_ct_witness_appearance_witness_consolidation_link_existing_v1.json",
+      "bytes": 27355,
+      "sha256": "8781fa497150d001cad31d9367826983d27f8ea3aad2e97f56b3533b8a34d350",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-merge-rare-ct-ct-audit",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/audit/wfc_audit_person_ct_witness_appearance_ct_witness_appearance_witness_consolidation_rare_v1.json",
+      "bytes": 60709,
+      "sha256": "34d762927202b0487027ef6fc467d74bfe9e8b7c72f49d3c949eda5bac336e43",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-merge-ext-ct-fec-audit",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/audit/wfc_audit_person_ct_witness_appearance_fec_candidate_witness_consolidation_external_v1.json",
+      "bytes": 3519,
+      "sha256": "93ef525cb8a26fb78d9081bd3e30e3c33b80e3ea4a21be5bb4704ca7c59d68bc",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-merge-ext-ct-fjc-audit",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/audit/wfc_audit_person_ct_witness_appearance_fjc_witness_consolidation_external_v1.json",
+      "bytes": 23802,
+      "sha256": "9bd57cf0dbbb201fa5259ed8177b9c753b97f4b1a0a4cde39a8c311963cd053f",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-link-ct-fjc-audit",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/audit/wfc_audit_person_ct_witness_appearance_fjc_witness_consolidation_link_existing_v1.json",
+      "bytes": 2691,
+      "sha256": "0697026e0582cc5cab88c688002658018b05d52076d328155288e05968e50254",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-merge-ctx-ct-lda-audit",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/audit/wfc_audit_person_ct_witness_appearance_lda_lobbyist_witness_consolidation_ctx_v1.json",
+      "bytes": 56890,
+      "sha256": "4aee3ca9668c33d3241639e73ffc6337e181fe14b53058df2a732400f2e613ce",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-merge-ext-ct-lda-audit",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/audit/wfc_audit_person_ct_witness_appearance_lda_lobbyist_witness_consolidation_external_v1.json",
+      "bytes": 41238,
+      "sha256": "14f6746ac1c242a6736e309330f8f306617224791133dcbfd43adf714209ec8e",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-link-ct-lda-audit",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/audit/wfc_audit_person_ct_witness_appearance_lda_lobbyist_witness_consolidation_link_existing_v1.json",
+      "bytes": 3335,
+      "sha256": "0993482c0c3089020c9e56d22a679850c381a7c543993e0433fcb48a58db1496",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-merge-rare-ct-lda-audit",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/audit/wfc_audit_person_ct_witness_appearance_lda_lobbyist_witness_consolidation_rare_v1.json",
+      "bytes": 57532,
+      "sha256": "0e334747e607d782a58c9c28bdf9c0fb0e6684e3a9b85507b7703825bcd3f6c3",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-merge-ext-ct-nom-audit",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/audit/wfc_audit_person_ct_witness_appearance_senate_nomination_witness_consolidation_external_v1.json",
+      "bytes": 61426,
+      "sha256": "3615e483bea0b502d89079c22b032e1d099aec2a9eb975a4dd0931fa7703378b",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-link-ct-nom-audit",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/audit/wfc_audit_person_ct_witness_appearance_senate_nomination_witness_consolidation_link_existing_v1.json",
+      "bytes": 77515,
+      "sha256": "c803e1bddf6fdfd340e5bed2f11852e91ab02c3036ee06f629a450bb096515c3",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-merge-ext-fjc-lda-audit",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/audit/wfc_audit_person_fjc_lda_lobbyist_witness_consolidation_external_v1.json",
+      "bytes": 659,
+      "sha256": "0a39e01f5b5e48dafb82e57835dc6e24760fb6ce99576757b198fb5dbc6c64ba",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-merge-ctx-lda-lda-audit",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/audit/wfc_audit_person_lda_lobbyist_lda_lobbyist_witness_consolidation_ctx_v1.json",
+      "bytes": 1386,
+      "sha256": "c3cd0e59e46479166ae18235dabf10bdc898ae8c100bf8f763397aace4f8aaec",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-merge-rare-lda-lda-audit",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/audit/wfc_audit_person_lda_lobbyist_lda_lobbyist_witness_consolidation_rare_v1.json",
+      "bytes": 2469,
+      "sha256": "6b8eebb86b0ce29057d8996c11b3dae1bac38e347a177a15e41cda539929399f",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-merge-ext-lda-nom-audit",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/audit/wfc_audit_person_lda_lobbyist_senate_nomination_witness_consolidation_external_v1.json",
+      "bytes": 6878,
+      "sha256": "f7736d39286d2379e891b03a58ef13df1531a0e961998f662029a0d026dca7c0",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
+    },
+    {
+      "name": "wit-full-consol-single-hearing-audit",
+      "bundle": "WITNESS-FULL-CONSOLIDATION",
+      "path": "WITNESS-FULL-CONSOLIDATION/audit/wfc_single_hearing_audit.json",
+      "bytes": 19097,
+      "sha256": "1108c182a1369e3e1c1720d9cfe8a119f77acd371aaef5fc0afd49d6a5e32067",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T09:00:00Z"
     }
   ]
 }

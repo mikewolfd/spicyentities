@@ -263,13 +263,20 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # and deterministically recovers clean human witnesses from upstream GPO MODS / Senate parsing artifacts (+340 Pass 1
 # links onto post-merge active profiles, +71 Louvain/Leiden deduped clusters [206 appearances, 135 dedupe links],
 # +776 recovered single-hearing public witness profiles = +1,322 active CT appearances and +847 net-new ledger IDs
-# across 58 audited merge-bearing precision strata; 0 PII bytes, 0 org-as-person leaks, all 31 quarantine holds preserved).
-SEED_VERSION = "seed-v38"
+# across 58 audited merge-bearing precision strata; 0 PII bytes, 0 org-as-person leaks, all 31 quarantine holds preserved);
+# seed-v39 (Wave 6 WITNESS-FULL-CONSOLIDATION) consolidates 8,379 verified duplicate active hearing_witness profiles across
+# 5,856 clusters via strictly 1-hop entity-redirects (10,664 audited E4 merge links across 4 disjoint methods: bioguide,
+# external-anchor, context-corroborated, and rare-surname), and recovers +439 additional active CT appearances (+326 Pass 1
+# links including 256 Senate nominations + 112 100%-audited net-new clean human witness profiles covering 113 appearances,
+# 1 dedupe link, 5 held) across 78 audited merge-bearing precision strata (0 PII bytes, 0 2-hop redirects, 0.698% spine
+# churn well below the 2.0% brake, all 31 open identity-review-quarantine holds preserved).
+SEED_VERSION = "seed-v39"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/people": ("wit-ct-people", "cl-scdb-receipts", "nom-receipts", "lda-lobbyists-receipts",
                       "fec-candidates-receipts", "wit-public-mint-receipts", "wit-bio-exp-receipts",
-                      "wit-all-mint-receipts", "wit-cleanup-receipts", "wit-cleanup-merge-redirects"),
+                      "wit-all-mint-receipts", "wit-cleanup-receipts", "wit-cleanup-merge-redirects",
+                      "wit-full-consol-receipts", "wit-full-consol-merge-redirects"),
     "linked/entity-labels": ("gb-committee-labels", "gb-court-fjc-labels"),
     # F5: the owner memo decides the owner judgements, the UAB Medicine split and Delta Career Institute's
     # corrected organization row, and its deactivation event.
@@ -306,18 +313,33 @@ DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
                                  "wit-cleanup-merge-ct-audit", "wit-cleanup-merge-fec-audit",
                                  "wit-cleanup-merge-lda-audit", "wit-cleanup-merge-nom-audit",
                                  "wit-cleanup-merge-lda-nom-audit", "wit-cleanup-dedupe-ct-audit",
-                                 "wit-cleanup-single-hearing-audit"),
+                                 "wit-cleanup-single-hearing-audit",
+                                 "wit-full-consol-receipts", "wit-full-consol-merge-links",
+                                 "wit-full-consol-existing-links", "wit-full-consol-dedupe-links",
+                                 "wit-full-consol-merge-bio-bio-ct-audit", "wit-full-consol-link-bio-ct-audit",
+                                 "wit-full-consol-merge-ext-cl-ct-audit", "wit-full-consol-merge-ctx-ct-ct-audit",
+                                 "wit-full-consol-dedupe-ct-ct-audit", "wit-full-consol-link-ct-ct-audit",
+                                 "wit-full-consol-merge-rare-ct-ct-audit", "wit-full-consol-merge-ext-ct-fec-audit",
+                                 "wit-full-consol-merge-ext-ct-fjc-audit", "wit-full-consol-link-ct-fjc-audit",
+                                 "wit-full-consol-merge-ctx-ct-lda-audit", "wit-full-consol-merge-ext-ct-lda-audit",
+                                 "wit-full-consol-link-ct-lda-audit", "wit-full-consol-merge-rare-ct-lda-audit",
+                                 "wit-full-consol-merge-ext-ct-nom-audit", "wit-full-consol-link-ct-nom-audit",
+                                 "wit-full-consol-merge-ext-fjc-lda-audit", "wit-full-consol-merge-ctx-lda-lda-audit",
+                                 "wit-full-consol-merge-rare-lda-lda-audit", "wit-full-consol-merge-ext-lda-nom-audit",
+                                 "wit-full-consol-single-hearing-audit"),
     "linked/organizations": ("est-a-reverify",),
     "linked/entity-lifecycle-events": ("est-a-reverify", "wit-ct-people", "lda-lobbyists-receipts",
-                                       "wit-cleanup-receipts", "wit-cleanup-merge-redirects"),
+                                       "wit-cleanup-receipts", "wit-cleanup-merge-redirects",
+                                       "wit-full-consol-receipts", "wit-full-consol-merge-redirects"),
     "linked/entity-redirects": ("wit-ct-people", "lda-lobbyists-receipts",
-                                "wit-cleanup-receipts", "wit-cleanup-merge-redirects"),
+                                "wit-cleanup-receipts", "wit-cleanup-merge-redirects",
+                                "wit-full-consol-receipts", "wit-full-consol-merge-redirects"),
     # E3 section 7's landing gate decides which UnitID reuse rows close.
     "linked/review-queue": ("land3-unitid-locations", "rl-committee-cycles", "est-estimate-md", "wit-ct-witnesses",
                             "wit-ct-witness-key-map", "wit-ct-manifest", "wit-ct-people", "cl-scdb-receipts",
                             "nom-receipts", "lda-lobbyists-receipts", "fec-candidates-receipts",
                             "wit-public-mint-receipts", "wit-bio-exp-receipts", "wit-all-mint-receipts",
-                            "wit-cleanup-receipts"),
+                            "wit-cleanup-receipts", "wit-full-consol-receipts"),
     # Witness S1: the CT release decides each decision's witness_key status; the index and receipts tie the decisions
     # file to its spicy-regs generation.
     "source/identity-review-events": ("wit-ct-witnesses", "wit-ct-witness-key-map", "wit-ct-manifest",
@@ -325,7 +347,8 @@ DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "source/ct-witness-appearances": ("wit-ct-manifest",),
     "source/ct-meetings": ("wit-ct-manifest",),
     "source/witness-public-mint-admissions": ("wit-public-mint-receipts", "wit-bio-exp-receipts",
-                                              "wit-all-mint-receipts", "wit-cleanup-receipts", "wit-ct-manifest"),
+                                              "wit-all-mint-receipts", "wit-cleanup-receipts",
+                                              "wit-full-consol-receipts", "wit-ct-manifest"),
     "linked/entity-relationships": ("rl4-filing-edges", "rl4-receipts", "rl-receipts", "rl-publication-index",
                                     "rl5-receipts", "rl5-held", "rl5-endpoints", "rl5-summary",
                                     "nom-receipts", "nom-parsed", "lda-lobbyists-receipts"),
@@ -1635,6 +1658,40 @@ def _materialize_seed(
             for system in ((row[discriminator],) if discriminator else systems):
                 if system in wanted:
                     holders[(system, row[field])].add(source_ids[row["source_sha256"]])
+    # Identifiers re-homed from bulk pools onto Python out_specs (e.g., 1-hop consolidation redirects into
+    # bioguide/fjc entities) carry their L1 claim in the bulk Arrow slice of source/bundle-identifier-claims.
+    needed_bulk_keys: set[tuple[str, str]] = {
+        (row["source_system"], row["source_identifier"])
+        for row in rows_by_alias["linked/entity-identifiers"]
+        if not holders.get((row["source_system"], row["source_identifier"]))
+    }
+    if needed_bulk_keys:
+        import pyarrow as pa
+        import pyarrow.compute as pc
+
+        for (target, field), systems in readers.items():
+            ds_rows = rows_by_alias[f"source/{target}"]
+            bulk = getattr(ds_rows, "bulk", None)
+            if bulk is None or bulk.num_rows == 0:
+                continue
+            discriminator = DISCRIMINATED_SOURCES.get(target)
+            wanted = set(systems)
+            needed_vals = sorted({val for sys_name, val in needed_bulk_keys if sys_name in wanted})
+            if not needed_vals:
+                continue
+            matched = bulk.filter(pc.is_in(bulk[field], value_set=pa.array(needed_vals, type=pa.string())))
+            if matched.num_rows == 0:
+                continue
+            vals = matched[field].to_pylist()
+            shas = matched["source_sha256"].to_pylist()
+            discs = matched[discriminator].to_pylist() if discriminator else None
+            for i, (val, sha) in enumerate(zip(vals, shas, strict=True)):
+                if val is None or sha not in source_ids:
+                    continue
+                row_systems = (discs[i],) if discs is not None else systems
+                for system in row_systems:
+                    if (system, val) in needed_bulk_keys:
+                        holders[(system, val)].add(source_ids[sha])
     entity_sources: dict[str, set[str]] = defaultdict(set)
     for row in rows_by_alias["linked/entity-identifiers"]:
         sources = holders[(row["source_system"], row["source_identifier"])]

@@ -622,11 +622,14 @@ def test_assembled_people_and_judgements_preserve_private_individual_boundaries(
     # remaining clean human witnesses (565 Louvain/Leiden dedupe clusters + 45,372 single-hearing witnesses),
     # and Wave 5 (seed-v38) WITNESS-CLEANUP-RECOVERY consolidated 53 verified duplicate public-figure profiles
     # (49 hearing_witness + 4 lobbyist -> internal_evidence_only merged redirects) and recovered 847 additional
-    # clean human witnesses (71 deduped clusters + 776 single-hearing) -> 73,399 publishable / 79 internal
-    # hearing_witness (6 active held-touched + 1 Armitage + 23 3B + 49 Wave 5 merged redirects), and
+    # clean human witnesses (71 deduped clusters + 776 single-hearing), and Wave 6 (seed-v39)
+    # WITNESS-FULL-CONSOLIDATION consolidated 8,379 verified duplicate active hearing_witness profiles across
+    # 5,856 clusters into canonical legislator/official/witness profiles via strictly 1-hop entity-redirects and
+    # recovered 112 additional clean human witnesses -> 65,132 publishable / 8,458 internal hearing_witness
+    # (6 active held-touched + 1 Armitage + 23 3B + 49 Wave 5 + 8,379 Wave 6 merged redirects), and
     # 76,958 publishable / 4 internal lobbyist (4 Wave 5 merged redirects into executive_official anchors).
-    assert by_role_aud[("hearing_witness", "publishable")] == 73_399
-    assert by_role_aud[("hearing_witness", "internal_evidence_only")] == 79
+    assert by_role_aud[("hearing_witness", "publishable")] == 65_132
+    assert by_role_aud[("hearing_witness", "internal_evidence_only")] == 8_458
     # Public officials (legislators, Article III judges, non-Article-III federal judges, Senate-nominated
     # executive officials) and registered Senate LDA lobbyists are publishable; constructed fixtures stay internal.
     assert by_role_aud[("legislator", "publishable")] == 13_063

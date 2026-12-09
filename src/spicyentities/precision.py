@@ -186,6 +186,67 @@ WCR_MERGE_LDA_AUDIT_SHA256 = "d1966a62a02d54ac380052f4ad51fd3c90feacf272bca55b3e
 WCR_MERGE_NOM_AUDIT_SHA256 = "0c70cdf5be2d3dc34e8a3baf9d9629c512d35cfde837af5fd5861094377484d4"
 WCR_MERGE_LDA_NOM_AUDIT_SHA256 = "6c0827c8259d68b170e72b18cdbe7e7975655127251d3017c2ef97a53e512b5c"
 WCR_DEDUPE_CT_AUDIT_SHA256 = "c41cf622504277b847eaed5bce25bee84536bc14d831eee7514b8b24339c711d"
+# Wave 6 (seed-v39) digest-pinned blind-audit strata (WITNESS-FULL-CONSOLIDATION, 20 merge-bearing strata, 1,326/1,326 SAME, 0 PII).
+WFC_MERGE_BIO_BIO_CT_AUDIT_PIN = "wit-full-consol-merge-bio-bio-ct-audit"
+WFC_LINK_BIO_CT_AUDIT_PIN = "wit-full-consol-link-bio-ct-audit"
+WFC_MERGE_EXT_CL_CT_AUDIT_PIN = "wit-full-consol-merge-ext-cl-ct-audit"
+WFC_MERGE_CTX_CT_CT_AUDIT_PIN = "wit-full-consol-merge-ctx-ct-ct-audit"
+WFC_DEDUPE_CT_CT_AUDIT_PIN = "wit-full-consol-dedupe-ct-ct-audit"
+WFC_LINK_CT_CT_AUDIT_PIN = "wit-full-consol-link-ct-ct-audit"
+WFC_MERGE_RARE_CT_CT_AUDIT_PIN = "wit-full-consol-merge-rare-ct-ct-audit"
+WFC_MERGE_EXT_CT_FEC_AUDIT_PIN = "wit-full-consol-merge-ext-ct-fec-audit"
+WFC_MERGE_EXT_CT_FJC_AUDIT_PIN = "wit-full-consol-merge-ext-ct-fjc-audit"
+WFC_LINK_CT_FJC_AUDIT_PIN = "wit-full-consol-link-ct-fjc-audit"
+WFC_MERGE_CTX_CT_LDA_AUDIT_PIN = "wit-full-consol-merge-ctx-ct-lda-audit"
+WFC_MERGE_EXT_CT_LDA_AUDIT_PIN = "wit-full-consol-merge-ext-ct-lda-audit"
+WFC_LINK_CT_LDA_AUDIT_PIN = "wit-full-consol-link-ct-lda-audit"
+WFC_MERGE_RARE_CT_LDA_AUDIT_PIN = "wit-full-consol-merge-rare-ct-lda-audit"
+WFC_MERGE_EXT_CT_NOM_AUDIT_PIN = "wit-full-consol-merge-ext-ct-nom-audit"
+WFC_LINK_CT_NOM_AUDIT_PIN = "wit-full-consol-link-ct-nom-audit"
+WFC_MERGE_EXT_FJC_LDA_AUDIT_PIN = "wit-full-consol-merge-ext-fjc-lda-audit"
+WFC_MERGE_CTX_LDA_LDA_AUDIT_PIN = "wit-full-consol-merge-ctx-lda-lda-audit"
+WFC_MERGE_RARE_LDA_LDA_AUDIT_PIN = "wit-full-consol-merge-rare-lda-lda-audit"
+WFC_MERGE_EXT_LDA_NOM_AUDIT_PIN = "wit-full-consol-merge-ext-lda-nom-audit"
+WFC_MERGE_BIO_BIO_CT_STRATUM = "person:bioguide~ct_witness_appearance@witness-consolidation-bioguide@v1"
+WFC_LINK_BIO_CT_STRATUM = "person:bioguide~ct_witness_appearance@witness-consolidation-link-existing@v1"
+WFC_MERGE_EXT_CL_CT_STRATUM = "person:courtlistener_person~ct_witness_appearance@witness-consolidation-external@v1"
+WFC_MERGE_CTX_CT_CT_STRATUM = "person:ct_witness_appearance~ct_witness_appearance@witness-consolidation-ctx@v1"
+WFC_DEDUPE_CT_CT_STRATUM = "person:ct_witness_appearance~ct_witness_appearance@witness-consolidation-dedupe@v1"
+WFC_LINK_CT_CT_STRATUM = "person:ct_witness_appearance~ct_witness_appearance@witness-consolidation-link-existing@v1"
+WFC_MERGE_RARE_CT_CT_STRATUM = "person:ct_witness_appearance~ct_witness_appearance@witness-consolidation-rare@v1"
+WFC_MERGE_EXT_CT_FEC_STRATUM = "person:ct_witness_appearance~fec_candidate@witness-consolidation-external@v1"
+WFC_MERGE_EXT_CT_FJC_STRATUM = "person:ct_witness_appearance~fjc@witness-consolidation-external@v1"
+WFC_LINK_CT_FJC_STRATUM = "person:ct_witness_appearance~fjc@witness-consolidation-link-existing@v1"
+WFC_MERGE_CTX_CT_LDA_STRATUM = "person:ct_witness_appearance~lda_lobbyist@witness-consolidation-ctx@v1"
+WFC_MERGE_EXT_CT_LDA_STRATUM = "person:ct_witness_appearance~lda_lobbyist@witness-consolidation-external@v1"
+WFC_LINK_CT_LDA_STRATUM = "person:ct_witness_appearance~lda_lobbyist@witness-consolidation-link-existing@v1"
+WFC_MERGE_RARE_CT_LDA_STRATUM = "person:ct_witness_appearance~lda_lobbyist@witness-consolidation-rare@v1"
+WFC_MERGE_EXT_CT_NOM_STRATUM = "person:ct_witness_appearance~senate_nomination@witness-consolidation-external@v1"
+WFC_LINK_CT_NOM_STRATUM = "person:ct_witness_appearance~senate_nomination@witness-consolidation-link-existing@v1"
+WFC_MERGE_EXT_FJC_LDA_STRATUM = "person:fjc~lda_lobbyist@witness-consolidation-external@v1"
+WFC_MERGE_CTX_LDA_LDA_STRATUM = "person:lda_lobbyist~lda_lobbyist@witness-consolidation-ctx@v1"
+WFC_MERGE_RARE_LDA_LDA_STRATUM = "person:lda_lobbyist~lda_lobbyist@witness-consolidation-rare@v1"
+WFC_MERGE_EXT_LDA_NOM_STRATUM = "person:lda_lobbyist~senate_nomination@witness-consolidation-external@v1"
+WFC_MERGE_BIO_BIO_CT_AUDIT_SHA256 = "a2f0858f1652ec075b7bb84e9bd30783de2a3ef2e69c8f8d28ab976755b56934"
+WFC_LINK_BIO_CT_AUDIT_SHA256 = "01089df146bee92dbc4077344c2462a515a43d9e81a98494506987aaaef660a5"
+WFC_MERGE_EXT_CL_CT_AUDIT_SHA256 = "3ed7d9cbb891ab9af23da148dd2798ffcbd32dcaaf2a6a32e634162610b5ad69"
+WFC_MERGE_CTX_CT_CT_AUDIT_SHA256 = "c4f7e558b9a74254182102d4cc737d891fdb1a63a28d97d2eddff1756f73b0c8"
+WFC_DEDUPE_CT_CT_AUDIT_SHA256 = "d5a3e8621d4101fca83ed00ffdcf0e6ed2bb42633e63c78e4b83057c4c0d16e7"
+WFC_LINK_CT_CT_AUDIT_SHA256 = "8781fa497150d001cad31d9367826983d27f8ea3aad2e97f56b3533b8a34d350"
+WFC_MERGE_RARE_CT_CT_AUDIT_SHA256 = "34d762927202b0487027ef6fc467d74bfe9e8b7c72f49d3c949eda5bac336e43"
+WFC_MERGE_EXT_CT_FEC_AUDIT_SHA256 = "93ef525cb8a26fb78d9081bd3e30e3c33b80e3ea4a21be5bb4704ca7c59d68bc"
+WFC_MERGE_EXT_CT_FJC_AUDIT_SHA256 = "9bd57cf0dbbb201fa5259ed8177b9c753b97f4b1a0a4cde39a8c311963cd053f"
+WFC_LINK_CT_FJC_AUDIT_SHA256 = "0697026e0582cc5cab88c688002658018b05d52076d328155288e05968e50254"
+WFC_MERGE_CTX_CT_LDA_AUDIT_SHA256 = "4aee3ca9668c33d3241639e73ffc6337e181fe14b53058df2a732400f2e613ce"
+WFC_MERGE_EXT_CT_LDA_AUDIT_SHA256 = "14f6746ac1c242a6736e309330f8f306617224791133dcbfd43adf714209ec8e"
+WFC_LINK_CT_LDA_AUDIT_SHA256 = "0993482c0c3089020c9e56d22a679850c381a7c543993e0433fcb48a58db1496"
+WFC_MERGE_RARE_CT_LDA_AUDIT_SHA256 = "0e334747e607d782a58c9c28bdf9c0fb0e6684e3a9b85507b7703825bcd3f6c3"
+WFC_MERGE_EXT_CT_NOM_AUDIT_SHA256 = "3615e483bea0b502d89079c22b032e1d099aec2a9eb975a4dd0931fa7703378b"
+WFC_LINK_CT_NOM_AUDIT_SHA256 = "c803e1bddf6fdfd340e5bed2f11852e91ab02c3036ee06f629a450bb096515c3"
+WFC_MERGE_EXT_FJC_LDA_AUDIT_SHA256 = "0a39e01f5b5e48dafb82e57835dc6e24760fb6ce99576757b198fb5dbc6c64ba"
+WFC_MERGE_CTX_LDA_LDA_AUDIT_SHA256 = "c3cd0e59e46479166ae18235dabf10bdc898ae8c100bf8f763397aace4f8aaec"
+WFC_MERGE_RARE_LDA_LDA_AUDIT_SHA256 = "6b8eebb86b0ce29057d8996c11b3dae1bac38e347a177a15e41cda539929399f"
+WFC_MERGE_EXT_LDA_NOM_AUDIT_SHA256 = "f7736d39286d2379e891b03a58ef13df1531a0e961998f662029a0d026dca7c0"
 # Individual E4 human adjudications (Heffernan, Bartlett) are per-pair owner verdicts, not automated/rule strata.
 # Rule ratifications (`owner:rule-ratification@...`) are NOT exempted: they cover bulk rule output and must be audited.
 OWNER_ADJUDICATION_ACTOR = "owner:adjudication"
@@ -1126,6 +1187,42 @@ POST_ESTIMATE_AUDIT_REGISTRY: tuple[PostEstimateAuditEntry, ...] = (
             (WCR_MERGE_NOM_STRATUM, WCR_MERGE_NOM_AUDIT_PIN, 29, 29, True, WCR_MERGE_NOM_AUDIT_SHA256),
             (WCR_MERGE_LDA_NOM_STRATUM, WCR_MERGE_LDA_NOM_AUDIT_PIN, 4, 4, True, WCR_MERGE_LDA_NOM_AUDIT_SHA256),
             (WCR_DEDUPE_CT_STRATUM, WCR_DEDUPE_CT_AUDIT_PIN, 135, 100, False, WCR_DEDUPE_CT_AUDIT_SHA256),
+        )
+    ],
+    # Wave 6 (seed-v39): Catalog-Wide Witness Profile Consolidation & Final Recovery (20 audited merge-bearing strata, 1,326/1,326 SAME).
+    *[
+        PostEstimateAuditEntry(
+            stratum=_s,
+            evidence_pin=_p,
+            N_h=_N,
+            n=_n,
+            successes=_n,
+            census=_c,
+            optional=True,
+            expected_sha256=_sha,
+            validator=make_json_audit_validator(stratum=_s, N_h=_N, n=_n, successes=_n, census=_c),
+        )
+        for _s, _p, _N, _n, _c, _sha in (
+            (WFC_MERGE_BIO_BIO_CT_STRATUM, WFC_MERGE_BIO_BIO_CT_AUDIT_PIN, 417, 150, False, WFC_MERGE_BIO_BIO_CT_AUDIT_SHA256),
+            (WFC_LINK_BIO_CT_STRATUM, WFC_LINK_BIO_CT_AUDIT_PIN, 9, 9, True, WFC_LINK_BIO_CT_AUDIT_SHA256),
+            (WFC_MERGE_EXT_CL_CT_STRATUM, WFC_MERGE_EXT_CL_CT_AUDIT_PIN, 3, 3, True, WFC_MERGE_EXT_CL_CT_AUDIT_SHA256),
+            (WFC_MERGE_CTX_CT_CT_STRATUM, WFC_MERGE_CTX_CT_CT_AUDIT_PIN, 4141, 150, False, WFC_MERGE_CTX_CT_CT_AUDIT_SHA256),
+            (WFC_DEDUPE_CT_CT_STRATUM, WFC_DEDUPE_CT_CT_AUDIT_PIN, 1, 1, True, WFC_DEDUPE_CT_CT_AUDIT_SHA256),
+            (WFC_LINK_CT_CT_STRATUM, WFC_LINK_CT_CT_AUDIT_PIN, 50, 50, True, WFC_LINK_CT_CT_AUDIT_SHA256),
+            (WFC_MERGE_RARE_CT_CT_STRATUM, WFC_MERGE_RARE_CT_CT_AUDIT_PIN, 3043, 150, False, WFC_MERGE_RARE_CT_CT_AUDIT_SHA256),
+            (WFC_MERGE_EXT_CT_FEC_STRATUM, WFC_MERGE_EXT_CT_FEC_AUDIT_PIN, 8, 8, True, WFC_MERGE_EXT_CT_FEC_AUDIT_SHA256),
+            (WFC_MERGE_EXT_CT_FJC_STRATUM, WFC_MERGE_EXT_CT_FJC_AUDIT_PIN, 62, 62, True, WFC_MERGE_EXT_CT_FJC_AUDIT_SHA256),
+            (WFC_LINK_CT_FJC_STRATUM, WFC_LINK_CT_FJC_AUDIT_PIN, 5, 5, True, WFC_LINK_CT_FJC_AUDIT_SHA256),
+            (WFC_MERGE_CTX_CT_LDA_STRATUM, WFC_MERGE_CTX_CT_LDA_AUDIT_PIN, 153, 150, False, WFC_MERGE_CTX_CT_LDA_AUDIT_SHA256),
+            (WFC_MERGE_EXT_CT_LDA_STRATUM, WFC_MERGE_EXT_CT_LDA_AUDIT_PIN, 107, 107, True, WFC_MERGE_EXT_CT_LDA_AUDIT_SHA256),
+            (WFC_LINK_CT_LDA_STRATUM, WFC_LINK_CT_LDA_AUDIT_PIN, 6, 6, True, WFC_LINK_CT_LDA_AUDIT_SHA256),
+            (WFC_MERGE_RARE_CT_LDA_STRATUM, WFC_MERGE_RARE_CT_LDA_AUDIT_PIN, 165, 150, False, WFC_MERGE_RARE_CT_LDA_AUDIT_SHA256),
+            (WFC_MERGE_EXT_CT_NOM_STRATUM, WFC_MERGE_EXT_CT_NOM_AUDIT_PIN, 2538, 150, False, WFC_MERGE_EXT_CT_NOM_AUDIT_SHA256),
+            (WFC_LINK_CT_NOM_STRATUM, WFC_LINK_CT_NOM_AUDIT_PIN, 256, 150, False, WFC_LINK_CT_NOM_AUDIT_SHA256),
+            (WFC_MERGE_EXT_FJC_LDA_STRATUM, WFC_MERGE_EXT_FJC_LDA_AUDIT_PIN, 1, 1, True, WFC_MERGE_EXT_FJC_LDA_AUDIT_SHA256),
+            (WFC_MERGE_CTX_LDA_LDA_STRATUM, WFC_MERGE_CTX_LDA_LDA_AUDIT_PIN, 3, 3, True, WFC_MERGE_CTX_LDA_LDA_AUDIT_SHA256),
+            (WFC_MERGE_RARE_LDA_LDA_STRATUM, WFC_MERGE_RARE_LDA_LDA_AUDIT_PIN, 6, 6, True, WFC_MERGE_RARE_LDA_LDA_AUDIT_SHA256),
+            (WFC_MERGE_EXT_LDA_NOM_STRATUM, WFC_MERGE_EXT_LDA_NOM_AUDIT_PIN, 17, 17, True, WFC_MERGE_EXT_LDA_NOM_AUDIT_SHA256),
         )
     ],
 )

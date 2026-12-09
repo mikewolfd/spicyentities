@@ -229,7 +229,16 @@ _GENERIC_BAR_PHRASES: frozenset[str] = frozenset({
     "member of bar",
 })
 
-_BAR_NUMBER_RE = re.compile(r"\b\d{4,}\b")
+# Requires >= 5 digits OR an explicit bar/registration/license number cue followed by >= 4 digits
+# that are NOT a 4-digit calendar year (19xx/20xx), so admission years like "State Bar 1998" or
+# "Admitted 2012" never bypass the surname frequency cap.
+_BAR_NUMBER_RE = re.compile(
+    r"(?:"
+    r"\b\d{5,}\b"
+    r"|(?:(?:\b(?:bar|reg(?:istration)?|lic(?:ense)?|attorney)\s*(?:no\.?|number|id|#)|#\s*|\bno\.?\s+)\s*:?\s*(?!(?:19|20)\d{2}\b)\d{4}\b)"
+    r")",
+    re.IGNORECASE,
+)
 
 # FEC campaign committee relationship types (NEVER used as institutional employer orgs!).
 _FEC_CAMPAIGN_REL_TYPES: frozenset[str] = frozenset({

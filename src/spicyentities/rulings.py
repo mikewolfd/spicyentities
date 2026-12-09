@@ -146,6 +146,26 @@ RULINGS: Mapping[str, Ruling] = {
         "Bio-signal witness bridge matched multiple incompatible existing seed-v35 people "
         "(Wave 3 witness-bio-expansion@v1): held without merging distinct entities",
     ),
+    # Wave 4 all clean human congressional witness public mint (seed-v37): dirty/non-person/org-as-person/shifted
+    # closed; Louvain/Leiden community cuts & ambiguous Pass 1 multi-target hits held.
+    "witness-all-public-mint-dirty-excluded": Ruling(
+        0,
+        "closed",
+        "CT witness appearance carries a non-person, org-as-person, shifted-column, document-heading, "
+        "placeholder, or embedded-PII name (Wave 4 witness-all-public-mint@v1): excluded without minting",
+    ),
+    "witness-all-public-mint-community-cut": Ruling(
+        0,
+        "held",
+        "Intra-witness candidate merge cut by pure-Python Louvain/Leiden community, bridge, or conflict gate "
+        "(Wave 4 witness-all-public-mint@v1): held split",
+    ),
+    "witness-all-public-mint-ambiguous-target": Ruling(
+        0,
+        "held",
+        "Existing-person witness link matched multiple incompatible active publishable seed-v36 people "
+        "(Wave 4 witness-all-public-mint@v1): held without merging distinct entities",
+    ),
     # 15 unnormalizable mentions
     "e3-s15-no-information": Ruling(15, "closed", "placeholder name with no information: no mention, no edge"),
 }
@@ -333,6 +353,9 @@ CATEGORY_RULINGS: Mapping[str, str] = {
     "witness-public-mint-community-cut": "witness-public-mint-community-cut",
     "witness-bio-expansion-community-cut": "witness-bio-expansion-community-cut",
     "witness-bio-expansion-ambiguous-target": "witness-bio-expansion-ambiguous-target",
+    "witness-all-public-mint-dirty-excluded": "witness-all-public-mint-dirty-excluded",
+    "witness-all-public-mint-community-cut": "witness-all-public-mint-community-cut",
+    "witness-all-public-mint-ambiguous-target": "witness-all-public-mint-ambiguous-target",
 }
 
 

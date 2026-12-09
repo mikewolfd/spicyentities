@@ -1943,6 +1943,10 @@ def _apply_wave3_overlay(
         build_witness_public_mint_landing,
         load_witness_public_mint_bundle,
     )
+    from spicyentities.acquisitions.witness_all_public_mint import (
+        build_witness_all_public_mint_landing,
+        load_witness_all_public_mint_bundle,
+    )
     from spicyentities.acquisitions.witness_bio_expansion import (
         build_witness_bio_expansion_landing,
         load_witness_bio_expansion_bundle,
@@ -2841,12 +2845,292 @@ def _apply_wave3_overlay(
                 | frozenset(wbe.admissions["source_sha256"].unique().to_pylist())
             )
 
+    # --- Stream 4 (seed-v37): All Clean Human Congressional Witness Public Mint (Passes 1, 2, & 3) ---
+    wapm_people_landing = empty_people_landing()
+    wbe_extra_rows: list[dict[str, Any]] = []
+    wbe_extra_sources: set[str] = set()
+    wapm_bundle = load_witness_all_public_mint_bundle(pins, verify_receipts=True)
+    if wapm_bundle is not None:
+        wapm_needed_targets: set[tuple[str, str]] = set()
+        if wapm_bundle.existing_links.num_rows > 0:
+            for ts, ti in zip(
+                wapm_bundle.existing_links["target_system"].to_pylist(),
+                wapm_bundle.existing_links["target_identifier"].to_pylist(),
+                strict=True,
+            ):
+                wapm_needed_targets.add((ts, ti))
+
+        wapm_reserved_wks: set[str] = set(open_quarantine_wks) | ct_official_wks | wl2_wks
+        wapm_quarantined_ids: set[tuple[str, str]] = {
+            ("ct_witness_appearance", w) for w in open_quarantine_wks
+        } | {
+            ("lda_lobbyist", l) for l in open_quarantine_lda_ids
+        }
+        wapm_target_index: dict[tuple[str, str], dict[str, Any]] = {}
+        wapm_spine_owner: dict[tuple[str, str], tuple[str, str]] = {}
+        wapm_non_a3_owner: dict[tuple[str, str], tuple[str, str]] = {}
+        wapm_exec_owner: dict[tuple[str, str], tuple[str, str]] = {}
+        wapm_lda_owner: dict[tuple[str, str], tuple[str, str]] = {}
+        wapm_fec_owner: dict[tuple[str, str], tuple[str, str]] = {}
+        wapm_wpm_owner: dict[tuple[str, str], tuple[str, str]] = {}
+        wapm_wbe_owner: dict[tuple[str, str], tuple[str, str]] = {}
+
+        for spec in out_specs:
+            if spec["kind"] != "person":
+                continue
+            anchor = spec["anchor"]
+            if anchor[0] == "ct_witness_appearance":
+                wapm_reserved_wks.add(anchor[1])
+            spec_pairs: list[tuple[str, str]] = []
+            matched_keys: list[tuple[str, str]] = []
+            for sys_name, val, *_ in spec["identifiers"]:
+                pair = (sys_name, val)
+                spec_pairs.append(pair)
+                if sys_name == "ct_witness_appearance":
+                    wapm_reserved_wks.add(val)
+                if pair in wapm_needed_targets:
+                    matched_keys.append(pair)
+            if matched_keys:
+                ent_info = {
+                    "anchor": anchor,
+                    "status": spec["row"]["status"],
+                    "primary_role": spec["row"]["primary_role"],
+                    "audience": spec["row"]["audience"],
+                    "identifiers": spec_pairs,
+                }
+                for mk in matched_keys:
+                    wapm_spine_owner[mk] = anchor
+                    wapm_target_index[mk] = ent_info
+
+        def _index_bulk_pool_for_wapm(
+            pool: PeopleLanding | None,
+            extra_rows: Sequence[Mapping[str, Any]],
+            owner_map: dict[tuple[str, str], tuple[str, str]],
+        ) -> None:
+            if pool is None or pool.entities.num_rows == 0:
+                return
+            matched_anchors: set[tuple[str, str]] = set()
+            key_to_anc: dict[tuple[str, str], tuple[str, str]] = {}
+            ids_tbl = pool.identifiers
+            if ids_tbl.num_rows > 0:
+                for anc_sys, anc_id, src_sys, src_id in zip(
+                    ids_tbl["anchor_system"].to_pylist(),
+                    ids_tbl["anchor_identifier"].to_pylist(),
+                    ids_tbl["source_system"].to_pylist(),
+                    ids_tbl["source_identifier"].to_pylist(),
+                    strict=True,
+                ):
+                    if src_sys == "ct_witness_appearance":
+                        wapm_reserved_wks.add(src_id)
+                    key = (src_sys, src_id)
+                    if key in wapm_needed_targets:
+                        anc = (anc_sys, anc_id)
+                        owner_map[key] = anc
+                        key_to_anc[key] = anc
+                        matched_anchors.add(anc)
+            for erow in extra_rows:
+                if erow["source_system"] == "ct_witness_appearance":
+                    wapm_reserved_wks.add(erow["source_identifier"])
+                key = (erow["source_system"], erow["source_identifier"])
+                if key in wapm_needed_targets:
+                    anc = (erow["anchor_system"], erow["anchor_identifier"])
+                    owner_map[key] = anc
+                    key_to_anc[key] = anc
+                    matched_anchors.add(anc)
+            if not matched_anchors:
+                return
+            ids_by_anc: dict[tuple[str, str], list[tuple[str, str]]] = {a: [] for a in matched_anchors}
+            if ids_tbl.num_rows > 0:
+                for anc_sys, anc_id, src_sys, src_id in zip(
+                    ids_tbl["anchor_system"].to_pylist(),
+                    ids_tbl["anchor_identifier"].to_pylist(),
+                    ids_tbl["source_system"].to_pylist(),
+                    ids_tbl["source_identifier"].to_pylist(),
+                    strict=True,
+                ):
+                    anc = (anc_sys, anc_id)
+                    if anc in ids_by_anc:
+                        ids_by_anc[anc].append((src_sys, src_id))
+            for erow in extra_rows:
+                anc = (erow["anchor_system"], erow["anchor_identifier"])
+                if anc in ids_by_anc:
+                    ids_by_anc[anc].append((erow["source_system"], erow["source_identifier"]))
+            ent = pool.entities
+            ent_by_anc: dict[tuple[str, str], dict[str, Any]] = {}
+            for anc_sys, anc_id, status, role, aud in zip(
+                ent["anchor_system"].to_pylist(),
+                ent["anchor_identifier"].to_pylist(),
+                ent["status"].to_pylist(),
+                ent["primary_role"].to_pylist(),
+                ent["audience"].to_pylist(),
+                strict=True,
+            ):
+                anc = (anc_sys, anc_id)
+                if anc in matched_anchors:
+                    ent_by_anc[anc] = {
+                        "anchor": anc,
+                        "status": status,
+                        "primary_role": role,
+                        "audience": aud,
+                        "identifiers": ids_by_anc[anc],
+                    }
+            for key, anc in key_to_anc.items():
+                if anc in ent_by_anc:
+                    wapm_target_index[key] = ent_by_anc[anc]
+
+        _index_bulk_pool_for_wapm(
+            cl_scdb.non_a3_people_landing if cl_scdb is not None else None,
+            non_a3_extra_rows,
+            wapm_non_a3_owner,
+        )
+        _index_bulk_pool_for_wapm(
+            nom.exec_people_landing if nom is not None else None,
+            exec_extra_rows,
+            wapm_exec_owner,
+        )
+        _index_bulk_pool_for_wapm(lda_people_landing, lda_extra_rows, wapm_lda_owner)
+        _index_bulk_pool_for_wapm(fec_people_landing, fec_extra_rows, wapm_fec_owner)
+        _index_bulk_pool_for_wapm(wpm_people_landing, wpm_extra_rows, wapm_wpm_owner)
+        _index_bulk_pool_for_wapm(wbe_people_landing, wbe_extra_rows, wapm_wbe_owner)
+
+        wapm = build_witness_all_public_mint_landing(
+            wapm_bundle,
+            existing_target_index=wapm_target_index,
+            reserved_witness_keys=wapm_reserved_wks,
+            quarantined_identifiers=wapm_quarantined_ids,
+            as_of=date.fromisoformat(as_of),
+        )
+
+        # Pass 1 link-only attachments (+0 ledger IDs)
+        wapm_py_wks: set[str] = set()
+        for id_row in wapm.link_identifiers:
+            tkey = (id_row["target_system"], id_row["target_identifier"])
+            wk = id_row["source_identifier"]
+            vf = id_row["valid_from"]
+            if tkey in wapm_spine_owner:
+                target_spec = _clone_spec(wapm_spine_owner[tkey])
+                existing_pairs = {(s, v) for s, v, *_ in target_spec["identifiers"]}
+                if ("ct_witness_appearance", wk) not in existing_pairs:
+                    target_spec["identifiers"].append(("ct_witness_appearance", wk, False, vf, None))
+                wapm_py_wks.add(wk)
+            elif tkey in wapm_non_a3_owner:
+                anc = wapm_non_a3_owner[tkey]
+                non_a3_extra_rows.append({
+                    "anchor_system": anc[0],
+                    "anchor_identifier": anc[1],
+                    "source_system": "ct_witness_appearance",
+                    "source_identifier": wk,
+                    "is_primary": False,
+                    "valid_from": vf,
+                    "valid_through": None,
+                })
+                non_a3_extra_sources |= wapm.sources
+            elif tkey in wapm_exec_owner:
+                anc = wapm_exec_owner[tkey]
+                exec_extra_rows.append({
+                    "anchor_system": anc[0],
+                    "anchor_identifier": anc[1],
+                    "source_system": "ct_witness_appearance",
+                    "source_identifier": wk,
+                    "is_primary": False,
+                    "valid_from": vf,
+                    "valid_through": None,
+                })
+                exec_extra_sources |= wapm.sources
+            elif tkey in wapm_lda_owner:
+                anc = wapm_lda_owner[tkey]
+                lda_extra_rows.append({
+                    "anchor_system": anc[0],
+                    "anchor_identifier": anc[1],
+                    "source_system": "ct_witness_appearance",
+                    "source_identifier": wk,
+                    "is_primary": False,
+                    "valid_from": vf,
+                    "valid_through": None,
+                })
+                lda_extra_sources |= wapm.sources
+            elif tkey in wapm_fec_owner:
+                anc = wapm_fec_owner[tkey]
+                fec_extra_rows.append({
+                    "anchor_system": anc[0],
+                    "anchor_identifier": anc[1],
+                    "source_system": "ct_witness_appearance",
+                    "source_identifier": wk,
+                    "is_primary": False,
+                    "valid_from": vf,
+                    "valid_through": None,
+                })
+                fec_extra_sources |= wapm.sources
+            elif tkey in wapm_wpm_owner:
+                anc = wapm_wpm_owner[tkey]
+                wpm_extra_rows.append({
+                    "anchor_system": anc[0],
+                    "anchor_identifier": anc[1],
+                    "source_system": "ct_witness_appearance",
+                    "source_identifier": wk,
+                    "is_primary": False,
+                    "valid_from": vf,
+                    "valid_through": None,
+                })
+                wpm_extra_sources |= wapm.sources
+            elif tkey in wapm_wbe_owner:
+                anc = wapm_wbe_owner[tkey]
+                wbe_extra_rows.append({
+                    "anchor_system": anc[0],
+                    "anchor_identifier": anc[1],
+                    "source_system": "ct_witness_appearance",
+                    "source_identifier": wk,
+                    "is_primary": False,
+                    "valid_from": vf,
+                    "valid_through": None,
+                })
+                wbe_extra_sources |= wapm.sources
+            else:
+                raise ValueError(f"Wave 4 WITNESS-ALL-PUBLIC-MINT target {tkey} not found in landed spine or bulk people")
+
+        if wapm.link_claims.num_rows > 0:
+            if wapm_py_wks:
+                py_wk_arr = pa.array(sorted(wapm_py_wks), type=pa.string())
+                in_py_mask = pc.is_in(wapm.link_claims["source_identifier"], value_set=py_wk_arr)
+                py_slice = wapm.link_claims.filter(in_py_mask)
+                bulk_slice = wapm.link_claims.filter(pc.invert(in_py_mask))
+                if py_slice.num_rows > 0:
+                    extra_claims_py.extend(py_slice.to_pylist())
+                if bulk_slice.num_rows > 0:
+                    extra_claims_bulk.append(bulk_slice)
+                    extra_claims_sources |= wapm.sources
+            else:
+                extra_claims_bulk.append(wapm.link_claims)
+                extra_claims_sources |= wapm.sources
+        extra_judgements.extend(wapm.link_judgements)
+
+        # Pass 2 & Pass 3 clean public witness mints & L1 internal admissions
+        wapm_people_landing = wapm.people_landing
+        if wapm.mint_claims_bulk.num_rows > 0:
+            extra_claims_bulk.append(wapm.mint_claims_bulk)
+            extra_claims_sources |= wapm.sources
+        extra_judgements.extend(wapm.mint_judgements)
+        extra_queue.extend(wapm.held_queue)
+        extra_decided.update(wapm.held_decided)
+        if wapm.admissions.num_rows > 0:
+            if wpm_admissions_bulk is not None and wpm_admissions_bulk.num_rows > 0:
+                combined_adm = pa.concat_tables([wpm_admissions_bulk, wapm.admissions])
+                wpm_admissions_bulk = combined_adm.take(pc.sort_indices(combined_adm["anchor_witness_key"]))
+            else:
+                wpm_admissions_bulk = wapm.admissions
+            wpm_admissions_sources = (
+                frozenset(wpm_admissions_sources)
+                | frozenset(wapm.sources)
+                | frozenset(wapm.admissions["source_sha256"].unique().to_pylist())
+            )
+
     for rows_list, src_set in (
         (non_a3_extra_rows, non_a3_extra_sources),
         (exec_extra_rows, exec_extra_sources),
         (lda_extra_rows, lda_extra_sources),
         (fec_extra_rows, fec_extra_sources),
         (wpm_extra_rows, wpm_extra_sources),
+        (wbe_extra_rows, wbe_extra_sources),
     ):
         if rows_list:
             extra_id_tables.append((
@@ -2873,6 +3157,8 @@ def _apply_wave3_overlay(
         bulk_parts.append(wpm_people_landing)
     if wbe_people_landing.entities.num_rows > 0:
         bulk_parts.append(wbe_people_landing)
+    if wapm_people_landing.entities.num_rows > 0:
+        bulk_parts.append(wapm_people_landing)
     bulk_people = _combine_people_landings(bulk_parts, extra_identifiers=extra_id_tables)
 
     return _Wave3Overlay(

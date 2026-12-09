@@ -52,8 +52,15 @@ def test_bar_admission_and_work_domain_filters() -> None:
     assert is_specific_bar_admission("member of the bar", 1) == (False, False)
     assert is_specific_bar_admission("state bar association", 2) == (False, False)
     assert is_specific_bar_admission("state bar member", 1) == (False, False)
-    # Bar number always specific
+    # Bar number always specific (>= 5 digits or explicit cue + non-year 4 digits)
     assert is_specific_bar_admission("Bar No. 924686", 1) == (True, False)
+    assert is_specific_bar_admission("CA Bar 123456", 50) == (True, False)
+    assert is_specific_bar_admission("Bar No. 4821", 50) == (True, False)
+    # 4-digit calendar years (19xx / 20xx) must NOT bypass the surname frequency cap (seed-v36 P2-2)
+    assert is_specific_bar_admission("State Bar of California, 1998", 35) == (False, False)
+    assert is_specific_bar_admission("Admitted to New York Bar 2012", 50) == (False, False)
+    assert is_specific_bar_admission("Bar No. 2019", 50) == (False, False)
+    assert is_specific_bar_admission("D.C. Bar (1995)", 8) == (False, True)
     # Low-frequency specific bar accepted
     assert is_specific_bar_admission("member of the maritime administrative bar", 2) == (True, False)
     # Medium-frequency jurisdiction bar requires extra corroboration
@@ -370,3 +377,140 @@ def test_audit_registry_entries_consistent() -> None:
     assert len(entries) == len(AUDIT_PINNED_META) == 6
     assert sum(e.N_h for e in entries) == 110
     assert all(e.census and e.n == e.N_h == e.successes for e in entries)
+
+
+def test_slice_3a_ct_to_ct_guard_requires_admitted_or_external_anchor() -> None:
+    """seed-v36 blind-review P2-1: Slice 3A ct_witness_appearance ~ ct_witness_appearance bridges
+    must fail witness guards if targeting an unadmitted witness-only person, while passing when
+    targeting either a wpm_admitted_people hearing_witness or an externally-anchored person."""
+    import duckdb
+    from spicyentities.guards import witness_guards
+    from spicyentities.rulings import WITNESS_PUBLICATION_V3
+
+    rules = {r["name"]: r["query"] for r in witness_guards(0, 0)}
+
+    def _run_guards(
+        *,
+        with_admission: bool,
+        with_external_anchor: bool,
+    ) -> dict[str, int]:
+        con = duckdb.connect()
+        con.register(
+            "people",
+            pa.table({
+                "person_id": ["person:0000000000000001"],
+                "primary_role": ["hearing_witness" if not with_external_anchor else "lobbyist"],
+                "audience": ["publishable"],
+            }),
+        )
+        id_rows = [
+            ("person", "ct_witness_appearance", "aaaa000000000001", "person:0000000000000001", not with_external_anchor),
+            ("person", "ct_witness_appearance", "aaaa000000000002", "person:0000000000000001", False),
+        ]
+        if with_external_anchor:
+            id_rows.append(("person", "lda_lobbyist", "99001", "person:0000000000000001", True))
+        con.register(
+            "entity_identifiers",
+            pa.table({
+                "entity_kind": [r[0] for r in id_rows],
+                "source_system": [r[1] for r in id_rows],
+                "source_identifier": [r[2] for r in id_rows],
+                "person_id": [r[3] for r in id_rows],
+                "is_primary": [r[4] for r in id_rows],
+            }),
+        )
+        adm_rows = (
+            [("aaaa000000000001", "internal_evidence_only", WITNESS_PUBLICATION_V3, "hearing_witness", "witness-public-mint@v1", "witness-public-mint@v1", "tier_2c_public_official")]
+            if with_admission
+            else []
+        )
+        con.register(
+            "witness_public_mint_admissions",
+            pa.table({
+                "anchor_witness_key": pa.array([r[0] for r in adm_rows], type=pa.string()),
+                "audience": pa.array([r[1] for r in adm_rows], type=pa.string()),
+                "ruling": pa.array([r[2] for r in adm_rows], type=pa.string()),
+                "primary_role": pa.array([r[3] for r in adm_rows], type=pa.string()),
+                "method_version": pa.array([r[4] for r in adm_rows], type=pa.string()),
+                "actor": pa.array([r[5] for r in adm_rows], type=pa.string()),
+                "admission_tier": pa.array([r[6] for r in adm_rows], type=pa.string()),
+            }),
+        )
+        con.register(
+            "entity_judgements",
+            pa.table({
+                "judgement_id": ["jdg-0000000000000001"],
+                "entity_kind": ["person"],
+                "left_source_system": ["ct_witness_appearance"],
+                "left_source_identifier": ["aaaa000000000001"],
+                "right_source_system": ["ct_witness_appearance"],
+                "right_source_identifier": ["aaaa000000000002"],
+                "judgement": ["positive"],
+                "evidence_grade": ["E4"],
+                "method_version": [METHOD_CONTACT_HMAC],
+                "actor": [ACTOR],
+                "retracted_at": pa.array([None], type=pa.timestamp("us", tz="UTC")),
+                "audience": ["publishable"],
+            }),
+        )
+        con.register(
+            "review_queue",
+            pa.table({
+                "category": pa.array([], type=pa.string()),
+                "disposition": pa.array([], type=pa.string()),
+                "ruling": pa.array([], type=pa.string()),
+                "left_source_system": pa.array([], type=pa.string()),
+                "left_source_identifier": pa.array([], type=pa.string()),
+                "right_source_system": pa.array([], type=pa.string()),
+                "right_source_identifier": pa.array([], type=pa.string()),
+            }),
+        )
+        con.register(
+            "identity_review_events",
+            pa.table({
+                "decision": pa.array([], type=pa.string()),
+                "witness_key": pa.array([], type=pa.string()),
+                "external_native_id": pa.array([], type=pa.string()),
+                "audience": pa.array([], type=pa.string()),
+            }),
+        )
+        con.register(
+            "ct_witness_appearances",
+            pa.table({"audience": pa.array([], type=pa.string())}),
+        )
+        con.register(
+            "witness_appearance_decisions",
+            pa.table({
+                "audience": pa.array([], type=pa.string()),
+                "witness_key": pa.array([], type=pa.string()),
+                "lda_lobbyist_id": pa.array([], type=pa.string()),
+            }),
+        )
+        out = {}
+        for name in (
+            "guard:witness-positive-owner-only",
+            "guard:witness-positive-is-ratified",
+            "guard:witness-publication-ratified-only",
+        ):
+            sql = rules[name].replace("${object}", "witness_appearance_decisions")
+            out[name] = int(con.execute(sql).fetchone()[0])
+        return out
+
+    # Unadmitted witness-only person MUST fail all three guards!
+    unadmitted = _run_guards(with_admission=False, with_external_anchor=False)
+    assert unadmitted["guard:witness-positive-owner-only"] == 1
+    assert unadmitted["guard:witness-positive-is-ratified"] == 1
+    assert unadmitted["guard:witness-publication-ratified-only"] >= 1
+
+    # Admitted hearing_witness person passes all three guards
+    assert _run_guards(with_admission=True, with_external_anchor=False) == {
+        "guard:witness-positive-owner-only": 0,
+        "guard:witness-positive-is-ratified": 0,
+        "guard:witness-publication-ratified-only": 0,
+    }
+    # Externally-anchored person (e.g. lda_lobbyist / bioguide) passes all three guards
+    assert _run_guards(with_admission=False, with_external_anchor=True) == {
+        "guard:witness-positive-owner-only": 0,
+        "guard:witness-positive-is-ratified": 0,
+        "guard:witness-publication-ratified-only": 0,
+    }

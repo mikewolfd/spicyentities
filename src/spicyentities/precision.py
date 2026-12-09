@@ -133,6 +133,22 @@ WBE_DOMAIN_BAR_ORCID_LDA_AUDIT_SHA256 = "595d3142a440d5e6f0d9a3b68a083e082c6c656
 WBE_3BA_CAREER_ORG_CT_AUDIT_SHA256 = "d8ba00127286ad573487778b2a929bb3c447806b1a7bc736c56c66b5be4275a1"
 WBE_3BA_CAREER_ORG_LDA_AUDIT_SHA256 = "7f80f0bdd68d8dd6f4584ec156f2ee6144980efe064e3e8c3048085d30274fd3"
 WBE_HMAC_REPEAT_DEDUPE_AUDIT_SHA256 = "3a902b66085d8317c009f17c9f9033c6050c61ffafa3056004ff17eaaacfcae1"
+# Wave 4 (seed-v37) digest-pinned blind-audit strata (WITNESS-ALL-PUBLIC-MINT, 5 merge-bearing strata, 262/262 SAME, 0 PII).
+WAPM_LINK_EXISTING_BIO_AUDIT_PIN = "wit-all-mint-link-existing-bio-audit"
+WAPM_LINK_EXISTING_LDA_AUDIT_PIN = "wit-all-mint-link-existing-lda-audit"
+WAPM_LINK_EXISTING_NOM_AUDIT_PIN = "wit-all-mint-link-existing-nom-audit"
+WAPM_LINK_EXISTING_CT_AUDIT_PIN = "wit-all-mint-link-existing-ct-audit"
+WAPM_DEDUPE_CT_AUDIT_PIN = "wit-all-mint-dedupe-ct-audit"
+WAPM_LINK_EXISTING_BIO_STRATUM = "person:bioguide~ct_witness_appearance@witness-all-link-existing@v1"
+WAPM_LINK_EXISTING_LDA_STRATUM = "person:ct_witness_appearance~lda_lobbyist@witness-all-link-existing@v1"
+WAPM_LINK_EXISTING_NOM_STRATUM = "person:ct_witness_appearance~senate_nomination@witness-all-link-existing@v1"
+WAPM_LINK_EXISTING_CT_STRATUM = "person:ct_witness_appearance~ct_witness_appearance@witness-all-link-existing@v1"
+WAPM_DEDUPE_CT_STRATUM = "person:ct_witness_appearance~ct_witness_appearance@witness-all-dedupe@v1"
+WAPM_LINK_EXISTING_BIO_AUDIT_SHA256 = "91684348fd99ab5ad165b3b8727c5bc73d3250db498df0398a3c0f3ab81825d2"
+WAPM_LINK_EXISTING_LDA_AUDIT_SHA256 = "94da8176c648fc44445f8ecb8c31942850de80c117249cb9aefb0b4af176e4ae"
+WAPM_LINK_EXISTING_NOM_AUDIT_SHA256 = "16c56e21b8b0fbfc011685b540ac89bb33cdb46f6bfbefbdb0029fd0ed9664cf"
+WAPM_LINK_EXISTING_CT_AUDIT_SHA256 = "b9fbfbde1752dca93ca892cb989ecf80c2e59204b57172edc9fcf2f41ca16583"
+WAPM_DEDUPE_CT_AUDIT_SHA256 = "1301f2336dc3ef1e056faeacac58227eedcdc27a9d3ac211a41e8a0a6193cadf"
 # Individual E4 human adjudications (Heffernan, Bartlett) are per-pair owner verdicts, not automated/rule strata.
 # Rule ratifications (`owner:rule-ratification@...`) are NOT exempted: they cover bulk rule output and must be audited.
 OWNER_ADJUDICATION_ACTOR = "owner:adjudication"
@@ -959,6 +975,92 @@ POST_ESTIMATE_AUDIT_REGISTRY: tuple[PostEstimateAuditEntry, ...] = (
             n=18,
             successes=18,
             census=True,
+        ),
+    ),
+    # Wave 4 (seed-v37): All Clean Human Congressional Witness Public Mint (5 audited merge-bearing strata, 262/262 SAME).
+    PostEstimateAuditEntry(
+        stratum=WAPM_LINK_EXISTING_BIO_STRATUM,
+        evidence_pin=WAPM_LINK_EXISTING_BIO_AUDIT_PIN,
+        N_h=1,
+        n=1,
+        successes=1,
+        census=True,
+        optional=True,
+        expected_sha256=WAPM_LINK_EXISTING_BIO_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=WAPM_LINK_EXISTING_BIO_STRATUM,
+            N_h=1,
+            n=1,
+            successes=1,
+            census=True,
+        ),
+    ),
+    PostEstimateAuditEntry(
+        stratum=WAPM_LINK_EXISTING_LDA_STRATUM,
+        evidence_pin=WAPM_LINK_EXISTING_LDA_AUDIT_PIN,
+        N_h=1,
+        n=1,
+        successes=1,
+        census=True,
+        optional=True,
+        expected_sha256=WAPM_LINK_EXISTING_LDA_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=WAPM_LINK_EXISTING_LDA_STRATUM,
+            N_h=1,
+            n=1,
+            successes=1,
+            census=True,
+        ),
+    ),
+    PostEstimateAuditEntry(
+        stratum=WAPM_LINK_EXISTING_NOM_STRATUM,
+        evidence_pin=WAPM_LINK_EXISTING_NOM_AUDIT_PIN,
+        N_h=60,
+        n=60,
+        successes=60,
+        census=True,
+        optional=True,
+        expected_sha256=WAPM_LINK_EXISTING_NOM_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=WAPM_LINK_EXISTING_NOM_STRATUM,
+            N_h=60,
+            n=60,
+            successes=60,
+            census=True,
+        ),
+    ),
+    PostEstimateAuditEntry(
+        stratum=WAPM_LINK_EXISTING_CT_STRATUM,
+        evidence_pin=WAPM_LINK_EXISTING_CT_AUDIT_PIN,
+        N_h=715,
+        n=100,
+        successes=100,
+        census=False,
+        optional=True,
+        expected_sha256=WAPM_LINK_EXISTING_CT_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=WAPM_LINK_EXISTING_CT_STRATUM,
+            N_h=715,
+            n=100,
+            successes=100,
+            census=False,
+        ),
+    ),
+    PostEstimateAuditEntry(
+        stratum=WAPM_DEDUPE_CT_STRATUM,
+        evidence_pin=WAPM_DEDUPE_CT_AUDIT_PIN,
+        N_h=597,
+        n=100,
+        successes=100,
+        census=False,
+        optional=True,
+        expected_sha256=WAPM_DEDUPE_CT_AUDIT_SHA256,
+        validator=make_json_audit_validator(
+            stratum=WAPM_DEDUPE_CT_STRATUM,
+            N_h=597,
+            n=100,
+            successes=100,
+            census=False,
         ),
     ),
 )

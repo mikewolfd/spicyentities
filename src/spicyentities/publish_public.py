@@ -63,11 +63,21 @@ SEARCH_ENTITIES_DIR = "search_entities"
 SEARCH_ENTITIES_COLLECTION = "spicy_entities"
 SEARCH_ENTITIES_DATASET_FILENAME = "dataset.json"
 SEARCH_ENTITIES_SORT_KEYS: tuple[str, ...] = ("source_id", "member_key")
-SEARCH_ENTITIES_SOURCES: frozenset[str] = frozenset({"organizations", "entity_labels", "people"})
-SEARCH_ENTITIES_KEY_ENCODING: Mapping[str, str] = {
+LEGACY_SEARCH_ENTITIES_SOURCES: frozenset[str] = frozenset({"organizations", "entity_labels", "people"})
+LEGACY_SEARCH_ENTITIES_KEY_ENCODING: Mapping[str, str] = {
     "organizations": "raw",
     "entity_labels": "at",
     "people": "raw",
+}
+SEARCH_ENTITIES_SOURCES: frozenset[str] = frozenset(
+    {"organizations", "people", "entity_labels", "entity_identifiers", "entity_redirects"}
+)
+SEARCH_ENTITIES_KEY_ENCODING: Mapping[str, str] = {
+    "organizations": "raw",
+    "people": "raw",
+    "entity_labels": "at",
+    "entity_identifiers": "at",
+    "entity_redirects": "raw",
 }
 SEARCH_PARQUET_COMPRESSION = "zstd"
 SEARCH_PARQUET_COMPRESSION_LEVEL = 3
@@ -85,13 +95,31 @@ SEARCH_ENTITIES_SCHEMA = pa.schema(
         pa.field("source_id", pa.string(), nullable=False),
         pa.field("member_key", pa.string(), nullable=False),
         pa.field("title", pa.string(), nullable=True),
-        pa.field("canonical_name", pa.string(), nullable=True),
-        pa.field("label", pa.string(), nullable=True),
-        pa.field("entity_kind", pa.list_(pa.string()), nullable=False),
-        pa.field("org_kind", pa.list_(pa.string()), nullable=False),
-        pa.field("state", pa.list_(pa.string()), nullable=False),
+        pa.field("summary", pa.string(), nullable=True),
+        pa.field("body", pa.string(), nullable=True),
+        pa.field("entity_kinds", pa.list_(pa.string()), nullable=False),
+        pa.field("org_kinds", pa.list_(pa.string()), nullable=False),
+        pa.field("states", pa.list_(pa.string()), nullable=False),
+        pa.field("identifier_schemes", pa.list_(pa.string()), nullable=False),
         pa.field("identifiers", pa.list_(pa.string()), nullable=False),
         pa.field("entity_id", pa.string(), nullable=False),
+        # Unassigned ODCS PK & core display columns (zero scalar/list filter collisions)
+        pa.field("org_id", pa.string(), nullable=True),
+        pa.field("person_id", pa.string(), nullable=True),
+        pa.field("canonical_name", pa.string(), nullable=True),
+        pa.field("org_kind", pa.string(), nullable=True),
+        pa.field("state", pa.string(), nullable=True),
+        pa.field("primary_role", pa.string(), nullable=True),
+        pa.field("status", pa.string(), nullable=True),
+        pa.field("entity_kind", pa.string(), nullable=True),
+        pa.field("label_kind", pa.string(), nullable=True),
+        pa.field("label", pa.string(), nullable=True),
+        pa.field("tenure", pa.int64(), nullable=True),
+        pa.field("source_system", pa.string(), nullable=True),
+        pa.field("source_identifier", pa.string(), nullable=True),
+        pa.field("superseded_id", pa.string(), nullable=True),
+        pa.field("current_id", pa.string(), nullable=True),
+        pa.field("reason", pa.string(), nullable=True),
     ]
 )
 
@@ -570,23 +598,103 @@ def _assert_valid_spine_ids(ids: pa.Array, label: str) -> None:
         raise PrivacyAuditError(f"search_entities builder refused {label}: duplicate entity ID present")
 
 
+def _empty_search_entities_table() -> pa.Table:
+    return pa.table(
+        {field.name: pa.array([], type=field.type) for field in SEARCH_ENTITIES_SCHEMA},
+        schema=SEARCH_ENTITIES_SCHEMA,
+    )
+
+
+def _optional_string_list(table: pa.Table, col: str) -> list[str | None]:
+    if col not in table.column_names or table.num_rows == 0:
+        return [None] * table.num_rows
+    return _as_string_col(table[col]).to_pylist()
+
+
+def _clean_list_token(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    val = str(raw).strip()
+    if not val or len(val) > SEARCH_MAX_KEY_CHARS:
+        return None
+    return val
+
+
+def _dedup_bounded_tokens(tokens: Sequence[str | None]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in tokens:
+        tok = _clean_list_token(raw)
+        if tok is not None and tok not in seen:
+            seen.add(tok)
+            out.append(tok)
+            if len(out) >= SEARCH_MAX_LIST_ELEMENTS:
+                break
+    return out
+
+
+def _clean_text_part(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    val = str(raw).strip()
+    return val if val else None
+
+
+def _parse_int64_or_none(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    s = str(raw).strip()
+    if not s:
+        return None
+    try:
+        return int(s)
+    except ValueError:
+        return None
+
+
+def _make_search_part(cols: Mapping[str, Any], n: int) -> pa.Table:
+    """Build a schema-aligned table chunk filling any omitted nullable ODCS columns with typed NULLs."""
+    full: dict[str, Any] = {}
+    for field in SEARCH_ENTITIES_SCHEMA:
+        if field.name in cols:
+            full[field.name] = cols[field.name]
+        elif field.nullable:
+            full[field.name] = pa.nulls(n, type=field.type)
+        elif pa.types.is_list(field.type):
+            full[field.name] = _empty_list_array(n)
+        else:
+            raise ValueError(f"Missing required non-null search_entities column {field.name!r}")
+    return pa.table(full, schema=SEARCH_ENTITIES_SCHEMA)
+
+
 def build_search_entities_table(
     organizations: pa.Table,
     entity_labels: pa.Table,
     people: pa.Table,
+    entity_identifiers: pa.Table | None = None,
+    entity_redirects: pa.Table | None = None,
 ) -> tuple[pa.Table, dict[str, Any]]:
-    """Build the unified, deterministically sorted `search_entities` table from publishable spine & label tables.
+    """Build the unified, deterministically sorted 5-source `search_entities` table.
 
-    Enforces strict `audience == 'publishable'` privacy invariants, uses `@` encoding for
-    `entity_labels` (`entity_id@label_kind@label@COALESCE(tenure, '')`) to avoid `:` collisions
-    with `org:*` / `person:*` IDs (Wave 2C `keyEncoding='at'`), guards `1 <= len(member_key) <= 1000`,
-    and deterministically deduplicates any NULL-tenure collisions while recording exact stats.
+    Covers publishable `organizations`, `people`, `entity_labels`, `entity_identifiers`, and
+    `entity_redirects` using plural `VARCHAR[]` facet columns (`entity_kinds`, `org_kinds`,
+    `states`, `identifier_schemes`) to eliminate scalar-vs-list collisions in DDK policy,
+    enriches `organizations` and `people` `identifiers` / `identifier_schemes` from
+    `entity_identifiers`, enforces strict `audience == 'publishable'` privacy invariants,
+    uses `@` encoding for `entity_labels` and `entity_identifiers` (`keyEncoding='at'`) and
+    raw keys for `organizations`, `people`, and `entity_redirects`, and deterministically
+    deduplicates NULL-tenure collisions while recording exact stats.
     """
     _assert_publishable_input(organizations, "organizations", require_column=True)
     _assert_publishable_input(entity_labels, "entity_labels", require_column=False)
     _assert_publishable_input(people, "people", require_column=True)
+    if entity_identifiers is not None:
+        _assert_publishable_input(entity_identifiers, "entity_identifiers", require_column=False)
+    if entity_redirects is not None:
+        _assert_publishable_input(entity_redirects, "entity_redirects", require_column=False)
 
-    # 1. organizations
     n_orgs = organizations.num_rows
     org_id = _as_string_col(organizations["org_id"]).combine_chunks() if n_orgs else pa.array([], type=pa.string())
     _assert_valid_spine_ids(org_id, "organizations")
@@ -595,29 +703,7 @@ def build_search_entities_table(
         if n_orgs
         else pa.array([], type=pa.string())
     )
-    orgs_part = pa.table(
-        {
-            "source_id": _constant_string_array("organizations", n_orgs),
-            "member_key": org_id,
-            "title": org_name,
-            "canonical_name": org_name,
-            "label": pa.nulls(n_orgs, type=pa.string()),
-            "entity_kind": _constant_singleton_list_array("organization", n_orgs),
-            "org_kind": _scalar_to_singleton_list(
-                organizations["org_kind"] if "org_kind" in organizations.column_names else None,
-                n_orgs,
-            ),
-            "state": _scalar_to_singleton_list(
-                organizations["state"] if "state" in organizations.column_names else None,
-                n_orgs,
-            ),
-            "identifiers": _scalar_to_singleton_list(org_id, n_orgs),
-            "entity_id": org_id,
-        },
-        schema=SEARCH_ENTITIES_SCHEMA,
-    )
 
-    # 2. people
     n_people = people.num_rows
     person_id = _as_string_col(people["person_id"]).combine_chunks() if n_people else pa.array([], type=pa.string())
     _assert_valid_spine_ids(person_id, "people")
@@ -626,41 +712,287 @@ def build_search_entities_table(
         if n_people
         else pa.array([], type=pa.string())
     )
-    people_part = pa.table(
-        {
-            "source_id": _constant_string_array("people", n_people),
-            "member_key": person_id,
-            "title": person_name,
-            "canonical_name": person_name,
-            "label": pa.nulls(n_people, type=pa.string()),
-            "entity_kind": _constant_singleton_list_array("person", n_people),
-            "org_kind": _scalar_to_singleton_list(
-                people["primary_role"] if "primary_role" in people.column_names else None,
-                n_people,
-            ),
-            "state": _empty_list_array(n_people),
-            "identifiers": _scalar_to_singleton_list(person_id, n_people),
-            "entity_id": person_id,
-        },
-        schema=SEARCH_ENTITIES_SCHEMA,
-    )
 
-    # 3. entity_labels (strictly publishable entity_id references, '@' encoding, <= 1000 chars, deterministic dedup)
+    pub_orgs_arr = pc.unique(org_id) if n_orgs else pa.array([], type=pa.string())
+    pub_people_arr = pc.unique(person_id) if n_people else pa.array([], type=pa.string())
     pub_entities_arr = (
         pc.unique(pa.chunked_array([org_id, person_id]))
         if (n_orgs + n_people) > 0
         else pa.array([], type=pa.string())
     )
-    n_labels_in = entity_labels.num_rows
+
     dropped_invalid = 0
     dropped_overlong = 0
     deduped_rows = 0
 
-    if n_labels_in == 0:
-        labels_part = pa.table(
-            {field.name: pa.array([], type=field.type) for field in SEARCH_ENTITIES_SCHEMA},
-            schema=SEARCH_ENTITIES_SCHEMA,
+    # Pre-scan entity_identifiers once (fail-closed privacy check + per-entity enrichment + identifier docs)
+    idents_by_entity: dict[str, list[tuple[str, str]]] = {}
+    if entity_identifiers is None or entity_identifiers.num_rows == 0:
+        identifiers_part = _empty_search_entities_table()
+    else:
+        n_id_in = entity_identifiers.num_rows
+        id_cols = set(entity_identifiers.column_names)
+        if "person_id" in id_cols and entity_identifiers["person_id"].null_count < n_id_in:
+            pid_c = _as_string_col(entity_identifiers["person_id"]).combine_chunks()
+            bad_p = pc.and_kleene(pc.is_valid(pid_c), pc.invert(pc.is_in(pid_c, value_set=pub_people_arr)))
+            if pc.any(bad_p).as_py():
+                bad_ids = sorted(pc.unique(pc.filter(pid_c, bad_p)).to_pylist())[:5]
+                raise PrivacyAuditError(
+                    f"search_entities builder refused entity_identifiers referencing non-publishable person_id(s): {bad_ids}"
+                )
+        if "org_id" in id_cols and entity_identifiers["org_id"].null_count < n_id_in:
+            oid_c = _as_string_col(entity_identifiers["org_id"]).combine_chunks()
+            bad_o = pc.and_kleene(pc.is_valid(oid_c), pc.invert(pc.is_in(oid_c, value_set=pub_orgs_arr)))
+            if pc.any(bad_o).as_py():
+                bad_ids = sorted(pc.unique(pc.filter(oid_c, bad_o)).to_pylist())[:5]
+                raise PrivacyAuditError(
+                    f"search_entities builder refused entity_identifiers referencing non-publishable org_id(s): {bad_ids}"
+                )
+
+        ek_list = _optional_string_list(entity_identifiers, "entity_kind")
+        sys_list = _optional_string_list(entity_identifiers, "source_system")
+        val_list = _optional_string_list(entity_identifiers, "source_identifier")
+        pid_list = _optional_string_list(entity_identifiers, "person_id")
+        oid_list = _optional_string_list(entity_identifiers, "org_id")
+        pub_entity_set = set(pub_entities_arr.to_pylist())
+
+        id_mk: list[str] = []
+        id_title: list[str] = []
+        id_summary: list[str] = []
+        id_body: list[str] = []
+        id_schemes: list[list[str]] = []
+        id_ident_lists: list[list[str]] = []
+        id_eid: list[str] = []
+        id_oid: list[str | None] = []
+        id_pid: list[str | None] = []
+        id_ek: list[str] = []
+        id_ss: list[str] = []
+        id_sv: list[str] = []
+
+        for ek, ss, sv, pid, oid in zip(ek_list, sys_list, val_list, pid_list, oid_list, strict=True):
+            holder = pid if (ek == "person" or (pid and not oid)) else oid
+            if holder is None or holder not in pub_entity_set:
+                raise PrivacyAuditError(
+                    f"search_entities builder refused entity_identifiers referencing non-publishable holder: {holder!r}"
+                )
+            if ek is None or ss is None or sv is None or not ek.strip() or not ss.strip() or not sv.strip():
+                dropped_invalid += 1
+                continue
+            if "@" in ek or "@" in ss or "@" in sv:
+                dropped_invalid += 1
+                continue
+            idents_by_entity.setdefault(holder, []).append((ss, sv))
+            mk_val = f"{ek}@{ss}@{sv}"
+            if not (1 <= len(mk_val) <= SEARCH_MAX_KEY_CHARS):
+                dropped_overlong += 1
+                continue
+            scheme_val = f"{ss}:{sv}"
+            id_mk.append(mk_val)
+            id_title.append(scheme_val)
+            id_summary.append(f"{ss} identifier {sv} ({ek})")
+            id_body.append(f"{scheme_val} {sv} {ek} {holder}")
+            id_schemes.append(_dedup_bounded_tokens([ss]))
+            id_ident_lists.append(_dedup_bounded_tokens([holder, scheme_val, sv]))
+            id_eid.append(holder)
+            id_oid.append(oid)
+            id_pid.append(pid)
+            id_ek.append(ek)
+            id_ss.append(ss)
+            id_sv.append(sv)
+
+        n_id_kept = len(id_mk)
+        if n_id_kept == 0:
+            identifiers_part = _empty_search_entities_table()
+        else:
+            identifiers_part = _make_search_part(
+                {
+                    "source_id": _constant_string_array("entity_identifiers", n_id_kept),
+                    "member_key": pa.array(id_mk, type=pa.string()),
+                    "title": pa.array(id_title, type=pa.string()),
+                    "summary": pa.array(id_summary, type=pa.string()),
+                    "body": pa.array(id_body, type=pa.string()),
+                    "entity_kinds": _constant_singleton_list_array("identifier", n_id_kept),
+                    "org_kinds": _empty_list_array(n_id_kept),
+                    "states": _empty_list_array(n_id_kept),
+                    "identifier_schemes": pa.array(id_schemes, type=pa.list_(pa.string())),
+                    "identifiers": pa.array(id_ident_lists, type=pa.list_(pa.string())),
+                    "entity_id": pa.array(id_eid, type=pa.string()),
+                    "org_id": pa.array(id_oid, type=pa.string()),
+                    "person_id": pa.array(id_pid, type=pa.string()),
+                    "entity_kind": pa.array(id_ek, type=pa.string()),
+                    "source_system": pa.array(id_ss, type=pa.string()),
+                    "source_identifier": pa.array(id_sv, type=pa.string()),
+                },
+                n_id_kept,
+            )
+
+    # 1. organizations
+    if n_orgs == 0:
+        orgs_part = _empty_search_entities_table()
+    else:
+        org_ids_py = org_id.to_pylist()
+        org_names_py = org_name.to_pylist()
+        org_kinds_py = _optional_string_list(organizations, "org_kind")
+        org_states_py = _optional_string_list(organizations, "state")
+        org_countries_py = _optional_string_list(organizations, "country")
+        org_statuses_py = _optional_string_list(organizations, "status")
+
+        org_summaries: list[str | None] = []
+        org_bodies: list[str | None] = []
+        org_schemes_col: list[list[str]] = []
+        org_idents_col: list[list[str]] = []
+
+        for oid, cname, okind, st, ctry, stat in zip(
+            org_ids_py, org_names_py, org_kinds_py, org_states_py, org_countries_py, org_statuses_py, strict=True
+        ):
+            c_clean = _clean_text_part(cname)
+            ok_clean = _clean_text_part(okind)
+            st_clean = _clean_text_part(st)
+            ctry_clean = _clean_text_part(ctry)
+            stat_clean = _clean_text_part(stat)
+            meta_parts = [p for p in (ok_clean, st_clean) if p]
+            if c_clean and meta_parts:
+                org_summaries.append(f"{c_clean} ({', '.join(meta_parts)})")
+            elif c_clean:
+                org_summaries.append(c_clean)
+            elif meta_parts:
+                org_summaries.append(", ".join(meta_parts))
+            else:
+                org_summaries.append(None)
+            body_parts = [p for p in (c_clean, ok_clean, st_clean, ctry_clean, stat_clean) if p]
+            org_bodies.append(" ".join(body_parts) if body_parts else None)
+
+            linked_pairs = idents_by_entity.get(oid)
+            if linked_pairs:
+                schemes = sorted({s for s, _ in linked_pairs if _clean_list_token(s)})
+                toks: list[str | None] = [oid]
+                for ss, sv in sorted(linked_pairs):
+                    toks.append(f"{ss}:{sv}")
+                    toks.append(sv)
+                org_schemes_col.append(_dedup_bounded_tokens(schemes))
+                org_idents_col.append(_dedup_bounded_tokens(toks))
+            else:
+                org_schemes_col.append([])
+                org_idents_col.append(_dedup_bounded_tokens([oid]))
+
+        orgs_part = _make_search_part(
+            {
+                "source_id": _constant_string_array("organizations", n_orgs),
+                "member_key": org_id,
+                "title": org_name,
+                "summary": pa.array(org_summaries, type=pa.string()),
+                "body": pa.array(org_bodies, type=pa.string()),
+                "entity_kinds": _constant_singleton_list_array("organization", n_orgs),
+                "org_kinds": _scalar_to_singleton_list(
+                    organizations["org_kind"] if "org_kind" in organizations.column_names else None,
+                    n_orgs,
+                ),
+                "states": _scalar_to_singleton_list(
+                    organizations["state"] if "state" in organizations.column_names else None,
+                    n_orgs,
+                ),
+                "identifier_schemes": pa.array(org_schemes_col, type=pa.list_(pa.string())),
+                "identifiers": pa.array(org_idents_col, type=pa.list_(pa.string())),
+                "entity_id": org_id,
+                "org_id": org_id,
+                "canonical_name": org_name,
+                "org_kind": _as_string_col(organizations["org_kind"]).combine_chunks()
+                if "org_kind" in organizations.column_names
+                else pa.nulls(n_orgs, type=pa.string()),
+                "state": _as_string_col(organizations["state"]).combine_chunks()
+                if "state" in organizations.column_names
+                else pa.nulls(n_orgs, type=pa.string()),
+                "status": _as_string_col(organizations["status"]).combine_chunks()
+                if "status" in organizations.column_names
+                else pa.nulls(n_orgs, type=pa.string()),
+            },
+            n_orgs,
         )
+
+    # 2. people
+    if n_people == 0:
+        people_part = _empty_search_entities_table()
+    else:
+        ppl_ids_py = person_id.to_pylist()
+        ppl_names_py = person_name.to_pylist()
+        ppl_norm_py = _optional_string_list(people, "normalized_name")
+        ppl_roles_py = _optional_string_list(people, "primary_role")
+        ppl_statuses_py = _optional_string_list(people, "status")
+
+        ppl_summaries: list[str | None] = []
+        ppl_bodies: list[str | None] = []
+        ppl_schemes_col: list[list[str]] = []
+        ppl_idents_col: list[list[str]] = []
+
+        for pid, cname, nname, role, stat in zip(
+            ppl_ids_py, ppl_names_py, ppl_norm_py, ppl_roles_py, ppl_statuses_py, strict=True
+        ):
+            c_clean = _clean_text_part(cname)
+            n_clean = _clean_text_part(nname)
+            r_clean = _clean_text_part(role)
+            stat_clean = _clean_text_part(stat)
+            if c_clean and r_clean:
+                ppl_summaries.append(f"{c_clean} ({r_clean})")
+            elif c_clean:
+                ppl_summaries.append(c_clean)
+            else:
+                ppl_summaries.append(r_clean)
+            body_parts: list[str] = []
+            if c_clean:
+                body_parts.append(c_clean)
+            if n_clean and (not c_clean or n_clean.lower() != c_clean.lower()):
+                body_parts.append(n_clean)
+            if r_clean:
+                body_parts.append(r_clean)
+            if stat_clean:
+                body_parts.append(stat_clean)
+            ppl_bodies.append(" ".join(body_parts) if body_parts else None)
+
+            linked_pairs = idents_by_entity.get(pid)
+            if linked_pairs:
+                schemes = sorted({s for s, _ in linked_pairs if _clean_list_token(s)})
+                toks = [pid]
+                for ss, sv in sorted(linked_pairs):
+                    toks.append(f"{ss}:{sv}")
+                    toks.append(sv)
+                ppl_schemes_col.append(_dedup_bounded_tokens(schemes))
+                ppl_idents_col.append(_dedup_bounded_tokens(toks))
+            else:
+                ppl_schemes_col.append([])
+                ppl_idents_col.append(_dedup_bounded_tokens([pid]))
+
+        people_part = _make_search_part(
+            {
+                "source_id": _constant_string_array("people", n_people),
+                "member_key": person_id,
+                "title": person_name,
+                "summary": pa.array(ppl_summaries, type=pa.string()),
+                "body": pa.array(ppl_bodies, type=pa.string()),
+                "entity_kinds": _constant_singleton_list_array("person", n_people),
+                "org_kinds": _scalar_to_singleton_list(
+                    people["primary_role"] if "primary_role" in people.column_names else None,
+                    n_people,
+                ),
+                "states": _empty_list_array(n_people),
+                "identifier_schemes": pa.array(ppl_schemes_col, type=pa.list_(pa.string())),
+                "identifiers": pa.array(ppl_idents_col, type=pa.list_(pa.string())),
+                "entity_id": person_id,
+                "person_id": person_id,
+                "canonical_name": person_name,
+                "primary_role": _as_string_col(people["primary_role"]).combine_chunks()
+                if "primary_role" in people.column_names
+                else pa.nulls(n_people, type=pa.string()),
+                "status": _as_string_col(people["status"]).combine_chunks()
+                if "status" in people.column_names
+                else pa.nulls(n_people, type=pa.string()),
+            },
+            n_people,
+        )
+
+    # 3. entity_labels (strictly publishable entity_id references, '@' encoding, <= 1000 chars, deterministic dedup)
+    n_labels_in = entity_labels.num_rows
+    if n_labels_in == 0:
+        labels_part = _empty_search_entities_table()
     else:
         raw_eid = _as_string_col(entity_labels["entity_id"]).combine_chunks()
         if raw_eid.null_count < n_labels_in:
@@ -676,13 +1008,28 @@ def build_search_entities_table(
 
         raw_lkind = _as_string_col(entity_labels["label_kind"]).combine_chunks()
         raw_lbl = _as_string_col(entity_labels["label"]).combine_chunks()
+        if "entity_kind" in entity_labels.column_names:
+            raw_ekind = _as_string_col(entity_labels["entity_kind"]).combine_chunks()
+        else:
+            raw_ekind = pa.array(
+                [
+                    "person" if (e and e.startswith("person:")) else ("organization" if (e and e.startswith("org:")) else None)
+                    for e in raw_eid.to_pylist()
+                ],
+                type=pa.string(),
+            )
         if "tenure" in entity_labels.column_names:
             raw_tenure = entity_labels["tenure"].combine_chunks()
             tenure_is_null = pc.is_null(raw_tenure)
             tenure_s = pc.fill_null(_as_string_col(raw_tenure), "")
+            if pa.types.is_integer(raw_tenure.type):
+                tenure_int = raw_tenure.cast(pa.int64())
+            else:
+                tenure_int = pa.array([_parse_int64_or_none(v) for v in raw_tenure.to_pylist()], type=pa.int64())
         else:
             tenure_is_null = pa.repeat(pa.scalar(True, type=pa.bool_()), n_labels_in)
             tenure_s = _constant_string_array("", n_labels_in)
+            tenure_int = pa.nulls(n_labels_in, type=pa.int64())
 
         eid_ok = pc.fill_null(
             pc.and_kleene(
@@ -699,22 +1046,30 @@ def build_search_entities_table(
             False,
         )
         valid_count = int(pc.sum(base_valid).as_py() or 0)
-        dropped_invalid = n_labels_in - valid_count
+        lbl_dropped_invalid = n_labels_in - valid_count
+        dropped_invalid += lbl_dropped_invalid
 
         if valid_count == 0:
-            labels_part = pa.table(
-                {field.name: pa.array([], type=field.type) for field in SEARCH_ENTITIES_SCHEMA},
-                schema=SEARCH_ENTITIES_SCHEMA,
-            )
+            labels_part = _empty_search_entities_table()
         else:
-            if dropped_invalid > 0:
+            if lbl_dropped_invalid > 0:
                 f_eid = pc.filter(raw_eid, base_valid)
                 f_lkind = pc.filter(raw_lkind, base_valid)
                 f_lbl = pc.filter(raw_lbl, base_valid)
+                f_ekind = pc.filter(raw_ekind, base_valid)
                 f_tnull = pc.filter(tenure_is_null, base_valid)
                 f_tstr = pc.filter(tenure_s, base_valid)
+                f_tint = pc.filter(tenure_int, base_valid)
             else:
-                f_eid, f_lkind, f_lbl, f_tnull, f_tstr = raw_eid, raw_lkind, raw_lbl, tenure_is_null, tenure_s
+                f_eid, f_lkind, f_lbl, f_ekind, f_tnull, f_tstr, f_tint = (
+                    raw_eid,
+                    raw_lkind,
+                    raw_lbl,
+                    raw_ekind,
+                    tenure_is_null,
+                    tenure_s,
+                    tenure_int,
+                )
 
             mk = pc.binary_join_element_wise(f_eid, f_lkind, f_lbl, f_tstr, "@")
             mk_len = pc.utf8_length(mk)
@@ -723,13 +1078,11 @@ def build_search_entities_table(
                 False,
             )
             len_ok_count = int(pc.sum(len_ok).as_py() or 0)
-            dropped_overlong = valid_count - len_ok_count
+            lbl_dropped_overlong = valid_count - len_ok_count
+            dropped_overlong += lbl_dropped_overlong
 
             if len_ok_count == 0:
-                labels_part = pa.table(
-                    {field.name: pa.array([], type=field.type) for field in SEARCH_ENTITIES_SCHEMA},
-                    schema=SEARCH_ENTITIES_SCHEMA,
-                )
+                labels_part = _empty_search_entities_table()
             else:
                 work = pa.table(
                     {
@@ -737,11 +1090,13 @@ def build_search_entities_table(
                         "entity_id": f_eid,
                         "label_kind": f_lkind,
                         "label": f_lbl,
+                        "entity_kind": f_ekind,
                         "tenure_is_null": f_tnull,
                         "tenure_s": f_tstr,
+                        "tenure_int": f_tint,
                     }
                 )
-                if dropped_overlong > 0:
+                if lbl_dropped_overlong > 0:
                     work = work.filter(len_ok)
 
                 # Deterministic sort before deduplicating so non-null tenure precedes NULL tenure
@@ -761,8 +1116,9 @@ def build_search_entities_table(
                     is_new = pc.not_equal(mk_sorted.slice(1), mk_sorted.slice(0, work.num_rows - 1))
                     keep_first = pa.concat_arrays([pa.array([True], type=pa.bool_()), is_new])
                     kept_count = int(pc.sum(keep_first).as_py() or 0)
-                    deduped_rows = work.num_rows - kept_count
-                    if deduped_rows > 0:
+                    lbl_deduped = work.num_rows - kept_count
+                    deduped_rows += lbl_deduped
+                    if lbl_deduped > 0:
                         work = work.filter(keep_first)
 
                 n_lab = work.num_rows
@@ -770,23 +1126,109 @@ def build_search_entities_table(
                 w_eid = work["entity_id"].combine_chunks()
                 w_lkind = work["label_kind"].combine_chunks()
                 w_lbl = work["label"].combine_chunks()
-                labels_part = pa.table(
+                w_ekind = work["entity_kind"].combine_chunks()
+                w_tint = work["tenure_int"].combine_chunks()
+
+                # Cleanly distinguish label records so canonical organizations/people naturally outrank
+                # DBA/alias labels in BM25 while preserving exact recall for former/DBA/alias names.
+                lbl_titles = [
+                    f"{lbl} ({lk} label)" for lbl, lk in zip(w_lbl.to_pylist(), w_lkind.to_pylist(), strict=True)
+                ]
+                lbl_summaries = [
+                    f"{lk} {ek or 'entity'} label for {eid}"
+                    for lk, ek, eid in zip(w_lkind.to_pylist(), w_ekind.to_pylist(), w_eid.to_pylist(), strict=True)
+                ]
+                lbl_bodies = [
+                    f"{lbl} — {lk} {ek or 'entity'} label for {eid}"
+                    for lbl, lk, ek, eid in zip(
+                        w_lbl.to_pylist(), w_lkind.to_pylist(), w_ekind.to_pylist(), w_eid.to_pylist(), strict=True
+                    )
+                ]
+                labels_part = _make_search_part(
                     {
                         "source_id": _constant_string_array("entity_labels", n_lab),
                         "member_key": w_mk,
-                        "title": w_lbl,
-                        "canonical_name": w_lbl,
-                        "label": w_lbl,
-                        "entity_kind": _constant_singleton_list_array("label", n_lab),
-                        "org_kind": _scalar_to_singleton_list(w_lkind, n_lab),
-                        "state": _empty_list_array(n_lab),
+                        "title": pa.array(lbl_titles, type=pa.string()),
+                        "summary": pa.array(lbl_summaries, type=pa.string()),
+                        "body": pa.array(lbl_bodies, type=pa.string()),
+                        "entity_kinds": _constant_singleton_list_array("label", n_lab),
+                        "org_kinds": _scalar_to_singleton_list(w_lkind, n_lab),
+                        "states": _empty_list_array(n_lab),
+                        "identifier_schemes": _empty_list_array(n_lab),
                         "identifiers": _scalar_to_singleton_list(w_eid, n_lab),
                         "entity_id": w_eid,
+                        "entity_kind": w_ekind,
+                        "label_kind": w_lkind,
+                        "label": w_lbl,
+                        "tenure": w_tint,
                     },
-                    schema=SEARCH_ENTITIES_SCHEMA,
+                    n_lab,
                 )
 
-    unified = pa.concat_tables([orgs_part, labels_part, people_part])
+    # 4. entity_redirects (strictly publishable superseded_id and current_id references)
+    if entity_redirects is None or entity_redirects.num_rows == 0:
+        redirects_part = _empty_search_entities_table()
+    else:
+        n_rd = entity_redirects.num_rows
+        sup_col = _as_string_col(entity_redirects["superseded_id"]).combine_chunks()
+        cur_col = _as_string_col(entity_redirects["current_id"]).combine_chunks()
+        _assert_valid_spine_ids(sup_col, "entity_redirects.superseded_id")
+        bad_sup = pc.invert(pc.is_in(sup_col, value_set=pub_entities_arr))
+        if pc.any(bad_sup).as_py():
+            bad_ids = sorted(pc.unique(pc.filter(sup_col, bad_sup)).to_pylist())[:5]
+            raise PrivacyAuditError(
+                f"search_entities builder refused entity_redirects with non-publishable superseded_id(s): {bad_ids}"
+            )
+        bad_cur = pc.or_kleene(pc.is_null(cur_col), pc.invert(pc.is_in(cur_col, value_set=pub_entities_arr)))
+        if pc.any(bad_cur).as_py():
+            bad_ids = sorted(pc.unique(pc.filter(cur_col, bad_cur)).to_pylist())[:5]
+            raise PrivacyAuditError(
+                f"search_entities builder refused entity_redirects with non-publishable current_id(s): {bad_ids}"
+            )
+
+        rd_sup_py = sup_col.to_pylist()
+        rd_cur_py = cur_col.to_pylist()
+        rd_ek_py = _optional_string_list(entity_redirects, "entity_kind")
+        rd_reason_py = _optional_string_list(entity_redirects, "reason")
+        rd_since_py = _optional_string_list(entity_redirects, "since")
+
+        rd_titles = [f"{s} -> {c}" for s, c in zip(rd_sup_py, rd_cur_py, strict=True)]
+        rd_summaries = [
+            f"Superseded {ek or 'entity'} ({rsn or 'redirected'}) -> {c}"
+            for ek, rsn, c in zip(rd_ek_py, rd_reason_py, rd_cur_py, strict=True)
+        ]
+        rd_bodies = [
+            f"{s} superseded by {c} ({ek or 'entity'}, {rsn or 'redirected'}"
+            + (f", since {sn})" if sn else ")")
+            for s, c, ek, rsn, sn in zip(rd_sup_py, rd_cur_py, rd_ek_py, rd_reason_py, rd_since_py, strict=True)
+        ]
+        rd_idents = [_dedup_bounded_tokens([s, c]) for s, c in zip(rd_sup_py, rd_cur_py, strict=True)]
+        redirects_part = _make_search_part(
+            {
+                "source_id": _constant_string_array("entity_redirects", n_rd),
+                "member_key": sup_col,
+                "title": pa.array(rd_titles, type=pa.string()),
+                "summary": pa.array(rd_summaries, type=pa.string()),
+                "body": pa.array(rd_bodies, type=pa.string()),
+                "entity_kinds": _constant_singleton_list_array("redirect", n_rd),
+                "org_kinds": _empty_list_array(n_rd),
+                "states": _empty_list_array(n_rd),
+                "identifier_schemes": _empty_list_array(n_rd),
+                "identifiers": pa.array(rd_idents, type=pa.list_(pa.string())),
+                "entity_id": sup_col,
+                "entity_kind": _as_string_col(entity_redirects["entity_kind"]).combine_chunks()
+                if "entity_kind" in entity_redirects.column_names
+                else pa.nulls(n_rd, type=pa.string()),
+                "superseded_id": sup_col,
+                "current_id": cur_col,
+                "reason": _as_string_col(entity_redirects["reason"]).combine_chunks()
+                if "reason" in entity_redirects.column_names
+                else pa.nulls(n_rd, type=pa.string()),
+            },
+            n_rd,
+        )
+
+    unified = pa.concat_tables([orgs_part, labels_part, people_part, identifiers_part, redirects_part])
     if unified.num_rows > 1:
         unified = unified.sort_by([(col, "ascending", "at_end") for col in SEARCH_ENTITIES_SORT_KEYS])
 
@@ -807,7 +1249,7 @@ def build_search_entities_table(
             if pc.any(pc.and_(same_sid, same_mk)).as_py():
                 raise PrivacyAuditError("search_entities contains duplicate (source_id, member_key) identity")
         row_bytes: pa.Array | None = None
-        for tcol in ("title", "canonical_name", "label"):
+        for tcol in ("title", "summary", "body"):
             b = pc.fill_null(pc.binary_length(_as_string_col(unified[tcol]).combine_chunks()), 0).cast(pa.int64())
             row_bytes = b if row_bytes is None else pc.add(row_bytes, b)
         if row_bytes is not None and pc.any(pc.greater(row_bytes, SEARCH_MAX_ROW_TEXT_BYTES)).as_py():
@@ -818,7 +1260,9 @@ def build_search_entities_table(
     stats = {
         "rowsTotal": unified.num_rows,
         "rowsBySource": {
+            "entity_identifiers": identifiers_part.num_rows,
             "entity_labels": labels_part.num_rows,
+            "entity_redirects": redirects_part.num_rows,
             "organizations": orgs_part.num_rows,
             "people": people_part.num_rows,
         },
@@ -923,18 +1367,18 @@ def build_search_entities_dataset_manifest(
     *,
     release_id: str,
     release_slug: str,
+    text_storage: str = "source",
 ) -> dict[str, Any]:
-    """Build a `spicyengine`-compatible `search_entities/dataset.json` manifest (`text_storage: 'auto'`).
+    """Build a `spicyengine`-compatible 5-source `search_entities/dataset.json` manifest.
 
-    Uses the dedicated `identifiers` (`VARCHAR[]`) column for `fields.identifiers` while leaving
-    scalar `entity_id` unassigned so DDK Wave 2C `getAllowed()` never misclassifies `entity-labels.entity_id`
-    as a scalar-list column and `pk_disclosed` remains `True` across all three sources.
-
-    Release-pinned `releases/<slug>/search_entities/part-<sha12>.parquet` paths update SereneDB
-    via `spicyengine publish <dataset.json> --collection spicy_entities`; `spicyengine refresh`
-    reindexes a stable glob URI supplied via `--search-input-uri`.
+    Uses plural `VARCHAR[]` facet columns (`entity_kinds`, `org_kinds`, `states`,
+    `identifier_schemes`) and dedicated `identifiers` (`VARCHAR[]`) while leaving scalar ODCS PK
+    columns unassigned so DDK `getAllowed()` never misclassifies any scalar column as a list and
+    `pk_disclosed` remains `True` across all five sources.
     """
     clean_loc = _validate_spicyengine_input_location(parquet_location)
+    if text_storage not in {"auto", "source"}:
+        raise ValueError(f"search_entities dataset.json text_storage must be 'auto' or 'source', got {text_storage!r}")
     if (
         not isinstance(release_id, str)
         or not 0 < len(release_id) <= 200
@@ -947,15 +1391,16 @@ def build_search_entities_dataset_manifest(
         "input": {"parquet": clean_loc},
         "label": label,
         "release_id": release_id,
-        "text_storage": "auto",
+        "text_storage": text_storage,
         "fields": {
             "title": "title",
-            "text": ["canonical_name", "label"],
+            "text": ["summary", "body"],
             "identifiers": "identifiers",
             "labels": {
-                "entity_kind": "Entity kind",
-                "org_kind": "Organization / role kind",
-                "state": "State",
+                "entity_kinds": "Entity kind",
+                "org_kinds": "Organization / role kind",
+                "states": "State",
+                "identifier_schemes": "Identifier scheme",
             },
         },
     }
@@ -995,16 +1440,18 @@ def _validate_search_dataset_manifest_doc(doc: Any, *, require_remote_input: boo
         or not release_id.isprintable()
     ):
         raise ValueError("search_entities/dataset.json release_id must be a printable 1..200 character string")
-    if doc.get("text_storage") != "auto":
-        raise ValueError(f"search_entities/dataset.json text_storage must be 'auto', got {doc.get('text_storage')!r}")
+    if doc.get("text_storage") not in {"auto", "source"}:
+        raise ValueError(
+            f"search_entities/dataset.json text_storage must be 'auto' or 'source', got {doc.get('text_storage')!r}"
+        )
     fields = doc.get("fields")
     if not isinstance(fields, Mapping):
         raise ValueError("search_entities/dataset.json fields must be an object")
     if fields.get("title") != "title":
         raise ValueError(f"search_entities/dataset.json fields.title must be 'title', got {fields.get('title')!r}")
-    if fields.get("text") != ["canonical_name", "label"]:
+    if fields.get("text") != ["summary", "body"]:
         raise ValueError(
-            f"search_entities/dataset.json fields.text must be ['canonical_name', 'label'], got {fields.get('text')!r}"
+            f"search_entities/dataset.json fields.text must be ['summary', 'body'], got {fields.get('text')!r}"
         )
     if fields.get("identifiers") != "identifiers":
         raise ValueError(
@@ -1298,6 +1745,8 @@ def _audit_search_entities_parquet(
     orgs_rows: int,
     people_rows: int,
     labels_rows: int | None,
+    identifiers_rows: int | None = None,
+    redirects_rows: int | None = None,
     require_zstd_and_sort: bool,
 ) -> tuple[int, list[str]]:
     """Fail-closed privacy, schema, key-uniqueness, and Parquet optimization audit for `search_entities/part-*.parquet`."""
@@ -1330,6 +1779,10 @@ def _audit_search_entities_parquet(
         if pa.types.is_list(field.type):
             if not (pa.types.is_list(actual_type) and pa.types.is_string(actual_type.value_type)):
                 violations.append(f"{label}: column {field.name!r} has type {actual_type}, expected list<string>")
+                schema_bad = True
+        elif pa.types.is_integer(field.type):
+            if not pa.types.is_integer(actual_type):
+                violations.append(f"{label}: column {field.name!r} has type {actual_type}, expected integer")
                 schema_bad = True
         elif not pa.types.is_string(actual_type):
             violations.append(f"{label}: column {field.name!r} has type {actual_type}, expected string")
@@ -1378,7 +1831,7 @@ def _audit_search_entities_parquet(
         # Per-source privacy & encoding invariants
         if sid.null_count == 0 and eid.null_count == 0 and mk.null_count == 0:
             lbl_col = _as_string_col(tbl["label"]).combine_chunks()
-            ek_col = tbl["entity_kind"].combine_chunks()
+            ek_col = tbl["entity_kinds"].combine_chunks()
 
             org_mask = pc.equal(sid, "organizations")
             org_count = int(pc.sum(org_mask).as_py() or 0)
@@ -1402,7 +1855,7 @@ def _audit_search_entities_parquet(
                 if pc.any(pc.not_equal(pc.list_value_length(org_eks), 1)).as_py() or pc.any(
                     pc.not_equal(pc.list_element(org_eks, 0), "organization")
                 ).as_py():
-                    violations.append(f"{label}: organizations rows must have entity_kind=['organization']")
+                    violations.append(f"{label}: organizations rows must have entity_kinds=['organization']")
 
             ppl_mask = pc.equal(sid, "people")
             ppl_count = int(pc.sum(ppl_mask).as_py() or 0)
@@ -1426,7 +1879,7 @@ def _audit_search_entities_parquet(
                 if pc.any(pc.not_equal(pc.list_value_length(ppl_eks), 1)).as_py() or pc.any(
                     pc.not_equal(pc.list_element(ppl_eks, 0), "person")
                 ).as_py():
-                    violations.append(f"{label}: people rows must have entity_kind=['person']")
+                    violations.append(f"{label}: people rows must have entity_kinds=['person']")
 
             lbl_mask = pc.equal(sid, "entity_labels")
             lbl_count = int(pc.sum(lbl_mask).as_py() or 0)
@@ -1458,10 +1911,59 @@ def _audit_search_entities_parquet(
                 if pc.any(pc.not_equal(pc.list_value_length(lbl_eks), 1)).as_py() or pc.any(
                     pc.not_equal(pc.list_element(lbl_eks, 0), "label")
                 ).as_py():
-                    violations.append(f"{label}: entity_labels rows must have entity_kind=['label']")
+                    violations.append(f"{label}: entity_labels rows must have entity_kinds=['label']")
 
-        # Bounded VARCHAR[] filter & identifier array validation (matches spicyengine.indexing.dataset.validate_rows)
-        for list_col in ("entity_kind", "org_kind", "state", "identifiers"):
+            id_mask = pc.equal(sid, "entity_identifiers")
+            id_count = int(pc.sum(id_mask).as_py() or 0)
+            if identifiers_rows is not None and id_count > identifiers_rows:
+                violations.append(
+                    f"{label}: entity_identifiers row count {id_count} exceeds publishable entity_identifiers.parquet {identifiers_rows}"
+                )
+            if id_count > 0:
+                id_eids = pc.filter(eid, id_mask)
+                id_mks = pc.filter(mk, id_mask)
+                id_eks = pc.filter(ek_col, id_mask)
+                bad_id = pc.invert(pc.is_in(id_eids, value_set=pub_entities_arr))
+                if pc.any(bad_id).as_py():
+                    bad = sorted(pc.unique(pc.filter(id_eids, bad_id)).to_pylist())[:5]
+                    violations.append(f"{label}: entity_identifiers rows reference non-publishable entity_id(s): {bad}")
+                id_parts = pc.split_pattern(id_mks, "@")
+                if pc.any(pc.not_equal(pc.list_value_length(id_parts), 3)).as_py():
+                    violations.append(
+                        f"{label}: entity_identifiers member_key must have 3 '@' parts (keyEncoding='at')"
+                    )
+                if pc.any(pc.not_equal(pc.list_value_length(id_eks), 1)).as_py() or pc.any(
+                    pc.not_equal(pc.list_element(id_eks, 0), "identifier")
+                ).as_py():
+                    violations.append(f"{label}: entity_identifiers rows must have entity_kinds=['identifier']")
+
+            rd_mask = pc.equal(sid, "entity_redirects")
+            rd_count = int(pc.sum(rd_mask).as_py() or 0)
+            if redirects_rows is not None and rd_count != redirects_rows:
+                violations.append(
+                    f"{label}: entity_redirects row count {rd_count} != publishable entity_redirects.parquet {redirects_rows}"
+                )
+            if rd_count > 0:
+                rd_eids = pc.filter(eid, rd_mask)
+                rd_mks = pc.filter(mk, rd_mask)
+                rd_eks = pc.filter(ek_col, rd_mask)
+                rd_cur = pc.filter(_as_string_col(tbl["current_id"]).combine_chunks(), rd_mask)
+                bad_rd = pc.invert(pc.is_in(rd_eids, value_set=pub_entities_arr))
+                if pc.any(bad_rd).as_py():
+                    bad = sorted(pc.unique(pc.filter(rd_eids, bad_rd)).to_pylist())[:5]
+                    violations.append(f"{label}: entity_redirects rows reference non-publishable superseded_id(s): {bad}")
+                bad_rd_cur = pc.or_kleene(pc.is_null(rd_cur), pc.invert(pc.is_in(rd_cur, value_set=pub_entities_arr)))
+                if pc.any(bad_rd_cur).as_py():
+                    violations.append(f"{label}: entity_redirects rows reference non-publishable current_id")
+                if pc.any(pc.not_equal(rd_mks, rd_eids)).as_py():
+                    violations.append(f"{label}: entity_redirects member_key must equal entity_id (superseded_id)")
+                if pc.any(pc.not_equal(pc.list_value_length(rd_eks), 1)).as_py() or pc.any(
+                    pc.not_equal(pc.list_element(rd_eks, 0), "redirect")
+                ).as_py():
+                    violations.append(f"{label}: entity_redirects rows must have entity_kinds=['redirect']")
+
+        # Bounded VARCHAR[] plural facet & identifier array validation (matches spicyengine.indexing.dataset.validate_rows)
+        for list_col in ("entity_kinds", "org_kinds", "states", "identifier_schemes", "identifiers"):
             arr = tbl[list_col].combine_chunks()
             if arr.null_count > 0:
                 violations.append(f"{label}: list column {list_col!r} contains NULL list(s)")
@@ -1480,18 +1982,18 @@ def _audit_search_entities_parquet(
                             f"{label}: list column {list_col!r} contains element outside 1..{SEARCH_MAX_KEY_CHARS} chars"
                         )
 
-        # Dedicated `identifiers` column must hold exact `[entity_id]` on every row
+        # Dedicated `identifiers` column must hold entity_id at index 0 on every row
         if eid.null_count == 0:
             ident_arr = tbl["identifiers"].combine_chunks()
             if ident_arr.null_count == 0:
-                if pc.any(pc.not_equal(pc.list_value_length(ident_arr), 1)).as_py() or pc.any(
+                if pc.any(pc.less(pc.list_value_length(ident_arr), 1)).as_py() or pc.any(
                     pc.not_equal(pc.list_element(ident_arr, 0), eid)
                 ).as_py():
-                    violations.append(f"{label}: identifiers column must equal [entity_id] on every row")
+                    violations.append(f"{label}: identifiers column must begin with entity_id on every row")
 
         # Bounded row text bytes (matches spicyengine.indexing.dataset.MAX_ROW_BYTES)
         row_bytes: pa.Array | None = None
-        for tcol in ("title", "canonical_name", "label"):
+        for tcol in ("title", "summary", "body"):
             b = pc.fill_null(pc.binary_length(_as_string_col(tbl[tcol]).combine_chunks()), 0).cast(pa.int64())
             row_bytes = b if row_bytes is None else pc.add(row_bytes, b)
         if row_bytes is not None and pc.any(pc.greater(row_bytes, SEARCH_MAX_ROW_TEXT_BYTES)).as_py():
@@ -1917,6 +2419,8 @@ def audit_export_dir(
             orgs_rows=orgs_tbl.num_rows,
             people_rows=people_tbl.num_rows,
             labels_rows=tables["entity_labels"].num_rows if "entity_labels" in tables else None,
+            identifiers_rows=tables["entity_identifiers"].num_rows if "entity_identifiers" in tables else None,
+            redirects_rows=tables["entity_redirects"].num_rows if "entity_redirects" in tables else None,
             require_zstd_and_sort=require_zstd_and_sort,
         )
         violations.extend(se_violations)
@@ -2134,8 +2638,14 @@ def export_public_release(
         }
 
     # 4b. Emit unified content-addressed search_entities/part-<sha12>.parquet + dataset.json
-    # strictly from the already privacy-filtered publishable organizations, entity_labels, and people.
-    search_tbl, search_stats = build_search_entities_table(orgs_pub, lab_pub, people_pub)
+    # strictly from the already privacy-filtered publishable tables (5 sources, plural facets).
+    search_tbl, search_stats = build_search_entities_table(
+        orgs_pub,
+        lab_pub,
+        people_pub,
+        entity_identifiers=id_pub,
+        entity_redirects=rd_pub,
+    )
     search_dir = release_dir / SEARCH_ENTITIES_DIR
     search_written = _write_search_entities_parquet(search_tbl, search_dir)
     search_rel_path = f"{rel_prefix}/{SEARCH_ENTITIES_DIR}/{search_written['filename']}"

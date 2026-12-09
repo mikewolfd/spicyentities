@@ -38,6 +38,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import tempfile
 from typing import Any
@@ -1233,7 +1234,762 @@ _PUBLIC_RELATIONSHIPS: tuple[dict[str, Any], ...] = (
         "nulls": "reject",
         "meaning": "Links each Senate LDA lobbying client record to its filing registrant.",
     },
+    # Parent -> child traversals from organizations (fixes 0/6 follow_relationship ACTION-STALE-CONTEXT)
+    {
+        "id": "urn:spicyentities:relationship:organizations-child-organizations",
+        "source": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
+        "target": {"dataset": "organizations", "paths": [[{"field": "parent_org_id"}]]},
+        "match": "equal",
+        "cardinality": "one_to_many",
+        "scope": "same_release",
+        "resolution": "unresolved_allowed",
+        "unresolvedReason": "design_optional",
+        "nulls": "reject",
+        "meaning": "Follows a parent publishable organization to its child subagencies or subsidiaries.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:organizations-projected-relationships-subject",
+        "source": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
+        "target": {
+            "dataset": "projected-relationships",
+            "paths": [[{"field": "subject_entity_id"}]],
+            "when": {"field": "subject_kind", "equals": "organization"},
+        },
+        "match": "equal",
+        "cardinality": "one_to_many",
+        "scope": "same_release",
+        "resolution": "unresolved_allowed",
+        "unresolvedReason": "design_optional",
+        "nulls": "reject",
+        "meaning": "Follows a publishable organization to standing relationships where it is the subject.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:organizations-projected-relationships-object",
+        "source": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
+        "target": {
+            "dataset": "projected-relationships",
+            "paths": [[{"field": "object_entity_id"}]],
+            "when": {"field": "object_kind", "equals": "organization"},
+        },
+        "match": "equal",
+        "cardinality": "one_to_many",
+        "scope": "same_release",
+        "resolution": "unresolved_allowed",
+        "unresolvedReason": "design_optional",
+        "nulls": "reject",
+        "meaning": "Follows a publishable organization to standing relationships where it is the object.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:organizations-entity-identifiers",
+        "source": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
+        "target": {
+            "dataset": "entity-identifiers",
+            "paths": [[{"field": "org_id"}]],
+            "when": {"field": "entity_kind", "equals": "organization"},
+        },
+        "match": "equal",
+        "cardinality": "one_to_many",
+        "scope": "same_release",
+        "resolution": "unresolved_allowed",
+        "unresolvedReason": "design_optional",
+        "nulls": "reject",
+        "meaning": "Follows a publishable organization to all external registry identifiers it holds.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:organizations-entity-labels",
+        "source": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
+        "target": {
+            "dataset": "entity-labels",
+            "paths": [[{"field": "entity_id"}]],
+            "when": {"field": "entity_kind", "equals": "organization"},
+        },
+        "match": "equal",
+        "cardinality": "one_to_many",
+        "scope": "same_release",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Follows a publishable organization to its canonical, DBA, former, short, and alias names.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:organizations-organization-crosswalk",
+        "source": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
+        "target": {"dataset": "organization-crosswalk", "paths": [[{"field": "org_id"}]]},
+        "match": "equal",
+        "cardinality": "one_to_one",
+        "scope": "same_release",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Follows a publishable organization to its projected cross-registry identifier crosswalk row.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:organizations-entity-redirects-superseded",
+        "source": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
+        "target": {
+            "dataset": "entity-redirects",
+            "paths": [[{"field": "superseded_id"}]],
+            "when": {"field": "entity_kind", "equals": "organization"},
+        },
+        "match": "equal",
+        "cardinality": "one_to_one",
+        "scope": "same_release",
+        "resolution": "unresolved_allowed",
+        "unresolvedReason": "design_optional",
+        "nulls": "reject",
+        "meaning": "Follows a superseded publishable organization ID to its one-hop redirect record.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:organizations-entity-redirects-current",
+        "source": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
+        "target": {
+            "dataset": "entity-redirects",
+            "paths": [[{"field": "current_id"}]],
+            "when": {"field": "entity_kind", "equals": "organization"},
+        },
+        "match": "equal",
+        "cardinality": "one_to_many",
+        "scope": "same_release",
+        "resolution": "unresolved_allowed",
+        "unresolvedReason": "design_optional",
+        "nulls": "reject",
+        "meaning": "Follows a current publishable organization to superseded IDs that redirect to it.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:organizations-entity-resolution",
+        "source": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
+        "target": {
+            "dataset": "entity-resolution",
+            "paths": [[{"field": "entity_id"}]],
+            "when": {"field": "entity_kind", "equals": "organization"},
+        },
+        "match": "equal",
+        "cardinality": "one_to_one",
+        "scope": "same_release",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Follows a publishable organization to its authoritative ID resolution and succession row.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:organizations-entity-lifecycle-events",
+        "source": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
+        "target": {
+            "dataset": "entity-lifecycle-events",
+            "paths": [[{"field": "entity_id"}]],
+            "when": {"field": "entity_kind", "equals": "organization"},
+        },
+        "match": "equal",
+        "cardinality": "one_to_many",
+        "scope": "same_release",
+        "resolution": "unresolved_allowed",
+        "unresolvedReason": "design_optional",
+        "nulls": "reject",
+        "meaning": "Follows a publishable organization to dated rename, merge, split, and succession events.",
+    },
+    # Parent -> child traversals from people
+    {
+        "id": "urn:spicyentities:relationship:people-projected-relationships-subject",
+        "source": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
+        "target": {
+            "dataset": "projected-relationships",
+            "paths": [[{"field": "subject_entity_id"}]],
+            "when": {"field": "subject_kind", "equals": "person"},
+        },
+        "match": "equal",
+        "cardinality": "one_to_many",
+        "scope": "same_release",
+        "resolution": "unresolved_allowed",
+        "unresolvedReason": "design_optional",
+        "nulls": "reject",
+        "meaning": "Follows a publishable person to standing relationships where they are the subject.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:people-projected-relationships-object",
+        "source": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
+        "target": {
+            "dataset": "projected-relationships",
+            "paths": [[{"field": "object_entity_id"}]],
+            "when": {"field": "object_kind", "equals": "person"},
+        },
+        "match": "equal",
+        "cardinality": "one_to_many",
+        "scope": "same_release",
+        "resolution": "unresolved_allowed",
+        "unresolvedReason": "design_optional",
+        "nulls": "reject",
+        "meaning": "Follows a publishable person to standing relationships where they are the object.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:people-entity-identifiers",
+        "source": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
+        "target": {
+            "dataset": "entity-identifiers",
+            "paths": [[{"field": "person_id"}]],
+            "when": {"field": "entity_kind", "equals": "person"},
+        },
+        "match": "equal",
+        "cardinality": "one_to_many",
+        "scope": "same_release",
+        "resolution": "unresolved_allowed",
+        "unresolvedReason": "design_optional",
+        "nulls": "reject",
+        "meaning": "Follows a publishable person to all external registry identifiers they hold.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:people-entity-labels",
+        "source": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
+        "target": {
+            "dataset": "entity-labels",
+            "paths": [[{"field": "entity_id"}]],
+            "when": {"field": "entity_kind", "equals": "person"},
+        },
+        "match": "equal",
+        "cardinality": "one_to_many",
+        "scope": "same_release",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Follows a publishable person to their canonical, former, short, and alias names.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:people-person-crosswalk",
+        "source": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
+        "target": {"dataset": "person-crosswalk", "paths": [[{"field": "person_id"}]]},
+        "match": "equal",
+        "cardinality": "one_to_one",
+        "scope": "same_release",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Follows a publishable person to their projected cross-registry identifier crosswalk row.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:people-entity-redirects-superseded",
+        "source": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
+        "target": {
+            "dataset": "entity-redirects",
+            "paths": [[{"field": "superseded_id"}]],
+            "when": {"field": "entity_kind", "equals": "person"},
+        },
+        "match": "equal",
+        "cardinality": "one_to_one",
+        "scope": "same_release",
+        "resolution": "unresolved_allowed",
+        "unresolvedReason": "design_optional",
+        "nulls": "reject",
+        "meaning": "Follows a superseded publishable person ID to its one-hop redirect record.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:people-entity-redirects-current",
+        "source": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
+        "target": {
+            "dataset": "entity-redirects",
+            "paths": [[{"field": "current_id"}]],
+            "when": {"field": "entity_kind", "equals": "person"},
+        },
+        "match": "equal",
+        "cardinality": "one_to_many",
+        "scope": "same_release",
+        "resolution": "unresolved_allowed",
+        "unresolvedReason": "design_optional",
+        "nulls": "reject",
+        "meaning": "Follows a current publishable person to superseded IDs that redirect to them.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:people-entity-resolution",
+        "source": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
+        "target": {
+            "dataset": "entity-resolution",
+            "paths": [[{"field": "entity_id"}]],
+            "when": {"field": "entity_kind", "equals": "person"},
+        },
+        "match": "equal",
+        "cardinality": "one_to_one",
+        "scope": "same_release",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Follows a publishable person to their authoritative ID resolution and succession row.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:people-entity-lifecycle-events",
+        "source": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
+        "target": {
+            "dataset": "entity-lifecycle-events",
+            "paths": [[{"field": "entity_id"}]],
+            "when": {"field": "entity_kind", "equals": "person"},
+        },
+        "match": "equal",
+        "cardinality": "one_to_many",
+        "scope": "same_release",
+        "resolution": "unresolved_allowed",
+        "unresolvedReason": "design_optional",
+        "nulls": "reject",
+        "meaning": "Follows a publishable person to dated rename, merge, split, and succession events.",
+    },
+    # Parent -> child traversals from entity-identifiers (2nd hop to witness decisions & match judgements)
+    {
+        "id": "urn:spicyentities:relationship:entity-identifiers-witness-appearance-decisions-witness-key",
+        "source": {
+            "dataset": "entity-identifiers",
+            "paths": [[{"field": "source_identifier"}]],
+            "when": {
+                "all": [
+                    {"field": "entity_kind", "equals": "person"},
+                    {"field": "source_system", "equals": "ct_witness_appearance"},
+                ]
+            },
+        },
+        "target": {
+            "dataset": "witness-appearance-decisions",
+            "paths": [[{"field": "witness_key"}]],
+        },
+        "match": "equal",
+        "cardinality": "one_to_many",
+        "scope": "same_release",
+        "resolution": "unresolved_allowed",
+        "unresolvedReason": "design_optional",
+        "nulls": "reject",
+        "meaning": "Follows a person's ct_witness_appearance identifier to ratified congressional witness decisions.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:entity-identifiers-witness-appearance-decisions-lda-lobbyist",
+        "source": {
+            "dataset": "entity-identifiers",
+            "paths": [[{"field": "source_identifier"}]],
+            "when": {
+                "all": [
+                    {"field": "entity_kind", "equals": "person"},
+                    {"field": "source_system", "equals": "lda_lobbyist"},
+                ]
+            },
+        },
+        "target": {
+            "dataset": "witness-appearance-decisions",
+            "paths": [[{"field": "lda_lobbyist_id"}]],
+        },
+        "match": "equal",
+        "cardinality": "one_to_many",
+        "scope": "same_release",
+        "resolution": "unresolved_allowed",
+        "unresolvedReason": "design_optional",
+        "nulls": "reject",
+        "meaning": "Follows a person's lda_lobbyist identifier to ratified congressional witness decisions.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:entity-identifiers-entity-judgements-left",
+        "source": {
+            "dataset": "entity-identifiers",
+            "paths": [
+                [{"field": "entity_kind"}],
+                [{"field": "source_system"}],
+                [{"field": "source_identifier"}],
+            ],
+        },
+        "target": {
+            "dataset": "entity-judgements",
+            "paths": [
+                [{"field": "entity_kind"}],
+                [{"field": "left_source_system"}],
+                [{"field": "left_source_identifier"}],
+            ],
+        },
+        "match": "equal",
+        "cardinality": "one_to_many",
+        "scope": "same_release",
+        "resolution": "unresolved_allowed",
+        "unresolvedReason": "design_optional",
+        "nulls": "reject",
+        "meaning": "Follows an indexed external identifier to publishable positive judgements where it is the left side.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:entity-identifiers-entity-judgements-right",
+        "source": {
+            "dataset": "entity-identifiers",
+            "paths": [
+                [{"field": "entity_kind"}],
+                [{"field": "source_system"}],
+                [{"field": "source_identifier"}],
+            ],
+        },
+        "target": {
+            "dataset": "entity-judgements",
+            "paths": [
+                [{"field": "entity_kind"}],
+                [{"field": "right_source_system"}],
+                [{"field": "right_source_identifier"}],
+            ],
+        },
+        "match": "equal",
+        "cardinality": "one_to_many",
+        "scope": "same_release",
+        "resolution": "unresolved_allowed",
+        "unresolvedReason": "design_optional",
+        "nulls": "reject",
+        "meaning": "Follows an indexed external identifier to publishable positive judgements where it is the right side.",
+    },
 )
+
+# Public DataFusion SQL recipes strictly referencing the 12 hosted public tables.
+# Parameters use org_id / person_id matching the parent dataset PK so MCP related_rows auto-binds cleanly.
+_ORG_ID_PARAMS: dict[str, Any] = {
+    "type": "object",
+    "properties": {"org_id": {"type": "string", "minLength": 1}},
+    "required": ["org_id"],
+    "additionalProperties": False,
+}
+_PERSON_ID_PARAMS: dict[str, Any] = {
+    "type": "object",
+    "properties": {"person_id": {"type": "string", "minLength": 1}},
+    "required": ["person_id"],
+    "additionalProperties": False,
+}
+
+_PUBLIC_RECIPE_SPECS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "urn:spicyentities:recipe:org-projected-relationships",
+        "filename": "org_projected_relationships.sql",
+        "title": "Organization standing relationships",
+        "notes": [
+            "Returns all publishable standing relationships where the organization is either subject or object.",
+        ],
+        "dialect": "datafusion",
+        "inputs": {
+            "organizations": "organizations",
+            "projected_relationships": "projected-relationships",
+        },
+        "relationships": [
+            "urn:spicyentities:relationship:organizations-projected-relationships-subject",
+            "urn:spicyentities:relationship:organizations-projected-relationships-object",
+        ],
+        "parameters": _ORG_ID_PARAMS,
+        "resultDataset": "projected-relationships",
+        "sql_text": (
+            "-- Standing relationships where $org_id is either subject or object.\n"
+            "SELECT r.*\n"
+            "FROM projected_relationships AS r\n"
+            "JOIN organizations AS o\n"
+            "  ON o.org_id = $org_id\n"
+            " AND (\n"
+            "   (r.subject_kind = 'organization' AND r.subject_entity_id = o.org_id)\n"
+            "   OR (r.object_kind = 'organization' AND r.object_entity_id = o.org_id)\n"
+            " )\n"
+            "ORDER BY r.is_current DESC, r.valid_from DESC, r.relationship_key\n"
+        ),
+    },
+    {
+        "id": "urn:spicyentities:recipe:org-entity-identifiers",
+        "filename": "org_entity_identifiers.sql",
+        "title": "Organization cross-registry identifiers",
+        "notes": [
+            "Lists all external registry identifiers (SAM UEI, SEC CIK, EIN, agency codes, FEC, LDA) held by an organization.",
+        ],
+        "dialect": "datafusion",
+        "inputs": {
+            "organizations": "organizations",
+            "entity_identifiers": "entity-identifiers",
+        },
+        "relationships": [
+            "urn:spicyentities:relationship:organizations-entity-identifiers",
+        ],
+        "parameters": _ORG_ID_PARAMS,
+        "resultDataset": "entity-identifiers",
+        "sql_text": (
+            "-- External registry identifiers held by $org_id.\n"
+            "SELECT i.*\n"
+            "FROM entity_identifiers AS i\n"
+            "JOIN organizations AS o\n"
+            "  ON i.entity_kind = 'organization'\n"
+            " AND i.org_id = o.org_id\n"
+            "WHERE o.org_id = $org_id\n"
+            "ORDER BY i.is_primary DESC, i.source_system, i.source_identifier\n"
+        ),
+    },
+    {
+        "id": "urn:spicyentities:recipe:org-entity-labels",
+        "filename": "org_entity_labels.sql",
+        "title": "Organization canonical, DBA, former, and alias labels",
+        "notes": [
+            "Lists all dated canonical, short, DBA, former, and alias labels recorded for an organization.",
+        ],
+        "dialect": "datafusion",
+        "inputs": {
+            "organizations": "organizations",
+            "entity_labels": "entity-labels",
+        },
+        "relationships": [
+            "urn:spicyentities:relationship:organizations-entity-labels",
+        ],
+        "parameters": _ORG_ID_PARAMS,
+        "resultDataset": "entity-labels",
+        "sql_text": (
+            "-- Canonical, short, DBA, former, and alias names recorded for $org_id.\n"
+            "SELECT l.*\n"
+            "FROM entity_labels AS l\n"
+            "JOIN organizations AS o\n"
+            "  ON l.entity_kind = 'organization'\n"
+            " AND l.entity_id = o.org_id\n"
+            "WHERE o.org_id = $org_id\n"
+            "ORDER BY\n"
+            "  CASE l.label_kind\n"
+            "    WHEN 'canonical' THEN 0\n"
+            "    WHEN 'short' THEN 1\n"
+            "    WHEN 'dba' THEN 2\n"
+            "    WHEN 'former' THEN 3\n"
+            "    ELSE 4\n"
+            "  END,\n"
+            "  l.valid_from NULLS FIRST,\n"
+            "  l.tenure,\n"
+            "  l.label\n"
+        ),
+    },
+    {
+        "id": "urn:spicyentities:recipe:org-crosswalk",
+        "filename": "org_crosswalk.sql",
+        "title": "Organization cross-registry identifier crosswalk",
+        "notes": [
+            "Returns the projected current-identifier crosswalk row for an organization.",
+        ],
+        "dialect": "datafusion",
+        "inputs": {
+            "organizations": "organizations",
+            "organization_crosswalk": "organization-crosswalk",
+        },
+        "relationships": [
+            "urn:spicyentities:relationship:organizations-organization-crosswalk",
+        ],
+        "parameters": _ORG_ID_PARAMS,
+        "resultDataset": "organization-crosswalk",
+        "sql_text": (
+            "-- Projected cross-registry identifier crosswalk for $org_id.\n"
+            "SELECT x.*\n"
+            "FROM organization_crosswalk AS x\n"
+            "JOIN organizations AS o\n"
+            "  ON x.org_id = o.org_id\n"
+            "WHERE o.org_id = $org_id\n"
+            "ORDER BY x.org_id\n"
+        ),
+    },
+    {
+        "id": "urn:spicyentities:recipe:org-entity-redirects",
+        "filename": "org_entity_redirects.sql",
+        "title": "Organization superseded and incoming entity redirects",
+        "notes": [
+            "Returns one-hop redirects where the organization is either superseded_id or current_id.",
+        ],
+        "dialect": "datafusion",
+        "inputs": {
+            "organizations": "organizations",
+            "entity_redirects": "entity-redirects",
+        },
+        "relationships": [
+            "urn:spicyentities:relationship:organizations-entity-redirects-superseded",
+            "urn:spicyentities:relationship:organizations-entity-redirects-current",
+        ],
+        "parameters": _ORG_ID_PARAMS,
+        "resultDataset": "entity-redirects",
+        "sql_text": (
+            "-- One-hop redirects touching $org_id (either superseded_id or current_id).\n"
+            "SELECT r.*\n"
+            "FROM entity_redirects AS r\n"
+            "JOIN organizations AS o\n"
+            "  ON r.entity_kind = 'organization'\n"
+            " AND (r.superseded_id = o.org_id OR r.current_id = o.org_id)\n"
+            "WHERE o.org_id = $org_id\n"
+            "ORDER BY r.since DESC, r.superseded_id\n"
+        ),
+    },
+    {
+        "id": "urn:spicyentities:recipe:person-projected-relationships",
+        "filename": "person_projected_relationships.sql",
+        "title": "Person standing relationships",
+        "notes": [
+            "Returns all publishable standing relationships (appointments, committee memberships, lobbying, witness representation) where the person is subject or object.",
+        ],
+        "dialect": "datafusion",
+        "inputs": {
+            "people": "people",
+            "projected_relationships": "projected-relationships",
+        },
+        "relationships": [
+            "urn:spicyentities:relationship:people-projected-relationships-subject",
+            "urn:spicyentities:relationship:people-projected-relationships-object",
+        ],
+        "parameters": _PERSON_ID_PARAMS,
+        "resultDataset": "projected-relationships",
+        "sql_text": (
+            "-- Standing relationships where $person_id is either subject or object.\n"
+            "SELECT r.*\n"
+            "FROM projected_relationships AS r\n"
+            "JOIN people AS p\n"
+            "  ON p.person_id = $person_id\n"
+            " AND (\n"
+            "   (r.subject_kind = 'person' AND r.subject_entity_id = p.person_id)\n"
+            "   OR (r.object_kind = 'person' AND r.object_entity_id = p.person_id)\n"
+            " )\n"
+            "ORDER BY r.is_current DESC, r.valid_from DESC, r.relationship_key\n"
+        ),
+    },
+    {
+        "id": "urn:spicyentities:recipe:person-entity-identifiers",
+        "filename": "person_entity_identifiers.sql",
+        "title": "Person cross-registry identifiers",
+        "notes": [
+            "Lists all external registry identifiers (Bioguide, FJC, CourtListener, FEC, LDA, witness keys) held by a person.",
+        ],
+        "dialect": "datafusion",
+        "inputs": {
+            "people": "people",
+            "entity_identifiers": "entity-identifiers",
+        },
+        "relationships": [
+            "urn:spicyentities:relationship:people-entity-identifiers",
+        ],
+        "parameters": _PERSON_ID_PARAMS,
+        "resultDataset": "entity-identifiers",
+        "sql_text": (
+            "-- External registry identifiers held by $person_id.\n"
+            "SELECT i.*\n"
+            "FROM entity_identifiers AS i\n"
+            "JOIN people AS p\n"
+            "  ON i.entity_kind = 'person'\n"
+            " AND i.person_id = p.person_id\n"
+            "WHERE p.person_id = $person_id\n"
+            "ORDER BY i.is_primary DESC, i.source_system, i.source_identifier\n"
+        ),
+    },
+    {
+        "id": "urn:spicyentities:recipe:person-entity-labels",
+        "filename": "person_entity_labels.sql",
+        "title": "Person canonical, former, and alias labels",
+        "notes": [
+            "Lists all dated canonical, short, former, and alias labels recorded for a person.",
+        ],
+        "dialect": "datafusion",
+        "inputs": {
+            "people": "people",
+            "entity_labels": "entity-labels",
+        },
+        "relationships": [
+            "urn:spicyentities:relationship:people-entity-labels",
+        ],
+        "parameters": _PERSON_ID_PARAMS,
+        "resultDataset": "entity-labels",
+        "sql_text": (
+            "-- Canonical, short, former, and alias names recorded for $person_id.\n"
+            "SELECT l.*\n"
+            "FROM entity_labels AS l\n"
+            "JOIN people AS p\n"
+            "  ON l.entity_kind = 'person'\n"
+            " AND l.entity_id = p.person_id\n"
+            "WHERE p.person_id = $person_id\n"
+            "ORDER BY\n"
+            "  CASE l.label_kind\n"
+            "    WHEN 'canonical' THEN 0\n"
+            "    WHEN 'short' THEN 1\n"
+            "    WHEN 'dba' THEN 2\n"
+            "    WHEN 'former' THEN 3\n"
+            "    ELSE 4\n"
+            "  END,\n"
+            "  l.valid_from NULLS FIRST,\n"
+            "  l.tenure,\n"
+            "  l.label\n"
+        ),
+    },
+    {
+        "id": "urn:spicyentities:recipe:person-crosswalk",
+        "filename": "person_crosswalk.sql",
+        "title": "Person cross-registry identifier crosswalk",
+        "notes": [
+            "Returns the projected current-identifier crosswalk row for a person.",
+        ],
+        "dialect": "datafusion",
+        "inputs": {
+            "people": "people",
+            "person_crosswalk": "person-crosswalk",
+        },
+        "relationships": [
+            "urn:spicyentities:relationship:people-person-crosswalk",
+        ],
+        "parameters": _PERSON_ID_PARAMS,
+        "resultDataset": "person-crosswalk",
+        "sql_text": (
+            "-- Projected cross-registry identifier crosswalk for $person_id.\n"
+            "SELECT x.*\n"
+            "FROM person_crosswalk AS x\n"
+            "JOIN people AS p\n"
+            "  ON x.person_id = p.person_id\n"
+            "WHERE p.person_id = $person_id\n"
+            "ORDER BY x.person_id\n"
+        ),
+    },
+    {
+        "id": "urn:spicyentities:recipe:person-entity-redirects",
+        "filename": "person_entity_redirects.sql",
+        "title": "Person superseded and incoming entity redirects",
+        "notes": [
+            "Returns one-hop redirects where the person is either superseded_id or current_id.",
+        ],
+        "dialect": "datafusion",
+        "inputs": {
+            "people": "people",
+            "entity_redirects": "entity-redirects",
+        },
+        "relationships": [
+            "urn:spicyentities:relationship:people-entity-redirects-superseded",
+            "urn:spicyentities:relationship:people-entity-redirects-current",
+        ],
+        "parameters": _PERSON_ID_PARAMS,
+        "resultDataset": "entity-redirects",
+        "sql_text": (
+            "-- One-hop redirects touching $person_id (either superseded_id or current_id).\n"
+            "SELECT r.*\n"
+            "FROM entity_redirects AS r\n"
+            "JOIN people AS p\n"
+            "  ON r.entity_kind = 'person'\n"
+            " AND (r.superseded_id = p.person_id OR r.current_id = p.person_id)\n"
+            "WHERE p.person_id = $person_id\n"
+            "ORDER BY r.since DESC, r.superseded_id\n"
+        ),
+    },
+    {
+        "id": "urn:spicyentities:recipe:person-witness-appearances",
+        "filename": "person_witness_appearances.sql",
+        "title": "Person ratified congressional witness appearances (2-hop)",
+        "notes": [
+            "Traverses 2 hops from people through entity-identifiers (ct_witness_appearance or lda_lobbyist) to owner-ratified witness-appearance-decisions.",
+        ],
+        "dialect": "datafusion",
+        "inputs": {
+            "people": "people",
+            "entity_identifiers": "entity-identifiers",
+            "witness_appearance_decisions": "witness-appearance-decisions",
+        },
+        "relationships": [
+            "urn:spicyentities:relationship:people-entity-identifiers",
+            "urn:spicyentities:relationship:entity-identifiers-witness-appearance-decisions-witness-key",
+            "urn:spicyentities:relationship:entity-identifiers-witness-appearance-decisions-lda-lobbyist",
+        ],
+        "parameters": _PERSON_ID_PARAMS,
+        "resultDataset": "witness-appearance-decisions",
+        "sql_text": (
+            "-- 2-hop traversal: people -> entity_identifiers -> witness_appearance_decisions.\n"
+            "SELECT w.*\n"
+            "FROM witness_appearance_decisions AS w\n"
+            "WHERE EXISTS (\n"
+            "  SELECT 1\n"
+            "  FROM people AS p\n"
+            "  JOIN entity_identifiers AS i\n"
+            "    ON i.entity_kind = 'person'\n"
+            "   AND i.person_id = p.person_id\n"
+            "  WHERE p.person_id = $person_id\n"
+            "    AND (\n"
+            "      (i.source_system = 'ct_witness_appearance'\n"
+            "        AND (i.source_identifier = w.witness_key OR i.source_identifier = w.witness_key_current))\n"
+            "      OR (i.source_system = 'lda_lobbyist' AND i.source_identifier = w.lda_lobbyist_id)\n"
+            "    )\n"
+            ")\n"
+            "ORDER BY w.decision, w.decision_event_id\n"
+        ),
+    },
+)
+
+PUBLIC_RECIPE_IDS: frozenset[str] = frozenset(spec["id"] for spec in _PUBLIC_RECIPE_SPECS)
 
 _PUBLIC_DERIVATIONS: tuple[dict[str, str], ...] = (
     # L1 upstream bulk government registries -> L3 canonical entity spine & evidence
@@ -1603,21 +2359,82 @@ _PUBLIC_SEARCH_SOURCE_MAP: Mapping[str, dict[str, Any]] = {
         "keyFields": ["org_id"],
         "keyEncoding": "raw",
         "directTextFields": ["canonical_name"],
-        "snippetSourceFields": {"title": ["canonical_name"]},
-    },
-    "entity_labels": {
-        "dataset": "entity-labels",
-        "keyFields": ["entity_id", "label_kind", "label", "tenure"],
-        "keyEncoding": "at",
-        "directTextFields": ["label"],
-        "snippetSourceFields": {"title": ["label"]},
+        "snippetSourceFields": {
+            "title": ["canonical_name"],
+            "summary": ["canonical_name", "org_kind", "state", "country", "status"],
+            "body": ["canonical_name", "org_kind", "state", "country", "status", "org_id"],
+        },
+        "derivedFieldSources": {
+            "entity_kinds": ["org_id"],
+            "org_kinds": ["org_kind"],
+            "states": ["state"],
+            "identifier_schemes": ["org_id"],
+            "identifiers": ["org_id"],
+        },
     },
     "people": {
         "dataset": "people",
         "keyFields": ["person_id"],
         "keyEncoding": "raw",
         "directTextFields": ["canonical_name"],
-        "snippetSourceFields": {"title": ["canonical_name"]},
+        "snippetSourceFields": {
+            "title": ["canonical_name"],
+            "summary": ["canonical_name", "primary_role", "status"],
+            "body": ["canonical_name", "primary_role", "status", "person_id"],
+        },
+        "derivedFieldSources": {
+            "entity_kinds": ["person_id"],
+            "org_kinds": ["primary_role"],
+            "identifier_schemes": ["person_id"],
+            "identifiers": ["person_id"],
+        },
+    },
+    "entity_labels": {
+        "dataset": "entity-labels",
+        "keyFields": ["entity_id", "label_kind", "label", "tenure"],
+        "keyEncoding": "at",
+        "directTextFields": ["label"],
+        "snippetSourceFields": {
+            "title": ["label", "label_kind"],
+            "summary": ["label_kind", "entity_kind", "entity_id"],
+            "body": ["label", "label_kind", "entity_kind", "entity_id"],
+        },
+        "derivedFieldSources": {
+            "entity_kinds": ["entity_kind"],
+            "org_kinds": ["label_kind"],
+            "identifiers": ["entity_id"],
+        },
+    },
+    "entity_identifiers": {
+        "dataset": "entity-identifiers",
+        "keyFields": ["entity_kind", "source_system", "source_identifier"],
+        "keyEncoding": "at",
+        "directTextFields": ["source_identifier"],
+        "snippetSourceFields": {
+            "title": ["source_system", "source_identifier"],
+            "summary": ["source_system", "source_identifier", "entity_kind", "person_id", "org_id"],
+            "body": ["source_system", "source_identifier", "entity_kind", "person_id", "org_id"],
+        },
+        "derivedFieldSources": {
+            "entity_kinds": ["entity_kind"],
+            "identifier_schemes": ["source_system"],
+            "identifiers": ["source_system", "source_identifier", "person_id", "org_id"],
+        },
+    },
+    "entity_redirects": {
+        "dataset": "entity-redirects",
+        "keyFields": ["superseded_id"],
+        "keyEncoding": "raw",
+        "directTextFields": ["superseded_id"],
+        "snippetSourceFields": {
+            "title": ["superseded_id", "current_id"],
+            "summary": ["superseded_id", "current_id", "entity_kind", "reason"],
+            "body": ["superseded_id", "current_id", "entity_kind", "reason"],
+        },
+        "derivedFieldSources": {
+            "entity_kinds": ["entity_kind"],
+            "identifiers": ["superseded_id", "current_id"],
+        },
     },
 }
 
@@ -3004,10 +3821,17 @@ def validate_publication_manifest(
                     )
         if "keyEncoding" in search_entities:
             raw_enc = search_entities.get("keyEncoding")
-            expected_enc = dict(pp.SEARCH_ENTITIES_KEY_ENCODING)
-            if not isinstance(raw_enc, Mapping) or dict(raw_enc) != expected_enc:
+            allowed_encs = (
+                dict(pp.SEARCH_ENTITIES_KEY_ENCODING),
+                dict(pp.LEGACY_SEARCH_ENTITIES_KEY_ENCODING),
+            )
+            if not isinstance(raw_enc, Mapping) or dict(raw_enc) not in allowed_encs:
                 raise SidecarError(
-                    f"searchEntities.keyEncoding must be {expected_enc!r}, got {raw_enc!r}"
+                    f"searchEntities.keyEncoding must be one of {allowed_encs!r}, got {raw_enc!r}"
+                )
+            if raw_sources is not None and set(raw_enc) != set(raw_sources):
+                raise SidecarError(
+                    f"searchEntities.keyEncoding keys {sorted(raw_enc)} != searchEntities.sources {sorted(raw_sources)}"
                 )
         if "datasetManifest" in search_entities:
             dm = search_entities.get("datasetManifest")
@@ -3757,8 +4581,9 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
     if not found_discovery:
         violations.append("catalog.ddk.json is missing urn:ddk:publisher:discovery project extension")
 
-    # Verify urn:ddk:search:source-map strictly maps allowlisted public tables with Wave 2C encoding
+    # Verify urn:ddk:search:source-map strictly maps allowlisted public tables with Wave 2C / Juice encoding
     search_map = (cat_doc.get("extensions") or {}).get(SEARCH_SOURCE_MAP_EXT)
+    dataset_defs = asm_ext.get("datasetDefinitions") or {}
     if not isinstance(search_map, Mapping) or set(search_map) != set(pp.SEARCH_ENTITIES_SOURCES):
         violations.append(
             f"catalog.ddk.json {SEARCH_SOURCE_MAP_EXT} must map exact public search sources "
@@ -3772,14 +4597,59 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
             ds_alias = str(target.get("dataset") or "")
             if ds_alias not in hosted_aliases or _is_forbidden_table_name(ds_alias):
                 violations.append(f"{SEARCH_SOURCE_MAP_EXT}.{sid} references non-hosted dataset {ds_alias!r}")
+            ds_schema = dataset_defs.get(ds_alias) if isinstance(dataset_defs, Mapping) else None
+            ds_cols = {
+                str(p.get("name") or "")
+                for p in ((ds_schema or {}).get("properties") or ())
+                if isinstance(p, Mapping) and p.get("name")
+            }
             snips = target.get("snippetSourceFields")
-            if not isinstance(snips, Mapping) or not snips.get("title"):
-                violations.append(f"{SEARCH_SOURCE_MAP_EXT}.{sid} must declare snippetSourceFields.title")
+            if not isinstance(snips, Mapping) or not snips.get("title") or not snips.get("summary") or not snips.get("body"):
+                violations.append(
+                    f"{SEARCH_SOURCE_MAP_EXT}.{sid} must declare snippetSourceFields for title, summary, and body"
+                )
+            elif ds_cols:
+                for field_name, cols in snips.items():
+                    if not isinstance(cols, list) or not cols or any(c not in ds_cols for c in cols):
+                        violations.append(
+                            f"{SEARCH_SOURCE_MAP_EXT}.{sid}.snippetSourceFields.{field_name} references undisclosed column(s)"
+                        )
+            derived = target.get("derivedFieldSources")
+            if not isinstance(derived, Mapping) or not derived:
+                violations.append(f"{SEARCH_SOURCE_MAP_EXT}.{sid} must declare derivedFieldSources")
+            elif ds_cols:
+                for field_name, cols in derived.items():
+                    if not isinstance(cols, list) or not cols or any(c not in ds_cols for c in cols):
+                        violations.append(
+                            f"{SEARCH_SOURCE_MAP_EXT}.{sid}.derivedFieldSources.{field_name} references undisclosed column(s)"
+                        )
         for sid, expected_enc in pp.SEARCH_ENTITIES_KEY_ENCODING.items():
             if search_map.get(sid, {}).get("keyEncoding") != expected_enc:
                 violations.append(
                     f"{SEARCH_SOURCE_MAP_EXT}.{sid} must declare keyEncoding={expected_enc!r}"
                 )
+
+    # Verify public recipes reference strictly hosted public datasets and disclosed relationships
+    cat_recipes = cat_doc.get("recipes") or ()
+    seen_recipe_ids = {str(r.get("id") or "") for r in cat_recipes if isinstance(r, Mapping)}
+    if seen_recipe_ids != set(PUBLIC_RECIPE_IDS):
+        violations.append(
+            f"catalog.ddk.json recipes {sorted(seen_recipe_ids)} != expected {sorted(PUBLIC_RECIPE_IDS)}"
+        )
+    cat_rel_ids = {str(r.get("id") or "") for r in (cat_doc.get("relationships") or ()) if isinstance(r, Mapping)}
+    for recipe in cat_recipes:
+        if not isinstance(recipe, Mapping):
+            continue
+        rid = str(recipe.get("id") or "")
+        for inp_name, inp_ref in (recipe.get("inputs") or {}).items():
+            if not isinstance(inp_ref, str) or inp_ref not in hosted_aliases or _is_forbidden_table_name(inp_ref):
+                violations.append(f"Recipe {rid!r} input {inp_name!r} references non-hosted dataset {inp_ref!r}")
+        for rel_id in recipe.get("relationships") or ():
+            if rel_id not in cat_rel_ids:
+                violations.append(f"Recipe {rid!r} references undisclosed relationship {rel_id!r}")
+        res_ds = recipe.get("resultDataset")
+        if res_ds is not None and (res_ds not in hosted_aliases or _is_forbidden_table_name(str(res_ds))):
+            violations.append(f"Recipe {rid!r} resultDataset references non-hosted dataset {res_ds!r}")
 
     # 3. Inspect pointer (current.json) and release.manifest.json
     pointer_doc = json.loads(sidecar.bundle.plan.pointer_bytes)
@@ -3908,6 +4778,60 @@ def load_publication_manifest(
     )
 
 
+def _resolve_docspec_binary(docspec: Path | str | None = None) -> Path | None:
+    """Resolve an optional native DocSpec executable for zero-row SQL recipe gating."""
+    candidates: list[Path] = []
+    if docspec is not None:
+        p = Path(docspec).expanduser()
+        if not p.is_file() or not os.access(p, os.X_OK):
+            raise SidecarError(f"Requested DocSpec binary is not executable: {p}")
+        return p.resolve()
+    for env_var in ("DDK_DOCSPEC_BINARY", "SPICYENTITIES_DOCSPEC_BIN"):
+        raw = os.environ.get(env_var)
+        if raw and raw.strip():
+            candidates.append(Path(raw.strip()).expanduser())
+    which = shutil.which("docspec")
+    if which:
+        candidates.append(Path(which))
+    try:
+        from spicyentities.build import DOCSPEC_FALLBACK
+
+        candidates.append(Path(DOCSPEC_FALLBACK))
+    except Exception:
+        pass
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand.resolve()
+    return None
+
+
+def _validate_peer_imports(
+    peer_imports: Mapping[str, Mapping[str, Any]] | None,
+) -> dict[str, dict[str, str]]:
+    """Fail-closed validation of optional cross-catalog public DDK imports (`ss-k8lf`)."""
+    if not peer_imports:
+        return {}
+    clean: dict[str, dict[str, str]] = {}
+    for alias, decl in sorted(peer_imports.items()):
+        if not isinstance(alias, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", alias):
+            raise SidecarError(f"Invalid peer import alias: {alias!r}")
+        if not isinstance(decl, Mapping):
+            raise SidecarError(f"Peer import {alias!r} must be a mapping")
+        peer_id = str(decl.get("id") or "").strip()
+        audience = str(decl.get("audience") or "").strip()
+        lock_sha = str(decl.get("lockSha256") or "").strip()
+        if not peer_id:
+            raise SidecarError(f"Peer import {alias!r} requires a non-empty id")
+        if audience != "public":
+            raise SidecarError(
+                f"Fail-closed privacy refusal: public sidecar peer import {alias!r} must have audience='public', got {audience!r}"
+            )
+        if not _HEX64_RE.fullmatch(lock_sha):
+            raise SidecarError(f"Peer import {alias!r} requires a 64-hex lockSha256, got {lock_sha!r}")
+        clean[alias] = {"id": peer_id, "audience": "public", "lockSha256": lock_sha}
+    return clean
+
+
 def build_sidecar_bundle(
     publication: ValidatedPublication,
     *,
@@ -3929,10 +4853,20 @@ def build_sidecar_bundle(
     observed_at: str | None = None,
     user_agent: str = SIDECAR_USER_AGENT,
     allow_insecure_http: bool = False,
+    docspec: Path | str | None = None,
+    require_docspec_recipe_gate: bool = False,
+    peer_imports: Mapping[str, Mapping[str, Any]] | None = None,
+    peer_catalogs: Mapping[str, Any] | None = None,
 ) -> SidecarBundle:
     """Build and fail-closed audit a zero-copy DDK remote catalog sidecar bundle over the 12 public tables."""
     clean_prefix = validate_sidecar_prefix(sidecar_prefix)
     clean_base = validate_public_base_url(publication.public_base_url, allow_insecure_http=allow_insecure_http)
+    clean_peer_imports = _validate_peer_imports(peer_imports)
+    resolved_docspec = _resolve_docspec_binary(docspec)
+    if require_docspec_recipe_gate and resolved_docspec is None:
+        raise SidecarError(
+            "DocSpec binary is required for recipe SQL gating (pass --docspec or set DDK_DOCSPEC_BINARY)."
+        )
     eff_observed_at = (
         _format_utc_timestamp(_parse_utc_timestamp(observed_at, label="observed_at"))
         if observed_at is not None
@@ -4106,6 +5040,19 @@ def build_sidecar_bundle(
         "public_base_url": clean_base,
         "bucket": bucket,
         "relationships": list(_PUBLIC_RELATIONSHIPS),
+        "recipes": [
+            {
+                "id": spec["id"],
+                "title": spec["title"],
+                "inputs": dict(spec["inputs"]),
+                "relationships": list(spec["relationships"]),
+                "parameters": deepcopy(spec["parameters"]),
+                "resultDataset": spec["resultDataset"],
+                "sql_sha256": sha256(spec["sql_text"].encode("utf-8")).hexdigest(),
+            }
+            for spec in _PUBLIC_RECIPE_SPECS
+        ],
+        **({"peer_imports": clean_peer_imports} if clean_peer_imports else {}),
         "derivations": list(_PUBLIC_DERIVATIONS),
         "read_presets": list(_PUBLIC_READ_PRESETS),
         "lookup_keys": list(_PUBLIC_LOOKUP_KEYS),
@@ -4291,6 +5238,28 @@ def build_sidecar_bundle(
         artifacts_cfg["upstream-registries"] = {"kind": "product", "path": "upstream-registries.odps.json"}
         extra_aliases.add("upstream-registries")
 
+        (stage / "recipes").mkdir(parents=True, exist_ok=True)
+        staged_recipes: list[dict[str, Any]] = []
+        disclosed_recipe_ids: list[str] = []
+        for rspec in _PUBLIC_RECIPE_SPECS:
+            sql_rel = f"recipes/{rspec['filename']}"
+            (stage / sql_rel).write_text(rspec["sql_text"], encoding="utf-8")
+            staged_recipes.append(
+                {
+                    "id": rspec["id"],
+                    "title": rspec["title"],
+                    "notes": list(rspec["notes"]),
+                    "sql": sql_rel,
+                    "dialect": rspec["dialect"],
+                    "inputs": dict(rspec["inputs"]),
+                    "relationships": list(rspec["relationships"]),
+                    "parameters": deepcopy(rspec["parameters"]),
+                    "resultDataset": rspec["resultDataset"],
+                }
+            )
+            disclosed_recipe_ids.append(str(rspec["id"]))
+            extra_ids.add(str(rspec["id"]))
+
         project_extensions = {
             LOOKUP_KEYS_EXT: list(_PUBLIC_LOOKUP_KEYS),
             SEARCH_SOURCE_MAP_EXT: deepcopy(dict(_PUBLIC_SEARCH_SOURCE_MAP)),
@@ -4298,6 +5267,17 @@ def build_sidecar_bundle(
             READ_PRESETS_EXT: list(_PUBLIC_READ_PRESETS),
             DISCOVERY_EXT: discovery_ext,
         }
+        catalog_cfg: dict[str, Any] = {
+            "id": catalog_id,
+            "ports": catalog_ports,
+            "relationships": list(_PUBLIC_RELATIONSHIPS),
+            "recipes": staged_recipes,
+        }
+        if clean_peer_imports:
+            catalog_cfg["imports"] = deepcopy(clean_peer_imports)
+            for decl in clean_peer_imports.values():
+                extra_ids.add(decl["id"])
+
         project_doc = {
             "specVersion": "0.1",
             "kind": "project",
@@ -4307,11 +5287,7 @@ def build_sidecar_bundle(
             "artifacts": artifacts_cfg,
             "imports": {},
             "requiredChecks": ["core.documents", "core.references", "core.datasets", "core.policies"],
-            "catalog": {
-                "id": catalog_id,
-                "ports": catalog_ports,
-                "relationships": list(_PUBLIC_RELATIONSHIPS),
-            },
+            "catalog": catalog_cfg,
         }
         project_path = stage / "project.ddk.json"
         project_path.write_text(json_dumps(project_doc) + "\n", encoding="utf-8")
@@ -4424,6 +5400,7 @@ def build_sidecar_bundle(
             "locations": sorted(set(granted_locations)),
             "nativeReferences": sorted({*version_ids, ext_release_id}),
             "definitionFields": disclosed_defs,
+            "recipes": sorted(disclosed_recipe_ids),
             "descriptions": True,
             "projectExtensions": [
                 {
@@ -4435,17 +5412,22 @@ def build_sidecar_bundle(
         policy_path = stage / "disclosure.policy.json"
         policy_path.write_text(json_dumps(policy_doc) + "\n", encoding="utf-8")
 
-        assembled = assemble_catalog(
-            project_path,
-            metadata=meta_path,
-            metadata_adapter="local",
-            exports=("dcat", "graph"),
-            output=cat_dir,
-            current_selection=(authority, purpose),
-            audience=DEFAULT_AUDIENCE,
-            disclosure_policy=policy_path,
-            permitted_roots=(stage,),
-        )
+        assemble_kwargs: dict[str, Any] = {
+            "metadata": meta_path,
+            "metadata_adapter": "local",
+            "exports": ("dcat", "graph"),
+            "output": cat_dir,
+            "current_selection": (authority, purpose),
+            "audience": DEFAULT_AUDIENCE,
+            "disclosure_policy": policy_path,
+            "permitted_roots": (stage,),
+        }
+        if resolved_docspec is not None:
+            assemble_kwargs["docspec"] = resolved_docspec
+            assemble_kwargs["required_groups"] = ("catalog.recipes",)
+        if peer_catalogs:
+            assemble_kwargs["peer_catalogs"] = peer_catalogs
+        assembled = assemble_catalog(project_path, **assemble_kwargs)
         if assembled.report.get("decision") != "passed":
             raise SidecarError(f"DDK public catalog assembly failed: {json_dumps(assembled.report)}")
 
@@ -4645,6 +5627,8 @@ def dry_run_sidecar(
     observed_at: str | None = None,
     user_agent: str = SIDECAR_USER_AGENT,
     allow_insecure_http: bool = False,
+    docspec: Path | str | None = None,
+    require_docspec_recipe_gate: bool = False,
 ) -> dict[str, Any]:
     """Run a zero-write dry run verifying privacy, schema parity, Iceberg metadata, and upload plan."""
     active_fetcher = fetcher or AnonymousPublicFetcher(
@@ -4684,6 +5668,8 @@ def dry_run_sidecar(
             observed_at=observed_at,
             user_agent=user_agent,
             allow_insecure_http=allow_insecure_http,
+            docspec=docspec,
+            require_docspec_recipe_gate=require_docspec_recipe_gate,
         )
         dry_receipt = dp.dry_run_remote_publication(
             sidecar.bundle,
@@ -4725,6 +5711,8 @@ def publish_sidecar(
     observed_at: str | None = None,
     user_agent: str = SIDECAR_USER_AGENT,
     allow_insecure_http: bool = False,
+    docspec: Path | str | None = None,
+    require_docspec_recipe_gate: bool = False,
 ) -> dict[str, Any]:
     """Publish zero-copy DDK sidecar + Iceberg v2 metadata atomically under ``ddk-catalogs/spicyentities/``."""
     clean_prefix = validate_sidecar_prefix(sidecar_prefix)
@@ -4771,6 +5759,8 @@ def publish_sidecar(
             observed_at=observed_at,
             user_agent=user_agent,
             allow_insecure_http=allow_insecure_http,
+            docspec=docspec,
+            require_docspec_recipe_gate=require_docspec_recipe_gate,
         )
         # 1. Upload immutable Iceberg v2 Avro manifest + manifest_list objects FIRST (strictly under releases/<id>/)
         avro_uploaded, avro_reused = _upload_iceberg_avro_artifacts(sidecar, storage)
@@ -5006,6 +5996,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--bucket", default=os.environ.get("R2_BUCKET_NAME") or DEFAULT_BUCKET, help="R2 bucket name")
         p.add_argument("--observed-at", default=None, help="Optional ISO-8601 UTC timestamp override")
         p.add_argument("--user-agent", default=SIDECAR_USER_AGENT, help="Explicit HTTP User-Agent")
+        p.add_argument("--docspec", type=Path, default=None, help="Optional native DocSpec executable for recipe SQL gating")
         p.add_argument("--allow-insecure-http", action="store_true", help="Permit loopback http:// URLs for local tests only")
 
     bld = sub.add_parser("build", help="Build and audit a local zero-copy DDK sidecar bundle")
@@ -5078,6 +6069,7 @@ def _run_with_public_dir(
             observed_at=args.observed_at,
             user_agent=args.user_agent,
             allow_insecure_http=args.allow_insecure_http,
+            docspec=args.docspec,
         )
         result: dict[str, Any] = {
             "status": "built",
@@ -5118,6 +6110,7 @@ def _run_with_public_dir(
                 observed_at=args.observed_at,
                 user_agent=args.user_agent,
                 allow_insecure_http=args.allow_insecure_http,
+                docspec=args.docspec,
             )
         else:
             if not args.endpoint:
@@ -5141,6 +6134,7 @@ def _run_with_public_dir(
                 observed_at=args.observed_at,
                 user_agent=args.user_agent,
                 allow_insecure_http=args.allow_insecure_http,
+                docspec=args.docspec,
             )
 
     sys.stdout.write(json.dumps(_json_safe(result), indent=2, sort_keys=True) + "\n")

@@ -165,11 +165,11 @@ def _build_realistic_12_table_export(
     )
     entity_redirects = pa.table(
         {
-            "superseded_id": pa.array([], type=pa.string()),
-            "entity_kind": pa.array([], type=pa.string()),
-            "current_id": pa.array([], type=pa.string()),
-            "reason": pa.array([], type=pa.string()),
-            "since": pa.array([], type=pa.date32()),
+            "superseded_id": pa.array(["org:0000000000000002"], type=pa.string()),
+            "entity_kind": pa.array(["organization"], type=pa.string()),
+            "current_id": pa.array(["org:0000000000000001"], type=pa.string()),
+            "reason": pa.array(["merged"], type=pa.string()),
+            "since": pa.array([date(2026, 1, 1)], type=pa.date32()),
         }
     )
     entity_judgements = pa.table(
@@ -413,29 +413,96 @@ def test_build_sidecar_wire_parity_odcs_iceberg_and_discovery(tmp_path: Path) ->
         for e in lks
     )
 
-    # Verify urn:ddk:search:source-map matches Wave 2C ('at' encoding for entity_labels + shared title snippetSourceFields)
+    # Verify urn:ddk:search:source-map covers all 5 sources with plural derivedFieldSources & title/summary/body snippets
     smap = cat["extensions"][ds.SEARCH_SOURCE_MAP_EXT]
-    assert set(smap) == {"organizations", "entity_labels", "people"}
+    assert set(smap) == {
+        "organizations",
+        "people",
+        "entity_labels",
+        "entity_identifiers",
+        "entity_redirects",
+    }
     assert smap["organizations"] == {
         "dataset": "organizations",
         "keyFields": ["org_id"],
         "keyEncoding": "raw",
         "directTextFields": ["canonical_name"],
-        "snippetSourceFields": {"title": ["canonical_name"]},
-    }
-    assert smap["entity_labels"] == {
-        "dataset": "entity-labels",
-        "keyFields": ["entity_id", "label_kind", "label", "tenure"],
-        "keyEncoding": "at",
-        "directTextFields": ["label"],
-        "snippetSourceFields": {"title": ["label"]},
+        "snippetSourceFields": {
+            "title": ["canonical_name"],
+            "summary": ["canonical_name", "org_kind", "state", "country", "status"],
+            "body": ["canonical_name", "org_kind", "state", "country", "status", "org_id"],
+        },
+        "derivedFieldSources": {
+            "entity_kinds": ["org_id"],
+            "org_kinds": ["org_kind"],
+            "states": ["state"],
+            "identifier_schemes": ["org_id"],
+            "identifiers": ["org_id"],
+        },
     }
     assert smap["people"] == {
         "dataset": "people",
         "keyFields": ["person_id"],
         "keyEncoding": "raw",
         "directTextFields": ["canonical_name"],
-        "snippetSourceFields": {"title": ["canonical_name"]},
+        "snippetSourceFields": {
+            "title": ["canonical_name"],
+            "summary": ["canonical_name", "primary_role", "status"],
+            "body": ["canonical_name", "primary_role", "status", "person_id"],
+        },
+        "derivedFieldSources": {
+            "entity_kinds": ["person_id"],
+            "org_kinds": ["primary_role"],
+            "identifier_schemes": ["person_id"],
+            "identifiers": ["person_id"],
+        },
+    }
+    assert smap["entity_labels"] == {
+        "dataset": "entity-labels",
+        "keyFields": ["entity_id", "label_kind", "label", "tenure"],
+        "keyEncoding": "at",
+        "directTextFields": ["label"],
+        "snippetSourceFields": {
+            "title": ["label", "label_kind"],
+            "summary": ["label_kind", "entity_kind", "entity_id"],
+            "body": ["label", "label_kind", "entity_kind", "entity_id"],
+        },
+        "derivedFieldSources": {
+            "entity_kinds": ["entity_kind"],
+            "org_kinds": ["label_kind"],
+            "identifiers": ["entity_id"],
+        },
+    }
+    assert smap["entity_identifiers"] == {
+        "dataset": "entity-identifiers",
+        "keyFields": ["entity_kind", "source_system", "source_identifier"],
+        "keyEncoding": "at",
+        "directTextFields": ["source_identifier"],
+        "snippetSourceFields": {
+            "title": ["source_system", "source_identifier"],
+            "summary": ["source_system", "source_identifier", "entity_kind", "person_id", "org_id"],
+            "body": ["source_system", "source_identifier", "entity_kind", "person_id", "org_id"],
+        },
+        "derivedFieldSources": {
+            "entity_kinds": ["entity_kind"],
+            "identifier_schemes": ["source_system"],
+            "identifiers": ["source_system", "source_identifier", "person_id", "org_id"],
+        },
+    }
+    assert smap["entity_redirects"] == {
+        "dataset": "entity-redirects",
+        "keyFields": ["superseded_id"],
+        "keyEncoding": "raw",
+        "directTextFields": ["superseded_id"],
+        "snippetSourceFields": {
+            "title": ["superseded_id", "current_id"],
+            "summary": ["superseded_id", "current_id", "entity_kind", "reason"],
+            "body": ["superseded_id", "current_id", "entity_kind", "reason"],
+        },
+        "derivedFieldSources": {
+            "entity_kinds": ["entity_kind"],
+            "identifiers": ["superseded_id", "current_id"],
+        },
     }
 
     # Verify origin corrections on public catalog datasets
@@ -444,9 +511,9 @@ def test_build_sidecar_wire_parity_odcs_iceberg_and_discovery(tmp_path: Path) ->
     assert ds_by_alias["bioguide-members-ref"]["origin"] == "third_party"
     assert ds_by_alias["federal-agencies"]["origin"] == "rule"
 
-    # Verify complete relationships (31 total = 28 L3/L4 + 3 intra-L1) and compound when.all targets
+    # Verify complete bidirectional relationships (54 total = 31 child->parent + 23 parent->child)
     rels = cat["relationships"]
-    assert len(rels) == 31
+    assert len(rels) == 54
     rel_ids = {r["id"] for r in rels}
     for expected_rel in (
         "urn:spicyentities:relationship:entity-judgements-left",
@@ -459,10 +526,31 @@ def test_build_sidecar_wire_parity_odcs_iceberg_and_discovery(tmp_path: Path) ->
         "urn:spicyentities:relationship:federal-agencies-parent",
         "urn:spicyentities:relationship:fec-candidates-principal-committee",
         "urn:spicyentities:relationship:lda-clients-registrant",
+        "urn:spicyentities:relationship:organizations-projected-relationships-subject",
+        "urn:spicyentities:relationship:organizations-projected-relationships-object",
+        "urn:spicyentities:relationship:organizations-entity-identifiers",
+        "urn:spicyentities:relationship:organizations-entity-labels",
+        "urn:spicyentities:relationship:organizations-organization-crosswalk",
+        "urn:spicyentities:relationship:organizations-entity-redirects-current",
+        "urn:spicyentities:relationship:people-projected-relationships-subject",
+        "urn:spicyentities:relationship:people-projected-relationships-object",
+        "urn:spicyentities:relationship:people-entity-identifiers",
+        "urn:spicyentities:relationship:people-entity-labels",
+        "urn:spicyentities:relationship:people-person-crosswalk",
+        "urn:spicyentities:relationship:people-entity-redirects-current",
+        "urn:spicyentities:relationship:entity-identifiers-witness-appearance-decisions-witness-key",
+        "urn:spicyentities:relationship:entity-identifiers-witness-appearance-decisions-lda-lobbyist",
     ):
         assert expected_rel in rel_ids
     rel_connected = {r["source"]["dataset"] for r in rels} | {r["target"]["dataset"] for r in rels}
     assert hosted_aliases <= rel_connected
+
+    # Verify all 11 public SQL recipes are disclosed and materialized under queries/
+    recipes = cat["recipes"]
+    assert {r["id"] for r in recipes} == set(ds.PUBLIC_RECIPE_IDS)
+    assert len(recipes) == 11
+    for rec in recipes:
+        assert (out_dir / "catalog" / rec["sql"]).is_file()
 
     # Verify shared ontology concepts (including cross-catalog + L1 registry bindings)
     concepts = {c["concept"] for c in cat["concepts"]}
@@ -814,7 +902,7 @@ def test_moto_publish_upload_order_sibling_isolation_and_idempotent_republish(tm
         # Strict upload order: ALL immutable release objects uploaded BEFORE current.json!
         assert storage.put_keys[-1] == "ddk-catalogs/spicyentities/current.json"
         release_puts = storage.put_keys[:-1]
-        assert len(release_puts) == 24 + 18  # 24 Avro + 12 metadata.json + 6 catalog files
+        assert len(release_puts) == 24 + 18 + 11  # 24 Avro + 12 metadata.json + 6 catalog files + 11 recipe SQL files
         assert all(k.startswith(f"ddk-catalogs/spicyentities/releases/{receipt1['release_id']}/") for k in release_puts)
         assert not any(k.endswith(".parquet") for k in storage.put_keys)
 
@@ -858,7 +946,7 @@ def test_moto_publish_upload_order_sibling_isolation_and_idempotent_republish(tm
         assert receipt2["iceberg_avro_uploaded"] == []
         assert len(receipt2["iceberg_avro_reused"]) == 24
         assert receipt2["uploaded_keys"] == []
-        assert len(receipt2["reused_keys"]) == 18
+        assert len(receipt2["reused_keys"]) == 18 + 11
         # Zero immutable release objects re-uploaded on idempotent re-publish
         assert all(k == "ddk-catalogs/spicyentities/current.json" for k in storage2.put_keys)
     finally:
@@ -922,8 +1010,8 @@ def _locate_sibling_repo_src(env_var: str, rel_candidates: tuple[tuple[str, ...]
     return None
 
 
-def test_search_entities_ddk_serenedb_policy_pk_disclosed_all_three_sources(tmp_path: Path) -> None:
-    """P0 regression guard: DDK serenedb_policy discloses PK on organizations, entity_labels, AND people."""
+def test_search_entities_ddk_serenedb_policy_pk_disclosed_all_five_sources(tmp_path: Path) -> None:
+    """P0 regression guard: DDK serenedb_policy discloses PK on all 5 indexed search sources."""
     from ddk import serenedb_policy as installed_policy
 
     export_dir, manifest = _build_realistic_12_table_export(tmp_path / "pub")
@@ -971,7 +1059,10 @@ def test_search_entities_ddk_serenedb_policy_pk_disclosed_all_three_sources(tmp_
             "text": list(dm_doc["fields"]["text"]),
             "identifiers": dm_doc["fields"]["identifiers"],
             "date_default": None,
-            "filters": [{"name": c, "column": c} for c in ("entity_kind", "org_kind", "state")],
+            "filters": [
+                {"name": c, "column": c}
+                for c in ("entity_kinds", "org_kinds", "states", "identifier_schemes")
+            ],
             "dates": [],
         }
 
@@ -991,11 +1082,19 @@ def test_search_entities_ddk_serenedb_policy_pk_disclosed_all_three_sources(tmp_
         },
     }
 
+    expected_sources = (
+        "organizations",
+        "people",
+        "entity_labels",
+        "entity_identifiers",
+        "entity_redirects",
+    )
+
     # 1. Verify against installed ddk.serenedb_policy (runs in CI and local)
     maps = installed_policy._build_catalog_maps(cat_doc, "public")
-    assert set(maps["source_to_alias"]) == {"organizations", "entity_labels", "people"}
+    assert set(maps["source_to_alias"]) == set(expected_sources)
     rows = pq.read_table(pq_path).to_pylist()
-    for sid in ("organizations", "entity_labels", "people"):
+    for sid in expected_sources:
         alias = maps["source_to_alias"][sid]
         allowed = installed_policy._get_allowed(maps, alias, catalog_meta)
         target = maps["source_targets"][sid]
@@ -1040,7 +1139,7 @@ cat = payload["catalog"]
 meta = payload["meta"]
 broken = payload["broken_meta"]
 maps = sp._build_catalog_maps(cat, "public")
-for sid in ("organizations", "entity_labels", "people"):
+for sid in ("organizations", "people", "entity_labels", "entity_identifiers", "entity_redirects"):
     alias = maps["source_to_alias"][sid]
     allowed = sp._get_allowed(maps, alias, meta)
     pk_ok, _, withheld = sp.resolve_key_disclosure(
@@ -1066,3 +1165,123 @@ print("SIBLING_DDK_POLICY_OK")
         )
         assert proc.returncode == 0, f"sibling DDK policy check failed: {proc.stderr}\n{proc.stdout}"
         assert "SIBLING_DDK_POLICY_OK" in proc.stdout
+
+
+def test_follow_relationship_parent_to_child_recipes_and_peer_imports(tmp_path: Path) -> None:
+    """Verify parent->child follow_relationship hops (0 ACTION-STALE-CONTEXT) and all 11 SQL recipes."""
+    export_dir, manifest = _build_realistic_12_table_export(tmp_path / "pub")
+    pub = ds.validate_publication_manifest(manifest, public_dir=export_dir)
+    sidecar_dir = tmp_path / "sidecar"
+    ds.build_sidecar_bundle(pub, output_dir=sidecar_dir / "catalog", bundle_dir=sidecar_dir, bucket="spicy-regs")
+    cat = json.loads((sidecar_dir / "catalog" / "catalog.ddk.json").read_text(encoding="utf-8"))
+
+    rel_by_id = {r["id"]: r for r in cat["relationships"]}
+    table_by_alias = {
+        meta.alias: (export_dir / manifest["tables"][tname]["path"]).resolve()
+        for tname, meta in ds.PUBLIC_TABLE_META.items()
+    }
+
+    def _when_clauses(when_obj: Any) -> list[tuple[str, Any]]:
+        if not isinstance(when_obj, dict):
+            return []
+        if "all" in when_obj:
+            return [(c["field"], c["equals"]) for c in when_obj["all"]]
+        return [(when_obj["field"], when_obj["equals"])]
+
+    def _simulate_follow(source_alias: str, rel_id: str, row: dict[str, Any]) -> list[dict[str, Any]]:
+        rel = rel_by_id[rel_id]
+        # Exact row-action-read.ts:105 check (no ACTION-STALE-CONTEXT!)
+        assert rel["source"]["dataset"] == source_alias, (
+            f"ACTION-STALE-CONTEXT: {rel_id} source is {rel['source']['dataset']!r}, expected {source_alias!r}"
+        )
+        for wf, wv in _when_clauses(rel["source"].get("when")):
+            if row.get(wf) != wv:
+                return []
+        conds: list[str] = []
+        params: list[Any] = []
+        for spath, tpath in zip(rel["source"]["paths"], rel["target"]["paths"], strict=True):
+            sfield = spath[0]["field"]
+            tfield = tpath[0]["field"]
+            conds.append(f'"{tfield}" = ?')
+            params.append(row[sfield])
+        for wf, wv in _when_clauses(rel["target"].get("when")):
+            conds.append(f'"{wf}" = ?')
+            params.append(wv)
+        target_pq = table_by_alias[rel["target"]["dataset"]]
+        con = duckdb.connect()
+        try:
+            sql = f"SELECT * FROM read_parquet('{target_pq.as_posix()}') WHERE " + " AND ".join(conds)
+            cur = con.execute(sql, params)
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, r, strict=True)) for r in cur.fetchall()]
+        finally:
+            con.close()
+
+    # 1. Verify parent->child hops FROM organizations & people succeed with real rows (6/6+!)
+    epa_row = {"org_id": "org:0000000000000001"}
+    acme_row = {"org_id": "org:0000000000000002"}
+    schumer_row = {"person_id": "person:0000000000000001"}
+
+    assert len(_simulate_follow("organizations", "urn:spicyentities:relationship:organizations-projected-relationships-object", epa_row)) == 1
+    assert len(_simulate_follow("organizations", "urn:spicyentities:relationship:organizations-entity-identifiers", epa_row)) == 1
+    assert len(_simulate_follow("organizations", "urn:spicyentities:relationship:organizations-entity-labels", epa_row)) == 1
+    assert len(_simulate_follow("organizations", "urn:spicyentities:relationship:organizations-organization-crosswalk", epa_row)) == 1
+    assert len(_simulate_follow("organizations", "urn:spicyentities:relationship:organizations-entity-redirects-current", epa_row)) == 1
+    assert len(_simulate_follow("organizations", "urn:spicyentities:relationship:organizations-entity-redirects-superseded", acme_row)) == 1
+
+    assert len(_simulate_follow("people", "urn:spicyentities:relationship:people-projected-relationships-subject", schumer_row)) == 1
+    p_ids = _simulate_follow("people", "urn:spicyentities:relationship:people-entity-identifiers", schumer_row)
+    assert len(p_ids) == 3
+    assert len(_simulate_follow("people", "urn:spicyentities:relationship:people-entity-labels", schumer_row)) == 1
+    assert len(_simulate_follow("people", "urn:spicyentities:relationship:people-person-crosswalk", schumer_row)) == 1
+    # 2nd hop from entity-identifiers -> witness-appearance-decisions
+    ct_id_row = next(r for r in p_ids if r["source_system"] == "ct_witness_appearance")
+    w_rows = _simulate_follow(
+        "entity-identifiers",
+        "urn:spicyentities:relationship:entity-identifiers-witness-appearance-decisions-witness-key",
+        ct_id_row,
+    )
+    assert len(w_rows) == 1
+    assert w_rows[0]["decision_event_id"] == "evt-0001"
+
+    # 2. Execute ALL 11 emitted SQL recipes in DuckDB against exported Parquet tables!
+    con = duckdb.connect()
+    try:
+        for tname in pp.ALLOWED_PUBLIC_TABLE_NAMES:
+            pq_p = (export_dir / manifest["tables"][tname]["path"]).resolve()
+            con.execute(f"CREATE VIEW {tname} AS SELECT * FROM read_parquet('{pq_p.as_posix()}')")
+        recipe_results: dict[str, int] = {}
+        for rec in cat["recipes"]:
+            sql_text = (sidecar_dir / "catalog" / rec["sql"]).read_text(encoding="utf-8")
+            param_names = list(rec["parameters"]["properties"])
+            assert param_names in (["org_id"], ["person_id"])
+            if param_names == ["org_id"]:
+                rows = con.execute(sql_text, {"org_id": "org:0000000000000001"}).fetchall()
+            else:
+                rows = con.execute(sql_text, {"person_id": "person:0000000000000001"}).fetchall()
+            recipe_results[rec["id"]] = len(rows)
+        assert recipe_results["urn:spicyentities:recipe:org-projected-relationships"] == 1
+        assert recipe_results["urn:spicyentities:recipe:org-entity-identifiers"] == 1
+        assert recipe_results["urn:spicyentities:recipe:org-entity-labels"] == 1
+        assert recipe_results["urn:spicyentities:recipe:org-crosswalk"] == 1
+        assert recipe_results["urn:spicyentities:recipe:org-entity-redirects"] == 1
+        assert recipe_results["urn:spicyentities:recipe:person-projected-relationships"] == 1
+        assert recipe_results["urn:spicyentities:recipe:person-entity-identifiers"] == 3
+        assert recipe_results["urn:spicyentities:recipe:person-entity-labels"] == 1
+        assert recipe_results["urn:spicyentities:recipe:person-crosswalk"] == 1
+        assert recipe_results["urn:spicyentities:recipe:person-entity-redirects"] == 0
+        # 2-hop recipe people -> entity_identifiers -> witness_appearance_decisions!
+        assert recipe_results["urn:spicyentities:recipe:person-witness-appearances"] == 1
+    finally:
+        con.close()
+
+    # 3. Validate legacy 3-source publication.v1.json compatibility and peer_imports fail-closed checks
+    legacy_3 = deepcopy(manifest)
+    legacy_3["searchEntities"]["sources"] = ["entity_labels", "organizations", "people"]
+    legacy_3["searchEntities"]["keyEncoding"] = dict(pp.LEGACY_SEARCH_ENTITIES_KEY_ENCODING)
+    assert ds.validate_publication_manifest(legacy_3, public_dir=export_dir).release_id == manifest["releaseId"]
+
+    with pytest.raises(ds.SidecarError, match="audience='public'"):
+        ds._validate_peer_imports({"spicygov": {"id": "urn:spicygov:catalog", "audience": "local", "lockSha256": "a" * 64}})
+    with pytest.raises(ds.SidecarError, match="64-hex lockSha256"):
+        ds._validate_peer_imports({"spicygov": {"id": "urn:spicygov:catalog", "audience": "public", "lockSha256": "short"}})

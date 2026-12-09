@@ -526,7 +526,7 @@ def test_export_audit_verify_and_duckdb_query(tmp_path: Path) -> None:
     assert manifest["privacyAudit"]["publishablePeople"] == 2
     assert manifest["privacyAudit"]["publishableOrganizations"] == 2
     assert manifest["privacyAudit"]["publishableRelationships"] == 2
-    assert manifest["privacyAudit"]["publishableSearchEntities"] == 6
+    assert manifest["privacyAudit"]["publishableSearchEntities"] == 14
     assert manifest["privacyAudit"]["searchEntitiesAudited"] is True
     assert manifest["privacyAudit"]["internalRowsDropped"] > 0
     assert "52 U.S.C. 30111(a)(4)" in manifest["statutoryNotice"]
@@ -541,10 +541,28 @@ def test_export_audit_verify_and_duckdb_query(tmp_path: Path) -> None:
     assert se["compressionLevel"] == 3
     assert se["writePageIndex"] is True
     assert se["sortKey"] == ["source_id", "member_key"]
-    assert se["keyEncoding"] == {"organizations": "raw", "entity_labels": "at", "people": "raw"}
-    assert se["sources"] == ["entity_labels", "organizations", "people"]
-    assert se["rows"] == 6
-    assert se["rowsBySource"] == {"entity_labels": 2, "organizations": 2, "people": 2}
+    assert se["keyEncoding"] == {
+        "organizations": "raw",
+        "people": "raw",
+        "entity_labels": "at",
+        "entity_identifiers": "at",
+        "entity_redirects": "raw",
+    }
+    assert se["sources"] == [
+        "entity_identifiers",
+        "entity_labels",
+        "entity_redirects",
+        "organizations",
+        "people",
+    ]
+    assert se["rows"] == 14
+    assert se["rowsBySource"] == {
+        "entity_identifiers": 7,
+        "entity_labels": 2,
+        "entity_redirects": 1,
+        "organizations": 2,
+        "people": 2,
+    }
     assert se["buildStats"] == {"droppedOverlongKeys": 0, "droppedInvalidRows": 0, "dedupedRows": 0}
     se_pq_path = out_dir / se["path"]
     assert se_pq_path.is_file()
@@ -560,42 +578,67 @@ def test_export_audit_verify_and_duckdb_query(tmp_path: Path) -> None:
         assert c_meta.has_column_index is True
         assert c_meta.has_offset_index is True
     se_tbl = pq.read_table(se_pq_path)
-    assert se_tbl.column_names == [
-        "source_id",
-        "member_key",
-        "title",
-        "canonical_name",
-        "label",
-        "entity_kind",
-        "org_kind",
-        "state",
-        "identifiers",
-        "entity_id",
-    ]
+    assert se_tbl.column_names == pp.SEARCH_ENTITIES_SCHEMA.names
     se_rows = se_tbl.to_pylist()
-    assert [(r["source_id"], r["member_key"]) for r in se_rows] == [
-        ("entity_labels", "org:0000000000000001@canonical@Alpha Holdings Corp@"),
-        ("entity_labels", "person:0000000000000002@canonical@Pelosi, Nancy@"),
-        ("organizations", "org:0000000000000001"),
-        ("organizations", "org:0000000000000002"),
-        ("people", "person:0000000000000001"),
-        ("people", "person:0000000000000002"),
+    by_source: dict[str, list[dict[str, Any]]] = {}
+    for row in se_rows:
+        by_source.setdefault(row["source_id"], []).append(row)
+    assert [r["member_key"] for r in by_source["entity_labels"]] == [
+        "org:0000000000000001@canonical@Alpha Holdings Corp@",
+        "person:0000000000000002@canonical@Pelosi, Nancy@",
     ]
-    assert all(r["identifiers"] == [r["entity_id"]] for r in se_rows)
-    assert se_rows[0]["title"] == "Alpha Holdings Corp"
-    assert se_rows[0]["canonical_name"] == "Alpha Holdings Corp"
-    assert se_rows[0]["label"] == "Alpha Holdings Corp"
-    assert se_rows[0]["entity_kind"] == ["label"]
-    assert se_rows[0]["org_kind"] == ["canonical"]
-    assert se_rows[0]["state"] == []
-    assert se_rows[2]["label"] is None
-    assert se_rows[2]["entity_kind"] == ["organization"]
-    assert se_rows[2]["org_kind"] == ["corporation"]
-    assert se_rows[2]["state"] == ["DE"]
-    assert se_rows[4]["label"] is None
-    assert se_rows[4]["entity_kind"] == ["person"]
-    assert se_rows[4]["org_kind"] == ["lobbyist"]
-    assert se_rows[4]["state"] == []
+    assert [r["member_key"] for r in by_source["organizations"]] == [
+        "org:0000000000000001",
+        "org:0000000000000002",
+    ]
+    assert [r["member_key"] for r in by_source["people"]] == [
+        "person:0000000000000001",
+        "person:0000000000000002",
+    ]
+    assert [r["member_key"] for r in by_source["entity_redirects"]] == ["org:0000000000000002"]
+    assert len(by_source["entity_identifiers"]) == 7
+    assert all(r["entity_id"] in r["identifiers"] for r in se_rows)
+
+    # Canonical organizations & people carry enriched external identifiers and clean titles
+    org1 = by_source["organizations"][0]
+    assert org1["title"] == "Alpha Holdings Corp"
+    assert org1["entity_kinds"] == ["organization"]
+    assert org1["org_kinds"] == ["corporation"]
+    assert org1["states"] == ["DE"]
+    assert "sec_cik:0000123456" in org1["identifiers"]
+    assert "0000123456" in org1["identifiers"]
+    assert "sec_cik" in org1["identifier_schemes"]
+    assert org1["label"] is None
+
+    ppl2 = by_source["people"][1]
+    assert ppl2["title"] == "Pelosi, Nancy"
+    assert ppl2["entity_kinds"] == ["person"]
+    assert ppl2["org_kinds"] == ["legislator"]
+    assert ppl2["states"] == []
+    assert "bioguide:P000197" in ppl2["identifiers"]
+    assert "P000197" in ppl2["identifiers"]
+    assert "bioguide" in ppl2["identifier_schemes"]
+
+    # Labels distinguish themselves from canonical titles so org/person rows aren't drowned out
+    lbl0 = by_source["entity_labels"][0]
+    assert lbl0["title"] == "Alpha Holdings Corp (canonical label)"
+    assert lbl0["entity_kinds"] == ["label"]
+    assert lbl0["org_kinds"] == ["canonical"]
+    assert lbl0["states"] == []
+
+    # Identifiers & redirects rows carry plural facets and exact ODCS PK fields
+    id_row = next(r for r in by_source["entity_identifiers"] if r["source_identifier"] == "P000197")
+    assert id_row["member_key"] == "person@bioguide@P000197"
+    assert id_row["entity_kinds"] == ["identifier"]
+    assert id_row["identifier_schemes"] == ["bioguide"]
+    assert "bioguide:P000197" in id_row["identifiers"]
+    assert "P000197" in id_row["identifiers"]
+
+    redir_row = by_source["entity_redirects"][0]
+    assert redir_row["superseded_id"] == "org:0000000000000002"
+    assert redir_row["current_id"] == "org:0000000000000001"
+    assert redir_row["entity_kinds"] == ["redirect"]
+    assert set(redir_row["identifiers"]) == {"org:0000000000000002", "org:0000000000000001"}
 
     dm = se["datasetManifest"]
     dm_path = out_dir / dm["path"]
@@ -603,12 +646,13 @@ def test_export_audit_verify_and_duckdb_query(tmp_path: Path) -> None:
     assert dm["sha256"] == _sha256_file(dm_path)
     assert dm["bytes"] == dm_path.stat().st_size
     dm_doc = json.loads(dm_path.read_text(encoding="utf-8"))
-    assert dm_doc["text_storage"] == "auto"
+    assert dm_doc["text_storage"] == "source"
     assert dm_doc["input"]["parquet"] == se["url"]
     assert dm_doc["release_id"] == manifest["releaseId"]
     assert dm_doc["fields"]["title"] == "title"
-    assert dm_doc["fields"]["text"] == ["canonical_name", "label"]
+    assert dm_doc["fields"]["text"] == ["summary", "body"]
     assert dm_doc["fields"]["identifiers"] == "identifiers"
+    assert set(dm_doc["fields"]["labels"]) == {"entity_kinds", "org_kinds", "states", "identifier_schemes"}
 
     # Verify manifest tables, exact counts, ZSTD compression, stats, and ascending sort
     assert set(manifest["tables"]) == set(pp.ALLOWED_PUBLIC_TABLE_NAMES)
@@ -1375,7 +1419,13 @@ def test_search_entities_at_encoding_overlong_guard_null_tenure_dedup_and_determ
     assert stats["droppedOverlongKeys"] == 1
     assert stats["droppedInvalidRows"] == 0
     assert stats["dedupedRows"] == 1
-    assert stats["rowsBySource"] == {"entity_labels": 4, "organizations": 2, "people": 1}
+    assert stats["rowsBySource"] == {
+        "entity_identifiers": 0,
+        "entity_labels": 4,
+        "entity_redirects": 0,
+        "organizations": 2,
+        "people": 1,
+    }
     assert stats["rowsTotal"] == tbl.num_rows == 7
 
     # Also verify NULL vs "" string-typed tenure collision deduplicates cleanly to 1 row
@@ -1405,13 +1455,13 @@ def test_search_entities_at_encoding_overlong_guard_null_tenure_dedup_and_determ
         "person:0000000000000001@former@Smith, Jane@",
     ]
     org_by_id = {r["entity_id"]: r for r in rows if r["source_id"] == "organizations"}
-    assert org_by_id["org:0000000000000001"]["org_kind"] == ["corporation"]
-    assert org_by_id["org:0000000000000001"]["state"] == ["DC"]
-    assert org_by_id["org:0000000000000002"]["org_kind"] == []  # whitespace-only suppressed!
-    assert org_by_id["org:0000000000000002"]["state"] == []
+    assert org_by_id["org:0000000000000001"]["org_kinds"] == ["corporation"]
+    assert org_by_id["org:0000000000000001"]["states"] == ["DC"]
+    assert org_by_id["org:0000000000000002"]["org_kinds"] == []  # whitespace-only suppressed!
+    assert org_by_id["org:0000000000000002"]["states"] == []
     ppl_row = next(r for r in rows if r["source_id"] == "people")
-    assert ppl_row["org_kind"] == []  # blank primary_role suppressed!
-    assert ppl_row["state"] == []
+    assert ppl_row["org_kinds"] == []  # blank primary_role suppressed!
+    assert ppl_row["states"] == []
 
     # Writing twice into fresh dirs produces byte-for-byte identical content-addressed Parquet files
     w1 = pp._write_search_entities_parquet(tbl, tmp_path / "run1")
@@ -1569,19 +1619,26 @@ def test_search_entities_privacy_audit_fails_closed_on_every_violation(tmp_path:
     # 2. Planted private entity inside search_entities fails audit_export_dir even with matching sha12 filename
     _, rel_dir = _fresh_release_dir(tmp_path / "case_priv")
     orig_se = pq.read_table(next((rel_dir / pp.SEARCH_ENTITIES_DIR).glob("part-*.parquet")))
-    leaked_row = pa.table(
-        {
-            "source_id": ["entity_labels"],
-            "member_key": ["person:9999999999999999@canonical@Private Citizen@0"],
-            "title": ["Private Citizen"],
-            "canonical_name": ["Private Citizen"],
-            "label": ["Private Citizen"],
-            "entity_kind": [["label"]],
-            "org_kind": [["canonical"]],
-            "state": [[]],
-            "identifiers": [["person:9999999999999999"]],
-            "entity_id": ["person:9999999999999999"],
-        },
+    leaked_row = pa.Table.from_pylist(
+        [
+            {
+                "source_id": "entity_labels",
+                "member_key": "person:9999999999999999@canonical@Private Citizen@0",
+                "title": "Private Citizen (canonical label)",
+                "summary": "canonical person label for person:9999999999999999",
+                "body": "Private Citizen — canonical person label for person:9999999999999999",
+                "entity_kinds": ["person"],
+                "org_kinds": [],
+                "states": [],
+                "identifier_schemes": [],
+                "identifiers": ["person:9999999999999999"],
+                "entity_id": "person:9999999999999999",
+                "entity_kind": "person",
+                "label_kind": "canonical",
+                "label": "Private Citizen",
+                "tenure": 0,
+            }
+        ],
         schema=pp.SEARCH_ENTITIES_SCHEMA,
     )
     merged = pa.concat_tables([orig_se, leaked_row]).sort_by([("source_id", "ascending"), ("member_key", "ascending")])
@@ -1746,13 +1803,30 @@ def test_search_entities_duckdb_standalone_row_validation(tmp_path: Path) -> Non
             "source_id": "VARCHAR",
             "member_key": "VARCHAR",
             "title": "VARCHAR",
-            "canonical_name": "VARCHAR",
-            "label": "VARCHAR",
-            "entity_kind": "VARCHAR[]",
-            "org_kind": "VARCHAR[]",
-            "state": "VARCHAR[]",
+            "summary": "VARCHAR",
+            "body": "VARCHAR",
+            "entity_kinds": "VARCHAR[]",
+            "org_kinds": "VARCHAR[]",
+            "states": "VARCHAR[]",
+            "identifier_schemes": "VARCHAR[]",
             "identifiers": "VARCHAR[]",
             "entity_id": "VARCHAR",
+            "org_id": "VARCHAR",
+            "person_id": "VARCHAR",
+            "canonical_name": "VARCHAR",
+            "org_kind": "VARCHAR",
+            "state": "VARCHAR",
+            "primary_role": "VARCHAR",
+            "status": "VARCHAR",
+            "entity_kind": "VARCHAR",
+            "label_kind": "VARCHAR",
+            "label": "VARCHAR",
+            "tenure": "BIGINT",
+            "source_system": "VARCHAR",
+            "source_identifier": "VARCHAR",
+            "superseded_id": "VARCHAR",
+            "current_id": "VARCHAR",
+            "reason": "VARCHAR",
         }
         row = con.execute(
             f"""
@@ -1768,14 +1842,16 @@ def test_search_entities_duckdb_standalone_row_validation(tmp_path: Path) -> Non
                   source_id IS NULL OR NOT regexp_full_match(source_id, '[a-z][a-z0-9_-]{{0,63}}')
                   OR member_key IS NULL OR length(member_key) NOT BETWEEN 1 AND 1000
                   OR length(entity_id) > 1000
-                  OR (coalesce(strlen(title), 0) + coalesce(strlen(canonical_name), 0) + coalesce(strlen(label), 0)) > 16777216
-                  OR array_length(entity_kind) > 4096
-                  OR EXISTS (SELECT 1 FROM unnest(entity_kind) AS v(val) WHERE val IS NULL OR length(val) NOT BETWEEN 1 AND 1000)
-                  OR array_length(org_kind) > 4096
-                  OR EXISTS (SELECT 1 FROM unnest(org_kind) AS v(val) WHERE val IS NULL OR length(val) NOT BETWEEN 1 AND 1000)
-                  OR array_length(state) > 4096
-                  OR EXISTS (SELECT 1 FROM unnest(state) AS v(val) WHERE val IS NULL OR length(val) NOT BETWEEN 1 AND 1000)
-                  OR array_length(identifiers) != 1
+                  OR (coalesce(strlen(title), 0) + coalesce(strlen(summary), 0) + coalesce(strlen(body), 0)) > 16777216
+                  OR array_length(entity_kinds) > 4096
+                  OR EXISTS (SELECT 1 FROM unnest(entity_kinds) AS v(val) WHERE val IS NULL OR length(val) NOT BETWEEN 1 AND 1000)
+                  OR array_length(org_kinds) > 4096
+                  OR EXISTS (SELECT 1 FROM unnest(org_kinds) AS v(val) WHERE val IS NULL OR length(val) NOT BETWEEN 1 AND 1000)
+                  OR array_length(states) > 4096
+                  OR EXISTS (SELECT 1 FROM unnest(states) AS v(val) WHERE val IS NULL OR length(val) NOT BETWEEN 1 AND 1000)
+                  OR array_length(identifier_schemes) > 4096
+                  OR EXISTS (SELECT 1 FROM unnest(identifier_schemes) AS v(val) WHERE val IS NULL OR length(val) NOT BETWEEN 1 AND 1000)
+                  OR array_length(identifiers) < 1 OR array_length(identifiers) > 4096
                   OR EXISTS (SELECT 1 FROM unnest(identifiers) AS v(val) WHERE val IS NULL OR length(val) NOT BETWEEN 1 AND 1000)
                 THEN 1 ELSE 0 END) AS invalid
               FROM read_parquet('{pq_path.as_posix()}')
@@ -1785,7 +1861,7 @@ def test_search_entities_duckdb_standalone_row_validation(tmp_path: Path) -> Non
         ).fetchone()
         assert row is not None
         dups, invalid, total = row
-        assert total == 6
+        assert total == 14
         assert dups == 0
         assert invalid == 0
     finally:
@@ -1817,7 +1893,7 @@ def test_search_entities_spicyengine_contract_validation(tmp_path: Path) -> None
 
         # 1. Validate emitted HTTPS dataset.json directly with spicyengine.indexing.dataset.manifest()
         validated_manifest = se_dataset.manifest(dm_doc)
-        assert validated_manifest["text_storage"] == "auto"
+        assert validated_manifest["text_storage"] == "source"
 
         # 2. Also validate explicit r2:// URI override via search_input_uri
         r2_out = tmp_path / "public_export_r2"
@@ -1845,11 +1921,12 @@ def test_search_entities_spicyengine_contract_validation(tmp_path: Path) -> None
             fields = asyncio.run(se_dataset.describe(_run, local_source, validated_manifest["fields"]))
             assert fields.key == "member_key"
             assert fields.title == "title"
-            assert fields.text == ["canonical_name", "label"]
+            assert fields.text == ["summary", "body"]
             assert fields.identifiers == "identifiers"
             assert fields.identifier_alias is None  # native VARCHAR[] avoids scalar CASE WHEN alias!
-            assert sorted(fields.filters) == ["entity_kind", "org_kind", "state"]
-            assert fields.columns["canonical_name"] == "VARCHAR"
+            assert sorted(fields.filters) == ["entity_kinds", "identifier_schemes", "org_kinds", "states"]
+            assert fields.columns["summary"] == "VARCHAR"
+            assert fields.columns["body"] == "VARCHAR"
             assert fields.columns["entity_id"] == "VARCHAR"
             assert fields.columns["identifiers"] == "VARCHAR[]"
 
@@ -1858,13 +1935,13 @@ def test_search_entities_spicyengine_contract_validation(tmp_path: Path) -> None
             schema_cols = {r["column_name"]: r["column_type"] for r in desc_rows}
             pf_desc = prepared_fields.from_schema(schema_cols, validated_manifest["fields"])
             assert pf_desc["title"] == "title"
-            assert pf_desc["text"] == ["canonical_name", "label"]
+            assert pf_desc["text"] == ["summary", "body"]
             assert pf_desc["identifiers"] == "identifiers"
 
             # Verify generated view_sql executes cleanly in DuckDB
             view_query = se_dataset.view_sql(local_source, fields)
             view_rows = asyncio.run(_run(view_query))
-            assert len(view_rows) == 6
+            assert len(view_rows) == 14
 
             # Full native spicyengine.indexing.dataset.validate_rows() check
             asyncio.run(se_dataset.validate_rows(_run, se_dataset.reader(local_source), fields))

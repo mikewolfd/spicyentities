@@ -577,6 +577,23 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
     "wit-org-consol-edges-audit": ("WITNESS-ORG-CONSOLIDATION",
                                    "WITNESS-ORG-CONSOLIDATION/audit/woc_witness_org_edges_audit.json",
                                    None, "2026-12-09T13:15:00Z"),
+    # Wave 8 (seed-v41): Organization Graph Enrichment (incremental witness-org-link@v2 + org-mention-resolve@v1,
+    # +0 new ledger IDs, 0.000% spine churn, 150-row edges blind audit + 150-row mentions blind audit).
+    "org-graph-enrich-receipts": ("ORG-GRAPH-ENRICHMENT",
+                                  "ORG-GRAPH-ENRICHMENT/RECEIPTS.json",
+                                  _CT_RELEASE_URL, "2026-12-09T15:10:00Z"),
+    "org-graph-enrich-witness-org-edges": ("ORG-GRAPH-ENRICHMENT",
+                                           "ORG-GRAPH-ENRICHMENT/out/oge_witness_org_edges.parquet",
+                                           _CT_RELEASE_URL, "2026-12-09T15:10:00Z"),
+    "org-graph-enrich-org-mention-judgements": ("ORG-GRAPH-ENRICHMENT",
+                                                "ORG-GRAPH-ENRICHMENT/out/oge_org_mention_judgements.parquet",
+                                                _P4_STACK_URL, "2026-12-09T15:10:00Z"),
+    "org-graph-enrich-edges-audit": ("ORG-GRAPH-ENRICHMENT",
+                                     "ORG-GRAPH-ENRICHMENT/audit/oge_witness_org_edges_audit.json",
+                                     None, "2026-12-09T15:10:00Z"),
+    "org-graph-enrich-mentions-audit": ("ORG-GRAPH-ENRICHMENT",
+                                        "ORG-GRAPH-ENRICHMENT/audit/oge_org_mention_judgements_audit.json",
+                                        None, "2026-12-09T15:10:00Z"),
 }
 
 
@@ -621,6 +638,7 @@ OWNER_FILES: Mapping[str, str] = {
         "wit-org-consol-merge-cab-ct-fjc-audit", "wit-org-consol-merge-cab-ct-lda-audit",
         "wit-org-consol-merge-ctx-ct-lda-audit", "wit-org-consol-merge-cab-ct-nom-audit",
         "wit-org-consol-edges-audit",
+        "org-graph-enrich-edges-audit", "org-graph-enrich-mentions-audit",
     ), "owner_adjudication_file"),
     **dict.fromkeys(("est-v3", "est-labels-a", "est-labels-b", "est-b2-labels-a", "est-b2-labels-b"),
                     "estimation_artifact"),

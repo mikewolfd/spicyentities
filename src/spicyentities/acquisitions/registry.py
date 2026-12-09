@@ -753,6 +753,30 @@ REGISTRY: Mapping[str, SourceSpec] = {
             "wit-org-consol-edges-audit",
         ),
     ),
+    "org-graph-enrichment": SourceSpec(
+        source_id="org-graph-enrichment",
+        family="ORG",
+        bundle="ORG-GRAPH-ENRICHMENT",
+        title="Wave 8 Organization Graph Enrichment (Incremental Witness-Org Links & Unresolved org_mention Resolutions)",
+        module="spicyentities.acquisitions.org_graph_enrichment",
+        upstream_urls=(
+            "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+            "https://data.spicygov.ai/generations/",
+        ),
+        pinning_policy="SHA-256 verified against CT release 679a3112 + seed-v40 catalog; 150-row witness-org edges blind audit and 150-row org_mention blind audit pinned in bundles/phase2.pin.json.",
+        expected_outputs=(
+            "ORG-GRAPH-ENRICHMENT/RECEIPTS.json",
+            "ORG-GRAPH-ENRICHMENT/out/oge_witness_org_edges.parquet",
+            "ORG-GRAPH-ENRICHMENT/out/oge_org_mention_judgements.parquet",
+        ),
+        audience_policy="Additive testified_representing edges promoted to publishable on active publishable endpoints; org_mention judgements stay internal_evidence_only while unlocking publishable projected_relationships onto canonical active publishable organizations.",
+        statutory_notes="Zero LLM, zero new ledger IDs, 0.000% spine churn, zero PII bytes verified fail-closed; excludes SAM DBA franchisee aliases, confirmation-hearing nominees (-Designate), federal union representatives, politician surname collisions, and foreign/US suffix mismatches.",
+        pinned_bundle_keys=(
+            "org-graph-enrich-receipts", "org-graph-enrich-witness-org-edges",
+            "org-graph-enrich-org-mention-judgements",
+            "org-graph-enrich-edges-audit", "org-graph-enrich-mentions-audit",
+        ),
+    ),
 }
 
 

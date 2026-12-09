@@ -1808,7 +1808,7 @@
       "path": "WITNESS-FULL-CONSOLIDATION/RECEIPTS.json",
       "bytes": 12429,
       "sha256": "197890148e6cac92455ae6a3a003f6a7746f37ac8fd7fe0dcab7028abd3e8d5a",
-      "sourceUrl": null,
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
       "fetchedAt": "2026-12-09T09:00:00Z"
     },
     {
@@ -1817,7 +1817,7 @@
       "path": "WITNESS-FULL-CONSOLIDATION/out/wfc_merge_redirects.parquet",
       "bytes": 1023915,
       "sha256": "fa13d5966e8c8a0f00dfb6e9cb7cbd1047538530be51f6f38821ff6116b18441",
-      "sourceUrl": null,
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
       "fetchedAt": "2026-12-09T09:00:00Z"
     },
     {
@@ -1826,7 +1826,7 @@
       "path": "WITNESS-FULL-CONSOLIDATION/out/wfc_merge_links.parquet",
       "bytes": 711646,
       "sha256": "9d7eecd2a793da9083f4808d84b57e560937c3158dbd9f1956c20290882a6a5c",
-      "sourceUrl": null,
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
       "fetchedAt": "2026-12-09T09:00:00Z"
     },
     {
@@ -1835,7 +1835,7 @@
       "path": "WITNESS-FULL-CONSOLIDATION/out/wfc_existing_links.parquet",
       "bytes": 44560,
       "sha256": "1588c87df6856d5c2ec32503f7de5cf16c21c0dc2e003fba006b4e6e22077625",
-      "sourceUrl": null,
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
       "fetchedAt": "2026-12-09T09:00:00Z"
     },
     {
@@ -1844,7 +1844,7 @@
       "path": "WITNESS-FULL-CONSOLIDATION/out/wfc_mint_people.parquet",
       "bytes": 11348,
       "sha256": "b554ad8d0c7893d303125f636a3b54a96e892531784981ae6a4472111f648eb5",
-      "sourceUrl": null,
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
       "fetchedAt": "2026-12-09T09:00:00Z"
     },
     {
@@ -1853,7 +1853,7 @@
       "path": "WITNESS-FULL-CONSOLIDATION/out/wfc_mint_memberships.parquet",
       "bytes": 10623,
       "sha256": "7d140d57b76a0ec55d1f81c10a0c741ec13d3ff7e2252c12887418f2d81a4848",
-      "sourceUrl": null,
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
       "fetchedAt": "2026-12-09T09:00:00Z"
     },
     {
@@ -1862,7 +1862,7 @@
       "path": "WITNESS-FULL-CONSOLIDATION/out/wfc_dedupe_links.parquet",
       "bytes": 8847,
       "sha256": "de2c7b52df8c91e728483e043a3287a0a19a0ef7f967b3c11da8655957894394",
-      "sourceUrl": null,
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
       "fetchedAt": "2026-12-09T09:00:00Z"
     },
     {
@@ -1871,7 +1871,7 @@
       "path": "WITNESS-FULL-CONSOLIDATION/out/wfc_mint_admissions.parquet",
       "bytes": 7453,
       "sha256": "096b4a5dec33d8256c7c1d88c4e637b756aa2e806fe3f5a8e7d14d4fdab31e2a",
-      "sourceUrl": null,
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
       "fetchedAt": "2026-12-09T09:00:00Z"
     },
     {
@@ -1880,7 +1880,7 @@
       "path": "WITNESS-FULL-CONSOLIDATION/out/wfc_held_candidates.parquet",
       "bytes": 5740,
       "sha256": "f1e49fa88b17be844bc237a56122d3ac729c1085b2e5c4276b08e8ca7e458bad",
-      "sourceUrl": null,
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
       "fetchedAt": "2026-12-09T09:00:00Z"
     },
     {
@@ -2170,6 +2170,51 @@
       "sha256": "732001ef882763a88fea77563faa81f8cf46742dd028bdc729ef19c7da6eb1b1",
       "sourceUrl": null,
       "fetchedAt": "2026-12-09T13:15:00Z"
+    },
+    {
+      "name": "org-graph-enrich-receipts",
+      "bundle": "ORG-GRAPH-ENRICHMENT",
+      "path": "ORG-GRAPH-ENRICHMENT/RECEIPTS.json",
+      "bytes": 3261,
+      "sha256": "7af9b3c3c167e2780e3b81b6756abcb102cc65f74a97a21b497ff1e1dc46f268",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-09T15:10:00Z"
+    },
+    {
+      "name": "org-graph-enrich-witness-org-edges",
+      "bundle": "ORG-GRAPH-ENRICHMENT",
+      "path": "ORG-GRAPH-ENRICHMENT/out/oge_witness_org_edges.parquet",
+      "bytes": 435320,
+      "sha256": "71a195fc5570466e3283f2c4492ccbb7132499238d6625863ef4857feb64f864",
+      "sourceUrl": "https://congressional-data.spicygov.ai/viewer-publications/releases/679a31123e4dee717043efe5090834c111364b6fd81655c89ee2f1bb916f06bf/",
+      "fetchedAt": "2026-12-09T15:10:00Z"
+    },
+    {
+      "name": "org-graph-enrich-org-mention-judgements",
+      "bundle": "ORG-GRAPH-ENRICHMENT",
+      "path": "ORG-GRAPH-ENRICHMENT/out/oge_org_mention_judgements.parquet",
+      "bytes": 302003,
+      "sha256": "6ae9192f35ad7fea79b8eda362e48be66dab2fb3ca6286919b8a371638d5e395",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-09T15:10:00Z"
+    },
+    {
+      "name": "org-graph-enrich-edges-audit",
+      "bundle": "ORG-GRAPH-ENRICHMENT",
+      "path": "ORG-GRAPH-ENRICHMENT/audit/oge_witness_org_edges_audit.json",
+      "bytes": 70387,
+      "sha256": "7a23404fe3186cae7c601e050e225ef10750ce9de154e7b6ee6c743b63b78a33",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T15:10:00Z"
+    },
+    {
+      "name": "org-graph-enrich-mentions-audit",
+      "bundle": "ORG-GRAPH-ENRICHMENT",
+      "path": "ORG-GRAPH-ENRICHMENT/audit/oge_org_mention_judgements_audit.json",
+      "bytes": 64889,
+      "sha256": "396d54648412b1f43187fde73351b703cb5af47c4d208299d73204e57008d9f6",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-09T15:10:00Z"
     }
   ]
 }

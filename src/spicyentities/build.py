@@ -275,8 +275,14 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # 0 2-hop redirects) and lands public standing testified_representing relationships linking active congressional
 # witnesses directly onto canonical active publishable organizations (federal agencies, committees, courts, SAM/SEC
 # entities, universities, banks, and ROR/FEC organizations; excluding former/retired/unconfirmed-nominee appearances;
-# 0 PII bytes, all 31 open identity-review-quarantine holds preserved).
-SEED_VERSION = "seed-v40"
+# 0 PII bytes, all 31 open identity-review-quarantine holds preserved); seed-v41 (Wave 8 ORG-GRAPH-ENRICHMENT) lands
+# zero-LLM, additive organization-graph enrichment (+0 new ledger IDs, 0.000% spine churn): incremental
+# testified_representing edges (witness-org-link@v2: normalized 'the' federal aliases, verified federal sub-agency
+# aliases, safe trailing ', City, ST' stripping, authoritative sec/ipeds/fdic/ror priority over duplicate SAM UEIs)
+# and unresolved org_mention resolutions (org-mention-resolve@v1 across fec-connected-org, lda-affiliated-org,
+# lda-foreign-entity, senate-nomination-office, and lda-covered-office), audited 150/150 on both strata with SAM DBA,
+# nominee-Designate, union-rep, politician-surname, and foreign-suffix negative controls.
+SEED_VERSION = "seed-v41"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/people": ("wit-ct-people", "cl-scdb-receipts", "nom-receipts", "lda-lobbyists-receipts",
@@ -337,7 +343,9 @@ DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
                                  "wit-org-consol-receipts", "wit-org-consol-merge-links",
                                  "wit-org-consol-merge-bio-ct-audit", "wit-org-consol-merge-ctx-ct-ct-audit",
                                  "wit-org-consol-merge-cab-ct-fjc-audit", "wit-org-consol-merge-cab-ct-lda-audit",
-                                 "wit-org-consol-merge-ctx-ct-lda-audit", "wit-org-consol-merge-cab-ct-nom-audit"),
+                                 "wit-org-consol-merge-ctx-ct-lda-audit", "wit-org-consol-merge-cab-ct-nom-audit",
+                                 "org-graph-enrich-receipts", "org-graph-enrich-org-mention-judgements",
+                                 "org-graph-enrich-mentions-audit"),
     "linked/organizations": ("est-a-reverify",),
     "linked/entity-lifecycle-events": ("est-a-reverify", "wit-ct-people", "lda-lobbyists-receipts",
                                        "wit-cleanup-receipts", "wit-cleanup-merge-redirects",
@@ -366,7 +374,9 @@ DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
                                     "rl5-receipts", "rl5-held", "rl5-endpoints", "rl5-summary",
                                     "nom-receipts", "nom-parsed", "lda-lobbyists-receipts",
                                     "wit-org-consol-receipts", "wit-org-consol-witness-org-edges",
-                                    "wit-org-consol-edges-audit", "wit-ct-witnesses"),
+                                    "wit-org-consol-edges-audit", "wit-ct-witnesses",
+                                    "org-graph-enrich-receipts", "org-graph-enrich-witness-org-edges",
+                                    "org-graph-enrich-edges-audit"),
 }
 # The view members retained as originals beside the organizations and events.
 AGENCY_VIEW_SOURCES = {"federal_agency_bridges": BRIDGES_MEMBER, "federal_agency_fiscal_codes": FISCAL_CODES_MEMBER,

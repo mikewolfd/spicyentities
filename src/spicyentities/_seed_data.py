@@ -4508,24 +4508,56 @@ def _seed_rows_by_dataset(
         all_ids,
     ) if rels.mentions is not None else []
     name_decided, name_judgements, _ = rule_name_matches(proposals, pins) if proposals else ({}, [], {})
+    # Wave 8 (seed-v41): ORG-GRAPH-ENRICHMENT (additive witness-org-link@v2 + org-mention-resolve@v1).
+    from spicyentities.acquisitions.org_graph_enrichment import (
+        build_org_graph_enrichment_landing,
+        load_org_graph_enrichment_bundle,
+    )
+    oge_bundle = load_org_graph_enrichment_bundle(pins, verify_receipts=True)
+    oge_mention_judgements: tuple[dict[str, Any], ...] = ()
+    oge_edges_bulk: pa.Table | None = None
+    oge_sources: frozenset[str] = frozenset()
+    if oge_bundle is not None:
+        existing_resolved_mentions: set[str] = set()
+        for j in (*gov["judgements"], *landing.judgements, *committee_judgements, *name_judgements,
+                  *witnesses.judgements, *wave3.extra_judgements):
+            if j.get("retracted_at") is None and j.get("judgement") == "positive":
+                if j["left"][0] == "org_mention":
+                    existing_resolved_mentions.add(str(j["left"][1]))
+                if j["right"][0] == "org_mention":
+                    existing_resolved_mentions.add(str(j["right"][1]))
+        oge = build_org_graph_enrichment_landing(
+            oge_bundle,
+            existing_resolved_mentions=existing_resolved_mentions,
+        )
+        oge_mention_judgements = oge.mention_judgements
+        if oge.witness_org_edges.num_rows > 0:
+            oge_edges_bulk = oge.witness_org_edges
+        oge_sources = oge.sources
+
     all_judgements = _seed_judgements() + [
         _judgement(j["kind"], j["left"], j["right"], j["judgement"], j["grade"], created_at=j["created_at"],
                    retracted_at=j.get("retracted_at"), actor=j["actor"], method=j["method"],
                    rationale=j["rationale"], audience=j["audience"])
         for j in (*gov["judgements"], *landing.judgements, *committee_judgements, *name_judgements,
-                  *witnesses.judgements, *wave3.extra_judgements)
+                  *witnesses.judgements, *wave3.extra_judgements, *oge_mention_judgements)
     ]
     edges_bulk, edge_sources = _with_insider_edges(rels, pins)
-    if wave3.extra_edges_bulk:
+    extra_edges_all = list(wave3.extra_edges_bulk)
+    extra_edge_sources_all = set(wave3.extra_edges_sources)
+    if oge_edges_bulk is not None:
+        extra_edges_all.append(oge_edges_bulk)
+        extra_edge_sources_all |= set(oge_sources)
+    if extra_edges_all:
         edge_parts: list[pa.Table] = []
-        edge_sources_set = set(edge_sources) | set(wave3.extra_edges_sources)
+        edge_sources_set = set(edge_sources) | extra_edge_sources_all
         if edges_bulk is not None:
             edge_parts.append(edges_bulk)
             target_edge_cols, target_edge_schema = edges_bulk.column_names, edges_bulk.schema
         else:
-            target_edge_cols = wave3.extra_edges_bulk[0].column_names
-            target_edge_schema = wave3.extra_edges_bulk[0].schema
-        for extra_e in wave3.extra_edges_bulk:
+            target_edge_cols = extra_edges_all[0].column_names
+            target_edge_schema = extra_edges_all[0].schema
+        for extra_e in extra_edges_all:
             if extra_e.num_rows > 0:
                 edge_parts.append(extra_e.select(target_edge_cols).cast(target_edge_schema))
         if edge_parts:

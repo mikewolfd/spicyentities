@@ -1,0 +1,22 @@
+{
+  "stratum": "person:bioguide~ct_witness_appearance@witness-record-review@v1",
+  "N_h": 1,
+  "n": 1,
+  "successes": 1,
+  "census": true,
+  "reviewed_at": "2026-12-13T00:10:00Z",
+  "sample": [
+    {
+      "left": "bioguide:H001073",
+      "right": "ct_witness_appearance:05bd8b9aafdaa2bd",
+      "members": ["05bd8b9aafdaa2bd"],
+      "label": "Will Hurd",
+      "rationale": "The March 24, 2020 Senate Banking notice names Will Hurd of TX-23. The House roster and December 16 Part II record identify the same member. The March hearing was postponed. Identity only.",
+      "evidence": {
+        "senate-notice-20200324": "b91ac4af0eddd83f09b0d90c71c8b87cc9602cba433ced058f972610f697c646",
+        "house-roster-476c71c14a121bdc": "a60890f1dc6b515b4a0b9ce80ef684a8ebd844278e0fc86fe9049635edd51de0",
+        "senate-roster-72233430df5de7f0": "9ecf4a8780734bc6ec2feca67e1c046f34ba85951eb7fdf572c156363d4a8bfc"
+      }
+    }
+  ]
+}

@@ -2172,6 +2172,24 @@
       "fetchedAt": "2026-12-09T13:15:00Z"
     },
     {
+      "name": "witness-review-member",
+      "bundle": "WITNESS-REVIEW",
+      "path": "witness-review/member.json",
+      "bytes": 929,
+      "sha256": "98ecedabec08284515a0da53187b9032ed62d1578888155354df69dee5647313",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-13T00:16:58Z"
+    },
+    {
+      "name": "witness-review-witness",
+      "bundle": "WITNESS-REVIEW",
+      "path": "witness-review/witness.json",
+      "bytes": 2473,
+      "sha256": "e8202de6166f00ae10ce26db0ee58643fa0b6be91e70fa8d9b5dfab98368417f",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-13T00:16:58Z"
+    },
+    {
       "name": "org-graph-enrich-receipts",
       "bundle": "ORG-GRAPH-ENRICHMENT",
       "path": "ORG-GRAPH-ENRICHMENT/RECEIPTS.json",

@@ -282,7 +282,8 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # and unresolved org_mention resolutions (org-mention-resolve@v1 across fec-connected-org, lda-affiliated-org,
 # lda-foreign-entity, senate-nomination-office, and lda-covered-office), audited 150/150 on both strata with SAM DBA,
 # nominee-Designate, union-rep, politician-surname, and foreign-suffix negative controls.
-SEED_VERSION = "seed-v41"
+# seed-v42: source-reviewed witness redirects retain old IDs and do not imply testimony.
+SEED_VERSION = "seed-v42"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/people": ("wit-ct-people", "cl-scdb-receipts", "nom-receipts", "lda-lobbyists-receipts",
@@ -1109,6 +1110,7 @@ def build_seed_release(
     project_path: Path | str = CATALOG_PROJECT_PATH,
     overwrite: bool = False,
     first_release: bool = False,
+    previous_output: Path | None = None,
     fixture_only: bool = False,
     max_spine_churn_pct: float | None = None,
 ) -> SeedReleaseResult:
@@ -1166,7 +1168,17 @@ def build_seed_release(
         _resolve_without_symlinks(generations)
         replacing = _check_replacement(catalog_dir, backing_dir, selector, overwrite=overwrite)
         # The previously accepted release's judgements and queue: the history guards compare against them.
-        prior = _accepted_history(selector, backend, replacing=replacing, first_release=first_release)
+        history_selector = selector
+        if previous_output is not None:
+            if replacing or first_release:
+                raise ValueError("An explicit previous output requires a fresh destination and history checks")
+            previous = _destination(previous_output)
+            history_selector = previous.with_name(f".{previous.name}.generations") / "current"
+            if not _check_replacement(previous, previous.with_name(previous.name + "-data"),
+                                      history_selector, overwrite=True):
+                raise ValueError("No accepted release at previous output")
+        prior = _accepted_history(history_selector, backend, replacing=replacing or previous_output is not None,
+                                  first_release=first_release)
         generation = generations / uuid4().hex
         generation.mkdir(parents=True)
         catalog, backing = generation / "catalog", generation / "data"
@@ -1933,6 +1945,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--docspec", type=Path, help="Explicit path to the DocSpec runtime binary")
     parser.add_argument("--overwrite", action="store_true", help="Replace a builder-owned release after staging and validation")
+    parser.add_argument("--previous-output", type=Path,
+                        help="Compare a fresh destination against a prior builder-owned catalog and its -data pair")
     parser.add_argument("--first-release", action="store_true",
                         help="Bootstrap judgement history when no accepted release carries one (recorded in the release)")
     parser.add_argument("--fixture-only", action="store_true",
@@ -1955,6 +1969,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             docspec=args.docspec,
             overwrite=args.overwrite,
             first_release=args.first_release or args.fixture_only,
+            previous_output=args.previous_output,
             fixture_only=args.fixture_only,
             max_spine_churn_pct=args.max_spine_churn_pct,
         )

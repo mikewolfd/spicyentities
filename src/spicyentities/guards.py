@@ -1061,6 +1061,9 @@ def _audited_cross_source_witness_predicate(alias: str = "") -> str:
         f" OR ({p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'senate_nomination'"
         f" AND {p}method_version IN ('witness-consolidation-external@v1', 'witness-consolidation-link-existing@v1'))"
         "))"
+        f" OR ({p}actor = 'witness-record-review@v1' AND {p}evidence_grade = 'E4'"
+        f" AND {p}left_source_system = 'bioguide' AND {p}right_source_system = 'ct_witness_appearance'"
+        f" AND {p}method_version = 'witness-record-review@v1')"
         f" OR ({p}actor = 'witness-org-consolidation@v1' AND {p}evidence_grade = 'E4' AND ("
         f"({p}left_source_system = 'bioguide' AND {p}right_source_system = 'ct_witness_appearance'"
         f" AND {p}method_version = 'witness-v40-bioguide@v1')"
@@ -1094,6 +1097,9 @@ def _audited_ct_to_ct_bridge_predicate(alias: str = "") -> str:
         f" OR ({p}actor = 'witness-full-consolidation@v1' AND {p}evidence_grade = 'E4'"
         f" AND {p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'ct_witness_appearance'"
         f" AND {p}method_version IN ('witness-consolidation-ctx@v1', 'witness-consolidation-rare@v1', 'witness-consolidation-link-existing@v1'))"
+        f" OR ({p}actor = 'witness-record-review@v1' AND {p}evidence_grade = 'E4'"
+        f" AND {p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'ct_witness_appearance'"
+        f" AND {p}method_version = 'witness-record-review@v1')"
         f" OR ({p}actor = 'witness-org-consolidation@v1' AND {p}evidence_grade = 'E4'"
         f" AND {p}left_source_system = 'ct_witness_appearance' AND {p}right_source_system = 'ct_witness_appearance'"
         f" AND {p}method_version = 'witness-v40-ctx-org@v1')"
@@ -1223,7 +1229,7 @@ wk_eligibility AS (
         " AND wl.is_ct_bridge_eligible = 1 AND wr.is_ct_bridge_eligible = 1)"
     )
     strata_summary = (
-        "55 blind-audited automated witness strata (3 Wave 3C CT-OFFICIALS, 6 Wave 2A WITNESS-LINKS-V2, "
+        "source-reviewed witness decisions and 55 blind-audited automated witness strata (3 Wave 3C CT-OFFICIALS, 6 Wave 2A WITNESS-LINKS-V2, "
         f"2 Wave 2B WITNESS-PUBLIC-MINT intra-witness dedupe strata, 6 Wave 3 WITNESS-BIO-EXPANSION strata, "
         f"5 Wave 4 WITNESS-ALL-PUBLIC-MINT strata, 11 Wave 5 WITNESS-CLEANUP-RECOVERY witness strata, "
         f"16 Wave 6 WITNESS-FULL-CONSOLIDATION witness strata, and 6 Wave 7 WITNESS-ORG-CONSOLIDATION witness strata; "

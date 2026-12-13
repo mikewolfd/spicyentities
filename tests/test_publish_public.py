@@ -1178,10 +1178,19 @@ def test_moto_r2_publish_ordering_idempotency_and_sibling_isolation(tmp_path: Pa
 
     # Second idempotent publish MUST skip all immutable release files and only refresh manifest
     put_order.clear()
-    res2 = pp.publish_export_to_r2(out_dir, client=s3, bucket=bucket, prefix="spicyentities")
+    res2 = pp.publish_export_to_r2(out_dir, client=s3, bucket=bucket, prefix="spicyentities",
+                                   expected_manifest_etag=m_head["ETag"])
     assert len(res2["skipped"]) == len(pp.PUBLIC_TABLES) + 2
     assert res2["uploaded"] == ["spicyentities/publication.v1.json"]
     assert put_order == ["spicyentities/publication.v1.json"]
+
+    # A competing publish since preflight must leave the manifest selected by the other writer intact.
+    from botocore.exceptions import ClientError
+
+    with pytest.raises(ClientError) as exc:
+        pp.publish_export_to_r2(out_dir, client=s3, bucket=bucket, expected_manifest_etag='"stale"')
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 412
+    assert s3.head_object(Bucket=bucket, Key="spicyentities/publication.v1.json")["ETag"] == m_head["ETag"]
 
     # Sibling spicy-regs objects outside spicyentities/ are completely untouched
     assert s3.get_object(Bucket=bucket, Key="publication.v2.json")["Body"].read() == b'{"product":"spicy-regs"}'

@@ -312,8 +312,8 @@ def test_the_precision_gate_recomputes_the_pinned_bound_and_refuses_below_99() -
 
 
 def test_the_precision_gate_checks_actual_release_strata_including_witnesses_and_voteview_r2() -> None:
-    """ss-i77f + Wave 2/3/4/2A/2B/3/4/5/6/7 (seed-v40): the gate reads the actual release's active positive merge-bearing person
-    judgements, covers all 84 strata (78 seed-v39 + 6 WITNESS-ORG-CONSOLIDATION audited strata),
+    """The gate reads the actual release's active positive merge-bearing person
+    judgements, covers the automated and record-reviewed strata,
     exempts individual owner:adjudication E4 verdicts, and recomputes the lower bound over actual release counts."""
     require_phase2_bundles()
     require_ledger_shards()
@@ -321,7 +321,7 @@ def test_the_precision_gate_checks_actual_release_strata_including_witnesses_and
     judgements = _release_judgements()
     result = precision_gate(pins, judgements=judgements)
     assert result["release_checked"] is True
-    assert result["strata"] == 84
+    assert result["strata"] == 86
     assert result["release_strata"][WITNESS_STRATUM] == 3370
     assert result["release_strata"][VOTEVIEW_R2_STRATUM] == 1
     assert result["release_strata"][CL_FJC_STRATUM] == 3710
@@ -398,7 +398,7 @@ def test_the_precision_gate_checks_actual_release_strata_including_witnesses_and
     assert result["release_strata"][WOC_MERGE_CAB_CT_NOM_STRATUM] == 124
     assert result["release_strata"]["person:bioguide~ct_witness_appearance@witness-record-review@v1"] == 1
     assert result["release_strata"]["person:ct_witness_appearance~ct_witness_appearance@witness-record-review@v1"] == 3
-    assert result["release_rows"] == 133_349  # 132,609 seed-v39 + 740 WITNESS-ORG-CONSOLIDATION
+    assert result["release_rows"] == 133_353  # v41 baseline plus four reviewed decisions
     assert result["n"] == 7810 and result["one_sided_lower"] >= THRESHOLD
     # Individual owner:adjudication verdicts (Heffernan, Bartlett) are not gated strata; rule ratifications ARE.
     counts = person_merge_bearing_counts(judgements)

@@ -12,12 +12,13 @@ from typing import Any
 import pyarrow as pa
 import pytest
 
-from spicyentities import _seed_data, agencies, build, bundles, landing, landing_registrants, relationships
+from spicyentities import _seed_data, agencies, build, bundles, irs_roster, landing, landing_registrants, relationships
 from spicyentities.bundles import Pins, load_pins, pinned_once
 from spicyentities.landing import Landing
 from spicyentities.landing_registrants import RegistrantLanding
 from spicyentities.relationships import RelationshipLanding
 from spicyentities.witnesses import WitnessLanding
+from tests._roster import write_generation
 
 
 def test_internal_helpers_require_pins_by_signature() -> None:
@@ -184,6 +185,10 @@ def test_materialize_seed_loads_agency_view_and_pins_strictly_once(
     """ss-98gw: _materialize_seed (called by build_seed_release) loads & verifies agency_view strictly ONCE
     and reads phase2.pin.json strictly ONCE, threading both snapshots into _seed_rows_by_dataset."""
     _stub_empty_phase2(monkeypatch)
+    # ss-c56x: a production build reads the pinned IRS roster; a synthetic snapshot stands in for it here.
+    monkeypatch.setenv(irs_roster.ROOT_ENV, str(tmp_path / "roster"))
+    monkeypatch.setattr(irs_roster, "PIN_PATH", irs_roster.write_pin(write_generation(tmp_path / "roster"),
+                                                                    tmp_path / "irs-eo-bmf.pin.json"))
     real_load_agency_view = agencies.load_agency_view
     view_calls = 0
     pin_calls = 0

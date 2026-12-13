@@ -6,7 +6,7 @@
   "name": "SpicyEntities Publisher Authority Registries (L1)",
   "status": "active",
   "description": {
-    "purpose": "Sample rows for legislative, judicial, agency, procurement, corporate, tax, healthcare, campaign finance, and lobbying registry joins."
+    "purpose": "Sample rows for legislative, judicial, agency, procurement, corporate, tax, healthcare, campaign finance, and lobbying registry joins, and the complete pinned IRS exempt organization roster."
   },
   "schema": [
     {
@@ -526,7 +526,7 @@
       "logicalType": "object",
       "physicalType": "table",
       "dataGranularityDescription": "One tax-exempt organization in the IRS Exempt Organizations Business Master File.",
-      "description": "IRS EO BMF / Form 990 authority roster keyed by 9-digit EIN.",
+      "description": "IRS EO BMF roster keyed by 9-digit EIN: one complete dated snapshot of the regional extract (bundles/irs-eo-bmf.pin.json), beside the constructed example the seed entities cite. A row is a source record as of its snapshot_date; it issues no entity ID, and historical names come from dated returns, not from this roster.",
       "properties": [
         {
           "name": "ein",
@@ -561,19 +561,25 @@
           "name": "ruling_year",
           "logicalType": "integer",
           "physicalType": "BIGINT",
-          "description": "Four-digit IRS exemption ruling year."
+          "description": "Four-digit IRS exemption ruling year; null where the IRS prints none."
         },
         {
           "name": "city",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Mailing address city."
+          "description": "Mailing address city; the country name where the record has no state."
         },
         {
           "name": "state",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Two-letter state code."
+          "description": "Two-letter state, territory or military post code; null for an international record."
+        },
+        {
+          "name": "zip_code",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Mailing ZIP code as printed (ZIP+4); 00000-0000 for an international record."
         },
         {
           "name": "ntee_code",
@@ -587,6 +593,30 @@
           "physicalType": "VARCHAR",
           "description": "IRS exempt status code.",
           "required": true
+        },
+        {
+          "name": "group_exemption_number",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "IRS group exemption number; null for an organization outside any group ruling. Subordinates of one group ruling often carry the central organization's name, so a name shared across EINs is not one organization."
+        },
+        {
+          "name": "affiliation_code",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "IRS affiliation code: 3 independent, 1 and 6 and 8 central, 2 and 7 intermediate, 9 subordinate in a group ruling, 0 not applicable."
+        },
+        {
+          "name": "snapshot_date",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "IRS posting date of the roster snapshot the row was read from; null for the constructed example."
+        },
+        {
+          "name": "source_locator",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "The regional file URL and line of the original record (url#L<line>); null for the constructed example."
         },
         {
           "name": "source_sha256",

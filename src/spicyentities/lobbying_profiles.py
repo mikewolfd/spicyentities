@@ -17,6 +17,9 @@ The rules, each with the decision it comes from:
 - Grouping evidence (D8) is the publisher's own statement: a client the registrant marked as itself
   (`client_self_select`) under the same normalized name is proposed as one organization (E2, a
   publisher pairing its own IDs). A differing name is held: the filer may be a parent or affiliate.
+  The flag is missing on about half of all client records (older ones): a missing flag is unstated,
+  not "no", and a same-named pair without it is held. A registrant can also be an individual lobbyist:
+  one named as one of its own lobbyists is held as a possible person, never proposed as an organization.
 - A name, even with a state, is never accepted on its own (D9: single-source name and location
   matching is not approved). Profiles sharing a normalized name form a candidate group; an existing
   organization with the same name is a review lead, strongest when it is the only one and the state
@@ -87,6 +90,10 @@ def _id(prefix: str, *parts: str) -> str:
     return f"'{prefix}-' || substr(sha256(concat_ws('|', '{RULE}', {', '.join(parts)})), 1, 16)"
 
 
+def _tokens(expr: str) -> str:
+    return f"list_sort(string_split({expr}, ' '))"
+
+
 def _quoted(values: Sequence[str]) -> str:
     return ", ".join(f"'{v}'" for v in values)
 
@@ -101,13 +108,13 @@ def _steps(as_of: str) -> list[str]:
         f"""CREATE OR REPLACE TEMP TABLE lp_versions AS
 SELECT 'lda_client' AS source_system, client_id AS source_identifier, version, version_rank, retained,
   NULLIF(TRIM(name), '') AS name, NULLIF(TRIM(state), '') AS state, registrant_id, registrant_client_number,
-  COALESCE(client_self_select, FALSE) AS self_select, COALESCE(client_government_entity, FALSE) AS government_entity,
+  client_self_select AS self_select, client_government_entity AS government_entity,
   effective_date, captured_at, 'spicy-regs:lobbying_clients@sha256:' || file_sha256 || '#'
     || json_object('client_id', client_id)::VARCHAR AS locator
 FROM in_clients
 UNION ALL
 SELECT 'lda_registrant', registrant_id, version, version_rank, retained, NULLIF(TRIM(name), ''),
-  NULLIF(TRIM(state), ''), NULL, NULL, FALSE, FALSE, NULL, captured_at,
+  NULLIF(TRIM(state), ''), NULL, NULL, NULL, NULL, NULL, captured_at,
   'spicy-regs:lobbying_registrants@sha256:' || file_sha256 || '#' || json_object('registrant_id', registrant_id)::VARCHAR
 FROM in_registrants""",
         # One row per profile across versions; the latest version names it.
@@ -225,6 +232,14 @@ JOIN in_identifiers AS i ON i.source_system = 'ein' AND i.source_identifier = e.
 SELECT org_id, arg_min(source_system, CASE WHEN COALESCE(is_primary, FALSE) THEN '0' ELSE '1' END || source_system || '|' || source_identifier) AS anchor_system,
   arg_min(source_identifier, CASE WHEN COALESCE(is_primary, FALSE) THEN '0' ELSE '1' END || source_system || '|' || source_identifier) AS anchor_identifier
 FROM in_identifiers WHERE entity_kind = 'organization' AND org_id IS NOT NULL AND {current} GROUP BY org_id""",
+        f"""CREATE OR REPLACE TEMP TABLE lp_person_registrants AS
+SELECT DISTINCT a.source_identifier AS registrant_id FROM lp_all AS a
+JOIN in_relationships AS r ON r.relationship_type = 'lobbyist_at' AND r.subject_system = 'lda_lobbyist'
+  AND r.object_system = 'lda_registrant' AND r.object_identifier = a.source_identifier
+JOIN in_identifiers AS i ON i.source_system = r.subject_system AND i.source_identifier = r.subject_identifier
+JOIN in_labels AS l ON l.entity_id = i.person_id AND l.entity_kind = 'person'
+WHERE a.source_system = 'lda_registrant' AND a.name_key <> ''
+  AND {_tokens('a.name_key')} = {_tokens(key('l.label'))}""",
         _links_sql(),
         _decisions_sql(),
         _groups_sql(),
@@ -264,10 +279,11 @@ self AS (
   SELECT DISTINCT c.source_identifier AS client_id, r.source_identifier AS registrant_id, c.self_select,
     {key_equal} AS same_name, c.loose_key = r.loose_key AND c.loose_key <> '' AS loose_name,
     c.current_name AS client_name, r.current_name AS registrant_name, c.source_locators AS client_locators,
+    r.source_identifier IN (SELECT registrant_id FROM lp_person_registrants) AS registrant_person,
     (SELECT min(n.judgement_id) FROM lp_negatives AS n WHERE n.a_system = 'lda_client' AND n.a_id = c.source_identifier
        AND n.b_system = 'lda_registrant' AND n.b_id = r.source_identifier) AS negative_id
   FROM lp_all AS c JOIN lp_all AS r ON r.source_system = 'lda_registrant' AND r.source_identifier = c.registrant_id
-  WHERE c.source_system = 'lda_client' AND (c.self_select OR {key_equal})
+  WHERE c.source_system = 'lda_client' AND (COALESCE(c.self_select, FALSE) OR {key_equal})
     AND (EXISTS (SELECT 1 FROM lp_scope AS s WHERE s.source_system = 'lda_client' AND s.source_identifier = c.source_identifier)
       OR EXISTS (SELECT 1 FROM lp_scope AS s WHERE s.source_system = 'lda_registrant' AND s.source_identifier = r.source_identifier)))
 SELECT {_id('lpl', "'existing_org'", 'source_system', 'source_identifier', 'org_id')} AS link_id, 'existing_org' AS link_kind,
@@ -293,12 +309,15 @@ UNION ALL
 SELECT {_id('lpl', "'self_filer'", 'client_id', 'registrant_id')}, 'self_filer', 'lda_client', client_id,
   'lda_registrant', registrant_id, CASE
     WHEN negative_id IS NOT NULL THEN 'rejected_prior_negative'
+    WHEN registrant_person THEN 'held_registrant_named_as_person'
     WHEN self_select AND same_name THEN 'proposed'
     WHEN self_select AND loose_name THEN 'held_self_select_name_variant'
     WHEN self_select THEN 'held_self_select_name_differs'
+    WHEN self_select IS NULL THEN 'held_same_name_self_select_unstated'
     ELSE 'held_same_name_not_self_select' END,
-  CASE WHEN negative_id IS NULL AND self_select AND same_name THEN 'E2' END, '{SELF_FILER_METHOD}', negative_id,
-  json_object('client_self_select', self_select, 'client_name', client_name, 'registrant_name', registrant_name,
+  CASE WHEN negative_id IS NULL AND NOT registrant_person AND self_select AND same_name THEN 'E2' END,
+  '{SELF_FILER_METHOD}', negative_id,
+  json_object('client_self_select', self_select, 'registrant_named_as_own_lobbyist', registrant_person, 'client_name', client_name, 'registrant_name', registrant_name,
     'name_rule', '{NAME_RULE}', 'client_locators', client_locators)::VARCHAR
 FROM self"""
 
@@ -361,7 +380,9 @@ SELECT decision_id, source_system, source_identifier, outcome, profile_basis, CA
     ELSE '{ISSUANCE_BLOCK}.' END AS reason,
   FALSE AS issues_org_id, candidate_key, current_name, name_key, state, retained_name, other_names,
   len(other_names) > 0 AS renamed, in_retained, in_later, versions, retained_same_pair_ids, registrant_id, registrant_client_number,
-  self_select, government_entity, effective_date, strftime(first_captured_at, '%Y-%m-%dT%H:%M:%SZ') AS first_captured_at,
+  self_select, government_entity, source_system = 'lda_registrant' AND source_identifier IN
+    (SELECT registrant_id FROM lp_person_registrants) AS named_as_own_lobbyist,
+  effective_date, strftime(first_captured_at, '%Y-%m-%dT%H:%M:%SZ') AS first_captured_at,
   claim_id, claims, claim_source, claim_status, owner_org_id, prior_hold_categories, prior_hold_queue_ids,
   proposed_links, review_links, held_links, rejected_links, eins, comment_name_groups, max_posts, max_dockets,
   nonprofit_supported, COALESCE(filings, 0) AS filings, COALESCE(amendments, 0) AS amendments,
@@ -472,6 +493,8 @@ def summary(con: Any) -> dict[str, Any]:
         "flags": rows("SELECT count(*) FILTER (WHERE renamed) AS renamed, count(*) FILTER (WHERE amendments > 0) AS with_amendments, "
                       "count(*) FILTER (WHERE len(prior_hold_categories) > 0) AS with_prior_holds, "
                       "count(*) FILTER (WHERE rejected_links > 0) AS with_rejected_links, "
+                      "count(*) FILTER (WHERE self_select IS NULL AND source_system = 'lda_client') AS clients_self_select_unstated, "
+                      "count(*) FILTER (WHERE named_as_own_lobbyist) AS registrants_named_as_own_lobbyist, "
                       "count(*) FILTER (WHERE issues_org_id) AS issuing_an_org_id FROM lp_decisions"),
     }
 

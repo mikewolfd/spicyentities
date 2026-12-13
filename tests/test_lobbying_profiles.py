@@ -69,8 +69,9 @@ class World:
                 "captured_at": datetime(2026, 12, 4 if version == RETAINED else 12)})
         self._catalog("lda_registrant", "registrant", rid, name, versions, scoped)
 
-    def client(self, cid: str, rid: str, name: str, state: str | None = "DC", *, self_select: bool = False,
+    def client(self, cid: str, rid: str, name: str, state: str | None = "DC", *, self_select: bool | None = False,
                versions: tuple[str, ...] = (RETAINED, LATER), scoped: bool = True, later_name: str | None = None) -> None:
+        """`self_select` is three-valued in the source: True, False, or None when the record does not state it."""
         for version in versions:
             self.rows["in_clients"].append({
                 "version": version, "version_rank": int(version == LATER), "retained": version == RETAINED,
@@ -216,7 +217,11 @@ def test_a_self_selected_client_under_a_differently_named_filer_is_held(world: W
     world.client("115", "9006", "Example Variant", self_select=True)
     world.registrant("9007", "Unmarked Twin")
     world.client("116", "9007", "Unmarked Twin")
+    world.registrant("9008", "Unstated Twin")
+    world.client("122", "9008", "Unstated Twin", self_select=None)  # older records carry no flag at all
     con = world.run()
+    assert links(con, "122") == {"self_filer:9008": "held_same_name_self_select_unstated"}
+    assert decision(con, "lda_client", "122")["self_select"] is None
     assert links(con, "112") == {"self_filer:9005": "held_self_select_name_differs"}
     assert links(con, "115") == {"self_filer:9006": "held_self_select_name_variant"}
     assert links(con, "116") == {"self_filer:9007": "held_same_name_not_self_select"}
@@ -224,6 +229,25 @@ def test_a_self_selected_client_under_a_differently_named_filer_is_held(world: W
     assert decision(con, "lda_client", "112")["profile_basis"] == "client_profile_only"
     held = rows(con, "SELECT category, proposed FROM lp_review_rows WHERE left_source_identifier = '112'")
     assert held == [{"category": "lda-profile-held-self-select-name-differs", "proposed": "unsure"}]
+
+
+def test_a_registrant_named_as_one_of_its_own_lobbyists_is_held_as_a_possible_person(world: World) -> None:
+    world.registrant("9009", "PAT Q. EXAMPLE")
+    world.client("123", "9009", "Pat Q. Example", self_select=True)
+    world.rows["in_identifiers"].append({"entity_kind": "person", "source_system": "lda_lobbyist", "source_identifier": "L-1",
+                                         "person_id": "person:p1", "org_id": None, "is_primary": True,
+                                         "valid_from": None, "valid_through": None})
+    world.rows["in_labels"].append({"entity_id": "person:p1", "label_kind": "canonical", "label": "Example, Pat Q.",
+                                    "entity_kind": "person", "valid_from": None, "valid_through": None})
+    world.rows["in_relationships"].append({
+        "relationship_id": "rel-1", "relationship_type": "lobbyist_at", "subject_system": "lda_lobbyist",
+        "subject_identifier": "L-1", "object_system": "lda_registrant", "object_identifier": "9009",
+        "valid_from": date(2020, 1, 1), "valid_through": None, "role_detail": None})
+    con = world.run()
+    assert links(con, "123") == {"self_filer:9009": "held_registrant_named_as_person"}
+    assert decision(con, "lda_registrant", "9009")["named_as_own_lobbyist"] is True
+    assert decision(con, "lda_registrant", "9004")["named_as_own_lobbyist"] is False  # an organization filing for itself
+    assert not rows(con, "SELECT 1 FROM lp_proposed_judgements WHERE left_source_identifier = '123'")
 
 
 def test_a_renamed_client_keeps_its_decision_id_and_records_both_names(world: World) -> None:

@@ -1,0 +1,52 @@
+{
+  "stratum": "person:ct_witness_appearance~ct_witness_appearance@witness-record-review@v1",
+  "N_h": 3,
+  "n": 3,
+  "successes": 3,
+  "census": true,
+  "reviewed_at": "2026-12-13T00:16:58Z",
+  "sample": [
+    {
+      "left": "ct_witness_appearance:000362d2e375d028",
+      "right": "ct_witness_appearance:7568767a6d979f33",
+      "members": [
+        "7568767a6d979f33"
+      ],
+      "label": "Douglas Holtz- Eakin",
+      "rationale": "The speaker heading on printed page 12 at House event 110984 and the biography at 109265 identify Douglas Holtz-Eakin as president of the American Action Forum. The roster inserts a space after the hyphen.",
+      "evidence": {
+        "110984-printed-page-12": "e62eb25cd72bfdd1e892f525e5aca807dafad0e9f81cbadd8bb90c919ef36786",
+        "109265-biography-page-1": "ac83dc37ef94f526772e491a1cd96f9081d937dd8b2b993e949b7e441cd44d5a"
+      }
+    },
+    {
+      "left": "ct_witness_appearance:000362d2e375d028",
+      "right": "ct_witness_appearance:28de0afe8d884cd2",
+      "members": [
+        "28de0afe8d884cd2",
+        "34f2fcef6b975f62"
+      ],
+      "label": "Douglass Holtz-Eakin",
+      "rationale": "Statements at House events 101504 and 109040 and the biography at 109265 give the same name and American Action Forum presidency. The two roster entries add an extra s to Douglas.",
+      "evidence": {
+        "101504-statement-page-1": "97534c77ec2168ae896498412af8563acbe79ba9dca3a3c092af11c610bff970",
+        "109040-statement-page-1": "1971f6fbd37881c9667227b81cb4c6c93baf300d1e108281abb2b67ac6b3ba0e",
+        "109265-biography-page-1": "ac83dc37ef94f526772e491a1cd96f9081d937dd8b2b993e949b7e441cd44d5a"
+      }
+    },
+    {
+      "left": "ct_witness_appearance:38b3b5ce39a462dd",
+      "right": "ct_witness_appearance:85d2f5eb42591395",
+      "members": [
+        "85d2f5eb42591395"
+      ],
+      "label": "Robert Klopp",
+      "rationale": "The May 26, July 14 and November 16, 2016 House statements name Robert Klopp as Deputy Commissioner of Systems and Chief Information Officer of the Social Security Administration. The November listing omits the agency.",
+      "evidence": {
+        "20160526-statement-page-1": "2441f8af584a501f64056abe6cba3dd94e8ed7c2e6ec5b80ec0d81937753f4f0",
+        "20160714-statement-page-1": "3a2c07c7de04b64963b10039189d20c59faa0edc659caed24bbf3619b85836cb",
+        "20161116-statement-page-1": "6ad29517910e8d76f5b83ff61215d0b8f3c17c5e0dacadb58901c4546dbd90a1"
+      }
+    }
+  ]
+}

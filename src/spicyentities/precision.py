@@ -1258,6 +1258,10 @@ POST_ESTIMATE_AUDIT_REGISTRY: tuple[PostEstimateAuditEntry, ...] = (
             validator=make_json_audit_validator(stratum=_s, N_h=_N, n=_n, successes=_n, census=_c),
         )
         for _s, _p, _N, _n, _c, _sha in (
+            ("person:bioguide~ct_witness_appearance@witness-record-review@v1",
+             "witness-review-member", 1, 1, True, "98ecedabec08284515a0da53187b9032ed62d1578888155354df69dee5647313"),
+            ("person:ct_witness_appearance~ct_witness_appearance@witness-record-review@v1",
+             "witness-review-witness", 3, 3, True, "e8202de6166f00ae10ce26db0ee58643fa0b6be91e70fa8d9b5dfab98368417f"),
             (WOC_MERGE_BIO_CT_STRATUM, WOC_MERGE_BIO_CT_AUDIT_PIN, 12, 12, True, WOC_MERGE_BIO_CT_AUDIT_SHA256),
             (WOC_MERGE_CTX_CT_CT_STRATUM, WOC_MERGE_CTX_CT_CT_AUDIT_PIN, 543, 150, False, WOC_MERGE_CTX_CT_CT_AUDIT_SHA256),
             (WOC_MERGE_CAB_CT_FJC_STRATUM, WOC_MERGE_CAB_CT_FJC_AUDIT_PIN, 1, 1, True, WOC_MERGE_CAB_CT_FJC_AUDIT_SHA256),

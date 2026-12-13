@@ -1559,6 +1559,10 @@ class WitnessOrgConsolidationBundle:
     source_sha256_by_key: Mapping[str, str]
     source_name_by_key: Mapping[str, str]
     all_sources: frozenset[str]
+    reviews: tuple[dict[str, Any], ...] = ()
+
+    def redirects(self) -> list[dict[str, Any]]:
+        return self.merge_redirects.to_pylist() + list(self.reviews)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1568,6 +1572,36 @@ class WitnessOrgConsolidationLanding:
     merge_judgements: tuple[dict[str, Any], ...]
     witness_org_edges: pa.Table
     sources: frozenset[str]
+
+
+def _reviewed_redirects(pins: Pins) -> tuple[dict[str, Any], ...]:
+    """Read only individually adjudicated pairs. The precision gate pins each entire census."""
+    reviews = []
+    for key, system in (("witness-review-member", "bioguide"), ("witness-review-witness", "ct_witness_appearance")):
+        if key not in pins:
+            continue
+        audit = json.loads(pins.bytes(key))
+        if not audit["census"] or len(audit["sample"]) != audit["N_h"] or audit["successes"] != audit["N_h"]:
+            raise ValueError(f"Incomplete witness review: {key}")
+        for item in audit["sample"]:
+            left, target = item["left"].split(":", 1)
+            right, source = item["right"].split(":", 1)
+            if (left != system or right != "ct_witness_appearance" or source not in item["members"]
+                    or len(item["evidence"]) < 2 or not item["rationale"].strip()
+                    or any(not re.fullmatch("[0-9a-f]{64}", h) for h in item["evidence"].values())):
+                raise ValueError(f"Invalid witness review: {key}")
+            reviews.append({
+                "superseded_anchor_system": right, "superseded_anchor_identifier": source,
+                "surviving_anchor_system": left, "surviving_anchor_identifier": target,
+                "superseded_canonical_name": item["label"], "superseded_primary_role": "hearing_witness",
+                "left_source_system": left, "left_source_identifier": target,
+                "right_source_system": right, "right_source_identifier": source,
+                "method_version": "witness-record-review@v1", "evidence_grade": "E4",
+                "rationale": item["rationale"], "members": item["members"],
+                "evidence": f"{key}:{source}", "review_pin": key, "review_sha": pins[key].sha256,
+                "reviewed": datetime.fromisoformat(audit["reviewed_at"]),
+            })
+    return tuple(reviews)
 
 
 def load_witness_org_consolidation_bundle(
@@ -1603,13 +1637,15 @@ def load_witness_org_consolidation_bundle(
         sha_by_key[key] = pin_sha
         name_by_key[key] = pin_name
 
+    reviews = _reviewed_redirects(pins)
     return WitnessOrgConsolidationBundle(
+        reviews=reviews,
         merge_redirects=tables["merge_redirects"],
         merge_links=tables["merge_links"],
         witness_org_edges=tables["witness_org_edges"],
         source_sha256_by_key=sha_by_key,
         source_name_by_key=name_by_key,
-        all_sources=frozenset(sha_by_key.values()),
+        all_sources=frozenset(sha_by_key.values()) | frozenset(r["review_sha"] for r in reviews),
     )
 
 
@@ -1627,7 +1663,13 @@ def build_witness_org_consolidation_landing(
 
     redirect_specs: list[dict[str, Any]] = []
     redirect_attachments: list[dict[str, Any]] = []
-    for row in bundle.merge_redirects.to_pylist():
+    redirects = bundle.redirects()
+    retiring = {(r["superseded_anchor_system"], r["superseded_anchor_identifier"]) for r in redirects}
+    if len(retiring) != len(redirects) or any(
+        (r["surviving_anchor_system"], r["surviving_anchor_identifier"]) in retiring for r in redirects
+    ):
+        raise ValueError("Duplicate or chained witness redirects")
+    for row in redirects:
         sup_anc = (row["superseded_anchor_system"], row["superseded_anchor_identifier"])
         surv_anc = (row["surviving_anchor_system"], row["surviving_anchor_identifier"])
         if sup_anc in quarantined_identifiers or surv_anc in quarantined_identifiers:
@@ -1642,6 +1684,13 @@ def build_witness_org_consolidation_landing(
             raise ValueError(f"Wave 7 merge touches quarantined identifier on {sup_anc}")
         if any(ident in quarantined_identifiers for ident in surv_info["identifiers"]):
             raise ValueError(f"Wave 7 merge touches quarantined identifier on {surv_anc}")
+        if "review_pin" in row:
+            reviewed = {("ct_witness_appearance", m) for m in row["members"]}
+            if (sup_info["anchor"] != sup_anc or surv_info["anchor"] != surv_anc
+                    or sup_info["primary_role"] != "hearing_witness"
+                    or sup_info["audience"] != PUBLIC_AUDIENCE or surv_info["audience"] != PUBLIC_AUDIENCE
+                    or set(sup_info["identifiers"]) != reviewed):
+                raise ValueError(f"Witness ownership changed since review: {sup_anc}")
         surv_id_set = set(surv_info["identifiers"])
         for s_sys, s_id in sorted(sup_info["identifiers"]):
             if (s_sys, s_id) not in surv_id_set:
@@ -1651,7 +1700,7 @@ def build_witness_org_consolidation_landing(
                     "source_identifier": s_id,
                     "from_superseded_anchor": sup_anc,
                 })
-        since_val = row["since"]
+        since_val = row.get("since", as_of)
         since_d = min(date.fromisoformat(since_val) if isinstance(since_val, str) else since_val, as_of)
         cname = row["superseded_canonical_name"]
         redirect_specs.append({
@@ -1672,7 +1721,7 @@ def build_witness_org_consolidation_landing(
         })
 
     merge_judgements: list[dict[str, Any]] = []
-    for row in bundle.merge_links.to_pylist():
+    for row in bundle.merge_links.to_pylist() + list(bundle.reviews):
         left = (row["left_source_system"], row["left_source_identifier"])
         right = (row["right_source_system"], row["right_source_identifier"])
         if left in quarantined_identifiers or right in quarantined_identifiers:
@@ -1684,12 +1733,12 @@ def build_witness_org_consolidation_landing(
             "judgement": "positive",
             "grade": row["evidence_grade"],
             "method": row["method_version"],
-            "actor": ACTOR,
-            "created_at": ts,
+            "actor": row["method_version"] if "review_pin" in row else ACTOR,
+            "created_at": row.get("reviewed", ts),
             "rationale": row["rationale"],
-            "locator": f"woc-merge:{row['superseded_anchor_system']}:{row['superseded_anchor_identifier']}",
-            "source": merge_src_name,
-            "source_sha256": merge_src_sha,
+            "locator": row.get("evidence", f"woc-merge:{row['superseded_anchor_system']}:{row['superseded_anchor_identifier']}"),
+            "source": row.get("review_pin", merge_src_name),
+            "source_sha256": row.get("review_sha", merge_src_sha),
             "audience": PUBLIC_AUDIENCE,
             "audience_ruling": WITNESS_PUBLICATION_V3,
         })

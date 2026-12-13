@@ -3785,7 +3785,7 @@ def _apply_wave3_overlay(
     woc_bundle = load_witness_org_consolidation_bundle(pins, verify_receipts=True)
     if woc_bundle is not None:
         woc_needed_targets: set[tuple[str, str]] = set()
-        for row in woc_bundle.merge_redirects.to_pylist():
+        for row in woc_bundle.redirects():
             woc_needed_targets.add((row["superseded_anchor_system"], row["superseded_anchor_identifier"]))
             woc_needed_targets.add((row["surviving_anchor_system"], row["surviving_anchor_identifier"]))
 

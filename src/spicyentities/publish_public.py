@@ -2962,6 +2962,7 @@ def publish_export_to_r2(
     bucket: str,
     prefix: str = DEFAULT_R2_PREFIX,
     dry_run: bool = False,
+    expected_manifest_etag: str | None = None,
 ) -> dict[str, Any]:
     """Re-verify & audit `export_dir`, upload immutable Parquet files first, then cut over `publication.v1.json`."""
     clean_prefix = validate_r2_prefix(prefix)
@@ -3081,6 +3082,7 @@ def publish_export_to_r2(
         Bucket=bucket,
         Key=manifest_key,
         Body=manifest_bytes,
+        **({"IfMatch": expected_manifest_etag} if expected_manifest_etag is not None else {}),
         ContentType="application/json",
         CacheControl=CACHE_CONTROL_MANIFEST,
         Metadata={

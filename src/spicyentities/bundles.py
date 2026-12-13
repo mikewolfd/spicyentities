@@ -577,6 +577,9 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
     "wit-org-consol-edges-audit": ("WITNESS-ORG-CONSOLIDATION",
                                    "WITNESS-ORG-CONSOLIDATION/audit/woc_witness_org_edges_audit.json",
                                    None, "2026-12-09T13:15:00Z"),
+    # Reviewed public-record evidence is small, versioned with the seed, and checked like every bundle.
+    **{f"witness-review-{kind}": ("WITNESS-REVIEW", f"witness-review/{kind}.json", None,
+                                  "2026-12-13T00:16:58Z") for kind in ("member", "witness")},
     # Wave 8 (seed-v41): Organization Graph Enrichment (incremental witness-org-link@v2 + org-mention-resolve@v1,
     # +0 new ledger IDs, 0.000% spine churn, 150-row edges blind audit + 150-row mentions blind audit).
     "org-graph-enrich-receipts": ("ORG-GRAPH-ENRICHMENT",
@@ -643,6 +646,8 @@ OWNER_FILES: Mapping[str, str] = {
     **dict.fromkeys(("est-v3", "est-labels-a", "est-labels-b", "est-b2-labels-a", "est-b2-labels-b"),
                     "estimation_artifact"),
     "wit-quarantine": "retained_upstream_output",
+    "witness-review-member": "owner_adjudication_file",
+    "witness-review-witness": "owner_adjudication_file",
 }
 
 
@@ -717,13 +722,17 @@ class Pins(Mapping[str, BundleFile]):
         return list(csv.DictReader(io.StringIO(self.bytes(name).decode("utf-8"))))
 
 
+def _bundle_root(bundle: str, root: Path) -> Path:
+    return PIN_PATH.parent if bundle == "WITNESS-REVIEW" else root
+
+
 def load_pins(path: Path | None = None) -> Pins:
     """The pin manifest at `path` (default: the one PIN_PATH names now), read once: its files (no bundle bytes
     read yet) and its identity."""
     body = (path or PIN_PATH).read_bytes()
     pin = json.loads(body)
     root = _root(pin)
-    return Pins({entry["name"]: BundleFile(entry["name"], entry["bundle"], root / entry["path"], entry["sha256"],
+    return Pins({entry["name"]: BundleFile(entry["name"], entry["bundle"], _bundle_root(entry["bundle"], root) / entry["path"], entry["sha256"],
                                            entry["bytes"], entry["sourceUrl"], entry["fetchedAt"])
                  for entry in pin["files"]}, (str(root), sha256(body).hexdigest()))
 
@@ -790,7 +799,7 @@ def write_pin(root: str = DEFAULT_ROOT, path: Path = PIN_PATH) -> Path:
     base = _root({"root": root})
     files = []
     for name, (bundle, rel, url, fetched_at) in BUNDLE_FILES.items():
-        body = (base / rel).read_bytes()
+        body = (_bundle_root(bundle, base) / rel).read_bytes()
         files.append({"name": name, "bundle": bundle, "path": rel, "bytes": len(body),
                       "sha256": sha256(body).hexdigest(), "sourceUrl": url, "fetchedAt": fetched_at})
     path.parent.mkdir(parents=True, exist_ok=True)

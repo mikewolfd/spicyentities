@@ -142,14 +142,15 @@ def test_reviewed_count_mismatch_passes_only_when_allowlisted_and_inventory_matc
     with pytest.raises(RosterError, match="generation metadata"):
         load_roster(pin={**pin_doc, "generation": {}}, root=tmp_path / "generation")
 
-    # Corrupted artifact.json under the generation root refuses; tables-only root (no artifact.json) still loads.
+    # Corrupted or missing artifact.json under the generation root refuses fail-closed.
     artifact_file = tmp_path / "generation" / "artifact.json"
     saved_artifact = artifact_file.read_bytes()
     artifact_file.write_text('{"logicalId": "urn:test:tampered"}\n')
     with pytest.raises(RosterError, match="artifact.json differs"):
         load_roster(pin_path)
     artifact_file.unlink()
-    assert load_roster(pin_path).table.num_rows == 5
+    with pytest.raises(RosterError, match="artifact.json is missing"):
+        load_roster(pin_path)
     artifact_file.write_bytes(saved_artifact)
 
     # Confirm the committed 2026-12-08 pin matches the approved allowlist entry in REVIEWED_RECORD_COUNTS.

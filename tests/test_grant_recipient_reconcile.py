@@ -1044,6 +1044,21 @@ def test_sql_python_twin_parity() -> None:
         con.close()
 
 
+def test_post_roster_decide_uses_dynamic_snapshot_date() -> None:
+    dec, reason = rec.post_roster_decide(
+        prior_decision="candidate_record_no_id_basis",
+        own_in_roster=False,
+        name_status="absent_from_roster",
+        state_status="absent_from_roster",
+        exempt_status_code=None,
+        prior_conflict_status=None,
+        new_conflict_status=None,
+        snapshot_date="2027-01-12",
+    )
+    assert dec == "hold_absent_from_roster"
+    assert "2027-01-12" in reason and "2026-12-08" not in reason
+
+
 @pytest.mark.skipif(
     not os.environ.get("SPICYENTITIES_GRANT_RECONCILE_DIR"),
     reason="set SPICYENTITIES_GRANT_RECONCILE_DIR to check the full private reconciliation output",

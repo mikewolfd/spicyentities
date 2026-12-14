@@ -456,6 +456,7 @@ def post_roster_decide(
     has_internal_catalog_match: bool = False,
     sibling_ein_conflict_held: bool = False,
     sibling_ein_existing_id_held: bool = False,
+    snapshot_date: str | None = None,
 ) -> tuple[str, str]:
     """Return `(post_roster_decision, decision_change_reason)` for one ss-yf98 group."""
     exempt_active = exempt_status_code in ACTIVE_EXEMPT_STATUS_CODES
@@ -513,9 +514,10 @@ def post_roster_decide(
             "held: sibling name group with the same own_ein is held as an unverified existing-ID namesake",
         )
     if not own_in_roster:
+        snap_label = f"{snapshot_date} " if snapshot_date else ""
         return (
             "hold_absent_from_roster",
-            "held: own EIN absent from 2026-12-08 IRS EO BMF snapshot (cannot satisfy EIN + BMF + 990 anchor)",
+            f"held: own EIN absent from {snap_label}IRS EO BMF snapshot (cannot satisfy EIN + BMF + 990 anchor)",
         )
     discrepancies = _discrepancy_parts(name_ok=name_ok, state_ok=state_ok, exempt_active=exempt_active)
     if discrepancies:
@@ -1220,7 +1222,7 @@ SELECT * EXCLUDE (own_roster_name_confirmed, own_roster_state_ok),
          WHEN ein_has_sibling_existing_id_hold
               THEN 'held: sibling name group with the same own_ein is held as an unverified existing-ID namesake'
          WHEN NOT own_in_roster
-              THEN 'held: own EIN absent from 2026-12-08 IRS EO BMF snapshot (cannot satisfy EIN + BMF + 990 anchor)'
+              THEN 'held: own EIN absent from {snapshot_date} IRS EO BMF snapshot (cannot satisfy EIN + BMF + 990 anchor)'
          WHEN len(discrepancy_reasons) > 0
               THEN 'held: IRS EO BMF discrepancy (' || array_to_string(discrepancy_reasons, ', ') || ')'
          ELSE 'confirmed: own EIN matches IRS EO BMF (' || own_roster_name_status || ', ' || own_roster_state_status || ', status ' || coalesce(own_bmf_exempt_status_code, '') || ')'
@@ -1984,7 +1986,14 @@ def _summary(
             "decision": cbd_decision[0] if cbd_decision else None,
             "competing_numbers": cbd_competing,
         },
-        "entity_ids_issued": 0,
+        "entity_ids_issued": int(
+            con.execute(
+                "SELECT (SELECT count(*) FROM queue_recheck WHERE entity_id IS NOT NULL) "
+                "+ (SELECT count(*) FROM recipient_numbers WHERE entity_id IS NOT NULL) "
+                "+ (SELECT count(*) FROM newly_supported_comment_leads WHERE entity_id IS NOT NULL) "
+                "+ (SELECT count(*) FROM reopenable_examples WHERE entity_id IS NOT NULL)"
+            ).fetchone()[0]
+        ),
         "outputs": dict(outputs),
     }
 
@@ -2022,6 +2031,7 @@ def run(
                 active_status_codes=_sql_list(ACTIVE_EXEMPT_STATUS_CODES),
                 confirmed_name_statuses=_sql_list(CONFIRMED_ROSTER_NAME_STATUSES),
                 current_statuses=_sql_list(CURRENT_STATUSES),
+                snapshot_date=_quote(str(bmf_info["snapshot_date"])).strip("'"),
                 rule=RULE,
             )
         )
@@ -2619,6 +2629,7 @@ def verify(inputs: Inputs, out: Path) -> dict[str, Any]:
             has_internal_catalog_match=re_has_internal,
             sibling_ein_conflict_held=re_sib_conflict,
             sibling_ein_existing_id_held=re_sib_existing,
+            snapshot_date=str(expected_bmf_date) if expected_bmf_date is not None else None,
         )
         re_basis = POST_ROSTER_NEW_ID_BASIS_BY_DECISION[re_dec]
         re_changed = (re_dec != pdec["decision"]) or ((re_conflict_st or "") != (pdec["conflict_status"] or ""))

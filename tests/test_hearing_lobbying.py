@@ -997,3 +997,10 @@ def test_decision_id_reused_across_populations_and_negated_ownership_rejected(wo
             for val in row.values():
                 assert "org:twin_int" not in str(val)
 
+    # A mismatching comment_profile_check fails closed instead of silently recording False.
+    with pytest.raises(ValueError, match="Population-separation mismatch"):
+        hl.summary(
+            con,
+            comment_profile_check={"client": {"atlas": 999, "overlap": 0}, "registrant": {"atlas": 0, "overlap": 0}},
+        )
+

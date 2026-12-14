@@ -515,13 +515,6 @@ FROM hl_cohort_membership""")
 def _build_hearing_tables(con: Any, *, as_of: str) -> None:
     """Build `hl_*` internal review tables, difference-cohort accounting, and strict public projections."""
     del as_of  # currency filtering was applied in `lp.reconcile` and `_build_hearing_orgs_and_scope`
-    rel_cols = _table_columns(con, "in_relationships")
-    has_rel_locator = "evidence_locator" in rel_cols
-    lob_edge_loc_sql = (
-        "list(DISTINCT evidence_locator ORDER BY evidence_locator)[1:5]"
-        if has_rel_locator
-        else "CAST([] AS VARCHAR[])"
-    )
     judg_cols = _table_columns(con, "in_judgements")
     has_judg_audience = "audience" in judg_cols
 
@@ -531,8 +524,8 @@ SELECT
   COALESCE((SELECT max(file_sha256) FROM in_catalog_digests WHERE dataset = 'linked/entity-identifiers'), 'in-memory') AS identifiers_sha,
   COALESCE((SELECT max(file_sha256) FROM in_catalog_digests WHERE dataset = 'linked/organizations'), 'in-memory') AS organizations_sha""")
 
-    # Per-profile filing locators, difference CSV locators, and lobbies_for edge locators.
-    con.execute(f"""CREATE OR REPLACE TEMP TABLE hl_profile_evidence AS
+    # Per-profile filing locators and difference CSV locators.
+    con.execute("""CREATE OR REPLACE TEMP TABLE hl_profile_evidence AS
 WITH diff_loc AS (
   SELECT 'lda_client' AS source_system, client_id AS source_identifier,
     'federal-data-atlas:additional-client-ids@sha256:' || COALESCE(file_sha256, 'in-memory')
@@ -543,16 +536,6 @@ WITH diff_loc AS (
     'federal-data-atlas:additional-registrant-ids@sha256:' || COALESCE(file_sha256, 'in-memory')
       || '#' || json_object('registrant_id', registrant_id)::VARCHAR
   FROM in_diff_registrants
-),
-lob_rel AS (
-  SELECT source_system, source_identifier, {lob_edge_loc_sql} AS edge_locators
-  FROM (
-    SELECT object_system AS source_system, object_identifier AS source_identifier, * FROM in_relationships
-    WHERE relationship_type = 'lobbies_for' AND subject_system = 'lda_registrant' AND object_system = 'lda_client'
-    UNION ALL
-    SELECT subject_system, subject_identifier, * FROM in_relationships
-    WHERE relationship_type = 'lobbies_for' AND subject_system = 'lda_registrant' AND object_system = 'lda_client'
-  ) GROUP BY source_system, source_identifier
 )
 SELECT d.decision_id, d.source_system, d.source_identifier,
   CASE WHEN d.first_filing_uuid IS NOT NULL THEN
@@ -569,7 +552,6 @@ SELECT d.decision_id, d.source_system, d.source_identifier,
   CASE WHEN d.owner_org_id IS NOT NULL THEN
     'spicyentities:organizations@sha256:' || dig.organizations_sha
       || '#' || json_object('org_id', d.owner_org_id)::VARCHAR END AS owner_org_locator,
-  COALESCE(lr.edge_locators, []) AS edge_locators,
   list_sort(list_distinct(list_filter(
     list_concat(
       COALESCE(d.source_locators, []),
@@ -593,8 +575,7 @@ FROM lp_decisions AS d
 CROSS JOIN hl_digests AS dig
 LEFT JOIN in_filing_files AS f1 ON f1.filing_uuid = d.first_filing_uuid
 LEFT JOIN in_filing_files AS f2 ON f2.filing_uuid = d.last_filing_uuid
-LEFT JOIN diff_loc AS dl USING (source_system, source_identifier)
-LEFT JOIN lob_rel AS lr USING (source_system, source_identifier)""")
+LEFT JOIN diff_loc AS dl USING (source_system, source_identifier)""")
 
     # Accepted identifier-table ownership links (checked against current org status and prior negatives).
     con.execute(f"""CREATE OR REPLACE TEMP TABLE hl_accepted_links AS
@@ -812,11 +793,15 @@ SELECT di.source_system, di.source_identifier, d.role, d.decision_id,
     WHEN COALESCE(d.in_retained, FALSE) THEN
       'Present in the retained source version (' || array_to_string(d.versions, ', ') || ').'
     WHEN COALESCE(d.in_later, FALSE) AND sl.self_filer_link_decision IS NOT NULL THEN
-      'Absent from the retained source version (2026-12-04); added in later capture ' || d.first_captured_at
+      'Absent from the retained source version ('
+      || COALESCE((SELECT substr(CAST(max(first_captured_at) AS VARCHAR), 1, 10) FROM lp_all WHERE in_retained), 'retained bundle')
+      || '); added in later capture ' || d.first_captured_at
       || ' (' || array_to_string(d.versions, ', ') || ') as part of a self-filed pair ('
       || sl.self_filer_link_decision || '). Held until the bundle refreshes.'
     WHEN COALESCE(d.in_later, FALSE) THEN
-      'Absent from the retained source version (2026-12-04); added in later capture ' || d.first_captured_at
+      'Absent from the retained source version ('
+      || COALESCE((SELECT substr(CAST(max(first_captured_at) AS VARCHAR), 1, 10) FROM lp_all WHERE in_retained), 'retained bundle')
+      || '); added in later capture ' || d.first_captured_at
       || ' (' || array_to_string(d.versions, ', ') || ') under '
       || CASE WHEN COALESCE(reg.in_retained, FALSE) THEN 'retained registrant ' || COALESCE(d.registrant_id, '')
               ELSE 'later registrant ' || COALESCE(d.registrant_id, d.source_identifier) END
@@ -1177,12 +1162,19 @@ def summary(con: Any, *, comment_profile_check: Mapping[str, Any] | None = None)
         },
     }
     if comment_profile_check is not None:
-        separation["profile_check_json_matches"] = (
+        matches_check = (
             comment_profile_check.get("client", {}).get("atlas") == diff_clients
             and comment_profile_check.get("client", {}).get("overlap") == overlap_clients
             and comment_profile_check.get("registrant", {}).get("atlas") == diff_registrants
             and comment_profile_check.get("registrant", {}).get("overlap") == overlap_registrants
         )
+        if not matches_check:
+            raise ValueError(
+                f"Population-separation mismatch against comment_profile_check: "
+                f"computed client=({diff_clients},{overlap_clients}) registrant=({diff_registrants},{overlap_registrants}), "
+                f"expected {comment_profile_check!r}"
+            )
+        separation["profile_check_json_matches"] = True
 
     return {
         "hearing_rule_version": HEARING_RULE,

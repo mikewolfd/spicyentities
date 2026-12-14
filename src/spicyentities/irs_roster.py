@@ -179,17 +179,20 @@ def load_roster(path: Path | None = None, *, root: Path | None = None, pin: Mapp
         "IRS EO BMF pin lacks valid generation metadata (artifactSha256 and logicalId)",
     )
     artifact_path = base / "artifact.json"
-    if artifact_path.exists():
-        try:
-            artifact_bytes = artifact_path.read_bytes()
-            artifact_doc = json.loads(artifact_bytes)
-        except (OSError, ValueError) as exc:
-            raise RosterError(f"IRS EO BMF generation artifact.json cannot be read: {exc}") from exc
-        _require(
-            sha256(artifact_bytes).hexdigest() == generation["artifactSha256"]
-            and (artifact_doc.get("logicalId") or artifact_doc.get("logical_id")) == generation["logicalId"],
-            "IRS EO BMF generation artifact.json differs from its pinned artifactSha256 or logicalId",
+    if not artifact_path.exists():
+        raise RosterError(
+            "IRS EO BMF generation artifact.json is missing; cannot verify pinned artifactSha256 and logicalId"
         )
+    try:
+        artifact_bytes = artifact_path.read_bytes()
+        artifact_doc = json.loads(artifact_bytes)
+    except (OSError, ValueError) as exc:
+        raise RosterError(f"IRS EO BMF generation artifact.json cannot be read: {exc}") from exc
+    _require(
+        sha256(artifact_bytes).hexdigest() == generation["artifactSha256"]
+        and (artifact_doc.get("logicalId") or artifact_doc.get("logical_id")) == generation["logicalId"],
+        "IRS EO BMF generation artifact.json differs from its pinned artifactSha256 or logicalId",
+    )
     directory_sha256 = pin.get("directorySha256")
     determination = pin.get("recordCountDetermination")
     _require(_is_hex_sha256(directory_sha256, prefix="sha256:"), "IRS EO BMF pin lacks a valid directorySha256")

@@ -20,6 +20,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from spicyentities import nonprofit_review as review
+from spicyentities.names import normalize_name
 from spicyentities.paths import REPO_ROOT
 
 LOCATOR = json.dumps({"archive": {"request_url": "https://example.invalid/990/2023.zip"},
@@ -27,6 +28,15 @@ LOCATOR = json.dumps({"archive": {"request_url": "https://example.invalid/990/20
                       "member_sha256": "sha256:" + "b" * 64})
 ORG_SUPPORTED, ORG_VARIANT, ORG_COMMITTEE = "org:aaaaaaaaaaaaaaa1", "org:aaaaaaaaaaaaaaa2", "org:aaaaaaaaaaaaaaa3"
 ORG_UNIVERSITY, ORG_ABROAD, ORG_NEGATED = "org:aaaaaaaaaaaaaaa4", "org:aaaaaaaaaaaaaaa5", "org:aaaaaaaaaaaaaaa6"
+ORG_CONFLICT_SUPPORTED = "org:aaaaaaaaaaaaaaa7"
+ORG_LDA_ONLY = "org:aaaaaaaaaaaaaaa8"
+ORG_EIN_OWNER = "org:aaaaaaaaaaaaaaa9"
+ORG_AMP_NEGATED = "org:aaaaaaaaaaaaaa10"
+ORG_ENDED_JUDGEMENT = "org:aaaaaaaaaaaaaa11"
+ORG_ACTIVE_TWIN, ORG_INACTIVE_TWIN = "org:aaaaaaaaaaaaaa12", "org:aaaaaaaaaaaaaa13"
+ORG_DUP_1, ORG_DUP_2 = "org:aaaaaaaaaaaaaa14", "org:aaaaaaaaaaaaaa15"
+ORG_SINGLE_WORD = "org:aaaaaaaaaaaaaa16"
+ORG_PUBLIC_TWIN, ORG_INTERNAL_TWIN = "org:aaaaaaaaaaaaaa17", "org:aaaaaaaaaaaaaa18"
 
 # name -> own tax number; the returns each filer made are in RETURNS.
 GROUPS = {
@@ -43,6 +53,16 @@ GROUPS = {
     "Summit University Foundation": "151515151",
     "Animal Care Institute": "171717171",
     "Delta Farm Bureau": "181818181",
+    "Midwest Corn Growers Council": "191919191",
+    "Pest Management Guild": "202020202",
+    "Cedar River Watershed Trust": "212121212",
+    "Oak & Pine Institute": "232323232",
+    "Redwood Trail Society": "242424242",
+    "Valley Orchard Growers": "252525252",
+    "Timberline Trail Club": "262626262",
+    "Northern Plains Alliance": "272727272",
+    "Greenworks": "282828282",
+    "Pinecrest Civic Forum": "292929292",
 }
 # (ein, name, tax year, amended)
 RETURNS = [
@@ -65,6 +85,17 @@ RETURNS = [
     ("151515151", "SUMMIT UNIVERSITY FOUNDATION", 2022, False),
     ("171717171", "ANIMAL CARE INSTITUTE", 2022, False),
     ("181818181", "DELTA FARM BUREAU", 2022, False),
+    ("191919191", "MIDWEST CORN GROWERS COUNCIL", 2022, False),
+    ("202020202", "PEST MANAGEMENT GUILD", 2022, False),
+    ("212121212", "CEDAR RIVER WATERSHED TRUST", 2022, False),
+    ("232323232", "OAK AND PINE INSTITUTE", 2021, False),
+    ("232323232", "Oak & Pine Institute", 2022, False),
+    ("242424242", "REDWOOD TRAIL SOCIETY", 2022, False),
+    ("252525252", "VALLEY ORCHARD GROWERS", 2022, False),
+    ("262626262", "TIMBERLINE TRAIL CLUB", 2022, False),
+    ("272727272", "NORTHERN PLAINS ALLIANCE", 2022, False),
+    ("282828282", "GREENWORKS", 2022, False),
+    ("292929292", "PINECREST CIVIC FORUM", 2022, False),
     ("900000001", "FIRST GRANTMAKER FUND", 2022, False),
     ("900000002", "SECOND GRANTMAKER FUND", 2022, True),
 ]
@@ -91,6 +122,18 @@ GRANTS = [
     ("900000001", "Summit University Foundation", "151515151", "UT", "SCHOLARSHIPS"),
     ("900000002", "Summit University Foundation", "161616161", "UT", "SCHOLARSHIPS"),
     ("900000001", "Delta Farm Bureau", "181818181", "MS", "FARMS"),
+    ("900000001", "Midwest Corn Growers Council", "191919191", "MO", "CROPS"),
+    ("900000002", "Midwest Corn Growers Council", "850420299", "MO", "CROPS"),
+    ("900000001", "Cedar River Watershed Trust", "212121212", "WA", "WATERSHED"),
+    ("900000001", "Oak & Pine Institute", "232323232", "WA", "FORESTRY"),
+    ("900000001", "Redwood Trail Society", "242424242", "CA", "TRAILS"),
+    ("900000001", "Valley Orchard Growers", "252525252", "OR", "ORCHARDS"),
+    ("900000001", "Timberline Trail Club", "262626262", "MT", "TRAILS"),
+    ("900000001", "Timberline Trail Club", "999999999", "MT", "TRAILS"),
+    ("900000001", "Timberline Trail Club", "900000001", "MT", "TRAILS"),
+    ("900000001", "Northern Plains Alliance", "272727272", "ND", "PLAINS"),
+    ("900000001", "Greenworks", "282828282", "VT", "ENVIRONMENT"),
+    ("900000001", "Pinecrest Civic Forum", "292929292", "ME", "CIVIC"),
 ]
 
 
@@ -106,41 +149,74 @@ def _entry(tag: str, text: str) -> dict[str, Any]:
 
 
 def _catalog(root: Path, *, with_orgs: bool = True) -> dict[str, Any]:
+    # (org_id, canonical_name, org_kind, state, status, audience)
     orgs = [
-        (ORG_SUPPORTED, "MOUNTAIN RESCUE ASSOCIATION", "sam_registrant", "CO"),
-        (ORG_VARIANT, "COASTAL FISHERIES COUNCIL LLC", "sam_registrant", "NC"),
-        (ORG_COMMITTEE, "CITIZENS FOR CLEAN RIVERS", "political_committee", "PA"),
-        (ORG_UNIVERSITY, "Summit University", "postsecondary_institution", "UT"),
-        (ORG_ABROAD, "ANIMAL CARE INSTITUTE (ACI)", "sam_registrant", "OROMIA"),
-        (ORG_NEGATED, "DELTA FARM BUREAU", "sam_registrant", "MS"),
+        (ORG_SUPPORTED, "MOUNTAIN RESCUE ASSOCIATION", "sam_registrant", "CO", "active", "publishable"),
+        (ORG_VARIANT, "COASTAL FISHERIES COUNCIL LLC", "sam_registrant", "NC", "active", "publishable"),
+        (ORG_COMMITTEE, "CITIZENS FOR CLEAN RIVERS", "political_committee", "PA", "active", "publishable"),
+        (ORG_UNIVERSITY, "Summit University", "postsecondary_institution", "UT", "active", "publishable"),
+        (ORG_ABROAD, "ANIMAL CARE INSTITUTE (ACI)", "sam_registrant", "OROMIA", "active", "publishable"),
+        (ORG_NEGATED, "DELTA FARM BUREAU", "sam_registrant", "MS", "active", "publishable"),
+        (ORG_CONFLICT_SUPPORTED, "MIDWEST CORN GROWERS COUNCIL", "sam_registrant", "MO", "active", "publishable"),
+        (ORG_LDA_ONLY, "PEST MANAGEMENT GUILD", "sam_registrant", "VA", "active", "publishable"),
+        (ORG_EIN_OWNER, "CEDAR WATERSHED CONSERVANCY", "sam_registrant", "WA", "active", "publishable"),
+        (ORG_AMP_NEGATED, "Oak & Pine Institute", "sam_registrant", "WA", "active", "publishable"),
+        (ORG_ENDED_JUDGEMENT, "REDWOOD TRAIL SOCIETY OF AMERICA", "sam_registrant", "CA", "active", "publishable"),
+        (ORG_ACTIVE_TWIN, "VALLEY ORCHARD GROWERS", "sam_registrant", "OR", "active", "publishable"),
+        (ORG_INACTIVE_TWIN, "VALLEY ORCHARD GROWERS", "sam_registrant", "WA", "inactive", "publishable"),
+        (ORG_DUP_1, "NORTHERN PLAINS ALLIANCE", "sam_registrant", "ND", "active", "publishable"),
+        (ORG_DUP_2, "NORTHERN PLAINS ALLIANCE", "sam_registrant", "SD", "active", "publishable"),
+        (ORG_SINGLE_WORD, "GREENWORKS", "sam_registrant", "VT", "active", "publishable"),
+        (ORG_PUBLIC_TWIN, "PINECREST CIVIC FORUM", "sam_registrant", "ME", "active", "publishable"),
+        (ORG_INTERNAL_TWIN, "PINECREST CIVIC FORUM", "sam_registrant", "NH", "active", "internal_evidence_only"),
     ] if with_orgs else []
     text = pa.string()
+    identifiers = [
+        ("ein", "161616161", ORG_UNIVERSITY, None),
+        ("ein", "212121212", ORG_EIN_OWNER, None),
+        ("sam", "UEIABROAD001", ORG_ABROAD, None),
+        ("sam", "UEINEGATED01", ORG_NEGATED, None),
+        ("sam", "UEISUPPORT01", ORG_SUPPORTED, None),
+        ("sam", "UEICONFLCT01", ORG_CONFLICT_SUPPORTED, None),
+        ("sam", "UEILDAONLY01", ORG_LDA_ONLY, None),
+        ("sam", "UEIAMPNEG001", ORG_AMP_NEGATED, None),
+        ("sam", "UEIENDED0001", ORG_ENDED_JUDGEMENT, date(2025, 12, 31)),
+    ] if with_orgs else []
+    judgements = [
+        ("mention:aci", "UEIABROAD001", "positive"),
+        ("mention:dfb", "UEINEGATED01", "negative"),
+        ("mention:oak-pine", "UEIAMPNEG001", "negative"),
+        ("mention:rts", "UEIENDED0001", "positive"),
+    ] if with_orgs else []
+    mentions = [
+        ("mention:aci", "ANIMAL CARE INSTITUTE"),
+        ("mention:dfb", "DELTA FARM BUREAU"),
+        ("mention:oak-pine", "Oak & Pine Institute"),
+        ("mention:rts", "REDWOOD TRAIL SOCIETY"),
+    ]
     tables = {
         "linked/organizations": _write(root / "organizations.parquet", [
             {"org_id": org, "canonical_name": name, "org_kind": kind, "parent_org_id": None, "state": state,
-             "country": "US", "status": "active", "audience": "publishable"} for org, name, kind, state in orgs],
+             "country": "US", "status": status, "audience": audience}
+            for org, name, kind, state, status, audience in orgs],
             pa.schema([(n, text) for n in ("org_id", "canonical_name", "org_kind", "parent_org_id", "state", "country",
                                            "status", "audience")])),
         "linked/entity-labels": _write(root / "labels.parquet", [
             {"entity_id": org, "label_kind": "canonical", "label": name, "entity_kind": "organization",
-             "valid_from": None, "valid_through": None} for org, name, _, _ in orgs],
+             "valid_from": None, "valid_through": None} for org, name, _, _, _, _ in orgs],
             pa.schema([("entity_id", text), ("label_kind", text), ("label", text), ("entity_kind", text),
                        ("valid_from", pa.date32()), ("valid_through", pa.date32())])),
         "linked/entity-identifiers": _write(root / "identifiers.parquet", [
             {"entity_kind": "organization", "source_system": system, "source_identifier": value, "org_id": org,
-             "valid_from": None, "valid_through": None}
-            for system, value, org in [("ein", "161616161", ORG_UNIVERSITY), ("sam", "UEIABROAD001", ORG_ABROAD),
-                                       ("sam", "UEINEGATED01", ORG_NEGATED), ("sam", "UEISUPPORT01", ORG_SUPPORTED)]
-            if with_orgs],
+             "valid_from": None, "valid_through": valid_through}
+            for system, value, org, valid_through in identifiers],
             pa.schema([("entity_kind", text), ("source_system", text), ("source_identifier", text), ("org_id", text),
                        ("valid_from", pa.date32()), ("valid_through", pa.date32())])),
         "linked/entity-judgements": _write(root / "judgements.parquet", [
             {"judgement_id": f"ej-{n}", "entity_kind": "organization", "left_source_system": "org_mention",
              "left_source_identifier": mention, "right_source_system": "sam", "right_source_identifier": uei,
              "judgement": judgement, "method_version": "mention-name-exact@1", "retracted_at": None}
-            for n, (mention, uei, judgement) in enumerate([("mention:aci", "UEIABROAD001", "positive"),
-                                                          ("mention:dfb", "UEINEGATED01", "negative")])
-            if with_orgs],
+            for n, (mention, uei, judgement) in enumerate(judgements)],
             pa.schema([(n, text) for n in ("judgement_id", "entity_kind", "left_source_system", "left_source_identifier",
                                            "right_source_system", "right_source_identifier", "judgement",
                                            "method_version")] + [("retracted_at", pa.timestamp("us", tz="UTC"))])),
@@ -152,8 +228,8 @@ def _catalog(root: Path, *, with_orgs: bool = True) -> dict[str, Any]:
                                            "left_source_identifier", "right_source_system", "right_source_identifier")])),
         "source/relationship-mentions": _write(root / "mentions.parquet", [
             {"mention_system": "org_mention", "mention_identifier": mention, "mention_text": name,
-             "normalized_text": name.lower()}
-            for mention, name in [("mention:aci", "ANIMAL CARE INSTITUTE"), ("mention:dfb", "DELTA FARM BUREAU")]],
+             "normalized_text": normalize_name(name)}
+            for mention, name in mentions],
             pa.schema([(n, text) for n in ("mention_system", "mention_identifier", "mention_text", "normalized_text")])),
         "source/bundle-identifier-claims": _write(root / "claims.parquet", [
             {"claim_id": "claim-1", "source_system": "lda_registrant", "source_identifier": "4001"}],
@@ -207,7 +283,8 @@ def build_inputs(root: Path, *, compared: dict[str, list[str]] | None = None) ->
             {"client_id": "9001", "registrant_id": "4001", "name": "ANIMAL CARE INSTITUTE", "state": "DC",
              "effective_date": date(2020, 1, 1), "client_self_select": True, "url": "u", "source_sha256": "s"}]),
         "lobbying_registrants": _write(root / "registrants.parquet", [
-            {"registrant_id": "4001", "name": "Animal Care Institute", "state": "DC", "url": "u", "source_sha256": "s"}]),
+            {"registrant_id": "4001", "name": "Animal Care Institute", "state": "DC", "url": "u", "source_sha256": "s"},
+            {"registrant_id": "4002", "name": "Pest Management Guild", "state": "VA", "url": "u", "source_sha256": "s"}]),
         "catalog": _catalog(root / "v-new"),
         "prior_catalog": _catalog(root / "v-old"),
         "expected": {"groups": len(GROUPS)},
@@ -235,7 +312,8 @@ def test_every_group_gets_exactly_one_decision_from_the_closed_list(record: dict
     assert len(decisions) == len(GROUPS) == record["summary"]["groups"]
     assert {row["decision"] for row in decisions.values()} <= set(review.DECISIONS)
     assert {row["grant_class"] for row in decisions.values()} <= set(review.GRANT_CLASSES)
-    assert record["summary"]["grant_classes"] == {"conflict": 3, "consistent": 6, "no_usable_number": 4}
+    assert record["summary"]["grant_classes"] == {"conflict": 5, "consistent": 13, "no_usable_number": 5}
+    assert review.RULE == "nonprofit-review@2"
     assert all(row["rule_version"] == review.RULE for row in decisions.values())
 
 
@@ -248,7 +326,8 @@ def test_three_numbers_under_one_name_stay_three_numbers(record: dict[str, Any])
     assert marsh["competing_number_findings"] == ["near_miss_unverified", "unknown_number_roster_needed"]
     assert (marsh["grant_rows_own_number"], marsh["grant_rows_other_numbers"], marsh["grant_rows_blank_number"]) == (2, 3, 1)
     assert (marsh["decision"], marsh["conflict_status"]) == ("hold_conflicting_numbers", "roster_needed")
-    assert marsh["supported_org_id"] is None and marsh["new_id_basis"] == review.NEW_ID_BASIS_NONE
+    assert (marsh["supported_org_id"], marsh["held_supported_org_id"], marsh["new_id_basis"]) == (
+        None, None, review.NEW_ID_BASIS_HELD_CONFLICT)
     numbers = {row["number"]: row for row in _table(record, "reported-numbers") if row["key_hash"] == marsh["key_hash"]}
     assert {number: row["number_class"] for number, row in numbers.items()} == {
         "222222222": "own", "222222223": "other", "850420285": "other", None: "blank"}
@@ -331,6 +410,50 @@ def test_an_existing_id_is_supported_only_by_accepted_evidence_in_the_same_state
     bureau = decisions["delta farm bureau"]
     assert (bureau["decision"], bureau["negative_org_ids"]) == ("hold_existing_id_unverified", [ORG_NEGATED])
     assert bureau["prior_queue_rulings"] == ["e3-s2-d-one-word-held (held)"]
+    # Finding 1: a held conflict never leaks supported_org_id into decisions or candidates; support stays in held_supported_org_id.
+    corn = decisions["midwest corn growers council"]
+    assert (corn["decision"], corn["existing_id_tier"], corn["supported_org_id"], corn["held_supported_org_id"]) == (
+        "hold_conflicting_numbers", "supported", None, ORG_CONFLICT_SUPPORTED)
+    corn_cand, = (row for row in _table(record, "candidates") if row["own_ein"] == "191919191")
+    assert corn_cand["supported_org_ids"] == []
+    # Finding 2: a lobbying-only state with no own_number_state cannot corroborate an alias proposal.
+    pest = decisions["pest management guild"]
+    assert (pest["decision"], pest["existing_id_tier"], pest["supported_org_id"], pest["own_number_state"]) == (
+        "hold_existing_id_unverified", "possible", None, None)
+    assert review.NO_FILER_LINKED_LOCATION in pest["missing_evidence"]
+    # Finding 4: an own EIN already owned by a catalog org is held, never routed to candidate_record_no_id_basis.
+    cedar = decisions["cedar river watershed trust"]
+    assert (cedar["decision"], cedar["existing_id_tier"], cedar["supported_org_id"]) == (
+        "hold_existing_id_unverified", "possible", None)
+    assert cedar["possible_org_ids"] == [ORG_EIN_OWNER] and cedar["existing_id_routes"] == ["ein_owner"]
+    assert cedar["new_id_basis"] == review.NEW_ID_BASIS_HELD_UNVERIFIED
+    # Finding 7: `&` spellings are looked up via normalize_name across every distinct return spelling, not min(text).
+    oak = decisions["oak and pine institute"]
+    assert (oak["decision"], oak["supported_org_id"], oak["negative_org_ids"]) == (
+        "hold_existing_id_unverified", None, [ORG_AMP_NEGATED])
+    # Finding 8: ended judged identifier is not current_at_as_of; inactive or internal current exact-name twins block uniqueness.
+    redwood = decisions["redwood trail society"]
+    assert (redwood["decision"], redwood["supported_org_id"]) == ("hold_existing_id_unverified", None)
+    orchard = decisions["valley orchard growers"]
+    assert (orchard["decision"], orchard["supported_org_id"]) == ("hold_existing_id_unverified", None)
+    assert orchard["possible_org_ids"] == sorted([ORG_ACTIVE_TWIN, ORG_INACTIVE_TWIN])
+    pinecrest = decisions["pinecrest civic forum"]
+    assert (pinecrest["decision"], pinecrest["supported_org_id"]) == ("hold_existing_id_unverified", None)
+    # Finding 9: two eligible exact orgs and single-word exact labels stay held.
+    plains = decisions["northern plains alliance"]
+    assert (plains["decision"], plains["supported_org_id"]) == ("hold_existing_id_unverified", None)
+    assert plains["possible_org_ids"] == [ORG_DUP_1, ORG_DUP_2]
+    greenworks = decisions["greenworks"]
+    assert (greenworks["decision"], greenworks["supported_org_id"]) == ("hold_existing_id_unverified", None)
+
+
+def test_placeholder_and_grantor_own_numbers_execute_in_sql(record: dict[str, Any]) -> None:
+    timber = record["decisions"]["timberline trail club"]
+    assert (timber["grant_class"], timber["decision"], timber["conflict_status"]) == (
+        "conflict", "hold_conflicting_numbers", "other_numbers_identified")
+    assert timber["competing_numbers"] == ["900000001", "999999999"]
+    assert timber["competing_number_findings"] == ["grantor_own_number", "placeholder_number"]
+    assert timber["supported_org_id"] is None and timber["new_id_basis"] == review.NEW_ID_BASIS_HELD_CONFLICT
 
 
 def test_a_number_the_catalog_already_owns_never_merges(record: dict[str, Any]) -> None:
@@ -341,16 +464,29 @@ def test_a_number_the_catalog_already_owns_never_merges(record: dict[str, Any]) 
     assert negative["other_catalog_org_id"] == ORG_UNIVERSITY
 
 
-def test_no_group_is_assigned_an_id_and_every_unsupported_group_lacks_a_new_id_basis(record: dict[str, Any]) -> None:
+def test_no_group_is_assigned_an_id_and_policy_basis_matches_decision(record: dict[str, Any]) -> None:
+    proposed_by_ein: dict[str, set[str]] = {}
     for row in record["decisions"].values():
+        assert row["new_id_basis"] == review.new_id_basis_for(row["decision"])
         if row["decision"] == "propose_existing_id_alias":
-            continue
-        assert row["new_id_basis"] == review.NEW_ID_BASIS_NONE and row["supported_org_id"] is None or (
-            row["decision"] == "hold_conflicting_numbers")
-        assert review.MISSING_ANCHOR in row["missing_evidence"]
+            assert row["supported_org_id"] is not None and row["held_supported_org_id"] is None
+            assert row["new_id_basis"] == review.NEW_ID_BASIS_NOT_NEEDED
+            assert review.ANCHOR_PRECONDITION not in row["missing_evidence"]
+            proposed_by_ein.setdefault(row["own_ein"], set()).add(row["supported_org_id"])
+        else:
+            # Every hold and candidate row MUST have supported_org_id IS NULL.
+            assert row["supported_org_id"] is None
+            if row["decision"] == "candidate_record_no_id_basis":
+                assert row["new_id_basis"] == review.NEW_ID_BASIS_APPROVED
+                assert review.ANCHOR_PRECONDITION in row["missing_evidence"]
+            else:
+                assert row["new_id_basis"] in (review.NEW_ID_BASIS_HELD_CONFLICT, review.NEW_ID_BASIS_HELD_UNVERIFIED)
+                assert review.ANCHOR_PRECONDITION not in row["missing_evidence"]
     candidates = _table(record, "candidates")
     assert len(candidates) == len(set(GROUPS.values()))
     assert all(row["entity_id"] is None and row["candidate_key"].startswith(review.CANDIDATE_PREFIX) for row in candidates)
+    for cand in candidates:
+        assert sorted(cand["supported_org_ids"]) == sorted(proposed_by_ein.get(cand["own_ein"], ()))
     supported = _table(record, "supported-decisions")
     assert {row["name_key"] for row in supported} == {
         name for name, row in record["decisions"].items() if row["grant_class"] == "consistent"}
@@ -377,23 +513,111 @@ def test_replay_gives_the_same_bytes_and_leaves_the_ledger_alone(record: dict[st
     assert "spicyentities.ledger" not in source and "import ledger" not in source
 
 
+def test_sql_changes_invalidate_stale_work_checkpoint(record: dict[str, Any], tmp_path: Path,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    inputs = review.load_inputs(record["manifest"])
+    work = tmp_path / "work.duckdb"
+    first = review.run(inputs, tmp_path / "run1", work=work)
+    reused = review.run(inputs, tmp_path / "run2", work=work)
+    assert not first["scan_reused_from_checkpoint"] and reused["scan_reused_from_checkpoint"]
+    monkeypatch.setattr(review, "_SCAN", review._SCAN + "\n-- stale scan test\n")
+    rescanned_scan = review.run(inputs, tmp_path / "run3", work=work)
+    assert not rescanned_scan["scan_reused_from_checkpoint"]
+    assert rescanned_scan["inputs_stamp"] != first["inputs_stamp"]
+    monkeypatch.setattr(review, "_BRIDGE_MACROS", review._BRIDGE_MACROS + "\n-- stale macro test\n")
+    rescanned_macro = review.run(inputs, tmp_path / "run4", work=work)
+    assert not rescanned_macro["scan_reused_from_checkpoint"]
+    assert rescanned_macro["inputs_stamp"] != rescanned_scan["inputs_stamp"]
+
+
+def _copy_record(src: Path, dst: Path) -> Path:
+    dst.mkdir(parents=True, exist_ok=True)
+    for path in src.glob("*.parquet"):
+        (dst / path.name).write_bytes(path.read_bytes())
+    return dst
+
+
+def _tamper_parquet(path: Path, mutate) -> None:
+    schema = pq.read_schema(path)
+    rows = pq.read_table(path).to_pylist()
+    mutate(rows)
+    pq.write_table(pa.Table.from_pylist(rows, schema=schema), path)
+
+
 def test_the_recount_without_sql_agrees_and_catches_a_changed_record(record: dict[str, Any], tmp_path: Path) -> None:
     inputs = review.load_inputs(record["manifest"])
     result = review.verify(inputs, record["out"])
     assert result["failures"] == [] and result["grant_rows_read"] == len(GRANTS)
     assert result["groups_checked"] == len(GROUPS)
-    tampered = tmp_path / "tampered"
-    tampered.mkdir()
-    for path in record["out"].glob("*.parquet"):
-        (tampered / path.name).write_bytes(path.read_bytes())
-    rows = pq.read_table(tampered / "decisions.parquet").to_pylist()
-    for row in rows:
-        if row["name_key"] == "center for marsh ecology":
-            row["decision"], row["competing_numbers"] = "candidate_record_no_id_basis", ["222222223"]
-    pq.write_table(pa.Table.from_pylist(rows, schema=pq.read_schema(tampered / "decisions.parquet")),
-                   tampered / "decisions.parquet")
-    failures = review.verify(inputs, tampered)["failures"]
-    assert any("decision" in failure for failure in failures) and any("recount class" in failure for failure in failures)
+    # 1. Tampered decision & competing_numbers.
+    t1 = _copy_record(record["out"], tmp_path / "t1")
+    _tamper_parquet(t1 / "decisions.parquet", lambda rows: [
+        row.update({"decision": "candidate_record_no_id_basis", "competing_numbers": ["222222223"]})
+        for row in rows if row["name_key"] == "center for marsh ecology"])
+    f1 = review.verify(inputs, t1)["failures"]
+    assert any("decision" in f for f in f1) and any("recount class" in f for f in f1)
+    # 2. Tampered per-(group, number) row count without changing the EIN set.
+    t2 = _copy_record(record["out"], tmp_path / "t2")
+    _tamper_parquet(t2 / "reported-numbers.parquet", lambda rows: [
+        row.update({"grant_rows": row["grant_rows"] + 1})
+        for row in rows if row["number"] == "850420285"])
+    f2 = review.verify(inputs, t2)["failures"]
+    assert any("per-number row counts" in f for f in f2)
+    # 3. Tampered filer status and catalog ownership in reported-numbers.parquet.
+    t3 = _copy_record(record["out"], tmp_path / "t3")
+    _tamper_parquet(t3 / "reported-numbers.parquet", lambda rows: [
+        row.update({"filer_filings": 0, "finding": "unknown_number_roster_needed"})
+        if row["number"] == "444444441" else
+        row.update({"catalog_org_id": None, "finding": "unknown_number_roster_needed"})
+        if row["number"] == "161616161" else None for row in rows])
+    f3 = review.verify(inputs, t3)["failures"]
+    assert any("filer_filings" in f for f in f3) and any("catalog_org_id" in f for f in f3)
+    # 4. Tampered existing_id_tier, supported_org_id, and bidirectional new_id_basis.
+    t4 = _copy_record(record["out"], tmp_path / "t4")
+    _tamper_parquet(t4 / "decisions.parquet", lambda rows: [
+        row.update({"existing_id_tier": "supported", "decision": "propose_existing_id_alias",
+                    "supported_org_id": ORG_LDA_ONLY, "new_id_basis": review.NEW_ID_BASIS_NOT_NEEDED})
+        if row["name_key"] == "pest management guild" else
+        row.update({"new_id_basis": review.NEW_ID_BASIS_APPROVED})
+        if row["name_key"] == "mountain rescue association" else None for row in rows])
+    f4 = review.verify(inputs, t4)["failures"]
+    assert any("recomputed existing_id_tier" in f for f in f4) and any("new_id_basis" in f for f in f4)
+    # 5. Tampered key_hash != sha256(name_key) and leaked supported_org_ids in candidates.parquet.
+    t5 = _copy_record(record["out"], tmp_path / "t5")
+    _tamper_parquet(t5 / "decisions.parquet", lambda rows: [
+        row.update({"name_key": "tampered name key"}) for row in rows if row["name_key"] == "greenworks"])
+    _tamper_parquet(t5 / "candidates.parquet", lambda rows: [
+        row.update({"supported_org_ids": [ORG_CONFLICT_SUPPORTED]})
+        for row in rows if row["own_ein"] == "191919191"])
+    f5 = review.verify(inputs, t5)["failures"]
+    assert any("sha256(name_key)" in f for f in f5) and any("supported_org_ids" in f for f in f5)
+
+
+def test_frame_checks_refuse_expected_count_unkeyed_and_missing_returns(tmp_path: Path) -> None:
+    manifest = build_inputs(tmp_path / "base")
+    body = json.loads(manifest.read_text())
+    # Expected-count mismatch refuses.
+    bad_count = tmp_path / "bad-count.json"
+    bad_count.write_text(json.dumps({**body, "expected": {"groups": len(GROUPS) + 1}}))
+    with pytest.raises(ValueError, match="the manifest expects"):
+        review.run(review.load_inputs(bad_count), tmp_path / "out-count")
+    # Unkeyed group (no return name hashes to key_hash) refuses.
+    groups_path = tmp_path / "unkeyed-groups.parquet"
+    rows = pq.read_table(body["groups"]["path"]).to_pylist()
+    rows[0]["names_on_returns"] = ["TOTALLY DIFFERENT NAME"]
+    unkeyed_entry = _write(groups_path, rows, pq.read_schema(body["groups"]["path"]))
+    bad_key = tmp_path / "bad-key.json"
+    bad_key.write_text(json.dumps({**body, "groups": unkeyed_entry}))
+    with pytest.raises(ValueError, match="no return name that hashes to their key"):
+        review.run(review.load_inputs(bad_key), tmp_path / "out-key")
+    # Group with no retained return under its own EIN refuses.
+    filings_path = tmp_path / "short-filings.parquet"
+    f_rows = [r for r in pq.read_table(body["filings"][0]["path"]).to_pylist() if r["ein"] != "282828282"]
+    short_entry = _write(filings_path, f_rows, pq.read_schema(body["filings"][0]["path"]))
+    bad_ret = tmp_path / "bad-ret.json"
+    bad_ret.write_text(json.dumps({**body, "filings": [short_entry]}))
+    with pytest.raises(ValueError, match="no retained return under their own number"):
+        review.run(review.load_inputs(bad_ret), tmp_path / "out-ret")
 
 
 def test_a_changed_or_missing_input_and_a_differing_comparison_refuse(tmp_path: Path) -> None:
@@ -460,13 +684,16 @@ def test_the_full_record_accounts_for_every_group_and_keeps_the_regression_case_
     assert len({row["key_hash"] for row in decisions}) == 1927
     assert all(row["decision"] == "hold_conflicting_numbers" for row in decisions if row["grant_class"] == "conflict")
     assert all(row["decision"] in review.DECISIONS for row in decisions)
+    assert all(row["supported_org_id"] is None for row in decisions if row["decision"] != "propose_existing_id_alias")
+    assert all(row["new_id_basis"] == review.new_id_basis_for(row["decision"]) for row in decisions)
+    assert sum(row["new_id_basis"] == review.NEW_ID_BASIS_APPROVED for row in decisions) <= review.APPROVED_ANCHOR_FRAME_CAP
     case = review.regression_case(out, "Center for Biological Diversity")
     decision = case["decision"]
     assert decision["own_ein"] == "273943866" and decision["reported_numbers"] == ["273943066", "273943866", "850420285"]
     assert decision["competing_number_findings"] == ["near_miss_unverified", "unknown_number_roster_needed"]
     assert (decision["decision"], decision["conflict_status"]) == ("hold_conflicting_numbers", "roster_needed")
     assert decision["supported_org_id"] is None and decision["possible_org_ids"] == []
-    assert decision["new_id_basis"] == review.NEW_ID_BASIS_NONE
+    assert decision["new_id_basis"] == review.NEW_ID_BASIS_HELD_CONFLICT
     rows = {row["number"]: row["grant_rows"] for row in case["reported_numbers"]}
     assert rows == {"273943866": 240, "850420285": 11, "273943066": 1, None: 5}
     assert {row["organization_name"] for row in case["own_returns"]} == {"CENTER FOR BIOLOGICAL DIVERSITY INC"}

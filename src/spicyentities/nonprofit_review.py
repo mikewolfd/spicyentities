@@ -27,13 +27,19 @@ What comes out (private files under `--out`): `decisions` (one row per group), `
 What it never does: it does not read or write the ID ledger, issue or assign an entity ID, add a label
 or judgement, or attribute a filing to anyone. An EIN is never a merge key (AGENTS.md, identity
 contract), so two numbers reported under one name stay two numbers, and a candidate record is keyed
-`candidate:irs-ein:<number>`, which is not an entity ID. An organization entity needs a once_per_entity
-anchor; a tax number is not one, so a group with no existing ID is reported as lacking an approved
-basis (`NEW_ID_BASIS_NONE`) until the owner decides otherwise and the IRS roster (ss-c56x) is checked.
+`candidate:irs-ein:<number>`, which is not an entity ID. Existing-ID alias proposals emit
+`supported_org_id` only when `decision = 'propose_existing_id_alias'` (requiring current catalog
+evidence plus a filer-linked location `own_number_state`; held support evidence stays in
+`held_supported_org_id`). Per the owner decision of 2026-12-13, EIN + IRS EO BMF roster + own Form 990
+filings is approved as an org-ID anchor for clean `candidate_record_no_id_basis` groups only (at most
+1,702 groups in the December 13 frame, `NEW_ID_BASIS_APPROVED`), gated on the IRS roster cross-check
+(`ss-c56x`/`ss-nxg9`); conflicting-EIN groups and unverified namesakes stay held.
 
 How we check it: `run` re-derives each group's reported numbers from the raw grant partitions and
-refuses when they differ from the comparison it was handed; `verify` recounts them a second way
-(pyarrow and Python regular expressions, no SQL) and replays the decision rules in Python.
+refuses when they differ from the comparison it was handed; `verify` independently recounts raw grant
+rows (per `(group, number)` row counts and filer-linked states), filings, and catalog tables with
+pyarrow and Python (no SQL) and recomputes filer status, catalog ownership, support tier, decision,
+`supported_org_id`, `sha256(name_key) == key_hash`, and bidirectional `new_id_basis`.
 
 Run with the project's uv: `uv run python -m spicyentities.nonprofit_review run --inputs <manifest>
 --out <dir>`.
@@ -46,16 +52,19 @@ import hashlib
 import json
 import re
 import sys
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
 import duckdb
 
-from spicyentities.names import normalized_sql
+from spicyentities.guards import CURRENT_STATUSES
+from spicyentities.names import normalize_name, normalized_sql
 
-RULE = "nonprofit-review@1"
+RULE = "nonprofit-review@2"
 CANDIDATE_PREFIX = "candidate:irs-ein:"
 
 # One finding per (group, grant-reported number that is not the organization's own), first match wins.
@@ -78,18 +87,33 @@ DISTINCT_FINDINGS = ("catalog_owned_other_organization", "distinct_filer_related
 DECISIONS: Mapping[str, str] = {
     "hold_conflicting_numbers": "grantmakers reported more than the organization's own number under this name; "
                                 "every number is kept, none is merged, and the name selects no ID",
-    "propose_existing_id_alias": "one existing organization is supported by an approved kind of evidence; the "
-                                 "integration writer may add the dated name to that ID, nothing is assigned here",
-    "hold_existing_id_unverified": "an existing organization shares the name or a legal-suffix variant of it, "
-                                   "without evidence that tells a namesake from the same organization",
-    "candidate_record_no_id_basis": "a candidate record keyed by the own tax number; no existing ID and no "
-                                    "approved basis for a new one",
+    "propose_existing_id_alias": "one existing organization is supported by current catalog evidence plus a "
+                                 "filer-linked state; the integration writer may add the dated name to that ID, "
+                                 "nothing is assigned here",
+    "hold_existing_id_unverified": "an existing organization shares the name, a legal-suffix variant or the own tax "
+                                   "number, without filer-linked evidence that tells a namesake from the same "
+                                   "organization",
+    "candidate_record_no_id_basis": "a clean candidate record keyed by the own tax number with no existing ID; "
+                                    "eligible for the approved EIN + IRS EO BMF + own Form 990 anchor once "
+                                    "cross-checked against the IRS roster (ss-c56x/ss-nxg9)",
 }
 GRANT_CLASSES = ("consistent", "conflict", "no_usable_number")
-NEW_ID_BASIS_NONE = "none_approved"
-MISSING_ANCHOR = ("no once_per_entity anchor (UEI, FEC committee ID, CIK or FDIC certificate): an EIN is the "
-                  "`ein` system, never an anchor or merge key; an owner decision is needed before a nonprofit "
-                  "known only by tax number can be issued an ID")
+NEW_ID_BASIS_APPROVED = "ein_bmf_990_pending_roster"
+NEW_ID_BASIS_NOT_NEEDED = "not_needed"
+NEW_ID_BASIS_HELD_CONFLICT = "held_conflicting_numbers"
+NEW_ID_BASIS_HELD_UNVERIFIED = "held_existing_id_unverified"
+NEW_ID_BASIS_BY_DECISION: Mapping[str, str] = {
+    "propose_existing_id_alias": NEW_ID_BASIS_NOT_NEEDED,
+    "candidate_record_no_id_basis": NEW_ID_BASIS_APPROVED,
+    "hold_conflicting_numbers": NEW_ID_BASIS_HELD_CONFLICT,
+    "hold_existing_id_unverified": NEW_ID_BASIS_HELD_UNVERIFIED,
+}
+APPROVED_ANCHOR_FRAME_CAP = 1702
+ANCHOR_PRECONDITION = (
+    "IRS EO BMF roster cross-check (ss-c56x/ss-nxg9) required before issuing an org ID under the approved "
+    "EIN + IRS EO BMF + own Form 990 anchor (clean candidate groups only; conflicts and unverified namesakes stay held)"
+)
+NO_FILER_LINKED_LOCATION = "no filer-linked location"
 
 # The December 13 bridge's name key (spicygov `comment_labels.install_normalization` at 4f0c011) and its
 # legal-ending variant (`compare_names.py`). `key_hash` is sha256 of this key, so the rule is frozen here.
@@ -110,6 +134,7 @@ CREATE OR REPLACE TEMP MACRO xml_text(j, tags) AS
 """
 _BRIDGE_NON_ALNUM = re.compile(r"[\W_]+")
 _LEGAL_END = re.compile(r" (corporation|incorporated|company|inc|corp|co|llc|l l c|ltd|limited|llp|l l p|pllc)$")
+_STATE_RE = re.compile(r'\}(?:StateAbbreviationCd|State)","tail":"[^"]*","text":"([^"]*)"')
 _SPONSOR_SIGNAL = (r"(^|[^a-z])(c/o|f/?b/?o|fiscal(ly)? sponsor(ed|ship)?|fiscal agent|project of|"
                    r"sponsored (project|program))([^a-z]|$)")
 CATALOG_TABLES = ("linked/organizations", "linked/entity-identifiers", "linked/entity-labels",
@@ -173,6 +198,11 @@ def decide(*, grant_class: str, existing_id_tier: str) -> str:
     if existing_id_tier == "possible":
         return "hold_existing_id_unverified"
     return "candidate_record_no_id_basis"
+
+
+def new_id_basis_for(decision: str) -> str:
+    """Exact new_id_basis required for each decision (enforced bidirectionally by `verify`)."""
+    return NEW_ID_BASIS_BY_DECISION[decision]
 
 
 @dataclass(frozen=True, slots=True)
@@ -387,16 +417,27 @@ CREATE OR REPLACE TEMP VIEW idents AS
     SELECT * FROM read_parquet('{identifiers}') WHERE entity_kind = 'organization';
 CREATE OR REPLACE TABLE prior_orgs AS {prior_orgs};
 
--- Every name the review may look up: the group's key and each name on its own returns.
+-- Every name key the review may match against catalog labels: the group's key and each return name's key.
 CREATE OR REPLACE TABLE lookup_names AS
-SELECT key_hash, name_key AS k, min(text) AS text
-FROM (SELECT key_hash, name_key, name_key AS text FROM groups
-      UNION ALL SELECT key_hash, bridge_key(organization_name), organization_name FROM own_returns)
-GROUP BY ALL;
+SELECT DISTINCT key_hash, k
+FROM (SELECT key_hash, name_key AS k FROM groups
+      UNION ALL SELECT key_hash, bridge_key(organization_name) FROM own_returns);
 
+-- Look up mentions across every distinct own-return spelling (and the group key, plus the legal-core
+-- spelling when the group key itself stripped a legal suffix from that return name), normalized with
+-- name-normalize@2 so `&` spellings are never lost to `min(text)` / `"and"`.
 CREATE OR REPLACE TABLE name_mentions AS
+WITH norms AS (
+    SELECT key_hash, {group_norm} AS norm FROM groups
+    UNION
+    SELECT r.key_hash, {org_norm} AS norm FROM own_returns r
+    UNION
+    SELECT g.key_hash, legal_core({org_norm}) AS norm
+    FROM own_returns r JOIN groups g USING (key_hash)
+    WHERE bridge_key(r.organization_name) <> g.name_key
+      AND legal_core(bridge_key(r.organization_name)) = g.name_key)
 SELECT DISTINCT n.key_hash, m.mention_identifier, m.mention_text
-FROM lookup_names n JOIN read_parquet('{mentions}') m ON m.normalized_text = {normalized_text}
+FROM norms n JOIN read_parquet('{mentions}') m ON m.normalized_text = n.norm
 WHERE m.mention_system = 'org_mention';
 
 -- Earlier queue rulings that name this group's mentions, lobbying profiles or own number (two equality joins).
@@ -454,36 +495,51 @@ SELECT h.key_hash, h.route, h.matched_text, h.org_id, o.canonical_name, o.org_ki
        coalesce(o.status = 'active' AND o.audience = 'publishable' AND o.org_kind <> 'political_committee', false)
            AS eligible,
        s.own_number_state, coalesce(ls.states, []::VARCHAR[]) AS lda_registrant_states,
-       coalesce(o.state IS NOT NULL AND (o.state = s.own_number_state OR list_contains(ls.states, o.state)), false)
+       coalesce(o.state IS NOT NULL AND s.own_number_state IS NOT NULL AND o.state = s.own_number_state, false)
            AS state_agrees,
-       o.state IS NOT NULL AND (s.own_number_state IS NOT NULL OR len(coalesce(ls.states, [])) > 0)
-           AND NOT coalesce(o.state = s.own_number_state, false)
-           AND NOT coalesce(list_contains(ls.states, o.state), false) AS state_conflict,
+       CASE WHEN o.state IS NULL THEN false
+            WHEN s.own_number_state IS NOT NULL THEN o.state <> s.own_number_state
+            WHEN len(coalesce(ls.states, [])) > 0 THEN NOT list_contains(ls.states, o.state)
+            ELSE false END AS state_conflict,
        p.org_id IS NOT NULL AS in_prior_release
 FROM hits h LEFT JOIN orgs o USING (org_id) LEFT JOIN group_states s USING (key_hash)
 LEFT JOIN lda_states ls USING (key_hash) LEFT JOIN prior_orgs p USING (org_id);
 
--- A name supports an existing ID only on evidence the catalog already accepts (a current positive
--- judgement on the same name text, or an exact current multi-word label), held by exactly one eligible
--- organization, whose state agrees with where grantmakers or the lobbying registration place this
--- organization. Without the state a same-named organization elsewhere would pass as the same one.
+-- A name supports an existing ID only on current evidence the catalog already accepts (a positive
+-- judgement on a current identifier for the same name text, or an exact current multi-word label),
+-- held by exactly one current non-committee organization across all statuses and audiences, with no
+-- prior negative or conflicting catalog EIN owner, and whose state agrees with a filer-linked location
+-- (`own_number_state` on rows carrying the filer's own EIN; name-only lobbying states never suffice).
 CREATE OR REPLACE TABLE existing_ids AS
-WITH eligible AS (SELECT * FROM catalog_evidence WHERE eligible AND route <> 'ein_owner'),
+WITH eligible AS (SELECT * FROM catalog_evidence WHERE eligible),
+ein_owners AS (SELECT DISTINCT key_hash, org_id FROM catalog_evidence WHERE route = 'ein_owner'),
 strong AS (
     SELECT key_hash, org_id FROM eligible
-    WHERE state_agrees AND ((route = 'name_judgement' AND judgement = 'positive')
-       OR (route = 'label_exact' AND current_at_as_of AND contains(bridge_key(matched_text), ' ')))
+    WHERE state_agrees AND current_at_as_of
+      AND ((route = 'name_judgement' AND judgement = 'positive')
+        OR (route = 'label_exact' AND contains(bridge_key(matched_text), ' ')))
     GROUP BY ALL),
-exact AS (SELECT key_hash, count(DISTINCT org_id) AS exact_orgs FROM eligible
-          WHERE route IN ('label_exact', 'name_judgement') GROUP BY key_hash),
+exact AS (SELECT key_hash, count(DISTINCT org_id) AS exact_orgs FROM catalog_evidence
+          WHERE route IN ('label_exact', 'name_judgement')
+            AND status IN {current_statuses}
+            AND coalesce(org_kind, '') <> 'political_committee'
+            AND coalesce(judgement, '') <> 'negative'
+          GROUP BY key_hash),
 negatives AS (SELECT DISTINCT key_hash, org_id FROM catalog_evidence WHERE judgement = 'negative'),
+possible_rows AS (
+    SELECT key_hash, org_id, route FROM catalog_evidence
+    WHERE route = 'ein_owner'
+       OR (status IN {current_statuses} AND audience = 'publishable'
+           AND coalesce(org_kind, '') <> 'political_committee')),
 per_group AS (
     SELECT e.key_hash, list_sort(list(DISTINCT e.org_id)) AS possible_org_ids,
            list_sort(list(DISTINCT e.route)) AS routes
-    FROM eligible e GROUP BY e.key_hash),
+    FROM possible_rows e GROUP BY e.key_hash),
 supported AS (
     SELECT s.key_hash, min(s.org_id) AS org_id FROM strong s JOIN exact x USING (key_hash)
-    WHERE x.exact_orgs = 1 AND NOT EXISTS (SELECT 1 FROM negatives n WHERE n.key_hash = s.key_hash AND n.org_id = s.org_id)
+    WHERE x.exact_orgs = 1
+      AND NOT EXISTS (SELECT 1 FROM negatives n WHERE n.key_hash = s.key_hash AND n.org_id = s.org_id)
+      AND NOT EXISTS (SELECT 1 FROM ein_owners eo WHERE eo.key_hash = s.key_hash AND eo.org_id <> s.org_id)
     GROUP BY s.key_hash HAVING count(DISTINCT s.org_id) = 1)
 SELECT g.key_hash, CASE WHEN s.org_id IS NOT NULL THEN 'supported' WHEN p.key_hash IS NOT NULL THEN 'possible'
                         ELSE 'none' END AS existing_id_tier,
@@ -631,8 +687,9 @@ classed AS (
            coalesce(l.lda_registrant_ids, []::VARCHAR[]) AS lda_registrant_ids,
            coalesce(l.lda_client_ids, []::VARCHAR[]) AS lda_client_ids,
            coalesce(ns.namesake_filer_numbers, []::VARCHAR[]) AS namesake_filer_numbers,
-           e.existing_id_tier, e.supported_org_id, e.possible_org_ids, e.existing_id_routes, e.negative_org_ids,
-           e.same_name_committee_org_ids, e.judged_organization_in_another_state,
+           gs.own_number_state,
+           e.existing_id_tier, e.supported_org_id AS raw_supported_org_id, e.possible_org_ids, e.existing_id_routes,
+           e.negative_org_ids, e.same_name_committee_org_ids, e.judged_organization_in_another_state,
            coalesce(u.ueis, []::VARCHAR[]) AS unverified_uei_hints,
            coalesce(qd.prior_queue_rulings, []::VARCHAR[]) AS prior_queue_rulings,
            CASE WHEN len(coalesce(nm.competing_numbers, [])) > 0 THEN 'conflict'
@@ -643,8 +700,16 @@ classed AS (
                 THEN 'recipient_named_without_number' ELSE 'no_matching_recipient' END AS no_number_reason
     FROM groups g LEFT JOIN returns r USING (key_hash) LEFT JOIN names n USING (key_hash)
     LEFT JOIN numbers nm USING (key_hash) LEFT JOIN lobbying l USING (key_hash)
-    LEFT JOIN namesakes ns USING (key_hash) LEFT JOIN existing_ids e USING (key_hash)
-    LEFT JOIN uei_hints u USING (key_hash) LEFT JOIN queued qd USING (key_hash))
+    LEFT JOIN namesakes ns USING (key_hash) LEFT JOIN group_states gs USING (key_hash)
+    LEFT JOIN existing_ids e USING (key_hash) LEFT JOIN uei_hints u USING (key_hash)
+    LEFT JOIN queued qd USING (key_hash)),
+decided AS (
+    SELECT *,
+           CASE WHEN grant_class = 'conflict' THEN 'hold_conflicting_numbers'
+                WHEN existing_id_tier = 'supported' THEN 'propose_existing_id_alias'
+                WHEN existing_id_tier = 'possible' THEN 'hold_existing_id_unverified'
+                ELSE 'candidate_record_no_id_basis' END AS decision
+    FROM classed)
 SELECT key_hash, name_key, posts, dockets, agencies, review_status AS compared_status, ein AS own_ein, candidate_key,
        own_filings, own_amended_filings, first_period_begin, last_period_end, group_return, names_on_returns,
        CASE WHEN group_name_on_latest_return THEN 'on_latest_return' ELSE 'earlier_returns_only' END AS name_status,
@@ -655,26 +720,31 @@ SELECT key_hash, name_key, posts, dockets, agencies, review_status AS compared_s
        CASE WHEN grant_class <> 'conflict' THEN NULL
             WHEN list_has_any(competing_number_findings, {roster_list}) THEN 'roster_needed'
             ELSE 'other_numbers_identified' END AS conflict_status,
-       namesake_filer_numbers, lda_registrant_ids, lda_client_ids, existing_id_tier, supported_org_id,
+       namesake_filer_numbers, own_number_state, lda_registrant_ids, lda_client_ids, existing_id_tier,
+       CASE WHEN decision = 'propose_existing_id_alias' THEN raw_supported_org_id END AS supported_org_id,
+       CASE WHEN decision <> 'propose_existing_id_alias' THEN raw_supported_org_id END AS held_supported_org_id,
        possible_org_ids, existing_id_routes, negative_org_ids, same_name_committee_org_ids,
-       judged_organization_in_another_state, prior_queue_rulings,
-       CASE WHEN grant_class = 'conflict' THEN 'hold_conflicting_numbers'
-            WHEN existing_id_tier = 'supported' THEN 'propose_existing_id_alias'
-            WHEN existing_id_tier = 'possible' THEN 'hold_existing_id_unverified'
-            ELSE 'candidate_record_no_id_basis' END AS decision,
+       judged_organization_in_another_state, prior_queue_rulings, decision,
        CASE WHEN grant_class = 'consistent' THEN 'own_returns_and_grantmakers_agree'
             WHEN grant_class = 'conflict' THEN 'own_returns_with_disputed_grant_numbers'
             ELSE 'own_returns_only' END AS evidence_level,
-       CASE WHEN existing_id_tier = 'supported' AND grant_class <> 'conflict' THEN 'not_needed'
-            ELSE '{no_basis}' END AS new_id_basis,
+       CASE decision
+            WHEN 'propose_existing_id_alias' THEN '{basis_not_needed}'
+            WHEN 'candidate_record_no_id_basis' THEN '{basis_approved}'
+            WHEN 'hold_conflicting_numbers' THEN '{basis_held_conflict}'
+            ELSE '{basis_held_unverified}' END AS new_id_basis,
        unverified_uei_hints,
        list_filter([
-           CASE WHEN NOT (existing_id_tier = 'supported' AND grant_class <> 'conflict') THEN '{missing_anchor}' END,
+           CASE WHEN decision = 'candidate_record_no_id_basis' THEN '{anchor_precondition}' END,
            'IRS exempt organization roster row for the own number (ss-c56x): legal name, status and ruling date',
            CASE WHEN grant_class = 'conflict' AND list_has_any(competing_number_findings, {roster_list})
                 THEN 'roster identity of each unexplained grant-reported number' END,
            CASE WHEN existing_id_tier = 'possible'
                 THEN 'evidence that the existing organization is the same legal organization, not a namesake' END,
+           CASE WHEN existing_id_tier = 'possible' AND list_contains(existing_id_routes, 'ein_owner')
+                THEN 'own tax number is already an identifier on an existing catalog organization' END,
+           CASE WHEN existing_id_tier = 'possible' AND own_number_state IS NULL
+                THEN '{no_filer_location}' END,
            CASE WHEN judged_organization_in_another_state
                 THEN 'recheck of the existing judgement on this name: it points to an organization in another state' END,
            CASE WHEN len(unverified_uei_hints) > 0
@@ -682,7 +752,7 @@ SELECT key_hash, name_key, posts, dockets, agencies, review_status AS compared_s
            CASE WHEN grant_class = 'no_usable_number' THEN 'no grantmaker report corroborates the own number' END
        ], lambda x: x IS NOT NULL) AS missing_evidence,
        '{rule}' AS rule_version
-FROM classed;
+FROM decided;
 
 CREATE OR REPLACE TABLE negative_candidates AS
 SELECT n.key_hash, n.own_ein, n.number AS other_number, n.finding, n.filer_names AS other_filer_names,
@@ -723,7 +793,9 @@ SELECT d.candidate_key, d.own_ein, list_sort(list(d.key_hash)) AS key_hashes, li
        any_value(d.own_amended_filings) AS own_amended_filings, any_value(d.first_period_begin) AS first_period_begin,
        any_value(d.last_period_end) AS last_period_end, bool_or(d.group_return) AS group_return,
        list_sort(list(DISTINCT d.decision)) AS decisions,
-       list_sort(list(DISTINCT d.supported_org_id) FILTER (WHERE d.supported_org_id IS NOT NULL)) AS supported_org_ids,
+       coalesce(list_sort(list(DISTINCT d.supported_org_id)
+                 FILTER (WHERE d.decision = 'propose_existing_id_alias' AND d.supported_org_id IS NOT NULL)),
+                []::VARCHAR[]) AS supported_org_ids,
        NULL::VARCHAR AS entity_id, '{rule}' AS rule_version
 FROM decisions d LEFT JOIN names n ON n.ein = d.own_ein GROUP BY d.candidate_key, d.own_ein;
 
@@ -775,7 +847,8 @@ def _rows(con: duckdb.DuckDBPyConnection, sql: str) -> list[dict[str, Any]]:
 
 
 def _inputs_stamp(inputs: Inputs) -> str:
-    return hashlib.sha256(json.dumps([RULE, inputs.manifest], sort_keys=True).encode()).hexdigest()
+    scan_digest = hashlib.sha256((_BRIDGE_MACROS + _SCAN).encode()).hexdigest()
+    return hashlib.sha256(json.dumps([RULE, scan_digest, inputs.manifest], sort_keys=True).encode()).hexdigest()
 
 
 def _scan(con: duckdb.DuckDBPyConnection, inputs: Inputs) -> bool:
@@ -843,15 +916,20 @@ def run(inputs: Inputs, out: Path, *, work: Path | None = None, threads: int = 4
             organizations=_quote(catalog["linked/organizations"]), identifiers=_quote(catalog["linked/entity-identifiers"]),
             labels=_quote(catalog["linked/entity-labels"]), mentions=_quote(catalog["source/relationship-mentions"]),
             judgements=_quote(catalog["linked/entity-judgements"]), queue=_quote(catalog["linked/review-queue"]),
-            normalized_text=normalized_sql("n.text"),
+            group_norm=normalized_sql("name_key"), org_norm=normalized_sql("r.organization_name"),
+            current_statuses=_sql_list(CURRENT_STATUSES),
             as_of=inputs.as_of, prior_orgs=prior_orgs))
         uei_hints = (f"""SELECT key_hash, list_sort(list(DISTINCT id)) AS ueis FROM read_parquet('{_quote(inputs.name_references)}')
                          WHERE sys = 'sam' AND org_id IS NULL AND id IS NOT NULL GROUP BY key_hash"""
                      if inputs.name_references else
                      "SELECT NULL::VARCHAR AS key_hash, NULL::VARCHAR[] AS ueis WHERE false")
         con.execute(_DECIDE.format(
-            uei_hints=uei_hints, prefix=CANDIDATE_PREFIX, rule=RULE, no_basis=NEW_ID_BASIS_NONE,
-            missing_anchor=MISSING_ANCHOR.replace("'", "''"), roster_list="[" + _sql_list(ROSTER_FINDINGS)[1:-1] + "]",
+            uei_hints=uei_hints, prefix=CANDIDATE_PREFIX, rule=RULE,
+            basis_not_needed=NEW_ID_BASIS_NOT_NEEDED, basis_approved=NEW_ID_BASIS_APPROVED,
+            basis_held_conflict=NEW_ID_BASIS_HELD_CONFLICT, basis_held_unverified=NEW_ID_BASIS_HELD_UNVERIFIED,
+            anchor_precondition=ANCHOR_PRECONDITION.replace("'", "''"),
+            no_filer_location=NO_FILER_LINKED_LOCATION.replace("'", "''"),
+            roster_list="[" + _sql_list(ROSTER_FINDINGS)[1:-1] + "]",
             roster_in=_sql_list(ROSTER_FINDINGS), distinct_findings=_sql_list(DISTINCT_FINDINGS)))
         classes = _check_against_comparison(con, inputs)
         outputs = _write(con, out)
@@ -876,7 +954,7 @@ def _write(con: duckdb.DuckDBPyConnection, out: Path) -> dict[str, Any]:
     csv = out / "decisions.csv"
     con.execute(f"""COPY (SELECT key_hash, name_key, decision, grant_class, no_number_reason, conflict_status, own_ein,
                           competing_numbers, competing_number_findings, name_status, existing_id_tier, supported_org_id,
-                          possible_org_ids, new_id_basis, evidence_level, posts, dockets, agencies
+                          held_supported_org_id, possible_org_ids, new_id_basis, evidence_level, posts, dockets, agencies
                           FROM decisions ORDER BY grant_class, dockets DESC, posts DESC, key_hash)
                     TO '{_quote(str(csv))}' (FORMAT csv, HEADER)""")
     outputs["decisions.csv"] = {"file": csv.name, "sha256": file_sha256(csv)}
@@ -954,78 +1032,350 @@ def regression_case(out: Path, name: str) -> dict[str, Any]:
             "own_returns": returns}
 
 
-def verify(inputs: Inputs, out: Path) -> dict[str, Any]:
-    """Recount with a different tool family, then replay the rules.
+def _as_date(value: Any) -> date | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    return date.fromisoformat(str(value))
 
-    The grant partitions are read with pyarrow and matched with Python string functions; no SQL join
-    and no macro from `run` is involved. A group whose distinct reported numbers differ from the
-    record, or a decision the Python rules would not make, is a failure.
+
+def _extract_state(native_entry_json: str | None) -> str | None:
+    if not native_entry_json:
+        return None
+    match = _STATE_RE.search(native_entry_json)
+    return (match.group(1).strip() or None) if match else None
+
+
+def verify(inputs: Inputs, out: Path) -> dict[str, Any]:
+    """Recount independently with pyarrow + Python (no SQL), then recompute every rule from raw inputs.
+
+    Reads the raw grant partitions, filings and catalog tables directly: recounts per-(group, number)
+    row counts, blank/malformed rows and filer-linked states; recomputes filer status, related names,
+    catalog EIN ownership, existing-ID support tier, decision, supported/held org IDs,
+    `sha256(name_key) == key_hash`, bidirectional `new_id_basis`, and candidate `supported_org_ids`.
     """
     import pyarrow.parquet as pq
 
     decisions = pq.read_table(out / "decisions.parquet").to_pylist()
-    by_name = {row["name_key"]: row for row in decisions}
-    seen: dict[str, set[str]] = {row["key_hash"]: set() for row in decisions}
-    blank: dict[str, int] = dict.fromkeys(seen, 0)
+    failures: list[str] = []
+    by_name: dict[str, dict[str, Any]] = {}
+    own_ein_to_groups: dict[str, list[str]] = defaultdict(list)
+    for row in decisions:
+        key = row["key_hash"]
+        expected_hash = hashlib.sha256((row["name_key"] or "").encode()).hexdigest()
+        if expected_hash != key:
+            failures.append(f"{key}: sha256(name_key) {expected_hash} does not match key_hash")
+        by_name[row["name_key"]] = row
+        own_ein_to_groups[row["own_ein"]].append(key)
+
+    own_eins = set(own_ein_to_groups)
+    number_counts: dict[str, Counter[str]] = {row["key_hash"]: Counter() for row in decisions}
+    blank_counts: dict[str, int] = dict.fromkeys(number_counts, 0)
+    malformed_counts: dict[str, int] = dict.fromkeys(number_counts, 0)
+    not_grantor_only: dict[str, set[str]] = defaultdict(set)
+    own_state_counts: dict[str, Counter[str]] = defaultdict(Counter)
     rows_read = 0
     for path in inputs.grants:
         parquet = pq.ParquetFile(path)
-        for batch in parquet.iter_batches(batch_size=200_000, columns=["recipient_name", "recipient_ein"]):
-            names, numbers = batch.column(0).to_pylist(), batch.column(1).to_pylist()
+        for batch in parquet.iter_batches(
+            batch_size=200_000, columns=["ein", "recipient_name", "recipient_ein", "native_entry_json"]
+        ):
+            grantors, names, numbers, entries = (batch.column(i).to_pylist() for i in range(4))
             rows_read += len(names)
-            for name, number in zip(names, numbers, strict=True):
+            for grantor, name, raw_number, entry_json in zip(grantors, names, numbers, entries, strict=True):
+                number = (raw_number or "").strip()
+                valid_ein = bool(re.fullmatch(r"[0-9]{9}", number))
+                if valid_ein and number in own_eins:
+                    state = _extract_state(entry_json)
+                    if state:
+                        own_state_counts[number][state] += 1
                 key = bridge_key(name)
-                matched = {id(group): group for group in (by_name.get(key), by_name.get(legal_core(key))) if group}
-                number = (number or "").strip()
-                for group in matched.values():
-                    if re.fullmatch(r"[0-9]{9}", number):
-                        seen[group["key_hash"]].add(number)
+                core = legal_core(key)
+                matched = [group for group in (by_name.get(key), by_name.get(core) if core != key else None) if group]
+                if not matched:
+                    continue
+                grantor_ein = (grantor or "").strip()
+                for group in matched:
+                    gh = group["key_hash"]
+                    if not number:
+                        blank_counts[gh] += 1
+                    elif not valid_ein:
+                        malformed_counts[gh] += 1
                     else:
-                        blank[group["key_hash"]] += 1
-    own = {row["own_ein"] for row in decisions}
-    filed: dict[str, list[int]] = {ein: [0, 0] for ein in own}  # filings, amended filings
+                        number_counts[gh][number] += 1
+                        if number != grantor_ein:
+                            not_grantor_only[gh].add(number)
+
+    own_state_by_ein = {
+        ein: min(counts.items(), key=lambda item: (-item[1], item[0]))[0]
+        for ein, counts in own_state_counts.items() if counts
+    }
+    competing_eins = {
+        number for row in decisions for number in number_counts[row["key_hash"]] if number != row["own_ein"]
+    }
+    tracked_eins = own_eins | competing_eins
+    filed: dict[str, list[int]] = {ein: [0, 0] for ein in tracked_eins}  # filings, amended filings
+    filer_names: dict[str, set[str]] = defaultdict(set)
+    filer_cores: dict[str, set[str]] = defaultdict(set)
     for path in inputs.filings:
-        table = pq.read_table(path, columns=["ein", "amended_status"])
-        for ein, status in zip(table.column(0).to_pylist(), table.column(1).to_pylist(), strict=True):
-            if ein in filed:
-                filed[ein][0] += 1
-                filed[ein][1] += status == "reported"
+        parquet = pq.ParquetFile(path)
+        for batch in parquet.iter_batches(batch_size=200_000, columns=["ein", "organization_name", "amended_status"]):
+            for ein, org_name, status in zip(*(batch.column(i).to_pylist() for i in range(3)), strict=True):
+                if ein in filed:
+                    filed[ein][0] += 1
+                    filed[ein][1] += status == "reported"
+                    if org_name:
+                        filer_names[ein].add(org_name)
+                        filer_cores[ein].add(legal_core(bridge_key(org_name)))
+
+    # Independently recompute catalog evidence and support tier from pinned catalog tables.
+    group_keys: dict[str, set[str]] = {}
+    key_to_groups: dict[str, set[str]] = defaultdict(set)
+    core_to_groups: dict[str, set[str]] = defaultdict(set)
+    norm_to_groups: dict[str, set[str]] = defaultdict(set)
+    for row in decisions:
+        gh = row["key_hash"]
+        nk = row["name_key"]
+        keys = {nk}
+        norms = {normalize_name(nk)}
+        for org_name in filer_names.get(row["own_ein"], ()):
+            bk = bridge_key(org_name)
+            keys.add(bk)
+            norm = normalize_name(org_name)
+            norms.add(norm)
+            if bk != nk and legal_core(bk) == nk:
+                norms.add(legal_core(norm))
+        group_keys[gh] = keys
+        for k in keys:
+            key_to_groups[k].add(gh)
+            core_to_groups[legal_core(k)].add(gh)
+        for norm in norms:
+            norm_to_groups[norm].add(gh)
+
+    mention_to_groups: dict[str, set[str]] = defaultdict(set)
+    mention_texts: dict[str, str] = {}
+    mentions_pf = pq.ParquetFile(inputs.catalog["source/relationship-mentions"])
+    for batch in mentions_pf.iter_batches(
+        batch_size=200_000, columns=["mention_system", "mention_identifier", "mention_text", "normalized_text"]
+    ):
+        for msys, mid, mtext, mnorm in zip(*(batch.column(i).to_pylist() for i in range(4)), strict=True):
+            if msys == "org_mention" and mnorm in norm_to_groups:
+                mention_to_groups[mid].update(norm_to_groups[mnorm])
+                mention_texts[mid] = mtext or ""
+
+    judged_targets: dict[tuple[str, str], list[tuple[str, str, str]]] = defaultdict(list)
+    judgements_pf = pq.ParquetFile(inputs.catalog["linked/entity-judgements"])
+    for batch in judgements_pf.iter_batches(
+        batch_size=200_000,
+        columns=["entity_kind", "left_source_system", "left_source_identifier",
+                 "right_source_system", "right_source_identifier", "judgement", "retracted_at"],
+    ):
+        for kind, lsys, lid, rsys, rid, jval, retracted in zip(
+            *(batch.column(i).to_pylist() for i in range(7)), strict=True
+        ):
+            if retracted is not None or kind != "organization":
+                continue
+            if lsys == "org_mention" and lid in mention_to_groups:
+                mtext = mention_texts[lid]
+                for gh in mention_to_groups[lid]:
+                    judged_targets[(rsys, rid)].append((gh, jval, mtext))
+            elif rsys == "org_mention" and rid in mention_to_groups:
+                mtext = mention_texts[rid]
+                for gh in mention_to_groups[rid]:
+                    judged_targets[(lsys, lid)].append((gh, jval, mtext))
+
+    evidence: dict[str, list[tuple[str, str, str, date | None, date | None, str | None]]] = defaultdict(list)
+    ein_catalog_owners: dict[str, set[str]] = defaultdict(set)
+    idents_pf = pq.ParquetFile(inputs.catalog["linked/entity-identifiers"])
+    for batch in idents_pf.iter_batches(
+        batch_size=200_000,
+        columns=["entity_kind", "source_system", "source_identifier", "org_id", "valid_from", "valid_through"],
+    ):
+        for kind, ssys, sid, oid, vf, vt in zip(*(batch.column(i).to_pylist() for i in range(6)), strict=True):
+            if kind != "organization":
+                continue
+            if ssys == "ein" and sid in tracked_eins:
+                ein_catalog_owners[sid].add(oid)
+                if sid in own_ein_to_groups:
+                    dvf, dvt = _as_date(vf), _as_date(vt)
+                    for gh in own_ein_to_groups[sid]:
+                        evidence[gh].append(("ein_owner", oid, sid, dvf, dvt, None))
+            if (ssys, sid) in judged_targets:
+                dvf, dvt = _as_date(vf), _as_date(vt)
+                for gh, jval, mtext in judged_targets[(ssys, sid)]:
+                    evidence[gh].append(("name_judgement", oid, mtext, dvf, dvt, jval))
+
+    exact_label_orgs: dict[str, set[str]] = defaultdict(set)
+    variant_hits: dict[str, list[tuple[str, str, date | None, date | None]]] = defaultdict(list)
+    labels_pf = pq.ParquetFile(inputs.catalog["linked/entity-labels"])
+    for batch in labels_pf.iter_batches(
+        batch_size=200_000, columns=["entity_kind", "entity_id", "label", "valid_from", "valid_through"]
+    ):
+        for kind, oid, label, vf, vt in zip(*(batch.column(i).to_pylist() for i in range(5)), strict=True):
+            if kind != "organization" or not (label and label.strip()):
+                continue
+            lk = bridge_key(label)
+            lc = legal_core(lk)
+            exact_groups = key_to_groups.get(lk)
+            core_groups = core_to_groups.get(lc)
+            if not exact_groups and not core_groups:
+                continue
+            dvf, dvt = _as_date(vf), _as_date(vt)
+            if exact_groups:
+                for gh in exact_groups:
+                    exact_label_orgs[gh].add(oid)
+                    evidence[gh].append(("label_exact", oid, label, dvf, dvt, None))
+            if core_groups:
+                for gh in core_groups:
+                    if lk not in group_keys[gh]:
+                        variant_hits[gh].append((oid, label, dvf, dvt))
+    for gh, hits in variant_hits.items():
+        blocked = exact_label_orgs[gh]
+        for oid, label, dvf, dvt in hits:
+            if oid not in blocked:
+                evidence[gh].append(("label_legal_suffix_variant", oid, label, dvf, dvt, None))
+
+    needed_orgs = {oid for rows in evidence.values() for _, oid, _, _, _, _ in rows}
+    orgs_by_id: dict[str, tuple[str | None, str | None, str | None, str | None]] = {}
+    if needed_orgs:
+        orgs_pf = pq.ParquetFile(inputs.catalog["linked/organizations"])
+        for batch in orgs_pf.iter_batches(
+            batch_size=200_000, columns=["org_id", "org_kind", "status", "audience", "state"]
+        ):
+            for oid, okind, ostatus, oaud, ostate in zip(*(batch.column(i).to_pylist() for i in range(5)), strict=True):
+                if oid in needed_orgs:
+                    orgs_by_id[oid] = (okind, ostatus, oaud, ostate)
+
     numbers_table = pq.read_table(out / "reported-numbers.parquet").to_pylist()
-    findings = {(row["key_hash"], row["number"]): row for row in numbers_table if row["number_class"] == "other"}
-    failures: list[str] = []
+    numbers_by_group: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+    for nrow in numbers_table:
+        if nrow["number_class"] in ("own", "other"):
+            numbers_by_group[nrow["key_hash"]][nrow["number"]] = nrow
+
+    as_of_date = date.fromisoformat(inputs.as_of)
+    current_status_set = set(CURRENT_STATUSES)
+    expected_candidate_supported: dict[str, set[str]] = defaultdict(set)
+
     for row in decisions:
         key = row["key_hash"]
-        if filed[row["own_ein"]] != [row["own_filings"], row["own_amended_filings"]]:
-            failures.append(f"{key}: recount finds {filed[row['own_ein']]} own filings and amendments, the record "
+        own_ein = row["own_ein"]
+        if filed[own_ein] != [row["own_filings"], row["own_amended_filings"]]:
+            failures.append(f"{key}: recount finds {filed[own_ein]} own filings and amendments, the record "
                             f"holds {[row['own_filings'], row['own_amended_filings']]}")
-        if sorted(seen[key]) != sorted(row["reported_numbers"]):
-            failures.append(f"{key}: recount {sorted(seen[key])} differs from {row['reported_numbers']}")
-        if blank[key] != row["grant_rows_blank_number"] + row["grant_rows_malformed_number"]:
-            failures.append(f"{key}: {blank[key]} rows without a usable number, the record holds "
-                            f"{row['grant_rows_blank_number'] + row['grant_rows_malformed_number']}")
-        competing = sorted(seen[key] - {row["own_ein"]})
-        grant_class = "conflict" if competing else "consistent" if row["own_ein"] in seen[key] else "no_usable_number"
+        own_state = own_state_by_ein.get(own_ein)
+        if own_state != row["own_number_state"]:
+            failures.append(f"{key}: recount own_number_state {own_state!r} differs from {row['own_number_state']!r}")
+        recounted = dict(number_counts[key])
+        recorded = {num: nrow["grant_rows"] for num, nrow in numbers_by_group[key].items()}
+        if recounted != recorded:
+            failures.append(f"{key}: per-number row counts {sorted(recounted.items())} differ from "
+                            f"{sorted(recorded.items())}")
+        if sorted(recounted) != sorted(row["reported_numbers"]):
+            failures.append(f"{key}: recount {sorted(recounted)} differs from {row['reported_numbers']}")
+        if blank_counts[key] != row["grant_rows_blank_number"] or malformed_counts[key] != row["grant_rows_malformed_number"]:
+            failures.append(f"{key}: blank/malformed counts ({blank_counts[key]}, {malformed_counts[key]}) differ from "
+                            f"({row['grant_rows_blank_number']}, {row['grant_rows_malformed_number']})")
+        if recounted.get(own_ein, 0) != row["grant_rows_own_number"]:
+            failures.append(f"{key}: own-number grant rows {recounted.get(own_ein, 0)} differ from "
+                            f"{row['grant_rows_own_number']}")
+        other_rows = sum(count for num, count in recounted.items() if num != own_ein)
+        if other_rows != row["grant_rows_other_numbers"]:
+            failures.append(f"{key}: competing-number grant rows {other_rows} differ from "
+                            f"{row['grant_rows_other_numbers']}")
+        competing = sorted(num for num in recounted if num != own_ein)
+        grant_class = "conflict" if competing else "consistent" if own_ein in recounted else "no_usable_number"
         if grant_class != row["grant_class"] or competing != sorted(row["competing_numbers"]):
             failures.append(f"{key}: recount class {grant_class} {competing}, the record holds {row['grant_class']}")
-        if decide(grant_class=grant_class, existing_id_tier=row["existing_id_tier"]) != row["decision"]:
-            failures.append(f"{key}: decision {row['decision']} does not follow from the rules")
+
+        strong_orgs: set[str] = set()
+        exact_orgs: set[str] = set()
+        negative_orgs: set[str] = set()
+        ein_owner_orgs: set[str] = set()
+        possible_orgs: set[str] = set()
+        for route, oid, mtext, dvf, dvt, jval in evidence.get(key, ()):
+            okind, ostatus, oaud, ostate = orgs_by_id.get(oid, (None, None, None, None))
+            current = (dvf is None or dvf <= as_of_date) and (dvt is None or dvt >= as_of_date)
+            eligible = ostatus == "active" and oaud == "publishable" and okind != "political_committee"
+            state_agrees = ostate is not None and own_state is not None and ostate == own_state
+            if route == "ein_owner":
+                ein_owner_orgs.add(oid)
+                possible_orgs.add(oid)
+            elif ostatus in current_status_set and oaud == "publishable" and okind != "political_committee":
+                possible_orgs.add(oid)
+            if jval == "negative":
+                negative_orgs.add(oid)
+            if (route in ("label_exact", "name_judgement") and ostatus in current_status_set
+                    and okind != "political_committee" and jval != "negative"):
+                exact_orgs.add(oid)
+            if eligible and state_agrees and current and (
+                (route == "name_judgement" and jval == "positive")
+                or (route == "label_exact" and " " in bridge_key(mtext))
+            ):
+                strong_orgs.add(oid)
+        supported_candidates = {
+            oid for oid in strong_orgs
+            if len(exact_orgs) == 1 and oid not in negative_orgs and all(eo == oid for eo in ein_owner_orgs)
+        }
+        raw_supported = next(iter(supported_candidates)) if len(supported_candidates) == 1 else None
+        recomputed_tier = "supported" if raw_supported is not None else ("possible" if possible_orgs else "none")
+        if recomputed_tier != row["existing_id_tier"]:
+            failures.append(f"{key}: recomputed existing_id_tier {recomputed_tier!r} differs from "
+                            f"{row['existing_id_tier']!r}")
+        recomputed_decision = decide(grant_class=grant_class, existing_id_tier=recomputed_tier)
+        if recomputed_decision != row["decision"]:
+            failures.append(f"{key}: decision {row['decision']} does not follow from the rules ({recomputed_decision})")
+        expected_supported = raw_supported if recomputed_decision == "propose_existing_id_alias" else None
+        expected_held = raw_supported if recomputed_decision != "propose_existing_id_alias" else None
+        if row["supported_org_id"] != expected_supported:
+            failures.append(f"{key}: supported_org_id {row['supported_org_id']!r}, expected {expected_supported!r}")
+        if row["held_supported_org_id"] != expected_held:
+            failures.append(f"{key}: held_supported_org_id {row['held_supported_org_id']!r}, expected {expected_held!r}")
+        if expected_supported is not None:
+            expected_candidate_supported[own_ein].add(expected_supported)
+        expected_basis = new_id_basis_for(recomputed_decision)
+        if row["new_id_basis"] != expected_basis:
+            failures.append(f"{key}: new_id_basis {row['new_id_basis']!r}, expected {expected_basis!r} "
+                            f"for {recomputed_decision}")
+
+        group_core = legal_core(row["name_key"])
         for number in competing:
-            found = findings.get((key, number))
-            if found is None:
+            found = numbers_by_group[key].get(number)
+            if found is None or found["number_class"] != "other":
                 failures.append(f"{key}: competing number {number} has no finding")
                 continue
+            re_grantor_only = number not in not_grantor_only[key]
+            re_catalog_org = min(ein_catalog_owners[number]) if ein_catalog_owners.get(number) else None
+            re_filer_filings = filed[number][0]
+            re_related = any(
+                (f" {group_core} " in f" {core} ") or (f" {core} " in f" {group_core} ")
+                for core in filer_cores.get(number, ())
+            )
+            if bool(found["grantor_only"]) != re_grantor_only:
+                failures.append(f"{key}: number {number} grantor_only {found['grantor_only']} != {re_grantor_only}")
+            if found["catalog_org_id"] != re_catalog_org:
+                failures.append(f"{key}: number {number} catalog_org_id {found['catalog_org_id']!r} != {re_catalog_org!r}")
+            if found["filer_filings"] != re_filer_filings:
+                failures.append(f"{key}: number {number} filer_filings {found['filer_filings']} != {re_filer_filings}")
+            if bool(found["related_name"]) != re_related:
+                failures.append(f"{key}: number {number} related_name {found['related_name']} != {re_related}")
             replayed = number_finding(
-                number=number, own=row["own_ein"], grantor_only=bool(found["grantor_only"]),
-                catalog_owned=found["catalog_org_id"] is not None, filer=found["filer_filings"] > 0,
-                related_name=bool(found["related_name"]))
+                number=number, own=own_ein, grantor_only=re_grantor_only,
+                catalog_owned=re_catalog_org is not None, filer=re_filer_filings > 0, related_name=re_related)
             if replayed != found["finding"]:
                 failures.append(f"{key}: number {number} finding {found['finding']}, the rules give {replayed}")
-        if row["decision"] != "propose_existing_id_alias" and row["new_id_basis"] != NEW_ID_BASIS_NONE:
-            failures.append(f"{key}: a group without a supported existing ID claims a new-ID basis")
+
     candidates = pq.read_table(out / "candidates.parquet").to_pylist()
     if assigned := [row["candidate_key"] for row in candidates if row["entity_id"] is not None
                     or not row["candidate_key"].startswith(CANDIDATE_PREFIX)]:
         failures.append(f"candidate records carry entity IDs: {assigned[:3]}")
+    for cand in candidates:
+        expected_ids = sorted(expected_candidate_supported.get(cand["own_ein"], ()))
+        actual_ids = cand["supported_org_ids"]
+        if actual_ids is None or sorted(actual_ids) != expected_ids:
+            failures.append(f"{cand['candidate_key']}: supported_org_ids {actual_ids} != {expected_ids}")
     return {"grant_rows_read": rows_read, "groups_checked": len(decisions), "candidates_checked": len(candidates),
             "failures": failures}
 

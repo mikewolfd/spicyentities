@@ -13,38 +13,22 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import duckdb
 import pytest
 
+from spicyentities._seed_data import _seed_source_payloads
 from spicyentities.build import build_seed_release
-from spicyentities.bundles import load_pins
 from spicyentities.ddk_backend import DdkSeedCatalogBackend
-from spicyentities.ledger import LEDGER_PATH, manifest_path_for, read_manifest
+from spicyentities.irs_roster import ALIAS as ROSTER_ALIAS
+from spicyentities.irs_roster import load_roster, verify_release
 from spicyentities.witnesses import EXPECTED as WITNESS_EXPECTED
-
-
-def _missing_external_artifacts() -> list[str]:
-    missing: list[str] = []
-    pins = load_pins()
-    for name, pinned in pins.items():
-        if not pinned.path.is_file():
-            missing.append(f"bundle:{name} ({pinned.path})")
-            break
-    manifest = read_manifest(LEDGER_PATH)
-    mpath = manifest_path_for(LEDGER_PATH)
-    for shard in manifest.shards:
-        spath = manifest.shard_path(mpath, shard)
-        if not spath.is_file():
-            missing.append(f"ledger-shard:{shard.file_name} ({spath})")
-            break
-    return missing
+from tests._artifacts import require_external_artifacts
 
 
 @pytest.mark.ddk_integration("SPICYENTITIES_DOCSPEC_BIN")
 def test_full_catalog_build_passes_all_guards(tmp_path: Path) -> None:
     """Build the full 991K-row catalog end-to-end and verify all SQL guards and precision gate pass."""
-    missing = _missing_external_artifacts()
-    if missing:
-        pytest.skip(f"Full catalog build requires external artifacts (missing {', '.join(missing)})")
+    require_external_artifacts("Full catalog build")
 
     release = build_seed_release(
         tmp_path / "catalog",
@@ -62,5 +46,30 @@ def test_full_catalog_build_passes_all_guards(tmp_path: Path) -> None:
 
     manifest = json.loads((release.data_dir / "seed-manifest.json").read_bytes())
     assert not manifest.get("fixtureOnly")
+    # ss-c56x: the roster table is the complete pinned snapshot plus the constructed example, never the example alone.
+    roster = load_roster()
+    checked = verify_release(release.data_dir)
+    assert checked["snapshotRecords"] == roster.pin["snapshotRecordCount"] == release.row_counts[ROSTER_ALIAS] - 1
+    assert checked["regions"] == {name: entry["records"] for name, entry in roster.pin["regions"].items()}
+    # The roster issues nothing: every EIN identifier still rests on a bundle claim or a constructed example,
+    # so a roster row that shares an EIN or a name with an entity adds no identifier, label or merge.
+    tables = release.data_dir / "tables"
+    examples = sorted(row["ein"] for system in ("irs_eo", "sec") for row in _seed_source_payloads()[system][1])
+    with duckdb.connect() as con:
+        roster_only, owned, unowned = con.execute(
+            "SELECT (SELECT count(*) FROM read_parquet(?) i WHERE i.source_system = 'ein' AND NOT EXISTS ("
+            "          SELECT 1 FROM read_parquet(?) c WHERE c.source_system = 'ein' AND c.source_identifier = i.source_identifier)"
+            "        AND NOT list_contains(?, i.source_identifier)),"
+            "       (SELECT count(*) FROM read_parquet(?) r JOIN read_parquet(?) i ON i.source_system = 'ein' "
+            "          AND i.source_identifier = r.ein WHERE r.snapshot_date IS NOT NULL),"
+            "       (SELECT count(*) FROM read_parquet(?) r WHERE r.snapshot_date IS NOT NULL AND NOT EXISTS ("
+            "          SELECT 1 FROM read_parquet(?) i WHERE i.source_system = 'ein' AND i.source_identifier = r.ein))",
+            [str(tables / "linked/entity-identifiers.parquet"), str(tables / "source/bundle-identifier-claims.parquet"),
+             examples, str(tables / f"{ROSTER_ALIAS}.parquet"), str(tables / "linked/entity-identifiers.parquet"),
+             str(tables / f"{ROSTER_ALIAS}.parquet"), str(tables / "linked/entity-identifiers.parquet")],
+        ).fetchone()
+    assert roster_only == 0
+    # A supported lookup exists (a roster EIN an organization already holds) and most roster EINs stay unresolved.
+    assert owned > 0 and unowned > owned
     summary = json.loads((release.data_dir / "release-summary.json").read_bytes())
     assert not summary.get("fixtureOnly")

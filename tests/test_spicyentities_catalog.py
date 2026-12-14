@@ -23,6 +23,8 @@ from spicyentities.agencies import load_agency_view
 from functools import partial
 
 from spicyentities.bundles import OWNER_FILES, load_pins
+from spicyentities.irs_roster import PROVENANCE as ROSTER_PROVENANCE
+from spicyentities.irs_roster import load_roster, verify_release
 from spicyentities.landing import landed
 from spicyentities.witnesses import landed_witnesses
 from spicyentities.build import (
@@ -42,6 +44,7 @@ from spicyentities.ddk_backend import DdkSeedCatalogBackend
 from spicyentities.ledger import load_ledger
 from spicyentities.paths import CATALOG_PROJECT_PATH, DATAMAP_ROOT, FIXTURES_DIR, REPO_ROOT
 from spicyentities.rulings import SETTLED_RECORDS, WITHDRAWN_QUEUE_ROWS
+from tests._artifacts import require_external_artifacts
 
 # These tests bootstrap judgement history where no accepted release carries one;
 # an accepted release's history is still verified when one exists.
@@ -229,6 +232,7 @@ def test_catalog_structure_pks_zero_isolated_nodes_and_docspec_recipe_gate(
 
 @pytest.fixture(scope="module")
 def seed_release(tmp_path_factory, docspec_bin):
+    require_external_artifacts("Production seed_release fixture")
     root = tmp_path_factory.mktemp("seed-release")
     return build_seed_release(root / "catalog", backend=_load_ddk_seed_backend(), docspec=docspec_bin)
 
@@ -259,6 +263,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
         assert rep["location"].startswith(data_dir.resolve().as_uri() + "/")
     acquisitions = pq.read_table(data_dir / "tables/original/acquisitions.parquet").to_pylist()
     bundle_pins = load_pins()
+    roster = load_roster()
     sam_capture = datetime(2026, 8, 3, 22, 19, 50, tzinfo=UTC)
     originals = pq.read_table(data_dir / "tables/original/originals.parquet").to_pylist()
     first_seen = {row["sha256"]: row["first_seen_at"] for row in originals}
@@ -279,6 +284,11 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
             assert first_seen[row["sha256"]] == pinned_at
             assert row["fetched_at"] == (None if system in OWNER_FILES else pinned_at)
             assert row["source_url"] == pinned.source_url
+        elif system in roster.files:
+            # ss-c56x: the pinned IRS roster snapshot, with the capture time and publisher page its pin records.
+            pinned = roster.files[system]
+            assert row["sha256"] == pinned.sha256 and row["source_url"] == pinned.source_url
+            assert row["fetched_at"] == first_seen[row["sha256"]] == datetime.fromisoformat(pinned.fetched_at)
         else:
             assert row["fetched_at"] is None
             assert first_seen[row["sha256"]] == datetime.fromisoformat(SEED_OBSERVED_AT)
@@ -293,7 +303,9 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     for name, kind in OWNER_FILES.items():
         assert provenance.pop(name) == kind and bundle_pins[name].source_url is None, name
     assert {provenance.pop(name) for name in bundle_pins if name not in OWNER_FILES} == {"retained_phase2_bundle"}
+    assert {provenance.pop(name) for name in roster.files} == {ROSTER_PROVENANCE}
     assert set(provenance.values()) == {"constructed_fixture"}
+    assert verify_release(data_dir)["snapshotRecords"] == roster.pin["snapshotRecordCount"]
 
     # Verify releases[] and selections[] in catalog.ddk.json
     captured = load_catalog_artifacts(cat_dir, expected_lock_sha256=release.lock_sha256, audience="local")
@@ -305,8 +317,12 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     bundle_sources = [src for src in metadata["sources"] if src["reference"]["value"]["system"] in bundle_pins]
     assert len(bundle_sources) == len(bundle_pins)
     assert all(src["outcome"] == "retained" and src["reference"]["value"]["observedAt"] for src in bundle_sources)
+    roster_sources = [src for src in metadata["sources"] if src["reference"]["value"]["system"] in roster.files]
+    assert len(roster_sources) == len(roster.files)
+    assert all(src["outcome"] == "retained" and src["reference"]["value"]["observedAt"] for src in roster_sources)
     assert all(src["outcome"] == "unknown" and "observedAt" not in src["reference"]["value"]
-               for src in metadata["sources"] if src != sam_source and src not in bundle_sources)
+               for src in metadata["sources"]
+               if src != sam_source and src not in bundle_sources and src not in roster_sources)
     agency_source = next(row for row in metadata["sources"] if row["reference"]["value"]["system"] == "federal_agencies")
     assert {agency_source["id"], sam_source["id"]} <= set(versions[release.bindings["linked/organizations"]]["sources"])
     assert {agency_source["id"], sam_source["id"]} <= set(versions[release.bindings["answers/organization-crosswalk"]]["sources"])
@@ -603,7 +619,9 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
             alias, _ = constructed[src["system"]]
             raw = (data_dir / src["path"]).read_bytes()
             assert sha256(raw).hexdigest() == src["sha256"]
-            rows = pq.read_table(data_dir / f"tables/{alias}.parquet").to_pylist()
+            # The roster table also holds the pinned snapshot; a constructed source owns only the rows citing it.
+            rows = pq.read_table(data_dir / f"tables/{alias}.parquet",
+                                 filters=[("source_sha256", "=", src["sha256"])]).to_pylist()
             assert {row.pop("source_sha256") for row in rows} == {src["sha256"]}
             assert json.loads(json.dumps(rows, default=lambda value: value.isoformat())) == json.loads(raw)["records"]
 
@@ -1063,6 +1081,7 @@ def _check_docket_recipe(
 
 @pytest.mark.ddk_integration
 def test_seed_release_uses_and_publishes_copied_project_recipe(tmp_path, docspec_bin) -> None:
+    require_external_artifacts("Production seed release recipe test")
     from ddk.catalog_delivery import OUTPUT_SET, load_catalog_artifacts
 
     project_path = write_catalog_declarations(tmp_path / "copied")
@@ -1102,6 +1121,7 @@ def test_seed_release_uses_and_publishes_copied_project_recipe(tmp_path, docspec
 
 @pytest.mark.ddk_integration
 def test_seed_release_refuses_duplicate_crosswalk_keys_before_selection(tmp_path, docspec_bin) -> None:
+    require_external_artifacts("Production seed release crosswalk guard test")
     from ddk.catalog import build_catalog
     from ddk.catalog_delivery import load_catalog_artifacts
 
@@ -1541,6 +1561,7 @@ def test_seed_release_recovers_interrupted_first_publication(tmp_path, fake_docs
 
 @pytest.mark.ddk_integration
 def test_seed_release_result_stays_pinned_after_overwrite(tmp_path, docspec_bin, monkeypatch) -> None:
+    require_external_artifacts("Production seed release overwrite test")
     from ddk.catalog_delivery import load_catalog_artifacts
 
     catalog, data = tmp_path / "catalog", tmp_path / "data"

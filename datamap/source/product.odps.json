@@ -7,7 +7,7 @@
   "status": "active",
   "type": "source-aligned",
   "description": {
-    "purpose": "Sample rows for legislative, judicial, agency, procurement, corporate, tax, healthcare, campaign finance, and lobbying registry joins."
+    "purpose": "Sample rows for legislative, judicial, agency, procurement, corporate, tax, healthcare, campaign finance, and lobbying registry joins, and the complete pinned IRS exempt organization roster."
   },
   "outputPorts": [
     {

@@ -2,8 +2,8 @@
 
 Delegates every check, build, verification gate, and R2 upload to the existing
 verified SpicyEntities modules (`ddk_backend`, `sources`, `acquisitions.registry`,
-`agencies`, `bundles`, `ledger`, `build`, `report`, `precision`, `publish_public`,
-and optional `ddk_sidecar`) with zero duplicated policy logic.
+`agencies`, `bundles`, `irs_roster`, `ledger`, `build`, `report`, `precision`,
+`publish_public`, and optional `ddk_sidecar`) with zero duplicated policy logic.
 
 CLI usage:
     python -m spicyentities.refresh check [--check-network] [--strict-network] [--json-report <path>]
@@ -34,7 +34,7 @@ from uuid import uuid4
 import pyarrow.parquet as pq
 from refspec.registry.uei_cage_identifiers import SAM_ENTITY_3M_PUBLIC_PIN, parse_sam_entity_public_response
 
-from spicyentities import agencies, build, bundles, ledger, precision, publish_public, report, sources, spine_brake
+from spicyentities import agencies, build, bundles, irs_roster, ledger, precision, publish_public, report, sources, spine_brake
 from spicyentities.acquisitions.registry import REGISTRY as ACQUISITIONS_REGISTRY
 from spicyentities.ddk_backend import DdkSeedCatalogBackend
 from spicyentities.paths import CATALOG_PROJECT_PATH, DATAMAP_ROOT, FIXTURES_DIR, REPO_ROOT
@@ -298,9 +298,10 @@ def check_external_artifacts(
     *,
     pin_path: Path | None = None,
     ledger_path: Path = ledger.LEDGER_PATH,
+    roster_pin_path: Path | None = None,
     docspec: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Inspect local Phase 2 bundle files, sealed ledger shards, and DocSpec availability without failing."""
+    """Inspect local Phase 2 bundles, sealed ledger shards, pinned IRS EO BMF roster, and DocSpec availability."""
     pins = bundles.load_pins(pin_path)
     missing_bundles = sorted(name for name, pinned in pins.items() if not pinned.path.is_file())
     present_bundles = len(pins) - len(missing_bundles)
@@ -312,13 +313,26 @@ def check_external_artifacts(
     ]
     present_shards = len(manifest.shards) - len(missing_shards)
 
+    roster_error: str | None = None
+    try:
+        roster_files = irs_roster.pinned_files(roster_pin_path)
+        missing_roster = sorted(name for name, pinned in roster_files.items() if not pinned.path.is_file())
+        total_roster = len(roster_files)
+        present_roster = total_roster - len(missing_roster)
+    except Exception as exc:
+        missing_roster = ["pin"]
+        total_roster = 0
+        present_roster = 0
+        roster_error = f"{type(exc).__name__}: {exc}"
+
     docspec_resolved: str | None = None
     try:
         docspec_resolved = build.resolve_docspec_binary(docspec)
     except FileNotFoundError:
         docspec_resolved = None
 
-    available = len(missing_bundles) == 0 and len(missing_shards) == 0
+    roster_available = roster_error is None and total_roster > 0 and len(missing_roster) == 0
+    available = len(missing_bundles) == 0 and len(missing_shards) == 0 and roster_available
     return {
         "ok": True,
         "status": "passed",
@@ -334,6 +348,13 @@ def check_external_artifacts(
             "present": present_shards,
             "missing": len(missing_shards),
             "missingSample": missing_shards[:5],
+        },
+        "irsRoster": {
+            "total": total_roster,
+            "present": present_roster,
+            "missing": len(missing_roster),
+            "missingSample": missing_roster[:5],
+            **({"error": roster_error} if roster_error else {}),
         },
         "docspecAvailable": docspec_resolved is not None,
     }
@@ -975,9 +996,9 @@ def run_refresh(
     if mode == "full" and not preflight["externalArtifactsAvailable"]:
         preflight_ok = False
         preflight_errors.append(
-            "Full mode requires local Phase 2 bundles and sealed ledger shards "
-            "(externalArtifactsAvailable=False); set SPICYENTITIES_BUNDLES_ROOT and "
-            "SPICYENTITIES_LEDGER_STORE or run --mode fixture"
+            "Full mode requires local Phase 2 bundles, sealed ledger shards, and the pinned IRS EO BMF roster "
+            "(externalArtifactsAvailable=False); set SPICYENTITIES_BUNDLES_ROOT, "
+            "SPICYENTITIES_LEDGER_STORE, and SPICYENTITIES_IRS_EO_BMF_ROOT or run --mode fixture"
         )
     stages["preflight"] = {
         "ok": preflight_ok,
@@ -1260,7 +1281,10 @@ def format_markdown_summary(receipt: Mapping[str, Any]) -> str:
             elif name == "externalArtifacts":
                 b = entry.get("bundles") or {}
                 s = entry.get("ledgerShards") or {}
+                r = entry.get("irsRoster") or {}
                 detail = f"bundles={b.get('present')}/{b.get('total')}, shards={s.get('present')}/{s.get('total')}"
+                if r:
+                    detail += f", irsRoster={r.get('present')}/{r.get('total')}"
             else:
                 detail = str(entry.get("error") or entry.get("detail") or "")
             lines.append(f"| `{name}` | `{status}` | {detail} |")

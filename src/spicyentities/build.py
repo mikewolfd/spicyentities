@@ -64,6 +64,7 @@ from spicyentities.fixtures import (
 from spicyentities.precision import precision_gate
 from spicyentities.spine_brake import check_spine_churn
 from spicyentities.guards import DISCRIMINATED_SOURCES, SYSTEM_SOURCES, anchor_recovery_systems, witness_guards
+from spicyentities import irs_roster
 from spicyentities.ledger import Ledger, load_ledger
 from spicyentities.paths import CATALOG_PROJECT_PATH, DATAMAP_ROOT, FIXTURES_DIR, REPO_ROOT
 
@@ -283,7 +284,12 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # lda-foreign-entity, senate-nomination-office, and lda-covered-office), audited 150/150 on both strata with SAM DBA,
 # nominee-Designate, union-rep, politician-surname, and foreign-suffix negative controls.
 # seed-v42: source-reviewed witness redirects retain old IDs and do not imply testimony.
-SEED_VERSION = "seed-v42"
+# seed-v43 (ss-c56x): source/irs-exempt-organizations-ref holds the complete pinned IRS EO BMF snapshot (was one
+# constructed example) and gains zip_code, group_exemption_number, affiliation_code, snapshot_date and source_locator;
+# +0 ledger IDs, no identifier, label or merge. The declared entity-identifiers-ein -> irs-exempt-organizations-ref
+# relationship now resolves for existing catalog EIN identifiers present on the IRS roster (intended lookup; roster
+# rows remain reference-only and never feed identifier provenance or merges).
+SEED_VERSION = "seed-v43"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/people": ("wit-ct-people", "cl-scdb-receipts", "nom-receipts", "lda-lobbyists-receipts",
@@ -1350,9 +1356,17 @@ def _materialize_seed(
     # Compact fixture mode (`fixture_only=True`) uses only in-repo fixtures + synthetic stand-ins.
     observed = {"sam": (sam_captured_at, sam.captured_at, "Pinned SAM public response.")}
     pins: Pins | None = None
+    roster: irs_roster.Roster | None = None
     if fixture_only:
         sources[FIXTURE_SOURCE_SYSTEM] = (fixture_source_bytes(), "constructed_fixture", None, json_input)
     else:
+        # ss-c56x: the real IRS roster, read through its own pin. A missing, changed or incomplete snapshot
+        # refuses here; only fixture mode builds on the constructed example alone.
+        roster = irs_roster.load_roster()
+        for name, pinned in roster.files.items():
+            sources[name] = (roster.originals[name], irs_roster.PROVENANCE, pinned.source_url,
+                             ("application/vnd.apache.parquet", ".parquet"))
+            observed[name] = (datetime.fromisoformat(pinned.fetched_at).astimezone(UTC), pinned.fetched_at, roster.scope)
         # I1: one read of the pin manifest for the whole build; every bundle consumer reads through this snapshot.
         pins = load_pins()
         for name, pinned in sorted(pins.items()):
@@ -1442,6 +1456,9 @@ def _materialize_seed(
         alias: [{**row, "source_sha256": sha_by_system[system]} for row in rows]
         for system, (alias, rows) in constructed.items()
     })
+    if roster is not None:
+        rows_by_alias[irs_roster.ALIAS] = roster.rows(rows_by_alias[irs_roster.ALIAS],
+                                                      sha_by_system[irs_roster.ORGANIZATIONS])
     rows_by_alias["original/originals"] = originals_rows
     rows_by_alias["original/acquisitions"] = acquisitions_rows
 
@@ -1681,6 +1698,9 @@ def _materialize_seed(
             alias_sources[alias] |= {source_ids[digest] for digest in digests}
     # An identifier's provenance is the L1 record that carries its value.
     # One pass per L1 dataset (a discriminated dataset serves many systems; ss-9vzn).
+    # Iterating `rows_by_alias[irs_roster.ALIAS]` (a `BulkRows` list subclass in production) visits only its
+    # Python constructed-example row(s), never its `.bulk` Arrow slice: IRS EO BMF roster rows are reference
+    # records only and must never supply identifier provenance.
     holders: dict[tuple[str, str], set[str]] = defaultdict(set)
     readers: dict[tuple[str, str], list[str]] = defaultdict(list)  # (target, field) -> systems
     for system, sources_of_system in SYSTEM_SOURCES.items():
@@ -1707,6 +1727,9 @@ def _materialize_seed(
         import pyarrow.compute as pc
 
         for (target, field), systems in readers.items():
+            # ss-c56x: BulkRows IRS EO BMF roster rows never feed identifier provenance holders.
+            if f"source/{target}" == irs_roster.ALIAS:
+                continue
             ds_rows = rows_by_alias[f"source/{target}"]
             bulk = getattr(ds_rows, "bulk", None)
             if bulk is None or bulk.num_rows == 0:
@@ -1729,6 +1752,10 @@ def _materialize_seed(
                 for system in row_systems:
                     if (system, val) in needed_bulk_keys:
                         holders[(system, val)].add(source_ids[sha])
+    if roster is not None:
+        roster_source_id = source_ids[sha_by_system[irs_roster.ORGANIZATIONS]]
+        if any(roster_source_id in srcs for srcs in holders.values()):
+            raise ValueError("IRS EO BMF BulkRows roster rows must never feed identifier provenance holders")
     entity_sources: dict[str, set[str]] = defaultdict(set)
     for row in rows_by_alias["linked/entity-identifiers"]:
         sources = holders[(row["source_system"], row["source_identifier"])]

@@ -1,0 +1,58 @@
+{
+  "root": "../artifacts/spicyentities-irs-eo-bmf",
+  "ticket": "ss-c56x",
+  "family": "irs-eo-bmf",
+  "snapshotDate": "2026-12-08",
+  "declaredRecordCount": 1980059,
+  "snapshotRecordCount": 1990059,
+  "recordCountDetermination": "Publisher count typo (ss-c56x review, 2026-12-13): the page states 1,980,059; the four regional files and the 53 per-state files each hold the same 1,990,059 distinct EINs, and the three prior monthly counts rose from 1,964,958 to 1,984,891. The declared value is retained beside the observed one.",
+  "directorySha256": "sha256:3d7cfebe572ebdd879077232621f1aef9c869fc35b859edb73ec50d2b8616af2",
+  "generation": {
+    "artifactSha256": "52cbe1b9c6b80a3b3df068d20428df4d59e71e88445ffc2bc78fe8480a82c4b2",
+    "logicalId": "urn:spicy:artifact:spicy-regs-rollup-generation:e8dbde67d31a6e0c965762f50fd257c32e38af3501e6011283a31822fd06df01"
+  },
+  "regions": {
+    "eo1": {
+      "sourceUrl": "https://www.irs.gov/pub/irs-soi/eo1.csv",
+      "sourceSha256": "sha256:940690f5a66f4620e835ba71be0f4fc2c56ad19f549d6b4e22c1767cfe526162",
+      "bytes": 49306430,
+      "records": 281984
+    },
+    "eo2": {
+      "sourceUrl": "https://www.irs.gov/pub/irs-soi/eo2.csv",
+      "sourceSha256": "sha256:d97e07b3c8ffb152b21a0e496a84865b4751c4e82c26b3fb80394b13a087d62e",
+      "bytes": 127588127,
+      "records": 730311
+    },
+    "eo3": {
+      "sourceUrl": "https://www.irs.gov/pub/irs-soi/eo3.csv",
+      "sourceSha256": "sha256:04968a21fd88623ced3150fd3c438c36beb8b5b3d35b5936c2404bd22395df15",
+      "bytes": 167509257,
+      "records": 972661
+    },
+    "eo4": {
+      "sourceUrl": "https://www.irs.gov/pub/irs-soi/eo4.csv",
+      "sourceSha256": "sha256:3da1655ccc347cdaa8b81b773a474d7588aeec573df680f9d7409a2bfcdfa007",
+      "bytes": 894682,
+      "records": 5103
+    }
+  },
+  "files": [
+    {
+      "name": "irs-eo-bmf",
+      "path": "irs_eo_bmf.parquet",
+      "bytes": 123755097,
+      "sha256": "dc8cfeb6cdce3509348c278645c955917ce04743ac2fabd6db2c20c6452fb850",
+      "sourceUrl": "https://www.irs.gov/charities-non-profits/exempt-organizations-business-master-file-extract-eo-bmf",
+      "fetchedAt": "2026-12-13T09:08:37.076908+00:00"
+    },
+    {
+      "name": "irs-eo-bmf-region-files",
+      "path": "irs_eo_bmf_region_files.parquet",
+      "bytes": 8611,
+      "sha256": "9537835a97bb56e45ab95d0149b5cd26d347c1f47eab54a4d72365298d73761d",
+      "sourceUrl": "https://www.irs.gov/charities-non-profits/exempt-organizations-business-master-file-extract-eo-bmf",
+      "fetchedAt": "2026-12-13T09:08:37.076908+00:00"
+    }
+  ]
+}

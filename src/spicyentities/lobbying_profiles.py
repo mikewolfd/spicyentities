@@ -3,9 +3,12 @@
 What goes in: a scoped list of lobbying profiles (here, the profiles whose names regulatory comments
 use), every pinned version of the Senate LDA client and registrant tables, the pinned filings, and one
 lock-verified SpicyEntities release. What happens: every profile gets exactly one decision, built from
-its own source records. What comes out: decisions, candidate groups, links (proposed, held, rejected)
-and rows shaped for the judgement ledger and the review queue. Nothing here issues an ID, writes the
-ledger or lands a row; one later integration writer does that (AGENTS.md, Identity contract).
+its own source records. What comes out: decisions, candidate groups, links (proposed, held, rejected),
+proposed judgements (without writer-assigned `judgement_id` or `created_at`), and pre-landing review
+candidates (pairing real source identifiers under `landing._Lander.queue`'s sort order and `queue_id`
+recipe, without writer-assigned `source_sha256`, `disposition`, or `ruling`). Nothing here issues an
+ID, writes the ledger or lands a row; one later integration writer does that (AGENTS.md, Identity
+contract).
 
 The rules, each with the decision it comes from:
 
@@ -24,9 +27,11 @@ The rules, each with the decision it comes from:
   matching is not approved). Profiles sharing a normalized name form a candidate group; an existing
   organization with the same name is a review lead, strongest when it is the only one and the state
   agrees. EIN never merges (it corroborates a name lead, or is a lead of its own).
-- A prior current negative judgement rejects the link it names. A prior review-queue hold stays
-  attached to the profile. A profile missing from the retained source version is held until the
-  bundle is refreshed, because the release holds no claim for it.
+- A prior current negative judgement rejects the link it names. Open prior review-queue holds
+  (`disposition = 'held'`) stay attached to the profile with their rulings, separated from already-closed
+  queue rulings. A profile missing from the retained source version is held until the bundle is
+  refreshed, because the release holds no claim for it — and any self-filed pair with an unretained
+  side is also held (`held_source_version`), never proposed.
 - A rename keeps its decision: the decision ID is derived from the source system and ID, never the name.
   Amendments add filing evidence and never a second profile.
 
@@ -37,15 +42,22 @@ project's uv). The run is deterministic: the same inputs give byte-identical CSV
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 from collections.abc import Mapping, Sequence
+from datetime import date
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from spicyentities.acquisitions.manifest import sha256_file
-from spicyentities.guards import CURRENT_STATUSES, system_multiplicity
+from spicyentities.guards import (
+    CONTRIBUTION_TABLE_PATTERNS,
+    CURRENT_STATUSES,
+    DISCLOSURE_TABLE_PATTERNS,
+    system_multiplicity,
+)
 from spicyentities.names import NAME_RULE, normalized_sql
 
 RULE = "lda-profile-reconcile@1"
@@ -68,7 +80,18 @@ CATALOG_TABLES: Mapping[str, str] = {
     "in_review_queue": "linked/review-queue",
     "in_relationships": "linked/entity-relationships",
 }
-OUTPUTS = ("decisions", "groups", "links", "profile_names", "proposed_judgements", "review_rows")
+OUTPUTS = ("decisions", "groups", "links", "profile_names", "proposed_judgements", "review_candidates")
+# Columns of linked/review-queue (_seed_data.py) that only the integration writer can supply at landing time:
+# source_sha256 is the pinned bundle file digest in /original/originals; disposition and ruling come from
+# rulings.rule_queue() once the owner registers class rulings for lda-profile-* categories in rulings.py.
+REVIEW_CANDIDATE_WRITER_COLUMNS = ("source_sha256", "disposition", "ruling")
+# Extra candidate-provenance columns carried on lp_review_candidates beyond linked/review-queue.
+REVIEW_CANDIDATE_EXTRA_COLUMNS = ("link_id", "link_kind", "target_org_id", "prior_judgement_id")
+ALLOWED_LDA_TABLES: Mapping[str, str] = {
+    "clients": "lobbying_clients",
+    "registrants": "lobbying_registrants",
+    "filings": "lobbying_filings",
+}
 
 
 def can_anchor(system: str) -> bool:
@@ -96,6 +119,10 @@ def _tokens(expr: str) -> str:
 
 def _quoted(values: Sequence[str]) -> str:
     return ", ".join(f"'{v}'" for v in values)
+
+
+def _sql_str(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
 
 
 def _steps(as_of: str) -> list[str]:
@@ -186,16 +213,22 @@ WITH claims AS (SELECT source_system, source_identifier, min(claim_id) AS claim_
 owners AS (SELECT source_system, source_identifier, min(org_id) AS owner_org_id, count(DISTINCT org_id) AS owners
   FROM in_identifiers WHERE entity_kind = 'organization' AND source_system IN ({_quoted(SYSTEMS)}) AND {current}
   GROUP BY 1, 2),
-holds AS (SELECT source_system, source_identifier, list(DISTINCT category ORDER BY category) AS prior_hold_categories,
-    list(DISTINCT queue_id ORDER BY queue_id) AS prior_hold_queue_ids
-  FROM (SELECT left_source_system AS source_system, left_source_identifier AS source_identifier, category, queue_id
-        FROM in_review_queue
-        UNION ALL SELECT right_source_system, right_source_identifier, category, queue_id FROM in_review_queue)
+holds AS (SELECT source_system, source_identifier,
+    list(DISTINCT category ORDER BY category) FILTER (WHERE disposition = 'held') AS prior_hold_categories,
+    list(DISTINCT queue_id ORDER BY queue_id) FILTER (WHERE disposition = 'held') AS prior_hold_queue_ids,
+    list(DISTINCT ruling ORDER BY ruling) FILTER (WHERE disposition = 'held' AND ruling IS NOT NULL) AS prior_hold_rulings,
+    list(DISTINCT ruling ORDER BY ruling) FILTER (WHERE disposition = 'closed' AND ruling IS NOT NULL) AS prior_closed_rulings
+  FROM (SELECT left_source_system AS source_system, left_source_identifier AS source_identifier,
+          category, queue_id, disposition, ruling FROM in_review_queue
+        UNION ALL SELECT right_source_system, right_source_identifier,
+          category, queue_id, disposition, ruling FROM in_review_queue)
   WHERE source_system IN ({_quoted(SYSTEMS)}) GROUP BY 1, 2)
 SELECT p.source_system, p.source_identifier, c.claim_id, COALESCE(c.claims, 0) AS claims, c.claim_source,
   c.claim_status, c.claim_source_sha256, o.owner_org_id, COALESCE(o.owners, 0) AS owners,
   COALESCE(h.prior_hold_categories, []) AS prior_hold_categories,
-  COALESCE(h.prior_hold_queue_ids, []) AS prior_hold_queue_ids
+  COALESCE(h.prior_hold_queue_ids, []) AS prior_hold_queue_ids,
+  COALESCE(h.prior_hold_rulings, []) AS prior_hold_rulings,
+  COALESCE(h.prior_closed_rulings, []) AS prior_closed_rulings
 FROM lp_profiles AS p LEFT JOIN claims AS c USING (source_system, source_identifier)
 LEFT JOIN owners AS o USING (source_system, source_identifier)
 LEFT JOIN holds AS h USING (source_system, source_identifier)""",
@@ -229,9 +262,18 @@ SELECT DISTINCT e.decision_id, e.ein, i.org_id FROM lp_profile_eins AS e
 JOIN in_identifiers AS i ON i.source_system = 'ein' AND i.source_identifier = e.ein
   AND i.entity_kind = 'organization' AND {current.replace('valid_', 'i.valid_')}""",
         f"""CREATE OR REPLACE TEMP TABLE lp_org_primary AS
-SELECT org_id, arg_min(source_system, CASE WHEN COALESCE(is_primary, FALSE) THEN '0' ELSE '1' END || source_system || '|' || source_identifier) AS anchor_system,
-  arg_min(source_identifier, CASE WHEN COALESCE(is_primary, FALSE) THEN '0' ELSE '1' END || source_system || '|' || source_identifier) AS anchor_identifier
-FROM in_identifiers WHERE entity_kind = 'organization' AND org_id IS NOT NULL AND {current} GROUP BY org_id""",
+SELECT org_id,
+  arg_min(source_system,
+    CASE WHEN COALESCE(is_primary, FALSE) THEN '0' ELSE '1' END
+    || CASE WHEN {current} THEN '0' ELSE '1' END
+    || CASE WHEN source_system = 'ein' THEN '1' ELSE '0' END
+    || source_system || '|' || source_identifier) AS anchor_system,
+  arg_min(source_identifier,
+    CASE WHEN COALESCE(is_primary, FALSE) THEN '0' ELSE '1' END
+    || CASE WHEN {current} THEN '0' ELSE '1' END
+    || CASE WHEN source_system = 'ein' THEN '1' ELSE '0' END
+    || source_system || '|' || source_identifier) AS anchor_identifier
+FROM in_identifiers WHERE entity_kind = 'organization' AND org_id IS NOT NULL GROUP BY org_id""",
         f"""CREATE OR REPLACE TEMP TABLE lp_person_registrants AS
 SELECT DISTINCT a.source_identifier AS registrant_id FROM lp_all AS a
 JOIN in_relationships AS r ON r.relationship_type = 'lobbyist_at' AND r.subject_system = 'lda_lobbyist'
@@ -249,7 +291,7 @@ WHERE a.source_system = 'lda_registrant' AND a.name_key <> ''
 
 
 def _links_sql() -> str:
-    key_equal = "c.name_key = r.name_key"
+    key_equal = "c.name_key = r.name_key AND c.name_key <> ''"
     return f"""CREATE OR REPLACE TEMP TABLE lp_links AS
 WITH org_leads AS (
   SELECT decision_id, org_id, basis_rank, matched_label, FALSE AS bridge_only FROM lp_org_hits
@@ -277,6 +319,8 @@ org_ranked AS (
     OVER (PARTITION BY decision_id) AS exact_eligible FROM org),
 self AS (
   SELECT DISTINCT c.source_identifier AS client_id, r.source_identifier AS registrant_id, c.self_select,
+    COALESCE(c.in_retained, FALSE) AS client_retained, COALESCE(r.in_retained, FALSE) AS registrant_retained,
+    COALESCE(c.in_retained, FALSE) AND COALESCE(r.in_retained, FALSE) AS both_retained,
     {key_equal} AS same_name, c.loose_key = r.loose_key AND c.loose_key <> '' AS loose_name,
     c.current_name AS client_name, r.current_name AS registrant_name, c.source_locators AS client_locators,
     r.source_identifier IN (SELECT registrant_id FROM lp_person_registrants) AS registrant_person,
@@ -287,8 +331,8 @@ self AS (
     AND (EXISTS (SELECT 1 FROM lp_scope AS s WHERE s.source_system = 'lda_client' AND s.source_identifier = c.source_identifier)
       OR EXISTS (SELECT 1 FROM lp_scope AS s WHERE s.source_system = 'lda_registrant' AND s.source_identifier = r.source_identifier)))
 SELECT {_id('lpl', "'existing_org'", 'source_system', 'source_identifier', 'org_id')} AS link_id, 'existing_org' AS link_kind,
-  source_system AS left_system, source_identifier AS left_identifier, 'spicyentities_org' AS right_system,
-  org_id AS right_identifier, CASE
+  source_system AS left_system, source_identifier AS left_identifier, anchor_system AS right_system,
+  anchor_identifier AS right_identifier, org_id AS target_org_id, CASE
     WHEN negative_id IS NOT NULL THEN 'rejected_prior_negative'
     WHEN NOT org_current THEN 'rejected_not_current'
     WHEN separate_kind THEN 'held_separate_kind'
@@ -307,18 +351,21 @@ SELECT {_id('lpl', "'existing_org'", 'source_system', 'source_identifier', 'org_
 FROM org_ranked
 UNION ALL
 SELECT {_id('lpl', "'self_filer'", 'client_id', 'registrant_id')}, 'self_filer', 'lda_client', client_id,
-  'lda_registrant', registrant_id, CASE
+  'lda_registrant', registrant_id, CAST(NULL AS VARCHAR), CASE
     WHEN negative_id IS NOT NULL THEN 'rejected_prior_negative'
     WHEN registrant_person THEN 'held_registrant_named_as_person'
+    WHEN NOT both_retained THEN 'held_source_version'
     WHEN self_select AND same_name THEN 'proposed'
     WHEN self_select AND loose_name THEN 'held_self_select_name_variant'
     WHEN self_select THEN 'held_self_select_name_differs'
     WHEN self_select IS NULL THEN 'held_same_name_self_select_unstated'
     ELSE 'held_same_name_not_self_select' END,
-  CASE WHEN negative_id IS NULL AND NOT registrant_person AND self_select AND same_name THEN 'E2' END,
+  CASE WHEN negative_id IS NULL AND NOT registrant_person AND both_retained AND self_select AND same_name THEN 'E2' END,
   '{SELF_FILER_METHOD}', negative_id,
-  json_object('client_self_select', self_select, 'registrant_named_as_own_lobbyist', registrant_person, 'client_name', client_name, 'registrant_name', registrant_name,
-    'name_rule', '{NAME_RULE}', 'client_locators', client_locators)::VARCHAR
+  json_object('client_self_select', self_select, 'client_in_retained', client_retained,
+    'registrant_in_retained', registrant_retained, 'registrant_named_as_own_lobbyist', registrant_person,
+    'client_name', client_name, 'registrant_name', registrant_name, 'name_rule', '{NAME_RULE}',
+    'client_locators', client_locators)::VARCHAR
 FROM self"""
 
 
@@ -330,7 +377,7 @@ def _decisions_sql() -> str:
         return f"EXISTS (SELECT 1 FROM lp_links AS k WHERE k.link_kind = '{kind}' AND {side} AND {test})"
 
     mine = ("(k.left_system = p.source_system AND k.left_identifier = p.source_identifier) OR "
-            "(k.right_system = p.source_system AND k.right_identifier = p.source_identifier)")
+            "(k.link_kind = 'self_filer' AND k.right_system = p.source_system AND k.right_identifier = p.source_identifier)")
     return f"""CREATE OR REPLACE TEMP TABLE lp_decisions AS
 WITH linked AS (
   SELECT p.decision_id,
@@ -345,7 +392,7 @@ names AS (SELECT decision_id, list(name ORDER BY name_key) FILTER (WHERE NOT is_
 eins AS (SELECT decision_id, list(ein ORDER BY ein) AS eins FROM lp_profile_eins GROUP BY decision_id),
 rekeyed AS (SELECT p.decision_id, list(a.source_identifier ORDER BY a.source_identifier) AS retained_same_pair_ids
   FROM lp_profiles AS p JOIN lp_all AS a ON a.source_system = p.source_system AND a.in_retained
-    AND a.name_key = p.name_key AND a.registrant_id IS NOT DISTINCT FROM p.registrant_id
+    AND a.name_key = p.name_key AND p.name_key <> '' AND a.registrant_id IS NOT DISTINCT FROM p.registrant_id
   WHERE NOT p.in_retained GROUP BY p.decision_id),
 reach AS (SELECT p.decision_id, count(DISTINCT s.key_hash) AS comment_name_groups, max(g.posts) AS max_posts,
     max(g.dockets) AS max_dockets, COALESCE(bool_or(g.tax_form AND g.lobbying), FALSE) AS nonprofit_supported
@@ -384,6 +431,7 @@ SELECT decision_id, source_system, source_identifier, outcome, profile_basis, CA
     (SELECT registrant_id FROM lp_person_registrants) AS named_as_own_lobbyist,
   effective_date, strftime(first_captured_at, '%Y-%m-%dT%H:%M:%SZ') AS first_captured_at,
   claim_id, claims, claim_source, claim_status, owner_org_id, prior_hold_categories, prior_hold_queue_ids,
+  prior_hold_rulings, prior_closed_rulings,
   proposed_links, review_links, held_links, rejected_links, eins, comment_name_groups, max_posts, max_dockets,
   nonprofit_supported, COALESCE(filings, 0) AS filings, COALESCE(amendments, 0) AS amendments,
   COALESCE(registrations, 0) AS registrations, COALESCE(counterparties, 0) AS counterparties, first_filing_year,
@@ -396,10 +444,10 @@ FROM base"""
 
 def _groups_sql() -> str:
     return f"""CREATE OR REPLACE TEMP TABLE lp_groups AS
-WITH members AS (SELECT * FROM lp_decisions WHERE name_key IS NOT NULL),
+WITH members AS (SELECT * FROM lp_decisions WHERE name_key IS NOT NULL AND name_key <> ''),
 eins AS (SELECT d.candidate_key, list(DISTINCT e.ein ORDER BY e.ein) AS eins FROM members AS d
          JOIN lp_profile_eins AS e USING (decision_id) GROUP BY d.candidate_key),
-orgs AS (SELECT d.candidate_key, list(DISTINCT k.right_identifier ORDER BY k.right_identifier) AS existing_org_leads
+orgs AS (SELECT d.candidate_key, list(DISTINCT k.target_org_id ORDER BY k.target_org_id) AS existing_org_leads
          FROM members AS d JOIN lp_links AS k ON k.link_kind = 'existing_org' AND k.left_system = d.source_system
            AND k.left_identifier = d.source_identifier AND k.decision NOT LIKE 'rejected_%' GROUP BY d.candidate_key)
 SELECT m.candidate_key, m.name_key, mode(m.current_name ORDER BY m.current_name) AS display_name,
@@ -433,27 +481,77 @@ FROM lp_links WHERE decision = 'proposed'"""
 
 
 def _review_sql() -> str:
-    """Review-queue-shaped rows for every held or rejected link (the queue ID recipe is the landing's)."""
-    locator = f"'{RULE}#' || link_id"
-    return f"""CREATE OR REPLACE TEMP TABLE lp_review_rows AS
-SELECT 'rq-' || substr(sha256(concat_ws('|', 'lda-profile-' || replace(decision, '_', '-'), 'organization', left_system,
-    left_identifier, right_system, right_identifier, method_version, {locator})), 1, 16) AS queue_id,
-  'lda-profile-' || replace(decision, '_', '-') AS category, link_id, link_kind, 'organization' AS entity_kind,
-  left_system AS left_source_system, left_identifier AS left_source_identifier, right_system AS right_source_system,
-  right_identifier AS right_source_identifier,
-  CASE WHEN decision LIKE 'rejected_%' THEN 'negative' ELSE 'unsure' END AS proposed, evidence_grade, method_version,
-  {locator} AS locator, evidence AS detail, prior_judgement_id
-FROM lp_links WHERE decision <> 'proposed'"""
+    """Pre-landing review candidates for every held or rejected link (not drop-in linked/review-queue rows).
+
+    Existing-org leads pair real source identifiers (the organization's anchor_system/anchor_identifier, never
+    a fabricated org-ID scheme), sorted identically to landing._Lander.queue with the same queue_id hash recipe
+    and a required `reason` column. The integration writer supplies REVIEW_CANDIDATE_WRITER_COLUMNS
+    (`source_sha256` from the pinned bundle digest, plus `disposition` and `ruling` via rulings.rule_queue once
+    the owner rules the lda-profile-* categories) and drops REVIEW_CANDIDATE_EXTRA_COLUMNS.
+    """
+    return f"""CREATE OR REPLACE TEMP TABLE lp_review_candidates AS
+WITH ordered AS (
+  SELECT link_id, link_kind, decision, evidence_grade, method_version, prior_judgement_id, target_org_id, evidence,
+    'lda-profile-' || replace(decision, '_', '-') AS category,
+    '{RULE}#' || link_id AS locator,
+    CASE WHEN right_system IS NOT NULL AND right_identifier IS NOT NULL
+          AND (right_system < left_system OR (right_system = left_system AND right_identifier < left_identifier))
+         THEN right_system ELSE left_system END AS left_source_system,
+    CASE WHEN right_system IS NOT NULL AND right_identifier IS NOT NULL
+          AND (right_system < left_system OR (right_system = left_system AND right_identifier < left_identifier))
+         THEN right_identifier ELSE left_identifier END AS left_source_identifier,
+    CASE WHEN right_system IS NOT NULL AND right_identifier IS NOT NULL
+          AND (right_system < left_system OR (right_system = left_system AND right_identifier < left_identifier))
+         THEN left_system ELSE right_system END AS right_source_system,
+    CASE WHEN right_system IS NOT NULL AND right_identifier IS NOT NULL
+          AND (right_system < left_system OR (right_system = left_system AND right_identifier < left_identifier))
+         THEN left_identifier ELSE right_identifier END AS right_source_identifier
+  FROM lp_links WHERE decision <> 'proposed'
+)
+SELECT 'rq-' || substr(sha256(concat_ws('|', category, 'organization', left_source_system, left_source_identifier,
+    COALESCE(right_source_system, ''), COALESCE(right_source_identifier, ''), method_version, locator)), 1, 16) AS queue_id,
+  category,
+  CASE decision
+    WHEN 'rejected_prior_negative' THEN 'A current negative judgement already rejects this pair.'
+    WHEN 'rejected_not_current' THEN 'The target organization is missing or no longer current (merged, split, or withdrawn).'
+    WHEN 'held_separate_kind' THEN 'The target organization is a separate legal kind (political committee, PAC, reporting trust, or provisional school unit).'
+    WHEN 'review_name_state' THEN 'One current organization shares the exact normalized name and state; name and location alone require review (ADJUDICATION D9).'
+    WHEN 'held_state_unconfirmed' THEN 'One current organization shares the exact normalized name, but the state differs or is missing.'
+    WHEN 'held_ambiguous_name' THEN 'More than one current organization shares this exact normalized name.'
+    WHEN 'held_noncurrent_label' THEN 'The exact name matches only a former or non-current organization label.'
+    WHEN 'held_loose_name' THEN 'The name matches only after loosening legal suffixes or punctuation.'
+    WHEN 'held_bridge_other_label' THEN 'A comment-bridge lead names this organization under a different label.'
+    WHEN 'held_ein_never_merge_key' THEN 'Only a shared EIN connects the profile and organization; EIN is never a merge key.'
+    WHEN 'held_registrant_named_as_person' THEN 'The registrant name matches one of its own lobbyists and may be an individual rather than an organization.'
+    WHEN 'held_source_version' THEN 'At least one side of the self-filed pair is absent from the retained source version; refresh the bundle before any judgement lands.'
+    WHEN 'held_self_select_name_variant' THEN 'The registrant marked the client as itself, but the names match only loosely.'
+    WHEN 'held_self_select_name_differs' THEN 'The registrant marked the client as itself, but the normalized names differ or are blank.'
+    WHEN 'held_same_name_self_select_unstated' THEN 'Client and registrant share one normalized name, but the source omits client_self_select.'
+    WHEN 'held_same_name_not_self_select' THEN 'Client and registrant share one normalized name, but the source marks client_self_select false.'
+    ELSE 'Held for owner review (' || decision || ').' END AS reason,
+  'organization' AS entity_kind,
+  left_source_system, left_source_identifier, right_source_system, right_source_identifier,
+  CASE WHEN decision LIKE 'rejected_%' THEN 'negative' ELSE 'unsure' END AS proposed,
+  evidence_grade, method_version, locator, evidence AS detail,
+  link_id, link_kind, target_org_id, prior_judgement_id
+FROM ordered"""
 
 
 def reconcile(con: Any, *, as_of: str) -> None:
     """Build the `lp_*` tables from the `in_*` views already registered on `con`. Reads only; lands nothing."""
+    as_of = date.fromisoformat(as_of).isoformat()
     for system in SYSTEMS:
         if can_anchor(system):
             raise ValueError(f"{system} became once_per_entity: the grouping rule (ADJUDICATION D8) no longer applies")
     con.execute("SET TimeZone = 'UTC'")
     for step in _steps(as_of):
         con.execute(step)
+    dupes = con.execute(
+        "SELECT source_system, source_identifier, version_rank, count(*) FROM lp_versions "
+        "GROUP BY source_system, source_identifier, version_rank HAVING count(*) > 1 ORDER BY 1, 2, 3 LIMIT 5"
+    ).fetchall()
+    if dupes:
+        raise ValueError(f"Duplicate profile IDs within one source version (nondeterministic arg_max): {dupes}")
     missing = con.execute("SELECT count(*) FROM lp_scope").fetchone()[0] - con.execute(
         "SELECT count(*) FROM lp_decisions").fetchone()[0]
     if missing:
@@ -492,6 +590,7 @@ def summary(con: Any) -> dict[str, Any]:
                        "CAST(sum(registrant_profiles) AS BIGINT) AS registrant_profiles FROM lp_groups GROUP BY 1, 2 ORDER BY 1, 2"),
         "flags": rows("SELECT count(*) FILTER (WHERE renamed) AS renamed, count(*) FILTER (WHERE amendments > 0) AS with_amendments, "
                       "count(*) FILTER (WHERE len(prior_hold_categories) > 0) AS with_prior_holds, "
+                      "count(*) FILTER (WHERE len(prior_closed_rulings) > 0) AS with_prior_closed_queue_rows, "
                       "count(*) FILTER (WHERE rejected_links > 0) AS with_rejected_links, "
                       "count(*) FILTER (WHERE self_select IS NULL AND source_system = 'lda_client') AS clients_self_select_unstated, "
                       "count(*) FILTER (WHERE named_as_own_lobbyist) AS registrants_named_as_own_lobbyist, "
@@ -514,7 +613,8 @@ def trace(con: Any, system: str, identifier: str) -> dict[str, Any]:
         "names": rows("SELECT name, name_key, is_current, first_posted, last_posted, filings, seen_in FROM lp_profile_names "
                       "WHERE source_system = ? AND source_identifier = ? ORDER BY name_key", system, identifier),
         "links": rows("SELECT * FROM lp_links WHERE (left_system = ? AND left_identifier = ?) OR "
-                      "(right_system = ? AND right_identifier = ?) ORDER BY link_id", system, identifier, system, identifier),
+                      "(link_kind = 'self_filer' AND right_system = ? AND right_identifier = ?) ORDER BY link_id",
+                      system, identifier, system, identifier),
         "group": rows("SELECT g.* FROM lp_groups AS g JOIN lp_decisions AS d USING (candidate_key) "
                       "WHERE d.source_system = ? AND d.source_identifier = ?", system, identifier),
     }
@@ -532,8 +632,41 @@ def _verified(entry: Mapping[str, str]) -> str:
     return str(path).replace("'", "''")
 
 
-def release_tables(catalog_dir: Path, lock_sha256: str, release: str) -> dict[str, dict[str, str]]:
-    """Each needed table of a lock-verified release: its file and the digest the release pins for it."""
+def _require_lda_table(kind: str, entry: Mapping[str, str]) -> str:
+    """Enforce the statutory wall and expected LDA table stem on an actual input file path."""
+    from spicyentities.relationships import require_allowed
+
+    table = Path(entry["path"]).stem
+    lowered = table.lower()
+    for pattern in (*CONTRIBUTION_TABLE_PATTERNS, *DISCLOSURE_TABLE_PATTERNS):
+        if fnmatch.fnmatchcase(lowered, pattern.replace("%", "*")):
+            raise ValueError(f"Statutory wall: {table} is a contribution or disclosure table; lobbying_profiles refuses it")
+    # `lobbying_clients` and `lobbying_filings` sit on relationships.SOURCE_TABLES; validate through its allowlist.
+    # `lobbying_registrants` is a registrant directory table (not an edge source), so we check it against the
+    # statutory-wall patterns and expected stem directly rather than widening relationships.SOURCE_TABLES (AGENTS.md).
+    if kind in ("clients", "filings"):
+        require_allowed(table)
+    expected = ALLOWED_LDA_TABLES[kind]
+    if table != expected:
+        raise ValueError(f"Expected LDA {kind} table {expected!r}, found {table!r} ({entry['path']})")
+    return table
+
+
+def _release_as_of(catalog: Mapping[str, Any], release: str) -> str:
+    """The effective `as_of` date the lock-verified catalog's selection records for `release`."""
+    dates = set()
+    for sel in catalog.get("selections", ()):
+        if sel.get("release") == release and sel.get("observedAt"):
+            dates.add(date.fromisoformat(str(sel["observedAt"])[:10]).isoformat())
+    if len(dates) != 1:
+        raise ValueError(
+            f"Verified catalog must record exactly one selection observedAt date for release {release!r}, found {sorted(dates)}"
+        )
+    return next(iter(dates))
+
+
+def release_bundle(catalog_dir: Path, lock_sha256: str, release: str) -> tuple[dict[str, dict[str, str]], str]:
+    """Each needed table of a lock-verified release and the catalog's own `as_of` date."""
     from ddk.catalog_delivery import load_catalog_artifacts
 
     catalog = load_catalog_artifacts(Path(catalog_dir), expected_lock_sha256=lock_sha256, audience="local").catalog
@@ -546,7 +679,13 @@ def release_tables(catalog_dir: Path, lock_sha256: str, release: str) -> dict[st
         if parts.scheme != "file" or parts.netloc:
             raise ValueError(f"{dataset} is not an exact local file: {reference['location']}")
         out[view] = {"path": unquote(parts.path), "sha256": reference["sha256"], "dataset": dataset}
-    return out
+    return out, _release_as_of(catalog, release)
+
+
+def release_tables(catalog_dir: Path, lock_sha256: str, release: str) -> dict[str, dict[str, str]]:
+    """Each needed table of a lock-verified release: its file and the digest the release pins for it."""
+    tables, _ = release_bundle(catalog_dir, lock_sha256, release)
+    return tables
 
 
 def load_inputs(con: Any, inputs: Mapping[str, Any]) -> dict[str, Any]:
@@ -555,7 +694,7 @@ def load_inputs(con: Any, inputs: Mapping[str, Any]) -> dict[str, Any]:
     scope, read = inputs["scope"], {}
 
     def view(name: str, entry: Mapping[str, str], select: str) -> None:
-        con.execute(f"CREATE OR REPLACE TEMP VIEW {name} AS {select.format(file=_verified(entry))}")
+        con.execute(f"CREATE OR REPLACE TEMP VIEW {name} AS {select.replace('{file}', _verified(entry))}")
         read[name] = {"path": entry["path"], "sha256": entry["sha256"]}
 
     posts = _verified(scope["posts"])
@@ -567,27 +706,59 @@ def load_inputs(con: Any, inputs: Mapping[str, Any]) -> dict[str, Any]:
          "SELECT key_hash, posts, dockets, agencies, tax_form, lobbying, tax_ids FROM read_csv('{file}', header = true)")
     view("in_bridge_leads", scope["bridge_leads"],
          "SELECT DISTINCT channel, ref, org_id, route FROM '{file}' WHERE channel IN ('client', 'registrant')")
-    clients, registrants = [], []
+    clients, registrants, filings = [], [], []
     for rank, version in enumerate(inputs["lda_versions"]):
-        tag = f"'{version['version']}' AS version, {rank} AS version_rank, {str(bool(version['retained'])).upper()} AS retained"
+        ver_sql = _sql_str(str(version["version"]))
+        tag = f"{ver_sql} AS version, {rank} AS version_rank, {str(bool(version['retained'])).upper()} AS retained"
         for kind, into in (("clients", clients), ("registrants", registrants)):
+            _require_lda_table(kind, version[kind])
             file = _verified(version[kind])
             read[f"lda_{kind}@{version['version']}"] = dict(version[kind])
-            into.append(f"SELECT {tag}, '{version[kind]['sha256']}' AS file_sha256, * REPLACE "
+            into.append(f"SELECT {tag}, {_sql_str(version[kind]['sha256'])} AS file_sha256, * REPLACE "
                         f"(CAST(captured_at AS TIMESTAMP) AS captured_at) FROM '{file}'")
         if "filings" in version:
-            from spicyentities.relationships import require_allowed
-            require_allowed("lobbying_filings")
-            view("in_filings", version["filings"],
-                 "SELECT filing_uuid, filing_type_display, filing_year, dt_posted, registrant_id, registrant_name, "
-                 "client_id, client_name, termination_date FROM '{file}'")
+            _require_lda_table("filings", version["filings"])
+            file = _verified(version["filings"])
+            read[f"lda_filings@{version['version']}"] = dict(version["filings"])
+            filings.append(
+                f"SELECT {rank} AS _version_rank, filing_uuid, filing_type_display, filing_year, dt_posted, "
+                f"registrant_id, registrant_name, client_id, client_name, termination_date FROM '{file}'"
+            )
+    if not clients or not registrants:
+        raise ValueError("lda_versions must include at least one version with clients and registrants")
+    if not filings:
+        raise ValueError("At least one lda_versions entry must provide a pinned filings file")
     con.execute("CREATE OR REPLACE TEMP VIEW in_clients AS " + " UNION ALL BY NAME ".join(clients))
     con.execute("CREATE OR REPLACE TEMP VIEW in_registrants AS " + " UNION ALL BY NAME ".join(registrants))
+    if len(filings) == 1:
+        con.execute(f"CREATE OR REPLACE TEMP VIEW in_filings AS SELECT * EXCLUDE (_version_rank) FROM ({filings[0]})")
+    else:
+        union = " UNION ALL ".join(filings)
+        con.execute(
+            f"CREATE OR REPLACE TEMP VIEW in_filings AS SELECT * EXCLUDE (_version_rank) FROM ({union}) "
+            "QUALIFY row_number() OVER (PARTITION BY filing_uuid ORDER BY _version_rank DESC) = 1"
+        )
     release = inputs["release"]
-    for name, entry in release_tables(Path(release["catalog"]), release["lock_sha256"], release["id"]).items():
+    tables, catalog_as_of = release_bundle(Path(release["catalog"]), release["lock_sha256"], release["id"])
+    requested_as_of = release.get("as_of")
+    if requested_as_of is not None:
+        if date.fromisoformat(str(requested_as_of)).isoformat() != catalog_as_of:
+            raise ValueError(
+                f"inputs release.as_of ({requested_as_of!r}) differs from the verified catalog's observedAt date "
+                f"({catalog_as_of!r}) for release {release['id']!r}"
+            )
+    for name, entry in tables.items():
         view(name, entry, "SELECT * FROM '{file}'")
         read[name]["dataset"] = entry["dataset"]
-    return {"release": {k: release[k] for k in ("id", "lock_sha256", "catalog", "as_of")}, "files": read}
+    return {
+        "release": {
+            "id": release["id"],
+            "lock_sha256": release["lock_sha256"],
+            "catalog": release["catalog"],
+            "as_of": catalog_as_of,
+        },
+        "files": read,
+    }
 
 
 def export(con: Any, out: Path) -> dict[str, str]:
@@ -596,8 +767,10 @@ def export(con: Any, out: Path) -> dict[str, str]:
     digests = {}
     for name in OUTPUTS:
         ordered = f"(SELECT * FROM lp_{name} ORDER BY ALL)"  # the first column is the row's ID
-        con.execute(f"COPY {ordered} TO '{out / (name + '.csv')}' (FORMAT csv, HEADER)")
-        con.execute(f"COPY {ordered} TO '{out / (name + '.parquet')}' (FORMAT parquet)")
+        csv_sql = _sql_str(str(out / f"{name}.csv"))
+        parquet_sql = _sql_str(str(out / f"{name}.parquet"))
+        con.execute(f"COPY {ordered} TO {csv_sql} (FORMAT csv, HEADER)")
+        con.execute(f"COPY {ordered} TO {parquet_sql} (FORMAT parquet)")
         digests[name] = sha256_file(out / f"{name}.csv")
     return digests
 
@@ -607,7 +780,7 @@ def run(inputs: Mapping[str, Any], out: Path, *, traces: Sequence[tuple[str, str
 
     con = duckdb.connect(config={"threads": 4, "memory_limit": "4GB"})
     manifest = load_inputs(con, inputs)
-    reconcile(con, as_of=inputs["release"]["as_of"])
+    reconcile(con, as_of=manifest["release"]["as_of"])
     result = {"inputs": manifest, "summary": summary(con), "outputs_csv_sha256": export(con, out),
               "traces": {f"{s}:{i}": trace(con, s, i) for s, i in traces}}
     (out / "summary.json").write_text(json.dumps(result, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8")

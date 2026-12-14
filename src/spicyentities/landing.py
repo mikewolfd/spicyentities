@@ -35,6 +35,7 @@ import pyarrow as pa
 
 from spicyentities.bundles import OneSlot, Pins, load_pins
 from spicyentities.guards import judgement_id, system_multiplicity, system_pattern
+from spicyentities.label_hygiene import is_poison_org_label
 from spicyentities.ledger import Ledger, load_ledger
 from spicyentities.relationships import RL4_METHOD, landed_insiders
 from spicyentities.rulings import S8_CONFIRMED_PERSONS, S8_REKIND_SINCE, S8_REKINDED, SHEET, TRUST_MARKERS
@@ -1521,6 +1522,10 @@ class _Lander:
             if owner in split_owners and name in later_era_names:
                 continue  # Wikidata and ROR label the earlier holder with the later holder's names
             if name == spec["row"]["canonical_name"] and label_kind != "former":
+                continue
+            if label_kind in {"alias", "matching_alias", "short"} and is_poison_org_label(
+                name, label_kind=label_kind
+            ):
                 continue
             if (owner, label_kind, name) in seen_labels:
                 continue

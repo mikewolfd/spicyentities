@@ -303,3 +303,26 @@ def test_roster_bulk_rows_never_feed_identifier_provenance_holders(
             tmp_path / "orphan", schemas, {}, backend=_NoopExecBackend(), docspec_bin="",  # type: ignore[arg-type]
             prior=build._PriorRelease(None, None, None), fixture_only=False,
         )
+
+
+def test_missing_irs_roster_checks_presence_only_and_never_swallows_corrupt_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Held-branch W1: corrupt roster bytes must fail tests loudly instead of skipping via missing_irs_roster."""
+    from tests._artifacts import missing_irs_roster
+
+    pin_path = pinned(tmp_path, monkeypatch)
+    monkeypatch.setattr(irs_roster, "PIN_PATH", pin_path)
+    assert missing_irs_roster() is None
+
+    # Corrupt bytes on disk: files still exist, so missing_irs_roster returns None and load_roster fails loudly.
+    org_file = tmp_path / "generation" / "irs_eo_bmf.parquet"
+    org_file.write_bytes(b"corrupt")
+    assert missing_irs_roster() is None
+    with pytest.raises(RosterError):
+        irs_roster.load_roster(pin_path)
+
+    # Absent file: missing_irs_roster reports the missing path so external-artifact tests skip cleanly.
+    org_file.unlink()
+    missing = missing_irs_roster()
+    assert missing is not None and "irs_eo_bmf.parquet" in missing

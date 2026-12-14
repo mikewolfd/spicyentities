@@ -1754,9 +1754,8 @@ def _materialize_seed(
                         holders[(system, val)].add(source_ids[sha])
     if roster is not None:
         roster_source_id = source_ids[sha_by_system[irs_roster.ORGANIZATIONS]]
-        assert all(roster_source_id not in srcs for srcs in holders.values()), (
-            "IRS EO BMF BulkRows roster rows must never feed identifier provenance holders"
-        )
+        if any(roster_source_id in srcs for srcs in holders.values()):
+            raise ValueError("IRS EO BMF BulkRows roster rows must never feed identifier provenance holders")
     entity_sources: dict[str, set[str]] = defaultdict(set)
     for row in rows_by_alias["linked/entity-identifiers"]:
         sources = holders[(row["source_system"], row["source_identifier"])]

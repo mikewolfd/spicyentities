@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from spicyentities.bundles import load_pins
-from spicyentities.irs_roster import RosterError, load_roster
+from spicyentities.irs_roster import pinned_files
 from spicyentities.ledger import LEDGER_PATH, manifest_path_for, read_manifest
 
 
@@ -39,12 +39,10 @@ def require_ledger_shards() -> None:
 
 
 def missing_irs_roster() -> str | None:
-    """Why the pinned IRS EO BMF roster cannot be read, or None when it loads complete."""
-    try:
-        load_roster()
-    except RosterError as exc:
-        return str(exc)
-    return None
+    """Return missing pinned IRS EO BMF roster paths (never swallow corrupt-roster load errors)."""
+    files = pinned_files()
+    missing = [f"{name} ({pinned.path})" for name, pinned in files.items() if not pinned.path.is_file()]
+    return ", ".join(missing) if missing else None
 
 
 def missing_external_artifacts() -> list[str]:

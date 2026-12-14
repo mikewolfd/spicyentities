@@ -127,7 +127,7 @@ def _is_reviewed_count_mismatch(
     if not reviewed:
         return False
     expected_regions = reviewed.get("regions")
-    if expected_regions is not None and dict(region_sha256s) != dict(expected_regions):
+    if expected_regions is None or dict(region_sha256s) != dict(expected_regions):
         return False
     return (
         (reviewed["declared"], reviewed["observed"]) == (declared, observed)

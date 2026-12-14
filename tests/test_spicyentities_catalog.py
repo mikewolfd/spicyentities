@@ -958,12 +958,35 @@ def test_dated_successions_land_and_the_walk_matches_the_view(seed_release) -> N
 
 @pytest.mark.ddk_integration("DDK_SPICYGOV_DOCKET_COMMENTS_SQL")
 def test_spicygov_docket_recipe_and_coverage_gate(tmp_path, docspec_bin, seed_release) -> None:
+    _check_docket_recipe(
+        tmp_path, docspec_bin, seed_release.catalog_dir, seed_release.lock_sha256,
+        expected_version_id=seed_release.bindings["linked/entity-matches"],
+    )
+
+
+@pytest.mark.ddk_integration(
+    "DDK_SPICYGOV_DOCKET_COMMENTS_SQL", "DDK_PREVIEW_SPICYENTITIES_DIR", "DDK_PREVIEW_SPICYENTITIES_LOCK_SHA256",
+)
+def test_precompiled_preview_docket_recipe_and_coverage_gate(tmp_path, docspec_bin) -> None:
+    """Exercise the same consumer against an independently pinned catalog without rebuilding it."""
+    assert PREVIEW_PEER_DIR is not None
+    _check_docket_recipe(tmp_path, docspec_bin, PREVIEW_PEER_DIR, PREVIEW_PEER_PIN)
+
+
+def _check_docket_recipe(
+    tmp_path: Path, docspec_bin: str, catalog_dir: Path, lock_sha256: str, *, expected_version_id: str | None = None,
+) -> None:
     from ddk.catalog_delivery import load_catalog_artifacts
 
-    release = seed_release
-    catalog = load_catalog_artifacts(release.catalog_dir, expected_lock_sha256=release.lock_sha256, audience="local")
-    version_id = release.bindings["linked/entity-matches"]
-    match_ref = next(v["reference"]["value"] for v in catalog.catalog["versions"] if v["id"] == version_id)
+    coverage = read_seed_match_coverage(catalog_dir, expected_lock_sha256=lock_sha256, backend=_load_ddk_seed_backend())
+    assert coverage[COMMENT_SYSTEM] == "uncovered"
+    with pytest.raises(ValueError, match="regulations_gov_comment is uncovered"):
+        require_complete_match_coverage(coverage, COMMENT_SYSTEM)
+    catalog = load_catalog_artifacts(catalog_dir, expected_lock_sha256=lock_sha256, audience="local")
+    version, = (v for v in catalog.catalog["versions"] if v["dataset"] == "linked/entity-matches")
+    if expected_version_id is not None:
+        assert version["id"] == expected_version_id
+    match_ref = version["reference"]["value"]
     matches = Path(unquote(urlsplit(match_ref["location"]).path))
     comments, rulemakings = tmp_path / "comments.parquet", tmp_path / "rulemakings.parquet"
     pq.write_table(pa.table({
@@ -979,26 +1002,38 @@ def test_spicygov_docket_recipe_and_coverage_gate(tmp_path, docspec_bin, seed_re
         "agency_organization_id": ["org:agency"],
     }), rulemakings)
 
-    # Exercise RefSpec's producer coverage API with SpicyGov's unmodified SQL.
-    # Adoption in SpicyGov's answer path is tracked outside RefSpec.
+    # Frozen three-input recipe from spicygov-datamap 9d551d0. Only the organization answer should change.
+    legacy_sql = (Path(__file__).parent / "data/docket-comments-v1.sql").read_text(encoding="utf-8")
     sql = Path(os.environ["DDK_SPICYGOV_DOCKET_COMMENTS_SQL"]).read_text(encoding="utf-8")
     inputs = {"regulations_comments": comments, "rulemakings": rulemakings, "entity_matches": matches}
-    uncovered = _run_docket_sql(tmp_path / "uncovered", docspec_bin, sql=sql, inputs=inputs,
-                                pins={str(matches): match_ref["sha256"]})
-    assert [(row["docket_id"], row["comments_posted"]) for row in uncovered] == [
-        ("ACF-2026-0595", 1), ("ACF-2026-0596", 2),
+    pins = {str(matches): match_ref["sha256"], str(comments): sha256(comments.read_bytes()).hexdigest()}
+    legacy = _run_docket_sql(tmp_path / "legacy", docspec_bin, sql=legacy_sql, inputs=inputs, pins=pins)
+    assert [(r["docket_id"], r["comments_posted"], r["organizations_commenting"]) for r in legacy] == [
+        ("ACF-2026-0595", 1, 0), ("ACF-2026-0596", 2, 0),
     ]
 
-    def organization_count(row, coverage):
-        require_complete_match_coverage(coverage, COMMENT_SYSTEM)
-        return row["organizations_commenting"]
+    def coverage_file(status: str, entity_lock: str, *, second_only: bool = False) -> Path:
+        path = tmp_path / f"{status}-coverage.parquet"
+        rows = pa.table({
+            "docket_id": ["ACF-2026-0595", "ACF-2026-0596"],
+            "coverage_status": [status] * 2,
+            "comments_posted": [1, 2],
+            "entity_lock_sha256": [entity_lock] * 2,
+            "comments_sha256": [pins[str(comments)]] * 2,
+        })
+        pq.write_table(rows.slice(1) if second_only else rows, path)
+        return path
 
-    coverage = read_seed_match_coverage(release.catalog_dir, expected_lock_sha256=release.lock_sha256,
-                                        backend=_load_ddk_seed_backend())
-    for row in uncovered:
-        with pytest.raises(ValueError, match="regulations_gov_comment is uncovered"):
-            organization_count(row, coverage)
+    uncovered = _run_docket_sql(
+        tmp_path / "uncovered", docspec_bin, sql=sql, pins=pins,
+        inputs={**inputs, "organization_coverage": coverage_file(coverage[COMMENT_SYSTEM], lock_sha256)},
+    )
+    assert uncovered == [
+        {**row, "organizations_commenting": None, "organization_coverage_status": "uncovered"}
+        for row in legacy
+    ]
 
+    # Isolate synthetic matches and coverage from the real release and its lock.
     complete_matches = tmp_path / "complete-matches.parquet"
     pq.write_table(pa.table({
         "source_key": ["ACF-2026-0595-0001", "ACF-2026-0596-0001", "ACF-2026-0596-0002"],
@@ -1006,10 +1041,23 @@ def test_spicygov_docket_recipe_and_coverage_gate(tmp_path, docspec_bin, seed_re
         "entity_kind": ["person", "organization", "organization"],
         "entity_id": ["person:example", "org:example", "org:example"],
     }), complete_matches)
-    complete = _run_docket_sql(tmp_path / "complete", docspec_bin, sql=sql,
-                               inputs={**inputs, "entity_matches": complete_matches})
-    assert [(row["docket_id"], organization_count(row, {COMMENT_SYSTEM: "complete"})) for row in complete] == [
-        ("ACF-2026-0595", 0), ("ACF-2026-0596", 1),
+    synthetic = {**inputs, "entity_matches": complete_matches}
+    synthetic_lock = sha256(b"synthetic docket catalog").hexdigest()
+    partial_rows = _run_docket_sql(
+        tmp_path / "partial", docspec_bin, sql=sql,
+        inputs={**synthetic, "organization_coverage": coverage_file("partial", synthetic_lock, second_only=True)},
+    )
+    assert [(r["organization_coverage_status"], r["organizations_commenting"]) for r in partial_rows] == [
+        ("missing", None), ("partial", None),
+    ]
+    require_complete_match_coverage({COMMENT_SYSTEM: "complete"}, COMMENT_SYSTEM)
+    complete = _run_docket_sql(
+        tmp_path / "complete", docspec_bin, sql=sql,
+        inputs={**synthetic, "organization_coverage": coverage_file("complete", synthetic_lock)},
+    )
+    assert complete == [
+        {**row, "organizations_commenting": count, "organization_coverage_status": "complete"}
+        for row, count in zip(legacy, (0, 1), strict=True)
     ]
 
 

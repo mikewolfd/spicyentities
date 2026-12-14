@@ -277,6 +277,7 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           SPICYENTITIES_BUNDLES_ROOT: ${{ vars.SPICYENTITIES_BUNDLES_ROOT }}
           SPICYENTITIES_LEDGER_STORE: ${{ vars.SPICYENTITIES_LEDGER_STORE }}
+          SPICYENTITIES_IRS_EO_BMF_ROOT: ${{ vars.SPICYENTITIES_IRS_EO_BMF_ROOT }}
           SPICYENTITIES_CATALOG_DIR: ${{ vars.SPICYENTITIES_CATALOG_DIR }}
         run: |
           set -euo pipefail
@@ -302,6 +303,9 @@ jobs:
           fi
           if [ -z "${SPICYENTITIES_LEDGER_STORE:-}" ] || [ ! -d "${SPICYENTITIES_LEDGER_STORE}" ]; then
             MISSING_CONFIG+=("SPICYENTITIES_LEDGER_STORE (directory holding sealed entity ID ledger shards)")
+          fi
+          if [ -z "${SPICYENTITIES_IRS_EO_BMF_ROOT:-}" ] || [ ! -d "${SPICYENTITIES_IRS_EO_BMF_ROOT}" ]; then
+            MISSING_CONFIG+=("SPICYENTITIES_IRS_EO_BMF_ROOT (directory holding pinned IRS EO BMF roster tables)")
           fi
 
           if [ "${#MISSING_SECRETS[@]}" -gt 0 ] || [ "${#MISSING_CONFIG[@]}" -gt 0 ]; then
@@ -330,6 +334,7 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           SPICYENTITIES_BUNDLES_ROOT: ${{ vars.SPICYENTITIES_BUNDLES_ROOT }}
           SPICYENTITIES_LEDGER_STORE: ${{ vars.SPICYENTITIES_LEDGER_STORE }}
+          SPICYENTITIES_IRS_EO_BMF_ROOT: ${{ vars.SPICYENTITIES_IRS_EO_BMF_ROOT }}
           SPICYENTITIES_PUBLIC_URL: ${{ vars.SPICYENTITIES_PUBLIC_URL }}
         run: |
           set -euo pipefail

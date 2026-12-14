@@ -286,7 +286,9 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # seed-v42: source-reviewed witness redirects retain old IDs and do not imply testimony.
 # seed-v43 (ss-c56x): source/irs-exempt-organizations-ref holds the complete pinned IRS EO BMF snapshot (was one
 # constructed example) and gains zip_code, group_exemption_number, affiliation_code, snapshot_date and source_locator;
-# +0 ledger IDs, no identifier, label or merge.
+# +0 ledger IDs, no identifier, label or merge. The declared entity-identifiers-ein -> irs-exempt-organizations-ref
+# relationship now resolves for existing catalog EIN identifiers present on the IRS roster (intended lookup; roster
+# rows remain reference-only and never feed identifier provenance or merges).
 SEED_VERSION = "seed-v43"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
@@ -1696,6 +1698,9 @@ def _materialize_seed(
             alias_sources[alias] |= {source_ids[digest] for digest in digests}
     # An identifier's provenance is the L1 record that carries its value.
     # One pass per L1 dataset (a discriminated dataset serves many systems; ss-9vzn).
+    # Iterating `rows_by_alias[irs_roster.ALIAS]` (a `BulkRows` list subclass in production) visits only its
+    # Python constructed-example row(s), never its `.bulk` Arrow slice: IRS EO BMF roster rows are reference
+    # records only and must never supply identifier provenance.
     holders: dict[tuple[str, str], set[str]] = defaultdict(set)
     readers: dict[tuple[str, str], list[str]] = defaultdict(list)  # (target, field) -> systems
     for system, sources_of_system in SYSTEM_SOURCES.items():
@@ -1722,6 +1727,9 @@ def _materialize_seed(
         import pyarrow.compute as pc
 
         for (target, field), systems in readers.items():
+            # ss-c56x: BulkRows IRS EO BMF roster rows never feed identifier provenance holders.
+            if f"source/{target}" == irs_roster.ALIAS:
+                continue
             ds_rows = rows_by_alias[f"source/{target}"]
             bulk = getattr(ds_rows, "bulk", None)
             if bulk is None or bulk.num_rows == 0:
@@ -1744,6 +1752,11 @@ def _materialize_seed(
                 for system in row_systems:
                     if (system, val) in needed_bulk_keys:
                         holders[(system, val)].add(source_ids[sha])
+    if roster is not None:
+        roster_source_id = source_ids[sha_by_system[irs_roster.ORGANIZATIONS]]
+        assert all(roster_source_id not in srcs for srcs in holders.values()), (
+            "IRS EO BMF BulkRows roster rows must never feed identifier provenance holders"
+        )
     entity_sources: dict[str, set[str]] = defaultdict(set)
     for row in rows_by_alias["linked/entity-identifiers"]:
         sources = holders[(row["source_system"], row["source_identifier"])]

@@ -18,40 +18,17 @@ import pytest
 
 from spicyentities._seed_data import _seed_source_payloads
 from spicyentities.build import build_seed_release
-from spicyentities.bundles import load_pins
 from spicyentities.ddk_backend import DdkSeedCatalogBackend
 from spicyentities.irs_roster import ALIAS as ROSTER_ALIAS
 from spicyentities.irs_roster import load_roster, verify_release
-from spicyentities.ledger import LEDGER_PATH, manifest_path_for, read_manifest
 from spicyentities.witnesses import EXPECTED as WITNESS_EXPECTED
-from tests._artifacts import missing_irs_roster
-
-
-def _missing_external_artifacts() -> list[str]:
-    missing: list[str] = []
-    pins = load_pins()
-    for name, pinned in pins.items():
-        if not pinned.path.is_file():
-            missing.append(f"bundle:{name} ({pinned.path})")
-            break
-    manifest = read_manifest(LEDGER_PATH)
-    mpath = manifest_path_for(LEDGER_PATH)
-    for shard in manifest.shards:
-        spath = manifest.shard_path(mpath, shard)
-        if not spath.is_file():
-            missing.append(f"ledger-shard:{shard.file_name} ({spath})")
-            break
-    if (roster := missing_irs_roster()) is not None:
-        missing.append(f"irs-roster ({roster})")
-    return missing
+from tests._artifacts import require_external_artifacts
 
 
 @pytest.mark.ddk_integration("SPICYENTITIES_DOCSPEC_BIN")
 def test_full_catalog_build_passes_all_guards(tmp_path: Path) -> None:
     """Build the full 991K-row catalog end-to-end and verify all SQL guards and precision gate pass."""
-    missing = _missing_external_artifacts()
-    if missing:
-        pytest.skip(f"Full catalog build requires external artifacts (missing {', '.join(missing)})")
+    require_external_artifacts("Full catalog build")
 
     release = build_seed_release(
         tmp_path / "catalog",

@@ -39,6 +39,26 @@ PROVENANCE = "retained_irs_eo_bmf_snapshot"
 #: The complete expected regional file list. Another list is a different inventory and refuses.
 EXPECTED_REGIONS = ("eo1", "eo2", "eo3", "eo4")
 SELECTION_FORMAT = "irs-eo-bmf-selection-v1"
+#: Reviewed cases where the IRS directory page's hand-entered record count differs from the four regional files,
+#: keyed by the exact page digest and bound to the four regional file digests and totals (matching spicy-regs'
+#: `REVIEWED_RECORD_COUNTS`). Any other difference refuses.
+REVIEWED_RECORD_COUNTS: dict[str, dict[str, Any]] = {
+    "sha256:3d7cfebe572ebdd879077232621f1aef9c869fc35b859edb73ec50d2b8616af2": {
+        "declared": 1_980_059,
+        "observed": 1_990_059,
+        "regions": {
+            "eo1": "sha256:940690f5a66f4620e835ba71be0f4fc2c56ad19f549d6b4e22c1767cfe526162",
+            "eo2": "sha256:d97e07b3c8ffb152b21a0e496a84865b4751c4e82c26b3fb80394b13a087d62e",
+            "eo3": "sha256:04968a21fd88623ced3150fd3c438c36beb8b5b3d35b5936c2404bd22395df15",
+            "eo4": "sha256:3da1655ccc347cdaa8b81b773a474d7588aeec573df680f9d7409a2bfcdfa007",
+        },
+        "determination": (
+            "Publisher count typo (ss-c56x review, 2026-12-13): the page states 1,980,059; the four regional files "
+            "and the 53 per-state files each hold the same 1,990,059 distinct EINs, and the three prior monthly "
+            "counts rose from 1,964,958 to 1,984,891. The declared value is retained beside the observed one."
+        ),
+    },
+}
 _SELECTED_TABLES = {ORGANIZATIONS: "irs_eo_bmf", REGION_FILES: "irs_eo_bmf_region_files"}
 _COLUMNS = ("ein", "name", "subsection_code", "ruling_month", "city", "state", "zip_code", "ntee_code",
             "exempt_status_code", "group_exemption_number", "affiliation_code", "snapshot_date", "source_region",
@@ -89,24 +109,91 @@ def _require(condition: bool, message: str) -> None:
         raise RosterError(message)
 
 
+def _is_hex_sha256(value: Any, *, prefix: str = "") -> bool:
+    if not isinstance(value, str) or not value.startswith(prefix):
+        return False
+    digest = value[len(prefix):]
+    return len(digest) == 64 and all(ch in "0123456789abcdef" for ch in digest)
+
+
+def _is_reviewed_count_mismatch(
+    directory_sha256: str,
+    declared: int,
+    observed: int,
+    region_sha256s: Mapping[str, str],
+    determination: str,
+) -> bool:
+    reviewed = REVIEWED_RECORD_COUNTS.get(directory_sha256)
+    if not reviewed:
+        return False
+    expected_regions = reviewed.get("regions")
+    if expected_regions is not None and dict(region_sha256s) != dict(expected_regions):
+        return False
+    return (
+        (reviewed["declared"], reviewed["observed"]) == (declared, observed)
+        and determination == reviewed["determination"]
+    )
+
+
+def _load_pin(path: Path | None = None) -> Mapping[str, Any]:
+    try:
+        return json.loads((path or PIN_PATH).read_bytes())
+    except OSError as exc:
+        raise RosterError(
+            "No pinned IRS EO BMF roster: a production build needs bundles/irs-eo-bmf.pin.json and refuses an "
+            "example-only import. Use --fixture-only for the constructed example."
+        ) from exc
+
+
+def pinned_files(
+    path: Path | None = None,
+    *,
+    root: Path | None = None,
+    pin: Mapping[str, Any] | None = None,
+) -> dict[str, BundleFile]:
+    """Return the pinned IRS EO BMF table descriptors resolved under `SPICYENTITIES_IRS_EO_BMF_ROOT` or `pin['root']`."""
+    resolved_pin = _load_pin(path) if pin is None else pin
+    base = _root(resolved_pin, root)
+    files = {entry["name"]: BundleFile(entry["name"], "IRS-EO-BMF", base / entry["path"], entry["sha256"],
+                                       entry["bytes"], entry["sourceUrl"], entry["fetchedAt"])
+             for entry in resolved_pin["files"]}
+    _require(set(files) == {ORGANIZATIONS, REGION_FILES}, "The roster pin must name the organization and region tables")
+    return files
+
+
 def load_roster(path: Path | None = None, *, root: Path | None = None, pin: Mapping[str, Any] | None = None) -> Roster:
     """Read the pinned snapshot, refusing unless its bytes match the pin and its content is one complete roster."""
     import duckdb
     import pyarrow.parquet as pq
 
     if pin is None:
-        try:
-            pin = json.loads((path or PIN_PATH).read_bytes())
-        except OSError as exc:
-            raise RosterError(
-                "No pinned IRS EO BMF roster: a production build needs bundles/irs-eo-bmf.pin.json and refuses an "
-                "example-only import. Use --fixture-only for the constructed example."
-            ) from exc
+        pin = _load_pin(path)
     base = _root(pin, root)
-    files = {entry["name"]: BundleFile(entry["name"], "IRS-EO-BMF", base / entry["path"], entry["sha256"],
-                                       entry["bytes"], entry["sourceUrl"], entry["fetchedAt"])
-             for entry in pin["files"]}
-    _require(set(files) == {ORGANIZATIONS, REGION_FILES}, "The roster pin must name the organization and region tables")
+    files = pinned_files(root=base, pin=pin)
+    generation = pin.get("generation")
+    _require(
+        isinstance(generation, Mapping)
+        and _is_hex_sha256(generation.get("artifactSha256"))
+        and isinstance(generation.get("logicalId"), str)
+        and bool(generation["logicalId"].strip()),
+        "IRS EO BMF pin lacks valid generation metadata (artifactSha256 and logicalId)",
+    )
+    artifact_path = base / "artifact.json"
+    if artifact_path.exists():
+        try:
+            artifact_bytes = artifact_path.read_bytes()
+            artifact_doc = json.loads(artifact_bytes)
+        except (OSError, ValueError) as exc:
+            raise RosterError(f"IRS EO BMF generation artifact.json cannot be read: {exc}") from exc
+        _require(
+            sha256(artifact_bytes).hexdigest() == generation["artifactSha256"]
+            and (artifact_doc.get("logicalId") or artifact_doc.get("logical_id")) == generation["logicalId"],
+            "IRS EO BMF generation artifact.json differs from its pinned artifactSha256 or logicalId",
+        )
+    directory_sha256 = pin.get("directorySha256")
+    determination = pin.get("recordCountDetermination")
+    _require(_is_hex_sha256(directory_sha256, prefix="sha256:"), "IRS EO BMF pin lacks a valid directorySha256")
+    _require(isinstance(determination, str), "IRS EO BMF pin lacks a recordCountDetermination")
     try:
         originals = {name: pinned.read_bytes() for name, pinned in files.items()}
     except ValueError as exc:
@@ -117,10 +204,14 @@ def load_roster(path: Path | None = None, *, root: Path | None = None, pin: Mapp
 
     organizations = pq.read_table(io.BytesIO(originals[ORGANIZATIONS]), columns=list(_COLUMNS))  # noqa: F841 (DuckDB reads it)
     region_files = pq.read_table(io.BytesIO(originals[REGION_FILES]))  # noqa: F841
+    _require(
+        {"directory_sha256", "record_count_determination"} <= set(region_files.column_names),
+        "IRS EO BMF region inventory lacks directory_sha256 or record_count_determination",
+    )
     with duckdb.connect() as con:
         inventory = con.execute(
             "SELECT source_region, records, source_sha256, CAST(snapshot_date AS VARCHAR), snapshot_record_count, "
-            "declared_record_count FROM region_files ORDER BY 1").fetchall()
+            "declared_record_count, directory_sha256, record_count_determination FROM region_files ORDER BY 1").fetchall()
         counted = dict(con.execute("SELECT source_region, count(*) FROM organizations GROUP BY 1").fetchall())
         total, distinct, malformed, dates, snapshot = con.execute(
             "SELECT count(*), count(DISTINCT ein), "
@@ -148,8 +239,16 @@ def load_roster(path: Path | None = None, *, root: Path | None = None, pin: Mapp
     _require(total == pin["snapshotRecordCount"] == sum(row[1] for row in inventory)
              and all(row[4] == total and row[5] == pin["declaredRecordCount"] for row in inventory),
              "IRS EO BMF record total differs from its pinned and inventoried counts")
-    _require(total == pin["declaredRecordCount"] or bool(pin.get("recordCountDetermination")),
-             "IRS EO BMF record total differs from the declared count without a recorded determination")
+    _require(all(row[6] == directory_sha256 and row[7] == determination for row in inventory),
+             "IRS EO BMF inventory directory_sha256 or record_count_determination differs from the pin")
+    region_sha256s = {row[0]: row[2] for row in inventory}
+    _require(
+        total == pin["declaredRecordCount"]
+        or _is_reviewed_count_mismatch(
+            directory_sha256, pin["declaredRecordCount"], total, region_sha256s, determination
+        ),
+        "IRS EO BMF record total differs from the declared count without a reviewed allowlisted exception",
+    )
     return Roster(pin, files, originals, table)
 
 

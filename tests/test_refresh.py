@@ -17,7 +17,7 @@ import pytest
 import yaml
 from moto import mock_aws
 
-from spicyentities import build, bundles, ledger, precision, publish_public, refresh, report, sources
+from spicyentities import build, bundles, irs_roster, ledger, precision, publish_public, refresh, report, sources
 from spicyentities.fixtures import write_fixture_ledger
 from spicyentities.paths import REPO_ROOT
 
@@ -313,8 +313,8 @@ def _make_synthetic_release(
     )
 
 
-def _populate_synthetic_external_artifacts(root: Path) -> tuple[Path, Path]:
-    """Create stub files for every pinned Phase 2 bundle and sealed ledger shard under `root`."""
+def _populate_synthetic_external_artifacts(root: Path) -> tuple[Path, Path, Path]:
+    """Create stub files for every pinned Phase 2 bundle, sealed ledger shard, and IRS EO BMF table under `root`."""
     bundles_root = root / "bundles"
     pin_doc = json.loads(bundles.PIN_PATH.read_bytes())
     for entry in pin_doc["files"]:
@@ -328,7 +328,15 @@ def _populate_synthetic_external_artifacts(root: Path) -> tuple[Path, Path]:
         target = ledger_store / "shards" / shard.file_name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(b"")
-    return bundles_root, ledger_store
+
+    roster_root = root / "irs-eo-bmf"
+    roster_pin_doc = json.loads(irs_roster.PIN_PATH.read_bytes())
+    for entry in roster_pin_doc["files"]:
+        target = roster_root / entry["path"]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"")
+
+    return bundles_root, ledger_store, roster_root
 
 
 def _stub_ddk_pass(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
@@ -352,6 +360,7 @@ def test_check_zero_artifacts_mode_succeeds_with_structured_receipt(
 ) -> None:
     monkeypatch.setenv("SPICYENTITIES_BUNDLES_ROOT", "/nonexistent")
     monkeypatch.setenv("SPICYENTITIES_LEDGER_STORE", "/nonexistent")
+    monkeypatch.setenv("SPICYENTITIES_IRS_EO_BMF_ROOT", "/nonexistent")
     report_path = tmp_path / "check-zero.json"
 
     rc = refresh.main(["check", "--json-report", str(report_path)])
@@ -374,6 +383,9 @@ def test_check_zero_artifacts_mode_succeeds_with_structured_receipt(
     assert receipt["checks"]["upstreamNetwork"]["status"] == "skipped"
     assert receipt["checks"]["externalArtifacts"]["ok"] is True
     assert receipt["checks"]["externalArtifacts"]["externalArtifactsAvailable"] is False
+    assert receipt["checks"]["externalArtifacts"]["irsRoster"]["total"] == 2
+    assert receipt["checks"]["externalArtifacts"]["irsRoster"]["present"] == 0
+    assert receipt["checks"]["externalArtifacts"]["irsRoster"]["missing"] == 2
 
 
 def test_check_local_artifacts_mode_succeeds_and_reports_available(
@@ -381,9 +393,10 @@ def test_check_local_artifacts_mode_succeeds_and_reports_available(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    bundles_root, ledger_store = _populate_synthetic_external_artifacts(tmp_path)
+    bundles_root, ledger_store, roster_root = _populate_synthetic_external_artifacts(tmp_path)
     monkeypatch.setenv("SPICYENTITIES_BUNDLES_ROOT", str(bundles_root))
     monkeypatch.setenv("SPICYENTITIES_LEDGER_STORE", str(ledger_store))
+    monkeypatch.setenv("SPICYENTITIES_IRS_EO_BMF_ROOT", str(roster_root))
     report_path = tmp_path / "check-local.json"
 
     rc = refresh.main(["check", "--json-report", str(report_path)])
@@ -398,6 +411,14 @@ def test_check_local_artifacts_mode_succeeds_and_reports_available(
     assert ext["bundles"]["present"] == ext["bundles"]["total"]
     assert ext["ledgerShards"]["missing"] == 0
     assert ext["ledgerShards"]["present"] == ext["ledgerShards"]["total"]
+    assert ext["irsRoster"]["missing"] == 0
+    assert ext["irsRoster"]["present"] == ext["irsRoster"]["total"] == 2
+
+    # Missing IRS EO BMF roster flips externalArtifactsAvailable to False even when bundles and shards are present.
+    monkeypatch.setenv("SPICYENTITIES_IRS_EO_BMF_ROOT", "/nonexistent")
+    missing_roster_ext = refresh.check_external_artifacts()
+    assert missing_roster_ext["externalArtifactsAvailable"] is False
+    assert missing_roster_ext["irsRoster"]["missing"] == 2
 
 
 def test_check_network_warn_only_vs_strict_mode(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -727,16 +748,26 @@ def test_run_full_mode_gates_fail_closed_and_pass_when_verified(
     # 1. Missing external artifacts aborts full mode in preflight
     monkeypatch.setenv("SPICYENTITIES_BUNDLES_ROOT", "/nonexistent")
     monkeypatch.setenv("SPICYENTITIES_LEDGER_STORE", "/nonexistent")
+    monkeypatch.setenv("SPICYENTITIES_IRS_EO_BMF_ROOT", "/nonexistent")
     monkeypatch.setattr(refresh, "check_ddk_project", _stub_ddk_pass)
     no_ext = refresh.run_refresh(mode="full", publish=False)
     assert no_ext["ok"] is False
     assert no_ext["stages"]["preflight"]["status"] == "failed"
     assert no_ext["stages"]["build"]["status"] == "skipped"
 
-    # 2. Populate external artifacts + valid fixture ledger copy to exercise full-mode verify gates
-    bundles_root, ledger_store = _populate_synthetic_external_artifacts(tmp_path / "ext")
+    # 1b. Missing IRS EO BMF roster alone still fails fast in preflight before entering build
+    bundles_root, ledger_store, roster_root = _populate_synthetic_external_artifacts(tmp_path / "ext")
     monkeypatch.setenv("SPICYENTITIES_BUNDLES_ROOT", str(bundles_root))
     monkeypatch.setenv("SPICYENTITIES_LEDGER_STORE", str(ledger_store))
+    monkeypatch.setenv("SPICYENTITIES_IRS_EO_BMF_ROOT", "/nonexistent")
+    no_roster = refresh.run_refresh(mode="full", publish=False)
+    assert no_roster["ok"] is False
+    assert no_roster["stages"]["preflight"]["status"] == "failed"
+    assert any("SPICYENTITIES_IRS_EO_BMF_ROOT" in err for err in no_roster["stages"]["preflight"]["errors"])
+    assert no_roster["stages"]["build"]["status"] == "skipped"
+
+    # 2. Populate all external artifacts + valid fixture ledger copy to exercise full-mode verify gates
+    monkeypatch.setenv("SPICYENTITIES_IRS_EO_BMF_ROOT", str(roster_root))
     tail_ledger = write_fixture_ledger(tmp_path / "ledger")
 
     release = _make_synthetic_release(tmp_path / "full-built", fixture_only=False)
@@ -897,6 +928,12 @@ def test_release_refresh_workflow_yaml_contract() -> None:
     pub_steps_text = "\n".join(str(step) for step in pub_job["steps"])
     for secret_name in refresh.REQUIRED_R2_ENV:
         assert secret_name in pub_steps_text
+    assert "SPICYENTITIES_IRS_EO_BMF_ROOT" in pub_steps_text
+    verify_step = next(step for step in pub_job["steps"] if "Verify required R2 secrets" in step["name"])
+    assert verify_step["env"]["SPICYENTITIES_IRS_EO_BMF_ROOT"] == "${{ vars.SPICYENTITIES_IRS_EO_BMF_ROOT }}"
+    assert "SPICYENTITIES_IRS_EO_BMF_ROOT" in verify_step["run"]
+    run_step = next(step for step in pub_job["steps"] if "Build, verify, and publish release" in step["name"])
+    assert run_step["env"]["SPICYENTITIES_IRS_EO_BMF_ROOT"] == "${{ vars.SPICYENTITIES_IRS_EO_BMF_ROOT }}"
     assert "spicyentities.refresh run" in pub_steps_text
     assert "--publish" in pub_steps_text
 

@@ -76,7 +76,9 @@ def _repeat_ein(root: Path) -> None:
     [
         ({"inventory_regions": ("eo1", "eo2", "eo3")}, "pinned regions"),  # a region missing from the inventory
         ({"records": [record for record in RECORDS if record[2] != "eo2"]}, "eo2 holds 0 of 0"),  # an empty region
-        ({"declared": 4}, "without a recorded determination"),  # fewer declared than read, unexplained
+        ({"declared": 4}, "without a reviewed allowlisted exception"),  # fewer declared than read, unexplained
+        # An arbitrary explanation string is NOT enough: mismatches must match a reviewed allowlisted entry.
+        ({"declared": 4, "determination": "Publisher count typo, reviewed."}, "without a reviewed allowlisted exception"),
         ({"records": [*RECORDS, ("12345678", "SHORT EIN", "eo3", "AZ", "200001", "0000", "3")]}, "malformed record"),
     ],
 )
@@ -87,9 +89,78 @@ def test_incomplete_or_unreconciled_snapshot_cannot_be_pinned(tmp_path: Path, ge
     assert not (tmp_path / "irs-eo-bmf.pin.json").exists()
 
 
-def test_declared_count_difference_needs_its_recorded_determination(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    roster = load_roster(pinned(tmp_path, monkeypatch, declared=4, determination="Publisher count typo, reviewed."))
+def test_reviewed_count_mismatch_passes_only_when_allowlisted_and_inventory_matches_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    page_digest = "sha256:" + "d" * 64
+    determination = "Synthetic reviewed publisher count typo."
+    selection = write_generation(tmp_path / "generation", declared=4, determination=determination, directory_sha256=page_digest)
+    region_digests = {name: entry["source_sha256"] for name, entry in selection["regions"].items()}
+
+    # Without an allowlisted entry, arbitrary determination text refuses.
+    with pytest.raises(RosterError, match="without a reviewed allowlisted exception"):
+        write_pin(selection, tmp_path / "irs-eo-bmf.pin.json")
+
+    # Once explicitly allowlisted for that exact page digest, totals, regional digests and determination, it pins and loads.
+    monkeypatch.setitem(
+        irs_roster.REVIEWED_RECORD_COUNTS,
+        page_digest,
+        {"declared": 4, "observed": 5, "regions": region_digests, "determination": determination},
+    )
+    monkeypatch.setenv(irs_roster.ROOT_ENV, str(tmp_path / "generation"))
+    pin_path = write_pin(selection, tmp_path / "irs-eo-bmf.pin.json")
+    roster = load_roster(pin_path)
     assert (roster.pin["declaredRecordCount"], roster.pin["snapshotRecordCount"]) == (4, 5)
+    assert roster.pin["directorySha256"] == page_digest
+    assert roster.pin["recordCountDetermination"] == determination
+
+    # Swapping any regional digest in the allowlist causes load_roster to refuse.
+    monkeypatch.setitem(
+        irs_roster.REVIEWED_RECORD_COUNTS,
+        page_digest,
+        {
+            "declared": 4,
+            "observed": 5,
+            "regions": {**region_digests, "eo4": "sha256:" + "0" * 64},
+            "determination": determination,
+        },
+    )
+    with pytest.raises(RosterError, match="without a reviewed allowlisted exception"):
+        load_roster(pin_path)
+
+    # Restore exact allowlist and verify pin/inventory divergence or generation tampering refuses.
+    monkeypatch.setitem(
+        irs_roster.REVIEWED_RECORD_COUNTS,
+        page_digest,
+        {"declared": 4, "observed": 5, "regions": region_digests, "determination": determination},
+    )
+    pin_doc = json.loads(pin_path.read_bytes())
+    with pytest.raises(RosterError, match="directory_sha256 or record_count_determination differs"):
+        load_roster(pin={**pin_doc, "directorySha256": "sha256:" + "e" * 64}, root=tmp_path / "generation")
+    with pytest.raises(RosterError, match="directory_sha256 or record_count_determination differs"):
+        load_roster(pin={**pin_doc, "recordCountDetermination": "Different text."}, root=tmp_path / "generation")
+    with pytest.raises(RosterError, match="generation metadata"):
+        load_roster(pin={**pin_doc, "generation": {}}, root=tmp_path / "generation")
+
+    # Corrupted artifact.json under the generation root refuses; tables-only root (no artifact.json) still loads.
+    artifact_file = tmp_path / "generation" / "artifact.json"
+    saved_artifact = artifact_file.read_bytes()
+    artifact_file.write_text('{"logicalId": "urn:test:tampered"}\n')
+    with pytest.raises(RosterError, match="artifact.json differs"):
+        load_roster(pin_path)
+    artifact_file.unlink()
+    assert load_roster(pin_path).table.num_rows == 5
+    artifact_file.write_bytes(saved_artifact)
+
+    # Confirm the committed 2026-12-08 pin matches the approved allowlist entry in REVIEWED_RECORD_COUNTS.
+    committed = json.loads(irs_roster.PIN_PATH.read_bytes())
+    approved = irs_roster.REVIEWED_RECORD_COUNTS[committed["directorySha256"]]
+    assert (approved["declared"], approved["observed"]) == (
+        committed["declaredRecordCount"],
+        committed["snapshotRecordCount"],
+    )
+    assert approved["regions"] == {name: entry["sourceSha256"] for name, entry in committed["regions"].items()}
+    assert approved["determination"] == committed["recordCountDetermination"]
 
 
 @pytest.mark.parametrize(("damage", "message"), [(_drop_region_rows, "differs from its pin"), (_repeat_ein, "differs from its pin")])
@@ -158,3 +229,77 @@ def test_release_check_refuses_example_only_and_passes_the_retained_snapshot(tmp
     pq.write_table(table.filter(keep), path)
     with pytest.raises(RosterError, match="differ from its retained regional inventory"):
         verify_release(data)
+
+
+def test_roster_bulk_rows_never_feed_identifier_provenance_holders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Obs 8: BulkRows IRS EO BMF rows never feed `holders`, even when an EIN hits `needed_bulk_keys`."""
+    from spicyentities.ddk_backend import DdkSeedCatalogBackend
+    from spicyentities.fixtures import FIXTURE_AGENCY_IDS, FIXTURE_SOURCE_SYSTEM, build_fixture_ledger, fixture_seed_rows
+    from spicyentities.paths import CATALOG_PROJECT_PATH, DATAMAP_ROOT
+
+    pin_path = pinned(tmp_path, monkeypatch)
+    monkeypatch.setattr(irs_roster, "PIN_PATH", pin_path)
+    for module in (bundles, build):
+        monkeypatch.setattr(module, "load_pins", lambda *a, **kw: Pins({}, (str(tmp_path), "0" * 64)))
+    monkeypatch.setattr(build, "load_ledger", build_fixture_ledger)
+    monkeypatch.setattr(build, "precision_gate", lambda *a, **kw: None)
+    monkeypatch.setattr(build, "DECIDING_INPUTS", {})
+
+    real_backend = DdkSeedCatalogBackend()
+    loaded = real_backend.load_project(CATALOG_PROJECT_PATH, permitted_roots=(DATAMAP_ROOT,))
+    schemas = {
+        alias: (art.effective, real_backend.odcs_schema_to_pyarrow(art.effective, pa))
+        for alias, art in loaded.artifacts.items()
+        if art.kind == "dataset"
+    }
+
+    class _NoopExecBackend:
+        def compile_quality_counters(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"queries": [], "rules": []}
+
+        def execute_job(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"status": "succeeded"}
+
+    inject_orphan_ein = False
+
+    def fake_seed_rows(sha_by_system, agencies, sam_row, ledger, pins=None, *, agency_view=None, fixture_only=False, as_of=None):
+        rows = fixture_seed_rows(
+            {**sha_by_system, FIXTURE_SOURCE_SYSTEM: sha_by_system["sam"]},
+            [a for a in agencies if a["id"] in FIXTURE_AGENCY_IDS],
+            sam_row, ledger, as_of=as_of or build.SEED_PARAMETERS["as_of"],
+        )
+        if inject_orphan_ein:
+            org_id = rows["linked/organizations"][0]["org_id"]
+            rows["linked/entity-identifiers"].append({
+                "entity_kind": "organization",
+                "source_system": "ein",
+                "source_identifier": RECORDS[0][0],  # present in BulkRows roster, absent from bundle claims
+                "person_id": None,
+                "org_id": org_id,
+                "is_primary": False,
+                "valid_from": None,
+                "valid_through": None,
+            })
+        return rows
+
+    monkeypatch.setattr(build, "_seed_rows_by_dataset", fake_seed_rows)
+
+    # Normal run: passes the explicit `holders` assertion and never attaches irs-eo-bmf provenance to entity-identifiers.
+    build._materialize_seed(
+        tmp_path / "clean", schemas, {}, backend=_NoopExecBackend(), docspec_bin="",  # type: ignore[arg-type]
+        prior=build._PriorRelease(None, None, None), fixture_only=False,
+    )
+    metadata = json.loads((tmp_path / "clean" / "metadata.json").read_bytes())
+    roster_src_id = next(s["id"] for s in metadata["sources"] if s["reference"]["value"]["system"] == ORGANIZATIONS)
+    id_ver = next(v for v in metadata["versions"] if v["dataset"] == "linked/entity-identifiers")
+    assert roster_src_id not in id_ver["sources"]
+
+    # Orphan EIN present ONLY in BulkRows roster must fail L1 provenance lookup instead of borrowing from BulkRows.
+    inject_orphan_ein = True
+    with pytest.raises(ValueError, match=f"Identifier ein:{RECORDS[0][0]} has no L1 record"):
+        build._materialize_seed(
+            tmp_path / "orphan", schemas, {}, backend=_NoopExecBackend(), docspec_bin="",  # type: ignore[arg-type]
+            prior=build._PriorRelease(None, None, None), fixture_only=False,
+        )

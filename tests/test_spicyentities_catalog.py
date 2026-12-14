@@ -44,6 +44,7 @@ from spicyentities.ddk_backend import DdkSeedCatalogBackend
 from spicyentities.ledger import load_ledger
 from spicyentities.paths import CATALOG_PROJECT_PATH, DATAMAP_ROOT, FIXTURES_DIR, REPO_ROOT
 from spicyentities.rulings import SETTLED_RECORDS, WITHDRAWN_QUEUE_ROWS
+from tests._artifacts import require_external_artifacts
 
 # These tests bootstrap judgement history where no accepted release carries one;
 # an accepted release's history is still verified when one exists.
@@ -231,6 +232,7 @@ def test_catalog_structure_pks_zero_isolated_nodes_and_docspec_recipe_gate(
 
 @pytest.fixture(scope="module")
 def seed_release(tmp_path_factory, docspec_bin):
+    require_external_artifacts("Production seed_release fixture")
     root = tmp_path_factory.mktemp("seed-release")
     return build_seed_release(root / "catalog", backend=_load_ddk_seed_backend(), docspec=docspec_bin)
 
@@ -1079,6 +1081,7 @@ def _check_docket_recipe(
 
 @pytest.mark.ddk_integration
 def test_seed_release_uses_and_publishes_copied_project_recipe(tmp_path, docspec_bin) -> None:
+    require_external_artifacts("Production seed release recipe test")
     from ddk.catalog_delivery import OUTPUT_SET, load_catalog_artifacts
 
     project_path = write_catalog_declarations(tmp_path / "copied")
@@ -1118,6 +1121,7 @@ def test_seed_release_uses_and_publishes_copied_project_recipe(tmp_path, docspec
 
 @pytest.mark.ddk_integration
 def test_seed_release_refuses_duplicate_crosswalk_keys_before_selection(tmp_path, docspec_bin) -> None:
+    require_external_artifacts("Production seed release crosswalk guard test")
     from ddk.catalog import build_catalog
     from ddk.catalog_delivery import load_catalog_artifacts
 
@@ -1557,6 +1561,7 @@ def test_seed_release_recovers_interrupted_first_publication(tmp_path, fake_docs
 
 @pytest.mark.ddk_integration
 def test_seed_release_result_stays_pinned_after_overwrite(tmp_path, docspec_bin, monkeypatch) -> None:
+    require_external_artifacts("Production seed release overwrite test")
     from ddk.catalog_delivery import load_catalog_artifacts
 
     catalog, data = tmp_path / "catalog", tmp_path / "data"

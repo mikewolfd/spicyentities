@@ -638,9 +638,10 @@ def test_refresh_full_mode_enforces_spine_churn_brake_before_publish(
 ) -> None:
     from test_refresh import _make_synthetic_release, _populate_synthetic_external_artifacts, _stub_ddk_pass
 
-    bundles_root, ledger_store = _populate_synthetic_external_artifacts(tmp_path / "ext")
+    bundles_root, ledger_store, roster_root = _populate_synthetic_external_artifacts(tmp_path / "ext")
     monkeypatch.setenv("SPICYENTITIES_BUNDLES_ROOT", str(bundles_root))
     monkeypatch.setenv("SPICYENTITIES_LEDGER_STORE", str(ledger_store))
+    monkeypatch.setenv("SPICYENTITIES_IRS_EO_BMF_ROOT", str(roster_root))
     monkeypatch.setattr(refresh, "check_ddk_project", _stub_ddk_pass)
     monkeypatch.setattr(build, "resolve_docspec_binary", lambda explicit=None: "/mock/docspec")
     tail_ledger = write_fixture_ledger(tmp_path / "ledger")
@@ -988,9 +989,10 @@ def test_refresh_forwards_env_max_spine_churn_pct_into_stage2_build(
     """W1: custom environ SPICYENTITIES_MAX_SPINE_CHURN_PCT reaches Stage 2 build_seed_release."""
     from test_refresh import _make_synthetic_release, _populate_synthetic_external_artifacts, _stub_ddk_pass
 
-    bundles_root, ledger_store = _populate_synthetic_external_artifacts(tmp_path / "ext")
+    bundles_root, ledger_store, roster_root = _populate_synthetic_external_artifacts(tmp_path / "ext")
     monkeypatch.setenv("SPICYENTITIES_BUNDLES_ROOT", str(bundles_root))
     monkeypatch.setenv("SPICYENTITIES_LEDGER_STORE", str(ledger_store))
+    monkeypatch.setenv("SPICYENTITIES_IRS_EO_BMF_ROOT", str(roster_root))
     monkeypatch.setattr(refresh, "check_ddk_project", _stub_ddk_pass)
     monkeypatch.setattr(build, "resolve_docspec_binary", lambda explicit=None: "/mock/docspec")
     tail_ledger = write_fixture_ledger(tmp_path / "ledger")

@@ -726,15 +726,16 @@ def test_population_b_clean_anchor_and_discrepancies(synth_run: dict[str, Any]) 
     assert former["post_roster_new_id_basis"] == "held_absent_from_roster"
     assert former["own_in_roster"] is False
 
-    # Defense-in-depth: clean candidate whose ONLY catalog match is internal_evidence_only MUST be held!
+    # Both nonprofit_review (upstream W1 fix) and grant_recipient_reconcile (defense-in-depth)
+    # hold an exact-name match whose ONLY catalog record is internal_evidence_only.
     quiet = q[review.key_hash("Quiet Harbor Institute")]
-    assert quiet["prior_decision"] == "candidate_record_no_id_basis"
+    assert quiet["prior_decision"] == "hold_existing_id_unverified"
     assert quiet["has_internal_catalog_match"] is True
     assert quiet["internal_catalog_org_ids"] == [ORG_INTERNAL_ONLY]
     assert quiet["post_roster_decision"] == "hold_existing_id_unverified"
     assert quiet["post_roster_new_id_basis"] == "held_existing_id_unverified"
     assert quiet["supported_org_id"] is None
-    assert synth_run["summary"]["population_b_clean_internal_catalog_matches"] == 1
+    assert synth_run["summary"]["population_b_clean_internal_catalog_matches"] == 0
 
     # Alias confirmed vs alias demoted on BMF state mismatch vs unverified stays held
     mtn = q[review.key_hash("Mountain Rescue Association")]

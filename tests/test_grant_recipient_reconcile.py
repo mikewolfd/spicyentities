@@ -198,6 +198,8 @@ def build_synthetic_inputs(root: Path, *, mutate_bmf: str | None = None) -> Path
         "Quiet Harbor Institute": "111111119",
         # CBD-shaped regression case (own EIN confirmed in BMF; near-miss + unknown absent from BMF; blank row; amended return)
         "Center for Biological Diversity": "273943866",
+        # Same-EIN sibling spelling of CBD with zero direct competing grants -> MUST inherit hold_conflicting_numbers (W-2)!
+        "Biological Diversity Center": "273943866",
         # Conflict whose competing near-miss & unknown EINs BOTH resolve in BMF -> other_numbers_identified, STILL held!
         "Nationwide Marsh Hospital": "311036372",
         # Conflict partially resolved (one in BMF under unrelated org, one still absent) -> partially_resolved_still_unknown
@@ -224,6 +226,7 @@ def build_synthetic_inputs(root: Path, *, mutate_bmf: str | None = None) -> Path
         ("111111119", "QUIET HARBOR INSTITUTE", 2023, False),
         ("273943866", "CENTER FOR BIOLOGICAL DIVERSITY INC", 2022, False),
         ("273943866", "CENTER FOR BIOLOGICAL DIVERSITY INC", 2022, True),
+        ("273943866", "BIOLOGICAL DIVERSITY CENTER", 2019, False),
         ("311036372", "NATIONWIDE MARSH HOSPITAL", 2023, False),
         ("333333334", "HARBOR ARTS ALLIANCE", 2023, False),
         ("121212122", "MOUNTAIN RESCUE ASSOCIATION", 2023, False),
@@ -737,6 +740,57 @@ def test_population_b_clean_anchor_and_discrepancies(synth_run: dict[str, Any]) 
     assert quiet["supported_org_id"] is None
     assert synth_run["summary"]["population_b_clean_internal_catalog_matches"] == 0
 
+    # W-2: Same-EIN sibling spelling ("Biological Diversity Center", EIN 273943866) has clean prior_decision
+    # and matching BMF history, but MUST inherit hold_conflicting_numbers because sibling "Center for Biological Diversity"
+    # is conflict-held on the same own_ein!
+    bdc = q[review.key_hash("Biological Diversity Center")]
+    assert bdc["prior_decision"] == "candidate_record_no_id_basis"
+    assert bdc["ein_has_sibling_conflict_hold"] is True
+    assert bdc["post_roster_decision"] == "hold_conflicting_numbers"
+    assert bdc["post_roster_new_id_basis"] == "held_conflicting_numbers"
+    assert bdc["decision_changed"] is True
+
+    # Nit 1: Direct unit test on post_roster_decide covering the defense-in-depth internal_evidence_only
+    # and sibling-EIN hold guards even if handed a pre-fix candidate_record_no_id_basis row.
+    dec_int, reason_int = rec.post_roster_decide(
+        prior_decision="candidate_record_no_id_basis",
+        own_in_roster=True,
+        name_status="exact_or_core_match",
+        state_status="state_agrees",
+        exempt_status_code="01",
+        prior_conflict_status=None,
+        new_conflict_status=None,
+        has_internal_catalog_match=True,
+    )
+    assert dec_int == "hold_existing_id_unverified"
+    assert "non-publishable" in reason_int
+
+    dec_sib, reason_sib = rec.post_roster_decide(
+        prior_decision="candidate_record_no_id_basis",
+        own_in_roster=True,
+        name_status="exact_or_core_match",
+        state_status="state_agrees",
+        exempt_status_code="01",
+        prior_conflict_status=None,
+        new_conflict_status=None,
+        sibling_ein_conflict_held=True,
+    )
+    assert dec_sib == "hold_conflicting_numbers"
+    assert "sibling" in reason_sib
+
+    dec_sib_ex, reason_sib_ex = rec.post_roster_decide(
+        prior_decision="candidate_record_no_id_basis",
+        own_in_roster=True,
+        name_status="exact_or_core_match",
+        state_status="state_agrees",
+        exempt_status_code="01",
+        prior_conflict_status=None,
+        new_conflict_status=None,
+        sibling_ein_existing_id_held=True,
+    )
+    assert dec_sib_ex == "hold_existing_id_unverified"
+    assert "sibling" in reason_sib_ex
+
     # Alias confirmed vs alias demoted on BMF state mismatch vs unverified stays held
     mtn = q[review.key_hash("Mountain Rescue Association")]
     assert mtn["post_roster_decision"] == "propose_existing_id_alias"
@@ -781,7 +835,7 @@ def test_conflicts_cbd_shape_and_roster_resolved_competing_eins(synth_run: dict[
     case = rec.regression_case(out, "Center for Biological Diversity")
     assert case["decision"]["own_ein"] == "273943866"
     assert len(case["competing_numbers"]) == 2
-    assert len(case["own_returns"]) == 2
+    assert len(case["own_returns"]) == 3
 
     # Nationwide Marsh Hospital: near-miss 311036370 + unknown 314379441 BOTH resolve in BMF, group STAYS held!
     nmh_key = review.key_hash("Nationwide Marsh Hospital")

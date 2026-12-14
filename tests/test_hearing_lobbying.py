@@ -506,10 +506,11 @@ def test_similarly_named_organizations_and_name_only_matches_go_to_review(world:
     nab_link, = rows(con, "SELECT target_org_id, decision FROM hl_links WHERE left_identifier = '174940' AND link_kind = 'existing_org'")
     assert nab_link == {"target_org_id": "org:nab", "decision": "review_name_state"}
 
-    # Name-only matches NEVER enter hl_public_links or hl_proposed_judgements as accepted org links.
+    # Name-only matches NEVER enter hl_public_links, hl_public_hearing_org_links, or hl_proposed_judgements as accepted org links.
     assert rows(con, "SELECT * FROM hl_public_links") == []
-    h_nab, = rows(con, "SELECT link_status, link_decision FROM hl_public_hearing_org_links WHERE hearing_org_id = 'org:nab' AND source_identifier = '174940'")
-    assert h_nab == {"link_status": "review_required", "link_decision": "review_name_state"}
+    assert rows(con, "SELECT * FROM hl_public_hearing_org_links") == []
+    h_nab, = rows(con, "SELECT link_status, link_decision, audience FROM hl_hearing_org_links WHERE hearing_org_id = 'org:nab' AND source_identifier = '174940'")
+    assert h_nab == {"link_status": "review_required", "link_decision": "review_name_state", "audience": "internal_evidence_only"}
 
 
 def test_filing_amendment_adds_evidence_without_changing_decision(world: HearingWorld) -> None:
@@ -615,11 +616,31 @@ def test_accepted_edge_opens_reopenable_evidence_and_respects_public_audience(wo
     # Redundant existing_org review row for 174940 -> org:nab is suppressed once accepted.
     assert len(rows(con, "SELECT * FROM hl_links WHERE left_identifier = '174940' AND target_org_id = 'org:nab'")) == 1
 
-    # Public hearing org link for 174940 -> org:nab carries BOTH hearing and lobbying reopenable locators.
-    pub_h_nab, = rows(con, "SELECT * FROM hl_public_hearing_org_links WHERE hearing_org_id = 'org:nab' AND source_identifier = '174940'")
-    assert pub_h_nab["link_status"] == "accepted"
+    # Public hearing org link for 174940 -> org:nab carries BOTH hearing and lobbying reopenable locators,
+    # and unreviewed name-only hearing links (such as 22110/129527 -> org:lol) MUST NOT enter hl_public_hearing_org_links.
+    all_pub_hearing = rows(con, "SELECT * FROM hl_public_hearing_org_links")
+    assert len(all_pub_hearing) == 1
+    pub_h_nab = all_pub_hearing[0]
+    assert (pub_h_nab["hearing_org_id"], pub_h_nab["source_identifier"], pub_h_nab["link_status"], pub_h_nab["link_decision"]) == (
+        "org:nab", "174940", "accepted", "accepted"
+    )
     assert any("congressional-tech:witnesses@sha256:" in loc for loc in pub_h_nab["evidence_locators"])
     assert any("spicy-regs:lobbying_clients@sha256:" in loc for loc in pub_h_nab["evidence_locators"])
+
+    # W-3: Confirm _verify_invariants fails loudly if a non-accepted row is injected into hl_public_hearing_org_links.
+    con.execute("""INSERT INTO hl_public_hearing_org_links
+        SELECT hearing_link_id, hearing_org_id, hearing_org_name, hearing_org_kind, hearing_org_state,
+               hearing_anchor_system, hearing_anchor_identifier, in_focus_subcohort,
+               witness_appearances, first_hearing_date, last_hearing_date,
+               decision_id, source_system, source_identifier, role, cohort,
+               profile_name, profile_state, in_retained, filings, amendments,
+               first_filing_year, last_filing_year, first_posted, last_posted,
+               link_id, link_kind, link_decision, link_status,
+               'publishable' AS audience, evidence_locators
+        FROM hl_hearing_org_links WHERE link_status = 'review_required' LIMIT 1""")
+    with pytest.raises(ValueError, match="Public hearing-link violation"):
+        hl._verify_invariants(con, assert_disjoint_from_comments=False)
+    con.execute("DELETE FROM hl_public_hearing_org_links WHERE link_status <> 'accepted'")
 
     # Internal-only orgs NEVER appear in ANY hl_public_* table (not even in evidence_locators!).
     secret_ids = {"org:secret_name", "org:secret_owner", "org:secret_hear"}
@@ -714,8 +735,23 @@ def test_replay_consistency_and_input_order_independence(world: HearingWorld, tm
 
 def test_zero_ledger_mutation_and_zero_unissued_org_ids(world: HearingWorld, monkeypatch: pytest.MonkeyPatch) -> None:
     """Never imports ledger, never emits unissued org IDs, and refuses if LDA becomes once_per_entity."""
-    assert "spicyentities.ledger" not in hl.__dict__
+    import ast
+    import sys
+
+    tree = ast.parse(Path(hl.__file__).read_text(encoding="utf-8"))
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            imported.add(mod)
+            imported.update(f"{mod}.{alias.name}" for alias in node.names)
+    assert not any("ledger" in name for name in imported), f"hearing_lobbying must not import ledger: {imported}"
+
+    ledger_before = "spicyentities.ledger" in sys.modules
     con = world.run()
+    assert ("spicyentities.ledger" in sys.modules) == ledger_before
     known_orgs = {r["org_id"] for r in world.rows["in_organizations"]}
     for output in hl.OUTPUTS:
         for row in rows(con, f"SELECT * FROM hl_{output}"):

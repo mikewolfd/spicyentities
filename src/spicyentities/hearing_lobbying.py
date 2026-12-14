@@ -851,7 +851,8 @@ SELECT {_hl_id('hho', 'h.org_id', 'd.source_system', 'd.source_identifier')} AS 
        ELSE 'review_required' END AS link_status,
   k.prior_judgement_id,
   CASE WHEN h.audience = '{PUBLIC_AUDIENCE}' AND h.status IN ({lp._quoted(CURRENT_STATUSES)})
-        AND k.decision NOT LIKE 'rejected_%' AND k.prior_judgement_id IS NULL
+        AND k.link_kind = 'accepted_identifier' AND k.decision = 'accepted'
+        AND k.audience = '{PUBLIC_AUDIENCE}' AND k.prior_judgement_id IS NULL
        THEN '{PUBLIC_AUDIENCE}'
        ELSE 'internal_evidence_only' END AS audience,
   list_sort(list_distinct(list_filter(
@@ -985,7 +986,8 @@ SELECT d.decision_id, d.source_system, d.source_identifier, d.role, d.cohort,
 FROM hl_decisions AS d
 LEFT JOIN pub_org_counts AS pc USING (source_system, source_identifier)""")
 
-    # Public hearing-org links: strictly publishable hearing orgs + non-rejected links (never auto-accepting name leads!).
+    # Public hearing-org links: strictly accepted, current, publishable hearing-org links only
+    # (never publishing unreviewed name leads, internal-only orgs, or rejected/held candidates).
     con.execute(f"""CREATE OR REPLACE TEMP TABLE hl_public_hearing_org_links AS
 SELECT hearing_link_id, hearing_org_id, hearing_org_name, hearing_org_kind, hearing_org_state,
   hearing_anchor_system, hearing_anchor_identifier, in_focus_subcohort,
@@ -999,7 +1001,9 @@ FROM hl_hearing_org_links
 WHERE audience = '{PUBLIC_AUDIENCE}'
   AND hearing_org_audience = '{PUBLIC_AUDIENCE}'
   AND hearing_org_status IN ({lp._quoted(CURRENT_STATUSES)})
-  AND link_status IN ('accepted', 'review_required')
+  AND link_kind = 'accepted_identifier'
+  AND link_decision = 'accepted'
+  AND link_status = 'accepted'
   AND prior_judgement_id IS NULL""")
 
 
@@ -1056,28 +1060,55 @@ def _verify_invariants(con: Any, *, assert_disjoint_from_comments: bool = True) 
         if missing_ev:
             raise ValueError(f"Evidence-locator violation: {table} has {missing_ev} row(s) without reopenable locators")
 
-    # Public audience isolation: zero internal-only orgs or non-publishable rows in any `hl_public_*` table.
-    for table in ("hl_public_decisions", "hl_public_links", "hl_public_hearing_org_links"):
-        bad_aud = con.execute(f"SELECT count(*) FROM {table} WHERE audience <> '{PUBLIC_AUDIENCE}'").fetchone()[0]
-        if bad_aud:
-            raise ValueError(f"Public audience violation: {table} contains {bad_aud} non-publishable row(s)")
-
+    # Public audience isolation (verified against underlying source tables, not literal output columns):
+    # zero internal-only orgs, non-publishable source links, or unreviewed name leads in any `hl_public_*` table.
     for table, col in (
         ("hl_public_decisions", "owner_org_id"),
         ("hl_public_links", "target_org_id"),
         ("hl_public_hearing_org_links", "hearing_org_id"),
     ):
         leaked = con.execute(
-            f"SELECT count(*) FROM {table} AS t JOIN in_organizations AS o ON o.org_id = t.{col} "
-            f"WHERE t.{col} IS NOT NULL AND o.audience <> '{PUBLIC_AUDIENCE}'"
+            f"SELECT count(*) FROM {table} AS t LEFT JOIN in_organizations AS o ON o.org_id = t.{col} "
+            f"WHERE t.{col} IS NOT NULL AND (o.org_id IS NULL OR o.audience <> '{PUBLIC_AUDIENCE}' "
+            f"OR o.status NOT IN ({lp._quoted(CURRENT_STATUSES)}))"
         ).fetchone()[0]
         if leaked:
-            raise ValueError(f"Public audience leak: {table}.{col} exposed {leaked} internal-only organization(s)")
+            raise ValueError(f"Public audience leak: {table}.{col} exposed {leaked} non-public or non-current organization(s)")
 
-    # Name-only leads never auto-accepted into `hl_public_links`.
-    unaccepted_pub = con.execute("SELECT count(*) FROM hl_public_links WHERE decision <> 'accepted'").fetchone()[0]
-    if unaccepted_pub:
-        raise ValueError(f"Auto-accept violation: hl_public_links emitted {unaccepted_pub} non-accepted link(s)")
+    bad_pub_links = con.execute(
+        f"SELECT count(*) FROM hl_public_links AS p LEFT JOIN hl_links AS k USING (link_id) "
+        f"WHERE k.link_id IS NULL OR k.link_kind <> 'accepted_identifier' "
+        f"OR k.decision <> 'accepted' OR k.audience <> '{PUBLIC_AUDIENCE}' OR k.prior_judgement_id IS NOT NULL"
+    ).fetchone()[0]
+    if bad_pub_links:
+        raise ValueError(f"Public link violation: hl_public_links exposed {bad_pub_links} unaccepted or non-public source link(s)")
+
+    bad_pub_hearing = con.execute(
+        f"SELECT count(*) FROM hl_public_hearing_org_links AS p "
+        f"LEFT JOIN hl_hearing_org_links AS h USING (hearing_link_id) "
+        f"LEFT JOIN hl_links AS k ON k.link_id = p.link_id "
+        f"WHERE p.link_decision <> 'accepted' OR p.link_status <> 'accepted' OR p.link_kind <> 'accepted_identifier' "
+        f"OR h.hearing_link_id IS NULL OR h.audience <> '{PUBLIC_AUDIENCE}' "
+        f"OR k.link_id IS NULL OR k.link_kind <> 'accepted_identifier' "
+        f"OR k.decision <> 'accepted' OR k.audience <> '{PUBLIC_AUDIENCE}' OR k.prior_judgement_id IS NOT NULL"
+    ).fetchone()[0]
+    if bad_pub_hearing:
+        raise ValueError(
+            f"Public hearing-link violation: hl_public_hearing_org_links exposed {bad_pub_hearing} unaccepted or non-public link(s)"
+        )
+
+    bad_pub_owner_decisions = con.execute(
+        f"SELECT count(*) FROM hl_public_decisions AS pd "
+        f"WHERE pd.owner_org_id IS NOT NULL AND NOT EXISTS ("
+        f"  SELECT 1 FROM hl_links AS k WHERE k.left_system = pd.source_system "
+        f"  AND k.left_identifier = pd.source_identifier AND k.target_org_id = pd.owner_org_id "
+        f"  AND k.link_kind = 'accepted_identifier' AND k.decision = 'accepted' AND k.audience = '{PUBLIC_AUDIENCE}'"
+        f")"
+    ).fetchone()[0]
+    if bad_pub_owner_decisions:
+        raise ValueError(
+            f"Public decision leak: hl_public_decisions exposed {bad_pub_owner_decisions} owner_org_id(s) without an accepted publishable link"
+        )
 
     # Population separation against ss-eych comment delta when provided.
     if assert_disjoint_from_comments:

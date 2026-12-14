@@ -454,6 +454,8 @@ def post_roster_decide(
     prior_conflict_status: str | None,
     new_conflict_status: str | None,
     has_internal_catalog_match: bool = False,
+    sibling_ein_conflict_held: bool = False,
+    sibling_ein_existing_id_held: bool = False,
 ) -> tuple[str, str]:
     """Return `(post_roster_decision, decision_change_reason)` for one ss-yf98 group."""
     exempt_active = exempt_status_code in ACTIVE_EXEMPT_STATUS_CODES
@@ -495,10 +497,20 @@ def post_roster_decide(
         )
 
     # prior_decision == "candidate_record_no_id_basis"
+    if sibling_ein_conflict_held:
+        return (
+            "hold_conflicting_numbers",
+            "held: sibling name group with the same own_ein is held for conflicting numbers",
+        )
     if has_internal_catalog_match:
         return (
             "hold_existing_id_unverified",
             "held: existing non-publishable catalog organization matches this name; cannot certify as new-ID candidate",
+        )
+    if sibling_ein_existing_id_held:
+        return (
+            "hold_existing_id_unverified",
+            "held: sibling name group with the same own_ein is held as an unverified existing-ID namesake",
         )
     if not own_in_roster:
         return (
@@ -1105,6 +1117,13 @@ evaluated AS (
                AS bmf_state_agrees_with_possible_org,
            coalesce(icm.internal_catalog_org_ids, []::VARCHAR[]) AS internal_catalog_org_ids,
            coalesce(len(icm.internal_catalog_org_ids) > 0, false) AS has_internal_catalog_match,
+           CASE WHEN d.own_ein IS NOT NULL
+                THEN bool_or(d.decision = 'hold_conflicting_numbers') OVER (PARTITION BY d.own_ein)
+                ELSE false END AS ein_has_sibling_conflict_hold,
+           CASE WHEN d.own_ein IS NOT NULL
+                THEN bool_or(d.decision = 'hold_existing_id_unverified' OR coalesce(len(icm.internal_catalog_org_ids) > 0, false))
+                     OVER (PARTITION BY d.own_ein)
+                ELSE false END AS ein_has_sibling_existing_id_hold,
            coalesce(ca.competing_pairs, 0)::BIGINT AS competing_pairs,
            coalesce(ca.prior_roster_needed_pairs, 0)::BIGINT AS prior_roster_needed_pairs,
            coalesce(ca.competing_resolved_by_roster_pairs, 0)::BIGINT AS competing_resolved_by_roster_pairs,
@@ -1137,7 +1156,9 @@ decided AS (
                             AND own_roster_state_status <> 'state_mismatch' AND own_roster_exempt_status_active
                        THEN 'propose_existing_id_alias'
                        ELSE 'hold_existing_id_unverified' END
+             WHEN ein_has_sibling_conflict_hold THEN 'hold_conflicting_numbers'
              WHEN has_internal_catalog_match THEN 'hold_existing_id_unverified'
+             WHEN ein_has_sibling_existing_id_hold THEN 'hold_existing_id_unverified'
              WHEN NOT own_in_roster THEN 'hold_absent_from_roster'
              WHEN own_roster_name_status IN {confirmed_name_statuses}
                   AND own_roster_state_status <> 'state_mismatch'
@@ -1192,8 +1213,12 @@ SELECT * EXCLUDE (own_roster_name_confirmed, own_roster_state_ok),
                      THEN 'demoted from alias proposal: IRS EO BMF discrepancy (' || array_to_string(discrepancy_reasons, ', ') || ')'
                 ELSE 'unchanged: existing-ID alias proposal confirmed by IRS EO BMF name, state, and active status'
               END
+         WHEN ein_has_sibling_conflict_hold
+              THEN 'held: sibling name group with the same own_ein is held for conflicting numbers'
          WHEN has_internal_catalog_match
               THEN 'held: existing non-publishable catalog organization matches this name; cannot certify as new-ID candidate'
+         WHEN ein_has_sibling_existing_id_hold
+              THEN 'held: sibling name group with the same own_ein is held as an unverified existing-ID namesake'
          WHEN NOT own_in_roster
               THEN 'held: own EIN absent from 2026-12-08 IRS EO BMF snapshot (cannot satisfy EIN + BMF + 990 anchor)'
          WHEN len(discrepancy_reasons) > 0
@@ -2537,8 +2562,20 @@ def verify(inputs: Inputs, out: Path) -> dict[str, Any]:
     if len(queue_rows) != len(prior_decisions):
         failures.append(f"queue-recheck row count {len(queue_rows)} != baseline {len(prior_decisions)}")
 
+    conflict_held_eins = {
+        p["own_ein"]
+        for p in prior_decisions.values()
+        if p["own_ein"] and p["decision"] == "hold_conflicting_numbers"
+    }
+    existing_id_held_eins = {
+        p["own_ein"]
+        for p_kh, p in prior_decisions.items()
+        if p["own_ein"]
+        and (p["decision"] == "hold_existing_id_unverified" or bool(internal_catalog_orgs_by_group.get(p_kh)))
+    }
     expected_changed_keys: set[str] = set()
     confirmed_anchor_count = 0
+    confirmed_eins: set[str] = set()
     for qrow in queue_rows:
         kh = qrow["key_hash"]
         if qrow["entity_id"] is not None:
@@ -2569,6 +2606,8 @@ def verify(inputs: Inputs, out: Path) -> dict[str, Any]:
         )
         re_internal_orgs = sorted(internal_catalog_orgs_by_group.get(kh, ()))
         re_has_internal = bool(re_internal_orgs)
+        re_sib_conflict = bool(pdec["own_ein"] and pdec["own_ein"] in conflict_held_eins)
+        re_sib_existing = bool(pdec["own_ein"] and pdec["own_ein"] in existing_id_held_eins)
         re_dec, _ = post_roster_decide(
             prior_decision=pdec["decision"],
             own_in_roster=in_bmf,
@@ -2578,6 +2617,8 @@ def verify(inputs: Inputs, out: Path) -> dict[str, Any]:
             prior_conflict_status=pdec["conflict_status"],
             new_conflict_status=re_conflict_st,
             has_internal_catalog_match=re_has_internal,
+            sibling_ein_conflict_held=re_sib_conflict,
+            sibling_ein_existing_id_held=re_sib_existing,
         )
         re_basis = POST_ROSTER_NEW_ID_BASIS_BY_DECISION[re_dec]
         re_changed = (re_dec != pdec["decision"]) or ((re_conflict_st or "") != (pdec["conflict_status"] or ""))
@@ -2589,6 +2630,8 @@ def verify(inputs: Inputs, out: Path) -> dict[str, Any]:
         )
         if re_dec == "roster_confirmed_anchor_eligible":
             confirmed_anchor_count += 1
+            if pdec["own_ein"]:
+                confirmed_eins.add(pdec["own_ein"])
         if re_changed:
             expected_changed_keys.add(kh)
         if (
@@ -2597,6 +2640,8 @@ def verify(inputs: Inputs, out: Path) -> dict[str, Any]:
             or qrow["own_roster_state_status"] != re_state_st
             or bool(qrow["has_internal_catalog_match"]) != re_has_internal
             or sorted(qrow["internal_catalog_org_ids"] or ()) != re_internal_orgs
+            or bool(qrow["ein_has_sibling_conflict_hold"]) != re_sib_conflict
+            or bool(qrow["ein_has_sibling_existing_id_hold"]) != re_sib_existing
             or qrow["post_roster_conflict_status"] != re_conflict_st
             or qrow["post_roster_decision"] != re_dec
             or qrow["post_roster_new_id_basis"] != re_basis
@@ -2609,6 +2654,13 @@ def verify(inputs: Inputs, out: Path) -> dict[str, Any]:
                 f"(name={qrow['own_roster_name_status']!r}, state={qrow['own_roster_state_status']!r}), "
                 f"recounted {re_dec!r}/{re_basis!r} (name={re_name_st!r}, state={re_state_st!r})"
             )
+
+    if confirmed_eins & conflict_held_eins:
+        failures.append(f"confirmed anchor EINs overlap conflict-held EINs: {sorted(confirmed_eins & conflict_held_eins)[:10]}")
+    if confirmed_eins & existing_id_held_eins:
+        failures.append(
+            f"confirmed anchor EINs overlap existing-ID-held EINs: {sorted(confirmed_eins & existing_id_held_eins)[:10]}"
+        )
 
     if confirmed_anchor_count > APPROVED_ANCHOR_FRAME_CAP:
         failures.append(

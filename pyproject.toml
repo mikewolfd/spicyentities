@@ -41,6 +41,7 @@ eval = [
 packages = ["src/spicyentities"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
 markers = [
     "ddk_integration(*required_env): DDK catalog and DocSpec checks; run with --ddk-integration, skipped unless every named env var is set",

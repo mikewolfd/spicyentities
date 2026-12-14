@@ -698,3 +698,38 @@ def test_the_full_record_accounts_for_every_group_and_keeps_the_regression_case_
     assert rows == {"273943866": 240, "850420285": 11, "273943066": 1, None: 5}
     assert {row["organization_name"] for row in case["own_returns"]} == {"CENTER FOR BIOLOGICAL DIVERSITY INC"}
     assert sum(row["amended"] for row in case["own_returns"]) == 1 and len(case["own_returns"]) == 9
+
+
+def test_internal_only_namesake_is_held_not_routed_to_new_id_basis(tmp_path: Path) -> None:
+    """Post-merge W1: a group whose ONLY catalog exact-name match is internal_evidence_only stays held."""
+    manifest = build_inputs(tmp_path / "base")
+    body = json.loads(manifest.read_text())
+    # Add an internal_evidence_only org matching "River Valley Conservation League" (which otherwise has no catalog match).
+    org_path = Path(body["catalog"]["tables"]["linked/organizations"]["path"])
+    lbl_path = Path(body["catalog"]["tables"]["linked/entity-labels"]["path"])
+    orgs = pq.read_table(org_path).to_pylist()
+    orgs.append({
+        "org_id": "org:internalonly0001", "canonical_name": "RIVER VALLEY CONSERVATION LEAGUE",
+        "org_kind": "sam_registrant", "parent_org_id": None, "state": "OR", "country": "US",
+        "status": "active", "audience": "internal_evidence_only",
+    })
+    labels = pq.read_table(lbl_path).to_pylist()
+    labels.append({
+        "entity_id": "org:internalonly0001", "label_kind": "canonical", "label": "RIVER VALLEY CONSERVATION LEAGUE",
+        "entity_kind": "organization", "valid_from": None, "valid_through": None,
+    })
+    body["catalog"]["tables"]["linked/organizations"] = _write(org_path, orgs, pq.read_schema(org_path))
+    body["catalog"]["tables"]["linked/entity-labels"] = _write(lbl_path, labels, pq.read_schema(lbl_path))
+    updated_manifest = tmp_path / "internal-only.json"
+    updated_manifest.write_text(json.dumps(body))
+
+    inputs = review.load_inputs(updated_manifest)
+    out = tmp_path / "out"
+    review.run(inputs, out)
+    decisions = {row["name_key"]: row for row in pq.read_table(out / "decisions.parquet").to_pylist()}
+    rv = decisions["river valley conservation league"]
+    assert (rv["existing_id_tier"], rv["decision"], rv["supported_org_id"], rv["new_id_basis"]) == (
+        "possible", "hold_existing_id_unverified", None, review.NEW_ID_BASIS_HELD_UNVERIFIED,
+    )
+    assert rv["possible_org_ids"] == ["org:internalonly0001"]
+    assert review.verify(inputs, out)["failures"] == []

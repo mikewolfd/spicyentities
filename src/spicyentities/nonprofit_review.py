@@ -529,7 +529,7 @@ negatives AS (SELECT DISTINCT key_hash, org_id FROM catalog_evidence WHERE judge
 possible_rows AS (
     SELECT key_hash, org_id, route FROM catalog_evidence
     WHERE route = 'ein_owner'
-       OR (status IN {current_statuses} AND audience = 'publishable'
+       OR (status IN {current_statuses}
            AND coalesce(org_kind, '') <> 'political_committee')),
 per_group AS (
     SELECT e.key_hash, list_sort(list(DISTINCT e.org_id)) AS possible_org_ids,
@@ -1303,7 +1303,7 @@ def verify(inputs: Inputs, out: Path) -> dict[str, Any]:
             if route == "ein_owner":
                 ein_owner_orgs.add(oid)
                 possible_orgs.add(oid)
-            elif ostatus in current_status_set and oaud == "publishable" and okind != "political_committee":
+            elif ostatus in current_status_set and okind != "political_committee":
                 possible_orgs.add(oid)
             if jval == "negative":
                 negative_orgs.add(oid)

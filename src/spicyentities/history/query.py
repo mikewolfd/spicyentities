@@ -94,7 +94,7 @@ def timeline(con, files: list[Path], *, org: str | None = None, native: tuple[st
       SELECT * EXCLUDE (normalized_value,profile_id),
          CASE WHEN basis IN ('catalog','dated_owner') THEN profile_id END AS supported_org_id,
          CASE WHEN basis='identifier_only' THEN profile_id END AS indexed_owner_only
-      FROM related
+      FROM related WHERE basis <> 'held'
       ORDER BY coalesce(valid_from,observed_on) NULLS LAST, source,source_version,fact_id
       LIMIT ? OFFSET ?"""
     records = con.execute(query, [paths, *args, limit+1, offset]).to_arrow_table().to_pylist()

@@ -61,7 +61,7 @@ def subjects(con, ids, education=()):
 def association_sql(table="facts"):
     """No inferred ownership in missing periods or across adjacent snapshots."""
     return f"""SELECT f.*, i.org_id AS profile_id,
-        CASE WHEN f.kind='hold' OR starts_with(f.scope, 'held_')
+        CASE WHEN f.kind='hold' OR starts_with(f.kind,'held_') OR starts_with(f.scope, 'held_')
                OR (f.source_system='ipeds_unitid' AND f.source_id IN (SELECT source_id FROM reuse))
              THEN 'held'
              WHEN i.org_id IS NULL THEN 'source_only'
@@ -76,7 +76,7 @@ def association_sql(table="facts"):
              ELSE 'identifier_only' END AS basis
         FROM {table} f LEFT JOIN owners i
           ON i.source_system=f.source_system AND i.source_id=f.source_id
-          AND f.source_system<>'ein'"""
+          AND i.source_system<>'ein'"""
 
 
 def aggregate(con, family, path, target):
@@ -102,8 +102,8 @@ def aggregate(con, family, path, target):
           UNION ALL
           SELECT i.org_id,i.source_system,i.source_id,'relationship','object','identifier_only',
                  f.relationship_type, f.observed_on,f.observed_through
-          FROM facts f JOIN owners i ON f.object_system=i.source_system AND f.object_id=i.source_id
-          WHERE f.relationship_type IS NOT NULL
+          FROM linked_facts f JOIN owners i ON f.object_system=i.source_system AND f.object_id=i.source_id
+          WHERE f.relationship_type IS NOT NULL AND f.basis<>'held'
         )
         SELECT org_id, {lit(family)} AS family, source_system,source_id,kind,role,display_value,basis,
                min(observed_on) AS first_observed,

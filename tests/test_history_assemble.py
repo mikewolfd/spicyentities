@@ -15,7 +15,7 @@ def test_associations_without_backdating(tmp_path):
         db.execute("""insert into owners values
              ('sam','A','org1',null,null),('sec','B','org2','2021-01-01','2021-12-31'),
              ('ein','C','org3','2021-01-01','2021-12-31')""")
-        db.execute("""create temp view facts as select * from (values
+        db.execute("""create temp view facts as select *,NULL::VARCHAR AS scope from (values
             ('sam','A','name',date '2021-03-01',null),
             ('sec','B','name',date '2021-01-01',date '2021-12-31'),
             ('sec','B','name',date '2021-01-01',date '2022-01-01'),

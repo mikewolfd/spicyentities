@@ -32,6 +32,9 @@ def payload(path: Path | None, expected: str | None) -> bytes:
     spec = read_pinned(path, expected)
     if spec.get("format") != FORMAT or spec.get("coverage") != "local_sources":
         raise ValueError("Unknown history bundle")
+    from .. import label_hygiene
+    if spec.get("label_hygiene_sha256") != digest(label_hygiene.__file__):
+        raise ValueError("History does not match current label rules")
     from .runner import FAMILIES
     if set(spec["families"]) != set(FAMILIES):
         raise ValueError("Incomplete history families")

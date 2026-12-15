@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import tempfile
 
+from .. import label_hygiene
 from .runner import FAMILIES, FORMAT, commit_json, connect, digest, lit, read_pinned, verify_part
 
 
@@ -40,7 +41,18 @@ def selections(root, pins, inputs_sha256):
             yield family, part, verify_part(folder, part)
 
 
+def install_alias_guard(con):
+    # Older releases contain aliases now excluded by the label importer.
+    # Use its exact predicate at both index and detail time, leaving prior
+    # source bytes and independently reported legal names intact.
+    label_hygiene.install_label_hygiene_macros(con)
+    # The shared SQL helper omits the short-label check done by the importer.
+    con.execute("""CREATE TEMP MACRO history_rejected_alias(s) AS
+        (se_is_poison_org_label(s) OR length(se_norm_label(s)) <= 2)""")
+
+
 def subjects(con, ids, education=()):
+    install_alias_guard(con)
     con.execute("CREATE TEMP TABLE reuse(source_id VARCHAR PRIMARY KEY)")
     if education:
         con.execute("""INSERT INTO reuse SELECT DISTINCT source_id FROM read_parquet(?)
@@ -64,6 +76,9 @@ def association_sql(table="facts"):
         CASE WHEN f.kind='hold' OR starts_with(f.kind,'held_') OR starts_with(f.scope, 'held_')
                OR (f.source_system='ipeds_unitid' AND f.source_id IN (SELECT source_id FROM reuse))
              THEN 'held'
+             WHEN CASE WHEN f.source_system='spicyentities' AND f.kind='alias'
+                         AND f.role IN ('alias','short','matching_alias')
+                       THEN history_rejected_alias(f.value) ELSE false END THEN 'held'
              WHEN i.org_id IS NULL THEN 'source_only'
              WHEN f.source_system='spicyentities' THEN 'catalog'
              WHEN f.source_system NOT IN ('ein','lda_client','lda_registrant','ipeds_unitid')
@@ -155,7 +170,8 @@ def assemble(root: Path, inputs_sha256: str, pins: dict, target: Path):
     bundle = {"format": FORMAT, "coverage": "local_sources", "inputs_sha256": inputs_sha256,
               "families": {key: {"fingerprint": fp, "sha256": sha} for key, (fp, sha) in pins.items()},
               "index": {"file": index.name, "rows": n, "sha256": digest(index)},
-              "coverage_sha256": digest(coverage), "assembler_sha256": digest(Path(__file__))}
+              "coverage_sha256": digest(coverage), "assembler_sha256": digest(Path(__file__)),
+              "label_hygiene_sha256": digest(label_hygiene.__file__)}
     commit_json(target, bundle)
     print(target, digest(target), flush=True)
 

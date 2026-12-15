@@ -92,6 +92,7 @@ def _organization(field):
                 r"^(city|county|state|village|town|university|department|association) of \S)")
     mixed = (r"(?i)[@/;:()]|,\s*\p{L}+\s+\S|\s[-–—]\s|^\S+\s+\S+\s+(for|at|of|with)\s+|\b(individual|sole prop(rietor(ship)?)?|self.employed|"
              r"d[. ]*b[. ]*a|doing business as|attn|attention|care of|on behalf of|"
+             r"employed by|working for|affiliated with|employee of|on behalf|member of|agent for|"
              r"obo|representing|representative|attorney|lobbyist|consultant|president|"
              r"mr|mrs|ms|dr|prof|esq(uire)?|jr|sr|m[. ]?d|ph[. ]?d|j[. ]?d|cpa)\b")
     person = rf"(?i)^\s*[\p{{L}}.'-]+\s+(\p{{L}}\.?\s+)?[\p{{L}}.'-]+,?\s+({legal})[., ]*$"

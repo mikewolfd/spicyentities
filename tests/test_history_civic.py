@@ -137,7 +137,9 @@ def test_missing_party_does_not_erase_other_party(tmp_path):
 
 
 def test_person_markers_and_unverified_streets_are_masked(tmp_path):
-    names = ["Jane Smith d/b/a Smith Group", "John Bank", "Jane Doe on behalf of Alliance LLC",
+    names = ["Jane Doe employed by Alliance LLC", "Jane Doe working for Alliance LLC",
+             "Jane Doe affiliated with Alliance LLC", "Jane Doe employee of Alliance LLC",
+             "Jane Smith d/b/a Smith Group", "John Bank", "Jane Doe on behalf of Alliance LLC",
              "John Smith, Esq., Alliance LLC", "Dr. Jane Doe Foundation", "Jane Smith D.B.A. Alliance LLC",
              "Jane Smith Group", "Jane Smith Partners", "Jane Smith representing Cedar University",
              "Jane Doe, M.D., PLLC", "John Doe / Alliance LLC", "John Smith LLC",

@@ -639,6 +639,8 @@ def test_refresh_full_mode_enforces_spine_churn_brake_before_publish(
     from test_refresh import _make_synthetic_release, _populate_synthetic_external_artifacts, _stub_ddk_pass
 
     bundles_root, ledger_store, roster_root = _populate_synthetic_external_artifacts(tmp_path / "ext")
+    monkeypatch.setattr("spicyentities.comment_follow.DEFAULT_PROFILE", tmp_path / "no-local-profile.json")
+    monkeypatch.delenv("SPICYENTITIES_REFRESH_CONFIG", raising=False)
     monkeypatch.setenv("SPICYENTITIES_BUNDLES_ROOT", str(bundles_root))
     monkeypatch.setenv("SPICYENTITIES_LEDGER_STORE", str(ledger_store))
     monkeypatch.setenv("SPICYENTITIES_IRS_EO_BMF_ROOT", str(roster_root))
@@ -990,6 +992,8 @@ def test_refresh_forwards_env_max_spine_churn_pct_into_stage2_build(
     from test_refresh import _make_synthetic_release, _populate_synthetic_external_artifacts, _stub_ddk_pass
 
     bundles_root, ledger_store, roster_root = _populate_synthetic_external_artifacts(tmp_path / "ext")
+    monkeypatch.setattr("spicyentities.comment_follow.DEFAULT_PROFILE", tmp_path / "no-local-profile.json")
+    monkeypatch.delenv("SPICYENTITIES_REFRESH_CONFIG", raising=False)
     monkeypatch.setenv("SPICYENTITIES_BUNDLES_ROOT", str(bundles_root))
     monkeypatch.setenv("SPICYENTITIES_LEDGER_STORE", str(ledger_store))
     monkeypatch.setenv("SPICYENTITIES_IRS_EO_BMF_ROOT", str(roster_root))

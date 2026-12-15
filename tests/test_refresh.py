@@ -18,10 +18,18 @@ import yaml
 from moto import mock_aws
 
 from spicyentities import build, bundles, irs_roster, ledger, precision, publish_public, refresh, report, sources
+from spicyentities import comment_follow
 from spicyentities.fixtures import write_fixture_ledger
 from spicyentities.paths import REPO_ROOT
 
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "release-refresh.yml"
+
+
+@pytest.fixture(autouse=True)
+def isolate_local_profile(tmp_path, monkeypatch):
+    """Synthetic refreshes must never open a developer's actual comment selection."""
+    monkeypatch.setattr(comment_follow, "DEFAULT_PROFILE", tmp_path / "refresh.json")
+    monkeypatch.delenv("SPICYENTITIES_REFRESH_CONFIG", raising=False)
 
 
 def _sha256_file(path: Path) -> str:
@@ -791,6 +799,39 @@ def test_run_full_mode_gates_fail_closed_and_pass_when_verified(
     assert ok_full["stages"]["verify"]["checks"]["precisionGate"]["oneSidedLower"] == 0.996
     assert ok_full["stages"]["verify"]["checks"]["ledgerIntegrity"]["pinBehind"] is False
     assert ok_full["stages"]["publish"]["status"] == "dry-run"
+
+    # Exercise the default local profile through the same full-mode gates.
+    with monkeypatch.context() as local:
+        path = tmp_path / "refresh.json"
+        path.write_text("{}")
+        settings = {"history": str(tmp_path / "history.json"), "history_sha256": "a" * 64,
+                    "previous_output": tmp_path / "accepted", "state": tmp_path / "state"}
+        local.setattr(comment_follow, "profile", lambda p: settings if p == path else None)
+        captured = {}
+        def fake_build(output, **kwargs):
+            captured["output"] = output
+            captured.update(kwargs)
+            return release
+        local.setattr(build, "build_seed_release", fake_build)
+        local.setattr(comment_follow, "follow", lambda config, built, ledger: {
+            "ok": config == settings and built is release and ledger == tail_ledger})
+        connected = refresh.run_refresh(mode="full", ledger_path=tail_ledger)
+        assert captured["output"].parent.parent == tmp_path.resolve() / "catalogs"
+        assert connected["ok"] and connected["stages"]["verify"]["checks"]["commentBridge"]["ok"]
+        assert captured["history_manifest"] == Path(settings["history"])
+        assert captured["history_sha256"] == settings["history_sha256"]
+        assert captured["previous_output"] == settings["previous_output"]
+        def fail(*args):
+            raise ValueError("registration mismatch")
+        local.setattr(comment_follow, "follow", fail)
+        refused = refresh.run_refresh(mode="full", output=tmp_path / "refused", ledger_path=tail_ledger, publish=True)
+        assert not refused["ok"] and refused["stages"]["publish"]["status"] == "skipped"
+        assert "registration mismatch" in refused["stages"]["verify"]["error"]
+        local.setattr(comment_follow, "profile", fail)
+        failed = refresh.run_refresh(mode="full", ledger_path=tail_ledger)
+        assert failed["stages"]["preflight"]["status"] == "failed"
+        assert failed["stages"]["build"]["status"] == "skipped"
+        path.unlink()
 
     # 3. Challenge violation aborts before publish
     monkeypatch.setattr(

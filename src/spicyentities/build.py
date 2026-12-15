@@ -502,12 +502,10 @@ class SeedCatalogBackend(Protocol):
     ) -> Any: ...
 
 
-# The materialization job runs the identity guards over the whole landed index.
-# At the landed volume (~991K entities, ~1.6M identifiers), DataFusion's fair
-# pool (half of memory_bytes) exceeds 512 MB on guard:identity-targets-resolve
-# under DataFusion 53.1, so the materialization job takes a 2 GiB memory budget
-# (1 GiB fair pool); the catalog gates keep DEFAULT_DOCSPEC_LIMITS.
-SEED_JOB_LIMITS: dict[str, int] = {**DEFAULT_DOCSPEC_LIMITS, "memory_bytes": 2 << 30, "scratch_bytes": 1 << 30}
+# The v45 full build exhausted the 1 GiB DataFusion fair pool while grouping
+# SEC insider relationships. DocSpec assigns half the budget to the pool.
+# Leave compact fixtures and catalog gates on their smaller limits.
+SEED_JOB_LIMITS: dict[str, int] = {**DEFAULT_DOCSPEC_LIMITS, "memory_bytes": 3 << 30, "scratch_bytes": 1 << 30}
 SEED_JOB_TIMEOUT = 600
 
 

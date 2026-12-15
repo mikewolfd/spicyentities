@@ -24,7 +24,7 @@ def test_associations_without_backdating(tmp_path):
             ('ein','D','hold',NULL,NULL)
         ) as tab(source_system,source_id,kind,observed_on,observed_through)""")
         assert sorted(row[0] for row in db.execute("select basis from ("+association_sql()+")").fetchall()) == [
-            "dated_owner", "held", "identifier_only", "identifier_only", "identifier_only", "source_only"]
+            "dated_owner", "held", "identifier_only", "identifier_only", "source_only", "source_only"]
 
 
 def test_manifest_refusal_and_coverage(tmp_path):

@@ -45,10 +45,11 @@ def subjects(con, ids, education=()):
     if education:
         con.execute("""INSERT INTO reuse SELECT DISTINCT source_id FROM read_parquet(?)
               WHERE source_system='ipeds_unitid' AND role='unitid_reuse_candidate'""", [list(map(str,education))])
+    # Keep EIN evidence accessible by its native number only.
     # Use only identifiers copied from the reviewed release after exclusions.
     con.execute(f"""CREATE TEMP TABLE owners AS
         SELECT source_system, source_id, value AS org_id, valid_from, valid_through
-        FROM read_parquet({lit(ids)}) WHERE kind='identifier'
+        FROM read_parquet({lit(ids)}) WHERE kind='identifier' AND source_system<>'ein'
         UNION ALL
         SELECT DISTINCT 'spicyentities', value, value, NULL, NULL FROM read_parquet({lit(ids)})
         WHERE kind='identifier'""")
@@ -71,7 +72,9 @@ def association_sql(table="facts"):
               AND i.valid_through IS NOT NULL AND f.observed_on>=i.valid_from
               AND coalesce(f.observed_through,f.observed_on)<=i.valid_through THEN 'dated_owner'
              ELSE 'identifier_only' END AS basis
-        FROM {table} f LEFT JOIN owners i USING(source_system,source_id)"""
+        FROM {table} f LEFT JOIN owners i
+          ON i.source_system=f.source_system AND i.source_id=f.source_id
+          AND f.source_system<>'ein'"""
 
 
 def aggregate(con, family, path, target):

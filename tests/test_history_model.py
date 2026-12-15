@@ -103,3 +103,31 @@ def test_corrected_dates_do_not_rekey_periods_and_returns_do():
 def test_invalid_rows_refuse_even_for_counts(extra):
     with pytest.raises((duckdb.InvalidInputException, duckdb.ConversionException)):
         duckdb.sql(f"SELECT count(*) FROM ({query(**extra)})").fetchone()
+
+
+@pytest.mark.parametrize("field", [*_BASE, "field_path", "event_id", "participant_role",
+                                    "object_system", "object_id", "episode_anchor"])
+def test_whitespace_only_keys_are_refused(field):
+    args = _RELATION | {"event_id": "'merge'", "participant_role": "'survivor'"}
+    args[field] = "chr(9) || chr(10) || chr(11) || chr(13) || chr(160)"
+    with pytest.raises(duckdb.InvalidInputException):
+        duckdb.sql(f"SELECT count(*) FROM ({query(**args)})").fetchone()
+
+
+@pytest.mark.parametrize("value", ["'2024-01-01 12:00:00'", "'2024-01-01'"])
+def test_capture_strings_require_explicit_offset(value):
+    with pytest.raises(duckdb.InvalidInputException, match="explicit UTC offset"):
+        duckdb.sql(f"SELECT count(*) FROM ({query(captured_at=value)})").fetchone()
+
+
+@pytest.mark.parametrize("value", [
+    "'2024-01-01T12:00:00Z'", "'2024-01-01 07:00:00-05:00'",
+    "TIMESTAMP '2024-01-01 12:00:00'", "TIMESTAMPTZ '2024-01-01 07:00:00-05:00'",
+])
+def test_capture_instant_is_independent_of_session_timezone(value):
+    sql = query(captured_at=value)
+    with duckdb.connect() as db:
+        for zone in ("UTC", "America/New_York"):
+            db.execute(f"SET TimeZone='{zone}'")
+            assert db.execute(f"""SELECT captured_at = TIMESTAMPTZ '2024-01-01 12:00:00Z'
+                                  FROM ({sql})""").fetchone() == (True,)

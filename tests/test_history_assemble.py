@@ -53,7 +53,7 @@ def test_older_catalog_alias_rules(tmp_path):
         db.execute('''create view facts as select *, NULL::VARCHAR AS scope, NULL::VARCHAR AS relationship_type,
             NULL::VARCHAR AS event_id, NULL::date AS observed_on, NULL::date AS observed_through from owners
             cross join (values ('alias','alias','American College'),('alias','short','HD'),
-             ('alias','matching_alias','Association of'), ('alias','alias','North Street College'),
+             ('alias','matching_alias','Association of'), ('trade_name','dba','Department of the Interior'), ('alias','alias','North Street College'),
              ('name','canonical','American College')) t(kind,role,value)''')
         assert db.execute("select role,value from ("+association_sql()+") where basis='catalog' order by role").fetchall()==[
             ('alias','North Street College'), ('canonical','American College')]

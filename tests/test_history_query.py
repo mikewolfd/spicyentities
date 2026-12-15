@@ -24,7 +24,9 @@ def live(tmp_path, *, posted=False, **options):
             path = folder / (table+".parquet")
             con.execute(f"COPY ({history_sql(select+records)}) TO {lit(path)} (FORMAT PARQUET)")
             files.append(path)
-        return timeline(con,files,**options)
+        first = timeline(con,files,**options)
+        assert first == timeline(con,files,**options)
+        return first
 
 
 def test_no_gap_interpolation_or_historic_transfer(tmp_path):

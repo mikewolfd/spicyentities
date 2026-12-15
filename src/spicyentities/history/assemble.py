@@ -47,19 +47,19 @@ def install_alias_guard(con):
     # source bytes and independently reported legal names intact.
     label_hygiene.install_label_hygiene_macros(con)
     # The shared SQL helper omits the short-label check done by the importer.
-    con.execute("""CREATE TEMP MACRO history_rejected_alias(s) AS
+    con.execute("""CREATE OR REPLACE TEMP MACRO history_rejected_alias(s) AS
         (se_is_poison_org_label(s) OR length(se_norm_label(s)) <= 2)""")
 
 
 def subjects(con, ids, education=()):
     install_alias_guard(con)
-    con.execute("CREATE TEMP TABLE reuse(source_id VARCHAR PRIMARY KEY)")
+    con.execute("CREATE OR REPLACE TEMP TABLE reuse(source_id VARCHAR PRIMARY KEY)")
     if education:
         con.execute("""INSERT INTO reuse SELECT DISTINCT source_id FROM read_parquet(?)
               WHERE source_system='ipeds_unitid' AND role='unitid_reuse_candidate'""", [list(map(str,education))])
     # Keep EIN evidence accessible by its native number only.
     # Use only identifiers copied from the reviewed release after exclusions.
-    con.execute(f"""CREATE TEMP TABLE owners AS
+    con.execute(f"""CREATE OR REPLACE TEMP TABLE owners AS
         SELECT source_system, source_id, value AS org_id, valid_from, valid_through
         FROM read_parquet({lit(ids)}) WHERE kind='identifier' AND source_system<>'ein'
         UNION ALL
@@ -79,6 +79,8 @@ def association_sql(table="facts"):
              WHEN CASE WHEN f.source_system='spicyentities' AND f.kind='alias'
                          AND f.role IN ('alias','short','matching_alias')
                        THEN history_rejected_alias(f.value) ELSE false END THEN 'held'
+             WHEN CASE WHEN f.source_system='spicyentities' AND f.role IN ('alias','short','matching_alias','dba')
+                       THEN se_is_federal_agency_collision_label(f.value,f.scope) ELSE false END THEN 'held'
              WHEN i.org_id IS NULL THEN 'source_only'
              WHEN f.source_system='spicyentities' THEN 'catalog'
              WHEN f.source_system NOT IN ('ein','lda_client','lda_registrant','ipeds_unitid')

@@ -35,6 +35,10 @@ def payload(path: Path | None, expected: str | None) -> bytes:
     from .. import label_hygiene
     if spec.get("label_hygiene_sha256") != digest(label_hygiene.__file__):
         raise ValueError("History does not match current label rules")
+    if spec.get("assembler_sha256") != digest(Path(__file__).with_name("assemble.py")):
+        raise ValueError("History does not match current association rules")
+    if spec.get("coverage_sha256") != digest(path.parent / "coverage.json"):
+        raise ValueError("History coverage changed")
     from .runner import FAMILIES
     if set(spec["families"]) != set(FAMILIES):
         raise ValueError("Incomplete history families")

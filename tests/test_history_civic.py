@@ -6,6 +6,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from spicyentities.history import civic, runner
+from spicyentities.history.inputs import RIGHTS
 from spicyentities.history.model import history_sql
 
 UUID = "00000001-0010-4110-841b-000000000001"
@@ -25,7 +26,8 @@ def _file(root, group, name, rows):
         pq.write_table(pa.Table.from_pylist(rows), path)
     sha = runner.digest(path)
     return dict(family="civic", source=name, status="ready", group=group,
-                path=str(path), sha256=sha, version=f"{group}/{sha}", role="input",
+                path=str(path), sha256=sha, authority=RIGHTS["civic"], expected_sha256=sha,
+                version=f"{group}/{sha}", role="input",
                 bytes=path.stat().st_size, rows=len(rows), capture="2025-01-01T00:00:00Z",
                 original_url=civic._API.get(name))
 

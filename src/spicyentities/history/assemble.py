@@ -67,7 +67,9 @@ def association_sql(table="facts"):
              WHEN i.org_id IS NULL THEN 'source_only'
              WHEN f.source_system='spicyentities' THEN 'catalog'
              WHEN f.source_system NOT IN ('ein','lda_client','lda_registrant','ipeds_unitid')
-              AND f.kind NOT IN ('event','relationship','identifier')
+              AND f.kind IN ('name','former_name','trade_name','legal_name','alias','address')
+              AND f.event_id IS NULL AND f.relationship_type IS NULL
+              AND f.valid_from IS NULL AND f.valid_through IS NULL
               AND f.observed_on IS NOT NULL AND i.valid_from IS NOT NULL
               AND i.valid_through IS NOT NULL AND f.observed_on>=i.valid_from
               AND coalesce(f.observed_through,f.observed_on)<=i.valid_through THEN 'dated_owner'

@@ -173,9 +173,25 @@ Full builds without a local profile retain their standalone behavior.
 | `history`, `history_sha256` | Selected `history.json` and its SHA-256 digest |
 | `inputs` | Original source inventory pinned by that history selection |
 | `registrations`, `registrations_sha256` | Reviewed `sam_reconcile` inputs and digest. The refresh supplies the verified tables and current ledger head. |
+| `recovery`, `recovery_sha256` | Optional private SpicyGov recovery settings file and its digest. Supply both to enable recovery. |
 | `state` | Private SpicyGov comment state initialized by a verified baseline replay |
 | `spicygov`, `python`, `matcher` | SpicyGov checkout, its Python interpreter and the directory holding the built comment matcher |
 | `paths` | Optional map of local source and runtime paths from `comment_follow.LOCAL_PATHS`. Explicit environment variables take precedence. |
+
+Recovery settings include a `prior_tax_review` object with the absolute
+`path` and `sha256` of the reviewed nonprofit queue. The refresh checks
+that file and generates the `references` map itself. The private
+`references.json` receipt records each output next to the comment job.
+
+* `school_names.parquet` keeps annual directory rows, including unresolved
+  units. A school ID must cover the whole directory year.
+* `divisions.parquet` records the unit on a display-permitted federal
+  registration. A city name alone cannot identify its department.
+* `nonprofit_names.parquet` pairs an unclaimed tax number with the same
+  name in the IRS roster and an organization's own Form 990 series return.
+  Both the filing and the roster row have source digests and locators.
+  Conflicting numbers, prior reviews and existing owners stay out.
+  A return period supplies a review lead only.
 
 By default each configured full refresh creates a fresh directory beside
 the state directory under `catalogs/`. Keep the selected releases

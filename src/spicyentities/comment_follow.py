@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import pyarrow.parquet as pq
 
-from spicyentities import build, bundles, comment_organizations, ledger, sam_reconcile
+from spicyentities import build, bundles, comment_organizations, comment_recovery, ledger, sam_reconcile
 from spicyentities.history.runner import digest, read_pinned
 from spicyentities.paths import REPO_ROOT
 
@@ -81,6 +81,8 @@ def profile(path: Path) -> dict[str, Any]:
         raise ValueError("History and source inventory disagree")
     for key in ("python", "spicygov", "state", "matcher"):
         Path(data[key]).resolve(strict=True)
+    if "recovery" in data or "recovery_sha256" in data:
+        comment_recovery.settings(data)
     data["previous_output"] = previous_catalog(Path(data["state"]))
     return data
 
@@ -137,8 +139,11 @@ def follow(config: dict, release: build.SeedReleaseResult, ledger_path: Path) ->
     job = {"state": str(state), "run": run, "catalog": str(release.catalog_dir.resolve(strict=True)),
            "seed": build.SEED_VERSION.removeprefix("seed-"), "lock": release.lock_sha256,
            "matcher": config["matcher"], "reported_periods": str(evidence), "periods_sha256": digest(evidence)}
+    if "recovery" in config:
+        job["recovery"] = comment_recovery.collect(config, release, out)
     path = out / "job.json"
     path.write_text(json.dumps(job, indent=2))
+    path.chmod(0o600)
     root = Path(config["spicygov"])
     env = {key: os.environ[key] for key in ("HOME", "PATH", "TMPDIR", "LANG", "PYTHONDONTWRITEBYTECODE")
            if key in os.environ}

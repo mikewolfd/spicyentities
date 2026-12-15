@@ -6,7 +6,7 @@ from spicyentities.history.query import timeline
 from spicyentities.history.runner import connect, history_sql, lit
 
 
-def live(tmp_path, **options):
+def live(tmp_path, *, posted=False, **options):
     with connect(tmp_path / "scratch") as con:
         folder = tmp_path / "registry" / "demo"
         folder.mkdir(exist_ok=True,parents=True)
@@ -18,6 +18,9 @@ def live(tmp_path, **options):
             ("labels", """d AS record_id,'name' AS kind,'A Bank' AS value, d AS observed_on
                  FROM (VALUES ('2025-01-01'), ('2025-03-01')) t(d)"""),
         ):
+            if posted and table == "labels":
+                records = """'episode1' AS record_id,'relationship' AS kind,'filing_period' AS date_basis,
+                   date '2025-01-01' AS observed_on, date '2025-03-01' AS observed_through"""
             path = folder / (table+".parquet")
             con.execute(f"COPY ({history_sql(select+records)}) TO {lit(path)} (FORMAT PARQUET)")
             files.append(path)
@@ -34,3 +37,9 @@ def test_no_gap_interpolation_or_historic_transfer(tmp_path):
     assert not live(tmp_path,name="x' OR TRUE --")["records"]
     with pytest.raises(ValueError):
         live(tmp_path,name="A Bank",native=("sam","ABC"))
+
+def test_posted_days_do_not_establish_a_period(tmp_path):
+    args=dict(posted=True,native=("sam","ABC"))
+    assert live(tmp_path,**args,day=date(2025,1,1))["records"]
+    assert live(tmp_path,**args,day=date(2025,3,1))["records"]
+    assert live(tmp_path,**args,day=date(2025,2,1))["status"] == "no_matching_evidence"

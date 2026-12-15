@@ -83,7 +83,7 @@ def timeline(con, files: list[Path], *, org: str | None = None, native: tuple[st
     date_check = "true"
     if day:
         date_check = """((? IN (observed_on,observed_through)) OR
-             (date_basis IN ('tax_period','filing_period') AND ? BETWEEN observed_on AND observed_through)
+             (date_basis='tax_period' AND ? BETWEEN observed_on AND observed_through)
            OR (? BETWEEN valid_from AND coalesce(valid_through,valid_from)
                AND coalesce(precision,'day')='day'))"""
         args += [day,day,day]

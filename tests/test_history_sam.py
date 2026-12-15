@@ -9,7 +9,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from spicyentities.history.model import history_sql
-from spicyentities.history.sam import partitions
+from spicyentities.history.sam import denied_ueis, partitions
 
 CHILD = "ABC123456789"
 PARENT = "XYZ123456789"
@@ -68,7 +68,7 @@ def test_snapshot_undated_and_distinct_records(tmp_path):
     files = []
     for group, extra in [("upstream", {}), ("bridge", {"entity_eft_indicator": "0056"})]:
         path = tmp_path / f"{group}.parquet"
-        row = dict(uei=CHILD, legal_business_name="July", dba_name=None, registration_status="Expired",
+        row = dict(uei=CHILD, entity_structure_desc="Business", legal_business_name="July", dba_name=None, registration_status="Expired",
                    registration_date="2025-04-01", registration_expiration_date="2026-04-01",
                    city="C", state="ND", zip_code="00001", **extra)
         pq.write_table(pa.Table.from_pylist([row, row]), path)
@@ -139,3 +139,58 @@ def test_failed_profile_journal_is_accounted_without_facts(tmp_path):
     (facts, stats), = read(entry(path))
     assert facts == [] and stats["held_status_-1"] == stats["input_rows"] == 1
     assert stats["admitted_rows"] == 0
+
+
+def test_cross_source_individual_exclusions_apply_before_any_output(tmp_path):
+    # Only one source identifies each private record. A positive child
+    # profile must not override that evidence, even in reverse input order.
+    cases = {
+        "REV123456780": ("raw", {"entityStructureCode": "2J"}),
+        "REV123456781": ("raw", {"entityStructureDesc": "Sole Proprietorship"}),
+        "REV123456782": ("raw", {"entityStructureDesc": "Individual"}),
+        "REV123456783": ("snapshot", "2J"),
+        "REV123456784": ("snapshot", "Sole Proprietorship"),
+        "REV123456785": ("snapshot", "Individual"),
+        "REV123456786": ("profile", "individuals"),
+        "REV123456787": ("profile", "sole_proprietorship"),
+    }
+    ids = [CHILD, *cases]
+    raw, snap, profiles, journal, csv = [], [], [], [], []
+    for k in ids:
+        origin, flag = cases.get(k, ("public", "Business"))
+        label = "RESTRICTED" if k in cases else "Permitted"
+        raw.append(dict(entityRegistration=dict(ueiSAM=k, legalBusinessName=label, publicDisplayFlag="Y"),
+                        coreData=dict(generalInformation=flag if origin == "raw" else {},
+                                      physicalAddress=dict(addressLine1=label))))
+        snap.append(dict(uei=k, entity_structure_desc=flag if origin == "snapshot" else "Business",
+                         legal_business_name=label, dba_name=label, registration_status="Active",
+                         registration_date=None, registration_expiration_date=None, city=label, state=None,
+                         zip_code=None))
+        stamp = "2026-09-27T18:15:00.123456Z"
+        journal.append(dict(uei=k, recipient_id=k+"-C", recipient_level="C", name=label, observed_at=stamp))
+        body = dict(uei=k, name=label, recipient_id=k+"-C", recipient_level="C",
+                    business_types=[flag] if origin == "profile" else ["category_business"],
+                    parents=[dict(parent_uei=private, parent_name="RESTRICTED") for private in cases])
+        profiles.append(json.dumps(dict(status=200, recipient_id=k+"-C", fetched_at=stamp, body=json.dumps(body))))
+        csv.append(f"{CHILD},Permitted,{k},{label},2026-09-01\n")
+    original = tmp_path / "raw"
+    original.write_text(json.dumps(dict(totalRecords=len(raw), entityData=raw), indent=2))
+    profile = tmp_path / "child_profiles.jsonl"
+    profile.write_text("\n".join(profiles))
+    snapshot = tmp_path / "sam_entities.parquet"
+    recipients = tmp_path / "usaspending_recipients.parquet"
+    pq.write_table(pa.Table.from_pylist(snap), snapshot)
+    pq.write_table(pa.Table.from_pylist(journal), recipients)
+    archive = tmp_path / "All_PrimeTransactions_1.zip"
+    with ZipFile(archive, "w") as z:
+        z.writestr("file.csv", "recipient_uei,recipient_name,recipient_parent_uei,recipient_parent_name,action_date\n"
+                   + "".join(csv))
+    files = [entry(archive), entry(profile), entry(recipients, "local"),
+             entry(snapshot, "local"), entry(original, "sam-raw", "sam-entities")]
+    assert denied_ueis(files) == denied_ueis(files[::-1]) == set(cases)
+    results = read(*files)
+    assert len(results) == len(files)
+    for facts, stats in results:
+        assert stats["excluded_individual"] == len(cases)
+        assert stats["admitted_rows"] == 1 and {r["source_id"] for r in facts} == {CHILD}
+    assert results[2][0][0]["observed_on"] == date(2026, 9, 27)

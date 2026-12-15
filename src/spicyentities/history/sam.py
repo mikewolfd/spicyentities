@@ -28,12 +28,12 @@ _TX = "recipient_uei recipient_name recipient_parent_uei recipient_parent_name a
 
 
 def select_inputs(files):
-    return [f for f in files if (
+    return [f for f in files if f.get("role", "input") == "input" and f.get("status", "ready") == "ready" and (
         (f["group"] in ("sam-raw", "sam-originals") and f["source"] == "sam-entities"
          and not f["path"].endswith(".parquet"))
         or (f["group"] in ("bridge", "upstream") and f["source"] in ("sam-entities", "usaspending-recipients"))
         or (f["group"] == "P4" and f["source"] == "sam_entities.parquet")
-        or (f["group"] == "local" and f["source"] == "usaspending_recipients.parquet")
+        or (f["group"] == "local" and f["source"] in ("usaspending_recipients.parquet", "sam_entities.parquet"))
         or (f["group"] == "ACQ-RL5" and f["source"].startswith(
             ("child_profiles", "All_PrimeTransactions_", "usaspending_recipients.parquet")))
     )]
@@ -53,7 +53,7 @@ def _capture(f):
 def _meta(f, source):
     return f"""{_lit(source)} AS source, {_lit(f['version'])} AS source_version,
         {_lit(f['sha256'])} AS source_sha256, {_lit(Path(f['path']).name)} AS source_path,
-        'sam-history@1' AS method_version, 'sam' AS source_system"""
+        'sam-history@2' AS method_version, 'sam' AS source_system"""
 
 
 def _stage(con, columns, rows):
@@ -70,7 +70,7 @@ def _postal(code, plus):
     return "-".join(str(x) for x in (code, plus) if x is not None and x != "") or None
 
 
-def _originals(f, report):
+def _originals(f, report, denied):
     declared = truncated_line = None
     for idx, line, record in original_records(Path(f["path"])):
         if idx == -1:
@@ -86,6 +86,9 @@ def _originals(f, report):
             continue
         if not _UEI.fullmatch(reg.get("ueiSAM") or ""):
             report["held_invalid_uei"] += 1
+            continue
+        if reg["ueiSAM"] in denied:
+            report["excluded_individual"] += 1
             continue
         core = record.get("coreData") or {}
         unit = core.get("entityInformation") or {}
@@ -105,7 +108,7 @@ def _originals(f, report):
     report["count_status"] = _original_count_status(declared, report["input_rows"], truncated_line is not None)
 
 
-def _registration(con, f):
+def _registration(con, f, denied):
     report = Counter(input_rows=0, admitted_rows=0)
     original = f["group"] in ("sam-raw", "sam-originals")
     attrs = list(_REG)
@@ -113,7 +116,7 @@ def _registration(con, f):
         attrs.extend([*_EXTRA, *_UNIT])
         columns = ["ref", "ueiSAM", "entityEFTIndicator", "legalBusinessName", "dbaName", *attrs,
                    *(prefix + "_" + col for prefix in ("physical", "mailing") for col in _ADDR)]
-        _stage(con, columns, _originals(f, report))
+        _stage(con, columns, _originals(f, report, denied))
         if f.get("records") is not None and report["input_rows"] != f["records"]:
             raise ValueError("SAM original row count disagrees with retained record inventory")
         source = "sam:entityData"
@@ -126,9 +129,11 @@ def _registration(con, f):
             registration_date::VARCHAR AS registrationDate, registration_expiration_date::VARCHAR AS registrationExpirationDate,
             city AS physical_city, state AS physical_region, zip_code AS physical_postal_code
             FROM read_parquet({path}, file_row_number=true)""")
-        report["input_rows"], report["admitted_rows"] = con.execute(
-            "SELECT count(*), countif(regexp_full_match(ueiSAM, '[A-Z0-9]{12}')) FROM _sam").fetchone()
-        report["held_invalid_uei"] = report["input_rows"] - report["admitted_rows"]
+        report["input_rows"], report["held_invalid_uei"], report["excluded_individual"] = con.execute("""
+            SELECT count(*), countif(NOT coalesce(regexp_full_match(ueiSAM, '[A-Z0-9]{12}'),false)),
+                   countif(ueiSAM IN (SELECT uei FROM _profile_types WHERE denied)) FROM _sam""").fetchone()
+        report["admitted_rows"] = report["input_rows"] - report["held_invalid_uei"] - report["excluded_individual"]
+        con.execute("DELETE FROM _sam WHERE ueiSAM IN (SELECT uei FROM _profile_types WHERE denied)")
         source = "sam:registration-snapshot"
     # Malformed dates remain verbatim field values only, with a review count.
     invalid = " + ".join(
@@ -240,7 +245,12 @@ def _profile(con, f, denied):
 
 
 def _recipients(con, f):
+    stamp = "NULL::TIMESTAMPTZ"
+    if "observed_at" in pq.read_schema(f["path"]).names:
+        stamp = """CASE WHEN regexp_matches(observed_at, '(Z|[+-][0-9]{2}:[0-9]{2})$')
+                   THEN observed_at::TIMESTAMPTZ END"""
     con.execute(f"""CREATE OR REPLACE TEMP TABLE _sam AS SELECT recipient_id, uei, name, recipient_level,
+        {stamp} AS captured_at,
         file_row_number, CASE WHEN uei IN (SELECT uei FROM _profile_types WHERE denied) THEN 'excluded_individual'
         WHEN NOT coalesce(regexp_full_match(uei,'[A-Z0-9]{{12}}'),false)
              OR nullif(trim(recipient_id),'') IS NULL OR coalesce(recipient_level,'') NOT IN ('P','C','R')
@@ -251,7 +261,9 @@ def _recipients(con, f):
     return f"""SELECT {_meta(f, 'usaspending:recipients')}, uei AS source_id, recipient_id AS record_id,
          'row=' || file_row_number AS locator, locator AS element_id, name AS value, 'name' AS kind,
          'recipient_' || recipient_level AS role, 'name' AS field_path, 'recipient_snapshot' AS scope,
-         'undated_snapshot' AS date_basis, 'unknown' AS "precision" FROM _sam WHERE outcome='admitted_rows'""", stats
+         captured_at, timezone('UTC', captured_at)::DATE AS observed_on,
+         IF(captured_at IS NULL, 'undated_snapshot', 'observed_at') AS date_basis,
+         IF(captured_at IS NULL, 'unknown', 'day') AS "precision" FROM _sam WHERE outcome='admitted_rows'""", stats
 
 
 def _numbered_csv(member):
@@ -329,19 +341,69 @@ def _transactions(con, f):
             yield f"transactions-{f['sha256'][:16]}-{idx}", sql, stats
 
 
-def partitions(con, files):
-    selected = select_inputs(files)
-    if not selected:
-        raise ValueError("No SAM or USAspending history inputs")
-    # Apply the RL5 organization-only rule across every profile generation
-    # before emitting observations from any generation.
+_PERSONAL = {"2j", "sole proprietorship", "sole proprietor", "individual", "individuals"}
+
+
+def _personal(value):
+    return value is not None and value.strip().lower().replace("_", " ") in _PERSONAL
+
+
+def _private_registrants(f):
+    # Read only the identity and classification fields for suppression. The
+    # retained derived SAM tables omit the code and cannot establish clearance.
+    if f["group"] in ("sam-raw", "sam-originals"):
+        count = 0
+        for idx, _, record in original_records(Path(f["path"])):
+            if idx < 0:
+                continue
+            count += 1
+            general = (record.get("coreData") or {}).get("generalInformation") or {}
+            if any(_personal(general.get(k)) for k in ("entityStructureCode", "entityStructureDesc", "entityTypeDesc")):
+                yield (record.get("entityRegistration") or {}).get("ueiSAM")
+        if f.get("records") is not None and count != f["records"]:
+            raise ValueError("SAM original row count disagrees with retained record inventory")
+    else:
+        table = pq.ParquetFile(f["path"])
+        if "entity_structure_desc" not in table.schema_arrow.names:
+            raise ValueError("Missing SAM organization classification column")
+        columns = ["uei", "entity_structure_desc"]
+        columns += [k for k in ("entity_structure_code", "entity_type_desc") if k in table.schema_arrow.names]
+        for batch in table.iter_batches(columns=columns):
+            for uei, *classes in zip(*(c.to_pylist() for c in batch.columns)):
+                if any(map(_personal, classes)):
+                    yield uei
+
+
+def _classifications(selected):
+    # Only an answered USAspending profile can establish a verified child.
+    # An explicit personal classification in any generation always prevails.
     typed = {}
     for f in selected:
         if f["path"].endswith(".jsonl"):
             for _, _, body in _profiles(f, Counter()):
                 uei = body["uei"]
-                personal = {"sole_proprietorship", "individuals"}.intersection(body.get("business_types") or ())
-                typed[uei] = typed.get(uei, False) or bool(personal)
+                personal = any(map(_personal, body.get("business_types") or ()))
+                typed[uei] = typed.get(uei, False) or personal
+        elif f["source"] in ("sam-entities", "sam_entities.parquet"):
+            for uei in _private_registrants(f):
+                if _UEI.fullmatch(uei or ""):
+                    typed[uei] = True
+    return typed
+
+
+def denied_ueis(files):
+    """Return excluded identifiers for private downstream masking, using verified inputs."""
+    selected = select_inputs(files)
+    if not selected:
+        raise ValueError("No SAM or USAspending history inputs")
+    return {uei for uei, personal in _classifications(selected).items() if personal}
+
+
+def partitions(con, files):
+    selected = select_inputs(files)
+    if not selected:
+        raise ValueError("No SAM or USAspending history inputs")
+    typed = _classifications(selected)
     denied = {uei for uei, personal in typed.items() if personal}
     con.register("_profile_types", pa.table({"uei": pa.array(list(typed), type=pa.string()),
                                              "denied": pa.array(list(typed.values()), type=pa.bool_())}))
@@ -355,7 +417,7 @@ def partitions(con, files):
             elif f["source"].startswith("usaspending"):
                 sql, stats = _recipients(con, f)
             else:
-                sql, stats = _registration(con, f)
+                sql, stats = _registration(con, f, denied)
             stats["input_sha256"] = f["sha256"]
             yield "sam-" + f["sha256"][:24], sql, stats
     finally:

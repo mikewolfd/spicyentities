@@ -290,7 +290,8 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # relationship now resolves for existing catalog EIN identifiers present on the IRS roster (intended lookup; roster
 # rows remain reference-only and never feed identifier provenance or merges).
 # seed-v44 adds the private historical evidence index without changing entity ownership.
-SEED_VERSION = "seed-v44"
+# seed-v45 adds reviewed registration and nonprofit identities and their source-backed labels.
+SEED_VERSION = "seed-v45"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/organization-history": ("zz-organization-history",),

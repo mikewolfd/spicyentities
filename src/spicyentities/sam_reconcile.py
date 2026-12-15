@@ -55,7 +55,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
-from spicyentities.names import NAME_RULE, normalized_sql
+from spicyentities.names import NAME_RULE, normalized_sql, registered_key, registered_sql
 
 SYSTEM = "sam"
 #: Fields kept from an original's `entityRegistration`. Points of contact are never read into an output.
@@ -618,11 +618,17 @@ select uei, list(distinct ref order by ref) as prior from (
     # Organizations the newest catalog already names the same way. A same-name SAM registrant is a possible
     # duplicate only in the same state (one name, many local registrations is normal); another kind of
     # organization is a possible cross-system link in any state, because most carry no state.
+    # SEC issuer labels often abbreviate a legal suffix that SAM spells out. Keep the
+    # legal form in the comparison (an LLC is not a Corp). This is a duplicate screen
+    # only. Neither a name nor an unrelated trade name confers identifier ownership.
+    run(f"create temp macro registered_key(k) as {registered_sql('k')}")
     run(f"""create temp table named as
-select l.entity_id as org_id, l.label_kind, {label} as name_key, l.valid_through, o.org_kind, o.state, o.status
+select l.entity_id as org_id, registered_key({label}) as name_key, l.valid_through, o.org_kind, o.state, o.status
 from {newest}_labels as l join {newest}_organizations as o on o.org_id = l.entity_id
-where l.entity_kind = 'organization' and {label} in (select legal_key from peer union select dba_key from peer)""")
+where l.entity_kind = 'organization'
+  and registered_key({label}) in (select registered_key(legal_key) from peer union select registered_key(dba_key) from peer)""")
     run("""create temp table same_name as
+with names as (select uei, state, registered_key(legal_key) as legal_key, registered_key(dba_key) as dba_key from peer)
 select p.uei,
   list(distinct n.org_id || '|' || n.org_kind || '|' || coalesce(n.state, '')
        order by n.org_id || '|' || n.org_kind || '|' || coalesce(n.state, ''))
@@ -630,7 +636,7 @@ select p.uei,
             and (n.org_kind <> 'sam_registrant' or n.state is not distinct from p.state)) as same_name_organizations,
   count(distinct n.org_id) filter (where p.legal_key <> '' and n.name_key = p.legal_key) as legal_name_organizations,
   count(distinct n.org_id) filter (where p.dba_key is not null and n.name_key = p.dba_key) as dba_name_organizations
-from peer as p join named as n on n.name_key in (p.legal_key, p.dba_key) group by 1""")
+from names as p join named as n on n.name_key in (p.legal_key, p.dba_key) group by 1""")
     run("""create temp table parentage as
 select t.uei,
   list(distinct e.object_identifier order by e.object_identifier)
@@ -716,9 +722,9 @@ order by p.uei""")
     for row in rows:
         row["grammar_ok"] = bool(grammar.fullmatch(row["uei"]))
         if row["grammar_ok"] and row["legal_name"] and row["_legal_key"]:
-            by_name_state.setdefault((row["_legal_key"], row["state"]), []).append(row["uei"])
+            by_name_state.setdefault((registered_key(row["_legal_key"]), row["state"]), []).append(row["uei"])
     for row in rows:
-        legal_key = row.pop("_legal_key")
+        legal_key = registered_key(row.pop("_legal_key"))
         if row["grammar_ok"] and row["legal_name"] and legal_key:
             row["same_name_review_ueis"] = sorted(
                 other for other in by_name_state.get((legal_key, row["state"]), ()) if other != row["uei"]
@@ -765,7 +771,7 @@ to {_sql_path(out_dir / "original-observations.csv")} (format csv, header)""")
     summary |= {
         "review_ueis": len(all_rows),
         "as_of": str(review_as_of),
-        "name_rule": NAME_RULE, "peer_through": str(peer_through), "selected_through": str(selected_through),
+        "catalog_name_rule": "registered-key@1", "name_rule": NAME_RULE, "peer_through": str(peer_through), "selected_through": str(selected_through),
         "decisions": dict(Counter(row["decision"] for row in all_rows)),
         "reasons": dict(sorted(Counter(reason.split(":")[0] if reason.startswith("owned-by") else reason
                                        for row in all_rows for reason in row["reasons"]).items())),

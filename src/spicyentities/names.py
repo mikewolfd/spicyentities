@@ -32,3 +32,23 @@ def normalized_sql(expr: str) -> str:
     """The same rule as a DuckDB expression over `expr`."""
     return (f"trim(regexp_replace(nfc_normalize(strip_accents(lower(nfc_normalize(COALESCE({expr}, ''))))), "
             "'[^\\p{L}\\p{N}]+', ' ', 'g'))")
+
+
+# A separate key for cross-registry duplicate checks. Retain the legal form so
+# two affiliates with different forms do not collapse to the same stem.
+_REGISTRATION_ENDINGS = ((" corporation", " corp"), (" incorporated", " inc"), (" l l c", " llc"))
+
+
+def registered_key(key: str) -> str:
+    """Canonicalize equivalent suffixes of an already normalized legal name."""
+    for full, short in _REGISTRATION_ENDINGS:
+        if key.endswith(full):
+            return key.removesuffix(full) + short
+    return key
+
+
+def registered_sql(expr: str) -> str:
+    """SQL twin of registered_key, operating on a normalized name expression."""
+    for full, short in _REGISTRATION_ENDINGS:
+        expr = f"regexp_replace({expr}, '{full}$', '{short}')"
+    return expr

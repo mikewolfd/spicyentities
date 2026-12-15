@@ -50,6 +50,7 @@ from spicyentities.guards import (
     relationship_key,
     witness_guards,
 )
+from spicyentities import comment_organizations
 from spicyentities.agencies import AgencyView, agency_records, load_agency_view
 from spicyentities.bundles import Pins, load_pins
 from spicyentities.discovery import profile_recipes
@@ -4191,6 +4192,8 @@ def _claims(specs: Sequence[Mapping[str, Any]], pins: Pins, *, landing: Any = No
                 strict=True,
             )
         ]
+    comment_organizations.check_issuers(pins, specs)
+    claims.extend(comment_organizations.claims(pins))
     return claims
 
 
@@ -4663,6 +4666,8 @@ def _seed_rows_by_dataset(
     }
     match_prefix = {"irs_eo": "irs", "bioguide": "bio", "fec_candidate": "fec", "fjc": "fjc", "nppes": "npi",
                     "sam": "sam", "sec": "sec", "fec_committee": "fec"}
+    bulk_orgs, bulk_labels = comment_organizations.resolve_filers(pins, ids, bulk_orgs, bulk_labels, redirects, events)
+    reviewed = comment_organizations.land(pins, ids, organizations, identifiers, labels)
     return {
         "source/federal-agencies": agency_rows,
         "source/sam-entities-ref": [sam_row],
@@ -4706,7 +4711,7 @@ def _seed_rows_by_dataset(
         "linked/identifier-attributes": sorted(landing.attributes, key=lambda row: (
             row["entity_kind"], row["source_system"], row["source_identifier"], row["attribute"], row["value"])),
         "source/bundle-identifier-claims": BulkRows(
-            [*gov["claims"], *landing.claims, *witnesses.claims, *wave3.extra_claims_py],
+            [*gov["claims"], *landing.claims, *witnesses.claims, *wave3.extra_claims_py, *reviewed],
             claims_bulk,
             frozenset(claims_bulk_sources),
         ),

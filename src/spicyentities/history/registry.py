@@ -7,17 +7,25 @@ TABLES = ("organizations", "entity-labels", "entity-lifecycle-events", "entity-r
 
 
 def select_inputs(files):
-    return [r for r in files if r["group"] == "reviewed" and Path(r["path"]).stem in TABLES]
+    from . import sam
+    return [r for r in files if r["group"] == "reviewed" and Path(r["path"]).stem in TABLES] + sam.select_inputs(files)
 
 
 def partitions(con, files):
+    from .sam import denied_ueis
+    import pyarrow as pa
+    denied = denied_ueis(files)
+    con.register("history_denied", pa.table({"uei": pa.array(sorted(denied), type=pa.string())}))
+    files = [f for f in files if f["group"] == "reviewed"]
     tables = {Path(f["path"]).stem: f for f in files}
     if set(tables) != set(TABLES) or len(tables) != len(files):
         raise ValueError("Require one complete reviewed registry version")
     for name, row in tables.items():
         con.execute(f"CREATE TEMP VIEW {name.replace('-', '_')} AS FROM read_parquet({lit(row['path'])})")
     con.execute("""CREATE TEMP VIEW orgs AS
-        SELECT org_id, org_kind FROM organizations WHERE audience='publishable' AND status <> 'withdrawn'""")
+        SELECT org_id, org_kind FROM organizations WHERE audience='publishable' AND status <> 'withdrawn'
+        AND org_id NOT IN (SELECT org_id FROM entity_identifiers i JOIN history_denied d
+          ON i.source_system='sam' AND i.source_identifier=d.uei WHERE org_id IS NOT NULL)""")
 
     def meta(name, key, *, episode=False):
         item = tables[name]
@@ -28,7 +36,7 @@ def partitions(con, files):
           {lit(item['sha256'])} AS source_sha256, 'linked/{name}' AS source_path,
           {key} AS record_id, {locator} AS locator"""
 
-    # Keep ID spells distinct from names. A display name with no dates is an
+    # Keep ID periods distinct from names. A display name with no dates is an
     # observation from this catalog, never an assertion about a past year.
     yield "labels", f"""SELECT {meta('entity-labels', "sha256(to_json([entity_id,label_kind,label,tenure::varchar]))")},
         'spicyentities' AS source_system, entity_id AS source_id,
@@ -59,7 +67,9 @@ def partitions(con, files):
         concat_ws('/',valid_from,valid_through) AS raw_time, 'organization' AS scope,
         CASE WHEN validity_basis='cycle' THEN 'cycle' WHEN validity_basis='filing_period' THEN 'period'
              ELSE 'day' END AS precision
-        FROM entity_relationships WHERE subject_kind='organization' AND object_kind='organization'"""
+        FROM entity_relationships WHERE subject_kind='organization' AND object_kind='organization'
+        AND (subject_system<>'sam' OR subject_identifier NOT IN (SELECT uei FROM history_denied))
+        AND (object_system<>'sam' OR object_identifier NOT IN (SELECT uei FROM history_denied))"""
     yield "identifiers", f"""SELECT {meta('entity-identifiers',"source_system||':'||source_identifier")},
         source_system, source_identifier AS source_id, 'identifier' AS kind,
         CASE WHEN is_primary THEN 'primary' ELSE 'additional' END AS role,

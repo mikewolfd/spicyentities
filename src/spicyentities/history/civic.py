@@ -53,11 +53,9 @@ def _fields(names):
 
 def _pages(con, files, family, fields, receipt):
     """Read only specified fields. The retained acquisition log is not a page."""
-    paths = []
-    for f in files:
-        if f["group"] != "raw" or f["source"] != family:
-            continue
-        paths.append(f["path"])
+    # Read each object once. Joining its path to the manifest below restores
+    # every capture reference without multiplying the page by itself.
+    paths = sorted({f["path"] for f in files if f["group"] == "raw" and f["source"] == family})
     if not paths:
         return None
     source = "fec_pages" if family == "fec-committees" else "lda_pages"
@@ -84,22 +82,34 @@ def _pages(con, files, family, fields, receipt):
 
 
 def _organization(field):
-    # Profiles and filings do not carry a reliable individual flag. Only
-    # explicit organization forms/roles release a name or office address.
-    positive = (r"(?i)\b(inc|incorporated|corp|corporation|company|llc|ltd|limited|llp|pllc|"
-                r"foundation|association|assn|alliance|coalition|committee|pac|council|"
-                r"university|college|schools?|institute|society|union|federation|"
-                r"hospital|chamber|authority|department|municipality|district|"
-                r"city of|county of|state of|village of|town of|tribe|bank|group|partners)\b")
-    negative = r"(?i)\b(individual|sole prop(rietor(ship)?)?|self.employed|d[.]?b[.]?a|attn|c/o)\b|@"
-    return f"coalesce(regexp_matches({field},{lit(positive)}) AND NOT regexp_matches({field},{lit(negative)}),false)"
+    # Neither an organizational word inside a person's description nor a
+    # generic surname (Bank, Group) establishes an organization. Require a
+    # legal or institutional form and hold mixed and person-like labels.
+    legal = r"inc|incorporated|corp|corporation|company|llc|ltd|limited|llp|pllc"
+    institution = (r"foundation|association|assn|coalition|committee|pac|council|university|"
+                   r"college|schools?|institute|society|union|federation|hospital|municipality|district")
+    positive = (rf"(?i)(\S.+\s({legal}|{institution})[., ]*$|"
+                r"^(city|county|state|village|town|university|department|association) of \S)")
+    mixed = (r"(?i)[@/;:()]|,\s*\p{L}+\s+\S|\s[-–—]\s|^\S+\s+\S+\s+(for|at|of|with)\s+|\b(individual|sole prop(rietor(ship)?)?|self.employed|"
+             r"d[. ]*b[. ]*a|doing business as|attn|attention|care of|on behalf of|"
+             r"obo|representing|representative|attorney|lobbyist|consultant|president|"
+             r"mr|mrs|ms|dr|prof|esq(uire)?|jr|sr|m[. ]?d|ph[. ]?d|j[. ]?d|cpa)\b")
+    person = rf"(?i)^\s*[\p{{L}}.'-]+\s+(\p{{L}}\.?\s+)?[\p{{L}}.'-]+,?\s+({legal})[., ]*$"
+    return (f"coalesce(regexp_matches({field},{lit(positive)}) "
+            f"AND NOT regexp_matches({field},{lit(mixed + '|' + person)}),false)")
 
 
 def _office(fields, allowed):
     names = ("address_line1", "address_line2", "city", "region", "postal_code", "country")
-    safe = r"(?i)\b(attn|attention|c/o|care of|home|residence|residential)\b|@"
-    return ", ".join(f"CASE WHEN {allowed} AND NOT regexp_matches(concat_ws(' ',{','.join(fields)}),"
-                     f"{lit(safe)}) THEN {col} END AS {name}" for col, name in zip(fields, names, strict=True))
+    # A bare street may be a home even on a corporate filing. Keep a street
+    # only with explicit office or postal-box evidence and no personal cue.
+    office = r"(?i)\b(office|suite|ste|floor|fl|building|bldg|p[. ]*o[. ]*box)\b"
+    restricted = r"(?i)\b(attn|attention|c/o|care of|home|residence|residential|apt|apartment)\b|@"
+    street = f"concat_ws(' ',{fields[0]},{fields[1]})"
+    approved = (f"({allowed}) AND (trim({street})='' OR regexp_matches({street},{lit(office)})) "
+                f"AND NOT regexp_matches(concat_ws(' ',{','.join(fields)}),{lit(restricted)})")
+    return ", ".join(f"CASE WHEN {approved} THEN {col} END AS {name}"
+                     for col, name in zip(fields, names, strict=True))
 
 
 def _merge(con, table, *, report=False):

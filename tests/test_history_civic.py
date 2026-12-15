@@ -134,3 +134,28 @@ def test_missing_party_does_not_erase_other_party(tmp_path):
     rows, stats = _read([short])["lda_filings_00"]
     assert stats["client_id_holds"] == 1
     assert [r["source_id"] for r in rows] == ["022"]
+
+
+def test_person_markers_and_unverified_streets_are_masked(tmp_path):
+    names = ["Jane Smith d/b/a Smith Group", "John Bank", "Jane Doe on behalf of Alliance LLC",
+             "John Smith, Esq., Alliance LLC", "Dr. Jane Doe Foundation", "Jane Smith D.B.A. Alliance LLC",
+             "Jane Smith Group", "Jane Smith Partners", "Jane Smith representing Cedar University",
+             "Jane Doe, M.D., PLLC", "John Doe / Alliance LLC", "John Smith LLC",
+             "Jane Doe, Alliance LLC", "Jane Doe of Alliance LLC", "Jane Doe - Cedar Foundation"]
+    reports = [dict(FILING, **DETAIL, registrant_name=name) for name in names + ["Alliance LLC"]]
+    for idx, report in enumerate(reports):
+        report.update(filing_uuid=f"{idx:08}-0010-4110-841b-000000000001", registrant_address_1="123 Main St")
+    full = _file(tmp_path, "RL0", "lobbying_filings.parquet", reports)
+    rows, stats = _read([full])["lda_filings_00"]
+    assert stats["registrant_party_holds"] == len(names)
+    assert not any(name in repr(rows) for name in names)
+    assert all(r["address_line1"] is None and r["city"] is None and r["postal_code"] is None for r in rows)
+
+
+def test_repeated_path_retains_both_file_ids(tmp_path):
+    page = _file(tmp_path, "raw", "fec-committees", [dict(committee_id="C00000001", name="Vote")])
+    parts = _read([page, dict(page, version="second")])
+    rows, stats = parts["fec_committees"]
+    assert stats["input_rows"] == 2 and stats["copies"] == 1
+    assert [r["locator"] for r in rows] == ["fec_committees#0:0,1:0"]
+    assert set(parts["fec_affiliated_mentions"][1]["files"]) == {0, 1}

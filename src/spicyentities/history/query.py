@@ -10,7 +10,7 @@ from urllib.parse import unquote, urlsplit
 
 from ..ddk_backend import DdkSeedCatalogBackend
 from ..names import normalize_name
-from .assemble import association_sql, subjects
+from .assemble import DISPLAY_SQL, association_sql, subjects
 from .catalog import ALIAS, SOURCE, payload
 from .runner import connect, digest, read_pinned
 
@@ -91,7 +91,7 @@ def timeline(con, files: list[Path], *, org: str | None = None, native: tuple[st
         SELECT * FROM read_parquet(?) WHERE audience='internal_evidence_only'
         AND kind <> 'hold' AND ({where}) AND ({date_check})
       ), related AS ({association_sql()})
-      SELECT * EXCLUDE (normalized_value,profile_id),
+      SELECT * EXCLUDE (normalized_value,profile_id), {DISPLAY_SQL} AS display_value,
          CASE WHEN basis IN ('catalog','dated_owner') THEN profile_id END AS supported_org_id,
          CASE WHEN basis='identifier_only' THEN profile_id END AS indexed_owner_only
       FROM related WHERE basis <> 'held'

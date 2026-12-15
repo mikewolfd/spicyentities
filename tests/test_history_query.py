@@ -45,3 +45,29 @@ def test_posted_days_do_not_establish_a_period(tmp_path):
     assert live(tmp_path,**args,day=date(2025,1,1))["records"]
     assert live(tmp_path,**args,day=date(2025,3,1))["records"]
     assert live(tmp_path,**args,day=date(2025,2,1))["status"] == "no_matching_evidence"
+
+
+def test_display_groups_trim_only_the_edges_and_keep_raw_reports(tmp_path):
+    from spicyentities.history.assemble import aggregate, subjects
+
+    with connect(tmp_path / "scratch") as con:
+        folder = tmp_path / "registry" / "demo"
+        folder.mkdir(parents=True)
+        ids, labels, group = (folder / (key + ".parquet") for key in ("identifiers", "labels", "groups"))
+        fields = """SELECT 'gov' AS source, 'v1' AS source_version, 'house_committee' AS source_system,
+                    'ssap24' AS source_id, 'official_name' AS role, 'doc' AS locator,
+                    repeat('a',64) AS source_sha256, """
+        id_sql = history_sql(fields + "'id' AS record_id, 'identifier' AS kind, 'org:1' AS value")
+        reports = history_sql(fields + """k AS record_id, 'name' AS kind, label AS value
+                FROM (VALUES ('1','Budget  Committee'), ('2','Budget  Committee  '),
+                     ('3',chr(9)||'Budget  Committee'||chr(160)), ('4','Budget Committee')) t(k,label)""")
+        con.execute(f"COPY ({id_sql}) TO {lit(ids)} (FORMAT PARQUET)")
+        con.execute(f"COPY ({reports}) TO {lit(labels)} (FORMAT PARQUET)")
+        subjects(con, ids)
+        aggregate(con, "education", labels, group)
+        assert con.execute("SELECT display_value,reports FROM read_parquet(?) ORDER BY reports",
+                           [str(group)]).fetchall() == [("Budget Committee", 1), ("Budget  Committee", 3)]
+        rows = timeline(con, [ids, labels], name=" Budget Committee ")["records"]
+        assert len(rows) == len({r["fact_id"] for r in rows}) == 4
+        assert {r["display_value"] for r in rows} == {"Budget Committee", "Budget  Committee"}
+        assert any(r["value"] == "Budget  Committee  " for r in rows)

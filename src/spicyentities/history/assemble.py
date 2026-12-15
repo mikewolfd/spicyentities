@@ -96,6 +96,16 @@ def association_sql(table="facts"):
           AND i.source_system<>'ein'"""
 
 
+# Match the label importer's strip() semantics without touching original
+# values, punctuation, word boundaries, distinct evidence keys or dates.
+DISPLAY_SQL = r"""nullif(regexp_replace(
+    CASE WHEN kind IN ('name','former_name','trade_name','alias','legal_name','operating_name')
+              AND coalesce(scope,'') <> 'third_party' THEN value
+         WHEN kind='event' THEN event_type
+         WHEN kind='relationship' THEN relationship_type END,
+    '^[\s\p{Z}\x0b\x1c-\x1f\x{85}]+|[\s\p{Z}\x0b\x1c-\x1f\x{85}]+$', '', 'g'), '')"""
+
+
 def aggregate(con, family, path, target):
     con.execute(f"CREATE OR REPLACE TEMP VIEW facts AS FROM read_parquet({lit(path)})")
     con.execute("CREATE OR REPLACE TEMP VIEW linked_facts AS " + association_sql())
@@ -110,10 +120,7 @@ def aggregate(con, family, path, target):
     con.execute(f"""COPY (
         WITH visible AS (
           SELECT profile_id AS org_id, source_system, source_id, kind, role, basis,
-                 CASE WHEN kind IN ('name','former_name','trade_name','alias','legal_name','operating_name')
-                       AND coalesce(scope,'') <> 'third_party' THEN value
-                      WHEN kind='event' THEN event_type
-                      WHEN kind='relationship' THEN relationship_type END AS display_value,
+                 {DISPLAY_SQL} AS display_value,
                  observed_on,observed_through
           FROM linked_facts WHERE profile_id IS NOT NULL AND basis <> 'held'
           UNION ALL

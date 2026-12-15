@@ -60,9 +60,13 @@ def _fixture(con, config, release, prior):
             FROM (VALUES
                 ('sam1','Transportation Public Works Department','sam:entityData'),
                 ('sam1','The CITY of Austin.','sam:entityData'),
+                ('sam1','Historical Austin Registrant','sam:entityData'),
                 ('sam1','Separate spending unit','recipient'),
                 ('sam2','Expired at observation','sam:entityData')
             ) t(uei,division,source);
+        -- The source legal name can differ from the catalog's current canonical name.
+        INSERT INTO sam SELECT DISTINCT * REPLACE ('legal' AS role,
+            'Historical AUSTIN Registrant.' AS value) FROM sam;
         CREATE TABLE irs AS
             SELECT ein AS source_id, 'ein' AS source_system, 'name' AS kind, n AS value, role,
                    CASE WHEN role='filer' THEN 'tax_period' ELSE 'snapshot' END AS date_basis,

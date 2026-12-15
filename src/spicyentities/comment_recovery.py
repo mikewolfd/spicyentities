@@ -88,8 +88,11 @@ SELECT i.org_id, s.source_id AS uei, s.value AS division, s.source_sha256, s.loc
        s.observed_on, s.observed_through
 FROM sam s JOIN identifiers i ON i.source_system='sam' AND i.source_identifier=s.source_id
 JOIN organizations o ON i.org_id=o.org_id
+JOIN sam l ON l.source_sha256=s.source_sha256 AND l.locator=s.locator AND l.source_id=s.source_id
+    AND l.source=s.source AND l.kind='name' AND l.role='legal'
 WHERE s.source='sam:entityData' AND s.source_system='sam' AND s.kind='name' AND s.role='division'
   AND nullif(bridge_key(s.value),'') IS NOT NULL AND bridge_key(s.value)<>bridge_key(o.canonical_name)
+  AND bridge_key(s.value)<>bridge_key(l.value)
   AND (i.valid_from IS NULL OR i.valid_from<=s.observed_on)
   AND (i.valid_through IS NULL OR i.valid_through>=s.observed_on)
 """

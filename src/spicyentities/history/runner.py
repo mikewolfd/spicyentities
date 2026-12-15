@@ -134,7 +134,7 @@ def materialize(con, folder: Path, key: str, sql: str, stats: dict, fingerprint:
 
 
 def run(family: str, manifest: Path, pin: str, output: Path) -> Path:
-    from . import model
+    from . import model, inputs as inventory
     from .. import guards, names
     if family not in FAMILIES:
         raise ValueError("Unknown family")
@@ -144,9 +144,18 @@ def run(family: str, manifest: Path, pin: str, output: Path) -> Path:
     selected = getattr(module, "select_inputs", lambda rows: rows)(files)
     if not selected:
         raise ValueError(f"No {family} files")
-    verify_files(selected)
+    # The frozen inventory also pins acquisition controls, authority and
+    # decoded-source digests. Check them before any family reader can run.
+    verified = inventory.verify(manifest, pin, {row["group"] for row in selected})
+    if not {packed(row) for row in selected}.issubset({packed(row) for row in verified}):
+        raise ValueError("Source selection diverged from verified input inventory")
     source_code = {Path(p).name: digest(p) for p in
-                   [__file__, model.__file__, module.__file__, guards.__file__, names.__file__]}
+                   [__file__, model.__file__, module.__file__, inventory.__file__, guards.__file__, names.__file__]}
+    if family in {"sam", "registry"}:
+        from .. import sam_reconcile
+        source_code["sam_reconcile.py"] = digest(sam_reconcile.__file__)
+        if family == "registry":
+            source_code["sam.py"] = digest(Path(__file__).with_name("sam.py"))
     spec = {"format": FORMAT, "inputs_sha256": pin, "family": family, "reader": source_code,
             "engine": duckdb.__version__}
     fingerprint = hashlib.sha256(packed(spec)).hexdigest()

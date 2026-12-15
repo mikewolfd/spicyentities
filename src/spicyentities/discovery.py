@@ -34,6 +34,7 @@ _INTERNAL_ONLY_DATASETS: frozenset[str] = frozenset({
     "source/ct-witness-appearances",
     "source/witness-public-mint-admissions",
     "linked/review-queue",
+    "linked/organization-history",
 })
 
 
@@ -73,9 +74,9 @@ class ProfileWorkflowSpec:
         return f"{PROJECT_URN}:workflow:{self.name}"
 
 
-# 15 workflows (<= DDK viewer's 16-workflow cap):
+# Workflows (<= DDK viewer's 16-workflow cap):
 # - First 4 are entry lookups (first is single-parameter `name_query` so catalog search handoff binds it).
-# - Remaining 11 are entity profile sections, hops, and custody lookups targeted by rowActions.
+# - Other workflows are entity profile sections, hops, and custody lookups targeted by rowActions.
 PROFILE_WORKFLOW_SPECS: tuple[ProfileWorkflowSpec, ...] = (
     # --- 4 Entry Lookup Workflows ---
     ProfileWorkflowSpec(
@@ -238,6 +239,16 @@ PROFILE_WORKFLOW_SPECS: tuple[ProfileWorkflowSpec, ...] = (
         result_dataset="/original/acquisitions",
         parameters=(("source_sha256", "Source SHA-256"),),
     ),
+    ProfileWorkflowSpec(
+        name="organization-history-by-id",
+        sql="sql/profile_organization_history_by_id.sql",
+        title="Organization history",
+        summary="Read names, roles and change evidence. An identifier alone cannot establish historical ownership.",
+        empty="No local history in this release for the organization ID.",
+        inputs=(("organization_history", "/linked/organization-history"),),
+        result_dataset="/linked/organization-history",
+        parameters=(("entity_id", "Organization ID"),),
+    ),
 )
 
 PROFILE_RECIPE_IDS: frozenset[str] = frozenset(spec.recipe_id for spec in PROFILE_WORKFLOW_SPECS)
@@ -248,7 +259,7 @@ def _resolve_answers_alias(ref: str) -> str:
 
 
 def profile_recipes() -> list[dict[str, Any]]:
-    """Return the 15 DDK recipe declarations for ``datamap/answers/project.ddk.json``."""
+    """Return the DDK recipe declarations for ``datamap/answers/project.ddk.json``."""
     return [
         {
             "id": spec.recipe_id,
@@ -610,6 +621,7 @@ def _derive_workflow_defaults(rows_by_alias: Mapping[str, Any] | None) -> dict[s
         "find-by-system-and-id": {"source_system": source_system, "source_identifier": source_identifier},
         "person-by-id": {"entity_id": person_id},
         "organization-by-id": {"entity_id": org_id},
+        "organization-history-by-id": {"entity_id": org_id},
         "entity-resolution-by-id": {"entity_id": resolution_entity_id},
         "entity-identifiers-by-id": {"entity_id": person_id},
         "entity-labels-by-id": {"entity_id": lifecycle_entity_id},

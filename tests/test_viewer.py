@@ -156,19 +156,19 @@ def test_viewer_theme_matches_ddk_schema() -> None:
 
 
 def test_profile_recipes_declared_in_answers_and_sql_exists() -> None:
-    """All 15 profile recipes live in answers/project.ddk.json with string-only params and valid SQL."""
+    """All 16 profile recipes live in answers/project.ddk.json with string-only params and valid SQL."""
     root_doc = json.loads((DATAMAP_ROOT / "project.ddk.json").read_bytes())
     assert DISCOVERY_EXTENSION not in root_doc.get("extensions", {})
     assert "recipes" not in root_doc.get("catalog", {})
 
     answers_doc = json.loads((DATAMAP_ROOT / "answers/project.ddk.json").read_bytes())
     declared = answers_doc["catalog"]["recipes"]
-    assert len(declared) == 5 + 15
+    assert len(declared) == 5 + 16
     assert declared[5:] == profile_recipes()
 
     extracted_doc = json.loads((DATAMAP_ROOT / "extracted/project.ddk.json").read_bytes())
     all_ids = [r["id"] for r in extracted_doc["catalog"]["recipes"]] + [r["id"] for r in declared]
-    assert len(all_ids) == 21
+    assert len(all_ids) == 22
     assert set(all_ids) == MATERIALIZED_RECIPE_IDS | PROFILE_RECIPE_IDS
 
     for spec, recipe in zip(PROFILE_WORKFLOW_SPECS, declared[5:], strict=True):
@@ -201,7 +201,7 @@ def test_profile_recipes_declared_in_answers_and_sql_exists() -> None:
 def test_discovery_extension_satisfies_ddk_viewer_invariants() -> None:
     """Offline parity check mirroring DDK viewer schema.ts, index.ts, and validWorkflows()."""
     metas, props_by_alias = _load_datamap_schemas()
-    assert len(metas) == 39
+    assert len(metas) == 40
 
     owner_record = {"uri": "file:///var/empty/seed-manifest.json", "sha256": "a" * 64}
     sample_rows = {
@@ -231,7 +231,7 @@ def test_discovery_extension_satisfies_ddk_viewer_invariants() -> None:
 
     # Workflows checks (<= 16 cap, entry lookups first, #1 single-param for search handoff)
     workflows = discovery["workflows"]
-    assert len(workflows) == 15 <= 16
+    assert len(workflows) == 16 <= 16
     assert [w["id"].rsplit(":", 1)[1] for w in workflows[:4]] == [
         "find-people-by-name",
         "find-organizations-by-name",
@@ -267,9 +267,9 @@ def test_discovery_extension_satisfies_ddk_viewer_invariants() -> None:
         for k, v in wf.get("defaults", {}).items():
             assert k in param_props and isinstance(v, str) and v.strip()
 
-    # Records checks (39 dataset + 9 version = 48, unique target keys, rowAction caps & ODCS string columns)
+    # Records checks (40 dataset + 9 version = 49, unique target keys, rowAction caps & ODCS string columns)
     records = discovery["records"]
-    assert len(records) == 39 + 9 <= 1024
+    assert len(records) == 40 + 9 <= 1024
     seen_targets: set[tuple[str, str]] = set()
     version_action_counts: dict[str, int] = {}
     for rec in records:
@@ -330,7 +330,7 @@ def test_discovery_extension_satisfies_ddk_viewer_invariants() -> None:
     assert guide["id"] == GUIDE_ID
     assert DATE_RE.fullmatch(guide["reviewedOn"])
     assert guide["evidence"] == [{"label": "Release manifest and input pins", "record": owner_record}]
-    assert len(guide["links"]) == 15
+    assert len(guide["links"]) == 16
     for link in guide["links"]:
         assert link["target"]["kind"] == "recipe"
         assert link["target"]["recipeId"] in recipes_by_id
@@ -447,8 +447,8 @@ def test_staged_project_receives_discovery_without_mutating_source_datamap(tmp_p
     staged_doc = json.loads(staged_project.read_bytes())
     discovery = staged_doc["extensions"][DISCOVERY_EXTENSION]
     assert discovery["schemaVersion"] == 1
-    assert len(discovery["workflows"]) == 15
-    assert len(discovery["records"]) == 48
+    assert len(discovery["workflows"]) == 16
+    assert len(discovery["records"]) == 49
     assert len(discovery["guides"]) == 1
 
     manifest_path = result.data_dir / "seed-manifest.json"
@@ -873,7 +873,7 @@ def test_live_viewer_theme_capabilities_and_zero_publisher_metadata_refusals(liv
     assert snapshot["capabilities"]["query"] is True
     assert snapshot["capabilities"]["sql"] is True
     assert snapshot["capabilities"]["read"] is True
-    assert len(snapshot["catalog"]["recipes"]) == 21
+    assert len(snapshot["catalog"]["recipes"]) == 22
 
     # Run the viewer's own TypeScript publisherMetadata() and workflowResultBinding() on the live snapshot
     tsx_bin = live_viewer["viewer_path"] / "node_modules/.bin/tsx"
@@ -898,9 +898,9 @@ def test_live_viewer_theme_capabilities_and_zero_publisher_metadata_refusals(liv
         )
         verdict = json.loads(proc.stdout.decode("utf-8"))
         assert verdict["refusals"] == [], f"publisherMetadata refusals: {verdict['refusals']}"
-        assert verdict["workflows"] == 15
+        assert verdict["workflows"] == 16
         assert verdict["guides"] == 1
-        assert verdict["datasets"] == 39
+        assert verdict["datasets"] == 40
         assert verdict["versions"] == 9
         assert all(item["bound"] for item in verdict["bound"]), verdict["bound"]
         assert sum(verdict["versionActions"].values()) == 49

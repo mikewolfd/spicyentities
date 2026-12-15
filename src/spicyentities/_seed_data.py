@@ -719,7 +719,19 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
 
     status_col = _col("status", "string", f"Lifecycle status, one of {', '.join(STATUSES)}. Merged and duplicate entities answer through linked/entity-redirects; split successors are lifecycle events.", required=True)
     audience_col = _col("audience", "string", f"Publication tier, one of {', '.join(AUDIENCES)}. Public federal organization registries and public officials default to publishable; private individuals (unratified or quarantined witnesses, SEC reporting owners, commenters, clinicians), provisional sub-units, and constructed fixtures stay internal_evidence_only.", required=True)
+    from spicyentities.history.catalog import COLUMNS as HISTORY_COLUMNS
+
     l3_tables = [
+        _table(
+            "organization-history", role="evidence", origin="rule",
+            granularity="One source-specific group of observations on a local organization profile.",
+            description="Private historical reports. Identifier-only links do not establish past ownership. "
+                        "First and last reports do not imply continuity. The history manifest preserves exact episodes.",
+            properties=[_col(name, typ, note, pk_pos=1 if name == "history_id" else None,
+                             required=name not in {"display_value", "first_observed", "last_observed"},
+                             defn="org-id" if name == "org_id" else None)
+                        for name, typ, note in HISTORY_COLUMNS],
+        ),
         _table(
             "people",
             role="derived",
@@ -1201,6 +1213,10 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         _rel("entity-matches-lda-client", "entity-matches", ["source_key"], "/source/lda-clients-ref", ["client_id"], source_when={"field": "source_system", "equals": "lda_client"}, nulls="reject", meaning="Discriminated entity-matches source_key join to Senate OPR LDA clients."),
         _rel("review-queue-originals", "review-queue", ["source_sha256"], "/original/originals", ["sha256"],
              nulls="reject", meaning="Traces each held assertion to the pinned bundle file that carries it."),
+        _rel("organization-history-org", "organization-history", ["org_id"], "organizations", ["org_id"],
+             nulls="reject", resolution="required", meaning="Browse evidence associated with an existing organization."),
+        _rel("organization-history-manifest", "organization-history", ["source_sha256"], "/original/originals", ["sha256"],
+             nulls="reject", resolution="required", meaning="The private manifest pins the historical source partitions."),
         _rel("identifier-attributes-originals", "identifier-attributes", ["source_sha256"], "/original/originals", ["sha256"],
              nulls="reject", meaning="Traces each identifier attribute to the pinned bundle file that states it."),
         _rel("identifier-attributes-identifiers", "identifier-attributes", ["entity_kind", "source_system", "source_identifier"], "/linked/entity-identifiers", ["entity_kind", "source_system", "source_identifier"],
@@ -1414,6 +1430,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 ("entity-redirects", f"{PROJECT_URN}:linked", "/linked/entity-redirects"),
                 ("entity-judgements", f"{PROJECT_URN}:linked", "/linked/entity-judgements"),
                 ("entity-labels", f"{PROJECT_URN}:linked", "/linked/entity-labels"),
+                ("organization-history", f"{PROJECT_URN}:linked", "/linked/organization-history"),
                 ("entity-lifecycle-events", f"{PROJECT_URN}:linked", "/linked/entity-lifecycle-events"),
                 ("entity-matches", f"{PROJECT_URN}:linked", "/linked/entity-matches"),
                 ("federal-agencies", f"{PROJECT_URN}:source", "/source/federal-agencies"),

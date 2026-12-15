@@ -86,6 +86,14 @@
       "kind": "product",
       "path": "product.odps.json"
     },
+    "organization-history": {
+      "kind": "dataset",
+      "path": "linked.odcs.json",
+      "object": "organization_history",
+      "catalogId": "urn:spicyentities:dataset:organization-history",
+      "role": "evidence",
+      "origin": "rule"
+    },
     "organizations": {
       "kind": "dataset",
       "path": "linked.odcs.json",
@@ -267,6 +275,13 @@
         "port": "witness-public-mint-admissions",
         "version": "0.1.0",
         "dataset": "/source/witness-public-mint-admissions"
+      },
+      {
+        "product": "linked-product",
+        "direction": "output",
+        "port": "organization-history",
+        "version": "0.1.0",
+        "dataset": "organization-history"
       },
       {
         "product": "linked-product",
@@ -3880,6 +3895,64 @@
         "resolution": "unresolved_allowed",
         "nulls": "reject",
         "meaning": "Traces each held assertion to the pinned bundle file that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:organization-history-org",
+        "source": {
+          "dataset": "organization-history",
+          "paths": [
+            [
+              {
+                "field": "org_id"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "organizations",
+          "paths": [
+            [
+              {
+                "field": "org_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Browse evidence associated with an existing organization."
+      },
+      {
+        "id": "urn:spicyentities:relationship:organization-history-manifest",
+        "source": {
+          "dataset": "organization-history",
+          "paths": [
+            [
+              {
+                "field": "source_sha256"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/original/originals",
+          "paths": [
+            [
+              {
+                "field": "sha256"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "The private manifest pins the historical source partitions."
       },
       {
         "id": "urn:spicyentities:relationship:identifier-attributes-originals",

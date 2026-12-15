@@ -85,6 +85,7 @@ EXPECTED_DATASETS = {
     # L2 extracted
     "extracted/normalized-entity-names",
     # L3 linked
+    "linked/organization-history",
     "linked/people",
     "linked/organizations",
     "linked/entity-relationships",
@@ -208,9 +209,9 @@ def test_catalog_structure_pks_zero_isolated_nodes_and_docspec_recipe_gate(
         "end_date",
     } <= agency_cols
 
-    # Verify all 21 SQL recipes (6 materialized + 15 profile/lookup) passed DocSpec's native recipe gate
+    # Verify all 22 SQL recipes (6 materialized + 16 profile/lookup) passed DocSpec's native recipe gate
     recipe_checks = [c for c in report["checks"] if c["group"] == "catalog.recipes"]
-    assert len(recipe_checks) == 21
+    assert len(recipe_checks) == 22
     assert all(c["status"] == "passed" and c["evidence"] == "executed" for c in recipe_checks)
 
     # Verify all 13 `when`-discriminated relationships on linked/entity-matches compiled cleanly
@@ -255,7 +256,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert release.catalog_selector.resolve(strict=True) == cat_dir
     assert release.data_selector.resolve(strict=True) == data_dir
     assert release.report["decision"] == "passed"
-    assert len(release.bindings) == 39  # LAND-3 adds linked/identifier-attributes; witness S1+2B adds four source tables and one answer
+    assert len(release.bindings) == 40  # LAND-3 adds linked/identifier-attributes; witness S1+2B adds four source tables and one answer
     metadata = json.loads((data_dir / "metadata.json").read_bytes())
     assert metadata["illustrative"] is True
     assert metadata["runs"][0]["inputCoverage"]["status"] == "partial"
@@ -362,7 +363,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
         assert digest == version_pins[path.as_uri()]
         if binding in job["inputs"]:
             assert digest == pinned_inputs[str(path)]
-    assert len(cat["versions"]) == 39  # LAND-3 adds linked/identifier-attributes; witness S1+2B adds four source tables and one answer
+    assert len(cat["versions"]) == 40  # LAND-3 adds linked/identifier-attributes; witness S1+2B adds four source tables and one answer
     assert len(cat["releases"]) == 1
     assert cat["releases"][0]["id"] == release.release_id
     assert release.release_id.startswith(f"{SEED_RELEASE_ID}:")
@@ -371,7 +372,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert len(membership["membershipSha256"]) == 64
     assert release.release_id.endswith(membership["membershipSha256"][:12])
     assert cat["releases"][0]["membership"] == "partial"
-    assert len(cat["releases"][0]["members"]) == 39  # LAND-3 adds linked/identifier-attributes; witness S1+2B adds four source tables and one answer
+    assert len(cat["releases"][0]["members"]) == 40  # LAND-3 adds linked/identifier-attributes; witness S1+2B adds four source tables and one answer
     assert len(cat["selections"]) == 1
     assert cat["selections"][0]["purpose"] == "illustrative"
     assert cat["selections"][0]["release"] == release.release_id
@@ -1167,8 +1168,8 @@ def test_precompiled_preview_peer_artifact_is_valid() -> None:
     frozen = export_frozen_catalog_release(PREVIEW_PEER_DIR, expected_lock_sha256=PREVIEW_PEER_PIN, audience="local")
     assert frozen.lock_sha256 == PREVIEW_PEER_PIN
     assert frozen.catalog["id"] == CATALOG_URN
-    assert len(frozen.catalog["datasets"]) == 39  # LAND-3 adds linked/identifier-attributes; witness S1+2B adds four source tables and one answer
-    assert len(frozen.catalog["versions"]) == 39  # LAND-3 adds linked/identifier-attributes; witness S1+2B adds four source tables and one answer
+    assert len(frozen.catalog["datasets"]) == 40  # LAND-3 adds linked/identifier-attributes; witness S1+2B adds four source tables and one answer
+    assert len(frozen.catalog["versions"]) == 40  # LAND-3 adds linked/identifier-attributes; witness S1+2B adds four source tables and one answer
     assert len(frozen.catalog["releases"]) == 1
     assert len(frozen.catalog["selections"]) == 1
 

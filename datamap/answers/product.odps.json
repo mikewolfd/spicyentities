@@ -78,6 +78,11 @@
       "version": "0.1.0"
     },
     {
+      "name": "organization-history",
+      "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
+    },
+    {
       "name": "entity-lifecycle-events",
       "contractId": "urn:spicyentities:linked",
       "version": "0.1.0"

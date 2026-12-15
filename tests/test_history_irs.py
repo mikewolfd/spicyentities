@@ -34,6 +34,8 @@ def _facts(f):
 
 def _read(tmp_path, source, rows, group="bridge"):
     path = tmp_path / "org's returns.parquet"
+    if source.startswith("irs990-"):
+        rows = [dict(source_locator_json='{"archive":{"observed_at":"2026-11-28T14:39:18Z"}}', **row) for row in rows]
     pq.write_table(pa.Table.from_pylist(rows), path)
     return _facts(_file(path, source, group, len(rows)))
 

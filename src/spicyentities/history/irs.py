@@ -36,13 +36,15 @@ def _lit(value):
 # Keep the period of the return on its reported name. The index separately
 # records submission, sometimes only to a year and sometimes not at all.
 _FILINGS = """
-SELECT ein AS source_id, filing_id AS record_id, 'name' AS kind, organization_name AS value,
+SELECT json_extract_string(source_locator_json, '$.archive.observed_at') AS captured_at,
+       ein AS source_id, filing_id AS record_id, 'name' AS kind, organization_name AS value,
        'organization_name' AS field_path, 'tax_period' AS date_basis, 'period' AS precision,
        tax_period_begin AS observed_on, tax_period_end AS observed_through,
        NULL AS raw_time, 'own_return' AS scope
 FROM {table}
 UNION ALL BY NAME
-SELECT ein AS source_id, filing_id AS record_id, 'filing' AS kind,
+SELECT json_extract_string(source_locator_json, '$.archive.observed_at') AS captured_at,
+       ein AS source_id, filing_id AS record_id, 'filing' AS kind,
        amended_status AS value, 'amended_status' AS field_path,
        'index_submission' AS date_basis,
        CASE WHEN submitted IS NULL THEN 'unknown'
@@ -50,7 +52,7 @@ SELECT ein AS source_id, filing_id AS record_id, 'filing' AS kind,
        CASE WHEN NOT regexp_full_match(submitted, '[0-9]{{4}}')
             THEN strptime(submitted, ['%m/%d/%Y %I:%M:%S %p', '%m/%d/%Y'])::DATE END AS observed_on,
        submitted AS raw_time, 'own_return' AS scope
-FROM (SELECT ein, filing_id, amended_status, json_extract_string(index_native_json, '$.SUB_DATE') AS submitted
+FROM (SELECT ein, filing_id, source_locator_json, amended_status, json_extract_string(index_native_json, '$.SUB_DATE') AS submitted
       FROM {table})
 """
 
@@ -58,7 +60,7 @@ FROM (SELECT ein, filing_id, amended_status, json_extract_string(index_native_js
 # namespaces. Entries without business evidence keep a content-free hold.
 _GRANTS = """
 WITH entries AS (
-    SELECT filing_id || ':' || source_xpath || ':' || entry_ordinal AS record_id,
+    SELECT json_extract_string(source_locator_json, '$.archive.observed_at') AS captured_at, filing_id || ':' || source_xpath || ':' || entry_ordinal AS record_id,
            nullif(trim(recipient_ein), '') AS reported_ein, recipient_name, submission_year,
            from_json(native_entry_json,
              '{{"tag":"VARCHAR","children":[{{"tag":"VARCHAR","children":[{{"tag":"VARCHAR","text":"VARCHAR"}}]}}]}}'
@@ -77,7 +79,7 @@ WITH entries AS (
                (regexp_replace(x.tag, '^.*[}}]', ''), x.text))) AS fields
     FROM blocks
 )
-SELECT record_id, CASE WHEN business AND reported_ein IS NOT NULL THEN 'ein'
+SELECT captured_at, record_id, CASE WHEN business AND reported_ein IS NOT NULL THEN 'ein'
                         ELSE 'irs990_unlinked_recipient' END AS source_system,
        CASE WHEN business THEN coalesce(reported_ein, record_id) ELSE record_id END AS source_id,
        CASE WHEN business THEN 'name' ELSE 'hold' END AS kind,
@@ -238,6 +240,8 @@ def partitions(con, files):
             count = _xml(con, path)
             template = "SELECT * FROM _irs_xml"
             extra = "'ein' AS source_system,"
+            if f.get("capture"):
+                extra += _lit(f["capture"]) + " AS captured_at,"
         elif source == "irs_eo_bmf.parquet":
             template, role = _BMF, "roster_organization"
         elif source == "irs527-form8871":

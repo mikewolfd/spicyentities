@@ -464,11 +464,11 @@
     {
       "name": "comment-nonprofits",
       "bundle": "ORG-COMMENT-REVIEW",
-      "path": "ORG-COMMENT-REVIEW/2026-12-16-nonprofits-resolved.json",
-      "bytes": 8017796,
-      "sha256": "96bedf3b4c45f34086f1e9d0822423f10c2b4396b6cf3abd59937efbafba189f",
+      "path": "ORG-COMMENT-REVIEW/2026-12-16-nonprofits-distinct.json",
+      "bytes": 8019426,
+      "sha256": "9e3ee85fc2cac7a3c3933df468817505cc0a07f073fb03c7a37b822cddc6e577",
       "sourceUrl": null,
-      "fetchedAt": "2026-12-16T04:04:56Z"
+      "fetchedAt": "2026-12-16T04:27:51Z"
     },
     {
       "name": "est-a-reverify",

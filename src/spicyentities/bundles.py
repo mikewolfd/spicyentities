@@ -112,7 +112,7 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
     "gb-court-queue": ("GOV-B", "GOV-B/bundle/courts/review_queue.parquet", _GB_COURTS_URL, "2026-12-05T01:44:00Z"),
     # ss-bq2g reviewed organization evidence and decisions.
     "comment-organizations": ("ORG-COMMENT-REVIEW", "ORG-COMMENT-REVIEW/2026-12-15-landed.json", None, "2026-12-15T21:29:00Z"),
-    "comment-nonprofits": ("ORG-COMMENT-REVIEW", "ORG-COMMENT-REVIEW/2026-12-16-nonprofits-resolved.json", None, "2026-12-16T04:04:56Z"),
+    "comment-nonprofits": ("ORG-COMMENT-REVIEW", "ORG-COMMENT-REVIEW/2026-12-16-nonprofits-distinct.json", None, "2026-12-16T04:27:51Z"),
     # R14: the owner's Category A re-verification, the evidence its adjudicated rows cite. F5: an owner
     # adjudication file, not a fetch: it has no publisher URL (the FEC page it once named is one of its citations).
     "est-a-reverify": ("EST", "EST/A-REVERIFY.md", None, "2026-12-05T12:00:00Z"),

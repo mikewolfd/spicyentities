@@ -90,3 +90,32 @@ def test_other_number_on_local_registered_name_is_distinct_from_ownership(db):
     assert db.execute("SELECT finding,owner,other_numbers FROM filer_patterns").fetchall() == [
         ("competing", None, [{"ein": "123450002", "roster": "line-2"}])
     ]
+
+
+def test_shared_office_requires_two_independent_returns_for_the_reviewed_period(db):
+    db.execute("""
+        UPDATE tax_roster SET organization_name='River Valley Association';
+        UPDATE labels SET label='River Valley Association Council';
+        INSERT INTO tax_roster SELECT * REPLACE ('223450001' AS ein,'line-2' AS source_locator,
+            'River Valley Association Council' AS organization_name) FROM tax_roster;
+        UPDATE tax_evidence SET locator='{"record":"first"}';
+        INSERT INTO tax_evidence SELECT * REPLACE ('223450001' AS source_id,'review' AS tier,
+            'River Valley Association Council' AS name,
+            '{"record":"second","source_sha256":"source","roster":"line-2"}' AS locator)
+            FROM tax_evidence;
+        INSERT INTO tax_evidence SELECT * REPLACE ('recipient' AS role,'grant' AS locator)
+            FROM tax_evidence WHERE source_id='223450001';
+        INSERT INTO tax_evidence SELECT * REPLACE (DATE '2021-12-31' AS end_on, 'later' AS locator)
+            FROM tax_evidence WHERE source_id='223450001' AND role='filer';
+    """)
+    db.execute(patterns._FIND)
+    row = {"ein": "123450001", "existing": None, "separate_filer": {
+        "other_ein": "223450001", "other_roster": {"locator": "line-2"},
+        "registration": {"uei": "reg", "org_id": "existing"},
+        "matched_periods": [{"start_on": "2020-01-01", "end_on": "2020-12-31", "own": "first",
+                             "other": "second", "source_sha256": "source"}]}}
+    assert db.execute("SELECT owner,len(concurrent_filings) FROM filer_patterns").fetchall() == [(None, 1)]
+    patterns.verify_separate_filings(db, [row])
+    row["separate_filer"]["matched_periods"][0]["other"] = "incorrect"
+    with pytest.raises(ValueError, match="filings changed"):
+        patterns.verify_separate_filings(db, [row])

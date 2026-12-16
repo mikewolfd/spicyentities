@@ -203,6 +203,9 @@ that file and generates the `references` map itself. The private
   `other_numbers` lists separate IRS entries for the registration name in
   that ZIP and state. Those entries can expose conflicts before either
   number has a catalog owner. They do not assign the number to the registration.
+  `concurrent_filings` gives the separate return locators when both filers
+  reported for the same period. The refresh reopens the specific pairs
+  used to resolve a shared office and stops if the evidence changes.
   A shared address, a partial name or a former spelling alone cannot merge
   organizations. See `nonprofit-patterns.json` for the input and output digests.
   A filer can appear under several findings.

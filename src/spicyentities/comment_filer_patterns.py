@@ -111,14 +111,27 @@ SELECT * FROM matches QUALIFY row_number() OVER (PARTITION BY ein,candidate ORDE
 -- A similar registration may already have a separate local IRS entry
 -- even when neither tax number is in the identity catalog. Keep the
 -- alternate roster locators. A registration does not assert that number.
-CREATE TEMP TABLE local_conflicts AS
-SELECT c.ein,c.candidate,
-       list(struct_pack(ein := r.ein, roster := r.source_locator) ORDER BY r.ein,r.source_locator) AS other_numbers
+CREATE TEMP TABLE local_numbers AS
+SELECT c.ein,c.candidate,r.ein AS other_ein,r.source_locator AS roster,r.organization_name
 FROM filer_candidates c JOIN tax_roster r
   ON c.state=r.state AND c.zip=local_zip(r.zip_code)
  AND legal_core(bridge_key(c.label))=legal_core(bridge_key(r.organization_name))
-WHERE c.ein<>r.ein AND c.locality='same_zip'
-GROUP BY c.ein,c.candidate;
+WHERE c.ein<>r.ein AND c.locality='same_zip';
+
+-- Distinct filers can share an office for years. A pair of dated returns
+-- speaks to coexistence, not ownership of a registration or a merger.
+CREATE TEMP TABLE concurrent_returns AS
+SELECT DISTINCT c.ein,c.candidate,c.other_ein,a.start_on,a.end_on,
+       a.locator AS filing,b.locator AS other_filing
+FROM local_numbers c JOIN tax_evidence a ON a.source_id=c.ein
+JOIN tax_evidence b ON b.source_id=c.other_ein AND b.start_on=a.start_on AND b.end_on=a.end_on
+WHERE a.system='ein' AND b.system='ein' AND a.role='filer' AND b.role='filer'
+  AND a.start_on<=a.end_on AND a.locator<>b.locator
+  AND bridge_key(b.name)=bridge_key(c.organization_name);
+
+CREATE TEMP TABLE local_conflicts AS
+SELECT ein,candidate,list(struct_pack(ein := other_ein, roster := roster) ORDER BY other_ein,roster) AS other_numbers
+FROM local_numbers GROUP BY ein,candidate;
 
 CREATE TEMP VIEW filer_patterns AS
 WITH options AS (
@@ -131,7 +144,7 @@ WITH options AS (
 )
 SELECT f.ein,f.organization_name,f.city AS roster_city,f.state AS roster_state,f.zip AS roster_zip,f.roster,
        f.owner,f.decision,c.* EXCLUDE(ein,filing),coalesce(c.filing,f.proof) AS filing,
-       coalesce(o.owners,0) AS owners,b.filers,l.other_numbers,
+       coalesce(o.owners,0) AS owners,b.filers,l.other_numbers,d.concurrent_filings,
        CASE WHEN f.decision='held' THEN 'held'
             WHEN c.pattern='shorter_registration' AND (
                 regexp_matches(bridge_key(c.label),' (county|state)( of)?$')
@@ -149,11 +162,40 @@ SELECT f.ein,f.organization_name,f.city AS roster_city,f.state AS roster_state,f
             ELSE 'check_registration' END AS finding
 FROM filer_scope f LEFT JOIN filer_candidates c USING(ein) LEFT JOIN options o USING(ein)
 LEFT JOIN collisions b USING(candidate) LEFT JOIN existing x USING(candidate)
-LEFT JOIN local_conflicts l ON l.ein=f.ein AND l.candidate=c.candidate;
+LEFT JOIN local_conflicts l ON l.ein=f.ein AND l.candidate=c.candidate
+LEFT JOIN (
+    SELECT ein,candidate,list(struct_pack(other_ein:=other_ein, start_on:=start_on, end_on:=end_on,
+           filing:=filing, other_filing:=other_filing)
+           ORDER BY other_ein,start_on,end_on,filing,other_filing) AS concurrent_filings
+    FROM concurrent_returns GROUP BY ein,candidate
+) d ON d.ein=f.ein AND d.candidate=c.candidate;
 """.replace("__REGISTERED_KEY__", registered_sql("s"))
 
 
-def collect(con, out: Path, *, catalog_lock: str, history_sha256: str, inputs_sha256: str):
+def verify_separate_filings(con, decisions):
+    """Stop if the independent returns that resolved a shared office disappear."""
+    for row in decisions:
+        proof = row.get("separate_filer")
+        if proof is None:
+            continue
+        reg = proof["registration"]
+        periods = proof["matched_periods"]
+        if not periods or row["ein"] == proof["other_ein"] or row["existing"]:
+            raise ValueError("Expected separate nonprofit filings")
+        actual = set(con.execute("""
+            SELECT a.start_on::VARCHAR, a.end_on::VARCHAR, a.filing->>'record',
+                   a.other_filing->>'record', a.other_filing->>'source_sha256'
+            FROM concurrent_returns a JOIN filer_candidates c USING(ein,candidate)
+            WHERE a.ein=? AND a.other_ein=? AND a.candidate=? AND c.uei=?
+              AND (a.other_filing->>'roster')=?
+        """, [row["ein"], proof["other_ein"], reg["org_id"], reg["uei"],
+              proof["other_roster"]["locator"]]).fetchall())
+        for r in periods:
+            if (r["start_on"], r["end_on"], r["own"], r["other"], r["source_sha256"]) not in actual:
+                raise ValueError(f"Separate nonprofit filings changed for {row['ein']}")
+
+
+def collect(con, out: Path, *, catalog_lock: str, history_sha256: str, inputs_sha256: str, decisions=()):
     """Save a private, reproducible comparison. Leave ownership and holds unchanged."""
     target = out / "nonprofit-patterns.parquet"
     if out.stat().st_mode & 0o077:
@@ -161,6 +203,7 @@ def collect(con, out: Path, *, catalog_lock: str, history_sha256: str, inputs_sh
     if target.exists():
         raise FileExistsError(target)
     con.execute(_FIND)
+    verify_separate_filings(con, decisions)
     con.execute("COPY (FROM filer_patterns ORDER BY ein,candidate) TO ? (FORMAT parquet, COMPRESSION zstd)",
                 [str(target)])
     target.chmod(0o600)

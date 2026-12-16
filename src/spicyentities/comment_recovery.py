@@ -227,10 +227,12 @@ def collect(config: dict, release, out: Path) -> dict:
         if archives:
             reports["organizations"] = comment_archive.collect(con, job, out, references, counts)
             reports["organization_inputs"] = job["organization_inputs"]
-            reports["nonprofits"] = comment_nonprofits.collect(con, references, out, bundles.load_pins())
+            pins = bundles.load_pins()
+            reports["nonprofits"] = comment_nonprofits.collect(con, references, out, pins)
             reports["patterns"] = comment_filer_patterns.collect(
                 con, out, catalog_lock=release.lock_sha256, history_sha256=config["history_sha256"],
                 inputs_sha256=references["tax_evidence"]["sha256"],
+                decisions=comment_nonprofits.review(pins)["decisions"],
             )
     if runner.digest(prior["path"]) != prior["sha256"]:
         raise ValueError("Prior tax review changed during refresh")

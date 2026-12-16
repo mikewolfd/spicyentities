@@ -6,7 +6,7 @@ group, automatic match or redirect cannot establish a SpicyEntities ID.
 
 INPUTS = (
     "g_organizations", "g_organization_ids", "g_witness_organizations",
-    "g_witnesses", "g_meetings", "g_detail",
+    "g_witnesses", "g_meetings", "g_detail", "g_ct_appearances",
 )
 
 # Only explicit source identifiers may resolve an organization. In particular
@@ -57,7 +57,18 @@ LEFT JOIN organizations o ON o.org_id=k.owner
 # to agree and leave conflicting dates out of the usable evidence.
 _OBSERVATIONS = """
 CREATE TEMP TABLE ct_observations AS
-WITH published AS (
+WITH records AS (
+    -- The directory and DDK witnesses both include reviewed edits. Reopen
+    -- the retained source field before accepting any affiliation. Multiple
+    -- parses of one page can disagree even when the record digest agrees.
+    SELECT source,record_sha,entry.source_locator, min(package_id) AS package,
+           min(entry.organization) AS org, min(entry.on_behalf_of) AS behalf,
+           count(DISTINCT (entry.organization,entry.on_behalf_of))>1 AS divergent,
+           min(file_row_number) AS original_row, any_value(held_dates) AS dates
+    FROM (SELECT source,record_sha,package_id,file_row_number,held_dates,unnest(appearances) AS entry
+          FROM g_ct_appearances)
+    GROUP BY source,record_sha,entry.source_locator
+), published AS (
     SELECT package_id,witness_key,min(document_date) AS observed,
            min(document_date)<>max(document_date) AS disagreement
     FROM (SELECT package_id, unnest(witness_keys) AS witness_key, document_date
@@ -69,21 +80,31 @@ WITH published AS (
 SELECT a.org_id AS ct_id, a.raw_text, bridge_key(a.raw_text) AS spelling,
        a.field, a.method, a.evidence, a.file_row_number, a.file_sha256, a.witness_key,
        w.event_id,w.package_id,lower(hex(w.record_sha)) AS witness_digest,
+       r.original_row, w.source_locator,
        CASE WHEN NOT coalesce(p.disagreement,false)
                   AND (m.meeting_date IS NULL OR p.observed IS NULL OR m.meeting_date=p.observed)
-            THEN coalesce(m.meeting_date,p.observed) END AS observed,
-       CASE WHEN m.meeting_date IS NOT NULL THEN 'meeting' WHEN p.observed IS NOT NULL THEN 'package' END AS basis,
+            AND (m.meeting_date IS NOT NULL OR coalesce(len(r.dates),0)<=1)
+            THEN coalesce(m.meeting_date,p.observed,try_cast(r.dates[1] AS DATE)) END AS observed,
+       CASE WHEN m.meeting_date IS NOT NULL THEN 'meeting' WHEN p.observed IS NOT NULL THEN 'package'
+            WHEN len(r.dates)=1 THEN 'reported_hearing' END AS basis,
        CASE WHEN w.superseded_by IS NOT NULL THEN 'superseded'
             WHEN w.retirement_status IS NOT NULL OR w.listing_status IS DISTINCT FROM 'listed' THEN 'withdrawn'
             WHEN m.not_held OR w.testified IS FALSE THEN 'not_held_or_absent'
-            WHEN p.disagreement OR m.meeting_date<>p.observed THEN 'conflicting_dates' END AS warning,
+            WHEN p.disagreement OR m.meeting_date<>p.observed OR
+              (len(r.dates)>0 AND NOT list_contains(r.dates,coalesce(m.meeting_date,p.observed)::VARCHAR))
+              THEN 'conflicting_dates'
+            WHEN r.divergent OR a.raw_text IS DISTINCT FROM
+              CASE a.field WHEN 'organization' THEN r.org ELSE r.behalf END THEN 'changed_source_field'
+       END AS warning,
        a.raw_text IS NOT DISTINCT FROM
          CASE a.field WHEN 'organization' THEN w.organization WHEN 'on_behalf_of' THEN w.on_behalf_of END
          AND w.witness_key IS NOT NULL AND a.witness_key IS NOT NULL AND w.record_sha IS NOT NULL
+         AND r.original_row IS NOT NULL AND w.package_id IS NOT DISTINCT FROM r.package
          AND nullif(trim(a.raw_text),'') IS NOT NULL AS intact,
        bridge_key(w.name)=bridge_key(a.raw_text) AS named_person
 FROM g_witness_organizations a LEFT JOIN g_witnesses w USING(witness_key)
 LEFT JOIN g_meetings m USING(event_id) LEFT JOIN published p USING(package_id,witness_key)
+LEFT JOIN records r ON w.record_sha=r.record_sha AND w.source=r.source AND w.source_locator=r.source_locator
 """
 
 # Only explicitly national, whole names can provide an additional federal
@@ -112,11 +133,11 @@ WITH entries AS (
     SELECT ct_id, display_name AS name, displayed AS spelling, 'directory' AS role,
            NULL::DATE AS observed, file_sha256, file_row_number, NULL AS warning, NULL AS method,
            NULL AS witness_key, NULL AS witness_digest, NULL AS event_id, NULL AS package_id,
-           NULL AS basis, NULL AS evidence
+           NULL AS basis, NULL AS evidence, NULL AS original_row, NULL AS source_locator
     FROM ct_owners
     UNION ALL
     SELECT ct_id, raw_text, spelling, 'witness_'||field, observed, file_sha256, file_row_number,
-           warning, method, witness_key, witness_digest, event_id, package_id, basis, evidence
+           warning, method, witness_key, witness_digest, event_id, package_id, basis, evidence, original_row, source_locator
     FROM ct_observations
 ), compared AS (
     SELECT a.*, c.anchor,c.qid,c.agency,c.ref_target,c.owner,c.valid_from,c.valid_through,
@@ -168,7 +189,8 @@ SELECT CASE WHEN witness_only THEN 'ct_witness_org' ELSE 'ct_org' END AS system,
           'fr_agency',CASE WHEN NOT witness_only THEN agency END,
           'refspec_target',CASE WHEN NOT witness_only THEN ref_target END,
           'method',method,'witness_key',witness_key,'record_sha',witness_digest,'event_id',event_id,
-          'package_id',package_id,'date_basis',basis,'observed_on',observed,
+          'original_row',original_row,'source_locator',source_locator,
+          'package_id',package_id,'date_basis',CASE WHEN observed IS NOT NULL THEN basis END,'observed_on',observed,
           'reason',coalesce(blocked,CASE WHEN witness_only THEN 'raw_field'
                                          WHEN other_owner THEN 'competing_owner' END))::VARCHAR AS locator
 FROM retained

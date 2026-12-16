@@ -35,6 +35,12 @@ def con():
               'U.S. Department of Justice, Local Office' AS on_behalf_of, 55 AS event_id, 'CHRG-1' AS package_id,
               'Identity never forwarded' AS name, unhex(repeat('d',64)) AS record_sha, true AS testified,
               NULL::VARCHAR AS retirement_status, NULL::VARCHAR AS superseded_by, 'listed' AS listing_status;
+            ALTER TABLE g_witnesses ADD COLUMN source VARCHAR DEFAULT 'mods';
+            ALTER TABLE g_witnesses ADD COLUMN source_locator VARCHAR DEFAULT 'mods:witness[1]';
+            CREATE TABLE g_ct_appearances AS
+              SELECT source,record_sha,package_id,0 AS file_row_number,NULL::VARCHAR[] AS held_dates,
+                  [struct_pack(source_locator:=source_locator,organization:=organization,
+                               on_behalf_of:=on_behalf_of)] AS appearances FROM g_witnesses;
             CREATE TABLE g_witness_organizations AS
               SELECT 'agency' AS org_id,witness_key,organization AS raw_text,'organization' AS field,
                 'registry' AS method,'refspec:fr:268' AS evidence,1 AS file_row_number,repeat('b',64) AS file_sha256
@@ -121,6 +127,7 @@ def test_unlinked_qid_keeps_only_observed_package_day(con):
 
 @pytest.mark.parametrize("mutation", [
     "DELETE FROM g_witnesses",
+    "DELETE FROM g_ct_appearances",
     "UPDATE g_witnesses SET on_behalf_of='Edited after grouping'",
     "INSERT INTO g_witnesses SELECT * FROM g_witnesses",
     "INSERT INTO g_organization_ids VALUES ('absent','wikidata','Q123')",
@@ -139,3 +146,25 @@ def test_contact_fields_never_used_as_names(con):
     stats = comment_congress.build(con)
     assert stats["withheld"] == 1
     assert con.execute("SELECT count(*) FROM congress_evidence WHERE contains(name,'@')").fetchone() == (0,)
+
+
+def test_directory_and_grouped_text_agree_but_original_names_a_local_office(con):
+    con.execute("""
+        UPDATE g_ct_appearances SET appearances=[struct_pack(
+          source_locator:='mods:witness[1]', organization:='Local Office, U.S. Department of Justice',
+          on_behalf_of:='U.S. Department of Justice, Local Office')];
+    """)
+    assert comment_congress.build(con)["aliases"] == 0
+    assert con.execute("""SELECT org_id,tier,locator->>'reason' FROM congress_evidence
+                          WHERE role='witness_organization'""").fetchone() == (
+        None, "review", "changed_source_field",
+    )
+
+
+def test_multiple_hearing_days_do_not_form_a_range(con):
+    con.execute("""
+        UPDATE g_witnesses SET event_id=NULL;
+        UPDATE g_ct_appearances SET held_dates=['2011-04-01','2011-04-07'];
+        INSERT INTO g_detail VALUES ('CHRG-1',['w1'],'2011-04-01','content','accepted',false,NULL);
+    """)
+    assert comment_congress.build(con)["dated"] == 0

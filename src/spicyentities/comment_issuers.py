@@ -49,7 +49,7 @@ QUALIFY row_number() OVER (PARTITION BY i.cik ORDER BY n.observed_on,n.locator,n
 # sometimes document two explicit changes of account ownership. Never
 # infer the earlier name's validity from the date of a re-labeled filing.
 _PROFILES = r"""
-CREATE TEMP TABLE trade_profiles AS
+CREATE TEMP TABLE trade_spells AS
 WITH paired AS (
     SELECT c.client_id, r.registrant_id, bridge_key(c.name) AS reported,
            c.effective_date AS effective, c.general_description AS closing,
@@ -72,12 +72,13 @@ WITH paired AS (
                              ['current_name','prior_name']) AS alias,
            trade_change(opening) AS entry, trade_change(closing) AS exit
     FROM paired
-), spells AS (
-    SELECT *, coalesce(nullif(alias.prior_name,''),reported) AS k,
-           try_strptime(exit.day,'%m/%d/%Y')::DATE AS transition
-    FROM parsed
 )
-SELECT p.*, s.* FROM spells p JOIN trade_sec s ON
+SELECT *, coalesce(nullif(alias.prior_name,''),reported) AS k,
+       try_strptime(exit.day,'%m/%d/%Y')::DATE AS transition
+FROM parsed;
+
+CREATE TEMP TABLE trade_profiles AS
+SELECT p.*, s.* FROM trade_spells p JOIN trade_sec s ON
     trade_form(coalesce(nullif(p.alias.current_name,''),p.reported))=trade_form(s.issuer_k)
 WHERE ((p.k=p.reported AND p.k<>s.issuer_k AND p.transition IS NULL)
     OR (p.alias.current_name=s.issuer_k AND p.k<>p.alias.current_name
@@ -105,16 +106,63 @@ WITH spellings AS (
 SELECT p.k, p.cik, min(struct_pack(a.uei, reported := a.evidence, issuer := b.evidence)) AS sam_pair
 FROM trade_profiles p JOIN spellings a ON p.k=a.k JOIN spellings b ON a.uei=b.uei AND b.k=p.issuer_k
 WHERE p.k=p.reported GROUP BY 1,2;
+
+CREATE TEMP TABLE trade_candidates AS
+SELECT p.*, s.sam_pair, NULL::JSON AS sec_former
+FROM trade_profiles p LEFT JOIN trade_spelling s USING(k,cik)
+WHERE p.k<>p.reported OR s.sam_pair IS NOT NULL;
+"""
+
+# Require independent agreement on the issuer's CIK and *current* name.
+# Check every SEC root before narrowing to dated, usable prior spellings.
+# A SAM site sharing a current name does not transfer its identity to the
+# issuer. A second organization claiming the old spelling blocks the link.
+_FORMER = """
+CREATE TEMP TABLE trade_roots AS
+SELECT *, bridge_key(current_name) AS issuer_k, trade_form(bridge_key(former_name)) AS form
+FROM sec_former_names;
+
+INSERT INTO trade_candidates BY NAME
+WITH claims AS (
+    SELECT cik, trade_form(issuer_k) AS form FROM trade_roots
+    UNION ALL SELECT cik, form FROM trade_roots
+), prior AS (
+    SELECT form, min(cik) AS cik, min(issuer_k) AS issuer_k,
+           min(valid_from) AS first_on, min(valid_through) AS last_on,
+           min(struct_pack(current_name,former_name,valid_from,valid_through,
+                           record := locator,source_sha256)) AS proof
+    FROM trade_roots
+    WHERE regexp_matches(form,' (corp|inc)$')
+    GROUP BY form
+    HAVING count(DISTINCT (cik,valid_from,valid_through))=1
+       AND bool_and(valid_from IS NOT NULL AND valid_through IS NOT NULL AND valid_from<=valid_through
+                    AND nullif(trim(locator),'') IS NOT NULL AND trade_hash(source_sha256) IS TRUE)
+), profiles AS (
+    SELECT *, trade_form(k) AS form FROM trade_spells
+    QUALIFY count(*) OVER (PARTITION BY trade_form(k))=1
+), matches AS (
+    SELECT p.* EXCLUDE(form), s.* REPLACE(greatest(s.valid_from,f.first_on) AS valid_from,
+                                         least(s.valid_through,f.last_on) AS valid_through),
+           to_json(f.proof) AS sec_former
+    FROM profiles p JOIN prior f USING(form) JOIN trade_sec s USING(cik,issuer_k)
+    WHERE p.k=p.reported AND p.transition IS NULL AND f.form<>trade_form(s.issuer_k)
+      AND NOT EXISTS (FROM trade_roots r WHERE r.cik=s.cik AND r.issuer_k IS DISTINCT FROM s.issuer_k)
+      AND NOT EXISTS (FROM claims c WHERE c.cik IS DISTINCT FROM s.cik
+                       AND c.form IN (f.form,trade_form(s.issuer_k)))
+      AND NOT EXISTS (FROM trade_claims a WHERE a.form=f.form AND (a.n<>1 OR a.cik<>s.cik))
+), owners AS (
+    SELECT org_id, canonical_name AS name FROM organizations
+    UNION ALL SELECT entity_id, label FROM labels WHERE entity_kind='organization'
+)
+SELECT m.* FROM matches m
+ANTI JOIN owners o ON trade_form(bridge_key(o.name))=trade_form(m.k) AND o.org_id<>m.org_id;
 """
 
 _YEARS = """
 CREATE TEMP TABLE trade_issuers AS
-WITH candidates AS (
-    SELECT p.*, s.sam_pair FROM trade_profiles p LEFT JOIN trade_spelling s USING(k,cik)
-    WHERE p.k<>p.reported OR s.sam_pair IS NOT NULL
-), reports AS (
+WITH reports AS (
     SELECT f.* FROM spicygov_lobbying_filings f
-    SEMI JOIN candidates c USING(client_id,registrant_id)
+    SEMI JOIN trade_candidates c USING(client_id,registrant_id)
     QUALIFY count(*) OVER (PARTITION BY filing_uuid)=1
 ), parties AS (
     SELECT n.* FROM source_names n SEMI JOIN reports f ON n.record_id=f.filing_uuid
@@ -125,7 +173,7 @@ WITH candidates AS (
            a.source_sha256 AS history_sha, f.source_sha256 AS filing_sha,
            greatest(make_date(yr,1,1),c.effective,c.valid_from) AS start_on,
            least(make_date(yr,12,31),c.valid_through,c.transition-1) AS end_on
-    FROM candidates c
+    FROM trade_candidates c
     JOIN parties a ON c.client_id=a.source_id AND a.source_system='lda_client' AND a.role='client'
     JOIN parties b ON a.record_id=b.record_id AND a.observed_on=b.observed_on
         AND a.source_sha256=b.source_sha256 AND a.locator=b.locator
@@ -142,18 +190,24 @@ WITH candidates AS (
     SELECT * FROM observed WHERE observed_on BETWEEN start_on AND end_on
     QUALIFY count(DISTINCT cik) OVER (PARTITION BY k,yr)=1
         AND row_number() OVER (PARTITION BY k,yr ORDER BY observed_on,record_id,history_sha,history_record)=1
-)
-SELECT k, org_id, start_on, end_on,
-       to_json(struct_pack(cik,issuer,record := record_id,source_sha256 := filing_sha,
+),
+evidence AS (
+    SELECT k, org_id, start_on, end_on, sec_former,
+           struct_pack(cik,issuer,record := record_id,source_sha256 := filing_sha,
                observed_on,history_record,history_sha,client_id,registrant_id,reported,
                capture,profile_sha,effective,transition,
                opening := IF(k<>reported,opening,NULL),closing := IF(k<>reported,closing,NULL),
-               sam_pair))::VARCHAR AS locator
-FROM supported;
+               sam_pair) AS proof
+    FROM supported
+)
+SELECT k, org_id, start_on, end_on,
+       CASE WHEN sec_former IS NULL THEN to_json(proof)
+            ELSE to_json(struct_insert(proof,sec_former := sec_former)) END::VARCHAR AS locator
+FROM evidence;
 """
 
 
-def collect(con, out, references, counts):
+def collect(con, out, references, counts, *, former=False):
     """Export one deterministic evidence row per supported spelling and year."""
     key = "trade_issuers"
     target = out / (key + ".parquet")
@@ -166,8 +220,11 @@ def collect(con, out, references, counts):
             '(?i)^(.+?) (?:was )?separated on ([0-9]{1,2}/[0-9]{1,2}/[0-9]{4}) and this account now belongs to (.+)$',
             ['before_name','day','after_name']);
     """)
-    for sql in (_ISSUERS, _PROFILES, _SPELLINGS, _YEARS):
+    for sql in (_ISSUERS, _PROFILES, _SPELLINGS):
         con.execute(sql)
+    if former:
+        con.execute(_FORMER)
+    con.execute(_YEARS)
     count, = con.execute("COPY (FROM trade_issuers ORDER BY ALL) TO ? (FORMAT parquet, COMPRESSION zstd)",
                          [str(target)]).fetchone()
     target.chmod(0o600)

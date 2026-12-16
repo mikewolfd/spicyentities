@@ -146,7 +146,11 @@ def _gleif(f, stats):
 
 
 def _submissions(f, stats):
-    doc = json.loads(Path(f["path"]).read_bytes())
+    yield from submission_facts(f, stats, json.loads(Path(f["path"]).read_bytes()))
+
+
+def submission_facts(f, stats, doc):
+    """Parse one issuer root, including its original SEC former-name intervals."""
     stats["input_rows"] += 1
     if doc["entityType"] != "operating":
         stats["excluded_nonoperating"] += 1

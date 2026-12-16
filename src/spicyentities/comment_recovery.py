@@ -10,7 +10,7 @@ from pathlib import Path
 from ddk.catalog_delivery import load_catalog_artifacts
 
 from spicyentities import bundles, comment_archive, comment_filer_patterns, comment_nonprofits
-from spicyentities import comment_filer_rules, comment_issuers
+from spicyentities import comment_filer_rules, comment_issuers, comment_submissions
 from spicyentities.history import runner
 from spicyentities.nonprofit_review import _BRIDGE_MACROS
 
@@ -31,6 +31,8 @@ def settings(config: dict) -> dict:
         raise ValueError("Changed prior tax review")
     if "organization_inputs" in job:
         comment_archive.inputs(job)
+    if "issuer_submissions" in job:
+        comment_submissions.check(job)
     return job
 
 
@@ -230,7 +232,10 @@ def collect(config: dict, release, out: Path) -> dict:
             reports["organization_inputs"] = job["organization_inputs"]
             _families(con, history, runner.read_pinned(history, config["history_sha256"]), ("legal",))
             con.read_parquet(references["source_names"]["path"]).create_view("source_names")
-            reports["trade_issuers"] = comment_issuers.collect(con, out, references, counts)
+            comment_submissions.prepare(con, job)
+            if "issuer_submissions" in job:
+                reports["issuer_submissions"] = job["issuer_submissions"]
+            reports["trade_issuers"] = comment_issuers.collect(con, out, references, counts, former=True)
             pins = bundles.load_pins()
             reports["nonprofits"] = comment_nonprofits.collect(con, references, out, pins)
             reports["patterns"] = comment_filer_patterns.collect(

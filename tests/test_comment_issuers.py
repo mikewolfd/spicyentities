@@ -48,9 +48,9 @@ def db():
         yield con
 
 
-def export(db, tmp_path):
+def export(db, tmp_path, *, former=False):
     refs, counts = {}, {}
-    report = collect(db, tmp_path, refs, counts)
+    report = collect(db, tmp_path, refs, counts, former=former)
     target = tmp_path / "trade_issuers.parquet"
     assert target.stat().st_mode & 0o077 == 0
     assert refs == {"trade_issuers": {"path": str(target.resolve()),
@@ -146,3 +146,105 @@ def test_prior_name_requires_dated_unambiguous_continuity(db, tmp_path, change):
     prior_name(db)
     db.execute(change)
     assert not export(db, tmp_path)
+
+
+@pytest.fixture
+def renamed(db):
+    db.execute("""
+        DELETE FROM sam;
+        UPDATE organizations SET canonical_name='Summit Alloy Inc.';
+        UPDATE legal SET value='Summit Alloy, Inc.';
+        CREATE TABLE sec_former_names AS SELECT '0000000456' cik,'Summit Alloy Inc.' current_name,
+            'Bay Metals Corp.' former_name,DATE '2018-03-02' valid_from,DATE '2018-07-30' valid_through,
+            '#/formerNames/0' locator, repeat('f',64) source_sha256;
+    """)
+    return db
+
+
+def test_sec_prior_spelling_is_opt_in(renamed, tmp_path):
+    assert not export(renamed, tmp_path)
+
+
+def test_sec_reporting_dates_bound_the_self_filed_name_without_assuming_a_change(renamed, tmp_path):
+    renamed.execute("""
+        INSERT INTO sec_former_names SELECT * REPLACE(repeat('e',64) AS source_sha256) FROM sec_former_names;
+        INSERT INTO labels VALUES ('person','someone','Bay Metals Corp.');
+        INSERT INTO organizations VALUES ('site','Summit Alloy Inc.','active','publishable');
+        INSERT INTO identifiers VALUES ('organization','sam','XYZ123XYZ123','site',NULL,NULL);
+    """)
+    row, = export(renamed, tmp_path, former=True)
+    assert row[:-1] == ("bay metals corporation", "issuer", date(2018, 3, 2), date(2018, 7, 30))
+    data = json.loads(row[-1])
+    assert data["cik"] == "0000000456" and data["issuer"]["name"] == "Summit Alloy, Inc."
+    assert data["observed_on"] == "2018-04-20" and data["history_record"] == "filings#1"
+    assert data["registrant_id"] == "85" and data["client_id"] == "72"
+    assert data["transition"] is None and data["sam_pair"] is None
+    assert data["sec_former"] == {
+        "current_name": "Summit Alloy Inc.", "former_name": "Bay Metals Corp.",
+        "valid_from": "2018-03-02", "valid_through": "2018-07-30",
+        "record": "#/formerNames/0", "source_sha256": "e" * 64,
+    }
+
+
+def test_former_inc_spelling_requires_a_report_each_year_and_respects_id_dates(renamed, tmp_path):
+    renamed.execute("""
+        UPDATE sec_former_names SET former_name='Bay Metals Incorporated',valid_through=DATE '2022-11-14';
+        UPDATE identifiers SET valid_from=DATE '2018-04-01',valid_through=DATE '2020-08-31';
+        UPDATE d_lobbying_clients SET name='Bay Metals Inc.';
+        UPDATE d_lobbying_registrants SET name='Bay Metals Inc.';
+        UPDATE spicygov_lobbying_filings SET client_name='Bay Metals Inc.',registrant_name='Bay Metals Inc.';
+        INSERT INTO spicygov_lobbying_filings
+            SELECT * REPLACE('10000000-0000-0000-0000-000000000002' AS filing_uuid,
+                TIMESTAMPTZ '2020-06-20 12:00:00Z' AS dt_posted,2020 AS filing_year)
+            FROM spicygov_lobbying_filings;
+    """)
+    assert [row[:-1] for row in export(renamed, tmp_path, former=True)] == [
+        ("bay metals inc", "issuer", date(2018, 4, 1), date(2018, 12, 31)),
+        ("bay metals inc", "issuer", date(2020, 1, 1), date(2020, 8, 31)),
+    ]
+
+
+@pytest.mark.parametrize("change", [
+    "DELETE FROM legal",
+    "UPDATE identifiers SET entity_kind='person'",
+    "UPDATE organizations SET status='retired'",
+    "UPDATE sec_former_names SET cik='0000000999'",
+    "UPDATE sec_former_names SET current_name='Summit Alloy Incorporated'",
+    "UPDATE sec_former_names SET former_name='Bay Metals Inc.'",
+    "UPDATE sec_former_names SET former_name='The Bay Metals Corp.'",
+    "UPDATE sec_former_names SET locator=' '",
+    "UPDATE sec_former_names SET source_sha256='not-a-hash'",
+    "UPDATE sec_former_names SET valid_from=NULL",
+    "UPDATE sec_former_names SET valid_through=NULL",
+    "UPDATE sec_former_names SET valid_from=DATE '2018-04-21'",
+    "UPDATE sec_former_names SET valid_through=DATE '2018-04-19'",
+    "UPDATE d_lobbying_clients SET client_self_select=false",
+    "UPDATE d_lobbying_registrants SET source_sha256=repeat('1',64)",
+    "UPDATE spicygov_lobbying_filings SET filing_year=2017",
+    "INSERT INTO identifiers SELECT * REPLACE ('other' AS org_id) FROM identifiers",
+    """INSERT INTO legal SELECT * REPLACE ('0000000789' AS source_id,'Bay Metals Corp' AS value)
+       FROM legal""",
+    "INSERT INTO labels VALUES ('organization','other','Bay Metals Corp')",
+    "INSERT INTO organizations VALUES ('other','Bay Metals Corporation','retired','internal_evidence_only')",
+    """INSERT INTO sec_former_names SELECT * REPLACE ('0000000789' AS cik,'Other Inc.' AS current_name,
+       'Bay Metals Corporation' AS former_name,NULL AS valid_from) FROM sec_former_names""",
+    """INSERT INTO sec_former_names SELECT * REPLACE ('Another Inc.' AS current_name)
+       FROM sec_former_names""",
+    """INSERT INTO sec_former_names SELECT * REPLACE (DATE '2018-07-31' AS valid_through)
+       FROM sec_former_names""",
+    """INSERT INTO sec_former_names VALUES ('0000000789','Bay Metals Corporation',NULL,NULL,NULL,
+       '#/name',repeat('5',64))""",
+    """INSERT INTO sec_former_names VALUES ('0000000789','Summit Alloy Incorporated',NULL,NULL,NULL,
+       '#/name',repeat('5',64))""",
+    """INSERT INTO d_lobbying_clients SELECT * REPLACE ('73' AS client_id,'86' AS registrant_id,
+           'Bay Metals Corp.' AS name,'20000000-0000-0000-0000-000000000002' AS captured_filing_uuid)
+       FROM d_lobbying_clients;
+       INSERT INTO d_lobbying_registrants SELECT registrant_id,name,NULL,captured_filing_uuid,source_sha256
+       FROM d_lobbying_clients WHERE client_id='73';
+       INSERT INTO spicygov_lobbying_filings SELECT captured_filing_uuid,client_id,registrant_id,name,name,
+           TIMESTAMPTZ '2018-05-04 12:00:00Z',2018,source_sha256
+       FROM d_lobbying_clients WHERE client_id='73'""",
+])
+def test_sec_prior_spelling_requires_uncontested_dated_evidence(renamed, tmp_path, change):
+    renamed.execute(change)
+    assert not export(renamed, tmp_path, former=True)

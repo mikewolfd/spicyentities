@@ -213,11 +213,23 @@ that file and generates the `references` map itself. The private
 The full refresh also writes private `trade_issuers.parquet` evidence for
 the comment reader. Each candidate has a unique Securities and Exchange
 Commission issuer key for the spelling and year and a matching self-filed
-lobbying report. The refresh checks both legal spellings on the same federal
-registration or requires an explicit dated account history for a former name.
-It clips each year to the supported dates. Site registrations keep their
+lobbying report. The refresh checks two spellings on the same registration,
+a documented account change or a dated SEC former name. It clips each
+year to the supported dates. Site registrations keep their
 own identifiers. An objection can identify a possible issuer without
 assigning an ID to the applicant or establishing who submitted the comment.
+
+The SEC name check uses operating issuer roots in the selected history.
+For additional retained roots, set `issuer_submissions` in the private
+recovery settings to the absolute `path` and SHA-256 digest (`sha256`) of a
+SpicyRegs `spicy-sec-edgar-captures` manifest. Pin the updated settings
+with `recovery_sha256`. The ordinary refresh verifies each issuer root
+in the shared raw store, uses the history reader for its original spelling
+and dates and checks the current name against a quarterly filing and
+the existing issuer identifier. The SEC's reported end date bounds this
+lookup. It does not establish the legal effective date of a rename.
+The refresh runs offline for these records. It neither expands the issuer
+list nor changes the selected entity catalog's underlying history.
 
 The private school directory preserves state and postal code by year.
 The reader checks the posting year, institution name, state and ZIP together

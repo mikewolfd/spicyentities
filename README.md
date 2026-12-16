@@ -193,6 +193,31 @@ that file and generates the `references` map itself. The private
   Conflicting numbers, prior reviews and existing owners stay out.
   A return period supplies a review lead only.
 
+For the full private organization lookup, set `source_names` to true and
+set `organization_inputs` to an object with the absolute `path` and
+`sha256` of a `comment-organization-inputs@1` JSON file. Its `files` map
+must provide the union of the `INPUTS` listed by the modules in
+[`comment_archive.modules()`](src/spicyentities/comment_archive.py).
+Each entry supplies an absolute Parquet `path`, `sha256` and `rows`. Keep
+the release or extraction reference with each entry. Pin the new manifest
+and recovery file together when advancing sources.
+
+The full refresh verifies the files, rebuilds each family in parallel and
+rechecks the hashes. It records counts and file references in the private
+receipt. A changed file, invalid locator or unknown owner stops the refresh.
+A valid empty input still needs its schema and digest. The refresh reuses
+the local inputs and never downloads a different source generation.
+For a volatile path, retain an exact copy under a directory named for the
+manifest without its extension. Use `<sha256>.parquet` as the filename.
+Only a missing source permits this fallback. The same digest and row
+checks apply to the retained copy.
+
+Use the SpicyGov reader's `history` command for dated names and `sources`
+for comment evidence. Grant reports retain their reporting year and
+recipient identity separately from the filer. Congressional Tech keeps
+witness affiliations distinct from the organizations they represent.
+Source identifiers never authorize new ledger entries or role decisions.
+
 By default each configured full refresh creates a fresh directory beside
 the state directory under `catalogs/`. Keep the selected releases
 and their input files in place. See `stages.verify.checks.commentBridge`

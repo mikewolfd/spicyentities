@@ -1,14 +1,15 @@
 """Private, versioned reference evidence for the regulatory comment reader.
 
 A directory year can locate an old campus. A registration's division can
-narrow a question without establishing authorship. Tax evidence is for
-review only and never supplies an organization ID.
+narrow a question without establishing authorship. A bare taxpayer number
+never establishes identity.
 """
 
 from pathlib import Path
 
 from ddk.catalog_delivery import load_catalog_artifacts
 
+from spicyentities import comment_archive
 from spicyentities.history import runner
 from spicyentities.nonprofit_review import _BRIDGE_MACROS
 
@@ -27,16 +28,19 @@ def settings(config: dict) -> dict:
         raise ValueError("Expected a digest-pinned prior tax review")
     if runner.digest(prior["path"]) != prior["sha256"]:
         raise ValueError("Changed prior tax review")
+    if "organization_inputs" in job:
+        comment_archive.inputs(job)
     return job
 
 
-def _catalog(con, release, history_sha256):
+def _catalog(con, release, history_sha256, *, archives=False):
     delivery = load_catalog_artifacts(release.catalog_dir, expected_lock_sha256=release.lock_sha256, audience="local")
     catalog = delivery.catalog
     if not delivery.externally_pinned or catalog["id"] != "urn:spicyentities:catalog":
         raise ValueError("Expected a pinned SpicyEntities catalog")
     current, = (item for item in catalog["releases"] if item["id"] == release.release_id)
     for key, dataset in {
+        **({"tax_roster": "source/irs-exempt-organizations-ref"} if archives else {}),
         "originals": "original/originals", "organizations": "linked/organizations",
         "identifiers": "linked/entity-identifiers", "labels": "linked/entity-labels",
         "review_queue": "linked/review-queue", "claims": "source/bundle-identifier-claims",
@@ -55,7 +59,10 @@ def _catalog(con, release, history_sha256):
 def _sources(con, config, release, prior):
     history = Path(config["history"])
     selected = runner.read_pinned(history, config["history_sha256"])
-    _catalog(con, release, config["history_sha256"])
+    if "organization_inputs" in config:
+        _catalog(con, release, config["history_sha256"], archives=True)
+    else:
+        _catalog(con, release, config["history_sha256"])
     _families(con, history, selected, ("education", "sam", "irs"))
     con.read_parquet(prior["path"]).create_view("prior_review")
 
@@ -185,9 +192,12 @@ def collect(config: dict, release, out: Path) -> dict:
     prior = job.pop("prior_tax_review")
     references = {}
     counts = {}
-    with runner.connect(out / "scratch", threads=2, memory="2600MB") as con:
+    archives = "organization_inputs" in job
+    reports = {}
+    with runner.connect(out / "scratch", threads=8 if archives else 2,
+                        memory="10500MB" if archives else "2600MB") as con:
         con.execute("SET preserve_insertion_order=false")
-        _sources(con, config, release, prior)
+        _sources(con, {**config, "organization_inputs": job["organization_inputs"]} if archives else config, release, prior)
         con.execute(_BRIDGE_MACROS)
         tables = _TABLES
         if job.get("source_names"):
@@ -203,11 +213,14 @@ def collect(config: dict, release, out: Path) -> dict:
             target.chmod(0o600)
             counts[name] = count
             references[name] = {"path": str(target.resolve()), "sha256": runner.digest(target)}
+        if archives:
+            reports["organizations"] = comment_archive.collect(con, job, out, references, counts)
+            reports["organization_inputs"] = job["organization_inputs"]
     if runner.digest(prior["path"]) != prior["sha256"]:
         raise ValueError("Prior tax review changed during refresh")
     runner.commit_json(out / "references.json", {
         "history_sha256": config["history_sha256"], "catalog_lock": release.lock_sha256,
         "recovery_sha256": config["recovery_sha256"], "prior_tax_review": prior,
-        "counts": counts, "references": references,
+        "counts": counts, "references": references, **reports,
     })
     return {**job, "references": references}

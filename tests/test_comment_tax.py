@@ -24,6 +24,7 @@ def db():
                 NULL::DATE AS valid_through;
             CREATE TABLE claims (source_system VARCHAR,source_identifier VARCHAR,
                                  holder_system VARCHAR,holder_identifier VARCHAR);
+            CREATE TABLE entity_redirects(superseded_id VARCHAR,current_id VARCHAR,reason VARCHAR,entity_kind VARCHAR);
             CREATE TABLE review_queue (left_source_system VARCHAR,left_source_identifier VARCHAR,
                                        right_source_system VARCHAR,right_source_identifier VARCHAR);
             CREATE TABLE prior_review (own_ein VARCHAR,name_key VARCHAR,review_decision VARCHAR);
@@ -142,3 +143,47 @@ def test_mixed_roster_refused(db):
     db.execute("INSERT INTO tax_roster SELECT * FROM tax_roster")
     with pytest.raises(ValueError, match="roster"):
         comment_tax.build(db)
+
+
+@pytest.mark.parametrize("pinned,region,expected", [
+    (True, None, "org:100"), (False, None, None), (True, "NY", None)
+])
+def test_missing_foreign_state_requires_reviewed_own_roster_name(db, pinned, region, expected):
+    db.execute("""UPDATE tax_roster SET state=NULL;
+                  UPDATE organizations SET state=NULL;
+                  ALTER TABLE claims ADD COLUMN claim_source VARCHAR""")
+    db.execute("UPDATE irs SET region=?", [region])
+    if pinned:
+        db.execute("INSERT INTO claims VALUES ('ein','030422537',NULL,NULL,'comment-nonprofits@1')")
+    comment_tax.build(db)
+    assert db.execute("SELECT org_id FROM tax_evidence WHERE locator->>'record'='current'").fetchone() == (expected,)
+
+
+@pytest.mark.parametrize("change,expected", [
+    ("", "org:100"),
+    ("DELETE FROM labels", None),
+    ("UPDATE identifiers SET org_id='org:other' WHERE source_system='sam'", None),
+    ("UPDATE claims SET claim_source='unreviewed'", None),
+    ("INSERT INTO labels VALUES ('organization','org:other','River Valley Foundation')", None)
+])
+def test_only_reviewed_incumbent_with_uncontested_alias_can_use_different_registration(db, change, expected):
+    db.execute("""UPDATE organizations SET canonical_name='Prior Regional Name', state='NY';
+                  INSERT INTO identifiers VALUES ('organization','sam','registered','org:100',NULL,NULL);
+                  ALTER TABLE claims ADD COLUMN claim_source VARCHAR;
+                  INSERT INTO claims VALUES ('ein','030422537','sam','registered','comment-nonprofits@1')""")
+    if change:
+        db.execute(change)
+    comment_tax.build(db)
+    assert db.execute("SELECT org_id FROM tax_evidence WHERE locator->>'record'='current'").fetchone() == (expected,)
+
+
+@pytest.mark.parametrize("status,reason,expected", [
+    ("duplicate", "duplicate", "org:100"), ("duplicate", "merger", None),
+    ("inactive", "duplicate", None), ("active", "duplicate", None),
+])
+def test_only_an_explicit_duplicate_redirect_can_share_a_tax_label(db, status, reason, expected):
+    db.execute("INSERT INTO labels VALUES ('organization','org:old','River Valley Foundation')")
+    db.execute("INSERT INTO organizations VALUES ('org:old','River Valley Foundation','CA',?,'publishable')", [status])
+    db.execute("INSERT INTO entity_redirects VALUES ('org:old','org:100',?,'organization')", [reason])
+    comment_tax.build(db)
+    assert db.execute("SELECT org_id FROM tax_evidence WHERE locator->>'record'='current'").fetchone() == (expected,)

@@ -68,8 +68,19 @@ SELECT k FROM (SELECT ein,k FROM tax_bmf UNION ALL SELECT ein,k FROM tax_form
 GROUP BY k HAVING min(ein)<>max(ein);
 
 CREATE TEMP TABLE tax_labels AS
-SELECT tax_key(label) AS k, min(entity_id) AS owner, max(entity_id) AS last_owner
-FROM labels WHERE entity_kind='organization' GROUP BY 1;
+-- A retained duplicate label belongs to its verified current owner. A
+-- merger, a defunct entity or an unredirected namesake still vetoes a match.
+WITH redirects AS (
+    SELECT r.superseded_id,r.current_id
+    FROM entity_redirects r JOIN organizations prior
+        ON r.superseded_id=prior.org_id AND prior.status='duplicate'
+    JOIN organizations active ON r.current_id=active.org_id AND active.status='active'
+    WHERE r.reason='duplicate' AND r.entity_kind='organization'
+)
+SELECT tax_key(l.label) AS k, min(coalesce(r.current_id,l.entity_id)) AS owner,
+       max(coalesce(r.current_id,l.entity_id)) AS last_owner
+FROM labels l LEFT JOIN redirects r ON r.superseded_id=l.entity_id
+WHERE l.entity_kind='organization' GROUP BY 1;
 
 CREATE TEMP TABLE tax_block AS
 SELECT left_source_identifier AS ein FROM review_queue WHERE left_source_system='ein'
@@ -104,10 +115,25 @@ FROM signals s SEMI JOIN tax_form later
 WHERE len(names)=2
 GROUP BY ALL;
 
+-- A reviewed registration can have the roster spelling as an alias,
+-- including when the registered and mailing addresses differ. Require
+-- the same incumbent identifier and an uncontested alias on that owner.
 CREATE TEMP TABLE tax_identity AS
+WITH reviewed AS (
+    SELECT DISTINCT c.source_identifier AS ein, i.org_id, c.holder_system IS NOT NULL AS registration
+    FROM (SELECT * FROM claims UNION ALL BY NAME SELECT NULL::VARCHAR AS claim_source WHERE false) c
+    JOIN identifiers i ON i.source_system=coalesce(c.holder_system,'ein')
+        AND i.source_identifier=coalesce(c.holder_identifier,c.source_identifier)
+    WHERE c.source_system='ein' AND (c.holder_system='sam' OR c.holder_system IS NULL)
+        AND c.claim_source='comment-nonprofits@1'
+)
 SELECT r.ein,r.k,r.region,r.source_sha256,r.source_locator,i.valid_from,i.valid_through,
-       CASE WHEN o.audience='publishable' AND o.status='active' AND o.state=r.region
-             AND tax_key(o.canonical_name)=r.k AND l.owner=o.org_id AND l.last_owner=o.org_id
+       CASE WHEN o.audience='publishable' AND o.status='active'
+             -- Foreign roster rows have no US state. Only a reviewed own
+             -- filer can use that path, with the exact roster key and owner.
+             AND (((o.state=r.region OR (v.org_id IS NOT NULL AND o.state IS NULL AND r.region IS NULL))
+                    AND tax_key(o.canonical_name)=r.k) OR v.registration)
+             AND l.owner=o.org_id AND l.last_owner=o.org_id
             THEN o.org_id END AS org_id,
        CASE WHEN NOT coalesce(r.active,false) THEN 'inactive_roster'
             WHEN r.group_exemption THEN 'group_exemption'
@@ -117,7 +143,9 @@ SELECT r.ein,r.k,r.region,r.source_sha256,r.source_locator,i.valid_from,i.valid_
                  (l.owner IS DISTINCT FROM i.org_id OR l.last_owner IS DISTINCT FROM i.org_id)
               THEN 'competing_owner'
             WHEN i.org_id IS NOT NULL AND (o.status IS DISTINCT FROM 'active' OR o.audience IS DISTINCT FROM 'publishable'
-                 OR o.state IS DISTINCT FROM r.region OR tax_key(o.canonical_name) IS DISTINCT FROM r.k)
+                 OR (NOT coalesce(v.registration,false) AND (o.state IS DISTINCT FROM r.region
+                     OR tax_key(o.canonical_name) IS DISTINCT FROM r.k))
+                 OR (v.org_id IS NOT NULL AND l.owner IS DISTINCT FROM i.org_id))
               THEN 'incompatible_owner'
        END AS reason
 FROM tax_bmf r
@@ -127,7 +155,8 @@ LEFT JOIN (SELECT DISTINCT tax_key(name_key) AS k FROM prior_review
            WHERE review_decision LIKE 'hold_%' OR review_decision IS NULL) p USING(k)
 LEFT JOIN tax_labels l USING(k)
 LEFT JOIN identifiers i ON i.source_system='ein' AND i.source_identifier=r.ein AND i.entity_kind='organization'
-LEFT JOIN organizations o ON i.org_id=o.org_id;
+LEFT JOIN organizations o ON i.org_id=o.org_id
+LEFT JOIN reviewed v ON v.ein=r.ein AND v.org_id=i.org_id;
 DROP TABLE tax_bmf;
 
 -- A name in a historical filer row is a source reference even when the

@@ -187,11 +187,37 @@ that file and generates the `references` map itself. The private
   units. A school ID must cover the whole directory year.
 * `divisions.parquet` records the unit on a display-permitted federal
   registration. A city name alone cannot identify its department.
-* `nonprofit_names.parquet` pairs an unclaimed tax number with the same
-  name in the IRS roster and an organization's own Form 990 series return.
-  Both the filing and the roster row have source digests and locators.
-  Conflicting numbers, prior reviews and existing owners stay out.
-  A return period supplies a review lead only.
+* `nonprofit_names.parquet` keeps matching names from the IRS roster and the
+  organization's own Form 990 returns, with dates and source locators.
+  It covers unclaimed numbers and the separately reviewed nonprofit owners.
+  A reported grant recipient cannot establish identity.
+* The full organization refresh writes `nonprofit-decisions.parquet` beside
+  `references.json`. Each row gives the tax number, reviewed name, decision,
+  organization ID when available, registration, filing count and hold reason.
+  The receipt records the decision counts and file digest.
+* `nonprofit-patterns.parquet` compares all eligible roster-backed filers
+  with current and earlier names across registries. It also checks dated
+  return spellings and the legal and mailing locations on federal
+  registrations. Each possible match retains its source spelling, locators,
+  locality and reason for review. A filing without a match keeps a row.
+  `other_numbers` lists separate IRS entries for the registration name in
+  that ZIP and state. Those entries can expose conflicts before either
+  number has a catalog owner. They do not assign the number to the registration.
+  A shared address, a partial name or a former spelling alone cannot merge
+  organizations. See `nonprofit-patterns.json` for the input and output digests.
+  A filer can appear under several findings.
+
+The `comment-nonprofits` entry in `bundles/phase2.pin.json` fixes the scope of
+the approved decisions. On a rebuild, the seed reuses the primary identifier of
+each matched federal registration. The roster spelling becomes an alias
+when the registration keeps its name. A verified duplicate can keep the
+incumbent ID, use the roster name and retain the prior spelling as an alias.
+The superseded ID redirects to that owner and keeps its lifecycle event.
+An approved new filer keeps its issued ID. The refresh checks the registration,
+the owner of each tax number and the individual returns against the current
+evidence. A disagreement stops selection and preserves the previous run.
+Held cases stay unlinked. A new cohort requires a separate review and explicit
+issuance. The routine refresh never expands that authority.
 
 For the full private organization lookup, set `source_names` to true and
 set `organization_inputs` to an object with the absolute `path` and

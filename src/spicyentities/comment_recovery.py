@@ -9,7 +9,7 @@ from pathlib import Path
 
 from ddk.catalog_delivery import load_catalog_artifacts
 
-from spicyentities import comment_archive
+from spicyentities import bundles, comment_archive, comment_filer_patterns, comment_nonprofits
 from spicyentities.history import runner
 from spicyentities.nonprofit_review import _BRIDGE_MACROS
 
@@ -40,7 +40,8 @@ def _catalog(con, release, history_sha256, *, archives=False):
         raise ValueError("Expected a pinned SpicyEntities catalog")
     current, = (item for item in catalog["releases"] if item["id"] == release.release_id)
     for key, dataset in {
-        **({"tax_roster": "source/irs-exempt-organizations-ref"} if archives else {}),
+        **({"tax_roster": "source/irs-exempt-organizations-ref",
+            "entity_redirects": "linked/entity-redirects"} if archives else {}),
         "originals": "original/originals", "organizations": "linked/organizations",
         "identifiers": "linked/entity-identifiers", "labels": "linked/entity-labels",
         "review_queue": "linked/review-queue", "claims": "source/bundle-identifier-claims",
@@ -130,10 +131,20 @@ WITH consensus AS (
     UNION ALL SELECT holder_identifier FROM claims WHERE holder_system='ein'
     UNION ALL SELECT left_source_identifier FROM review_queue WHERE left_source_system='ein'
     UNION ALL SELECT right_source_identifier FROM review_queue WHERE right_source_system='ein'
-), eligible AS (
+), permitted AS (
     SELECT c.* FROM consensus c ANTI JOIN blocked b USING (ein)
     ANTI JOIN prior_review r ON r.name_key=c.k
     ANTI JOIN labels l ON l.entity_kind='organization' AND bridge_key(l.label)=c.k
+    UNION ALL
+    -- A reviewed owner can retain the same dated, searchable references.
+    -- The archive check verifies every approved filing and owner before use.
+    SELECT c.* FROM consensus c JOIN (
+        SELECT source_identifier AS ein FROM (
+            SELECT * FROM claims UNION ALL BY NAME SELECT NULL::VARCHAR AS claim_source WHERE false
+        ) WHERE source_system='ein' AND claim_source='comment-nonprofits@1'
+    ) a USING(ein)
+), eligible AS (
+    SELECT * FROM permitted
     WHERE length(k)>=12 AND length(string_split(k,' '))>=3
       AND regexp_full_match(ein,'[0-9]{9}') AND NOT regexp_matches(ein,'^[0-9]00000000$|^999999999$|^123456789$')
 ), roster AS (
@@ -216,6 +227,11 @@ def collect(config: dict, release, out: Path) -> dict:
         if archives:
             reports["organizations"] = comment_archive.collect(con, job, out, references, counts)
             reports["organization_inputs"] = job["organization_inputs"]
+            reports["nonprofits"] = comment_nonprofits.collect(con, references, out, bundles.load_pins())
+            reports["patterns"] = comment_filer_patterns.collect(
+                con, out, catalog_lock=release.lock_sha256, history_sha256=config["history_sha256"],
+                inputs_sha256=references["tax_evidence"]["sha256"],
+            )
     if runner.digest(prior["path"]) != prior["sha256"]:
         raise ValueError("Prior tax review changed during refresh")
     runner.commit_json(out / "references.json", {

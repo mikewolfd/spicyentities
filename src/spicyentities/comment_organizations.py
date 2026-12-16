@@ -7,6 +7,7 @@ is never added to the ledger's cross-identifier recovery systems.
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping
 from datetime import date, timedelta
@@ -15,6 +16,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from spicyentities import comment_nonprofits
 from spicyentities.bundles import Pins, pinned_once
 from spicyentities.label_hygiene import is_poison_org_label
 from spicyentities.landing import _sha16, grammar_ok
@@ -71,6 +73,35 @@ def filing_periods(returns: list[Row], label: str) -> list[tuple[str, str]]:
     return spans
 
 
+def _same_office(row: Row, name: str, link: Row) -> bool:
+    """An exact suite and mailbox can also corroborate a noncommittee.
+
+    This path needs the same full address in the IRS roster, the registry
+    and an independent return. A building, city or ZIP match cannot qualify.
+    """
+    _, _, _, _, street, city, state, postal = link["registry"]
+    roster = row["roster"]
+
+    def office(value):
+        return re.sub(r"\broad\b", "rd", re.sub(r"\bsuite\b", "ste", normalize_name(value)))
+
+    expected = office(street)
+    if (not roster.get("source_sha256") or not roster.get("source_row_number")
+            or not re.search(r"\bste \d+ \d+$", expected)
+            or office(roster.get("street")).replace(" pmb ", " ") != expected
+            or (normalize_name(roster["city"]), roster["state"], roster["zip"][:5])
+            != (normalize_name(city), state, postal)):
+        return False
+    full = office(f"{street} {city} {state} {postal}")
+    words = name.split()
+    variants = {name}
+    if len(words) > 2 and (words[0][0] + words[1][0]) == state.lower():
+        variants.add(" ".join([state.lower(), *words[2:]]))
+    return any(ref and reporter and reporter != row["ein"] and bridge_key(label) in variants
+               and office(address) == full
+               for label, ref, _, _, address, reporter in link["supported_addresses"])
+
+
 def _check_filer(row: Row, canonical: str, link: Row) -> None:
     """A reviewed FEC noncommittee can be the filer itself. A committee cannot."""
     filing_id, kind, first, last, street, city, state, postal = link["registry"]
@@ -87,8 +118,9 @@ def _check_filer(row: Row, canonical: str, link: Row) -> None:
     if (link["primary"] != ["fec_committee", filing_id] or row["anchor"] != ["ein", row["ein"]]
             or row["uei"] or row["internal"] or row["existing"] or len(office) < 2 or not all((city, state, postal))
             or kind != "Independent expenditure filer (not a committee)"
-            or not link["grant_sources"] or not link["registry_digests"] or len(reporters) < 2
-            or first > last or bridge_key(link["source_name"]) != name or not any(
+            or not link["grant_sources"] or not link["registry_digests"]
+            or (len(reporters) < 2 and not _same_office(row, name, link))
+            or first > last or bridge_key(link["source_name"]).removesuffix(" the") != name or not any(
                 start <= last and end >= first for start, end in filing_periods(row["returns"], canonical)
             )):
         raise ValueError("Missing independent noncommittee filer evidence")
@@ -147,7 +179,9 @@ def validate(packet: Row) -> list[Row]:
 
 @pinned_once
 def decisions(pins: Pins) -> list[Row]:
-    return validate(json.loads(pins.bytes(SOURCE)))
+    packet = json.loads(pins.bytes(SOURCE))
+    additions = comment_nonprofits.review(pins)["decisions"]
+    return validate({**packet, "decisions": packet["decisions"] + additions})
 
 
 def check_issuers(pins: Pins, specs: Iterable[Mapping[str, Any]]) -> None:
@@ -196,9 +230,10 @@ def resolve_filers(pins: Pins, ids: Mapping[Key, str], orgs: pa.Table, labels: p
                                    pc.if_else(canonical, "alias", labels["label_kind"]))
         redirects.append({"superseded_id": duplicate, "entity_kind": "organization", "current_id": owner,
                           "reason": "duplicate", "since": when})
+        source = comment_nonprofits.SOURCE if row["target"].startswith("nonprofit:") else SOURCE
         events.append({"event_id": f"{duplicate}/duplicate/{when.isoformat()}/{owner}", "entity_id": duplicate,
                        "entity_kind": "organization", "event_kind": "duplicate", "effective_on": when,
-                       "related_entity_id": owner, "evidence": f"{SOURCE}:target={row['target']}"})
+                       "related_entity_id": owner, "evidence": f"{source}:target={row['target']}"})
     return orgs, labels
 
 
@@ -218,7 +253,7 @@ def land(pins: Pins, ids: Mapping[Key, str], organizations: list[Row], identifie
             organizations.append({
                 "org_id": org_id, "org_kind": "sam_registrant" if registration else "irs_exempt_organization",
                 "canonical_name": next(lab for kind, lab, _, _ in row["labels"] if kind == "canonical"),
-                "state": (registration or row["roster"])["state"], "country": None, "parent_org_id": None,
+                "state": (registration or row["roster"])["state"] or None, "country": None, "parent_org_id": None,
                 "status": "duplicate" if link else "active",
                 "audience": "internal_evidence_only" if row["internal"] else "publishable",
             })
@@ -241,12 +276,15 @@ def land(pins: Pins, ids: Mapping[Key, str], organizations: list[Row], identifie
                                 "source_system": system, "source_identifier": value, "is_primary": primary,
                                 "valid_from": None, "valid_through": None})
             holder = (None, None) if primary else anchor
-            locator = f"{SOURCE}:target={row['target']}"
+            nonprofit = row["target"].startswith("nonprofit:")
+            source = comment_nonprofits.SOURCE if nonprofit else SOURCE
+            locator = f"{source}:target={row['target']}"
             evidence.append({
-                "claim_id": "clm-" + _sha16(SOURCE, locator, system, value, *holder, None),
+                "claim_id": "clm-" + _sha16(source, locator, system, value, *holder, None),
                 "source_system": system, "source_identifier": value, "raw_value": value,
                 "entity_kind": "organization", "holder_system": holder[0], "holder_identifier": holder[1],
-                "claim_source": VERSION, "upstream_status": "recheck_on_refresh" if system == "sam" else None,
-                "valid_from": None, "valid_through": None, "locator": locator, "source_sha256": pins[SOURCE].sha256,
+                "claim_source": comment_nonprofits.VERSION if nonprofit else VERSION,
+                "upstream_status": "recheck_on_refresh" if system == "sam" else None,
+                "valid_from": None, "valid_through": None, "locator": locator, "source_sha256": pins[source].sha256,
             })
     return evidence

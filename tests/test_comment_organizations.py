@@ -114,7 +114,7 @@ def test_missing_filing_year_stays_out_of_the_former_name(monkeypatch):
     labels = []
     reviewed.land({reviewed.SOURCE: SimpleNamespace(sha256="e" * 64)},
                   {tuple(first["anchor"]): "org:2222222222222222"}, [], [], labels)
-    assert [l["tenure"] for l in labels if l["label_kind"] == "former"] == [0, 1]
+    assert [entry["tenure"] for entry in labels if entry["label_kind"] == "former"] == [0, 1]
 
 
 def test_production_claims_cannot_silently_omit_the_review():
@@ -166,7 +166,7 @@ def test_reviewed_noncommittee_preserves_incumbent_and_original_evidence(monkeyp
     assert redirects[0]["reason"] == events[0]["event_kind"] == additional[0]["status"] == "duplicate"
     assert (evidence[0]["holder_system"], evidence[0]["holder_identifier"]) == tuple(link["primary"])
     assert not identifiers[0]["is_primary"]
-    assert {l["entity_id"] for l in labels if l["label_kind"] == "canonical"} == {owner, duplicate}
+    assert {entry["entity_id"] for entry in labels if entry["label_kind"] == "canonical"} == {owner, duplicate}
     ids[tuple(link["primary"])] = "other"
     with pytest.raises(ValueError, match="FEC owner"):
         reviewed.resolve_filers(pins, ids, orgs, labs, [], [])
@@ -206,3 +206,26 @@ def test_ledger_preflight_detects_new_missing_or_ambiguous_issuers(monkeypatch):
     with pytest.raises(ValueError, match="SEC issuer match changed"):
         reviewed.check_issuers({}, [issuer])
     reviewed.check_issuers({}, [dict(issuer, labels=[("canonical", "Example Energy LLC", None, None)])])
+
+
+def test_exact_office_needs_same_suite_mailbox_and_independent_report():
+    packet = _noncommittee_packet()
+    row = packet["decisions"][0]
+    link = row["filer_resolution"]
+    link["registry"][4] = "101 Test Road Suite 17-42"
+    link["source_name"] = "EXAMPLE TRUST; THE"
+    link["supported_addresses"] = [
+        ["Example Trust", "200", 1, 2023, "101 Test Rd Ste 17-42 Baltimore MD 21201", "234567891"]
+    ]
+    row["roster"].update(street="101 TEST RD STE 17 PMB 42", city="Baltimore", state="MD", zip="21201-3456",
+                         source_sha256="c" * 64)
+    reviewed.validate(packet)
+    for field, wrong in (("street", "101 TEST RD STE 17 PMB 43"), ("state", "VA"), ("zip", "20113")):
+        original = row["roster"][field]
+        row["roster"][field] = wrong
+        with pytest.raises(ValueError, match="noncommittee"):
+            reviewed.validate(packet)
+        row["roster"][field] = original
+    link["supported_addresses"][0][-1] = row["ein"]
+    with pytest.raises(ValueError, match="noncommittee"):
+        reviewed.validate(packet)

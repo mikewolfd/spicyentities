@@ -20,6 +20,8 @@ def settings(config: dict) -> dict:
     job = runner.read_pinned(Path(config["recovery"]), config["recovery_sha256"])
     if not isinstance(job, dict) or "references" in job or "prior_tax_review" not in job:
         raise ValueError("Expected recovery settings with prior tax review and no generated references")
+    if not isinstance(job.get("source_names", False), bool):
+        raise ValueError("Expected a boolean source_names setting")
     prior = job["prior_tax_review"]
     if not isinstance(prior, dict) or not prior.get("path") or not prior.get("sha256"):
         raise ValueError("Expected a digest-pinned prior tax review")
@@ -54,7 +56,12 @@ def _sources(con, config, release, prior):
     history = Path(config["history"])
     selected = runner.read_pinned(history, config["history_sha256"])
     _catalog(con, release, config["history_sha256"])
-    for family in ("education", "sam", "irs"):
+    _families(con, history, selected, ("education", "sam", "irs"))
+    con.read_parquet(prior["path"]).create_view("prior_review")
+
+
+def _families(con, history, selected, families):
+    for family in families:
         item = selected["families"][family]
         root = history.parent / family / item["fingerprint"]
         parts = runner.read_pinned(root / "parts.json", item["sha256"])
@@ -62,7 +69,6 @@ def _sources(con, config, release, prior):
                 or item["fingerprint"] != parts["fingerprint"] or not parts["parts"]):
             raise ValueError(f"Wrong history generation for {family}")
         con.read_parquet([str(runner.verify_part(root, p)) for p in parts["parts"]]).create_view(family)
-    con.read_parquet(prior["path"]).create_view("prior_review")
 
 
 # Keep *every* annual directory row, including unowned units and homonyms.
@@ -137,6 +143,34 @@ WHERE f.kind='name' AND f.source_system='ein' AND f.role='filer'
   AND f.date_basis='tax_period' AND f.observed_on<=f.observed_through
 """
 
+# Keep the publisher and identifier together. The same decimal value can
+# denote different lobbying clients, registrants and taxpayers. A grant,
+# a parent recipient, or an ambiguous party is not the named party.
+_SOURCE_NAMES = """
+SELECT source_system, source_id, value AS name, source, role, observed_on,
+       locator, source_sha256, record_id
+FROM sam
+WHERE source_system='sam' AND kind='name' AND role='alternate'
+  AND source='usaspending:recipient-profile' AND nullif(trim(value),'') IS NOT NULL
+  AND observed_on IS NOT NULL
+UNION ALL
+SELECT source_system, source_id, value, source, role, observed_on,
+       locator, source_sha256, record_id
+FROM irs
+WHERE source_system='ein' AND kind='name' AND role='roster_organization'
+  AND scope='roster' AND nullif(trim(value),'') IS NOT NULL
+UNION ALL
+SELECT source_system, source_id, value, source, role, observed_on,
+       locator, source_sha256, record_id
+FROM civic
+WHERE source='lobbying_filings' AND scope='representation_filing'
+  AND kind='name' AND date_basis='filing_posted_utc'
+  AND ((source_system='lda_client' AND role='client') OR
+       (source_system='lda_registrant' AND role='registrant'))
+  AND observed_on IS NOT NULL AND nullif(trim(value),'') IS NOT NULL
+  AND nullif(trim(record_id),'') IS NOT NULL AND nullif(trim(source_id),'') IS NOT NULL
+"""
+
 _TABLES = {"school_names": _SCHOOLS, "divisions": _DIVISIONS, "nonprofit_names": _NONPROFITS}
 
 
@@ -153,7 +187,12 @@ def collect(config: dict, release, out: Path) -> dict:
         con.execute("SET preserve_insertion_order=false")
         _sources(con, config, release, prior)
         con.execute(_BRIDGE_MACROS)
-        for name, sql in _TABLES.items():
+        tables = _TABLES
+        if job.get("source_names"):
+            history = Path(config["history"])
+            _families(con, history, runner.read_pinned(history, config["history_sha256"]), ("civic",))
+            tables = {**tables, "source_names": _SOURCE_NAMES}
+        for name, sql in tables.items():
             target = out / (name + ".parquet")
             if target.exists():
                 raise FileExistsError(target)

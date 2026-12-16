@@ -210,6 +210,19 @@ that file and generates the `references` map itself. The private
   organizations. See `nonprofit-patterns.json` for the input and output digests.
   A filer can appear under several findings.
 
+The full refresh also writes private `trade_issuers.parquet` evidence for
+the comment reader. Each candidate has a unique Securities and Exchange
+Commission issuer key for the spelling and year and a matching self-filed
+lobbying report. The refresh checks both legal spellings on the same federal
+registration or requires an explicit dated account history for a former name.
+It clips each year to the supported dates. Site registrations keep their
+own identifiers. An objection can identify a possible issuer without
+assigning an ID to the applicant or establishing who submitted the comment.
+
+The private school directory preserves state and postal code by year.
+The reader checks the posting year, institution name, state and ZIP together
+and keeps ambiguous locations available for review.
+
 The `comment-nonprofits` and `comment-filer-leads` entries in
 `bundles/phase2.pin.json` fix the scope of the approved decisions.
 The full refresh writes the current comparisons to the private

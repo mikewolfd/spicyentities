@@ -45,7 +45,9 @@ def _fixture(con, config, release, prior):
             t(own_ein,name_key);
         CREATE TABLE education AS
             SELECT unit AS source_id, yr AS raw_time, school AS value, 'hd' AS source_sha256, 'row' AS locator,
-                   'name' AS kind, 'institution' AS role, 'ipeds_unitid' AS source_system, basis AS date_basis
+                   'name' AS kind, 'institution' AS role, 'ipeds_unitid' AS source_system, basis AS date_basis,
+                   IF(unit='101','CA',NULL) AS region,
+                   IF(unit='101' AND yr='2021','01234-0123',NULL) AS postal_code
             FROM (VALUES
                 ('101','2021','Mills College','ipeds_directory_year'),
                 ('101','2022','Mills College at Northeastern','ipeds_directory_year'),
@@ -111,6 +113,9 @@ def test_writes_only_dated_owners_distinct_units_and_uncontested_returns(tmp_pat
         assert Path(ref["path"]).stat().st_mode & 0o077 == 0
     assert duckdb.read_parquet(out / "school_names.parquet").project("unit,yr,org_id").order("unit,yr").fetchall() == [
         ("101", 2021, "prior"), ("101", 2022, "successor"), ("102", 2021, None), ("103", 2021, None)]
+    locations = duckdb.read_parquet(out / "school_names.parquet")
+    assert locations.filter("unit='101'").order("yr").project("region,postal_code").fetchall() == [
+        ("CA", "01234-0123"), ("CA", None)]
     assert duckdb.read_parquet(out / "divisions.parquet").fetchall() == [
         ("austin", "sam1", "Transportation Public Works Department", "sam", "entry", date(2023, 10, 3), None)]
     nonprofit = duckdb.read_parquet(out / "nonprofit_names.parquet")

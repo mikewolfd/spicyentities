@@ -10,7 +10,7 @@ from pathlib import Path
 from ddk.catalog_delivery import load_catalog_artifacts
 
 from spicyentities import bundles, comment_archive, comment_filer_patterns, comment_nonprofits
-from spicyentities import comment_filer_rules
+from spicyentities import comment_filer_rules, comment_issuers
 from spicyentities.history import runner
 from spicyentities.nonprofit_review import _BRIDGE_MACROS
 
@@ -84,12 +84,12 @@ def _families(con, history, selected, families):
 # An ID that changed hands within the year cannot identify the whole year.
 _SCHOOLS = """
 WITH school AS (
-    SELECT source_id AS unit, raw_time::INT AS yr, value AS name, source_sha256, locator
+    SELECT source_id AS unit, raw_time::INT AS yr, value AS name, source_sha256, locator, region, postal_code
     FROM education
     WHERE kind='name' AND role='institution' AND source_system='ipeds_unitid'
       AND date_basis='ipeds_directory_year'
 )
-SELECT s.unit, s.yr, s.name, i.org_id, s.source_sha256, s.locator
+SELECT s.unit, s.yr, s.name, i.org_id, s.source_sha256, s.locator, s.region, s.postal_code
 FROM school s LEFT JOIN identifiers i ON s.unit=i.source_identifier
     AND i.source_system IN ('ipeds_unitid','ipeds_unitid_previous')
     AND (i.valid_from IS NULL OR i.valid_from<=make_date(s.yr,1,1))
@@ -228,6 +228,9 @@ def collect(config: dict, release, out: Path) -> dict:
         if archives:
             reports["organizations"] = comment_archive.collect(con, job, out, references, counts)
             reports["organization_inputs"] = job["organization_inputs"]
+            _families(con, history, runner.read_pinned(history, config["history_sha256"]), ("legal",))
+            con.read_parquet(references["source_names"]["path"]).create_view("source_names")
+            reports["trade_issuers"] = comment_issuers.collect(con, out, references, counts)
             pins = bundles.load_pins()
             reports["nonprofits"] = comment_nonprofits.collect(con, references, out, pins)
             reports["patterns"] = comment_filer_patterns.collect(

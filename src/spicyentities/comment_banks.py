@@ -6,6 +6,7 @@ import re
 
 import pyarrow as pa
 
+from spicyentities import comment_bank_pairs
 from spicyentities.history import runner
 
 
@@ -33,6 +34,7 @@ def _registrations(receipt):
             cert = entity.get("registeredAs")
             rows.append(dict(
                 source_sha256=item["sha256"], record_id=lei, cert=cert, source_path=name,
+                registration_status=reg.get("status"),
                 source_version=f"{published}/{name}", record=f"#/data/{index}/attributes",
                 registered=reg["initialRegistrationDate"], validated=(
                     entity["registeredAt"]["id"] == "RA000744" and reg.get("validatedAs") == cert
@@ -48,16 +50,24 @@ def _registrations(receipt):
 # Keep a separate count of every claim, including duplicates and holds. Match
 # both record-level and event-level successor LEIs without resolving either
 # to a catalog owner. The effective date alone sets the upper bound.
-_HISTORY = """
+_FACTS = """
+CREATE TEMP TABLE bank_facts AS
 WITH claims AS (
-    SELECT *, count(*) OVER (PARTITION BY cert) AS certs, count(*) OVER (PARTITION BY record_id) AS leis
+    SELECT *, count(*) OVER (PARTITION BY cert) AS certs, count(*) OVER (PARTITION BY record_id) AS leis,
+           list(struct_pack(lei:=record_id, status:=registration_status, source_sha256:=source_sha256,
+                            file:=source_path, record:=record) ORDER BY source_path,record)
+               OVER (PARTITION BY cert) AS claim_locators
     FROM bank_registrations
-), facts AS MATERIALIZED (
-    SELECT h.*, b.cert, b.record, b.receipt_sha256, try_cast(b.registered[:10] AS DATE) AS registered_on
-    FROM legal h JOIN claims b USING(source_sha256,source_path,source_version,record_id)
-    WHERE b.certs=1 AND b.leis=1 AND b.validated AND regexp_full_match(b.cert,'[1-9][0-9]{0,5}')
-      AND starts_with(h.locator,b.record||'/') AND h.scope IN ('GENERAL','held_successor_reference')
-), banks AS (
+)
+SELECT h.*, b.cert, b.certs AS certificate_claims, b.claim_locators, b.record, b.receipt_sha256,
+       try_cast(b.registered[:10] AS DATE) AS registered_on
+FROM legal h JOIN claims b USING(source_sha256,source_path,source_version,record_id)
+WHERE b.leis=1 AND b.validated AND regexp_full_match(b.cert,'[1-9][0-9]{0,5}')
+  AND starts_with(h.locator,b.record||'/') AND h.scope IN ('GENERAL','held_successor_reference')
+"""
+
+_HISTORY = """
+WITH facts AS (SELECT * FROM bank_facts WHERE certificate_claims=1), banks AS (
     SELECT record_id AS lei, cert, record, source_sha256, source_path, source_version, receipt_sha256, registered_on,
         max(value) FILTER(kind='name' AND role='legal') AS name,
         max(city) FILTER(kind='address' AND role='headquarters') AS city,
@@ -108,7 +118,7 @@ ORDER BY ALL
 """
 
 
-def collect(con, pins, out: Path, references, counts):
+def collect(con, pins, out: Path, references, counts, *, comparison=None):
     key = "bank_history"
     target = out / (key + ".parquet")
     if target.exists():
@@ -127,10 +137,17 @@ def collect(con, pins, out: Path, references, counts):
             AND h.kind='name' AND h.role='legal'""").fetchone()
         if missing:
             raise ValueError("Bank registrations differ from the selected history")
-        n, = con.execute(f"COPY ({_HISTORY}) TO ? (FORMAT parquet, COMPRESSION zstd)", [str(target)]).fetchone()
+        con.execute(_FACTS)
+        try:
+            report = {"receipt_sha256": receipt.sha256, "registrations": len(records)}
+            if comparison is not None:
+                report["pairs"] = comment_bank_pairs.collect(con, out, **comparison)
+            n, = con.execute(f"COPY ({_HISTORY}) TO ? (FORMAT parquet, COMPRESSION zstd)", [str(target)]).fetchone()
+        finally:
+            con.execute("DROP TABLE temp.bank_facts")
     finally:
         con.unregister("bank_registrations")
     target.chmod(0o600)
     references[key] = {"path": str(target.resolve()), "sha256": runner.digest(target)}
     counts[key] = n
-    return {"receipt_sha256": receipt.sha256, "registrations": len(records), "historical": n}
+    return {**report, "historical": n}

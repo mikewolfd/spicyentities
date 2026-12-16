@@ -67,11 +67,13 @@ def _sources(con, config, release, prior):
         _catalog(con, release, config["history_sha256"], archives=True)
     else:
         _catalog(con, release, config["history_sha256"])
-    _families(con, history, selected, ("education", "sam", "irs"))
+    families = _families(con, history, selected, ("education", "sam", "irs"))
     con.read_parquet(prior["path"]).create_view("prior_review")
+    return families["sam"]
 
 
 def _families(con, history, selected, families):
+    verified = {}
     for family in families:
         item = selected["families"][family]
         root = history.parent / family / item["fingerprint"]
@@ -80,6 +82,8 @@ def _families(con, history, selected, families):
                 or item["fingerprint"] != parts["fingerprint"] or not parts["parts"]):
             raise ValueError(f"Wrong history generation for {family}")
         con.read_parquet([str(runner.verify_part(root, p)) for p in parts["parts"]]).create_view(family)
+        verified[family] = parts["parts"]
+    return verified
 
 
 # Keep *every* annual directory row, including unowned units and homonyms.
@@ -211,7 +215,8 @@ def collect(config: dict, release, out: Path) -> dict:
     with runner.connect(out / "scratch", threads=8 if archives else 2,
                         memory="10500MB" if archives else "2600MB") as con:
         con.execute("SET preserve_insertion_order=false")
-        _sources(con, {**config, "organization_inputs": job["organization_inputs"]} if archives else config, release, prior)
+        sources = {**config, "organization_inputs": job["organization_inputs"]} if archives else config
+        sam_parts = _sources(con, sources, release, prior)
         con.execute(_BRIDGE_MACROS)
         tables = _TABLES
         if job.get("source_names"):
@@ -237,7 +242,9 @@ def collect(config: dict, release, out: Path) -> dict:
                 reports["issuer_submissions"] = job["issuer_submissions"]
             reports["trade_issuers"] = comment_issuers.collect(con, out, references, counts, former=True)
             pins = bundles.load_pins()
-            reports["banks"] = comment_banks.collect(con, pins, out, references, counts)
+            reports["banks"] = comment_banks.collect(con, pins, out, references, counts, comparison={
+                "sam_parts": sam_parts, "catalog_lock": release.lock_sha256, "history_sha256": config["history_sha256"],
+            })
             reports["nonprofits"] = comment_nonprofits.collect(con, references, out, pins)
             reports["patterns"] = comment_filer_patterns.collect(
                 con, out, catalog_lock=release.lock_sha256, history_sha256=config["history_sha256"],

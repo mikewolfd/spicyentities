@@ -191,6 +191,16 @@ that file and generates the `references` map itself. The private
   organization's own Form 990 returns, with dates and source locators.
   It covers unclaimed numbers and the separately reviewed nonprofit owners.
   A reported grant recipient cannot establish identity.
+* `bank-pairs.parquet` compares existing bank and federal registration
+  IDs during the full refresh. It requires the same legal name, city, state
+  and ZIP across the bank record and two extracts of the same federal
+  registry. `one_to_one` describes these pairs only. Check repeated
+  certificates, other catalog owners, registration dates and identifier
+  status separately. A matching street may come from headquarters or the
+  legal address. The comparison uses physical addresses from the original
+  federal records and preserves disagreements, incomplete extracts and
+  absent addresses. `bank-pairs.json` records the digests and totals.
+  The comparison leaves IDs, historical mentions and comment links unchanged.
 * The full organization refresh writes `nonprofit-decisions.parquet` beside
   `references.json`. Each row gives the tax number, reviewed name, decision,
   organization ID when available, registration, filing count and hold reason.

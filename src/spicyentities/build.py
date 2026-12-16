@@ -294,7 +294,8 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # seed-v46 resolves the reviewed nonprofit cohort against incumbent registrations and own filings.
 # seed-v47 preserves an incumbent noncommittee filer identified during the cross-registry check.
 # seed-v48 distinguishes co-located organizations filing separate returns for the same periods.
-SEED_VERSION = "seed-v48"
+# seed-v49 rechecks reviewed filer leads and confirms prior foreign owners.
+SEED_VERSION = "seed-v49"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/organization-history": ("zz-organization-history",),

@@ -17,6 +17,7 @@ from spicyentities.history import runner
 from spicyentities.nonprofit_review import bridge_key
 
 SOURCE = "comment-nonprofits"
+LEADS = "comment-filer-leads"
 VERSION = "comment-nonprofits@1"
 
 
@@ -29,7 +30,10 @@ def validate(packet):
     if packet["version"] != VERSION or not packet["decisions"] or not packet["scope_sha256"]:
         raise ValueError("Missing or unsupported nonprofit review")
     seen = set()
-    for row in packet["held"] + packet["decisions"]:
+    confirmed = packet.get("confirmed", [])
+    if any(not row.get("existing") or row.get("anchor") or row.get("reason") for row in confirmed):
+        raise ValueError("An existing filer confirmation cannot issue an ID")
+    for row in packet["held"] + packet["decisions"] + confirmed:
         ein, roster = row["ein"], row["roster"]
         if (ein in seen or not re.fullmatch(r"[0-9]{9}", ein) or roster["ein"] != ein
                 or row["target"] != "nonprofit:" + ein or roster["status"] not in ("01", "02")
@@ -61,8 +65,19 @@ def validate(packet):
 
 
 @pinned_once
+def lead_review(pins: Pins):
+    packet = validate(json.loads(pins.bytes(LEADS)))
+    if not packet["registration_sha256"] or not all(row["comparisons"] for row in packet["decisions"]):
+        raise ValueError("Missing reviewed filer comparisons")
+    return packet
+
+
+@pinned_once
 def review(pins: Pins):
-    return validate(json.loads(pins.bytes(SOURCE)))
+    initial = validate(json.loads(pins.bytes(SOURCE)))
+    leads = lead_review(pins)
+    return validate({**initial, "decisions": initial["decisions"] + leads["decisions"],
+                     "held": initial["held"] + leads["held"], "confirmed": leads["confirmed"]})
 
 
 def reconcile(con, packet, *, landed: bool):
@@ -73,11 +88,13 @@ def reconcile(con, packet, *, landed: bool):
     return and its period, not another filing with the same name.
     """
     records = []
-    for row in validate(packet)["decisions"] + packet["held"]:
+    confirmed = packet.get("confirmed", [])
+    owned = {row["ein"] for row in confirmed}
+    for row in validate(packet)["decisions"] + packet["held"] + confirmed:
         reg = row.get("registration") or {}
         filing = row.get("filer_resolution") or {}
         for r in row["returns"]:
-            records.append(dict(ein=row["ein"], name=row["roster"]["name"], roster=row["roster"]["locator"],
+            records.append(dict(ein=row["ein"], confirmed=row["ein"] in owned, name=row["roster"]["name"], roster=row["roster"]["locator"],
                                 existing=row.get("existing") or filing.get("org_id"),
                                 fec=filing["primary"][1] if filing else None, uei=reg.get("uei"), legal=reg.get("name"),
                                 registration_sha=reg.get("source_sha256"), reason=row.get("reason"),
@@ -87,7 +104,7 @@ def reconcile(con, packet, *, landed: bool):
     con.execute("""
         CREATE TEMP TABLE nonprofit_decisions AS
         WITH scope AS (
-            SELECT DISTINCT ein,name,roster,existing::VARCHAR AS existing,uei::VARCHAR AS uei,
+            SELECT DISTINCT ein,confirmed,name,roster,existing::VARCHAR AS existing,uei::VARCHAR AS uei,
                    fec::VARCHAR AS fec,legal::VARCHAR AS legal,registration_sha::VARCHAR AS registration_sha,
                    reason::VARCHAR AS reason FROM reviewed_returns
         ), evidence AS (
@@ -120,15 +137,19 @@ def reconcile(con, packet, *, landed: bool):
             FROM identifiers WHERE source_system='ein' GROUP BY 1
         )
         SELECT s.ein,s.name,CASE WHEN s.reason IS NOT NULL THEN 'held'
+                    WHEN s.confirmed THEN 'confirmed'
                     WHEN s.existing IS NOT NULL THEN 'reuse' ELSE 'new' END AS decision,
                coalesce(i.org_id,s.existing) AS org_id,s.uei,e.filings,s.reason,
                CASE WHEN s.reason IS NOT NULL THEN i.org_id IS NULL
+                    WHEN s.confirmed THEN i.n=1 AND s.existing=i.org_id AND
+                         (CASE WHEN ? THEN e.linked AND e.first_id=i.org_id AND e.last_id=i.org_id
+                               ELSE e.linked OR e.unlinked END)
                     WHEN s.existing IS NOT NULL AND a.org_id IS DISTINCT FROM s.existing THEN false
                     WHEN ? THEN i.n=1 AND e.linked AND e.first_id=i.org_id AND e.last_id=i.org_id
                         AND (s.existing IS NULL OR s.existing=i.org_id)
                     ELSE i.org_id IS NULL AND e.unlinked END AS verified
         FROM scope s JOIN evidence e USING(ein) LEFT JOIN active a USING(ein) LEFT JOIN owners i USING(ein)
-        """, [landed])
+        """, [landed, landed])
     failed = con.execute("SELECT ein FROM nonprofit_decisions WHERE verified IS NOT TRUE ORDER BY ein").fetchall()
     if failed:
         raise ValueError(f"Nonprofit evidence or owner changed for {len(failed)} filers including {failed[:3]}")
@@ -142,4 +163,5 @@ def collect(con, references: dict, out: Path, pins: Pins):
     path = out / "nonprofit-decisions.parquet"
     con.execute("COPY (FROM nonprofit_decisions ORDER BY ein) TO ? (FORMAT parquet)", [str(path)])
     path.chmod(0o600)
-    return {"counts": counts, "review_sha256": pins[SOURCE].sha256, "sha256": runner.digest(path)}
+    return {"counts": counts, "review_sha256": pins[SOURCE].sha256,
+            "lead_review_sha256": pins[LEADS].sha256, "sha256": runner.digest(path)}

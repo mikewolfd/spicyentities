@@ -278,6 +278,8 @@ def land(pins: Pins, ids: Mapping[Key, str], organizations: list[Row], identifie
             holder = (None, None) if primary else anchor
             nonprofit = row["target"].startswith("nonprofit:")
             source = comment_nonprofits.SOURCE if nonprofit else SOURCE
+            if nonprofit and row.get("comparisons"):
+                source = comment_nonprofits.LEADS
             locator = f"{source}:target={row['target']}"
             evidence.append({
                 "claim_id": "clm-" + _sha16(source, locator, system, value, *holder, None),

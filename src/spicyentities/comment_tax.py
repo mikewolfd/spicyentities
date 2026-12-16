@@ -125,7 +125,9 @@ WITH reviewed AS (
     JOIN identifiers i ON i.source_system=coalesce(c.holder_system,'ein')
         AND i.source_identifier=coalesce(c.holder_identifier,c.source_identifier)
     WHERE c.source_system='ein' AND (c.holder_system='sam' OR c.holder_system IS NULL)
-        AND c.claim_source='comment-nonprofits@1'
+        AND (c.claim_source='comment-nonprofits@1' OR
+             (c.claim_source='comment-organizations@1' AND c.holder_system IS NULL
+              AND c.holder_identifier IS NULL))
 )
 SELECT r.ein,r.k,r.region,r.source_sha256,r.source_locator,i.valid_from,i.valid_through,
        CASE WHEN o.audience='publishable' AND o.status='active'
@@ -190,7 +192,9 @@ WITH checked AS (
     FROM tax_form f LEFT JOIN tax_identity i USING(ein)
     LEFT JOIN tax_history h ON h.ein=f.ein AND h.k=f.k
     LEFT JOIN tax_former x ON x.ein=f.ein AND x.old_k=f.k AND x.now_k=i.k
-        AND h.ein IS NOT NULL AND f.end_on<x.stated
+        -- A change of article or legal suffix may leave the key identical.
+        -- Keep the filing locator after that exact key gains an owner.
+        AND (h.ein IS NOT NULL OR f.k=i.k) AND f.end_on<x.stated
 )
 SELECT 'ein' AS system,ein AS source_id,name,'filer' AS role,start_on,end_on,
        CASE WHEN warning IS NULL THEN org_id END AS org_id,

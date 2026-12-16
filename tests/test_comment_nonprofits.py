@@ -99,3 +99,10 @@ def test_changed_registration_owner_refuses(db):
                   INSERT INTO sam VALUES ('example',repeat('e',64),'sam','name','legal','Example Valley')""")
     with pytest.raises(ValueError, match="evidence or owner changed"):
         filers.reconcile(db, packet, landed=False)
+
+
+def test_confirmation_cannot_create_another_anchor():
+    packet = _packet()
+    packet["confirmed"] = [dict(packet["decisions"][0], existing="org:123")]
+    with pytest.raises(ValueError, match="confirmation"):
+        filers.validate(packet)

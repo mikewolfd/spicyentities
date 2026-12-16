@@ -187,3 +187,22 @@ def test_only_an_explicit_duplicate_redirect_can_share_a_tax_label(db, status, r
     db.execute("INSERT INTO entity_redirects VALUES ('org:old','org:100',?,'organization')", [reason])
     comment_tax.build(db)
     assert db.execute("SELECT org_id FROM tax_evidence WHERE locator->>'record'='current'").fetchone() == (expected,)
+
+
+def test_prior_reviewed_primary_filer_without_a_us_state(db):
+    db.execute("""UPDATE tax_roster SET state=NULL;
+                  UPDATE organizations SET state=NULL;
+                  UPDATE irs SET region=NULL;
+                  ALTER TABLE claims ADD COLUMN claim_source VARCHAR;
+                  INSERT INTO claims VALUES ('ein','030422537',NULL,NULL,'comment-organizations@1')""")
+    comment_tax.build(db)
+    assert db.execute("SELECT org_id FROM tax_evidence WHERE locator->>'record'='current'").fetchone() == ("org:100",)
+
+
+def test_article_change_keeps_the_documented_declaration_after_issuance(db):
+    db.execute("""UPDATE irs SET value='The River Valley Foundation FKA River Valley Foundation'
+                  WHERE locator='change';
+                  UPDATE irs SET value='River Valley Foundation' WHERE locator='old'""")
+    comment_tax.build(db)
+    assert db.execute("""SELECT org_id,locator->>'declaration' FROM tax_evidence
+                         WHERE locator->>'record'='old'""").fetchone() == ("org:100", "change")

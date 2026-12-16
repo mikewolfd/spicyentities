@@ -210,8 +210,17 @@ that file and generates the `references` map itself. The private
   organizations. See `nonprofit-patterns.json` for the input and output digests.
   A filer can appear under several findings.
 
-The `comment-nonprofits` entry in `bundles/phase2.pin.json` fixes the scope of
-the approved decisions. On a rebuild, the seed reuses the primary identifier of
+The `comment-nonprofits` and `comment-filer-leads` entries in
+`bundles/phase2.pin.json` fix the scope of the approved decisions.
+The full refresh writes the current comparisons to the private
+`nonprofit-comparisons.parquet` file. It checks each approved decision
+against the registered name and locality, reported spellings and other
+filers. A concurrent return by a separately named filer can distinguish a
+foundation from its parent even at a shared address. An already reviewed
+primary filer can retain its ID when both foreign records lack a US state.
+The roster key and uncontested owner must still agree.
+
+On a rebuild, the seed reuses the primary identifier of
 each matched federal registration. The roster spelling becomes an alias
 when the registration keeps its name. A verified duplicate can keep the
 incumbent ID, use the roster name and retain the prior spelling as an alias.

@@ -10,6 +10,7 @@ from pathlib import Path
 from ddk.catalog_delivery import load_catalog_artifacts
 
 from spicyentities import bundles, comment_archive, comment_filer_patterns, comment_nonprofits
+from spicyentities import comment_filer_rules
 from spicyentities.history import runner
 from spicyentities.nonprofit_review import _BRIDGE_MACROS
 
@@ -234,6 +235,8 @@ def collect(config: dict, release, out: Path) -> dict:
                 inputs_sha256=references["tax_evidence"]["sha256"],
                 decisions=comment_nonprofits.review(pins)["decisions"],
             )
+            reports["filer_comparisons"] = comment_filer_rules.collect(
+                con, out, config, comment_nonprofits.lead_review(pins))
     if runner.digest(prior["path"]) != prior["sha256"]:
         raise ValueError("Prior tax review changed during refresh")
     runner.commit_json(out / "references.json", {

@@ -152,7 +152,7 @@ def test_reviewed_noncommittee_preserves_incumbent_and_original_evidence(monkeyp
     owner, duplicate = link["org_id"], link["duplicate_id"]
     ids = {tuple(link["primary"]): owner, tuple(row["anchor"]): duplicate}
     orgs = pa.table(dict(org_id=[owner, "other"], canonical_name=["EXAMPLE TRUST", "Other"],
-                         org_kind=["political_committee"] * 2, status=["active"] * 2))
+                         org_kind=["fec_noncommittee_filer", "political_committee"], status=["active"] * 2))
     labs = pa.table(dict(entity_id=[owner, "other"], label=["EXAMPLE TRUST", "Other"], label_kind=["canonical"] * 2))
     redirects, events, additional, identifiers, labels = [], [], [], [], []
     updated, retained = reviewed.resolve_filers(pins, ids, orgs, labs, redirects, events)
@@ -167,6 +167,10 @@ def test_reviewed_noncommittee_preserves_incumbent_and_original_evidence(monkeyp
     assert (evidence[0]["holder_system"], evidence[0]["holder_identifier"]) == tuple(link["primary"])
     assert not identifiers[0]["is_primary"]
     assert {entry["entity_id"] for entry in labels if entry["label_kind"] == "canonical"} == {owner, duplicate}
+    committee = orgs.set_column(orgs.schema.get_field_index("org_kind"), "org_kind",
+                                pa.array(["political_committee"] * 2))
+    with pytest.raises(ValueError, match="FEC owner"):
+        reviewed.resolve_filers(pins, ids, committee, labs, [], [])
     ids[tuple(link["primary"])] = "other"
     with pytest.raises(ValueError, match="FEC owner"):
         reviewed.resolve_filers(pins, ids, orgs, labs, [], [])

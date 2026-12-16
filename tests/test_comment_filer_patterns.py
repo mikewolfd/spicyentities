@@ -37,6 +37,7 @@ def db():
     ("UPDATE labels SET label='River Valley Asso'", "check_short_name"),
     ("UPDATE sam SET region='NJ'", "check_location"),
     ("UPDATE organizations SET org_kind='political_committee'", "restricted"),
+    ("UPDATE organizations SET org_kind='fec_noncommittee_filer'", "restricted"),
     ("UPDATE organizations SET audience='internal_evidence_only'", "restricted"),
     ("INSERT INTO nonprofit_decisions VALUES ('123450001','held')", "held"),
     ("INSERT INTO identifiers VALUES ('existing','ein','223450001',false)", "competing"),

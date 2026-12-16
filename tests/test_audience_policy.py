@@ -573,6 +573,7 @@ def test_assembled_organizations_publish_public_federal_registries_and_hold_prov
         "irs_exempt_organization",
         "sec_registrant",
         "political_committee",
+        "fec_noncommittee_filer",
         "fdic_insured_institution",
         "federal_agency",
         "congressional_committee",
@@ -600,7 +601,7 @@ def test_assembled_organizations_publish_public_federal_registries_and_hold_prov
     # Spot-check scale of the promoted public registries.
     assert counts[("sam_registrant", "publishable")] >= 790_000
     assert counts[("sec_registrant", "publishable")] >= 11_000
-    assert counts[("political_committee", "publishable")] >= 90_000
+    assert sum(counts[(kind, "publishable")] for kind in ("political_committee", "fec_noncommittee_filer")) >= 90_000
     assert counts[("fdic_insured_institution", "publishable")] >= 3_000
 
     # Provisional school sub-units and constructed fixture orgs must remain internal_evidence_only.

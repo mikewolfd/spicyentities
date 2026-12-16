@@ -61,7 +61,7 @@ from typing import Any
 
 import duckdb
 
-from spicyentities.guards import CURRENT_STATUSES
+from spicyentities.guards import CURRENT_STATUSES, FEC_FILER_KINDS
 from spicyentities.names import normalize_name, normalized_sql
 
 RULE = "nonprofit-review@2"
@@ -492,7 +492,7 @@ SELECT h.key_hash, h.route, h.matched_text, h.org_id, o.canonical_name, o.org_ki
        (h.valid_from IS NULL OR h.valid_from <= DATE '{as_of}')
            AND (h.valid_through IS NULL OR h.valid_through >= DATE '{as_of}') AS current_at_as_of,
        h.judgement, h.judgement_id, h.method_version,
-       coalesce(o.status = 'active' AND o.audience = 'publishable' AND o.org_kind <> 'political_committee', false)
+       coalesce(o.status = 'active' AND o.audience = 'publishable' AND o.org_kind NOT IN {fec_kinds}, false)
            AS eligible,
        s.own_number_state, coalesce(ls.states, []::VARCHAR[]) AS lda_registrant_states,
        coalesce(o.state IS NOT NULL AND s.own_number_state IS NOT NULL AND o.state = s.own_number_state, false)
@@ -522,7 +522,7 @@ strong AS (
 exact AS (SELECT key_hash, count(DISTINCT org_id) AS exact_orgs FROM catalog_evidence
           WHERE route IN ('label_exact', 'name_judgement')
             AND status IN {current_statuses}
-            AND coalesce(org_kind, '') <> 'political_committee'
+            AND coalesce(org_kind, '') NOT IN {fec_kinds}
             AND coalesce(judgement, '') <> 'negative'
           GROUP BY key_hash),
 negatives AS (SELECT DISTINCT key_hash, org_id FROM catalog_evidence WHERE judgement = 'negative'),
@@ -530,7 +530,7 @@ possible_rows AS (
     SELECT key_hash, org_id, route FROM catalog_evidence
     WHERE route = 'ein_owner'
        OR (status IN {current_statuses}
-           AND coalesce(org_kind, '') <> 'political_committee')),
+           AND coalesce(org_kind, '') NOT IN {fec_kinds})),
 per_group AS (
     SELECT e.key_hash, list_sort(list(DISTINCT e.org_id)) AS possible_org_ids,
            list_sort(list(DISTINCT e.route)) AS routes
@@ -549,6 +549,8 @@ SELECT g.key_hash, CASE WHEN s.org_id IS NOT NULL THEN 'supported' WHEN p.key_ha
                 []::VARCHAR[]) AS negative_org_ids,
        coalesce((SELECT list_sort(list(DISTINCT c.org_id)) FROM catalog_evidence c WHERE c.key_hash = g.key_hash
                  AND c.org_kind = 'political_committee'), []::VARCHAR[]) AS same_name_committee_org_ids,
+       coalesce((SELECT list_sort(list(DISTINCT c.org_id)) FROM catalog_evidence c WHERE c.key_hash = g.key_hash
+                 AND c.org_kind = 'fec_noncommittee_filer'), []::VARCHAR[]) AS same_name_noncommittee_filer_org_ids,
        coalesce((SELECT bool_or(c.state_conflict) FROM catalog_evidence c WHERE c.key_hash = g.key_hash
                  AND c.route = 'name_judgement' AND c.judgement = 'positive' AND c.eligible), false)
            AS judged_organization_in_another_state
@@ -689,7 +691,8 @@ classed AS (
            coalesce(ns.namesake_filer_numbers, []::VARCHAR[]) AS namesake_filer_numbers,
            gs.own_number_state,
            e.existing_id_tier, e.supported_org_id AS raw_supported_org_id, e.possible_org_ids, e.existing_id_routes,
-           e.negative_org_ids, e.same_name_committee_org_ids, e.judged_organization_in_another_state,
+           e.negative_org_ids, e.same_name_committee_org_ids, e.same_name_noncommittee_filer_org_ids,
+           e.judged_organization_in_another_state,
            coalesce(u.ueis, []::VARCHAR[]) AS unverified_uei_hints,
            coalesce(qd.prior_queue_rulings, []::VARCHAR[]) AS prior_queue_rulings,
            CASE WHEN len(coalesce(nm.competing_numbers, [])) > 0 THEN 'conflict'
@@ -724,6 +727,7 @@ SELECT key_hash, name_key, posts, dockets, agencies, review_status AS compared_s
        CASE WHEN decision = 'propose_existing_id_alias' THEN raw_supported_org_id END AS supported_org_id,
        CASE WHEN decision <> 'propose_existing_id_alias' THEN raw_supported_org_id END AS held_supported_org_id,
        possible_org_ids, existing_id_routes, negative_org_ids, same_name_committee_org_ids,
+       same_name_noncommittee_filer_org_ids,
        judged_organization_in_another_state, prior_queue_rulings, decision,
        CASE WHEN grant_class = 'consistent' THEN 'own_returns_and_grantmakers_agree'
             WHEN grant_class = 'conflict' THEN 'own_returns_with_disputed_grant_numbers'
@@ -917,7 +921,7 @@ def run(inputs: Inputs, out: Path, *, work: Path | None = None, threads: int = 4
             labels=_quote(catalog["linked/entity-labels"]), mentions=_quote(catalog["source/relationship-mentions"]),
             judgements=_quote(catalog["linked/entity-judgements"]), queue=_quote(catalog["linked/review-queue"]),
             group_norm=normalized_sql("name_key"), org_norm=normalized_sql("r.organization_name"),
-            current_statuses=_sql_list(CURRENT_STATUSES),
+            current_statuses=_sql_list(CURRENT_STATUSES), fec_kinds=_sql_list(FEC_FILER_KINDS),
             as_of=inputs.as_of, prior_orgs=prior_orgs))
         uei_hints = (f"""SELECT key_hash, list_sort(list(DISTINCT id)) AS ueis FROM read_parquet('{_quote(inputs.name_references)}')
                          WHERE sys = 'sam' AND org_id IS NULL AND id IS NOT NULL GROUP BY key_hash"""
@@ -1298,17 +1302,17 @@ def verify(inputs: Inputs, out: Path) -> dict[str, Any]:
         for route, oid, mtext, dvf, dvt, jval in evidence.get(key, ()):
             okind, ostatus, oaud, ostate = orgs_by_id.get(oid, (None, None, None, None))
             current = (dvf is None or dvf <= as_of_date) and (dvt is None or dvt >= as_of_date)
-            eligible = ostatus == "active" and oaud == "publishable" and okind != "political_committee"
+            eligible = ostatus == "active" and oaud == "publishable" and okind not in FEC_FILER_KINDS
             state_agrees = ostate is not None and own_state is not None and ostate == own_state
             if route == "ein_owner":
                 ein_owner_orgs.add(oid)
                 possible_orgs.add(oid)
-            elif ostatus in current_status_set and okind != "political_committee":
+            elif ostatus in current_status_set and okind not in FEC_FILER_KINDS:
                 possible_orgs.add(oid)
             if jval == "negative":
                 negative_orgs.add(oid)
             if (route in ("label_exact", "name_judgement") and ostatus in current_status_set
-                    and okind != "political_committee" and jval != "negative"):
+                    and okind not in FEC_FILER_KINDS and jval != "negative"):
                 exact_orgs.add(oid)
             if eligible and state_agrees and current and (
                 (route == "name_judgement" and jval == "positive")

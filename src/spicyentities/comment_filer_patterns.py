@@ -7,13 +7,14 @@ Keep the original spelling, filing period and registration locator for review.
 
 from pathlib import Path
 
+from spicyentities.guards import FEC_FILER_KINDS
 from spicyentities.history import runner
 from spicyentities.names import registered_sql
 
 
 # Relax spelling only when finding candidates. Do not change the global name
 # key, legal form, issuer checks or the tax-number conflict rules.
-_FIND = r"""
+_FIND = rf"""
 CREATE TEMP MACRO registered_name(s) AS __REGISTERED_KEY__;
 CREATE TEMP MACRO filer_key(s) AS
     replace(regexp_replace(regexp_replace(regexp_replace(regexp_replace(
@@ -22,7 +23,7 @@ CREATE TEMP MACRO filer_key(s) AS
         '\bctr\b','center','g'),'\b(coop|co op)\b','cooperative','g'),
         '\b(incorporated|inc|corporation|corp|the|of|and)\b','', 'g'),' ','');
 CREATE TEMP MACRO local_zip(s) AS
-    CASE WHEN regexp_matches(s,'^[0-9]{5}') AND left(s,5)<>'00000' THEN left(s,5) END;
+    CASE WHEN regexp_matches(s,'^[0-9]{{5}}') AND left(s,5)<>'00000' THEN left(s,5) END;
 
 CREATE TEMP TABLE filer_scope AS
 WITH filings AS (
@@ -154,7 +155,7 @@ SELECT f.ein,f.organization_name,f.city AS roster_city,f.state AS roster_state,f
             WHEN c.candidate IS NULL THEN 'no_name_match'
             WHEN l.other_numbers IS NOT NULL OR o.owners>1 OR b.filers>1 OR x.first_ein<>f.ein OR x.last_ein<>f.ein
                  OR (f.owner IS NOT NULL AND f.owner<>c.candidate) THEN 'competing'
-            WHEN c.status<>'active' OR c.audience<>'publishable' OR c.org_kind='political_committee'
+            WHEN c.status<>'active' OR c.audience<>'publishable' OR c.org_kind IN {FEC_FILER_KINDS}
                 THEN 'restricted'
             WHEN c.locality NOT IN ('same_zip','same_city') THEN 'check_location'
             WHEN c.alternate THEN 'check_history'

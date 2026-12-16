@@ -23,6 +23,7 @@ def candidate(**changes):
     ({"other_id": True}, "review"),
     ({"registered": False}, "review"),
     ({"locality": "different_state"}, "review"),
+    ({"org_kind": "fec_noncommittee_filer"}, "review"),
     ({"audience": "internal_evidence_only"}, "review"),
     ({"label": "River County", "structure": "U.S. Government Entity"}, "separate"),
     ({"label": "River County Housing", "street_match": True}, "review"),

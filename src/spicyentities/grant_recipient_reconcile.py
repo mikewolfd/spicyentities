@@ -42,7 +42,7 @@ from typing import Any
 import duckdb
 
 from spicyentities import nonprofit_review as review
-from spicyentities.guards import CURRENT_STATUSES
+from spicyentities.guards import CURRENT_STATUSES, FEC_FILER_KINDS
 from spicyentities.names import normalize_name
 from spicyentities.nonprofit_review import (
     APPROVED_ANCHOR_FRAME_CAP,
@@ -1034,7 +1034,7 @@ internal_catalog_matches AS (
     SELECT key_hash, list_sort(list(DISTINCT org_id)) AS internal_catalog_org_ids
     FROM queue_catalog_evidence_prior
     WHERE status IN {current_statuses}
-      AND coalesce(org_kind, '') <> 'political_committee'
+      AND coalesce(org_kind, '') NOT IN {fec_kinds}
       AND coalesce(audience, '') <> 'publishable'
       AND coalesce(judgement, '') <> 'negative'
     GROUP BY 1
@@ -2030,7 +2030,7 @@ def run(
                 roster_findings=_sql_list(ROSTER_FINDINGS),
                 active_status_codes=_sql_list(ACTIVE_EXEMPT_STATUS_CODES),
                 confirmed_name_statuses=_sql_list(CONFIRMED_ROSTER_NAME_STATUSES),
-                current_statuses=_sql_list(CURRENT_STATUSES),
+                current_statuses=_sql_list(CURRENT_STATUSES), fec_kinds=_sql_list(FEC_FILER_KINDS),
                 snapshot_date=_quote(str(bmf_info["snapshot_date"])).strip("'"),
                 rule=RULE,
             )
@@ -2309,7 +2309,7 @@ def verify(inputs: Inputs, out: Path) -> dict[str, Any]:
 
     def _maybe_record_internal(kh: str, oid: str) -> None:
         okind, ostatus, oaud = org_meta.get(oid, (None, None, None))
-        if ostatus in current_status_set and okind != "political_committee" and oaud != "publishable":
+        if ostatus in current_status_set and okind not in FEC_FILER_KINDS and oaud != "publishable":
             internal_catalog_orgs_by_group[kh].add(oid)
 
     catalog_ein_owners: dict[str, set[str]] = defaultdict(set)

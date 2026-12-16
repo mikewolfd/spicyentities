@@ -237,6 +237,24 @@
       "fetchedAt": "2026-12-04T19:32:29Z"
     },
     {
+      "name": "p4-fec-master",
+      "bundle": "P4",
+      "path": "P4/raw/spicyregs-parquet-20261204/fec_committees.parquet",
+      "bytes": 3320494,
+      "sha256": "8da62eddd6c269b29e6ceaa19325548169e40dfb567506963e641c644f502526",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-04T19:32:29Z"
+    },
+    {
+      "name": "p4-fec-history",
+      "bundle": "P4",
+      "path": "P4/raw/spicyregs-parquet-20261204/fec_committee_history.parquet",
+      "bytes": 15366785,
+      "sha256": "8ffa5c7936ce4f03190c34b945eecb3388a5575955ff1e9d65dd8131e06fa010",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-04T19:32:30Z"
+    },
+    {
       "name": "p4-identifiers",
       "bundle": "P4",
       "path": "P4/out/entity_identifiers_candidates.parquet",

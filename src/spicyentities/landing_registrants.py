@@ -1,4 +1,4 @@
-"""Land the P4 registrant bulk (SAM UEIs, FEC committees) column-wise (ss-kssi, ss-9vzn).
+"""Land the P4 registrant bulk (SAM UEIs, FEC filers) column-wise (ss-kssi, ss-9vzn).
 
 The ~880K SAM and FEC records are too many for the dict-per-entity path the
 people and schools take (R2 measured 1.3 GB of landing dicts for 34K entities),
@@ -27,11 +27,12 @@ from typing import Any
 import pyarrow as pa
 
 from spicyentities.bundles import Pins, Slots
+from spicyentities.guards import FEC_NONCOMMITTEE_FILER
 from spicyentities.landing import _sha16
 
 SOURCE = "p4-identifiers"
 EIN_SOURCE = "p4-ein-irs527"
-# ss-abet: public federal organization registries (SAM.gov federal registrants and FEC political committees)
+# ss-abet: public federal organization registries (SAM.gov registrants and FEC filings)
 # publish by default (rulings.PUBLIC_FEDERAL_RECORDS).
 ANCHORED = {"sam": ("sam_registrant", "publishable"),
             "fec_committee": ("political_committee", "publishable")}
@@ -58,13 +59,51 @@ class RegistrantLanding:
     stats: Counter[str] = field(default_factory=Counter)
 
 
+def _noncommittee_filers(con: Any, pins: Pins) -> None:
+    """An FEC ID identifies a filing record. Neither E nor I proves organizational identity.
+
+    Compare the candidate to the pinned FEC master and every cycle it lists.
+    Require designation U and no candidate link. Incomplete, mixed
+    or conflicting records retain the original kind. SAM-only replays have no
+    FEC inputs. No name, audience or identifier derives from this comparison.
+    """
+    con.execute("CREATE TEMP TABLE noncommittee (committee_id VARCHAR)")
+    if not con.execute("SELECT 1 FROM reg WHERE source_system='fec_committee' LIMIT 1").fetchone():
+        return
+    con.register("fec_master", pins.table("p4-fec-master", [
+        "committee_id", "name", "committee_type", "committee_type_full", "designation", "candidate_ids", "cycles",
+    ]))
+    con.register("fec_history", pins.table("p4-fec-history", [
+        "committee_id", "cycle", "committee_type", "designation", "candidate_id",
+    ]))
+    con.execute("""
+INSERT INTO noncommittee
+WITH master AS (
+  SELECT * FROM fec_master QUALIFY count(*) OVER (PARTITION BY committee_id) = 1
+), history AS (
+  SELECT committee_id, min(committee_type) AS code, list(cycle ORDER BY cycle) AS cycles
+  FROM fec_history GROUP BY committee_id
+  HAVING count(*) = count(DISTINCT cycle) AND count(DISTINCT committee_type)=1
+     AND bool_and(coalesce(committee_type IN ('E','I') AND designation='U' AND candidate_id IS NULL, false))
+)
+SELECT m.committee_id
+FROM master m JOIN history h USING (committee_id) JOIN reg r ON r.source_identifier=m.committee_id
+WHERE r.source_system='fec_committee' AND r.flags IS NULL AND r.name=trim(m.name)
+  AND (r.attributes->>'committee_type')=m.committee_type AND (r.attributes->>'designation')=m.designation
+  AND m.designation='U' AND len(m.candidate_ids)=0 AND (r.attributes->>'candidate_ids')='[]'
+  AND m.committee_type=h.code AND list_sort(m.cycles)=h.cycles
+  AND ((m.committee_type='I' AND m.committee_type_full='Independent expenditure filer (not a committee)')
+    OR (m.committee_type='E' AND m.committee_type_full='Electioneering Communication'))
+""")
+
+
 def land_registrants(patterns: Mapping[str, str], reserved: Iterable[tuple[str, str]], pins: Pins) -> RegistrantLanding:
     """`patterns`: system -> RefSpec grammar; `reserved`: (system, value) already owned in the spine; `pins`: the
     one pin snapshot every read goes through (I1)."""
     import duckdb
 
     con = duckdb.connect()
-    con.execute("SET threads = 4")
+    con.execute("SET threads = 3")
     con.execute("SET memory_limit = '2GB'")
     cand = pins.table(SOURCE, ["source_system", "source_identifier", "source_identifier_raw", "name", "attributes",
                                  "flags", "locator", "provenance_version"], systems=BULK_SYSTEMS)
@@ -84,11 +123,13 @@ LEFT JOIN grammar AS g USING (source_system)
 LEFT JOIN reserved AS r USING (source_system, source_identifier)
 WHERE c.source_system IN ({", ".join(f"'{s}'" for s in (*ANCHORED, *IDENTIFIER_ONLY))})
 """)
+    _noncommittee_filers(con, pins)
     kinds = " ".join(f"WHEN '{s}' THEN '{k}'" for s, (k, _) in ANCHORED.items())
     audiences = " ".join(f"WHEN '{s}' THEN '{a}'" for s, (_, a) in ANCHORED.items())
     entities = con.execute(f"""
 SELECT source_system AS anchor_system, source_identifier AS anchor_identifier, name AS canonical_name,
-  CASE source_system {kinds} END AS org_kind,
+  CASE WHEN source_system='fec_committee' AND source_identifier IN (SELECT committee_id FROM noncommittee)
+       THEN '{FEC_NONCOMMITTEE_FILER}' ELSE CASE source_system {kinds} END END AS org_kind,
   NULLIF(TRIM(json_extract_string(attributes, '$.state')), '') AS state,
   CAST(NULL AS VARCHAR) AS country, 'active' AS status,
   CASE source_system {audiences} END AS audience

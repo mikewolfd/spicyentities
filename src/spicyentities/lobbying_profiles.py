@@ -56,6 +56,7 @@ from spicyentities.guards import (
     CONTRIBUTION_TABLE_PATTERNS,
     CURRENT_STATUSES,
     DISCLOSURE_TABLE_PATTERNS,
+    FEC_FILER_KINDS,
     system_multiplicity,
 )
 from spicyentities.names import NAME_RULE, normalized_sql
@@ -64,9 +65,9 @@ RULE = "lda-profile-reconcile@1"
 SELF_FILER_METHOD = "lda-self-filer@1"
 ACTOR = "reconciler:ss-eych"
 SYSTEMS = ("lda_client", "lda_registrant")
-# Kinds that are a separate legal entity from a like-named organization (a PAC is not its sponsor; a
-# reporting trust or a provisional school unit is not the institution): the lead is held, never proposed.
-SEPARATE_KINDS = ("political_committee", "pac", "sec_reporting_trust", "school_unit_provisional")
+# A shared name cannot identify a filer, a PAC's sponsor, or the institution
+# behind a reporting trust or a provisional school unit. Hold the lead.
+SEPARATE_KINDS = (*FEC_FILER_KINDS, "pac", "sec_reporting_trust", "school_unit_provisional")
 EXACT_LABEL_KINDS = ("canonical", "dba", "alias", "short")
 LOOSE_SUFFIX = "(incorporated|inc|corporation|corp|company|co|llc|llp|ltd|lp|plc)"
 ISSUANCE_BLOCK = ("lda_client and lda_registrant are multiple schemes: no once_per_entity anchor "

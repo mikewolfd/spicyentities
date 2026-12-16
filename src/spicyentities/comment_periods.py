@@ -12,6 +12,7 @@ from pathlib import Path
 import pyarrow as pa
 
 from spicyentities import build
+from spicyentities.guards import FEC_FILER_KINDS
 from spicyentities.history import runner
 from spicyentities.names import normalize_name, normalized_sql
 
@@ -89,7 +90,7 @@ def prepare(con, reviewed):
           SELECT DISTINCT f.org_id, f.label, 'other_owner'
           FROM former f JOIN labels l ON f.k=core(l.label) AND l.entity_id<>f.org_id
           JOIN orgs o ON o.org_id=l.entity_id
-          WHERE l.entity_kind='organization' AND o.status='active' AND o.org_kind<>'political_committee';
+          WHERE l.entity_kind='organization' AND o.status='active' AND o.org_kind NOT IN {FEC_FILER_KINDS};
     """)
 
 

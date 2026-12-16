@@ -295,7 +295,8 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # seed-v47 preserves an incumbent noncommittee filer identified during the cross-registry check.
 # seed-v48 distinguishes co-located organizations filing separate returns for the same periods.
 # seed-v49 rechecks reviewed filer leads and confirms prior foreign owners.
-SEED_VERSION = "seed-v49"
+# seed-v50 separates confirmed FEC noncommittee filings without changing IDs or audience.
+SEED_VERSION = "seed-v50"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/organization-history": ("zz-organization-history",),
@@ -360,7 +361,7 @@ DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
                                  "wit-org-consol-merge-ctx-ct-lda-audit", "wit-org-consol-merge-cab-ct-nom-audit",
                                  "org-graph-enrich-receipts", "org-graph-enrich-org-mention-judgements",
                                  "org-graph-enrich-mentions-audit"),
-    "linked/organizations": ("est-a-reverify",),
+    "linked/organizations": ("est-a-reverify", "p4-fec-master", "p4-fec-history"),
     "linked/entity-lifecycle-events": ("est-a-reverify", "wit-ct-people", "lda-lobbyists-receipts",
                                        "wit-cleanup-receipts", "wit-cleanup-merge-redirects",
                                        "wit-full-consol-receipts", "wit-full-consol-merge-redirects",

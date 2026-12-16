@@ -360,6 +360,9 @@ def test_similar_affiliates_stay_apart_and_same_named_organizations_are_held(wor
     # A committee of the same name is a different legal entity.
     world.client("117", "9002", "Gamma Growers")
     world.organization("org:g1", "GAMMA GROWERS", kind="political_committee", anchor=("fec_committee", "C00000001"))
+    # A noncommittee FEC filing is no stronger evidence of a shared identity.
+    world.client("119", "9002", "Gamma Dairies")
+    world.organization("org:g2", "GAMMA DAIRIES", kind="fec_noncommittee_filer", anchor=("fec_committee", "C90000002"))
     # A looser name (legal suffix dropped) is a lead only.
     world.client("118", "9002", "Eta Logistics")
     world.organization("org:e1", "ETA LOGISTICS LLC")
@@ -367,8 +370,9 @@ def test_similar_affiliates_stay_apart_and_same_named_organizations_are_held(wor
     assert decision(con, "lda_client", "105")["candidate_key"] != decision(con, "lda_client", "106")["candidate_key"]
     assert links(con, "107") == {"existing_org:org:d1": "held_ambiguous_name", "existing_org:org:d2": "held_ambiguous_name"}
     assert links(con, "117") == {"existing_org:org:g1": "held_separate_kind"}
+    assert links(con, "119") == {"existing_org:org:g2": "held_separate_kind"}
     assert links(con, "118") == {"existing_org:org:e1": "held_loose_name"}
-    for ident in ("107", "117", "118"):
+    for ident in ("107", "117", "118", "119"):
         d = decision(con, "lda_client", ident)
         assert (d["outcome"], d["issues_org_id"], d["review_links"]) == ("existing_org_ambiguous", False, 0)
 

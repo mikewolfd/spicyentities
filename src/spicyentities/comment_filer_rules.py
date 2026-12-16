@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pyarrow as pa
 
+from spicyentities.guards import FEC_FILER_KINDS
 from spicyentities.history import runner
 
 from spicyentities.names import normalize_name, registered_key
@@ -64,7 +65,7 @@ def assess(row):
     incompatible = bool(form and legal and form != legal and {form, legal} != {"co", "company"})
     same_office = row.get("street_match", False)
     qualifying = row["status"] == "active" and row["audience"] == "publishable"
-    if not qualifying or row["org_kind"] == "political_committee":
+    if not qualifying or row["org_kind"] in FEC_FILER_KINDS:
         return "review", "restricted_or_political"
     government = row.get("structure") == "U.S. Government Entity"
     business = row.get("profit") == "For Profit Organization"

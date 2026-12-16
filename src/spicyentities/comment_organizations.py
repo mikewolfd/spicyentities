@@ -18,6 +18,7 @@ import pyarrow.compute as pc
 
 from spicyentities import comment_nonprofits
 from spicyentities.bundles import Pins, pinned_once
+from spicyentities.guards import FEC_NONCOMMITTEE_FILER
 from spicyentities.label_hygiene import is_poison_org_label
 from spicyentities.landing import _sha16, grammar_ok
 from spicyentities.ledger import EntityClaim
@@ -219,7 +220,7 @@ def resolve_filers(pins: Pins, ids: Mapping[Key, str], orgs: pa.Table, labels: p
         prior = orgs.filter(mask).to_pylist()
         canonical = pc.and_(pc.equal(labels["entity_id"], owner), pc.equal(labels["label_kind"], "canonical"))
         if (owner != link["org_id"] or duplicate != link["duplicate_id"] or owner == duplicate
-                or len(prior) != 1 or prior[0]["status"] != "active" or prior[0]["org_kind"] != "political_committee"
+                or len(prior) != 1 or prior[0]["status"] != "active" or prior[0]["org_kind"] != FEC_NONCOMMITTEE_FILER
                 or prior[0]["canonical_name"] != link["source_name"]
                 or labels.filter(canonical)["label"].to_pylist() != [link["source_name"]]):
             raise ValueError("Reviewed FEC owner or source changed")

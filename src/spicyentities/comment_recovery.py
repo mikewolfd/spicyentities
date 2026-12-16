@@ -9,7 +9,7 @@ from pathlib import Path
 
 from ddk.catalog_delivery import load_catalog_artifacts
 
-from spicyentities import bundles, comment_archive, comment_filer_patterns, comment_nonprofits
+from spicyentities import bundles, comment_archive, comment_banks, comment_filer_patterns, comment_nonprofits
 from spicyentities import comment_filer_rules, comment_issuers, comment_submissions
 from spicyentities.history import runner
 from spicyentities.nonprofit_review import _BRIDGE_MACROS
@@ -237,6 +237,7 @@ def collect(config: dict, release, out: Path) -> dict:
                 reports["issuer_submissions"] = job["issuer_submissions"]
             reports["trade_issuers"] = comment_issuers.collect(con, out, references, counts, former=True)
             pins = bundles.load_pins()
+            reports["banks"] = comment_banks.collect(con, pins, out, references, counts)
             reports["nonprofits"] = comment_nonprofits.collect(con, references, out, pins)
             reports["patterns"] = comment_filer_patterns.collect(
                 con, out, catalog_lock=release.lock_sha256, history_sha256=config["history_sha256"],

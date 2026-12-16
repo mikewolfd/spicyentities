@@ -150,9 +150,11 @@ _SOURCE_NAMES = """
 SELECT source_system, source_id, value AS name, source, role, observed_on,
        locator, source_sha256, record_id
 FROM sam
-WHERE source_system='sam' AND kind='name' AND role='alternate'
-  AND source='usaspending:recipient-profile' AND nullif(trim(value),'') IS NOT NULL
-  AND observed_on IS NOT NULL
+WHERE source_system='sam' AND kind='name' AND nullif(trim(value),'') IS NOT NULL
+  AND ((role='alternate' AND source='usaspending:recipient-profile' AND observed_on IS NOT NULL)
+       -- These snapshots have no observation date. Keep every source key so
+       -- a second registration can block a name match even without a catalog ID.
+       OR (role='legal' AND source='sam:registration-snapshot'))
 UNION ALL
 SELECT source_system, source_id, value, source, role, observed_on,
        locator, source_sha256, record_id

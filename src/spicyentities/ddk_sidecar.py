@@ -4259,43 +4259,97 @@ def _build_public_discovery_extension(
         "exclusions": STATUTORY_BOUNDARIES_DISCLOSURE,
     }
 
+    def _dataset_terms(table_name: str, meta: PublicTableMeta) -> list[dict[str, str]]:
+        if meta.hosted_parquet:
+            return [
+                {
+                    "label": (
+                        "Derived civic entity crosswalk combining U.S. federal public-domain works "
+                        "(17 U.S.C. § 105) and CC0 1.0 registries (ROR, Wikidata, congress-legislators); "
+                        "subject to statutory restrictions in cautions (52 U.S.C. § 30111(a)(4), 5 U.S.C. § 13107)"
+                    ),
+                    "scope": "derivedView",
+                    "url": "https://creativecommons.org/publicdomain/zero/1.0/",
+                }
+            ]
+        if table_name == "bioguide_members_ref":
+            return [
+                {
+                    "label": (
+                        "U.S. federal government work (17 U.S.C. § 105) combined with CC0 1.0 "
+                        "community enrichment (unitedstates/congress-legislators)"
+                    ),
+                    "scope": "data",
+                    "url": "https://creativecommons.org/publicdomain/zero/1.0/",
+                }
+            ]
+        if table_name in {"fec_candidates_ref", "fec_committees_ref"}:
+            return [
+                {
+                    "label": (
+                        "U.S. federal government work (17 U.S.C. § 105); subject to statutory "
+                        "restrictions under 52 U.S.C. § 30111(a)(4) (see cautions)"
+                    ),
+                    "scope": "data",
+                    "url": "https://www.law.cornell.edu/uscode/text/52/30111",
+                }
+            ]
+        return [
+            {
+                "label": (
+                    "U.S. federal government work (public domain under 17 U.S.C. § 105); "
+                    "check statutory restrictions and scope notes in cautions"
+                ),
+                "scope": "data",
+                "url": "https://www.law.cornell.edu/uscode/text/17/105",
+            }
+        ]
+
     records: list[dict[str, Any]] = []
     for tname in [*(spec.name for spec in pp.PUBLIC_TABLES), *PUBLIC_L1_SOURCE_META.keys()]:
         meta = ALL_PUBLIC_CATALOG_META[tname]
-        records.append(
-            {
-                "target": _dataset_target(tname),
-                "coverage": coverage if meta.hosted_parquet else upstream_coverage,
-                "dates": [{"kind": "dataUpdated", "value": observed_at}],
-                "publishers": [
-                    {
-                        "name": meta.publisher_name,
-                    }
-                ],
-                "cautions": [
-                    {
-                        "summary": meta.caution_summary,
-                        "details": meta.limitations,
-                        "evidence": evidence,
-                    }
-                ],
-                "unknowns": [
-                    {
-                        "fact": "External registry completeness",
-                        "reason": (
-                            "Records reflect the pinned public release snapshot rather than a live "
-                            "upstream query; unacquired external registries and internal_evidence_only "
-                            "records are absent."
-                            if meta.hosted_parquet
-                            else (
-                                "Upstream bulk registry rows are not re-hosted in SpicyEntities; "
-                                "inspect the linked L3/L4 tables for live queryable publishable records."
-                            )
-                        ),
-                    }
-                ],
+        record: dict[str, Any] = {
+            "target": _dataset_target(tname),
+            "coverage": coverage if meta.hosted_parquet else upstream_coverage,
+            "dates": [{"kind": "dataUpdated", "value": observed_at}],
+            "publishers": [
+                {
+                    "name": meta.publisher_name,
+                }
+            ],
+            "terms": _dataset_terms(tname, meta),
+            "cautions": [
+                {
+                    "summary": meta.caution_summary,
+                    "details": meta.limitations,
+                    "evidence": evidence,
+                }
+            ],
+            "unknowns": [
+                {
+                    "fact": "External registry completeness",
+                    "reason": (
+                        "Records reflect the pinned public release snapshot rather than a live "
+                        "upstream query; unacquired external registries and internal_evidence_only "
+                        "records are absent."
+                        if meta.hosted_parquet
+                        else (
+                            "Upstream bulk registry rows are not re-hosted in SpicyEntities; "
+                            "inspect the linked L3/L4 tables for live queryable publishable records."
+                        )
+                    ),
+                }
+            ],
+        }
+        if meta.hosted_parquet:
+            record["citation"] = {
+                "text": (
+                    f"SpicyEntities civic entity catalog ({meta.title}), release "
+                    f"{publication.release_id} (lock SHA-256 {publication.lock_sha256[:16]})."
+                ),
+                "originalIdentifier": meta.catalog_id,
             }
-        )
+        records.append(record)
 
     reviewed_on = observed_at[:10]
     guides = [

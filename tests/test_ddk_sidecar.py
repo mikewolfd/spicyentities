@@ -587,11 +587,20 @@ def test_build_sidecar_wire_parity_odcs_iceberg_and_discovery(tmp_path: Path) ->
     assert len(disc["guides"]) == 2
     assert "workflows" not in disc
 
-    # Verify dataset sourceSha256 in discovery matches catalog.ddk.json definitions byte-for-byte
+    # Verify dataset sourceSha256 and reuse terms in discovery match catalog.ddk.json definitions
     ds_sha_by_id = {d["id"]: d["definition"]["source"]["sha256"] for d in cat["datasets"]}
+    rec_by_id = {r["target"]["datasetId"]: r for r in disc["records"]}
     for rec in disc["records"]:
         tgt = rec["target"]
         assert tgt["definition"]["sourceSha256"] == ds_sha_by_id[tgt["datasetId"]]
+        assert rec.get("terms"), f"Missing terms on {tgt['datasetId']}"
+        for term in rec["terms"]:
+            assert term["scope"] in {"data", "portalText", "derivedView"}
+            assert term["label"].strip()
+    assert "30111" in rec_by_id["urn:spicyentities:dataset:fec-candidates-ref"]["terms"][0]["label"]
+    assert "CC0 1.0" in rec_by_id["urn:spicyentities:dataset:bioguide-members-ref"]["terms"][0]["label"]
+    assert rec_by_id["urn:spicyentities:dataset:people"]["terms"][0]["scope"] == "derivedView"
+    assert rec_by_id["urn:spicyentities:dataset:people"]["citation"]["originalIdentifier"] == "urn:spicyentities:dataset:people"
 
     # 3. Verify Iceberg v2 .metadata.json AND Avro manifest + manifest_list for every table
     assert len(sidecar.iceberg_avro_artifacts) == 24
@@ -1108,17 +1117,18 @@ def test_search_entities_ddk_serenedb_policy_pk_disclosed_all_five_sources(tmp_p
         decoded = installed_policy.decode_member_key(sample_mk, key_fields, target.get("keyEncoding"))
         assert set(decoded) == {name for name, _ in key_fields}
 
-    # Counterfactual proof: setting preparedFields.identifiers='entity_id' breaks entity_labels pk_disclosed!
+    # Counterfactual proof: DDK >= 0.2.2 (post-cf85fe7) rejects undisclosed identifier fields and
+    # fails closed on pk_disclosed whenever a required primary-key column is withheld from allowed.
     broken_meta = {
         **catalog_meta,
-        "preparedFields": {**catalog_meta["preparedFields"], "identifiers": "entity_id"},
+        "preparedFields": {**catalog_meta["preparedFields"], "identifiers": "undeclared_secret_id"},
     }
     broken_allowed = installed_policy._get_allowed(maps, "entity-labels", broken_meta)
-    assert broken_allowed is not None and "entity_id" not in broken_allowed
+    assert broken_allowed is not None and "undeclared_secret_id" not in broken_allowed
     broken_pk, _, _ = installed_policy.resolve_key_disclosure(
         maps["key_evidence"]["entity-labels"],
         maps["source_targets"]["entity_labels"],
-        broken_allowed,
+        broken_allowed - {"entity_id"},
         "member_key",
     )
     assert broken_pk is False
@@ -1147,8 +1157,9 @@ for sid in ("organizations", "people", "entity_labels", "entity_identifiers", "e
     )
     assert pk_ok is True, f"sibling DDK pk_disclosed=False for {sid}: withheld={withheld}"
 b_allowed = sp._get_allowed(maps, "entity-labels", broken)
+assert b_allowed is not None and "undeclared_secret_id" not in b_allowed
 b_ok, _, _ = sp.resolve_key_disclosure(
-    maps["key_evidence"]["entity-labels"], maps["source_targets"]["entity_labels"], b_allowed, "member_key"
+    maps["key_evidence"]["entity-labels"], maps["source_targets"]["entity_labels"], b_allowed - {"entity_id"}, "member_key"
 )
 assert b_ok is False
 print("SIBLING_DDK_POLICY_OK")

@@ -181,4 +181,4 @@ Or point `UV_OVERRIDE` at a local requirements override file (e.g. `data-design-
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE). Public federal records published under `https://data.spicygov.ai/spicyentities/` are subject to the statutory restrictions noted above (`52 U.S.C. 30111(a)(4)` and `5 U.S.C. 13107` exclusions).
+Licensed under the [Apache License, Version 2.0](LICENSE) (see [NOTICE](NOTICE)). Public federal records published under `https://data.spicygov.ai/spicyentities/` are subject to the statutory restrictions noted above (`52 U.S.C. 30111(a)(4)` and `5 U.S.C. 13107` exclusions).

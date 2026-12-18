@@ -2106,9 +2106,20 @@ def _apply_wave3_overlay(
                 raise ValueError(
                     f"Wave 3B redirect for {sup_anchor} would create a 2-hop redirect chain; flatten first"
                 )
-            if sup_anchor not in person_idx_by_anchor:
+            if sup_anchor in person_idx_by_anchor:
+                idx = person_idx_by_anchor[sup_anchor]
+                if out_specs[idx]["row"].get("status") != "active":
+                    raise ValueError(
+                        f"Wave 3B retired spec anchor {sup_anchor} would overwrite a non-active spine spec"
+                    )
+                out_specs[idx] = ret_spec
+            elif ret_spec.get("absorbed_ledger_anchor"):
+                # An absorbed lobbyist anchor that already holds an issued ledger ID and is no longer a
+                # cluster anchor in this bundle: its retired row joins the spine rather than replacing one.
+                person_idx_by_anchor[sup_anchor] = len(out_specs)
+                out_specs.append(ret_spec)
+            else:
                 raise ValueError(f"Wave 3B retired spec anchor {sup_anchor} not found in landed spine")
-            out_specs[person_idx_by_anchor[sup_anchor]] = ret_spec
             cloned_anchors.add(sup_anchor)
 
         for target_anchor, new_aud in lda.entity_audience_overrides.items():

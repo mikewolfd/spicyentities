@@ -396,6 +396,317 @@ def test_synthetic_bundle_end_to_end_rules_and_determinism(tmp_path: Path) -> No
             assert e["object_identifier"] in mention_ids
 
 
+# --- 3b. Intermediary-client alias stratum (additive; v1 outputs untouched) ------------------------
+
+
+def test_intermediary_client_alias_stratum_merges_only_corroborated_pairs(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "raw"
+    out_dir = tmp_path / "out"
+    filings: list[dict] = []
+    lobs: list[dict] = []
+
+    def add_filing(lid: str, fn: str, ln: str, *, year: int, reg: str, client: str, cov: str | None = None) -> None:
+        uid = f"f-{len(filings) + 1:05d}"
+        filings.append({
+            "filing_uuid": uid,
+            "filing_year": year,
+            "dt_posted": f"{year}-07-20T12:00:00Z",
+            "registrant_name": reg,
+            "client_name": client,
+        })
+        lobs.append({
+            "filing_uuid": uid,
+            "lobbyist_id": lid,
+            "first_name": fn,
+            "middle_name": None,
+            "last_name": ln,
+            "suffix": None,
+            "nickname": None,
+            "covered_position": cov,
+        })
+
+    # 1. Firm chain: the other side's registrant is the intermediary this side's filing names.
+    add_filing("900", "Jason", "Alias", year=2024, reg="Capitol Counsel LLC",
+               client="Bridge Street Group, LLC ON BEHALF OF Save Our Standards")
+    add_filing("901", "Jason", "Alias", year=2019, reg="Bridge Street Group, LLC", client="Save Our Standards")
+    add_filing("901", "Jason", "Alias", year=2024, reg="Bridge Street Group, LLC", client="Save Our Standards")
+
+    # 2. Firm chain through the parenthetical form, which the v1 normalizer deletes outright.
+    add_filing("910", "Marla", "Paren", year=2024, reg="Firm P",
+               client="Salinas Strategies LLC (ON BEHALF OF Shopping Centers)")
+    add_filing("911", "Marla", "Paren", year=2020, reg="Salinas Strategies LLC", client="Shopping Centers")
+
+    # 3. Already corroborated by v1: must never be re-emitted in the alias stratum.
+    add_filing("920", "Sarah", "Direct", year=2020, reg="Firm R", client="Shared Energy Co")
+    add_filing("921", "Sarah", "Direct", year=2022, reg="Firm S", client="Shared Energy Co")
+
+    # 4. One client shared through an intermediary and nothing else: stays split, counted.
+    add_filing("930", "Lauren", "Alone", year=2020, reg="Brownstein Hyatt",
+               client="Intermediary LLC ON BEHALF OF Fisher Investments")
+    add_filing("931", "Lauren", "Alone", year=2021, reg="KL Gates LLP", client="Fisher Investments")
+
+    # 5. Distinctive covered-position overlap: same boss, differently worded (v1 needs exact clauses).
+    add_filing("940", "Dana", "Career", year=2024, reg="Firm Career A",
+               client="Intermediary LLC ON BEHALF OF Shared Career Co",
+               cov="Legislative Director to Rep Darrell Issa (2009-2010)")
+    add_filing("941", "Dana", "Career", year=2019, reg="Firm Career B", client="Shared Career Co",
+               cov="Counsel & Legislative Director, Rep. Darrell Issa")
+
+    _write_synthetic_raw(raw_dir, lobbyist_rows=lobs, filing_rows=filings)
+    manifest = mod.build_lda_lobbyists_bundle(
+        raw_dir, out_dir, receipts_path=tmp_path / "RECEIPTS.json", verify_pins=False
+    )
+
+    anc = {
+        r["source_identifier"]: r["anchor_identifier"]
+        for r in pq.read_table(out_dir / "lda_lobbyist_memberships.parquet").to_pylist()
+    }
+    alias_rows = pq.read_table(out_dir / "lda_dedupe_alias.parquet").to_pylist()
+    alias_pairs = {(r["left_source_identifier"], r["right_source_identifier"]) for r in alias_rows}
+    corrob_pairs = {
+        (r["left_source_identifier"], r["right_source_identifier"])
+        for r in pq.read_table(out_dir / "lda_dedupe_corrob.parquet").to_pylist()
+    }
+    mid_pairs = {
+        (r["left_source_identifier"], r["right_source_identifier"])
+        for r in pq.read_table(out_dir / "lda_dedupe_midname.parquet").to_pylist()
+    }
+
+    # Only corroborated pairs land, under the alias method and grade.
+    assert alias_pairs == {("900", "901"), ("910", "911"), ("940", "941")}
+    assert anc["900"] == anc["901"] == "900"
+    assert anc["910"] == anc["911"] == "910"
+    assert anc["940"] == anc["941"] == "940"
+    assert all(r["method_version"] == mod.METHOD_DEDUPE_ALIAS for r in alias_rows)
+    assert all(r["evidence_grade"] == "E5" for r in alias_rows)
+    assert ("900", "901") not in corrob_pairs and ("900", "901") not in mid_pairs
+    assert ("940", "941") not in corrob_pairs and ("940", "941") not in mid_pairs
+    assert ("920", "921") in corrob_pairs and ("920", "921") not in alias_pairs
+
+    # A single shared client with no firm chain, second client or career overlap stays split.
+    assert anc["930"] != anc["931"]
+    assert ("930", "931") not in alias_pairs
+    assert manifest["counts"]["dedupe_alias_uncorroborated_kept_split"] >= 1
+
+    # The landing emits the alias judgements under their own method, publicly (no witness taint).
+    bundle = mod.load_lda_lobbyists_bundle(tmp_path, verify_receipts=True)
+    landing = mod.build_lda_lobbyists_landing(bundle)
+    alias_judgements = [j for j in landing.judgements if j["method"] == mod.METHOD_DEDUPE_ALIAS]
+    assert {(j["left"][1], j["right"][1]) for j in alias_judgements} == {
+        ("900", "901"), ("910", "911"), ("940", "941"),
+    }
+    assert all(j["grade"] == "E5" and j["audience"] == mod.PUBLIC_AUDIENCE for j in alias_judgements)
+
+
+def test_client_names_count_one_client_once() -> None:
+    # A nested chain names one client behind two intermediaries: only the innermost tail counts.
+    nested = "ISG ON BEHALF OF THE WASHINGTON GROUP ON BEHALF OF REAL ESTATE ROUNDTABLE"
+    assert mod.client_names_of(nested) == frozenset({"real estate roundtable"})
+    # A direct client names itself.
+    assert mod.client_names_of("REAL ESTATE ROUNDTABLE") == frozenset({"real estate roundtable"})
+    # The intermediary head is a firm, never a client name.
+    assert mod.client_heads(nested) == frozenset({"isg"})
+    # Exact token equality, not containment: generic two-token firms must not match.
+    assert mod.firms_match("public affairs", "public affairs group") is False
+    assert mod.firms_match("mr arthur e cameron", "arthur e cameron") is True
+    assert mod.firms_match("tripacer strategic consulting l l c", "tripacer strategic consulting llc") is True
+
+
+def _alias_fixture(tmp_path: Path, rows: list[tuple[str, str, str | None, str | None, str, str]]) -> Path:
+    """Write a raw bundle whose rows are (lid, first, middle, last, covered_position, registrant, client)."""
+    raw_dir = tmp_path / "raw"
+    filings: list[dict] = []
+    lobs: list[dict] = []
+    for lid, first, middle, last, cov, reg, client in rows:
+        uid = f"f-{lid}-{len(filings)}"
+        filings.append({
+            "filing_uuid": uid, "filing_year": 2022, "dt_posted": "2022-07-20T12:00:00Z",
+            "registrant_name": reg, "client_name": client,
+        })
+        lobs.append({
+            "filing_uuid": uid, "lobbyist_id": lid, "first_name": first, "middle_name": middle,
+            "last_name": last, "suffix": None, "nickname": None, "covered_position": cov,
+        })
+    _write_synthetic_raw(raw_dir, lobbyist_rows=lobs, filing_rows=filings)
+    return raw_dir
+
+
+def test_alias_stage_protects_a_v1_edge_and_keeps_unrelated_candidates(tmp_path: Path) -> None:
+    # A ~ B is a v1 edge (shared client). B ~ C is an alias-only candidate (same client named through
+    # an intermediary, firm chain). A and C conflict on the middle name, so admitting B ~ C would make
+    # the gate cut a v1 edge. The stage must refuse B ~ C, keep A ~ B, and keep an unrelated candidate.
+    raw_dir = _alias_fixture(tmp_path, [
+        ("950", "Paul", "Alan", "Chain", None, "Firm A1", "Shared One"),
+        ("951", "Paul", None, "Chain", None, "Capitol Intermediary LLC", "Shared One"),
+        ("951", "Paul", None, "Chain", None, "Capitol Intermediary LLC",
+         "Alpha Partners ON BEHALF OF Shared Two"),
+        ("952", "Paul", "Robert", "Chain", None, "Firm C1",
+         "Capitol Intermediary LLC ON BEHALF OF Shared Two"),
+        ("960", "Dana", None, "Unrelated", None, "Firm D1", "Beta Partners ON BEHALF OF Shared Three"),
+        ("961", "Dana", None, "Unrelated", None, "Beta Partners LLC", "Shared Three"),
+    ])
+    out_dir = tmp_path / "out"
+    mod.build_lda_lobbyists_bundle(raw_dir, out_dir, receipts_path=None, verify_pins=False)
+
+    alias_pairs = {
+        (r["left_source_identifier"], r["right_source_identifier"])
+        for r in pq.read_table(out_dir / "lda_dedupe_alias.parquet").to_pylist()
+    }
+    corrob_pairs = {
+        (r["left_source_identifier"], r["right_source_identifier"])
+        for r in pq.read_table(out_dir / "lda_dedupe_corrob.parquet").to_pylist()
+    }
+    assert ("950", "951") in corrob_pairs, "the v1 edge must survive"
+    assert ("951", "952") not in alias_pairs, "a candidate that would cut a v1 edge must be refused"
+    assert ("960", "961") in alias_pairs, "an unrelated candidate must not be refused with it"
+
+
+def test_alias_stage_skips_clusters_carrying_a_former_moc_link(tmp_path: Path) -> None:
+    raw_dir = _alias_fixture(tmp_path, [
+        ("970", "Mary", None, "Landrieu", "U.S. Senator (1997-2015)", "Firm M1",
+         "Capitol Intermediary LLC ON BEHALF OF Coast Corp"),
+        ("971", "Mary", None, "Landrieu", None, "Capitol Intermediary LLC", "Coast Corp"),
+    ])
+    out_dir = tmp_path / "out"
+    manifest = mod.build_lda_lobbyists_bundle(
+        raw_dir,
+        out_dir,
+        bioguide_people=[{
+            "bioguide_id": "L000550", "person_id": "person:bio-landrieu", "canonical_name": "Mary L. Landrieu",
+            "birth_year": 1955, "audience": "publishable", "labels": ["Mary Landrieu"],
+        }],
+        receipts_path=None,
+        verify_pins=False,
+    )
+    assert pq.read_table(out_dir / "lda_bioguide_moc.parquet").num_rows == 1, "the MoC link must land first"
+    alias_rows = pq.read_table(out_dir / "lda_dedupe_alias.parquet").to_pylist()
+    assert alias_rows == [], "a cluster with a former-Member-of-Congress link must not be merged by the alias stage"
+    assert manifest["counts"]["dedupe_alias_candidates_excluded"] >= 1
+
+
+def test_loader_refuses_a_bundle_whose_alias_table_is_missing(tmp_path: Path) -> None:
+    raw_dir = _alias_fixture(tmp_path, [
+        ("900", "Jason", None, "Alias", None, "Capitol Counsel LLC",
+         "Bridge Street Group, LLC ON BEHALF OF Save Our Standards"),
+        ("901", "Jason", None, "Alias", None, "Bridge Street Group, LLC", "Save Our Standards"),
+    ])
+    bundle_dir = tmp_path / "LDA-LOBBYISTS"
+    out_dir = bundle_dir / "out"
+    mod.build_lda_lobbyists_bundle(
+        raw_dir, out_dir, receipts_path=bundle_dir / "RECEIPTS.json", verify_pins=False
+    )
+    # The merged clusters live in people/memberships, so a missing alias table would land the merges
+    # with no alias judgements and no merge-bearing stratum for the precision gate.
+    (out_dir / "lda_dedupe_alias.parquet").unlink()
+    with pytest.raises(ValueError, match="not available here"):
+        mod.load_lda_lobbyists_bundle(bundle_dir, verify_receipts=False)
+
+
+class _StubPins:
+    """The `Pins` surface the loader uses: membership and verified bytes by pin name."""
+
+    def __init__(self, files: dict[str, bytes]) -> None:
+        self._files = dict(files)
+
+    def __contains__(self, name: str) -> bool:
+        return name in self._files
+
+    def bytes(self, name: str) -> bytes:
+        return self._files[name]
+
+
+def test_loader_refuses_pins_whose_receipts_declare_alias_judgements_without_the_pin(tmp_path: Path) -> None:
+    raw_dir = _alias_fixture(tmp_path, [
+        ("900", "Jason", None, "Alias", None, "Capitol Counsel LLC",
+         "Bridge Street Group, LLC ON BEHALF OF Save Our Standards"),
+        ("901", "Jason", None, "Alias", None, "Bridge Street Group, LLC", "Save Our Standards"),
+    ])
+    bundle_dir = tmp_path / "LDA-LOBBYISTS"
+    out_dir = bundle_dir / "out"
+    mod.build_lda_lobbyists_bundle(
+        raw_dir, out_dir, receipts_path=bundle_dir / "RECEIPTS.json", verify_pins=False
+    )
+    files = {mod.LDA_PIN_KEYS["receipts"]: (bundle_dir / "RECEIPTS.json").read_bytes()}
+    for key, fname in mod.OUTPUT_FILENAMES.items():
+        pin_key = mod.LDA_PIN_KEYS.get(key)
+        if pin_key is not None:
+            files[pin_key] = (out_dir / fname).read_bytes()
+    # The manifest carries every table except the alias one, while RECEIPTS.json reports alias judgements.
+    with pytest.raises(ValueError, match="not available here"):
+        mod.load_lda_lobbyists_bundle(_StubPins(files), verify_receipts=True)
+
+
+def test_landing_retires_an_absorbed_anchor_attached_to_an_existing_spine_entity(tmp_path: Path) -> None:
+    # The cluster attaches to a spine entity and absorbs a standalone anchor that already holds an
+    # issued ledger ID. The absorbed ID must be retired, not dropped: it would otherwise leave the spine.
+    raw_dir = _alias_fixture(tmp_path, [
+        ("800", "Spine", None, "Anchor", None, "Firm One", "Shared Client"),
+        ("801", "Spine", None, "Anchor", None, "Firm Two", "Shared Client"),
+    ])
+    bundle_dir = tmp_path / "LDA-LOBBYISTS"
+    out_dir = bundle_dir / "out"
+    mod.build_lda_lobbyists_bundle(
+        raw_dir, out_dir, receipts_path=bundle_dir / "RECEIPTS.json", verify_pins=False
+    )
+    bundle = mod.load_lda_lobbyists_bundle(bundle_dir, verify_receipts=True)
+    ledger = Ledger(
+        tmp_path / "entity-ids.jsonl",
+        {
+            ("person", "lda_lobbyist", "800"): "person:spine800",
+            ("person", "lda_lobbyist", "801"): "person:absorbed801",
+        },
+        "0" * 64,
+    )
+    spine = [{
+        "anchor": ("lda_lobbyist", "800"),
+        "person_id": "person:spine800",
+        "canonical_name": "Spine Anchor",
+        "primary_role": "lobbyist",
+        "audience": "publishable",
+        "identifiers": [("lda_lobbyist", "800")],
+    }]
+    landing = mod.build_lda_lobbyists_landing(bundle, existing_spine_entities=spine, ledger=ledger)
+
+    retired = [s for s in landing.retired_specs if s.get("absorbed_ledger_anchor")]
+    assert [s["anchor"] for s in retired] == [("lda_lobbyist", "801")]
+    assert retired[0]["redirect"][0] == ("lda_lobbyist", "800")
+    plans = [p for p in landing.redirect_plans if p.superseded_id == "person:absorbed801"]
+    assert plans and plans[0].current_id == "person:spine800"
+
+
+def test_landing_retires_an_absorbed_anchor_that_already_holds_a_ledger_id(tmp_path: Path) -> None:
+    # On a rebuild the prior release's Wave 3B people are not in `out_specs`, so the landing has to
+    # retire an absorbed anchor that already holds an issued ID; otherwise that ID leaves the spine.
+    raw_dir = _alias_fixture(tmp_path, [
+        ("900", "Jason", None, "Alias", None, "Capitol Counsel LLC",
+         "Bridge Street Group, LLC ON BEHALF OF Save Our Standards"),
+        ("901", "Jason", None, "Alias", None, "Bridge Street Group, LLC", "Save Our Standards"),
+    ])
+    bundle_dir = tmp_path / "LDA-LOBBYISTS"
+    out_dir = bundle_dir / "out"
+    mod.build_lda_lobbyists_bundle(
+        raw_dir, out_dir, receipts_path=bundle_dir / "RECEIPTS.json", verify_pins=False
+    )
+    bundle = mod.load_lda_lobbyists_bundle(bundle_dir, verify_receipts=True)
+    ledger = Ledger(
+        tmp_path / "entity-ids.jsonl",
+        {
+            ("person", "lda_lobbyist", "900"): "person:aaaaaaaaaaaaaaa1",
+            ("person", "lda_lobbyist", "901"): "person:bbbbbbbbbbbbbbb2",
+        },
+        "0" * 64,
+    )
+    landing = mod.build_lda_lobbyists_landing(bundle, existing_spine_entities=[], ledger=ledger)
+
+    retired = [s for s in landing.retired_specs if s.get("absorbed_ledger_anchor")]
+    assert [s["anchor"] for s in retired] == [("lda_lobbyist", "901")]
+    assert retired[0]["redirect"][0] == ("lda_lobbyist", "900")
+    assert retired[0]["row"]["status"] == "merged"
+    plans = [p for p in landing.redirect_plans if p.superseded_id == "person:bbbbbbbbbbbbbbb2"]
+    assert plans and plans[0].current_id == "person:aaaaaaaaaaaaaaa1"
+    assert landing.stats["redirects:absorbed_ledger_anchor"] == 1
+
+
 # --- 4. Multi-anchor RedirectPlans, Ledger.resolve 0-collisions, & wit-quarantine privacy ---------
 
 

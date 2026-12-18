@@ -40,6 +40,20 @@ tables:
        position, or registrant),
      * ``lda-lobbyist-dedupe-midname@v1`` (``mid_corroborated``: exact given + exact last + exact
        full middle name ``len >= 2`` + matching suffix + compatible career years).
+   - **Intermediary-client alias stratum** (``lda-lobbyist-dedupe-alias@v1``, ``alias_corroborated``):
+     a pair the two strata above leave split is scored again when its two sides name the same client
+     through an intermediary (``BRIDGE STREET GROUP, LLC ON BEHALF OF SAVE OUR STANDARDS`` vs
+     ``SAVE OUR STANDARDS``; ``client_tails`` reads the parenthetical form the v1 normalizer deletes,
+     and only the innermost tail of a nested chain counts). One shared client is not enough on its
+     own: the pair also needs a **firm chain** (one side's registrant is the *intermediary* firm the
+     other side's filings name, ``firms_match`` by exact token set), a **distinctive
+     covered-position overlap** (canonicalized tokens, boilerplate removed, at least two shared
+     tokens or one whose corpus frequency is at most 10), or a **second** shared client. Pairs
+     without that corroboration stay split and are counted, never merged. It is additive by
+     construction: it re-runs the same anti-chaining gate over the v1 accepted edges plus the new
+     candidates, drops any candidate that would cut a v1 edge, never touches a cluster carrying a
+     former-Member-of-Congress link, and routes every gate cut to ``held_candidates`` under the
+     existing ``owner-lda-dedupe-cut-held`` ruling.
 
 3. **Former Members of Congress Linking (``bioguide ~ lda_lobbyist``) & 1-Hop ``RedirectPlan``s**:
    - Strict self-MoC regex (excluding staffer cues, boss names, state legislators, and private
@@ -138,11 +152,13 @@ LDA_FILINGS_SHA256 = "7a0f03e1d68de33806236cfea7f34ff8d58d9f70925475af657622f255
 METHOD_LOBBYIST_LANDING = "lda-lobbyists@v1"
 METHOD_DEDUPE_CORROB = "lda-lobbyist-dedupe-corrob@v1"
 METHOD_DEDUPE_MIDNAME = "lda-lobbyist-dedupe-midname@v1"
+METHOD_DEDUPE_ALIAS = "lda-lobbyist-dedupe-alias@v1"
 METHOD_BIOGUIDE_MOC = "lda-lobbyist-bioguide-moc@v1"
 METHOD_COVERED_POSITION = "lda-covered-position@v1"
 
 STRATUM_CORROB = f"person:lda_lobbyist~lda_lobbyist@{METHOD_DEDUPE_CORROB}"
 STRATUM_MIDNAME = f"person:lda_lobbyist~lda_lobbyist@{METHOD_DEDUPE_MIDNAME}"
+STRATUM_ALIAS = f"person:lda_lobbyist~lda_lobbyist@{METHOD_DEDUPE_ALIAS}"
 STRATUM_BIO_MOC = f"person:bioguide~lda_lobbyist@{METHOD_BIOGUIDE_MOC}"
 
 ASSERTER_COVERED_POSITION = "lda:covered-position"
@@ -178,6 +194,7 @@ OUTPUT_FILENAMES: Mapping[str, str] = {
     "memberships": "lda_lobbyist_memberships.parquet",
     "dedupe_corrob": "lda_dedupe_corrob.parquet",
     "dedupe_midname": "lda_dedupe_midname.parquet",
+    "dedupe_alias": "lda_dedupe_alias.parquet",
     "bioguide_moc": "lda_bioguide_moc.parquet",
     "error_lobbyists": "error_lobbyists.parquet",
     "held_candidates": "held_candidates.parquet",
@@ -194,18 +211,22 @@ AUDIT_FILENAMES: Mapping[str, str] = {
     "corrob_high": "lda_corrob_high_audit.json",
     "full_mid": "lda_full_mid_audit.json",
     "bio_moc": "lda_bio_moc_audit.json",
+    "alias": "lda_alias_audit.json",
 }
 
+# A size of 0 draws a census: every row of the frame, for a stratum small enough to read in full.
 AUDIT_SAMPLE_SIZES: Mapping[str, int] = {
     "corrob_high": 62,
     "full_mid": 18,
     "bio_moc": 15,
+    "alias": 0,
 }
 
 AUDIT_SAMPLE_SEEDS: Mapping[str, str] = {
     "corrob_high": "ss-uwj0-3b-lda-corrob-high-2026-12-08",
     "full_mid": "ss-uwj0-3b-lda-full-mid-2026-12-08",
     "bio_moc": "ss-uwj0-3b-lda-bio-moc-2026-12-08",
+    "alias": "ss-uwj0-3b-lda-alias-census",
 }
 
 # Digest-pinned audit expectations for all 95 blind-audited pairs (3 strata under LDA-LOBBYISTS/audit/).
@@ -1087,6 +1108,7 @@ class LdaLobbyistsBundle:
     memberships: pa.Table
     dedupe_corrob: pa.Table
     dedupe_midname: pa.Table
+    dedupe_alias: pa.Table
     bioguide_moc: pa.Table
     error_lobbyists: pa.Table
     held_candidates: pa.Table
@@ -1169,6 +1191,141 @@ def _normalize_org_for_corrob(raw: str) -> str:
     if s in _ORG_PLACEHOLDER_NORM or len(s) < 3:
         return ""
     return s
+
+
+_ON_BEHALF_RE = re.compile(r"\bon behalf of\b", re.I)
+
+
+def _concurrent_firm_hold(
+    a: Mapping[str, Any],
+    b: Mapping[str, Any],
+    shared_clients: frozenset[str],
+    shared_covs: frozenset[str],
+    shared_regs: frozenset[str],
+    shared_full_mid: bool,
+) -> str | None:
+    """Why two same-named lobbyists must stay split, or ``None`` when the guard does not apply.
+
+    Fires only on exactly one shared client with no other corroboration, when both sides are
+    multi-client, work overlapping years at competing firms, and neither the client nor the
+    surname bridges them (Lauren Page Flynn at Brownstein vs Lauren M. Flynn at K&L Gates).
+    """
+    if len(shared_clients) != 1 or shared_covs or shared_regs or shared_full_mid:
+        return None
+    sole_cl = next(iter(shared_clients))
+    is_in_house_bridge = sole_cl in a["norm_regs"] or sole_cl in b["norm_regs"]
+    surname_tok = a["pn"].last
+    surname_in_reg = bool(surname_tok) and any(
+        surname_tok in reg.split() for reg in (a["norm_regs"] | b["norm_regs"])
+    )
+    overlap_years = len(a["active_years"] & b["active_years"])
+    both_multi_client = len(a["norm_clients"]) >= 3 and len(b["norm_clients"]) >= 3
+    disjoint_fed_bios = (
+        bool(a["fed_cov_tokens"])
+        and bool(b["fed_cov_tokens"])
+        and not (a["fed_cov_tokens"] & b["fed_cov_tokens"])
+    )
+    if not is_in_house_bridge and not surname_in_reg and both_multi_client and (
+        overlap_years >= 3 or (overlap_years >= 2 and disjoint_fed_bios)
+    ):
+        return (
+            f"single shared client {sole_cl!r} across {overlap_years} overlapping years at "
+            f"competing multi-client registrants (disjoint_fed_bios={disjoint_fed_bios})"
+        )
+    return None
+
+
+def client_tails(raw: str) -> frozenset[str]:
+    """The client names behind an intermediary: the innermost ``on behalf of`` tails.
+
+    ``_normalize_org_for_corrob`` keeps an inline ``on behalf of`` inside the normalized name and
+    deletes a parenthetical one, so an intermediary filing (``BRIDGE STREET GROUP, LLC ON BEHALF OF
+    SAVE OUR STANDARDS``) never corroborates against the direct client (``SAVE OUR STANDARDS``).
+    The tail names the same client, so it is an alias of it. Only the innermost tail counts: an
+    outer tail of a nested chain (``ISG ON BEHALF OF THE WASHINGTON GROUP ON BEHALF OF REAL ESTATE
+    ROUNDTABLE``) still names an intermediary, and counting it would let one client pass as two.
+    """
+    out: set[str] = set()
+    low = _clean_str(raw).lower()
+    for match in _ON_BEHALF_RE.finditer(low):
+        tail_raw = low[match.end():]
+        if _ON_BEHALF_RE.search(tail_raw):
+            continue
+        tail = _normalize_org_for_corrob(tail_raw)
+        if tail:
+            out.add(tail)
+    return frozenset(out)
+
+
+def client_names_of(raw: str) -> frozenset[str]:
+    """The client names a filing names: its innermost tails, or the whole name when it names none."""
+    tails = client_tails(raw)
+    if tails:
+        return tails
+    whole = _normalize_org_for_corrob(raw)
+    return frozenset({whole}) if whole else frozenset()
+
+
+_ORG_ALIAS_SPLIT_RE = re.compile(r"(?i)\b(?:dba|fka|a/k/a|aka)\b")
+
+
+def org_variants(raw: str) -> frozenset[str]:
+    """Normalized spellings of a firm: each ``dba``/``fka``/``aka`` part, not the glued whole.
+
+    ``_normalize_org_for_corrob`` deletes the ``dba`` token in place, gluing a firm's legal and
+    trade names into one string that matches neither spelling.
+    """
+    out: set[str] = set()
+    for part in _ORG_ALIAS_SPLIT_RE.split(_clean_str(raw).lower()):
+        norm = _normalize_org_for_corrob(part)
+        if norm:
+            out.add(norm)
+    return frozenset(out)
+
+
+def client_heads(raw: str) -> frozenset[str]:
+    """The intermediary firm a client string names, as normalized firm spellings."""
+    low = _clean_str(raw).lower()
+    match = _ON_BEHALF_RE.search(low)
+    if not match:
+        return frozenset()
+    return org_variants(low[: match.start()])
+
+
+_FIRM_NOISE = frozenset({
+    "llc", "llp", "lp", "inc", "corp", "co", "ltd", "plc", "l", "c", "p", "a",
+    "the", "and", "mr", "ms", "mrs",
+})
+
+
+def _firm_tokens(name: str) -> frozenset[str]:
+    return frozenset(t for t in name.split() if t not in _FIRM_NOISE)
+
+
+def firms_match(a: str, b: str) -> bool:
+    """The same firm spelled differently: identical token sets once legal-suffix and honorific noise is out.
+
+    ``TRIPACER STRATEGIC CONSULTING L.L.C.`` and ``TRIPACER STRATEGIC CONSULTING LLC`` are one firm;
+    ``MR ARTHUR E CAMERON`` and ``ARTHUR E CAMERON`` are one. Containment is deliberately not enough:
+    generic two-token LDA firm names (``public affairs``, ``government relations``) are strict
+    subsets of dozens of unrelated registrants.
+    """
+    ta, tb = _firm_tokens(a), _firm_tokens(b)
+    if len(ta) < 2 or len(tb) < 2:
+        return False
+    return ta == tb
+
+
+_COV_TOKEN_RE = re.compile(r"[a-z]{3,}")
+
+
+def covered_position_tokens(texts: Iterable[str]) -> frozenset[str]:
+    """Canonicalized covered-position word tokens, without the boilerplate every bio carries."""
+    out: set[str] = set()
+    for text in texts:
+        canon = canonicalize_covered_position(text)
+        out.update(t for t in _COV_TOKEN_RE.findall(canon) if t not in _GENERIC_FED_BIO_STOPWORDS)
+    return frozenset(out)
 
 
 def is_na_covered_position(raw: str | None) -> bool:
@@ -1802,6 +1959,15 @@ GROUP BY 1, 2
 
         norm_clients = frozenset(c for c in (_normalize_org_for_corrob(x) for x in (client_names or ())) if c)
         norm_regs = frozenset(r for r in (_normalize_org_for_corrob(x) for x in (reg_names or ())) if r)
+        client_name_set: set[str] = set()
+        client_head_pairs: set[tuple[str, str]] = set()
+        for x in (client_names or ()):
+            names_here = client_names_of(x)
+            client_name_set |= names_here
+            heads_here = client_heads(x)
+            for name_here in names_here:
+                for head_here in heads_here:
+                    client_head_pairs.add((name_here, head_here))
         cov_entries = sorted(cov_by_lid.get(lid, ()), key=lambda c: (-c["obs_count"], c["raw"]))
         substantive_covs = [c["raw"] for c in cov_entries]
         canon_covs: set[str] = set()
@@ -1836,6 +2002,10 @@ GROUP BY 1, 2
             "reg_names_raw": sorted({x for x in (reg_names or ()) if x}),
             "norm_clients": norm_clients,
             "norm_regs": norm_regs,
+            "client_names": frozenset(client_name_set),
+            "client_head_pairs": frozenset(client_head_pairs),
+            "reg_variants": frozenset().union(*(org_variants(x) for x in (reg_names or ()))) if reg_names else frozenset(),
+            "cov_tokens": covered_position_tokens(substantive_covs),
             "cov_entries": cov_entries,
             "substantive_covs": substantive_covs,
             "canon_covs": frozenset(canon_covs),
@@ -1850,10 +2020,13 @@ GROUP BY 1, 2
 
     # Stage 2: Corpus-frequency gating on covered_position & per-registrant-aware anti-chaining dedupe.
     cov_name_df: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    cov_token_df: dict[str, set[tuple[str, str]]] = defaultdict(set)
     for rec in clean.values():
         fl_key = (rec["pn"].effective_given, rec["pn"].last)
         for cc in rec["canon_covs"]:
             cov_name_df[cc].add(fl_key)
+        for token in rec["cov_tokens"]:
+            cov_token_df[token].add(fl_key)
 
     for rec in clean.values():
         rec["dist_covs"] = frozenset(
@@ -1872,7 +2045,10 @@ GROUP BY 1, 2
 
     scored_pairs: list[ScoredCandidatePair] = []
     pair_meta: dict[tuple[str, str], dict[str, Any]] = {}
+    alias_pairs: list[ScoredCandidatePair] = []
+    alias_meta: dict[tuple[str, str], dict[str, Any]] = {}
     concurrent_firm_held: list[tuple[str, str, str]] = []
+    alias_uncorroborated = 0
     uncorroborated_name_only_pairs = 0
     hard_conflict_pre_count = 0
 
@@ -1921,36 +2097,11 @@ GROUP BY 1, 2
                 # with the same name working concurrently at two competing multi-client K Street firms that
                 # happen to share 1 client, e.g. Lauren Page Flynn at Brownstein vs Lauren M. Flynn at K&L Gates,
                 # or William Smith Jr. at Sextons Creek vs William Smith at Cornerstone).
-                if (
-                    len(shared_clients) == 1
-                    and not shared_covs
-                    and not shared_regs
-                    and not shared_full_mid
-                ):
-                    sole_cl = next(iter(shared_clients))
-                    is_in_house_bridge = sole_cl in a["norm_regs"] or sole_cl in b["norm_regs"]
-                    surname_tok = a["pn"].last
-                    surname_in_reg = bool(surname_tok) and any(
-                        surname_tok in reg.split() for reg in (a["norm_regs"] | b["norm_regs"])
-                    )
-                    overlap_years = len(a["active_years"] & b["active_years"])
-                    both_multi_client = len(a["norm_clients"]) >= 3 and len(b["norm_clients"]) >= 3
-                    disjoint_fed_bios = (
-                        bool(a["fed_cov_tokens"])
-                        and bool(b["fed_cov_tokens"])
-                        and not (a["fed_cov_tokens"] & b["fed_cov_tokens"])
-                    )
-                    if not is_in_house_bridge and not surname_in_reg and both_multi_client and (
-                        overlap_years >= 3 or (overlap_years >= 2 and disjoint_fed_bios)
-                    ):
-                        u_h, v_h = sorted((a["lid"], b["lid"]))
-                        concurrent_firm_held.append((
-                            u_h,
-                            v_h,
-                            f"single shared client {sole_cl!r} across {overlap_years} overlapping years at "
-                            f"competing multi-client registrants (disjoint_fed_bios={disjoint_fed_bios})",
-                        ))
-                        continue
+                hold_reason = _concurrent_firm_hold(a, b, shared_clients, shared_covs, shared_regs, shared_full_mid)
+                if hold_reason is not None:
+                    u_h, v_h = sorted((a["lid"], b["lid"]))
+                    concurrent_firm_held.append((u_h, v_h, hold_reason))
+                    continue
 
                 # For nickname pairs (non-exact effective_given), require client or distinctive covered_position.
                 if exact_eg:
@@ -1968,6 +2119,70 @@ GROUP BY 1, 2
                 if not (has_corrob_high or has_mid_only):
                     if exact_eg:
                         uncorroborated_name_only_pairs += 1
+                    # Intermediary-client alias corroboration: the pair v1 leaves split shares a client
+                    # that one side names through an intermediary (`X ON BEHALF OF Y`). Additive stratum.
+                    # One shared client is not enough on its own: the pair also needs a firm chain (one
+                    # side's registrant is the intermediary firm the other side's filings name), a
+                    # distinctive covered-position overlap, or a second shared client.
+                    shared_names = a["client_names"] & b["client_names"]
+                    if shared_names:
+                        # The firm chain must come from a filing for one of the shared clients: an
+                        # intermediary named on an unrelated engagement is a coincidence, not a link.
+                        b_heads = {head for name, head in b["client_head_pairs"] if name in shared_names}
+                        a_heads = {head for name, head in a["client_head_pairs"] if name in shared_names}
+                        chain = sorted(
+                            {f"{reg} ~ {head}" for reg in a["reg_variants"] for head in b_heads if firms_match(reg, head)}
+                            | {f"{reg} ~ {head}" for reg in b["reg_variants"] for head in a_heads if firms_match(reg, head)}
+                        )
+                        shared_tokens = a["cov_tokens"] & b["cov_tokens"]
+                        distinctive = sorted(
+                            token
+                            for token in shared_tokens
+                            if len(cov_token_df[token]) <= max_cov_df_for_corrob
+                        )
+                        career = (
+                            distinctive
+                            if len(distinctive) >= 2 or any(len(cov_token_df[t]) <= 10 for t in distinctive)
+                            else []
+                        )
+                        if not (chain or career):
+                            # Two shared clients alone must not merge two people whose federal careers
+                            # have nothing in common.
+                            disjoint_fed_bios = (
+                                bool(a["fed_cov_tokens"])
+                                and bool(b["fed_cov_tokens"])
+                                and not (a["fed_cov_tokens"] & b["fed_cov_tokens"])
+                            )
+                            if len(shared_names) < 2 or disjoint_fed_bios:
+                                alias_uncorroborated += 1
+                                continue
+                        u_a, v_a = (
+                            (a["lid"], b["lid"]) if int(a["lid"]) < int(b["lid"]) else (b["lid"], a["lid"])
+                        )
+                        w_alias = 13.0 + 3.0 + min(len(shared_names), 3) * 0.5
+                        if shared_full_mid:
+                            w_alias += 1.5
+                        if not exact_eg:
+                            w_alias -= 1.0
+                        alias_pairs.append(ScoredCandidatePair(
+                            left_id=u_a,
+                            right_id=v_a,
+                            match_weight=w_alias,
+                            match_probability=1.0 / (1.0 + 2.0 ** (-w_alias)),
+                            left_system="lda_lobbyist",
+                            left_source_id=u_a,
+                            right_system="lda_lobbyist",
+                            right_source_id=v_a,
+                            has_corroboration=True,
+                        ))
+                        alias_meta[(u_a, v_a)] = {
+                            "shared_alias_clients": sorted(shared_names)[:5],
+                            "firm_chain": chain[:3],
+                            "career_overlap": career[:5],
+                            "shared_full_mid": a["full_mid"] if shared_full_mid else "",
+                            "gap": gap,
+                            "span": span,
+                        }
                     continue
 
                 if has_corrob_high:
@@ -2188,7 +2403,6 @@ GROUP BY 1, 2
                 f"{item.detail}"
             ),
         })
-
     # Stage 3: Former Members of Congress linking (`bioguide ~ lda_lobbyist`).
     bio_by_last = _build_bioguide_index(bioguide_people)
     raw_moc_1to1: dict[str, tuple[Mapping[str, Any], str, str]] = {}  # lid -> (bio_entry, bio_suf, cov_clause)
@@ -2291,6 +2505,182 @@ GROUP BY 1, 2
             "locator": f"spicy-regs:lobbying_activity_lobbyists@sha256:{lob_sha}#{lid}",
         })
     bioguide_moc_rows.sort(key=lambda r: (r["bioguide_id"], int(r["lda_lobbyist_id"])))
+
+    # Stage 3b: Intermediary-client alias corroboration (additive stratum).
+    # A v1-uncorroborated same-name pair whose two sides name the same client through an intermediary
+    # (`X ON BEHALF OF Y` vs `Y`) is scored again here. The v1 gate already accepted its edges, so a
+    # new edge may only add clusters: it never cuts a v1 edge, and it never touches a cluster that
+    # carries a former-Member-of-Congress link.
+    alias_rows: list[dict[str, Any]] = []
+    alias_candidates_excluded = 0
+    alias_gate_cuts = 0
+    if alias_pairs:
+        v1_scored_by_key = {_edge_key(p): p for p in scored_pairs}
+        v1_edge_keys = {_edge_key(m) for m in accepted_pairs}
+        v1_edge_pairs = [v1_scored_by_key[k] for k in sorted(v1_edge_keys) if k in v1_scored_by_key]
+        moc_linked_roots = {_uf_find(lid) for lid in moc_1to1}
+        candidates = [
+            p
+            for p in alias_pairs
+            if _uf_find(p.left_id) != _uf_find(p.right_id)
+            and _uf_find(p.left_id) not in moc_linked_roots
+            and _uf_find(p.right_id) not in moc_linked_roots
+        ]
+        alias_candidates_excluded = len(alias_pairs) - len(candidates)
+        for p in candidates:
+            for lid in (p.left_id, p.right_id):
+                if lid not in proj_by_id:
+                    proj_by_id[lid] = project_person_record(
+                        PersonMatchInput(
+                            record_id=lid,
+                            system="lda_lobbyist",
+                            source_id=lid,
+                            name=clean[lid]["full_clean"],
+                            active_start_year=clean[lid]["min_y"],
+                            active_end_year=clean[lid]["max_y"],
+                        )
+                    )
+        alias_keys = {_edge_key(p) for p in candidates}
+        alias_accepted: list[Any] = []
+        refused: list[tuple[Any, str]] = []
+        while candidates:
+            acc2, rev2, cannot2, _clusters2 = apply_anti_chaining_gate(
+                proj_by_id,
+                v1_edge_pairs + candidates,
+                known_negatives=frozenset(known_negatives),
+                config=matcher_cfg,
+            )
+            lost = v1_edge_keys - {_edge_key(m) for m in acc2}
+            if not lost:
+                alias_accepted = [m for m in acc2 if _edge_key(m) in alias_keys]
+                for item in (*rev2, *cannot2):
+                    if _edge_key(item) not in alias_keys:
+                        continue
+                    alias_gate_cuts += 1
+                    left_id, right_id = sorted((item.left_id, item.right_id))
+                    held_rows.append({
+                        "entity_kind": "person",
+                        "category": CATEGORY_DEDUPE_CUT,
+                        "ruling": RULING_DEDUPE_CUT,
+                        "reason": f"{item.status}: {item.reason}",
+                        "left_source_system": "lda_lobbyist",
+                        "left_source_identifier": left_id,
+                        "right_source_system": "lda_lobbyist",
+                        "right_source_identifier": right_id,
+                        "proposed": "positive",
+                        "evidence_grade": None,
+                        "method_version": METHOD_DEDUPE_ALIAS,
+                        "locator": f"spicy-regs:lobbying_activity_lobbyists@sha256:{lob_sha}#cut:{left_id}~{right_id}",
+                        "detail": (
+                            f"{clean[left_id]['full']} ({_year_range_str(clean[left_id]['min_y'], clean[left_id]['max_y'])}) "
+                            f"vs {clean[right_id]['full']} ({_year_range_str(clean[right_id]['min_y'], clean[right_id]['max_y'])}); "
+                            f"{item.detail}"
+                        ),
+                    })
+                break
+            # A candidate would cut a v1 edge: drop every candidate in the affected components and retry.
+            # Components come from the pre-cut edge set, so a lost edge's endpoints are still connected
+            # to the candidates that caused the cut.
+            comp_parent: dict[str, str] = {}
+
+            def _comp_find(x: str) -> str:
+                while comp_parent.get(x, x) != x:
+                    comp_parent[x] = comp_parent.get(comp_parent[x], comp_parent[x])
+                    x = comp_parent[x]
+                return x
+
+            for m in (*v1_edge_pairs, *candidates):
+                ra, rb = _comp_find(m.left_id), _comp_find(m.right_id)
+                if ra != rb:
+                    comp_parent[rb] = ra
+            bad_roots = {_comp_find(node) for ek in lost for node in ek}
+            kept = [
+                p
+                for p in candidates
+                if _comp_find(p.left_id) not in bad_roots and _comp_find(p.right_id) not in bad_roots
+            ]
+
+            def _why_for(pair: ScoredCandidatePair) -> str:
+                root = _comp_find(pair.left_id)
+                for ek in sorted(lost):
+                    if _comp_find(ek[0]) == root or _comp_find(ek[1]) == root:
+                        return (
+                            "would cut an accepted "
+                            f"{METHOD_DEDUPE_CORROB}/{METHOD_DEDUPE_MIDNAME} edge ({ek[0]}~{ek[1]})"
+                        )
+                return f"would cut an accepted {METHOD_DEDUPE_CORROB}/{METHOD_DEDUPE_MIDNAME} edge"
+
+            if len(kept) == len(candidates):
+                # No candidate could be isolated: refuse the whole remaining set rather than cut a v1 edge.
+                refused.extend((p, _why_for(p)) for p in candidates)
+                candidates = []
+            else:
+                refused.extend((p, _why_for(p)) for p in candidates if p not in kept)
+                candidates = kept
+        for p, why in refused:
+            alias_gate_cuts += 1
+            left_id, right_id = sorted((p.left_id, p.right_id))
+            held_rows.append({
+                "entity_kind": "person",
+                "category": CATEGORY_DEDUPE_CUT,
+                "ruling": RULING_DEDUPE_CUT,
+                "reason": f"REFUSED_V1_PROTECTION: {why}",
+                "left_source_system": "lda_lobbyist",
+                "left_source_identifier": left_id,
+                "right_source_system": "lda_lobbyist",
+                "right_source_identifier": right_id,
+                "proposed": "positive",
+                "evidence_grade": None,
+                "method_version": METHOD_DEDUPE_ALIAS,
+                "locator": f"spicy-regs:lobbying_activity_lobbyists@sha256:{lob_sha}#cut:{left_id}~{right_id}",
+                "detail": (
+                    f"{clean[left_id]['full']} ({_year_range_str(clean[left_id]['min_y'], clean[left_id]['max_y'])}) "
+                    f"vs {clean[right_id]['full']} ({_year_range_str(clean[right_id]['min_y'], clean[right_id]['max_y'])}); "
+                    f"{why}"
+                ),
+            })
+
+        for m in sorted(
+            alias_accepted, key=lambda m: (-m.match_weight, int(_edge_key(m)[0]), int(_edge_key(m)[1]))
+        ):
+            u, v = _edge_key(m)
+            ru, rv = _uf_find(u), _uf_find(v)
+            if ru == rv:
+                continue
+            uf[max(ru, rv, key=int)] = min(ru, rv, key=int)
+            meta = alias_meta[(u, v)]
+            left_id, right_id = sorted((u, v))
+            cues = [f"shared_clients_via_intermediary={'; '.join(meta['shared_alias_clients'])}"]
+            if meta["firm_chain"]:
+                cues.append(f"firm_chain={'; '.join(meta['firm_chain'])}")
+            if meta["career_overlap"]:
+                cues.append(f"covered_position_overlap={'; '.join(meta['career_overlap'])}")
+            alias_rows.append({
+                "entity_kind": "person",
+                "left_source_system": "lda_lobbyist",
+                "left_source_identifier": left_id,
+                "right_source_system": "lda_lobbyist",
+                "right_source_identifier": right_id,
+                "judgement": "positive",
+                "evidence_grade": "E5",
+                "method_version": METHOD_DEDUPE_ALIAS,
+                "audit_stratum": "alias_corroborated",
+                "match_weight": float(m.match_weight),
+                "left_name": clean[left_id]["full"],
+                "right_name": clean[right_id]["full"],
+                "left_years": _year_range_str(clean[left_id]["min_y"], clean[left_id]["max_y"]),
+                "right_years": _year_range_str(clean[right_id]["min_y"], clean[right_id]["max_y"]),
+                "shared_clients": " | ".join(meta["shared_alias_clients"]),
+                "shared_covered_positions": "",
+                "shared_registrants": "",
+                "rationale": (
+                    f"Intermediary-client alias dedupe ({METHOD_DEDUPE_ALIAS}, weight={m.match_weight:.2f}): "
+                    f"lda_lobbyist:{left_id} ({clean[left_id]['full']}) ~ lda_lobbyist:{right_id} "
+                    f"({clean[right_id]['full']}); {'; '.join(cues)}"
+                ),
+                "locator": f"spicy-regs:lobbying_activity_lobbyists@sha256:{lob_sha}#{left_id}~{right_id}",
+            })
+        alias_rows.sort(key=lambda r: (r["left_source_identifier"], r["right_source_identifier"]))
 
     # Form canonical clusters from the spanning forest + propagate unambiguous bioguide links per cluster.
     clusters_by_root: dict[str, list[str]] = defaultdict(list)
@@ -2504,12 +2894,13 @@ GROUP BY 1, 2
     error_rows.sort(key=lambda r: (r["left_source_identifier"], r["locator"]))
     held_rows.sort(key=lambda r: (r["category"], r["left_source_identifier"], r["locator"]))
 
-    # Serialize all 9 deterministic output Parquet tables.
+    # Serialize all deterministic output Parquet tables.
     tables_by_key: dict[str, pa.Table] = {
         "people": _table_from_rows(people_rows, LDA_PEOPLE_SCHEMA),
         "memberships": _table_from_rows(membership_rows, LDA_MEMBERSHIPS_SCHEMA),
         "dedupe_corrob": _table_from_rows(corrob_rows, LDA_DEDUPE_CORROB_SCHEMA),
         "dedupe_midname": _table_from_rows(midname_rows, LDA_DEDUPE_MIDNAME_SCHEMA),
+        "dedupe_alias": _table_from_rows(alias_rows, LDA_DEDUPE_CORROB_SCHEMA),
         "bioguide_moc": _table_from_rows(bioguide_moc_rows, LDA_BIOGUIDE_MOC_SCHEMA),
         "error_lobbyists": _table_from_rows(error_rows, ERROR_LOBBYISTS_SCHEMA),
         "held_candidates": _table_from_rows(held_rows, HELD_CANDIDATES_SCHEMA),
@@ -2565,6 +2956,11 @@ GROUP BY 1, 2
         "anti_chain_gate_review_cuts": len(gate_review_queue),
         "dedupe_corrob_judgements": len(corrob_rows),
         "dedupe_midname_judgements": len(midname_rows),
+        "dedupe_alias_judgements": len(alias_rows),
+        "dedupe_alias_candidates": len(alias_pairs),
+        "dedupe_alias_candidates_excluded": alias_candidates_excluded,
+        "dedupe_alias_uncorroborated_kept_split": alias_uncorroborated,
+        "dedupe_alias_gate_cuts": alias_gate_cuts,
         "bioguide_moc_links": len(bioguide_moc_rows),
         "bioguide_moc_unique_legislators": len({r["bioguide_id"] for r in bioguide_moc_rows}),
         "bioguide_moc_ambiguous_held": moc_ambiguous_count,
@@ -2587,6 +2983,7 @@ GROUP BY 1, 2
             "lobbyist_landing": METHOD_LOBBYIST_LANDING,
             "dedupe_corrob": METHOD_DEDUPE_CORROB,
             "dedupe_midname": METHOD_DEDUPE_MIDNAME,
+            "dedupe_alias": METHOD_DEDUPE_ALIAS,
             "bioguide_moc": METHOD_BIOGUIDE_MOC,
             "covered_position": METHOD_COVERED_POSITION,
         },
@@ -2615,6 +3012,7 @@ def load_lda_lobbyists_bundle(
     loaded: dict[str, pa.Table] = {}
     sha_map: dict[str, str] = {}
     name_map: dict[str, str] = {}
+    tolerated_empty: set[str] = set()
     fetched_at = DEFAULT_CREATED_AT
 
     if isinstance(source, Path):
@@ -2632,6 +3030,12 @@ def load_lda_lobbyists_bundle(
         out_dir = bundle_dir / "out"
         for key, fname in OUTPUT_FILENAMES.items():
             p = out_dir / fname
+            if key == "dedupe_alias" and LDA_PIN_KEYS.get(key) is None and not p.is_file():
+                # The alias table this build writes, before the pin manifest carries it: read it as
+                # empty rather than refusing the bundle. Only this table is ever optional.
+                tolerated_empty.add(key)
+                loaded[key] = _empty_table(LDA_DEDUPE_CORROB_SCHEMA)
+                continue
             body = p.read_bytes()
             loaded[key] = pq.read_table(io.BytesIO(body))
             sha_map[key] = sha256_bytes(body)
@@ -2643,7 +3047,13 @@ def load_lda_lobbyists_bundle(
             fetched_at = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
         by_out_name = {entry["name"]: entry for entry in receipts_payload.get("outputs", ())}
         for key in OUTPUT_FILENAMES:
-            pin_key = LDA_PIN_KEYS[key]
+            pin_key = LDA_PIN_KEYS.get(key)
+            if pin_key is None:
+                if key != "dedupe_alias":
+                    raise KeyError(f"LDA-LOBBYISTS pin key missing from LDA_PIN_KEYS for {key!r}")
+                tolerated_empty.add(key)
+                loaded[key] = _empty_table(LDA_DEDUPE_CORROB_SCHEMA)
+                continue
             body = source.bytes(pin_key)
             actual_sha = sha256_bytes(body)
             if verify_receipts and key in by_out_name:
@@ -2656,11 +3066,31 @@ def load_lda_lobbyists_bundle(
             sha_map[key] = actual_sha
             name_map[key] = pin_key
 
+    if verify_receipts:
+        declared = {entry["name"] for entry in receipts_payload.get("outputs", ())}
+        unloaded = sorted(declared - set(loaded))
+        unlisted = sorted(k for k in loaded if k not in declared and k not in tolerated_empty)
+        if unloaded or unlisted:
+            raise ValueError(
+                "LDA-LOBBYISTS RECEIPTS.json and the loaded tables disagree: "
+                f"declared but not loaded={unloaded}, loaded but not declared={unlisted}"
+            )
+
+    # The merged clusters live in `people`/`memberships`, so a bundle whose alias table is unavailable
+    # would land its merges with no alias judgements and no merge-bearing stratum for the precision gate.
+    alias_judgements = int((receipts_payload.get("counts") or {}).get("dedupe_alias_judgements", 0) or 0)
+    if alias_judgements and "dedupe_alias" not in name_map:
+        raise ValueError(
+            f"LDA-LOBBYISTS RECEIPTS.json reports {alias_judgements} dedupe_alias judgements but the alias "
+            "table is not available here; pin it together with the rebuilt bundle"
+        )
+
     return LdaLobbyistsBundle(
         people=loaded["people"],
         memberships=loaded["memberships"],
         dedupe_corrob=loaded["dedupe_corrob"],
         dedupe_midname=loaded["dedupe_midname"],
+        dedupe_alias=loaded["dedupe_alias"],
         bioguide_moc=loaded["bioguide_moc"],
         error_lobbyists=loaded["error_lobbyists"],
         held_candidates=loaded["held_candidates"],
@@ -2917,6 +3347,8 @@ JOIN touched_anc USING (anchor_identifier)
             for ident in ent_rec["identifiers"]:
                 internal_idents.add(ident)
 
+    pending_absorbed: list[tuple[tuple[str, str], tuple[str, str], str, str | None]] = []
+
     for root in sorted(groups_existing):
         touched_ex = sorted(
             groups_existing[root],
@@ -3042,6 +3474,15 @@ JOIN touched_anc USING (anchor_identifier)
                     "source_name": mem_source_name,
                     "source_sha256": mem_source_sha,
                 })
+                if ledger is not None and ("lda_lobbyist", lid) not in existing_anchor_by_ident:
+                    # A standalone anchor absorbed into a spine-attached cluster: it is not an existing
+                    # spine entity here, but it already holds an issued ledger ID, so retire that ID into
+                    # the survivor instead of letting it leave the spine.
+                    sup_pid = ledger.by_anchor.get(("person", "lda_lobbyist", lid))
+                    if sup_pid is not None and sup_pid != surviving_ent["person_id"]:
+                        pending_absorbed.append(
+                            (("lda_lobbyist", lid), surviving_anchor, sup_pid, surviving_ent["person_id"])
+                        )
 
     result.stats["clusters:attached_to_existing_spine"] = len(attached_cluster_anchors)
     result.stats["redirects:total"] = len(result.redirect_plans)
@@ -3060,6 +3501,68 @@ JOIN touched_anc USING (anchor_identifier)
     else:
         net_new_people = bundle.people
         net_new_memberships = bundle.memberships
+
+    # A net-new cluster may absorb an anchor that already holds an issued ledger ID (a prior release's
+    # lobbyist whose cluster grew). That ID must be retired with a 1-hop redirect, not dropped.
+    if ledger is not None and net_new_memberships.num_rows:
+        for anc, sid in zip(
+            net_new_memberships["anchor_identifier"].to_pylist(),
+            net_new_memberships["source_identifier"].to_pylist(),
+            strict=True,
+        ):
+            if sid == anc:
+                continue
+            sup_pid = ledger.by_anchor.get(("person", "lda_lobbyist", sid))
+            if sup_pid is None:
+                continue
+            current_pid = ledger.by_anchor.get(("person", "lda_lobbyist", anc))
+            if sup_pid != current_pid:
+                pending_absorbed.append((("lda_lobbyist", sid), ("lda_lobbyist", anc), sup_pid, current_pid))
+
+    if pending_absorbed:
+        sup_lids = sorted({sup[0][1] for sup in pending_absorbed}, key=int)
+        name_mask = pc.is_in(bundle.memberships["source_identifier"], value_set=pa.array(sup_lids, type=pa.string()))
+        name_rows = bundle.memberships.filter(name_mask)
+        name_by_lid = dict(
+            zip(name_rows["source_identifier"].to_pylist(), name_rows["raw_name"].to_pylist(), strict=True)
+        )
+        for sup_anchor, surviving_anchor, sup_pid, current_pid in sorted(pending_absorbed, key=lambda t: int(t[0][1])):
+            sup_name = name_by_lid.get(sup_anchor[1], sup_anchor[1])
+            evidence = (
+                f"{TICKET_ID} ({METHOD_LOBBYIST_LANDING}, {actor}): Wave 3B LDA lobbyist resolution merged "
+                f"previously issued {sup_anchor[0]}:{sup_anchor[1]} ({sup_pid}, {sup_name!r}) into surviving "
+                f"{surviving_anchor[0]}:{surviving_anchor[1]} "
+                f"({current_pid or f'unresolved:{surviving_anchor[0]}:{surviving_anchor[1]}'})"
+            )
+            result.redirect_plans.append(RedirectPlan(
+                superseded_id=sup_pid,
+                current_id=current_pid or f"unresolved:{surviving_anchor[0]}:{surviving_anchor[1]}",
+                surviving_anchor=surviving_anchor,
+                merged_anchors=(sup_anchor,),
+                reason="merged",
+                superseded_anchor=sup_anchor,
+                since=merge_since,
+                evidence=evidence,
+            ))
+            result.retired_specs.append({
+                "kind": "person",
+                "anchor": sup_anchor,
+                "row": {
+                    "canonical_name": sup_name,
+                    "normalized_name": normalize_name(sup_name),
+                    "birth_year": None,
+                    "primary_role": LOBBYIST_PRIMARY_ROLE,
+                    "status": "merged",
+                    "audience": INTERNAL_AUDIENCE,
+                },
+                "identifiers": [],
+                "labels": [("canonical", sup_name, None, None)],
+                "redirect": (surviving_anchor, "merged", merge_since),
+                "events": [("merged", merge_since, surviving_anchor, evidence)],
+                "absorbed_ledger_anchor": True,
+            })
+            result.stats["redirects:absorbed_ledger_anchor"] += 1
+        result.stats["redirects:total"] = len(result.redirect_plans)
 
     cand_cols = [
         "anchor_system",
@@ -3121,8 +3624,15 @@ JOIN touched_anc USING (anchor_identifier)
     for tbl_key, tbl in (
         ("dedupe_corrob", bundle.dedupe_corrob),
         ("dedupe_midname", bundle.dedupe_midname),
+        ("dedupe_alias", bundle.dedupe_alias),
         ("bioguide_moc", bundle.bioguide_moc),
     ):
+        if tbl_key not in bundle.source_name_by_table:
+            # The pin manifest does not carry this table yet; say so rather than dropping it silently.
+            result.stats[f"judgements:{tbl_key}:not_pinned"] += 1
+            continue
+        if tbl.num_rows == 0:
+            continue
         src_name = bundle.source_name_by_table[tbl_key]
         ls_col = tbl["left_source_system"].to_pylist()
         li_col = tbl["left_source_identifier"].to_pylist()
@@ -3242,11 +3752,15 @@ def draw_blind_audit_samples(
     configs = (
         ("corrob_high", bundle.dedupe_corrob, lambda r: (r["left_source_identifier"], r["right_source_identifier"])),
         ("full_mid", bundle.dedupe_midname, lambda r: (r["left_source_identifier"], r["right_source_identifier"])),
+        ("alias", bundle.dedupe_alias, lambda r: (r["left_source_identifier"], r["right_source_identifier"])),
         ("bio_moc", bundle.bioguide_moc, lambda r: (r["bioguide_id"], int(r["lda_lobbyist_id"]))),
     )
     for key, tbl, sort_fn in configs:
         n_req = int(sizes[key])
         rows = sorted(tbl.to_pylist(), key=sort_fn)
+        if n_req == 0:
+            out[key] = rows
+            continue
         if n_req > len(rows):
             raise ValueError(f"Audit sample size {n_req} exceeds frame size {len(rows)} for {key!r}")
         rng = random.Random(seeds[key])

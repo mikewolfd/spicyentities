@@ -13,6 +13,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from spicyentities import _seed_data
 from spicyentities.acquisitions import lda_lobbyists as mod
 from spicyentities.acquisitions.manifest import sha256_bytes
 from spicyentities.guards import anchor_recovery_systems, relationship_id, relationship_key
@@ -672,6 +673,97 @@ def test_landing_retires_an_absorbed_anchor_attached_to_an_existing_spine_entity
     assert retired[0]["redirect"][0] == ("lda_lobbyist", "800")
     plans = [p for p in landing.redirect_plans if p.superseded_id == "person:absorbed801"]
     assert plans and plans[0].current_id == "person:spine800"
+
+
+def test_landing_retires_an_absorbed_anchor_attached_through_a_bioguide_link(tmp_path: Path) -> None:
+    raw_dir = _alias_fixture(tmp_path, [
+        ("970", "Mary", None, "Landrieu", "U.S. Senator (1997-2015)", "Firm M1", "Shared Coast"),
+        ("971", "Mary", None, "Landrieu", None, "Firm M2", "Shared Coast"),
+    ])
+    bundle_dir = tmp_path / "LDA-LOBBYISTS"
+    out_dir = bundle_dir / "out"
+    mod.build_lda_lobbyists_bundle(
+        raw_dir,
+        out_dir,
+        bioguide_people=[{
+            "bioguide_id": "L000550", "person_id": "person:bio-landrieu", "canonical_name": "Mary L. Landrieu",
+            "birth_year": 1955, "audience": "publishable", "labels": ["Mary Landrieu"],
+        }],
+        receipts_path=bundle_dir / "RECEIPTS.json",
+        verify_pins=False,
+    )
+    bundle = mod.load_lda_lobbyists_bundle(bundle_dir, verify_receipts=True)
+    ledger = Ledger(
+        tmp_path / "entity-ids.jsonl",
+        {("person", "lda_lobbyist", "971"): "person:absorbed971"},
+        "0" * 64,
+    )
+    spine = [{
+        "anchor": ("bioguide", "L000550"),
+        "person_id": "person:bio-landrieu",
+        "canonical_name": "Mary L. Landrieu",
+        "primary_role": "former_moc",
+        "audience": "publishable",
+        "identifiers": [("bioguide", "L000550")],
+    }]
+    landing = mod.build_lda_lobbyists_landing(bundle, existing_spine_entities=spine, ledger=ledger)
+
+    retired = [s for s in landing.retired_specs if s.get("absorbed_ledger_anchor")]
+    assert [s["anchor"] for s in retired] == [("lda_lobbyist", "971")]
+    assert retired[0]["redirect"][0] == ("bioguide", "L000550")
+
+
+def test_loader_refuses_pins_missing_a_required_table(tmp_path: Path) -> None:
+    raw_dir = _alias_fixture(tmp_path, [
+        ("900", "Jason", None, "Alias", None, "Capitol Counsel LLC",
+         "Bridge Street Group, LLC ON BEHALF OF Save Our Standards"),
+        ("901", "Jason", None, "Alias", None, "Bridge Street Group, LLC", "Save Our Standards"),
+    ])
+    bundle_dir = tmp_path / "LDA-LOBBYISTS"
+    out_dir = bundle_dir / "out"
+    mod.build_lda_lobbyists_bundle(
+        raw_dir, out_dir, receipts_path=bundle_dir / "RECEIPTS.json", verify_pins=False
+    )
+    files = {mod.LDA_PIN_KEYS["receipts"]: (bundle_dir / "RECEIPTS.json").read_bytes()}
+    for key, fname in mod.OUTPUT_FILENAMES.items():
+        pin_key = mod.LDA_PIN_KEYS.get(key)
+        if pin_key is not None and key != "dedupe_corrob":
+            files[pin_key] = (out_dir / fname).read_bytes()
+    with pytest.raises(KeyError):
+        mod.load_lda_lobbyists_bundle(_StubPins(files), verify_receipts=True)
+
+
+def test_loader_refuses_a_manifest_that_omits_a_declared_table(tmp_path: Path) -> None:
+    raw_dir = _alias_fixture(tmp_path, [
+        ("900", "Jason", None, "Alias", None, "Capitol Counsel LLC",
+         "Bridge Street Group, LLC ON BEHALF OF Save Our Standards"),
+        ("901", "Jason", None, "Alias", None, "Bridge Street Group, LLC", "Save Our Standards"),
+    ])
+    bundle_dir = tmp_path / "LDA-LOBBYISTS"
+    out_dir = bundle_dir / "out"
+    mod.build_lda_lobbyists_bundle(
+        raw_dir, out_dir, receipts_path=bundle_dir / "RECEIPTS.json", verify_pins=False
+    )
+    # RECEIPTS.json declares the alias table, but the manifest does not carry it. The alias table is the
+    # only optional one, so this is not "not yet pinned": the declared table is missing.
+    manifest = json.loads((bundle_dir / "RECEIPTS.json").read_text())
+    manifest["counts"]["dedupe_alias_judgements"] = 0
+    files = {mod.LDA_PIN_KEYS["receipts"]: json.dumps(manifest).encode()}
+    for key, fname in mod.OUTPUT_FILENAMES.items():
+        pin_key = mod.LDA_PIN_KEYS.get(key)
+        if pin_key is not None:
+            files[pin_key] = (out_dir / fname).read_bytes()
+    with pytest.raises(ValueError, match="declared but not loaded"):
+        mod.load_lda_lobbyists_bundle(_StubPins(files), verify_receipts=True)
+
+
+def test_retired_spec_never_overwrites_a_non_active_spine_spec() -> None:
+    anchor = ("lda_lobbyist", "900")
+    out_specs = [{"kind": "person", "anchor": anchor, "row": {"status": "merged"}, "redirect": (("lda_lobbyist", "1"), "merged", None)}]
+    idx = {anchor: 0}
+    retired = [{"kind": "person", "anchor": anchor, "row": {"status": "merged"}, "absorbed_ledger_anchor": True}]
+    with pytest.raises(ValueError, match="non-active spine spec"):
+        _seed_data.apply_lda_retired_specs(out_specs, idx, set(), retired, set())
 
 
 def test_landing_retires_an_absorbed_anchor_that_already_holds_a_ledger_id(tmp_path: Path) -> None:

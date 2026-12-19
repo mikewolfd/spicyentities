@@ -2140,11 +2140,7 @@ GROUP BY 1, 2
                             for token in shared_tokens
                             if len(cov_token_df[token]) <= max_cov_df_for_corrob
                         )
-                        career = (
-                            distinctive
-                            if len(distinctive) >= 2 or any(len(cov_token_df[t]) <= 10 for t in distinctive)
-                            else []
-                        )
+                        career = distinctive if len(distinctive) >= 2 else []
                         if not (chain or career):
                             # Two shared clients alone must not merge two people whose federal careers
                             # have nothing in common.
@@ -3066,16 +3062,6 @@ def load_lda_lobbyists_bundle(
             sha_map[key] = actual_sha
             name_map[key] = pin_key
 
-    if verify_receipts:
-        declared = {entry["name"] for entry in receipts_payload.get("outputs", ())}
-        unloaded = sorted(declared - set(loaded))
-        unlisted = sorted(k for k in loaded if k not in declared and k not in tolerated_empty)
-        if unloaded or unlisted:
-            raise ValueError(
-                "LDA-LOBBYISTS RECEIPTS.json and the loaded tables disagree: "
-                f"declared but not loaded={unloaded}, loaded but not declared={unlisted}"
-            )
-
     # The merged clusters live in `people`/`memberships`, so a bundle whose alias table is unavailable
     # would land its merges with no alias judgements and no merge-bearing stratum for the precision gate.
     alias_judgements = int((receipts_payload.get("counts") or {}).get("dedupe_alias_judgements", 0) or 0)
@@ -3084,6 +3070,16 @@ def load_lda_lobbyists_bundle(
             f"LDA-LOBBYISTS RECEIPTS.json reports {alias_judgements} dedupe_alias judgements but the alias "
             "table is not available here; pin it together with the rebuilt bundle"
         )
+
+    if verify_receipts:
+        declared = {entry["name"] for entry in receipts_payload.get("outputs", ())}
+        unloaded = sorted(declared - set(name_map))
+        unlisted = sorted(set(name_map) - declared)
+        if unloaded or unlisted:
+            raise ValueError(
+                "LDA-LOBBYISTS RECEIPTS.json and the loaded tables disagree: "
+                f"declared but not loaded={unloaded}, loaded but not declared={unlisted}"
+            )
 
     return LdaLobbyistsBundle(
         people=loaded["people"],

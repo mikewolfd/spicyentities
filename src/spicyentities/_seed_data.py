@@ -1677,6 +1677,40 @@ SEED_ACTOR = "seed:constructed"
 SEED_METHOD = "seed-fixture@4"
 
 
+def apply_lda_retired_specs(
+    out_specs: list[dict[str, Any]],
+    person_idx_by_anchor: dict[Anchor, int],
+    prior_redirect_targets: set[Anchor],
+    retired_specs: Sequence[Mapping[str, Any]],
+    cloned_anchors: set[Anchor],
+) -> None:
+    """Land Wave 3B retired person specs against the spine.
+
+    An anchor already in the spine is replaced, and must be active: overwriting a retired spec would
+    silently drop an earlier redirect. An absorbed lobbyist anchor that holds an issued ledger ID but
+    is no longer a cluster anchor in this bundle joins the spine as a new retired row.
+    """
+    for ret_spec in retired_specs:
+        sup_anchor = ret_spec["anchor"]
+        if sup_anchor in prior_redirect_targets:
+            raise ValueError(
+                f"Wave 3B redirect for {sup_anchor} would create a 2-hop redirect chain; flatten first"
+            )
+        if sup_anchor in person_idx_by_anchor:
+            idx = person_idx_by_anchor[sup_anchor]
+            if out_specs[idx]["row"].get("status") != "active":
+                raise ValueError(
+                    f"Wave 3B retired spec anchor {sup_anchor} would overwrite a non-active spine spec"
+                )
+            out_specs[idx] = ret_spec  # type: ignore[assignment]
+        elif ret_spec.get("absorbed_ledger_anchor"):
+            person_idx_by_anchor[sup_anchor] = len(out_specs)
+            out_specs.append(ret_spec)  # type: ignore[arg-type]
+        else:
+            raise ValueError(f"Wave 3B retired spec anchor {sup_anchor} not found in landed spine")
+        cloned_anchors.add(sup_anchor)
+
+
 def _person(anchor: Anchor, name: str, normalized: str, role: str, *, birth_year: int | None,
             identifiers: Sequence[Anchor], audience: str = "internal_evidence_only",
             status: str = "active") -> dict[str, Any]:
@@ -2100,27 +2134,9 @@ def _apply_wave3_overlay(
         prior_redirect_targets = {
             spec["redirect"][0] for spec in out_specs if spec["kind"] == "person" and spec.get("redirect") is not None
         }
-        for ret_spec in lda.retired_specs:
-            sup_anchor = ret_spec["anchor"]
-            if sup_anchor in prior_redirect_targets:
-                raise ValueError(
-                    f"Wave 3B redirect for {sup_anchor} would create a 2-hop redirect chain; flatten first"
-                )
-            if sup_anchor in person_idx_by_anchor:
-                idx = person_idx_by_anchor[sup_anchor]
-                if out_specs[idx]["row"].get("status") != "active":
-                    raise ValueError(
-                        f"Wave 3B retired spec anchor {sup_anchor} would overwrite a non-active spine spec"
-                    )
-                out_specs[idx] = ret_spec
-            elif ret_spec.get("absorbed_ledger_anchor"):
-                # An absorbed lobbyist anchor that already holds an issued ledger ID and is no longer a
-                # cluster anchor in this bundle: its retired row joins the spine rather than replacing one.
-                person_idx_by_anchor[sup_anchor] = len(out_specs)
-                out_specs.append(ret_spec)
-            else:
-                raise ValueError(f"Wave 3B retired spec anchor {sup_anchor} not found in landed spine")
-            cloned_anchors.add(sup_anchor)
+        apply_lda_retired_specs(
+            out_specs, person_idx_by_anchor, prior_redirect_targets, lda.retired_specs, cloned_anchors
+        )
 
         for target_anchor, new_aud in lda.entity_audience_overrides.items():
             if target_anchor not in person_idx_by_anchor:

@@ -3342,6 +3342,11 @@ JOIN touched_anc USING (anchor_identifier)
 
     pending_absorbed: list[tuple[tuple[str, str], tuple[str, str], str, str | None]] = []
 
+    alias_lids: set[str] = set()
+    if bundle.dedupe_alias.num_rows:
+        alias_lids.update(bundle.dedupe_alias["left_source_identifier"].to_pylist())
+        alias_lids.update(bundle.dedupe_alias["right_source_identifier"].to_pylist())
+
     for root in sorted(groups_existing):
         touched_ex = sorted(
             groups_existing[root],
@@ -3454,17 +3459,14 @@ JOIN touched_anc USING (anchor_identifier)
             for ex_anc in touched_ex
             for ident in existing_by_anchor[ex_anc]["identifiers"]
         }
-        alias_lids: set[str] = set()
-        if bundle.dedupe_alias.num_rows:
-            alias_lids.update(bundle.dedupe_alias["left_source_identifier"].to_pylist())
-            alias_lids.update(bundle.dedupe_alias["right_source_identifier"].to_pylist())
-        attach_method = (
-            METHOD_BIOGUIDE_MOC if surviving_anchor[0] == "bioguide"
-            else METHOD_DEDUPE_ALIAS if all_group_lids & alias_lids
-            else METHOD_DEDUPE_CORROB
-        )
         for lid in sorted(all_group_lids, key=int):
             if ("lda_lobbyist", lid) not in already_on_group_ex:
+                if surviving_anchor[0] == "bioguide":
+                    attach_method = METHOD_BIOGUIDE_MOC
+                elif lid in alias_lids:
+                    attach_method = METHOD_DEDUPE_ALIAS
+                else:
+                    attach_method = METHOD_DEDUPE_CORROB
                 result.existing_attachments.append({
                     "entity_kind": "person",
                     "target_anchor": surviving_anchor,

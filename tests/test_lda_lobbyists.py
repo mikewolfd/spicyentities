@@ -713,6 +713,56 @@ def test_landing_retires_an_absorbed_anchor_attached_through_a_bioguide_link(tmp
     assert retired[0]["redirect"][0] == ("bioguide", "L000550")
 
 
+def test_spine_attachment_names_the_method_of_the_edge_that_carried_the_lobbyist(tmp_path: Path) -> None:
+    # An identifier attached to a surviving spine entity is labelled with the method that put it in
+    # the group, per lobbyist id: an alias-edge lobbyist names the alias method, a v1-edge lobbyist
+    # names the corroboration method.
+    raw_dir = tmp_path / "raw"
+    filings: list[dict] = []
+    lobs: list[dict] = []
+
+    def add(lid: str, first: str, last: str, *, year: int, reg: str, client: str) -> None:
+        uid = f"f-{len(filings) + 1:05d}"
+        filings.append({
+            "filing_uuid": uid, "filing_year": year, "dt_posted": f"{year}-07-20T12:00:00Z",
+            "registrant_name": reg, "client_name": client,
+        })
+        lobs.append({
+            "filing_uuid": uid, "lobbyist_id": lid, "first_name": first, "middle_name": None,
+            "last_name": last, "suffix": None, "nickname": None, "covered_position": None,
+        })
+
+    # Alias edge: the other side's registrant is the intermediary this side's client names.
+    add("900", "Jason", "Alias", year=2024, reg="Capitol Counsel LLC",
+        client="Bridge Street Group, LLC ON BEHALF OF Save Our Standards")
+    add("901", "Jason", "Alias", year=2019, reg="Bridge Street Group, LLC", client="Save Our Standards")
+    add("901", "Jason", "Alias", year=2024, reg="Bridge Street Group, LLC", client="Save Our Standards")
+    # v1 edge: the same client named directly by both sides.
+    add("920", "Sarah", "Direct", year=2020, reg="Firm R", client="Shared Energy Co")
+    add("921", "Sarah", "Direct", year=2022, reg="Firm S", client="Shared Energy Co")
+
+    _write_synthetic_raw(raw_dir, lobbyist_rows=lobs, filing_rows=filings)
+    bundle_dir = tmp_path / "LDA-LOBBYISTS"
+    mod.build_lda_lobbyists_bundle(
+        raw_dir, bundle_dir / "out", receipts_path=bundle_dir / "RECEIPTS.json", verify_pins=False
+    )
+    bundle = mod.load_lda_lobbyists_bundle(bundle_dir, verify_receipts=True)
+
+    spine = [
+        {"anchor": ("lda_lobbyist", "900"), "person_id": "person:alias900",
+         "canonical_name": "Jason Alias", "primary_role": "lobbyist", "audience": "publishable",
+         "identifiers": [("lda_lobbyist", "900")]},
+        {"anchor": ("lda_lobbyist", "920"), "person_id": "person:direct920",
+         "canonical_name": "Sarah Direct", "primary_role": "lobbyist", "audience": "publishable",
+         "identifiers": [("lda_lobbyist", "920")]},
+    ]
+    landing = mod.build_lda_lobbyists_landing(bundle, existing_spine_entities=spine)
+
+    methods = {(a["source_identifier"], a["method_version"]) for a in landing.existing_attachments}
+    assert ("901", mod.METHOD_DEDUPE_ALIAS) in methods
+    assert ("921", mod.METHOD_DEDUPE_CORROB) in methods
+
+
 def test_loader_refuses_pins_missing_a_required_table(tmp_path: Path) -> None:
     raw_dir = _alias_fixture(tmp_path, [
         ("900", "Jason", None, "Alias", None, "Capitol Counsel LLC",

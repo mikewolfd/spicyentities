@@ -3008,7 +3008,6 @@ def load_lda_lobbyists_bundle(
     loaded: dict[str, pa.Table] = {}
     sha_map: dict[str, str] = {}
     name_map: dict[str, str] = {}
-    tolerated_empty: set[str] = set()
     fetched_at = DEFAULT_CREATED_AT
 
     if isinstance(source, Path):
@@ -3029,7 +3028,6 @@ def load_lda_lobbyists_bundle(
             if key == "dedupe_alias" and LDA_PIN_KEYS.get(key) is None and not p.is_file():
                 # The alias table this build writes, before the pin manifest carries it: read it as
                 # empty rather than refusing the bundle. Only this table is ever optional.
-                tolerated_empty.add(key)
                 loaded[key] = _empty_table(LDA_DEDUPE_CORROB_SCHEMA)
                 continue
             body = p.read_bytes()
@@ -3047,7 +3045,6 @@ def load_lda_lobbyists_bundle(
             if pin_key is None:
                 if key != "dedupe_alias":
                     raise KeyError(f"LDA-LOBBYISTS pin key missing from LDA_PIN_KEYS for {key!r}")
-                tolerated_empty.add(key)
                 loaded[key] = _empty_table(LDA_DEDUPE_CORROB_SCHEMA)
                 continue
             body = source.bytes(pin_key)
@@ -3457,6 +3454,15 @@ JOIN touched_anc USING (anchor_identifier)
             for ex_anc in touched_ex
             for ident in existing_by_anchor[ex_anc]["identifiers"]
         }
+        alias_lids: set[str] = set()
+        if bundle.dedupe_alias.num_rows:
+            alias_lids.update(bundle.dedupe_alias["left_source_identifier"].to_pylist())
+            alias_lids.update(bundle.dedupe_alias["right_source_identifier"].to_pylist())
+        attach_method = (
+            METHOD_BIOGUIDE_MOC if surviving_anchor[0] == "bioguide"
+            else METHOD_DEDUPE_ALIAS if all_group_lids & alias_lids
+            else METHOD_DEDUPE_CORROB
+        )
         for lid in sorted(all_group_lids, key=int):
             if ("lda_lobbyist", lid) not in already_on_group_ex:
                 result.existing_attachments.append({
@@ -3465,7 +3471,7 @@ JOIN touched_anc USING (anchor_identifier)
                     "source_system": "lda_lobbyist",
                     "source_identifier": lid,
                     "from_superseded_anchor": None,
-                    "method_version": METHOD_BIOGUIDE_MOC if surviving_anchor[0] == "bioguide" else METHOD_DEDUPE_CORROB,
+                    "method_version": attach_method,
                     "locator": touched_lid_to_locator[lid],
                     "source_name": mem_source_name,
                     "source_sha256": mem_source_sha,
@@ -3609,7 +3615,7 @@ JOIN touched_anc USING (anchor_identifier)
     )
     result.stats["claims_bulk:total"] = result.claims_bulk.num_rows
 
-    # Emit judgements for all 3 Wave 3B strata with exact participant-bounded audience!
+    # Emit judgements for every Wave 3B stratum with exact participant-bounded audience!
     # Every net-new standalone lobbyist publishes under PUBLIC_FEDERAL_RECORDS; any identifier in
     # `internal_idents` (e.g. an internal witness entity or quarantined witness merge) stays internal.
     def _judgement_audience(left: tuple[str, str], right: tuple[str, str]) -> str:

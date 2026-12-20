@@ -471,6 +471,15 @@
       "fetchedAt": "2026-12-05T01:44:00Z"
     },
     {
+      "name": "gov-unit-sources",
+      "bundle": "GOV-UNITS",
+      "path": "GOV-UNITS/2026-12-20-v1.json",
+      "bytes": 474923,
+      "sha256": "04394c21b8cc6a3a044d30d108ec3095533899b9bb3a45a4899b7a2616600b4a",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-20T17:17:52Z"
+    },
+    {
       "name": "official-tenures",
       "bundle": "OFFICIAL-TENURES",
       "path": "OFFICIAL-TENURES/tenures.parquet",

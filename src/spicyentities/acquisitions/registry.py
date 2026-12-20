@@ -47,6 +47,18 @@ REGISTRY: Mapping[str, SourceSpec] = {
         audience_policy="Internal review only. Omit nonpublic reports and all contact fields.",
         statutory_notes="UEI comparison only. No auditor links, judgements or ID issuance.",
     ),
+    "gov-unit-sources": SourceSpec(
+        source_id="gov-unit-sources", family="GOV", bundle="GOV-UNITS",
+        title="State and territorial jurisdictions, Census areas and nonfederal courts",
+        module="spicyentities.acquisitions.gov_units",
+        upstream_urls=("https://www.census.gov/programs-surveys/geography/technical-documentation/county-changes.html",
+                       "https://www.courtlistener.com/help/api/bulk-data/"),
+        pinning_policy="Pinned EAVS dimensions and opinion clusters, CourtListener roster and sealed RefSpec county succession.",
+        expected_outputs=("GOV-UNITS/2026-12-20-v1.json",),
+        audience_policy="Public identity facts only. Hold tribal courts, Attorney General reports and opinion date conflicts.",
+        statutory_notes="Census geography does not confer governmental authority. No opinion or docket becomes a court ID.",
+        pinned_bundle_keys=("gov-unit-sources",),
+    ),
     "official-tenures": SourceSpec(
         source_id="official-tenures", family="RL", bundle="OFFICIAL-TENURES",
         title="Dated committee observations and Article III service",

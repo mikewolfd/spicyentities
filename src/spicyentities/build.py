@@ -1673,7 +1673,15 @@ def _materialize_seed(
 
     for ds_alias in recipes:
         out_pq = parquet_paths[ds_alias]
-        row_counts[ds_alias] = pq.read_metadata(out_pq).num_rows
+        if ds_alias == "answers/witness-appearance-decisions":
+            # Only builds running the decision recipe can supply public viewer examples.
+            decisions = pq.ParquetFile(out_pq)
+            rows_by_alias[ds_alias] = decisions.read(
+                columns=["witness_key", "witness_key_current", "lda_lobbyist_id", "audience"],
+            ).to_pylist()
+            row_counts[ds_alias] = decisions.metadata.num_rows
+        else:
+            row_counts[ds_alias] = pq.read_metadata(out_pq).num_rows
 
     table_digests = {alias: input_digests.get(str(path)) or stream_digest(path)
                      for alias, path in sorted(parquet_paths.items())}
@@ -1972,11 +1980,6 @@ def _materialize_seed(
         },
     )
 
-    # Only these public decision keys can support the viewer's default witness lookup.
-    witness_alias = "answers/witness-appearance-decisions"
-    rows_by_alias[witness_alias] = pq.ParquetFile(parquet_paths[witness_alias]).read(
-        columns=["witness_key", "witness_key_current", "lda_lobbyist_id", "audience"],
-    ).to_pylist()
     return _MaterializedSeed(
         release_id=release_id,
         bindings=bindings,

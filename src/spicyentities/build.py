@@ -298,7 +298,8 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # seed-v50 separates confirmed FEC noncommittee filings without changing IDs or audience.
 # seed-v51 admits individually reviewed LDA links and preserves superseded public IDs.
 # seed-v52 appends the current Voteview identifier to the person crosswalk.
-SEED_VERSION = "seed-v52"
+# seed-v53 identifies government SAM registrations and reconciles the EAC headquarters.
+SEED_VERSION = "seed-v53"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/organization-history": ("zz-organization-history",),
@@ -308,9 +309,11 @@ DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
                       "wit-full-consol-receipts", "wit-full-consol-merge-redirects",
                       "wit-org-consol-receipts", "wit-org-consol-merge-redirects"),
     "linked/entity-labels": ("gb-committee-labels", "gb-court-fjc-labels"),
+    "linked/entity-identifiers": ("p4-sam-entities", "sam-agency-review"),
     # F5: the owner memo decides the owner judgements, the UAB Medicine split and Delta Career Institute's
     # corrected organization row, and its deactivation event.
-    "linked/entity-judgements": ("gb-committee-era", "est-a-reverify", "rl-committee-cycles", "est-estimate-md",
+    "linked/entity-judgements": ("p4-sam-entities", "sam-agency-review",
+                                 "gb-committee-era", "est-a-reverify", "rl-committee-cycles", "est-estimate-md",
                                  "wit-audit-20", "wit-audit-v2", "wit-ct-people", "cl-scdb-receipts",
                                  "nom-receipts", "nom-audit-intra", "nom-audit-fjc", "nom-audit-bio", "nom-audit-nona3",
                                  "lda-lobbyists-receipts", "lda-audit-corrob-high", "lda-audit-full-mid",
@@ -363,12 +366,13 @@ DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
                                  "wit-org-consol-merge-ctx-ct-lda-audit", "wit-org-consol-merge-cab-ct-nom-audit",
                                  "org-graph-enrich-receipts", "org-graph-enrich-org-mention-judgements",
                                  "org-graph-enrich-mentions-audit"),
-    "linked/organizations": ("est-a-reverify", "p4-fec-master", "p4-fec-history"),
-    "linked/entity-lifecycle-events": ("est-a-reverify", "wit-ct-people", "lda-lobbyists-receipts",
+    "linked/organizations": ("est-a-reverify", "p4-fec-master", "p4-fec-history", "p4-sam-entities", "sam-agency-review"),
+    "linked/entity-lifecycle-events": ("p4-sam-entities", "sam-agency-review", "est-a-reverify",
+                                       "wit-ct-people", "lda-lobbyists-receipts",
                                        "wit-cleanup-receipts", "wit-cleanup-merge-redirects",
                                        "wit-full-consol-receipts", "wit-full-consol-merge-redirects",
                                        "wit-org-consol-receipts", "wit-org-consol-merge-redirects"),
-    "linked/entity-redirects": ("wit-ct-people", "lda-lobbyists-receipts",
+    "linked/entity-redirects": ("p4-sam-entities", "sam-agency-review", "wit-ct-people", "lda-lobbyists-receipts",
                                 "wit-cleanup-receipts", "wit-cleanup-merge-redirects",
                                 "wit-full-consol-receipts", "wit-full-consol-merge-redirects",
                                 "wit-org-consol-receipts", "wit-org-consol-merge-redirects"),
@@ -1400,6 +1404,8 @@ def _materialize_seed(
                               "at the observed time and retained as copied; not fetched (the publisher never released it). "
                               "bundles/phase2.pin.json pins its bytes and the bundle's receipts file records the copy."
                               if OWNER_FILES.get(name) == "retained_upstream_output" else
+                              f"Identity review {name}, retained at the observed time. The bundle manifest pins its bytes."
+                              if OWNER_FILES.get(name) == "identity_review" else
                               f"Precision-estimate artifact {name} ({pinned.bundle}/{pinned.path.name}), produced and retained at the "
                               "observed time; not fetched. bundles/phase2.pin.json pins its bytes; the precision gate reads it."
                               if name in OWNER_FILES else

@@ -749,6 +749,13 @@
           "mustBe": 0
         },
         {
+          "name": "guard:sam-federal-registrations",
+          "description": "SAM federal registrations belong to a federal agency, a reviewed child of that agency, or a federal registration with no exact agency match.",
+          "type": "sql",
+          "query": "WITH federal AS (\n  SELECT source_identifier AS uei FROM bundle_identifier_claims\n  WHERE source_system = 'sam' AND claim_source = 'sam-federal-registration@v1'\n),\nagencies AS (\n  SELECT org_id, UPPER(TRIM(canonical_name)) AS name FROM organizations\n  WHERE org_kind = 'federal_agency' AND status = 'active' AND audience = 'publishable'\n),\nowners AS (\n  SELECT o.org_id FROM organizations o\n  LEFT JOIN agencies a ON a.name = UPPER(TRIM(o.canonical_name))\n  WHERE o.status = 'active' AND o.audience = 'publishable' AND (\n    (o.org_kind = 'federal_agency' AND a.org_id = o.org_id)\n    OR (o.org_kind IN ('federal_agency_unit', 'federal_agency_registration') AND o.parent_org_id = a.org_id)\n    OR (o.org_kind = 'federal_government_registration' AND a.org_id IS NULL AND o.parent_org_id IS NULL)\n  )\n)\nSELECT (SELECT COUNT(*) FROM federal) - COUNT(DISTINCT f.uei) AS violations\nFROM federal f\nJOIN entity_identifiers i ON i.source_system = 'sam' AND i.source_identifier = f.uei\nJOIN owners o ON o.org_id = i.org_id",
+          "mustBe": 0
+        },
+        {
           "name": "guard:identity-targets-resolve",
           "description": "Identifiers, labels, events and redirects name existing entities; both sides of a judgement name indexed identifiers, except that a negative may name one side the index does not hold yet (a verified wrong pair stays recorded before its other side lands) and a mention resolution names a relationship mention key opposite an indexed identifier. A judgement naming a mention key is of that mention system's kind (org_mention organization, person_mention person), so a mention never resolves to an entity of the other kind.",
           "type": "sql",

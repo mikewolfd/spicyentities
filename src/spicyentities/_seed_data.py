@@ -14,6 +14,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from spicyentities import agency_sam
 from spicyentities.guards import (
     ASSERTION_BASES,
     AUDIENCES,
@@ -761,7 +762,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             properties=[
                 _col("org_id", "string", "Opaque organization identifier (org:<16 hex>) issued once from ledger/entity-ids.jsonl; never name-derived, never reused.", pk_pos=1, defn="org-id"),
                 _col("canonical_name", "string", "Display name; equals the entity's current canonical label.", required=True),
-                _col("org_kind", "string", "Organization classification (federal_agency, congressional_committee, court, sam_registrant, sec_registrant, public_company, nonprofit, pac, lobbying_firm, healthcare_organization, and the Phase 2 school and bank kinds).", required=True),
+                _col("org_kind", "string", "Organization classification (federal_agency, federal_agency_unit, federal_agency_registration, federal_government_registration, congressional_committee, court, sam_registrant, sec_registrant, public_company, nonprofit, pac, lobbying_firm, healthcare_organization, and the Phase 2 school and bank kinds).", required=True),
                 _col("parent_org_id", "string", "Parent org_id in the federal or corporate hierarchy; acyclic.", defn="org-id"),
                 _col("state", "string", "Two-letter state or jurisdiction code."),
                 _col("country", "string", "Country code when known."),
@@ -1318,6 +1319,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 "entity_lifecycle_events": "/linked/entity-lifecycle-events",
                 "entity_matches": "/linked/entity-matches",
                 "federal_agencies": "/source/federal-agencies",
+                "bundle_identifier_claims": "/source/bundle-identifier-claims",
             },
             "relationships": [
                 f"{PROJECT_URN}:relationship:entity-redirects-current-person",
@@ -1893,6 +1895,8 @@ def _entity_specs(agencies: Sequence[Mapping[str, Any]], uei: str, legal_busines
     # holds it (the landing's one-owner rule; landing.Index for the bundles).
     cur_landing = landed(ledger, pins) if landing is None else landing
     specs += cur_landing.specs
+    if agency_sam.CANDIDATES in pins:
+        agency_sam.add_registrations(specs, pins)
     cur_witnesses = landed_witnesses(pins, ledger=ledger) if witnesses is None else witnesses
     witness_specs = cur_witnesses.specs
     held = {(spec["kind"], i[0], i[1]) for spec in specs for i in spec["identifiers"]}
@@ -4464,6 +4468,9 @@ def _seed_rows_by_dataset(
     if missing:
         raise KeyError(f"No entity ID issued for {[claim.anchor for claim in missing]}; "
                        "run `python -m spicyentities.ledger issue-seed`")
+
+    if agency_sam.CANDIDATES in pins:
+        agency_sam.record_evidence(gov, ids, pins)
 
     people, organizations, identifiers, labels, redirects, events = [], [], [], [], [], []
     for spec in specs:

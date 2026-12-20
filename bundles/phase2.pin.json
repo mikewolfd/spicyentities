@@ -237,6 +237,24 @@
       "fetchedAt": "2026-12-04T19:32:29Z"
     },
     {
+      "name": "p4-sam-entities",
+      "bundle": "P4",
+      "path": "P4/raw/spicyregs-parquet-20261204/sam_entities.parquet",
+      "bytes": 40481771,
+      "sha256": "b145b650d195edaa9779a01182e1eb1ea8715d4666571b22408766390b6606a4",
+      "sourceUrl": "https://data.spicygov.ai/generations/sam-entities/cefabb0dcf8dcc2b3b8ba929a3d3bb7dac0b18fd62a3c4bcd5552cdce18b9b82/sam_entities.parquet",
+      "fetchedAt": "2026-12-04T19:32:29Z"
+    },
+    {
+      "name": "sam-agency-review",
+      "bundle": "SAM-REVIEW",
+      "path": "sam-agency-review.json",
+      "bytes": 6283,
+      "sha256": "96092ca76b8fa5646b3c5c9e61b46b552fe62944c69368cf1f29e34e83c0f21c",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-20T16:19:00Z"
+    },
+    {
       "name": "p4-fec-master",
       "bundle": "P4",
       "path": "P4/raw/spicyregs-parquet-20261204/fec_committees.parquet",

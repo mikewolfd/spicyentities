@@ -594,6 +594,36 @@ SELECT COUNT(DISTINCT org_id) AS violations FROM up WHERE org_id = ancestor
 """,
     ))
 
+    # ss-2rfc. Keep the small set of government entities on the build side.
+    # Each source UEI must find exactly one correctly classified owner.
+    rules.append(_rule(
+        "guard:sam-federal-registrations",
+        "SAM federal registrations belong to a federal agency, a reviewed child of that agency, or a federal registration with no exact agency match.",
+        """
+WITH federal AS (
+  SELECT source_identifier AS uei FROM bundle_identifier_claims
+  WHERE source_system = 'sam' AND claim_source = 'sam-federal-registration@v1'
+),
+agencies AS (
+  SELECT org_id, UPPER(TRIM(canonical_name)) AS name FROM organizations
+  WHERE org_kind = 'federal_agency' AND status = 'active' AND audience = 'publishable'
+),
+owners AS (
+  SELECT o.org_id FROM organizations o
+  LEFT JOIN agencies a ON a.name = UPPER(TRIM(o.canonical_name))
+  WHERE o.status = 'active' AND o.audience = 'publishable' AND (
+    (o.org_kind = 'federal_agency' AND a.org_id = o.org_id)
+    OR (o.org_kind IN ('federal_agency_unit', 'federal_agency_registration') AND o.parent_org_id = a.org_id)
+    OR (o.org_kind = 'federal_government_registration' AND a.org_id IS NULL AND o.parent_org_id IS NULL)
+  )
+)
+SELECT (SELECT COUNT(*) FROM federal) - COUNT(DISTINCT f.uei) AS violations
+FROM federal f
+JOIN entity_identifiers i ON i.source_system = 'sam' AND i.source_identifier = f.uei
+JOIN owners o ON o.org_id = i.org_id
+""",
+    ))
+
     # (6) Every identity reference resolves.
     # Avoid two concurrent 991K-row spine HashJoin build tables + two 138K-row judgement HashJoin build tables
     # (which exhausted DataFusion's 512 MiB fair pool; ss-ipw7): check all entity references against people +

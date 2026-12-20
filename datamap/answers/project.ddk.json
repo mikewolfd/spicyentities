@@ -674,7 +674,8 @@
           "entity_labels": "/linked/entity-labels",
           "entity_lifecycle_events": "/linked/entity-lifecycle-events",
           "entity_matches": "/linked/entity-matches",
-          "federal_agencies": "/source/federal-agencies"
+          "federal_agencies": "/source/federal-agencies",
+          "bundle_identifier_claims": "/source/bundle-identifier-claims"
         },
         "relationships": [
           "urn:spicyentities:relationship:entity-redirects-current-person",

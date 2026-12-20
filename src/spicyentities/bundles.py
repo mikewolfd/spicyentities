@@ -78,6 +78,11 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
                          "2026-12-04T19:31:03Z"),
     "p4-receipts-stack": ("P4", "P4/raw/spicyregs-parquet-20261204/receipts.jsonl", _P4_STACK_URL,
                           "2026-12-04T19:32:29Z"),
+    "p4-sam-entities": ("P4", "P4/raw/spicyregs-parquet-20261204/sam_entities.parquet",
+                        "https://data.spicygov.ai/generations/sam-entities/"
+                        "cefabb0dcf8dcc2b3b8ba929a3d3bb7dac0b18fd62a3c4bcd5552cdce18b9b82/sam_entities.parquet",
+                        "2026-12-04T19:32:29Z"),
+    "sam-agency-review": ("SAM-REVIEW", "sam-agency-review.json", None, "2026-12-20T16:19:00Z"),
     "p4-fec-master": ("P4", "P4/raw/spicyregs-parquet-20261204/fec_committees.parquet", _P4_STACK_URL,
                       "2026-12-04T19:32:29Z"),
     "p4-fec-history": ("P4", "P4/raw/spicyregs-parquet-20261204/fec_committee_history.parquet", _P4_STACK_URL,
@@ -661,6 +666,7 @@ OWNER_FILES: Mapping[str, str] = {
                     "estimation_artifact"),
     "wit-quarantine": "retained_upstream_output",
     "lda-audit-alias": "estimation_artifact",
+    "sam-agency-review": "identity_review",
     "witness-review-member": "owner_adjudication_file",
     "witness-review-witness": "owner_adjudication_file",
 }
@@ -738,7 +744,7 @@ class Pins(Mapping[str, BundleFile]):
 
 
 def _bundle_root(bundle: str, root: Path) -> Path:
-    return PIN_PATH.parent if bundle in {"WITNESS-REVIEW", "LDA-REVIEW"} else root
+    return PIN_PATH.parent if bundle in {"WITNESS-REVIEW", "LDA-REVIEW", "SAM-REVIEW"} else root
 
 
 def load_pins(path: Path | None = None) -> Pins:

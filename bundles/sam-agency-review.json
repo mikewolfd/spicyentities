@@ -1,0 +1,190 @@
+{
+  "ticket": "ss-2rfc",
+  "reviewed_at": "2026-12-20T16:19:00Z",
+  "sam_sha256": "b145b650d195edaa9779a01182e1eb1ea8715d4666571b22408766390b6606a4",
+  "candidates_sha256": "feb1b7d1dc9c7bcc2047abb2e32193ec3bbe80e2b983f94f0a23f3fb1e5eeaf6",
+  "previous_public_crosswalk_sha256": "18bd12d7a39136203b7cc82beed87189f2a61e5e8bf8671b39942697c9effa6d",
+  "previous_public_eac_ids": {
+    "election-assistance-commission": "org:349dce251495e1f9",
+    "Z6L9ZGNPKH91": "org:594fb6245eb12632"
+  },
+  "decisions": {
+    "same": "One federal registration for Election Assistance Commission, no unit name. Federal Register 127 and the SAM registration identify the same agency. The domain, Washington DC 20001 and the agency address independently agree.",
+    "unit": "Federal registration for a named office, program or facility under this legal agency name. Use the DBA or the NIMHD institute domain, never a location alone.",
+    "registration": "Federal registration under this agency name. Retain an independent registration ID. The evidence does not establish that it covers the entire agency.",
+    "hold": "The SAM type says state, local or business. Preserve the registrant separately. A shared name, commission title or website does not establish a federal registration."
+  },
+  "eac_evidence": [
+    "https://www.eac.gov/contactuseac",
+    "https://opengovus.com/sam-entity/Z6L9ZGNPKH91",
+    {
+      "url": "https://www.eac.gov/sites/default/files/2026-02/FY25_Annual_FOIA_Report_508.pdf",
+      "page": 1,
+      "sha256": "b4dca5acd513b30f2ebb429bb92b88e75d32e79916ba12fd670be26503ee9723",
+      "address": "633 3rd Street NW, Suite 200, Washington, DC 20001"
+    }
+  ],
+  "review": {
+    "agricultural-research-service": {
+      "CB8BA7Y4NSL1": "unit",
+      "J82MNKEBUQK3": "unit",
+      "KB99WN8JF8K9": "unit",
+      "L6VNA2JU7EL1": "unit",
+      "N4LXKJCEUX83": "unit",
+      "V2GJKSB177M5": "unit",
+      "WAULRU78U333": "registration"
+    },
+    "animal-and-plant-health-inspection-service": {
+      "JK2DL5HKD661": "registration"
+    },
+    "appalachian-regional-commission": {
+      "UL2MGWMPRAC6": "registration"
+    },
+    "committee-for-purchase-from-people-who-are-blind-or-severely-disabled": {
+      "DEK1DMNH3MX3": "registration"
+    },
+    "council-on-environmental-quality": {
+      "GZAAMM3JMKS8": "registration"
+    },
+    "delaware-river-basin-commission": {
+      "FG4AX867KZA7": "hold"
+    },
+    "denali-commission": {
+      "ELF6D2FP34R8": "registration"
+    },
+    "election-assistance-commission": {
+      "Z6L9ZGNPKH91": "same"
+    },
+    "environmental-protection-agency": {
+      "G3FCF1XC23M3": "registration"
+    },
+    "equal-employment-opportunity-commission": {
+      "G3NTA4S8E2P3": "unit"
+    },
+    "farm-credit-administration": {
+      "SYN5BL9J8956": "registration"
+    },
+    "farm-credit-system-insurance-corporation": {
+      "JK32X2HNDN91": "registration"
+    },
+    "federal-bureau-of-investigation": {
+      "L6RXPL4AUVK8": "registration"
+    },
+    "federal-energy-regulatory-commission": {
+      "LJ71P39VJKK7": "registration"
+    },
+    "federal-highway-administration": {
+      "D2N8MNNM28M1": "registration",
+      "TNG9SCVNCUW5": "unit",
+      "VEXVH31N33T1": "unit"
+    },
+    "federal-law-enforcement-training-center": {
+      "FHQRC5Q7XUU8": "registration"
+    },
+    "forest-service": {
+      "G2EGL5TJE6N3": "registration"
+    },
+    "government-accountability-office": {
+      "XCYGNDNJ1KD1": "registration"
+    },
+    "indian-health-service": {
+      "CJLMN78UULH4": "unit",
+      "DHL4LMAWQ653": "hold",
+      "DXNQHJLHWT78": "unit",
+      "F7UNBVE8GJY8": "unit",
+      "FGBHTQNCW5S8": "unit",
+      "GJ5UE2WJD7V8": "unit",
+      "JJJ2ZYJ5V5M6": "unit",
+      "KLBZWHG6MY73": "unit",
+      "LCH9VMJAD1E4": "hold",
+      "QMK8MK2GCVK3": "unit",
+      "QPR8VMEK6RK6": "unit",
+      "R7DERAYAHFJ6": "hold",
+      "SU6VQ77M83B3": "hold",
+      "W2TEFPEQG1D1": "unit"
+    },
+    "library-of-congress": {
+      "PSPCM65K51P5": "registration"
+    },
+    "national-aeronautics-and-space-administration": {
+      "KL8BFLRAS264": "registration"
+    },
+    "national-endowment-for-the-arts": {
+      "NFTLKJFVNA29": "registration"
+    },
+    "national-institute-of-standards-and-technology": {
+      "N4VMYQADDKP5": "registration"
+    },
+    "national-institutes-of-health": {
+      "CHPVYJH9FGJ9": "unit",
+      "D2HTY1XM3AF5": "unit",
+      "DZVEKMRCP7J1": "unit",
+      "FGRZYXLMGER4": "unit",
+      "FR2MGCTEHVU8": "unit",
+      "HBD4NZYHSLN4": "unit",
+      "JQKDVV5NKWB3": "unit",
+      "KTBYCLF8MQW7": "unit",
+      "LSJ7R3G8KEN1": "unit",
+      "PM4YB9L8KK79": "unit",
+      "PPEUGDNAJXA7": "unit",
+      "TGZ7LLFX6EN3": "unit",
+      "U4RANDEEY857": "unit",
+      "XKP4DLSG2XM9": "unit"
+    },
+    "national-oceanic-and-atmospheric-administration": {
+      "LZ77YVSDKEZ7": "unit",
+      "ZKPNUMDK3MZ1": "registration"
+    },
+    "national-park-service": {
+      "MDCECYUL1H68": "unit",
+      "ZK1LYM6WE3C4": "registration"
+    },
+    "national-railroad-passenger-corporation": {
+      "M22USH2CHRG1": "hold"
+    },
+    "national-technical-information-service": {
+      "YZDMB4LANX26": "registration"
+    },
+    "natural-resources-conservation-service": {
+      "FPMYJA7MLVG8": "hold",
+      "MGTXMXGP1RN8": "hold",
+      "MLQJX6KM17M6": "hold",
+      "RV27YNK2NN68": "hold"
+    },
+    "neighborhood-reinvestment-corporation": {
+      "TRV5CS3F4RQ8": "hold"
+    },
+    "nuclear-regulatory-commission": {
+      "N7F7GLJ341Q5": "registration"
+    },
+    "program-support-center": {
+      "C2ZGFCULL313": "unit"
+    },
+    "small-business-administration": {
+      "G566X7Y447C3": "registration"
+    },
+    "smithsonian-institution": {
+      "CTNUMYSL3TJ5": "registration",
+      "KQ1KJG78NNS9": "hold",
+      "Q7N8CH7NR418": "hold"
+    },
+    "social-security-administration": {
+      "K532K87ST3V6": "registration"
+    },
+    "susquehanna-river-basin-commission": {
+      "PJM4VK78J2W1": "hold"
+    },
+    "tennessee-valley-authority": {
+      "FX6EJEXP64K3": "registration"
+    },
+    "united-states-enrichment-corporation": {
+      "TSY3KEV3UHM9": "hold"
+    },
+    "veterans-affairs-department": {
+      "QTD7J6JMYGH3": "hold"
+    },
+    "western-area-power-administration": {
+      "H7WHVJ4MF4R6": "registration"
+    }
+  }
+}

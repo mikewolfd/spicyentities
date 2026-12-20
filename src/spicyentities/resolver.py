@@ -106,7 +106,7 @@ class Resolver:
         source_identifier: str | None = None, limit: int = 5, timeout: float = 1.0,
     ) -> dict[str, Any]:
         """Resolve one name or exact source identifier against this release's effective date."""
-        if entity_kind not in (None, "organization", "person") or type(limit) is not int or not 1 <= limit <= 25:
+        if entity_kind not in (None, "organization", "person", "gov_unit") or type(limit) is not int or not 1 <= limit <= 25:
             raise ValueError("Invalid entity_kind or limit")
         for value, size in ((query_text, 256), (source_identifier, 256), (source_system, 64), (role, 64), (state, 2)):
             if value is not None and (not isinstance(value, str) or not value.strip() or len(value) > size or "\0" in value):
@@ -169,14 +169,19 @@ class Resolver:
                 return {**nil, "reason": "empty_name"}
             hits = []
             columns = f"{_FIELDS}, coalesce(l.label,e.name) AS label, l.label_kind, l.tenure, l.start AS valid_from, l.end AS valid_through"
-            if kind != "person":
+            if kind == "gov_unit":
+                hits.extend(self._con.execute(
+                    f"SELECT {columns} FROM label l JOIN entity e ON e.rowid=l.owner WHERE l.k=?" + ties,
+                    [key, *bindings],
+                ))
+            if kind in (None, "organization"):
                 keys = [key] if key.endswith(_ENDINGS) else [key] + [key + suffix for suffix in _ENDINGS]
                 marks = ",".join("?" for _ in keys)
                 hits.extend(self._con.execute(
                     f"""SELECT {columns} FROM label l JOIN entity e ON e.rowid=l.owner
                         WHERE l.k IN ({marks}) AND e.kind='organization'""" + ties, keys + bindings
                 ))
-            if kind != "organization":
+            if kind in (None, "person"):
                 name = persons.normalize_person_name(text)
                 if name.first and name.last and not name.is_initial_only_given and not name.is_non_person:
                     # FTS retrieves only plausible full names. PersonMentionIndex decides on the whole shortlist.
@@ -224,6 +229,8 @@ class Resolver:
             data["current_successor_entity_ids"] = (data.pop("successors") or "").split()
             if data["entity_kind"] == "organization":
                 data["org_kind"] = data.pop("role")
+            elif data["entity_kind"] == "gov_unit":
+                data["unit_kind"] = data.pop("role")
             if system:
                 data.update(source_system=system, source_identifier=identifier)
             candidates.setdefault(current, data)

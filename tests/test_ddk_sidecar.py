@@ -386,7 +386,7 @@ def test_build_sidecar_wire_parity_odcs_iceberg_and_discovery(tmp_path: Path) ->
     assert cat["id"] == ds.DEFAULT_CATALOG_ID
     assert len(cat["datasets"]) == 25
     dataset_aliases = {d["alias"] for d in cat["datasets"]}
-    hosted_aliases = {m.alias for m in ds.PUBLIC_TABLE_META.values()}
+    hosted_aliases = {ds.PUBLIC_TABLE_META[t].alias for t in pp.ALLOWED_PUBLIC_TABLE_NAMES}
     upstream_l1_aliases = {m.alias for m in ds.PUBLIC_L1_SOURCE_META.values()}
     assert dataset_aliases == hosted_aliases | upstream_l1_aliases
     # Strictly only the 12 hosted tables carry Parquet versions/representations
@@ -1189,7 +1189,7 @@ def test_follow_relationship_parent_to_child_recipes_and_peer_imports(tmp_path: 
     rel_by_id = {r["id"]: r for r in cat["relationships"]}
     table_by_alias = {
         meta.alias: (export_dir / manifest["tables"][tname]["path"]).resolve()
-        for tname, meta in ds.PUBLIC_TABLE_META.items()
+        for tname, meta in ds.PUBLIC_TABLE_META.items() if tname in pp.ALLOWED_PUBLIC_TABLE_NAMES
     }
 
     def _when_clauses(when_obj: Any) -> list[tuple[str, Any]]:

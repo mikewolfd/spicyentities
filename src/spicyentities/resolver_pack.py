@@ -28,7 +28,10 @@ def _inputs(con, root: Path, expected: str):
         raise ValueError("Expected an audited public release")
     # The public exporter audits the full export. Recheck the exact columns and ownership we admit,
     # without materializing every unrelated relationship, search row and witness table in memory.
-    for name in ("people", "organizations", "entity_resolution", "entity_identifiers", "entity_labels", "entity_redirects"):
+    unit_inputs = ("government_units", "government_unit_codes")
+    government = any(name in m["tables"] for name in unit_inputs)
+    tables = ("people", "organizations", "entity_resolution", "entity_identifiers", "entity_labels", "entity_redirects")
+    for name in tables + (unit_inputs if government else ()):
         entry = m["tables"][name]
         rel = Path(m["prefix"]) / f"{name}.parquet"
         path = root / rel
@@ -40,7 +43,7 @@ def _inputs(con, root: Path, expected: str):
         table.create_view(name)
         if table.aggregate("count(*)").fetchone()[0] != entry["rows"]:
             raise ValueError(f"Unexpected row count: {name}")
-        if name in ("people", "organizations", "entity_resolution") and "audience" not in table.columns:
+        if name in ("people", "organizations", "entity_resolution", *unit_inputs) and "audience" not in table.columns:
             raise ValueError(f"Missing audience: {name}")
         if "audience" in table.columns and table.filter("audience IS DISTINCT FROM 'publishable'").limit(1).fetchone():
             raise ValueError(f"Private row: {name}")
@@ -56,13 +59,20 @@ def _rows(con, sql):
         yield from batch
 
 
-def _populate(con, db, day):
+def _populate(con, db, day, *, government=False):
+    if not government:
+        con.execute("""
+            CREATE TEMP TABLE government_units(gov_unit_id VARCHAR, canonical_name VARCHAR, unit_kind VARCHAR);
+            CREATE TEMP TABLE government_unit_codes(gov_unit_id VARCHAR, source_system VARCHAR, source_identifier VARCHAR,
+                                                    valid_from DATE, valid_through DATE);
+        """)
     # Preserve public raw IDs and redirects. The integer key stays private to the index.
     con.execute("""
         CREATE TEMP TABLE owners AS
         WITH names AS (
             SELECT person_id AS id, canonical_name, 'person' AS kind, primary_role AS role, NULL AS state FROM people
             UNION ALL SELECT org_id, canonical_name, 'organization', org_kind, state FROM organizations
+            UNION ALL SELECT gov_unit_id, canonical_name, 'gov_unit', unit_kind, NULL FROM government_units
         )
         SELECT row_number() OVER (ORDER BY n.id) AS num, n.*, r.status, r.current_entity_id AS current_id,
                r.current_successor_entity_ids AS successors
@@ -71,7 +81,7 @@ def _populate(con, db, day):
     # Missing or duplicate owner, label or identifier is a refusal, never a silently dropped join.
     if con.execute("""
         SELECT 1 FROM entity_redirects d FULL JOIN
-          (SELECT id, current_id FROM owners WHERE current_id<>id) o
+          (SELECT id, current_id FROM owners WHERE current_id<>id AND kind<>'gov_unit') o
           ON d.superseded_id=o.id AND d.current_id=o.current_id
         WHERE o.id IS NULL OR d.superseded_id IS NULL LIMIT 1
     """).fetchone():
@@ -105,6 +115,10 @@ def _populate(con, db, day):
         FROM entity_identifiers i LEFT JOIN owners o
           ON o.kind=i.entity_kind AND o.id=CASE WHEN i.org_id IS NULL THEN i.person_id
                                               WHEN i.person_id IS NULL THEN i.org_id END
+        WHERE {current}
+        UNION ALL
+        SELECT source_system, source_identifier, num, valid_from::VARCHAR, valid_through::VARCHAR
+        FROM government_unit_codes c LEFT JOIN owners o ON o.kind='gov_unit' AND o.id=c.gov_unit_id
         WHERE {current} ORDER BY 1,2,3,4,5
     """))
     labels = _rows(con, f"""
@@ -114,6 +128,11 @@ def _populate(con, db, day):
     """)
     db.executemany("INSERT INTO label VALUES(?,?,?,?,?,?,?)", (
         (label_key(row[0]), None if row[0] == row[-1] else row[0], *row[1:-1]) for row in labels
+    ))
+    db.executemany("INSERT INTO label VALUES(?,NULL,'canonical',1,NULL,NULL,?)", (
+        (label_key(name), num) for name, num in _rows(con, """
+            SELECT canonical_name, num FROM owners WHERE kind='gov_unit' AND status='active' ORDER BY num
+        """)
     ))
     db.executescript("""
         CREATE INDEX label_exact ON label(k);
@@ -173,7 +192,7 @@ def build(export: Path, target: Path, *, publication_sha256: str) -> dict:
                     """)
                     db.execute("INSERT INTO snapshot VALUES(?,?,?,?)",
                                [FORMAT, publication["releaseId"], day, publication_sha256])
-                    _populate(con, db, day)
+                    _populate(con, db, day, government="government_units" in publication["tables"])
 
         meta = {"format": FORMAT, "runtime": RUNTIME, "releaseId": publication["releaseId"],
                 "asOf": day, "publicationSha256": publication_sha256, "privacy": "publishable",

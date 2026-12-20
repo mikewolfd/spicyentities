@@ -316,7 +316,7 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # seed-v64 distinguishes the named party from an employer, place or short alias.
 # seed-v65 qualifies additional status-only and joined-person listings.
 # seed-v66 attaches the REF-089 agency identifiers to existing organizations.
-# seed-v67 prevents placeholder hearing dates from establishing current status.
+# seed-v67 prevents placeholder hearing dates from establishing a year or current status.
 SEED_VERSION = "seed-v67"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {

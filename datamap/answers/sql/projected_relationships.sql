@@ -139,12 +139,13 @@ resolved AS (
       WHEN e.validity_basis = 'congress' THEN 'congress'
       WHEN e.validity_basis IN ('cycle', 'tax_year') THEN 'year'
       WHEN e.validity_basis = 'filing_period' THEN 'month'
-      -- Witness extraction sometimes substitutes the release cutoff or a fixed
-      -- fallback. Do not present either sentinel as a dated hearing.
+      -- Both witness-org-link bundles use the cutoff for later meetings and
+      -- January 1 for missing dates, page URL years or the first year of a
+      -- two-year Congress. The stored day cannot establish even a hearing year.
       WHEN e.relationship_type = 'testified_representing'
-       AND e.valid_from IN (DATE '1995-01-01', DATE '2026-11-22') THEN 'unknown'
-      WHEN e.relationship_type = 'testified_representing' AND EXTRACT(MONTH FROM e.valid_from) = 1
-       AND EXTRACT(DAY FROM e.valid_from) = 1 THEN 'year'
+       AND (e.valid_from = DATE '2026-11-22'
+            OR (EXTRACT(MONTH FROM e.valid_from) = 1 AND EXTRACT(DAY FROM e.valid_from) = 1))
+       THEN 'unknown'
       -- The covered-position parser can use a year when the disclosure omits the day.
       WHEN e.relationship_type = 'former_official_of' THEN 'year'
       ELSE 'exact_day'
@@ -172,7 +173,7 @@ per_asserter AS (
     object_entity_id,
     MIN(valid_from) AS span_from,
     MAX(COALESCE(valid_through, DATE '9999-12-31')) AS span_through,
-    -- An undated or year-only listing has a placeholder day. Keep its evidence
+    -- An undated listing has a placeholder day. Keep its evidence
     -- but require an exact day for an appearance to count at the snapshot.
     MAX(CASE WHEN (relationship_type <> 'testified_representing' OR date_precision = 'exact_day')
               AND valid_from <= CAST($as_of AS DATE)

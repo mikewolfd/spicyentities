@@ -121,7 +121,9 @@ def test_public_interval_refuses_private_endpoints_and_prohibited_sources(mutati
 @pytest.mark.parametrize("day, precision, current", [
     ("2026-11-22", "unknown", False),  # Future listing capped at the snapshot.
     ("1995-01-01", "unknown", False),  # No meeting date or year.
-    ("2015-01-01", "year", False),
+    ("2015-01-01", "unknown", False),  # First year of a Congress is a proxy.
+    ("2016-01-01", "unknown", False),  # A page URL alone gives no meeting date.
+    ("2015-01-02", "exact_day", True),
     ("2026-11-20", "exact_day", True),
 ])
 def test_only_exact_hearing_dates_support_current_on_the_recorded_day(day, precision, current):
@@ -131,18 +133,24 @@ def test_only_exact_hearing_dates_support_current_on_the_recorded_day(day, preci
     with duckdb.connect() as con:
         _project_rows(con, [edge | {"audience": "publishable"}], day)
         assert con.execute("""SELECT date_precision, is_current, assumed_open,
+                                split_part(episode_evidence, chr(31), 1),
+                                split_part(episode_evidence, chr(31), 3),
                                 split_part(episode_evidence, chr(31), 6)
                               FROM projected_relationships""").fetchall() == [
-            (precision, current, False, "seed:witnesses#listing")
+            (precision, current, False, day, precision, "seed:witnesses#listing")
         ]
+        hit = con.execute("FROM official_tenures(?::DATE, ?::DATE)", [day, day]).fetchone()
+        assert bool(hit) == current
         guard = next(r["query"] for r in relationship_guards() if r["name"] == "guard:relationship-dates")
         guard = guard.replace("${object}", "projected_relationships")
         assert con.execute(guard).fetchone() == (0,)
         con.execute("UPDATE projected_relationships SET is_current = TRUE")
         assert con.execute(guard).fetchone() == (0 if current else 1,)
+        con.execute("UPDATE projected_relationships SET date_precision = 'year', is_current = FALSE")
+        assert con.execute(guard).fetchone() == (1,)
 
 
-def test_year_only_witness_dates_are_not_january_first_appearances():
+def test_legacy_hearing_year_proxies_cannot_establish_interval_overlap():
     with duckdb.connect() as con:
         _project(con)
         con.execute("""UPDATE projected_relationships SET relationship_type='testified_representing',
@@ -151,7 +159,8 @@ def test_year_only_witness_dates_are_not_january_first_appearances():
                        WHERE audience='publishable'""")
         for day in ("2015-01-01", "2015-03-04", "2015-12-31"):
             assert not con.execute("FROM official_tenures(?::DATE, ?::DATE)", [day, day]).fetchall()
-        assert con.execute("FROM official_tenures(DATE '2015-01-01', DATE '2015-12-31')").fetchone()
+        for end in ("2015-12-31", "2016-12-31"):
+            assert not con.execute("FROM official_tenures(DATE '2015-01-01', ?::DATE)", [end]).fetchall()
 
 
 @pytest.mark.parametrize("mutation", [

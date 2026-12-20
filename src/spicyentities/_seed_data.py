@@ -1074,7 +1074,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             _col("assumed_open", "boolean", "Whether is_current rests only on the E5 inference: a standing role with no stated end, current for ten years past its most recent filing on or before as_of (guards.OPEN_ENDED_ROLES). Read from the episode's first_observed_on and last_observed_on: first <= as_of <= last + 10 years, exact because the landing refuses a role with two consecutive filings more than ten years apart.", required=True),
             _col("asserted_by", "string", "Every asserter, sorted and joined by '; '.", required=True),
             _col("episode_count", "integer", "Assertion episodes behind the key.", required=True),
-            _col("date_precision", "string", "Resolution of recorded dates. Use episode_evidence for individual intervals, including gaps.", required=True),
+            _col("date_precision", "string", "Resolution of recorded dates. Unknown hearing dates retain the raw placeholder bounds, which cannot establish a day or year. Use episode_evidence for individual intervals, including gaps.", required=True),
             _col("episode_evidence", "string", "Publishable episodes separated by ASCII 30. Fields separated by ASCII 31 are valid_from, valid_through (blank if open), date_precision, validity_basis, asserted_by and evidence_locator."),
             _col("conflict", "boolean", "Whether two asserters state different overall intervals.", required=True),
             _col("audience", "string", "Publication tier: publishable only when every episode and both endpoints are.", required=True),

@@ -29,6 +29,9 @@ SELECT * FROM episodes
 -- For dates known only to a year or month, require the query to cover
 -- the complete possible start or end period before asserting an overlap.
 WHERE date_precision IN ('year', 'month', 'exact_day', 'congress')
+  -- Older releases called some hearing dates 'year' even when the only
+  -- evidence was a Congress number. Never match those proxies to a range.
+  AND (relationship_type <> 'testified_representing' OR date_precision = 'exact_day')
   AND range_from <= range_through
   -- A prior position is reported on filings. Only the first and last
   -- observations are retained. Neither supports service between filings.

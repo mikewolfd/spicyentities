@@ -385,7 +385,19 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert cat["selections"][0]["observedAt"] == SEED_OBSERVED_AT
     for name in ("seed-manifest.json", "release-summary.json"):
         assert json.loads((data_dir / name).read_bytes())["releaseId"] == release.release_id
-    run, = cat["runs"]
+    relationship_version = release.bindings["answers/projected-relationships"]
+    assert len(cat["runs"]) == 2
+    run, = (entry for entry in cat["runs"] if relationship_version in entry["outputs"])
+    counts_run, = (entry for entry in cat["runs"] if relationship_version in entry["inputs"])
+    assert set(counts_run["outputs"]) == {release.bindings[f"answers/{kind}-crosswalk"]
+                                          for kind in ("person", "organization")}
+    counts_receipt, = (data_dir / "evidence/crosswalk-job").glob("job-*/receipt.json")
+    counts = json.loads(counts_receipt.read_bytes())
+    assert counts_run["reference"]["value"]["requestSha256"] == counts["request"]["sha256"]
+    assert sha256((data_dir / "seed-crosswalks.job.json").read_bytes()).hexdigest() == counts["request"]["sha256"]
+    derived = data_dir / "tables/answers/projected-relationships.parquet"
+    assert {entry["path"]:entry["sha256"] for entry in counts["inputs"]}[str(derived)] == version_pins[derived.as_uri()]
+    assert datetime.fromisoformat(run["endedAt"]) <= datetime.fromisoformat(counts_run["startedAt"])
     started_at, ended_at = (datetime.fromisoformat(run[field]) for field in ("startedAt", "endedAt"))
     assert started_at <= ended_at <= datetime.now(UTC)
     assert started_at != datetime.fromisoformat(SEED_OBSERVED_AT)
@@ -503,7 +515,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
         bindings={
             "people": release.bindings["linked/people"],
             "entity_identifiers": release.bindings["linked/entity-identifiers"],
-            "entity_relationships": release.bindings["linked/entity-relationships"],
+            "projected_relationships": release.bindings["answers/projected-relationships"],
         },
         sql=person_sql,
         adapter=adapter,
@@ -517,7 +529,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert by_person[avery]["bioguide_id"] == "X999991"
     assert by_person[avery]["fec_candidate_id"] == "H8CA99991"
     assert by_person[avery]["identifier_count"] == 2
-    assert by_person[avery]["affiliation_count"] == 1
+    assert by_person[avery]["affiliation_count"] == 0  # internal fixture edges are excluded
     assert by_person[ledger.id_for("person", "fjc", "999999992")]["fjc_nid"] == "999999992"
     assert by_person[ledger.id_for("person", "nppes", "1999999919")]["npi"] == "1999999919"
     # Two people named Avery Example stay two entities: identity is never name-derived.
@@ -538,7 +550,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
         bindings={
             "organizations": release.bindings["linked/organizations"],
             "entity_identifiers": release.bindings["linked/entity-identifiers"],
-            "entity_relationships": release.bindings["linked/entity-relationships"],
+            "projected_relationships": release.bindings["answers/projected-relationships"],
         },
         sql=org_sql,
         adapter=adapter,
@@ -574,7 +586,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
         cat_dir, expected_lock_sha256=release.lock_sha256,
         bindings={"organizations": release.bindings["linked/organizations"],
                   "entity_identifiers": release.bindings["linked/entity-identifiers"],
-                  "entity_relationships": release.bindings["linked/entity-relationships"]},
+                  "projected_relationships": release.bindings["answers/projected-relationships"]},
         sql=fixtures_only((DATAMAP_ROOT / "answers/sql/organization_crosswalk.sql").read_text(encoding="utf-8").replace(
             "$as_of", "'2001-06-01'"), "org_id"),
         adapter=adapter, scratch=tmp_path / "scratch_org_2001", permitted_roots=permitted, max_rows=50,
@@ -1339,7 +1351,7 @@ class _SeedBackend:
 
     def execute_job(self, *args, job_spec, **kwargs):
         self.calls.append("execute_job")
-        if self.failure == "execute_job":
+        if self.failure == "execute_job" or (self.failure == "crosswalk_job" and job_spec["id"].endswith(":seed-crosswalks")):
             raise RuntimeError("Injected job failure")
         for output in job_spec["outputs"]:
             pq.write_table(pa.table({"probe": [1]}), output["path"])
@@ -1502,13 +1514,13 @@ def _snapshot(root: Path) -> dict[Path, bytes | Path | None]:
     }
 
 
-@pytest.mark.parametrize("failure", ["execute_job", "build_catalog", "export_frozen_catalog_release", "select"])
+@pytest.mark.parametrize("failure", ["execute_job", "crosswalk_job", "build_catalog", "export_frozen_catalog_release", "select"])
 def test_seed_release_preserves_both_outputs_on_failure(tmp_path, fake_docspec, failure, monkeypatch) -> None:
     catalog = tmp_path / "catalog"
     data = tmp_path / "data"
     backend = _SeedBackend()
     build_seed_release(catalog, data_dir=data, backend=backend, docspec=fake_docspec, fixture_only=True)
-    assert backend.calls == ["execute_job", "build_catalog", "export_frozen_catalog_release"]
+    assert backend.calls == ["execute_job", "execute_job", "build_catalog", "export_frozen_catalog_release"]
     before = _snapshot(tmp_path)
     backend.failure = failure
     if failure == "select":

@@ -199,25 +199,15 @@ def test_organization_crosswalk_sql_compact_fixture_parity() -> None:
             ]),
         ),
     )
-    con.register(
-        "entity_relationships",
-        pa.table(
-            {
-                # Includes both directions (person->org and org->person), duplicate episodes for same pair,
-                # and an edge with an expired person identifier (must not be counted).
-                "subject_system": ["bioguide", "bioguide", "sec", "sec_person"],
-                "subject_identifier": ["B000001", "B000001", "0000000003", "0000000013"],
-                "object_system": ["fec_committee", "fec_committee", "sec_person", "sec"],
-                "object_identifier": ["C00000002", "C00000002", "0000000012", "0000000003"],
-            },
-            schema=pa.schema([
-                ("subject_system", pa.string()),
-                ("subject_identifier", pa.string()),
-                ("object_system", pa.string()),
-                ("object_identifier", pa.string()),
-            ]),
-        ),
-    )
+    # The earlier projection job has removed the expired identifier. Two relationships
+    # involving the same person count once and an internal row must not affect the total.
+    con.execute(f"""CREATE TABLE projected_relationships AS
+        SELECT *, DATE '{AS_OF}' AS as_of FROM (VALUES
+            ('person','person:0001','organization','org:0002','k1','publishable'),
+            ('person','person:0001','organization','org:0002','k2','publishable'),
+            ('organization','org:0003','person','person:0002','k3','publishable'),
+            ('person','person:0003','organization','org:0003','k4','internal_evidence_only')
+        ) q(subject_kind,subject_entity_id,object_kind,object_entity_id,relationship_key,audience)""")
 
     rel = con.execute(_read_sql("organization_crosswalk.sql"))
     cols = [desc[0] for desc in rel.description]
@@ -250,6 +240,8 @@ def test_organization_crosswalk_sql_compact_fixture_parity() -> None:
     assert rows["org:0004"]["identifier_count"] == 0
     assert rows["org:0004"]["uei"] is None
     assert rows["org:0004"]["affiliated_person_count"] == 0
+    older = _read_sql("organization_crosswalk.sql", as_of="2001-06-01")
+    assert con.execute(f"SELECT count(affiliated_person_count) FROM ({older}) t").fetchone() == (0,)
 
 
 def test_entity_resolution_sql_compact_fixture_parity() -> None:

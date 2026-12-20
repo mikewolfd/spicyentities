@@ -610,12 +610,10 @@
         "inputs": {
           "people": "/linked/people",
           "entity_identifiers": "/linked/entity-identifiers",
-          "entity_relationships": "/linked/entity-relationships"
+          "projected_relationships": "/answers/projected-relationships"
         },
         "relationships": [
-          "urn:spicyentities:relationship:entity-identifiers-person",
-          "urn:spicyentities:relationship:entity-relationships-subject",
-          "urn:spicyentities:relationship:entity-relationships-object"
+          "urn:spicyentities:relationship:entity-identifiers-person"
         ],
         "parameters": {
           "type": "object",
@@ -639,12 +637,10 @@
         "inputs": {
           "organizations": "/linked/organizations",
           "entity_identifiers": "/linked/entity-identifiers",
-          "entity_relationships": "/linked/entity-relationships"
+          "projected_relationships": "/answers/projected-relationships"
         },
         "relationships": [
-          "urn:spicyentities:relationship:entity-identifiers-org",
-          "urn:spicyentities:relationship:entity-relationships-subject",
-          "urn:spicyentities:relationship:entity-relationships-object"
+          "urn:spicyentities:relationship:entity-identifiers-org"
         ],
         "parameters": {
           "type": "object",

@@ -20,27 +20,23 @@ projected AS (
   FROM current_ids
   GROUP BY person_id
 ),
--- Standing relationships to organizations, the person resolved through a current identifier (distinct keys).
--- The person-endpoint systems of the relationship vocabulary are listed literally (a filter, not a hash
--- table over the edges; tests pin the list to guards.RELATIONSHIP_TYPES), so the only hash join builds on
--- the identifiers while the edges stream past.
-person_edges AS (
-  SELECT relationship_key, subject_system AS source_system, subject_identifier AS source_identifier
-  FROM entity_relationships
-  WHERE object_kind = 'organization' AND subject_system IN ('bioguide', 'courtlistener_person', 'ct_witness_appearance', 'fec_candidate', 'fjc', 'lda_lobbyist', 'sec_person', 'senate_nomination')
-  UNION ALL
-  SELECT relationship_key, object_system, object_identifier
-  FROM entity_relationships
-  WHERE subject_kind = 'organization' AND object_system IN ('bioguide', 'courtlistener_person', 'ct_witness_appearance', 'fec_candidate', 'fjc', 'lda_lobbyist', 'sec_person', 'senate_nomination')
+-- Use only release-matched public relationships, including resolved mentions.
+-- A different identifier date cannot stand in for a historical relationship snapshot.
+snapshot AS (
+  SELECT MIN(as_of) AS first_day, MAX(as_of) AS last_day FROM projected_relationships
 ),
-affil AS (
-  SELECT DISTINCT c.person_id, e.relationship_key
-  FROM current_ids AS c
-  JOIN person_edges AS e ON e.source_system = c.source_system AND e.source_identifier = c.source_identifier
+links AS (
+  SELECT CASE WHEN subject_kind = 'person' THEN subject_entity_id ELSE object_entity_id END AS person_id,
+         CASE WHEN subject_kind = 'organization' THEN subject_entity_id ELSE object_entity_id END AS org_id,
+         relationship_key
+  FROM projected_relationships
+  WHERE audience = 'publishable' AND as_of = CAST($as_of AS DATE)
+    AND ((subject_kind = 'person' AND object_kind = 'organization')
+      OR (subject_kind = 'organization' AND object_kind = 'person'))
 ),
 affil_counts AS (
   SELECT person_id, COUNT(relationship_key) AS affiliation_count
-  FROM affil
+  FROM (SELECT DISTINCT person_id, relationship_key FROM links) AS unique_links
   GROUP BY person_id
 )
 SELECT
@@ -58,8 +54,11 @@ SELECT
   x.fec_candidate_id,
   x.npi,
   COALESCE(x.identifier_count, CAST(0 AS BIGINT)) AS identifier_count,
-  COALESCE(ac.affiliation_count, CAST(0 AS BIGINT)) AS affiliation_count,
+  CASE WHEN snapshot.first_day IS NULL OR
+            (snapshot.first_day = CAST($as_of AS DATE) AND snapshot.last_day = CAST($as_of AS DATE))
+       THEN COALESCE(ac.affiliation_count, CAST(0 AS BIGINT)) END AS affiliation_count,
   x.icpsr_id
 FROM people AS p
+CROSS JOIN snapshot
 LEFT JOIN projected AS x ON x.person_id = p.person_id
 LEFT JOIN affil_counts AS ac ON ac.person_id = p.person_id

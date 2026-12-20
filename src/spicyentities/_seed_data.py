@@ -994,7 +994,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("fec_candidate_id", "string", "FEC candidate ID; the smallest when several are current.", defn="fec-candidate-id"),
                 _col("npi", "string", "CMS 10-digit clinician NPI.", defn="npi"),
                 _col("identifier_count", "integer", "Count of current external identifiers held by this person.", required=True),
-                _col("affiliation_count", "integer", "Count of distinct standing relationships (linked/entity-relationships keys) joining this person to an organization endpoint, the person resolved through an identifier current at as_of. DIRECT IDENTIFIERS ONLY: the person side is never resolved through a mention judgement here; answers/projected-relationships is the resolved view (owner B6 spike: reading it within the build exceeded the 512 MB pool).", required=True),
+                _col("affiliation_count", "integer", "Distinct published relationship keys connecting this person to an organization, including reviewed mentions resolved at the release date. Historical identifier queries at other dates have no count.", required=True),
                 _col("icpsr_id", "string", "First current Voteview ICPSR code in lexical order. For party changes and re-entry, join all codes through entity-identifiers where source_system is icpsr.", defn="icpsr-id"),
             ],
         ),
@@ -1023,7 +1023,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("state", "string", "Two-letter state or jurisdiction code."),
                 _col("country", "string", "Country code when known."),
                 _col("identifier_count", "integer", "Count of current external identifiers held by this organization.", required=True),
-                _col("affiliated_person_count", "integer", "Count of distinct people joined to this organization by a standing relationship, both ends resolved through identifiers current at as_of. DIRECT IDENTIFIERS ONLY: an organization named by a mention (committee seats, connected organizations) is not counted; answers/projected-relationships resolves mentions (owner B6 spike: reading it within the build exceeded the 512 MB pool).", required=True),
+                _col("affiliated_person_count", "integer", "Distinct people connected to this organization by a published relationship, including reviewed mentions resolved at the release date. Historical identifier queries at other dates have no count.", required=True),
             ],
         ),
         _table(
@@ -1278,12 +1278,10 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             "inputs": {
                 "people": "/linked/people",
                 "entity_identifiers": "/linked/entity-identifiers",
-                "entity_relationships": "/linked/entity-relationships",
+                "projected_relationships": "/answers/projected-relationships",
             },
             "relationships": [
                 f"{PROJECT_URN}:relationship:entity-identifiers-person",
-                f"{PROJECT_URN}:relationship:entity-relationships-subject",
-                f"{PROJECT_URN}:relationship:entity-relationships-object",
             ],
             "parameters": AS_OF_PARAMETERS,
             "resultDataset": "person-crosswalk",
@@ -1295,12 +1293,10 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             "inputs": {
                 "organizations": "/linked/organizations",
                 "entity_identifiers": "/linked/entity-identifiers",
-                "entity_relationships": "/linked/entity-relationships",
+                "projected_relationships": "/answers/projected-relationships",
             },
             "relationships": [
                 f"{PROJECT_URN}:relationship:entity-identifiers-org",
-                f"{PROJECT_URN}:relationship:entity-relationships-subject",
-                f"{PROJECT_URN}:relationship:entity-relationships-object",
             ],
             "parameters": AS_OF_PARAMETERS,
             "resultDataset": "organization-crosswalk",

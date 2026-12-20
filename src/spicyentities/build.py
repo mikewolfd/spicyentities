@@ -303,7 +303,8 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # seed-v54 adds dated official service observations and their evidence.
 # seed-v55 adds the reviewed election nonprofit registrations and EIN aliases.
 # seed-v56 adds the CISA component in Agency Registry View 1.8.
-SEED_VERSION = "seed-v56"
+# seed-v57 counts public affiliations from the resolved, dated relationship file.
+SEED_VERSION = "seed-v57"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/organization-history": ("zz-organization-history",),
@@ -1093,7 +1094,10 @@ def _seed_recipes(
                     if not isinstance(ref, str):
                         raise ValueError(f"Seed recipe requires a local dataset input: {ref}")
                     input_alias = inventory.resolve(ref, namespace, "dataset").alias
-                    if input_alias in derived or input_alias not in schemas:
+                    if input_alias not in schemas or (input_alias in derived and not (
+                        input_alias == "answers/projected-relationships"
+                        and alias in {"answers/person-crosswalk", "answers/organization-crosswalk"}
+                    )):
                         raise ValueError(f"Seed recipe requires a supplied input dataset: {input_alias}")
                     if bound_inputs.setdefault(name, input_alias) != input_alias:
                         raise ValueError(f"Seed recipes bind {name!r} to different inputs")
@@ -1529,65 +1533,6 @@ def _materialize_seed(
         row_counts[alias] = table.num_rows
         del table
 
-    job_inputs_map: dict[str, dict[str, str]] = {}
-    job_steps: list[dict[str, Any]] = []
-    job_outputs: list[dict[str, Any]] = []
-    job_queries: list[dict[str, Any]] = []
-    rules_by_alias: dict[str, Sequence[Mapping[str, Any]]] = {}
-    input_aliases: set[str] = set()
-
-    for ds_alias, recipe in recipes.items():
-        step_name = ds_alias.rsplit("/", 1)[1].replace("-", "_")
-        for sql_table_name, input_alias in recipe.inputs.items():
-            input_aliases.add(input_alias)
-            job_inputs_map[sql_table_name] = {
-                "kind": "parquet",
-                "name": sql_table_name,
-                "path": str(parquet_paths[input_alias]),
-            }
-        out_pq = tables_dir / f"{ds_alias}.parquet"
-        out_pq.parent.mkdir(parents=True, exist_ok=True)
-        eff_odcs, _ = schemas_by_alias[ds_alias]
-        if fixture_only and ds_alias == "answers/witness-appearance-decisions":
-            eff_odcs = {
-                **eff_odcs,
-                "quality": witness_guards(
-                    FIXTURE_WITNESS_EXPECTED["events"],
-                    FIXTURE_WITNESS_EXPECTED["quarantined"],
-                ),
-            }
-        counters = backend.compile_quality_counters(eff_odcs, step_name)
-        job_queries.extend(counters["queries"])
-        rules_by_alias[ds_alias] = counters["rules"]
-        job_steps.append({"name": step_name, "sql": recipe.sql, "materialize": False,
-                          **({"parameters": {name: SEED_PARAMETERS[name] for name in recipe.parameters}}
-                             if recipe.parameters else {})})
-        # DocSpec requires unique export ordering keys. Keep the primary-key
-        # order and break ties with a column omitted from the Parquet output,
-        # so the ODCS counters can inspect duplicate keys.
-        sort_fields = (*recipe.order_by, "_seed_row_number")
-        job_outputs.append(
-            {
-                "name": step_name,
-                "path": str(out_pq),
-                "sql": f"SELECT *, ROW_NUMBER() OVER () AS _seed_row_number FROM {step_name}",
-                "settings": {
-                    "profile": "whole",
-                    # 64Ki-row groups: at 8Ki the ~0.9M-row organization answers wrote ~110 row
-                    # groups, whose footer exceeded DocSpec's metadata allowance (ss-kssi P4).
-                    "row_group_rows": 1 << 16,
-                    "order_by": [{"field": col, "direction": "asc", "nulls": "nulls_last"} for col in sort_fields],
-                    "columns": [p["name"] for p in eff_odcs["properties"]],
-                    "dictionary_columns": [],
-                    "delta_columns": [],
-                    "key_column": None,
-                    "created_by": "spicyentities",
-                    "footer_limit": 1 << 20,
-                },
-            }
-        )
-        parquet_paths[ds_alias] = out_pq
-
     # Retain the previously accepted judgements (or an empty table on a first release)
     # as the history guard's comparand, beside this release's own data.
     # A bootstrap is named in the input path, so the DocSpec receipt records it too.
@@ -1599,8 +1544,6 @@ def _materialize_seed(
     else:
         pq.write_table(schemas_by_alias["linked/entity-judgements"][1].empty_table(), prior_path)
     input_digests[str(prior_path)] = sha256(prior_path.read_bytes()).hexdigest()
-    job_inputs_map["prior_entity_judgements"] = {"kind": "parquet", "name": "prior_entity_judgements",
-                                                 "path": str(prior_path)}
     # The accepted release's queue: guard:settled-queue-rows-preserved's comparand (empty when it has none).
     prior_queue = backing_dir / ("prior/review-queue.parquet" if prior.queue is not None
                                  else "prior/review-queue.empty.parquet")
@@ -1609,36 +1552,113 @@ def _materialize_seed(
     else:
         pq.write_table(schemas_by_alias["linked/review-queue"][1].empty_table(), prior_queue)
     input_digests[str(prior_queue)] = sha256(prior_queue.read_bytes()).hexdigest()
-    job_inputs_map["prior_review_queue"] = {"kind": "parquet", "name": "prior_review_queue", "path": str(prior_queue)}
 
-    scratch = backing_dir / "scratch"
-    scratch.mkdir()
-    job_spec = {
-        "id": "urn:spicyentities:job:seed-materialize",
-        "scratch": str(scratch),
-        "inputs": [job_inputs_map[k] for k in sorted(job_inputs_map)],
-        "steps": job_steps,
-        "outputs": job_outputs,
-        "queries": job_queries,
-    }
-    spec_path = backing_dir / "seed-materialize.job.json"
-    _write_json(spec_path, job_spec)
-
-    bound_input_digests = {item["path"]: input_digests[item["path"]] for item in job_spec["inputs"]}
-    run_started = datetime.now(UTC)
-    exec_res = backend.execute_job(
-        docspec_bin,
-        FIXTURE_DOCSPEC_LIMITS if fixture_only else SEED_JOB_LIMITS,
-        evidence_dir=evidence_dir / "job",
-        timeout=SEED_JOB_TIMEOUT,
-        job_spec=job_spec,
-        input_digests=bound_input_digests,
-        spec_path=spec_path,
+    # Parameterized DocSpec views are re-evaluated at each reference. Finish
+    # the projection once, check it, then pin those exact bytes in the second job.
+    crosswalks = {"answers/person-crosswalk", "answers/organization-crosswalk"}
+    batches = (
+        ("seed-materialize", {a:r for a,r in recipes.items() if a not in crosswalks}),
+        ("seed-crosswalks", {a:r for a,r in recipes.items() if a in crosswalks}),
     )
-    run_ended = datetime.now(UTC)
-    if exec_res.get("status") != "succeeded":
-        raise RuntimeError(f"DocSpec seed materialization failed: {exec_res}")
-    _check_seed_quality_counters(rules_by_alias, exec_res)
+    runs = []
+    for job_name, batch in batches:
+        first = job_name == "seed-materialize"
+        job_inputs_map: dict[str, dict[str, str]] = {}
+        job_steps: list[dict[str, Any]] = []
+        job_outputs: list[dict[str, Any]] = []
+        job_queries: list[dict[str, Any]] = []
+        rules_by_alias: dict[str, Sequence[Mapping[str, Any]]] = {}
+        input_aliases: set[str] = set()
+
+        for ds_alias, recipe in batch.items():
+            step_name = ds_alias.rsplit("/", 1)[1].replace("-", "_")
+            for sql_table_name, input_alias in recipe.inputs.items():
+                input_aliases.add(input_alias)
+                job_inputs_map[sql_table_name] = {
+                    "kind": "parquet",
+                    "name": sql_table_name,
+                    "path": str(parquet_paths[input_alias]),
+                }
+            out_pq = tables_dir / f"{ds_alias}.parquet"
+            out_pq.parent.mkdir(parents=True, exist_ok=True)
+            eff_odcs, _ = schemas_by_alias[ds_alias]
+            if fixture_only and ds_alias == "answers/witness-appearance-decisions":
+                eff_odcs = {
+                    **eff_odcs,
+                    "quality": witness_guards(
+                        FIXTURE_WITNESS_EXPECTED["events"],
+                        FIXTURE_WITNESS_EXPECTED["quarantined"],
+                    ),
+                }
+            counters = backend.compile_quality_counters(eff_odcs, step_name)
+            job_queries.extend(counters["queries"])
+            rules_by_alias[ds_alias] = counters["rules"]
+            job_steps.append({"name": step_name, "sql": recipe.sql, "materialize": False,
+                              **({"parameters": {name: SEED_PARAMETERS[name] for name in recipe.parameters}}
+                                 if recipe.parameters else {})})
+            # DocSpec requires unique export ordering keys. Keep the primary-key
+            # order and break ties with a column omitted from the Parquet output,
+            # so the ODCS counters can inspect duplicate keys.
+            sort_fields = (*recipe.order_by, "_seed_row_number")
+            job_outputs.append(
+                {
+                    "name": step_name,
+                    "path": str(out_pq),
+                    "sql": f"SELECT *, ROW_NUMBER() OVER () AS _seed_row_number FROM {step_name}",
+                    "settings": {
+                        "profile": "whole",
+                        # 64Ki-row groups: at 8Ki the ~0.9M-row organization answers wrote ~110 row
+                        # groups, whose footer exceeded DocSpec's metadata allowance (ss-kssi P4).
+                        "row_group_rows": 1 << 16,
+                        "order_by": [{"field": col, "direction": "asc", "nulls": "nulls_last"} for col in sort_fields],
+                        "columns": [p["name"] for p in eff_odcs["properties"]],
+                        "dictionary_columns": [],
+                        "delta_columns": [],
+                        "key_column": None,
+                        "created_by": "spicyentities",
+                        "footer_limit": 1 << 20,
+                    },
+                }
+            )
+            parquet_paths[ds_alias] = out_pq
+
+        if first:
+            job_inputs_map["prior_entity_judgements"] = {"kind": "parquet", "name": "prior_entity_judgements",
+                                                         "path": str(prior_path)}
+            job_inputs_map["prior_review_queue"] = {"kind": "parquet", "name": "prior_review_queue", "path": str(prior_queue)}
+
+        scratch = backing_dir / ("scratch" if first else "crosswalk-scratch")
+        scratch.mkdir()
+        job_spec = {
+            "id": f"urn:spicyentities:job:{job_name}",
+            "scratch": str(scratch),
+            "inputs": [job_inputs_map[k] for k in sorted(job_inputs_map)],
+            "steps": job_steps,
+            "outputs": job_outputs,
+            "queries": job_queries,
+        }
+        spec_path = backing_dir / f"{job_name}.job.json"
+        _write_json(spec_path, job_spec)
+
+        bound_input_digests = {item["path"]: input_digests[item["path"]] for item in job_spec["inputs"]}
+        run_started = datetime.now(UTC)
+        exec_res = backend.execute_job(
+            docspec_bin,
+            FIXTURE_DOCSPEC_LIMITS if fixture_only else SEED_JOB_LIMITS,
+            evidence_dir=evidence_dir / ("job" if first else "crosswalk-job"),
+            timeout=SEED_JOB_TIMEOUT,
+            job_spec=job_spec,
+            input_digests=bound_input_digests,
+            spec_path=spec_path,
+        )
+        run_ended = datetime.now(UTC)
+        if exec_res.get("status") != "succeeded":
+            raise RuntimeError(f"DocSpec seed materialization failed: {exec_res}")
+        _check_seed_quality_counters(rules_by_alias, exec_res)
+        for alias in batch:
+            path = parquet_paths[alias]
+            input_digests[str(path)] = stream_digest(path)
+        runs.append((spec_path, run_started, run_ended, sorted(input_aliases), sorted(batch)))
     if not fixture_only:
         # ss-scgs / ss-i77f: check every active merge-bearing person stratum in the built release against est-v3 + pinned
         # post-estimate audit evidence; runs after DocSpec SQL guards so structural failcases report their named guard.
@@ -1839,8 +1859,9 @@ def _materialize_seed(
     # the RL4 standing-role file (a sec-dera locator's digest names the derived file, not the publisher records).
     for alias, systems in DECIDING_INPUTS.items():
         alias_sources[alias] |= {source_by_system[system] for system in systems if system in source_by_system}
-    for alias, recipe in recipes.items():
-        alias_sources[alias] = set().union(*(alias_sources[path] for path in recipe.inputs.values()))
+    for _, batch in batches:
+        for alias, recipe in batch.items():
+            alias_sources[alias] = set().union(*(alias_sources[path] for path in recipe.inputs.values()))
 
     versions: list[dict[str, Any]] = []
     representations: list[dict[str, Any]] = []
@@ -1881,12 +1902,34 @@ def _materialize_seed(
             }
         )
 
-    input_version_ids = [bindings[alias] for alias in sorted(input_aliases)]
-    output_version_ids = [bindings[alias] for alias in sorted(recipes)]
-    started_at = run_started.isoformat().replace("+00:00", "Z")
-    ended_at = run_ended.isoformat().replace("+00:00", "Z")
-    run_reference = {"requestSha256": sha256(spec_path.read_bytes()).hexdigest(), "startedAt": started_at}
-    run_digest = sha256(_json_bytes(run_reference)).hexdigest()
+    run_records = []
+    for spec_path, run_started, run_ended, inputs, outputs in runs:
+        input_version_ids = [bindings[alias] for alias in inputs]
+        output_version_ids = [bindings[alias] for alias in outputs]
+        started_at = run_started.isoformat().replace("+00:00", "Z")
+        ended_at = run_ended.isoformat().replace("+00:00", "Z")
+        run_reference = {"requestSha256": sha256(spec_path.read_bytes()).hexdigest(), "startedAt": started_at}
+        run_digest = sha256(_json_bytes(run_reference)).hexdigest()
+
+        run_records.append({
+            "id": f"{PROJECT_URN}:run:{run_digest}",
+            "reference": {
+                "scheme": f"{PROJECT_URN}:seed-run",
+                "authority": SEED_AUTHORITY,
+                "value": run_reference,
+            },
+            "inputs": input_version_ids,
+            "inputCoverage": {
+                "status": "partial",
+                "scope": "Selected illustrative rows for derived entity tables.",
+            },
+            "outputs": output_version_ids,
+            "outcome": "succeeded",
+            "observedAt": ended_at,
+            "startedAt": started_at,
+            "endedAt": ended_at,
+            "record": owner_record,
+        })
 
     metadata_path = backing_dir / "metadata.json"
     _write_json(
@@ -1896,27 +1939,7 @@ def _materialize_seed(
             "sources": source_occurrences,
             "versions": versions,
             "representations": representations,
-            "runs": [
-                {
-                    "id": f"{PROJECT_URN}:run:{run_digest}",
-                    "reference": {
-                        "scheme": f"{PROJECT_URN}:seed-run",
-                        "authority": SEED_AUTHORITY,
-                        "value": run_reference,
-                    },
-                    "inputs": input_version_ids,
-                    "inputCoverage": {
-                        "status": "partial",
-                        "scope": "Selected illustrative rows for derived entity tables.",
-                    },
-                    "outputs": output_version_ids,
-                    "outcome": "succeeded",
-                    "observedAt": ended_at,
-                    "startedAt": started_at,
-                    "endedAt": ended_at,
-                    "record": owner_record,
-                }
-            ],
+            "runs": run_records,
             "releases": [
                 {
                     "id": release_id,

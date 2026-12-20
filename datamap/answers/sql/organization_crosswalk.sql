@@ -43,56 +43,23 @@ rare_projected AS (
      OR source_system = 'lda_client'
   GROUP BY org_id
 ),
--- People joined to the organization by a standing relationship, both ends through current identifiers.
-person_ids AS (
-  SELECT person_id, source_system, source_identifier
-  FROM entity_identifiers
-  WHERE entity_kind = 'person'
-    AND source_system IN ('bioguide', 'courtlistener_person', 'ct_witness_appearance', 'fec_candidate', 'fjc', 'lda_lobbyist', 'sec_person', 'senate_nomination')
-    AND (valid_from IS NULL OR valid_from <= CAST($as_of AS DATE))
-    AND (valid_through IS NULL OR valid_through >= CAST($as_of AS DATE))
+-- Use only release-matched public relationships, including resolved mentions.
+-- A different identifier date cannot stand in for a historical relationship snapshot.
+snapshot AS (
+  SELECT MIN(as_of) AS first_day, MAX(as_of) AS last_day FROM projected_relationships
 ),
--- Person/organization edges as (person side, organization side). Endpoint systems are listed literally
--- (filters, not hash tables over the edges; tests pin the lists to guards.RELATIONSHIP_TYPES).
--- Semi-join the organization side against landed org identifiers BEFORE joining person_ids so unlanded
--- latent LDA registrant/client edges (~743K rows) are pruned immediately and never enter a large hash aggregate.
-pair_edges AS (
-  SELECT subject_system AS p_system, subject_identifier AS p_identifier,
-    object_system AS o_system, object_identifier AS o_identifier
-  FROM entity_relationships
-  WHERE subject_system IN ('bioguide', 'courtlistener_person', 'ct_witness_appearance', 'fec_candidate', 'fjc', 'lda_lobbyist', 'sec_person', 'senate_nomination')
-    AND object_system IN ('courtlistener_court', 'fdic_cert', 'fec_committee', 'federal_agencies', 'fjc_court_label', 'house_committee', 'ipeds_system', 'ipeds_unitid', 'lda_client', 'lda_registrant', 'ror', 'sam', 'sec')
-  UNION ALL
-  SELECT object_system, object_identifier, subject_system, subject_identifier
-  FROM entity_relationships
-  WHERE object_system IN ('bioguide', 'courtlistener_person', 'ct_witness_appearance', 'fec_candidate', 'fjc', 'lda_lobbyist', 'sec_person', 'senate_nomination')
-    AND subject_system IN ('courtlistener_court', 'fdic_cert', 'fec_committee', 'federal_agencies', 'fjc_court_label', 'house_committee', 'ipeds_system', 'ipeds_unitid', 'lda_client', 'lda_registrant', 'ror', 'sam', 'sec')
-),
-pair_org_keys AS (
-  SELECT DISTINCT o_system, o_identifier
-  FROM pair_edges
-),
-landed_pair_orgs AS (
-  SELECT c.org_id, c.source_system, c.source_identifier
-  FROM pair_org_keys AS k
-  JOIN current_ids AS c ON c.source_system = k.o_system AND c.source_identifier = k.o_identifier
-  WHERE c.source_system IN ('courtlistener_court', 'fdic_cert', 'fec_committee', 'federal_agencies', 'fjc_court_label', 'house_committee', 'ipeds_system', 'ipeds_unitid', 'lda_client', 'lda_registrant', 'ror', 'sam', 'sec')
-),
-org_pairs AS (
-  SELECT DISTINCT o.org_id, e.p_system, e.p_identifier
-  FROM landed_pair_orgs AS o
-  JOIN pair_edges AS e ON e.o_system = o.source_system AND e.o_identifier = o.source_identifier
-),
-distinct_org_people AS (
-  SELECT DISTINCT op.org_id, p.person_id
-  FROM org_pairs AS op
-  JOIN person_ids AS p ON p.source_system = op.p_system AND p.source_identifier = op.p_identifier
+links AS (
+  SELECT CASE WHEN subject_kind = 'person' THEN subject_entity_id ELSE object_entity_id END AS person_id,
+         CASE WHEN subject_kind = 'organization' THEN subject_entity_id ELSE object_entity_id END AS org_id,
+         relationship_key
+  FROM projected_relationships
+  WHERE audience = 'publishable' AND as_of = CAST($as_of AS DATE)
+    AND ((subject_kind = 'person' AND object_kind = 'organization')
+      OR (subject_kind = 'organization' AND object_kind = 'person'))
 ),
 people_counts AS (
-  SELECT
-    org_id,
-    COUNT(person_id) AS affiliated_person_count
-  FROM distinct_org_people
+  SELECT org_id, COUNT(person_id) AS affiliated_person_count
+  FROM (SELECT DISTINCT org_id, person_id FROM links) AS unique_links
   GROUP BY org_id
 )
 SELECT
@@ -114,8 +81,11 @@ SELECT
   o.state,
   o.country,
   COALESCE(x.identifier_count, CAST(0 AS BIGINT)) AS identifier_count,
-  COALESCE(pc.affiliated_person_count, CAST(0 AS BIGINT)) AS affiliated_person_count
+  CASE WHEN snapshot.first_day IS NULL OR
+            (snapshot.first_day = CAST($as_of AS DATE) AND snapshot.last_day = CAST($as_of AS DATE))
+       THEN COALESCE(pc.affiliated_person_count, CAST(0 AS BIGINT)) END AS affiliated_person_count
 FROM organizations AS o
+CROSS JOIN snapshot
 LEFT JOIN base_projected AS x ON x.org_id = o.org_id
 LEFT JOIN fec_projected AS f ON f.org_id = o.org_id
 LEFT JOIN rare_projected AS r ON r.org_id = o.org_id

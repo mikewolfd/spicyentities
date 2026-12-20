@@ -156,7 +156,7 @@
           "name": "affiliation_count",
           "logicalType": "integer",
           "physicalType": "BIGINT",
-          "description": "Count of distinct standing relationships (linked/entity-relationships keys) joining this person to an organization endpoint, the person resolved through an identifier current at as_of. DIRECT IDENTIFIERS ONLY: the person side is never resolved through a mention judgement here; answers/projected-relationships is the resolved view (owner B6 spike: reading it within the build exceeded the 512 MB pool).",
+          "description": "Distinct published relationship keys connecting this person to an organization, including reviewed mentions resolved at the release date. Historical identifier queries at other dates have no count.",
           "required": true
         },
         {
@@ -410,7 +410,7 @@
           "name": "affiliated_person_count",
           "logicalType": "integer",
           "physicalType": "BIGINT",
-          "description": "Count of distinct people joined to this organization by a standing relationship, both ends resolved through identifiers current at as_of. DIRECT IDENTIFIERS ONLY: an organization named by a mention (committee seats, connected organizations) is not counted; answers/projected-relationships resolves mentions (owner B6 spike: reading it within the build exceeded the 512 MB pool).",
+          "description": "Distinct people connected to this organization by a published relationship, including reviewed mentions resolved at the release date. Historical identifier queries at other dates have no count.",
           "required": true
         }
       ],

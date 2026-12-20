@@ -300,7 +300,8 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # seed-v52 appends the current Voteview identifier to the person crosswalk.
 # seed-v53 identifies government SAM registrations and reconciles the EAC headquarters.
 # seed-v54 adds dated official service observations and their evidence.
-SEED_VERSION = "seed-v54"
+# seed-v55 adds the reviewed election nonprofit registrations and EIN aliases.
+SEED_VERSION = "seed-v55"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/organization-history": ("zz-organization-history",),

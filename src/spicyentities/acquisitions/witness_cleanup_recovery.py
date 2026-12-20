@@ -71,7 +71,7 @@ from spicyentities.acquisitions.witness_all_public_mint import (
     MAX_DISTINCTIVE_TOKEN_DOC_FREQ,
     MAX_PASS1_TEMPORAL_GAP_YEARS,
     _GEO_AND_GENERIC_ORG_TOKENS,
-    _INTERNAL_ENGLISH_PREP_RE,
+    has_internal_phrase,
     _POS_NON_PERSON_DESC_RE,
     _SPLICED_OR_TRAILING_ROLE_RE,
     _STRONG_ORG_PHRASE_RE,
@@ -102,6 +102,7 @@ from spicyentities.acquisitions.witness_public_mint import (
     WITNESS_PUBLIC_MINT_DEDUPE_LINKS_SCHEMA,
     WITNESS_PUBLIC_MINT_MEMBERSHIPS_SCHEMA,
     WITNESS_PUBLIC_MINT_PEOPLE_SCHEMA,
+    _NON_HUMAN_TWO_INITIAL,
     _build_claims_bulk_arrow,
     _clean_str,
     _distinctive_org_tokens,
@@ -111,6 +112,8 @@ from spicyentities.acquisitions.witness_public_mint import (
     _receipt_bytes_match,
     _table_from_rows,
     clean_witness_name,
+    leading_initials,
+    supported_employers,
     extract_witness_state,
     normalize_witness_org,
     verify_ct_raw_pins,
@@ -248,10 +251,6 @@ _GPO_SGML_RE = re.compile(
 )
 _GPO_BROKEN_NICK_RE = re.compile(r"``([A-Za-z][A-Za-z.'-]{0,20})\s+([A-Z][A-Za-z.'-]+)$")
 _GPO_NICK_PAIR_RE = re.compile(r"\s*(?:\(?\s*``[^`'\"\r\n]{1,30}''\s*\)?)\s*")
-_TWO_INITIAL_GIVEN_RE = re.compile(
-    r"^[A-Z]\.?\s?[A-Z]\.?\s+(?:[A-Z][a-z'’-]{2,}|(?:Mc|Mac|O['’]|De|La|Van|Von)[A-Z][a-z]+)"
-    r"(?:\s+(?:Jr\.?|Sr\.?|II|III|IV))?$"
-)
 _PARTICLE_SURNAME_RE = re.compile(
     r"^(?:(?:St\.?|Van|Von|De|Del|Della|Di|Da|La|Le|El|Al|San|Santa|Mc|Mac)\s+)?[A-Z][A-Za-z'’\-]{1,22}$"
 )
@@ -358,12 +357,6 @@ _HUMAN_FIRST_UNBLOCK: frozenset[str] = frozenset({
     "grace", "grant", "chase", "faith", "hope", "joy", "ward", "lane", "wade", "cole", "clay",
     "dean", "dale", "glen", "reed", "ray", "call", "keys", "marshall", "sterling", "forest",
 })
-_NON_HUMAN_TWO_INITIAL: frozenset[str] = frozenset({
-    "US", "UK", "UN", "EU", "DC", "NY", "CA", "TX", "FL", "PA", "MD", "VA", "PH", "DR", "MR",
-    "MS", "ST", "PE", "RN", "JD", "DO", "OD", "MA", "BA", "BS",
-})
-
-
 def _names_strictly_compatible(name_a: str, name_b: str) -> bool:
     """Exact surname + compatible given name + non-conflicting middle/suffix via spicy_docs_persons."""
     na = sdp.normalize_person_name(name_a)
@@ -445,20 +438,6 @@ def _load_meeting_dates(ct_meetings_path: Path) -> dict[int, str]:
                 f"WHERE {id_col} IS NOT NULL AND {date_col} IS NOT NULL"
             ).fetchall()
         }
-    finally:
-        con.close()
-
-
-def _load_ct_org_names(ct_witnesses_path: Path) -> frozenset[str]:
-    con = duckdb.connect()
-    try:
-        return frozenset(
-            r[0]
-            for r in con.execute(
-                f"SELECT DISTINCT lower(trim(organization)) FROM read_parquet('{ct_witnesses_path}') "
-                f"WHERE organization IS NOT NULL AND length(trim(organization)) >= 4"
-            ).fetchall()
-        )
     finally:
         con.close()
 
@@ -551,8 +530,10 @@ def recover_dirty_witness_name(
         rule = "gpo_paired_backtick_nick"
 
     # 4. Surname-first leading credential prefix ("P.E. Zimmerman" | "Charles R.", "B.S.c. Capper" | "Judith ``Jude'' L.")
-    if cand_name is None and _LEADING_CRED_RE.match(n) and _is_clean_given_pos(p, known_givens):
-        surname = _LEADING_CRED_RE.sub("", n, count=1).strip()
+    pair = leading_initials(n)
+    credential = f"{pair[0]}.{pair[1]}. {n.split()[-1]}" if pair in _NON_HUMAN_TWO_INITIAL and not _TRAILING_GEN_SUFFIX_RE.search(n) else n
+    if cand_name is None and _LEADING_CRED_RE.match(credential) and _is_clean_given_pos(p, known_givens):
+        surname = _LEADING_CRED_RE.sub("", credential, count=1).strip()
         if surname and _PARTICLE_SURNAME_RE.match(surname):
             cand_name = _combine_given_and_surname(p, surname)
             cand_pos, cand_org = "", o
@@ -638,11 +619,18 @@ def recover_dirty_witness_name(
     # 10. Legitimate two-initial given names (`O.J. Oleka`, `J.D. Foster`, `T.J. Bonner`, `B.J. Penn`, `I.M. Destler`)
     if cand_name is None and reason == "initial_only_given_name":
         n_clean = _strip_nicks_and_sgml(n)
-        if _TWO_INITIAL_GIVEN_RE.match(n_clean) and not _is_clean_given_pos(p, known_givens):
-            init_tok = n_clean.split()[0].upper().replace(".", "")
-            if init_tok not in _NON_HUMAN_TWO_INITIAL:
-                cand_name = n_clean
-                rule = "two_initial_given_human"
+        initials = leading_initials(n_clean)
+        # JD and DC can also denote a credential or location. A human role
+        # can support the reading as initials, but never proves an owner.
+        if (
+            initials and not _is_clean_given_pos(p, known_givens)
+            and not re.search(r"(?i)\b(?:anonymous|withheld|protected|redacted|confidential)\b", p)
+            and re.search(r"(?i)\b(?:president|director|chief|fellow|economist|chairman|representative|"
+                          r"senator|professor|chair|officer|founder|manager|secretary|administrator)\b", p)
+            and (initials not in _NON_HUMAN_TWO_INITIAL or initials in {"JD", "DC"})
+        ):
+            cand_name = n_clean
+            rule = "two_initial_given_human"
 
     # 11. False-positive leading-token human first names (`Grace Shimizu`, `Grace Bauer`, `Grace Koh`)
     if cand_name is None and reason == "forbidden_leading_token":
@@ -670,7 +658,7 @@ def recover_dirty_witness_name(
         if (
             any(ch.isdigit() for ch in cand_name)
             or _STRONG_ORG_PHRASE_RE.search(cand_name)
-            or _INTERNAL_ENGLISH_PREP_RE.search(cand_name)
+            or has_internal_phrase(cand_name)
             or _SPLICED_OR_TRAILING_ROLE_RE.search(cand_name)
             or cand_name.lower() in ct_org_names_lower
             or not (5 <= len(cand_name) <= 60)
@@ -684,7 +672,7 @@ def recover_dirty_witness_name(
             or not cw.display_name
             or any(ch.isdigit() for ch in cw.display_name)
             or _STRONG_ORG_PHRASE_RE.search(cw.display_name)
-            or _INTERNAL_ENGLISH_PREP_RE.search(cw.display_name)
+            or has_internal_phrase(cw.display_name)
             or _SPLICED_OR_TRAILING_ROLE_RE.search(cw.display_name)
             or cw.display_name.lower() in ct_org_names_lower
         ):
@@ -1242,7 +1230,7 @@ def build_witness_cleanup_recovery_bundle(
         })
 
     # 3. Load remaining unlinked active CT witnesses + run deterministic real-human recovery
-    ct_org_names_lower = _load_ct_org_names(ct_witnesses_path)
+    employers = supported_employers(ct_witnesses_path)
     meeting_dates = _load_meeting_dates(ct_meetings_path)
     quarantined_wks = {v for s, v in quarantined_ids if s == SYSTEM_WITNESS}
 
@@ -1275,6 +1263,7 @@ def build_witness_cleanup_recovery_bundle(
             continue
 
         year = _extract_year(occ, meeting_dates.get(eid) if eid is not None else None)
+        ct_org_names_lower = employers.exclusions(wk, name)
         eff_name: str | None = None
         eff_pos = _clean_str(pos)
         eff_org = _clean_str(org)

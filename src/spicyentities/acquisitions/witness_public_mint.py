@@ -997,6 +997,70 @@ def _dedup_consecutive_name_tokens(text: str) -> str:
     return " ".join(out)
 
 
+_NON_HUMAN_TWO_INITIAL: frozenset[str] = frozenset({
+    "US", "UK", "UN", "EU", "DC", "NY", "CA", "TX", "FL", "PA", "MD", "VA", "PH", "DR", "MR",
+    "MS", "ST", "PE", "RN", "JD", "DO", "OD", "MA", "BA", "BS",
+})
+
+
+_TWO_INITIAL_GIVEN_RE = re.compile(
+    r"^([A-Z])\.?\s*([A-Z])\.?\s+(?:[A-Z][a-z'’-]{2,}|(?:Mc|Mac|O['’]|De|La|Van|Von)[A-Z][a-z]+)"
+    r"(?:\s+(?:Jr\.?|Sr\.?|II|III|IV))?$"
+)
+
+
+def leading_initials(name: str) -> str | None:
+    """Recognize a pair of initials for screening only. Keep the source spelling."""
+    match = _TWO_INITIAL_GIVEN_RE.fullmatch(name)
+    return "".join(match.groups()) if match else None
+
+
+@dataclass(frozen=True)
+class EmployerEvidence:
+    repeated: frozenset[str] = frozenset()
+    reversed_listings: frozenset[str] = frozenset()
+
+    def exclusions(self, witness_key: str, name: str | None) -> frozenset[str]:
+        if witness_key in self.reversed_listings:
+            return frozenset({_clean_str(name).lower()})
+        return self.repeated
+
+
+def supported_employers(witnesses: Path) -> EmployerEvidence:
+    """Only independent speakers at different hearings support a global employer exclusion.
+
+    The mirror of a person and employer within one hearing can identify a
+    reversed listing locally. Representing someone never proves employment.
+    """
+    with duckdb.connect() as con:
+        columns = set(con.read_parquet(str(witnesses)).columns)
+        if not {"organization", "name", "witness_key", "position"} <= columns:
+            return EmployerEvidence()
+        ids = [f"nullif(trim(cast({key} as varchar)), '')" for key in ("event_id", "package_id") if key in columns]
+        if not ids:
+            return EmployerEvidence()
+        active = "WHERE superseded_by IS NULL" if "superseded_by" in columns else ""
+        con.execute(f"""
+            CREATE TEMP TABLE listings AS
+            SELECT witness_key, coalesce({', '.join(ids)}) hearing, lower(trim(organization)) employer,
+                   nullif(lower(trim(name)), '') speaker, lower(trim(position)) job
+            FROM read_parquet(?) {active}
+        """, [str(witnesses)])
+        repeated = con.execute("""
+            SELECT employer FROM listings
+            WHERE length(employer) >= 4 AND hearing IS NOT NULL AND speaker IS NOT NULL
+            GROUP BY employer HAVING count(DISTINCT hearing) >= 2 AND count(DISTINCT speaker) >= 2
+        """).fetchall()
+        reversed_rows = con.execute("""
+            SELECT a.witness_key FROM listings a JOIN listings b
+              ON a.hearing = b.hearing AND a.job = b.speaker
+              AND (a.speaker = b.employer OR a.speaker = b.job)
+            WHERE a.witness_key <> b.witness_key AND nullif(a.employer, '') IS NULL
+              AND nullif(b.employer, '') IS NOT NULL AND a.speaker <> a.job
+        """).fetchall()
+    return EmployerEvidence(frozenset(row[0] for row in repeated), frozenset(row[0] for row in reversed_rows))
+
+
 def clean_witness_name(raw_name: str | None) -> CleanedWitnessName:
     """Apply strict dirty/org/multi-person/PII hygiene checks and trailing credential stripping
     BEFORE ``spicy_docs_persons.normalize_person_name()``.
@@ -1165,7 +1229,7 @@ def clean_witness_name(raw_name: str | None) -> CleanedWitnessName:
             normalized=None,
             quarantine_reason="incomplete_given_or_last",
         )
-    if norm.is_initial_only_given:
+    if norm.is_initial_only_given or leading_initials(cleaned) in _NON_HUMAN_TWO_INITIAL:
         return CleanedWitnessName(
             raw_name=raw,
             display_name=None,

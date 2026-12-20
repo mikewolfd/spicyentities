@@ -127,6 +127,7 @@ from spicyentities.acquisitions.witness_public_mint import (
     _receipt_bytes_match,
     _table_from_rows,
     clean_witness_name,
+    supported_employers,
     extract_witness_state,
     load_challenge_negatives,
     normalize_witness_org,
@@ -505,6 +506,14 @@ _INTERNAL_ENGLISH_PREP_RE = re.compile(
     r"regarding|concerning|serving|facing|coordinating|modernizing|and|or|the|an|a)\s+"
 )
 
+
+def has_internal_phrase(name: str) -> bool:
+    """Allow an uppercase middle A only between two name tokens."""
+    if re.fullmatch(r"[A-Z][a-zA-Z'’\-]+ A [A-Z][a-zA-Z'’\-]+", name):
+        return False
+    return bool(_INTERNAL_ENGLISH_PREP_RE.search(name))
+
+
 # Spliced/inverted honorific, title, credential, or org marker inside or trailing a cleaned name
 _SPLICED_OR_TRAILING_ROLE_RE = re.compile(
     r"(?i)(?:"
@@ -853,6 +862,8 @@ def is_shifted_column_row(
     pos_txt = _clean_str(position)
     org_txt = _clean_str(organization)
 
+    if _POS_PROTECTED_OR_PLACEHOLDER_RE.fullmatch(name_txt):
+        return "protected_or_anonymous_witness"
     if pos_txt:
         if _SHIFTED_LEGAL_POS_RE.search(pos_txt) or _SHIFTED_BULLET_POS_RE.search(pos_txt):
             return "shifted_column_org_or_bullet_splice"
@@ -1068,7 +1079,7 @@ def clean_witness_name_strict(
         return CleanedWitnessName(raw_name=raw, display_name=None, normalized=None, quarantine_reason="forbidden_leading_token")
 
     # 6. Internal English prepositions/conjunctions (`of`, `for`, `to`, `in`, `on`, `by`, `between`, etc.)
-    if _INTERNAL_ENGLISH_PREP_RE.search(disp):
+    if has_internal_phrase(disp):
         return CleanedWitnessName(raw_name=raw, display_name=None, normalized=None, quarantine_reason="internal_preposition_phrase")
 
     # 7. Spliced/inverted honorific or title inside or trailing name
@@ -1082,19 +1093,12 @@ def clean_witness_name_strict(
     if _STRONG_ORG_PHRASE_RE.search(disp):
         return CleanedWitnessName(raw_name=raw, display_name=None, normalized=None, quarantine_reason="org_or_institutional_phrase")
 
-    # 9. Exact match to a known CT organization display_name when name has >= 3 tokens OR org/pos indicates shift
-    if ct_org_names_lower and disp_low in ct_org_names_lower:
-        pos_l = _clean_str(position).lower()
-        org_l = _clean_str(organization).lower()
-        if (
-            len(toks) >= 3
-            or "statement" in org_l
-            or "prepared" in org_l
-            or pos_l.startswith("and ")
-            or org_l.startswith("and ")
-            or _POS_LOOKS_LIKE_PERSON_NAME_RE.match(_clean_str(position))
-        ):
-            return CleanedWitnessName(raw_name=raw, display_name=None, normalized=None, quarantine_reason="matched_ct_org_display_name")
+    # An employer repeated in different records is stronger evidence than
+    # one contaminated label. A reversed listing can also fail on its own.
+    if disp_low in ct_org_names_lower:
+        return CleanedWitnessName(raw, None, None, "matched_ct_org_display_name")
+    if re.match(r"(?i)^prepared statement of\b", _clean_str(organization)):
+        return CleanedWitnessName(raw, None, None, "shifted_statement")
 
     # 10. Unicode-aware last-token length check (protects `Christine Hà`, rejects single-letter trailing junk except suffix `V`)
     last_tok = toks[-1].rstrip(".,")
@@ -1567,13 +1571,7 @@ def build_witness_all_public_mint_bundle(
                 f"SELECT person_key FROM read_parquet('{ct_ppl_p.as_posix()}') WHERE person_key IS NOT NULL"
             ).fetchall()
         )
-        ct_org_names_lower: frozenset[str] = frozenset(
-            str(r[0]).strip().lower()
-            for r in con.execute(
-                f"SELECT display_name FROM read_parquet('{ct_org_p.as_posix()}') WHERE display_name IS NOT NULL"
-            ).fetchall()
-            if len(str(r[0]).strip()) >= 4
-        )
+        employers = supported_employers(ct_wit_p)
 
         # 1e. Read ALL active CT witnesses
         raw_ct_rows = con.execute(
@@ -1733,7 +1731,7 @@ def build_witness_all_public_mint_bundle(
             name_raw,
             position=pos,
             organization=org_txt,
-            ct_org_names_lower=ct_org_names_lower,
+            ct_org_names_lower=employers.exclusions(wk, name_raw),
             common_first_names=common_first_names,
             first_name_freq=first_name_freq,
         )

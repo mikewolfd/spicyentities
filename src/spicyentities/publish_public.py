@@ -1507,7 +1507,7 @@ def _held_witness(system, identifier):
                    pc.is_in(identifier, value_set=pa.array(WITNESS_REVISION_HOLDS)))
 
 
-def _hold_revised_witnesses(people, identifiers):
+def _hold_revised_witnesses(people: pa.Table, identifiers: pa.Table, crosswalk: pa.Table):
     """Filter the public copy only. Never substitute a new anchor for a held primary."""
     if not {"source_system", "source_identifier"} <= set(identifiers.column_names):
         return people, identifiers, {}
@@ -1515,9 +1515,13 @@ def _hold_revised_witnesses(people, identifiers):
     if not pc.any(mask).as_py():
         return people, identifiers, {}
     held = identifiers.filter(mask)
-    if any(pc.any(pc.is_valid(held[col])).as_py() for col in ("valid_from", "valid_through")
-           if col in held.column_names):
-        raise PrivacyAuditError("Recheck revised hearing identifiers with changed validity dates")
+    # Withhold historical keys from search as well, but only current keys
+    # contribute to the primary anchor and the identifier count at as_of.
+    days = pc.unique(crosswalk["as_of"])
+    if len(days) != 1 or days.null_count:
+        raise PrivacyAuditError("Expected one crosswalk date for revised witness appearances")
+    for col, compare in (("valid_from", pc.less_equal), ("valid_through", pc.greater_equal)):
+        held = held.filter(pc.fill_null(compare(held[col], days[0]), True))
     primary = held.filter(held["is_primary"])["person_id"]
     people = people.filter(pc.invert(pc.is_in(people["person_id"], value_set=primary)))
     # The caller restricts every table, including the remaining identifiers,
@@ -1526,7 +1530,7 @@ def _hold_revised_witnesses(people, identifiers):
 
 
 def _public_identifier_counts(crosswalk, removed):
-    """Every withheld appearance is undated, hence counted in the input crosswalk."""
+    """Deduct only withheld appearances counted on the release date."""
     if not removed:
         return crosswalk
     col = "identifier_count"
@@ -2600,8 +2604,9 @@ def export_public_release(
     # 1. Spine tables: people and organizations (publishable only)
     people_raw = pq.read_table(verified.table_paths["people"])
     id_raw = pq.read_table(verified.table_paths["entity_identifiers"])
+    pcw_raw = pq.read_table(verified.table_paths["person_crosswalk"])
     people_pub, id_pub, removed = _hold_revised_witnesses(
-        _filter_publishable_audience(people_raw), _filter_publishable_audience(id_raw)
+        _filter_publishable_audience(people_raw), _filter_publishable_audience(id_raw), pcw_raw
     )
     internal_rows_dropped += people_raw.num_rows - people_pub.num_rows
 
@@ -2669,7 +2674,6 @@ def export_public_release(
     er_pub = _filter_space_separated_ids(er_pub, "current_successor_entity_ids", resolution_ids)
     internal_rows_dropped += er_raw.num_rows - er_pub.num_rows
 
-    pcw_raw = pq.read_table(verified.table_paths["person_crosswalk"])
     pcw_pub = _filter_in_set(_filter_publishable_audience(pcw_raw), "person_id", pub_people_arr, allow_null=False)
     pcw_pub = _public_identifier_counts(pcw_pub, removed)
     internal_rows_dropped += pcw_raw.num_rows - pcw_pub.num_rows

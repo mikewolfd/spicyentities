@@ -2232,10 +2232,13 @@ def test_revision_holds_preserve_the_ledger_and_supported_appearances():
         ],
         "is_primary": [True, False, False, False, True, True],
     })
-    kept, visible, counts = pp._hold_revised_witnesses(people, ids)
+    today = date(2026, 11, 22)
+    ids = ids.append_column("valid_from", pa.array([today, None, today, None, None, None]))
+    ids = ids.append_column("valid_through", pa.array([None, None, today, date(2025, 1, 1), None, None]))
+    kept, visible, counts = pp._hold_revised_witnesses(people, ids, pa.table({"as_of": [today]}))
     assert kept["person_id"].to_pylist() == ["other", "same-spelling"]
     assert visible["source_identifier"].to_pylist() == ["c513fba146707cb3", "1747815c1d50e40e"]
-    crosswalk = kept.append_column("identifier_count", pa.array([3, 1]))
+    crosswalk = kept.append_column("identifier_count", pa.array([2, 1]))
     assert pp._public_identifier_counts(crosswalk, counts)["identifier_count"].to_pylist() == [1, 1]
     assert ids.num_rows == 6 and people.num_rows == 3
 

@@ -69,7 +69,7 @@ def _build_realistic_12_table_export(
             "parent_org_id": pa.array([None, None, None], type=pa.string()),
             "state": pa.array(["DC", "DE", "NV"], type=pa.string()),
             "country": pa.array(["US", "US", "US"], type=pa.string()),
-            "status": pa.array(["active", "active", "active"], type=pa.string()),
+            "status": pa.array(["active", "merged", "active"], type=pa.string()),
             "audience": pa.array(["publishable", "publishable", "internal_evidence_only"], type=pa.string()),
         }
     )
@@ -78,9 +78,9 @@ def _build_realistic_12_table_export(
         {
             "entity_id": pa.array(["person:0000000000000001", "org:0000000000000001", "org:0000000000000002"], type=pa.string()),
             "entity_kind": pa.array(["person", "organization", "organization"], type=pa.string()),
-            "status": pa.array(["active", "active", "active"], type=pa.string()),
-            "resolution_status": pa.array(["current", "current", "current"], type=pa.string()),
-            "current_entity_id": pa.array(["person:0000000000000001", "org:0000000000000001", "org:0000000000000002"], type=pa.string()),
+            "status": pa.array(["active", "active", "merged"], type=pa.string()),
+            "resolution_status": pa.array(["current", "current", "redirected"], type=pa.string()),
+            "current_entity_id": pa.array(["person:0000000000000001", "org:0000000000000001", "org:0000000000000001"], type=pa.string()),
             "successor_entity_ids": pa.array([None, None, None], type=pa.large_string()),
             "current_successor_entity_ids": pa.array([None, None, None], type=pa.large_string()),
             "audience": pa.array(["publishable", "publishable", "publishable"], type=pa.string()),
@@ -113,7 +113,7 @@ def _build_realistic_12_table_export(
             "canonical_name": pa.array(["Environmental Protection Agency", "Acme Corp"], type=pa.string()),
             "org_kind": pa.array(["federal_agency", "sec_registrant"], type=pa.string()),
             "parent_org_id": pa.array([None, None], type=pa.string()),
-            "status": pa.array(["active", "active"], type=pa.string()),
+            "status": pa.array(["active", "merged"], type=pa.string()),
             "audience": pa.array(["publishable", "publishable"], type=pa.string()),
             "agency_id": pa.array(["environmental-protection-agency", None], type=pa.string()),
             "agency_code": pa.array(["EPA", None], type=pa.string()),

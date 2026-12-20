@@ -2862,7 +2862,8 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
     manifest_path = root / "publication.v1.json"
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Missing publication.v1.json in {root}")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest_bytes = manifest_path.read_bytes()
+    manifest = json.loads(manifest_bytes)
     if manifest.get("schemaVersion") != SCHEMA_VERSION:
         raise ValueError(f"Unsupported schemaVersion {manifest.get('schemaVersion')!r}; expected {SCHEMA_VERSION!r}")
 
@@ -2994,7 +2995,7 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
         require_zstd_and_sort=True,
         require_search_entities=search_entry is not None,
     )
-    return {"manifest": manifest, "audit": audit_report}
+    return {"manifest": manifest, "audit": audit_report, "publicationSha256": sha256(manifest_bytes).hexdigest()}
 
 
 def make_r2_client(
@@ -3037,6 +3038,55 @@ def _head_object_or_none(client: Any, bucket: str, key: str) -> dict[str, Any] |
         raise
 
 
+def _upload_immutable_objects(
+    client: Any, bucket: str, release_id: str, objects: list[tuple[str, str, Path, int, str, str]],
+) -> tuple[list[str], list[str]]:
+    """Verify immutable objects before making the release discoverable."""
+    from .resolver import DATABASE, SEAL
+
+    uploaded: list[str] = []
+    skipped: list[str] = []
+
+    for name, key, local_path, expected_bytes, expected_sha, content_type in objects:
+        expected_md5 = _md5_file(local_path)
+
+        existing = _head_object_or_none(client, bucket, key)
+        if existing is not None:
+            meta_sha = (existing.get("Metadata") or {}).get("sha256")
+            existing_etag = str(existing.get("ETag") or "").strip('"')
+            if name in (DATABASE, SEAL) and (
+                existing.get("ContentLength") != expected_bytes or existing_etag != expected_md5 or meta_sha != expected_sha
+            ):
+                raise RuntimeError(f"Conflicting immutable resolver object {key}")
+            if existing.get("ContentLength") == expected_bytes and (
+                existing_etag == expected_md5 or ("-" in existing_etag and meta_sha == expected_sha)
+            ):
+                skipped.append(key)
+                continue
+
+        with local_path.open("rb") as fh:
+            client.put_object(
+                Bucket=bucket,
+                Key=key,
+                Body=fh,
+                ContentType=content_type,
+                CacheControl=CACHE_CONTROL_IMMUTABLE,
+                Metadata={
+                    "sha256": expected_sha,
+                    "release-id": release_id,
+                    "audience": "publishable",
+                },
+            )
+        head = _head_object_or_none(client, bucket, key)
+        if head is None or head.get("ContentLength") != expected_bytes:
+            raise RuntimeError(f"Uploaded immutable release object {key} failed HEAD size verification")
+        etag = str(head.get("ETag") or "").strip('"')
+        if etag != expected_md5:
+            raise RuntimeError(f"Uploaded immutable release object {key} failed HEAD ETag verification ({etag!r})")
+        uploaded.append(key)
+    return uploaded, skipped
+
+
 def publish_export_to_r2(
     export_dir: Path,
     *,
@@ -3045,8 +3095,12 @@ def publish_export_to_r2(
     prefix: str = DEFAULT_R2_PREFIX,
     dry_run: bool = False,
     expected_manifest_etag: str | None = None,
+    expected_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Re-verify & audit `export_dir`, upload immutable Parquet files first, then cut over `publication.v1.json`."""
+    """Check the export and resolver before uploading any objects or selecting the release."""
+    from . import resolver_pack
+    from .resolver import DATABASE, SEAL
+
     clean_prefix = validate_r2_prefix(prefix)
     verified = verify_export_dir(export_dir)
     manifest = verified["manifest"]
@@ -3054,6 +3108,12 @@ def publish_export_to_r2(
     manifest_path = root / "publication.v1.json"
     manifest_bytes = manifest_path.read_bytes()
     manifest_sha = sha256(manifest_bytes).hexdigest()
+    if verified["publicationSha256"] != manifest_sha or (
+        expected_manifest_sha256 is not None and manifest_sha != expected_manifest_sha256
+    ):
+        raise ValueError("Publication changed after verification")
+    if not dry_run and client is None:
+        raise ValueError("An S3/R2 client is required when dry_run=False")
 
     planned_immutable: list[tuple[str, str, Path, int, str, str]] = []
     planned_parquet_keys: list[str] = []
@@ -3104,62 +3164,39 @@ def publish_export_to_r2(
 
     manifest_key = f"{clean_prefix}/publication.v1.json"
 
-    if dry_run:
-        return {
-            "dryRun": True,
-            "bucket": bucket,
-            "prefix": clean_prefix,
-            "releaseId": manifest["releaseId"],
-            "lockSha256": manifest["lockSha256"],
-            "plannedParquetKeys": planned_parquet_keys,
-            "plannedDatasetManifestKey": planned_dataset_manifest_key,
-            "plannedManifestKey": manifest_key,
-            "uploaded": [],
-            "skipped": [],
-        }
+    # A seal binds the exact publication bytes. Keep its key in the receipt
+    # and object metadata so the publication never has to include its own hash.
+    release_prefix = _validate_manifest_rel_path("release", manifest["prefix"])
+    with tempfile.TemporaryDirectory(prefix="spicyentities-lookup-") as tmp:
+        lookup = Path(tmp) / "pack"
+        pack = resolver_pack.build(root, lookup, publication_sha256=manifest_sha)
+        pack["prefix"] = f"{clean_prefix}/{release_prefix}/resolver/{pack['sealSha256']}"
+        for filename, content_type, checksum in (
+            (DATABASE, "application/vnd.sqlite3", pack["sha256"]),
+            (SEAL, "application/json", pack["sealSha256"]),
+        ):
+            path = lookup / filename
+            planned_immutable.append((
+                filename, f"{pack['prefix']}/{filename}", path, path.stat().st_size, checksum, content_type,
+            ))
 
-    if client is None:
-        raise ValueError("An S3/R2 client is required when dry_run=False")
+        if dry_run:
+            return {
+                "dryRun": True,
+                "bucket": bucket,
+                "prefix": clean_prefix,
+                "releaseId": manifest["releaseId"],
+                "lockSha256": manifest["lockSha256"],
+                "plannedParquetKeys": planned_parquet_keys,
+                "plannedDatasetManifestKey": planned_dataset_manifest_key,
+                "plannedManifestKey": manifest_key,
+                "resolver": pack,
+                "uploaded": [],
+                "skipped": [],
+            }
 
-    uploaded: list[str] = []
-    skipped: list[str] = []
+        uploaded, skipped = _upload_immutable_objects(client, bucket, str(manifest["releaseId"]), planned_immutable)
 
-    # 1. Upload immutable versioned Parquet files and dataset.json first, verifying each via HEAD
-    for _name, key, local_path, expected_bytes, expected_sha, content_type in planned_immutable:
-        expected_md5 = _md5_file(local_path)
-
-        existing = _head_object_or_none(client, bucket, key)
-        if existing is not None:
-            meta_sha = (existing.get("Metadata") or {}).get("sha256")
-            existing_etag = str(existing.get("ETag") or "").strip('"')
-            if existing.get("ContentLength") == expected_bytes and (
-                meta_sha == expected_sha or existing_etag == expected_md5
-            ):
-                skipped.append(key)
-                continue
-
-        with local_path.open("rb") as fh:
-            client.put_object(
-                Bucket=bucket,
-                Key=key,
-                Body=fh,
-                ContentType=content_type,
-                CacheControl=CACHE_CONTROL_IMMUTABLE,
-                Metadata={
-                    "sha256": expected_sha,
-                    "release-id": str(manifest["releaseId"]),
-                    "audience": "publishable",
-                },
-            )
-        head = _head_object_or_none(client, bucket, key)
-        if head is None or head.get("ContentLength") != expected_bytes:
-            raise RuntimeError(f"Uploaded immutable release object {key} failed HEAD size verification")
-        etag = str(head.get("ETag") or "").strip('"')
-        if not etag or ("-" not in etag and etag != expected_md5):
-            raise RuntimeError(f"Uploaded immutable release object {key} failed HEAD ETag verification ({etag!r})")
-        uploaded.append(key)
-
-    # 2. ONLY AFTER every immutable Parquet file is verified in R2, update publication.v1.json
     client.put_object(
         Bucket=bucket,
         Key=manifest_key,
@@ -3171,6 +3208,7 @@ def publish_export_to_r2(
             "sha256": manifest_sha,
             "release-id": str(manifest["releaseId"]),
             "lock-sha256": str(manifest["lockSha256"]),
+            "resolver-seal-sha256": pack["sealSha256"],
         },
     )
     manifest_head = _head_object_or_none(client, bucket, manifest_key)
@@ -3185,6 +3223,7 @@ def publish_export_to_r2(
         "releaseId": manifest["releaseId"],
         "lockSha256": manifest["lockSha256"],
         "manifestKey": manifest_key,
+        "resolver": pack,
         "uploaded": uploaded,
         "skipped": skipped,
     }

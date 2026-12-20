@@ -408,6 +408,20 @@ challenge gate remains responsible for required negatives. The resolver
 uses only the catalog's admitted public owners and abstains on conflicting
 name and identifier inputs.
 
+The refresh command builds the pack from the audited export in both dry
+runs and real releases. The dry run reports the intended keys and writes
+nothing to the bucket. A real release uploads and checks `resolver.sqlite3`
+and `resolver.json` before selecting `publication.v1.json`. A failed check
+leaves the prior selection in place.
+
+Read `stages.publish.publicRelease.resolver` in the refresh receipt (or
+`resolver` in the direct publisher receipt). Its `prefix` locates both files
+under the release. Its `publicationSha256` must match the selected
+publication file. The publication object's `resolver-seal-sha256` metadata
+records the same `sealSha256` as the receipt. A release ID alone cannot
+identify the exact bytes. The hosted MCP operator must approve and mount the
+matching pack before enabling candidate lookups.
+
 Keep the approved seal digest separately. Mount the pack read-only and
 verify once per process. Use a different directory and reader for a new
 release. The reader uses Python's SQLite with FTS5 and the zero-dependency

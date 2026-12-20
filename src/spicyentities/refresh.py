@@ -636,6 +636,7 @@ def _verify_public_export(
         "prefix": manifest["prefix"],
         "tablesExported": len(manifest["tables"]),
         "privacyAudit": verify_report["audit"],
+        "publicationSha256": verify_report["publicationSha256"],
         "internalRowsDropped": manifest["privacyAudit"]["internalRowsDropped"],
         "publishablePeople": audit_report["publishablePeople"],
         "publishableOrganizations": audit_report["publishableOrganizations"],
@@ -1180,6 +1181,7 @@ def run_refresh(
                     client=None,
                     bucket=dry_bucket,
                     prefix=clean_r2_prefix,
+                    expected_manifest_sha256=verify_checks["publicExportAudit"]["publicationSha256"],
                     dry_run=True,
                 )
                 sidecar_plan = _try_publish_sidecar(
@@ -1217,15 +1219,12 @@ def run_refresh(
                 access_key_id=env["R2_ACCESS_KEY_ID"].strip(),
                 secret_access_key=env["R2_SECRET_ACCESS_KEY"].strip(),
             )
-            public_res = publish_public.publish_catalog(
-                release.catalog_dir,
-                data_dir=release.data_dir,
+            public_res = publish_public.publish_export_to_r2(
+                stage_dir,
                 client=client,
                 bucket=bucket,
                 prefix=clean_r2_prefix,
-                base_url=effective_base_url,
-                expected_lock_sha256=release.lock_sha256,
-                search_input_uri=search_input_uri,
+                expected_manifest_sha256=verify_checks["publicExportAudit"]["publicationSha256"],
                 dry_run=False,
             )
             sidecar_res = _try_publish_sidecar(

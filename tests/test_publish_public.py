@@ -20,7 +20,8 @@ import pyarrow.parquet as pq
 import pytest
 from moto import mock_aws
 
-from spicyentities import publish_public as pp
+from spicyentities import publish_public as pp, resolver_pack
+from spicyentities.resolver import DATABASE, SEAL, Resolver
 from spicyentities.guards import RELATIONSHIP_AUDIENCE_RULES
 
 
@@ -78,7 +79,7 @@ def _build_synthetic_catalog(
             "parent_org_id": ["org:0000000000000001", None, None],
             "state": ["CA", "DE", "NV"],
             "country": ["US", "US", "US"],
-            "status": ["active", "active", "active"],
+            "status": ["merged", "active", "active"],
             "audience": ["publishable", "publishable", "internal_evidence_only"],
         }
     )
@@ -97,10 +98,10 @@ def _build_synthetic_catalog(
                 "person:9999999999999999",
             ],
             "entity_kind": ["organization", "person", "person", "organization", "person", "person"],
-            "status": ["active", "active", "active", "active", "rekinded", "active"],
-            "resolution_status": ["current", "current", "current", "current", "rekinded", "current"],
+            "status": ["merged", "active", "active", "active", "rekinded", "active"],
+            "resolution_status": ["redirected", "current", "current", "current", "rekinded", "current"],
             "current_entity_id": [
-                "org:0000000000000002",
+                "org:0000000000000001",
                 "person:0000000000000002",
                 "person:0000000000000001",
                 "org:0000000000000001",
@@ -138,7 +139,7 @@ def _build_synthetic_catalog(
             "canonical_name": ["Beta Subsidiary LLC", "Alpha Holdings Corp", "Private Family Trust"],
             "org_kind": ["corporation", "corporation", "corporation"],
             "parent_org_id": ["org:0000000000000001", None, None],
-            "status": ["active", "active", "active"],
+            "status": ["merged", "active", "active"],
             "cik": [None, "0000123456", None],
             "lda_registrant_id": ["R-200", "R-100", "R-999"],
             "audience": ["publishable", "publishable", "internal_evidence_only"],
@@ -1128,6 +1129,15 @@ def test_moto_r2_publish_ordering_idempotency_and_sibling_isolation(tmp_path: Pa
     assert any(f"/{pp.SEARCH_ENTITIES_DIR}/part-" in k for k in dry["plannedParquetKeys"])
     assert dry["plannedDatasetManifestKey"] == f"spicyentities/{manifest['searchEntities']['datasetManifest']['path']}"
     assert dry["plannedManifestKey"] == "spicyentities/publication.v1.json"
+    pack = dry["resolver"]
+    assert pack["publicationSha256"] == _sha256_file(out_dir / "publication.v1.json")
+    assert pack["releaseId"] == manifest["releaseId"]
+    assert pack["challenge"]["unlabeled"] > 0
+    assert pack["prefix"] == f"spicyentities/{manifest['prefix']}/resolver/{pack['sealSha256']}"
+    pack_keys = [f"{pack['prefix']}/{filename}" for filename in (DATABASE, SEAL)]
+
+    with pytest.raises(ValueError, match="Publication changed"):
+        pp.publish_export_to_r2(out_dir, client=None, bucket=bucket, dry_run=True, expected_manifest_sha256="0" * 64)
 
     # Spy on put_object call order
     put_order: list[str] = []
@@ -1142,13 +1152,14 @@ def test_moto_r2_publish_ordering_idempotency_and_sibling_isolation(tmp_path: Pa
     res1 = pp.publish_export_to_r2(out_dir, client=s3, bucket=bucket, prefix="spicyentities")
     assert res1["dryRun"] is False
     assert res1["skipped"] == []
-    # 12 public tables + 1 search_entities Parquet + 1 dataset.json + 1 publication.v1.json
-    assert len(res1["uploaded"]) == len(pp.PUBLIC_TABLES) + 3
+    assert res1["resolver"] == pack
+    assert len(res1["uploaded"]) == len(pp.PUBLIC_TABLES) + 3 + len(pack_keys)
 
     # CRITICAL: EVERY immutable release file MUST be uploaded BEFORE publication.v1.json!
     assert put_order[-1] == "spicyentities/publication.v1.json"
     immutable_puts = put_order[:-1]
-    assert len(immutable_puts) == len(pp.PUBLIC_TABLES) + 2
+    assert len(immutable_puts) == len(pp.PUBLIC_TABLES) + 2 + len(pack_keys)
+    assert immutable_puts[-2:] == pack_keys
     parquet_puts = [k for k in immutable_puts if k.endswith(".parquet")]
     dataset_json_puts = [k for k in immutable_puts if k.endswith("/dataset.json")]
     assert len(parquet_puts) == len(pp.PUBLIC_TABLES) + 1
@@ -1175,12 +1186,24 @@ def test_moto_r2_publish_ordering_idempotency_and_sibling_isolation(tmp_path: Pa
         s3.get_object(Bucket=bucket, Key="spicyentities/publication.v1.json")["Body"].read()
     )
     assert uploaded_manifest == manifest
+    assert m_head["Metadata"]["resolver-seal-sha256"] == pack["sealSha256"]
+    downloaded = tmp_path / "download"
+    downloaded.mkdir()
+    for key in pack_keys:
+        obj = s3.get_object(Bucket=bucket, Key=key)
+        assert obj["CacheControl"] == pp.CACHE_CONTROL_IMMUTABLE
+        assert obj["Metadata"]["audience"] == "publishable"
+        (downloaded / Path(key).name).write_bytes(obj["Body"].read())
+    with Resolver(downloaded, seal_sha256=pack["sealSha256"]) as reader:
+        assert reader.publication_sha256 == _sha256_file(out_dir / "publication.v1.json")
+        assert reader.resolve(source_system="bioguide", source_identifier="P000197")["verdict"] == "MATCH"
+        assert reader.resolve(source_system="entity_id", source_identifier="person:9999999999999999")["verdict"] == "ABSTAIN"
 
     # Second idempotent publish MUST skip all immutable release files and only refresh manifest
     put_order.clear()
     res2 = pp.publish_export_to_r2(out_dir, client=s3, bucket=bucket, prefix="spicyentities",
                                    expected_manifest_etag=m_head["ETag"])
-    assert len(res2["skipped"]) == len(pp.PUBLIC_TABLES) + 2
+    assert sorted(res2["skipped"]) == sorted(immutable_puts)
     assert res2["uploaded"] == ["spicyentities/publication.v1.json"]
     assert put_order == ["spicyentities/publication.v1.json"]
 
@@ -1203,6 +1226,58 @@ def test_moto_r2_publish_ordering_idempotency_and_sibling_isolation(tmp_path: Pa
     with pytest.raises(pp.PrivacyAuditError):
         pp.publish_export_to_r2(out_dir, client=s3, bucket=bucket, prefix="spicyentities")
     assert put_order == []
+
+
+@mock_aws
+def test_existing_corrupt_pack_cannot_be_selected_by_metadata_only(tmp_path):
+    cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled")
+    export = tmp_path / "export"
+    pp.export_public_release(cat_dir, export)
+    s3 = boto3.client("s3", region_name="us-east-1")
+    bucket = "spicygov-test"
+    s3.create_bucket(Bucket=bucket)
+    plan = pp.publish_export_to_r2(export, client=None, bucket=bucket, dry_run=True)
+    pack = plan["resolver"]
+    key = pack["prefix"] + "/resolver.sqlite3"
+    s3.put_object(Bucket=bucket, Key=key, Body=bytes(pack["bytes"]), Metadata={"sha256": pack["sha256"]})
+    prior = b"prior manifest"
+    s3.put_object(Bucket=bucket, Key=plan["plannedManifestKey"], Body=prior)
+    with pytest.raises(RuntimeError, match="immutable"):
+        pp.publish_export_to_r2(export, client=s3, bucket=bucket)
+    assert s3.get_object(Bucket=bucket, Key=plan["plannedManifestKey"])["Body"].read() == prior
+
+
+@mock_aws
+@pytest.mark.parametrize("failure", ["challenge", "seal_upload"])
+def test_failed_resolver_never_selects_release(tmp_path, monkeypatch, failure):
+    cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled")
+    export = tmp_path / "export"
+    pp.export_public_release(cat_dir, export)
+    s3 = boto3.client("s3", region_name="us-east-1")
+    bucket = "spicygov-test"
+    s3.create_bucket(Bucket=bucket)
+    pointer = "spicyentities/publication.v1.json"
+    old = b'{"releaseId":"last-known-good"}'
+    s3.put_object(Bucket=bucket, Key=pointer, Body=old)
+    original = s3.put_object
+
+    def fail_challenge(*args):
+        raise ValueError("planted challenge")
+
+    def fail_upload(**kwargs):
+        if kwargs["Key"].endswith("/" + SEAL):
+            raise ValueError("planted seal_upload")
+        return original(**kwargs)
+
+    if failure == "challenge":
+        monkeypatch.setattr(resolver_pack, "challenge", fail_challenge)
+    else:
+        monkeypatch.setattr(s3, "put_object", fail_upload)
+    with pytest.raises(ValueError, match="planted " + failure):
+        pp.publish_export_to_r2(export, client=s3, bucket=bucket)
+    assert s3.get_object(Bucket=bucket, Key=pointer)["Body"].read() == old
+    if failure == "challenge":
+        assert s3.list_objects_v2(Bucket=bucket)["KeyCount"] == 1
 
 
 def test_cli_export_audit_verify_and_publish_dry_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

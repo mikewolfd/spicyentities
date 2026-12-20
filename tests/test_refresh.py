@@ -534,6 +534,8 @@ def test_run_fixture_dry_run_with_real_public_audit_and_optional_sidecar(
     assert pub["status"] == "dry-run"
     assert pub["published"] is False
     assert pub["publicRelease"]["plannedManifestKey"] == "spicyentities/publication.v1.json"
+    assert pub["publicRelease"]["resolver"]["releaseId"] == audit["releaseId"]
+    assert pub["publicRelease"]["resolver"]["publicationSha256"] == audit["publicationSha256"]
     assert pub["ddkSidecar"]["available"] is True
     assert pub["ddkSidecar"]["status"] == "dry-run"
     assert pub["ddkSidecar"]["prefix"] == "ddk-catalogs/spicyentities"
@@ -694,6 +696,15 @@ def test_run_publish_succeeds_with_moto_r2_and_optional_sidecar(
     fake_sidecar.publish_sidecar = _publish_sidecar  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "spicyentities.ddk_sidecar", fake_sidecar)
 
+    exports = []
+    original_export = publish_public.export_public_release
+
+    def record_export(catalog, stage, **options):
+        result = original_export(catalog, stage, **options)
+        exports.append(_sha256_file(stage / "publication.v1.json"))
+        return result
+
+    monkeypatch.setattr(publish_public, "export_public_release", record_export)
     with mock_aws():
         s3 = boto3.client("s3", region_name="us-east-1")
         s3.create_bucket(Bucket="spicygov-public-test")
@@ -708,6 +719,10 @@ def test_run_publish_succeeds_with_moto_r2_and_optional_sidecar(
         )
 
         assert receipt["ok"] is True
+        assert len(exports) == 1
+        pack = receipt["stages"]["publish"]["publicRelease"]["resolver"]
+        assert pack["publicationSha256"] == exports[0]
+        assert receipt["stages"]["verify"]["checks"]["publicExportAudit"]["publicationSha256"] == exports[0]
         assert receipt["published"] is True
         assert receipt["dryRun"] is False
         assert receipt["stages"]["publish"]["status"] == "published"
@@ -718,6 +733,7 @@ def test_run_publish_succeeds_with_moto_r2_and_optional_sidecar(
         keys = {item["Key"] for item in objs.get("Contents", ())}
         assert "spicyentities/publication.v1.json" in keys
         assert any(k.endswith("/people.parquet") for k in keys)
+        assert {f"{pack['prefix']}/{name}" for name in ("resolver.json", "resolver.sqlite3")} <= keys
         dm_keys = [k for k in keys if k.endswith("/search_entities/dataset.json")]
         assert len(dm_keys) == 1
         uploaded_dm = json.loads(s3.get_object(Bucket="spicygov-public-test", Key=dm_keys[0])["Body"].read())

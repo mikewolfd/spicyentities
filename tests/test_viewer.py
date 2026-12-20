@@ -39,7 +39,7 @@ from spicyentities.discovery import (
     build_discovery,
     profile_recipes,
 )
-from spicyentities.paths import DATAMAP_ROOT, REPO_ROOT
+from spicyentities.paths import DATAMAP_ROOT
 from spicyentities.viewer import VIEWER_DOCSPEC_LIMITS, VIEWER_THEME_PATH, configure_viewer, main as viewer_main
 
 HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
@@ -196,6 +196,42 @@ def test_profile_recipes_declared_in_answers_and_sql_exists() -> None:
         assert input_aliases.count(result_alias) == 1, (
             f"Recipe {recipe['id']} must bind resultDataset {result_alias!r} exactly once in inputs for workflowResultBinding"
         )
+
+
+def test_witness_default_requires_a_public_decision_and_a_public_person() -> None:
+    from spicyentities.discovery import _derive_workflow_defaults
+
+    rows = {
+        "linked/people": [
+            {"person_id": key, "canonical_name": key, "audience": "internal_evidence_only" if key == "p2" else "publishable"}
+            for key in ("p0", "p1", "p2", "p3")
+        ],
+        "linked/entity-identifiers": [
+            {"entity_kind": "person", "source_system": "ct_witness_appearance", "source_identifier": key, "person_id": key}
+            for key in ("p0", "p1", "p2", "p3")
+        ],
+        "answers/witness-appearance-decisions": [
+            {"witness_key": "p1", "audience": "internal_evidence_only"},
+            {"witness_key": "p2", "audience": "publishable"},
+            {"witness_key_current": "p3", "audience": "publishable"},
+        ],
+    }
+    assert _derive_workflow_defaults(rows)["entity-witness-appearances-by-id"] == {"entity_id": "p3"}
+
+
+def test_history_example_uses_an_agency_with_a_local_event() -> None:
+    from spicyentities.discovery import _derive_workflow_defaults
+
+    rows = {
+        "linked/entity-identifiers": [
+            {"entity_kind": "organization", "source_system": "federal_agencies", "source_identifier": slug, "org_id": key}
+            for key, slug in (("epa", "environmental-protection-agency"), ("cms", "centers-for-medicare-medicaid-services"))
+        ],
+        "linked/organization-history": [{"org_id": "cms"}],
+    }
+    defaults = _derive_workflow_defaults(rows)
+    assert defaults["organization-history-by-id"] == {"entity_id": "cms"}
+    assert defaults["organization-by-id"] == {"entity_id": "epa"}
 
 
 def test_discovery_extension_satisfies_ddk_viewer_invariants() -> None:

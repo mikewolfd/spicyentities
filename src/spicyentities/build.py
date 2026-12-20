@@ -1972,6 +1972,11 @@ def _materialize_seed(
         },
     )
 
+    # Only these public decision keys can support the viewer's default witness lookup.
+    witness_alias = "answers/witness-appearance-decisions"
+    rows_by_alias[witness_alias] = pq.ParquetFile(parquet_paths[witness_alias]).read(
+        columns=["witness_key", "witness_key_current", "lda_lobbyist_id", "audience"],
+    ).to_pylist()
     return _MaterializedSeed(
         release_id=release_id,
         bindings=bindings,

@@ -540,7 +540,6 @@ def _derive_workflow_defaults(rows_by_alias: Mapping[str, Any] | None) -> dict[s
     person_id: str | None = None
     org_id: str | None = None
     cms_org_id: str | None = None
-    witness_person_id: str | None = None
     id_to_entity: dict[tuple[str, str, str], str] = {}
 
     for row in identifiers:
@@ -556,8 +555,6 @@ def _derive_workflow_defaults(rows_by_alias: Mapping[str, Any] | None) -> dict[s
                 org_id = holder
             elif sys_name == "federal_agencies" and val == "centers-for-medicare-medicaid-services":
                 cms_org_id = holder
-            elif sys_name == "ct_witness_appearance" and witness_person_id is None:
-                witness_person_id = holder
 
     if person_id is None:
         if identifiers:
@@ -574,8 +571,23 @@ def _derive_workflow_defaults(rows_by_alias: Mapping[str, Any] | None) -> dict[s
     if org_id is None:
         org_id = str(orgs[0]["org_id"]) if orgs else "org:a8f7781fd854b9f5"
 
-    if witness_person_id is None:
-        witness_person_id = person_id
+    # Most hearing identifiers have no reviewed decision. Match the workflow's
+    # actual join keys, keeping both the decision and its example person public.
+    decisions = (rows_by_alias or {}).get("answers/witness-appearance-decisions", ())
+    witnesses = {
+        holder
+        for decision in decisions if decision.get("audience") == "publishable"
+        for system, column in (
+            ("ct_witness_appearance", "witness_key"),
+            ("ct_witness_appearance", "witness_key_current"),
+            ("lda_lobbyist", "lda_lobbyist_id"),
+        )
+        if (holder := id_to_entity.get(("person", system, decision.get(column))))
+    }
+    witness_person_id = min(
+        (p["person_id"] for p in people if p.get("audience") == "publishable" and p["person_id"] in witnesses),
+        default=person_id,
+    )
 
     lifecycle_entity_id: str | None = None
     if cms_org_id and any(r.get("entity_id") == cms_org_id for r in lifecycle):
@@ -584,6 +596,13 @@ def _derive_workflow_defaults(rows_by_alias: Mapping[str, Any] | None) -> dict[s
         lifecycle_entity_id = str(lifecycle[0]["entity_id"])
     else:
         lifecycle_entity_id = org_id
+
+    # Without the external history index only organizations with lifecycle
+    # events have a local history. EPA has no event in this release.
+    local_history = (rows_by_alias or {}).get("linked/organization-history", ())
+    history_org_id = (
+        cms_org_id if cms_org_id and any(r.get("org_id") == cms_org_id for r in local_history) else org_id
+    )
 
     resolution_entity_id: str | None = None
     if cms_org_id and any(r.get("current_id") == cms_org_id or r.get("superseded_id") == cms_org_id for r in redirects):
@@ -621,7 +640,7 @@ def _derive_workflow_defaults(rows_by_alias: Mapping[str, Any] | None) -> dict[s
         "find-by-system-and-id": {"source_system": source_system, "source_identifier": source_identifier},
         "person-by-id": {"entity_id": person_id},
         "organization-by-id": {"entity_id": org_id},
-        "organization-history-by-id": {"entity_id": org_id},
+        "organization-history-by-id": {"entity_id": history_org_id},
         "entity-resolution-by-id": {"entity_id": resolution_entity_id},
         "entity-identifiers-by-id": {"entity_id": person_id},
         "entity-labels-by-id": {"entity_id": lifecycle_entity_id},

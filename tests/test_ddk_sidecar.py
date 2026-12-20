@@ -855,7 +855,8 @@ def test_moto_publish_upload_order_sibling_isolation_and_idempotent_republish(tm
     s3 = boto3.client("s3", region_name="us-east-1")
     s3.create_bucket(Bucket=bucket)
 
-    server, base_url = _start_s3_http_server(s3, bucket)
+    server, loopback = _start_s3_http_server(s3, bucket)
+    base_url = "https://public.example.test"
     try:
         export_dir, manifest = _build_realistic_12_table_export(
             tmp_path,
@@ -875,7 +876,20 @@ def test_moto_publish_upload_order_sibling_isolation_and_idempotent_republish(tm
         orig_pub_v1 = s3.get_object(Bucket=bucket, Key="spicyentities/publication.v1.json")["Body"].read()
 
         pub_url = f"{base_url}/spicyentities/publication.v1.json"
-        fetcher = ds.AnonymousPublicFetcher(base_url, allow_insecure_http=True)
+        # Publish the same HTTPS URLs a real consumer sees. Only the test
+        # transport translates requests to the local Moto server.
+        local = ds.AnonymousPublicFetcher(loopback, allow_insecure_http=True)
+
+        class TestFetcher(ds.AnonymousPublicFetcher):
+            def fetch_url(self, url, *, byte_range=None):
+                assert url.startswith(base_url + "/")
+                return local.fetch_url(loopback + url[len(base_url):], byte_range=byte_range)
+
+            def head_url(self, url):
+                assert url.startswith(base_url + "/")
+                return local.head_url(loopback + url[len(base_url):])
+
+        fetcher = TestFetcher(base_url)
 
         # 1. Dry run makes ZERO writes
         dry = ds.dry_run_sidecar(
@@ -883,7 +897,6 @@ def test_moto_publish_upload_order_sibling_isolation_and_idempotent_republish(tm
             public_base_url=base_url,
             bucket=bucket,
             fetcher=fetcher,
-            allow_insecure_http=True,
         )
         assert dry["dry_run"] is True
         assert dry["parquet_upload_count"] == 0
@@ -900,7 +913,6 @@ def test_moto_publish_upload_order_sibling_isolation_and_idempotent_republish(tm
             public_base_url=base_url,
             bucket=bucket,
             fetcher=fetcher,
-            allow_insecure_http=True,
         )
         assert receipt1["tables"] == 12
         assert receipt1["iceberg_snapshots"] == 12
@@ -933,7 +945,6 @@ def test_moto_publish_upload_order_sibling_isolation_and_idempotent_republish(tm
             bucket=bucket,
             fetcher=fetcher,
             expected_release_id=receipt1["release_id"],
-            allow_insecure_http=True,
         )
         assert live_ver["verified"] is True
         assert live_ver["tables"] == 12
@@ -948,7 +959,6 @@ def test_moto_publish_upload_order_sibling_isolation_and_idempotent_republish(tm
             public_base_url=base_url,
             bucket=bucket,
             fetcher=fetcher,
-            allow_insecure_http=True,
         )
         assert receipt2["release_id"] == receipt1["release_id"]
         assert receipt2["pointer_sha256"] == receipt1["pointer_sha256"]

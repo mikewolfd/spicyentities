@@ -1084,6 +1084,21 @@ def test_validate_r2_prefix_accepts_spicyentities_prefixes() -> None:
     assert pp.validate_r2_prefix("spicyentities/canary/") == "spicyentities/canary"
 
 
+def test_publication_urls_must_point_to_the_uploaded_objects(tmp_path: Path) -> None:
+    cat, _ = _build_synthetic_catalog(tmp_path / "compiled")
+    out = tmp_path / "export"
+    manifest = pp.export_public_release(cat, out)
+    with pytest.raises(ValueError, match="public URL"):
+        pp.publish_export_to_r2(out, client=None, bucket="b", prefix="spicyentities/alternate", dry_run=True)
+    for entry in (manifest["tables"]["people"], manifest["searchEntities"], manifest["searchEntities"]["datasetManifest"]):
+        expected = entry["url"]
+        entry["url"] = expected.replace("/releases/", "/alternate/releases/")
+        (out / "publication.v1.json").write_text(json.dumps(manifest))
+        with pytest.raises(ValueError, match="public URL"):
+            pp.publish_export_to_r2(out, client=None, bucket="b", dry_run=True)
+        entry["url"] = expected
+
+
 def test_make_r2_client_configures_s3v4_and_when_required_checksums() -> None:
     client = pp.make_r2_client(
         "https://example.r2.cloudflarestorage.com",

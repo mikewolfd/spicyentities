@@ -1432,7 +1432,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Override maximum allowed caused spine churn ratio in [0.0, 1.0] (default 0.02 or SPICYENTITIES_MAX_SPINE_CHURN_PCT)",
     )
     run.add_argument("--base-url", help="Public base URL for publication.v1.json")
-    run.add_argument("--r2-prefix", default=publish_public.DEFAULT_R2_PREFIX, help="Public R2 prefix (under spicyentities/)")
+    run.add_argument("--r2-prefix", default=publish_public.DEFAULT_R2_PREFIX, help="Public R2 prefix (must be 'spicyentities')")
     run.add_argument(
         "--sidecar-prefix",
         default=DEFAULT_SIDECAR_R2_PREFIX,

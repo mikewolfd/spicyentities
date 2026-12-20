@@ -3154,6 +3154,21 @@ def publish_export_to_r2(
                 )
             )
 
+    # DDK resolves public URLs directly to keys under spicyentities/releases/.
+    # A nested upload can pass every HEAD check and still point at an older release.
+    base = manifest["baseUrl"]
+    origin = urllib.parse.urlsplit(base)
+    if (clean_prefix != DEFAULT_R2_PREFIX or origin.path != f"/{clean_prefix}"
+            or origin.scheme != "https" or not origin.hostname or origin.username is not None
+            or origin.query or origin.fragment):
+        raise ValueError("The public URL and R2 target must use the same HTTPS /spicyentities root")
+    entries = list(manifest["tables"].values())
+    if search_entry:
+        entries.extend((search_entry, search_entry["datasetManifest"]))
+    for entry in entries:
+        if entry.get("url") != f"{base}/{entry['path']}":
+            raise ValueError(f"The public URL for {entry['path']} does not match its R2 key")
+
     manifest_key = f"{clean_prefix}/publication.v1.json"
 
     # A seal binds the exact publication bytes. Keep its key in the receipt
@@ -3304,7 +3319,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     pub.add_argument("--staging-dir", type=Path, help="Optional persistent staging directory")
     pub.add_argument("--endpoint", default=os.environ.get("R2_ENDPOINT"), help="R2 S3 endpoint URL (or R2_ENDPOINT env)")
     pub.add_argument("--bucket", default=os.environ.get("R2_BUCKET_NAME"), help="R2 bucket name (or R2_BUCKET_NAME env)")
-    pub.add_argument("--prefix", default=DEFAULT_R2_PREFIX, help="R2 key prefix (must be 'spicyentities' or 'spicyentities/...')")
+    pub.add_argument("--prefix", default=DEFAULT_R2_PREFIX, help="Public R2 key prefix (must be 'spicyentities')")
     pub.add_argument("--base-url", default=os.environ.get("SPICYENTITIES_PUBLIC_URL") or DEFAULT_BASE_URL)
     pub.add_argument("--expected-lock-sha256", help="Optional expected catalog.lock.json SHA-256 pin")
     pub.add_argument("--search-input-uri", help="Optional explicit input.parquet URI for search_entities/dataset.json")

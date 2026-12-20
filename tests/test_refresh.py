@@ -800,24 +800,24 @@ def test_run_publish_succeeds_with_moto_r2_and_optional_sidecar(
         assert s3.get_object(Bucket=env["R2_BUCKET_NAME"], Key="spicyentities/publication.v1.json")["Body"].read() == prior
         assert json.loads(s3.get_object(Bucket=env["R2_BUCKET_NAME"], Key=dm_keys[0])["Body"].read()) == uploaded_dm
 
-        # The same release with a different search source needs its own location.
+        # A different search source can be tested in a separate bucket.
+        other_bucket = "spicygov-other-test"
+        s3.create_bucket(Bucket=other_bucket)
         receipt_override = refresh.run_refresh(
             mode="fixture",
-            r2_prefix="spicyentities/alternate",
             output=tmp_path / "out-cat-override",
             publish=True,
             skip_failcases=True,
-            environ=env,
+            environ={**env, "R2_BUCKET_NAME": other_bucket},
             search_input_uri=override_uri,
         )
         assert receipt_override["ok"] is True
-        objs2 = s3.list_objects_v2(Bucket="spicygov-public-test", Prefix="spicyentities/")
-        keys2 = {item["Key"] for item in objs2.get("Contents", ())}
-        pub_v1 = json.loads(s3.get_object(Bucket="spicygov-public-test", Key="spicyentities/alternate/publication.v1.json")["Body"].read())
-        dm_key2 = f"spicyentities/alternate/{pub_v1['searchEntities']['datasetManifest']['path']}"
-        assert dm_key2 in keys2
-        uploaded_dm2 = json.loads(s3.get_object(Bucket="spicygov-public-test", Key=dm_key2)["Body"].read())
-        assert uploaded_dm2["input"]["parquet"] == override_uri
+        selection = s3.get_object(Bucket=other_bucket, Key="spicyentities/publication.v1.json")
+        dataset = json.loads(selection["Body"].read())["searchEntities"]["datasetManifest"]
+        key = f"spicyentities/{dataset['path']}"
+        assert dataset["url"].endswith("/" + key)
+        content = s3.get_object(Bucket=other_bucket, Key=key)["Body"].read()
+        assert json.loads(content)["input"]["parquet"] == override_uri
 
         serialized = json.dumps(receipt)
         assert secret_key not in serialized

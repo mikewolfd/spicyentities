@@ -153,3 +153,22 @@ def test_congress_level_assignment_requires_whole_term_query():
                        WHERE audience='publishable'""")
         assert not con.execute("FROM official_tenures(DATE '2025-01-03', DATE '2025-01-03')").fetchall()
         assert len(con.execute("FROM official_tenures(DATE '2025-01-03', DATE '2025-02-02')").fetchall()) == 1
+
+
+def test_disclosures_of_prior_service_only_support_observed_filing_years():
+    with duckdb.connect() as con:
+        _project(con)
+        con.execute("""UPDATE projected_relationships SET relationship_type='former_official_of',
+                       episode_evidence = '2019-04-10' || chr(31) || '2024-06-19' || chr(31) || 'year'
+                         || chr(31) || 'observed_span' || chr(31) || 'lda:covered' || chr(31) || 'source'
+                       WHERE audience='publishable'""")
+
+        def matches(start, end):
+            return con.execute("SELECT count(*) FROM official_tenures(?::DATE, ?::DATE)", [start, end]).fetchone()[0]
+
+        assert matches("2021-03-01", "2021-03-01") == 0
+        assert matches("2020-01-01", "2023-12-31") == 0
+        assert matches("2019-01-02", "2024-12-30") == 0
+        assert matches("2019-01-01", "2019-12-31") == 1
+        assert matches("2024-01-01", "2024-12-31") == 1
+        assert matches("2019-01-01", "2024-12-31") == 1

@@ -30,6 +30,13 @@ SELECT * FROM episodes
 -- the complete possible start or end period before asserting an overlap.
 WHERE date_precision IN ('year', 'month', 'exact_day', 'congress')
   AND range_from <= range_through
+  -- A prior position is reported on filings. Only the first and last
+  -- observations are retained. Neither supports service between filings.
+  AND (relationship_type <> 'former_official_of'
+       OR (range_from <= date_trunc('year', valid_from)
+           AND range_through >= make_date(year(valid_from), 12, 31))
+       OR (range_from <= date_trunc('year', valid_through)
+           AND range_through >= make_date(year(valid_through), 12, 31)))
   -- Membership reported only at Congress level supports the full term
   -- query. It supplies no evidence for a particular day inside the term.
   AND (date_precision <> 'congress'

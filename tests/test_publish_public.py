@@ -1320,6 +1320,47 @@ def test_vectorized_audit_rejects_null_duplicate_ids_and_orphan_successors_and_w
         pp.audit_export_dir(rel_dir3)
 
 
+@pytest.mark.parametrize(
+    ("source", "column", "crossed"),
+    [
+        (0, "successor_entity_ids", "person:0000000000000001"),
+        (0, "current_successor_entity_ids", "org:0000000000000001"),
+        (3, "successor_entity_ids", "gov_unit:0000000000000002"),
+        (3, "current_successor_entity_ids", "gov_unit:0000000000000002"),
+        (3, "current_entity_id", "gov_unit:0000000000000002"),
+        (3, "entity_id", "gov_unit:0000000000000002"),
+    ],
+)
+def test_audit_keeps_government_resolution_separate(tmp_path: Path, source: int, column: str, crossed: str) -> None:
+    """Even a published ID cannot cross between government and people/organizations."""
+    person, org = "person:0000000000000001", "org:0000000000000001"
+    old, first, second = units = [f"gov_unit:{n:016x}" for n in range(3)]
+
+    def write(name, **cols):
+        cols["audience"] = ["publishable"] * len(next(iter(cols.values())))
+        _write_src_table(tmp_path / f"{name}.parquet", pa.table(cols))
+
+    write("people", person_id=[person])
+    write("organizations", org_id=[org])
+    write("government_units", gov_unit_id=units)
+    write("government_unit_codes", gov_unit_id=units)
+    write("government_unit_events", gov_unit_id=[old, old], successor_id=[first, second])
+    answers = {
+        "entity_id": [*units, person, org],
+        "entity_kind": ["gov_unit"] * 3 + ["person", "organization"],
+        # A person rekinded to an organization remains legitimate.
+        "current_entity_id": [None, first, second, org, org],
+        "successor_entity_ids": [f"{first} {second}", None, None, None, None],
+        "current_successor_entity_ids": [f"{first} {second}", None, None, org, None],
+    }
+    write("entity_resolution", **answers)
+    assert pp.audit_export_dir(tmp_path, require_zstd_and_sort=False)["passed"]
+    answers[column][source] = f"{first} {crossed}" if source == 0 else crossed
+    write("entity_resolution", **answers)
+    with pytest.raises(pp.PrivacyAuditError, match=rf"entity_resolution[.]parquet[.]{column} "):
+        pp.audit_export_dir(tmp_path, require_zstd_and_sort=False)
+
+
 def test_vectorized_audit_allows_empty_and_multispaced_successor_ids_and_validates_batch_size(tmp_path: Path) -> None:
     """W2 + N2: empty/multi-spaced successor_entity_ids pass without false positives; batch_size < 2 raises ValueError."""
     # N2: batch_size < 2 is refused fail-closed even on small tables

@@ -2261,8 +2261,27 @@ def audit_export_dir(
                 ident_pairs_arr = pa.array([], type=pa.string())
         return ident_pairs_arr
 
+    def check_resolution_rows(er: pa.Table, resolution_ids: pa.Array) -> None:
+        check_id_col("entity_resolution", er, "entity_id", resolution_ids, allow_null=False)
+        check_id_col("entity_resolution", er, "current_entity_id", resolution_ids, allow_null=True)
+        for col in ("successor_entity_ids", "current_successor_entity_ids"):
+            if col not in er.column_names or er[col].null_count == er.num_rows:
+                continue
+            non_null = pc.drop_null(_as_string_col(er[col]))
+            tokens = pc.list_flatten(pc.utf8_split_whitespace(non_null))
+            tokens = tokens.filter(pc.not_equal(tokens, ""))
+            if len(tokens):
+                invalid = pc.invert(pc.is_in(tokens, value_set=resolution_ids))
+                if pc.any(invalid).as_py():
+                    bad_ids = sorted(pc.unique(tokens.filter(invalid)).to_pylist())
+                    violations.append(
+                        f"entity_resolution.parquet.{col} references non-publishable or wrong-kind ID(s): {bad_ids[:5]}"
+                    )
+
     # 4. Per-table referential integrity and statutory checks
-    resolution_ids = pub_entities_arr
+    # Rekinding may cross between people and organizations. Government units
+    # have their own ID set for every resolution column, including split lists.
+    answers = tables.get("entity_resolution")
     if GOVERNMENT_NAMES.intersection(tables):
         if not GOVERNMENT_NAMES.issubset(tables):
             raise PrivacyAuditError("Incomplete government table family")
@@ -2276,31 +2295,18 @@ def audit_export_dir(
             check_id_col(key, tables[key], "gov_unit_id", unit_ids, allow_null=False)
         check_id_col("government_units", units, "parent_gov_unit_id", unit_ids, allow_null=True)
         check_id_col("government_unit_events", tables["government_unit_events"], "successor_id", unit_ids, allow_null=False)
-        resolution_ids = pc.unique(pa.chunked_array([pub_entities_arr, unit_ids]))
-        if "entity_resolution" in tables:
-            answers = tables["entity_resolution"]
-            unit_rows = answers.filter(pc.equal(answers["entity_kind"], "gov_unit"))
+        if answers is not None:
+            is_unit = pc.fill_null(pc.equal(answers["entity_kind"], "gov_unit"), False)
+            endpoints = answers.select(
+                ["entity_id", "current_entity_id", "successor_entity_ids", "current_successor_entity_ids"]
+            )
+            unit_rows = endpoints.filter(is_unit)
             if unit_rows.num_rows != len(unit_ids) or set(unit_rows["entity_id"].to_pylist()) != set(unit_ids.to_pylist()):
                 violations.append("Government ID resolution is incomplete or crosses entity kinds")
-            check_id_col("entity_resolution", unit_rows, "current_entity_id", unit_ids, allow_null=True)
-    if "entity_resolution" in tables:
-        er = tables["entity_resolution"]
-        check_id_col("entity_resolution", er, "entity_id", resolution_ids, allow_null=False)
-        check_id_col("entity_resolution", er, "current_entity_id", resolution_ids, allow_null=True)
-        for col in ("successor_entity_ids", "current_successor_entity_ids"):
-            if col in er.column_names and er.num_rows > 0 and er[col].null_count < er.num_rows:
-                non_null = pc.drop_null(_as_string_col(er[col]))
-                tokens = pc.list_flatten(pc.utf8_split_whitespace(non_null))
-                tokens = tokens.filter(pc.not_equal(tokens, ""))
-                if len(tokens) > 0:
-                    bad_tok_mask = pc.and_kleene(
-                        pc.is_valid(tokens), pc.invert(pc.is_in(tokens, value_set=resolution_ids))
-                    )
-                    if pc.any(bad_tok_mask).as_py():
-                        bad_toks = pc.unique(tokens.filter(bad_tok_mask)).to_pylist()
-                        violations.append(
-                            f"entity_resolution.parquet.{col} references non-publishable ID(s): {sorted(bad_toks)[:5]}"
-                        )
+            check_resolution_rows(unit_rows, unit_ids)
+            answers = endpoints.filter(pc.invert(is_unit))
+    if answers is not None:
+        check_resolution_rows(answers, pub_entities_arr)
 
     if "person_crosswalk" in tables:
         check_id_col("person_crosswalk", tables["person_crosswalk"], "person_id", pub_people_arr, allow_null=False)

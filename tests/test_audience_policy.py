@@ -807,9 +807,9 @@ def test_assembled_relationships_publish_public_institutional_edges_and_pass_gua
 
 def test_changed_appearance_holds_the_link_regardless_of_employer_namespace() -> None:
     graph = _synthetic_graph()
-    # Two source revisions, a nominee, reported no, meeting not held, and a valid second listing.
+    # Two source revisions, a nominee, reported no, an unheld meeting, two replayed negatives and a valid listing.
     keys = ["1ed341f9e80cea34", "cc08aa87d41f5530", "cef3918cca63ef34",
-            "7c1b5a964483b3f0", "450aacf954c55c85", "c513fba146707cb3"]
+            "7c1b5a964483b3f0", "450aacf954c55c85", "0b2f7030a643fa32", "0ebf9279333a24d5", "c513fba146707cb3"]
     ids = graph["identifiers"].to_pylist()
     person = next(row for row in ids if row["source_identifier"] == "A000001")
     ids.extend(dict(person, source_system="ct_witness_appearance", source_identifier=key) for key in keys)
@@ -821,5 +821,5 @@ def test_changed_appearance_holds_the_link_regardless_of_employer_namespace() ->
         for key in keys
     ])
     result = apply_relationship_audience_policy(edges, **graph)
-    assert result["audience"].to_pylist() == ["internal_evidence_only"] * 5 + ["publishable"]
+    assert result["audience"].to_pylist() == ["internal_evidence_only"] * (len(keys) - 1) + ["publishable"]
     assert result.drop(["audience"]).equals(edges.drop(["audience"]))

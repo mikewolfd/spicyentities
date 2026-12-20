@@ -264,3 +264,64 @@ def test_enrollment_and_student_representation_are_different() -> None:
         assert idx.resolve(agency, title, exclude_former=True) is None
     for title in ("Student Representative", "Student Loan Ombudsman", "Director of Graduate Studies"):
         assert idx.resolve(agency, title, exclude_former=True) is not None
+
+
+def test_house_replay_binds_source_evidence_even_for_listings_without_a_link(monkeypatch):
+    """The checked-in replay covers more listings than the historical organization rows."""
+    import json
+
+    import pyarrow as pa
+
+    from spicyentities import hearing_representation as policy
+    from spicyentities.bundles import load_pins
+
+    pins = load_pins()
+    replay = json.loads(pins.bytes("witness-review-house-oath"))
+    listings = [
+        dict(witness_key=r["witness_key"], source=r["source"], source_locator=r["source_locator"],
+             event_id=r["event_id"], record_sha=bytes.fromhex(r["record_sha"]), testified=None,
+             listing_status="listed", superseded_by=None, name="Witness", organization="Listed unit",
+             position="Director", on_behalf_of=None)
+        for r in replay["corrections"]
+    ]
+    keys = {row["witness_key"] for row in listings}
+    historical = sorted(keys.intersection(policy.REVIEW["reported_no"]))
+    assert len(keys) == len(listings) == 32 and len(historical) == 17
+    assert not keys.intersection(policy.CONFIRMED)
+    monkeypatch.setattr(policy, "CONFIRMED", {})
+    monkeypatch.setattr(policy, "REVIEW", {"reported_no": historical})
+    edges = pa.Table.from_pylist([
+        dict(relationship_type="testified_representing", subject_identifier=k,
+             object_system="sam", object_identifier="test") for k in historical
+    ])
+
+    class Reviewed:
+        def __getitem__(self, name):
+            return pins[name]
+
+        def bytes(self, name):
+            assert name == "witness-review-house-oath"
+            return json.dumps(replay).encode()
+
+        def table(self, name, columns):
+            if name == "wit-ct-witnesses":
+                return pa.Table.from_pylist(listings).select(columns)
+            assert name == "wit-ct-meetings"
+            events = sorted({row["event_id"] for row in listings})
+            return pa.table({"event_id": events, "not_held": [False] * len(events)})
+
+    policy.verify_representation_review(Reviewed(), edges)
+    unrelated = next(row for row in listings if row["witness_key"] not in historical)
+    for field, stale in (("source_locator", "other panel"), ("record_sha", b"x" * 32),
+                         ("event_id", -1), ("testified", True), ("superseded_by", "other")):
+        with monkeypatch.context() as change:
+            change.setitem(unrelated, field, stale)
+            with pytest.raises(ValueError, match="differs from the original"):
+                policy.verify_representation_review(Reviewed(), edges)
+    with monkeypatch.context() as change:
+        change.setitem(replay, "witnesses_sha256", "0" * 64)
+        with pytest.raises(ValueError, match="does not match the pinned archive"):
+            policy.verify_representation_review(Reviewed(), edges)
+    replay["corrections"][0]["source_value"] = "Yes"
+    with pytest.raises(ValueError, match="Invalid House testimony correction"):
+        policy.verify_representation_review(Reviewed(), edges)

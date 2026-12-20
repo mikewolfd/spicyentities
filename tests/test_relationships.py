@@ -314,14 +314,37 @@ def test_pinned_bundle_holds_the_wall_and_the_contract() -> None:
     assert sha256(load_pins()[EDGE_BUNDLE].read_bytes()).hexdigest() == load_pins()[EDGE_BUNDLE].sha256
 
 
-def test_both_crosswalks_use_the_same_dated_public_projection():
+def test_both_crosswalks_use_the_same_dated_public_projection() -> None:
     from spicyentities.paths import DATAMAP_ROOT
 
-    for name in ("person_crosswalk.sql", "organization_crosswalk.sql"):
-        sql = (DATAMAP_ROOT / "answers/sql" / name).read_text()
-        assert "FROM projected_relationships" in sql
-        assert "FROM entity_relationships" not in sql
-        assert "AS DATE" in sql and "audience = 'publishable'" in sql
+    with duckdb.connect() as con:
+        con.execute("""
+            CREATE TABLE entity_identifiers(person_id VARCHAR, org_id VARCHAR, entity_kind VARCHAR,
+                source_system VARCHAR, source_identifier VARCHAR, valid_from DATE, valid_through DATE);
+            CREATE TABLE people AS SELECT unnest(['p1','p2','p3']) AS person_id, 'name' AS canonical_name,
+                'member' AS primary_role, 1960 AS birth_year, 'current' AS status, 'publishable' AS audience;
+            CREATE TABLE organizations AS SELECT unnest(['o1','o2']) AS org_id, 'institution' AS canonical_name,
+                'committee' AS org_kind, NULL AS parent_org_id, 'current' AS status, 'publishable' AS audience,
+                'DC' AS state, 'US' AS country;
+            CREATE TABLE projected_relationships AS
+            SELECT DATE '2026-01-01' AS as_of, * FROM (VALUES
+                ('person','p1','organization','o1','k1','publishable'),
+                ('person','p1','organization','o1','k1','publishable'),
+                ('organization','o1','person','p1','k2','publishable'),
+                ('person','p2','organization','o1','k3','publishable'),
+                ('person','p3','organization','o2','k4','internal'),
+                ('person','p3','person','p2','k5','publishable'),
+                ('organization','o1','organization','o2','k6','publishable')
+            ) AS t(subject_kind,subject_entity_id,object_kind,object_entity_id,relationship_key,audience)
+        """)
+        for stem, key, count, expected in [
+            ("person", "person_id", "affiliation_count", {"p1": 2, "p2": 1, "p3": 0}),
+            ("organization", "org_id", "affiliated_person_count", {"o1": 2, "o2": 0}),
+        ]:
+            sql = (DATAMAP_ROOT / "answers/sql" / f"{stem}_crosswalk.sql").read_text()
+            query = f"SELECT {key}, {count} FROM ({sql})"
+            assert dict(con.execute(query, {"as_of": "2026-01-01"}).fetchall()) == expected
+            assert dict(con.execute(query, {"as_of": "2025-12-31"}).fetchall()) == dict.fromkeys(expected)
 
 
 def _projection_sql(as_of: str) -> str:

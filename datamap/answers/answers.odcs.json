@@ -156,8 +156,7 @@
           "name": "affiliation_count",
           "logicalType": "integer",
           "physicalType": "BIGINT",
-          "description": "Distinct published relationship keys connecting this person to an organization, including reviewed mentions resolved at the release date. Historical identifier queries at other dates have no count.",
-          "required": true
+          "description": "Distinct published relationship keys connecting this person to an organization, including reviewed mentions resolved at the release date. Counts include historical and disputed links. Queries for other dates have no count."
         },
         {
           "name": "icpsr_id",
@@ -220,6 +219,13 @@
           "description": "icpsr_id is a icpsr identifier of the row's entity current at the row's as_of date, and is filled whenever one exists.",
           "type": "sql",
           "query": "SELECT\n  (SELECT COUNT(*) FROM ${object} AS x\n   LEFT JOIN entity_identifiers AS i ON i.person_id = x.person_id AND i.source_system = 'icpsr'\n     AND i.source_identifier = x.icpsr_id AND (i.valid_from IS NULL OR i.valid_from <= x.as_of) AND (i.valid_through IS NULL OR i.valid_through >= x.as_of)\n   WHERE x.icpsr_id IS NOT NULL AND i.source_identifier IS NULL)\n  + (SELECT COUNT(*) FROM ${object} AS x\n     JOIN entity_identifiers AS i ON i.person_id = x.person_id AND i.source_system = 'icpsr'\n       AND (i.valid_from IS NULL OR i.valid_from <= x.as_of) AND (i.valid_through IS NULL OR i.valid_through >= x.as_of)\n     WHERE x.icpsr_id IS NULL)\n  AS violations",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:release-count:affiliation_count",
+          "description": "affiliation_count is populated for every entity at the release date.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM ${object} WHERE affiliation_count IS NULL OR affiliation_count < 0",
           "mustBe": 0
         }
       ]
@@ -410,8 +416,7 @@
           "name": "affiliated_person_count",
           "logicalType": "integer",
           "physicalType": "BIGINT",
-          "description": "Distinct people connected to this organization by a published relationship, including reviewed mentions resolved at the release date. Historical identifier queries at other dates have no count.",
-          "required": true
+          "description": "Distinct people connected to this organization by a published relationship, including reviewed mentions resolved at the release date. Counts include historical and disputed links. Queries for other dates have no count."
         }
       ],
       "quality": [
@@ -469,6 +474,13 @@
           "description": "lda_client_id is a lda_client identifier of the row's entity current at the row's as_of date, and is filled whenever one exists.",
           "type": "sql",
           "query": "SELECT\n  (SELECT COUNT(*) FROM ${object} AS x\n   LEFT JOIN entity_identifiers AS i ON i.org_id = x.org_id AND i.source_system = 'lda_client'\n     AND i.source_identifier = x.lda_client_id AND (i.valid_from IS NULL OR i.valid_from <= x.as_of) AND (i.valid_through IS NULL OR i.valid_through >= x.as_of)\n   WHERE x.lda_client_id IS NOT NULL AND i.source_identifier IS NULL)\n  + (SELECT COUNT(*) FROM ${object} AS x\n     JOIN entity_identifiers AS i ON i.org_id = x.org_id AND i.source_system = 'lda_client'\n       AND (i.valid_from IS NULL OR i.valid_from <= x.as_of) AND (i.valid_through IS NULL OR i.valid_through >= x.as_of)\n     WHERE x.lda_client_id IS NULL)\n  AS violations",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:release-count:affiliated_person_count",
+          "description": "affiliated_person_count is populated for every entity at the release date.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM ${object} WHERE affiliated_person_count IS NULL OR affiliated_person_count < 0",
           "mustBe": 0
         }
       ]

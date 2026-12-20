@@ -1557,8 +1557,8 @@ def _materialize_seed(
     # the projection once, check it, then pin those exact bytes in the second job.
     crosswalks = {"answers/person-crosswalk", "answers/organization-crosswalk"}
     batches = (
-        ("seed-materialize", {a:r for a,r in recipes.items() if a not in crosswalks}),
-        ("seed-crosswalks", {a:r for a,r in recipes.items() if a in crosswalks}),
+        ("seed-materialize", {a: r for a, r in recipes.items() if a not in crosswalks}),
+        ("seed-crosswalks", {a: r for a, r in recipes.items() if a in crosswalks}),
     )
     runs = []
     for job_name, batch in batches:

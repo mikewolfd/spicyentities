@@ -1460,7 +1460,7 @@ WHERE v.value IN (SELECT person_key FROM ct_witness_appearances WHERE person_key
     ]
 
 
-def crosswalk_agreement_rules(id_column: str, projections: Mapping[str, str]) -> list[dict[str, Any]]:
+def crosswalk_agreement_rules(id_column: str, projections: Mapping[str, str], count_column: str) -> list[dict[str, Any]]:
     """Each crosswalk identifier column equals a current index value of its system, and is filled when one exists."""
     rules = []
     for column, system in projections.items():
@@ -1480,6 +1480,13 @@ SELECT
   AS violations
 """,
         ))
+    # A live query can ask for a different date. Only the frozen output
+    # must contain a count for every row, including entities with no links.
+    rules.append(_rule(
+        f"guard:release-count:{count_column}",
+        f"{count_column} is populated for every entity at the release date.",
+        f"SELECT COUNT(*) AS violations FROM ${{object}} WHERE {count_column} IS NULL OR {count_column} < 0",
+    ))
     return rules
 
 

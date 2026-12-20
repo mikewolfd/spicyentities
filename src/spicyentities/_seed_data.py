@@ -994,7 +994,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("fec_candidate_id", "string", "FEC candidate ID; the smallest when several are current.", defn="fec-candidate-id"),
                 _col("npi", "string", "CMS 10-digit clinician NPI.", defn="npi"),
                 _col("identifier_count", "integer", "Count of current external identifiers held by this person.", required=True),
-                _col("affiliation_count", "integer", "Distinct published relationship keys connecting this person to an organization, including reviewed mentions resolved at the release date. Historical identifier queries at other dates have no count.", required=True),
+                _col("affiliation_count", "integer", "Distinct published relationship keys connecting this person to an organization, including reviewed mentions resolved at the release date. Counts include historical and disputed links. Queries for other dates have no count."),
                 _col("icpsr_id", "string", "First current Voteview ICPSR code in lexical order. For party changes and re-entry, join all codes through entity-identifiers where source_system is icpsr.", defn="icpsr-id"),
             ],
         ),
@@ -1023,7 +1023,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("state", "string", "Two-letter state or jurisdiction code."),
                 _col("country", "string", "Country code when known."),
                 _col("identifier_count", "integer", "Count of current external identifiers held by this organization.", required=True),
-                _col("affiliated_person_count", "integer", "Distinct people connected to this organization by a published relationship, including reviewed mentions resolved at the release date. Historical identifier queries at other dates have no count.", required=True),
+                _col("affiliated_person_count", "integer", "Distinct people connected to this organization by a published relationship, including reviewed mentions resolved at the release date. Counts include historical and disputed links. Queries for other dates have no count."),
             ],
         ),
         _table(
@@ -1077,8 +1077,8 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             _col("audience", "string", "Publication tier: publishable only when every episode and both endpoints are.", required=True),
         ],
     ))
-    l4_tables[0]["odcs"]["quality"] = crosswalk_agreement_rules("person_id", PERSON_PROJECTIONS)
-    l4_tables[1]["odcs"]["quality"] = crosswalk_agreement_rules("org_id", ORGANIZATION_PROJECTIONS)
+    l4_tables[0]["odcs"]["quality"] = crosswalk_agreement_rules("person_id", PERSON_PROJECTIONS, "affiliation_count")
+    l4_tables[1]["odcs"]["quality"] = crosswalk_agreement_rules("org_id", ORGANIZATION_PROJECTIONS, "affiliated_person_count")
     l4_tables[2]["odcs"]["quality"] = entity_resolution_guards()
     l4_tables[3]["odcs"]["quality"] = relationship_guards()
     l4_tables.append(_witness_answer_table())

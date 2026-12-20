@@ -1711,6 +1711,19 @@ def _like_any(column: str, patterns: Sequence[str]) -> str:
     return "(" + " OR ".join(f"{column} LIKE '{pattern}'" for pattern in patterns) + ")"
 
 
+# ss-rexl. These registrations have competing namesakes in hearing records.
+# See evaluation/hearing-namesakes.md for evidence and release criteria.
+DISPUTED_HEARING_UEIS = ("F3JKMDGK3M67", "NNTCLJCLSFA9", "QUWHSAZBGA39")
+
+
+def disputed_hearing_target(alias: str) -> str:
+    """Use the same predicate in the audience assignment and both release checks."""
+    return (
+        f"({alias}.relationship_type = 'testified_representing' AND {alias}.object_system = 'sam' "
+        f"AND {alias}.object_identifier IN ({_in(DISPUTED_HEARING_UEIS)}))"
+    )
+
+
 def relationship_guards() -> list[dict[str, Any]]:
     """The edge guards, as ODCS SQL quality rules on answers/projected-relationships.
 
@@ -1952,6 +1965,16 @@ SELECT
 SELECT
   (SELECT COUNT(*) FROM entity_relationships WHERE audience <> 'internal_evidence_only' AND {allowed})
   + (SELECT COUNT(*) FROM ${{object}} WHERE audience <> 'internal_evidence_only' AND {allowed})
+  AS violations
+""",
+    ))
+    rules.append(_rule(
+        "guard:disputed-hearing-affiliations",
+        "Keep disputed registration matches out of public hearing links and their projected evidence.",
+        f"""
+SELECT
+  (SELECT COUNT(*) FROM entity_relationships e WHERE e.audience = 'publishable' AND {disputed_hearing_target("e")})
+  + (SELECT COUNT(*) FROM ${{object}} p WHERE p.audience = 'publishable' AND {disputed_hearing_target("p")})
   AS violations
 """,
     ))

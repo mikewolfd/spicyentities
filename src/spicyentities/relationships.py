@@ -42,6 +42,7 @@ from spicyentities.guards import (
     MENTION_SYSTEMS,
     OPEN_ENDED_ROLES,
     RELATIONSHIP_AUDIENCE_RULES,
+    disputed_hearing_target,
     SYSTEM_KINDS,
     system_pattern,
 )
@@ -1222,6 +1223,8 @@ def apply_relationship_audience_policy(
     4. For ``connected_organization``, subject and object do not resolve to the same entity (E3 section 2 rule B
        self-references carry no information and are excluded from ``answers/projected-relationships``).
 
+    5. A hearing listing does not name a disputed registration (ss-rexl).
+
     Every other edge — including any edge touching a private individual (``sec_person``, unratified or
     quarantined witness, clinician), provisional sub-unit, constructed fixture, unresolved endpoint, or a
     predicate outside ``audience_rules`` — stays ``internal_evidence_only``.
@@ -1252,6 +1255,7 @@ def apply_relationship_audience_policy(
     as_of_sql = _sql_str(str(as_of))
     audience_expr = (
         f"CASE WHEN e.relationship_type IN ({allowed_sql}) "
+        f"AND NOT {disputed_hearing_target('e')} "
         "AND e.asserted_by <> 'seed:constructed' "
         "AND s.entity_id IS NOT NULL AND o.entity_id IS NOT NULL "
         "AND NOT (e.relationship_type = 'connected_organization' AND s.entity_id = o.entity_id) "

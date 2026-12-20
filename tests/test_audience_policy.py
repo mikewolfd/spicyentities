@@ -299,6 +299,27 @@ def test_audience_policy_constants_and_discovery_classification() -> None:
     } <= discovery._INTERNAL_ONLY_DATASETS
 
 
+@pytest.mark.parametrize("uei", ["F3JKMDGK3M67", "QUWHSAZBGA39", "NNTCLJCLSFA9"])
+def test_disputed_hearing_registration_preserves_other_links(uei: str) -> None:
+    graph = _synthetic_graph()
+    ids = graph["identifiers"].to_pylist()
+    for row in ids:
+        if row["source_identifier"] == "SAMPRNT00002":
+            row["source_identifier"] = uei
+        if row["source_identifier"] == "A000001":
+            row["source_system"] = "ct_witness_appearance"
+    graph["identifiers"] = pa.Table.from_pylist(ids, schema=graph["identifiers"].schema)
+    edges = _edges_arrow([
+        _edge_row("testified_representing", "person", "ct_witness_appearance", "A000001",
+                  "organization", "sam", target, asserted_by="congressional-tech:witness-appearances")
+        for target in (uei, "SAMCHILD0001")
+    ] + [_edge_row("ultimate_parent", "organization", "sam", "SAMCHILD0001", "organization", "sam", uei)])
+    graph.pop("mentions")
+    result = apply_relationship_audience_policy(edges, **graph)
+    assert result["audience"].to_pylist() == ["internal_evidence_only", "publishable", "publishable"]
+    assert result.drop(["audience"]).equals(edges.drop(["audience"]))
+
+
 def test_apply_relationship_audience_policy_promotes_only_eligible_public_edges() -> None:
     graph = _synthetic_graph()
     m = graph["mentions"]

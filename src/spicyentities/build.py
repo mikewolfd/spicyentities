@@ -304,7 +304,8 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # seed-v55 adds the reviewed election nonprofit registrations and EIN aliases.
 # seed-v56 adds the CISA component in Agency Registry View 1.8.
 # seed-v57 counts public affiliations from the resolved, dated relationship file.
-SEED_VERSION = "seed-v57"
+# seed-v58 holds disputed hearing affiliations without removing source evidence.
+SEED_VERSION = "seed-v58"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/organization-history": ("zz-organization-history",),

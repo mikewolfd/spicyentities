@@ -1248,6 +1248,13 @@
           "mustBe": 0
         },
         {
+          "name": "guard:disputed-hearing-affiliations",
+          "description": "Keep disputed registration matches out of public hearing links and their projected evidence.",
+          "type": "sql",
+          "query": "SELECT\n  (SELECT COUNT(*) FROM entity_relationships e WHERE e.audience = 'publishable' AND (e.relationship_type = 'testified_representing' AND e.object_system = 'sam' AND e.object_identifier IN ('F3JKMDGK3M67', 'NNTCLJCLSFA9', 'QUWHSAZBGA39')))\n  + (SELECT COUNT(*) FROM ${object} p WHERE p.audience = 'publishable' AND (p.relationship_type = 'testified_representing' AND p.object_system = 'sam' AND p.object_identifier IN ('F3JKMDGK3M67', 'NNTCLJCLSFA9', 'QUWHSAZBGA39')))\n  AS violations",
+          "mustBe": 0
+        },
+        {
           "name": "guard:relationship-self-loop",
           "description": "No edge joins an endpoint, or after projection an entity, to itself, except an LDA self-filer (lobbies_for, role_detail in_house).",
           "type": "sql",

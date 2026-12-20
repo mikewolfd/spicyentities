@@ -52,6 +52,10 @@
       "kind": "definition",
       "path": "definitions/fjc-nid.json"
     },
+    "icpsr-id": {
+      "kind": "definition",
+      "path": "definitions/icpsr-id.json"
+    },
     "lda-client-id": {
       "kind": "definition",
       "path": "definitions/lda-client-id.json"

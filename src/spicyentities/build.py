@@ -297,7 +297,8 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # seed-v49 rechecks reviewed filer leads and confirms prior foreign owners.
 # seed-v50 separates confirmed FEC noncommittee filings without changing IDs or audience.
 # seed-v51 admits individually reviewed LDA links and preserves superseded public IDs.
-SEED_VERSION = "seed-v51"
+# seed-v52 appends the current Voteview identifier to the person crosswalk.
+SEED_VERSION = "seed-v52"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/organization-history": ("zz-organization-history",),
@@ -424,6 +425,7 @@ FIXTURE_DOCSPEC_LIMITS: dict[str, int] = {**DEFAULT_DOCSPEC_LIMITS, "compute_thr
 # grammar there) and are not copied, since no column of this catalog cites them.
 CATALOG_USED_DEFINITIONS: tuple[str, ...] = (
     "bioguide-id",
+    "icpsr-id",
     "courtlistener-court-id",
     "courtlistener-person-id",
     "ct-witness-appearance-key",

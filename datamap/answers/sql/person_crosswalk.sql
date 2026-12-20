@@ -15,6 +15,7 @@ projected AS (
     MIN(CASE WHEN source_system = 'scdb_justice' THEN source_identifier END) AS scdb_justice_id,
     MIN(CASE WHEN source_system = 'fec_candidate' THEN source_identifier END) AS fec_candidate_id,
     MIN(CASE WHEN source_system = 'nppes' THEN source_identifier END) AS npi,
+    MIN(CASE WHEN source_system = 'icpsr' THEN source_identifier END) AS icpsr_id,
     COUNT(source_identifier) AS identifier_count
   FROM current_ids
   GROUP BY person_id
@@ -57,7 +58,8 @@ SELECT
   x.fec_candidate_id,
   x.npi,
   COALESCE(x.identifier_count, CAST(0 AS BIGINT)) AS identifier_count,
-  COALESCE(ac.affiliation_count, CAST(0 AS BIGINT)) AS affiliation_count
+  COALESCE(ac.affiliation_count, CAST(0 AS BIGINT)) AS affiliation_count,
+  x.icpsr_id
 FROM people AS p
 LEFT JOIN projected AS x ON x.person_id = p.person_id
 LEFT JOIN affil_counts AS ac ON ac.person_id = p.person_id

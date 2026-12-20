@@ -116,6 +116,7 @@ PERSON_PROJECTIONS: dict[str, str] = {
     "scdb_justice_id": "scdb_justice",
     "fec_candidate_id": "fec_candidate",
     "npi": "nppes",
+    "icpsr_id": "icpsr",
 }
 ORGANIZATION_PROJECTIONS: dict[str, str] = {
     "agency_id": "federal_agencies", "agency_code": "regulations_gov_agency", "uei": "sam", "ein": "ein",
@@ -993,6 +994,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("npi", "string", "CMS 10-digit clinician NPI.", defn="npi"),
                 _col("identifier_count", "integer", "Count of current external identifiers held by this person.", required=True),
                 _col("affiliation_count", "integer", "Count of distinct standing relationships (linked/entity-relationships keys) joining this person to an organization endpoint, the person resolved through an identifier current at as_of. DIRECT IDENTIFIERS ONLY: the person side is never resolved through a mention judgement here; answers/projected-relationships is the resolved view (owner B6 spike: reading it within the build exceeded the 512 MB pool).", required=True),
+                _col("icpsr_id", "string", "First current Voteview ICPSR code in lexical order. For party changes and re-entry, join all codes through entity-identifiers where source_system is icpsr.", defn="icpsr-id"),
             ],
         ),
         _table(

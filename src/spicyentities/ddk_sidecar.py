@@ -235,9 +235,9 @@ PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
             "legislative, federal judicial, and campaign-committee registries."
         ),
         limitations=(
-            f"Projects direct identifiers current at as_of for publishable people only; when a "
-            f"person holds multiple current FEC candidate IDs, the lexicographically smallest is "
-            f"projected (use entity-identifiers for all historical and secondary IDs). "
+            f"Includes direct identifiers current at as_of for publishable people. Each column "
+            f"shows the first current ID in lexical order. For all Voteview ICPSR codes and FEC "
+            f"candidate IDs, use entity-identifiers. "
             f"{STATUTORY_BOUNDARIES_DISCLOSURE}"
         ),
         caution_summary="Projects one current identifier per system at as_of; inspect entity-identifiers for complete ID sets.",

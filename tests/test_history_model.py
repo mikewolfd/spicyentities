@@ -133,26 +133,127 @@ def test_capture_instant_is_independent_of_session_timezone(value):
                                   FROM ({sql})""").fetchone() == (True,)
 
 
+def _history_receipts(*history):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from spicyentities.history.catalog import SOURCE
+
+    data = pa.table({
+        "publisher_system": ["registry", *([SOURCE] * len(history))],
+        "sha256": ["a" * 64, *history],
+    })
+    output = pa.BufferOutputStream()
+    pq.write_table(data, output)
+    return output.getvalue().to_pybytes()
+
+
 def test_private_history_cannot_silently_fall_back_to_registry_events():
+    import hashlib
+
+    from spicyentities.history.catalog import check_history_fallback, payload
+
+    events = hashlib.sha256(payload(None, None)).hexdigest()
+    check_history_fallback(_history_receipts())  # Before history was introduced.
+    check_history_fallback(_history_receipts(events))
+    for prior in (_history_receipts("b" * 64), _history_receipts(events, events), _history_receipts(None)):
+        with pytest.raises(ValueError, match="--history-manifest"):
+            check_history_fallback(prior)
+
+
+def _history_snapshot(root, *, rows=2, stale_rules=False, second="same"):
+    """Two groups, with no loose partitions or pre-aggregation index beside the prior catalog."""
     import hashlib
 
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    from spicyentities.history.catalog import SOURCE, check_history_fallback, payload
+    from spicyentities import label_hygiene
+    from spicyentities.history import assemble, catalog, runner
 
-    def receipts(*history):
-        data = pa.table({
-            "publisher_system": ["registry", *([SOURCE] * len(history))],
-            "sha256": ["a" * 64, *history],
-        })
-        output = pa.BufferOutputStream()
-        pq.write_table(data, output)
-        return output.getvalue().to_pybytes()
+    body = runner.packed({
+        "format": runner.FORMAT, "coverage": "local_sources", "inputs_sha256": "e" * 64,
+        "families": {k: {"fingerprint": "a" * 64, "sha256": "b" * 64} for k in runner.FAMILIES},
+        "coverage_sha256": "c" * 64,
+        "assembler_sha256": runner.digest(assemble.__file__),
+        "label_hygiene_sha256": "f" * 64 if stale_rules else runner.digest(label_hygiene.__file__),
+        "index": {"file": "index.parquet", "rows": rows, "sha256": "d" * 64},
+    })
+    sha = hashlib.sha256(body).hexdigest()
+    source = root / "sources" / f"{catalog.SOURCE}-{sha[:12]}.json"
+    source.parent.mkdir()
+    source.write_bytes(body)
+    path = root / "tables/linked/organization-history.parquet"
+    path.parent.mkdir(parents=True)
+    table = pa.table({"history_id": ["one", "two"], "source_sha256": [sha, sha if second == "same" else second]})
+    pq.write_table(table, path, row_group_size=1)
+    return source, sha, path, table.schema
 
-    events = hashlib.sha256(payload(None, None)).hexdigest()
-    check_history_fallback(receipts())  # Before history was introduced.
-    check_history_fallback(receipts(events))
-    for prior in (receipts("b" * 64), receipts(events, events), receipts(None)):
-        with pytest.raises(ValueError, match="--history-manifest"):
-            check_history_fallback(prior)
+
+def test_retain_index_keeps_the_exact_manifest_and_table_and_checks_the_copy(tmp_path):
+    from spicyentities.history.catalog import retain_index
+    from spicyentities.history.runner import digest
+
+    source, sha, path, schema = _history_snapshot(tmp_path)
+    prior = retain_index(tmp_path, _history_receipts(sha), digest(path))
+    assert prior.body == source.read_bytes()
+    target = tmp_path / "new.parquet"
+    assert prior.copy_to(target, schema) == 2
+    assert target.read_bytes() == path.read_bytes()
+    # Do not trust a file checked before the copy if the prior generation has changed since then.
+    path.write_bytes(path.read_bytes() + b"changed")
+    with pytest.raises(ValueError, match="Changed retained history table"):
+        prior.copy_to(tmp_path / "changed.parquet", schema)
+
+
+def test_retain_index_requires_one_receipt_for_the_unchanged_manifest(tmp_path):
+    from spicyentities.history.catalog import retain_index
+    from spicyentities.history.runner import digest
+
+    source, sha, path, _ = _history_snapshot(tmp_path)
+    for receipts in (_history_receipts(), _history_receipts(sha, sha), _history_receipts(None)):
+        with pytest.raises(ValueError, match="exactly one pinned history acquisition"):
+            retain_index(tmp_path, receipts, digest(path))
+    source.write_bytes(source.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="Changed history file"):
+        retain_index(tmp_path, _history_receipts(sha), digest(path))
+
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ("different rules", "current label rules"),
+    ("wrong count", "schema or row count"),
+    ("wrong schema", "schema or row count"),
+    ("unbound", "rows do not match"),
+    ("other manifest", "rows do not match"),
+])
+def test_retain_index_refuses_inconsistent_history_even_with_matching_file_digests(tmp_path, case, reason):
+    from spicyentities.history.catalog import retain_index
+    from spicyentities.history.runner import digest
+
+    _, sha, path, schema = _history_snapshot(
+        tmp_path, stale_rules=case == "different rules", rows=3 if case == "wrong count" else 2,
+        second={"unbound": None, "other manifest": "f" * 64}.get(case, "same"),
+    )
+    if case == "wrong schema":
+        schema = schema.remove(0)
+    with pytest.raises(ValueError, match=reason):
+        prior = retain_index(tmp_path, _history_receipts(sha), digest(path))
+        prior.copy_to(tmp_path / "new.parquet", schema)
+
+
+def test_retain_history_requires_the_accepted_release_lock(tmp_path):
+    import json
+
+    from spicyentities.build import _accepted_history, build_seed_release
+
+    prior = tmp_path / "data"
+    prior.mkdir()
+    (prior / "release-summary.json").write_text(json.dumps({"lockSha256": "a" * 64}))
+    with pytest.raises(ValueError, match="lock differs from accepted release"):
+        _accepted_history(tmp_path, object(), replacing=True, first_release=False, retain_history_lock="b" * 64)
+
+    for other in ({"previous_output": None}, {"first_release": True}, {"fixture_only": True},
+                  {"history_manifest": prior / "history.json"}, {"history_sha256": "c" * 64}):
+        inputs = {"previous_output": tmp_path} | other
+        with pytest.raises(ValueError, match="Retaining history requires"):
+            build_seed_release(tmp_path / "output", retain_history_lock="a" * 64, **inputs)

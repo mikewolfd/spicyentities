@@ -200,6 +200,20 @@ Every entity, judgement, and relationship carries an explicit `audience` (`publi
 | Negative/unsure judgements, review queue, raw witness events, raw CT appearances, identifier claims, relationship mentions | `internal_evidence_only` | Excluded from public export allowlist (`publish_public.FORBIDDEN_INTERNAL_TABLES`) |
 | Campaign contribution edges (`52 U.S.C. 30111(a)(4)`) and financial disclosure edges (`5 U.S.C. 13107`) | **Prohibited** | Refused at source allowlist, extraction filter, DocSpec guards (`guard:no-contributor-edges`, `guard:no-financial-disclosure-edges`), and export audit |
 
+## Keep an accepted organization history during a local rebuild
+
+For an unrelated correction, use `python -m spicyentities.build` with
+`--output <fresh-directory> --previous-output <accepted-catalog> --retain-history-lock <accepted-lock-sha256>`.
+Take the lock digest from the reviewed release. The builder copies the exact
+private organization history already bound to that lock. It verifies the
+receipt, source manifest, matching rules, table digest, schema, row count and
+each row’s source digest. Keep the original source bundle separately for
+drill-down and future rebuilds. Reuse cannot restore missing source files.
+
+For new observations or changed matching rules, rebuild from the complete
+bundle with `--history-manifest` and `--history-sha256`. A missing history
+input still stops a build that would discard accepted history.
+
 ## Local refresh with comment history
 
 Run `python -m spicyentities.refresh check` and then

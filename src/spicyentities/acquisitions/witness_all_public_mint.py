@@ -862,7 +862,9 @@ def is_shifted_column_row(
     pos_txt = _clean_str(position)
     org_txt = _clean_str(organization)
 
-    if _POS_PROTECTED_OR_PLACEHOLDER_RE.fullmatch(name_txt):
+    if (_POS_PROTECTED_OR_PLACEHOLDER_RE.fullmatch(name_txt)
+            or _POS_PROTECTED_OR_PLACEHOLDER_RE.fullmatch(org_txt)
+            or re.search(r"(?i)\b(?:anonymous|withheld|redacted|unidentified|identity protected)\b", name_txt)):
         return "protected_or_anonymous_witness"
     if pos_txt:
         if _SHIFTED_LEGAL_POS_RE.search(pos_txt) or _SHIFTED_BULLET_POS_RE.search(pos_txt):

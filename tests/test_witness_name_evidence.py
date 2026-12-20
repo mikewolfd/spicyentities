@@ -99,3 +99,9 @@ def test_employer_record_needs_human_speakers_and_a_local_reversal_stays_local(t
     name = rows[2][1]
     assert clean_witness_name_strict(name, ct_org_names_lower=evidence.exclusions("c", name)).quarantine_reason
     assert _recover("T.S. Ellis III", "US District Judge").canonical_name == "T.S. Ellis III"
+
+
+def test_middle_initial_does_not_override_confidentiality():
+    for name, org in (("John A Anonymous", None), ("John A Doe", "Name Withheld")):
+        clean = clean_witness_name_strict(name, position="Chief", organization=org)
+        assert clean.quarantine_reason == "protected_or_anonymous_witness"

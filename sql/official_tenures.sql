@@ -26,7 +26,16 @@ WITH eligible AS (
   FROM unpacked
 )
 SELECT * FROM episodes
-WHERE date_precision <> 'unknown' AND valid_from <= range_through AND range_from <= range_through
+-- For dates known only to a year or month, require the query to cover
+-- the complete possible start or end period before asserting an overlap.
+WHERE date_precision IN ('year', 'month', 'exact_day', 'congress')
+  AND range_from <= range_through
+  AND (CASE date_precision
+         WHEN 'year' THEN make_date(year(valid_from), 12, 31)
+         WHEN 'month' THEN last_day(valid_from)
+         ELSE valid_from END) <= range_through
   -- A confirmation date records an event. It alone cannot extend a tenure through today.
   AND (CASE WHEN relationship_type = 'appointed_to' THEN valid_from
+            WHEN date_precision = 'year' THEN date_trunc('year', coalesce(valid_through, release_date))
+            WHEN date_precision = 'month' THEN date_trunc('month', coalesce(valid_through, release_date))
             ELSE coalesce(valid_through, release_date) END) >= range_from;

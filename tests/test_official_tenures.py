@@ -110,3 +110,36 @@ def test_public_interval_refuses_private_endpoints_and_prohibited_sources(mutati
         _project(con)
         con.execute(mutation)
         assert not con.execute("FROM official_tenures(DATE '2025-01-01',DATE '2025-12-31')").fetchall()
+
+
+def test_year_only_witness_dates_are_not_january_first_appearances():
+    with duckdb.connect() as con:
+        _project(con)
+        con.execute("""UPDATE projected_relationships SET relationship_type='testified_representing',
+                       episode_evidence = '2015-01-01' || chr(31) || '2015-01-01' || chr(31) || 'year'
+                         || chr(31) || 'observed_span' || chr(31) || 'ct:witness' || chr(31) || 'source'
+                       WHERE audience='publishable'""")
+        for day in ("2015-01-01", "2015-03-04", "2015-12-31"):
+            assert not con.execute("FROM official_tenures(?::DATE, ?::DATE)", [day, day]).fetchall()
+        assert con.execute("FROM official_tenures(DATE '2015-01-01', DATE '2015-12-31')").fetchone()
+
+
+@pytest.mark.parametrize("mutation", [
+    "financial_disclosures", "individual_contributions", "malformed", "foreign_asserter"
+])
+def test_export_audit_rechecks_each_embedded_episode(mutation):
+    from spicyentities.publish_public import _relationship_statutory_violations
+    with duckdb.connect() as con:
+        _project(con)
+        row = con.execute("FROM projected_relationships WHERE audience='publishable'").to_arrow_table().to_pylist()[0]
+    assert not _relationship_statutory_violations(pa.Table.from_pylist([row]), "clean")
+    episodes = row["episode_evidence"].split("\x1e")
+    fields = episodes[1].split("\x1f")
+    if mutation == "foreign_asserter":
+        fields[4] = "fec:individual"
+    elif mutation == "malformed":
+        fields.pop()
+    else:
+        fields[-1] = fields[-1].replace("membership@", mutation + "@")
+    row["episode_evidence"] = episodes[0] + "\x1e" + "\x1f".join(fields)
+    assert _relationship_statutory_violations(pa.Table.from_pylist([row]), "bad")

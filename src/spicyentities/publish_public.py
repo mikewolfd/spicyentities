@@ -1549,17 +1549,39 @@ def _relationship_statutory_violations(table: pa.Table, label: str) -> list[str]
                 if pc.any(pc.and_(is_fec, has_pm)).as_py():
                     violations.append(f"{label}: FEC edge with person_mention endpoint (52 U.S.C. 30111(a)(4))")
 
+    checked: set[str] = set()
+
+    def check_locator(loc: str) -> None:
+        tbl_name = _locator_table_name(loc)
+        if tbl_name in checked:
+            return
+        checked.add(tbl_name)
+        if _matches_any_glob(tbl_name, CONTRIBUTION_TABLE_PATTERNS):
+            violations.append(f"{label}: contribution evidence_locator {loc!r} (52 U.S.C. 30111(a)(4))")
+        if _matches_any_glob(tbl_name, DISCLOSURE_TABLE_PATTERNS):
+            violations.append(f"{label}: financial disclosure evidence_locator {loc!r} (5 U.S.C. 13107)")
+
     if "evidence_locator" in cols:
         for loc in pc.unique(table["evidence_locator"]).to_pylist():
-            if loc is None:
-                continue
-            tbl_name = _locator_table_name(str(loc))
-            if _matches_any_glob(tbl_name, CONTRIBUTION_TABLE_PATTERNS):
-                violations.append(f"{label}: contribution evidence_locator {loc!r} (52 U.S.C. 30111(a)(4))")
-                break
-            if _matches_any_glob(tbl_name, DISCLOSURE_TABLE_PATTERNS):
-                violations.append(f"{label}: financial disclosure evidence_locator {loc!r} (5 U.S.C. 13107)")
-                break
+            if loc is not None:
+                check_locator(str(loc))
+
+    # The public projection can contain many sources per key. Recheck each
+    # embedded locator independently of the linked rows or summary fields.
+    if "episode_evidence" in cols:
+        for batch in table.to_batches(max_chunksize=8192):
+            for row in batch.select([c for c in ("asserted_by", "episode_evidence", "episode_count") if c in cols]).to_pylist():
+                episodes = (row["episode_evidence"] or "").split("\x1e")
+                if row.get("episode_count", len(episodes)) != len(episodes):
+                    return violations + [f"{label}: inconsistent episode count"]
+                sources = {x.strip() for x in (row.get("asserted_by") or "").split(";")}
+                for episode in episodes:
+                    fields = episode.split("\x1f")
+                    if len(fields) != 6 or not all(fields[i].strip() for i in (0, 2, 3, 4, 5)):
+                        return violations + [f"{label}: malformed episode_evidence"]
+                    check_locator(fields[5])
+                    if fields[4] not in sources:
+                        return violations + [f"{label}: unlisted episode asserter {fields[4]!r}"]
 
     return violations
 

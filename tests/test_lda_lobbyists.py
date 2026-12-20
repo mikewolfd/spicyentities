@@ -616,7 +616,10 @@ class _StubPins:
         return self._files[name]
 
 
-def test_loader_refuses_pins_whose_receipts_declare_alias_judgements_without_the_pin(tmp_path: Path) -> None:
+def test_loader_refuses_pins_whose_receipts_declare_alias_judgements_without_the_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(mod.LDA_PIN_KEYS, "dedupe_alias", "lda-lobbyists-dedupe-alias")
     raw_dir = _alias_fixture(tmp_path, [
         ("900", "Jason", None, "Alias", None, "Capitol Counsel LLC",
          "Bridge Street Group, LLC ON BEHALF OF Save Our Standards"),
@@ -630,10 +633,10 @@ def test_loader_refuses_pins_whose_receipts_declare_alias_judgements_without_the
     files = {mod.LDA_PIN_KEYS["receipts"]: (bundle_dir / "RECEIPTS.json").read_bytes()}
     for key, fname in mod.OUTPUT_FILENAMES.items():
         pin_key = mod.LDA_PIN_KEYS.get(key)
-        if pin_key is not None:
+        if pin_key is not None and key != "dedupe_alias":
             files[pin_key] = (out_dir / fname).read_bytes()
-    # The manifest carries every table except the alias one, while RECEIPTS.json reports alias judgements.
-    with pytest.raises(ValueError, match="not available here"):
+    # A production pin snapshot must include the alias file even though legacy directories may omit it.
+    with pytest.raises(KeyError, match="lda-lobbyists-dedupe-alias"):
         mod.load_lda_lobbyists_bundle(_StubPins(files), verify_receipts=True)
 
 
@@ -783,7 +786,10 @@ def test_loader_refuses_pins_missing_a_required_table(tmp_path: Path) -> None:
         mod.load_lda_lobbyists_bundle(_StubPins(files), verify_receipts=True)
 
 
-def test_loader_refuses_a_manifest_that_omits_a_declared_table(tmp_path: Path) -> None:
+def test_loader_refuses_a_manifest_that_omits_a_declared_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delitem(mod.LDA_PIN_KEYS, "dedupe_alias", raising=False)
     raw_dir = _alias_fixture(tmp_path, [
         ("900", "Jason", None, "Alias", None, "Capitol Counsel LLC",
          "Bridge Street Group, LLC ON BEHALF OF Save Our Standards"),

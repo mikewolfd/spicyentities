@@ -1125,6 +1125,9 @@ class LdaLobbyistsBundle:
     source_sha_by_table: Mapping[str, str]
     source_name_by_table: Mapping[str, str]
     fetched_at: datetime
+    alias_decided_at: datetime | None
+    previous_public_person_ids: frozenset[str]
+    dedupe_neighbors: Mapping[str, list[tuple[str, str]]]
 
 
 @dataclass(slots=True)
@@ -3060,100 +3063,182 @@ GROUP BY 1, 2
 # --- Bundle loader (from Pins or bundle directory) ------------------------------------------------
 
 
+# IDs include creation time. Preserve it only for the exact LDA tables in the
+# accepted 2026-12-08 bundle. The receipt generation time dates the build.
+_ORIGINAL_DECIDED_AT = datetime(2026, 12, 8, 11, 17, 37, tzinfo=UTC)
+_ORIGINAL_DECISION_SHA256 = {
+    "dedupe_corrob": "323a22bd51a6e6b71060b00f655805df24a75f32ca1b4b3a11a4d3e0f21053c2",
+    "dedupe_midname": "7580baf3b1b3eeb5377daa78f11ce95924d2261160ad139cbf7b3f9dd77eae5d",
+    "bioguide_moc": "fe30c48fe238bc7472e182831c18a6f4f73997ca667f3633397d47d0ba90e3a4",
+}
+# publication.v1.json for the reviewed seed-v42 public export.
+_PREVIOUS_PUBLIC_SHA256 = "95b83c1f752d3e9b812b74582dcee1afe829b59515f40c3ab0a68e0918a91517"
+
+
+def _walk_dedupe(
+    neighbors: Mapping[str, list[tuple[str, str]]], roots: Iterable[str],
+) -> dict[str, str]:
+    """Follow the accepted forest from known members, recording the incoming edge at each step."""
+    queue = sorted(set(roots), key=int)
+    methods = dict.fromkeys(queue, METHOD_BIOGUIDE_MOC)
+    for lid in queue:
+        for other, method in neighbors.get(lid, ()):
+            if other not in methods:
+                methods[other] = method
+                queue.append(other)
+    return methods
+
+
+def _checked_dedupe_graph(tables: Mapping[str, pa.Table]) -> dict[str, list[tuple[str, str]]]:
+    """Require one connected tree of positive decisions per membership group, including singletons."""
+    import pyarrow.compute as pc
+
+    people, memberships = tables["people"], tables["memberships"]
+    for systems in (people["anchor_system"], memberships["anchor_system"], memberships["source_system"]):
+        if len(systems) and (systems.null_count or not pc.all(pc.equal(systems, "lda_lobbyist")).as_py()):
+            raise ValueError("LDA-LOBBYISTS unexpected person or membership system")
+
+    # Check every person and membership column-wise. Materialize only the
+    # non-singleton groups, where an actual dedupe decision is required.
+    ids, anchors = memberships["source_identifier"], memberships["anchor_identifier"]
+    primary = memberships["is_primary"]
+    declared = people["anchor_identifier"]
+    counts = pc.value_counts(anchors)
+    positions = pc.index_in(declared, value_set=counts.field("values"))
+    if (pc.count_distinct(ids).as_py() != len(ids)
+            or pc.count_distinct(declared).as_py() != len(declared)
+            or len(counts) != len(declared) or positions.null_count
+            or not people["cluster_size"].equals(pc.take(counts.field("counts"), positions))
+            or not primary.equals(pc.equal(ids, anchors))
+            or pc.sum(primary, min_count=0).as_py() != len(declared)):
+        raise ValueError("LDA-LOBBYISTS membership groups disagree with the people table")
+    roots = declared.filter(pc.greater(people["cluster_size"], 1)).to_pylist()
+    secondary = memberships.select(["source_identifier", "anchor_identifier"]).filter(pc.invert(primary))
+    owners = dict(zip(secondary["source_identifier"].to_pylist(),
+                      secondary["anchor_identifier"].to_pylist(), strict=True))
+    owners.update((lid, lid) for lid in roots)
+
+    neighbors: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    edges = 0
+    for key, method in (("dedupe_corrob", METHOD_DEDUPE_CORROB), ("dedupe_midname", METHOD_DEDUPE_MIDNAME),
+                        ("dedupe_alias", METHOD_DEDUPE_ALIAS)):
+        table = tables[key]
+        if not table.num_rows:
+            continue
+        for column, expected in (("entity_kind", "person"), ("judgement", "positive"), ("method_version", method),
+                                 ("left_source_system", "lda_lobbyist"), ("right_source_system", "lda_lobbyist")):
+            if table[column].null_count or not pc.all(pc.equal(table[column], expected)).as_py():
+                raise ValueError(f"LDA-LOBBYISTS {key} contains an invalid {column}")
+        edges += table.num_rows
+        for a, b in zip(table["left_source_identifier"].to_pylist(), table["right_source_identifier"].to_pylist(),
+                        strict=True):
+            if a == b or a not in owners or b not in owners or owners[a] != owners[b]:
+                raise ValueError(f"LDA-LOBBYISTS {key} edge {a}~{b} disagrees with memberships")
+            neighbors[a].append((b, method))
+            neighbors[b].append((a, method))
+
+    # With all edges inside groups, full reachability and exactly k-1 edges per
+    # group (in aggregate) also rule out duplicate edges and cycles.
+    if edges != secondary.num_rows or len(_walk_dedupe(neighbors, roots)) != len(owners):
+        raise ValueError("LDA-LOBBYISTS dedupe decisions do not span the declared memberships")
+    return dict(neighbors)
+
+
 def load_lda_lobbyists_bundle(
     source: Pins | Path,
     *,
     verify_receipts: bool = True,
 ) -> LdaLobbyistsBundle:
-    """Load and verify ``LDA-LOBBYISTS`` output Parquets from either ``Pins`` or a local directory."""
+    """Load and verify LDA-LOBBYISTS output Parquets from pins or a local directory."""
     loaded: dict[str, pa.Table] = {}
     sha_map: dict[str, str] = {}
     name_map: dict[str, str] = {}
-    fetched_at = DEFAULT_CREATED_AT
-
     if isinstance(source, Path):
-        bundle_dir = source.expanduser().resolve()
-        receipts_file = bundle_dir / "RECEIPTS.json"
-        if not receipts_file.is_file():
-            raise FileNotFoundError(f"LDA-LOBBYISTS RECEIPTS.json missing: {receipts_file}")
-        receipts_payload = json.loads(receipts_file.read_text(encoding="utf-8"))
-        if verify_receipts:
-            errs = verify_receipt_digests(bundle_dir, receipts_payload.get("outputs", ()))
-            if errs:
-                raise ValueError(f"LDA-LOBBYISTS bundle digest verification failed: {errs}")
-        if ts := receipts_payload.get("generated_at"):
-            fetched_at = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
-        out_dir = bundle_dir / "out"
-        for key, fname in OUTPUT_FILENAMES.items():
-            p = out_dir / fname
-            if key == "dedupe_alias" and LDA_PIN_KEYS.get(key) is None and not p.is_file():
-                # The alias table this build writes, before the pin manifest carries it: read it as
-                # empty rather than refusing the bundle. Only this table is ever optional.
-                loaded[key] = _empty_table(LDA_DEDUPE_CORROB_SCHEMA)
-                continue
-            body = p.read_bytes()
-            loaded[key] = pq.read_table(io.BytesIO(body))
-            sha_map[key] = sha256_bytes(body)
-            name_map[key] = f"LDA-LOBBYISTS/out/{fname}"
+        source = source.expanduser().resolve()
+        receipts_payload = json.loads((source / "RECEIPTS.json").read_bytes())
     else:
-        receipts_raw = source.bytes(LDA_PIN_KEYS["receipts"])
-        receipts_payload = json.loads(receipts_raw)
-        if ts := receipts_payload.get("generated_at"):
-            fetched_at = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
-        by_out_name = {entry["name"]: entry for entry in receipts_payload.get("outputs", ())}
-        for key in OUTPUT_FILENAMES:
-            pin_key = LDA_PIN_KEYS.get(key)
-            if pin_key is None:
-                if key != "dedupe_alias":
-                    raise KeyError(f"LDA-LOBBYISTS pin key missing from LDA_PIN_KEYS for {key!r}")
-                loaded[key] = _empty_table(LDA_DEDUPE_CORROB_SCHEMA)
+        receipts_payload = json.loads(source.bytes(LDA_PIN_KEYS["receipts"]))
+    outputs = receipts_payload.get("outputs", ())
+    declared = {entry["name"]: entry for entry in outputs}
+    if verify_receipts and len(declared) != len(outputs):
+        raise ValueError("LDA-LOBBYISTS RECEIPTS.json contains duplicate output names")
+
+    for key, fname in OUTPUT_FILENAMES.items():
+        if isinstance(source, Path):
+            path = source / "out" / fname
+            if key == "dedupe_alias" and not path.is_file():
+                continue  # Pre-alias directories can still be inspected.
+            body = path.read_bytes()
+            name = f"LDA-LOBBYISTS/out/{fname}"
+        else:
+            if key == "dedupe_alias" and key not in LDA_PIN_KEYS:
                 continue
-            body = source.bytes(pin_key)
-            actual_sha = sha256_bytes(body)
-            if verify_receipts and key in by_out_name:
-                exp = by_out_name[key]
-                if actual_sha != exp["sha256"] or len(body) != int(exp["bytes"]):
-                    raise ValueError(
-                        f"LDA-LOBBYISTS pin {pin_key!r} disagrees with RECEIPTS.json for {key!r}"
-                    )
-            loaded[key] = pq.read_table(io.BytesIO(body))
-            sha_map[key] = actual_sha
-            name_map[key] = pin_key
+            name = LDA_PIN_KEYS[key]
+            body = source.bytes(name)
+        digest = sha256_bytes(body)
+        if verify_receipts and key in declared:
+            expected = declared[key]
+            if digest != expected["sha256"] or len(body) != expected["bytes"]:
+                raise ValueError(f"LDA-LOBBYISTS {name!r} disagrees with RECEIPTS.json for {key!r}")
+        loaded[key] = pq.read_table(io.BytesIO(body))
+        sha_map[key] = digest
+        name_map[key] = name
 
-    # The merged clusters live in `people`/`memberships`, so a bundle whose alias table is unavailable
-    # would land its merges with no alias judgements and no merge-bearing stratum for the precision gate.
-    alias_judgements = int((receipts_payload.get("counts") or {}).get("dedupe_alias_judgements", 0) or 0)
-    if alias_judgements and "dedupe_alias" not in name_map:
-        raise ValueError(
-            f"LDA-LOBBYISTS RECEIPTS.json reports {alias_judgements} dedupe_alias judgements but the alias "
-            "table is not available here; pin it together with the rebuilt bundle"
-        )
-
+    alias_count = (receipts_payload.get("counts") or {}).get("dedupe_alias_judgements", 0)
+    if "dedupe_alias" not in loaded:
+        if alias_count:
+            raise ValueError(
+                f"LDA-LOBBYISTS RECEIPTS.json reports {alias_count} dedupe_alias judgements but the alias "
+                "table is not available here; pin it together with the rebuilt bundle"
+            )
+        loaded["dedupe_alias"] = _empty_table(LDA_DEDUPE_CORROB_SCHEMA)
+    if alias_count != loaded["dedupe_alias"].num_rows:
+        raise ValueError("LDA-LOBBYISTS dedupe_alias judgement count disagrees with RECEIPTS.json")
     if verify_receipts:
-        declared = {entry["name"] for entry in receipts_payload.get("outputs", ())}
-        unloaded = sorted(declared - set(name_map))
-        unlisted = sorted(set(name_map) - declared)
-        if unloaded or unlisted:
+        if declared.keys() != name_map.keys():
             raise ValueError(
                 "LDA-LOBBYISTS RECEIPTS.json and the loaded tables disagree: "
-                f"declared but not loaded={unloaded}, loaded but not declared={unlisted}"
+                f"declared but not loaded={sorted(declared.keys() - name_map.keys())}, "
+                f"loaded but not declared={sorted(name_map.keys() - declared.keys())}"
             )
+        for key, entry in declared.items():
+            if loaded[key].num_rows != entry["rows"]:
+                raise ValueError(f"LDA-LOBBYISTS {key} row count disagrees with RECEIPTS.json")
+
+    generated = receipts_payload.get("generated_at")
+    fetched_at = datetime.fromisoformat(generated) if generated else DEFAULT_CREATED_AT
+    alias_decided_at = None
+    if alias_count:
+        ts = receipts_payload.get("alias_decided_at")
+        if ts is not None:
+            alias_decided_at = datetime.fromisoformat(ts)
+        if (alias_decided_at is None and not isinstance(source, Path)) or (
+            alias_decided_at is not None and alias_decided_at.tzinfo != UTC
+        ):
+            raise ValueError("LDA-LOBBYISTS alias_decided_at must be a UTC decision time")
+
+    # Only the pinned decision receipt can carry forward a previous public ID.
+    # Directory replays and unverified bundles never extend publication rights.
+    prior_public: frozenset[str] = frozenset()
+    if alias_count and isinstance(source, Pins) and verify_receipts:
+        previous = receipts_payload.get("previous_public_person_ids", [])
+        if not isinstance(previous, list) or any(
+            not isinstance(pid, str) or not re.fullmatch(r"person:[0-9a-f]{16}", pid) for pid in previous
+        ):
+            raise ValueError("LDA-LOBBYISTS invalid previous_public_person_ids")
+        if previous and receipts_payload.get("previous_public_sha256") != _PREVIOUS_PUBLIC_SHA256:
+            raise ValueError("LDA-LOBBYISTS previous_public_sha256 does not identify the reviewed export")
+        prior_public = frozenset(previous)
 
     return LdaLobbyistsBundle(
-        people=loaded["people"],
-        memberships=loaded["memberships"],
-        dedupe_corrob=loaded["dedupe_corrob"],
-        dedupe_midname=loaded["dedupe_midname"],
-        dedupe_alias=loaded["dedupe_alias"],
-        bioguide_moc=loaded["bioguide_moc"],
-        error_lobbyists=loaded["error_lobbyists"],
-        held_candidates=loaded["held_candidates"],
-        former_official_edges=loaded["former_official_edges"],
-        former_official_mentions=loaded["former_official_mentions"],
+        **loaded,
         sources=frozenset(sha_map.values()),
         source_sha_by_table=sha_map,
         source_name_by_table=name_map,
         fetched_at=fetched_at,
+        alias_decided_at=alias_decided_at,
+        previous_public_person_ids=prior_public,
+        dedupe_neighbors=_checked_dedupe_graph(loaded),
     )
 
 
@@ -3403,10 +3488,30 @@ JOIN touched_anc USING (anchor_identifier)
 
     pending_absorbed: list[tuple[tuple[str, str], tuple[str, str], str, str | None]] = []
 
-    alias_lids: set[str] = set()
-    if bundle.dedupe_alias.num_rows:
-        alias_lids.update(bundle.dedupe_alias["left_source_identifier"].to_pylist())
-        alias_lids.update(bundle.dedupe_alias["right_source_identifier"].to_pylist())
+    # A lobbyist may touch both an alias edge and an older edge. Use the edge
+    # by which we reached them from a known person, including a direct MoC link.
+    attachment_methods: dict[str, str] = {}
+    if touched_cluster_lids:
+        roots = set(existing_lda_ids)
+        for bio_id, lid in zip(bundle.bioguide_moc["bioguide_id"].to_pylist(),
+                               bundle.bioguide_moc["lda_lobbyist_id"].to_pylist(), strict=True):
+            if ("bioguide", bio_id) in existing_anchor_by_ident:
+                roots.add(lid)
+        attachment_methods = _walk_dedupe(bundle.dedupe_neighbors, roots)
+
+    # Previously public LDA IDs remain searchable only across reviewed alias
+    # merges with two verified public endpoints. Never promote an internal,
+    # quarantined or unreviewed retirement, even if its target is public.
+    reviewed_members = _walk_dedupe(
+        bundle.dedupe_neighbors, bundle.dedupe_alias["left_source_identifier"].to_pylist()
+    ) if bundle.previous_public_person_ids else {}
+    public_targets: set[tuple[str, str]] = set()
+
+    def _retired_audience(source: tuple[str, str], target: tuple[str, str], old: str, new: str) -> str:
+        if (source[0] == "lda_lobbyist" and source[1] in reviewed_members and target in public_targets
+                and old in bundle.previous_public_person_ids and new in bundle.previous_public_person_ids):
+            return PUBLIC_AUDIENCE
+        return INTERNAL_AUDIENCE
 
     for root in sorted(groups_existing):
         touched_ex = sorted(
@@ -3441,6 +3546,8 @@ JOIN touched_anc USING (anchor_identifier)
         else:
             final_aud = surviving_ent["audience"]
 
+        if reviewed_members and not group_tainted_q and not group_any_internal and final_aud == PUBLIC_AUDIENCE:
+            public_targets.add(surviving_anchor)
         if final_aud != surviving_ent["audience"]:
             result.entity_audience_overrides[surviving_anchor] = final_aud
 
@@ -3492,7 +3599,7 @@ JOIN touched_anc USING (anchor_identifier)
                         "birth_year": None,
                         "primary_role": sup_ent["primary_role"],
                         "status": "merged",
-                        "audience": INTERNAL_AUDIENCE,
+                        "audience": _retired_audience(sup_anc, surviving_anchor, sup_pid, current_pid),
                     },
                     "identifiers": [],
                     "labels": [("canonical", sup_ent["canonical_name"], None, None)],
@@ -3522,12 +3629,7 @@ JOIN touched_anc USING (anchor_identifier)
         }
         for lid in sorted(all_group_lids, key=int):
             if ("lda_lobbyist", lid) not in already_on_group_ex:
-                if surviving_anchor[0] == "bioguide":
-                    attach_method = METHOD_BIOGUIDE_MOC
-                elif lid in alias_lids:
-                    attach_method = METHOD_DEDUPE_ALIAS
-                else:
-                    attach_method = METHOD_DEDUPE_CORROB
+                attach_method = attachment_methods[lid]
                 result.existing_attachments.append({
                     "entity_kind": "person",
                     "target_anchor": surviving_anchor,
@@ -3567,16 +3669,27 @@ JOIN touched_anc USING (anchor_identifier)
         net_new_people = bundle.people
         net_new_memberships = bundle.memberships
 
-    # A net-new cluster may absorb an anchor that already holds an issued ledger ID (a prior release's
-    # lobbyist whose cluster grew). That ID must be retired with a 1-hop redirect, not dropped.
-    if ledger is not None and net_new_memberships.num_rows:
+    # Scan secondary members only. An unissued primary can still recover
+    # an issued member's ID through Ledger.resolve.
+    secondary_mem = net_new_memberships.filter(pc.invert(net_new_memberships["is_primary"]))
+    if ledger is not None and secondary_mem.num_rows:
+        if reviewed_members:
+            reviewed = pc.is_in(net_new_people["anchor_identifier"], value_set=pa.array(list(reviewed_members)))
+            public = net_new_people["anchor_identifier"].filter(pc.and_(reviewed, pc.and_(
+                pc.equal(net_new_people["audience"], PUBLIC_AUDIENCE),
+                pc.equal(net_new_people["status"], "active"),
+            )))
+            public_targets.update(("lda_lobbyist", lid) for lid in public.to_pylist())
+            if open_q_lids:
+                held = net_new_memberships.filter(pc.is_in(
+                    net_new_memberships["source_identifier"], value_set=pa.array(list(open_q_lids), pa.string())
+                ))
+                public_targets.difference_update(("lda_lobbyist", lid) for lid in held["anchor_identifier"].to_pylist())
         for anc, sid in zip(
-            net_new_memberships["anchor_identifier"].to_pylist(),
-            net_new_memberships["source_identifier"].to_pylist(),
+            secondary_mem["anchor_identifier"].to_pylist(),
+            secondary_mem["source_identifier"].to_pylist(),
             strict=True,
         ):
-            if sid == anc:
-                continue
             sup_pid = ledger.by_anchor.get(("person", "lda_lobbyist", sid))
             if sup_pid is None:
                 continue
@@ -3591,17 +3704,24 @@ JOIN touched_anc USING (anchor_identifier)
         name_by_lid = dict(
             zip(name_rows["source_identifier"].to_pylist(), name_rows["raw_name"].to_pylist(), strict=True)
         )
+        recovered: dict[tuple[str, str], str] = {}
         for sup_anchor, surviving_anchor, sup_pid, current_pid in sorted(pending_absorbed, key=lambda t: int(t[0][1])):
+            # Direct claims reserve IDs before identifier recovery. Leave the
+            # lowest issued member available when the chosen anchor is new.
+            if current_pid is None:
+                current_pid = recovered.setdefault(surviving_anchor, sup_pid)
+                if current_pid == sup_pid:
+                    continue
             sup_name = name_by_lid.get(sup_anchor[1], sup_anchor[1])
             evidence = (
                 f"{TICKET_ID} ({METHOD_LOBBYIST_LANDING}, {actor}): Wave 3B LDA lobbyist resolution merged "
                 f"previously issued {sup_anchor[0]}:{sup_anchor[1]} ({sup_pid}, {sup_name!r}) into surviving "
                 f"{surviving_anchor[0]}:{surviving_anchor[1]} "
-                f"({current_pid or f'unresolved:{surviving_anchor[0]}:{surviving_anchor[1]}'})"
+                f"({current_pid})"
             )
             result.redirect_plans.append(RedirectPlan(
                 superseded_id=sup_pid,
-                current_id=current_pid or f"unresolved:{surviving_anchor[0]}:{surviving_anchor[1]}",
+                current_id=current_pid,
                 surviving_anchor=surviving_anchor,
                 merged_anchors=(sup_anchor,),
                 reason="merged",
@@ -3618,7 +3738,7 @@ JOIN touched_anc USING (anchor_identifier)
                     "birth_year": None,
                     "primary_role": LOBBYIST_PRIMARY_ROLE,
                     "status": "merged",
-                    "audience": INTERNAL_AUDIENCE,
+                    "audience": _retired_audience(sup_anchor, surviving_anchor, sup_pid, current_pid),
                 },
                 "identifiers": [],
                 "labels": [("canonical", sup_name, None, None)],
@@ -3642,7 +3762,6 @@ JOIN touched_anc USING (anchor_identifier)
         "locator",
     ]
     candidates_tbl = net_new_people.select(cand_cols)
-    secondary_mem = net_new_memberships.filter(pc.invert(net_new_memberships["is_primary"]))
     extra_ids_tbl = secondary_mem.select([
         "anchor_system",
         "anchor_identifier",
@@ -3699,6 +3818,11 @@ JOIN touched_anc USING (anchor_identifier)
         if tbl.num_rows == 0:
             continue
         src_name = bundle.source_name_by_table[tbl_key]
+        decided_at = bundle.fetched_at
+        if tbl_key == "dedupe_alias" and bundle.alias_decided_at is not None:
+            decided_at = bundle.alias_decided_at
+        elif bundle.source_sha_by_table[tbl_key] == _ORIGINAL_DECISION_SHA256.get(tbl_key):
+            decided_at = _ORIGINAL_DECIDED_AT
         ls_col = tbl["left_source_system"].to_pylist()
         li_col = tbl["left_source_identifier"].to_pylist()
         rs_col = tbl["right_source_system"].to_pylist()
@@ -3721,7 +3845,7 @@ JOIN touched_anc USING (anchor_identifier)
                 "grade": grd,
                 "method": mth,
                 "actor": actor,
-                "created_at": bundle.fetched_at,
+                "created_at": decided_at,
                 "rationale": rat,
                 "locator": loc,
                 "source": src_name,

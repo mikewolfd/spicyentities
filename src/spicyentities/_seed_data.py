@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -66,7 +68,7 @@ from spicyentities.landing_people import (
     materialize_people_bulk,
 )
 from spicyentities.landing_registrants import BULK_SYSTEMS, RegistrantLanding, landed_registrants
-from spicyentities.ledger import EntityClaim, Ledger
+from spicyentities.ledger import EntityClaim, Ledger, load_ledger
 from spicyentities.names import NAME_RULE
 from spicyentities.rulings import SETTLED_RECORDS, rule_queue
 from spicyentities.relationships import (
@@ -2130,7 +2132,8 @@ def _apply_wave3_overlay(
         from spicyentities.acquisitions.lda_review import read_review, verify_landing
 
         lda_bundle = load_lda_lobbyists_bundle(pins, verify_receipts=True)
-        verify_landing(lda_bundle.dedupe_alias.to_pylist(), read_review(pins.bytes("lda-audit-alias")))
+        verify_landing(lda_bundle, json.loads(pins.bytes(LDA_PIN_KEYS["receipts"])),
+                       read_review(pins.bytes("lda-audit-alias")))
     if lda_bundle is not None:
         existing_spine_entities = [
             {
@@ -4232,6 +4235,10 @@ def seed_claims(agencies: Sequence[Mapping[str, Any]], uei: str, legal_business_
     """The seed entities, as ledger claims: issuance anchor plus every identifier each has held (I1: every bundle
     read through one pin snapshot, the manifest read once when none is given)."""
     pins = load_pins() if pins is None else pins
+    # An issued anchor absorbed by another person still requires a retirement
+    # claim. Omission of a ledger argument must not turn this into a first build.
+    if ledger is None:
+        ledger = load_ledger()
     cur_landing = landed(ledger, pins)
     cur_witnesses = landed_witnesses(pins, ledger=ledger)
     base_specs = _entity_specs(agencies, uei, legal_business_name, ledger, pins,

@@ -115,7 +115,7 @@ from spicyentities.acquisitions.manifest import (
     utc_now_iso,
     verify_receipt_digests,
 )
-from spicyentities.acquisitions.lda_review import pair_key, read_review, reviewed_rows
+from spicyentities.acquisitions.lda_review import pair_key, read_review, receipt_fields, reviewed_rows
 from spicyentities.bundles import PIN_PATH, Pins
 from spicyentities.guards import (
     PERSON_PRIMARY_ROLES,
@@ -2731,11 +2731,7 @@ GROUP BY 1, 2
                 "locator": row["locator"], "detail": row["rationale"],
             })
         preferred_anchors = set(review["retain_anchors"])
-        review_fields = {
-            "alias_decided_at": review["reviewed_at"], "alias_review_sha256": sha256_bytes(review_raw),
-            "previous_public_person_ids": review["previous_public_person_ids"],
-            "previous_public_sha256": review["previous_public_sha256"],
-        }
+        review_fields = receipt_fields(review)
 
     # Form canonical clusters from the spanning forest + propagate unambiguous bioguide links per cluster.
     clusters_by_root: dict[str, list[str]] = defaultdict(list)

@@ -66,7 +66,31 @@ def reviewed_rows(
     return rows, [by_pair[key] for key in held]
 
 
-def verify_landing(rows: list[dict], review: dict) -> None:
-    """A population count cannot detect one substituted positive decision."""
+def receipt_fields(review: dict) -> dict:
+    """Only the reviewed release and its exact decision time grant publication rights."""
+    return {
+        "alias_decided_at": review["reviewed_at"], "alias_review_sha256": LDA_ALIAS_AUDIT.expected_sha256,
+        "previous_public_person_ids": review["previous_public_person_ids"],
+        "previous_public_sha256": review["previous_public_sha256"],
+    }
+
+
+def verify_landing(bundle, receipt: dict, review: dict) -> None:
+    """Check the two pinned inputs independently, including decisions that must stay out."""
+    if any(receipt.get(key) != value for key, value in receipt_fields(review).items()):
+        raise ValueError("LDA receipt disagrees with reviewed publication rights or decision time")
+    rows = bundle.dedupe_alias.to_pylist()
     if len(rows) != review["N_h"] or {pair_key(row) for row in rows} != review["accepted"].keys():
         raise ValueError("LDA landing disagrees with reviewed pair identities")
+    held = [pair_key(row) for row in bundle.held_candidates.to_pylist()
+            if row["method_version"] == review["method_version"] and row["reason"].startswith("UNVERIFIED:")]
+    if sorted(held) != sorted(review["held"]):
+        raise ValueError("LDA landing disagrees with unresolved pairs")
+    owners = dict(zip(bundle.memberships["source_identifier"].to_pylist(),
+                      bundle.memberships["anchor_identifier"].to_pylist(), strict=True))
+    if any(owners[anchor] != anchor for anchor in review["retain_anchors"]):
+        raise ValueError("LDA landing changed a retained person anchor")
+    for key in held:
+        left, right = key.split("~")
+        if owners[left] == owners[right]:
+            raise ValueError(f"Held LDA pair merged transitively: {key}")

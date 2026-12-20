@@ -251,3 +251,12 @@ def test_an_explicit_party_requires_the_same_source_and_target(monkeypatch):
     data["wit-ct-witnesses"] = listing.set_column(8, "superseded_by", pa.array(["replacement"]))
     with pytest.raises(ValueError, match="superseded"):
         policy.verify_representation_review(Pinned(), edges)
+
+
+def test_enrollment_and_student_representation_are_different() -> None:
+    idx = _sample_org_index()
+    agency = "Department of Transportation"
+    for title in ("Student Athlete", "Student Veteran, Bachelor of Science in Nursing", "Graduate"):
+        assert idx.resolve(agency, title, exclude_former=True) is None
+    for title in ("Student Representative", "Student Loan Ombudsman", "Director of Graduate Studies"):
+        assert idx.resolve(agency, title, exclude_former=True) is not None

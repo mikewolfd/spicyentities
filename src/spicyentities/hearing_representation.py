@@ -63,6 +63,16 @@ _PERSONAL = re.compile(r"\b(?:(?:personal|individual|private) capacity|himself|h
 _BEHALF = re.compile(r"\bbehalf\b", re.I)
 
 
+# Keep officer and representative titles intact. Graduate School, Student
+# Representative and Student Loan Ombudsman are distinct from enrollment.
+_PERSONAL_STATUS = re.compile(
+    r"(?:.* )?(?:student|veteran|athlete|participant)|student veteran, bachelor of .+|"
+    r"graduate|undergraduate|sophomore|ph\.?d\.? candidate|gear up alumnus|"
+    r"parent|victim(?: / survivor)?|boarding school survivor|citizen|enrolled member|tribal member|inmate",
+    re.I,
+)
+
+
 def _role_reason(position: str, organization: str, name: str = "") -> str | None:
     fields = (name, position, organization)
     if any(map(PROSPECTIVE.search, fields)):
@@ -74,7 +84,7 @@ def _role_reason(position: str, organization: str, name: str = "") -> str | None
     if any(map(_PERSONAL.search, fields)):
         return "personal_capacity"
     if (
-        re.fullmatch(r"(?:.* )?(?:student|veteran)|parent|victim(?: / survivor)?|boarding school survivor|citizen|enrolled member|tribal member", position, re.I)
+        _PERSONAL_STATUS.fullmatch(position)
         or (position.lower() == "member" and re.search(r"tribe|indians|nation$", organization, re.I))
         or "end of active service" in organization.lower()
         or re.search(r"\bveteran, (?:United States|U\.S\.)", organization, re.I)
@@ -107,7 +117,7 @@ if (
     raise ValueError("Duplicate or invalid reviewed hearing record")
 
 # Only the original notice distinguishes these cases from routine listings.
-_SOURCE_REASONS = {key: reason for reason in ("nomination_record", "postponed_notice", "source_disclaimer", "ambiguous_center") for key in REVIEW[reason]}
+_SOURCE_REASONS = {key: reason for reason in ("nomination_record", "postponed_notice", "source_disclaimer", "ambiguous_center", "individual_context", "joined_party") for key in REVIEW[reason]}
 _SOURCE_SQL = ", ".join(f"'{k}'" for k in _SOURCE_REASONS)
 _CONFIRMED_SQL = ", ".join(f"'{key}{digest}'" for key, (digest, _, _) in CONFIRMED.items())
 

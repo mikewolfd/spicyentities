@@ -158,6 +158,30 @@ The graph checks the parent hierarchy twice with iterative Tarjan analysis. A `c
 
 For compressed sparse row (CSR) access, read `csr_nodes` by `node_index` and `csr_edges` by `edge_index`. Each node owns the half-open range `[edge_start, edge_end)`. Every entry carries its destination index, evidence key and flags. Apply `is_current AND NOT conflict` for the same scope as `links`. Indexes are local to this file. For comparisons across builds, use the source identifiers on each edge and the release recorded in `graph_source`.
 
+### Check whether two official roles overlap
+
+Open the public Parquets from a single release that includes `episode_evidence`. Use the [DuckDB interval query](sql/official_tenures.sql) to compare separate episodes. The earliest and latest dates on one relationship can span a gap between terms.
+
+```sql
+CREATE TEMP VIEW people AS FROM read_parquet('<RELEASE_ROOT>/people.parquet');
+CREATE TEMP VIEW organizations AS FROM read_parquet('<RELEASE_ROOT>/organizations.parquet');
+CREATE TEMP VIEW projected_relationships AS FROM read_parquet('<RELEASE_ROOT>/projected_relationships.parquet');
+.read sql/official_tenures.sql
+
+SELECT person_id, relationship_type, valid_from, valid_through, date_precision,
+       validity_basis, asserted_by, evidence_locator
+FROM official_tenures(DATE '2024-09-12', DATE '2024-09-12')
+WHERE relationship_key LIKE 'fjc:13761857|%' AND NOT conflict;
+```
+
+Pass the same date twice for an as-of check or two different dates for inclusive overlap. The query requires a public official on the person spine and a publishable endpoint on both sides. Review `conflict` before treating an assertion as settled. Each locator names the original table, checksum and record key.
+
+- A committee roster shows membership when observed. The Git revision dates bracket observations and split at gaps or a new Congress. A directory record with Congress-level precision cannot establish the exact date a member joined or left.
+- `judge_of` uses an FJC commission and any termination date. A missing end can support an open interval through the release date. `appointed_by` is a point event tied to a dated presidential term. A Senate confirmation (`appointed_to`) alone cannot establish an employment interval.
+- A lobbying disclosure records a reported former position. Its dates describe the filing observations. Likewise, a hearing shows a dated appearance and an SEC filing documents a reported role. Unknown dates are excluded from the interval query. The query does not infer a departure date from the last filing.
+
+Rebuild the official service supplement offline with `python -m spicyentities.acquisitions run official-tenures --legislators-git <retained-repository> --fjc-csv <retained-original> --output <new-parquet>`. The compiler checks the retained FJC digest, reads first-parent snapshots at the pinned revision and verifies member terms against P1 receipts. The release uses the pinned output in `bundles/phase2.pin.json`.
+
 ## Audience & Statutory Privacy Boundaries
 
 Every entity, judgement, and relationship carries an explicit `audience` (`publishable` or `internal_evidence_only`). Public exports (`spicyentities.publish_public`) filter to `publishable` rows and run a fail-closed privacy audit before writing `publication.v1.json`.

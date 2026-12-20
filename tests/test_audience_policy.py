@@ -264,6 +264,8 @@ def test_audience_policy_constants_and_discovery_classification() -> None:
     assert ANCHORED["fec_committee"] == ("political_committee", "publishable")
     expected_types = {
         "committee_member",
+        "judge_of",
+        "appointed_by",
         "principal_campaign_committee",
         "authorized_committee",
         "joint_fundraising_participant",

@@ -299,7 +299,8 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # seed-v51 admits individually reviewed LDA links and preserves superseded public IDs.
 # seed-v52 appends the current Voteview identifier to the person crosswalk.
 # seed-v53 identifies government SAM registrations and reconciles the EAC headquarters.
-SEED_VERSION = "seed-v53"
+# seed-v54 adds dated official service observations and their evidence.
+SEED_VERSION = "seed-v54"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/organization-history": ("zz-organization-history",),
@@ -1406,6 +1407,9 @@ def _materialize_seed(
                               if OWNER_FILES.get(name) == "retained_upstream_output" else
                               f"Identity review {name}, retained at the observed time. The bundle manifest pins its bytes."
                               if OWNER_FILES.get(name) == "identity_review" else
+                              "Tenure observations derived from retained committee revisions and the FJC export "
+                              "with their source locators. The digest pins the local derivation."
+                              if OWNER_FILES.get(name) == "local_official_tenures" else
                               f"Precision-estimate artifact {name} ({pinned.bundle}/{pinned.path.name}), produced and retained at the "
                               "observed time; not fetched. bundles/phase2.pin.json pins its bytes; the precision gate reads it."
                               if name in OWNER_FILES else

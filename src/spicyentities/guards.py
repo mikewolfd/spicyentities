@@ -1510,7 +1510,9 @@ RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "affiliated_organization": (("lda_client",), ("org_mention",)),
     "foreign_entity_interest": (("lda_client",), ("org_mention",)),
     # Congressional committee seats; the committee side is a mention until committee entities land.
-    "committee_member": (("bioguide",), ("org_mention",)),
+    "committee_member": (("bioguide",), ("org_mention", "house_committee")),
+    "judge_of": (("fjc",), ("fjc_court_label",)),
+    "appointed_by": (("fjc",), ("bioguide",)),
     # SEC Section 16 standing roles (Forms 3/4/5; RL4), reporting owner -> issuer. The owner-kind rule puts a
     # person owner on sec_person and an organization owner (a fund filing as director) on sec.
     "director_of": (("sec_person", "sec"), ("sec",)),
@@ -1558,6 +1560,8 @@ RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 RELATIONSHIP_AUDIENCE_RULES: Mapping[str, str] = {
     # Congressional & campaign institutional links
     "committee_member": PUBLIC_FEDERAL_RECORDS,
+    "judge_of": PUBLIC_FEDERAL_RECORDS,
+    "appointed_by": PUBLIC_FEDERAL_RECORDS,
     "principal_campaign_committee": PUBLIC_FEDERAL_RECORDS,
     "authorized_committee": PUBLIC_FEDERAL_RECORDS,
     "joint_fundraising_participant": PUBLIC_FEDERAL_RECORDS,
@@ -1598,6 +1602,8 @@ RELATIONSHIP_ASSERTERS: Mapping[str, str | None] = {
     "lda:affiliated-organizations": "lobbying_affiliated_organizations",
     "lda:foreign-entities": "lobbying_foreign_entities",
     "congress:committee-assignments": "committee_assignments",
+    "congress-legislators:membership": "membership",
+    "fjc:service": "judges",
     "congress:nominations": "nominations",
     # SEC DERA insider data sets (SUBMISSION + REPORTINGOWNER only; no transaction or holding table is read).
     "sec:forms345": "insider_transactions_form345",
@@ -1617,6 +1623,8 @@ CLOSED_ROLE_TYPES = ("former_insider_role_of",)
 # every other asserter's evidence is a digest-verified spicy-regs table.
 LOCATOR_NAMESPACES: Mapping[str, str] = {
     "sec:forms345": "sec-dera",
+    "congress-legislators:membership": "congress-legislators",
+    "fjc:service": "fjc",
     "usaspending:recipient-profile": "usaspending",
     "usaspending:prime-transaction-parent": "usaspending",
     "congressional-tech:witness-appearances": "congressional-tech",
@@ -1760,6 +1768,7 @@ WHERE sig.relationship_type IS NULL
         f"""
 SELECT COUNT(*) AS violations FROM entity_relationships
 WHERE asserted_by IS NULL OR source_sha256 IS NULL OR evidence_locator IS NULL OR TRIM(evidence_locator) = ''
+   OR strpos(evidence_locator, chr(30)) > 0 OR strpos(evidence_locator, chr(31)) > 0
    OR method_version IS NULL OR NOT regexp_like(method_version, '{METHOD_VERSION_PATTERN}')
    OR NOT regexp_like(relationship_id, '{RELATIONSHIP_ID_PATTERN}')
    OR relationship_id <> 'rel-' || substr(encode(sha256(relationship_key || chr(31) || asserted_by || chr(31) || to_char(valid_from, '%Y-%m-%d')), 'hex'), 1, 16)
@@ -1772,11 +1781,20 @@ WHERE asserted_by IS NULL OR source_sha256 IS NULL OR evidence_locator IS NULL O
     ))
     rules.append(_rule(
         "guard:relationship-dates",
-        "valid_from <= valid_through, first_observed_on <= last_observed_on, and observation_count >= 1 on every edge.",
+        "Episodes have ordered dates and observations. Public relationships carry one dated locator per episode.",
         """
-SELECT COUNT(*) AS violations FROM entity_relationships
-WHERE valid_from IS NULL OR valid_from > valid_through OR first_observed_on > last_observed_on
-   OR observation_count IS NULL OR observation_count < 1
+SELECT
+  (SELECT COUNT(*) FROM entity_relationships
+   WHERE valid_from IS NULL OR valid_from > valid_through OR first_observed_on > last_observed_on
+      OR observation_count IS NULL OR observation_count < 1)
+  + (SELECT COUNT(*) FROM ${object}
+     WHERE valid_from IS NULL OR valid_from > valid_through OR date_precision IS NULL
+        OR date_precision NOT IN ('exact_day', 'month', 'congress', 'year', 'mixed', 'unknown')
+        OR (audience = 'publishable' AND (
+            episode_evidence IS NULL OR episode_evidence = ''
+            OR length(episode_evidence) - length(replace(episode_evidence, chr(30), '')) + 1 <> episode_count
+            OR length(episode_evidence) - length(replace(episode_evidence, chr(31), '')) <> 5 * episode_count))
+        OR (audience <> 'publishable' AND episode_evidence IS NOT NULL)) AS violations
 """,
     ))
     rules.append(_rule(

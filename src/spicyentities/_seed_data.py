@@ -1071,6 +1071,8 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             _col("assumed_open", "boolean", "Whether is_current rests only on the E5 inference: a standing role with no stated end, current for ten years past its most recent filing on or before as_of (guards.OPEN_ENDED_ROLES). Read from the episode's first_observed_on and last_observed_on: first <= as_of <= last + 10 years, exact because the landing refuses a role with two consecutive filings more than ten years apart.", required=True),
             _col("asserted_by", "string", "Every asserter, sorted and joined by '; '.", required=True),
             _col("episode_count", "integer", "Assertion episodes behind the key.", required=True),
+            _col("date_precision", "string", "Resolution of recorded dates. Use episode_evidence for individual intervals, including gaps.", required=True),
+            _col("episode_evidence", "string", "Publishable episodes separated by ASCII 30. Fields separated by ASCII 31 are valid_from, valid_through (blank if open), date_precision, validity_basis, asserted_by and evidence_locator."),
             _col("conflict", "boolean", "Whether two asserters state different overall intervals.", required=True),
             _col("audience", "string", "Publication tier: publishable only when every episode and both endpoints are.", required=True),
         ],
@@ -4624,6 +4626,17 @@ def _seed_rows_by_dataset(
     edges_bulk, edge_sources = _with_insider_edges(rels, pins)
     extra_edges_all = list(wave3.extra_edges_bulk)
     extra_edge_sources_all = set(wave3.extra_edges_sources)
+    # ss-llh1: dated observations use the same identity and audience rules as
+    # other standing edges. Neither fresh people nor organizations are issued.
+    from spicyentities.acquisitions.official_tenures import PIN as tenure_pin
+
+    if "gb-court-fjc-labels" in pins and tenure_pin not in pins:
+        raise ValueError("Missing official tenure episodes pin")
+    if tenure_pin in pins:
+        digest = pins[tenure_pin].sha256
+        episodes = pins.table(tenure_pin)
+        extra_edges_all.append(episodes.append_column("source_sha256", pa.array([digest] * len(episodes))))
+        extra_edge_sources_all.add(digest)
     if oge_edges_bulk is not None:
         extra_edges_all.append(oge_edges_bulk)
         extra_edge_sources_all |= set(oge_sources)

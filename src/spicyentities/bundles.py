@@ -117,6 +117,7 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
     "gb-committee-era": ("GOV-B", "GOV-B/bundle/committees/era_corroboration.parquet", _GB_CONGRESS_URL, "2026-12-05T01:44:00Z"),
     "gb-court-entities": ("GOV-B", "GOV-B/bundle/courts/court_entities.parquet", _GB_COURTS_URL, "2026-12-05T01:44:00Z"),
     "gb-court-judgements": ("GOV-B", "GOV-B/bundle/courts/crosswalk_judgements.parquet", _GB_COURTS_URL, "2026-12-05T01:44:00Z"),
+    "official-tenures": ("OFFICIAL-TENURES", "OFFICIAL-TENURES/tenures.parquet", None, "2026-12-20T16:21:35Z"),
     "gb-court-fjc-labels": ("GOV-B", "GOV-B/bundle/courts/fjc_label_mapping.parquet", _GB_COURTS_URL, "2026-12-05T01:44:00Z"),
     "gb-court-queue": ("GOV-B", "GOV-B/bundle/courts/review_queue.parquet", _GB_COURTS_URL, "2026-12-05T01:44:00Z"),
     # ss-bq2g reviewed organization evidence and decisions.
@@ -664,6 +665,7 @@ OWNER_FILES: Mapping[str, str] = {
     ), "owner_adjudication_file"),
     **dict.fromkeys(("est-v3", "est-labels-a", "est-labels-b", "est-b2-labels-a", "est-b2-labels-b"),
                     "estimation_artifact"),
+    "official-tenures": "local_official_tenures",
     "wit-quarantine": "retained_upstream_output",
     "lda-audit-alias": "estimation_artifact",
     "sam-agency-review": "identity_review",

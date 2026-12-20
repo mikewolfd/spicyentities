@@ -471,6 +471,15 @@
       "fetchedAt": "2026-12-05T01:44:00Z"
     },
     {
+      "name": "official-tenures",
+      "bundle": "OFFICIAL-TENURES",
+      "path": "OFFICIAL-TENURES/tenures.parquet",
+      "bytes": 1846277,
+      "sha256": "daf7011144ca5bab04697d274f3f8da37b303382ec27d26484b35928a613b487",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-20T16:21:35Z"
+    },
+    {
       "name": "gb-court-fjc-labels",
       "bundle": "GOV-B",
       "path": "GOV-B/bundle/courts/fjc_label_mapping.parquet",

@@ -74,6 +74,8 @@ obj_resolved AS (
     e.first_observed_on,
     e.last_observed_on,
     e.role_detail,
+    e.validity_basis,
+    e.evidence_locator,
     e.asserted_by,
     e.audience,
     o.entity_id AS object_entity_id,
@@ -128,7 +130,25 @@ resolved AS (
     e.first_observed_on,
     e.last_observed_on,
     e.role_detail,
+    e.validity_basis,
+    e.evidence_locator,
     e.asserted_by,
+    -- Precision describes the recorded interval, not an inferred duration of employment.
+    CASE
+      WHEN e.valid_from IS NULL THEN CAST(NULL AS VARCHAR)
+      WHEN e.validity_basis = 'congress' THEN 'congress'
+      WHEN e.validity_basis IN ('cycle', 'tax_year') THEN 'year'
+      WHEN e.validity_basis = 'filing_period' THEN 'month'
+      -- Witness extraction sometimes substitutes the release cutoff or a fixed
+      -- fallback. Do not present either sentinel as a dated hearing.
+      WHEN e.relationship_type = 'testified_representing'
+       AND e.valid_from IN (DATE '1995-01-01', DATE '2026-11-22') THEN 'unknown'
+      WHEN e.relationship_type = 'testified_representing' AND EXTRACT(MONTH FROM e.valid_from) = 1
+       AND EXTRACT(DAY FROM e.valid_from) = 1 THEN 'year'
+      -- The covered-position parser can use a year when the disclosure omits the day.
+      WHEN e.relationship_type = 'former_official_of' THEN 'year'
+      ELSE 'exact_day'
+    END AS date_precision,
     CASE WHEN e.audience = 'publishable' AND s.is_pub = 1 AND e.object_pub = 1 THEN 1 ELSE 0 END AS is_pub
   FROM subj_endpoint AS s
   JOIN obj_resolved AS e ON e.subject_system = s.source_system AND e.subject_identifier = s.source_identifier
@@ -167,6 +187,14 @@ per_asserter AS (
               AND COALESCE(last_observed_on, valid_through) >= CAST($as_of AS DATE) - INTERVAL '10 years'
              THEN 1 ELSE 0 END) AS assumed_flag,
     COUNT(*) AS episodes,
+    CASE WHEN MAX(date_precision) IS NULL THEN CAST(NULL AS VARCHAR)
+         WHEN MIN(date_precision) = MAX(date_precision) THEN MAX(date_precision) ELSE 'mixed' END AS date_precision,
+    -- Source locators use JSON or native keys. Record and unit separators
+    -- cannot occur unescaped in a locator (guard:relationship-evidence).
+    array_to_string(array_sort(array_agg(CASE WHEN is_pub = 1 THEN
+      CAST(valid_from AS VARCHAR) || chr(31) || COALESCE(CAST(valid_through AS VARCHAR), '') || chr(31)
+      || date_precision || chr(31) || validity_basis || chr(31) || asserted_by || chr(31) || evidence_locator
+    END)), chr(30)) AS episode_evidence,
     MAX(role_detail) AS role_detail,
     MIN(is_pub) AS is_pub
   FROM resolved
@@ -202,6 +230,9 @@ per_key AS (
     MAX(current_flag) = 0 AND MAX(assumed_flag) = 1 AS assumed_open,
     array_to_string(array_sort(array_agg(asserted_by)), '; ') AS asserted_by,
     SUM(episodes) AS episode_count,
+    CASE WHEN MAX(date_precision) IS NULL THEN CAST(NULL AS VARCHAR)
+         WHEN MIN(date_precision) = MAX(date_precision) THEN MAX(date_precision) ELSE 'mixed' END AS date_precision,
+    CASE WHEN MIN(is_pub) = 1 THEN array_to_string(array_sort(array_agg(episode_evidence)), chr(30)) END AS episode_evidence,
     COUNT(*) > 1 AND (MIN(span_from) <> MAX(span_from) OR MIN(span_through) <> MAX(span_through)) AS conflict,
     MIN(is_pub) AS is_pub
   FROM per_asserter
@@ -256,6 +287,8 @@ SELECT
   ) AS assumed_open,
   k.asserted_by,
   k.episode_count,
+  k.date_precision,
+  k.episode_evidence,
   k.conflict,
   CASE WHEN k.is_pub = 1 THEN 'publishable' ELSE 'internal_evidence_only' END AS audience
 -- Pure equi-join with preferred on the build (left) side avoids DataFusion 53's tiny-batch compaction storm

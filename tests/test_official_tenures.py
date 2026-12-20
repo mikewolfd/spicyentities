@@ -1,0 +1,112 @@
+"""Date precision, source boundaries and public interval reads (ss-gtwx/ss-llh1)."""
+
+from datetime import date
+import json
+
+import duckdb
+import pyarrow as pa
+import pytest
+
+from spicyentities.acquisitions.official_tenures import _episode, _memberships, _president
+from spicyentities.guards import relationship_guards
+from spicyentities.paths import DATAMAP_ROOT, REPO_ROOT
+
+BIO = "B001236"
+SEAT = "ssaf00"
+DAY = date.fromisoformat
+
+
+def test_history_splits_on_a_gap_or_a_new_congress_and_preserves_bounds():
+    snapshots = [
+        (DAY(day), key, "a" * 64, {(BIO, SEAT)} if present else set())
+        for day, key, present in (("2024-01-06", "a", True), ("2024-02-15", "b", True),
+                                  ("2024-03-18", "c", False), ("2024-08-23", "d", True),
+                                  ("2025-01-04", "e", True))
+    ]
+    rows = list(_memberships(snapshots))
+    assert [(r["valid_from"], r["valid_through"], r["observation_count"]) for r in rows] == [
+        (DAY("2024-01-06"), DAY("2024-02-15"), 2),
+        (DAY("2024-08-23"), DAY("2024-08-23"), 1),
+        (DAY("2025-01-04"), DAY("2025-01-04"), 1),
+    ]
+    locators = [json.loads(r["evidence_locator"].split("#", 1)[1]) for r in rows]
+    assert locators[0]["next"] == locators[1]["prior"] == "c"
+    assert locators[1]["next"] is locators[2]["prior"] is None
+    assert all(r["audience"] == "internal_evidence_only" and r["validity_basis"] == "observed_span" for r in rows)
+
+
+def test_president_needs_both_the_named_officeholder_and_the_presidential_term():
+    bush = {"id": {"bioguide": "B001166"},
+            "name": {"first": "George", "middle": "Herbert Walker", "last": "Bush"},
+            "terms": [{"type": "prez", "start": "1989-01-20", "end": "1993-01-20"},
+                      {"type": "viceprez", "start": "1981-01-20", "end": "1989-01-20"}]}
+    assert _president([bush], "George H.W. Bush", DAY("1989-01-20")) == "B001166"
+    assert _president([bush], "George W. Bush", DAY("1989-01-20")) is None
+    assert _president([bush], "George H.W. Bush", DAY("1988-03-01")) is None
+    assert _president([bush], "George H.W. Bush", DAY("1993-01-20")) is None
+    assert _president([bush, bush], "George H.W. Bush", DAY("1992-02-09")) is None
+    assert _president([bush], "None (reassignment)", DAY("1992-02-09")) is None
+
+
+def _project(con):
+    rows = []
+    for start, end in (("2025-01-03", "2025-02-02"), ("2025-04-01", "2025-05-31")):
+        locator = f"congress-legislators:membership@sha256:{'a' * 64}#{start}"
+        edge = _episode("committee_member", BIO, SEAT, DAY(start), DAY(end), 2, locator)
+        rows.append(edge | {"audience": "publishable"})
+    # A mixed-audience key must expose no episode locators at all.
+    private = [_episode("committee_member", BIO, "ssag00", r["valid_from"], r["valid_through"],
+                        1, "private") | {"audience": r["audience"]} for r in rows]
+    private[0]["audience"] = "internal_evidence_only"
+    con.register("entity_relationships", pa.Table.from_pylist(rows + private))
+    con.execute("""
+        CREATE TABLE people AS SELECT 'person:1' AS person_id, 'publishable' AS audience,
+                                      'legislator' AS primary_role;
+        CREATE TABLE organizations AS SELECT 'org:1' AS org_id, 'publishable' AS audience;
+        CREATE TABLE entity_identifiers AS SELECT * FROM (VALUES
+          ('bioguide','B001236','person:1', NULL,NULL::DATE,NULL::DATE),
+          ('house_committee','ssaf00',NULL,'org:1',NULL::DATE,NULL::DATE),
+          ('house_committee','ssag00',NULL,'org:1',NULL::DATE,NULL::DATE)
+        ) t(source_system, source_identifier, person_id, org_id, valid_from, valid_through);
+        CREATE TABLE entity_redirects (superseded_id VARCHAR, current_id VARCHAR);
+        CREATE TABLE entity_judgements (left_source_system VARCHAR,left_source_identifier VARCHAR,
+               right_source_system VARCHAR,right_source_identifier VARCHAR,judgement VARCHAR,retracted_at TIMESTAMP);
+    """)
+    projection = (DATAMAP_ROOT / "answers/sql/projected_relationships.sql").read_text()
+    con.execute("CREATE TABLE projected_relationships AS " + projection.replace("$as_of", "'2025-03-01'"))
+    con.execute((REPO_ROOT / "sql/official_tenures.sql").read_text())
+
+
+def test_interval_queries_do_not_bridge_gaps_and_reopen_exact_episode_evidence():
+    with duckdb.connect() as con:
+        _project(con)
+        assert con.execute("""SELECT episode_count, is_current, episode_evidence FROM projected_relationships
+                              WHERE audience='internal_evidence_only'""").fetchone() == (2, False, None)
+        assert con.execute("FROM official_tenures(DATE '2025-03-01', DATE '2025-03-01')").fetchall() == []
+        hits = con.execute("""SELECT valid_from, valid_through, date_precision, evidence_locator
+                              FROM official_tenures(DATE '2025-02-02',DATE '2025-04-01') ORDER BY valid_from""").fetchall()
+        assert [(s, e, precision) for s, e, precision, _ in hits] == [
+            (DAY("2025-01-03"), DAY("2025-02-02"), "exact_day"),
+            (DAY("2025-04-01"), DAY("2025-05-31"), "exact_day"),
+        ]
+        assert all(locator.endswith("#" + str(day)) for day, _, _, locator in hits)
+        guard = next(r["query"] for r in relationship_guards() if r["name"] == "guard:relationship-dates")
+        guard = guard.replace("${object}", "projected_relationships")
+        assert con.execute(guard).fetchone() == (0,)
+        con.execute("UPDATE projected_relationships SET episode_evidence = 'no locator' WHERE audience='publishable'")
+        assert con.execute(guard).fetchone() == (1,)
+
+
+@pytest.mark.parametrize("mutation", [
+    "UPDATE people SET audience='internal_evidence_only'",
+    "UPDATE organizations SET audience='internal_evidence_only'",
+    "UPDATE people SET primary_role='hearing_witness'",
+    "UPDATE projected_relationships SET subject_system='sec_person'",
+    "UPDATE projected_relationships SET relationship_type='individual_contribution'",
+    "UPDATE projected_relationships SET relationship_type='financial_disclosure'",
+])
+def test_public_interval_refuses_private_endpoints_and_prohibited_sources(mutation):
+    with duckdb.connect() as con:
+        _project(con)
+        con.execute(mutation)
+        assert not con.execute("FROM official_tenures(DATE '2025-01-01',DATE '2025-12-31')").fetchall()

@@ -362,6 +362,8 @@ def test_a_mention_judged_to_a_non_edge_system_identifier_projects() -> None:
         AS t(relationship_id, relationship_key, relationship_type, subject_kind, subject_system, subject_identifier,
              object_kind, object_system, object_identifier, valid_from, valid_through, role_detail, asserted_by,
              audience, first_observed_on, last_observed_on)""")
+    con.execute("ALTER TABLE entity_relationships ADD COLUMN validity_basis VARCHAR DEFAULT 'stated'")
+    con.execute("ALTER TABLE entity_relationships ADD COLUMN evidence_locator VARCHAR DEFAULT 'test'")
     con.execute("CREATE TABLE people AS SELECT 'person:aaaaaaaaaaaaaaaa' AS person_id, 'publishable' AS audience")
     con.execute("CREATE TABLE organizations AS SELECT 'org:bbbbbbbbbbbbbbbb' AS org_id, 'publishable' AS audience")
     rows = con.execute(_projection_sql("2026-11-22")).fetchall()
@@ -548,6 +550,8 @@ def test_insider_roles_with_no_stated_end_stay_current_ten_years_and_say_so() ->
         AS t(relationship_id, relationship_key, relationship_type, subject_kind, subject_system, subject_identifier,
              object_kind, object_system, object_identifier, valid_from, valid_through, role_detail, asserted_by,
              audience, first_observed_on, last_observed_on)""")
+    con.execute("ALTER TABLE entity_relationships ADD COLUMN validity_basis VARCHAR DEFAULT 'stated'")
+    con.execute("ALTER TABLE entity_relationships ADD COLUMN evidence_locator VARCHAR DEFAULT 'test'")
     con.execute("CREATE TABLE people AS SELECT 'x' AS person_id, 'internal_evidence_only' AS audience")
     con.execute("CREATE TABLE organizations AS SELECT 'y' AS org_id, 'publishable' AS audience")
     got = {r[0]: (r[1], r[2]) for r in con.execute(

@@ -37,6 +37,18 @@ class SourceSpec:
 
 
 REGISTRY: Mapping[str, SourceSpec] = {
+    "official-tenures": SourceSpec(
+        source_id="official-tenures", family="RL", bundle="OFFICIAL-TENURES",
+        title="Dated committee observations and Article III service",
+        module="spicyentities.acquisitions.official_tenures",
+        upstream_urls=("https://github.com/unitedstates/congress-legislators",
+                       "https://www.fjc.gov/sites/default/files/history/judges.csv"),
+        pinning_policy="Local first-parent history, P1 terms, direct FJC CSV and GOV-B court labels, all digest pinned.",
+        expected_outputs=("OFFICIAL-TENURES/tenures.parquet",),
+        audience_policy="Only published people and courts or committees at both ends.",
+        statutory_notes="Only public appointments and committee observations. No contributions or disclosures.",
+        pinned_bundle_keys=("official-tenures",),
+    ),
     "p1": SourceSpec(
         source_id="p1",
         family="P1",

@@ -122,7 +122,7 @@ def test_cli_list_describe_and_run_help(capsys: pytest.CaptureFixture[str]) -> N
 
     assert cli_main(["list", "--family", "RL", "--json"]) == 0
     rl_items = json.loads(capsys.readouterr().out)
-    assert {item["source_id"] for item in rl_items} == {"rl0", "rl4", "rl5"}
+    assert {item["source_id"] for item in rl_items} == {"rl0", "rl4", "rl5", "official-tenures"}
 
     assert cli_main(["describe", "rl5", "--json"]) == 0
     desc = json.loads(capsys.readouterr().out)
@@ -134,7 +134,7 @@ def test_cli_list_describe_and_run_help(capsys: pytest.CaptureFixture[str]) -> N
     assert "Unknown acquisition source" in capsys.readouterr().err
 
     # Subprocess smoke test of `python -m spicyentities.acquisitions run <source> --help`
-    for source_id in ("p1", "p4", "p5", "rl4", "rl5", "land3", "wit-s1", "est"):
+    for source_id in ("p1", "p4", "p5", "rl4", "rl5", "official-tenures", "land3", "wit-s1", "est"):
         proc = subprocess.run(
             [sys.executable, "-m", "spicyentities.acquisitions", "run", source_id, "--help"],
             capture_output=True,

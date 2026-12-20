@@ -86,7 +86,12 @@ def test_bound_reader_and_filters(packed):
         assert r.resolve("Old Hart", source_system="sam", source_identifier="ACTIVE")["verdict"] == "ABSTAIN"
         assert r.resolve(source_system="sam", source_identifier="ACTIVE")["entity_id"] == "org:b"
         redirect = r.resolve(source_system="entity_id", source_identifier="org:d")
+        assert redirect["entity_id"] == "org:d"
         assert redirect["current_entity_id"] == "org:a"
+        former = r.resolve("Old Hart")
+        assert former["entity_id"] == former["current_entity_id"] == "org:a"
+        assert former["matched_entity_id"] == "org:d" and former["label"] == "Old Hart"
+        assert former["canonical_name"] == "Hart InterCivic, Inc."
         assert redirect["current_successor_entity_ids"] == ["org:a"]
         assert r.resolve("Sen. Chuck Example", role="legislator")["entity_id"] == "person:a"
         for query in ("Judge Charles Example", "Charles K. Example", "Charles M. Example Sr.",

@@ -161,7 +161,7 @@ class Resolver:
                 return {**nil, "reason": "no_current_identifier"}
             if len(hits) > _MAX_HITS:
                 return {**nil, "reason": "too_many_candidates"}
-            ids = {r["entity_id"] for r in hits}
+            ids = {r["current_entity_id"] for r in hits}
 
         if text is not None:
             key = label_key(text)
@@ -200,15 +200,27 @@ class Resolver:
             if len(hits) > _MAX_HITS:
                 return {**nil, "reason": "too_many_candidates"}
             if ids is not None:
-                hits = [r for r in hits if r["entity_id"] in ids]
+                hits = [r for r in hits if r["current_entity_id"] in ids]
 
         candidates = {}
-        for row in sorted(hits, key=lambda r: (r["entity_id"], r["label"] if text else "")):
+        for row in sorted(hits, key=lambda r: (
+            r["entity_id"] != r["current_entity_id"], r["entity_id"], r["label"] if text else ""
+        )):
             data = dict(row)
             data.pop("chambers", None)
             current = data["current_entity_id"]
-            if current is None:
+            if current is None or current in candidates:
                 continue
+            # A name can be shared by several retired records of one person.
+            # Keep the matched label as evidence and answer with the active owner.
+            if text and current != data["entity_id"]:
+                owner = self._con.execute(
+                    f"SELECT {_FIELDS} FROM entity e WHERE e.id=?" + criteria, [current, *bindings],
+                ).fetchone()
+                if owner is None or owner["current_entity_id"] != current:
+                    continue
+                data["matched_entity_id"] = data["entity_id"]
+                data.update(dict(owner))
             data["current_successor_entity_ids"] = (data.pop("successors") or "").split()
             if data["entity_kind"] == "organization":
                 data["org_kind"] = data.pop("role")

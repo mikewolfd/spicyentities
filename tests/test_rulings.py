@@ -71,7 +71,7 @@ def test_settled_records_stay_closed_and_keep_their_shipped_ids() -> None:
 
 
 def test_a_view_bump_never_re_emits_a_settled_dual_code_row() -> None:
-    """ss-7jtp: View 1.7 still gives the four agencies two codes each; both land as claims, and the landing emits no
+    """ss-7jtp: The active view still gives the four agencies two codes each; both land as claims, and the landing emits no
     queue row for a settled pair (re-emitting would re-key it under the new view's citation)."""
     from spicyentities.agencies import agency_records, load_agency_view
     from spicyentities.build import seed_agencies
@@ -82,7 +82,9 @@ def test_a_view_bump_never_re_emits_a_settled_dual_code_row() -> None:
     view = load_agency_view()
     records = agency_records(view, seed_agencies(view), empty_pins)
     assert not [row for row in records["queue"] if row["category"] == DUAL_CODE_CATEGORY]
-    assert sum(c["source_system"] == "regulations_gov_agency" for c in records["claims"]) == 8
+    # CISA has a single current code. Its historical predecessor is not a second claim.
+    codes = [c["source_identifier"] for c in records["claims"] if c["source_system"] == "regulations_gov_agency"]
+    assert sorted(codes) == ["ACHP", "CDFI", "CDFIF", "CISA", "CNCS", "CORP", "FPPO", "HPAC", "OFPP"]
     # A dual code a later view adds is new work: it still gets its row.
     agencies = seed_agencies(view)
     oa = next(row for row in agencies if row["regulations_gov_codes"] == ["OA"])

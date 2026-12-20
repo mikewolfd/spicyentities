@@ -218,8 +218,29 @@ PUBLIC_TABLES: tuple[PublicTableSpec, ...] = (
         ("witness_key", "decision_event_id"),
     ),
 )
-PUBLIC_TABLE_MAP: Mapping[str, PublicTableSpec] = {spec.name: spec for spec in PUBLIC_TABLES}
-ALLOWED_PUBLIC_TABLE_NAMES = frozenset(PUBLIC_TABLE_MAP)
+GOVERNMENT_TABLES = (
+    PublicTableSpec("government_units", "linked", "government-units.parquet", ("gov_unit_id",)),
+    PublicTableSpec("government_unit_codes", "linked", "government-unit-codes.parquet",
+                    ("source_system", "source_identifier", "gov_unit_id")),
+    PublicTableSpec("government_unit_events", "linked", "government-unit-events.parquet",
+                    ("gov_unit_id", "effective_on", "successor_id", "event_kind")),
+)
+PUBLIC_TABLE_MAP: Mapping[str, PublicTableSpec] = {spec.name: spec for spec in (*PUBLIC_TABLES, *GOVERNMENT_TABLES)}
+ALLOWED_PUBLIC_TABLE_NAMES = frozenset(spec.name for spec in PUBLIC_TABLES)
+GOVERNMENT_NAMES = frozenset(spec.name for spec in GOVERNMENT_TABLES)
+
+
+def seed_revision(release_id: str) -> int | None:
+    seed = re.search(r"(?:^|:)seed-v(\d+)(?::|$)", release_id)
+    return int(seed[1]) if seed else None
+
+
+def publication_tables(release_id: str) -> tuple[PublicTableSpec, ...]:
+    """A release must carry all tables introduced by its seed revision."""
+    if (seed_revision(release_id) or 0) >= 59:
+        return (*PUBLIC_TABLES, *GOVERNMENT_TABLES)
+    return PUBLIC_TABLES
+
 
 # Internal/quarantine table stems that MUST NEVER appear in any public export.
 FORBIDDEN_INTERNAL_TABLES = frozenset({
@@ -462,7 +483,7 @@ def verify_compiled_catalog(
 
     # 4. Resolve and digest-verify every public source Parquet table (fail closed if unpinned)
     table_paths: dict[str, Path] = {}
-    for spec in PUBLIC_TABLES:
+    for spec in publication_tables(release_id):
         src_path = _locate_source_parquet(data, spec)
         expected_sha = dataset_digests.get(spec.dataset_key) or lock_file_digests.get(str(src_path.resolve()))
         if expected_sha is None:
@@ -2241,10 +2262,31 @@ def audit_export_dir(
         return ident_pairs_arr
 
     # 4. Per-table referential integrity and statutory checks
+    resolution_ids = pub_entities_arr
+    if GOVERNMENT_NAMES.intersection(tables):
+        if not GOVERNMENT_NAMES.issubset(tables):
+            raise PrivacyAuditError("Incomplete government table family")
+        units = tables["government_units"]
+        unit_ids = pc.unique(pc.drop_null(_as_string_col(units["gov_unit_id"])))
+        if len(unit_ids) != units.num_rows or not all(re.fullmatch(r"gov_unit:[a-f0-9]{16}", x)
+                                                       for x in unit_ids.to_pylist()):
+            violations.append("Invalid or duplicate government ID")
+        for key in GOVERNMENT_NAMES:
+            _assert_publishable_input(tables[key], key, require_column=True)
+            check_id_col(key, tables[key], "gov_unit_id", unit_ids, allow_null=False)
+        check_id_col("government_units", units, "parent_gov_unit_id", unit_ids, allow_null=True)
+        check_id_col("government_unit_events", tables["government_unit_events"], "successor_id", unit_ids, allow_null=False)
+        resolution_ids = pc.unique(pa.chunked_array([pub_entities_arr, unit_ids]))
+        if "entity_resolution" in tables:
+            answers = tables["entity_resolution"]
+            unit_rows = answers.filter(pc.equal(answers["entity_kind"], "gov_unit"))
+            if unit_rows.num_rows != len(unit_ids) or set(unit_rows["entity_id"].to_pylist()) != set(unit_ids.to_pylist()):
+                violations.append("Government ID resolution is incomplete or crosses entity kinds")
+            check_id_col("entity_resolution", unit_rows, "current_entity_id", unit_ids, allow_null=True)
     if "entity_resolution" in tables:
         er = tables["entity_resolution"]
-        check_id_col("entity_resolution", er, "entity_id", pub_entities_arr, allow_null=False)
-        check_id_col("entity_resolution", er, "current_entity_id", pub_entities_arr, allow_null=True)
+        check_id_col("entity_resolution", er, "entity_id", resolution_ids, allow_null=False)
+        check_id_col("entity_resolution", er, "current_entity_id", resolution_ids, allow_null=True)
         for col in ("successor_entity_ids", "current_successor_entity_ids"):
             if col in er.column_names and er.num_rows > 0 and er[col].null_count < er.num_rows:
                 non_null = pc.drop_null(_as_string_col(er[col]))
@@ -2252,7 +2294,7 @@ def audit_export_dir(
                 tokens = tokens.filter(pc.not_equal(tokens, ""))
                 if len(tokens) > 0:
                     bad_tok_mask = pc.and_kleene(
-                        pc.is_valid(tokens), pc.invert(pc.is_in(tokens, value_set=pub_entities_arr))
+                        pc.is_valid(tokens), pc.invert(pc.is_in(tokens, value_set=resolution_ids))
                     )
                     if pc.any(bad_tok_mask).as_py():
                         bad_toks = pc.unique(tokens.filter(bad_tok_mask)).to_pylist()
@@ -2420,7 +2462,7 @@ def audit_export_dir(
 
     # 5. Fail-closed allowlist check (after detailed leak checks so planted bad tables report exact causes too)
     for name in sorted(by_name):
-        if name not in ALLOWED_PUBLIC_TABLE_NAMES:
+        if name not in PUBLIC_TABLE_MAP:
             violations.append(f"Table {name}.parquet is not in the public export allowlist")
 
     # 6. Parquet optimization & sort-order verification
@@ -2543,12 +2585,20 @@ def export_public_release(
                 pub_lobbyist_ids.add(si)
 
     # 3. Remaining public tables
+    government = {}
+    if GOVERNMENT_NAMES.intersection(verified.table_paths):
+        for name in sorted(GOVERNMENT_NAMES):
+            table = pq.read_table(verified.table_paths[name])
+            _assert_publishable_input(table, name, require_column=True)
+            government[name] = table
+    resolution_ids = pub_entity_ids | (set(government["government_units"]["gov_unit_id"].to_pylist()) if government else set())
+    resolution_arr = pa.array(sorted(resolution_ids), type=pa.string()) if government else pub_entity_arr
     er_raw = pq.read_table(verified.table_paths["entity_resolution"])
     er_pub = _filter_publishable_audience(er_raw)
-    er_pub = _filter_in_set(er_pub, "entity_id", pub_entity_arr, allow_null=False)
-    er_pub = _filter_in_set(er_pub, "current_entity_id", pub_entity_arr, allow_null=True)
-    er_pub = _filter_space_separated_ids(er_pub, "successor_entity_ids", pub_entity_ids)
-    er_pub = _filter_space_separated_ids(er_pub, "current_successor_entity_ids", pub_entity_ids)
+    er_pub = _filter_in_set(er_pub, "entity_id", resolution_arr, allow_null=False)
+    er_pub = _filter_in_set(er_pub, "current_entity_id", resolution_arr, allow_null=True)
+    er_pub = _filter_space_separated_ids(er_pub, "successor_entity_ids", resolution_ids)
+    er_pub = _filter_space_separated_ids(er_pub, "current_successor_entity_ids", resolution_ids)
     internal_rows_dropped += er_raw.num_rows - er_pub.num_rows
 
     pcw_raw = pq.read_table(verified.table_paths["person_crosswalk"])
@@ -2626,6 +2676,7 @@ def export_public_release(
     internal_rows_dropped += wd_raw.num_rows - wd_pub.num_rows
 
     exported_tables: dict[str, pa.Table] = {
+        **government,
         "people": people_pub,
         "organizations": orgs_pub,
         "entity_resolution": er_pub,
@@ -2643,7 +2694,7 @@ def export_public_release(
     # 4. Sort and write every public Parquet table with ZSTD-6 + dict + stats + 32K row groups
     clean_base = base_url.rstrip("/")
     tables_manifest: dict[str, dict[str, Any]] = {}
-    for spec in PUBLIC_TABLES:
+    for spec in publication_tables(verified.release_id):
         tbl = exported_tables[spec.name]
         dest = release_dir / spec.output_filename
         actual_keys, num_rgs = _write_optimized_parquet(tbl, dest, spec.sort_keys)
@@ -2827,7 +2878,10 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
             )
 
     tables = manifest.get("tables") or {}
-    missing_required = [spec.name for spec in PUBLIC_TABLES if spec.required and spec.name not in tables]
+    expected = {spec.name for spec in publication_tables(manifest["releaseId"])}
+    missing_required = sorted(expected - set(tables))
+    if set(tables).intersection(GOVERNMENT_NAMES - expected):
+        raise PrivacyAuditError("Unexpected government table on an earlier release")
     if missing_required:
         raise ValueError(
             "publication.v1.json is missing required public table(s): " + ", ".join(missing_required)

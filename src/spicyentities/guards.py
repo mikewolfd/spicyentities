@@ -1000,7 +1000,7 @@ ended AS (
   WHERE o.entity_id IS NULL AND s.status IN ({_in(CURRENT_STATUSES)})
 ),
 answered AS (
-  SELECT entity_id, current_successor_entity_ids AS ids FROM ${{object}} WHERE current_successor_entity_ids IS NOT NULL
+  SELECT entity_id, current_successor_entity_ids AS ids FROM ${{object}} WHERE current_successor_entity_ids IS NOT NULL AND entity_kind <> 'gov_unit'
 )
 SELECT
   (SELECT COUNT(*) FROM onward AS o LEFT JOIN answered AS a ON a.entity_id = o.entity_id WHERE a.entity_id IS NULL)
@@ -1024,6 +1024,8 @@ WHERE (resolution_status IN ('split', 'withdrawn') AND current_entity_id IS NOT 
    OR (resolution_status = 'split' AND successor_entity_ids IS NULL)
 """,
     ))
+    from . import government
+    rules.extend(government.guards(_rule))
     return rules
 
 

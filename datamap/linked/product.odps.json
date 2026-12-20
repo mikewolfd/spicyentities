@@ -74,6 +74,21 @@
       "name": "identifier-attributes",
       "contractId": "urn:spicyentities:linked",
       "version": "0.1.0"
+    },
+    {
+      "name": "government-units",
+      "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
+    },
+    {
+      "name": "government-unit-codes",
+      "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
+    },
+    {
+      "name": "government-unit-events",
+      "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
     }
   ],
   "inputPorts": [

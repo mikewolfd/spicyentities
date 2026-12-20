@@ -74,6 +74,30 @@
       "role": "derived",
       "origin": "rule"
     },
+    "government-unit-codes": {
+      "kind": "dataset",
+      "path": "linked.odcs.json",
+      "object": "government_unit_codes",
+      "catalogId": "urn:spicyentities:dataset:government-unit-codes",
+      "role": "derived",
+      "origin": "rule"
+    },
+    "government-unit-events": {
+      "kind": "dataset",
+      "path": "linked.odcs.json",
+      "object": "government_unit_events",
+      "catalogId": "urn:spicyentities:dataset:government-unit-events",
+      "role": "derived",
+      "origin": "rule"
+    },
+    "government-units": {
+      "kind": "dataset",
+      "path": "linked.odcs.json",
+      "object": "government_units",
+      "catalogId": "urn:spicyentities:dataset:government-units",
+      "role": "derived",
+      "origin": "rule"
+    },
     "identifier-attributes": {
       "kind": "dataset",
       "path": "linked.odcs.json",
@@ -366,9 +390,146 @@
         "port": "identifier-attributes",
         "version": "0.1.0",
         "dataset": "identifier-attributes"
+      },
+      {
+        "product": "linked-product",
+        "direction": "output",
+        "port": "government-units",
+        "version": "0.1.0",
+        "dataset": "government-units"
+      },
+      {
+        "product": "linked-product",
+        "direction": "output",
+        "port": "government-unit-codes",
+        "version": "0.1.0",
+        "dataset": "government-unit-codes"
+      },
+      {
+        "product": "linked-product",
+        "direction": "output",
+        "port": "government-unit-events",
+        "version": "0.1.0",
+        "dataset": "government-unit-events"
       }
     ],
     "relationships": [
+      {
+        "id": "urn:spicyentities:relationship:unit-parent",
+        "source": {
+          "dataset": "government-units",
+          "paths": [
+            [
+              {
+                "field": "parent_gov_unit_id"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "government-units",
+          "paths": [
+            [
+              {
+                "field": "gov_unit_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "skip",
+        "meaning": "A court or county area belongs to its state, district or territory."
+      },
+      {
+        "id": "urn:spicyentities:relationship:unit-code",
+        "source": {
+          "dataset": "government-unit-codes",
+          "paths": [
+            [
+              {
+                "field": "gov_unit_id"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "government-units",
+          "paths": [
+            [
+              {
+                "field": "gov_unit_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "skip",
+        "meaning": "Each dated code identifies one issued government unit."
+      },
+      {
+        "id": "urn:spicyentities:relationship:unit-predecessor",
+        "source": {
+          "dataset": "government-unit-events",
+          "paths": [
+            [
+              {
+                "field": "gov_unit_id"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "government-units",
+          "paths": [
+            [
+              {
+                "field": "gov_unit_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "skip",
+        "meaning": "Each boundary event names an issued predecessor."
+      },
+      {
+        "id": "urn:spicyentities:relationship:unit-successor",
+        "source": {
+          "dataset": "government-unit-events",
+          "paths": [
+            [
+              {
+                "field": "successor_id"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "government-units",
+          "paths": [
+            [
+              {
+                "field": "gov_unit_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "skip",
+        "meaning": "Each event identifies its immediate successor."
+      },
       {
         "id": "urn:spicyentities:relationship:organizations-parent",
         "source": {

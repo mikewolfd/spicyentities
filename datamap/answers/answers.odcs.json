@@ -497,7 +497,7 @@
           "name": "entity_id",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Any issued entity ID (person:\u2026 or org:\u2026).",
+          "description": "Any issued entity ID (person:\u2026, org:\u2026 or gov_unit:\u2026).",
           "required": true,
           "primaryKey": true,
           "primaryKeyPosition": 1
@@ -946,7 +946,7 @@
           "name": "guard:succession-walk-terminates",
           "description": "current_successor_entity_ids is set exactly for the entities with a succession step (merged, split, or deactivated with a related entity) dated on or before as_of, and lists only active or inactive entities with no step onward: a walk the recipe's bound cuts short, or a cycle, refuses.",
           "type": "sql",
-          "query": "WITH spine AS (\n  SELECT 'person' AS entity_kind, person_id AS entity_id, status, canonical_name FROM people\n  UNION ALL\n  SELECT 'organization' AS entity_kind, org_id AS entity_id, status, canonical_name FROM organizations\n),\nstep AS (\n  SELECT DISTINCT entity_id, related_entity_id FROM entity_lifecycle_events\n  WHERE event_kind IN ('merged', 'split', 'deactivated') AND related_entity_id IS NOT NULL\n    AND effective_on <= (SELECT MAX(as_of) FROM ${object})\n),\nonward AS (SELECT DISTINCT entity_id FROM step),\nended AS (\n  SELECT DISTINCT step.related_entity_id AS entity_id FROM step\n  JOIN spine AS s ON s.entity_id = step.related_entity_id\n  LEFT JOIN onward AS o ON o.entity_id = step.related_entity_id\n  WHERE o.entity_id IS NULL AND s.status IN ('active', 'inactive')\n),\nanswered AS (\n  SELECT entity_id, current_successor_entity_ids AS ids FROM ${object} WHERE current_successor_entity_ids IS NOT NULL\n)\nSELECT\n  (SELECT COUNT(*) FROM onward AS o LEFT JOIN answered AS a ON a.entity_id = o.entity_id WHERE a.entity_id IS NULL)\n  + (SELECT COUNT(*) FROM answered AS a LEFT JOIN onward AS o ON o.entity_id = a.entity_id WHERE o.entity_id IS NULL)\n  + (SELECT COUNT(*) FROM (\n       SELECT a.entity_id, a.ids, COUNT(e.entity_id) AS n FROM answered AS a\n       LEFT JOIN ended AS e ON strpos(' ' || a.ids || ' ', ' ' || e.entity_id || ' ') > 0\n       GROUP BY a.entity_id, a.ids\n     ) AS listed WHERE listed.n <> length(listed.ids) - length(replace(listed.ids, ' ', '')) + 1)\n  AS violations",
+          "query": "WITH spine AS (\n  SELECT 'person' AS entity_kind, person_id AS entity_id, status, canonical_name FROM people\n  UNION ALL\n  SELECT 'organization' AS entity_kind, org_id AS entity_id, status, canonical_name FROM organizations\n),\nstep AS (\n  SELECT DISTINCT entity_id, related_entity_id FROM entity_lifecycle_events\n  WHERE event_kind IN ('merged', 'split', 'deactivated') AND related_entity_id IS NOT NULL\n    AND effective_on <= (SELECT MAX(as_of) FROM ${object})\n),\nonward AS (SELECT DISTINCT entity_id FROM step),\nended AS (\n  SELECT DISTINCT step.related_entity_id AS entity_id FROM step\n  JOIN spine AS s ON s.entity_id = step.related_entity_id\n  LEFT JOIN onward AS o ON o.entity_id = step.related_entity_id\n  WHERE o.entity_id IS NULL AND s.status IN ('active', 'inactive')\n),\nanswered AS (\n  SELECT entity_id, current_successor_entity_ids AS ids FROM ${object} WHERE current_successor_entity_ids IS NOT NULL AND entity_kind <> 'gov_unit'\n)\nSELECT\n  (SELECT COUNT(*) FROM onward AS o LEFT JOIN answered AS a ON a.entity_id = o.entity_id WHERE a.entity_id IS NULL)\n  + (SELECT COUNT(*) FROM answered AS a LEFT JOIN onward AS o ON o.entity_id = a.entity_id WHERE o.entity_id IS NULL)\n  + (SELECT COUNT(*) FROM (\n       SELECT a.entity_id, a.ids, COUNT(e.entity_id) AS n FROM answered AS a\n       LEFT JOIN ended AS e ON strpos(' ' || a.ids || ' ', ' ' || e.entity_id || ' ') > 0\n       GROUP BY a.entity_id, a.ids\n     ) AS listed WHERE listed.n <> length(listed.ids) - length(replace(listed.ids, ' ', '')) + 1)\n  AS violations",
           "mustBe": 0
         },
         {
@@ -954,6 +954,41 @@
           "description": "Only current and redirected IDs answer with a current_entity_id; split and withdrawn IDs answer NULL with their resolution_status, never themselves.",
           "type": "sql",
           "query": "SELECT COUNT(*) AS violations FROM ${object}\nWHERE (resolution_status IN ('split', 'withdrawn') AND current_entity_id IS NOT NULL)\n   OR (resolution_status IN ('current', 'redirected') AND current_entity_id IS NULL)\n   OR (resolution_status = 'redirected' AND current_entity_id = entity_id)\n   OR (resolution_status = 'split' AND successor_entity_ids IS NULL)",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:government-evidence",
+          "description": "Each public government row has dated source evidence.",
+          "type": "sql",
+          "query": "SELECT (SELECT COUNT(*) FROM government_units t WHERE COALESCE(t.audience, '') <> 'publishable' OR t.recorded_at IS NULL OR COALESCE(length(t.source_sha256), 0) <> 64 OR COALESCE(length(trim(t.evidence_locator)), 0) = 0) + (SELECT COUNT(*) FROM government_unit_codes t WHERE COALESCE(t.audience, '') <> 'publishable' OR t.recorded_at IS NULL OR COALESCE(length(t.source_sha256), 0) <> 64 OR COALESCE(length(trim(t.evidence_locator)), 0) = 0) + (SELECT COUNT(*) FROM government_unit_events t WHERE COALESCE(t.audience, '') <> 'publishable' OR t.recorded_at IS NULL OR COALESCE(length(t.source_sha256), 0) <> 64 OR COALESCE(length(trim(t.evidence_locator)), 0) = 0) AS violations",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:government-identity",
+          "description": "Each government ID and parent has the correct kind and valid dates.",
+          "type": "sql",
+          "query": "SELECT\n (SELECT COUNT(*) - COUNT(DISTINCT gov_unit_id) FROM government_units)\n + (SELECT COUNT(*) FROM government_units u\n    LEFT JOIN government_units p ON p.gov_unit_id = u.parent_gov_unit_id\n    WHERE NOT regexp_like(u.gov_unit_id, '^gov_unit:[a-f0-9]{16}$')\n       OR u.valid_from > u.valid_through\n       OR u.unit_kind NOT IN ('state','territory','district','county','planning_region','state_court','territorial_court')\n       OR (u.unit_kind IN ('state','territory','district') AND u.parent_gov_unit_id IS NOT NULL)\n       OR (u.unit_kind NOT IN ('state','territory','district')\n           AND (p.gov_unit_id IS NULL OR p.unit_kind NOT IN ('state','territory','district'))))\n + (SELECT COUNT(*) FROM government_units u\n    LEFT JOIN (SELECT DISTINCT gov_unit_id FROM government_unit_codes) c ON c.gov_unit_id = u.gov_unit_id\n    WHERE c.gov_unit_id IS NULL)\n AS violations",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:government-codes",
+          "description": "Publisher codes have one permanent owner at any given date.",
+          "type": "sql",
+          "query": "SELECT\n (SELECT COUNT(*) FROM government_unit_codes c LEFT JOIN government_units u ON u.gov_unit_id=c.gov_unit_id\n    WHERE u.gov_unit_id IS NULL OR c.valid_from > c.valid_through\n    OR NOT ((u.unit_kind IN ('state','territory','district') AND c.source_system='census_state_fips'\n             AND regexp_like(c.source_identifier,'^[0-9]{2}$'))\n        OR (u.unit_kind IN ('county','planning_region') AND c.source_system='census_county_fips'\n             AND regexp_like(c.source_identifier,'^[0-9]{5}$'))\n        OR (u.unit_kind IN ('state_court','territorial_court') AND c.source_system='courtlistener_court'\n             AND length(c.source_identifier)>0)))\n + (SELECT COUNT(*) FROM government_unit_codes a JOIN government_unit_codes b\n    ON a.source_system=b.source_system AND a.source_identifier=b.source_identifier\n    WHERE a.gov_unit_id < b.gov_unit_id\n      AND COALESCE(a.valid_from, DATE '0001-01-01') <= COALESCE(b.valid_through, DATE '9999-12-31')\n      AND COALESCE(b.valid_from, DATE '0001-01-01') <= COALESCE(a.valid_through, DATE '9999-12-31'))\n + (SELECT COUNT(*) FROM (SELECT gov_unit_id, source_system, source_identifier FROM government_unit_codes\n     GROUP BY gov_unit_id, source_system, source_identifier HAVING COUNT(*) > 1) duplicates)\n AS violations",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:government-succession",
+          "description": "Only a rename keeps the same ID. Both units must exist.",
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS violations FROM government_unit_events e\nLEFT JOIN government_units a ON a.gov_unit_id=e.gov_unit_id\nLEFT JOIN government_units b ON b.gov_unit_id=e.successor_id\nWHERE a.gov_unit_id IS NULL OR b.gov_unit_id IS NULL OR e.effective_on IS NULL\n   OR e.event_kind NOT IN ('rename','split','planningRegion','merge')\n   OR ((e.event_kind='rename') <> (e.gov_unit_id=e.successor_id))\n   OR (a.parent_gov_unit_id IS DISTINCT FROM b.parent_gov_unit_id)",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:government-resolution",
+          "description": "Only effective branches resolve and no successor chain remains open.",
+          "type": "sql",
+          "query": "WITH resolved AS (\n SELECT * FROM ${object} WHERE entity_kind='gov_unit'\n), onward AS (\n SELECT DISTINCT gov_unit_id FROM government_unit_events WHERE event_kind <> 'rename'\n AND effective_on <= (SELECT MAX(as_of) FROM resolved)\n)\nSELECT\n (SELECT COUNT(*) FROM government_units u FULL JOIN resolved r ON r.entity_id=u.gov_unit_id\n   LEFT JOIN onward o ON o.gov_unit_id=r.entity_id\n   WHERE r.entity_id IS NULL OR u.gov_unit_id IS NULL\n      OR r.audience <> 'publishable'\n      OR (o.gov_unit_id IS NOT NULL AND r.current_successor_entity_ids IS NULL)\n      OR (r.resolution_status='current' AND (r.current_entity_id IS DISTINCT FROM r.entity_id)))\n + (SELECT COUNT(*) FROM resolved r JOIN onward o\n     ON strpos(' ' || r.current_successor_entity_ids || ' ', ' ' || o.gov_unit_id || ' ') > 0)\n AS violations",
           "mustBe": 0
         }
       ]

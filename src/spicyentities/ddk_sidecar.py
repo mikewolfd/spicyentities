@@ -6,7 +6,7 @@ Publishes a strictly ``publishable``-only DDK remote catalog sidecar under
 ``https://data.spicygov.ai/spicyentities/releases/<slug>/*.parquet``.
 
 Safety invariants enforced fail-closed:
-- Strictly allows ONLY the 12 public tables in ``publish_public.PUBLIC_TABLES``; zero internal
+- Strictly allows ONLY the public tables in ``publish_public.PUBLIC_TABLES``; zero internal
   or quarantine tables (e.g. ``identity_review_events``, ``ct_witness_appearances``,
   ``review_queue``, ``entity_relationships``) may appear anywhere in the catalog, Iceberg
   snapshots, manifests, or discovery metadata.
@@ -194,6 +194,21 @@ PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
         ),
         caution_summary="Publishable organizations from pinned federal registry captures; not a live upstream query.",
     ),
+    **{
+        spec.name: PublicTableMeta(
+            table_name=spec.name, alias=spec.name.replace("_", "-"),
+            catalog_id=f"urn:spicyentities:dataset:{spec.name.replace('_', '-')}",
+            layer="linked", role="derived", origin="rule", title=spec.name.replace("_", " ").capitalize(),
+            purpose=purpose, usage="Follow gov_unit_id through the dated unit codes and entity resolution.",
+            limitations="Limited to reviewed Census geography and verified state and territorial courts.",
+            caution_summary="Statistical areas do not establish government authority. Preserve all split successors.",
+        )
+        for spec, purpose in zip(pp.GOVERNMENT_TABLES, (
+            "Government units and statistical areas with state or territorial parents.",
+            "Dated assignments of Census and CourtListener codes to permanent IDs.",
+            "Immediate boundary changes with effective dates and observation times.",
+        ), strict=True)
+    },
     "entity_resolution": PublicTableMeta(
         table_name="entity_resolution",
         alias="entity-resolution",
@@ -744,7 +759,7 @@ ALL_PUBLIC_CATALOG_META: Mapping[str, PublicTableMeta] = {
 }
 ALL_PUBLIC_CATALOG_TABLE_NAMES: frozenset[str] = frozenset(ALL_PUBLIC_CATALOG_META)
 
-# Relationships strictly within the 12 public tables (same-release scope).
+# Relationships strictly within the public tables (same-release scope).
 _PUBLIC_RELATIONSHIPS: tuple[dict[str, Any], ...] = (
     {
         "id": "urn:spicyentities:relationship:organizations-parent",
@@ -1625,7 +1640,7 @@ _PUBLIC_RELATIONSHIPS: tuple[dict[str, Any], ...] = (
     },
 )
 
-# Public DataFusion SQL recipes strictly referencing the 12 hosted public tables.
+# Public DataFusion SQL recipes strictly referencing the hosted public tables.
 # Parameters use org_id / person_id matching the parent dataset PK so MCP related_rows auto-binds cleanly.
 _ORG_ID_PARAMS: dict[str, Any] = {
     "type": "object",
@@ -3622,7 +3637,7 @@ class ValidatedPublicTable:
 
 @dataclass(frozen=True, slots=True)
 class ValidatedPublication:
-    """Fail-closed validated ``publication.v1.json`` payload restricted to the 12 public tables."""
+    """Fail-closed validated ``publication.v1.json`` payload restricted to the public tables."""
 
     release_id: str
     lock_sha256: str
@@ -3676,12 +3691,12 @@ def validate_publication_manifest(
             raise SidecarError(
                 f"Fail-closed privacy refusal: forbidden internal/quarantine table {name!r} in publication manifest"
             )
-        if name not in pp.ALLOWED_PUBLIC_TABLE_NAMES:
+        if name not in {s.name for s in pp.publication_tables(release_id)}:
             raise SidecarError(
                 f"Fail-closed privacy refusal: non-allowlisted table {name!r} in publication manifest"
             )
 
-    missing_tables = sorted(pp.ALLOWED_PUBLIC_TABLE_NAMES - set(raw_tables))
+    missing_tables = sorted({s.name for s in pp.publication_tables(release_id)} - set(raw_tables))
     if missing_tables:
         raise SidecarError(
             f"publication.v1.json is missing required public table(s): {', '.join(missing_tables)}"
@@ -3691,7 +3706,7 @@ def validate_publication_manifest(
     validated_tables: dict[str, ValidatedPublicTable] = {}
     resolved_public_dir = Path(public_dir).resolve(strict=True) if public_dir is not None else None
 
-    for spec in pp.PUBLIC_TABLES:
+    for spec in pp.publication_tables(release_id):
         name = spec.name
         entry = raw_tables[name]
         if not isinstance(entry, Mapping):
@@ -4016,10 +4031,11 @@ def _convert_property_for_public_odcs(
 
 def load_public_odcs_contracts(
     *,
+    release_id: str = "",
     datamap_dir: Path = REPO_ROOT / "datamap",
     version: str = DEFAULT_VERSION,
 ) -> dict[str, dict[str, Any]]:
-    """Build clean ODCS ``v3.2.0`` contracts for the 12 hosted public tables and 13 public L1 upstream registries."""
+    """Build clean ODCS ``v3.2.0`` contracts for the hosted public tables and 13 public L1 upstream registries."""
     source_path = datamap_dir / "source" / "registries.odcs.json"
     linked_path = datamap_dir / "linked" / "linked.odcs.json"
     answers_path = datamap_dir / "answers" / "answers.odcs.json"
@@ -4038,7 +4054,15 @@ def load_public_odcs_contracts(
     definitions = _load_datamap_definitions(datamap_dir)
     contracts: dict[str, dict[str, Any]] = {}
 
-    ordered_names = [*(spec.name for spec in pp.PUBLIC_TABLES), *PUBLIC_L1_SOURCE_META.keys()]
+    # Keep the immutable schemas of earlier public files. Never infer columns from
+    # whatever happens to be in an input file, which would bypass parity checks.
+    revision = pp.seed_revision(release_id)
+    introduced = {
+        ("person_crosswalk", "icpsr_id"): 52,
+        ("projected_relationships", "date_precision"): 54,
+        ("projected_relationships", "episode_evidence"): 54,
+    }
+    ordered_names = [*(spec.name for spec in pp.publication_tables(release_id)), *PUBLIC_L1_SOURCE_META.keys()]
     for table_name in ordered_names:
         if table_name not in raw_schemas:
             raise SidecarError(f"Public table {table_name!r} missing from {datamap_dir} ODCS contracts")
@@ -4048,6 +4072,7 @@ def load_public_odcs_contracts(
             _convert_property_for_public_odcs(prop, definitions, table_name=table_name)
             for prop in (raw_schema.get("properties") or ())
             if isinstance(prop, Mapping)
+            and (revision is None or introduced.get((table_name, prop["name"]), 0) <= revision)
         ]
         tags = [
             "ddk-domain:spicyentities",
@@ -4210,7 +4235,7 @@ def _build_public_discovery_extension(
     observed_at: str,
     version: str,
 ) -> dict[str, Any]:
-    """Build ``urn:ddk:publisher:discovery`` (schemaVersion 1) strictly filtered to the 12 public tables."""
+    """Build ``urn:ddk:publisher:discovery`` (schemaVersion 1) strictly filtered to the public tables."""
     pub_manifest_url = f"{publication.base_url.rstrip('/')}/publication.v1.json"
     evidence = [
         {
@@ -4306,7 +4331,7 @@ def _build_public_discovery_extension(
         ]
 
     records: list[dict[str, Any]] = []
-    for tname in [*(spec.name for spec in pp.PUBLIC_TABLES), *PUBLIC_L1_SOURCE_META.keys()]:
+    for tname in [*(spec.name for spec in pp.publication_tables(publication.release_id)), *PUBLIC_L1_SOURCE_META.keys()]:
         meta = ALL_PUBLIC_CATALOG_META[tname]
         record: dict[str, Any] = {
             "target": _dataset_target(tname),
@@ -4426,7 +4451,7 @@ def _build_odps_product(
             "version": str(contracts[spec.name].get("version") or version),
             "contractId": str(contracts[spec.name]["id"]),
         }
-        for spec in pp.PUBLIC_TABLES
+        for spec in pp.publication_tables(publication.release_id)
     ]
     return {
         "apiVersion": "v1.1.0",
@@ -4443,7 +4468,7 @@ def _build_odps_product(
                 "match judgements, and standing relationships."
             ),
             "usage": (
-                f"Discover the 12 public tables, ODCS v3.2.0 contracts, lookup keys, starter read "
+                f"Discover the public tables, ODCS v3.2.0 contracts, lookup keys, starter read "
                 f"presets, and immutable ZSTD Parquet URLs from "
                 f"{publication.public_base_url}/{sidecar_prefix}/current.json."
             ),
@@ -4579,8 +4604,10 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
     if cat_doc.get("audience") != "public":
         violations.append(f"catalog.ddk.json audience is {cat_doc.get('audience')!r}, expected 'public'")
 
-    allowed_catalog_aliases = {meta.alias for meta in ALL_PUBLIC_CATALOG_META.values()}
-    hosted_aliases = {PUBLIC_TABLE_META[t].alias for t in pp.ALLOWED_PUBLIC_TABLE_NAMES}
+    hosted = {spec.name for spec in pp.publication_tables(sidecar.publication.release_id)}
+    catalog_tables = hosted | ALLOWED_PUBLIC_L1_TABLE_NAMES
+    allowed_catalog_aliases = {ALL_PUBLIC_CATALOG_META[t].alias for t in catalog_tables}
+    hosted_aliases = {PUBLIC_TABLE_META[t].alias for t in hosted}
     cat_aliases: set[str] = set()
     for ds in cat_doc.get("datasets") or ():
         alias = str(ds.get("alias") or "")
@@ -4588,17 +4615,17 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
         cat_aliases.add(alias)
         if _is_forbidden_table_name(alias) or _is_forbidden_table_name(obj_name):
             violations.append(f"Forbidden internal dataset in catalog.ddk.json: alias={alias!r}, object={obj_name!r}")
-        if alias not in allowed_catalog_aliases or obj_name not in ALL_PUBLIC_CATALOG_TABLE_NAMES:
+        if alias not in allowed_catalog_aliases or obj_name not in catalog_tables:
             violations.append(f"Non-allowlisted dataset in catalog.ddk.json: alias={alias!r}, object={obj_name!r}")
     if cat_aliases != allowed_catalog_aliases:
         violations.append(
-            f"catalog.ddk.json dataset aliases {sorted(cat_aliases)} != expected 25 public catalog aliases {sorted(allowed_catalog_aliases)}"
+            f"catalog.ddk.json dataset aliases {sorted(cat_aliases)} != expected public catalog aliases {sorted(allowed_catalog_aliases)}"
         )
 
     version_datasets = {str(v.get("dataset") or "") for v in (cat_doc.get("versions") or ())}
     if version_datasets != hosted_aliases:
         violations.append(
-            f"catalog.ddk.json versions datasets {sorted(version_datasets)} != strictly 12 hosted public aliases {sorted(hosted_aliases)}"
+            f"catalog.ddk.json versions datasets {sorted(version_datasets)} != strictly hosted public aliases {sorted(hosted_aliases)}"
         )
 
     for rep in cat_doc.get("representations") or ():
@@ -4610,7 +4637,7 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
 
     # Verify urn:ddk:publisher:discovery targets ONLY the 25 allowlisted public datasets (12 hosted + 13 L1 upstream)
     asm_ext = (cat_doc.get("extensions") or {}).get("urn:ddk:catalog:assembly") or {}
-    allowed_ds_ids = {meta.catalog_id for meta in ALL_PUBLIC_CATALOG_META.values()}
+    allowed_ds_ids = {ALL_PUBLIC_CATALOG_META[t].catalog_id for t in catalog_tables}
     found_discovery = False
     for pe in asm_ext.get("projectExtensions") or ():
         exts = pe.get("extensions") if isinstance(pe, Mapping) else None
@@ -4626,7 +4653,7 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
                 if ds_id not in allowed_ds_ids or _is_forbidden_table_name(obj_name):
                     violations.append(f"Forbidden dataset in urn:ddk:publisher:discovery record: {ds_id!r} ({obj_name!r})")
             if rec_ids != allowed_ds_ids:
-                violations.append("urn:ddk:publisher:discovery records do not match exact 25 public catalog datasets")
+                violations.append("urn:ddk:publisher:discovery records do not match exact public catalog datasets")
             for guide in disc.get("guides") or ():
                 for lnk in guide.get("links") or ():
                     tgt = lnk.get("target") or {}
@@ -4712,8 +4739,8 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
         violations.append(f"Pointer schema_version is {pointer_doc.get('schema_version')!r}, expected 'ddk-remote-pointer-v1'")
 
     logical_names = {t.get("table_name") for t in (manifest_doc.get("logical_tables") or ())}
-    if logical_names != set(pp.ALLOWED_PUBLIC_TABLE_NAMES):
-        violations.append(f"release.manifest.json logical_tables {sorted(logical_names)} != 12 public tables")
+    if logical_names != set(hosted):
+        violations.append(f"release.manifest.json logical_tables {sorted(logical_names)} != public tables")
     for lt in manifest_doc.get("logical_tables") or ():
         tname = str(lt.get("table_name") or "")
         if _is_forbidden_table_name(tname):
@@ -4728,8 +4755,8 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
         ("release.manifest.json", manifest_doc.get("iceberg_snapshots") or ()),
     ):
         snap_names = {s.get("table_name") for s in snaps}
-        if snap_names != set(pp.ALLOWED_PUBLIC_TABLE_NAMES):
-            violations.append(f"{label} iceberg_snapshots {sorted(snap_names)} != 12 public tables")
+        if snap_names != set(hosted):
+            violations.append(f"{label} iceberg_snapshots {sorted(snap_names)} != public tables")
         for snap in snaps:
             tname = str(snap.get("table_name") or "")
             if _is_forbidden_table_name(tname):
@@ -4745,7 +4772,7 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
             violations.append(f"Avro artifact remote_key {art.remote_key!r} outside {required_sidecar_prefix!r}")
         if art.remote_key.lower().endswith(".parquet"):
             violations.append(f"Zero-copy violation: Avro artifact ends with .parquet: {art.remote_key!r}")
-        if _is_forbidden_table_name(art.table_name) or art.table_name not in pp.ALLOWED_PUBLIC_TABLE_NAMES:
+        if _is_forbidden_table_name(art.table_name) or art.table_name not in hosted:
             violations.append(f"Forbidden table in Avro artifact: {art.table_name!r}")
         avro_tables_seen.setdefault(art.table_name, set()).add(art.kind)
         inspect_avro_ocf_header(art.data)
@@ -4761,7 +4788,7 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
                     )
                 if df.get("file_format") != "PARQUET":
                     violations.append(f"Iceberg data_file format for {art.table_name!r} is {df.get('file_format')!r}")
-    for tname in pp.ALLOWED_PUBLIC_TABLE_NAMES:
+    for tname in hosted:
         if avro_tables_seen.get(tname) != {"manifest", "manifest_list"}:
             violations.append(f"Table {tname!r} missing Iceberg Avro manifest or manifest_list")
 
@@ -4782,7 +4809,7 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
     return {
         "passed": True,
         "audience": "public",
-        "tables": len(pp.PUBLIC_TABLES),
+        "tables": len(hosted),
         "icebergSnapshots": len(sidecar.bundle.iceberg_snapshots),
         "icebergAvroArtifacts": len(sidecar.iceberg_avro_artifacts),
         "sidecarPrefix": sidecar.sidecar_prefix,
@@ -4912,7 +4939,7 @@ def build_sidecar_bundle(
     peer_imports: Mapping[str, Mapping[str, Any]] | None = None,
     peer_catalogs: Mapping[str, Any] | None = None,
 ) -> SidecarBundle:
-    """Build and fail-closed audit a zero-copy DDK remote catalog sidecar bundle over the 12 public tables."""
+    """Build and fail-closed audit a zero-copy DDK remote catalog sidecar bundle over the public tables."""
     clean_prefix = validate_sidecar_prefix(sidecar_prefix)
     clean_base = validate_public_base_url(publication.public_base_url, allow_insecure_http=allow_insecure_http)
     clean_peer_imports = _validate_peer_imports(peer_imports)
@@ -4933,7 +4960,7 @@ def build_sidecar_bundle(
         allow_insecure_http=allow_insecure_http,
     )
 
-    contracts = load_public_odcs_contracts(datamap_dir=datamap_dir, version=version)
+    contracts = load_public_odcs_contracts(datamap_dir=datamap_dir, version=version, release_id=publication.release_id)
     eff_storage = storage
     if eff_storage is None and any(t.local_path is None for t in publication.tables.values()):
         eff_storage = PublicHttpReadOnlyStorage(
@@ -4945,7 +4972,7 @@ def build_sidecar_bundle(
     footer_stats_by_table: dict[str, ParquetFooterStats] = {}
     external_tables: list[dp.ExternalTableSpec] = []
 
-    for spec in pp.PUBLIC_TABLES:
+    for spec in pp.publication_tables(publication.release_id):
         tname = spec.name
         ptbl = publication.tables[tname]
         meta = ptbl.meta
@@ -5042,7 +5069,7 @@ def build_sidecar_bundle(
         )
 
     # 2. Synthesize shared DDK concept definitions + stage contract JSON bytes to obtain exact sourceSha256
-    ordered_catalog_names = [*(s.name for s in pp.PUBLIC_TABLES), *PUBLIC_L1_SOURCE_META.keys()]
+    ordered_catalog_names = [*(s.name for s in pp.publication_tables(publication.release_id)), *PUBLIC_L1_SOURCE_META.keys()]
     reserved_aliases = {ALL_PUBLIC_CATALOG_META[n].alias for n in ordered_catalog_names} | {"upstream-registries"}
     synthesized_concepts = _synthesize_concept_definitions(contracts, reserved_aliases)
     concept_alias_by_iri = {c["concept"]: c["alias"] for c in synthesized_concepts}
@@ -5137,7 +5164,7 @@ def build_sidecar_bundle(
                     else None
                 ),
             }
-            for spec in pp.PUBLIC_TABLES
+            for spec in pp.publication_tables(publication.release_id)
         ],
     }
     seed_hex = sha256(_canonical_json_bytes(seed_payload)).hexdigest()
@@ -5353,7 +5380,7 @@ def build_sidecar_bundle(
         rep_ids: list[str] = []
         granted_locations: list[str] = []
 
-        for spec in pp.PUBLIC_TABLES:
+        for spec in pp.publication_tables(publication.release_id):
             tname = spec.name
             ptbl = publication.tables[tname]
             alias = ptbl.meta.alias
@@ -5494,7 +5521,7 @@ def build_sidecar_bundle(
 
     completed_outputs: dict[str, dict[str, Any]] = {}
     logical_tables: list[dp.LogicalTableSpec] = []
-    for spec in pp.PUBLIC_TABLES:
+    for spec in pp.publication_tables(publication.release_id):
         tname = spec.name
         ptbl = publication.tables[tname]
         completed_outputs[tname] = {
@@ -5888,25 +5915,28 @@ def verify_local_bundle(bundle_dir: Path | str, *, public_base_url: str = DEFAUL
     if cat_doc.get("audience") != "public":
         raise SidecarError(f"catalog.ddk.json audience must be 'public', got {cat_doc.get('audience')!r}")
 
-    allowed_aliases = {meta.alias for meta in ALL_PUBLIC_CATALOG_META.values()}
+    hosted = {t.get("table_name") for t in manifest_doc.get("logical_tables", [])}
+    if hosted not in (pp.ALLOWED_PUBLIC_TABLE_NAMES, set(pp.PUBLIC_TABLE_MAP)):
+        raise SidecarError("Unexpected public table family")
+    allowed_aliases = {ALL_PUBLIC_CATALOG_META[t].alias for t in hosted | ALLOWED_PUBLIC_L1_TABLE_NAMES}
     seen_aliases = {str(d.get("alias") or "") for d in (cat_doc.get("datasets") or ())}
     if seen_aliases != allowed_aliases:
         raise SidecarError(
-            f"catalog.ddk.json datasets {sorted(seen_aliases)} != expected 25 public catalog datasets"
+            f"catalog.ddk.json datasets {sorted(seen_aliases)} != expected public catalog datasets"
         )
 
-    hosted_aliases = {PUBLIC_TABLE_META[t].alias for t in pp.ALLOWED_PUBLIC_TABLE_NAMES}
+    hosted_aliases = {PUBLIC_TABLE_META[t].alias for t in hosted}
     version_datasets = {str(v.get("dataset") or "") for v in (cat_doc.get("versions") or ())}
     if version_datasets != hosted_aliases:
         raise SidecarError(
-            f"catalog.ddk.json versions {sorted(version_datasets)} != expected 12 hosted public tables"
+            f"catalog.ddk.json versions {sorted(version_datasets)} != expected hosted public tables"
         )
 
     req_parquet_prefix = f"{public_base_url.rstrip('/')}/spicyentities/releases/"
     avro_checked = 0
     for snap in pointer_doc.get("iceberg_snapshots") or ():
         tname = str(snap.get("table_name") or "")
-        if _is_forbidden_table_name(tname) or tname not in pp.ALLOWED_PUBLIC_TABLE_NAMES:
+        if _is_forbidden_table_name(tname) or tname not in hosted:
             raise SidecarError(f"Forbidden table in Iceberg snapshots: {tname!r}")
         rel_meta = f"iceberg/{tname}/metadata/{pointer_doc['release_id'][:16]}.metadata.json"
         meta_bytes = (root / rel_meta).read_bytes()
@@ -5981,20 +6011,23 @@ def verify_live_sidecar(
     if cat_doc.get("audience") != "public":
         raise SidecarError(f"Live catalog.ddk.json audience is {cat_doc.get('audience')!r}, expected 'public'")
 
-    allowed_aliases = {meta.alias for meta in ALL_PUBLIC_CATALOG_META.values()}
-    hosted_aliases = {PUBLIC_TABLE_META[t].alias for t in pp.ALLOWED_PUBLIC_TABLE_NAMES}
+    hosted = {t.get("table_name") for t in manifest_doc.get("logical_tables", [])}
+    if hosted not in (pp.ALLOWED_PUBLIC_TABLE_NAMES, set(pp.PUBLIC_TABLE_MAP)):
+        raise SidecarError("Unexpected public table family")
+    allowed_aliases = {ALL_PUBLIC_CATALOG_META[t].alias for t in hosted | ALLOWED_PUBLIC_L1_TABLE_NAMES}
+    hosted_aliases = {PUBLIC_TABLE_META[t].alias for t in hosted}
     live_aliases = {str(d.get("alias") or "") for d in (cat_doc.get("datasets") or ())}
     if live_aliases != allowed_aliases:
-        raise SidecarError(f"Live catalog.ddk.json datasets {sorted(live_aliases)} != 25 public catalog datasets")
+        raise SidecarError(f"Live catalog.ddk.json datasets {sorted(live_aliases)} != public catalog datasets")
     live_version_datasets = {str(v.get("dataset") or "") for v in (cat_doc.get("versions") or ())}
     if live_version_datasets != hosted_aliases:
-        raise SidecarError(f"Live catalog.ddk.json versions {sorted(live_version_datasets)} != 12 hosted public tables")
+        raise SidecarError(f"Live catalog.ddk.json versions {sorted(live_version_datasets)} != hosted public tables")
 
     req_parquet_prefix = f"{clean_base}/spicyentities/releases/"
     manifest_lists_verified = 0
     for snap in manifest_doc.get("iceberg_snapshots") or ():
         tname = str(snap.get("table_name") or "")
-        if _is_forbidden_table_name(tname) or tname not in pp.ALLOWED_PUBLIC_TABLE_NAMES:
+        if _is_forbidden_table_name(tname) or tname not in hosted:
             raise SidecarError(f"Live Iceberg snapshot contains forbidden table {tname!r}")
         ml_url = str(snap.get("manifest_list") or "")
         ml_bytes, _ = active_fetcher.fetch_url(ml_url)

@@ -1184,6 +1184,236 @@
           }
         }
       ]
+    },
+    {
+      "id": "government_units",
+      "name": "government_units",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One issued government unit or statistical area.",
+      "description": "State, territory, county, statistical area or court. Statistical areas imply no government powers.",
+      "properties": [
+        {
+          "name": "gov_unit_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Permanent ID issued for a government unit or statistical area.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1
+        },
+        {
+          "name": "unit_kind",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Geographic or court classification.",
+          "required": true
+        },
+        {
+          "name": "canonical_name",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Current or last published name.",
+          "required": true
+        },
+        {
+          "name": "parent_gov_unit_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "State, district or territory containing this unit."
+        },
+        {
+          "name": "valid_from",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "First known day of validity, inclusive."
+        },
+        {
+          "name": "valid_through",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "Last day of validity, inclusive."
+        },
+        {
+          "name": "recorded_at",
+          "logicalType": "timestamp",
+          "physicalType": "TIMESTAMP WITH TIME ZONE",
+          "description": "Time this evidence was recorded, separate from legal effect.",
+          "required": true
+        },
+        {
+          "name": "source_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Digest of the pinned government unit evidence.",
+          "required": true
+        },
+        {
+          "name": "evidence_locator",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Publisher source and record reference.",
+          "required": true
+        },
+        {
+          "name": "audience",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Only verified public government records.",
+          "required": true
+        }
+      ]
+    },
+    {
+      "id": "government_unit_codes",
+      "name": "government_unit_codes",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One dated assignment of a publisher code to a government unit.",
+      "description": "Dated Census and CourtListener codes, including previous codes of a continuing unit.",
+      "properties": [
+        {
+          "name": "source_system",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Census geography or CourtListener court scheme.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1
+        },
+        {
+          "name": "source_identifier",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Exact publisher code including leading zeros.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 2
+        },
+        {
+          "name": "gov_unit_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Permanent ID issued for a government unit or statistical area.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 3
+        },
+        {
+          "name": "valid_from",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "First known day of validity, inclusive."
+        },
+        {
+          "name": "valid_through",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "Last day of validity, inclusive."
+        },
+        {
+          "name": "recorded_at",
+          "logicalType": "timestamp",
+          "physicalType": "TIMESTAMP WITH TIME ZONE",
+          "description": "Time this evidence was recorded, separate from legal effect.",
+          "required": true
+        },
+        {
+          "name": "source_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Digest of the pinned government unit evidence.",
+          "required": true
+        },
+        {
+          "name": "evidence_locator",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Publisher source and record reference.",
+          "required": true
+        },
+        {
+          "name": "audience",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Only verified public government records.",
+          "required": true
+        }
+      ]
+    },
+    {
+      "id": "government_unit_events",
+      "name": "government_unit_events",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One immediate successor of a unit on a specific effective date.",
+      "description": "Boundary succession or rename. A rename keeps the original ID. Each split branch is separate.",
+      "properties": [
+        {
+          "name": "gov_unit_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Permanent ID issued for a government unit or statistical area.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1
+        },
+        {
+          "name": "successor_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Immediate successor. Same ID for a rename.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 2
+        },
+        {
+          "name": "effective_on",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "First day the change applies.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 3
+        },
+        {
+          "name": "event_kind",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Change as classified in RefSpec.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 4
+        },
+        {
+          "name": "recorded_at",
+          "logicalType": "timestamp",
+          "physicalType": "TIMESTAMP WITH TIME ZONE",
+          "description": "Time this evidence was recorded, separate from legal effect.",
+          "required": true
+        },
+        {
+          "name": "source_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Digest of the pinned government unit evidence.",
+          "required": true
+        },
+        {
+          "name": "evidence_locator",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Publisher source and record reference.",
+          "required": true
+        },
+        {
+          "name": "audience",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Only verified public government records.",
+          "required": true
+        }
+      ]
     }
   ]
 }

@@ -972,6 +972,9 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         ),
     ]
 
+    from spicyentities import government
+
+    l3_tables.extend(government.declarations(_col, _table))
     l4_tables = [
         _table(
             "person-crosswalk",
@@ -1033,7 +1036,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             granularity="One issued entity ID and how it answers.",
             description="Read-only ID-to-current-entity mapping: current entities answer as themselves, merged and duplicate IDs follow their one-hop redirect, split and withdrawn IDs answer with no current entity. Carries the identity guards as ODCS quality rules.",
             properties=[
-                _col("entity_id", "string", "Any issued entity ID (person:… or org:…).", pk_pos=1),
+                _col("entity_id", "string", "Any issued entity ID (person:…, org:… or gov_unit:…).", pk_pos=1),
                 _col("entity_kind", "string", "Entity kind.", required=True),
                 _col("status", "string", "Lifecycle status of entity_id.", required=True),
                 _col("resolution_status", "string", f"How entity_id answers: {', '.join(sorted(set(RESOLUTION_STATUSES.values())))}.", required=True),
@@ -1164,6 +1167,14 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         ]
 
     l3_rels = [
+        _rel("unit-parent", "government-units", ["parent_gov_unit_id"], "government-units", ["gov_unit_id"],
+             resolution="required", meaning="A court or county area belongs to its state, district or territory."),
+        _rel("unit-code", "government-unit-codes", ["gov_unit_id"], "government-units", ["gov_unit_id"],
+             resolution="required", meaning="Each dated code identifies one issued government unit."),
+        _rel("unit-predecessor", "government-unit-events", ["gov_unit_id"], "government-units", ["gov_unit_id"],
+             resolution="required", meaning="Each boundary event names an issued predecessor."),
+        _rel("unit-successor", "government-unit-events", ["successor_id"], "government-units", ["gov_unit_id"],
+             resolution="required", meaning="Each event identifies its immediate successor."),
         _rel("organizations-parent", "organizations", ["parent_org_id"], "organizations", ["org_id"], meaning="Links a subagency or subsidiary to its parent organization."),
         # Edge endpoints join the index by key, unresolved allowed: an edge lands before its endpoint's entity.
         *(
@@ -1233,6 +1244,9 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
     ]
 
     l4_rels = [
+        _rel("entity-resolution-unit", "entity-resolution", ["entity_id"], "/linked/government-units", ["gov_unit_id"],
+             source_when={"field": "entity_kind", "equals": "gov_unit"}, cardinality="one_to_one",
+             nulls="reject", resolution="required", meaning="A government resolution row maps to its permanent ID."),
         _rel("person-crosswalk-people", "person-crosswalk", ["person_id"], "/linked/people", ["person_id"], cardinality="one_to_one", nulls="reject", resolution="required", meaning="Each person crosswalk row projects one canonical linked/people entity."),
         _rel("organization-crosswalk-organizations", "organization-crosswalk", ["org_id"], "/linked/organizations", ["org_id"], cardinality="one_to_one", nulls="reject", resolution="required", meaning="Each organization crosswalk row projects one canonical linked/organizations entity."),
         _rel("entity-resolution-person", "entity-resolution", ["entity_id"], "/linked/people", ["person_id"], source_when={"field": "entity_kind", "equals": "person"}, cardinality="one_to_one", nulls="reject", resolution="required", meaning="Each person resolution row maps one issued person ID."),
@@ -1308,6 +1322,9 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             # The resolution itself reads the spine and redirects; the other inputs
             # feed the identity guards carried as this dataset's ODCS quality rules.
             "inputs": {
+                "government_units": "/linked/government-units",
+                "government_unit_codes": "/linked/government-unit-codes",
+                "government_unit_events": "/linked/government-unit-events",
                 "people": "/linked/people",
                 "organizations": "/linked/organizations",
                 "entity_redirects": "/linked/entity-redirects",
@@ -4271,7 +4288,9 @@ def seed_claims(agencies: Sequence[Mapping[str, Any]], uei: str, legal_business_
     base_specs = _entity_specs(agencies, uei, legal_business_name, ledger, pins,
                                landing=cur_landing, witnesses=cur_witnesses)
     wave3 = _apply_wave3_overlay(base_specs, cur_landing, cur_witnesses, ledger, pins)
-    return _claims(wave3.specs, pins, landing=cur_landing, ledger=ledger, wave3=wave3)
+    from spicyentities import government
+    claims = _claims(wave3.specs, pins, landing=cur_landing, ledger=ledger, wave3=wave3)
+    return [*claims, *government.claims(government.load_data(pins))]
 
 
 def _judgement(kind: str, left: Anchor, right: Anchor, judgement: str, grade: str, *, created_at: datetime,
@@ -4746,7 +4765,9 @@ def _seed_rows_by_dataset(
                     "sam": "sam", "sec": "sec", "fec_committee": "fec"}
     bulk_orgs, bulk_labels = comment_organizations.resolve_filers(pins, ids, bulk_orgs, bulk_labels, redirects, events)
     reviewed = comment_organizations.land(pins, ids, organizations, identifiers, labels)
+    from spicyentities import government
     return {
+        **government.materialize(government.load_data(pins), ledger),
         "source/federal-agencies": agency_rows,
         "source/sam-entities-ref": [sam_row],
         "linked/people": BulkRows(

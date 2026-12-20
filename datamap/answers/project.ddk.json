@@ -222,6 +222,39 @@
     ],
     "relationships": [
       {
+        "id": "urn:spicyentities:relationship:entity-resolution-unit",
+        "source": {
+          "dataset": "entity-resolution",
+          "paths": [
+            [
+              {
+                "field": "entity_id"
+              }
+            ]
+          ],
+          "when": {
+            "field": "entity_kind",
+            "equals": "gov_unit"
+          }
+        },
+        "target": {
+          "dataset": "/linked/government-units",
+          "paths": [
+            [
+              {
+                "field": "gov_unit_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "one_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "A government resolution row maps to its permanent ID."
+      },
+      {
         "id": "urn:spicyentities:relationship:person-crosswalk-people",
         "source": {
           "dataset": "person-crosswalk",
@@ -662,6 +695,9 @@
         "sql": "sql/entity_resolution.sql",
         "dialect": "datafusion",
         "inputs": {
+          "government_units": "/linked/government-units",
+          "government_unit_codes": "/linked/government-unit-codes",
+          "government_unit_events": "/linked/government-unit-events",
           "people": "/linked/people",
           "organizations": "/linked/organizations",
           "entity_redirects": "/linked/entity-redirects",

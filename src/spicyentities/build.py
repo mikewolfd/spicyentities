@@ -86,7 +86,10 @@ def _seed_rows_by_dataset(
     """Every seed dataset's rows: full Phase 2 bundles by default, or compact synthetic fixtures when `fixture_only=True`."""
     effective_as_of = SEED_PARAMETERS["as_of"] if as_of is None else as_of
     if fixture_only:
-        return fixture_seed_rows(sha_by_system, agencies, sam_row, ledger, as_of=effective_as_of)
+        from spicyentities.government import TABLES
+        rows = fixture_seed_rows(sha_by_system, agencies, sam_row, ledger, as_of=effective_as_of)
+        rows.update({alias: [] for alias in TABLES})
+        return rows
     return _full_seed_rows_by_dataset(
         sha_by_system, agencies, sam_row, ledger, load_pins() if pins is None else pins,
         agency_view=agency_view, as_of=effective_as_of,
@@ -305,7 +308,8 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # seed-v56 adds the CISA component in Agency Registry View 1.8.
 # seed-v57 counts public affiliations from the resolved, dated relationship file.
 # seed-v58 holds disputed hearing affiliations without removing source evidence.
-SEED_VERSION = "seed-v58"
+# seed-v59 adds verified government units, code histories and dated boundaries.
+SEED_VERSION = "seed-v59"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/organization-history": ("zz-organization-history",),
@@ -1422,6 +1426,8 @@ def _materialize_seed(
                               "Tenure observations derived from retained committee revisions and the FJC export "
                               "with their source locators. The digest pins the local derivation."
                               if OWNER_FILES.get(name) == "local_official_tenures" else
+                              "Dated Census, CourtListener and RefSpec government unit evidence with original locators."
+                              if OWNER_FILES.get(name) == "local_gov_unit_sources" else
                               f"Precision-estimate artifact {name} ({pinned.bundle}/{pinned.path.name}), produced and retained at the "
                               "observed time; not fetched. bundles/phase2.pin.json pins its bytes; the precision gate reads it."
                               if name in OWNER_FILES else

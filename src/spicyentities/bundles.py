@@ -671,7 +671,7 @@ OWNER_FILES: Mapping[str, str] = {
     "gov-unit-sources": "local_gov_unit_sources",
     "official-tenures": "local_official_tenures",
     "wit-quarantine": "retained_upstream_output",
-    "lda-audit-alias": "estimation_artifact",
+    "lda-audit-alias": "identity_review",
     "sam-agency-review": "identity_review",
     "witness-review-member": "owner_adjudication_file",
     "witness-review-witness": "owner_adjudication_file",

@@ -470,6 +470,8 @@ def test_the_owner_memo_is_an_adjudication_file_that_decides_its_datasets() -> N
     assert OWNER_FILES[OWNER_EVIDENCE] == "owner_adjudication_file"
     # ss-scgs: the Heffernan ruling's memo is an adjudication file too; the gate's inputs are estimation artifacts.
     assert OWNER_FILES["est-estimate-md"] == "owner_adjudication_file" and load_pins()["est-estimate-md"].source_url is None
+    assert OWNER_FILES["lda-audit-alias"] == "identity_review"
+    assert "lda-audit-alias" in DECIDING_INPUTS["linked/entity-judgements"]
     assert {name for name, kind in OWNER_FILES.items() if kind == "estimation_artifact"} == {
         "est-v3", "est-labels-a", "est-labels-b", "est-b2-labels-a", "est-b2-labels-b"}
     for alias in ("linked/entity-judgements", "linked/organizations", "linked/entity-lifecycle-events"):

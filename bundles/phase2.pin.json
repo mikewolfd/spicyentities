@@ -525,6 +525,15 @@
       "fetchedAt": "2026-12-16T05:45:46Z"
     },
     {
+      "name": "election-nonprofits",
+      "bundle": "ORG-COMMENT-REVIEW",
+      "path": "ORG-COMMENT-REVIEW/2026-12-20-election-nonprofits.json",
+      "bytes": 38678,
+      "sha256": "e50c3cf5f0e54d0748d9e535a127338ef2c5068534a3baceab023be022877e34",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-20T16:31:24Z"
+    },
+    {
       "name": "est-a-reverify",
       "bundle": "EST",
       "path": "EST/A-REVERIFY.md",

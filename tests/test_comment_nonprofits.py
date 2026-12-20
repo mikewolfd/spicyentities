@@ -106,3 +106,73 @@ def test_confirmation_cannot_create_another_anchor():
     packet["confirmed"] = [dict(packet["decisions"][0], existing="org:123")]
     with pytest.raises(ValueError, match="confirmation"):
         filers.validate(packet)
+
+
+def test_joined_words_can_document_a_hold_but_cannot_issue():
+    packet = _packet()
+    row = deepcopy(packet["decisions"][0])
+    ein = "223456789"
+    row.update(ein=ein, target="nonprofit:" + ein, anchor=["ein", ein])
+    row["roster"].update(ein=ein)
+    row["returns"][0].update(ein=ein, name="Local ValleyFoundation")
+    packet["decisions"].append(row)
+    with pytest.raises(ValueError, match="filing"):
+        filers.validate(packet)
+
+    del row["anchor"]
+    row["reason"] = "Joined words in the return"
+    packet["held"] = [packet["decisions"].pop()]
+    filers.validate(packet)
+    row["returns"][0]["name"] = "Unrelated Foundation"
+    with pytest.raises(ValueError, match="filing"):
+        filers.validate(packet)
+
+
+def test_existing_exact_canonical_name_does_not_create_an_alias():
+    packet = _packet()
+    row = packet["decisions"][0]
+    name = row["roster"]["name"]
+    row.update(existing="org:123", anchor=["sam", "example"], labels=[],
+               registration=dict(org_id="org:123", uei="example", name=name, canonical_name=name,
+                                 match_basis="verified local name", source_sha256="e" * 64, recheck_on_refresh=True))
+    filers.validate(packet)
+    row["registration"]["canonical_name"] = "The Local Valley Foundation"
+    with pytest.raises(ValueError, match="reviewed nonprofit name"):
+        filers.validate(packet)
+
+
+def test_each_cohort_keeps_its_own_pin_and_prior_approval(monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from spicyentities import comment_organizations as reviewed
+
+    def cohort(ein):
+        packet = _packet()
+        row = packet["decisions"][0]
+        row.update(ein=ein, target="nonprofit:" + ein, anchor=["ein", ein])
+        row["roster"]["ein"] = row["returns"][0]["ein"] = ein
+        row["roster"]["state"] = "PA"
+        return packet
+
+    initial, leads, elections = map(cohort, ["112345678", "223456789", "334567890"])
+    leads.update(confirmed=[], registration_sha256="b" * 64)
+    leads["decisions"][0]["comparisons"] = ["prior"]
+    existing = deepcopy(initial["decisions"][0])
+    existing.pop("anchor")
+    elections["already_reviewed"] = [existing]
+    sources = {filers.SOURCE: initial, filers.LEADS: leads, filers.ELECTION: elections}
+    pins = SimpleNamespace(key=object(), bytes=lambda key: json.dumps(sources[key]).encode())
+    approvals = filers.review(pins)["decisions"]
+    assert len(approvals) == 3
+    monkeypatch.setattr(reviewed, "decisions", lambda _: approvals)
+    ids = {tuple(r["anchor"]): "org:" + r["ein"] for r in approvals}
+    digests = {key: SimpleNamespace(sha256=str(i) * 64) for i, key in enumerate(sources)}
+    claims = reviewed.land(digests, ids, [], [], [])
+    assert [(r["locator"].split(":")[0], r["source_sha256"]) for r in claims] == [
+        (name, pin.sha256) for name, pin in digests.items()
+    ]
+    existing["roster"]["locator"] = "unapproved"
+    pins.key = object()
+    with pytest.raises(ValueError, match="Previously approved"):
+        filers.review(pins)

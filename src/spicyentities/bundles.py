@@ -124,6 +124,7 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
     "comment-organizations": ("ORG-COMMENT-REVIEW", "ORG-COMMENT-REVIEW/2026-12-15-landed.json", None, "2026-12-15T21:29:00Z"),
     "comment-nonprofits": ("ORG-COMMENT-REVIEW", "ORG-COMMENT-REVIEW/2026-12-16-nonprofits-distinct.json", None, "2026-12-16T04:27:51Z"),
     "comment-filer-leads": ("ORG-COMMENT-REVIEW", "ORG-COMMENT-REVIEW/2026-12-16-nonprofit-leads.json", None, "2026-12-16T05:45:46Z"),
+    "election-nonprofits": ("ORG-COMMENT-REVIEW", "ORG-COMMENT-REVIEW/2026-12-20-election-nonprofits.json", None, "2026-12-20T16:31:24Z"),
     # R14: the owner's Category A re-verification, the evidence its adjudicated rows cite. F5: an owner
     # adjudication file, not a fetch: it has no publisher URL (the FEC page it once named is one of its citations).
     "est-a-reverify": ("EST", "EST/A-REVERIFY.md", None, "2026-12-05T12:00:00Z"),
@@ -623,6 +624,7 @@ OWNER_FILES: Mapping[str, str] = {
     "comment-organizations": "owner_adjudication_file",
     "comment-nonprofits": "owner_adjudication_file",
     "comment-filer-leads": "owner_adjudication_file",
+    "election-nonprofits": "owner_adjudication_file",
     "est-a-reverify": "owner_adjudication_file", "est-estimate-md": "owner_adjudication_file",
     "wit-audit-20": "owner_adjudication_file", "wit-audit-v2": "owner_adjudication_file",
     **dict.fromkeys((

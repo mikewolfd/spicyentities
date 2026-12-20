@@ -18,11 +18,19 @@ from spicyentities.nonprofit_review import bridge_key
 
 SOURCE = "comment-nonprofits"
 LEADS = "comment-filer-leads"
+ELECTION = "election-nonprofits"
 VERSION = "comment-nonprofits@1"
 
 
 def _name(value):
     return re.sub(r" (inc|incorporated)$", "", bridge_key(value).removeprefix("the "))
+
+
+def _same_name(left, right, *, held):
+    # Joined words can document a hold. Approval still requires the
+    # original name key, including word boundaries.
+    a, b = _name(left), _name(right)
+    return a == b or (held and a.replace(" ", "") == b.replace(" ", ""))
 
 
 def validate(packet):
@@ -33,6 +41,7 @@ def validate(packet):
     confirmed = packet.get("confirmed", [])
     if any(not row.get("existing") or row.get("anchor") or row.get("reason") for row in confirmed):
         raise ValueError("An existing filer confirmation cannot issue an ID")
+    held = {r["ein"] for r in packet["held"]}
     for row in packet["held"] + packet["decisions"] + confirmed:
         ein, roster = row["ein"], row["roster"]
         if (ein in seen or not re.fullmatch(r"[0-9]{9}", ein) or roster["ein"] != ein
@@ -41,7 +50,7 @@ def validate(packet):
             raise ValueError("Invalid or duplicate nonprofit roster decision")
         seen.add(ein)
         if not row["returns"] or any(
-            r["ein"] != ein or _name(r["name"]) != _name(roster["name"])
+            r["ein"] != ein or not _same_name(r["name"], roster["name"], held=ein in held)
             or not r["period_begin"] or not r["period_end"] or r["period_begin"] > r["period_end"]
             or not all(r[k] for k in ("source_sha256", "record", "member_sha256", "archive_sha256"))
             for r in row["returns"]
@@ -52,8 +61,11 @@ def validate(packet):
     for row in packet["decisions"]:
         reg, roster = row["registration"], row["roster"]
         kind = "alias" if row["existing"] else "canonical"
-        if (row["uei"] or row["internal"]
-                or row["labels"] != [[kind, " ".join(roster["name"].split()), None, None]]):
+        name = " ".join(roster["name"].split())
+        # An identical incumbent label needs no additional alias.
+        duplicate = reg and row["existing"] and reg.get("canonical_name") == reg["name"] == name
+        expected = [] if duplicate else [[kind, name, None, None]]
+        if row["uei"] or row["internal"] or row["labels"] != expected:
             raise ValueError("Expected only the reviewed nonprofit name")
         if row["existing"]:
             if (not reg or row["anchor"] != ["sam", reg["uei"]] or reg["org_id"] != row["existing"]
@@ -76,8 +88,22 @@ def lead_review(pins: Pins):
 def review(pins: Pins):
     initial = validate(json.loads(pins.bytes(SOURCE)))
     leads = lead_review(pins)
-    return validate({**initial, "decisions": initial["decisions"] + leads["decisions"],
-                     "held": initial["held"] + leads["held"], "confirmed": leads["confirmed"]})
+    election = validate(json.loads(pins.bytes(ELECTION)))
+    # The same filer can appear in multiple research scopes. Its prior
+    # adjudication stays authoritative and contributes exactly one claim.
+    by_ein = {r["ein"]: r for r in initial["decisions"] + leads["decisions"]}
+    for row in election["already_reviewed"]:
+        previous = by_ein.get(row["ein"])
+        if (not previous or previous["anchor"] != ["ein", row["ein"]]
+                or previous["roster"]["locator"] != row["roster"]["locator"]):
+            raise ValueError("Previously approved nonprofit changed")
+    cohorts = ((SOURCE, initial), (LEADS, leads), (ELECTION, election))
+    return validate({
+        **initial,
+        "decisions": [{**r, "review_source": source} for source, packet in cohorts for r in packet["decisions"]],
+        "held": [r for _, packet in cohorts for r in packet["held"]],
+        "confirmed": leads["confirmed"],
+    })
 
 
 def reconcile(con, packet, *, landed: bool):
@@ -164,4 +190,5 @@ def collect(con, references: dict, out: Path, pins: Pins):
     con.execute("COPY (FROM nonprofit_decisions ORDER BY ein) TO ? (FORMAT parquet)", [str(path)])
     path.chmod(0o600)
     return {"counts": counts, "review_sha256": pins[SOURCE].sha256,
-            "lead_review_sha256": pins[LEADS].sha256, "sha256": runner.digest(path)}
+            "lead_review_sha256": pins[LEADS].sha256, "election_review_sha256": pins[ELECTION].sha256,
+            "sha256": runner.digest(path)}

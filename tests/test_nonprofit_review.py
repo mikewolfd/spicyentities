@@ -35,6 +35,7 @@ ORG_AMP_NEGATED = "org:aaaaaaaaaaaaaa10"
 ORG_ENDED_JUDGEMENT = "org:aaaaaaaaaaaaaa11"
 ORG_ACTIVE_TWIN, ORG_INACTIVE_TWIN = "org:aaaaaaaaaaaaaa12", "org:aaaaaaaaaaaaaa13"
 ORG_DUP_1, ORG_DUP_2 = "org:aaaaaaaaaaaaaa14", "org:aaaaaaaaaaaaaa15"
+ORG_FILER = "org:aaaaaaaaaaaaaa19"
 ORG_SINGLE_WORD = "org:aaaaaaaaaaaaaa16"
 ORG_PUBLIC_TWIN, ORG_INTERNAL_TWIN = "org:aaaaaaaaaaaaaa17", "org:aaaaaaaaaaaaaa18"
 
@@ -153,6 +154,7 @@ def _catalog(root: Path, *, with_orgs: bool = True) -> dict[str, Any]:
     orgs = [
         (ORG_SUPPORTED, "MOUNTAIN RESCUE ASSOCIATION", "sam_registrant", "CO", "active", "publishable"),
         (ORG_VARIANT, "COASTAL FISHERIES COUNCIL LLC", "sam_registrant", "NC", "active", "publishable"),
+        (ORG_FILER, "CITIZENS FOR CLEAN RIVERS", "fec_noncommittee_filer", "PA", "active", "publishable"),
         (ORG_COMMITTEE, "CITIZENS FOR CLEAN RIVERS", "political_committee", "PA", "active", "publishable"),
         (ORG_UNIVERSITY, "Summit University", "postsecondary_institution", "UT", "active", "publishable"),
         (ORG_ABROAD, "ANIMAL CARE INSTITUTE (ACI)", "sam_registrant", "OROMIA", "active", "publishable"),
@@ -402,6 +404,8 @@ def test_an_existing_id_is_supported_only_by_accepted_evidence_in_the_same_state
     # A political committee of the same name is a namesake, never the nonprofit.
     rivers = decisions["citizens for clean rivers"]
     assert (rivers["decision"], rivers["same_name_committee_org_ids"]) == ("candidate_record_no_id_basis", [ORG_COMMITTEE])
+    assert rivers["same_name_noncommittee_filer_org_ids"] == [ORG_FILER]
+    assert not rivers["possible_org_ids"] and rivers["supported_org_id"] is None
     # An earlier judgement that points to a same-named organization in another state does not carry over.
     care = decisions["animal care institute"]
     assert (care["decision"], care["judged_organization_in_another_state"]) == ("hold_existing_id_unverified", True)

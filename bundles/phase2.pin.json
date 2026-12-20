@@ -237,6 +237,24 @@
       "fetchedAt": "2026-12-04T19:32:29Z"
     },
     {
+      "name": "p4-fec-master",
+      "bundle": "P4",
+      "path": "P4/raw/spicyregs-parquet-20261204/fec_committees.parquet",
+      "bytes": 3320494,
+      "sha256": "8da62eddd6c269b29e6ceaa19325548169e40dfb567506963e641c644f502526",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-04T19:32:29Z"
+    },
+    {
+      "name": "p4-fec-history",
+      "bundle": "P4",
+      "path": "P4/raw/spicyregs-parquet-20261204/fec_committee_history.parquet",
+      "bytes": 15366785,
+      "sha256": "8ffa5c7936ce4f03190c34b945eecb3388a5575955ff1e9d65dd8131e06fa010",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-04T19:32:30Z"
+    },
+    {
       "name": "p4-identifiers",
       "bundle": "P4",
       "path": "P4/out/entity_identifiers_candidates.parquet",
@@ -451,6 +469,33 @@
       "sha256": "5116d4edcbe3903129504a359bd79fd45341d6821433306a9c66595980ac94eb",
       "sourceUrl": "https://raw.githubusercontent.com/freelawproject/courts-db/152dd09f55a920c8a176d2c092765521698a228a/",
       "fetchedAt": "2026-12-05T01:44:00Z"
+    },
+    {
+      "name": "comment-organizations",
+      "bundle": "ORG-COMMENT-REVIEW",
+      "path": "ORG-COMMENT-REVIEW/2026-12-15-landed.json",
+      "bytes": 5561108,
+      "sha256": "fb468e5d00aadfed128c7c5eae301378248f44256a36fb0af475b59c1cf0cb24",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-15T21:29:00Z"
+    },
+    {
+      "name": "comment-nonprofits",
+      "bundle": "ORG-COMMENT-REVIEW",
+      "path": "ORG-COMMENT-REVIEW/2026-12-16-nonprofits-distinct.json",
+      "bytes": 8019426,
+      "sha256": "9e3ee85fc2cac7a3c3933df468817505cc0a07f073fb03c7a37b822cddc6e577",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-16T04:27:51Z"
+    },
+    {
+      "name": "comment-filer-leads",
+      "bundle": "ORG-COMMENT-REVIEW",
+      "path": "ORG-COMMENT-REVIEW/2026-12-16-nonprofit-leads.json",
+      "bytes": 56496740,
+      "sha256": "8216382d62ae09fb1c6679e6ba872aa0942aa86959a86014714fd3cd4e9fb84c",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-16T05:45:46Z"
     },
     {
       "name": "est-a-reverify",

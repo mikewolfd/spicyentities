@@ -11,6 +11,11 @@
   },
   "outputPorts": [
     {
+      "name": "organization-history",
+      "contractId": "urn:spicyentities:linked",
+      "version": "0.1.0"
+    },
+    {
       "name": "people",
       "contractId": "urn:spicyentities:linked",
       "version": "0.1.0"

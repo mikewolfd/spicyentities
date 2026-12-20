@@ -167,7 +167,8 @@ def _world(tmp_path: Path, *, amount: str = "100.00", world_dir: Path | None = N
     for version in ("v41", "v42"):
         base = root / version
         base.mkdir()
-        organizations = [("org:00000000000000e5", "Already Landed LLC", "sam_registrant", "TX"),
+        organizations = [("org:00000000000000a6", "Sentinel Energy Corp.", "sec_registrant", None),
+                         ("org:00000000000000e5", "Already Landed LLC", "sam_registrant", "TX"),
                          ("org:00000000000000d4", "Evergreen Academy Inc.", "postsecondary_system", None),
                          ("org:00000000000000k0", "HARBOR HEALTH", "sam_registrant", "OR"),
                          ("org:00000000000000p1", "Parent Holdings", "sam_registrant", "OH")]
@@ -792,3 +793,18 @@ def test_retained_run_reconciles_all_311_ueis() -> None:
     assert summary["comment_scope"]["posts"] + summary["posts_held_and_excluded"] == 1472
     replayed = json.loads((out / "replay.json").read_text())
     assert replayed["ok"] and replayed["first_pass_ids_issued"] == len(proposals) and replayed["second_pass_ids_issued"] == 0
+
+
+def test_issuer_check_recognizes_the_same_legal_form_without_joining_by_name(tmp_path, monkeypatch):
+    monkeypatch.setattr(sam_reconcile, "YEAR_READ_MIN_RECORDS", 2)
+    sample = {"cage_code": "1AAA1", "dba_name": None, "entity_structure_desc": "2L", "state": "MO",
+              "city": "SAINT LOUIS", "registration_status": "Active", "registration_date": "2007-01-01",
+              "registration_expiration_date": "2027-01-01", "exclusion_status_flag": None}
+    extra = [dict(sample, uei="ABCDEFGH1234", legal_business_name="Sentinel Energy CORPORATION  "),
+             dict(sample, uei="ABCDEFGH1235", legal_business_name="Sentinel Energy LLC")]
+    inputs = _world(tmp_path, extra_peer=extra, extra_review=[r["uei"] for r in extra])
+    reconcile(inputs, tmp_path / "out")
+    rows = _registrations(tmp_path / "out")
+    assert rows["ABCDEFGH1234"]["decision"] == "hold"
+    assert json.loads(rows["ABCDEFGH1234"]["same_name_organizations"]) == ["org:00000000000000a6|sec_registrant|"]
+    assert rows["ABCDEFGH1235"]["decision"] == "propose_new_id"

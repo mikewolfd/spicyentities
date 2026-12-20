@@ -124,6 +124,13 @@
       {
         "product": "answers-product",
         "direction": "input",
+        "port": "organization-history",
+        "version": "0.1.0",
+        "dataset": "/linked/organization-history"
+      },
+      {
+        "product": "answers-product",
+        "direction": "input",
         "port": "entity-lifecycle-events",
         "version": "0.1.0",
         "dataset": "/linked/entity-lifecycle-events"
@@ -1245,6 +1252,38 @@
           "source_sha256"
         ],
         "resultDataset": "/original/acquisitions"
+      },
+      {
+        "id": "urn:spicyentities:recipe:organization-history-by-id",
+        "title": "Organization history",
+        "notes": [
+          "Read names, roles and change evidence. An identifier alone cannot establish historical ownership.",
+          "No local history in this release for the organization ID."
+        ],
+        "sql": "sql/profile_organization_history_by_id.sql",
+        "dialect": "datafusion",
+        "inputs": {
+          "organization_history": "/linked/organization-history"
+        },
+        "relationships": [],
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "entity_id": {
+              "type": "string",
+              "minLength": 1,
+              "title": "Organization ID"
+            }
+          },
+          "required": [
+            "entity_id"
+          ],
+          "additionalProperties": false
+        },
+        "parameterOrder": [
+          "entity_id"
+        ],
+        "resultDataset": "/linked/organization-history"
       }
     ]
   }

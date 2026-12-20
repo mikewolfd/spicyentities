@@ -78,6 +78,10 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
                          "2026-12-04T19:31:03Z"),
     "p4-receipts-stack": ("P4", "P4/raw/spicyregs-parquet-20261204/receipts.jsonl", _P4_STACK_URL,
                           "2026-12-04T19:32:29Z"),
+    "p4-fec-master": ("P4", "P4/raw/spicyregs-parquet-20261204/fec_committees.parquet", _P4_STACK_URL,
+                      "2026-12-04T19:32:29Z"),
+    "p4-fec-history": ("P4", "P4/raw/spicyregs-parquet-20261204/fec_committee_history.parquet", _P4_STACK_URL,
+                       "2026-12-04T19:32:30Z"),
     "p4-identifiers": ("P4", "P4/out/entity_identifiers_candidates.parquet", _P4_STACK_URL, "2026-12-04T19:31:03Z"),
     "p4-judgements": ("P4", "P4/out/crosswalk_judgement_candidates.parquet", _P4_GLEIF_URL, "2026-12-04T19:31:03Z"),
     "p4-gleif": ("P4", "P4/out/gleif_records_flat.parquet", _P4_GLEIF_URL, "2026-12-04T19:31:03Z"),
@@ -110,6 +114,10 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
     "gb-court-judgements": ("GOV-B", "GOV-B/bundle/courts/crosswalk_judgements.parquet", _GB_COURTS_URL, "2026-12-05T01:44:00Z"),
     "gb-court-fjc-labels": ("GOV-B", "GOV-B/bundle/courts/fjc_label_mapping.parquet", _GB_COURTS_URL, "2026-12-05T01:44:00Z"),
     "gb-court-queue": ("GOV-B", "GOV-B/bundle/courts/review_queue.parquet", _GB_COURTS_URL, "2026-12-05T01:44:00Z"),
+    # ss-bq2g reviewed organization evidence and decisions.
+    "comment-organizations": ("ORG-COMMENT-REVIEW", "ORG-COMMENT-REVIEW/2026-12-15-landed.json", None, "2026-12-15T21:29:00Z"),
+    "comment-nonprofits": ("ORG-COMMENT-REVIEW", "ORG-COMMENT-REVIEW/2026-12-16-nonprofits-distinct.json", None, "2026-12-16T04:27:51Z"),
+    "comment-filer-leads": ("ORG-COMMENT-REVIEW", "ORG-COMMENT-REVIEW/2026-12-16-nonprofit-leads.json", None, "2026-12-16T05:45:46Z"),
     # R14: the owner's Category A re-verification, the evidence its adjudicated rows cite. F5: an owner
     # adjudication file, not a fetch: it has no publisher URL (the FEC page it once named is one of its citations).
     "est-a-reverify": ("EST", "EST/A-REVERIFY.md", None, "2026-12-05T12:00:00Z"),
@@ -603,6 +611,9 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
 # Pinned files that are not fetches (owner adjudications, produced artifacts, an upstream run's unpublished output),
 # by name -> provenance the release records. None has a publisher URL or a fetched_at.
 OWNER_FILES: Mapping[str, str] = {
+    "comment-organizations": "owner_adjudication_file",
+    "comment-nonprofits": "owner_adjudication_file",
+    "comment-filer-leads": "owner_adjudication_file",
     "est-a-reverify": "owner_adjudication_file", "est-estimate-md": "owner_adjudication_file",
     "wit-audit-20": "owner_adjudication_file", "wit-audit-v2": "owner_adjudication_file",
     **dict.fromkeys((

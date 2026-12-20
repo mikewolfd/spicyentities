@@ -289,9 +289,17 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # +0 ledger IDs, no identifier, label or merge. The declared entity-identifiers-ein -> irs-exempt-organizations-ref
 # relationship now resolves for existing catalog EIN identifiers present on the IRS roster (intended lookup; roster
 # rows remain reference-only and never feed identifier provenance or merges).
-SEED_VERSION = "seed-v43"
+# seed-v44 adds the private historical evidence index without changing entity ownership.
+# seed-v45 adds reviewed registration and nonprofit identities and their source-backed labels.
+# seed-v46 resolves the reviewed nonprofit cohort against incumbent registrations and own filings.
+# seed-v47 preserves an incumbent noncommittee filer identified during the cross-registry check.
+# seed-v48 distinguishes co-located organizations filing separate returns for the same periods.
+# seed-v49 rechecks reviewed filer leads and confirms prior foreign owners.
+# seed-v50 separates confirmed FEC noncommittee filings without changing IDs or audience.
+SEED_VERSION = "seed-v50"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
+    "linked/organization-history": ("zz-organization-history",),
     "linked/people": ("wit-ct-people", "cl-scdb-receipts", "nom-receipts", "lda-lobbyists-receipts",
                       "fec-candidates-receipts", "wit-public-mint-receipts", "wit-bio-exp-receipts",
                       "wit-all-mint-receipts", "wit-cleanup-receipts", "wit-cleanup-merge-redirects",
@@ -353,7 +361,7 @@ DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
                                  "wit-org-consol-merge-ctx-ct-lda-audit", "wit-org-consol-merge-cab-ct-nom-audit",
                                  "org-graph-enrich-receipts", "org-graph-enrich-org-mention-judgements",
                                  "org-graph-enrich-mentions-audit"),
-    "linked/organizations": ("est-a-reverify",),
+    "linked/organizations": ("est-a-reverify", "p4-fec-master", "p4-fec-history"),
     "linked/entity-lifecycle-events": ("est-a-reverify", "wit-ct-people", "lda-lobbyists-receipts",
                                        "wit-cleanup-receipts", "wit-cleanup-merge-redirects",
                                        "wit-full-consol-receipts", "wit-full-consol-merge-redirects",
@@ -499,12 +507,10 @@ class SeedCatalogBackend(Protocol):
     ) -> Any: ...
 
 
-# The materialization job runs the identity guards over the whole landed index.
-# At the landed volume (~991K entities, ~1.6M identifiers), DataFusion's fair
-# pool (half of memory_bytes) exceeds 512 MB on guard:identity-targets-resolve
-# under DataFusion 53.1, so the materialization job takes a 2 GiB memory budget
-# (1 GiB fair pool); the catalog gates keep DEFAULT_DOCSPEC_LIMITS.
-SEED_JOB_LIMITS: dict[str, int] = {**DEFAULT_DOCSPEC_LIMITS, "memory_bytes": 2 << 30, "scratch_bytes": 1 << 30}
+# The v45 full build exhausted the 1 GiB DataFusion fair pool while grouping
+# SEC insider relationships. DocSpec assigns half the budget to the pool.
+# Leave compact fixtures and catalog gates on their smaller limits.
+SEED_JOB_LIMITS: dict[str, int] = {**DEFAULT_DOCSPEC_LIMITS, "memory_bytes": 3 << 30, "scratch_bytes": 1 << 30}
 SEED_JOB_TIMEOUT = 600
 
 
@@ -1117,6 +1123,8 @@ def build_seed_release(
     overwrite: bool = False,
     first_release: bool = False,
     previous_output: Path | None = None,
+    history_manifest: Path | None = None,
+    history_sha256: str | None = None,
     fixture_only: bool = False,
     max_spine_churn_pct: float | None = None,
 ) -> SeedReleaseResult:
@@ -1191,6 +1199,7 @@ def build_seed_release(
         try:
             materialized = _materialize_seed(
                 backing, schemas_by_alias, recipes, backend, docspec_bin, prior=prior, fixture_only=fixture_only,
+                history_manifest=history_manifest, history_sha256=history_sha256,
             )
             spine_churn = (
                 check_spine_churn(prior.data_dir, backing, max_churn_pct=max_spine_churn_pct)
@@ -1302,6 +1311,8 @@ def _materialize_seed(
     docspec_bin: str,
     *,
     prior: _PriorRelease,
+    history_manifest: Path | None = None,
+    history_sha256: str | None = None,
     fixture_only: bool = False,
 ) -> _MaterializedSeed:
     import pyarrow as pa
@@ -1392,6 +1403,13 @@ def _materialize_seed(
                               f"Pinned Phase 2 bundle file {name} ({pinned.bundle}); "
                               "bundles/phase2.pin.json pins its bytes and the bundle's receipts file its captures.")
 
+    from spicyentities.history import catalog as history
+    from spicyentities.history.runner import digest as stream_digest
+
+    if fixture_only and history_manifest is not None:
+        raise ValueError("A fixture cannot consume a private organization history")
+    history_body = history.payload(history_manifest, history_sha256)
+    sources[history.SOURCE] = (history_body, "local_organization_history", None, json_input)
     for idx, (system, (raw_bytes, provenance, url, (media_type, suffix))) in enumerate(sorted(sources.items()), 1):
         seen_at = observed[system][0] if system in observed else None
         fetched_at = None if system in OWNER_FILES else seen_at
@@ -1459,6 +1477,10 @@ def _materialize_seed(
     if roster is not None:
         rows_by_alias[irs_roster.ALIAS] = roster.rows(rows_by_alias[irs_roster.ALIAS],
                                                       sha_by_system[irs_roster.ORGANIZATIONS])
+    rows_by_alias[history.ALIAS] = (
+        list(history.local_events(rows_by_alias["linked/entity-lifecycle-events"], sha_by_system[history.SOURCE]))
+        if history_manifest is None else []
+    )
     rows_by_alias["original/originals"] = originals_rows
     rows_by_alias["original/acquisitions"] = acquisitions_rows
 
@@ -1471,6 +1493,11 @@ def _materialize_seed(
         _, pa_schema = schemas_by_alias[alias]
         out_pq = tables_dir / f"{alias}.parquet"
         out_pq.parent.mkdir(parents=True, exist_ok=True)
+        if alias == history.ALIAS and history_manifest is not None:
+            row_counts[alias] = history.write_index(history_manifest, history_body, out_pq, pa_schema)
+            parquet_paths[alias] = out_pq
+            input_digests[str(out_pq)] = stream_digest(out_pq)
+            continue
         table = pa.Table.from_pylist(rows, schema=pa_schema)
         if (bulk := getattr(rows, "bulk", None)) is not None:  # the column-wise landing (BulkRows)
             table = pa.concat_tables([table, pa.table(
@@ -1478,7 +1505,7 @@ def _materialize_seed(
                  for f in pa_schema], schema=pa_schema)])
         pq.write_table(table, out_pq)
         parquet_paths[alias] = out_pq
-        input_digests[str(out_pq)] = sha256(out_pq.read_bytes()).hexdigest()
+        input_digests[str(out_pq)] = stream_digest(out_pq)
         row_counts[alias] = table.num_rows
         del table
 
@@ -1601,7 +1628,7 @@ def _materialize_seed(
         out_pq = parquet_paths[ds_alias]
         row_counts[ds_alias] = pq.read_metadata(out_pq).num_rows
 
-    table_digests = {alias: input_digests.get(str(path)) or sha256(path.read_bytes()).hexdigest()
+    table_digests = {alias: input_digests.get(str(path)) or stream_digest(path)
                      for alias, path in sorted(parquet_paths.items())}
     bindings = {alias: f"{PROJECT_URN}:version:{alias.replace('/', ':')}:{digest[:16]}"
                 for alias, digest in table_digests.items()}
@@ -1972,6 +1999,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--docspec", type=Path, help="Explicit path to the DocSpec runtime binary")
     parser.add_argument("--overwrite", action="store_true", help="Replace a builder-owned release after staging and validation")
+    parser.add_argument("--history-manifest", type=Path, help="Private external history manifest, requires --history-sha256")
+    parser.add_argument("--history-sha256", help="Expected digest of the history manifest")
     parser.add_argument("--previous-output", type=Path,
                         help="Compare a fresh destination against a prior builder-owned catalog and its -data pair")
     parser.add_argument("--first-release", action="store_true",
@@ -1997,6 +2026,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             overwrite=args.overwrite,
             first_release=args.first_release or args.fixture_only,
             previous_output=args.previous_output,
+            history_manifest=args.history_manifest,
+            history_sha256=args.history_sha256,
             fixture_only=args.fixture_only,
             max_spine_churn_pct=args.max_spine_churn_pct,
         )

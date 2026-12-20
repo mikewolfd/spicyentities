@@ -150,6 +150,160 @@ Every entity, judgement, and relationship carries an explicit `audience` (`publi
 | Negative/unsure judgements, review queue, raw witness events, raw CT appearances, identifier claims, relationship mentions | `internal_evidence_only` | Excluded from public export allowlist (`publish_public.FORBIDDEN_INTERNAL_TABLES`) |
 | Campaign contribution edges (`52 U.S.C. 30111(a)(4)`) and financial disclosure edges (`5 U.S.C. 13107`) | **Prohibited** | Refused at source allowlist, extraction filter, DocSpec guards (`guard:no-contributor-edges`, `guard:no-financial-disclosure-edges`), and export audit |
 
+## Local refresh with comment history
+
+Run `python -m spicyentities.refresh check` and then
+`python -m spicyentities.refresh run --mode full --json-report receipt.json`.
+The full run uses a configured local profile to carry the selected history
+into the new catalog. It compares ownership against the catalog selected by
+the comment reader, verifies the release, rechecks reviewed SAM registrations
+including SEC issuers and asks SpicyGov to rebuild and check the private links.
+The check command validates the configuration and the previous selection.
+The full run verifies source files and performs the comparisons. A failed
+verification blocks publication. The default dry run still advances the
+**local** comment selection when verification succeeds.
+
+Store the private settings in `.local/refresh.json` or point
+`SPICYENTITIES_REFRESH_CONFIG` to a trusted JSON file. Use absolute paths.
+An explicitly selected file must exist. Fixture runs stay self-contained.
+Full builds without a local profile retain their standalone behavior.
+
+| Setting | Input |
+|---|---|
+| `history`, `history_sha256` | Selected `history.json` and its SHA-256 digest |
+| `inputs` | Original source inventory pinned by that history selection |
+| `registrations`, `registrations_sha256` | Reviewed `sam_reconcile` inputs and digest. The refresh supplies the verified tables and current ledger head. |
+| `recovery`, `recovery_sha256` | Optional private SpicyGov recovery settings file and its digest. Supply both to enable recovery. |
+| `state` | Private SpicyGov comment state initialized by a verified baseline replay |
+| `spicygov`, `python`, `matcher` | SpicyGov checkout, its Python interpreter and the directory holding the built comment matcher |
+| `paths` | Optional map of local source and runtime paths from `comment_follow.LOCAL_PATHS`. Explicit environment variables take precedence. |
+
+Recovery settings include a `prior_tax_review` object with the absolute
+`path` and `sha256` of the reviewed nonprofit queue. The refresh checks
+that file and generates the `references` map itself. The private
+`references.json` receipt records each output next to the comment job.
+
+* `school_names.parquet` keeps annual directory rows, including unresolved
+  units. A school ID must cover the whole directory year.
+* `divisions.parquet` records the unit on a display-permitted federal
+  registration. A city name alone cannot identify its department.
+* `nonprofit_names.parquet` keeps matching names from the IRS roster and the
+  organization's own Form 990 returns, with dates and source locators.
+  It covers unclaimed numbers and the separately reviewed nonprofit owners.
+  A reported grant recipient cannot establish identity.
+* `bank-pairs.parquet` compares existing bank and federal registration
+  IDs during the full refresh. It requires the same legal name, city, state
+  and ZIP across the bank record and two extracts of the same federal
+  registry. `one_to_one` describes these pairs only. Check repeated
+  certificates, other catalog owners, registration dates and identifier
+  status separately. A matching street may come from headquarters or the
+  legal address. The comparison uses physical addresses from the original
+  federal records and preserves disagreements, incomplete extracts and
+  absent addresses. `bank-pairs.json` records the digests and totals.
+  The comparison leaves IDs, historical mentions and comment links unchanged.
+* The full organization refresh writes `nonprofit-decisions.parquet` beside
+  `references.json`. Each row gives the tax number, reviewed name, decision,
+  organization ID when available, registration, filing count and hold reason.
+  The receipt records the decision counts and file digest.
+* `nonprofit-patterns.parquet` compares all eligible roster-backed filers
+  with current and earlier names across registries. It also checks dated
+  return spellings and the legal and mailing locations on federal
+  registrations. Each possible match retains its source spelling, locators,
+  locality and reason for review. A filing without a match keeps a row.
+  `other_numbers` lists separate IRS entries for the registration name in
+  that ZIP and state. Those entries can expose conflicts before either
+  number has a catalog owner. They do not assign the number to the registration.
+  `concurrent_filings` gives the separate return locators when both filers
+  reported for the same period. The refresh reopens the specific pairs
+  used to resolve a shared office and stops if the evidence changes.
+  A shared address, a partial name or a former spelling alone cannot merge
+  organizations. See `nonprofit-patterns.json` for the input and output digests.
+  A filer can appear under several findings.
+
+The full refresh also writes private `trade_issuers.parquet` evidence for
+the comment reader. Each candidate has a unique Securities and Exchange
+Commission issuer key for the spelling and year and a matching self-filed
+lobbying report. The refresh checks two spellings on the same registration,
+a documented account change or a dated SEC former name. It clips each
+year to the supported dates. Site registrations keep their
+own identifiers. An objection can identify a possible issuer without
+assigning an ID to the applicant or establishing who submitted the comment.
+
+The SEC name check uses operating issuer roots in the selected history.
+For additional retained roots, set `issuer_submissions` in the private
+recovery settings to the absolute `path` and SHA-256 digest (`sha256`) of a
+SpicyRegs `spicy-sec-edgar-captures` manifest. Pin the updated settings
+with `recovery_sha256`. The ordinary refresh verifies each issuer root
+in the shared raw store, uses the history reader for its original spelling
+and dates and checks the current name against a quarterly filing and
+the existing issuer identifier. The SEC's reported end date bounds this
+lookup. It does not establish the legal effective date of a rename.
+The refresh runs offline for these records. It neither expands the issuer
+list nor changes the selected entity catalog's underlying history.
+
+The private school directory preserves state and postal code by year.
+The reader checks the posting year, institution name, state and ZIP together
+and keeps ambiguous locations available for review.
+
+The `comment-nonprofits` and `comment-filer-leads` entries in
+`bundles/phase2.pin.json` fix the scope of the approved decisions.
+The full refresh writes the current comparisons to the private
+`nonprofit-comparisons.parquet` file. It checks each approved decision
+against the registered name and locality, reported spellings and other
+filers. A concurrent return by a separately named filer can distinguish a
+foundation from its parent even at a shared address. An already reviewed
+primary filer can retain its ID when both foreign records lack a US state.
+The roster key and uncontested owner must still agree.
+
+On a rebuild, the seed reuses the primary identifier of
+each matched federal registration. The roster spelling becomes an alias
+when the registration keeps its name. A verified duplicate can keep the
+incumbent ID, use the roster name and retain the prior spelling as an alias.
+The superseded ID redirects to that owner and keeps its lifecycle event.
+An approved new filer keeps its issued ID. The refresh checks the registration,
+the owner of each tax number and the individual returns against the current
+evidence. A disagreement stops selection and preserves the previous run.
+Held cases stay unlinked. A new cohort requires a separate review and explicit
+issuance. The routine refresh never expands that authority.
+
+For the full private organization lookup, set `source_names` to true and
+set `organization_inputs` to an object with the absolute `path` and
+`sha256` of a `comment-organization-inputs@1` JSON file. Its `files` map
+must provide the union of the `INPUTS` listed by the modules in
+[`comment_archive.modules()`](src/spicyentities/comment_archive.py).
+Each entry supplies an absolute Parquet `path`, `sha256` and `rows`. Keep
+the release or extraction reference with each entry. Pin the new manifest
+and recovery file together when advancing sources.
+
+The full refresh verifies the files, rebuilds each family in parallel and
+rechecks the hashes. It records counts and file references in the private
+receipt. A changed file, invalid locator or unknown owner stops the refresh.
+A valid empty input still needs its schema and digest. The refresh reuses
+the local inputs and never downloads a different source generation.
+For a volatile path, retain an exact copy under a directory named for the
+manifest without its extension. Use `<sha256>.parquet` as the filename.
+Only a missing source permits this fallback. The same digest and row
+checks apply to the retained copy.
+
+Use the SpicyGov reader's `history` command for dated names and `sources`
+for comment evidence. Grant reports retain their reporting year and
+recipient identity separately from the filer. Congressional Tech keeps
+witness affiliations distinct from the organizations they represent.
+Source identifiers never authorize new ledger entries or role decisions.
+
+By default each configured full refresh creates a fresh directory beside
+the state directory under `catalogs/`. Keep the selected releases
+and their input files in place. See `stages.verify.checks.commentBridge`
+in the receipt for the registration review, evidence directory and reader results.
+Each entry in `reported-periods.parquet` identifies the reviewed spelling,
+organization, reporting period, source digest and record locator. Read
+`held-periods.parquet` for competing tax filers, conflicting locations and
+incomplete periods. The period files support private searches only. A
+committee’s connected organization stays separate from the committee, and
+gaps between reported periods stay open. Refreshing never grants a new ID
+or a participation decision. Source owners select new upstream snapshots
+and reviewed corrections separately.
+
 ## Repository Layout & Upstream Acquisitions
 
 - `datamap/`: Five-layer DDK project (`original/`, `source/`, `extracted/`, `linked/`, `answers/`), `project.ddk.json`, `policy.ddk.json`, and RefSpec identifier definitions. JSON declarations are generated by `uv run python -m spicyentities.build --write-declarations`; SQL recipes live under `datamap/*/sql/`.

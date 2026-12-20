@@ -570,9 +570,10 @@ def test_assembled_organizations_publish_public_federal_registries_and_hold_prov
         counts[(kind, aud)] += 1
 
     public_org_kinds = {
-        "sam_registrant",
+        "irs_exempt_organization",
         "sec_registrant",
         "political_committee",
+        "fec_noncommittee_filer",
         "fdic_insured_institution",
         "federal_agency",
         "congressional_committee",
@@ -586,10 +587,21 @@ def test_assembled_organizations_publish_public_federal_registries_and_hold_prov
         assert counts[(kind, "publishable")] > 0, f"expected publishable {kind} rows"
         assert counts[(kind, "internal_evidence_only")] == 0, f"unexpected internal_evidence_only {kind} rows"
 
+    # The Tulsa registration uses the whole US Department of Energy as a DBA.
+    # Keep precisely this reviewed record private. No pre-existing SAM record changes audience.
+    held = [row for row in assembled_release["linked/entity-identifiers"]
+            if row["source_system"] == "sam" and row["source_identifier"] == "NNJWQMDG1BE5"]
+    assert len(held) == 1 and held[0]["is_primary"]
+    assert counts[("sam_registrant", "internal_evidence_only")] == 1
+    assert [row["org_id"] for row in orgs
+            if row["org_kind"] == "sam_registrant" and row["audience"] == "internal_evidence_only"] == [held[0]["org_id"]]
+    assert not any(row["entity_id"] == held[0]["org_id"] and row["label_kind"] == "dba"
+                   for row in assembled_release["linked/entity-labels"])
+
     # Spot-check scale of the promoted public registries.
     assert counts[("sam_registrant", "publishable")] >= 790_000
     assert counts[("sec_registrant", "publishable")] >= 11_000
-    assert counts[("political_committee", "publishable")] >= 90_000
+    assert sum(counts[(kind, "publishable")] for kind in ("political_committee", "fec_noncommittee_filer")) >= 90_000
     assert counts[("fdic_insured_institution", "publishable")] >= 3_000
 
     # Provisional school sub-units and constructed fixture orgs must remain internal_evidence_only.

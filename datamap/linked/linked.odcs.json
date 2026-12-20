@@ -10,6 +10,112 @@
   },
   "schema": [
     {
+      "id": "organization_history",
+      "name": "organization_history",
+      "logicalType": "object",
+      "physicalType": "table",
+      "dataGranularityDescription": "One source-specific group of observations on a local organization profile.",
+      "description": "Private historical reports. Identifier-only links do not establish past ownership. First and last reports do not imply continuity. The history manifest preserves exact episodes.",
+      "properties": [
+        {
+          "name": "history_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Content key of one source-specific name or observation group.",
+          "required": true,
+          "primaryKey": true,
+          "primaryKeyPosition": 1
+        },
+        {
+          "name": "org_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Profile used to browse these records. Historical ownership requires separate dated evidence.",
+          "required": true,
+          "authoritativeDefinitions": [
+            {
+              "type": "definition",
+              "url": "../definitions/org-id.json"
+            }
+          ]
+        },
+        {
+          "name": "family",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Source reader family in the retained manifest.",
+          "required": true
+        },
+        {
+          "name": "source_system",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Namespace of the original identifier.",
+          "required": true
+        },
+        {
+          "name": "source_id",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Identifier reported in that namespace.",
+          "required": true
+        },
+        {
+          "name": "kind",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Type of historical observation.",
+          "required": true
+        },
+        {
+          "name": "role",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Source-specific scope or participant role.",
+          "required": true
+        },
+        {
+          "name": "display_value",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Name or event as reported where permitted. Open the private evidence for details."
+        },
+        {
+          "name": "basis",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "catalog, dated_owner, or identifier_only. Only dated evidence applies to a specific day.",
+          "required": true
+        },
+        {
+          "name": "first_observed",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "First dated report in this group. Continuity is unknown."
+        },
+        {
+          "name": "last_observed",
+          "logicalType": "date",
+          "physicalType": "DATE",
+          "description": "Last dated report in this group. Gaps remain in the detailed evidence."
+        },
+        {
+          "name": "reports",
+          "logicalType": "integer",
+          "physicalType": "BIGINT",
+          "description": "Number of retained facts in this group, including separate versions.",
+          "required": true
+        },
+        {
+          "name": "source_sha256",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Digest of the local history manifest that pins the observations and evidence.",
+          "required": true
+        }
+      ]
+    },
+    {
       "id": "people",
       "name": "people",
       "logicalType": "object",

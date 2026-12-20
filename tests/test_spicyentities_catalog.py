@@ -25,8 +25,7 @@ from functools import partial
 from spicyentities.bundles import OWNER_FILES, load_pins
 from spicyentities.irs_roster import PROVENANCE as ROSTER_PROVENANCE
 from spicyentities.irs_roster import load_roster, verify_release
-from spicyentities.landing import landed
-from spicyentities.witnesses import landed_witnesses
+from spicyentities.fixtures import _constructed_and_agency_specs
 from spicyentities.build import (
     CATALOG_URN,
     DEFAULT_DOCSPEC_LIMITS,
@@ -85,6 +84,7 @@ EXPECTED_DATASETS = {
     # L2 extracted
     "extracted/normalized-entity-names",
     # L3 linked
+    "linked/organization-history",
     "linked/people",
     "linked/organizations",
     "linked/entity-relationships",
@@ -208,9 +208,9 @@ def test_catalog_structure_pks_zero_isolated_nodes_and_docspec_recipe_gate(
         "end_date",
     } <= agency_cols
 
-    # Verify all 21 SQL recipes (6 materialized + 15 profile/lookup) passed DocSpec's native recipe gate
+    # Verify all 22 SQL recipes (6 materialized + 16 profile/lookup) passed DocSpec's native recipe gate
     recipe_checks = [c for c in report["checks"] if c["group"] == "catalog.recipes"]
-    assert len(recipe_checks) == 21
+    assert len(recipe_checks) == 22
     assert all(c["status"] == "passed" and c["evidence"] == "executed" for c in recipe_checks)
 
     # Verify all 13 `when`-discriminated relationships on linked/entity-matches compiled cleanly
@@ -248,6 +248,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     from ddk.catalog_access import CatalogError, match_relationship_rows
     from ddk.catalog_delivery import export_frozen_catalog_release, load_catalog_artifacts
     from ddk.catalog_query import execute_catalog_sql
+    from spicyentities.history import catalog as history
 
     release = seed_release
     cat_dir, data_dir = release.catalog_dir, release.data_dir
@@ -255,7 +256,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert release.catalog_selector.resolve(strict=True) == cat_dir
     assert release.data_selector.resolve(strict=True) == data_dir
     assert release.report["decision"] == "passed"
-    assert len(release.bindings) == 39  # LAND-3 adds linked/identifier-attributes; witness S1+2B adds four source tables and one answer
+    assert len(release.bindings) == 40  # LAND-3 adds linked/identifier-attributes; witness S1+2B adds four source tables and one answer
     metadata = json.loads((data_dir / "metadata.json").read_bytes())
     assert metadata["illustrative"] is True
     assert metadata["runs"][0]["inputCoverage"]["status"] == "partial"
@@ -304,6 +305,11 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
         assert provenance.pop(name) == kind and bundle_pins[name].source_url is None, name
     assert {provenance.pop(name) for name in bundle_pins if name not in OWNER_FILES} == {"retained_phase2_bundle"}
     assert {provenance.pop(name) for name in roster.files} == {ROSTER_PROVENANCE}
+    # The seed records its limited history coverage even without a private manifest.
+    assert provenance.pop(history.SOURCE) == "local_organization_history"
+    event_source = next(row for row in acquisitions if row["publisher_system"] == history.SOURCE)
+    assert event_source["source_url"] is None and event_source["fetched_at"] is None
+    assert event_source["sha256"] == sha256(history.payload(None, None)).hexdigest()
     assert set(provenance.values()) == {"constructed_fixture"}
     assert verify_release(data_dir)["snapshotRecords"] == roster.pin["snapshotRecordCount"]
 
@@ -362,7 +368,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
         assert digest == version_pins[path.as_uri()]
         if binding in job["inputs"]:
             assert digest == pinned_inputs[str(path)]
-    assert len(cat["versions"]) == 39  # LAND-3 adds linked/identifier-attributes; witness S1+2B adds four source tables and one answer
+    assert len(cat["versions"]) == 40  # LAND-3 adds linked/identifier-attributes; witness S1+2B adds four source tables and one answer
     assert len(cat["releases"]) == 1
     assert cat["releases"][0]["id"] == release.release_id
     assert release.release_id.startswith(f"{SEED_RELEASE_ID}:")
@@ -371,7 +377,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert len(membership["membershipSha256"]) == 64
     assert release.release_id.endswith(membership["membershipSha256"][:12])
     assert cat["releases"][0]["membership"] == "partial"
-    assert len(cat["releases"][0]["members"]) == 39  # LAND-3 adds linked/identifier-attributes; witness S1+2B adds four source tables and one answer
+    assert len(cat["releases"][0]["members"]) == 40  # LAND-3 adds linked/identifier-attributes; witness S1+2B adds four source tables and one answer
     assert len(cat["selections"]) == 1
     assert cat["selections"][0]["purpose"] == "illustrative"
     assert cat["selections"][0]["release"] == release.release_id
@@ -475,25 +481,14 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     permitted = (cat_dir, data_dir, tmp_path)
 
     as_of = f"'{SEED_OBSERVED_AT[:10]}'"
-    # The constructed fixtures are the subject here; the landed Phase 2 entities are checked by their guards.
-    landed_anchors = {(spec["kind"], *spec["anchor"]) for spec in landed().specs}
-    # ... the witnesses minted on demand, a landing of their own beside the bundles' (_seed_data._entity_specs) ...
-    landed_anchors |= {(spec["kind"], *spec["anchor"]) for spec in landed_witnesses().specs}
-    # ... and the column-wise organization bulk (P4 SAM/FEC registrants).
-    from spicyentities._seed_data import _entity_specs, _registrants
+    # Resolve the original fixtures and selected agencies through the production ledger.
+    # Subtracting known landings from the ledger puts every new source in the SQL filter.
     from spicyentities.agencies import seed_agencies
 
-    pins = load_pins()
-    bulk = _registrants(_entity_specs(seed_agencies(load_agency_view()), "YLQMY5SGNE55", "3M COMPANY", None, pins),
-                        pins).entities
-    landed_anchors |= {("organization", *anchor) for anchor in zip(
-        bulk["anchor_system"].to_pylist(), bulk["anchor_identifier"].to_pylist(), strict=True)}
-    # Of the 473 View 1.7 agencies, the subject is the illustrative seed's eight (the HCFA/CMS rename and two
-    # parent/child pairs); the rest are checked by their guards.
-    view_agencies = {row["slug"]: row["id"] for row in seed_agencies(load_agency_view())}
-    landed_anchors |= {("organization", "federal_agencies", slug) for slug, fr in view_agencies.items()
-                       if fr not in (19, 45, 49, 145, 159, 221, 268, 492, 559)}
-    fixture_ids = sorted(entity_id for anchor, entity_id in ledger.by_anchor.items() if anchor not in landed_anchors)
+    agencies = seed_agencies(load_agency_view(), (19, 45, 49, 145, 159, 221, 268, 492, 559))
+    specs = _constructed_and_agency_specs(agencies, sam_row["uei"], sam_row["legal_business_name"])
+    fixture_ids = sorted(ledger.id_for(spec["kind"], *spec["anchor"]) for spec in specs)
+    assert len(set(fixture_ids)) == len(specs)
 
     def fixtures_only(sql: str, key: str) -> str:
         ids = ", ".join(f"'{entity_id}'" for entity_id in fixture_ids)
@@ -552,6 +547,7 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     )
     assert org_ans["status"] == "succeeded", org_ans
     by_org = {row["org_id"]: row for row in org_ans["rows"]}
+    assert set(by_person) | set(by_org) == set(fixture_ids)
     three_m = ledger.id_for("organization", "sam", "YLQMY5SGNE55")
     manufacturing = ledger.id_for("organization", "sec", "9999999901")
     assert by_org[three_m]["uei"] == "YLQMY5SGNE55"
@@ -585,7 +581,8 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert early["status"] == "succeeded", early
     hcfa_era, = (row for row in early["rows"] if row["org_id"] == cms)
     assert (hcfa_era["agency_id"], hcfa_era["agency_code"]) == ("health-care-finance-administration", None)
-    labels = pq.read_table(data_dir / "tables/linked/entity-labels.parquet").to_pylist()
+    labels = pq.read_table(data_dir / "tables/linked/entity-labels.parquet",
+                           filters=[("entity_id", "=", cms)]).to_pylist()
     assert {(row["label_kind"], row["label"], row["valid_through"]) for row in labels if row["entity_id"] == cms} == {
         ("canonical", "Centers for Medicare & Medicaid Services", None), ("short", "CMS", None),
         ("former", "Health Care Finance Administration", date(2001, 6, 29)), ("former", "HCFA", date(2001, 6, 29)),
@@ -595,11 +592,12 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert (event["event_kind"], event["effective_on"]) == ("renamed", date(2001, 6, 29))
     assert event["evidence"].endswith("#event:fr559")
     resolution = {row["entity_id"]: row for row in pq.read_table(
-        data_dir / "tables/answers/entity-resolution.parquet").to_pylist()}
+        data_dir / "tables/answers/entity-resolution.parquet", filters=[("entity_id", "in", fixture_ids)]).to_pylist()}
+    assert set(resolution) == set(fixture_ids)
     assert resolution[duplicate]["current_entity_id"] == ledger.id_for("person", "bioguide", "X999992")
     assert resolution[duplicate]["resolution_status"] == "redirected"
     assert all((row["resolution_status"], row["current_entity_id"]) == ("current", entity_id)
-               for entity_id, row in resolution.items() if entity_id != duplicate and entity_id in fixture_ids)
+               for entity_id, row in resolution.items() if entity_id != duplicate)
 
     manifest_record = versions[release.bindings["linked/entity-matches"]]["record"]
     manifest_path = Path(unquote(urlsplit(manifest_record["uri"]).path))
@@ -1167,8 +1165,8 @@ def test_precompiled_preview_peer_artifact_is_valid() -> None:
     frozen = export_frozen_catalog_release(PREVIEW_PEER_DIR, expected_lock_sha256=PREVIEW_PEER_PIN, audience="local")
     assert frozen.lock_sha256 == PREVIEW_PEER_PIN
     assert frozen.catalog["id"] == CATALOG_URN
-    assert len(frozen.catalog["datasets"]) == 39  # LAND-3 adds linked/identifier-attributes; witness S1+2B adds four source tables and one answer
-    assert len(frozen.catalog["versions"]) == 39  # LAND-3 adds linked/identifier-attributes; witness S1+2B adds four source tables and one answer
+    assert len(frozen.catalog["datasets"]) == 40  # LAND-3 adds linked/identifier-attributes; witness S1+2B adds four source tables and one answer
+    assert len(frozen.catalog["versions"]) == 40  # LAND-3 adds linked/identifier-attributes; witness S1+2B adds four source tables and one answer
     assert len(frozen.catalog["releases"]) == 1
     assert len(frozen.catalog["selections"]) == 1
 

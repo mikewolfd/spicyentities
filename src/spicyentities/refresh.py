@@ -34,7 +34,8 @@ from uuid import uuid4
 import pyarrow.parquet as pq
 from refspec.registry.uei_cage_identifiers import SAM_ENTITY_3M_PUBLIC_PIN, parse_sam_entity_public_response
 
-from spicyentities import agencies, build, bundles, irs_roster, ledger, precision, publish_public, report, sources, spine_brake
+from spicyentities import (agencies, build, bundles, comment_follow, irs_roster, ledger, precision, publish_public,
+                           report, sources, spine_brake)
 from spicyentities.acquisitions.registry import REGISTRY as ACQUISITIONS_REGISTRY
 from spicyentities.ddk_backend import DdkSeedCatalogBackend
 from spicyentities.paths import CATALOG_PROJECT_PATH, DATAMAP_ROOT, FIXTURES_DIR, REPO_ROOT
@@ -1000,6 +1001,13 @@ def run_refresh(
             "(externalArtifactsAvailable=False); set SPICYENTITIES_BUNDLES_ROOT, "
             "SPICYENTITIES_LEDGER_STORE, and SPICYENTITIES_IRS_EO_BMF_ROOT or run --mode fixture"
         )
+    local = None
+    if mode == "full" and (settings := comment_follow.configured(env)):
+        try:
+            local = comment_follow.profile(settings)
+        except Exception as exc:
+            preflight_ok = False
+            preflight_errors.append(f"Local refresh settings: {exc}")
     stages["preflight"] = {
         "ok": preflight_ok,
         "status": "passed" if preflight_ok else "failed",
@@ -1015,6 +1023,9 @@ def run_refresh(
     effective_prior_data_dir: Path | None = Path(prior_data_dir) if prior_data_dir is not None else None
     try:
         docspec_bin = build.resolve_docspec_binary(docspec)
+        if local and output is None:
+            # Keep each generation addressable for the reader and rollback.
+            output = Path(local["state"]).parent / "catalogs" / uuid4().hex / "spicyentities-cat"
         catalog_output = _resolve_clean_output_dir(output, mode=mode)
         if effective_prior_data_dir is None and overwrite:
             effective_prior_data_dir = _detect_prior_data_dir(catalog_output)
@@ -1028,6 +1039,13 @@ def run_refresh(
             "fixture_only": (mode == "fixture"),
             "max_spine_churn_pct": effective_max_churn,
         }
+        if local:
+            build_kwargs.update(history_manifest=Path(local["history"]), history_sha256=local["history_sha256"])
+            if not first_release and not catalog_output.exists():
+                previous = Path(local["previous_output"])
+                build_kwargs["previous_output"] = previous
+                if effective_prior_data_dir is None:
+                    effective_prior_data_dir = _detect_prior_data_dir(previous)
         release = build.build_seed_release(catalog_output, **build_kwargs)
         stages["build"] = {
             "ok": True,
@@ -1134,6 +1152,8 @@ def run_refresh(
                 r2_prefix=r2_prefix,
                 search_input_uri=search_input_uri,
             )
+            if local:
+                verify_checks["commentBridge"] = comment_follow.follow(local, release, ledger_path)
             stages["verify"] = {
                 "ok": True,
                 "status": "passed",
@@ -1310,6 +1330,12 @@ def format_markdown_summary(receipt: Mapping[str, Any]) -> str:
                         f"orgs={exp.get('publishableOrganizations')}, "
                         f"dropped={exp.get('internalRowsDropped')}"
                     )
+                if bridge := vchecks.get("commentBridge"):
+                    comments = bridge["comments"]
+                    detail += (f", registrations checked={bridge['registrations']['verified']}, "
+                               f"dated periods={bridge['periods']['periods']}, "
+                               f"comment links={comments['verification']['links_from_dockets']}, "
+                               f"comment selection={comments['state']}")
             elif not detail and name == "publish":
                 pub = entry.get("publicRelease") or {}
                 detail = f"prefix=`{pub.get('prefix', '')}`"
@@ -1424,12 +1450,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(format_markdown_summary(receipt), end="")
         return 0
 
+    if args.command == "check" or args.mode == "full":
+        with comment_follow.local_paths():
+            return _execute(args)
+    return _execute(args)
+
+
+def _execute(args: argparse.Namespace) -> int:
     if args.command == "check":
         receipt = run_check(
             check_network=args.check_network,
             strict_network=args.strict_network,
             docspec=args.docspec,
         )
+        if settings := comment_follow.configured(os.environ):
+            try:
+                comment_follow.profile(settings)
+                check = {"ok": True, "status": "passed", "detail": "Local comment bridge configured"}
+            except Exception as exc:
+                receipt["ok"] = False
+                check = {"ok": False, "status": "failed", "error": str(exc)}
+            receipt["checks"]["commentBridge"] = check
     else:
         receipt = run_refresh(
             mode=args.mode,

@@ -53,6 +53,10 @@ PERSON_PRIMARY_ROLES = (
 # minted as a person) is retired and redirects, in one hop, to the entity of the other kind that replaces it.
 STATUSES = ("active", "merged", "split", "duplicate", "withdrawn", "inactive", "rekinded")
 CURRENT_STATUSES = ("active", "inactive")
+# Neither a political committee nor an unreviewed election filer proves the
+# identity of a similarly named organization. Keep both out of name matching.
+FEC_NONCOMMITTEE_FILER = "fec_noncommittee_filer"
+FEC_FILER_KINDS = ("political_committee", FEC_NONCOMMITTEE_FILER)
 REDIRECT_REASONS = ("merged", "duplicate", "rekinded")
 AUDIENCES = ("publishable", "internal_evidence_only")
 JUDGEMENTS = ("positive", "negative", "unsure")

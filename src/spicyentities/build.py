@@ -21,7 +21,7 @@ from datetime import UTC, date, datetime
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
@@ -951,6 +951,10 @@ def _prune_generations(generations: Path, selector: Path, *, keep: int = GENERAT
     return pruned
 
 
+if TYPE_CHECKING:
+    from spicyentities.history.catalog import RetainedIndex
+
+
 @dataclass(frozen=True, slots=True)
 class _PriorRelease:
     """The accepted release's judgements, review queue, and data dir, verified against its own lock; None bootstraps
@@ -961,11 +965,12 @@ class _PriorRelease:
     version: str | None
     queue: bytes | None = None
     data_dir: Path | None = None
+    retained_history: RetainedIndex | None = None
 
 
 def _accepted_history(
     selector: Path, backend: SeedCatalogBackend, *, replacing: bool, first_release: bool,
-    history_manifest: Path | None = None,
+    history_manifest: Path | None = None, retain_history_lock: str | None = None,
 ) -> _PriorRelease:
     """Read the accepted release's entity-judgements and review-queue bytes and check them against its pinned digests.
 
@@ -974,16 +979,23 @@ def _accepted_history(
     if replacing:
         accepted = selector.resolve(strict=True)
         lock_sha = json.loads((accepted / "data/release-summary.json").read_bytes())["lockSha256"]
+        if retain_history_lock is not None and retain_history_lock != lock_sha:
+            raise ValueError("Retained history lock differs from accepted release")
         frozen = backend.export_frozen_catalog_release(accepted / "catalog", expected_lock_sha256=lock_sha,
                                                        audience="local")
 
-        def pinned(alias: str, what: str) -> tuple[bytes, str] | None:
+        def version_for(alias: str):
             versions = [version for version in frozen.catalog.get("versions", ()) if version["dataset"] == alias]
             if len(versions) > 1:
                 raise ValueError(f"The accepted release pins several {alias} versions")
             if not versions:
                 return None
-            version, = versions
+            return versions[0]
+
+        def pinned(alias: str, what: str) -> tuple[bytes, str] | None:
+            version = version_for(alias)
+            if version is None:
+                return None
             reference = version["reference"]["value"]
             location = urlsplit(reference["location"])
             try:
@@ -995,13 +1007,21 @@ def _accepted_history(
             return body, version["id"]
 
         if (judgements := pinned("linked/entity-judgements", "judgements")) is not None:
+            retained = None
             if history_manifest is None:
                 acquisitions = pinned("original/acquisitions", "acquisition receipts")
-                if acquisitions is not None:
+                if retain_history_lock is not None:
+                    from spicyentities.history.catalog import ALIAS, retain_index
+                    version = version_for(ALIAS)
+                    if version is None or acquisitions is None:
+                        raise ValueError("No pinned organization history to retain")
+                    retained = retain_index(accepted / "data", acquisitions[0], version["reference"]["value"]["sha256"])
+                elif acquisitions is not None:
                     from spicyentities.history.catalog import check_history_fallback
                     check_history_fallback(acquisitions[0])
             queue = pinned("linked/review-queue", "review-queue rows")
-            return _PriorRelease(judgements[0], lock_sha, judgements[1], queue[0] if queue else None, accepted / "data")
+            return _PriorRelease(judgements[0], lock_sha, judgements[1], queue[0] if queue else None,
+                                 accepted / "data", retained)
     if not first_release:
         raise ValueError("No accepted release carries judgement history; pass first_release=True "
                          "(--first-release) to bootstrap one")
@@ -1163,6 +1183,7 @@ def build_seed_release(
     overwrite: bool = False,
     first_release: bool = False,
     previous_output: Path | None = None,
+    retain_history_lock: str | None = None,
     history_manifest: Path | None = None,
     history_sha256: str | None = None,
     fixture_only: bool = False,
@@ -1181,6 +1202,10 @@ def build_seed_release(
     """
     import pyarrow as pa
 
+    if retain_history_lock is not None and (
+        previous_output is None or first_release or fixture_only or history_manifest is not None or history_sha256 is not None
+    ):
+        raise ValueError("Retaining history requires --previous-output and no new history or bootstrap inputs")
     proj_file = _resolve_without_symlinks(project_path, strict=True)
     proj_root = proj_file.parent
     input_roots = tuple(_resolve_without_symlinks(root, strict=True) for root in (DATAMAP_ROOT, FIXTURES_DIR))
@@ -1232,7 +1257,8 @@ def build_seed_release(
                                       history_selector, overwrite=True):
                 raise ValueError("No accepted release at previous output")
         prior = _accepted_history(history_selector, backend, replacing=replacing or previous_output is not None,
-                                  first_release=first_release, history_manifest=history_manifest)
+                                  first_release=first_release, history_manifest=history_manifest,
+                                  retain_history_lock=retain_history_lock)
         generation = generations / uuid4().hex
         generation.mkdir(parents=True)
         catalog, backing = generation / "catalog", generation / "data"
@@ -1458,7 +1484,8 @@ def _materialize_seed(
 
     if fixture_only and history_manifest is not None:
         raise ValueError("A fixture cannot consume a private organization history")
-    history_body = history.payload(history_manifest, history_sha256)
+    retained = prior.retained_history
+    history_body = retained.body if retained else history.payload(history_manifest, history_sha256)
     sources[history.SOURCE] = (history_body, "local_organization_history", None, json_input)
     for idx, (system, (raw_bytes, provenance, url, (media_type, suffix))) in enumerate(sorted(sources.items()), 1):
         seen_at = observed[system][0] if system in observed else None
@@ -1529,7 +1556,7 @@ def _materialize_seed(
                                                       sha_by_system[irs_roster.ORGANIZATIONS])
     rows_by_alias[history.ALIAS] = (
         list(history.local_events(rows_by_alias["linked/entity-lifecycle-events"], sha_by_system[history.SOURCE]))
-        if history_manifest is None else []
+        if history_manifest is None and retained is None else []
     )
     rows_by_alias["original/originals"] = originals_rows
     rows_by_alias["original/acquisitions"] = acquisitions_rows
@@ -1543,8 +1570,9 @@ def _materialize_seed(
         _, pa_schema = schemas_by_alias[alias]
         out_pq = tables_dir / f"{alias}.parquet"
         out_pq.parent.mkdir(parents=True, exist_ok=True)
-        if alias == history.ALIAS and history_manifest is not None:
-            row_counts[alias] = history.write_index(history_manifest, history_body, out_pq, pa_schema)
+        if alias == history.ALIAS and (retained or history_manifest is not None):
+            row_counts[alias] = (retained.copy_to(out_pq, pa_schema) if retained
+                                 else history.write_index(history_manifest, history_body, out_pq, pa_schema))
             parquet_paths[alias] = out_pq
             input_digests[str(out_pq)] = stream_digest(out_pq)
             continue
@@ -2078,6 +2106,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--overwrite", action="store_true", help="Replace a builder-owned release after staging and validation")
     parser.add_argument("--history-manifest", type=Path, help="Private external history manifest, requires --history-sha256")
     parser.add_argument("--history-sha256", help="Expected digest of the history manifest")
+    parser.add_argument("--retain-history-lock", help="Copy unchanged organization history from this exact previous catalog lock")
     parser.add_argument("--previous-output", type=Path,
                         help="Compare a fresh destination against a prior builder-owned catalog and its -data pair")
     parser.add_argument("--first-release", action="store_true",
@@ -2103,6 +2132,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             overwrite=args.overwrite,
             first_release=args.first_release or args.fixture_only,
             previous_output=args.previous_output,
+            retain_history_lock=args.retain_history_lock,
             history_manifest=args.history_manifest,
             history_sha256=args.history_sha256,
             fixture_only=args.fixture_only,

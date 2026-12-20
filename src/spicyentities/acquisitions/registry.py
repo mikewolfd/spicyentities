@@ -37,6 +37,16 @@ class SourceSpec:
 
 
 REGISTRY: Mapping[str, SourceSpec] = {
+    "fac-review": SourceSpec(
+        source_id="fac-review", family="P4", bundle="FAC",
+        title="Federal Audit Clearinghouse public report review",
+        module="spicyentities.acquisitions.fac",
+        upstream_urls=("https://www.fac.gov/data/download/current/",),
+        pinning_policy="Pinned general CSV and local catalog lock. Use the FAC dates within each record.",
+        expected_outputs=("fac-review.parquet", "summary.json"),
+        audience_policy="Internal review only. Omit nonpublic reports and all contact fields.",
+        statutory_notes="UEI comparison only. No auditor links, judgements or ID issuance.",
+    ),
     "official-tenures": SourceSpec(
         source_id="official-tenures", family="RL", bundle="OFFICIAL-TENURES",
         title="Dated committee observations and Article III service",

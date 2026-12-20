@@ -2254,3 +2254,19 @@ def test_audit_refuses_reinstated_appearance_even_on_an_existing_public_person(t
     pq.write_table(ids, path)
     with pytest.raises(pp.PrivacyAuditError, match="Revised witness appearance"):
         pp.audit_export_dir(release, require_zstd_and_sort=False)
+
+
+@pytest.mark.parametrize("token", ["1ed341f9e80cea34", "ct_witness_appearance:1ed341f9e80cea34"])
+def test_audit_rejects_stale_witness_token_on_public_person(tmp_path: Path, token: str) -> None:
+    _, release = _fresh_release_dir(tmp_path)
+    original = next((release / pp.SEARCH_ENTITIES_DIR).glob("part-*.parquet"))
+    search = pq.read_table(original)
+    values = search["identifiers"].to_pylist()
+    values[search["source_id"].to_pylist().index("people")].append(token)
+    field = search.schema.field("identifiers")
+    edited = search.set_column(search.schema.get_field_index(field.name), field, pa.array(values, type=field.type))
+    replacement = pp._write_search_entities_parquet(edited, tmp_path / "edited")["path"]
+    original.unlink()
+    replacement.rename(original.parent / replacement.name)
+    with pytest.raises(pp.PrivacyAuditError, match="revised witness appearance"):
+        pp.audit_export_dir(release)

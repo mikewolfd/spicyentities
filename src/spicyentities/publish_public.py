@@ -1893,7 +1893,9 @@ def _audit_search_entities_parquet(
         sid = _as_string_col(tbl["source_id"]).combine_chunks()
         mk = _as_string_col(tbl["member_key"]).combine_chunks()
         eid = _as_string_col(tbl["entity_id"]).combine_chunks()
-        if pc.any(_held_witness(tbl["source_system"], tbl["source_identifier"])).as_py():
+        held_members = pa.array([f"person@ct_witness_appearance@{key}" for key in WITNESS_REVISION_HOLDS])
+        if (pc.any(_held_witness(tbl["source_system"], tbl["source_identifier"])).as_py()
+                or pc.any(pc.is_in(mk, value_set=held_members)).as_py()):
             violations.append(f"{label}: revised witness appearance in public search")
 
         if sid.null_count > 0:
@@ -2072,6 +2074,12 @@ def _audit_search_entities_parquet(
             if pc.any(pc.greater(lens, SEARCH_MAX_LIST_ELEMENTS)).as_py():
                 violations.append(f"{label}: list column {list_col!r} exceeds {SEARCH_MAX_LIST_ELEMENTS} elements")
             flat = pc.list_flatten(arr)
+            if list_col == "identifiers":
+                # People also carry secondary keys as bare and scheme-qualified search tokens.
+                held_tokens = pa.array([token for key in WITNESS_REVISION_HOLDS
+                                        for token in (key, f"ct_witness_appearance:{key}")])
+                if pc.any(pc.is_in(flat, value_set=held_tokens)).as_py():
+                    violations.append(f"{label}: revised witness appearance in search identifiers")
             if len(flat) > 0:
                 if flat.null_count > 0:
                     violations.append(f"{label}: list column {list_col!r} contains NULL element(s)")

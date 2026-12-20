@@ -309,7 +309,8 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # seed-v57 counts public affiliations from the resolved, dated relationship file.
 # seed-v58 holds disputed hearing affiliations without removing source evidence.
 # seed-v59 adds verified government units, code histories and dated boundaries.
-SEED_VERSION = "seed-v59"
+# seed-v60 adds owner-approved IRS filers without attributing comment roles.
+SEED_VERSION = "seed-v60"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/organization-history": ("zz-organization-history",),

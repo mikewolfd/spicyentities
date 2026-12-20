@@ -1,7 +1,7 @@
 """Entity ID issuance ledger: opaque IDs issued once, never name-derived, never reused.
 
 The ledger is one append-only JSONL hash chain. Each line issues one ID
-(`person:<16 hex>` or `org:<16 hex>`, drawn from `secrets`) for one issuance
+(`person:<16 hex>`, `org:<16 hex>` or `gov_unit:<16 hex>`, drawn from `secrets`) for one issuance
 anchor, the `(source_system, source_identifier)` the entity was first issued
 for. The anchor is a lookup key only: an entity's current primary identifier
 lives in `linked/entity-identifiers` and may differ after a rename, so an entity
@@ -56,8 +56,8 @@ LEDGER_PATH = REPO_ROOT / "ledger/entity-ids.jsonl"
 DEFAULT_STORE = "../../artifacts/spicyentities-ledger"
 STORE_ENV = "SPICYENTITIES_LEDGER_STORE"
 SHARD_LINES = 100_000
-PREFIXES = {"person": "person", "organization": "org"}
-ID_PATTERN = re.compile(r"^(person|org):[0-9a-f]{16}$")
+PREFIXES = {"person": "person", "organization": "org", "gov_unit": "gov_unit"}
+ID_PATTERN = re.compile(r"^(person|org|gov_unit):[0-9a-f]{16}$")
 GENESIS = "0" * 64
 LOG = logging.getLogger(__name__)
 

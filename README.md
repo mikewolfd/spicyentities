@@ -437,3 +437,19 @@ overbroad input. Unverified acronyms stay unresolved. The optional
 pack raise errors. Use `TEST_SPICYENTITIES_V42_PACK` and
 `TEST_SPICYENTITIES_V42_SEAL` with `pytest -qs tests/test_resolver.py` for
 the retained public benchmark, including separate startup and lookup timings.
+
+## Public identity links
+
+The public form is `https://id.spicygov.ai/<kind>/<16-hex>` (ss-hmgh).
+Use the issued prefix `person`, `org` or `gov_unit` for the path segment.
+For example, `person:494019d4083c3e30` becomes
+`https://id.spicygov.ai/person/494019d4083c3e30`.
+The ledger, Parquet files, and catalog retain the original opaque IDs.
+Keep local `urn:rkaf` references private.
+
+Use `spicyentities.public_ids.public_url` and `entity_id_from_url` for a
+lossless conversion. Check existence and public visibility against the
+selected release before displaying a link. A retired ID keeps its original
+link and its own history, including every documented successor. A formatter
+cannot establish visibility, choose among successors, or deploy a web route.
+The namespace decision alone does not establish that the host serves links.

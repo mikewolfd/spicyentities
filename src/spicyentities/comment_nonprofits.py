@@ -19,6 +19,7 @@ from spicyentities.nonprofit_review import bridge_key
 SOURCE = "comment-nonprofits"
 LEADS = "comment-filer-leads"
 ELECTION = "election-nonprofits"
+FILERS = "approved-filers"
 VERSION = "comment-nonprofits@1"
 
 
@@ -97,7 +98,8 @@ def review(pins: Pins):
         if (not previous or previous["anchor"] != ["ein", row["ein"]]
                 or previous["roster"]["locator"] != row["roster"]["locator"]):
             raise ValueError("Previously approved nonprofit changed")
-    cohorts = ((SOURCE, initial), (LEADS, leads), (ELECTION, election))
+    filers = validate(json.loads(pins.bytes(FILERS)))
+    cohorts = ((SOURCE, initial), (LEADS, leads), (ELECTION, election), (FILERS, filers))
     return validate({
         **initial,
         "decisions": [{**r, "review_source": source} for source, packet in cohorts for r in packet["decisions"]],
@@ -191,4 +193,4 @@ def collect(con, references: dict, out: Path, pins: Pins):
     path.chmod(0o600)
     return {"counts": counts, "review_sha256": pins[SOURCE].sha256,
             "lead_review_sha256": pins[LEADS].sha256, "election_review_sha256": pins[ELECTION].sha256,
-            "sha256": runner.digest(path)}
+            "filer_review_sha256": pins[FILERS].sha256, "sha256": runner.digest(path)}

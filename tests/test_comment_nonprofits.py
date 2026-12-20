@@ -161,10 +161,11 @@ def test_each_cohort_keeps_its_own_pin_and_prior_approval(monkeypatch):
     existing = deepcopy(initial["decisions"][0])
     existing.pop("anchor")
     elections["already_reviewed"] = [existing]
-    sources = {filers.SOURCE: initial, filers.LEADS: leads, filers.ELECTION: elections}
+    additions = cohort("445678901")
+    sources = {filers.SOURCE: initial, filers.LEADS: leads, filers.ELECTION: elections, filers.FILERS: additions}
     pins = SimpleNamespace(key=object(), bytes=lambda key: json.dumps(sources[key]).encode())
     approvals = filers.review(pins)["decisions"]
-    assert len(approvals) == 3
+    assert len(approvals) == len(sources)
     monkeypatch.setattr(reviewed, "decisions", lambda _: approvals)
     ids = {tuple(r["anchor"]): "org:" + r["ein"] for r in approvals}
     digests = {key: SimpleNamespace(sha256=str(i) * 64) for i, key in enumerate(sources)}
@@ -172,6 +173,11 @@ def test_each_cohort_keeps_its_own_pin_and_prior_approval(monkeypatch):
     assert [(r["locator"].split(":")[0], r["source_sha256"]) for r in claims] == [
         (name, pin.sha256) for name, pin in digests.items()
     ]
+    sources[filers.FILERS] = cohort("112345678")
+    pins.key = object()
+    with pytest.raises(ValueError, match="duplicate"):
+        filers.review(pins)
+    sources[filers.FILERS] = additions
     existing["roster"]["locator"] = "unapproved"
     pins.key = object()
     with pytest.raises(ValueError, match="Previously approved"):

@@ -543,6 +543,15 @@
       "fetchedAt": "2026-12-20T16:31:24Z"
     },
     {
+      "name": "approved-filers",
+      "bundle": "ORG-COMMENT-REVIEW",
+      "path": "ORG-COMMENT-REVIEW/2026-12-20-approved-filers.json",
+      "bytes": 291229,
+      "sha256": "43052e3159593eb161d1bca7103f6b4812d3fb0ede07c0f719dbace9c6c95047",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-20T18:38:54Z"
+    },
+    {
       "name": "est-a-reverify",
       "bundle": "EST",
       "path": "EST/A-REVERIFY.md",

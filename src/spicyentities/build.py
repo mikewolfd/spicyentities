@@ -521,7 +521,11 @@ class SeedCatalogBackend(Protocol):
 # The v45 full build exhausted the 1 GiB DataFusion fair pool while grouping
 # SEC insider relationships. DocSpec assigns half the budget to the pool.
 # Dated source references in v54 exhausted the 1.5 GiB pool in per_asserter.
-SEED_JOB_LIMITS: dict[str, int] = {**DEFAULT_DOCSPEC_LIMITS, "memory_bytes": 6 << 30, "scratch_bytes": 1 << 30}
+# Concurrent per-partition accumulators also exhausted a 3 GiB pool on
+# repeated full builds. Avoid holding both partitions while grouping.
+SEED_JOB_LIMITS: dict[str, int] = {
+    **DEFAULT_DOCSPEC_LIMITS, "compute_threads": 1, "memory_bytes": 6 << 30, "scratch_bytes": 1 << 30,
+}
 SEED_JOB_TIMEOUT = 600
 
 

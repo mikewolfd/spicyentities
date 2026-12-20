@@ -1,6 +1,6 @@
 {
   "view": "RefSpec Agency Registry View 1.8",
-  "decision": "RefSpec docs/decisions.md#ref-087",
+  "decision": "RefSpec docs/decisions.md#ref-088",
   "viewId": "urn:ref:agency-registry-view:7cbc4ca1271ab3b03f6840a72cc245338bb49ca6cd57c161e25d07d373261be6",
   "schemaVersion": "1.8",
   "builtWith": "RefSpec tools/build_agency_registry_view.py --schema-version 1.8 --deep-verify at d3195332e350b6798386c9a1a787ef72a670d6d9",

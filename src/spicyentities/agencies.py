@@ -1,4 +1,4 @@
-"""Agencies from RefSpec Agency Registry View 1.8 (REF-087), vendored by digest pin.
+"""Agencies from RefSpec Agency Registry View 1.8 (REF-088), vendored by digest pin.
 
 The Federal Register roster retains its numeric IDs and slugs. Components
 that appear only in Federal Hierarchy use their own anchors and cite the

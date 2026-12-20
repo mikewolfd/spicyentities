@@ -64,7 +64,7 @@ def test_agency_view_pin_loads_every_agency_with_codes_and_the_hcfa_rename() -> 
     view = load_agency_view()
     assert len(view.rows) == 473
     assert len(view.events) == 39
-    # RefSpec tools/build_agency_registry_view.py VIEW_MANIFEST_SHA256 (REF-087, View 1.8).
+    # RefSpec tools/build_agency_registry_view.py VIEW_MANIFEST_SHA256 (REF-088, View 1.8).
     assert view.manifest_sha256 == "sha256:999a68abff9dce2d5f1c91088166c0dedbc9ae0488e16c54fa14642ee115b036"
     every = seed_agencies(view)
     assert len(every) == 473

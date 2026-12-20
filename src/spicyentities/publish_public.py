@@ -27,6 +27,7 @@ import os
 import re
 import tempfile
 import urllib.parse
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -42,6 +43,7 @@ from spicyentities.guards import (
     CONTRIBUTION_TABLE_PATTERNS,
     DISCLOSURE_TABLE_PATTERNS,
     RELATIONSHIP_AUDIENCE_RULES,
+    WITNESS_REVISION_HOLDS,
 )
 
 SCHEMA_VERSION = "spicyentities.publication.v1"
@@ -1500,6 +1502,42 @@ def _filter_publishable_audience(table: pa.Table) -> pa.Table:
     return table.filter(mask)
 
 
+def _held_witness(system, identifier):
+    return pc.and_(pc.fill_null(pc.equal(system, "ct_witness_appearance"), False),
+                   pc.is_in(identifier, value_set=pa.array(WITNESS_REVISION_HOLDS)))
+
+
+def _hold_revised_witnesses(people, identifiers):
+    """Filter the public copy only. Never substitute a new anchor for a held primary."""
+    if not {"source_system", "source_identifier"} <= set(identifiers.column_names):
+        return people, identifiers, {}
+    mask = _held_witness(identifiers["source_system"], identifiers["source_identifier"])
+    if not pc.any(mask).as_py():
+        return people, identifiers, {}
+    held = identifiers.filter(mask)
+    if any(pc.any(pc.is_valid(held[col])).as_py() for col in ("valid_from", "valid_through")
+           if col in held.column_names):
+        raise PrivacyAuditError("Recheck revised hearing identifiers with changed validity dates")
+    primary = held.filter(held["is_primary"])["person_id"]
+    people = people.filter(pc.invert(pc.is_in(people["person_id"], value_set=primary)))
+    # The caller restricts every table, including the remaining identifiers,
+    # to those public people before building search and the resolver.
+    return people, identifiers.filter(pc.invert(mask)), Counter(held["person_id"].to_pylist())
+
+
+def _public_identifier_counts(crosswalk, removed):
+    """Every withheld appearance is undated, hence counted in the input crosswalk."""
+    if not removed:
+        return crosswalk
+    col = "identifier_count"
+    positions = pc.index_in(crosswalk["person_id"], value_set=pa.array(list(removed)))
+    delta = pc.fill_null(pc.take(pa.array(list(removed.values())), positions), 0)
+    counts = pc.subtract_checked(crosswalk[col], delta)
+    if pc.any(pc.and_(pc.is_valid(positions), pc.less(counts, 1))).as_py():
+        raise PrivacyAuditError("Revised hearing links would leave a public person without an identifier")
+    return crosswalk.set_column(crosswalk.schema.get_field_index(col), crosswalk.schema.field(col), counts)
+
+
 def _filter_in_set(table: pa.Table, column: str, allowed: pa.Array, *, allow_null: bool = False) -> pa.Table:
     if column not in table.column_names:
         return table
@@ -1851,6 +1889,8 @@ def _audit_search_entities_parquet(
         sid = _as_string_col(tbl["source_id"]).combine_chunks()
         mk = _as_string_col(tbl["member_key"]).combine_chunks()
         eid = _as_string_col(tbl["entity_id"]).combine_chunks()
+        if pc.any(_held_witness(tbl["source_system"], tbl["source_identifier"])).as_py():
+            violations.append(f"{label}: revised witness appearance in public search")
 
         if sid.null_count > 0:
             violations.append(f"{label}: contains NULL source_id values")
@@ -2207,6 +2247,10 @@ def audit_export_dir(
     id_valid_tbl: pa.Table | None = None
     if id_tbl is not None:
         cols = set(id_tbl.column_names)
+        if {"source_system", "source_identifier"} <= cols and pc.any(
+            _held_witness(id_tbl["source_system"], id_tbl["source_identifier"])
+        ).as_py():
+            violations.append("Revised witness appearance in public identifiers")
         if "person_id" in cols:
             check_id_col("entity_identifiers", id_tbl, "person_id", pub_people_arr, allow_null=True)
         if "org_id" in cols:
@@ -2404,6 +2448,10 @@ def audit_export_dir(
         rt = tables[rel_name]
         if rel_name == "projected_relationships":
             rel_count = rt.num_rows
+        if {"subject_system", "subject_identifier"} <= set(rt.column_names) and pc.any(
+            _held_witness(rt["subject_system"], rt["subject_identifier"])
+        ).as_py():
+            violations.append("Revised witness appearance in public relationships")
         check_id_col(rel_name, rt, "subject_entity_id", pub_entities_arr, allow_null=False)
         check_id_col(rel_name, rt, "object_entity_id", pub_entities_arr, allow_null=False)
         if (
@@ -2551,7 +2599,10 @@ def export_public_release(
 
     # 1. Spine tables: people and organizations (publishable only)
     people_raw = pq.read_table(verified.table_paths["people"])
-    people_pub = _filter_publishable_audience(people_raw)
+    id_raw = pq.read_table(verified.table_paths["entity_identifiers"])
+    people_pub, id_pub, removed = _hold_revised_witnesses(
+        _filter_publishable_audience(people_raw), _filter_publishable_audience(id_raw)
+    )
     internal_rows_dropped += people_raw.num_rows - people_pub.num_rows
 
     orgs_raw = pq.read_table(verified.table_paths["organizations"])
@@ -2575,8 +2626,6 @@ def export_public_release(
     pub_entity_arr = pa.array(sorted(pub_entity_ids), type=pa.string())
 
     # 2. entity_identifiers (publishable entities only)
-    id_raw = pq.read_table(verified.table_paths["entity_identifiers"])
-    id_pub = _filter_publishable_audience(id_raw)
     if "person_id" in id_pub.column_names and "org_id" in id_pub.column_names:
         p_col = id_pub["person_id"]
         o_col = id_pub["org_id"]
@@ -2622,6 +2671,7 @@ def export_public_release(
 
     pcw_raw = pq.read_table(verified.table_paths["person_crosswalk"])
     pcw_pub = _filter_in_set(_filter_publishable_audience(pcw_raw), "person_id", pub_people_arr, allow_null=False)
+    pcw_pub = _public_identifier_counts(pcw_pub, removed)
     internal_rows_dropped += pcw_raw.num_rows - pcw_pub.num_rows
 
     ocw_raw = pq.read_table(verified.table_paths["organization_crosswalk"])

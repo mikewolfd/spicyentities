@@ -803,3 +803,21 @@ def test_assembled_relationships_publish_public_institutional_edges_and_pass_gua
     assert con.execute(_guard_sql("guard:relationship-audience-rule", as_of=as_of)).fetchone()[0] == 0
     assert con.execute(_guard_sql("guard:no-contributor-edges", as_of=as_of)).fetchone()[0] == 0
     assert con.execute(_guard_sql("guard:no-financial-disclosure-edges", as_of=as_of)).fetchone()[0] == 0
+
+
+def test_changed_appearance_holds_the_link_regardless_of_employer_namespace() -> None:
+    graph = _synthetic_graph()
+    keys = ["1ed341f9e80cea34", "cc08aa87d41f5530", "c513fba146707cb3"]
+    ids = graph["identifiers"].to_pylist()
+    person = next(row for row in ids if row["source_identifier"] == "A000001")
+    ids.extend(dict(person, source_system="ct_witness_appearance", source_identifier=key) for key in keys)
+    graph["identifiers"] = pa.Table.from_pylist(ids, schema=graph["identifiers"].schema)
+    graph.pop("mentions")
+    edges = _edges_arrow([
+        _edge_row("testified_representing", "person", "ct_witness_appearance", key,
+                  "organization", "sam", "SAMCHILD0001", asserted_by="congressional-tech:witness-appearances")
+        for key in keys
+    ])
+    result = apply_relationship_audience_policy(edges, **graph)
+    assert result["audience"].to_pylist() == ["internal_evidence_only", "internal_evidence_only", "publishable"]
+    assert result.drop(["audience"]).equals(edges.drop(["audience"]))

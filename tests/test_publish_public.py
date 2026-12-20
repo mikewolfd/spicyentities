@@ -2219,3 +2219,22 @@ def test_search_entities_r2_refuses_local_dataset_json_and_publish_catalog_defau
         pp.verify_export_dir(misplaced_dir)
 
 
+
+
+def test_revision_holds_preserve_the_ledger_and_supported_appearances():
+    people = pa.table({"person_id": ["primary", "other", "same-spelling"]})
+    ids = pa.table({
+        "person_id": ["primary", "primary", "other", "other", "other", "same-spelling"],
+        "source_system": ["ct_witness_appearance"] * 5 + ["other"],
+        "source_identifier": [
+            "1747815c1d50e40e", "3c59bb11d3ecab98", "1ed341f9e80cea34",
+            "0ebe4713847a4c93", "c513fba146707cb3", "1747815c1d50e40e",
+        ],
+        "is_primary": [True, False, False, False, True, True],
+    })
+    kept, visible, counts = pp._hold_revised_witnesses(people, ids)
+    assert kept["person_id"].to_pylist() == ["other", "same-spelling"]
+    assert visible["source_identifier"].to_pylist() == ["c513fba146707cb3", "1747815c1d50e40e"]
+    crosswalk = kept.append_column("identifier_count", pa.array([3, 1]))
+    assert pp._public_identifier_counts(crosswalk, counts)["identifier_count"].to_pylist() == [1, 1]
+    assert ids.num_rows == 6 and people.num_rows == 3

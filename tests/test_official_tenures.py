@@ -143,3 +143,13 @@ def test_export_audit_rechecks_each_embedded_episode(mutation):
         fields[-1] = fields[-1].replace("membership@", mutation + "@")
     row["episode_evidence"] = episodes[0] + "\x1e" + "\x1f".join(fields)
     assert _relationship_statutory_violations(pa.Table.from_pylist([row]), "bad")
+
+
+def test_congress_level_assignment_requires_whole_term_query():
+    with duckdb.connect() as con:
+        _project(con)
+        con.execute("""UPDATE projected_relationships SET episode_evidence =
+                       replace(episode_evidence, 'exact_day', 'congress')
+                       WHERE audience='publishable'""")
+        assert not con.execute("FROM official_tenures(DATE '2025-01-03', DATE '2025-01-03')").fetchall()
+        assert len(con.execute("FROM official_tenures(DATE '2025-01-03', DATE '2025-02-02')").fetchall()) == 1

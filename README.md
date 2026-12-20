@@ -131,9 +131,32 @@ WHERE rel.relationship_type IN (
     'ultimate_parent',
     'lobbies_for'
   )
-  AND rel.is_current
+  AND rel.is_current AND NOT rel.conflict
 LIMIT 25;
 ```
+
+### Follow public relationships in DuckDB
+
+Build a new graph beside a local public export. The command checks the public manifest, the pinned relationship and endpoint files, and the audience of each row.
+
+```sh
+uv run python -m spicyentities.entity_graph --public-dir /path/to/public --output /path/to/graph.duckdb
+```
+
+Open the database read-only. Use `links` or `adjacency` for current, undisputed relationships. Each link follows the source assertion from subject to object. For example, an `ultimate_parent` link runs from child to parent. Use `entity_facts` to include historical or disputed evidence.
+
+```sql
+SELECT src, dst, kind, evidence, asserted_by, as_of
+FROM links WHERE kind = 'ultimate_parent' LIMIT 25;
+
+SELECT src, dst, evidence, is_current, source_conflict, conflict,
+       cycle_component, current_cycle, cycle_quarantined, valid_from, valid_through
+FROM entity_facts WHERE cycle_component IS NOT NULL ORDER BY cycle_component, src;
+```
+
+The graph checks the parent hierarchy twice with iterative Tarjan analysis. A `cycle_component` identifies a loop across observations of any date. A loop at the release date also has `current_cycle`. The graph quarantines historical edges inside a loop and current edges in a current loop. A clean current direction survives a historical reversal. `source_conflict` preserves the source flag. `conflict` also includes the graph quarantine.
+
+For compressed sparse row (CSR) access, read `csr_nodes` by `node_index` and `csr_edges` by `edge_index`. Each node owns the half-open range `[edge_start, edge_end)`. Every entry carries its destination index, evidence key and flags. Apply `is_current AND NOT conflict` for the same scope as `links`. Indexes are local to this file. For comparisons across builds, use the source identifiers on each edge and the release recorded in `graph_source`.
 
 ## Audience & Statutory Privacy Boundaries
 

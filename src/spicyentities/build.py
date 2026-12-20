@@ -302,7 +302,8 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # seed-v53 identifies government SAM registrations and reconciles the EAC headquarters.
 # seed-v54 adds dated official service observations and their evidence.
 # seed-v55 adds the reviewed election nonprofit registrations and EIN aliases.
-SEED_VERSION = "seed-v55"
+# seed-v56 adds the CISA component in Agency Registry View 1.8.
+SEED_VERSION = "seed-v56"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/organization-history": ("zz-organization-history",),

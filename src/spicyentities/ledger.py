@@ -156,6 +156,17 @@ def _sealed_lines(path: Path, manifest: Manifest) -> list[bytes]:
     return lines
 
 
+def _issued_agency_slugs() -> dict[str, str]:
+    """Recover historical issuance anchors from a fixed view, independent of the incoming registry."""
+    from spicyentities.agencies import load_agency_view
+
+    fixtures = REPO_ROOT / "fixtures"
+    view = load_agency_view(fixtures / "agency-registry-view-1.7", fixtures / "agency-registry-view-1.7.pin.json")
+    if view.organizations_sha256 != "ec03d4b2e99a9147bf55878064e0e24735a2dcf4eb18b2477fe6044d226bdfa8":
+        raise ValueError("Historical Federal Register issuance view changed")
+    return {str(row["fr_id"]): row["slug"] for row in view.rows}
+
+
 @dataclass(frozen=True, slots=True)
 class Ledger:
     """Issued IDs by issuance anchor; loading verifies the chain across shards against the pinned head."""
@@ -184,6 +195,7 @@ class Ledger:
         as EIN never recovers an ID. Two candidate IDs for one claim refuse.
         """
         recovery = frozenset(recovery_systems)
+        prior_slugs = None
         direct = {claim.anchor: self.by_anchor.get((claim.kind, *claim.anchor)) for claim in claims}
         taken = {entity_id for entity_id in direct.values() if entity_id is not None}
         resolved: dict[tuple[str, str], str] = {}
@@ -192,6 +204,20 @@ class Ledger:
             if (entity_id := direct[claim.anchor]) is None:
                 found = {self.by_anchor[(claim.kind, *ident)] for ident in claim.identifiers
                          if ident[0] in recovery and (claim.kind, *ident) in self.by_anchor} - taken
+                # ss-hbtj. A spelling correction may drop the old slug entirely. Recover
+                # only an already issued agency ID, never a newly asserted agency number.
+                if (claim.kind == "organization" and claim.anchor[0] == "federal_agencies"
+                        and "federal_agencies" in recovery):
+                    if prior_slugs is None:
+                        prior_slugs = _issued_agency_slugs()
+                    for system, number in claim.identifiers:
+                        if system != "federal_register_agency" or number not in prior_slugs:
+                            continue
+                        prior = self.by_anchor.get((claim.kind, "federal_agencies", prior_slugs[number]))
+                        if prior in taken:
+                            raise ValueError(f"Federal Register agency {number} already has a current owner")
+                        if prior is not None:
+                            found.add(prior)
                 if len(found) > 1:
                     raise ValueError(f"{claim.kind} {claim.anchor} matches several issued IDs {sorted(found)}")
                 entity_id = next(iter(found), None)

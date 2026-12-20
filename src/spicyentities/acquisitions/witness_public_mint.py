@@ -1022,11 +1022,11 @@ class EmployerEvidence:
 
     def exclusions(self, witness_key: str, name: str | None) -> frozenset[str]:
         if witness_key in self.reversed_listings:
-            return frozenset({_clean_str(name).lower()})
+            return self.repeated | {_clean_str(name).lower().rstrip(".")}
         return self.repeated
 
 
-def supported_employers(witnesses: Path) -> EmployerEvidence:
+def supported_employers(witnesses: Path, organizations: Path | None = None) -> EmployerEvidence:
     """Only independent speakers at different hearings support a global employer exclusion.
 
     The mirror of a person and employer within one hearing can identify a
@@ -1043,22 +1043,33 @@ def supported_employers(witnesses: Path) -> EmployerEvidence:
         con.execute(f"""
             CREATE TEMP TABLE listings AS
             SELECT witness_key, coalesce({', '.join(ids)}) hearing, lower(trim(organization)) employer,
-                   nullif(lower(trim(name)), '') speaker, lower(trim(position)) job
+                   nullif(lower(trim(name)), '') speaker, trim(position) job
             FROM read_parquet(?) {active}
         """, [str(witnesses)])
         repeated = con.execute("""
             SELECT employer FROM listings
             WHERE length(employer) >= 4 AND hearing IS NOT NULL AND speaker IS NOT NULL
+              AND NOT regexp_matches(speaker, '(^| )(of|for|inc|association|consortium|council|llc)( |$)')
             GROUP BY employer HAVING count(DISTINCT hearing) >= 2 AND count(DISTINCT speaker) >= 2
         """).fetchall()
         reversed_rows = con.execute("""
             SELECT a.witness_key FROM listings a JOIN listings b
-              ON a.hearing = b.hearing AND a.job = b.speaker
-              AND (a.speaker = b.employer OR a.speaker = b.job)
+              ON a.hearing = b.hearing AND lower(a.job) = b.speaker
+              AND (a.speaker = b.employer OR a.speaker = lower(b.job))
             WHERE a.witness_key <> b.witness_key AND nullif(a.employer, '') IS NULL
-              AND nullif(b.employer, '') IS NOT NULL AND a.speaker <> a.job
+              AND nullif(b.employer, '') IS NOT NULL AND a.speaker <> lower(a.job)
         """).fetchall()
-    return EmployerEvidence(frozenset(row[0] for row in repeated), frozenset(row[0] for row in reversed_rows))
+        # A name in the position field and an empty employer can also
+        # indicate an inversion. Test these two signals on this row only.
+        if organizations is not None:
+            reversed_rows += con.execute("""
+                SELECT a.witness_key FROM listings a
+                SEMI JOIN read_parquet(?) b ON rtrim(a.speaker, '.') = rtrim(lower(trim(b.display_name)), '.')
+                WHERE nullif(a.employer, '') IS NULL
+                  AND regexp_full_match(a.job, '[A-Z][a-zA-Z-]+ [A-Z][a-zA-Z-]+')
+                  AND NOT regexp_matches(lower(a.job), 'president|chief|officer|manager|director|consultant|counsel|secretary|senator|member|judge|chair|advisor|professor')
+            """, [str(organizations)]).fetchall()
+    return EmployerEvidence(frozenset(row[0].rstrip(".") for row in repeated), frozenset(row[0] for row in reversed_rows))
 
 
 def clean_witness_name(raw_name: str | None) -> CleanedWitnessName:

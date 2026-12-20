@@ -499,6 +499,10 @@ def recover_dirty_witness_name(
     o = _clean_str(organization)
     src = _clean_str(source).lower()
     reason = _clean_str(prior_dirty_reason)
+    if any(re.search(r"(?i)\b(?:anonymous|withheld|protected|redacted|confidential|unidentified|"
+                     r"prepared statement of|identity unknown|name unavailable)\b", text)
+           for text in (n_raw, p, o)):
+        return None
 
     cand_name: str | None = None
     cand_pos = p
@@ -624,9 +628,8 @@ def recover_dirty_witness_name(
         # can support the reading as initials, but never proves an owner.
         if (
             initials and not _is_clean_given_pos(p, known_givens)
-            and not re.search(r"(?i)\b(?:anonymous|withheld|protected|redacted|confidential)\b", p)
-            and re.search(r"(?i)\b(?:president|director|chief|fellow|economist|chairman|representative|"
-                          r"senator|professor|chair|officer|founder|manager|secretary|administrator)\b", p)
+            and (initials not in _NON_HUMAN_TWO_INITIAL or re.search(r"(?i)\b(?:president|director|chief|fellow|economist|chairman|representative|"
+                          r"senator|professor|chair|officer|founder|manager|secretary|administrator)\b", p))
             and (initials not in _NON_HUMAN_TWO_INITIAL or initials in {"JD", "DC"})
         ):
             cand_name = n_clean
@@ -660,7 +663,7 @@ def recover_dirty_witness_name(
             or _STRONG_ORG_PHRASE_RE.search(cand_name)
             or has_internal_phrase(cand_name)
             or _SPLICED_OR_TRAILING_ROLE_RE.search(cand_name)
-            or cand_name.lower() in ct_org_names_lower
+            or cand_name.lower().rstrip(".") in ct_org_names_lower
             or not (5 <= len(cand_name) <= 60)
         ):
             return None
@@ -674,7 +677,7 @@ def recover_dirty_witness_name(
             or _STRONG_ORG_PHRASE_RE.search(cw.display_name)
             or has_internal_phrase(cw.display_name)
             or _SPLICED_OR_TRAILING_ROLE_RE.search(cw.display_name)
-            or cw.display_name.lower() in ct_org_names_lower
+            or cw.display_name.lower().rstrip(".") in ct_org_names_lower
         ):
             return None
         display = cw.display_name
@@ -1083,6 +1086,7 @@ def build_witness_cleanup_recovery_bundle(
     """Build the complete Wave 5 WITNESS-CLEANUP-RECOVERY bundle on disk with audits & RECEIPTS.json."""
     ct_file_map = {
         "witnesses.parquet": ct_witnesses_path,
+        "organizations.parquet": ct_witnesses_path.with_name("organizations.parquet"),
         "meetings.parquet": ct_meetings_path,
         "people.parquet": ct_people_path,
         "witness_key_map.parquet": ct_witness_key_map_path,
@@ -1230,7 +1234,7 @@ def build_witness_cleanup_recovery_bundle(
         })
 
     # 3. Load remaining unlinked active CT witnesses + run deterministic real-human recovery
-    employers = supported_employers(ct_witnesses_path)
+    employers = supported_employers(ct_witnesses_path, ct_file_map["organizations.parquet"])
     meeting_dates = _load_meeting_dates(ct_meetings_path)
     quarantined_wks = {v for s, v in quarantined_ids if s == SYSTEM_WITNESS}
 

@@ -68,3 +68,34 @@ def test_hearing_local_mirrors_do_not_become_global_person_exclusions(tmp_path: 
         assert clean_witness_name_strict(name, ct_org_names_lower=evidence.repeated).display_name == name
     assert clean_witness_name_strict("Eric Barlow", organization="Prepared statement of").quarantine_reason
     assert clean_witness_name_strict("Verizon Wireless", ct_org_names_lower=evidence.repeated).quarantine_reason
+
+
+@pytest.mark.parametrize("name,organization", [
+    ("J.D. Withheld", "Consulting"), ("J.D. Anonymous", None),
+    ("J.D. Foster", "Prepared statement of"), ("J.D. Foster", "Name Withheld"),
+])
+def test_a_job_title_cannot_overrule_anonymous_or_document_fields(name, organization):
+    assert recover_dirty_witness_name(
+        name, position="Director", organization=organization, source="mods",
+        prior_dirty_reason="initial_only_given_name", known_givens=frozenset(),
+    ) is None
+
+
+def test_employer_record_needs_human_speakers_and_a_local_reversal_stays_local(tmp_path):
+    p = tmp_path / "witnesses.parquet"
+    orgs = tmp_path / "organizations.parquet"
+    rows = [
+        ("a", "Consortium for Citizens with Disabilities", None, "Marty Ford"),
+        ("b", "Arc of the United States", None, "Marty Ford"),
+        ("c", "Co-Steel Raritan Steel Co.", "George Mischenko", None),
+        ("d", "Marty Ford", "Director", None),
+    ]
+    pq.write_table(pa.Table.from_pylist([
+        dict(witness_key=k, event_id=k, name=n, position=pos, organization=o) for k, n, pos, o in rows
+    ]), p)
+    pq.write_table(pa.table({"display_name": ["Marty Ford", "Co-Steel Raritan Steel Co"]}), orgs)
+    evidence = supported_employers(p, orgs)
+    assert not evidence.repeated and evidence.reversed_listings == {"c"}
+    name = rows[2][1]
+    assert clean_witness_name_strict(name, ct_org_names_lower=evidence.exclusions("c", name)).quarantine_reason
+    assert _recover("T.S. Ellis III", "US District Judge").canonical_name == "T.S. Ellis III"

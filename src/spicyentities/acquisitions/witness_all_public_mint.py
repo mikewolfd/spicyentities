@@ -1095,9 +1095,10 @@ def clean_witness_name_strict(
 
     # An employer repeated in different records is stronger evidence than
     # one contaminated label. A reversed listing can also fail on its own.
-    if disp_low in ct_org_names_lower:
+    if disp_low.rstrip(".") in ct_org_names_lower:
         return CleanedWitnessName(raw, None, None, "matched_ct_org_display_name")
-    if re.match(r"(?i)^prepared statement of\b", _clean_str(organization)):
+    if (re.match(r"(?i)^prepared statement of\b", _clean_str(organization))
+            and not re.search(r"(?i)\b(?:representative in congress|senator from the state)\b", _clean_str(position))):
         return CleanedWitnessName(raw, None, None, "shifted_statement")
 
     # 10. Unicode-aware last-token length check (protects `Christine Hà`, rejects single-letter trailing junk except suffix `V`)
@@ -1571,7 +1572,7 @@ def build_witness_all_public_mint_bundle(
                 f"SELECT person_key FROM read_parquet('{ct_ppl_p.as_posix()}') WHERE person_key IS NOT NULL"
             ).fetchall()
         )
-        employers = supported_employers(ct_wit_p)
+        employers = supported_employers(ct_wit_p, ct_org_p)
 
         # 1e. Read ALL active CT witnesses
         raw_ct_rows = con.execute(

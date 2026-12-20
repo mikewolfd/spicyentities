@@ -17,7 +17,7 @@ from spicyentities import _seed_data as seed, agencies, agency_sam as sam, guard
 from spicyentities.bundles import BundleFile, Pins, load_pins
 from spicyentities.ledger import EntityClaim, Ledger
 
-from _artifacts import require_phase2_bundles
+from _artifacts import empty_unit_tables, require_phase2_bundles
 
 EAC_ID = "org:349dce251495e1f9"
 FORMER_ID = "org:594fb6245eb12632"
@@ -194,6 +194,7 @@ def test_sole_register_owner_and_regional_units_retain_issued_ids(tmp_path):
                 }
             ),
         )
+        empty_unit_tables(c)
         sql = Path("datamap/answers/sql/entity_resolution.sql").read_text()
         assert c.execute(
             f"SELECT current_entity_id, audience FROM ({sql}) WHERE entity_id=$old",

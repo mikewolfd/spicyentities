@@ -70,3 +70,11 @@ def require_external_artifacts(context: str = "Full catalog build") -> None:
     missing = missing_external_artifacts()
     if missing:
         pytest.skip(f"{context} requires external artifacts (missing {', '.join(missing)})")
+
+
+def empty_unit_tables(con) -> None:
+    """Bind the government inputs for consumers testing only the other two identity kinds."""
+    con.execute('''
+        CREATE TABLE government_units(gov_unit_id VARCHAR, valid_from DATE, valid_through DATE, audience VARCHAR);
+        CREATE TABLE government_unit_events(gov_unit_id VARCHAR, successor_id VARCHAR, event_kind VARCHAR, effective_on DATE)
+    ''')

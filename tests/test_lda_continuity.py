@@ -17,6 +17,7 @@ from spicyentities.acquisitions import lda_lobbyists as lda
 from spicyentities.bundles import BundleFile, Pins
 from spicyentities.ledger import EntityClaim, Ledger
 from tests.test_lda_lobbyists import _alias_fixture
+from _artifacts import empty_unit_tables
 
 SYSTEM = "lda_lobbyist"
 FIRST = "person:1111111111111111"
@@ -196,6 +197,7 @@ def test_only_confirmed_public_retirements_reach_public_resolution_and_search(tm
                 }
             ),
         )
+        empty_unit_tables(conn)
         sql = Path("datamap/answers/sql/entity_resolution.sql").read_text()
         answers = conn.execute(sql, {"as_of": "2026-11-22"}).to_arrow_table()
     visible = publish_public._filter_publishable_audience(people)

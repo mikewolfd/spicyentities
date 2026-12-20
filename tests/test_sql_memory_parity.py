@@ -28,7 +28,7 @@ from spicyentities.bundles import load_pins
 from spicyentities.guards import entity_resolution_guards
 from spicyentities.paths import DATAMAP_ROOT, REPO_ROOT
 
-from _artifacts import require_phase2_bundles
+from _artifacts import empty_unit_tables, require_phase2_bundles
 
 AS_OF = SEED_PARAMETERS["as_of"]
 AS_OF_DATE = date.fromisoformat(AS_OF)
@@ -297,7 +297,7 @@ def test_entity_resolution_sql_compact_fixture_parity() -> None:
         ),
     )
 
-    _empty_unit_tables(con)
+    empty_unit_tables(con)
     rel = con.execute(_read_sql("entity_resolution.sql"))
     cols = [desc[0] for desc in rel.description]
     assert cols == [
@@ -547,7 +547,7 @@ def test_seed_v30_entity_resolution_zero_row_diff() -> None:
     cert = data_dir / "tables/answers/entity-resolution.parquet"
     con = duckdb.connect()
     _register_linked_views(con, data_dir)
-    _empty_unit_tables(con)
+    empty_unit_tables(con)
     con.execute(f"CREATE TEMP TABLE rewritten AS {_read_sql('entity_resolution.sql')}")
     con.execute(f"CREATE VIEW certified AS SELECT * FROM read_parquet('{cert}')")
 
@@ -567,10 +567,3 @@ def test_seed_v30_guard_identity_targets_resolve_zero_violations() -> None:
     con = duckdb.connect()
     _register_linked_views(con, data_dir)
     assert con.execute(_guard_identity_targets_sql()).fetchone()[0] == 0
-
-
-def _empty_unit_tables(con):
-    con.execute('''
-        CREATE TABLE government_units(gov_unit_id VARCHAR, valid_from DATE, valid_through DATE, audience VARCHAR);
-        CREATE TABLE government_unit_events(gov_unit_id VARCHAR, successor_id VARCHAR, event_kind VARCHAR, effective_on DATE)
-    ''')

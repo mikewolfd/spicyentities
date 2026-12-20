@@ -1229,6 +1229,21 @@ def test_moto_r2_publish_ordering_idempotency_and_sibling_isolation(tmp_path: Pa
 
 
 @mock_aws
+def test_file_changed_after_pack_check_is_refused_before_upload(tmp_path):
+    s3 = boto3.client("s3", region_name="us-east-1")
+    bucket = "spicygov-test"
+    s3.create_bucket(Bucket=bucket)
+    seal = tmp_path / "resolver.json"
+    seal.write_bytes(b"approved")
+    approved = _sha256_file(seal)
+    seal.write_bytes(b"tampered")
+    plan = [(seal.name, "test/" + seal.name, seal, seal.stat().st_size, approved, "application/json")]
+    with pytest.raises(RuntimeError, match="changed"):
+        pp._upload_immutable_objects(s3, bucket, "release", plan)
+    assert s3.list_objects_v2(Bucket=bucket)["KeyCount"] == 0
+
+
+@mock_aws
 def test_existing_corrupt_pack_cannot_be_selected_by_metadata_only(tmp_path):
     cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled")
     export = tmp_path / "export"

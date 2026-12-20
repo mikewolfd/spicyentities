@@ -664,6 +664,54 @@ def test_run_refuses_publish_when_r2_env_missing_without_leaking_values(
         assert secret_key_id not in blob
 
 
+@pytest.mark.parametrize("failure", ["sidecar", "manifest", "seal"])
+@mock_aws
+def test_failure_after_public_selection_retains_the_seal(tmp_path, monkeypatch, failure):
+    release = _make_synthetic_release(tmp_path / "built", fixture_only=True)
+    monkeypatch.setattr(refresh, "check_ddk_project", _stub_ddk_pass)
+    monkeypatch.setattr(build, "resolve_docspec_binary", lambda explicit=None: "/mock/docspec")
+    monkeypatch.setattr(build, "build_seed_release", lambda *args, **kwargs: release)
+    s3 = boto3.client("s3", region_name="us-east-1")
+    bucket = "spicygov-public-test"
+    s3.create_bucket(Bucket=bucket)
+    monkeypatch.setattr(publish_public, "make_r2_client", lambda *args, **kwargs: s3)
+
+    head_object = s3.head_object
+
+    def readback(**kwargs):
+        head = head_object(**kwargs)
+        if kwargs["Key"] == "spicyentities/publication.v1.json":
+            if failure == "manifest":
+                head["ETag"] = '"' + "0" * 32 + '"'
+            if failure == "seal":
+                head["Metadata"]["resolver-seal-sha256"] = "0" * 64
+        return head
+
+    monkeypatch.setattr(s3, "head_object", readback)
+
+    def fail(**kwargs):
+        assert failure == "sidecar"
+        raise ValueError("sidecar rejected")
+
+    monkeypatch.setattr(refresh, "_try_publish_sidecar", fail)
+    receipt = refresh.run_refresh(
+        mode="fixture", output=tmp_path / "out", publish=True, skip_failcases=True,
+        environ={"R2_ENDPOINT": "https://fake.invalid", "R2_BUCKET_NAME": bucket,
+                 "R2_ACCESS_KEY_ID": "test", "R2_SECRET_ACCESS_KEY": "test"},
+    )
+    head = head_object(Bucket=bucket, Key="spicyentities/publication.v1.json")
+    stage = receipt["stages"]["publish"]
+    assert not receipt["ok"] and receipt["published"]
+    assert stage["published"] and stage["status"] == "failed"
+    if failure == "sidecar":
+        assert "sidecar rejected" in stage["error"] and stage["ddkSidecar"]["status"] == "failed"
+        assert stage["publicRelease"]["selectionVerified"]
+    else:
+        assert "readback" in stage["error"] and stage["ddkSidecar"]["status"] == "skipped"
+        assert not stage["publicRelease"]["selectionVerified"]
+    assert stage["publicRelease"]["resolver"]["sealSha256"] == head["Metadata"]["resolver-seal-sha256"]
+
+
 def test_run_publish_succeeds_with_moto_r2_and_optional_sidecar(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -742,8 +790,20 @@ def test_run_publish_succeeds_with_moto_r2_and_optional_sidecar(
 
         # Verify explicit search_input_uri threads through refresh.run_refresh
         override_uri = "r2://spicygov-public-test/search-shards/spicy_entities/part-*.parquet"
+        prior = s3.get_object(Bucket=env["R2_BUCKET_NAME"], Key="spicyentities/publication.v1.json")["Body"].read()
+        conflict = refresh.run_refresh(
+            mode="fixture", output=tmp_path / "out-conflict", publish=True, skip_failcases=True,
+            environ=env, search_input_uri=override_uri,
+        )
+        assert not conflict["ok"] and not conflict["published"]
+        assert "immutable" in conflict["stages"]["publish"]["error"]
+        assert s3.get_object(Bucket=env["R2_BUCKET_NAME"], Key="spicyentities/publication.v1.json")["Body"].read() == prior
+        assert json.loads(s3.get_object(Bucket=env["R2_BUCKET_NAME"], Key=dm_keys[0])["Body"].read()) == uploaded_dm
+
+        # The same release with a different search source needs its own location.
         receipt_override = refresh.run_refresh(
             mode="fixture",
+            r2_prefix="spicyentities/alternate",
             output=tmp_path / "out-cat-override",
             publish=True,
             skip_failcases=True,
@@ -753,8 +813,8 @@ def test_run_publish_succeeds_with_moto_r2_and_optional_sidecar(
         assert receipt_override["ok"] is True
         objs2 = s3.list_objects_v2(Bucket="spicygov-public-test", Prefix="spicyentities/")
         keys2 = {item["Key"] for item in objs2.get("Contents", ())}
-        pub_v1 = json.loads(s3.get_object(Bucket="spicygov-public-test", Key="spicyentities/publication.v1.json")["Body"].read())
-        dm_key2 = f"spicyentities/{pub_v1['searchEntities']['datasetManifest']['path']}"
+        pub_v1 = json.loads(s3.get_object(Bucket="spicygov-public-test", Key="spicyentities/alternate/publication.v1.json")["Body"].read())
+        dm_key2 = f"spicyentities/alternate/{pub_v1['searchEntities']['datasetManifest']['path']}"
         assert dm_key2 in keys2
         uploaded_dm2 = json.loads(s3.get_object(Bucket="spicygov-public-test", Key=dm_key2)["Body"].read())
         assert uploaded_dm2["input"]["parquet"] == override_uri

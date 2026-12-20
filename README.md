@@ -413,8 +413,14 @@ name and identifier inputs.
 The refresh command builds the pack from the audited export in both dry
 runs and real releases. The dry run reports the intended keys and writes
 nothing to the bucket. A real release uploads and checks `resolver.sqlite3`
-and `resolver.json` before selecting `publication.v1.json`. A failed check
-leaves the prior selection in place.
+and `resolver.json` before selecting `publication.v1.json`. Conflicting files
+under an existing release key stop the upload. Use a fresh release or a
+separate prefix if the search input changes. A subsequent DDK update can
+fail independently. In that case the refresh reports `ok=false` and
+`published=true` and preserves the public release receipt for recovery.
+`published=true` means the store acknowledged the manifest write. Check
+`selectionVerified` before relying on that selection. A failed readback
+stops the DDK update and leaves the current selection unconfirmed.
 
 Read `stages.publish.publicRelease.resolver` in the refresh receipt (or
 `resolver` in the direct publisher receipt). Its `prefix` locates both files

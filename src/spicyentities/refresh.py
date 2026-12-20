@@ -1170,6 +1170,7 @@ def run_refresh(
             return _finish(ok=False, published=False, failed_stage="verify")
 
         # Stage 4: publish (dry-run by default; live R2 upload only when --publish is explicitly set)
+        public_res = None
         try:
             clean_r2_prefix = publish_public.validate_r2_prefix(r2_prefix)
             clean_sidecar_prefix = validate_sidecar_r2_prefix(sidecar_prefix)
@@ -1248,14 +1249,23 @@ def run_refresh(
             }
             return _finish(ok=True, published=True)
         except Exception as exc:
+            if isinstance(exc, publish_public.PublicationReadbackError):
+                public_res = exc.receipt
             stages["publish"] = {
                 "ok": False,
                 "status": "failed",
                 "dryRun": not publish,
-                "published": False,
+                "published": public_res is not None,
                 "error": f"{type(exc).__name__}: {exc}",
             }
-            return _finish(ok=False, published=False, failed_stage="publish")
+            # The public pointer can already be live when the independent DDK update fails.
+            if public_res is not None:
+                stages["publish"]["publicRelease"] = public_res
+                stages["publish"]["ddkSidecar"] = {
+                    "status": "failed" if public_res["selectionVerified"] else "skipped",
+                    "prefix": clean_sidecar_prefix,
+                }
+            return _finish(ok=False, published=public_res is not None, failed_stage="publish")
 
 
 # -- Markdown summary formatter for CI job summaries ---------------------------------------------

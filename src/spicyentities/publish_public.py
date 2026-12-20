@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -154,6 +154,14 @@ STATUTORY_NOTICE = (
     "campaign contribution edges (52 U.S.C. 30111(a)(4)), and financial-disclosure edges "
     "(5 U.S.C. 13107) are excluded and enforced fail-closed."
 )
+
+
+class PublicationReadbackError(RuntimeError):
+    """The store acknowledged the pointer write but its selection could not be verified."""
+
+    def __init__(self, receipt: dict[str, Any]) -> None:
+        self.receipt = receipt
+        super().__init__(f"Public manifest readback failed for {receipt['manifestKey']}")
 
 
 class PrivacyAuditError(ValueError):
@@ -300,12 +308,17 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _md5_file(path: Path) -> str:
-    h = hashlib.md5()  # noqa: S324
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+def _verified_upload_etag(fh: BinaryIO, size: int, digest: str) -> str:
+    """Check the opened file against the audit and compute its single-PUT ETag in one pass."""
+    proof = sha256()
+    etag = hashlib.md5(usedforsecurity=False)
+    for chunk in iter(lambda: fh.read(1 << 20), b""):
+        proof.update(chunk)
+        etag.update(chunk)
+    if fh.tell() != size or proof.hexdigest() != digest:
+        raise RuntimeError(f"Local release file changed after verification: {fh.name}")
+    fh.seek(0)
+    return etag.hexdigest()
 
 
 def _utc_now_iso() -> str:
@@ -3042,48 +3055,27 @@ def _upload_immutable_objects(
     client: Any, bucket: str, release_id: str, objects: list[tuple[str, str, Path, int, str, str]],
 ) -> tuple[list[str], list[str]]:
     """Verify immutable objects before making the release discoverable."""
-    from .resolver import DATABASE, SEAL
-
     uploaded: list[str] = []
     skipped: list[str] = []
-
-    for name, key, local_path, expected_bytes, expected_sha, content_type in objects:
-        expected_md5 = _md5_file(local_path)
-
-        existing = _head_object_or_none(client, bucket, key)
-        if existing is not None:
-            meta_sha = (existing.get("Metadata") or {}).get("sha256")
-            existing_etag = str(existing.get("ETag") or "").strip('"')
-            if name in (DATABASE, SEAL) and (
-                existing.get("ContentLength") != expected_bytes or existing_etag != expected_md5 or meta_sha != expected_sha
-            ):
-                raise RuntimeError(f"Conflicting immutable resolver object {key}")
-            if existing.get("ContentLength") == expected_bytes and (
-                existing_etag == expected_md5 or ("-" in existing_etag and meta_sha == expected_sha)
-            ):
-                skipped.append(key)
-                continue
-
+    for _name, key, local_path, size, digest, content_type in objects:
         with local_path.open("rb") as fh:
-            client.put_object(
-                Bucket=bucket,
-                Key=key,
-                Body=fh,
-                ContentType=content_type,
-                CacheControl=CACHE_CONTROL_IMMUTABLE,
-                Metadata={
-                    "sha256": expected_sha,
-                    "release-id": release_id,
-                    "audience": "publishable",
-                },
-            )
-        head = _head_object_or_none(client, bucket, key)
-        if head is None or head.get("ContentLength") != expected_bytes:
-            raise RuntimeError(f"Uploaded immutable release object {key} failed HEAD size verification")
-        etag = str(head.get("ETag") or "").strip('"')
-        if etag != expected_md5:
-            raise RuntimeError(f"Uploaded immutable release object {key} failed HEAD ETag verification ({etag!r})")
-        uploaded.append(key)
+            etag = _verified_upload_etag(fh, size, digest)
+            head = _head_object_or_none(client, bucket, key)
+            exists = head is not None
+            if not exists:
+                client.put_object(
+                    Bucket=bucket, Key=key, Body=fh, IfNoneMatch="*",
+                    ContentType=content_type, CacheControl=CACHE_CONTROL_IMMUTABLE,
+                    Metadata={"sha256": digest, "release-id": release_id, "audience": "publishable"},
+                )
+                head = _head_object_or_none(client, bucket, key)
+            if (
+                head is None or head.get("ContentLength") != size
+                or str(head.get("ETag") or "").strip('"') != etag
+                or (head.get("Metadata") or {}).get("sha256") != digest
+            ):
+                raise RuntimeError(f"Conflicting or unverifiable immutable release object {key}")
+            (skipped if exists else uploaded).append(key)
     return uploaded, skipped
 
 
@@ -3197,27 +3189,21 @@ def publish_export_to_r2(
 
         uploaded, skipped = _upload_immutable_objects(client, bucket, str(manifest["releaseId"]), planned_immutable)
 
+    metadata = {
+        "sha256": manifest_sha,
+        "release-id": str(manifest["releaseId"]),
+        "lock-sha256": str(manifest["lockSha256"]),
+        "resolver-seal-sha256": pack["sealSha256"],
+    }
     client.put_object(
-        Bucket=bucket,
-        Key=manifest_key,
-        Body=manifest_bytes,
+        Bucket=bucket, Key=manifest_key, Body=manifest_bytes,
         **({"IfMatch": expected_manifest_etag} if expected_manifest_etag is not None else {}),
-        ContentType="application/json",
-        CacheControl=CACHE_CONTROL_MANIFEST,
-        Metadata={
-            "sha256": manifest_sha,
-            "release-id": str(manifest["releaseId"]),
-            "lock-sha256": str(manifest["lockSha256"]),
-            "resolver-seal-sha256": pack["sealSha256"],
-        },
+        ContentType="application/json", CacheControl=CACHE_CONTROL_MANIFEST, Metadata=metadata,
     )
-    manifest_head = _head_object_or_none(client, bucket, manifest_key)
-    if manifest_head is None or manifest_head.get("ContentLength") != len(manifest_bytes):
-        raise RuntimeError(f"Uploaded manifest {manifest_key} failed HEAD verification")
     uploaded.append(manifest_key)
-
-    return {
+    receipt = {
         "dryRun": False,
+        "selectionVerified": False,
         "bucket": bucket,
         "prefix": clean_prefix,
         "releaseId": manifest["releaseId"],
@@ -3227,6 +3213,18 @@ def publish_export_to_r2(
         "uploaded": uploaded,
         "skipped": skipped,
     }
+    try:
+        head = _head_object_or_none(client, bucket, manifest_key)
+    except Exception as exc:
+        raise PublicationReadbackError(receipt) from exc
+    if (
+        head is None or head.get("ContentLength") != len(manifest_bytes)
+        or str(head.get("ETag") or "").strip('"') != hashlib.md5(manifest_bytes, usedforsecurity=False).hexdigest()
+        or not metadata.items() <= (head.get("Metadata") or {}).items()
+    ):
+        raise PublicationReadbackError(receipt)
+    receipt["selectionVerified"] = True
+    return receipt
 
 
 def publish_catalog(

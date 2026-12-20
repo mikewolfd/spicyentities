@@ -2238,3 +2238,16 @@ def test_revision_holds_preserve_the_ledger_and_supported_appearances():
     crosswalk = kept.append_column("identifier_count", pa.array([3, 1]))
     assert pp._public_identifier_counts(crosswalk, counts)["identifier_count"].to_pylist() == [1, 1]
     assert ids.num_rows == 6 and people.num_rows == 3
+
+
+def test_audit_refuses_reinstated_appearance_even_on_an_existing_public_person(tmp_path: Path) -> None:
+    _, release = _fresh_release_dir(tmp_path)
+    path = release / "entity_identifiers.parquet"
+    ids = pq.read_table(path)
+    values = ["eb2dc7ce67a4ab37" if value == "ct:wit:pub-1" else value
+              for value in ids["source_identifier"].to_pylist()]
+    idx = ids.schema.get_field_index("source_identifier")
+    ids = ids.set_column(idx, ids.schema.field(idx), pa.array(values))
+    pq.write_table(ids, path)
+    with pytest.raises(pp.PrivacyAuditError, match="Revised witness appearance"):
+        pp.audit_export_dir(release, require_zstd_and_sort=False)

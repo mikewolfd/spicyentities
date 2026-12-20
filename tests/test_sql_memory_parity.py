@@ -5,9 +5,9 @@ Verifies:
    ``organization_crosswalk.sql`` and ``entity_resolution.sql`` matches the contract, and
    ``guard:identity-targets-resolve`` catches every invalid target class without weakening
    any check.
-2. Live certified ``seed-v30`` catalog (skipped cleanly when external artifacts/catalog are
+2. Selected certified catalog (skipped cleanly when external artifacts/catalog are
    absent): 0 symmetric row diffs between certified ``organization-crosswalk.parquet`` /
-   ``entity-resolution.parquet`` and the rewritten SQL executed over ``seed-v30``'s
+   ``entity-resolution.parquet`` and the rewritten SQL executed over that catalog's
    ``linked/`` Parquet tables, and 0 violations from ``guard:identity-targets-resolve``.
 """
 
@@ -483,7 +483,7 @@ def test_guard_identity_targets_resolve_catches_every_invalid_target(
     assert _eval_identity_guard(tables) == 1, case_name
 
 
-# --- Live certified seed-v30 catalog parity tests (skipped cleanly without local catalog) ---
+# --- Selected certified catalog parity tests (skipped cleanly without local catalog) ---
 
 
 def _certified_catalog_data_dir() -> Path:
@@ -504,9 +504,6 @@ def _certified_catalog_data_dir() -> Path:
     pytest.skip("requires local certified catalog data directory")
 
 
-_seed_v30_data_dir = _certified_catalog_data_dir
-
-
 def _register_linked_views(con: duckdb.DuckDBPyConnection, data_dir: Path) -> None:
     linked = data_dir / "tables/linked"
     for sql_name, file_stem in (
@@ -522,12 +519,13 @@ def _register_linked_views(con: duckdb.DuckDBPyConnection, data_dir: Path) -> No
         con.execute(f"CREATE VIEW {sql_name} AS SELECT * FROM read_parquet('{linked / f'{file_stem}.parquet'}')")
 
 
-def test_seed_v30_organization_crosswalk_zero_row_diff() -> None:
-    """Rewritten organization_crosswalk.sql has 0 row diffs vs certified seed-v30 organization-crosswalk.parquet."""
-    data_dir = _seed_v30_data_dir()
+def test_certified_organization_crosswalk_zero_row_diff() -> None:
+    """Rewritten organization_crosswalk.sql has 0 row diffs vs certified organization-crosswalk.parquet."""
+    data_dir = _certified_catalog_data_dir()
     cert = data_dir / "tables/answers/organization-crosswalk.parquet"
     con = duckdb.connect()
     _register_linked_views(con, data_dir)
+    con.read_parquet(data_dir / "tables/answers/projected-relationships.parquet").create_view("projected_relationships")
     con.execute(f"CREATE TEMP TABLE rewritten AS {_read_sql('organization_crosswalk.sql')}")
     con.execute(f"CREATE VIEW certified AS SELECT * FROM read_parquet('{cert}')")
 
@@ -541,13 +539,18 @@ def test_seed_v30_organization_crosswalk_zero_row_diff() -> None:
     assert con.execute("SELECT COUNT(*) FROM (SELECT * FROM certified EXCEPT ALL SELECT * FROM rewritten)").fetchone()[0] == 0
 
 
-def test_seed_v30_entity_resolution_zero_row_diff() -> None:
-    """Rewritten entity_resolution.sql has 0 row diffs vs certified seed-v30 entity-resolution.parquet."""
-    data_dir = _seed_v30_data_dir()
+def test_certified_entity_resolution_zero_row_diff() -> None:
+    """Rewritten entity_resolution.sql has 0 row diffs vs certified entity-resolution.parquet."""
+    data_dir = _certified_catalog_data_dir()
     cert = data_dir / "tables/answers/entity-resolution.parquet"
     con = duckdb.connect()
     _register_linked_views(con, data_dir)
-    empty_unit_tables(con)
+    linked = data_dir / "tables/linked"
+    if (linked / "government-units.parquet").is_file():
+        con.read_parquet(linked / "government-units.parquet").create_view("government_units")
+        con.read_parquet(linked / "government-unit-events.parquet").create_view("government_unit_events")
+    else:
+        empty_unit_tables(con)
     con.execute(f"CREATE TEMP TABLE rewritten AS {_read_sql('entity_resolution.sql')}")
     con.execute(f"CREATE VIEW certified AS SELECT * FROM read_parquet('{cert}')")
 
@@ -561,9 +564,9 @@ def test_seed_v30_entity_resolution_zero_row_diff() -> None:
     assert con.execute("SELECT COUNT(*) FROM (SELECT * FROM certified EXCEPT ALL SELECT * FROM rewritten)").fetchone()[0] == 0
 
 
-def test_seed_v30_guard_identity_targets_resolve_zero_violations() -> None:
-    """Rewritten guard:identity-targets-resolve reports 0 violations on certified seed-v30 linked tables."""
-    data_dir = _seed_v30_data_dir()
+def test_certified_guard_identity_targets_resolve_zero_violations() -> None:
+    """Rewritten guard:identity-targets-resolve reports 0 violations on certified linked tables."""
+    data_dir = _certified_catalog_data_dir()
     con = duckdb.connect()
     _register_linked_views(con, data_dir)
     assert con.execute(_guard_identity_targets_sql()).fetchone()[0] == 0

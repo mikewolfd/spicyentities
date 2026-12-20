@@ -308,8 +308,14 @@ def test_live_pinned_sec_owner_kind_212_rows_and_100pct_privacy_audit() -> None:
     landing = classify_pinned_sec_owner_kind(
         pins,
         review_queue_path=rq_path,
-        entity_identifiers_path=eid_path,
+        # Replay the original decision before the new SEC identifiers landed.
+        # Feeding the output back here makes all promoted owners look preexisting.
+        known_sec_org_ciks=frozenset(),
     )
+    landed = classify_pinned_sec_owner_kind(pins, review_queue_path=rq_path, entity_identifiers_path=eid_path)
+    assert landed.counts["publishable_corp_known_org"] == 150
+    assert landed.counts["publishable_corp_new_org"] == 0
+    assert landed.owner_kind_by_cik == landing.owner_kind_by_cik
 
     assert landing.counts["total"] == 212
     assert landing.counts["publishable_corp"] == 150

@@ -1004,5 +1004,10 @@ def test_live_fixture_refresh_run_with_docspec(tmp_path: Path) -> None:
     assert receipt["dryRun"] is True
     assert receipt["published"] is False
     assert receipt["stages"]["build"]["fixtureOnly"] is True
-    assert receipt["stages"]["verify"]["checks"]["publicExportAudit"]["tablesExported"] == 12
+    export = receipt["stages"]["verify"]["checks"]["publicExportAudit"]
+    expected = publish_public.ALLOWED_PUBLIC_TABLE_NAMES | {
+        "government_units", "government_unit_codes", "government_unit_events"
+    }
+    assert export["tablesExported"] == len(expected)
+    assert set(export["privacyAudit"]["tablesAudited"]) == expected
     assert receipt["stages"]["publish"]["status"] == "dry-run"

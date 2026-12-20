@@ -7,6 +7,7 @@ import duckdb
 import pyarrow as pa
 import pytest
 
+from spicyentities._seed_data import _edge
 from spicyentities.acquisitions.official_tenures import _episode, _memberships, _president
 from spicyentities.guards import relationship_guards
 from spicyentities.paths import DATAMAP_ROOT, REPO_ROOT
@@ -58,12 +59,17 @@ def _project(con):
     private = [_episode("committee_member", BIO, "ssag00", r["valid_from"], r["valid_through"],
                         1, "private") | {"audience": r["audience"]} for r in rows]
     private[0]["audience"] = "internal_evidence_only"
-    con.register("entity_relationships", pa.Table.from_pylist(rows + private))
+    _project_rows(con, rows + private, "2025-03-01")
+
+
+def _project_rows(con, rows, as_of):
+    con.register("entity_relationships", pa.Table.from_pylist(rows))
     con.execute("""
         CREATE TABLE people AS SELECT 'person:1' AS person_id, 'publishable' AS audience,
                                       'legislator' AS primary_role;
         CREATE TABLE organizations AS SELECT 'org:1' AS org_id, 'publishable' AS audience;
         CREATE TABLE entity_identifiers AS SELECT * FROM (VALUES
+          ('ct_witness_appearance','aaaaaaaaaaaaaaaa','person:1',NULL,NULL::DATE,NULL::DATE),
           ('bioguide','B001236','person:1', NULL,NULL::DATE,NULL::DATE),
           ('house_committee','ssaf00',NULL,'org:1',NULL::DATE,NULL::DATE),
           ('house_committee','ssag00',NULL,'org:1',NULL::DATE,NULL::DATE)
@@ -73,7 +79,7 @@ def _project(con):
                right_source_system VARCHAR,right_source_identifier VARCHAR,judgement VARCHAR,retracted_at TIMESTAMP);
     """)
     projection = (DATAMAP_ROOT / "answers/sql/projected_relationships.sql").read_text()
-    con.execute("CREATE TABLE projected_relationships AS " + projection.replace("$as_of", "'2025-03-01'"))
+    con.execute("CREATE TABLE projected_relationships AS " + projection, {"as_of": as_of})
     con.execute((REPO_ROOT / "sql/official_tenures.sql").read_text())
 
 
@@ -110,6 +116,30 @@ def test_public_interval_refuses_private_endpoints_and_prohibited_sources(mutati
         _project(con)
         con.execute(mutation)
         assert not con.execute("FROM official_tenures(DATE '2025-01-01',DATE '2025-12-31')").fetchall()
+
+
+@pytest.mark.parametrize("day, precision, current", [
+    ("2026-11-22", "unknown", False),  # Future listing capped at the snapshot.
+    ("1995-01-01", "unknown", False),  # No meeting date or year.
+    ("2015-01-01", "year", False),
+    ("2026-11-20", "exact_day", True),
+])
+def test_only_exact_hearing_dates_support_current_on_the_recorded_day(day, precision, current):
+    edge = _edge("testified_representing", ("ct_witness_appearance", "aaaaaaaaaaaaaaaa"),
+                 ("house_committee", SEAT), DAY(day), "ct_witness_appearance", "witnesses#listing",
+                 valid_through=DAY(day), validity="observed_span")
+    with duckdb.connect() as con:
+        _project_rows(con, [edge | {"audience": "publishable"}], day)
+        assert con.execute("""SELECT date_precision, is_current, assumed_open,
+                                split_part(episode_evidence, chr(31), 6)
+                              FROM projected_relationships""").fetchall() == [
+            (precision, current, False, "seed:witnesses#listing")
+        ]
+        guard = next(r["query"] for r in relationship_guards() if r["name"] == "guard:relationship-dates")
+        guard = guard.replace("${object}", "projected_relationships")
+        assert con.execute(guard).fetchone() == (0,)
+        con.execute("UPDATE projected_relationships SET is_current = TRUE")
+        assert con.execute(guard).fetchone() == (0 if current else 1,)
 
 
 def test_year_only_witness_dates_are_not_january_first_appearances():

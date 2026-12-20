@@ -1849,7 +1849,7 @@ WHERE asserted_by IS NULL OR source_sha256 IS NULL OR evidence_locator IS NULL O
     ))
     rules.append(_rule(
         "guard:relationship-dates",
-        "Episodes have ordered dates and observations. Public relationships carry one dated locator per episode.",
+        "Episodes have ordered dates and observations. Hearing placeholders cannot establish current status. Public relationships carry one dated locator per episode.",
         """
 SELECT
   (SELECT COUNT(*) FROM entity_relationships
@@ -1858,6 +1858,7 @@ SELECT
   + (SELECT COUNT(*) FROM ${object}
      WHERE valid_from IS NULL OR valid_from > valid_through OR date_precision IS NULL
         OR date_precision NOT IN ('exact_day', 'month', 'congress', 'year', 'mixed', 'unknown')
+        OR (relationship_type = 'testified_representing' AND date_precision IN ('unknown', 'year') AND is_current)
         OR (audience = 'publishable' AND (
             episode_evidence IS NULL OR episode_evidence = ''
             OR length(episode_evidence) - length(replace(episode_evidence, chr(30), '')) + 1 <> episode_count

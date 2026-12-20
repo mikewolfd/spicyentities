@@ -172,7 +172,10 @@ per_asserter AS (
     object_entity_id,
     MIN(valid_from) AS span_from,
     MAX(COALESCE(valid_through, DATE '9999-12-31')) AS span_through,
-    MAX(CASE WHEN valid_from <= CAST($as_of AS DATE)
+    -- An undated or year-only listing has a placeholder day. Keep its evidence
+    -- but require an exact day for an appearance to count at the snapshot.
+    MAX(CASE WHEN (relationship_type <> 'testified_representing' OR date_precision = 'exact_day')
+              AND valid_from <= CAST($as_of AS DATE)
               AND (valid_through IS NULL OR valid_through >= CAST($as_of AS DATE)) THEN 1 ELSE 0 END) AS current_flag,
     -- Owner rule E5 (R12): a standing role whose source states no end (SEC Forms 3/4/5) stays current for ten
     -- years past its most recent filing on or before $as_of; such keys say so (assumed_open). The asserter list is

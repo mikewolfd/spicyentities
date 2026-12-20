@@ -1103,7 +1103,7 @@
           "name": "is_current",
           "logicalType": "boolean",
           "physicalType": "BOOLEAN",
-          "description": "Whether as_of falls inside some episode, or (owner rule E5) a role whose source states no end has its most recent filing on or before as_of within ten years of as_of.",
+          "description": "Whether as_of falls inside some episode, or (owner rule E5) a role whose source states no end has its most recent filing on or before as_of within ten years of as_of. Hearing listings require an exact day to establish current status.",
           "required": true
         },
         {
@@ -1228,9 +1228,9 @@
         },
         {
           "name": "guard:relationship-dates",
-          "description": "Episodes have ordered dates and observations. Public relationships carry one dated locator per episode.",
+          "description": "Episodes have ordered dates and observations. Hearing placeholders cannot establish current status. Public relationships carry one dated locator per episode.",
           "type": "sql",
-          "query": "SELECT\n  (SELECT COUNT(*) FROM entity_relationships\n   WHERE valid_from IS NULL OR valid_from > valid_through OR first_observed_on > last_observed_on\n      OR observation_count IS NULL OR observation_count < 1)\n  + (SELECT COUNT(*) FROM ${object}\n     WHERE valid_from IS NULL OR valid_from > valid_through OR date_precision IS NULL\n        OR date_precision NOT IN ('exact_day', 'month', 'congress', 'year', 'mixed', 'unknown')\n        OR (audience = 'publishable' AND (\n            episode_evidence IS NULL OR episode_evidence = ''\n            OR length(episode_evidence) - length(replace(episode_evidence, chr(30), '')) + 1 <> episode_count\n            OR length(episode_evidence) - length(replace(episode_evidence, chr(31), '')) <> 5 * episode_count))\n        OR (audience <> 'publishable' AND episode_evidence IS NOT NULL)) AS violations",
+          "query": "SELECT\n  (SELECT COUNT(*) FROM entity_relationships\n   WHERE valid_from IS NULL OR valid_from > valid_through OR first_observed_on > last_observed_on\n      OR observation_count IS NULL OR observation_count < 1)\n  + (SELECT COUNT(*) FROM ${object}\n     WHERE valid_from IS NULL OR valid_from > valid_through OR date_precision IS NULL\n        OR date_precision NOT IN ('exact_day', 'month', 'congress', 'year', 'mixed', 'unknown')\n        OR (relationship_type = 'testified_representing' AND date_precision IN ('unknown', 'year') AND is_current)\n        OR (audience = 'publishable' AND (\n            episode_evidence IS NULL OR episode_evidence = ''\n            OR length(episode_evidence) - length(replace(episode_evidence, chr(30), '')) + 1 <> episode_count\n            OR length(episode_evidence) - length(replace(episode_evidence, chr(31), '')) <> 5 * episode_count))\n        OR (audience <> 'publishable' AND episode_evidence IS NOT NULL)) AS violations",
           "mustBe": 0
         },
         {

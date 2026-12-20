@@ -1070,7 +1070,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             _col("role_detail", "string", "Published title, rank or designation (the greatest across episodes)."),
             _col("valid_from", "date", "Earliest episode start.", required=True),
             _col("valid_through", "date", "Latest episode end; null when any episode is open."),
-            _col("is_current", "boolean", "Whether as_of falls inside some episode, or (owner rule E5) a role whose source states no end has its most recent filing on or before as_of within ten years of as_of.", required=True),
+            _col("is_current", "boolean", "Whether as_of falls inside some episode, or (owner rule E5) a role whose source states no end has its most recent filing on or before as_of within ten years of as_of. Hearing listings require an exact day to establish current status.", required=True),
             _col("assumed_open", "boolean", "Whether is_current rests only on the E5 inference: a standing role with no stated end, current for ten years past its most recent filing on or before as_of (guards.OPEN_ENDED_ROLES). Read from the episode's first_observed_on and last_observed_on: first <= as_of <= last + 10 years, exact because the landing refuses a role with two consecutive filings more than ten years apart.", required=True),
             _col("asserted_by", "string", "Every asserter, sorted and joined by '; '.", required=True),
             _col("episode_count", "integer", "Assertion episodes behind the key.", required=True),

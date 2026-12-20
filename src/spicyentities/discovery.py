@@ -667,6 +667,17 @@ def build_discovery(
             "target": _dataset_target(meta),
             "coverage": coverage,
             "publishers": [{"name": "SpicyEntities civic entity catalog"}],
+            "terms": [
+                {
+                    "label": (
+                        "Derived civic entity crosswalk combining U.S. federal public-domain works "
+                        "(17 U.S.C. § 105) and CC0 1.0 registries (ROR, Wikidata, congress-legislators); "
+                        "subject to statutory restrictions in cautions (52 U.S.C. § 30111(a)(4), 5 U.S.C. § 13107)"
+                    ),
+                    "scope": "derivedView",
+                    "url": "https://creativecommons.org/publicdomain/zero/1.0/",
+                }
+            ],
             "cautions": [_dataset_caution(alias, evidence)],
             "unknowns": [
                 {

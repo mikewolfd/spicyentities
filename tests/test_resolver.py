@@ -14,7 +14,7 @@ from spicyentities.resolver_pack import build, challenge
 DAY = date(2026, 12, 1)
 
 
-def export(root, *, private=False, dangling=False):
+def export(root, *, private=False, dangling=False, unit_error=None):
     orgs = [
         ("org:a", "Hart InterCivic, Inc.", "vendor", "TX", "org:a"),
         ("org:b", "Commission", "agency", None, "org:b"),
@@ -49,6 +49,20 @@ def export(root, *, private=False, dangling=False):
             dict(entity_kind="organization", person_id=None, org_id="org:b", source_system="sam",
                  source_identifier="ACTIVE", valid_from=None, valid_through=DAY)],
     }
+    if unit_error:
+        unit = "gov_unit:a"
+        tables["government_units"] = [dict(gov_unit_id=unit, canonical_name="Vermont",
+                                           unit_kind="state", audience="publishable")]
+        tables["government_unit_codes"] = [dict(gov_unit_id=unit, source_system="census_state_fips",
+                                                source_identifier="50", valid_from=DAY, valid_through=None,
+                                                audience="publishable")]
+        resolution = dict(entity_id=unit, entity_kind="gov_unit", status="active", audience="publishable",
+                          as_of=DAY, current_entity_id=unit, current_successor_entity_ids=unit)
+        tables["entity_resolution"].append(resolution)
+        if unit_error == "nonunit":
+            tables["entity_resolution"][0]["current_successor_entity_ids"] = unit
+        else:
+            resolution[unit_error] = "person:a"
     root.mkdir()
     m = {"schemaVersion": "spicyentities.publication.v1", "privacyAudit": {"passed": True},
          "prefix": "snapshot", "releaseId": "test", "tables": {}}
@@ -141,6 +155,15 @@ def test_fails_closed_before_sealing(tmp_path, case):
         (root / "snapshot" / "people.parquet").write_bytes(b"other")
     with pytest.raises((ValueError, sqlite3.IntegrityError)):
         build(root, target, publication_sha256=pin if case != "wrong_pin" else "0"*64)
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("field", ["current_entity_id", "current_successor_entity_ids", "nonunit"])
+def test_government_successors_cannot_cross_identity_domains(tmp_path, field):
+    root, target = tmp_path / "input", tmp_path / "new"
+    pin = export(root, unit_error=field)
+    with pytest.raises(ValueError, match="successor"):
+        build(root, target, publication_sha256=pin)
     assert not target.exists()
 
 

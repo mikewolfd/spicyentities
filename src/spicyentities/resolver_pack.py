@@ -87,10 +87,14 @@ def _populate(con, db, day, *, government=False):
     """).fetchone():
         raise ValueError("Redirect and resolution disagree")
     if con.execute("""
-        SELECT 1 FROM (SELECT unnest(string_split(successors,' ')) AS id FROM owners) s
-        ANTI JOIN owners p ON s.id=p.id LIMIT 1
+        WITH targets AS (
+            SELECT kind, unnest(string_split(successors,' ')) AS target FROM owners
+            UNION ALL SELECT kind, current_id FROM owners WHERE current_id<>id
+        )
+        SELECT 1 FROM targets t ANTI JOIN owners p
+          ON t.target=p.id AND (t.kind='gov_unit')=(p.kind='gov_unit') LIMIT 1
     """).fetchone():
-        raise ValueError("Nonpublic successor")
+        raise ValueError("Nonpublic successor or link across the government unit boundary")
     db.executescript("""
         BEGIN;
         CREATE TABLE entity(id TEXT UNIQUE NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, role TEXT,

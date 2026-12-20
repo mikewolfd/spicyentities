@@ -20,6 +20,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from . import ddk_sidecar, publish_public
+from .guards import _sql_key
 from .paths import REPO_ROOT
 
 # Child -> parent. Register new ownership predicates here so cycles spanning
@@ -100,6 +101,11 @@ def _write_graph(con: duckdb.DuckDBPyConnection, publication: ddk_sidecar.Valida
         FROM projected
     """).fetchone()[0]:
         raise ValueError("Expected unique relationship keys and one as_of date")
+    if con.execute(f"""
+        SELECT 1 FROM projected
+        WHERE relationship_key IS DISTINCT FROM ({_sql_key()}) LIMIT 1
+    """).fetchone():
+        raise ValueError("Relationship evidence disagrees with directed source identifiers")
     con.execute("""
         CREATE TEMP TABLE endpoints AS
         SELECT row_number() OVER (ORDER BY node) - 1 AS node_index, node FROM (

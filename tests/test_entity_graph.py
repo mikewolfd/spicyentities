@@ -123,6 +123,7 @@ def test_acyclic_release_and_failed_refresh_leave_prior_graph_intact(tmp_path: P
 
 @pytest.mark.parametrize(("changes", "error"), [
     ({"audience": "internal_evidence_only"}, "non-publishable"),
+    ({"relationship_key": _edge(1, 3)["relationship_key"]}, "directed source identifiers"),
     ({"subject_entity_id": "org:9999999999999999"}, "outside public"),
     ({"relationship_type": "individual_contribution"}, "forbidden or unregistered"),
     ({"conflict": None}, "explicit boolean"),

@@ -359,3 +359,57 @@ Or point `UV_OVERRIDE` at a local requirements override file (e.g. `data-design-
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE) (see [NOTICE](NOTICE)). Public federal records published under `https://data.spicygov.ai/spicyentities/` are subject to the statutory restrictions noted above (`52 U.S.C. 30111(a)(4)` and `5 U.S.C. 13107` exclusions).
+
+## Resolve a name or source ID offline
+
+Build a new pack from a public export in the source checkout. Get the
+SHA-256 of `publication.v1.json` from the release owner. The builder checks
+the publication pin and privacy result, verifies the files it uses, and
+checks their audiences and ownership. It indexes the labels and identifiers
+current on that release's effective date. It excludes birth dates, private
+decisions, relationships, free-text evidence and contact details. Names
+and public source IDs are intentional contents.
+
+```sh
+uv run --frozen python -m spicyentities.resolver_pack /path/to/public /path/to/new-pack \
+  --publication-sha256 "$PUBLICATION_SHA256"
+```
+
+The build reports the database digest, `sealSha256` and results on
+`evaluation/challenge.jsonl`. It refuses contradictory identities or a
+match on an unknown-name control before installing the new directory.
+Unavailable public endpoints and unlabeled pairs have separate counts.
+The public exporter excludes negative judgements. The private catalog's
+challenge gate remains responsible for required negatives. The resolver
+uses only the catalog's admitted public owners and abstains on conflicting
+name and identifier inputs.
+
+Keep the approved seal digest separately. Mount the pack read-only and
+verify once per process. Use a different directory and reader for a new
+release. The reader uses Python's SQLite with FTS5 and the zero-dependency
+`spicy-docs-persons` package already pinned here.
+
+```python
+from pathlib import Path
+from spicyentities.resolver import Resolver
+
+with Resolver(Path("/path/to/new-pack"), seal_sha256=approved_seal) as reader:
+    reader.resolve("Election Assistance Commission", role="federal_agency")
+    reader.resolve("Hart InterCivic", entity_kind="organization", state="TX")
+    reader.resolve(source_system="bioguide", source_identifier="S000148")
+```
+
+A `MATCH` identifies a single supported current owner with the matched
+label or identifier. Confidence describes the evidence type.
+An organization name can omit a common legal suffix, but two explicit legal
+forms stay distinct. Person names require a first and family name. The
+closed-roster matcher checks nicknames and conflicting qualifiers. A title
+is evidence for matching only and cannot establish service on a given date.
+
+`AMBIGUOUS` lists competing owners in stable ID order. The display limit
+never decides uniqueness. `ABSTAIN` reports a missing, conflicting or
+overbroad input. Unverified acronyms stay unresolved. The optional
+`as_of_date` must equal the snapshot date. Failures to verify or read the
+pack raise errors. Use `TEST_SPICYENTITIES_V42_PACK` and
+`TEST_SPICYENTITIES_V42_SEAL` with `pytest -qs tests/test_resolver.py` for
+the retained public benchmark, including separate startup and lookup timings.

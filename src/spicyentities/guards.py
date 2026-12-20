@@ -900,7 +900,7 @@ WHERE m.entity_kind IS NULL
          j.judgement_id IS NULL
       OR j.retracted_at IS NOT NULL
       OR j.judgement IS NULL OR j.judgement <> 'positive'
-      OR j.entity_kind IS DISTINCT FROM m.entity_kind
+      OR (j.entity_kind IS DISTINCT FROM m.entity_kind)
       OR j.evidence_grade IS NULL OR j.evidence_grade <> m.evidence_grade
       OR j.method_version IS NULL OR j.method_version <> m.method_version
       OR NOT COALESCE(
@@ -1177,10 +1177,10 @@ def witness_guards(expected_events: int, expected_quarantined: int) -> list[dict
     quarantined_cte = """quarantined AS (
   SELECT left_source_system AS s, left_source_identifier AS v FROM review_queue
   WHERE category = 'identity-review-quarantine'
-    AND (disposition IS DISTINCT FROM 'closed' OR ruling IS DISTINCT FROM 'owner-witness-v2-ratified-minted')
+    AND ((disposition IS DISTINCT FROM 'closed') OR (ruling IS DISTINCT FROM 'owner-witness-v2-ratified-minted'))
   UNION SELECT right_source_system, right_source_identifier FROM review_queue
   WHERE category = 'identity-review-quarantine'
-    AND (disposition IS DISTINCT FROM 'closed' OR ruling IS DISTINCT FROM 'owner-witness-v2-ratified-minted')
+    AND ((disposition IS DISTINCT FROM 'closed') OR (ruling IS DISTINCT FROM 'owner-witness-v2-ratified-minted'))
 )"""
     valid_admissions_sql = f"""SELECT anchor_witness_key
   FROM witness_public_mint_admissions

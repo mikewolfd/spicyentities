@@ -166,6 +166,10 @@ def _minimal_registrant_landing() -> RegistrantLanding:
 
 def _stub_empty_phase2(monkeypatch: pytest.MonkeyPatch) -> None:
     """Stub Phase 2 bundle landings to minimal objects so _materialize_seed runs fast without external artifacts."""
+    from spicyentities import government
+
+    monkeypatch.setattr(government, "load_data", lambda pins: None)
+    monkeypatch.setattr(government, "materialize", lambda data, ledger: {table: [] for table in government.TABLES})
     monkeypatch.setattr(_seed_data, "landed", lambda ledger, pins: Landing())
     monkeypatch.setattr(_seed_data.comment_organizations, "decisions", lambda pins: [])
     monkeypatch.setattr(_seed_data, "landed_witnesses", lambda pins, ledger=None: WitnessLanding())

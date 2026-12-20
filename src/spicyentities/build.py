@@ -957,6 +957,7 @@ class _PriorRelease:
 
 def _accepted_history(
     selector: Path, backend: SeedCatalogBackend, *, replacing: bool, first_release: bool,
+    history_manifest: Path | None = None,
 ) -> _PriorRelease:
     """Read the accepted release's entity-judgements and review-queue bytes and check them against its pinned digests.
 
@@ -986,6 +987,11 @@ def _accepted_history(
             return body, version["id"]
 
         if (judgements := pinned("linked/entity-judgements", "judgements")) is not None:
+            if history_manifest is None:
+                acquisitions = pinned("original/acquisitions", "acquisition receipts")
+                if acquisitions is not None:
+                    from spicyentities.history.catalog import check_history_fallback
+                    check_history_fallback(acquisitions[0])
             queue = pinned("linked/review-queue", "review-queue rows")
             return _PriorRelease(judgements[0], lock_sha, judgements[1], queue[0] if queue else None, accepted / "data")
     if not first_release:
@@ -1218,7 +1224,7 @@ def build_seed_release(
                                       history_selector, overwrite=True):
                 raise ValueError("No accepted release at previous output")
         prior = _accepted_history(history_selector, backend, replacing=replacing or previous_output is not None,
-                                  first_release=first_release)
+                                  first_release=first_release, history_manifest=history_manifest)
         generation = generations / uuid4().hex
         generation.mkdir(parents=True)
         catalog, backing = generation / "catalog", generation / "data"

@@ -57,6 +57,19 @@ def payload(path: Path | None, expected: str | None) -> bytes:
     return packed(spec)
 
 
+def check_history_fallback(acquisitions: bytes) -> None:
+    """Never silently replace a private history index with registry events alone."""
+    import io
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    table = pq.read_table(io.BytesIO(acquisitions), columns=["publisher_system", "sha256"])
+    previous = table.filter(pc.equal(table["publisher_system"], SOURCE))["sha256"].to_pylist()
+    # Older releases predate the history input. An events-only build can continue in that mode.
+    if previous and previous != [hashlib.sha256(payload(None, None)).hexdigest()]:
+        raise ValueError("Previous release used organization history. Supply --history-manifest and --history-sha256.")
+
+
 def local_events(events, sha):
     """A build without external history exposes just its existing organization events."""
     for row in events:

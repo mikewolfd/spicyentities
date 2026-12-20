@@ -131,3 +131,28 @@ def test_capture_instant_is_independent_of_session_timezone(value):
             db.execute(f"SET TimeZone='{zone}'")
             assert db.execute(f"""SELECT captured_at = TIMESTAMPTZ '2024-01-01 12:00:00Z'
                                   FROM ({sql})""").fetchone() == (True,)
+
+
+def test_private_history_cannot_silently_fall_back_to_registry_events():
+    import hashlib
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from spicyentities.history.catalog import SOURCE, check_history_fallback, payload
+
+    def receipts(*history):
+        data = pa.table({
+            "publisher_system": ["registry", *([SOURCE] * len(history))],
+            "sha256": ["a" * 64, *history],
+        })
+        output = pa.BufferOutputStream()
+        pq.write_table(data, output)
+        return output.getvalue().to_pybytes()
+
+    events = hashlib.sha256(payload(None, None)).hexdigest()
+    check_history_fallback(receipts())  # Before history was introduced.
+    check_history_fallback(receipts(events))
+    for prior in (receipts("b" * 64), receipts(events, events), receipts(None)):
+        with pytest.raises(ValueError, match="--history-manifest"):
+            check_history_fallback(prior)

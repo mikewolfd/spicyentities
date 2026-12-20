@@ -1,17 +1,9 @@
-"""Federal agencies from RefSpec's Agency Registry View 1.7 (REF-084), vendored by digest pin.
+"""Agencies from RefSpec Agency Registry View 1.8 (REF-087), vendored by digest pin.
 
-The vendored copy holds the view manifest and the six members the catalog reads:
-the organizations (all 473 Federal Register agencies, with their reviewed
-regulations.gov codes), the REF-072 succession events, the owner-decided
-bridges to other agency rosters (Federal Hierarchy, eCFR, OPM EHRI,
-regulations.gov), the USAspending fiscal codes attached to Federal Hierarchy
-records, the agency LCNAF links, and the view's derived current successors
-(read only by the parity test of answers/entity-resolution's walk).
-`fixtures/agency-registry-view-1.7.pin.json` records each file's sha256, byte
-length and row count; loading refuses any bytes that differ from the pin or from
-the manifest's own member record. The manifest's sha256 equals RefSpec's
-`VIEW_MANIFEST_SHA256`, so the copy is the REF-084 view, rebuilt from RefSpec's
-pinned rosters rather than copied from another consumer.
+The Federal Register roster retains its numeric IDs and slugs. Components
+that appear only in Federal Hierarchy use their own anchors and cite the
+parent Federal Register agency. View 1.7 remains pinned for historical ledger
+recovery. The manifest and consumed members must agree with their pins.
 
 Successions follow the view's events, never its derived current-successor walk:
 a one-to-one event with no partial functions is a rename (one entity, the
@@ -41,8 +33,8 @@ from spicyentities.rulings import DUAL_CODE_CATEGORY, DUAL_CODE_REASON, settled_
 if TYPE_CHECKING:
     from spicyentities.bundles import Pins
 
-AGENCY_VIEW_DIR = FIXTURES_DIR / "agency-registry-view-1.7"
-AGENCY_VIEW_PIN_PATH = FIXTURES_DIR / "agency-registry-view-1.7.pin.json"
+AGENCY_VIEW_DIR = FIXTURES_DIR / "agency-registry-view-1.8"
+AGENCY_VIEW_PIN_PATH = FIXTURES_DIR / "agency-registry-view-1.8.pin.json"
 AGENCY_HISTORY_PATH = FIXTURES_DIR / "agency-history-2026-12-05.json"
 AGENCY_HISTORY_PIN_PATH = FIXTURES_DIR / "agency-history-2026-12-05.pin.json"
 ORGANIZATIONS_MEMBER = "tables/agency-registry-organizations.parquet"
@@ -51,6 +43,7 @@ BRIDGES_MEMBER = "tables/agency-registry-bridges.parquet"
 FISCAL_CODES_MEMBER = "tables/agency-registry-fiscal-codes.parquet"
 LCNAF_MEMBER = "tables/agency-registry-lcnaf-links.parquet"
 CURRENT_SUCCESSORS_MEMBER = "tables/agency-registry-current-successors.parquet"
+COMPONENTS_MEMBER = "tables/agency-registry-components.parquet"
 MEMBERS = (ORGANIZATIONS_MEMBER, EVENTS_MEMBER, BRIDGES_MEMBER, FISCAL_CODES_MEMBER, LCNAF_MEMBER,
            CURRENT_SUCCESSORS_MEMBER)
 FR_AGENCY_IRI_PREFIX = "urn:ref:federal-register-agency:"
@@ -96,6 +89,7 @@ class AgencyView:
     """The pinned members of the view, as bytes and rows."""
 
     view_id: str
+    method: str
     manifest_sha256: str
     members: dict[str, tuple[bytes, tuple[dict[str, Any], ...]]]
 
@@ -141,7 +135,9 @@ def load_agency_view(view_dir: Path = AGENCY_VIEW_DIR, pin_path: Path = AGENCY_V
     if manifest.get("viewId") != pin["viewId"] or manifest.get("schemaVersion") != pin["schemaVersion"]:
         raise ValueError("Agency registry view manifest names a different view")
     members = {}
-    for path in MEMBERS:
+    if pin["schemaVersion"] not in {"1.7", "1.8"}:
+        raise ValueError("Unsupported agency registry view")
+    for path in ((*MEMBERS, COMPONENTS_MEMBER) if pin["schemaVersion"] == "1.8" else MEMBERS):
         pinned, = (member for member in pin["members"] if member["path"] == path)
         listed, = (member for member in manifest["members"] if member["path"] == path)
         if any(listed[key] != pinned[key] for key in ("sha256", "byteLength", "rowCount")):
@@ -151,7 +147,8 @@ def load_agency_view(view_dir: Path = AGENCY_VIEW_DIR, pin_path: Path = AGENCY_V
         if table.num_rows != pinned["rowCount"]:
             raise ValueError(f"Agency registry {path} row count differs from the pin")
         members[path] = (body, tuple(table.to_pylist()))
-    return AgencyView(view_id=pin["viewId"], manifest_sha256=f"sha256:{sha256(manifest_bytes).hexdigest()}",
+    return AgencyView(view_id=pin["viewId"], method=f"agency-registry-view@{pin['schemaVersion']}",
+                      manifest_sha256=f"sha256:{sha256(manifest_bytes).hexdigest()}",
                       members=members)
 
 
@@ -282,6 +279,21 @@ def seed_agencies(view: AgencyView, fr_ids: tuple[int, ...] | None = None,
         ended[fact["agency"]] = {"event_id": None, "kind": "terminated", "originals": [fact["agency"]], "results": [],
                                  "date": fact["effective"],
                                  "evidence": f"{fact['source']['url']}#{fact['source']['sha256']}"}
+    components: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    if COMPONENTS_MEMBER in view.members:
+        occupied = set(fh_bridged_agencies(view))
+        codes = {code for row in by_id.values() for code in row["regulations_gov_codes"]}
+        prefix = "urn:ref:federal-hierarchy-org:"
+        for component in view.members[COMPONENTS_MEMBER][1]:
+            parent_id = _fr_id(component["parent"])
+            iri = component["resource_iri"]
+            code = component["regulations_gov_code"]
+            if not iri.startswith(prefix) or iri in occupied or code in codes or parent_id not in by_id:
+                raise ValueError(f"Conflicting component or missing parent for {iri}")
+            occupied.add(iri)
+            codes.add(code)
+            if parent_id in chosen:
+                components[parent_id].append({**component, "fh_id": iri.removeprefix(prefix)})
     extras = _extras(view)
     selected: list[dict[str, Any]] = []
     for fr_id in selected_ids:
@@ -299,6 +311,7 @@ def seed_agencies(view: AgencyView, fr_ids: tuple[int, ...] | None = None,
             "id": fr_id,
             "name": row["name"],
             "short_name": row["short_name"],
+            "components": components.get(fr_id, []),
             "parent_id": parent_id,
             "slug": row["slug"],
             # The single-code column (federal-agencies.agency_code) for an agency with one code; every code is an
@@ -316,7 +329,6 @@ def seed_agencies(view: AgencyView, fr_ids: tuple[int, ...] | None = None,
     return selected
 
 
-VIEW_METHOD = "agency-registry-view@1.7"
 GOV_ACTOR = "reconciler:ss-fype"
 LCNAF_BATCH_BUNDLE = "gb-agency-lcnaf-batch1"
 
@@ -372,7 +384,7 @@ def agency_records(view: AgencyView, agencies: list[dict[str, Any]], pins: Pins
             "claim_id": f"clm-{_sha16(ORGANIZATIONS_MEMBER, row['id'], 'federal_register_agency', row['slug'])}",
             "source_system": "federal_register_agency", "source_identifier": str(row["id"]),
             "raw_value": f"{FR_AGENCY_IRI_PREFIX}{row['id']}", "entity_kind": "organization",
-            "holder_system": "federal_agencies", "holder_identifier": row["slug"], "claim_source": VIEW_METHOD,
+            "holder_system": "federal_agencies", "holder_identifier": row["slug"], "claim_source": view.method,
             "upstream_status": None, "valid_from": None, "valid_through": None,
             "locator": f"{view.view_id}#{FR_AGENCY_IRI_PREFIX}{row['id']}", "source_sha256": org_sha,
         })
@@ -395,7 +407,7 @@ def agency_records(view: AgencyView, agencies: list[dict[str, Any]], pins: Pins
                     "claim_id": f"clm-{_sha16(members[system], locator, system, raw, 'federal_agencies', row['slug'])}",
                     "source_system": system, "source_identifier": value, "raw_value": raw,
                     "entity_kind": "organization", "holder_system": "federal_agencies",
-                    "holder_identifier": row["slug"], "claim_source": VIEW_METHOD,
+                    "holder_identifier": row["slug"], "claim_source": view.method,
                     "upstream_status": None, "valid_from": None, "valid_through": None,
                     "locator": f"{view.view_id}#{locator}", "source_sha256": view.sha(members[system]),
                 })
@@ -424,6 +436,21 @@ def agency_records(view: AgencyView, agencies: list[dict[str, Any]], pins: Pins
                          f"{row['basis']}, {row['parent_agreement']}); mechanical basis approved as a category "
                          f"({JUDGEMENT_VIEW_ID}#{row['link_id']}).",
         })
+    for agency in agencies:
+        for component in agency["components"]:
+            holder = component["fh_id"]
+            for system, value in (("federal_hierarchy_org", holder),
+                                  ("regulations_gov_agency", component["regulations_gov_code"])):
+                primary = system == "federal_hierarchy_org"
+                claims.append({
+                    "claim_id": f"clm-{_sha16(COMPONENTS_MEMBER, holder, system, value)}",
+                    "source_system": system, "source_identifier": value,
+                    "raw_value": component["resource_iri"] if primary else value,
+                    "entity_kind": "organization", "holder_system": None if primary else "federal_hierarchy_org",
+                    "holder_identifier": None if primary else holder, "claim_source": view.method,
+                    "upstream_status": None, "valid_from": None, "valid_through": None,
+                    "locator": f"{view.view_id}#{component['resource_iri']}", "source_sha256": view.sha(COMPONENTS_MEMBER),
+                })
     settled = settled_pairs(DUAL_CODE_CATEGORY)
     for row in agencies:
         if len(row["regulations_gov_codes"]) > 1:
@@ -434,7 +461,7 @@ def agency_records(view: AgencyView, agencies: list[dict[str, Any]], pins: Pins
                 if (("federal_agencies", row["slug"]), ("regulations_gov_agency", code)) not in settled:
                     queue.append(_queue_row(
                         DUAL_CODE_CATEGORY, DUAL_CODE_REASON, ("federal_agencies", row["slug"]),
-                        ("regulations_gov_agency", code), "identifier", None, VIEW_METHOD,
+                        ("regulations_gov_agency", code), "identifier", None, view.method,
                         f"{view.view_id}#fr{row['id']}", f"codes {row['regulations_gov_codes']}",
                         view.sha(ORGANIZATIONS_MEMBER)))
                     ruled[queue[-1]["queue_id"]] = "e3-s14-dual-code-landed"
@@ -442,7 +469,7 @@ def agency_records(view: AgencyView, agencies: list[dict[str, Any]], pins: Pins
                     "claim_id": f"clm-{_sha16(ORGANIZATIONS_MEMBER, row['id'], 'regulations_gov_agency', code)}",
                     "source_system": "regulations_gov_agency", "source_identifier": code, "raw_value": code,
                     "entity_kind": "organization", "holder_system": "federal_agencies", "holder_identifier": row["slug"],
-                    "claim_source": VIEW_METHOD, "upstream_status": None, "valid_from": None, "valid_through": None,
+                    "claim_source": view.method, "upstream_status": None, "valid_from": None, "valid_through": None,
                     "locator": f"{view.view_id}#fr{row['id']}", "source_sha256": view.sha(ORGANIZATIONS_MEMBER),
                 })
     # LCNAF batch 1 (GOV-B): the view seals exactly the mechanical rows; the judged rest waits for G2 (I1: caller's pins).

@@ -295,7 +295,8 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
             assert first_seen[row["sha256"]] == datetime.fromisoformat(SEED_OBSERVED_AT)
     assert provenance.pop("federal_agencies") == "retained_refspec_agency_registry_view"
     assert provenance.pop("federal_agency_events") == "retained_refspec_agency_registry_view"
-    for member in ("federal_agency_bridges", "federal_agency_fiscal_codes", "federal_agency_lcnaf_links"):
+    for member in ("federal_agency_bridges", "federal_agency_fiscal_codes", "federal_agency_lcnaf_links",
+                   "federal_agency_components"):
         assert provenance.pop(member) == "retained_refspec_agency_registry_view"
     assert provenance.pop("federal_agency_history") == "retained_refspec_agency_history"
     assert provenance.pop("sam") == "retained_sam_public_pin"
@@ -879,7 +880,7 @@ def test_dated_successions_land_and_the_walk_matches_the_view(seed_release) -> N
 
     agencies = {row["org_id"]: row for row in pq.read_table(tables / "linked/organizations.parquet", filters=[
         ("org_kind", "=", "federal_agency")]).to_pylist()}
-    assert len(agencies) == 463  # 460 + NBS, ACTION and FHFB (G2-Q1)
+    assert len(agencies) == 464  # The original FR entities and the FH-only CISA component.
     resolution = {row["entity_id"]: row for row in pq.read_table(tables / "answers/entity-resolution.parquet", filters=[
         ("entity_id", "in", sorted(agencies))]).to_pylist()}
     identifiers = pq.read_table(tables / "linked/entity-identifiers.parquet", filters=[
@@ -945,7 +946,16 @@ def test_dated_successions_land_and_the_walk_matches_the_view(seed_release) -> N
                                        for vf in [row["valid_from"]]} == {None}
     assert {("regulations_gov_agency", "FHFB", None), ("lcnaf", "no91008750", None)} <= held(
         org("federal-housing-finance-board"))
-    assert sum(e["event_kind"] == "renamed" for e in events) == 10
+    cisa = ledger.id_for("organization", "federal_hierarchy_org", "500044551")
+    assert agencies[cisa]["parent_org_id"] == org("homeland-security-department")
+    published, = pq.read_table(tables / "answers/organization-crosswalk.parquet",
+                               filters=[("agency_code", "=", "CISA")]).to_pylist()
+    assert (published["org_id"], published["status"], published["audience"], published["agency_id"]) == (
+        cisa, "active", "publishable", None)
+    assert held(cisa) == {("federal_hierarchy_org", "500044551", None), ("regulations_gov_agency", "CISA", None)}
+    assert [(e["event_kind"], e["effective_on"]) for e in events if e["entity_id"] == cisa] == [
+        ("renamed", date(2018, 11, 16))]
+    assert sum(e["event_kind"] == "renamed" and e["entity_id"] != cisa for e in events) == 10
     # The retired hold path emits nothing new; its two closed rows stay as the settlement record (rulings.SETTLED_RECORDS).
     queue = pq.read_table(tables / "linked/review-queue.parquet",
                           columns=["queue_id", "category", "disposition", "ruling"]).to_pylist()

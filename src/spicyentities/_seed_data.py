@@ -7,7 +7,7 @@ import json
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
 from typing import Any
 
@@ -452,7 +452,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             role="source_record",
             origin="rule",
             granularity="One federal department, independent agency, or sub-tier unit on the Federal Register agency roster.",
-            description="All Federal Register agencies of RefSpec's Agency Registry View 1.7 with identifiers, bridged roster identifiers and parent links.",
+            description="All Federal Register agencies of RefSpec's Agency Registry View with identifiers, bridged roster identifiers and parent links.",
             properties=[
                 _col("agency_id", "string", "Canonical Federal Register agency slug.", pk_pos=1, pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$"),
                 _col("fr_numeric_id", "integer", "Federal Register API numeric agency identifier.", required=True),
@@ -464,7 +464,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("fpds_agency_code", "string", "FPDS / SAM 4-character awarding agency/office code, when the agency's bridged Federal Hierarchy record carries exactly one. A typed single-family column: the native code its definition's grammar requires; source/agency-fiscal-codes keeps the namespaced URN.", pattern=r"^[0-9A-Z]{2,6}$"),
                 _col("agency_code", "string", "Regulations.gov agency code the registry view records as reviewed for this agency, when it records one.", defn="regulations-gov-agency-code"),
                 _col("successor_agency_id", "string", "agency_id of the agency's rename successor (a one-to-one REF-072 event with no partial functions that the owner did not rule an absorption), dated by that event; merges, splits and transfers are lifecycle events.", pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$"),
-                _col("ecfr_slug", "string", "eCFR agency slug, when the registry view bridges exactly one eCFR agency to the agency (Views 1.6 and 1.7 bridge 18)."),
+                _col("ecfr_slug", "string", "eCFR agency slug, when the registry view bridges exactly one eCFR agency to the agency."),
                 _col("status", "string", "Operational status (ACTIVE or INACTIVE), when known. INACTIVE marks an agency that ended in a dated REF-072 rename, merge, split or transfer the seed applies, or in a RefSpec agency-history termination fact; an open succession (agencies.OPEN_SUCCESSIONS) leaves it null."),
                 _col("start_date", "date", "Statutory establishment or reorganization start date. Filled only from a REF-072 rename (successor_id) succession that results in this agency; receiving another agency's functions in a merge, split or transfer does not start an agency."),
                 _col("end_date", "date", "Termination or succession end date when inactive: the date of the REF-072 succession event or of the RefSpec agency-history termination fact that ended the agency."),
@@ -665,7 +665,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             "agency-fiscal-codes",
             role="source_record",
             origin="third_party",
-            granularity="One USAspending fiscal code RefSpec's Agency Registry View 1.7 attaches to a Federal Hierarchy record.",
+            granularity="One USAspending fiscal code RefSpec's Agency Registry View attaches to a Federal Hierarchy record.",
             description="The view's agencyRegistryFiscalCodes member (REF-083): FPDS agency codes (identifiers) and CGAC/FREC codes (attributes, never merge keys), every value a namespaced URN from REF-083's closed list. agency_id names the Federal Register agency when the view bridges the holder to one; only those FPDS codes are entity identifiers (fpds_agency).",
             properties=[
                 _col("holder", "string", "Federal Hierarchy record IRI the code is attached to (urn:ref:federal-hierarchy-org:<id>).", pk_pos=1),
@@ -1835,13 +1835,8 @@ def _agency_spec(row: Mapping[str, Any], by_fr: Mapping[int, Mapping[str, Any]],
     return spec
 
 
-def _entity_specs(agencies: Sequence[Mapping[str, Any]], uei: str, legal_business_name: str,
-                  ledger: Ledger | None, pins: Pins, *, landing: Any = None,
-                  witnesses: Any = None) -> list[dict[str, Any]]:
-    """Seed entities keyed by issuance anchor; IDs come from the ledger, never from names.
-
-    `ledger` is the one the caller resolves against (default: the repository ledger): the landing's issuance
-    decisions read the same one (F2)."""
+def _agency_specs(agencies: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Resolve FR succession first. An FH component has an independent identity under its FR parent."""
     by_fr = {row["id"]: dict(row) for row in agencies}
     predecessors: dict[int, list[Mapping[str, Any]]] = {}
     for row in by_fr.values():
@@ -1851,6 +1846,34 @@ def _entity_specs(agencies: Sequence[Mapping[str, Any]], uei: str, legal_busines
                 raise ValueError(f"Agency {row['successor_id']} takes renames on two dates")
     # A renamed agency's records belong to its successor's entity.
     specs = [_agency_spec(row, by_fr, predecessors) for row in by_fr.values() if row["successor_id"] is None]
+    for row in by_fr.values():
+        for component in row["components"]:
+            anchor = ("federal_hierarchy_org", component["fh_id"])
+            code = component["regulations_gov_code"]
+            parent = _agency_root(row["id"], by_fr)
+            spec = _org(anchor, component["name"], "federal_agency", audience="publishable",
+                        parent=("federal_agencies", parent["slug"]),
+                        identifiers=[anchor, ("regulations_gov_agency", code)])
+            when = date.fromisoformat(component["renamed_on"])
+            spec["labels"] = [
+                ("canonical", component["name"], when, None),
+                ("short", code, when, None),
+                ("former", component["former_name"], None, when - timedelta(days=1)),
+            ]
+            evidence = f"{component['source_url']}#{component['source_sha256']}"
+            spec["events"] = [("renamed", when, None, evidence)]
+            specs.append(spec)
+    return specs
+
+
+def _entity_specs(agencies: Sequence[Mapping[str, Any]], uei: str, legal_business_name: str,
+                  ledger: Ledger | None, pins: Pins, *, landing: Any = None,
+                  witnesses: Any = None) -> list[dict[str, Any]]:
+    """Seed entities keyed by issuance anchor; IDs come from the ledger, never from names.
+
+    `ledger` is the one the caller resolves against (default: the repository ledger): the landing's issuance
+    decisions read the same one (F2)."""
+    specs = _agency_specs(agencies)
     morgan = ("bioguide", "X999992")
     # The constructed fixtures below (fictional people and organizations, X99999*/9999999*) exist to
     # exercise the guards, not to be published: they stay internal_evidence_only (ss-kssi R3). The

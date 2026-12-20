@@ -214,7 +214,7 @@
       "logicalType": "object",
       "physicalType": "table",
       "dataGranularityDescription": "One federal department, independent agency, or sub-tier unit on the Federal Register agency roster.",
-      "description": "All Federal Register agencies of RefSpec's Agency Registry View 1.7 with identifiers, bridged roster identifiers and parent links.",
+      "description": "All Federal Register agencies of RefSpec's Agency Registry View with identifiers, bridged roster identifiers and parent links.",
       "properties": [
         {
           "name": "agency_id",
@@ -309,7 +309,7 @@
           "name": "ecfr_slug",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "eCFR agency slug, when the registry view bridges exactly one eCFR agency to the agency (Views 1.6 and 1.7 bridge 18)."
+          "description": "eCFR agency slug, when the registry view bridges exactly one eCFR agency to the agency."
         },
         {
           "name": "status",
@@ -1213,7 +1213,7 @@
       "name": "agency_fiscal_codes",
       "logicalType": "object",
       "physicalType": "table",
-      "dataGranularityDescription": "One USAspending fiscal code RefSpec's Agency Registry View 1.7 attaches to a Federal Hierarchy record.",
+      "dataGranularityDescription": "One USAspending fiscal code RefSpec's Agency Registry View attaches to a Federal Hierarchy record.",
       "description": "The view's agencyRegistryFiscalCodes member (REF-083): FPDS agency codes (identifiers) and CGAC/FREC codes (attributes, never merge keys), every value a namespaced URN from REF-083's closed list. agency_id names the Federal Register agency when the view bridges the holder to one; only those FPDS codes are entity identifiers (fpds_agency).",
       "properties": [
         {

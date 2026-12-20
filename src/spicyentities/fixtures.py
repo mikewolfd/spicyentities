@@ -1,7 +1,7 @@
 """Compact synthetic fixture generator for zero-artifacts builds and fast guard failcases.
 
 Provides a complete, schema-valid, guard-passing SpicyEntities dataset using only
-in-repo vendored fixtures (RefSpec Agency Registry View 1.7, the pinned 3M SAM
+in-repo vendored fixtures (RefSpec Agency Registry View 1.8, the pinned 3M SAM
 record, constructed seed records) plus compact synthetic stand-ins for Phase 2
 entities (legislators, committees, federal courts, witnesses, review queue, and
 identifier attributes). Zero dependency on `../artifacts/` Phase 2 bundles or
@@ -27,7 +27,7 @@ from spicyentities._seed_data import (
     SEED_METHOD,
     SEED_SPONSOR_MENTION,
     _agency_rows,
-    _agency_spec,
+    _agency_specs,
     _build_entity_matches,
     _judgement,
     _org,
@@ -66,9 +66,9 @@ FIXTURE_WITNESS_EXPECTED: Mapping[str, int] = {"events": 2, "quarantined": 1}
 # Transitive closure (parents + successions) of the agencies exercised by guard failcases and every
 # agency lifecycle pattern: active departments/sub-agencies, rename (HCFA->CMS), merge (PPRC/ProPAC->MedPAC),
 # split (ICC->STB/DOT, BOEMRE->BOEM/BSEE), open succession + 2-hop walk (BOEM/BSEE->MMA), transfer
-# (NCLIS->IMLS), termination (Panama Canal Commission), and dual regulations.gov codes (ACHP).
+# (NCLIS->IMLS), FH-only component (CISA under DHS), termination (Panama Canal Commission), and dual regulations.gov codes (ACHP).
 FIXTURE_AGENCY_IDS: tuple[int, ...] = (
-    19, 45, 49, 145, 159, 221, 225, 253, 268, 284, 320, 342,
+    19, 45, 49, 145, 159, 221, 225, 227, 253, 268, 284, 320, 342,
     400, 407, 440, 481, 492, 543, 559, 568, 575, 576, 591, 627,
 )
 
@@ -567,14 +567,7 @@ def _constructed_and_agency_specs(
     uei: str,
     legal_business_name: str,
 ) -> list[dict[str, Any]]:
-    by_fr = {row["id"]: dict(row) for row in agencies}
-    predecessors: dict[int, list[Mapping[str, Any]]] = {}
-    for row in by_fr.values():
-        if row["successor_id"] is not None:
-            predecessors.setdefault(row["successor_id"], []).append(row)
-            if by_fr[row["successor_id"]].setdefault("_renamed_on", row["succession_date"]) != row["succession_date"]:
-                raise ValueError(f"Agency {row['successor_id']} takes renames on two dates")
-    specs = [_agency_spec(row, by_fr, predecessors) for row in by_fr.values() if row["successor_id"] is None]
+    specs = _agency_specs(agencies)
     morgan = ("bioguide", "X999992")
     specs += [
         _person(("bioguide", "X999991"), "Avery Example", "avery example", "legislator", birth_year=1940,

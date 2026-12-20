@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -95,7 +96,20 @@ def test_fixture_seed_rows_cover_all_domains_and_valid_witness_chain(monkeypatch
     rows = fixture_seed_rows(sha_by_system, agencies, sam_row, build_fixture_ledger())
 
     assert len(rows["linked/people"]) == 11
-    assert len(rows["linked/organizations"]) == 36
+    assert len(rows["linked/organizations"]) == 38
+    # CISA is under DHS and has no FR identity of its own. The statutory rename is one identity.
+    orgs = {row["org_id"]: row for row in rows["linked/organizations"]}
+    cisa, = [row for row in orgs.values() if row["canonical_name"] == "Cybersecurity and Infrastructure Security Agency"]
+    assert orgs[cisa["parent_org_id"]]["canonical_name"] == "Homeland Security Department"
+    assert (cisa["org_kind"], cisa["status"], cisa["audience"]) == ("federal_agency", "active", "publishable")
+    key = cisa["org_id"]
+    assert {(r["source_system"], r["source_identifier"], r["is_primary"])
+            for r in rows["linked/entity-identifiers"] if r["org_id"] == key} == {
+        ("federal_hierarchy_org", "500044551", True), ("regulations_gov_agency", "CISA", False)}
+    labels = {r["label"]: (r["valid_from"], r["valid_through"])
+              for r in rows["linked/entity-labels"] if r["entity_id"] == key}
+    assert labels["National Protection and Programs Directorate"] == (None, date(2018, 11, 15))
+    assert labels["CISA"] == labels[cisa["canonical_name"]] == (date(2018, 11, 16), None)
     assert len(rows["linked/entity-identifiers"]) > 50
     assert len(rows["linked/entity-judgements"]) > 40
     assert len(rows["linked/entity-redirects"]) >= 3

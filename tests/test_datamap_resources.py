@@ -64,8 +64,8 @@ def test_agency_view_pin_loads_every_agency_with_codes_and_the_hcfa_rename() -> 
     view = load_agency_view()
     assert len(view.rows) == 473
     assert len(view.events) == 39
-    # RefSpec tools/build_agency_registry_view.py VIEW_MANIFEST_SHA256 (REF-084, View 1.7).
-    assert view.manifest_sha256 == "sha256:e7e58a2263847dc11a09f7c787d10792058fa9a2a273f53b9c96563a4d427ade"
+    # RefSpec tools/build_agency_registry_view.py VIEW_MANIFEST_SHA256 (REF-087, View 1.8).
+    assert view.manifest_sha256 == "sha256:999a68abff9dce2d5f1c91088166c0dedbc9ae0488e16c54fa14642ee115b036"
     every = seed_agencies(view)
     assert len(every) == 473
     by_id = {row["id"]: row for row in every}
@@ -136,8 +136,21 @@ def test_agency_fiscal_codes_are_namespaced_and_cgac_never_an_identifier() -> No
         "federal_hierarchy_org", "ecfr_agency", "opm_subelement", "fpds_agency", "lcnaf", "federal_register_agency",
         "regulations_gov_agency"}
     assert sorted(c["source_identifier"] for c in records["claims"] if c["source_system"] == "regulations_gov_agency") == [
-        "ACHP", "CDFI", "CDFIF", "CNCS", "CORP", "FPPO", "HPAC", "OFPP"]
+        "ACHP", "CDFI", "CDFIF", "CISA", "CNCS", "CORP", "FPPO", "HPAC", "OFPP"]
     assert sum(claim["source_system"] == "lcnaf" for claim in records["claims"]) == 79
+
+
+def test_hierarchy_component_cannot_claim_the_parent_code_or_an_fr_bridge() -> None:
+    from dataclasses import replace
+
+    from spicyentities.agencies import COMPONENTS_MEMBER, fh_bridged_agencies
+
+    view = load_agency_view()
+    body, (component,) = view.members[COMPONENTS_MEMBER]
+    for change in ({"regulations_gov_code": "DHS"}, {"resource_iri": next(iter(fh_bridged_agencies(view)))}):
+        planted = replace(view, members={**view.members, COMPONENTS_MEMBER: (body, ({**component, **change},))})
+        with pytest.raises(ValueError, match="Conflicting component"):
+            seed_agencies(planted)
 
 
 def test_agency_fiscal_codes_refuse_a_bare_code() -> None:
@@ -156,6 +169,7 @@ def test_agency_fiscal_codes_refuse_a_bare_code() -> None:
 @pytest.mark.parametrize("member", [
     "view-manifest.json", "tables/agency-registry-organizations.parquet", "tables/agency-registry-events.parquet",
     "tables/agency-registry-fiscal-codes.parquet", "tables/agency-registry-current-successors.parquet",
+    "tables/agency-registry-components.parquet",
 ])
 def test_agency_view_refuses_changed_bytes(tmp_path: Path, member: str) -> None:
     copy = tmp_path / "view"

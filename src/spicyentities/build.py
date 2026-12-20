@@ -37,6 +37,7 @@ from spicyentities._seed_data import (
 from spicyentities._tree import write_tree
 from spicyentities.agencies import (
     BRIDGES_MEMBER,
+    COMPONENTS_MEMBER,
     FISCAL_CODES_MEMBER,
     LCNAF_MEMBER,
     AgencyView,
@@ -403,7 +404,7 @@ DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
 }
 # The view members retained as originals beside the organizations and events.
 AGENCY_VIEW_SOURCES = {"federal_agency_bridges": BRIDGES_MEMBER, "federal_agency_fiscal_codes": FISCAL_CODES_MEMBER,
-                       "federal_agency_lcnaf_links": LCNAF_MEMBER}
+                       "federal_agency_lcnaf_links": LCNAF_MEMBER, "federal_agency_components": COMPONENTS_MEMBER}
 # Prefix for release IDs that also identify exact version membership.
 SEED_RELEASE_ID = f"urn:spicyentities:release:{SEED_VERSION}"
 SEED_AUTHORITY = "urn:spicyentities"

@@ -1,7 +1,7 @@
 """Compact synthetic fixture generator for zero-artifacts builds and fast guard failcases.
 
 Provides a complete, schema-valid, guard-passing SpicyEntities dataset using only
-in-repo vendored fixtures (RefSpec Agency Registry View 1.8, the pinned 3M SAM
+in-repo vendored fixtures (RefSpec Agency Registry View 1.9, the pinned 3M SAM
 record, constructed seed records) plus compact synthetic stand-ins for Phase 2
 entities (legislators, committees, federal courts, witnesses, review queue, and
 identifier attributes). Zero dependency on `../artifacts/` Phase 2 bundles or

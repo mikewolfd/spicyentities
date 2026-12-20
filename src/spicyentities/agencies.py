@@ -1,4 +1,4 @@
-"""Agencies from RefSpec Agency Registry View 1.8 (REF-088), vendored by digest pin.
+"""Agencies from RefSpec Agency Registry View 1.9 (REF-089), vendored by digest pin.
 
 The Federal Register roster retains its numeric IDs and slugs. Components
 that appear only in Federal Hierarchy use their own anchors and cite the
@@ -33,8 +33,8 @@ from spicyentities.rulings import DUAL_CODE_CATEGORY, DUAL_CODE_REASON, settled_
 if TYPE_CHECKING:
     from spicyentities.bundles import Pins
 
-AGENCY_VIEW_DIR = FIXTURES_DIR / "agency-registry-view-1.8"
-AGENCY_VIEW_PIN_PATH = FIXTURES_DIR / "agency-registry-view-1.8.pin.json"
+AGENCY_VIEW_DIR = FIXTURES_DIR / "agency-registry-view-1.9"
+AGENCY_VIEW_PIN_PATH = FIXTURES_DIR / "agency-registry-view-1.9.pin.json"
 AGENCY_HISTORY_PATH = FIXTURES_DIR / "agency-history-2026-12-05.json"
 AGENCY_HISTORY_PIN_PATH = FIXTURES_DIR / "agency-history-2026-12-05.pin.json"
 ORGANIZATIONS_MEMBER = "tables/agency-registry-organizations.parquet"
@@ -70,14 +70,17 @@ OPEN_SUCCESSIONS: dict[str, str] = {
 # (Proclamation 6662), FHFB -> FHFA (FHFA existed from 2008-07-30, FR Doc 2018-16972). Each original keeps its own
 # entity and ends inactive, as a transfer; RefSpec's sealed decisions are not reopened.
 ABSORBED_EVENTS = frozenset({"event:fr306", "event:fr557", "event:fr175"})
-# The view release whose rows the agency judgements were first recorded under. Judgements are history
-# (guard:judgement-history-preserved): a later view re-cites none of them. View 1.7 adds events only; its bridges and
-# LCNAF members are byte-identical to 1.6's and its organizations keep every (fr_id, slug), which JUDGED_ROWS pins, so
-# a view that changes any judged row refuses until its judgements are dated to it.
+# Each judgement must keep its original citation (guard:judgement-history-preserved).
+# REF-089 adds a dated batch to the same Parquet file. Pin each batch's complete
+# rows independently of file layout, including the date used to separate them.
 JUDGEMENT_METHOD = "agency-registry-view@1.6"
 JUDGEMENT_VIEW_ID = "urn:ref:agency-registry-view:f0e62157e6380f2f46e1635a62c4f90bc87a7ca43a2de3b8eedae68f64ffb09b"
+REF089_METHOD = "agency-registry-view@1.9"
+REF089_VIEW_ID = "urn:ref:agency-registry-view:818fe1b85ae8cc1d2e73245f0847b23bbd0f78091556358ff0a80f256896e2e9"
+REF089_DECIDED_ON = "2026-12-20"
+REF089_DIGEST = "10581934286f9d99716fcacac08b9b9d3708a24ed28b68c3af55eed4b5889cc1"
 JUDGED_ROWS = {
-    BRIDGES_MEMBER: "1ec2b4027496a2789b3c54d179e702ce61ecd8d300f2ac205788f4d987c6aefe",
+    BRIDGES_MEMBER: "c77450499a237e62b7498b431d256a31409159486615e1c73c83f0937f87c099",
     LCNAF_MEMBER: "8d918179b3284a60ae20f0695bb5afc599478d0500b6aa732830b732edef8b00",
     # sha256 of the sorted "fr_id|slug" lines of the organizations member.
     ORGANIZATIONS_MEMBER: "713e133d4eb86a7aa03c55f100165118e8ca88cdd193d6b6e223a2242db66910",
@@ -135,9 +138,9 @@ def load_agency_view(view_dir: Path = AGENCY_VIEW_DIR, pin_path: Path = AGENCY_V
     if manifest.get("viewId") != pin["viewId"] or manifest.get("schemaVersion") != pin["schemaVersion"]:
         raise ValueError("Agency registry view manifest names a different view")
     members = {}
-    if pin["schemaVersion"] not in {"1.7", "1.8"}:
+    if pin["schemaVersion"] not in {"1.7", "1.8", "1.9"}:
         raise ValueError("Unsupported agency registry view")
-    for path in ((*MEMBERS, COMPONENTS_MEMBER) if pin["schemaVersion"] == "1.8" else MEMBERS):
+    for path in ((*MEMBERS, COMPONENTS_MEMBER) if pin["schemaVersion"] != "1.7" else MEMBERS):
         pinned, = (member for member in pin["members"] if member["path"] == path)
         listed, = (member for member in manifest["members"] if member["path"] == path)
         if any(listed[key] != pinned[key] for key in ("sha256", "byteLength", "rowCount")):
@@ -163,6 +166,26 @@ def load_agency_history(path: Path = AGENCY_HISTORY_PATH, pin_path: Path = AGENC
 
 def history_bytes(path: Path = AGENCY_HISTORY_PATH, pin_path: Path = AGENCY_HISTORY_PIN_PATH) -> bytes:
     return _verified(path, json.loads(pin_path.read_bytes()))
+
+
+def _bridge_digest(rows: list[dict[str, Any]]) -> str:
+    ordered = sorted(rows, key=lambda r: r["candidate_id"])
+    return sha256(json.dumps(ordered, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _ref089_bridges(view: AgencyView) -> set[str]:
+    original, added = [], []
+    for row in view.members[BRIDGES_MEMBER][1]:
+        batch = added if row["decision"]["decided_on"] == REF089_DECIDED_ON else original
+        batch.append(row)
+    if _bridge_digest(original) != JUDGED_ROWS[BRIDGES_MEMBER]:
+        raise ValueError("Agency registry view changes judged rows from View 1.6")
+    if view.method == REF089_METHOD:
+        if view.view_id != REF089_VIEW_ID or _bridge_digest(added) != REF089_DIGEST:
+            raise ValueError("Agency registry view changes judged rows from View 1.9")
+    elif added:
+        raise ValueError("Agency registry view predates the REF-089 decisions")
+    return {row["candidate_id"] for row in added}
 
 
 def _slugs_digest(view: AgencyView) -> str:
@@ -368,9 +391,9 @@ def agency_records(view: AgencyView, agencies: list[dict[str, Any]], pins: Pins
     members = {"federal_hierarchy_org": BRIDGES_MEMBER, "ecfr_agency": BRIDGES_MEMBER,
                "opm_subelement": BRIDGES_MEMBER, "regulations_gov_agency": BRIDGES_MEMBER,
                "fpds_agency": FISCAL_CODES_MEMBER, "lcnaf": LCNAF_MEMBER}
-    judged = {**{member: view.sha(member) for member in (BRIDGES_MEMBER, LCNAF_MEMBER)},
-              ORGANIZATIONS_MEMBER: _slugs_digest(view)}
-    if changed := sorted(member for member, digest in JUDGED_ROWS.items() if judged[member] != digest):
+    additions = _ref089_bridges(view)
+    judged = {LCNAF_MEMBER: view.sha(LCNAF_MEMBER), ORGANIZATIONS_MEMBER: _slugs_digest(view)}
+    if changed := sorted(member for member, digest in judged.items() if JUDGED_ROWS[member] != digest):
         raise ValueError(f"Agency registry view changes judged rows ({', '.join(changed)}); date their judgements "
                          f"to the new view before landing it")
     claims, judgements, queue, fiscal = [], [], [], []
@@ -418,11 +441,13 @@ def agency_records(view: AgencyView, agencies: list[dict[str, Any]], pins: Pins
         system, value = BRIDGE_SYSTEMS[prefix], row["object"].removeprefix(prefix)
         if fr not in by_fr or (system == "regulations_gov_agency" and value not in by_fr[fr]["regulations_gov_codes"]):
             continue
+        method, citation = ((REF089_METHOD, REF089_VIEW_ID) if row["candidate_id"] in additions
+                            else (JUDGEMENT_METHOD, JUDGEMENT_VIEW_ID))
         judgements.append({
             "kind": "organization", "left": ("federal_agencies", slug[fr]), "right": (system, value),
-            "judgement": "positive", "grade": row["evidence_tier"], "method": JUDGEMENT_METHOD,
+            "judgement": "positive", "grade": row["evidence_tier"], "method": method,
             "created_at": decided(row["decision"]), "actor": GOV_ACTOR, "audience": "publishable",
-            "rationale": f"{row['reasoning']} ({row['basis']}; {JUDGEMENT_VIEW_ID}#{row['candidate_id']})",
+            "rationale": f"{row['reasoning']} ({row['basis']}; {citation}#{row['candidate_id']})",
         })
     for row in view.members[LCNAF_MEMBER][1]:
         fr = _fr_id(row["fr_resource"])

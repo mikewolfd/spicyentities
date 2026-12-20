@@ -64,8 +64,8 @@ def test_agency_view_pin_loads_every_agency_with_codes_and_the_hcfa_rename() -> 
     view = load_agency_view()
     assert len(view.rows) == 473
     assert len(view.events) == 39
-    # RefSpec tools/build_agency_registry_view.py VIEW_MANIFEST_SHA256 (REF-088, View 1.8).
-    assert view.manifest_sha256 == "sha256:999a68abff9dce2d5f1c91088166c0dedbc9ae0488e16c54fa14642ee115b036"
+    # RefSpec tools/build_agency_registry_view.py VIEW_MANIFEST_SHA256 (REF-089, View 1.9).
+    assert view.manifest_sha256 == "sha256:33eff691dd5ca0157d68484c7d06f8d65761ece54114bd8b3d7e06d8d422559c"
     every = seed_agencies(view)
     assert len(every) == 473
     by_id = {row["id"]: row for row in every}
@@ -199,16 +199,39 @@ def test_a_termination_fact_never_overrides_a_succession_event() -> None:
 
 
 def test_a_view_that_changes_judged_rows_refuses_until_its_judgements_are_redated() -> None:
-    """Agency judgements keep the view that recorded them (guard:judgement-history-preserved); View 1.7 changes no
-    judged row, and one that renames a slug refuses instead of silently re-citing 596 judgements."""
     from dataclasses import replace
 
-    from spicyentities.agencies import JUDGEMENT_METHOD, ORGANIZATIONS_MEMBER, agency_records
+    from spicyentities.agencies import BRIDGES_MEMBER, JUDGEMENT_METHOD, ORGANIZATIONS_MEMBER, agency_records
 
+    previous = AGENCY_VIEW_DIR.parent / "agency-registry-view-1.8"
+    old = load_agency_view(previous, previous.parent / f"{previous.name}.pin.json")
+    original = agency_records(old, seed_agencies(old), _EMPTY_PINS)["judgements"]
     view = load_agency_view()
     records = agency_records(view, seed_agencies(view), _EMPTY_PINS)
-    assert {row["method"] for row in records["judgements"]} == {JUDGEMENT_METHOD} == {"agency-registry-view@1.6"}
-    assert len(records["judgements"]) == 596
+    kept = [row for row in records["judgements"] if row["method"] == JUDGEMENT_METHOD]
+    assert len(kept) == len(original) == 596
+    assert all(row in kept for row in original)
+    new = [row for row in records["judgements"] if row["method"] == "agency-registry-view@1.9"]
+    assert len(new) == len(records["judgements"]) - len(kept) == 29
+    for row in new:
+        assert row["grade"] == "E4" and row["right"][0] == "federal_hierarchy_org"
+        assert row["created_at"].date().isoformat() == "2026-12-20"
+        assert view.view_id + "#" in row["rationale"]
+    codes = {c["source_identifier"]: c["holder_identifier"] for c in records["claims"]
+             if c["source_system"] == "fpds_agency"}
+    assert len(codes) == 42
+    assert codes["0500"] == "government-accountability-office"
+    assert codes["7000"] == "homeland-security-department"
+    assert "7061" not in codes  # CISA remains a separate component.
+
+    body, rows = view.members[BRIDGES_MEMBER]
+    prior, added = rows[0], next(r for r in rows if r["candidate_id"] == "same:fr20:fh:300000042")
+    for target in (prior, added):
+        altered = tuple({**r, "reasoning": "changed"} if r is target else r for r in rows)
+        for tamper in (altered, tuple(r for r in rows if r is not target), (*rows, target)):
+            planted = replace(view, members={**view.members, BRIDGES_MEMBER: (body, tamper)})
+            with pytest.raises(ValueError, match="changes judged rows"):
+                agency_records(planted, seed_agencies(planted), _EMPTY_PINS)
     body, rows = view.members[ORGANIZATIONS_MEMBER]
     renamed = tuple({**row, "slug": "renamed-" + row["slug"]} if row["fr_id"] == 12 else row for row in rows)
     planted = replace(view, members={**view.members, ORGANIZATIONS_MEMBER: (body, renamed)})

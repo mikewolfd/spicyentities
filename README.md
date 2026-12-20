@@ -367,7 +367,7 @@ and reviewed corrections separately.
 - `src/spicyentities/ddk_sidecar.py`: Zero-copy `ddk-remote-pointer-v1` + Iceberg v2 DDK sidecar publisher targeting `ddk-catalogs/spicyentities/` for live serving on `https://ddk.spicygov.ai`.
 - `src/spicyentities/refresh.py` and `.github/workflows/release-refresh.yml`: Fail-closed `seed-vNext` refresh orchestrator (`check`, `run`, `summary`) and scheduled/manual GitHub Actions release refresh workflow.
 - `src/spicyentities/viewer.py` and `viewer/theme.json`: DDK viewer configuration generator and Entity Profile theme.
-- `fixtures/`: Digest-pinned in-repo inputs (RefSpec Agency Registry View 1.7, agency termination history, 3M SAM public fixture).
+- `fixtures/`: Digest-pinned in-repo inputs (RefSpec Agency Registry View 1.9 and earlier issuance and judgement inputs, agency termination history, 3M SAM public fixture).
 - `bundles/phase2.pin.json` and `ledger/`: Digest pins for external Phase 2 acquisition bundles (`SPICYENTITIES_BUNDLES_ROOT`) and the append-only sharded entity ID ledger (`SPICYENTITIES_LEDGER_STORE`).
 - `tests/`: Offline unit tests, privacy/audience tests, public exporter tests, acquisition tests, and DocSpec SQL guard failcases (`tests/failcases/`, `tests/test_failcases.py`).
 

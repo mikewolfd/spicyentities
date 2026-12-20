@@ -1,0 +1,56 @@
+{
+  "view": "RefSpec Agency Registry View 1.9",
+  "decision": "RefSpec docs/decisions.md#ref-089",
+  "viewId": "urn:ref:agency-registry-view:818fe1b85ae8cc1d2e73245f0847b23bbd0f78091556358ff0a80f256896e2e9",
+  "schemaVersion": "1.9",
+  "builtWith": "RefSpec tools/build_agency_registry_view.py --schema-version 1.9 --deep-verify at b04e3364eee461578ff7db9479ff7dfd0a6d7d84",
+  "manifest": {
+    "path": "view-manifest.json",
+    "sha256": "sha256:33eff691dd5ca0157d68484c7d06f8d65761ece54114bd8b3d7e06d8d422559c",
+    "byteLength": 7064
+  },
+  "members": [
+    {
+      "path": "tables/agency-registry-bridges.parquet",
+      "sha256": "sha256:a693a778505141a44ca9f96c60f0d2a156d4d5a6de9433387cebc0665517306e",
+      "byteLength": 17652,
+      "rowCount": 73
+    },
+    {
+      "path": "tables/agency-registry-events.parquet",
+      "sha256": "sha256:ce43e262b91536ec810069636c692dd9737fa7f9a863e27c9bcae7b18a650c2d",
+      "byteLength": 29603,
+      "rowCount": 39
+    },
+    {
+      "path": "tables/agency-registry-current-successors.parquet",
+      "sha256": "sha256:a0748fc8a4c85e9b3516136f5289cc3925cedf67a0e128dc864f000cc240e1f6",
+      "byteLength": 1243,
+      "rowCount": 38
+    },
+    {
+      "path": "tables/agency-registry-organizations.parquet",
+      "sha256": "sha256:ec03d4b2e99a9147bf55878064e0e24735a2dcf4eb18b2477fe6044d226bdfa8",
+      "byteLength": 22071,
+      "rowCount": 473
+    },
+    {
+      "path": "tables/agency-registry-lcnaf-links.parquet",
+      "sha256": "sha256:8d918179b3284a60ae20f0695bb5afc599478d0500b6aa732830b732edef8b00",
+      "byteLength": 9385,
+      "rowCount": 79
+    },
+    {
+      "path": "tables/agency-registry-fiscal-codes.parquet",
+      "sha256": "sha256:f6c90cece2a14c2239940fa1203de79c2a839622358c2f8546e0ec74120f0238",
+      "byteLength": 27092,
+      "rowCount": 2161
+    },
+    {
+      "path": "tables/agency-registry-components.parquet",
+      "sha256": "sha256:08d0bc400418aca608dd5e6c31e54c4613cc94d6b1986ccad8389067b40932d9",
+      "byteLength": 4346,
+      "rowCount": 1
+    }
+  ]
+}

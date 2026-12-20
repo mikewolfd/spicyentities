@@ -315,7 +315,8 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # seed-v63 disambiguates a school from a policy institute in hearing links.
 # seed-v64 distinguishes the named party from an employer, place or short alias.
 # seed-v65 qualifies additional status-only and joined-person listings.
-SEED_VERSION = "seed-v65"
+# seed-v66 attaches the REF-089 agency identifiers to existing organizations.
+SEED_VERSION = "seed-v66"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/organization-history": ("zz-organization-history",),

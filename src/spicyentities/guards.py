@@ -24,6 +24,7 @@ from typing import Any
 from refspec.spicyentities.definitions import definition_path
 
 from spicyentities.agencies import OPEN_SUCCESSIONS
+from spicyentities.hearing_representation import HELD as REPRESENTATION_HOLDS
 from spicyentities.rulings import (
     PUBLIC_FEDERAL_RECORDS,
     WITHDRAWN_QUEUE_ROWS,
@@ -1767,7 +1768,7 @@ def disputed_hearing_target(alias: str) -> str:
         f"({alias}.relationship_type = 'testified_representing' AND ("
         f"({alias}.object_system = 'sam' AND {alias}.object_identifier IN ({_in(DISPUTED_HEARING_UEIS)})) "
         f"OR ({alias}.subject_system = 'ct_witness_appearance' "
-        f"AND {alias}.subject_identifier IN ({_in(WITNESS_REVISION_HOLDS)}))))"
+        f"AND {alias}.subject_identifier IN ({_in(WITNESS_REVISION_HOLDS + REPRESENTATION_HOLDS)}))))"
     )
 
 

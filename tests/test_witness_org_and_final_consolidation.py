@@ -151,3 +151,40 @@ def test_org_index_strips_accompanied_by_and_excludes_former_or_nominee_on_edges
     dedupe_hit = idx.resolve("Federal Trade Commission", "Former Chairman and Commissioner", exclude_former=False)
     assert dedupe_hit is not None
     assert dedupe_hit[0].anchor_identifier == "federal-trade-commission"
+
+
+@pytest.mark.parametrize("role", ["Federal Transit Administrator Designate", "of Kansas, to be Assistant Secretary"])
+def test_prospective_role_cannot_bind_organization_but_keeps_person_signal(role: str) -> None:
+    idx = _sample_org_index()
+    agency = "Department of Transportation"
+    assert idx.resolve(agency, role, exclude_former=True) is None
+    assert idx.resolve(agency, role, exclude_former=False) is not None
+    assert idx.resolve(agency, "Designated Federal Officer", exclude_former=True) is not None
+
+
+def test_candidate_filter_distinguishes_unknown_from_contradicted_testimony() -> None:
+    import duckdb
+
+    from spicyentities.hearing_representation import LISTED
+
+    with duckdb.connect() as con:
+        assert con.sql(f"""
+            SELECT w.name FROM (VALUES
+                ('Unknown', NULL, NULL, 'a', 1),
+                ('No', false, NULL, 'b', 1),
+                ('Contradiction', true, NULL, 'c', 2),
+                ('Jane to be Director', NULL, NULL, 'd', 1),
+                ('Replaced', true, 'b', 'e', 1),
+                ('Explicit nominee', NULL, NULL, 'af560164d46ffc72', 1)
+            ) w(name, testified, superseded_by, witness_key, event_id)
+            JOIN (VALUES (1, NULL), (2, true)) m(event_id, not_held) USING(event_id)
+            WHERE {LISTED}
+        """).fetchall() == [("Unknown",)]
+
+
+def test_state_constituency_does_not_make_a_federal_legislator_a_state_representative() -> None:
+    idx = _sample_org_index()
+    state = OrgTarget("org:il", "sam", "GQ46SB5L2HK4", "State of Illinois", "sam_registrant")
+    idx.pub_unique_norm["state of illinois"] = state
+    assert idx.resolve("State of Illinois", "United States Senator", exclude_former=True) is None
+    assert idx.resolve("State of Illinois", "Governor", exclude_former=True)[0] == state

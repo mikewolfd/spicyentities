@@ -2270,3 +2270,16 @@ def test_audit_rejects_stale_witness_token_on_public_person(tmp_path: Path, toke
     replacement.rename(original.parent / replacement.name)
     with pytest.raises(pp.PrivacyAuditError, match="revised witness appearance"):
         pp.audit_export_dir(release)
+
+
+def test_audit_rejects_nominee_reinstated_on_a_public_organization(tmp_path: Path) -> None:
+    _, release = _fresh_release_dir(tmp_path)
+    path = release / "projected_relationships.parquet"
+    table = pq.read_table(path)
+    row = table.slice(0, 1).to_pylist()[0]
+    row.update(relationship_type="testified_representing", subject_system="ct_witness_appearance",
+               subject_identifier="cef3918cca63ef34", relationship_key="rk:nominee")
+    inserted = pa.concat_tables([table, pa.Table.from_pylist([row], schema=table.schema)])
+    pp._write_optimized_parquet(inserted, path, pp.PUBLIC_TABLE_MAP["projected_relationships"].sort_keys)
+    with pytest.raises(pp.PrivacyAuditError, match="Unsupported hearing representation"):
+        pp.audit_export_dir(release)

@@ -49,6 +49,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from spicyentities.hearing_representation import LISTED, unsupported_role
 from spicyentities.acquisitions.manifest import (
     atomic_write_json,
     relative_posix,
@@ -72,7 +73,6 @@ from spicyentities.acquisitions.witness_org_and_final_consolidation import (
     _FORMER_PREFIX_OR_WHOLE_RE,
     _FORMER_SPLIT_RE,
     _GENERIC_ORG_BLOCKLIST,
-    _NOMINEE_POSITION_RE,
     _STATE_NAMES_RE,
     _extract_year_from_meta,
     normalize_org_label,
@@ -466,10 +466,6 @@ _BARE_STATE_NORMS: frozenset[str] = frozenset(
     )
 )
 
-# Confirmation-hearing unconfirmed nominees ("Member-Designate", "Inspector General - Designate", etc.)
-# Note: uses exact word `designate` so sitting `Designated Federal Officer` is NOT rejected.
-_DESIGNATE_POSITION_RE = re.compile(r"\bdesignate\b", re.I)
-
 # Corporate legal suffixes (used to prevent federal-agency false positives like "CMS CORPORATION" / "VHA INC"
 # and to validate single-core-token SAM matches like "WHIRLPOOL CORPORATION" vs surname "DUCKWORTH").
 _CORPORATE_SUFFIX_RE = re.compile(
@@ -796,9 +792,7 @@ class EnhancedCanonicalOrgIndex:
         org_raw = _ACCOMPANIED_BY_RE.sub("", _clean_str(organization)).strip(" ,;:")
         pos_raw = _ACCOMPANIED_BY_RE.sub("", _clean_str(position)).strip(" ,;:")
 
-        if pos_raw and (_NOMINEE_POSITION_RE.search(pos_raw) or _DESIGNATE_POSITION_RE.search(pos_raw)):
-            return None
-        if org_raw and (_NOMINEE_POSITION_RE.search(org_raw) or _DESIGNATE_POSITION_RE.search(org_raw)):
+        if unsupported_role(pos_raw, org_raw):
             return None
         org_stripped = _FORMER_SPLIT_RE.sub("", org_raw).strip(" ,;:")
         pos_stripped = _FORMER_SPLIT_RE.sub("", pos_raw).strip(" ,;:")
@@ -1072,7 +1066,7 @@ def build_org_graph_enrichment_bundle(
             SELECT w.witness_key, w.name, w.position, w.organization, m.meeting_date, w.page_url, w.occasion
             FROM read_parquet('{ct_witnesses_path}') w
             LEFT JOIN read_parquet('{ct_meetings_path}') m ON m.event_id = w.event_id
-            WHERE w.superseded_by IS NULL
+            WHERE {LISTED}
             ORDER BY w.witness_key
         """).fetchall()
 

@@ -311,7 +311,8 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # seed-v59 adds verified government units, code histories and dated boundaries.
 # seed-v60 adds owner-approved IRS filers without attributing comment roles.
 # seed-v61 holds revised hearing links until the source and owner agree.
-SEED_VERSION = "seed-v61"
+# seed-v62 keeps prospective appointments and contradicted testimony links internal.
+SEED_VERSION = "seed-v62"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/organization-history": ("zz-organization-history",),
@@ -407,7 +408,7 @@ DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
                                     "rl5-receipts", "rl5-held", "rl5-endpoints", "rl5-summary",
                                     "nom-receipts", "nom-parsed", "lda-lobbyists-receipts",
                                     "wit-org-consol-receipts", "wit-org-consol-witness-org-edges",
-                                    "wit-org-consol-edges-audit", "wit-ct-witnesses",
+                                    "wit-org-consol-edges-audit", "wit-ct-witnesses", "wit-ct-meetings",
                                     "org-graph-enrich-receipts", "org-graph-enrich-witness-org-edges",
                                     "org-graph-enrich-edges-audit"),
 }

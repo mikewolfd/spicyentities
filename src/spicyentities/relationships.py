@@ -1223,7 +1223,7 @@ def apply_relationship_audience_policy(
     4. For ``connected_organization``, subject and object do not resolve to the same entity (E3 section 2 rule B
        self-references carry no information and are excluded from ``answers/projected-relationships``).
 
-    5. A hearing listing does not name a disputed registration (ss-rexl).
+    5. A hearing claim passes the registration, source revision and representation reviews.
 
     Every other edge — including any edge touching a private individual (``sec_person``, unratified or
     quarantined witness, clinician), provisional sub-unit, constructed fixture, unresolved endpoint, or a

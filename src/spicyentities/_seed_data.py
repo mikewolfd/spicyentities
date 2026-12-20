@@ -14,7 +14,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from spicyentities import agency_sam
+from spicyentities import agency_sam, hearing_representation
 from spicyentities.guards import (
     ASSERTION_BASES,
     AUDIENCES,
@@ -4739,6 +4739,8 @@ def _seed_rows_by_dataset(
             "superseded_id": pa.array([r["superseded_id"] for r in redirects], pa.string()),
             "current_id": pa.array([r["current_id"] for r in redirects], pa.string()),
         })
+        if "wit-ct-witnesses" in pins:
+            hearing_representation.verify_representation_review(pins, edges_bulk)
         edges_bulk = apply_relationship_audience_policy(
             edges_bulk,
             people=people_aud,

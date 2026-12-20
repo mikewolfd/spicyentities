@@ -43,6 +43,7 @@ from spicyentities.guards import (
     CONTRIBUTION_TABLE_PATTERNS,
     DISCLOSURE_TABLE_PATTERNS,
     RELATIONSHIP_AUDIENCE_RULES,
+    REPRESENTATION_HOLDS,
     WITNESS_REVISION_HOLDS,
 )
 
@@ -2464,6 +2465,11 @@ def audit_export_dir(
             _held_witness(rt["subject_system"], rt["subject_identifier"])
         ).as_py():
             violations.append("Revised witness appearance in public relationships")
+        if {"subject_identifier", "relationship_type"} <= set(rt.column_names) and pc.any(
+            pc.and_kleene(pc.equal(rt["relationship_type"], "testified_representing"),
+                          pc.is_in(rt["subject_identifier"], value_set=pa.array(REPRESENTATION_HOLDS)))
+        ).as_py():
+            violations.append("Unsupported hearing representation in public relationships")
         check_id_col(rel_name, rt, "subject_entity_id", pub_entities_arr, allow_null=False)
         check_id_col(rel_name, rt, "object_entity_id", pub_entities_arr, allow_null=False)
         if (

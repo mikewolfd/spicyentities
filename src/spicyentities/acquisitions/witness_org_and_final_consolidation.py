@@ -51,6 +51,7 @@ import pyarrow.parquet as pq
 import spicy_docs_persons as sdp
 import yaml
 
+from spicyentities.hearing_representation import LISTED, unsupported_role
 from spicyentities.acquisitions.manifest import (
     atomic_write_json,
     relative_posix,
@@ -410,7 +411,7 @@ _FORMER_MOC_RE = re.compile(
     re.I,
 )
 _GENERIC_ORG_BLOCKLIST: frozenset[str] = frozenset({
-    "none", "n a", "na", "self", "self employed", "private citizen", "citizen", "independent",
+    "district", "none", "n a", "na", "self", "self employed", "private citizen", "citizen", "independent",
     "consultant", "attorney", "lawyer", "professor", "retired", "author", "journalist", "farmer",
     "rancher", "physician", "doctor", "veteran", "student", "parent", "resident", "homeowner",
     "small business owner", "business owner", "public", "witness", "panel", "other", "unknown",
@@ -442,10 +443,6 @@ _FORMER_SPLIT_RE = re.compile(
 _FORMER_PREFIX_OR_WHOLE_RE = re.compile(
     r"(?:^\s*\(?(?:former|retired|ret\.?|emeritus|ex-|past\s+(?:president|chair|chairman|chairwoman|director|ceo|governor|senator|representative|secretary))\)?\b"
     r"|\b(?:emeritus|\(ret\.?\)|ret\.)\b)",
-    re.I,
-)
-_NOMINEE_POSITION_RE = re.compile(
-    r"(?:^\s*to\s+be\s+|\b(?:nominee|nominated|designee)\b)",
     re.I,
 )
 
@@ -653,9 +650,7 @@ class CanonicalOrgIndex:
         pos_raw = _ACCOMPANIED_BY_RE.sub("", _clean_str(position)).strip(" ,;:")
 
         if exclude_former:
-            if pos_raw and _NOMINEE_POSITION_RE.search(pos_raw):
-                return None
-            if org_raw and _NOMINEE_POSITION_RE.search(org_raw):
+            if unsupported_role(pos_raw, org_raw):
                 return None
             # Strip trailing "; Former ...", ", former ...", "and Former ...", "(former ...)" clauses
             org_stripped = _FORMER_SPLIT_RE.sub("", org_raw).strip(" ,;:")
@@ -1282,7 +1277,7 @@ def _plan_stage2_witness_org_edges(
             SELECT w.witness_key, w.name, w.position, w.organization, m.meeting_date, w.page_url, w.occasion
             FROM read_parquet('{ct_witnesses_path}') w
             LEFT JOIN read_parquet('{ct_meetings_path}') m ON m.event_id = w.event_id
-            WHERE w.superseded_by IS NULL
+            WHERE {LISTED}
             ORDER BY w.witness_key
         """).fetchall()
     finally:

@@ -49,7 +49,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from spicyentities.hearing_representation import AMBIGUOUS_LABELS, BARE_STATES, LISTED, unsupported_role
+from spicyentities.hearing_representation import AMBIGUOUS_LABELS, BARE_STATES, listing_filter, unsupported_role
 from spicyentities.acquisitions.manifest import (
     atomic_write_json,
     relative_posix,
@@ -1055,7 +1055,7 @@ def build_org_graph_enrichment_bundle(
             SELECT w.witness_key, w.name, w.position, w.organization, m.meeting_date, w.page_url, w.occasion
             FROM read_parquet('{ct_witnesses_path}') w
             LEFT JOIN read_parquet('{ct_meetings_path}') m ON m.event_id = w.event_id
-            WHERE {LISTED}
+            WHERE {listing_filter()}
             ORDER BY w.witness_key
         """).fetchall()
 

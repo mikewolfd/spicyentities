@@ -121,14 +121,38 @@ _SOURCE_REASONS = {key: reason for reason in ("nomination_record", "postponed_no
 _SOURCE_SQL = ", ".join(f"'{k}'" for k in _SOURCE_REASONS)
 _CONFIRMED_SQL = ", ".join(f"'{key}{digest}'" for key, (digest, _, _) in CONFIRMED.items())
 
-# Shared by both acquisitions. A missing testimony flag remains unknown.
-LISTED = (
-    "w.superseded_by IS NULL AND w.testified IS NOT FALSE AND m.not_held IS NOT TRUE "
-    f"AND NOT regexp_matches(coalesce(w.name, ''), '{PROSPECTIVE.pattern}|{_PERSONAL.pattern}|{_BEHALF.pattern}', 'i') "
-    f"AND w.witness_key NOT IN ({_SOURCE_SQL}) "
-    "AND (nullif(trim(w.on_behalf_of), '') IS NULL "
-    f"OR w.witness_key || lower(hex(w.record_sha)) IN ({_CONFIRMED_SQL}))"
-)
+def _house_negatives(pins) -> dict[str, tuple[int, str, str]]:
+    """Read the CT parser replay for the original witness archive, never an unrelated refresh."""
+    replay = json.loads(pins.bytes("witness-review-house-oath"))
+    if (replay["schema_version"] != 1
+            or replay["manifest_sha256"] != pins["wit-ct-manifest"].sha256
+            or replay["witnesses_sha256"] != pins["wit-ct-witnesses"].sha256):
+        raise ValueError("House testimony review does not match the pinned archive")
+    records = {}
+    for row in replay["corrections"]:
+        key = row["witness_key"]
+        if (not re.fullmatch(r"[0-9a-f]{16}", key) or key in records or row["source"] != "house_xml"
+                or row["source_value"] != "No, but took Oath" or row["previous_testified"] is not None
+                or row["testified"] is not False):
+            raise ValueError("Invalid House testimony correction")
+        records[key] = (row["event_id"], row["record_sha"], row["source_locator"])
+    if not records:
+        raise ValueError("Missing House testimony corrections")
+    return records
+
+
+def listing_filter() -> str:
+    """Both acquisitions withhold explicit negatives, including those lost in the frozen CT parse."""
+    from spicyentities.bundles import load_pins
+
+    negatives = ", ".join(f"'{k}'" for k in _house_negatives(load_pins()))
+    return (
+        "w.superseded_by IS NULL AND w.testified IS NOT FALSE AND m.not_held IS NOT TRUE "
+        f"AND NOT regexp_matches(coalesce(w.name, ''), '{PROSPECTIVE.pattern}|{_PERSONAL.pattern}|{_BEHALF.pattern}', 'i') "
+        f"AND w.witness_key NOT IN ({_SOURCE_SQL}, {negatives}) "
+        "AND (nullif(trim(w.on_behalf_of), '') IS NULL "
+        f"OR w.witness_key || lower(hex(w.record_sha)) IN ({_CONFIRMED_SQL}))"
+    )
 
 
 def verify_representation_review(pins, edges) -> None:
@@ -145,8 +169,18 @@ def verify_representation_review(pins, edges) -> None:
         con.register("edges", edges.select(["relationship_type", "subject_identifier", "object_system", "object_identifier"]))
         con.register("listings", pins.table("wit-ct-witnesses", [
             "witness_key", "event_id", "name", "position", "organization", "testified",
-            "superseded_by", "on_behalf_of", "record_sha",
+            "superseded_by", "on_behalf_of", "record_sha", "source", "source_locator", "listing_status",
         ]))
+        # Verify all replayed listings, including those with no historical organization edge.
+        negatives = _house_negatives(pins)
+        original = con.execute("""
+            SELECT witness_key, event_id, lower(hex(record_sha)), source_locator
+            FROM listings WHERE witness_key IN (SELECT unnest(?))
+              AND source='house_xml' AND testified IS NULL AND superseded_by IS NULL AND listing_status='listed'
+            ORDER BY witness_key
+        """, [list(negatives)]).fetchall()
+        if original != sorted((key, *loc) for key, loc in negatives.items()):
+            raise ValueError("House testimony correction differs from the original listing")
         con.register("meetings", pins.table("wit-ct-meetings", ["event_id", "not_held"]))
         result = con.execute("""
             SELECT w.witness_key, w.superseded_by, w.testified, m.not_held, w.name,
@@ -163,7 +197,7 @@ def verify_representation_review(pins, edges) -> None:
                     raise ValueError("Missing or superseded hearing representation")
                 reason = _role_reason(title or "", org or "", name or "")
                 label = normalized(org or "")
-                if testified is False:
+                if testified is False or key in negatives:
                     reason = "reported_no"
                 elif cancelled:
                     reason = "meeting_not_held"

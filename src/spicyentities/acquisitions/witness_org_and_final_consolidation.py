@@ -52,7 +52,7 @@ import spicy_docs_persons as sdp
 import yaml
 
 from spicyentities.hearing_representation import (
-    AMBIGUOUS_LABELS, LISTED, _ACCOMPANIED_BY_RE, normalize_org_label, unsupported_role,
+    AMBIGUOUS_LABELS, listing_filter, _ACCOMPANIED_BY_RE, normalize_org_label, unsupported_role,
 )
 from spicyentities.acquisitions.manifest import (
     atomic_write_json,
@@ -1264,7 +1264,7 @@ def _plan_stage2_witness_org_edges(
             SELECT w.witness_key, w.name, w.position, w.organization, m.meeting_date, w.page_url, w.occasion
             FROM read_parquet('{ct_witnesses_path}') w
             LEFT JOIN read_parquet('{ct_meetings_path}') m ON m.event_id = w.event_id
-            WHERE {LISTED}
+            WHERE {listing_filter()}
             ORDER BY w.witness_key
         """).fetchall()
     finally:

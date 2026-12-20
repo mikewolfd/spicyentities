@@ -600,6 +600,8 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
     # Reviewed public-record evidence is small, versioned with the seed, and checked like every bundle.
     **{f"witness-review-{kind}": ("WITNESS-REVIEW", f"witness-review/{kind}.json", None,
                                   "2026-12-13T00:16:58Z") for kind in ("member", "witness")},
+    "witness-review-house-oath": ("WITNESS-REVIEW", "witness-review/house-oath-v1.json", None,
+                                  "2026-12-20T23:11:39Z"),
     # Wave 8 (seed-v41): Organization Graph Enrichment (incremental witness-org-link@v2 + org-mention-resolve@v1,
     # +0 new ledger IDs, 0.000% spine churn, 150-row edges blind audit + 150-row mentions blind audit).
     "org-graph-enrich-receipts": ("ORG-GRAPH-ENRICHMENT",
@@ -677,6 +679,7 @@ OWNER_FILES: Mapping[str, str] = {
     "sam-agency-review": "identity_review",
     "witness-review-member": "owner_adjudication_file",
     "witness-review-witness": "owner_adjudication_file",
+    "witness-review-house-oath": "house_testimony_review",
 }
 
 

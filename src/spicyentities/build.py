@@ -316,7 +316,8 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # seed-v64 distinguishes the named party from an employer, place or short alias.
 # seed-v65 qualifies additional status-only and joined-person listings.
 # seed-v66 attaches the REF-089 agency identifiers to existing organizations.
-# seed-v67 prevents placeholder hearing dates from establishing a year or current status.
+# seed-v67 prevents placeholder hearing dates from establishing a year or current status
+# and withholds organization links where House XML explicitly says the witness did not testify.
 SEED_VERSION = "seed-v67"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
@@ -414,6 +415,7 @@ DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
                                     "nom-receipts", "nom-parsed", "lda-lobbyists-receipts",
                                     "wit-org-consol-receipts", "wit-org-consol-witness-org-edges",
                                     "wit-org-consol-edges-audit", "wit-ct-witnesses", "wit-ct-meetings",
+                                    "witness-review-house-oath",
                                     "org-graph-enrich-receipts", "org-graph-enrich-witness-org-edges",
                                     "org-graph-enrich-edges-audit"),
 }
@@ -1437,6 +1439,9 @@ def _materialize_seed(
                               if OWNER_FILES.get(name) == "retained_upstream_output" else
                               f"Identity review {name}, retained at the observed time. The bundle manifest pins its bytes."
                               if OWNER_FILES.get(name) == "identity_review" else
+                              "Congressional Tech parser replay of House XML testimony flags. The review pins the original "
+                              "archive, parser version, record digests and witness locators."
+                              if OWNER_FILES.get(name) == "house_testimony_review" else
                               "Tenure observations derived from retained committee revisions and the FJC export "
                               "with their source locators. The digest pins the local derivation."
                               if OWNER_FILES.get(name) == "local_official_tenures" else

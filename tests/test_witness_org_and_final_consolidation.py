@@ -165,7 +165,7 @@ def test_prospective_role_cannot_bind_organization_but_keeps_person_signal(role:
 def test_candidate_filter_distinguishes_unknown_from_contradicted_testimony() -> None:
     import duckdb
 
-    from spicyentities.hearing_representation import LISTED
+    from spicyentities.hearing_representation import listing_filter
 
     with duckdb.connect() as con:
         assert con.sql(f"""
@@ -175,10 +175,12 @@ def test_candidate_filter_distinguishes_unknown_from_contradicted_testimony() ->
                 ('Contradiction', true, NULL, 'c', 2),
                 ('Jane to be Director', NULL, NULL, 'd', 1),
                 ('Replaced', true, 'b', 'e', 1),
-                ('Explicit nominee', NULL, NULL, 'af560164d46ffc72', 1)
+                ('Explicit nominee', NULL, NULL, 'af560164d46ffc72', 1),
+                ('Oath with historical link', NULL, NULL, '0b2f7030a643fa32', 1),
+                ('Oath without historical link', NULL, NULL, 'e4f7d64edb4b2d01', 1)
             ) t(name, testified, superseded_by, witness_key, event_id)) w
             JOIN (VALUES (1, NULL), (2, true)) m(event_id, not_held) USING(event_id)
-            WHERE {LISTED}
+            WHERE {listing_filter()}
         """).fetchall() == [("Unknown",)]
 
 
@@ -224,6 +226,7 @@ def test_an_explicit_party_requires_the_same_source_and_target(monkeypatch):
         "position": ["Director"], "organization": ["Listed unit"],
         "on_behalf_of": ["Named organization"], "record_sha": [bytes.fromhex(digest)],
         "testified": [True], "superseded_by": [None],
+        "source": ["house_xml"], "source_locator": ["panel"], "listing_status": ["listed"],
     })
     meetings = pa.table({"event_id": [1], "not_held": [False]})
     data = {"wit-ct-witnesses": listing, "wit-ct-meetings": meetings}
@@ -235,10 +238,11 @@ def test_an_explicit_party_requires_the_same_source_and_target(monkeypatch):
     with duckdb.connect() as con:
         con.register("w", listing)
         con.register("m", meetings)
-        assert con.sql(f"SELECT {policy.LISTED} FROM w JOIN m USING(event_id)").fetchone() == (True,)
+        assert con.sql(f"SELECT {policy.listing_filter()} FROM w JOIN m USING(event_id)").fetchone() == (True,)
         con.register("w", listing.set_column(6, "record_sha", pa.array([b"x" * 32])))
-        assert con.sql(f"SELECT {policy.LISTED} FROM w JOIN m USING(event_id)").fetchone() == (False,)
+        assert con.sql(f"SELECT {policy.listing_filter()} FROM w JOIN m USING(event_id)").fetchone() == (False,)
 
+    monkeypatch.setattr(policy, "_house_negatives", lambda pins: {})
     monkeypatch.setattr(policy, "REVIEW", {})
     monkeypatch.setattr(policy, "CONFIRMED", {key: [digest, system, target]})
     edges = pa.table({

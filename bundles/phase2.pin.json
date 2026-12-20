@@ -2307,6 +2307,15 @@
       "fetchedAt": "2026-12-13T00:16:58Z"
     },
     {
+      "name": "witness-review-house-oath",
+      "bundle": "WITNESS-REVIEW",
+      "path": "witness-review/house-oath-v1.json",
+      "bytes": 11855,
+      "sha256": "292df0bd7dbded3ee562eae8ed7c3a495997ef59b441eb914fdb716657907b9f",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-20T23:11:39Z"
+    },
+    {
       "name": "org-graph-enrich-receipts",
       "bundle": "ORG-GRAPH-ENRICHMENT",
       "path": "ORG-GRAPH-ENRICHMENT/RECEIPTS.json",

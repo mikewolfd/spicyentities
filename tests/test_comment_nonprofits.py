@@ -176,3 +176,15 @@ def test_each_cohort_keeps_its_own_pin_and_prior_approval(monkeypatch):
     pins.key = object()
     with pytest.raises(ValueError, match="Previously approved"):
         filers.review(pins)
+
+
+@pytest.mark.parametrize("landed", [False, True])
+def test_one_valid_period_cannot_cover_another_missing_return(db, landed):
+    packet = _packet()
+    returns = packet["decisions"][0]["returns"]
+    returns.append(dict(returns[0], record="other", period_begin="2019-01-01", period_end="2019-12-31"))
+    if landed:
+        db.execute("""INSERT INTO identifiers VALUES ('ein','112345678','org:123',true);
+                      UPDATE tax_evidence SET tier='catalog',org_id='org:123'""")
+    with pytest.raises(ValueError, match="evidence or owner changed"):
+        filers.reconcile(db, packet, landed=landed)

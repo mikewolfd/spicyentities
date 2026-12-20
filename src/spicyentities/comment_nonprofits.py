@@ -135,8 +135,8 @@ def reconcile(con, packet, *, landed: bool):
                    reason::VARCHAR AS reason FROM reviewed_returns
         ), evidence AS (
             SELECT r.ein, count(*) AS filings, min(e.org_id) AS first_id, max(e.org_id) AS last_id,
-                   bool_and(e.tier='catalog' AND e.org_id IS NOT NULL) AS linked,
-                   bool_and(e.tier='corroborated' AND e.org_id IS NULL) AS unlinked
+                   bool_and(e.tier IS NOT DISTINCT FROM 'catalog' AND e.org_id IS NOT NULL) AS linked,
+                   bool_and(e.tier IS NOT DISTINCT FROM 'corroborated' AND e.org_id IS NULL) AS unlinked
             FROM reviewed_returns r LEFT JOIN tax_evidence e
               ON e.system='ein' AND e.role='filer' AND e.source_id=r.ein AND e.name=r.spelling
               AND e.start_on=r.start_on::DATE AND e.end_on=r.end_on::DATE

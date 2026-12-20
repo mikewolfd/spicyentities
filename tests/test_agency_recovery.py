@@ -36,3 +36,6 @@ def test_numeric_recovery_refuses_competing_owners(tmp_path: Path):
         ledger.resolve([agency(slugs["45"], "45"), agency("copy", "45")], recovery_systems=anchor_recovery_systems())
     with pytest.raises(ValueError, match="Two seed entities"):
         ledger.resolve([agency("copy", "45"), agency("copy-two", "45")], recovery_systems=anchor_recovery_systems())
+    with pytest.raises(ValueError, match="already has a current owner"):
+        ledger.resolve([agency(slugs["45"], "2"), agency(slugs["2"], "45")],
+                       recovery_systems=anchor_recovery_systems())

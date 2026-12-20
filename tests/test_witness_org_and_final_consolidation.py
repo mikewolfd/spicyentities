@@ -188,3 +188,10 @@ def test_state_constituency_does_not_make_a_federal_legislator_a_state_represent
     idx.pub_unique_norm["state of illinois"] = state
     assert idx.resolve("State of Illinois", "United States Senator", exclude_former=True) is None
     assert idx.resolve("State of Illinois", "Governor", exclude_former=True)[0] == state
+
+
+def test_ambiguous_short_name_is_insufficient_for_a_school_link() -> None:
+    idx = _sample_org_index()
+    school = OrgTarget("org:school", "ipeds_unitid", "461351", "Manhattan Institute", "postsecondary_institution")
+    idx.pub_unique_norm[normalize_org_label(school.canonical_name)] = school
+    assert idx.resolve("The Manhattan Institute", "Senior Fellow", exclude_former=True) is None

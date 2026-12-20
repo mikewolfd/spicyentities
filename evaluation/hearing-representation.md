@@ -31,3 +31,14 @@ outcome and exact organization claim before updating the review. Reconcile
 removals with the prior public release in both directions. Keep the original
 listing, competing claims and withheld relationship in private evidence.
 Never transfer a held claim to another person or organization by name alone.
+
+## A school and a policy institute share a short name
+
+The 2020 Integrated Postsecondary Education Data System directory identifies
+school 461351 as Manhattan Institute. The IRS records identify a separate
+organization, Manhattan Institute for Policy Research, under EIN 132912529.
+A unique short label within a directory cannot distinguish them. Compare
+the Senate listing `59d784039d4f9593` with the longer name in the GovInfo
+entry `e9b9b11373cff8e0`. Keep the full name eligible for separate matching.
+Removing a location or a leading article cannot make the short form sufficient.
+See the [originals and same-hearing comparisons](../../artifacts/spicyentities-finish-20261220/acceptance/manhattan/).

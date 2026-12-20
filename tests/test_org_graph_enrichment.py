@@ -173,3 +173,14 @@ def test_org_mention_v1_positive_and_negative_controls() -> None:
     # Negative 5: Generic branch mentions blocked
     assert idx.resolve_org_mention("United States Senate", "lda-covered-office") is None
     assert idx.resolve_org_mention("United States House Committee", "lda-covered-office") is None
+
+
+def test_ambiguous_school_short_name_stays_unassigned_even_after_location_removal():
+    idx = _sample_enhanced_index()
+    school = OrgTarget("org:school", "ipeds_unitid", "461351", "Manhattan Institute", "postsecondary_institution")
+    policy = OrgTarget("org:policy", "ein", "132912529", "Manhattan Institute for Policy Research", "nonprofit")
+    idx.auth_unique_norm[normalize_org_label(school.canonical_name)] = school
+    idx.pub_unique_norm[normalize_org_label(policy.canonical_name)] = policy
+    for label in ("Manhattan Institute", "The Manhattan Institute", "Manhattan Institute, New York, NY"):
+        assert idx.resolve_witness_org(label, "Senior Fellow") is None
+    assert idx.resolve_witness_org(policy.canonical_name, "Senior Fellow")[0] == policy

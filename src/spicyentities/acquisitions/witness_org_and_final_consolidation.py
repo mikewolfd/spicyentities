@@ -51,7 +51,7 @@ import pyarrow.parquet as pq
 import spicy_docs_persons as sdp
 import yaml
 
-from spicyentities.hearing_representation import LISTED, unsupported_role
+from spicyentities.hearing_representation import AMBIGUOUS_LABELS, LISTED, unsupported_role
 from spicyentities.acquisitions.manifest import (
     atomic_write_json,
     relative_posix,
@@ -673,6 +673,8 @@ class CanonicalOrgIndex:
             pos_raw = pos_stripped
 
         org_k = normalize_org_label(org_raw)
+        if org_k in AMBIGUOUS_LABELS:
+            return None
         # Strip leading "u s " / "us " / "united states " variants cleanly
         candidates: list[str] = []
         if org_k:

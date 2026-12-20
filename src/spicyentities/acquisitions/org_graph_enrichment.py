@@ -49,7 +49,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from spicyentities.hearing_representation import LISTED, unsupported_role
+from spicyentities.hearing_representation import AMBIGUOUS_LABELS, LISTED, unsupported_role
 from spicyentities.acquisitions.manifest import (
     atomic_write_json,
     relative_posix,
@@ -877,6 +877,8 @@ class EnhancedCanonicalOrgIndex:
                 non_fed_candidates.append((hk, "loc_stripped"))
 
         for ck, mode in non_fed_candidates:
+            if ck in AMBIGUOUS_LABELS:
+                continue
             toks = ck.split()
             raw_for_mode = loc_head if mode == "loc_stripped" and loc_head else org_raw
             if len(toks) < 2 and len(ck) < 7:

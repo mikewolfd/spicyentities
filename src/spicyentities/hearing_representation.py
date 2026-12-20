@@ -23,6 +23,10 @@ def unsupported_role(position: str, organization: str) -> bool:
     )
 
 
+# A school and a policy nonprofit share this short name. Apply after
+# normalization, including a candidate formed by stripping a trailing location.
+AMBIGUOUS_LABELS = frozenset({"manhattan institute"})
+
 # Both organization acquisitions use this condition. A missing testimony flag is
 # unknown, and differs from a publisher explicitly saying the person did not testify.
 LISTED = (
@@ -62,6 +66,8 @@ def verify_representation_review(pins, edges) -> None:
                 WHEN regexp_matches(w.position, ?, 'i') AND regexp_full_match(w.organization, ?, 'i')
                     THEN 'legislator_constituency'
                 WHEN lower(trim(w.organization)) = 'district' THEN 'district_label'
+                WHEN regexp_full_match(trim(w.organization), '(the )?manhattan institute', 'i')
+                    THEN 'ambiguous_school'
                 WHEN w.witness_key IN (SELECT unnest(?)) THEN 'source_review'
             END AS reason
             FROM edges e LEFT JOIN listings w ON w.witness_key=e.subject_identifier

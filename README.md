@@ -438,6 +438,45 @@ pack raise errors. Use `TEST_SPICYENTITIES_V42_PACK` and
 `TEST_SPICYENTITIES_V42_SEAL` with `pytest -qs tests/test_resolver.py` for
 the retained public benchmark, including separate startup and lookup timings.
 
+## Resolve state, county and court records
+
+Check the release manifest for `government_units`, `government_unit_codes`
+and `government_unit_events` before joining these records. Older releases
+can omit them. A `gov_unit` identifier belongs to a jurisdiction, court or
+statistical area. A government agency can still have its own organization ID.
+
+Keep leading zeros in `census_state_fips` and `census_county_fips`. Match the
+source system and code on the date of the observation. Keep unmatched inputs
+in the result. For example, after opening the listed Parquet files as DuckDB
+views, this query traces both sides of a county code change.
+
+```sql
+WITH observations(code, day_observed) AS (
+  VALUES ('46113', DATE '2015-04-30'), ('46102', DATE '2015-05-01')
+)
+SELECT o.*, c.gov_unit_id, c.evidence_locator, c.recorded_at
+FROM observations o
+LEFT JOIN government_unit_codes c
+  ON c.source_system = 'census_county_fips'
+ AND c.source_identifier = o.code
+ AND (c.valid_from IS NULL OR o.day_observed >= c.valid_from)
+ AND (c.valid_through IS NULL OR o.day_observed <= c.valid_through)
+ORDER BY o.day_observed;
+```
+
+Both rows should return the same ID. Use `recorded_at` for when the source
+was observed. Use `valid_from` and `valid_through` for when a code applies.
+A split can have several successors. Preserve every branch in
+`current_successor_entity_ids` and leave an ambiguous location unresolved.
+Use `courtlistener_court` and the opinion date to check court coverage.
+This set excludes tribal courts and attorneys general.
+
+For the local government integration check, set
+`SPICYENTITIES_GOV_UNIT_INPUTS` to the reviewed consumer input manifest,
+`SPICYENTITIES_UNIT_PUBLIC_DIR` to the local export root, and
+`SPICYENTITIES_UNIT_POINTER_SHA256` to the approved digest of
+`publication.v1.json`. Run `pytest -q tests/test_government_consumers.py`.
+
 ## Public identity links
 
 The public form is `https://id.spicygov.ai/<kind>/<16-hex>` (ss-hmgh).

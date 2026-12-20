@@ -42,3 +42,32 @@ the Senate listing `59d784039d4f9593` with the longer name in the GovInfo
 entry `e9b9b11373cff8e0`. Keep the full name eligible for separate matching.
 Removing a location or a leading article cannot make the short form sufficient.
 See the [originals and same-hearing comparisons](../../artifacts/spicyentities-finish-20261220/acceptance/manhattan/).
+
+## A listed organization and a represented party can differ
+
+Read `on_behalf_of`, the original description, meeting notes and role before
+removing parenthetical text or company suffixes. An employer can be listed
+while a speaker represents a coalition, a union or just themselves. Keep both
+source labels. Only a reviewed source record and matching organization target
+can support an exception. [The confirmed parties](../src/spicyentities/hearing_confirmed_parties.json)
+map the listing key to the original record digest, identifier system and value.
+An altered source or a newly assigned target requires review.
+
+For example, listing `00052c97c022afb8` names Johnson Controls and says the
+speaker appeared for the Federal Performance Contracting Coalition. Keep the
+listing without inferring representation of the employer or assigning a new
+recipient to the coalition. Check the original when the parsed listing lacks
+the disclaimer. A former service role, veteran status, enrollment, citizenship
+or a personal experience alone cannot establish representation.
+
+A bare place can match a university nickname or a court alias. Compare the
+whole source. For instance, a listing that says only “Minnesota” cannot
+select a campus. A position naming the University of California and the
+organization fragment “Berkeley” can jointly identify the campus. The words
+“Virgin Islands” alone cannot identify the court.
+
+The [source comparisons](../../artifacts/spicyentities-finish-20261220/acceptance/verified/greybeard.md)
+and [geography review](../../artifacts/spicyentities-finish-20261220/acceptance/geography/README.md)
+record the checks and exceptions. Before changing this review, compare all
+released relationship keys with the retained decisions, verify the source
+locators and record digests, and recompute affiliation counts on both sides.

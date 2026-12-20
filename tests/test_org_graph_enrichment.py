@@ -184,3 +184,13 @@ def test_ambiguous_school_short_name_stays_unassigned_even_after_location_remova
     for label in ("Manhattan Institute", "The Manhattan Institute", "Manhattan Institute, New York, NY"):
         assert idx.resolve_witness_org(label, "Senior Fellow") is None
     assert idx.resolve_witness_org(policy.canonical_name, "Senior Fellow")[0] == policy
+
+
+def test_court_alias_does_not_override_a_location() -> None:
+    idx = _sample_enhanced_index()
+    court = OrgTarget("org:court", "courtlistener_court", "vid", "District Court, Virgin Islands", "court")
+    for label in ("Virgin Islands", court.canonical_name):
+        idx.gov_unique_norm[normalize_org_label(label)] = court
+    for label in ("U.S. Virgin Islands", "United States Virgin Islands", "Virgin Islands"):
+        assert idx.resolve_witness_org(label, "Governor") is None
+    assert idx.resolve_witness_org(court.canonical_name, "Judge")[0] == court

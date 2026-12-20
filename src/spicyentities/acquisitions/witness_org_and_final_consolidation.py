@@ -51,7 +51,9 @@ import pyarrow.parquet as pq
 import spicy_docs_persons as sdp
 import yaml
 
-from spicyentities.hearing_representation import AMBIGUOUS_LABELS, LISTED, unsupported_role
+from spicyentities.hearing_representation import (
+    AMBIGUOUS_LABELS, LISTED, _ACCOMPANIED_BY_RE, normalize_org_label, unsupported_role,
+)
 from spicyentities.acquisitions.manifest import (
     atomic_write_json,
     relative_posix,
@@ -422,10 +424,6 @@ _GENERIC_ORG_BLOCKLIST: frozenset[str] = frozenset({
     "washington dc", "new york", "california", "texas", "florida", "virginia", "maryland",
     "district of columbia", "u s government", "federal government", "state government", "local government",
 })
-_ORG_LEGAL_SUFFIXES: frozenset[str] = frozenset({
-    "the", "inc", "incorporated", "llc", "llp", "lp", "corp", "corporation", "company", "co",
-    "ltd", "limited", "pllc", "pc", "pa", "na", "plc", "pbc", "dba",
-})
 _STATE_NAMES_RE = re.compile(
     r"\b(?:Alabama|Alaska|Arizona|Arkansas|California|Colorado|Connecticut|Delaware|Florida|Georgia|"
     r"Hawaii|Idaho|Illinois|Indiana|Iowa|Kansas|Kentucky|Louisiana|Maine|Maryland|Massachusetts|"
@@ -435,7 +433,6 @@ _STATE_NAMES_RE = re.compile(
     r"Washington|West\s+Virginia|Wisconsin|Wyoming|State\s+of|Commonwealth\s+of)\b",
     re.I,
 )
-_ACCOMPANIED_BY_RE = re.compile(r"(?:[,;:]\s*|\s+)accompanied\s+by\b.*$", re.I)
 _FORMER_SPLIT_RE = re.compile(
     r"(?:;\s*|\(\s*|,\s*|\band\s+)(?:former|retired|\(?ret\.?\)?|emeritus|ex-|past\s+(?:president|chair|chairman|chairwoman|director|ceo|governor|senator|representative|secretary))\b.*$",
     re.I,
@@ -445,18 +442,6 @@ _FORMER_PREFIX_OR_WHOLE_RE = re.compile(
     r"|\b(?:emeritus|\(ret\.?\)|ret\.)\b)",
     re.I,
 )
-
-
-def normalize_org_label(text: str | None) -> str:
-    """Canonical lowercase org comparison key stripping legal suffixes and parentheticals."""
-    s = html.unescape(text or "").strip().lower()
-    if not s:
-        return ""
-    s = re.sub(r"\([^)]*\)", " ", s)
-    s = s.replace("&", " and ")
-    s = re.sub(r"[^a-z0-9]+", " ", s).strip()
-    toks = [t for t in s.split() if t not in _ORG_LEGAL_SUFFIXES]
-    return " ".join(toks)
 
 
 def _norm_ctx_exact(pos: str | None, org: str | None) -> str:

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import html
 import json
 import re
+from functools import cache
 from itertools import chain
 from pathlib import Path
 
@@ -14,70 +16,163 @@ _FEDERAL_LEGISLATOR = re.compile(r"^(?:United States|U\.?\s*S\.?)\s+(?:Senator|R
 _CONSTITUENCY = re.compile(r"^(?:the\s+)?(?:state|commonwealth) of [a-z ]+$", re.I)
 
 
-def unsupported_role(position: str, organization: str) -> bool:
-    """A federal legislator's constituency does not identify a state-government recipient."""
-    return bool(
-        PROSPECTIVE.search(position) or PROSPECTIVE.search(organization)
-        or organization.strip().lower() == "district"
-        or (_FEDERAL_LEGISLATOR.match(position) and _CONSTITUENCY.fullmatch(organization))
+_ORG_LEGAL_SUFFIXES: frozenset[str] = frozenset({
+    "the", "inc", "incorporated", "llc", "llp", "lp", "corp", "corporation", "company", "co",
+    "ltd", "limited", "pllc", "pc", "pa", "na", "plc", "pbc", "dba",
+})
+
+_ACCOMPANIED_BY_RE = re.compile(r"(?:[,;:]\s*|\s+)accompanied\s+by\b.*$", re.I)
+
+def normalize_org_label(text: str | None) -> str:
+    """Canonical lowercase org comparison key stripping legal suffixes and parentheticals."""
+    s = html.unescape(text or "").strip().lower()
+    if not s:
+        return ""
+    s = re.sub(r"\([^)]*\)", " ", s)
+    s = s.replace("&", " and ")
+    s = re.sub(r"[^a-z0-9]+", " ", s).strip()
+    toks = [t for t in s.split() if t not in _ORG_LEGAL_SUFFIXES]
+    return " ".join(toks)
+
+
+# Bare state/DC names normalized
+BARE_STATES = frozenset(
+    s.lower()
+    for s in (
+        "Alabama", "Alaska", "Arizona", "Arkansas", "California", "Colorado", "Connecticut", "Delaware",
+        "Florida", "Georgia", "Hawaii", "Idaho", "Illinois", "Indiana", "Iowa", "Kansas", "Kentucky",
+        "Louisiana", "Maine", "Maryland", "Massachusetts", "Michigan", "Minnesota", "Mississippi", "Missouri",
+        "Montana", "Nebraska", "Nevada", "New Hampshire", "New Jersey", "New Mexico", "New York",
+        "North Carolina", "North Dakota", "Ohio", "Oklahoma", "Oregon", "Pennsylvania", "Rhode Island",
+        "South Carolina", "South Dakota", "Tennessee", "Texas", "Utah", "Vermont", "Virginia", "Washington",
+        "West Virginia", "Wisconsin", "Wyoming", "District of Columbia", "Puerto Rico", "Washington DC",
+        "Washington D C",
     )
-
-
-# A school and a policy nonprofit share this short name. Apply after
-# normalization, including a candidate formed by stripping a trailing location.
-AMBIGUOUS_LABELS = frozenset({"manhattan institute"})
-
-# Both organization acquisitions use this condition. A missing testimony flag is
-# unknown, and differs from a publisher explicitly saying the person did not testify.
-LISTED = (
-    "w.superseded_by IS NULL AND w.testified IS NOT FALSE AND m.not_held IS NOT TRUE "
-    f"AND NOT regexp_matches(coalesce(w.name, ''), '{PROSPECTIVE.pattern}', 'i')"
 )
 
-# The independent public-file auditor and DocSpec need the reviewed keys even
-# when the original hearing files are not mounted. Recheck them at each build.
+# These normalized labels lost important context when the matcher removed
+# legal suffixes (including PA and CO), leading articles and parentheticals.
+_LOCATIONS = BARE_STATES | {
+    "bear lake", "boulder", "durango", "manchester", "new orleans", "philadelphia",
+    "phoenix arizona", "pittsburgh", "tucson az", "virgin islands", "u s virgin islands", "united states virgin islands",
+}
+_ALIASES = {"emerson", "goodwin", "lawrence", "meredith", "springfield", "williams"}
+AMBIGUOUS_LABELS = _LOCATIONS | _ALIASES | {"manhattan institute", "southwest center"}
+
+_PERSONAL = re.compile(r"\b(?:(?:personal|individual|private) capacity|himself|herself|myself|own behalf)\b", re.I)
+_BEHALF = re.compile(r"\bbehalf\b", re.I)
+
+
+def _role_reason(position: str, organization: str, name: str = "") -> str | None:
+    fields = (name, position, organization)
+    if any(map(PROSPECTIVE.search, fields)):
+        return "prospective"
+    if _FEDERAL_LEGISLATOR.match(position) and _CONSTITUENCY.fullmatch(organization):
+        return "legislator_constituency"
+    if organization.strip().lower() == "district":
+        return "district_label"
+    if any(map(_PERSONAL.search, fields)):
+        return "personal_capacity"
+    if (
+        re.fullmatch(r"(?:.* )?(?:student|veteran)|parent|victim(?: / survivor)?|boarding school survivor|citizen|enrolled member|tribal member", position, re.I)
+        or (position.lower() == "member" and re.search(r"tribe|indians|nation$", organization, re.I))
+        or "end of active service" in organization.lower()
+        or re.search(r"\bveteran, (?:United States|U\.S\.)", organization, re.I)
+        or re.search(r"\b(?:retired|ret\.)", _ACCOMPANIED_BY_RE.sub("", organization), re.I)
+        or re.search(r"\((?:recently )?(?:retired|ret\.)\)|, retired$|\bretired (?:tech sergeant|associate dean)", position, re.I)
+    ):
+        return "personal_status"
+    if any(map(_BEHALF.search, fields)):
+        return "different_party"
+    return None
+
+
+def unsupported_role(position: str, organization: str) -> bool:
+    """Read capacity and role qualifiers before organization normalization removes them."""
+    return _role_reason(position, organization) is not None
+
+
+# A public auditor must be able to check the historical holds without mounting
+# the private witness archive. Verify them again against the inputs at build time.
 REVIEW = json.loads(Path(__file__).with_name("hearing_representation_holds.json").read_bytes())
 HELD = tuple(sorted(chain.from_iterable(REVIEW.values())))
-if len(HELD) != len(set(HELD)) or not all(re.fullmatch("[0-9a-f]{16}", k) for k in HELD):
-    raise ValueError("Duplicate or invalid reviewed hearing key")
-# These decisions need the original committee or document context, not just the parsed label.
-SOURCE_REVIEW = ("nomination_record", "postponed_notice")
-SOURCE_KEYS = tuple(chain.from_iterable(REVIEW[k] for k in SOURCE_REVIEW))
-LISTED += " AND w.witness_key NOT IN (" + ", ".join(f"'{k}'" for k in SOURCE_KEYS) + ")"
+# The party named by the publisher and the resolved organization were compared
+# on the original. Pin that source record and the exact target of every exception.
+CONFIRMED = json.loads(Path(__file__).with_name("hearing_confirmed_parties.json").read_bytes())
+if (
+    len(HELD) != len(set(HELD)) or set(HELD).intersection(CONFIRMED)
+    or not all(re.fullmatch("[0-9a-f]{16}", k) for k in (*HELD, *CONFIRMED))
+    or not all(re.fullmatch("[0-9a-f]{64}", digest) for digest, _, _ in CONFIRMED.values())
+):
+    raise ValueError("Duplicate or invalid reviewed hearing record")
+
+# Only the original notice distinguishes these cases from routine listings.
+_SOURCE_REASONS = {key: reason for reason in ("nomination_record", "postponed_notice", "source_disclaimer", "ambiguous_center") for key in REVIEW[reason]}
+_SOURCE_SQL = ", ".join(f"'{k}'" for k in _SOURCE_REASONS)
+_CONFIRMED_SQL = ", ".join(f"'{key}{digest}'" for key, (digest, _, _) in CONFIRMED.items())
+
+# Shared by both acquisitions. A missing testimony flag remains unknown.
+LISTED = (
+    "w.superseded_by IS NULL AND w.testified IS NOT FALSE AND m.not_held IS NOT TRUE "
+    f"AND NOT regexp_matches(coalesce(w.name, ''), '{PROSPECTIVE.pattern}|{_PERSONAL.pattern}|{_BEHALF.pattern}', 'i') "
+    f"AND w.witness_key NOT IN ({_SOURCE_SQL}) "
+    "AND (nullif(trim(w.on_behalf_of), '') IS NULL "
+    f"OR w.witness_key || lower(hex(w.record_sha)) IN ({_CONFIRMED_SQL}))"
+)
 
 
 def verify_representation_review(pins, edges) -> None:
-    """Reconcile historical organization claims against the exact pinned archive."""
+    """Reconcile every historical organization claim against the pinned archive."""
     import duckdb
 
+    @cache
+    def normalized(text: str) -> str:
+        return normalize_org_label(_ACCOMPANIED_BY_RE.sub("", text))
+
+    groups: dict[str, list[str]] = {}
+    confirmed = {}
     with duckdb.connect() as con:
-        con.register("edges", edges.select(["relationship_type", "subject_identifier"]))
+        con.register("edges", edges.select(["relationship_type", "subject_identifier", "object_system", "object_identifier"]))
         con.register("listings", pins.table("wit-ct-witnesses", [
-            "witness_key", "event_id", "name", "position", "organization", "testified", "superseded_by",
+            "witness_key", "event_id", "name", "position", "organization", "testified",
+            "superseded_by", "on_behalf_of", "record_sha",
         ]))
         con.register("meetings", pins.table("wit-ct-meetings", ["event_id", "not_held"]))
-        rows = con.execute("""
-            SELECT w.witness_key, CASE
-                WHEN w.witness_key IS NULL OR w.superseded_by IS NOT NULL THEN 'missing_or_replaced'
-                WHEN w.testified IS FALSE THEN 'reported_no'
-                WHEN m.not_held IS TRUE THEN 'meeting_not_held'
-                WHEN regexp_matches(w.name, ?, 'i') OR regexp_matches(w.position, ?, 'i') OR regexp_matches(w.organization, ?, 'i')
-                    THEN 'prospective'
-                WHEN regexp_matches(w.position, ?, 'i') AND regexp_full_match(w.organization, ?, 'i')
-                    THEN 'legislator_constituency'
-                WHEN lower(trim(w.organization)) = 'district' THEN 'district_label'
-                WHEN regexp_full_match(trim(w.organization), '(the )?manhattan institute', 'i')
-                    THEN 'ambiguous_school'
-                WHEN w.witness_key IN (SELECT unnest(?)) THEN 'source_review'
-            END AS reason
+        result = con.execute("""
+            SELECT w.witness_key, w.superseded_by, w.testified, m.not_held, w.name,
+                   w.position, w.organization, w.on_behalf_of, lower(hex(w.record_sha)),
+                   e.object_system, e.object_identifier
             FROM edges e LEFT JOIN listings w ON w.witness_key=e.subject_identifier
             LEFT JOIN meetings m ON m.event_id=w.event_id
-            WHERE e.relationship_type='testified_representing' AND reason IS NOT NULL
+            WHERE e.relationship_type='testified_representing'
             ORDER BY w.witness_key
-        """, [PROSPECTIVE.pattern] * 3 + [_FEDERAL_LEGISLATOR.pattern, _CONSTITUENCY.pattern, list(SOURCE_KEYS)]).fetchall()
-    groups: dict[str, list[str]] = {}
-    for key, reason in rows:
-        groups.setdefault(reason, []).append(key)
-    expected = {k: v for k, v in REVIEW.items() if k not in SOURCE_REVIEW}
-    if groups.pop("source_review", []) != sorted(SOURCE_KEYS) or groups != expected:
+        """)
+        while batch := result.fetchmany(4096):
+            for key, replaced, testified, cancelled, name, title, org, party, sha, system, target in batch:
+                if key is None or replaced is not None:
+                    raise ValueError("Missing or superseded hearing representation")
+                reason = _role_reason(title or "", org or "", name or "")
+                label = normalized(org or "")
+                if testified is False:
+                    reason = "reported_no"
+                elif cancelled:
+                    reason = "meeting_not_held"
+                elif key in _SOURCE_REASONS and not reason:
+                    reason = _SOURCE_REASONS[key]
+                elif label == "manhattan institute":
+                    reason = "ambiguous_school"
+                elif label in _LOCATIONS:
+                    reason = "location_only"
+                elif label in _ALIASES:
+                    reason = "ambiguous_alias"
+                elif not reason and party and party.strip():
+                    if _PERSONAL.search(party):
+                        reason = "personal_capacity"
+                    elif key in CONFIRMED and key not in confirmed:
+                        confirmed[key] = [sha, system, target]
+                    else:
+                        reason = "different_party"
+                if reason:
+                    groups.setdefault(reason, []).append(key)
+    if confirmed != CONFIRMED or groups != REVIEW:
         raise ValueError("Hearing representation evidence changed. Review the affected listings before release.")

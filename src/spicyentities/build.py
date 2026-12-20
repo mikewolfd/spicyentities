@@ -313,7 +313,8 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # seed-v61 holds revised hearing links until the source and owner agree.
 # seed-v62 keeps prospective appointments and contradicted testimony links internal.
 # seed-v63 disambiguates a school from a policy institute in hearing links.
-SEED_VERSION = "seed-v63"
+# seed-v64 distinguishes the named party from an employer, place or short alias.
+SEED_VERSION = "seed-v64"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/organization-history": ("zz-organization-history",),

@@ -169,14 +169,14 @@ def test_candidate_filter_distinguishes_unknown_from_contradicted_testimony() ->
 
     with duckdb.connect() as con:
         assert con.sql(f"""
-            SELECT w.name FROM (VALUES
+            SELECT w.name FROM (SELECT *, NULL::VARCHAR AS on_behalf_of, NULL::BLOB AS record_sha FROM (VALUES
                 ('Unknown', NULL, NULL, 'a', 1),
                 ('No', false, NULL, 'b', 1),
                 ('Contradiction', true, NULL, 'c', 2),
                 ('Jane to be Director', NULL, NULL, 'd', 1),
                 ('Replaced', true, 'b', 'e', 1),
                 ('Explicit nominee', NULL, NULL, 'af560164d46ffc72', 1)
-            ) w(name, testified, superseded_by, witness_key, event_id)
+            ) t(name, testified, superseded_by, witness_key, event_id)) w
             JOIN (VALUES (1, NULL), (2, true)) m(event_id, not_held) USING(event_id)
             WHERE {LISTED}
         """).fetchall() == [("Unknown",)]
@@ -195,3 +195,59 @@ def test_ambiguous_short_name_is_insufficient_for_a_school_link() -> None:
     school = OrgTarget("org:school", "ipeds_unitid", "461351", "Manhattan Institute", "postsecondary_institution")
     idx.pub_unique_norm[normalize_org_label(school.canonical_name)] = school
     assert idx.resolve("The Manhattan Institute", "Senior Fellow", exclude_former=True) is None
+
+
+@pytest.mark.parametrize("label, role", [
+    ("U.S. Social Security Administration (Appearing in a Personal Capacity)", "Judge"),
+    ("Department of Transportation", "Speaking on behalf of union members"),
+    ("Minnesota, accompanied by counsel", "Claremont"),
+    ("The Williams Company", "Senior Vice President"),
+    ("Inc., Pittsburgh, PA", "Basic Business Concepts"),
+])
+def test_unsupported_hearing_roles_and_locations(label, role) -> None:
+    idx = _sample_org_index()
+    school = OrgTarget("org:school", "ipeds_unitid", "174066", "University of Minnesota", "postsecondary_institution")
+    for alias in ("Minnesota", "Williams", "Pittsburgh, PA", label):
+        idx.pub_unique_norm[normalize_org_label(alias)] = school
+    assert idx.resolve(label, role, exclude_former=True) is None
+
+
+def test_an_explicit_party_requires_the_same_source_and_target(monkeypatch):
+    import duckdb
+    import pyarrow as pa
+
+    from spicyentities import hearing_representation as policy
+
+    key, (digest, system, target) = next(iter(policy.CONFIRMED.items()))
+    listing = pa.table({
+        "witness_key": [key], "event_id": [1], "name": ["Speaker"],
+        "position": ["Director"], "organization": ["Listed unit"],
+        "on_behalf_of": ["Named organization"], "record_sha": [bytes.fromhex(digest)],
+        "testified": [True], "superseded_by": [None],
+    })
+    meetings = pa.table({"event_id": [1], "not_held": [False]})
+    data = {"wit-ct-witnesses": listing, "wit-ct-meetings": meetings}
+
+    class Pinned:
+        def table(self, name, columns):
+            return data[name].select(columns)
+
+    with duckdb.connect() as con:
+        con.register("w", listing)
+        con.register("m", meetings)
+        assert con.sql(f"SELECT {policy.LISTED} FROM w JOIN m USING(event_id)").fetchone() == (True,)
+        con.register("w", listing.set_column(6, "record_sha", pa.array([b"x" * 32])))
+        assert con.sql(f"SELECT {policy.LISTED} FROM w JOIN m USING(event_id)").fetchone() == (False,)
+
+    monkeypatch.setattr(policy, "REVIEW", {})
+    monkeypatch.setattr(policy, "CONFIRMED", {key: [digest, system, target]})
+    edges = pa.table({
+        "relationship_type": ["testified_representing"], "subject_identifier": [key],
+        "object_system": [system], "object_identifier": [target],
+    })
+    policy.verify_representation_review(Pinned(), edges)
+    with pytest.raises(ValueError, match="evidence changed"):
+        policy.verify_representation_review(Pinned(), edges.set_column(3, "object_identifier", pa.array(["different"])))
+    data["wit-ct-witnesses"] = listing.set_column(8, "superseded_by", pa.array(["replacement"]))
+    with pytest.raises(ValueError, match="superseded"):
+        policy.verify_representation_review(Pinned(), edges)

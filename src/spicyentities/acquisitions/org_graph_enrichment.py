@@ -49,7 +49,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from spicyentities.hearing_representation import AMBIGUOUS_LABELS, LISTED, unsupported_role
+from spicyentities.hearing_representation import AMBIGUOUS_LABELS, BARE_STATES, LISTED, unsupported_role
 from spicyentities.acquisitions.manifest import (
     atomic_write_json,
     relative_posix,
@@ -451,21 +451,6 @@ _TRAILING_CAMPUS_PROTECTED_RE = re.compile(
     r"university\s+system|city\s+of|county\s+of|town\s+of|village\s+of|state\s+of|commonwealth\s+of)\b",
     re.I,
 )
-# Bare state/DC names normalized
-_BARE_STATE_NORMS: frozenset[str] = frozenset(
-    normalize_org_label(s)
-    for s in (
-        "Alabama", "Alaska", "Arizona", "Arkansas", "California", "Colorado", "Connecticut", "Delaware",
-        "Florida", "Georgia", "Hawaii", "Idaho", "Illinois", "Indiana", "Iowa", "Kansas", "Kentucky",
-        "Louisiana", "Maine", "Maryland", "Massachusetts", "Michigan", "Minnesota", "Mississippi", "Missouri",
-        "Montana", "Nebraska", "Nevada", "New Hampshire", "New Jersey", "New Mexico", "New York",
-        "North Carolina", "North Dakota", "Ohio", "Oklahoma", "Oregon", "Pennsylvania", "Rhode Island",
-        "South Carolina", "South Dakota", "Tennessee", "Texas", "Utah", "Vermont", "Virginia", "Washington",
-        "West Virginia", "Wisconsin", "Wyoming", "District of Columbia", "Puerto Rico", "Washington DC",
-        "Washington D C",
-    )
-)
-
 # Corporate legal suffixes (used to prevent federal-agency false positives like "CMS CORPORATION" / "VHA INC"
 # and to validate single-core-token SAM matches like "WHIRLPOOL CORPORATION" vs surname "DUCKWORTH").
 _CORPORATE_SUFFIX_RE = re.compile(
@@ -581,7 +566,7 @@ def strip_trailing_location(raw: str) -> str | None:
             if re.search(r"\bcounty\b\s*$", head, re.I):
                 return None
             nk = normalize_org_label(head)
-            if not nk or nk in ENHANCED_GENERIC_BLOCKLIST or nk in _BARE_STATE_NORMS:
+            if not nk or nk in ENHANCED_GENERIC_BLOCKLIST or nk in BARE_STATES:
                 return None
             # Reject 1-word heads unless they explicitly carry a corporate suffix or >= 10 chars
             if len(nk.split()) < 2 and not _CORPORATE_SUFFIX_RE.search(head):
@@ -703,7 +688,7 @@ class EnhancedCanonicalOrgIndex:
         def _index_name(oid: str, raw_name: str, *, is_canonical: bool, label_kind: str = "canonical") -> None:
             tgt = targets_by_oid[oid]
             k = normalize_org_label(raw_name)
-            if len(k) < 4 or k in ENHANCED_GENERIC_BLOCKLIST or k in _BARE_STATE_NORMS:
+            if len(k) < 4 or k in ENHANCED_GENERIC_BLOCKLIST or k in BARE_STATES:
                 return
             # Precision guard 1: NEVER index SAM DBA labels (blocks franchisee, regional sub, and municipal
             # sub-unit DBAs like 'Sylvan Learning Center' -> 'H E MOINI LLC' or 'Department of Aviation' -> 'COUNTY OF HUMBOLDT').
@@ -810,6 +795,8 @@ class EnhancedCanonicalOrgIndex:
         org_raw = org_stripped
         pos_raw = pos_stripped
         org_k = normalize_org_label(org_raw)
+        if org_k in AMBIGUOUS_LABELS:
+            return None
         is_state = self._is_state_entity(org_raw)
 
         # Build normalized candidates (full, stripped US prefix, parenthetical acronym, comma parts for federal)
@@ -869,11 +856,11 @@ class EnhancedCanonicalOrgIndex:
         # AND exact-unique public org (full string first, then safe trailing-location stripped head!)
         loc_head = strip_trailing_location(org_raw)
         non_fed_candidates: list[tuple[str, str]] = []
-        if org_k and org_k not in ENHANCED_GENERIC_BLOCKLIST and org_k not in _BARE_STATE_NORMS:
+        if org_k and org_k not in ENHANCED_GENERIC_BLOCKLIST and org_k not in BARE_STATES:
             non_fed_candidates.append((org_k, "exact"))
         if loc_head:
             hk = normalize_org_label(loc_head)
-            if hk and hk != org_k and hk not in ENHANCED_GENERIC_BLOCKLIST and hk not in _BARE_STATE_NORMS:
+            if hk and hk != org_k and hk not in ENHANCED_GENERIC_BLOCKLIST and hk not in BARE_STATES:
                 non_fed_candidates.append((hk, "loc_stripped"))
 
         for ck, mode in non_fed_candidates:
@@ -923,7 +910,7 @@ class EnhancedCanonicalOrgIndex:
         if ";" in raw:
             return None
         k = normalize_org_label(raw)
-        if not k or k in ENHANCED_GENERIC_BLOCKLIST or k in _BARE_STATE_NORMS:
+        if not k or k in ENHANCED_GENERIC_BLOCKLIST or k in BARE_STATES:
             return None
 
         toks = k.split()

@@ -349,6 +349,26 @@ HELD_WITNESS_CANDIDATES_SCHEMA: pa.Schema = pa.schema([
     pa.field("detail", pa.string(), nullable=False),
 ])
 
+# Earlier bundles and subsequent passes share the original held schema.
+# Keep the extra audit columns local to the pass that makes graph cuts.
+_TRIGGER_FIELDS = (
+    pa.field("trigger_left_witness_key", pa.string(), nullable=True),
+    pa.field("trigger_right_witness_key", pa.string(), nullable=True),
+    pa.field("trigger_left_hearing_date", pa.date32(), nullable=True),
+    pa.field("trigger_right_hearing_date", pa.date32(), nullable=True),
+    pa.field("trigger_left_year_basis", pa.string(), nullable=True),
+    pa.field("trigger_right_year_basis", pa.string(), nullable=True),
+)
+_CUT_SCHEMA = pa.schema([*HELD_WITNESS_CANDIDATES_SCHEMA, *_TRIGGER_FIELDS])
+
+
+def _held_with_triggers(rows: list[dict[str, Any]]) -> pa.Table:
+    for row in rows:
+        for column in _TRIGGER_FIELDS:
+            row.setdefault(column.name, None)
+    return _table_from_rows(rows, _CUT_SCHEMA)
+
+
 BUNDLE_CLAIMS_SCHEMA: pa.Schema = pa.schema([
     pa.field("claim_id", pa.string(), nullable=False),
     pa.field("source_system", pa.string(), nullable=False),
@@ -869,6 +889,22 @@ class WitnessAppearance:
     is_1h_institutional: bool
     signal: InternalDedupeSignal | None
     locator: str
+    hearing_date: date | None = None
+    year_basis: str = "unknown"
+
+
+def _trigger_evidence(left: str | None, right: str | None, appearances: Mapping[str, WitnessAppearance]) -> dict:
+    if left is None and right is None:
+        return {}
+    if not left or not right or left == right:
+        raise ValueError("Incomplete witness conflict trigger")
+    result = {}
+    for side, key in (("left", left), ("right", right)):
+        app = appearances[key]
+        result[f"trigger_{side}_witness_key"] = key
+        result[f"trigger_{side}_hearing_date"] = app.hearing_date
+        result[f"trigger_{side}_year_basis"] = app.year_basis
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -2093,6 +2129,13 @@ def build_witness_public_mint_bundle(
             state=extract_witness_state(loc_txt, org_txt, pos),
             hearing_key=hearing_key,
             hearing_year=hyear,
+            hearing_date=meeting_date if isinstance(meeting_date, date) else None,
+            year_basis=("meeting_date" if meeting_date else "congress" if congress else
+                        "package_congress" if extract_hearing_year(
+                            meeting_date=None, congress=None, package_id=_clean_str(pkg_raw),
+                            occasion=_clean_str(occ_raw), person_first_seen=None, person_last_seen=None,
+                        ) is not None else "person_first_seen" if p_first_seen else
+                        "person_last_seen" if p_last_seen else "last_listed_on" if last_listed_on else "unknown"),
             valid_from=valid_from,
             is_public_official=is_off,
             official_basis=off_basis,
@@ -2240,6 +2283,7 @@ def build_witness_public_mint_bundle(
                     "method_version": METHOD_MINT,
                     "locator": f"ct-release-{CT_RELEASE[:8]}/witnesses.parquet#{left_id}<->{right_id}",
                     "detail": rq.detail,
+                    **_trigger_evidence(rq.trigger_left_id, rq.trigger_right_id, apps_by_wk),
                 })
 
         block_acc_edges: dict[tuple[str, str], tuple[float, Any]] = {}
@@ -2460,7 +2504,7 @@ def build_witness_public_mint_bundle(
             OUTPUT_FILENAMES["admissions"],
         ),
         "held_candidates": (
-            _table_from_rows(held_rows, HELD_WITNESS_CANDIDATES_SCHEMA),
+            _held_with_triggers(held_rows),
             OUTPUT_FILENAMES["held_candidates"],
         ),
     }

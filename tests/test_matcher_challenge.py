@@ -285,6 +285,8 @@ def test_anti_chaining_gate_cuts_transitive_cannot_link_and_low_margin_bridges()
     )
     assert len(acc_t) == 1 and (acc_t[0].left_id, acc_t[0].right_id) == ("A", "B")
     assert any(r.status == "CUT_TRANSITIVE_CONFLICT" and {r.left_id, r.right_id} == {"B", "C"} for r in rev_t)
+    conflict = next(r for r in rev_t if r.status == "CUT_TRANSITIVE_CONFLICT")
+    assert {conflict.trigger_left_id, conflict.trigger_right_id} == {"A", "C"}
     assert sorted(clusters_t) == [("A", "B"), ("C",)]
 
     # Attack 2: Low-margin articulation-point bridge joining cohesive subclusters {A1, A2} and {B1, B2}.

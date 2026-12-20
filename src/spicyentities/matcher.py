@@ -816,6 +816,9 @@ class ReviewQueueItem:
     ]
     reason: str
     detail: str = ""
+    # A transitive conflict can cut a different edge on the path.
+    trigger_left_id: str | None = None
+    trigger_right_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2348,6 +2351,8 @@ def apply_anti_chaining_gate(
                     match_probability=cut_pair.match_probability,
                     status="CUT_TRANSITIVE_CONFLICT",
                     reason=f"transitive_cannot_link:{cl_reason}",
+                    trigger_left_id=c_u,
+                    trigger_right_id=c_v,
                     detail=f"cut weakest bridge/edge preventing transitive merge of {c_u} and {c_v} ({cl_detail})",
                 ))
                 cut_happened = True

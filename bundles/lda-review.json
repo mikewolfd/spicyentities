@@ -1,0 +1,394 @@
+{
+  "ticket": "ss-kykh",
+  "stratum": "person:lda_lobbyist~lda_lobbyist@lda-lobbyist-dedupe-alias@v1",
+  "method_version": "lda-lobbyist-dedupe-alias@v1",
+  "reviewed_at": "2026-12-20T16:10:51Z",
+  "basis": "Independent reassessment of proposed pairs after draft review, with separate employment checks. The census covers the admitted links only. Profile entries marked retained use archived research. Unresolved proposals remain in the review queue.",
+  "N_h": 34,
+  "n": 34,
+  "successes": 34,
+  "census": true,
+  "proposal_parquet_sha256": "857966f32bed4f1a762494eaca95963522c70c41f0954bc67efa241860621243",
+  "proposal_rows_sha256": "fc2390a77c241f734bd9a292f8cbf2fa6df8d4e867a21ae7d690f61f50cbc27d",
+  "lobbyists_sha256": "9c108cc39a4c2466dd99f60e3b9050ab7fca52a05c858dd1f4effdbabac3c992",
+  "filings_sha256": "7a0f03e1d68de33806236cfea7f34ff8d58d9f70925475af657622f255f4690f",
+  "previous_public_sha256": "95b83c1f752d3e9b812b74582dcee1afe829b59515f40c3ab0a68e0918a91517",
+  "previous_public_person_ids": [
+    "person:0156a9cc40726595",
+    "person:090641469d1b9176",
+    "person:0a7935d15674cb8a",
+    "person:0d07d112b5358650",
+    "person:11494b1f60c779c0",
+    "person:15d968b34ae80e1f",
+    "person:1f2e9b5ee20832b1",
+    "person:25e08dbd62fe89df",
+    "person:2b0d54a0ffb849d5",
+    "person:320ef290604664a2",
+    "person:33625555d562c977",
+    "person:3781c639414ea461",
+    "person:3d0583715234b6dd",
+    "person:3fdf1e4dcf564de3",
+    "person:47d3669e30b42d4a",
+    "person:494019d4083c3e30",
+    "person:4a4a49c5c60899b9",
+    "person:4a660c7f20739c64",
+    "person:5078960b5ec383ac",
+    "person:5298b6447500e8b4",
+    "person:53e88ac1ae2d45d1",
+    "person:5418e94b778c019a",
+    "person:5cf39ee7d4d5a5dd",
+    "person:5d0b28a3e12d54b0",
+    "person:61067d089bdca9bb",
+    "person:66d268e35c307f4d",
+    "person:728372966c7b43ca",
+    "person:72df5bc24d8c7b43",
+    "person:7a975d0d0c4e78f6",
+    "person:7da146d0278e5e0b",
+    "person:826b92a665c25733",
+    "person:85e65caffad37e36",
+    "person:882c6c7c51280806",
+    "person:925e862174e298e4",
+    "person:94cdc09979f0ffd9",
+    "person:988fdb823bd8c54b",
+    "person:99c0886d5b0f3878",
+    "person:a240c4a1717ac14e",
+    "person:aa4c8e8fc7df02ad",
+    "person:aa5d9878a4a1fddb",
+    "person:ab9cd8058822c363",
+    "person:ae2c36d7f7eeaf57",
+    "person:ae55e972cf3166b3",
+    "person:ae7517da171737ac",
+    "person:b66e5c6090ed706b",
+    "person:bad645ca571642cd",
+    "person:c2b148755193e8a6",
+    "person:c31fbb79a03fe668",
+    "person:c6023887d0c484f1",
+    "person:d172a4569b1a4ce0",
+    "person:d280f06fdfdd9d7a",
+    "person:d7c9e4c713e83074",
+    "person:e05961a61429194f",
+    "person:e21554fd43ed4294",
+    "person:e2e9d8ecdf57be9a",
+    "person:e2eb69370a7e7e5a",
+    "person:e35802acb09cee24",
+    "person:e6ec8f61516c0ac4",
+    "person:e803142a404e06b7",
+    "person:e8a20b7b5466424d",
+    "person:ec3f2a709657ee7a",
+    "person:ecea820964b281fe",
+    "person:f68343e028d56b73",
+    "person:fd31b4a5d942e34c",
+    "person:ffee1be84bba1b3d"
+  ],
+  "retain_anchors": [
+    "61053"
+  ],
+  "accepted": {
+    "105620~43867": {
+      "reason": "Mike Hall and J. Michael Hall personally posted for the two firms. Both used suite 201 at 316 Pennsylvania Avenue SE. Only two registrants used that suite, including Hall’s solo registration.",
+      "evidence": [
+        "https://web.archive.org/web/20111119222144/http://madisonassoc.com/bio_jmichael.cfm",
+        "https://web.archive.org/web/20100206210725/http://www.madisonassoc.com/associates.cfm",
+        "https://lda.gov/filings/public/filing/6dbdc3ae-dc8e-4b52-8994-43262e8f9f44/print/"
+      ]
+    },
+    "1101~146837": {
+      "reason": "Dave Larson personally posted for both American Capitol Group and Bennett, including filings 00c6830d-980b-403f-8da8-83ba31ee71cf and 69beb88b-2712-4d79-b31a-9340c48aedf1.",
+      "evidence": [
+        "filing_uuid:00c6830d-980b-403f-8da8-83ba31ee71cf",
+        "filing_uuid:69beb88b-2712-4d79-b31a-9340c48aedf1"
+      ]
+    },
+    "115117~154057": {
+      "reason": "Retained LegiStorm profile 15857 explicitly lists Duddington and Politeia for Brendan Belair. His Judiciary and Collins roles also match Duddington’s bio.",
+      "evidence": [
+        "https://www.legistorm.com/person/bio/15857/Brendan_M_Belair.html",
+        "https://www.legistorm.com/lobbying/overview/id/312718/name/Belair_Brendan_M_.html"
+      ]
+    },
+    "138345~62906": {
+      "reason": "Hettinger Strategy Group confirms its joint venture with Cyrrus Analytics. Nextgov reports the partnership independently and the Cyrrus Nutanix filing names Hettinger.",
+      "evidence": [
+        "https://www.legistorm.com/person/bio/19233/Michael_John_Hettinger.html",
+        "https://www.hsg-dc.com/about",
+        "https://www.nextgov.com/people/2015/02/hettinger-hangs-out-a-shingle/247876/",
+        "https://lda.gov/filings/public/filing/b625f13a-bc66-4c7d-895a-acb86361d2e6/print/"
+      ]
+    },
+    "139028~141342": {
+      "reason": "Both Alameda County teams name Cooper alongside Assini, Forgett and Jacquez. See 1316895e-fcda-45fb-bf7a-64985587c924 and 1cd552f7-fa4b-48ae-8fe2-ad636508737f.",
+      "evidence": [
+        "filing_uuid:1316895e-fcda-45fb-bf7a-64985587c924",
+        "filing_uuid:1cd552f7-fa4b-48ae-8fe2-ad636508737f"
+      ]
+    },
+    "143861~154184": {
+      "reason": "K&L Gates names Fulcrum as Lavery’s previous firm. Both companies describe the same tax policy work and Senate career.",
+      "evidence": [
+        "https://www.klgates.com/KL-Gates-Enhances-Public-Policy-and-Law-Practice-With-Addition-of-Government-Affairs-Advisor-in-Washington-DC-6-10-2026",
+        "https://fulcrum-dc.com/news/welcome-emily-lavery",
+        "https://www.klgates.com/lawyers/Emily-K-Lavery"
+      ]
+    },
+    "145518~152371": {
+      "reason": "Capitol Counsel and National Council of Nonprofits filings for the council name Jason Scism with both Adam Carasso and David Bridges for 2025 Q4 and again for 2026 Q1. Each pair independently meets the two-colleague test. This establishes service on the lobbying team only.",
+      "evidence": [
+        "filing_uuid:c28907eb-778e-413c-a53b-f6ffe205dbf0",
+        "filing_uuid:ade8f16c-4ab1-4d2d-9ec3-6adfb543a98c",
+        "filing_uuid:66f8ef57-4dbf-4805-aa05-b08afc4391bb",
+        "filing_uuid:a0ddb9e6-59de-4e5a-8ae4-0b9f0233751b"
+      ],
+      "supplemental": true
+    },
+    "145518~2360": {
+      "reason": "Capitol Counsel's published biography of its partner Jason Scism identifies him as lead lobbyist for the Satellite Broadcasting and Communications Association. The 2004–05 LDA records place 2360 there, before his congressional service with Issa.",
+      "evidence": [
+        "filing_uuid:08cb453e-1f60-4a30-bc37-c21bf170fb90",
+        "filing_uuid:2a4c785e-18b7-4a08-8bd3-8bbb69d2758c",
+        "https://capitolcounsel.com/team/jason-scism/"
+      ],
+      "supplemental": true
+    },
+    "145518~51914": {
+      "reason": "Capitol Counsel's partner profile and its January 2024 merger announcement name Scism as BlackBerry's former senior director for government relations. The BlackBerry registration ran 2010–14, between his Issa and Bockorny roles.",
+      "evidence": [
+        "filing_uuid:08cb453e-1f60-4a30-bc37-c21bf170fb90",
+        "filing_uuid:063b8822-288d-4a33-b626-f36738d7fffc",
+        "https://capitolcounsel.com/team/jason-scism/",
+        "https://capitolcounsel.com/capitol-counsel-merges-with-judiciary-and-privacy-security-firm-salinas-scism/"
+      ],
+      "supplemental": true
+    },
+    "145518~62323": {
+      "reason": "Capitol Counsel’s biography and merger announcement identify Jason Scism as Bridge Street’s founder. Both explain his Issa and congressional history. https://capitolcounsel.com/team/jason-scism/",
+      "evidence": [
+        "https://capitolcounsel.com/capitol-counsel-merges-with-judiciary-and-privacy-security-firm-salinas-scism/",
+        "https://capitolcounsel.com/team/jason-scism/",
+        "https://lda.gov/filings/public/filing/f469dc72-4cda-4f1b-8534-64040e03e033/print/"
+      ]
+    },
+    "147054~86115": {
+      "reason": "Boundary Stone names its advisor Tony Kreindler as founder and president of Brookmont. The two registrations share the Negative Emissions Materials engagement.",
+      "evidence": [
+        "https://www.boundarystone.com/people/tony-kreindler",
+        "https://www.legistorm.com/person/bio/360170/Anthony_Kreindler.html",
+        "https://conservamerica.org/leadership-2/"
+      ]
+    },
+    "147173~43935": {
+      "reason": "The Plurus biography identifies former ML Strategies president David Leiter. Mintz’s own team document gives the same leadership role and Energy Department background.",
+      "evidence": [
+        "https://www.plurusstrategies.com/leiter",
+        "https://www.mintz.com/newsletter/2015/Advisories/4551-0115-DC-MLS/MLStrategies_Team.pdf",
+        "https://www.taxpayer.net/energy-natural-resources/political-footprint-of-the-oil-and-gas-industry-lobby/",
+        "https://www.factcheck.org/2016/04/clintons-fossil-fuel-money-revisited/"
+      ]
+    },
+    "148720~65576": {
+      "reason": "Capitol Counsel’s profile explicitly lists Michael Lamoureux as Washington Advocacy Group founder. The retained earlier profile also confirms the Arkansas Senate career.",
+      "evidence": [
+        "http://web.archive.org/web/20191214022403/https://www.washingtonadvocacygroup.com/team/michael-lamoureux/",
+        "https://capitolcounsel.com/team/michael-lamoureux/",
+        "https://ballotpedia.org/Michael_Lamoureux"
+      ]
+    },
+    "17561~54645": {
+      "reason": "Business Government Solutions lists only McAdams. Its suite 1100 at 800 17th Street NW also appears on Holland & Knight’s McAdams filings. Three registrants used that suite.",
+      "evidence": [
+        "https://www.hklaw.com/en/news/pressreleases/2011/03/holland-amp-knights-public-policy-and-regulation-g",
+        "https://abfa.org/michael-j-mcadams-has-been-inducted-into-the-prestigious-marquis-whos-who-biographical-registry/",
+        "https://www.energy.gov/sites/prod/files/2015/06/f24/bioenergy_2015_speaker_biographies.pdf",
+        "https://www.congress.gov/115/meeting/house/108781/witnesses/HHRG-115-IF18-Wstate-McAdamsM-20181211.pdf"
+      ]
+    },
+    "29394~67838": {
+      "reason": "Washington Premier’s archived principal bio connects Saunders to the predecessor that became The Washington Group and describes her career there.",
+      "evidence": [
+        "https://web.archive.org/web/20210707061248/https://www.washingtonpremiergroup.net/principal",
+        "https://web.archive.org/web/20160621085847/http://washingtonpremiergroup.net/about-us/team-members/",
+        "https://web.archive.org/web/20190717042326/https://www.washingtonpremiergroup.net/about"
+      ]
+    },
+    "30800~9297": {
+      "reason": "Newman is the sole listed lobbyist for William B. Newman Jr. LLC. Its suite 1025 at 1150 Connecticut Avenue NW matches Smith Garson filings for him. Three registrants used that suite.",
+      "evidence": [
+        "https://www.mackinac.org/about/authors/783",
+        "https://smithgarson.com/team/"
+      ]
+    },
+    "30965~62195": {
+      "reason": "Suzy Glucksman personally posted for The Advocacy Group and NEXA. See 00a652a4-e568-4462-b821-6d3018ee1402 and 0028e90d-2e90-466b-935f-452ece1d8cf6.",
+      "evidence": [
+        "filing_uuid:00a652a4-e568-4462-b821-6d3018ee1402",
+        "filing_uuid:0028e90d-2e90-466b-935f-452ece1d8cf6"
+      ]
+    },
+    "38964~7790": {
+      "reason": "Roll Call identifies Capitol Solutions’ Chris Parandian as a CTIA lobbyist. SmartBrief independently places Tin Can CEO Chris Parandian at CTIA. His Tin Can filing 0d6379c1-174d-4c59-a1c5-f80146aa42a3 names Capitol Solutions for Wireless Broadband Coalition, matching 7790’s account. https://rollcall.com/2007/03/16/nevermind/ https://www.smartbrief.com/original/live-ctia-wireless-it-and-entertainment-expo-social-media-and-mobile",
+      "evidence": [
+        "filing_uuid:0d6379c1-174d-4c59-a1c5-f80146aa42a3",
+        "https://rollcall.com/2007/03/16/nevermind/",
+        "https://www.smartbrief.com/original/live-ctia-wireless-it-and-entertainment-expo-social-media-and-mobile"
+      ]
+    },
+    "41566~56062": {
+      "reason": "Both Port of Olympia teams include Bea, Yates and Limbaugh. PHB and Ferguson filings 083353c8-1af5-4b48-bcee-981fbb4e8edb and 09bed212-ca90-4c5a-8de1-944949eccd60 support the match.",
+      "evidence": [
+        "filing_uuid:083353c8-1af5-4b48-bcee-981fbb4e8edb",
+        "filing_uuid:09bed212-ca90-4c5a-8de1-944949eccd60"
+      ]
+    },
+    "41575~47456": {
+      "reason": "Retained LegiStorm profile 88562 assigns both Federal Hill and the self-registration to Cameron Sr. His son’s Senate service during the Federal Hill filings helps distinguish them.",
+      "evidence": [
+        "https://www.legistorm.com/person/bio/88562/Arthur_Egerton_Cameron_Sr_.html",
+        "https://www.legistorm.com/person/bio/20900/Arthur_Egerton_Cameron_Jr_.html",
+        "https://www.legistorm.com/person/bio/72655/John_P_Murphy.html",
+        "https://www.legistorm.com/person/Arthur_Egerton_Cameron_Jr_/20900.html"
+      ]
+    },
+    "43423~45364": {
+      "reason": "Thurgood Marshall Jr. personally posted for both Bingham entities. See 0cc2f927-93c6-4d84-9b26-4fe045bb88b5 and a3c1411d-858c-440d-9c9f-7cc7a33afd02.",
+      "evidence": [
+        "filing_uuid:0cc2f927-93c6-4d84-9b26-4fe045bb88b5",
+        "filing_uuid:a3c1411d-858c-440d-9c9f-7cc7a33afd02"
+      ]
+    },
+    "44944~4651": {
+      "reason": "Boisclair works the Detroit International Bridge account with both Ramonas and Mills under both registrants. See JB filings 0663bd66-67f6-4f25-9ad0-e8cb359bcd3a and 5d0e03eb-dbbe-4901-b2d6-88ebb95e7da5 and Advocacy Group filing 04488a66-398a-49f9-9579-b29e3f853729.",
+      "evidence": [
+        "filing_uuid:0663bd66-67f6-4f25-9ad0-e8cb359bcd3a",
+        "filing_uuid:5d0e03eb-dbbe-4901-b2d6-88ebb95e7da5",
+        "filing_uuid:04488a66-398a-49f9-9579-b29e3f853729"
+      ]
+    },
+    "46307~57723": {
+      "reason": "Retained LegiStorm profile 88730 explicitly lists Advocacy Group and JB Advocacy for George Algirdas Ramonas. JB’s dates and the Detroit Bridge team align.",
+      "evidence": [
+        "https://www.legistorm.com/person/bio/88730/George_Algirdas_Ramonas.html"
+      ]
+    },
+    "46918~67966": {
+      "reason": "The retained NIU profile identifies Brierton as Franklin Creek’s owner. Gavel’s opening announcement names him with the same House Resources career.",
+      "evidence": [
+        "https://www.niu.edu/clas/polisci/why-political-science/careers/lobbying.shtml",
+        "http://web.archive.org/web/20200805011028/http://www.gavelresources.com/new-lobby-shop-gavel-resources-opens/",
+        "https://www.openlobby.us/lobbyists/thomas-brierton",
+        "https://dc-insiders.com/lobbying/people/thomas-brierton-2256"
+      ]
+    },
+    "48185~5798": {
+      "reason": "Brent Heberlee personally posted as Nossaman partner and Lionel Sawyer government affairs counsel. See 021a4349-ffcf-4e21-898a-17a6629b2695 and 04e6d8f0-12bc-4ef8-89b7-6df0ff79013a.",
+      "evidence": [
+        "filing_uuid:021a4349-ffcf-4e21-898a-17a6629b2695",
+        "filing_uuid:04e6d8f0-12bc-4ef8-89b7-6df0ff79013a"
+      ]
+    },
+    "48934~64421": {
+      "reason": "The Sidley announcement and Brownstein biography identify Peter M. Goodloe with matching House legislative counsel service and degree history.",
+      "evidence": [
+        "https://www.lawfuel.com/former-counsel-from-the-house-energy-and-commerce-committee-joins-sidley-austin/",
+        "https://www.bhfs.com/people/peter-goodloe/",
+        "https://www.zoominfo.com/p/Peter-Goodloe/1403401635"
+      ]
+    },
+    "50488~71651": {
+      "reason": "Elizabeth Iadarola personally posted for the Cormac Group and her solo registration. See 7cc34b0a-a430-4fdd-84b2-66027a9f8a71 and 019130ee-25ce-4a1e-be72-f3eb6f8caa37.",
+      "evidence": [
+        "filing_uuid:7cc34b0a-a430-4fdd-84b2-66027a9f8a71",
+        "filing_uuid:019130ee-25ce-4a1e-be72-f3eb6f8caa37"
+      ]
+    },
+    "56058~61375": {
+      "reason": "Yates appears with Bea and Limbaugh on the Port of Olympia filings for both Ferguson and PHB. See 09bed212-ca90-4c5a-8de1-944949eccd60 and 083353c8-1af5-4b48-bcee-981fbb4e8edb.",
+      "evidence": [
+        "filing_uuid:09bed212-ca90-4c5a-8de1-944949eccd60",
+        "filing_uuid:083353c8-1af5-4b48-bcee-981fbb4e8edb"
+      ]
+    },
+    "56422~58114": {
+      "reason": "Retained LegiStorm profile 100324 links the Jeff and Geoffrey forms to Peterson Group Florida and HPS. The Rare Disease Therapeutics matter is consistent.",
+      "evidence": [
+        "https://www.legistorm.com/person/bio/100324/Geoffrey_G_Peterson.html"
+      ]
+    },
+    "56738~71219": {
+      "reason": "Hamm Consulting publishes Ron Hamm’s profile. Strategics independently names him as its senior advisor at https://www.strategics.consulting/ron-hamm and both firms report the same municipal engagements.",
+      "evidence": [
+        "https://hammconsulting.com/ron-hamm/",
+        "https://strategics.consulting/about",
+        "https://lda.gov/filings/public/filing/92afacbf-d93a-4875-8733-322a456533cf/print/",
+        "https://lda.gov/api/v1/lobbyists/?registrant_id=400850504"
+      ]
+    },
+    "58645~64068": {
+      "reason": "Retained LegiStorm profile 83274 identifies Elizabeth Williams under both Liz Williams and Company and Henry Bonilla. The prior NRA career corroborates the name variant.",
+      "evidence": [
+        "https://www.legistorm.com/person/bio/83274/Elizabeth_Williams.html",
+        "https://www.legistorm.com/person/bio/51284/Henry_Bonilla.html",
+        "https://www.legistorm.com/organization/summary/117124/Liz_Williams_and_Co_.html"
+      ]
+    },
+    "60888~62783": {
+      "reason": "John Ariale personally posted for Ariale Strategies and Becker & Poliakoff. See 04716f69-c49d-49a9-9b03-2c5927b17fae and 2d1031d2-07ca-4a50-8f60-1ebda396d47e.",
+      "evidence": [
+        "filing_uuid:04716f69-c49d-49a9-9b03-2c5927b17fae",
+        "filing_uuid:2d1031d2-07ca-4a50-8f60-1ebda396d47e"
+      ]
+    },
+    "66653~71036": {
+      "reason": "The retained Cormac profile and New Century’s biography identify TC Wolfe with matching specialties. Independent coverage links the TC and Terrence forms. https://www.newcenturyga.com/tc-wolfe.html",
+      "evidence": [
+        "https://thecormacgroup.com/our-team/",
+        "https://newcenturyga.com/",
+        "https://politicalcortadito.com/2025/03/29/hialeah-mayor-steve-bovo-exits-pension-rene-garcia-successor/",
+        "https://thehill.com/business-a-lobbying/lobbying-hires/456195-bottom-line/"
+      ]
+    },
+    "72010~72056": {
+      "reason": "Retained LegiStorm profile 111491 explicitly assigns Michael S. Parr to Effective Advocates and Parr Policy Group in overlapping years. The GC3 account fits.",
+      "evidence": [
+        "https://www.legistorm.com/person/bio/111491/Michael_S_Parr.html"
+      ]
+    }
+  },
+  "held": {
+    "115117~152372": "Lavach’s Hybron amendment and Duddington’s filing describe the same account. Neither the Duddington bio nor the retained Politeia evidence independently connects Belair to Lavach.",
+    "121085~148250": "The public announcement connects O’Rourke to Barnes & Thornburg. Shared office details suggest a BT Strategies link, but the exact registrant and a second common teammate are unconfirmed.",
+    "139847~142250": "Bay’s other business and a contact match support the lead. The Balkan engagement sequence does not independently establish Rushmore and ABT for this person.",
+    "141341~34726": "HB’s biography links Jacquez to CJ Lake. Innovative Federal Strategies remains undocumented externally and its earlier record supplies no distinguishing career detail.",
+    "143907~145659": "Competitive Markets Action describes Trometter working alongside Capitol South. The solo registration is supported by that client’s contact information alone, with no separate identification of the registrant.",
+    "147240~80410": "The biographies establish Lazarus at Barnes and the O’Rourke practice. Neither distinguishes the solo registrant, whose identity is also unresolved in the related pair.",
+    "148188~60398": "The detailed Quayle and Nethercutt career fits, but the Ferguson profile establishes an affiliated firm. The filing supplies the PHB association and the Cleveland account is shared engagement evidence.",
+    "151428~153385": "The common third-party poster and repeated AxAdvocacy clients tie the firms together. AxAdvocacy’s biography does not identify Integrus Strategies, and Brown’s signature is not McElhaney’s.",
+    "152287~69228": "The Jones Walker biography supports the congressional career on Lavender’s solo filings. Jackson Vaughn’s record says only contract lobbyist and the two common engagements do not independently identify him.",
+    "1526~47897": "ACG identifies Grossman’s PCT role. The solo LLC files in her name, but the outside biography never identifies that business.",
+    "31128~4730": "The Mobile practice and four common engagements support the lead. Counts is the only recurring common colleague I found on those engagements, and the outside record does not establish Cushing at both firms.",
+    "31460~54237": "A Mobile attorney with the matching suffix and a separate practice does not establish both the Lyons Pipes and Callahan registrations. The same client accounts alone are insufficient.",
+    "39344~64031": "The biography supports McAllister & Quinn. The CDB record repeats the congressional career and shares one colleague on Clemson, without an independent CDB association.",
+    "40385~40600": "Capital Advocates names Teator. The Oscar Group case depends on its filing for Capital Advocates and one colleague, with no outside confirmation for that second firm.",
+    "41051~59590": "Matching Armed Services posts support the lead. Only the Johnston Strategies filings carry his signature, and neither cited record independently establishes both affiliations.",
+    "41506~55953": "Solon’s Senate roles and a client list explain the overlap. The bio does not identify him as a lobbyist for both Akin Gump and Gramm Partners.",
+    "41567~8719": "The shared suffix and Edens’s signature for his own firm help. The evidence does not establish both firms independently or place the two other shared lobbyists with him on this same account.",
+    "45712~47587": "A reported Fabiani email and the shared suite support the lead, but more than three registrants use that suite. The cited filings supply no independent outside confirmation.",
+    "45869~52995": "Crane’s signature, a reciprocal principal and one hospital account establish a business relationship. The two firms’ records lack a second person-specific check.",
+    "45998~64032": "Fish’s past roles align and Hampe appears on both Clemson teams. The external accounts cover McAllister & Quinn alone, and Hampe is the only matching teammate.",
+    "49058~50908": "The law degree explains the suffix and GPS’s filings name the client chain. The outside career accounts do not place Sigalos at both firms.",
+    "54155~54896": "Trade coverage establishes Virtualaw. I found more than three registrants in the shared suite. A common phone exchange and Escape Media matter do not resolve Aduston independently.",
+    "59329~62723": "The HHS and McCain histories match, but those are covered-position features. The independent government record confirms only public service, with no separate proof of both firms.",
+    "59583~70102": "The shared filing date and Fayetteville client support the lead. The retained LegiStorm evidence names Unified Solutions alone and does not explicitly place her at Strategics.",
+    "59978~66505": "Outside biographies identify Capitol Strategies and the ports he represented, without identifying his separate solo registration. Residence and client overlap do not settle it.",
+    "61445~65118": "C2’s predecessor name is established. A combined LobbyView history and generic House chief of staff description do not independently connect Burrell to both firms.",
+    "62261~62554": "Livingston confirms Magill’s Herger and credit union career. The connection to Magill Associates depends on that solo record and the same Pew engagement.",
+    "62313~68897": "Venable’s profile leaves the earlier employer unnamed. Only one Senate post clearly overlaps, and the Navigators filings also name Rubio. The prior firm needs confirmation.",
+    "64975~65030": "Independent records identify Kramerich’s public service. The Taylor account link rests on subcontract filings, without separate evidence identifying her at both firms.",
+    "65040~80410": "The available profiles connect Lazarus to O’Rourke and Barnes. They do not independently identify the solo registrant. The separate Barnes proposal cannot establish this edge.",
+    "65838~66184": "Wahl’s site and contact support her own filing. The Liaison Group connection rests on filings for the same matter, without a second person-specific check.",
+    "66054~66165": "Mullen’s career and the agency appointment support the timeline. No outside source ties him to BC Consulting, and the common Border Trade engagement does not distinguish Jim from James.",
+    "66675~68431": "The middle initial, roster change and Orbital ATK timing support a handoff. The independent roster covers McKeon only, leaving the self-registration unverified.",
+    "69161~69236": "The Bose biography and a signer’s affiliation explain Westwood’s involvement. They do not connect the person to Quadripoint. A common name and engagement are insufficient.",
+    "73461~79649": "TriPacer names William J. Murphy. A matching phone and apparent geography support the lead, but the cited corporate search form contains no Six Stars ownership record.",
+    "76844~86565": "The Coons, Senate Secretary and Ethics Committee history aligns. Mercury’s announcement supports one side. The Cohen & Gresser connection rests on the filing itself.",
+    "79094~79577": "URI and ESP support Patrolia’s career, but neither identifies her at Henderson. Repeated seafood advocacy text describes the engagement."
+  }
+}

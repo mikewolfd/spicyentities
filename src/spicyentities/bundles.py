@@ -205,12 +205,15 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
     "nom-audit-bio": ("NOMINATIONS", "NOMINATIONS/audit/nom_bio_audit.json", None, "2026-12-08T11:20:00Z"),
     "nom-audit-nona3": ("NOMINATIONS", "NOMINATIONS/audit/nom_nona3_audit.json", None, "2026-12-08T11:20:00Z"),
     # Wave 3B (ss-uwj0, seed-v33): Full Registered Senate LDA Lobbyists, revolving-door former_official_of edges,
-    # multi-anchor 1-hop redirects, and 3 blind-audit JSON files.
-    "lda-lobbyists-receipts": ("LDA-LOBBYISTS", "LDA-LOBBYISTS/RECEIPTS.json", _P4_STACK_URL, "2026-12-08T11:17:37Z"),
-    "lda-lobbyists-people": ("LDA-LOBBYISTS", "LDA-LOBBYISTS/out/lda_lobbyist_people.parquet", _P4_STACK_URL,
-                             "2026-12-08T11:17:37Z"),
-    "lda-lobbyists-memberships": ("LDA-LOBBYISTS", "LDA-LOBBYISTS/out/lda_lobbyist_memberships.parquet",
-                                  _P4_STACK_URL, "2026-12-08T11:17:37Z"),
+    # Unchanged outputs keep their sealed paths. ss-kykh writes the reviewed delta beside them.
+    "lda-audit-alias": ("LDA-REVIEW", "lda-review.json", None, "2026-12-20T16:10:51Z"),
+    "lda-lobbyists-dedupe-alias": ("LDA-LOBBYISTS", "LDA-LOBBYISTS/review-ss-kykh/out/lda_dedupe_alias.parquet",
+                                   _P4_STACK_URL, "2026-12-20T16:12:15Z"),
+    "lda-lobbyists-receipts": ("LDA-LOBBYISTS", "LDA-LOBBYISTS/review-ss-kykh/RECEIPTS.json", _P4_STACK_URL, "2026-12-20T16:12:15Z"),
+    "lda-lobbyists-people": ("LDA-LOBBYISTS", "LDA-LOBBYISTS/review-ss-kykh/out/lda_lobbyist_people.parquet", _P4_STACK_URL,
+                             "2026-12-20T16:12:15Z"),
+    "lda-lobbyists-memberships": ("LDA-LOBBYISTS", "LDA-LOBBYISTS/review-ss-kykh/out/lda_lobbyist_memberships.parquet",
+                                  _P4_STACK_URL, "2026-12-20T16:12:15Z"),
     "lda-lobbyists-dedupe-corrob": ("LDA-LOBBYISTS", "LDA-LOBBYISTS/out/lda_dedupe_corrob.parquet", _P4_STACK_URL,
                                     "2026-12-08T11:17:37Z"),
     "lda-lobbyists-dedupe-midname": ("LDA-LOBBYISTS", "LDA-LOBBYISTS/out/lda_dedupe_midname.parquet", _P4_STACK_URL,
@@ -219,8 +222,8 @@ BUNDLE_FILES: Mapping[str, tuple[str, str, str | None, str]] = {
                                    "2026-12-08T11:17:37Z"),
     "lda-lobbyists-errors": ("LDA-LOBBYISTS", "LDA-LOBBYISTS/out/error_lobbyists.parquet", _P4_STACK_URL,
                              "2026-12-08T11:17:37Z"),
-    "lda-lobbyists-held": ("LDA-LOBBYISTS", "LDA-LOBBYISTS/out/held_candidates.parquet", _P4_STACK_URL,
-                           "2026-12-08T11:17:37Z"),
+    "lda-lobbyists-held": ("LDA-LOBBYISTS", "LDA-LOBBYISTS/review-ss-kykh/out/held_candidates.parquet", _P4_STACK_URL,
+                           "2026-12-20T16:12:15Z"),
     "lda-lobbyists-former-official-edges": ("LDA-LOBBYISTS", "LDA-LOBBYISTS/out/former_official_edges.parquet",
                                             _P4_STACK_URL, "2026-12-08T11:17:37Z"),
     "lda-lobbyists-former-official-mentions": ("LDA-LOBBYISTS", "LDA-LOBBYISTS/out/former_official_mentions.parquet",
@@ -657,6 +660,7 @@ OWNER_FILES: Mapping[str, str] = {
     **dict.fromkeys(("est-v3", "est-labels-a", "est-labels-b", "est-b2-labels-a", "est-b2-labels-b"),
                     "estimation_artifact"),
     "wit-quarantine": "retained_upstream_output",
+    "lda-audit-alias": "estimation_artifact",
     "witness-review-member": "owner_adjudication_file",
     "witness-review-witness": "owner_adjudication_file",
 }
@@ -734,7 +738,7 @@ class Pins(Mapping[str, BundleFile]):
 
 
 def _bundle_root(bundle: str, root: Path) -> Path:
-    return PIN_PATH.parent if bundle == "WITNESS-REVIEW" else root
+    return PIN_PATH.parent if bundle in {"WITNESS-REVIEW", "LDA-REVIEW"} else root
 
 
 def load_pins(path: Path | None = None) -> Pins:

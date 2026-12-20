@@ -2127,7 +2127,10 @@ def _apply_wave3_overlay(
         missing_lda = sorted(set(lda_required_pins) - set(lda_present_pins))
         raise ValueError(f"LDA-LOBBYISTS bundle pins incomplete; missing {missing_lda}")
     else:
+        from spicyentities.acquisitions.lda_review import read_review, verify_landing
+
         lda_bundle = load_lda_lobbyists_bundle(pins, verify_receipts=True)
+        verify_landing(lda_bundle.dedupe_alias.to_pylist(), read_review(pins.bytes("lda-audit-alias")))
     if lda_bundle is not None:
         existing_spine_entities = [
             {

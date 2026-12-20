@@ -957,31 +957,49 @@
       "fetchedAt": "2026-12-08T11:20:00Z"
     },
     {
+      "name": "lda-audit-alias",
+      "bundle": "LDA-REVIEW",
+      "path": "lda-review.json",
+      "bytes": 26353,
+      "sha256": "98166de2602c09455cf5da8cf85532b36b465558ca7968935d791a4b8c07278e",
+      "sourceUrl": null,
+      "fetchedAt": "2026-12-20T16:10:51Z"
+    },
+    {
+      "name": "lda-lobbyists-dedupe-alias",
+      "bundle": "LDA-LOBBYISTS",
+      "path": "LDA-LOBBYISTS/review-ss-kykh/out/lda_dedupe_alias.parquet",
+      "bytes": 12313,
+      "sha256": "58ae9f0e5268fae3bff4490f89b1f12404e091c5f9a341b1565827524c28295c",
+      "sourceUrl": "https://data.spicygov.ai/generations/",
+      "fetchedAt": "2026-12-20T16:12:15Z"
+    },
+    {
       "name": "lda-lobbyists-receipts",
       "bundle": "LDA-LOBBYISTS",
-      "path": "LDA-LOBBYISTS/RECEIPTS.json",
-      "bytes": 4874,
-      "sha256": "8a9fa620acb8246ac0ce0a774d364bf89a82f7f0092895a35cbf754f80e57e71",
+      "path": "LDA-LOBBYISTS/review-ss-kykh/RECEIPTS.json",
+      "bytes": 7628,
+      "sha256": "a79e98439a69d5b1c8b636fb4d154ef854f0aca832eccfb7519242f7c34b1124",
       "sourceUrl": "https://data.spicygov.ai/generations/",
-      "fetchedAt": "2026-12-08T11:17:37Z"
+      "fetchedAt": "2026-12-20T16:12:15Z"
     },
     {
       "name": "lda-lobbyists-people",
       "bundle": "LDA-LOBBYISTS",
-      "path": "LDA-LOBBYISTS/out/lda_lobbyist_people.parquet",
-      "bytes": 1571647,
-      "sha256": "c5f8b61d593b180aafb3f738cd9848f905654272e65b7a3cf4976c258b894b52",
+      "path": "LDA-LOBBYISTS/review-ss-kykh/out/lda_lobbyist_people.parquet",
+      "bytes": 1571440,
+      "sha256": "f5a6a7da0b25167a475cf1a1079b8cd471799414ea6c74f745ad34b96284a43b",
       "sourceUrl": "https://data.spicygov.ai/generations/",
-      "fetchedAt": "2026-12-08T11:17:37Z"
+      "fetchedAt": "2026-12-20T16:12:15Z"
     },
     {
       "name": "lda-lobbyists-memberships",
       "bundle": "LDA-LOBBYISTS",
-      "path": "LDA-LOBBYISTS/out/lda_lobbyist_memberships.parquet",
-      "bytes": 1586779,
-      "sha256": "f31f6a65c214b24673b8a5f936e9dc88494f3b6638c46dfdc62f5a1850313f8e",
+      "path": "LDA-LOBBYISTS/review-ss-kykh/out/lda_lobbyist_memberships.parquet",
+      "bytes": 1584668,
+      "sha256": "f47573368f9d80a515bc428ec2802049fd9738b9bd7f75413169e7b68b25e007",
       "sourceUrl": "https://data.spicygov.ai/generations/",
-      "fetchedAt": "2026-12-08T11:17:37Z"
+      "fetchedAt": "2026-12-20T16:12:15Z"
     },
     {
       "name": "lda-lobbyists-dedupe-corrob",
@@ -1022,11 +1040,11 @@
     {
       "name": "lda-lobbyists-held",
       "bundle": "LDA-LOBBYISTS",
-      "path": "LDA-LOBBYISTS/out/held_candidates.parquet",
-      "bytes": 13182,
-      "sha256": "d38d88f368ef2ae1f2a4c1ed0abc08e735121a1365404e670898964adf8bbac4",
+      "path": "LDA-LOBBYISTS/review-ss-kykh/out/held_candidates.parquet",
+      "bytes": 19374,
+      "sha256": "6f0af1e0087a05414c3c954ea8f88a753db6c2ea5151ebb286f135e6d6c2b364",
       "sourceUrl": "https://data.spicygov.ai/generations/",
-      "fetchedAt": "2026-12-08T11:17:37Z"
+      "fetchedAt": "2026-12-20T16:12:15Z"
     },
     {
       "name": "lda-lobbyists-former-official-edges",

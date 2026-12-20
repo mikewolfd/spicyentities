@@ -296,7 +296,8 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # seed-v48 distinguishes co-located organizations filing separate returns for the same periods.
 # seed-v49 rechecks reviewed filer leads and confirms prior foreign owners.
 # seed-v50 separates confirmed FEC noncommittee filings without changing IDs or audience.
-SEED_VERSION = "seed-v50"
+# seed-v51 admits individually reviewed LDA links and preserves superseded public IDs.
+SEED_VERSION = "seed-v51"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/organization-history": ("zz-organization-history",),
@@ -312,7 +313,7 @@ DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
                                  "wit-audit-20", "wit-audit-v2", "wit-ct-people", "cl-scdb-receipts",
                                  "nom-receipts", "nom-audit-intra", "nom-audit-fjc", "nom-audit-bio", "nom-audit-nona3",
                                  "lda-lobbyists-receipts", "lda-audit-corrob-high", "lda-audit-full-mid",
-                                 "lda-audit-bio-moc", "ct-officials-receipts", "ct-officials-bio-audit",
+                                 "lda-audit-bio-moc", "lda-audit-alias", "ct-officials-receipts", "ct-officials-bio-audit",
                                  "ct-officials-fjc-audit", "ct-officials-nom-audit",
                                  "fec-candidates-receipts", "fec-candidates-dedupe-links",
                                  "fec-candidates-spine-links", "fec-candidates-dedupe-audit",

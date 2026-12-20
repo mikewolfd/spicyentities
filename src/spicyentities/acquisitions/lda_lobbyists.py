@@ -92,7 +92,7 @@ import random
 import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -115,7 +115,8 @@ from spicyentities.acquisitions.manifest import (
     utc_now_iso,
     verify_receipt_digests,
 )
-from spicyentities.bundles import Pins
+from spicyentities.acquisitions.lda_review import pair_key, read_review, reviewed_rows
+from spicyentities.bundles import PIN_PATH, Pins
 from spicyentities.guards import (
     PERSON_PRIMARY_ROLES,
     relationship_id,
@@ -133,7 +134,7 @@ from spicyentities.matcher import (
     project_person_record,
 )
 from spicyentities.names import NAME_RULE, normalize_name
-from spicyentities.precision import PostEstimateAuditEntry, make_json_audit_validator
+from spicyentities.precision import LDA_ALIAS_AUDIT, PostEstimateAuditEntry, make_json_audit_validator
 from spicyentities.rulings import PUBLIC_FEDERAL_RECORDS
 from spicyentities.witness_v2 import DEFAULT_MERGE_SINCE, RedirectPlan
 
@@ -182,6 +183,7 @@ LDA_PIN_KEYS: Mapping[str, str] = {
     "memberships": "lda-lobbyists-memberships",
     "dedupe_corrob": "lda-lobbyists-dedupe-corrob",
     "dedupe_midname": "lda-lobbyists-dedupe-midname",
+    "dedupe_alias": "lda-lobbyists-dedupe-alias",
     "bioguide_moc": "lda-lobbyists-bioguide-moc",
     "error_lobbyists": "lda-lobbyists-errors",
     "held_candidates": "lda-lobbyists-held",
@@ -357,6 +359,11 @@ LDA_DEDUPE_CORROB_SCHEMA: pa.Schema = pa.schema([
     pa.field("shared_registrants", pa.string(), nullable=False),
     pa.field("rationale", pa.string(), nullable=False),
     pa.field("locator", pa.string(), nullable=False),
+])
+
+# A directly reviewed career link has no model score. Preserve prior tables byte for byte.
+LDA_DEDUPE_ALIAS_SCHEMA = pa.schema([
+    field.with_nullable(True) if field.name == "match_weight" else field for field in LDA_DEDUPE_CORROB_SCHEMA
 ])
 
 LDA_DEDUPE_MIDNAME_SCHEMA: pa.Schema = pa.schema([
@@ -1774,6 +1781,18 @@ def _match_bioguide_candidates(
     return matches
 
 
+def _firm_chain(direct: Mapping[str, Any], indirect: Mapping[str, Any]) -> set[str]:
+    """Match the intermediary to a registrant on a filing for that same client."""
+    return {
+        f"{reg} ~ {head}"
+        for name, head in indirect["client_head_pairs"]
+        for client, registrant in direct["engagements"]
+        if name in client_names_of(client)
+        for reg in org_variants(registrant)
+        if firms_match(reg, head)
+    }
+
+
 def build_lda_lobbyists_bundle(
     raw_dir: Path,
     output_dir: Path,
@@ -1814,6 +1833,9 @@ def build_lda_lobbyists_bundle(
                     f"expected ({pin.sha256}, {pin.byte_size} B)"
                 )
 
+    # Both passes must see the same negative decisions, including generator inputs.
+    negatives = frozenset(known_negatives)
+
     # Stage 1: Aggregate all per-lobbyist_id records in DuckDB (fast, columnar, low-memory).
     con = duckdb.connect(":memory:")
     try:
@@ -1851,7 +1873,7 @@ SELECT
   MAX(posted_date) AS last_posted,
   list(DISTINCT filing_year) FILTER (WHERE filing_year IS NOT NULL) AS active_years,
   list(DISTINCT registrant_name) FILTER (WHERE registrant_name IS NOT NULL) AS reg_names,
-  list(DISTINCT client_name) FILTER (WHERE client_name IS NOT NULL) AS client_names
+  list(DISTINCT (client_name, registrant_name)) FILTER (WHERE client_name IS NOT NULL) AS engagements
 FROM joined
 GROUP BY lid
 ORDER BY TRY_CAST(lid AS BIGINT) NULLS LAST, lid
@@ -1899,7 +1921,7 @@ GROUP BY 1, 2
 
     for (
         lid_raw, fn, mn, ln, suf, nick, filing_count, min_y, max_y,
-        first_posted, last_posted, active_years_raw, reg_names, client_names,
+        first_posted, last_posted, active_years_raw, reg_names, engagements,
     ) in profiles_rows:
         lid, id_err = validate_lda_lobbyist_id(lid_raw)
         full_raw = _render_canonical_name(fn, mn, ln, suf)
@@ -1957,11 +1979,12 @@ GROUP BY 1, 2
         if not suf_clean and pn.suffix:
             suf_clean = pn.suffix
 
-        norm_clients = frozenset(c for c in (_normalize_org_for_corrob(x) for x in (client_names or ())) if c)
+        client_names = {client for client, _ in engagements or ()}
+        norm_clients = frozenset(c for c in map(_normalize_org_for_corrob, client_names) if c)
         norm_regs = frozenset(r for r in (_normalize_org_for_corrob(x) for x in (reg_names or ())) if r)
         client_name_set: set[str] = set()
         client_head_pairs: set[tuple[str, str]] = set()
-        for x in (client_names or ()):
+        for x in client_names:
             names_here = client_names_of(x)
             client_name_set |= names_here
             heads_here = client_heads(x)
@@ -2004,7 +2027,7 @@ GROUP BY 1, 2
             "norm_regs": norm_regs,
             "client_names": frozenset(client_name_set),
             "client_head_pairs": frozenset(client_head_pairs),
-            "reg_variants": frozenset().union(*(org_variants(x) for x in (reg_names or ()))) if reg_names else frozenset(),
+            "engagements": engagements or (),
             "cov_tokens": covered_position_tokens(substantive_covs),
             "cov_entries": cov_entries,
             "substantive_covs": substantive_covs,
@@ -2128,12 +2151,7 @@ GROUP BY 1, 2
                     if shared_names:
                         # The firm chain must come from a filing for one of the shared clients: an
                         # intermediary named on an unrelated engagement is a coincidence, not a link.
-                        b_heads = {head for name, head in b["client_head_pairs"] if name in shared_names}
-                        a_heads = {head for name, head in a["client_head_pairs"] if name in shared_names}
-                        chain = sorted(
-                            {f"{reg} ~ {head}" for reg in a["reg_variants"] for head in b_heads if firms_match(reg, head)}
-                            | {f"{reg} ~ {head}" for reg in b["reg_variants"] for head in a_heads if firms_match(reg, head)}
-                        )
+                        chain = sorted(_firm_chain(a, b) | _firm_chain(b, a))
                         shared_tokens = a["cov_tokens"] & b["cov_tokens"]
                         distinctive = sorted(
                             token
@@ -2251,7 +2269,7 @@ GROUP BY 1, 2
     accepted_pairs, gate_review_queue, gate_cannot_link, _gate_clusters = apply_anti_chaining_gate(
         proj_by_id,
         scored_pairs,
-        known_negatives=frozenset(known_negatives),
+        known_negatives=negatives,
         config=matcher_cfg,
     )
 
@@ -2510,11 +2528,14 @@ GROUP BY 1, 2
     alias_rows: list[dict[str, Any]] = []
     alias_candidates_excluded = 0
     alias_gate_cuts = 0
+    # The automatic proposal forest is disposable. Do not reuse a compressed
+    # parent pointer after removing a held link, including within mixed groups.
+    moc_linked_roots = {_uf_find(lid) for lid in moc_1to1}
+    prior_forest = uf.copy()
     if alias_pairs:
         v1_scored_by_key = {_edge_key(p): p for p in scored_pairs}
         v1_edge_keys = {_edge_key(m) for m in accepted_pairs}
         v1_edge_pairs = [v1_scored_by_key[k] for k in sorted(v1_edge_keys) if k in v1_scored_by_key]
-        moc_linked_roots = {_uf_find(lid) for lid in moc_1to1}
         candidates = [
             p
             for p in alias_pairs
@@ -2543,7 +2564,7 @@ GROUP BY 1, 2
             acc2, rev2, cannot2, _clusters2 = apply_anti_chaining_gate(
                 proj_by_id,
                 v1_edge_pairs + candidates,
-                known_negatives=frozenset(known_negatives),
+                known_negatives=negatives,
                 config=matcher_cfg,
             )
             lost = v1_edge_keys - {_edge_key(m) for m in acc2}
@@ -2678,6 +2699,41 @@ GROUP BY 1, 2
             })
         alias_rows.sort(key=lambda r: (r["left_source_identifier"], r["right_source_identifier"]))
 
+    review_fields: dict[str, Any] = {}
+    preferred_anchors: set[str] = set()
+    if verify_pins:
+        review_raw = (PIN_PATH.parent / "lda-review.json").read_bytes()
+        review = read_review(review_raw)
+        alias_rows, pending = reviewed_rows(alias_rows, review, clean, lob_sha, fil_sha)
+        uf = prior_forest
+        for row in alias_rows:
+            left, right = row["left_source_identifier"], row["right_source_identifier"]
+            ru, rv = _uf_find(left), _uf_find(right)
+            if ru == rv or ru in moc_linked_roots or rv in moc_linked_roots:
+                raise ValueError(f"Unexpected existing link or member of Congress in {pair_key(row)}")
+            uf[max(ru, rv, key=int)] = min(ru, rv, key=int)
+        for (ls, left), (rs, right) in negatives:
+            if ls == rs == "lda_lobbyist" and _uf_find(left) == _uf_find(right):
+                raise ValueError(f"Reviewed links contradict negative {left}~{right}")
+        for row in pending:
+            left, right = row["left_source_identifier"], row["right_source_identifier"]
+            if _uf_find(left) == _uf_find(right):
+                raise ValueError(f"Held LDA pair merged transitively: {pair_key(row)}")
+            held_rows.append({
+                "entity_kind": "person", "category": CATEGORY_DEDUPE_CUT, "ruling": RULING_DEDUPE_CUT,
+                "reason": "UNVERIFIED: " + review["held"][pair_key(row)],
+                "left_source_system": "lda_lobbyist", "left_source_identifier": left,
+                "right_source_system": "lda_lobbyist", "right_source_identifier": right,
+                "proposed": "positive", "evidence_grade": None, "method_version": METHOD_DEDUPE_ALIAS,
+                "locator": row["locator"], "detail": row["rationale"],
+            })
+        preferred_anchors = set(review["retain_anchors"])
+        review_fields = {
+            "alias_decided_at": review["reviewed_at"], "alias_review_sha256": sha256_bytes(review_raw),
+            "previous_public_person_ids": review["previous_public_person_ids"],
+            "previous_public_sha256": review["previous_public_sha256"],
+        }
+
     # Form canonical clusters from the spanning forest + propagate unambiguous bioguide links per cluster.
     clusters_by_root: dict[str, list[str]] = defaultdict(list)
     for lid in sorted(clean, key=int):
@@ -2704,7 +2760,11 @@ GROUP BY 1, 2
     membership_rows: list[dict[str, Any]] = []
     for root in sorted(clusters_by_root, key=int):
         lids = sorted(clusters_by_root[root], key=int)
-        anchor_lid = lids[0]
+        # A reviewed historic employer can have a lower number than the established group.
+        preferred = preferred_anchors.intersection(lids)
+        if len(preferred) > 1:
+            raise ValueError(f"Conflicting retained LDA anchors {sorted(preferred)}")
+        anchor_lid = next(iter(preferred), lids[0])
         members = [clean[lid] for lid in lids]
         canonical_name, aliases = _choose_cluster_canonical_name(members)
         min_years = [m["min_y"] for m in members if m["min_y"] is not None]
@@ -2896,7 +2956,7 @@ GROUP BY 1, 2
         "memberships": _table_from_rows(membership_rows, LDA_MEMBERSHIPS_SCHEMA),
         "dedupe_corrob": _table_from_rows(corrob_rows, LDA_DEDUPE_CORROB_SCHEMA),
         "dedupe_midname": _table_from_rows(midname_rows, LDA_DEDUPE_MIDNAME_SCHEMA),
-        "dedupe_alias": _table_from_rows(alias_rows, LDA_DEDUPE_CORROB_SCHEMA),
+        "dedupe_alias": _table_from_rows(alias_rows, LDA_DEDUPE_ALIAS_SCHEMA),
         "bioguide_moc": _table_from_rows(bioguide_moc_rows, LDA_BIOGUIDE_MOC_SCHEMA),
         "error_lobbyists": _table_from_rows(error_rows, ERROR_LOBBYISTS_SCHEMA),
         "held_candidates": _table_from_rows(held_rows, HELD_CANDIDATES_SCHEMA),
@@ -2975,6 +3035,7 @@ GROUP BY 1, 2
         "ticket": TICKET_ID,
         "audience_ruling": AUDIENCE_RULING,
         "generated_at": utc_now_iso(),
+        **review_fields,
         "methods": {
             "lobbyist_landing": METHOD_LOBBYIST_LANDING,
             "dedupe_corrob": METHOD_DEDUPE_CORROB,
@@ -3778,7 +3839,7 @@ def audit_registry_entries(
     optional: bool = True,
     overrides: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> tuple[PostEstimateAuditEntry, ...]:
-    """Return the three digest-pinned ``PostEstimateAuditEntry`` objects for Wave 3B precision gating."""
+    """Return the digest-pinned ``PostEstimateAuditEntry`` objects for Wave 3B precision gating."""
     entries: list[PostEstimateAuditEntry] = []
     for key in ("corrob_high", "full_mid", "bio_moc"):
         meta = dict(AUDIT_PINNED_META[key])
@@ -3808,6 +3869,7 @@ def audit_registry_entries(
                 ),
             )
         )
+    entries.append(replace(LDA_ALIAS_AUDIT, optional=optional))
     return tuple(entries)
 
 

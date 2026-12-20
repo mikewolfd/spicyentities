@@ -1237,12 +1237,12 @@ def test_p0_1_continued_merges_and_p1_4_concat_tables_schema_parity(tmp_path: Pa
 
 def test_audit_registry_entries_and_validator_contract() -> None:
     entries = mod.audit_registry_entries()
-    assert len(entries) == 3
+    assert len(entries) == 4
     by_stratum = {e.stratum: e for e in entries}
-    assert set(by_stratum) == {mod.STRATUM_CORROB, mod.STRATUM_MIDNAME, mod.STRATUM_BIO_MOC}
+    assert set(by_stratum) == {mod.STRATUM_CORROB, mod.STRATUM_MIDNAME, mod.STRATUM_BIO_MOC, mod.STRATUM_ALIAS}
     for entry in entries:
         assert entry.validator is not None
-        assert entry.census is False
+        assert entry.census is (entry.stratum == mod.STRATUM_ALIAS)
         assert entry.expected_sha256 is not None and len(entry.expected_sha256) == 64
 
         good_payload = json.dumps({
@@ -1250,7 +1250,7 @@ def test_audit_registry_entries_and_validator_contract() -> None:
             "N_h": entry.N_h,
             "n": entry.n,
             "successes": entry.successes,
-            "census": False,
+            "census": entry.census,
         }).encode("utf-8")
         entry.validator(good_payload)
 
@@ -1259,7 +1259,7 @@ def test_audit_registry_entries_and_validator_contract() -> None:
             "N_h": entry.N_h,
             "n": entry.n,
             "successes": entry.successes - 1,
-            "census": False,
+            "census": entry.census,
         }).encode("utf-8")
         with pytest.raises(ValueError):
             entry.validator(bad_payload)

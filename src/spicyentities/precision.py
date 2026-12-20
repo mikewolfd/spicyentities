@@ -577,6 +577,20 @@ def _make_parquet_census_validator(
 
 # Explicit, digest-pinned registry of post-estimate audit strata folded on top of `est-v3`.
 # Wave 2/3/4 blind audits register new PostEstimateAuditEntry rows here (with expected_sha256 + validator).
+# ss-kykh. This census covers the admitted subset. Held candidates are in the
+# same record for reproducibility, but they are not positive judgements.
+LDA_ALIAS_COUNT = 34
+LDA_ALIAS_STRATUM = "person:lda_lobbyist~lda_lobbyist@lda-lobbyist-dedupe-alias@v1"
+LDA_ALIAS_AUDIT = PostEstimateAuditEntry(
+    stratum=LDA_ALIAS_STRATUM, evidence_pin="lda-audit-alias", optional=True,
+    N_h=LDA_ALIAS_COUNT, n=LDA_ALIAS_COUNT, successes=LDA_ALIAS_COUNT, census=True,
+    expected_sha256="98166de2602c09455cf5da8cf85532b36b465558ca7968935d791a4b8c07278e",
+    validator=make_json_audit_validator(
+        stratum=LDA_ALIAS_STRATUM, N_h=LDA_ALIAS_COUNT, n=LDA_ALIAS_COUNT, successes=LDA_ALIAS_COUNT, census=True,
+    ),
+)
+
+
 POST_ESTIMATE_AUDIT_REGISTRY: tuple[PostEstimateAuditEntry, ...] = (
     PostEstimateAuditEntry(
         stratum=WITNESS_STRATUM,
@@ -714,7 +728,8 @@ POST_ESTIMATE_AUDIT_REGISTRY: tuple[PostEstimateAuditEntry, ...] = (
             census=True,
         ),
     ),
-    # Wave 3B (ss-uwj0): Full Registered Senate LDA Lobbyists (3 audited strata).
+    # Wave 3B and ss-kykh.
+    LDA_ALIAS_AUDIT,
     PostEstimateAuditEntry(
         stratum=LDA_CORROB_STRATUM,
         evidence_pin=LDA_CORROB_AUDIT_PIN,

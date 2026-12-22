@@ -1506,17 +1506,88 @@ def test_explicit_history_manifest_opt_in_and_fail_closed_pairing(
     monkeypatch.setattr(build, "resolve_docspec_binary", lambda explicit=None: "/mock/docspec")
 
     # Passing only --history-manifest without --history-sha256 fails closed in preflight.
+    manifest_path = tmp_path / "history.json"
+    manifest_path.write_text("{}", encoding="utf-8")
+    sha = "c" * 64
     bad = refresh.run_refresh(
         mode="full",
         output=tmp_path / "out-bad",
         ledger_path=tail_ledger,
-        history_manifest=tmp_path / "history.json",
+        history_manifest=manifest_path,
     )
     assert bad["ok"] is False
     assert bad["stages"]["preflight"]["status"] == "failed"
     assert bad["stages"]["build"]["status"] == "skipped"
 
-    # Passing both threads them explicitly to build_seed_release without enabling comment_follow.
+    # Non-bool enable_comment_bridge raises TypeError fail-closed.
+    with pytest.raises(TypeError, match="enable_comment_bridge must be a bool"):
+        refresh.run_refresh(mode="full", enable_comment_bridge="true")  # type: ignore[arg-type]
+
+    # enable_comment_bridge=True in fixture mode fails closed in preflight instead of silently doing nothing.
+    fixture_bridge = refresh.run_refresh(mode="fixture", enable_comment_bridge=True)
+    assert fixture_bridge["ok"] is False
+    assert fixture_bridge["stages"]["preflight"]["status"] == "failed"
+    assert any("--mode full" in err for err in fixture_bridge["stages"]["preflight"]["errors"])
+
+    # Explicit history_manifest in fixture mode, invalid sha256, or missing file all fail closed in preflight.
+    fixture_hist = refresh.run_refresh(
+        mode="fixture",
+        history_manifest=manifest_path,
+        history_sha256=sha,
+    )
+    assert fixture_hist["ok"] is False
+    assert fixture_hist["stages"]["preflight"]["status"] == "failed"
+
+    bad_sha = refresh.run_refresh(
+        mode="full",
+        output=tmp_path / "out-bad-sha",
+        ledger_path=tail_ledger,
+        history_manifest=manifest_path,
+        history_sha256="NOT-A-VALID-SHA256",
+    )
+    assert bad_sha["ok"] is False
+    assert bad_sha["stages"]["preflight"]["status"] == "failed"
+
+    missing_file = refresh.run_refresh(
+        mode="full",
+        output=tmp_path / "out-missing-hist",
+        ledger_path=tail_ledger,
+        history_manifest=tmp_path / "does-not-exist.json",
+        history_sha256=sha,
+    )
+    assert missing_file["ok"] is False
+    assert missing_file["stages"]["preflight"]["status"] == "failed"
+
+    # Conflicting explicit history_manifest/history_sha256 with comment-bridge local profile fails closed.
+    other_history = tmp_path / "other-history.json"
+    other_history.write_text("{}", encoding="utf-8")
+    profile_path = tmp_path / "refresh.json"
+    profile_path.write_text("{}", encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(comment_follow, "DEFAULT_PROFILE", profile_path)
+        mp.setattr(
+            comment_follow,
+            "profile",
+            lambda p: {
+                "history": str(other_history),
+                "history_sha256": "d" * 64,
+                "previous_output": tmp_path / "accepted",
+                "state": tmp_path / "state",
+            },
+        )
+        conflict = refresh.run_refresh(
+            mode="full",
+            output=tmp_path / "out-conflict",
+            ledger_path=tail_ledger,
+            enable_comment_bridge=True,
+            history_manifest=manifest_path,
+            history_sha256=sha,
+        )
+        assert conflict["ok"] is False
+        assert conflict["stages"]["preflight"]["status"] == "failed"
+        assert any("conflicts" in err for err in conflict["stages"]["preflight"]["errors"])
+
+    # Passing both valid args in full mode threads them explicitly to build_seed_release without enabling comment_follow.
     release = _make_synthetic_release(tmp_path / "built", fixture_only=False)
     captured: dict[str, Any] = {}
 
@@ -1536,8 +1607,6 @@ def test_explicit_history_manifest_opt_in_and_fail_closed_pairing(
         "precision_gate",
         lambda *args, **kwargs: {"threshold": 0.99, "one_sided_lower": 0.996, "point": 0.999, "strata": 8, "release_rows": 100},
     )
-    manifest_path = tmp_path / "history.json"
-    sha = "c" * 64
     ok = refresh.run_refresh(
         mode="full",
         output=tmp_path / "out-ok",

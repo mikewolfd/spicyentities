@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 import duckdb
 import pyarrow as pa
 
+from spicyentities import guards
 from spicyentities.guards import system_pattern
 from spicyentities.relationships import require_allowed
 from . import civic, inputs, model
@@ -171,7 +172,7 @@ def _role(role, profile=False):
         if foreign
         else "lda_" + role
     )
-    valid = "true" if (affiliate or foreign) else f"regexp_full_match({key},{lit(system_pattern(system))})"
+    valid = "true" if (affiliate or foreign) else f"regexp_full_match({key},{lit(guards.system_pattern(system))})"
     if role == "client":
         fields = ["NULL::VARCHAR"] * 6
         if profile:

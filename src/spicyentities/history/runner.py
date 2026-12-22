@@ -44,11 +44,37 @@ def commit_json(path: Path, value: Any) -> None:
     os.replace(f.name, path)
 
 
+def _family_module(family: str) -> Any:
+    if family not in FAMILIES:
+        raise ValueError(f"Unknown family {family!r}")
+    return importlib.import_module(f".{family}", __package__)
+
+
 def read_pinned(path: Path, expected: str) -> dict:
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != expected:
         raise ValueError(f"Changed history file {path.name}")
-    return json.loads(data)
+    doc = json.loads(data)
+    if (
+        path.name == "parts.json"
+        and isinstance(doc, dict)
+        and doc.get("format") == FORMAT
+        and "family" in doc
+        and "reader" in doc
+    ):
+        family = doc["family"]
+        reader = doc["reader"]
+        if not isinstance(family, str) or family not in FAMILIES:
+            raise ValueError(f"Unknown family in {path.name}: {family!r}")
+        if not isinstance(reader, dict):
+            raise ValueError(f"Invalid reader map in {path.name}")
+        if "guards_contract_sha256" in doc:
+            expected_contract = _guards_contract_digest(family, _family_module(family))
+            if doc["guards_contract_sha256"] != expected_contract:
+                raise ValueError(f"Guards contract changed for {family}")
+        elif "guards.py" not in reader:
+            raise ValueError(f"Missing guards contract digest for {family}")
+    return doc
 
 
 def connect(scratch: Path, threads: int = 2, memory: str = "1700MB") -> duckdb.DuckDBPyConnection:
@@ -191,7 +217,7 @@ def run(family: str, manifest: Path, pin: str, output: Path) -> Path:
     from . import inputs as inventory
     if family not in FAMILIES:
         raise ValueError("Unknown family")
-    module = importlib.import_module(f".{family}", __package__)
+    module = _family_module(family)
     files = inputs(manifest, pin)
     # Readers may narrow the verified set before opening any data.
     selected = getattr(module, "select_inputs", lambda rows: rows)(files)

@@ -239,3 +239,114 @@ def test_scoped_fingerprint_rotates_on_shared_contract_or_family_system_pattern(
         )
         assert runner._guards_contract_digest("civic", civic) == civic_base["guards_contract_sha256"]
         assert runner._guards_contract_digest("sam", sam) == sam_base["guards_contract_sha256"]
+
+
+def test_assemble_selections_rejects_stale_guards_contract_and_accepts_legacy_guards_py(tmp_path, monkeypatch):
+    """`assemble.selections()` (via `runner.read_pinned`) rejects stale guards contracts while accepting legacy v67 receipts."""
+    from spicyentities import guards
+    from spicyentities.history import assemble, runner
+
+    # Build a real civic partition receipt under current guards.
+    civic_manifest, civic_pin = _civic_manifest(tmp_path)
+    root = tmp_path / "history_root"
+    civic_receipt_path = runner.run("civic", civic_manifest, civic_pin, root)
+    civic_receipt = json.loads(civic_receipt_path.read_text())
+    civic_fp = civic_receipt["fingerprint"]
+    civic_sha = digest(civic_receipt_path)
+
+    # Create stub receipts for the other 5 families so `assemble.selections()` reaches `civic` cleanly.
+    def _make_pins(override_civic_fp=civic_fp, override_civic_sha=civic_sha):
+        pins = {}
+        for fam in runner.FAMILIES:
+            if fam == "civic":
+                pins[fam] = (override_civic_fp, override_civic_sha)
+                continue
+            fam_fp = f"{fam:a<64}"[:64]
+            fam_fp = "".join("a" if c not in "0123456789abcdef" else c for c in fam_fp)
+            fam_dir = root / fam / fam_fp
+            fam_dir.mkdir(parents=True, exist_ok=True)
+            # Reuse civic's verified parquet file for schema/row validity in stub families.
+            part_entry = dict(civic_receipt["parts"][0], fingerprint=fam_fp)
+            src_pq = civic_receipt_path.parent / part_entry["file"]
+            (fam_dir / part_entry["file"]).write_bytes(src_pq.read_bytes())
+            stub_receipt = {
+                "format": runner.FORMAT,
+                "inputs_sha256": civic_pin,
+                "family": fam,
+                "fingerprint": fam_fp,
+                "reader": {"runner.py": digest(runner.__file__)},
+                "guards_contract_sha256": runner._guards_contract_digest(fam, runner._family_module(fam)),
+                "parts": [part_entry],
+            }
+            p_path = fam_dir / "parts.json"
+            runner.commit_json(p_path, stub_receipt)
+            pins[fam] = (fam_fp, digest(p_path))
+        return pins
+
+    pins = _make_pins()
+    # 1. Under unchanged guards, `assemble.selections()` succeeds cleanly.
+    selected = list(assemble.selections(root, pins, civic_pin))
+    assert any(fam == "civic" for fam, _, _ in selected)
+
+    # 2. Mutating `guards.AUDIENCES` causes `assemble.selections()` to fail closed.
+    with monkeypatch.context() as mp:
+        mp.setattr(guards, "AUDIENCES", (*guards.AUDIENCES, "restricted_preview"))
+        with pytest.raises(ValueError, match="Guards contract changed for civic"):
+            list(assemble.selections(root, pins, civic_pin))
+
+    # 3. Mutating `guards.RELATIONSHIP_TYPES` causes `assemble.selections()` to fail closed.
+    with monkeypatch.context() as mp:
+        extended = dict(guards.RELATIONSHIP_TYPES)
+        extended["synthetic_test_edge"] = (("sam",), ("sam",))
+        mp.setattr(guards, "RELATIONSHIP_TYPES", extended)
+        with pytest.raises(ValueError, match="Guards contract changed for civic"):
+            list(assemble.selections(root, pins, civic_pin))
+
+    # 4. Mutating civic's declared `system_pattern` causes `assemble.selections()` to fail closed.
+    orig_pattern = guards.system_pattern
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            guards,
+            "system_pattern",
+            lambda s: r"^C[0-9]{8,9}$" if s == "fec_committee" else orig_pattern(s),
+        )
+        with pytest.raises(ValueError, match="Guards contract changed for civic"):
+            list(assemble.selections(root, pins, civic_pin))
+
+    # 5. Missing BOTH `guards_contract_sha256` and `"guards.py"` fails closed.
+    forged_fp = "f" * 64
+    forged_dir = root / "civic" / forged_fp
+    forged_dir.mkdir(parents=True, exist_ok=True)
+    forged_part = dict(civic_receipt["parts"][0], fingerprint=forged_fp)
+    (forged_dir / forged_part["file"]).write_bytes((civic_receipt_path.parent / forged_part["file"]).read_bytes())
+    forged_receipt = {
+        "format": runner.FORMAT,
+        "inputs_sha256": civic_pin,
+        "family": "civic",
+        "fingerprint": forged_fp,
+        "reader": dict(civic_receipt["reader"]),
+        "parts": [forged_part],
+    }
+    forged_path = forged_dir / "parts.json"
+    runner.commit_json(forged_path, forged_receipt)
+    with pytest.raises(ValueError, match="Missing guards contract digest for civic"):
+        list(assemble.selections(root, _make_pins(forged_fp, digest(forged_path)), civic_pin))
+
+    # 6. Legacy pre-v68 receipt carrying `"guards.py"` in `reader` (and no `guards_contract_sha256`) is still accepted!
+    legacy_fp = "e" * 64
+    legacy_dir = root / "civic" / legacy_fp
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    legacy_part = dict(civic_receipt["parts"][0], fingerprint=legacy_fp)
+    (legacy_dir / legacy_part["file"]).write_bytes((civic_receipt_path.parent / legacy_part["file"]).read_bytes())
+    legacy_receipt = {
+        "format": runner.FORMAT,
+        "inputs_sha256": civic_pin,
+        "family": "civic",
+        "fingerprint": legacy_fp,
+        "reader": {**civic_receipt["reader"], "guards.py": digest(guards.__file__)},
+        "parts": [legacy_part],
+    }
+    legacy_path = legacy_dir / "parts.json"
+    runner.commit_json(legacy_path, legacy_receipt)
+    legacy_selected = list(assemble.selections(root, _make_pins(legacy_fp, digest(legacy_path)), civic_pin))
+    assert any(fam == "civic" for fam, _, _ in legacy_selected)

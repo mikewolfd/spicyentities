@@ -48,21 +48,12 @@ _SELECTION_PATH_KEYS: frozenset[str] = frozenset(
         "generation_dir",
     }
 )
-# Large leaf-data directories skipped during bounded pointer discovery walks.
-_POINTER_WALK_SKIP_DIRS: frozenset[str] = frozenset(
-    {
-        "acquisitions",
-        "blobs",
-        "objects",
-        "shards",
-        "raw",
-        "__pycache__",
-        ".git",
-        ".venv",
-        "node_modules",
-    }
-)
-_POINTER_WALK_MAX_DEPTH = 4
+# Always-skipped code/VCS cache directories during bounded pointer discovery walks.
+_ALWAYS_SKIP_DIRS: frozenset[str] = frozenset({"__pycache__", ".git", ".venv", "node_modules"})
+# Large leaf-data directories skipped only under already-protected/non-candidate roots.
+_PINNED_LEAF_SKIP_DIRS: frozenset[str] = frozenset({"acquisitions", "blobs", "objects", "shards", "raw"})
+_POINTER_WALK_MAX_DEPTH = 16
+_SIBLING_WALK_MAX_DEPTH = 4
 
 
 class ProtectionInvariantError(RuntimeError):
@@ -142,13 +133,14 @@ def _is_phase2_root_name(name: str) -> bool:
 
 
 def _is_comment_protected(path: Path, artifacts_root: Path) -> bool:
-    """Return True if `path`, any ancestor inside `artifacts_root`, or its realpath starts with `comment-`."""
+    """Return True if `path`, any ancestor inside `artifacts_root`, or any component of its realpath starts with `comment-`."""
     if path.name.startswith("comment-"):
         return True
+    real = _realpath(path)
+    if any(part.startswith("comment-") for part in real.parts):
+        return True
     resolved_root = _realpath(artifacts_root)
-    for candidate, root in ((path, artifacts_root), (_realpath(path), resolved_root)):
-        if candidate.name.startswith("comment-"):
-            return True
+    for candidate, root in ((path, artifacts_root), (real, resolved_root)):
         if _is_within(candidate, root):
             rel = candidate.relative_to(root)
             if any(part.startswith("comment-") for part in rel.parts):
@@ -259,22 +251,27 @@ def _extract_selection_targets(selection_path: Path) -> tuple[list[Path], list[s
     # Support comment-follow state/selection.json: {"run": "<id>", "pins": "<id>"} -> runs/<id>/labels/manifest.json
     run_id = doc.get("run")
     if isinstance(run_id, str) and run_id.strip():
-        labels_manifest = base / "runs" / run_id / "labels" / "manifest.json"
-        if labels_manifest.is_file():
-            try:
-                labels = json.loads(labels_manifest.read_bytes())
-                selected_key = labels.get("selected")
-                inputs_map = labels.get("inputs") or {}
-                if isinstance(inputs_map, Mapping):
-                    selected_entry = inputs_map.get(selected_key) if selected_key in inputs_map else None
-                    if isinstance(selected_entry, Mapping):
-                        _walk(selected_entry, labels_manifest.parent)
-                    else:
-                        _walk(inputs_map, labels_manifest.parent)
-            except Exception as exc:
-                raise ValueError(f"Failed to parse selected labels manifest {labels_manifest}: {exc}") from exc
+        labels_manifest = base / "runs" / run_id.strip() / "labels" / "manifest.json"
+        if not labels_manifest.is_file():
+            raise ValueError(
+                f"Selection pointer {selection_path} references run {run_id!r} "
+                f"but labels manifest is missing: {labels_manifest}"
+            )
+        try:
+            labels = json.loads(labels_manifest.read_bytes())
+        except Exception as exc:
+            raise ValueError(f"Failed to parse selected labels manifest {labels_manifest}: {exc}") from exc
+        if not isinstance(labels, Mapping):
+            raise ValueError(f"Selected labels manifest {labels_manifest} must be a JSON object")
+        selected_key = labels.get("selected")
+        inputs_map = labels.get("inputs")
+        if not isinstance(inputs_map, Mapping):
+            raise ValueError(f"Selected labels manifest {labels_manifest} missing 'inputs' object")
+        selected_entry = inputs_map.get(selected_key) if isinstance(selected_key, str) else None
+        if isinstance(selected_entry, Mapping):
+            _walk(selected_entry, labels_manifest.parent)
         else:
-            warnings.append(f"selection.json run {run_id!r} has no labels/manifest.json at {labels_manifest}")
+            _walk(inputs_map, labels_manifest.parent)
 
     # Follow release-summary.json next to any discovered catalog dir to catch its catalogDir / dataDir too.
     expanded: list[Path] = []
@@ -292,8 +289,10 @@ def _extract_selection_targets(selection_path: Path) -> tuple[list[Path], list[s
                 if summary_path.is_file():
                     try:
                         summary = json.loads(summary_path.read_bytes())
-                    except Exception:
-                        continue
+                    except Exception as exc:
+                        raise ValueError(f"Failed to parse release-summary.json at {summary_path}: {exc}") from exc
+                    if not isinstance(summary, Mapping):
+                        raise ValueError(f"release-summary.json at {summary_path} must be a JSON object")
                     for skey in ("catalogDir", "dataDir", "catalogSelector", "dataSelector"):
                         sval = summary.get(skey)
                         if isinstance(sval, str) and sval.strip():
@@ -365,7 +364,40 @@ def _discover_live_pointers(
                 }
             )
 
-    # 2. Bounded directory walk under artifacts_root for active releases, `.generations/current`, and `publication.v1.json`.
+    def _should_skip_leaf_dir(dir_path: Path, dir_name: str) -> bool:
+        if dir_name in _ALWAYS_SKIP_DIRS:
+            return True
+        if dir_name not in _PINNED_LEAF_SKIP_DIRS:
+            return False
+        # Never skip leaf dirs inside candidate reclaimable trees (`spicyentities-*` other than shared/phase2,
+        # or `<phase2_root>/scratch`) so nested comment-* / active releases / pointers are always discovered.
+        rel_parts = dir_path.relative_to(artifacts_root).parts
+        if not rel_parts:
+            return False
+        top_name = rel_parts[0]
+        if _is_phase2_root_name(top_name):
+            return not (len(rel_parts) >= 2 and rel_parts[1] == "scratch")
+        if top_name in _SHARED_PROTECTED_NAMES:
+            return True
+        if top_name.startswith("spicyentities-"):
+            return False
+        return True
+
+    def _max_depth_for(dir_path: Path) -> int:
+        rel_parts = dir_path.relative_to(artifacts_root).parts
+        if not rel_parts:
+            return _POINTER_WALK_MAX_DEPTH
+        top_name = rel_parts[0]
+        if (
+            top_name.startswith("spicyentities-")
+            or _is_phase2_root_name(top_name)
+            or top_name in active_release_names
+        ):
+            return _POINTER_WALK_MAX_DEPTH
+        return _SIBLING_WALK_MAX_DEPTH
+
+    # 2. Directory walk under artifacts_root for comment-* paths, active releases, symlinks,
+    #    `.generations/current`, `publication.v1.json`, and `current.json`.
     stack: list[tuple[Path, int]] = [(artifacts_root, 0)]
     while stack:
         current_dir, depth = stack.pop()
@@ -379,6 +411,26 @@ def _discover_live_pointers(
             epath = Path(entry.path)
             ename = entry.name
             is_symlink = entry.is_symlink()
+
+            # Unconditional `comment-*` protection (nested dirs, files, symlinks, and external comment-* symlink targets).
+            # Non-symlinks encountered while walking from `resolved_root` without following symlinks only need name check
+            # because we never descend into any `comment-*` directory.
+            if ename.startswith("comment-") or (is_symlink and _is_comment_protected(epath, resolved_root)):
+                if depth > 0:
+                    _mark_target(
+                        epath,
+                        "comment_protected",
+                        f"nested comment-* path ({epath.relative_to(artifacts_root)})",
+                        include_generation_parent=True,
+                    )
+                elif is_symlink:
+                    _mark_target(
+                        epath,
+                        "comment_protected",
+                        f"comment-* symlink ({ename})",
+                        include_generation_parent=True,
+                    )
+                continue
 
             # Check `.generations/current` or `.<name>.generations/current` symlink targets.
             if (
@@ -403,48 +455,103 @@ def _discover_live_pointers(
                 )
                 continue
 
-            # Check `publication.v1.json` or `current.json` referenced prefixes / release dirs.
-            if ename in ("publication.v1.json", "current.json") and entry.is_file(follow_symlinks=False):
+            # Check `publication.v1.json` or `current.json` (regular files OR symlinks — fail closed on corrupt/non-object).
+            if ename in ("publication.v1.json", "current.json") and (
+                entry.is_file(follow_symlinks=True) or is_symlink
+            ):
                 kind_label = "publication.v1.json" if ename == "publication.v1.json" else "current.json"
                 cat_label = "publication_manifest" if ename == "publication.v1.json" else "current_pointer"
                 pub_reason = f"{kind_label} ({epath.relative_to(artifacts_root)})"
                 _mark_target(epath, cat_label, pub_reason)
                 _mark_target(epath.parent, cat_label, pub_reason)
+                real_manifest = _realpath(epath)
+                if is_symlink:
+                    _mark_target(real_manifest, cat_label, pub_reason)
+                    _mark_target(real_manifest.parent, cat_label, pub_reason)
+                if not entry.is_file(follow_symlinks=True):
+                    raise ValueError(f"Broken or non-file {kind_label} pointer at {epath}")
                 try:
                     pub_doc = json.loads(epath.read_bytes())
                 except Exception as exc:
-                    warnings.append(f"Unreadable {kind_label} at {epath} (protecting parent fail-closed): {exc}")
-                    continue
-                if isinstance(pub_doc, Mapping):
-                    pointer_rec: dict[str, Any] = {
-                        "kind": kind_label,
-                        "source": str(epath),
-                        "resolvedTarget": str(_realpath(epath.parent)),
-                        "releaseId": pub_doc.get("releaseId") or pub_doc.get("release_id"),
-                    }
-                    prefix = pub_doc.get("prefix")
-                    if isinstance(prefix, str) and prefix.strip():
-                        rel_target = epath.parent / prefix.strip()
+                    raise ValueError(f"Unreadable or malformed {kind_label} at {epath}: {exc}") from exc
+                if not isinstance(pub_doc, Mapping):
+                    raise ValueError(f"{kind_label} at {epath} must be a JSON object")
+                pointer_rec: dict[str, Any] = {
+                    "kind": kind_label,
+                    "source": str(epath),
+                    "resolvedTarget": str(_realpath(epath.parent)),
+                    "releaseId": pub_doc.get("releaseId") or pub_doc.get("release_id"),
+                }
+                prefix = pub_doc.get("prefix")
+                if isinstance(prefix, str) and prefix.strip():
+                    anchors = [epath.parent]
+                    if is_symlink and real_manifest.parent != epath.parent:
+                        anchors.append(real_manifest.parent)
+                    for anchor in anchors:
+                        rel_target = anchor / prefix.strip()
                         _mark_target(
                             rel_target,
                             "publication_release",
                             f"referenced prefix {prefix!r} in {epath.relative_to(artifacts_root)}",
                         )
-                        pointer_rec["prefix"] = prefix.strip()
-                        pointer_rec["resolvedTarget"] = str(_realpath(rel_target))
-                    for pkey in ("catalogDir", "releaseDir"):
-                        pval = pub_doc.get(pkey)
-                        if isinstance(pval, str) and pval.strip():
-                            ptarget = Path(pval.strip())
-                            if not ptarget.is_absolute():
-                                ptarget = epath.parent / ptarget
-                            _mark_target(
-                                ptarget,
-                                "publication_release",
-                                f"referenced {pkey} in {epath.relative_to(artifacts_root)}",
-                                include_generation_parent=True,
-                            )
-                    pointer_records.append(pointer_rec)
+                    pointer_rec["prefix"] = prefix.strip()
+                    pointer_rec["resolvedTarget"] = str(_realpath(epath.parent / prefix.strip()))
+                for pkey in ("catalogDir", "releaseDir"):
+                    pval = pub_doc.get(pkey)
+                    if isinstance(pval, str) and pval.strip():
+                        ptarget = Path(pval.strip())
+                        if not ptarget.is_absolute():
+                            ptarget = epath.parent / ptarget
+                        _mark_target(
+                            ptarget,
+                            "publication_release",
+                            f"referenced {pkey} in {epath.relative_to(artifacts_root)}",
+                            include_generation_parent=True,
+                        )
+                pointer_records.append(pointer_rec)
+                continue
+
+            # Handle ALL other symlinks before skipping non-directories (active-release symlinks,
+            # DDK catalog symlinks, and any symlink resolving inside artifacts_root across boundaries).
+            if is_symlink:
+                resolved_target = _realpath(epath)
+                rel_label = str(epath.relative_to(artifacts_root))
+                if ename in active_release_names:
+                    reason = f"active release symlink ({rel_label})"
+                    _mark_target(epath, "active_release", reason, include_generation_parent=True)
+                    _mark_target(resolved_target, "active_release", reason, include_generation_parent=True)
+                    pointer_records.append(
+                        {
+                            "kind": "active_release",
+                            "name": ename,
+                            "path": str(epath),
+                            "target": os.readlink(epath),
+                            "resolvedTarget": str(resolved_target),
+                        }
+                    )
+                    continue
+                if resolved_target != resolved_root and _is_within(resolved_target, resolved_root):
+                    src_top = _enclosing_top_level(epath, artifacts_root)
+                    tgt_top = _enclosing_top_level(resolved_target, artifacts_root)
+                    tgt_rel = resolved_target.relative_to(resolved_root)
+                    targets_phase2_scratch = (
+                        len(tgt_rel.parts) >= 2
+                        and _is_phase2_root_name(tgt_rel.parts[0])
+                        and tgt_rel.parts[1] == "scratch"
+                    )
+                    escapes_parent = not _is_within(resolved_target, _realpath(epath.parent))
+                    if src_top != tgt_top or targets_phase2_scratch or escapes_parent:
+                        reason = f"symlink target ({rel_label})"
+                        _mark_target(resolved_target, "symlink_target", reason, include_generation_parent=True)
+                        pointer_records.append(
+                            {
+                                "kind": "symlink",
+                                "source": str(epath),
+                                "target": os.readlink(epath),
+                                "resolvedTarget": str(resolved_target),
+                                "exists": resolved_target.exists(),
+                            }
+                        )
                 continue
 
             if not entry.is_dir(follow_symlinks=False):
@@ -463,20 +570,26 @@ def _discover_live_pointers(
                     }
                 )
 
-            if depth + 1 < _POINTER_WALK_MAX_DEPTH and ename not in _POINTER_WALK_SKIP_DIRS:
-                # Skip deep recursion inside comment-* dirs (already unconditionally protected)
-                # unless depth == 0 where comment-* subdirs don't need walking for spicyentities pointers.
-                if not ename.startswith("comment-"):
-                    stack.append((epath, depth + 1))
+            if depth + 1 < _max_depth_for(epath) and not _should_skip_leaf_dir(epath, ename):
+                stack.append((epath, depth + 1))
 
     return protected_targets, pointer_records, warnings
 
 
+def _is_shard_candidate_name(name: str) -> bool:
+    return name.endswith(".jsonl") or name.startswith("entity-ids.")
+
+
 def _inspect_ledger(
     ledger_dir: Path,
+    *,
+    artifacts_root: Path,
 ) -> tuple[list[ProtectedEntry], list[ReclaimableEntry], set[str], set[Path], list[str]]:
     """Inspect ledger control files and shard directories against `ledger/shards.json` (fail-closed)."""
-    resolved_ledger_dir = ledger_dir.resolve(strict=True)
+    raw_ledger_dir = Path(ledger_dir)
+    if not raw_ledger_dir.exists():
+        raise FileNotFoundError(f"Ledger directory does not exist: {raw_ledger_dir}")
+    resolved_ledger_dir = raw_ledger_dir.resolve(strict=True)
     if not resolved_ledger_dir.is_dir():
         raise NotADirectoryError(f"Ledger path is not a directory: {resolved_ledger_dir}")
 
@@ -490,6 +603,12 @@ def _inspect_ledger(
         raise ValueError(f"Unreadable ledger manifest {shards_json}: {exc}") from exc
     if not isinstance(manifest_doc, Mapping) or not isinstance(manifest_doc.get("shards"), list):
         raise ValueError(f"Invalid ledger manifest schema in {shards_json}")
+
+    store_value = manifest_doc.get("store")
+    if store_value is not None and (not isinstance(store_value, str) or not store_value.strip()):
+        raise ValueError(
+            f"Invalid 'store' value {store_value!r} in {shards_json}; expected a non-empty string or null"
+        )
 
     manifest_shard_names: set[str] = set()
     for entry in manifest_doc["shards"]:
@@ -505,7 +624,7 @@ def _inspect_ledger(
     protected_dirs: set[Path] = {resolved_ledger_dir}
     warnings: list[str] = []
 
-    # Protect ledger control files (`shards.json`, `head.json`, `entity-ids.jsonl`, and any `.lock`).
+    # Protect ledger control files (`shards.json`, `head.json`, `entity-ids.jsonl`).
     for control_name in sorted(LEDGER_CONTROL_FILES):
         cpath = resolved_ledger_dir / control_name
         if cpath.exists() or cpath.is_symlink():
@@ -520,14 +639,14 @@ def _inspect_ledger(
             )
 
     # Resolve all shard directories to inspect:
-    # 1. Store declared in `shards.json` (honoring SPICYENTITIES_LEDGER_STORE just like `ledger.py`).
+    # 1. Store declared in `shards.json` (honoring SPICYENTITIES_LEDGER_STORE and resolving relative `store`
+    #    from raw `ledger_dir` before dereferencing symlinks for exact parity with `ledger.py:116`).
     # 2. `<ledger_dir>/shards` if present.
     # 3. Direct shard-like files inside `<ledger_dir>` itself.
     shard_dirs: list[Path] = []
     seen_dirs: set[Path] = set()
 
-    store_value = manifest_doc.get("store")
-    store_override = os.environ.get(ledger.STORE_ENV)
+    store_override = (os.environ.get(ledger.STORE_ENV) or "").strip()
     if store_override:
         store_dir = _realpath(Path(store_override))
         protected_dirs.add(store_dir)
@@ -535,8 +654,8 @@ def _inspect_ledger(
         if store_shards.is_dir():
             seen_dirs.add(_realpath(store_shards))
             shard_dirs.append(store_shards)
-    elif isinstance(store_value, str) and store_value.strip():
-        store_dir = _realpath(resolved_ledger_dir / store_value.strip())
+    elif store_value is not None:
+        store_dir = _realpath(raw_ledger_dir / store_value.strip())
         protected_dirs.add(store_dir)
         store_shards = store_dir / "shards"
         if store_shards.is_dir():
@@ -549,6 +668,8 @@ def _inspect_ledger(
         shard_dirs.append(local_shards)
 
     found_manifest_shards: set[str] = set()
+    protected_symlink_targets: set[Path] = set()
+    reclaimable_seen: set[Path] = set()
 
     def _classify_shard_file(fpath: Path) -> None:
         fname = fpath.name
@@ -564,8 +685,23 @@ def _inspect_ledger(
                     byte_size=fsize,
                 )
             )
-        elif fname in manifest_shard_names:
-            found_manifest_shards.add(fname)
+            return
+        if _is_comment_protected(fpath, artifacts_root):
+            protected.append(
+                ProtectedEntry(
+                    path=fpath,
+                    resolved_path=real,
+                    category="comment_protected",
+                    reason=f"unconditional comment-* protection ({fname})",
+                    byte_size=fsize,
+                )
+            )
+            return
+        if fname in manifest_shard_names or real.name in manifest_shard_names:
+            if fname in manifest_shard_names:
+                found_manifest_shards.add(fname)
+            if real.name in manifest_shard_names:
+                found_manifest_shards.add(real.name)
             protected.append(
                 ProtectedEntry(
                     path=fpath,
@@ -575,41 +711,65 @@ def _inspect_ledger(
                     byte_size=fsize,
                 )
             )
-        else:
-            reclaimable.append(
-                ReclaimableEntry(
+            return
+        if fpath.is_symlink():
+            protected_symlink_targets.add(real)
+            protected.append(
+                ProtectedEntry(
                     path=fpath,
                     resolved_path=real,
-                    bucket="orphan_ledger_shard",
+                    category="ledger_symlink",
+                    reason=f"symlink in ledger directory left untouched ({fname})",
                     byte_size=fsize,
-                    reason=f"orphan shard file absent from {shards_json.name}",
                 )
             )
+            return
+        if not _is_shard_candidate_name(fname):
+            protected.append(
+                ProtectedEntry(
+                    path=fpath,
+                    resolved_path=real,
+                    category="ledger_non_shard",
+                    reason=f"non-shard file in ledger directory left untouched ({fname})",
+                    byte_size=fsize,
+                )
+            )
+            return
+        if real in protected_symlink_targets or real in reclaimable_seen:
+            return
+        reclaimable_seen.add(real)
+        reclaimable.append(
+            ReclaimableEntry(
+                path=fpath,
+                resolved_path=real,
+                bucket="orphan_ledger_shard",
+                byte_size=fsize,
+                reason=f"orphan shard file absent from {shards_json.name}",
+            )
+        )
 
+    # Process symlinks before regular files so any regular file referenced by a symlink in `shards/`
+    # is already recorded in `protected_symlink_targets` and never classified as reclaimable.
+    shard_entries: list[Path] = []
     for sdir in shard_dirs:
         protected_dirs.add(_realpath(sdir))
         for item in sorted(sdir.iterdir(), key=lambda p: p.name):
             if item.is_file() or item.is_symlink():
-                _classify_shard_file(item)
+                shard_entries.append(item)
 
-    # Also check files sitting directly inside `resolved_ledger_dir` (e.g., flat test fixtures).
     for item in sorted(resolved_ledger_dir.iterdir(), key=lambda p: p.name):
         if not (item.is_file() or item.is_symlink()):
             continue
         if item.name in LEDGER_CONTROL_FILES:
             continue
-        if item.name.endswith(".lock"):
-            protected.append(
-                ProtectedEntry(
-                    path=item,
-                    resolved_path=_realpath(item),
-                    category="ledger_control",
-                    reason=f"ledger lock file ({item.name})",
-                    byte_size=_path_size_bytes(item),
-                )
-            )
-            continue
-        if item.name in manifest_shard_names or item.suffix == ".jsonl" or item.name.startswith("entity-ids."):
+        if item.name.endswith(".lock") or item.is_symlink() or item.name in manifest_shard_names or _is_shard_candidate_name(item.name):
+            shard_entries.append(item)
+
+    for item in shard_entries:
+        if item.is_symlink():
+            _classify_shard_file(item)
+    for item in shard_entries:
+        if not item.is_symlink():
             _classify_shard_file(item)
 
     missing_shards = sorted(manifest_shard_names - found_manifest_shards)
@@ -644,9 +804,11 @@ def _assert_protection_invariants(
         raw = item.path
         real = item.resolved_path
 
-        # 0. Strict reclaimable bucket & path containment check.
+        # 0. Strict reclaimable bucket & symlink check.
         if item.bucket not in ALLOWED_RECLAIMABLE_BUCKETS:
             raise ProtectionInvariantError(f"Unsupported reclaimable bucket {item.bucket!r} for {raw}")
+        if raw.is_symlink():
+            raise ProtectionInvariantError(f"Invariant violation: symlink cannot be reclaimable: {raw}")
 
         # 1. Unconditional `comment-*` protection (path, ancestors inside artifacts_root, or realpath).
         if _is_comment_protected(raw, artifacts_root) or _is_comment_protected(real, resolved_root):
@@ -714,6 +876,35 @@ def _assert_protection_invariants(
                     f"Invariant violation: reclaimable directory {raw} contains protected path {prot}"
                 )
 
+        # 7. Deep directory walk invariant: no reclaimable directory may contain any nested `comment-*`
+        #    entry (or symlink resolving to `comment-*`) or any nested active release name.
+        if raw.is_dir() and not raw.is_symlink():
+            walk_stack: list[Path] = [raw]
+            while walk_stack:
+                cur = walk_stack.pop()
+                try:
+                    with os.scandir(cur) as dir_entries:
+                        children = list(dir_entries)
+                except OSError as exc:
+                    raise ProtectionInvariantError(
+                        f"Invariant violation: unreadable directory inside reclaimable candidate {cur}: {exc}"
+                    ) from exc
+                for child in children:
+                    cpath = Path(child.path)
+                    cname = child.name
+                    if cname.startswith("comment-") or (
+                        child.is_symlink() and _is_comment_protected(cpath, resolved_root)
+                    ):
+                        raise ProtectionInvariantError(
+                            f"Invariant violation: reclaimable directory {raw} contains comment-* entry {cpath}"
+                        )
+                    if cname in active_release_names:
+                        raise ProtectionInvariantError(
+                            f"Invariant violation: reclaimable directory {raw} contains active release {cpath}"
+                        )
+                    if child.is_dir(follow_symlinks=False):
+                        walk_stack.append(cpath)
+
 
 def plan_gc(
     artifacts_root: Path,
@@ -724,7 +915,7 @@ def plan_gc(
     dry_run: bool = True,
 ) -> dict[str, Any]:
     """Build a strictly read-only dry-run local artifact GC plan with fail-closed invariants."""
-    if not dry_run:
+    if dry_run is not True:
         raise ValueError("Destructive GC execution is disabled; artifact_gc is strictly read-only (--dry-run only).")
 
     raw_root = Path(artifacts_root)
@@ -768,7 +959,9 @@ def plan_gc(
     manifest_shard_names: set[str] = set()
     protected_ledger_dirs: set[Path] = set()
     if ledger_dir is not None:
-        l_prot, l_reclaim, manifest_shard_names, protected_ledger_dirs, l_warn = _inspect_ledger(Path(ledger_dir))
+        l_prot, l_reclaim, manifest_shard_names, protected_ledger_dirs, l_warn = _inspect_ledger(
+            Path(ledger_dir), artifacts_root=resolved_root
+        )
         warnings.extend(l_warn)
         for entry in l_prot:
             _add_protected(entry.path, entry.category, entry.reason, byte_size=entry.byte_size)
@@ -803,11 +996,13 @@ def plan_gc(
             continue
 
         # Rule 4: Pinned phase2 bundles (`phase2` or `spicyentities-phase2-*`): protect root + non-scratch,
-        # classify `<root>/scratch` as reclaimable unless referenced by a live pointer.
+        # classify `<root>/scratch` as reclaimable unless it is a symlink or referenced by a live pointer.
         if _is_phase2_root_name(name) and entry.is_dir() and not entry.is_symlink():
             _add_protected(entry, "pinned_phase2_bundles", f"pinned phase2 bundles ({name}; scratch excluded)")
             scratch = entry / "scratch"
-            if scratch.exists() or scratch.is_symlink():
+            if scratch.is_symlink():
+                _add_protected(scratch, "symlink_entry", f"symlink {name}/scratch left untouched")
+            elif scratch.exists():
                 scratch_real = _realpath(scratch)
                 if (
                     _is_comment_protected(scratch, resolved_root)
@@ -817,7 +1012,11 @@ def plan_gc(
                         for ptr in (_realpath(p) for p in live_pointer_targets)
                     )
                 ):
-                    _add_protected(scratch, "live_pointer_target", "phase2/scratch referenced by live pointer")
+                    _add_protected(
+                        scratch,
+                        "live_pointer_target",
+                        f"{name}/scratch protected by live pointer or comment-* descendant",
+                    )
                 else:
                     reclaimable.append(
                         ReclaimableEntry(
@@ -865,6 +1064,16 @@ def plan_gc(
 
         # Non-target sibling artifact (never touched by GC).
         untouched_non_target_count += 1
+
+    # Deduplicate reclaimable entries by resolved path to prevent double-counting.
+    deduped_reclaimable: list[ReclaimableEntry] = []
+    seen_reclaimable_real: set[Path] = set()
+    for item in reclaimable:
+        if item.resolved_path in seen_reclaimable_real:
+            continue
+        seen_reclaimable_real.add(item.resolved_path)
+        deduped_reclaimable.append(item)
+    reclaimable = deduped_reclaimable
 
     # Hard fail-closed assertion BEFORE emitting any reclaimable entry!
     _assert_protection_invariants(

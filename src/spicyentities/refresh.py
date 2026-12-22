@@ -25,6 +25,7 @@ import importlib
 import inspect
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -956,6 +957,10 @@ def run_refresh(
     """Execute the fail-closed refresh pipeline: preflight -> build -> verify -> publish."""
     if mode not in ("fixture", "full"):
         raise ValueError(f"Unsupported mode {mode!r}; expected 'fixture' or 'full'")
+    if not isinstance(enable_comment_bridge, bool):
+        raise TypeError(
+            f"enable_comment_bridge must be a bool, got {type(enable_comment_bridge).__name__}"
+        )
 
     started_at = _utc_now_iso()
     env = os.environ if environ is None else environ
@@ -1010,26 +1015,65 @@ def run_refresh(
             "(externalArtifactsAvailable=False); set SPICYENTITIES_BUNDLES_ROOT, "
             "SPICYENTITIES_LEDGER_STORE, and SPICYENTITIES_IRS_EO_BMF_ROOT or run --mode fixture"
         )
+    explicit_history = history_manifest is not None or history_sha256 is not None
     if (history_manifest is None) != (history_sha256 is None):
         preflight_ok = False
         preflight_errors.append(
             "Both --history-manifest and --history-sha256 must be provided together"
         )
-    local = None
-    if enable_comment_bridge and mode == "full":
-        settings = comment_follow.configured(env)
-        if settings is None:
+    elif explicit_history:
+        if mode != "full":
             preflight_ok = False
             preflight_errors.append(
-                "Comment bridge enabled (--comment-bridge) but no local refresh config found "
-                "(set SPICYENTITIES_REFRESH_CONFIG or create .local/refresh.json)"
+                f"Explicit organization history (--history-manifest/--history-sha256) requires --mode full, not mode={mode!r}"
+            )
+        if not isinstance(history_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", history_sha256):
+            preflight_ok = False
+            preflight_errors.append(
+                f"Invalid --history-sha256 {history_sha256!r}; expected 64 lowercase hex characters"
+            )
+        if not Path(history_manifest).is_file():
+            preflight_ok = False
+            preflight_errors.append(
+                f"History manifest file does not exist: {history_manifest}"
+            )
+
+    local = None
+    if enable_comment_bridge:
+        if mode != "full":
+            preflight_ok = False
+            preflight_errors.append(
+                f"Comment bridge (--comment-bridge) is only supported in --mode full, not mode={mode!r}"
             )
         else:
-            try:
-                local = comment_follow.profile(settings)
-            except Exception as exc:
+            settings = comment_follow.configured(env)
+            if settings is None:
                 preflight_ok = False
-                preflight_errors.append(f"Local refresh settings: {exc}")
+                preflight_errors.append(
+                    "Comment bridge enabled (--comment-bridge) but no local refresh config found "
+                    "(set SPICYENTITIES_REFRESH_CONFIG or create .local/refresh.json)"
+                )
+            else:
+                try:
+                    local = comment_follow.profile(settings)
+                except Exception as exc:
+                    preflight_ok = False
+                    preflight_errors.append(f"Local refresh settings: {exc}")
+
+    if local and explicit_history and history_manifest is not None and history_sha256 is not None:
+        local_history = Path(local["history"])
+        local_sha = local["history_sha256"]
+        explicit_path = Path(history_manifest)
+        paths_differ = (
+            explicit_path.resolve() != local_history.resolve()
+            if explicit_path.exists() and local_history.exists()
+            else explicit_path != local_history
+        )
+        if paths_differ or history_sha256 != local_sha:
+            preflight_ok = False
+            preflight_errors.append(
+                "Explicit --history-manifest/--history-sha256 conflicts with comment-bridge local profile history pin"
+            )
     stages["preflight"] = {
         "ok": preflight_ok,
         "status": "passed" if preflight_ok else "failed",

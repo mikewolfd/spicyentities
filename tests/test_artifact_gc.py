@@ -403,3 +403,244 @@ def test_root_level_publication_manifest_protects_referenced_prefix_without_bloc
     reclaimable_paths = {Path(item["path"]) for item in doc["reclaimable"]}
     assert reclaimable_paths == {(artifacts / "spicyentities-old-pub").resolve()}
     assert (artifacts / "spicyentities-live-pub").resolve() in {Path(item["path"]) for item in doc["protected"]}
+
+
+def test_adversarial_nested_comment_and_external_comment_symlinks_protected(tmp_path: Path) -> None:
+    """Nested `comment-*` entries, external `comment-*` symlink targets, and symlinked `phase2/scratch` stay protected."""
+    artifacts = tmp_path / "artifacts"
+    external_comment = tmp_path / "comment-external-evidence" / "notes.txt"
+    _write_bytes(external_comment, b"keep-external")
+
+    # 1. Nested comment-* directory inside a spicyentities-* dir
+    _write_bytes(artifacts / "spicyentities-with-nested-comment" / "deep" / "comment-keep" / "a.txt", b"a")
+    # 2. Nested comment-* file inside a leaf dir (`raw/`) of a spicyentities-* dir
+    _write_bytes(artifacts / "spicyentities-with-raw-comment" / "raw" / "comment-file.json", b"{}")
+    # 3. Symlink inside a spicyentities-* dir pointing to an external comment-* path
+    ext_holder = artifacts / "spicyentities-with-ext-comment-link"
+    ext_holder.mkdir(parents=True)
+    (ext_holder / "ref").symlink_to(external_comment)
+    # 4. Nested comment-* inside phase2/scratch protects phase2/scratch
+    _write_bytes(artifacts / "phase2" / "acquisitions" / "p.parquet", b"p")
+    _write_bytes(artifacts / "phase2" / "scratch" / "comment-nested" / "x.txt", b"x")
+    # 5. Symlinked spicyentities-phase2-20261204/scratch is protected (never reclaimable)
+    real_scratch = tmp_path / "real-scratch-dir"
+    _write_bytes(real_scratch / "tmp.bin", b"123")
+    (artifacts / "spicyentities-phase2-20261204").mkdir(parents=True)
+    (artifacts / "spicyentities-phase2-20261204" / "scratch").symlink_to(real_scratch)
+    # 6. Truly unpinned sibling remains reclaimable
+    _write_bytes(artifacts / "spicyentities-clean-reclaimable" / "old.bin", b"old")
+
+    report = artifact_gc.plan_gc(artifacts, dry_run=True)
+    reclaimable_paths = {Path(item["path"]) for item in report["reclaimable"]}
+    assert reclaimable_paths == {(artifacts / "spicyentities-clean-reclaimable").resolve()}
+
+
+def test_adversarial_corrupt_non_object_and_symlinked_pointers_fail_closed(tmp_path: Path) -> None:
+    """Corrupt/non-object/symlinked publication.v1.json, current.json, release-summary.json, and missing labels manifest fail closed."""
+    # 1. Symlinked valid publication.v1.json protects both link and target + referenced prefix.
+    artifacts = tmp_path / "case1" / "artifacts"
+    real_pub_dir = artifacts / "spicyentities-real-pub"
+    _write_bytes(real_pub_dir / "releases" / "r1" / "people.parquet", b"p")
+    real_pub_file = _write_bytes(
+        real_pub_dir / "publication.v1.json",
+        json.dumps({"prefix": "releases/r1", "releaseId": "r1"}).encode("utf-8"),
+    )
+    (artifacts / "public68").mkdir(parents=True)
+    (artifacts / "public68" / "publication.v1.json").symlink_to(real_pub_file)
+    _write_bytes(artifacts / "spicyentities-reclaimable" / "x.bin", b"x")
+    rep = artifact_gc.plan_gc(artifacts, dry_run=True)
+    assert {Path(r["path"]) for r in rep["reclaimable"]} == {(artifacts / "spicyentities-reclaimable").resolve()}
+
+    # 2. Corrupt publication.v1.json raises ValueError fail-closed.
+    bad_pub_root = tmp_path / "case2" / "artifacts"
+    _write_bytes(bad_pub_root / "public68" / "publication.v1.json", b"{corrupt")
+    with pytest.raises(ValueError, match="publication.v1.json"):
+        artifact_gc.plan_gc(bad_pub_root, dry_run=True)
+
+    # 3. Non-object (`[]`) current.json raises ValueError fail-closed.
+    list_cur_root = tmp_path / "case3" / "artifacts"
+    _write_bytes(list_cur_root / "side68" / "current.json", b"[]")
+    with pytest.raises(ValueError, match="current.json"):
+        artifact_gc.plan_gc(list_cur_root, dry_run=True)
+
+    # 4. Missing runs/<run>/labels/manifest.json referenced by selection.json raises ValueError fail-closed.
+    sel_root = tmp_path / "case4" / "artifacts"
+    sel_root.mkdir(parents=True)
+    bad_sel = _write_bytes(tmp_path / "case4" / "state" / "selection.json", json.dumps({"run": "missing-run"}).encode("utf-8"))
+    with pytest.raises(ValueError, match="labels manifest is missing"):
+        artifact_gc.plan_gc(sel_root, selection_jsons=(bad_sel,), dry_run=True)
+
+    # 5. Non-object (`[]`) release-summary.json referenced via selection.json raises ValueError fail-closed.
+    rs_root = tmp_path / "case5" / "artifacts"
+    cat_dir = rs_root / "spicyentities-sel" / "catalog"
+    _write_bytes(cat_dir / "catalog.lock.json", b"lock")
+    _write_bytes(cat_dir.parent / "data" / "release-summary.json", b"[]")
+    sel_rs = _write_bytes(tmp_path / "case5" / "selection.json", json.dumps({"catalogDir": str(cat_dir)}).encode("utf-8"))
+    with pytest.raises(ValueError, match="release-summary.json"):
+        artifact_gc.plan_gc(rs_root, selection_jsons=(sel_rs,), dry_run=True)
+
+
+def test_adversarial_active_release_symlinks_catalog_symlinks_and_depth4_generations(tmp_path: Path) -> None:
+    """Active-release symlinks, DDK catalog symlinks, and Wave 1C depth-4+ `.generations/current` chains stay protected."""
+    artifacts = tmp_path / "artifacts"
+
+    # 1. Top-level active-release symlink: `v68 -> spicyentities-release-68`
+    _write_bytes(artifacts / "spicyentities-release-68" / "catalog.lock.json", b"lock68")
+    (artifacts / "v68").symlink_to(artifacts / "spicyentities-release-68")
+
+    # 2. Nested active-release symlink: `releases/v67 -> ../spicyentities-nested-67`
+    _write_bytes(artifacts / "spicyentities-nested-67" / "catalog.lock.json", b"lock67")
+    (artifacts / "releases").mkdir(parents=True)
+    (artifacts / "releases" / "v67").symlink_to(artifacts / "spicyentities-nested-67")
+
+    # 3. DDK catalog symlink: `public68/spicyentities-cat -> ../spicyentities-cat-target/catalog`
+    _write_bytes(artifacts / "spicyentities-cat-target" / "catalog" / "catalog.lock.json", b"cat")
+    (artifacts / "public68").mkdir(parents=True)
+    (artifacts / "public68" / "spicyentities-cat").symlink_to(artifacts / "spicyentities-cat-target" / "catalog")
+
+    # 4. Wave 1C depth-4+ `.generations/current` layout:
+    #    `spicyentities-run/catalogs/<uuid>/.spicyentities-cat.generations/current -> gen-live`
+    gen_dir = artifacts / "spicyentities-wave1c-run" / "catalogs" / "deadbeef" / ".spicyentities-cat.generations"
+    _write_bytes(gen_dir / "gen-live" / "catalog" / "catalog.lock.json", b"wave1c")
+    (gen_dir / "current").symlink_to("gen-live")
+
+    # 5. Unpinned sibling stays reclaimable
+    _write_bytes(artifacts / "spicyentities-unpinned-old" / "old.txt", b"old")
+
+    report = artifact_gc.plan_gc(artifacts, dry_run=True)
+    reclaimable_paths = {Path(item["path"]) for item in report["reclaimable"]}
+    assert reclaimable_paths == {(artifacts / "spicyentities-unpinned-old").resolve()}
+
+
+def test_adversarial_ledger_symlinks_non_shards_store_validation_and_relative_store_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ledger shards/ symlinks, non-shard files, invalid store types, whitespace env, and symlinked ledger_dir parity."""
+    monkeypatch.delenv("SPICYENTITIES_LEDGER_STORE", raising=False)
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+
+    # Relative `store` resolves from raw symlinked ledger_dir before dereferencing symlinks (parity with ledger.py:116).
+    real_ledger = tmp_path / "elsewhere" / "real-ledger"
+    real_ledger.mkdir(parents=True)
+    symlink_parent = tmp_path / "repo"
+    symlink_parent.mkdir()
+    ledger_link = symlink_parent / "ledger"
+    ledger_link.symlink_to(real_ledger)
+
+    # `../artifacts/spicyentities-ledger` relative to `repo/ledger` is `tmp_path/artifacts/spicyentities-ledger`!
+    store_dir = artifacts / "spicyentities-ledger"
+    shards_dir = store_dir / "shards"
+    pinned_name = "entity-ids.000000001-000000010.aaaa.jsonl"
+    orphan_name = "entity-ids.000000011-000000020.orphan.jsonl"
+    linked_orphan_name = "entity-ids.000000021-000000030.linked.jsonl"
+    _write_bytes(shards_dir / pinned_name, b"pinned")
+    _write_bytes(shards_dir / orphan_name, b"orphan-bytes")
+    _write_bytes(shards_dir / linked_orphan_name, b"linked-bytes")
+    # Non-shard files and symlinks in shards/ must NOT be flagged as orphan shards.
+    _write_bytes(shards_dir / ".DS_Store", b"finder")
+    _write_bytes(shards_dir / "README.md", b"docs")
+    (shards_dir / "alias-to-linked.jsonl").symlink_to(shards_dir / linked_orphan_name)
+    (shards_dir / "alias-to-pinned.jsonl").symlink_to(shards_dir / pinned_name)
+
+    (real_ledger / "shards.json").write_text(
+        json.dumps({"store": "../../artifacts/spicyentities-ledger", "shards": [{"file": pinned_name}]}),
+        encoding="utf-8",
+    )
+    (real_ledger / "head.json").write_text(json.dumps({"lines": 10}), encoding="utf-8")
+    (real_ledger / "entity-ids.jsonl").write_text("", encoding="utf-8")
+
+    # Whitespace-only SPICYENTITIES_LEDGER_STORE must fall back cleanly to manifest `store`.
+    monkeypatch.setenv("SPICYENTITIES_LEDGER_STORE", "   ")
+    report = artifact_gc.plan_gc(artifacts, ledger_dir=ledger_link, dry_run=True)
+    reclaimable_paths = {Path(item["path"]) for item in report["reclaimable"]}
+    assert reclaimable_paths == {(shards_dir / orphan_name).resolve()}
+    assert report["buckets"]["orphan_ledger_shard"]["count"] == 1
+    assert report["buckets"]["orphan_ledger_shard"]["bytes"] == len(b"orphan-bytes")
+
+    # Non-string or empty `store` in shards.json fails closed with ValueError.
+    for bad_store in ("", "   ", 123, ["a"]):
+        (real_ledger / "shards.json").write_text(
+            json.dumps({"store": bad_store, "shards": []}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="Invalid 'store'"):
+            artifact_gc.plan_gc(artifacts, ledger_dir=ledger_link, dry_run=True)
+
+
+def test_strict_dry_run_bool_and_invariant_symlink_and_nested_checks(tmp_path: Path) -> None:
+    """`dry_run` must be strict `True`, and `_assert_protection_invariants` blocks symlinks and nested protected items."""
+    artifacts = (tmp_path / "artifacts").resolve()
+    artifacts.mkdir()
+
+    for bad_dry_run in (False, "false", "true", 1, 0, None):
+        with pytest.raises(ValueError, match="strictly read-only"):
+            artifact_gc.plan_gc(artifacts, dry_run=bad_dry_run)  # type: ignore[arg-type]
+
+    # Direct invariant test: reclaimable symlink refused.
+    real_target = artifacts / "spicyentities-target"
+    real_target.mkdir()
+    sym = artifacts / "spicyentities-link"
+    sym.symlink_to(real_target)
+    with pytest.raises(artifact_gc.ProtectionInvariantError, match="symlink cannot be reclaimable"):
+        artifact_gc._assert_protection_invariants(
+            artifacts_root=artifacts,
+            reclaimable=[
+                artifact_gc.ReclaimableEntry(
+                    path=sym,
+                    resolved_path=real_target,
+                    bucket="unpinned_spicyentities_dir",
+                    byte_size=0,
+                    reason="planted symlink",
+                )
+            ],
+            protected=[],
+            active_release_names=frozenset(artifact_gc.DEFAULT_ACTIVE_RELEASES),
+            live_pointer_targets={},
+            manifest_shard_names=frozenset(),
+            protected_ledger_dirs=frozenset(),
+        )
+
+    # Direct invariant test: reclaimable directory containing nested comment-* or v67 refused.
+    nested_dir = artifacts / "spicyentities-sneaky"
+    _write_bytes(nested_dir / "sub" / "comment-hidden" / "x.txt", b"x")
+    with pytest.raises(artifact_gc.ProtectionInvariantError, match="contains comment-\\*"):
+        artifact_gc._assert_protection_invariants(
+            artifacts_root=artifacts,
+            reclaimable=[
+                artifact_gc.ReclaimableEntry(
+                    path=nested_dir,
+                    resolved_path=nested_dir,
+                    bucket="unpinned_spicyentities_dir",
+                    byte_size=1,
+                    reason="planted nested comment",
+                )
+            ],
+            protected=[],
+            active_release_names=frozenset(artifact_gc.DEFAULT_ACTIVE_RELEASES),
+            live_pointer_targets={},
+            manifest_shard_names=frozenset(),
+            protected_ledger_dirs=frozenset(),
+        )
+
+    nested_active = artifacts / "spicyentities-sneaky-v67"
+    _write_bytes(nested_active / "deep" / "v67" / "lock.json", b"{}")
+    with pytest.raises(artifact_gc.ProtectionInvariantError, match="contains active release"):
+        artifact_gc._assert_protection_invariants(
+            artifacts_root=artifacts,
+            reclaimable=[
+                artifact_gc.ReclaimableEntry(
+                    path=nested_active,
+                    resolved_path=nested_active,
+                    bucket="unpinned_spicyentities_dir",
+                    byte_size=2,
+                    reason="planted nested active",
+                )
+            ],
+            protected=[],
+            active_release_names=frozenset(artifact_gc.DEFAULT_ACTIVE_RELEASES),
+            live_pointer_targets={},
+            manifest_shard_names=frozenset(),
+            protected_ledger_dirs=frozenset(),
+        )

@@ -3639,6 +3639,7 @@ def _read_parquet_footer_stats(
     expected_size: int,
     num_fields: int | None = None,
     leaf_field_ids: Sequence[int] | None = None,
+    strict_column_count: bool = True,
 ) -> ParquetFooterStats:
     """Extract real Parquet footer SHA-256 and row-group/column statistics without downloading row data."""
     if leaf_field_ids is not None:
@@ -3678,24 +3679,36 @@ def _read_parquet_footer_stats(
 
     footer_sha = sha256(footer).hexdigest()
     meta = pf.metadata
+    schema_matches_leaf_ids = meta.num_columns == len(field_ids)
+    if strict_column_count and not schema_matches_leaf_ids:
+        raise SidecarError(
+            f"Parquet schema for {remote_key!r} has {meta.num_columns} leaf column(s), "
+            f"expected {len(field_ids)} matching Iceberg schema leaf field IDs"
+        )
     split_offsets: list[int] = []
     col_sizes: dict[int, int] = {}
     val_counts: dict[int, int] = {}
     null_counts: dict[int, int] = {}
     for rg_idx in range(meta.num_row_groups):
         rg = meta.row_group(rg_idx)
+        if strict_column_count and rg.num_columns != len(field_ids):
+            raise SidecarError(
+                f"Parquet row group {rg_idx} for {remote_key!r} has {rg.num_columns} leaf column(s), "
+                f"expected {len(field_ids)} matching Iceberg schema leaf field IDs"
+            )
         if rg.num_columns > 0:
             c0 = rg.column(0)
             offset = c0.dictionary_page_offset if c0.has_dictionary_page and c0.dictionary_page_offset else c0.data_page_offset
             if isinstance(offset, int) and offset > 0:
                 split_offsets.append(offset)
-        for c_idx in range(min(rg.num_columns, len(field_ids))):
-            fid = field_ids[c_idx]
-            col = rg.column(c_idx)
-            col_sizes[fid] = col_sizes.get(fid, 0) + int(col.total_compressed_size)
-            val_counts[fid] = val_counts.get(fid, 0) + int(col.num_values)
-            if col.is_stats_set and col.statistics is not None and col.statistics.has_null_count:
-                null_counts[fid] = null_counts.get(fid, 0) + int(col.statistics.null_count)
+        if schema_matches_leaf_ids and rg.num_columns == len(field_ids):
+            for c_idx in range(rg.num_columns):
+                fid = field_ids[c_idx]
+                col = rg.column(c_idx)
+                col_sizes[fid] = col_sizes.get(fid, 0) + int(col.total_compressed_size)
+                val_counts[fid] = val_counts.get(fid, 0) + int(col.num_values)
+                if col.is_stats_set and col.statistics is not None and col.statistics.has_null_count:
+                    null_counts[fid] = null_counts.get(fid, 0) + int(col.statistics.null_count)
 
     return ParquetFooterStats(
         byte_size=expected_size,
@@ -5170,16 +5183,38 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
         avro_tables_seen.setdefault(art.table_name, set()).add(art.kind)
         ocf_info = inspect_avro_ocf_header(art.data)
         if art.kind == "manifest":
-            manifest_schema_raw = ocf_info["metadata"].get("schema")
+            meta_doc = iceberg_meta_by_table.get(art.table_name)
+            meta_schemas = meta_doc.get("schemas") if isinstance(meta_doc, Mapping) else None
+            expected_iceberg_schema: Mapping[str, Any] | None = None
             valid_leaf_ids: set[int] = set()
-            if isinstance(manifest_schema_raw, str):
-                manifest_iceberg_schema = json.loads(manifest_schema_raw)
-                valid_leaf_ids = set(_iceberg_schema_leaf_field_ids(manifest_iceberg_schema))
-                meta_doc = iceberg_meta_by_table.get(art.table_name)
-                if meta_doc is not None and meta_doc.get("schemas") and meta_doc["schemas"][0] != manifest_iceberg_schema:
+            if not isinstance(meta_schemas, Sequence) or not meta_schemas or not isinstance(meta_schemas[0], Mapping):
+                violations.append(
+                    f"Iceberg table metadata.json schema missing for {art.table_name!r}; cannot verify Avro manifest"
+                )
+            else:
+                expected_iceberg_schema = meta_schemas[0]
+                valid_leaf_ids = set(_iceberg_schema_leaf_field_ids(expected_iceberg_schema))
+                if not valid_leaf_ids:
                     violations.append(
-                        f"Iceberg Avro manifest schema for {art.table_name!r} disagrees with table metadata.json schema"
+                        f"Iceberg table metadata.json schema for {art.table_name!r} has no primitive leaf field IDs"
                     )
+            manifest_schema_raw = ocf_info["metadata"].get("schema")
+            if not isinstance(manifest_schema_raw, str) or not manifest_schema_raw.strip():
+                violations.append(
+                    f"Iceberg Avro manifest for {art.table_name!r} is missing required OCF 'schema' metadata"
+                )
+            else:
+                try:
+                    manifest_iceberg_schema = json.loads(manifest_schema_raw)
+                except ValueError as exc:
+                    violations.append(
+                        f"Iceberg Avro manifest for {art.table_name!r} has invalid OCF 'schema' JSON: {exc}"
+                    )
+                else:
+                    if expected_iceberg_schema is not None and manifest_iceberg_schema != expected_iceberg_schema:
+                        violations.append(
+                            f"Iceberg Avro manifest schema for {art.table_name!r} disagrees with table metadata.json schema"
+                        )
             entries = decode_iceberg_manifest_data_files(art.data)
             if len(entries) != 1:
                 violations.append(f"Iceberg manifest for {art.table_name!r} has {len(entries)} data files, expected 1")
@@ -5191,16 +5226,15 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
                     )
                 if df.get("file_format") != "PARQUET":
                     violations.append(f"Iceberg data_file format for {art.table_name!r} is {df.get('file_format')!r}")
-                if valid_leaf_ids:
-                    for metric_name in ("column_sizes", "value_counts", "null_value_counts"):
-                        metric_map = df.get(metric_name)
-                        if isinstance(metric_map, Mapping):
-                            bad_fids = sorted(set(metric_map) - valid_leaf_ids)
-                            if bad_fids:
-                                violations.append(
-                                    f"Iceberg Avro manifest {metric_name} for {art.table_name!r} contains "
-                                    f"non-leaf/unknown field ID(s): {bad_fids}"
-                                )
+                for metric_name in ("column_sizes", "value_counts", "null_value_counts"):
+                    metric_map = df.get(metric_name)
+                    if isinstance(metric_map, Mapping):
+                        bad_fids = sorted(set(metric_map) - valid_leaf_ids)
+                        if bad_fids:
+                            violations.append(
+                                f"Iceberg Avro manifest {metric_name} for {art.table_name!r} contains "
+                                f"non-leaf/unknown field ID(s): {bad_fids}"
+                            )
     for tname in hosted:
         if avro_tables_seen.get(tname) != {"manifest", "manifest_list"}:
             violations.append(f"Table {tname!r} missing Iceberg Avro manifest or manifest_list")
@@ -5402,6 +5436,7 @@ def build_sidecar_bundle(
                 remote_key=ptbl.remote_key,
                 expected_size=ptbl.size,
                 leaf_field_ids=leaf_field_ids,
+                strict_column_count=verify_schema_parity,
             )
             if fstats.num_rows != ptbl.rows:
                 raise SidecarError(
@@ -6421,11 +6456,28 @@ def verify_local_bundle(bundle_dir: Path | str, *, public_base_url: str = DEFAUL
             raise SidecarError(f"Iceberg metadata SHA-256 mismatch for {tname!r}")
         dp.inspect_iceberg_table_metadata(meta_bytes)
         meta_doc = json.loads(meta_bytes)
-        valid_leaf_ids = set(_iceberg_schema_leaf_field_ids(meta_doc["schemas"][0]))
+        meta_schemas = meta_doc.get("schemas")
+        if not isinstance(meta_schemas, Sequence) or not meta_schemas or not isinstance(meta_schemas[0], Mapping):
+            raise SidecarError(f"Iceberg table metadata.json for {tname!r} missing valid schemas[0]")
+        expected_iceberg_schema = meta_schemas[0]
+        valid_leaf_ids = set(_iceberg_schema_leaf_field_ids(expected_iceberg_schema))
+        if not valid_leaf_ids:
+            raise SidecarError(f"Iceberg table metadata.json for {tname!r} has no primitive leaf field IDs")
         rel_list = f"iceberg/{tname}/metadata/snap-{pointer_doc['release_id'][:16]}.avro"
         rel_man = f"iceberg/{tname}/metadata/manifest-{pointer_doc['release_id'][:16]}.avro"
         inspect_avro_ocf_header((root / rel_list).read_bytes())
-        entries = decode_iceberg_manifest_data_files((root / rel_man).read_bytes())
+        man_bytes = (root / rel_man).read_bytes()
+        man_ocf = inspect_avro_ocf_header(man_bytes)
+        man_schema_raw = man_ocf["metadata"].get("schema")
+        if not isinstance(man_schema_raw, str) or not man_schema_raw.strip():
+            raise SidecarError(f"Iceberg Avro manifest for {tname!r} is missing required OCF 'schema' metadata")
+        try:
+            man_iceberg_schema = json.loads(man_schema_raw)
+        except ValueError as exc:
+            raise SidecarError(f"Iceberg Avro manifest for {tname!r} has invalid OCF 'schema' JSON: {exc}") from exc
+        if man_iceberg_schema != expected_iceberg_schema:
+            raise SidecarError(f"Iceberg Avro manifest schema for {tname!r} disagrees with table metadata.json schema")
+        entries = decode_iceberg_manifest_data_files(man_bytes)
         if len(entries) != 1 or not entries[0]["file_path"].startswith(req_parquet_prefix):
             raise SidecarError(f"Iceberg Avro manifest for {tname!r} points outside {req_parquet_prefix!r}")
         for metric_name in ("column_sizes", "value_counts", "null_value_counts"):

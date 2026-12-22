@@ -2236,6 +2236,7 @@ def _build_synthetic_v68_catalog(
     held_witness_audience: str = "internal_evidence_only",
     synthetic_seed_audience: str = "internal_evidence_only",
     episode_row_count: int = 2,
+    include_mixed_audience_key: bool = False,
 ) -> tuple[Path, Path]:
     """Create a realistic seed-v68 compiled catalog (16 tables, array columns, entity_identifiers.audience)."""
     cat_dir = root / "catalog"
@@ -2579,79 +2580,345 @@ def _build_synthetic_v68_catalog(
     ep_evidence_pub2 = "\x1f".join(
         ["2020-01-01", "", "year", "publisher_stated", "sec:exhibit21", "sec_filings:ex21#1"]
     )
-    ep_evidence_pub1 = "\x1e".join(
-        "\x1f".join(
-            [
-                f"202{ordinal % 4}-01-03",
-                f"202{(ordinal % 4) + 1}-01-03" if ordinal % 2 == 1 else "",
-                "exact_day",
-                "publisher_stated",
-                "congress:committees",
-                f"congress_committee_members:row-{ordinal:04d}",
-            ]
-        )
-        for ordinal in range(1, episode_row_count + 1)
-    )
     ep_evidence_priv1 = "\x1f".join(
         ["2024-01-01", "", "exact_day", "publisher_stated", "internal:hr", "internal_hr:row-1"]
     )
-    projected_relationships = pa.table(
+    pr_rows: list[dict[str, Any]] = [
         {
-            "relationship_key": ["rk:pub-2", "rk:pub-1", "rk:priv-1"],
-            "as_of": pa.array([as_of_day] * 3, type=pa.date32()),
-            "relationship_type": ["ultimate_parent", "committee_member", "employed_by"],
-            "subject_kind": ["organization", "person", "person"],
-            "subject_system": ["lda_registrant", "bioguide", "ct_witness_appearance"],
-            "subject_identifier": ["R-200", "P000197", "ct:wit:priv-9"],
-            "subject_entity_id": ["org:0000000000000002", "person:0000000000000002", "person:9999999999999999"],
-            "object_kind": ["organization", "organization", "organization"],
-            "object_system": ["sec_cik", "sec_cik", "lda_registrant"],
-            "object_identifier": ["0000123456", "0000123456", "R-999"],
-            "object_entity_id": ["org:0000000000000001", "org:0000000000000001", "org:9999999999999999"],
-            "role_detail": ["Subsidiary", "Chair", "Employee"],
-            "valid_from": pa.array([date(2020, 1, 1), date(2023, 1, 3), date(2024, 1, 1)], type=pa.date32()),
-            "valid_through": pa.array([None, None, None], type=pa.date32()),
-            "is_current": pa.array([True, True, True], type=pa.bool_()),
-            "assumed_open": pa.array([True, False, True], type=pa.bool_()),
-            "asserted_by": ["sec:exhibit21", "congress:committees", "internal:hr"],
-            "episode_count": pa.array([1, episode_row_count, 1], type=pa.int64()),
-            "date_precision": ["year", "exact_day", "exact_day"],
-            "episode_evidence": [ep_evidence_pub2, ep_evidence_pub1, ep_evidence_priv1],
-            "conflict": pa.array([False, False, False], type=pa.bool_()),
-            "audience": ["publishable", "publishable", "internal_evidence_only"],
-            "observation_span_mismatch": pa.array([False, False, False], type=pa.bool_()),
-        }
-    )
+            "relationship_key": "rk:pub-2",
+            "as_of": as_of_day,
+            "relationship_type": "ultimate_parent",
+            "subject_kind": "organization",
+            "subject_system": "lda_registrant",
+            "subject_identifier": "R-200",
+            "subject_entity_id": "org:0000000000000002",
+            "object_kind": "organization",
+            "object_system": "sec_cik",
+            "object_identifier": "0000123456",
+            "object_entity_id": "org:0000000000000001",
+            "role_detail": "Subsidiary",
+            "valid_from": date(2020, 1, 1),
+            "valid_through": None,
+            "is_current": True,
+            "assumed_open": True,
+            "asserted_by": "sec:exhibit21",
+            "episode_count": 1,
+            "date_precision": "year",
+            "episode_evidence": ep_evidence_pub2,
+            "conflict": False,
+            "audience": "publishable",
+            "observation_span_mismatch": False,
+        },
+        {
+            "relationship_key": "rk:priv-1",
+            "as_of": as_of_day,
+            "relationship_type": "employed_by",
+            "subject_kind": "person",
+            "subject_system": "ct_witness_appearance",
+            "subject_identifier": "ct:wit:priv-9",
+            "subject_entity_id": "person:9999999999999999",
+            "object_kind": "organization",
+            "object_system": "lda_registrant",
+            "object_identifier": "R-999",
+            "object_entity_id": "org:9999999999999999",
+            "role_detail": "Employee",
+            "valid_from": date(2024, 1, 1),
+            "valid_through": None,
+            "is_current": True,
+            "assumed_open": True,
+            "asserted_by": "internal:hr",
+            "episode_count": 1,
+            "date_precision": "exact_day",
+            "episode_evidence": ep_evidence_priv1,
+            "conflict": False,
+            "audience": "internal_evidence_only",
+            "observation_span_mismatch": False,
+        },
+    ]
 
-    ep_rows: list[dict[str, Any]] = []
+    ep_rows: list[dict[str, Any]] = [
+        {
+            "relationship_key": "rk:pub-2",
+            "asserted_by": "sec:exhibit21",
+            "episode_ordinal": 1,
+            "as_of": as_of_day,
+            "relationship_type": "ultimate_parent",
+            "subject_kind": "organization",
+            "subject_system": "lda_registrant",
+            "subject_identifier": "R-200",
+            "subject_entity_id": "org:0000000000000002",
+            "object_kind": "organization",
+            "object_system": "sec_cik",
+            "object_identifier": "0000123456",
+            "object_entity_id": "org:0000000000000001",
+            "role_detail": "Subsidiary",
+            "valid_from": date(2020, 1, 1),
+            "valid_through": None,
+            "end_kind": "open_as_of",
+            "date_precision": "year",
+            "date_basis": "publisher_stated",
+            "observed_at": as_of_day,
+            "evidence_locator": "sec_filings:ex21#1",
+            "audience": "publishable",
+        }
+    ]
     # Deliberately unsorted order to verify exporter sorts by (relationship_key, asserted_by, episode_ordinal)
-    for ordinal in range(episode_row_count, 0, -1):
-        ep_rows.append(
+    if episode_row_count <= 2:
+        ep_evidence_pub1 = "\x1e".join(
+            "\x1f".join(
+                [
+                    f"202{ordinal % 4}-01-03",
+                    f"202{(ordinal % 4) + 1}-01-03" if ordinal % 2 == 1 else "",
+                    "exact_day",
+                    "publisher_stated",
+                    "congress:committees",
+                    f"congress_committee_members:row-{ordinal:04d}",
+                ]
+            )
+            for ordinal in range(1, episode_row_count + 1)
+        )
+        pr_rows.append(
             {
-                "relationship_key": f"rk:pub-ep-{ordinal:03d}" if episode_row_count > 2 else "rk:pub-1",
-                "asserted_by": "congress:committees",
-                "episode_ordinal": ordinal,
+                "relationship_key": "rk:pub-1",
                 "as_of": as_of_day,
                 "relationship_type": "committee_member",
                 "subject_kind": "person",
                 "subject_system": "bioguide",
-                "subject_identifier": f"P000{ordinal:03d}" if episode_row_count > 2 else "P000197",
+                "subject_identifier": "P000197",
                 "subject_entity_id": "person:0000000000000002",
                 "object_kind": "organization",
                 "object_system": "sec_cik",
-                "object_identifier": f"000012{ordinal:04d}" if episode_row_count > 2 else "0000123456",
+                "object_identifier": "0000123456",
                 "object_entity_id": "org:0000000000000001",
-                "role_detail": f"Committee Seat #{ordinal}",
-                "valid_from": date(2020 + (ordinal % 4), 1, 3),
-                "valid_through": date(2021 + (ordinal % 4), 1, 3) if ordinal % 2 == 1 else None,
-                "end_kind": "exact" if ordinal % 2 == 1 else "open_as_of",
+                "role_detail": "Chair",
+                "valid_from": date(2023, 1, 3),
+                "valid_through": None,
+                "is_current": True,
+                "assumed_open": False,
+                "asserted_by": "congress:committees",
+                "episode_count": episode_row_count,
                 "date_precision": "exact_day",
-                "date_basis": "publisher_stated",
-                "observed_at": as_of_day,
-                "evidence_locator": f"congress_committee_members:row-{ordinal:04d}",
+                "episode_evidence": ep_evidence_pub1,
+                "conflict": False,
                 "audience": "publishable",
+                "observation_span_mismatch": False,
             }
         )
+        for ordinal in range(episode_row_count, 0, -1):
+            ep_rows.append(
+                {
+                    "relationship_key": "rk:pub-1",
+                    "asserted_by": "congress:committees",
+                    "episode_ordinal": ordinal,
+                    "as_of": as_of_day,
+                    "relationship_type": "committee_member",
+                    "subject_kind": "person",
+                    "subject_system": "bioguide",
+                    "subject_identifier": "P000197",
+                    "subject_entity_id": "person:0000000000000002",
+                    "object_kind": "organization",
+                    "object_system": "sec_cik",
+                    "object_identifier": "0000123456",
+                    "object_entity_id": "org:0000000000000001",
+                    "role_detail": f"Committee Seat #{ordinal}",
+                    "valid_from": date(2020 + (ordinal % 4), 1, 3),
+                    "valid_through": date(2021 + (ordinal % 4), 1, 3) if ordinal % 2 == 1 else None,
+                    "end_kind": "exact" if ordinal % 2 == 1 else "open_as_of",
+                    "date_precision": "exact_day",
+                    "date_basis": "publisher_stated",
+                    "observed_at": as_of_day,
+                    "evidence_locator": f"congress_committee_members:row-{ordinal:04d}",
+                    "audience": "publishable",
+                }
+            )
+    else:
+        for ordinal in range(episode_row_count, 0, -1):
+            rk = f"rk:pub-ep-{ordinal:03d}"
+            ev = "\x1f".join(
+                [
+                    f"202{ordinal % 4}-01-03",
+                    f"202{(ordinal % 4) + 1}-01-03" if ordinal % 2 == 1 else "",
+                    "exact_day",
+                    "publisher_stated",
+                    "congress:committees",
+                    f"congress_committee_members:row-{ordinal:04d}",
+                ]
+            )
+            pr_rows.append(
+                {
+                    "relationship_key": rk,
+                    "as_of": as_of_day,
+                    "relationship_type": "committee_member",
+                    "subject_kind": "person",
+                    "subject_system": "bioguide",
+                    "subject_identifier": f"P000{ordinal:03d}",
+                    "subject_entity_id": "person:0000000000000002",
+                    "object_kind": "organization",
+                    "object_system": "sec_cik",
+                    "object_identifier": f"000012{ordinal:04d}",
+                    "object_entity_id": "org:0000000000000001",
+                    "role_detail": f"Committee Seat #{ordinal}",
+                    "valid_from": date(2020 + (ordinal % 4), 1, 3),
+                    "valid_through": date(2021 + (ordinal % 4), 1, 3) if ordinal % 2 == 1 else None,
+                    "is_current": ordinal % 2 == 0,
+                    "assumed_open": False,
+                    "asserted_by": "congress:committees",
+                    "episode_count": 1,
+                    "date_precision": "exact_day",
+                    "episode_evidence": ev,
+                    "conflict": False,
+                    "audience": "publishable",
+                    "observation_span_mismatch": False,
+                }
+            )
+            ep_rows.append(
+                {
+                    "relationship_key": rk,
+                    "asserted_by": "congress:committees",
+                    "episode_ordinal": 1,
+                    "as_of": as_of_day,
+                    "relationship_type": "committee_member",
+                    "subject_kind": "person",
+                    "subject_system": "bioguide",
+                    "subject_identifier": f"P000{ordinal:03d}",
+                    "subject_entity_id": "person:0000000000000002",
+                    "object_kind": "organization",
+                    "object_system": "sec_cik",
+                    "object_identifier": f"000012{ordinal:04d}",
+                    "object_entity_id": "org:0000000000000001",
+                    "role_detail": f"Committee Seat #{ordinal}",
+                    "valid_from": date(2020 + (ordinal % 4), 1, 3),
+                    "valid_through": date(2021 + (ordinal % 4), 1, 3) if ordinal % 2 == 1 else None,
+                    "end_kind": "exact" if ordinal % 2 == 1 else "open_as_of",
+                    "date_precision": "exact_day",
+                    "date_basis": "publisher_stated",
+                    "observed_at": as_of_day,
+                    "evidence_locator": f"congress_committee_members:row-{ordinal:04d}",
+                    "audience": "publishable",
+                }
+            )
+
+    if include_mixed_audience_key:
+        # Mixed-audience relationship_key: projected_relationships is internal_evidence_only because one episode
+        # is internal, while another episode on the same key is publishable (must NOT leak as an orphan!).
+        mixed_ev = "\x1e".join(
+            [
+                "\x1f".join(
+                    ["2021-01-03", "2022-01-03", "exact_day", "publisher_stated", "congress:committees", "congress_committee_members:mixed-1"]
+                ),
+                "\x1f".join(
+                    ["2023-01-03", "", "exact_day", "publisher_stated", "congress:committees", "congress_committee_members:mixed-2"]
+                ),
+            ]
+        )
+        pr_rows.append(
+            {
+                "relationship_key": "rk:mixed-1",
+                "as_of": as_of_day,
+                "relationship_type": "committee_member",
+                "subject_kind": "person",
+                "subject_system": "bioguide",
+                "subject_identifier": "P000197",
+                "subject_entity_id": "person:0000000000000002",
+                "object_kind": "organization",
+                "object_system": "sec_cik",
+                "object_identifier": "0000123456",
+                "object_entity_id": "org:0000000000000001",
+                "role_detail": "Mixed Audience Role",
+                "valid_from": date(2021, 1, 3),
+                "valid_through": None,
+                "is_current": True,
+                "assumed_open": False,
+                "asserted_by": "congress:committees",
+                "episode_count": 2,
+                "date_precision": "exact_day",
+                "episode_evidence": mixed_ev,
+                "conflict": False,
+                "audience": "internal_evidence_only",
+                "observation_span_mismatch": False,
+            }
+        )
+        ep_rows.extend(
+            [
+                {
+                    "relationship_key": "rk:mixed-1",
+                    "asserted_by": "congress:committees",
+                    "episode_ordinal": 1,
+                    "as_of": as_of_day,
+                    "relationship_type": "committee_member",
+                    "subject_kind": "person",
+                    "subject_system": "bioguide",
+                    "subject_identifier": "P000197",
+                    "subject_entity_id": "person:0000000000000002",
+                    "object_kind": "organization",
+                    "object_system": "sec_cik",
+                    "object_identifier": "0000123456",
+                    "object_entity_id": "org:0000000000000001",
+                    "role_detail": "Mixed Audience Public Episode",
+                    "valid_from": date(2021, 1, 3),
+                    "valid_through": date(2022, 1, 3),
+                    "end_kind": "exact",
+                    "date_precision": "exact_day",
+                    "date_basis": "publisher_stated",
+                    "observed_at": as_of_day,
+                    "evidence_locator": "congress_committee_members:mixed-1",
+                    "audience": "publishable",
+                },
+                {
+                    "relationship_key": "rk:mixed-1",
+                    "asserted_by": "congress:committees",
+                    "episode_ordinal": 2,
+                    "as_of": as_of_day,
+                    "relationship_type": "committee_member",
+                    "subject_kind": "person",
+                    "subject_system": "bioguide",
+                    "subject_identifier": "P000197",
+                    "subject_entity_id": "person:0000000000000002",
+                    "object_kind": "organization",
+                    "object_system": "sec_cik",
+                    "object_identifier": "0000123456",
+                    "object_entity_id": "org:0000000000000001",
+                    "role_detail": "Mixed Audience Internal Episode",
+                    "valid_from": date(2023, 1, 3),
+                    "valid_through": None,
+                    "end_kind": "open_as_of",
+                    "date_precision": "exact_day",
+                    "date_basis": "publisher_stated",
+                    "observed_at": as_of_day,
+                    "evidence_locator": "congress_committee_members:mixed-2",
+                    "audience": "internal_evidence_only",
+                },
+            ]
+        )
+
+    pr_schema = pa.schema(
+        [
+            pa.field("relationship_key", pa.string()),
+            pa.field("as_of", pa.date32()),
+            pa.field("relationship_type", pa.string()),
+            pa.field("subject_kind", pa.string()),
+            pa.field("subject_system", pa.string()),
+            pa.field("subject_identifier", pa.string()),
+            pa.field("subject_entity_id", pa.string()),
+            pa.field("object_kind", pa.string()),
+            pa.field("object_system", pa.string()),
+            pa.field("object_identifier", pa.string()),
+            pa.field("object_entity_id", pa.string()),
+            pa.field("role_detail", pa.string()),
+            pa.field("valid_from", pa.date32()),
+            pa.field("valid_through", pa.date32()),
+            pa.field("is_current", pa.bool_()),
+            pa.field("assumed_open", pa.bool_()),
+            pa.field("asserted_by", pa.string()),
+            pa.field("episode_count", pa.int64()),
+            pa.field("date_precision", pa.string()),
+            pa.field("episode_evidence", pa.string()),
+            pa.field("conflict", pa.bool_()),
+            pa.field("audience", pa.string()),
+            pa.field("observation_span_mismatch", pa.bool_()),
+        ]
+    )
+    projected_relationships = pa.Table.from_pylist(pr_rows, schema=pr_schema)
     ep_rows.append(
         {
             "relationship_key": "rk:priv-1",
@@ -2797,10 +3064,32 @@ def test_v68_readonly_export_filters_entity_identifiers_audience_without_post_do
         "person:0000000000000002": 2,
     }
     ep = pq.read_table(rel_dir / "relationship_episodes.parquet")
-    assert ep.num_rows == 2
-    assert ep["episode_ordinal"].to_pylist() == [1, 2]
+    assert ep.num_rows == 3
+    assert list(zip(ep["relationship_key"].to_pylist(), ep["episode_ordinal"].to_pylist(), strict=True)) == [
+        ("rk:pub-1", 1),
+        ("rk:pub-1", 2),
+        ("rk:pub-2", 1),
+    ]
     assert set(ep["audience"].to_pylist()) == {"publishable"}
     assert pp.verify_export_dir(out_dir)["audit"]["passed"] is True
+
+    # 1b. Mixed-audience relationship_key: orphaned publishable episode on an internal projected key is withheld
+    #     from relationship_episodes.parquet and counted as internal in coverage_ledger.json!
+    cat_mixed, data_mixed = _build_synthetic_v68_catalog(tmp_path / "mixed", include_mixed_audience_key=True)
+    out_mixed = tmp_path / "out_mixed"
+    man_mixed = pp.export_public_release(cat_mixed, out_mixed, data_dir=data_mixed, published_at="2026-12-22T00:00:00Z")
+    rel_mixed = out_mixed / man_mixed["prefix"]
+    pr_mixed = pq.read_table(rel_mixed / "projected_relationships.parquet")
+    ep_mixed = pq.read_table(rel_mixed / "relationship_episodes.parquet")
+    assert "rk:mixed-1" not in pr_mixed["relationship_key"].to_pylist()
+    assert "rk:mixed-1" not in ep_mixed["relationship_key"].to_pylist()
+    assert set(ep_mixed["relationship_key"].to_pylist()) == set(pr_mixed["relationship_key"].to_pylist())
+    mixed_ledger = json.loads((out_mixed / pp.COVERAGE_LEDGER_FILENAME).read_text(encoding="utf-8"))
+    assert mixed_ledger["relationships"]["total"] == 4
+    assert mixed_ledger["relationships"]["publishable"] == 2
+    assert mixed_ledger["relationships"]["internal"] == 2
+    assert mixed_ledger["relationships"]["episodes"] == {"total": 6, "publishable": 3, "internal": 3}
+    assert pp.verify_export_dir(out_mixed)["audit"]["passed"] is True
 
     # 2. Fail closed with ValueError if entity_identifiers.audience is missing on rev >= 68.
     cat_no_aud, data_no_aud = _build_synthetic_v68_catalog(
@@ -2875,7 +3164,7 @@ def test_v68_coverage_ledger_sidecar_and_r2_upload_order(tmp_path: Path) -> None
     assert cl_doc["relationships"]["total"] == 3
     assert cl_doc["relationships"]["publishable"] == 2
     assert cl_doc["relationships"]["internal"] == 1
-    assert cl_doc["relationships"]["episodes"] == {"total": 3, "publishable": 2, "internal": 1}
+    assert cl_doc["relationships"]["episodes"] == {"total": 4, "publishable": 3, "internal": 1}
     synth = cl_doc["syntheticSeedNotes"]
     assert synth["publicRows"] == 0
     assert synth["constructedFixtures"][0]["identifierValue"] == "999999902"
@@ -2927,6 +3216,68 @@ def test_v68_coverage_ledger_sidecar_and_r2_upload_order(tmp_path: Path) -> None
     (bad_dir / "publication.v1.json").write_text(json.dumps(no_cl_man, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="missing required coverageLedger"):
         pp.verify_export_dir(bad_dir)
+
+    # 4b. Tightened _validate_coverage_ledger_doc checks: unexpected keys, uppercase held witness key,
+    #     non-internal constructed fixture audience, and breakdown sum mismatch.
+    extra_top = {**cl_doc, "privateNames": ["Alice"]}
+    with pytest.raises(ValueError, match="unexpected key"):
+        pp._validate_coverage_ledger_doc(extra_top, json.dumps(extra_top))
+
+    extra_nested = {
+        **cl_doc,
+        "entities": {
+            **cl_doc["entities"],
+            "people": {**cl_doc["entities"]["people"], "secretField": 1},
+        },
+    }
+    with pytest.raises(ValueError, match="unexpected key"):
+        pp._validate_coverage_ledger_doc(extra_nested, json.dumps(extra_nested))
+
+    upper_held = {
+        **cl_doc,
+        "syntheticSeedNotes": {
+            **cl_doc["syntheticSeedNotes"],
+            "constructedFixtures": [
+                {
+                    **cl_doc["syntheticSeedNotes"]["constructedFixtures"][0],
+                    "note": f"leaked {WITNESS_REVISION_HOLDS[0].upper()}",
+                }
+            ],
+        },
+    }
+    with pytest.raises(pp.PrivacyAuditError, match="held witness revision keys"):
+        pp._validate_coverage_ledger_doc(upper_held, json.dumps(upper_held))
+
+    bad_fixture_aud = {
+        **cl_doc,
+        "syntheticSeedNotes": {
+            **cl_doc["syntheticSeedNotes"],
+            "constructedFixtures": [
+                {
+                    **cl_doc["syntheticSeedNotes"]["constructedFixtures"][0],
+                    "audience": "publishable",
+                }
+            ],
+        },
+    }
+    with pytest.raises(pp.PrivacyAuditError, match="internal_evidence_only"):
+        pp._validate_coverage_ledger_doc(bad_fixture_aud, json.dumps(bad_fixture_aud))
+
+    bad_sum = {
+        **cl_doc,
+        "entities": {
+            **cl_doc["entities"],
+            "people": {
+                **cl_doc["entities"]["people"],
+                "byPrimaryRole": {
+                    **cl_doc["entities"]["people"]["byPrimaryRole"],
+                    "witness": {"total": 99, "publishable": 0, "internal": 99},
+                },
+            },
+        },
+    }
+    with pytest.raises(ValueError, match="sums"):
+        pp._validate_coverage_ledger_doc(bad_sum, json.dumps(bad_sum))
 
     # 5. R2 upload order on seed-v68: coverage_ledger uploaded BEFORE resolver_pack and publication.v1.json!
     bucket = "spicygov-v68-test"
@@ -3086,6 +3437,27 @@ def test_v68_relationship_episodes_audit_and_selective_dictionary_encoding(tmp_p
         # Unsorted rows
         _mutate_episodes(list(reversed(base_rows)), sort=False)
         with pytest.raises(pp.PrivacyAuditError, match="not sorted"):
+            pp.audit_export_dir(rel_dir)
+
+        # Orphaned relationship_key in relationship_episodes (absent from projected_relationships)
+        orphan_rows = [dict(r) for r in base_rows]
+        orphan_rows[0]["relationship_key"] = "rk:orphan-not-in-projected"
+        _mutate_episodes(orphan_rows)
+        with pytest.raises(pp.PrivacyAuditError, match="absent from projected_relationships\\.parquet"):
+            pp.audit_export_dir(rel_dir)
+
+        # Missing episode rows for an exported projected_relationships key (broken required 1:N FK)
+        dropped_key = base_rows[0]["relationship_key"]
+        missing_key_rows = [dict(r) for r in base_rows if r["relationship_key"] != dropped_key]
+        _mutate_episodes(missing_key_rows)
+        with pytest.raises(pp.PrivacyAuditError, match="no matching row in relationship_episodes\\.parquet"):
+            pp.audit_export_dir(rel_dir)
+
+        # NULL relationship_key in relationship_episodes
+        null_key_rows = [dict(r) for r in base_rows]
+        null_key_rows[0]["relationship_key"] = None
+        _mutate_episodes(null_key_rows)
+        with pytest.raises(pp.PrivacyAuditError, match="NULL relationship_key"):
             pp.audit_export_dir(rel_dir)
     finally:
         ep_path.write_bytes(ep_orig_bytes)

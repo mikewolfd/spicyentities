@@ -61,9 +61,9 @@ _FORBIDDEN_LEDGER_PATH_RE = re.compile(
     r"(?:/[Uu]sers/|/[Hh]ome/|\x7e/|\.[g]emini\b|\b[a]ntigravity\b|file://|/[p]rivate/)",
     re.IGNORECASE,
 )
-_OPAQUE_ENTITY_ID_RE = re.compile(r"\b(?:person|org|gov_unit):[0-9a-f]{16}\b")
-_HEX16_TOKEN_RE = re.compile(r"\b[0-9a-f]{16}\b")
-_HELD_WITNESS_SET: frozenset[str] = frozenset(WITNESS_REVISION_HOLDS)
+_OPAQUE_ENTITY_ID_RE = re.compile(r"\b(?:person|org|gov_unit):[0-9a-f]{16}\b", re.IGNORECASE)
+_HEX16_TOKEN_RE = re.compile(r"\b[0-9a-f]{16}\b", re.IGNORECASE)
+_HELD_WITNESS_SET: frozenset[str] = frozenset(k.lower() for k in WITNESS_REVISION_HOLDS)
 
 # Parquet optimization parameters (ss-y27e, ss-bx9u): ZSTD level 6, selective
 # low-cardinality dictionary encoding (<64 KiB dictionary pages), row-group
@@ -2108,70 +2108,168 @@ def _validate_coverage_ledger_doc(
     if _OPAQUE_ENTITY_ID_RE.search(raw_text):
         raise PrivacyAuditError("coverage_ledger.json must contain strictly aggregate counts, not entity IDs")
     for token in _HEX16_TOKEN_RE.findall(raw_text):
-        if token in _HELD_WITNESS_SET:
+        if token.lower() in _HELD_WITNESS_SET:
             raise PrivacyAuditError("coverage_ledger.json must not disclose held witness revision keys")
+
+    def _check_keys(
+        obj: Any,
+        *,
+        required: frozenset[str],
+        allowed: frozenset[str],
+        label: str,
+    ) -> Mapping[str, Any]:
+        if not isinstance(obj, Mapping):
+            raise ValueError(f"coverage_ledger.json {label} must be an object")
+        keys = frozenset(obj.keys())
+        extra = sorted(keys - allowed)
+        if extra:
+            raise ValueError(f"coverage_ledger.json {label} contains unexpected key(s): {extra}")
+        missing = sorted(required - keys)
+        if missing:
+            raise ValueError(f"coverage_ledger.json {label} missing required key(s): {missing}")
+        return obj
 
     def _check_nonneg_int(val: Any, label: str) -> int:
         if isinstance(val, bool) or not isinstance(val, int) or val < 0:
             raise ValueError(f"coverage_ledger.json {label} must be a non-negative integer, got {val!r}")
         return val
 
-    def _check_tpi(section: Any, label: str) -> None:
-        if not isinstance(section, Mapping):
-            raise ValueError(f"coverage_ledger.json {label} must be an object")
-        total = _check_nonneg_int(section.get("total"), f"{label}.total")
-        pub = _check_nonneg_int(section.get("publishable"), f"{label}.publishable")
-        internal = _check_nonneg_int(section.get("internal"), f"{label}.internal")
+    def _check_tpi(
+        section: Any,
+        label: str,
+        *,
+        extra_required: frozenset[str] = frozenset(),
+        extra_allowed: frozenset[str] = frozenset(),
+    ) -> tuple[int, int, int]:
+        base = frozenset({"total", "publishable", "internal"})
+        sec = _check_keys(
+            section,
+            required=base | extra_required,
+            allowed=base | extra_required | extra_allowed,
+            label=label,
+        )
+        total = _check_nonneg_int(sec.get("total"), f"{label}.total")
+        pub = _check_nonneg_int(sec.get("publishable"), f"{label}.publishable")
+        internal = _check_nonneg_int(sec.get("internal"), f"{label}.internal")
         if total != pub + internal:
             raise ValueError(f"coverage_ledger.json {label}: total ({total}) != publishable ({pub}) + internal ({internal})")
+        return total, pub, internal
 
-    entities = doc.get("entities")
-    if not isinstance(entities, Mapping):
-        raise ValueError("coverage_ledger.json missing entities object")
+    top_keys = frozenset(
+        {
+            "schemaVersion",
+            "releaseId",
+            "lockSha256",
+            "asOf",
+            "generatedAt",
+            "entities",
+            "identifiers",
+            "relationships",
+            "syntheticSeedNotes",
+        }
+    )
+    _check_keys(doc, required=top_keys, allowed=top_keys, label="top-level")
+
+    entities = _check_keys(
+        doc.get("entities"),
+        required=frozenset({"people", "organizations"}),
+        allowed=frozenset({"people", "organizations"}),
+        label="entities",
+    )
     for sub, group_key in (("people", "byPrimaryRole"), ("organizations", "byOrgKind")):
         sec = entities.get(sub)
-        _check_tpi(sec, f"entities.{sub}")
+        p_tot, p_pub, p_int = _check_tpi(sec, f"entities.{sub}", extra_required=frozenset({group_key}))
         groups = sec.get(group_key)
         if not isinstance(groups, Mapping):
             raise ValueError(f"coverage_ledger.json entities.{sub}.{group_key} must be an object")
+        g_tot = g_pub = g_int = 0
         for gname, gcounts in groups.items():
             if not isinstance(gname, str) or not gname.strip():
                 raise ValueError(f"coverage_ledger.json entities.{sub}.{group_key} has invalid key {gname!r}")
-            _check_tpi(gcounts, f"entities.{sub}.{group_key}.{gname}")
+            t_i, p_i, i_i = _check_tpi(gcounts, f"entities.{sub}.{group_key}.{gname}")
+            g_tot += t_i
+            g_pub += p_i
+            g_int += i_i
+        if groups and (g_tot != p_tot or g_pub != p_pub or g_int != p_int):
+            raise ValueError(
+                f"coverage_ledger.json entities.{sub}.{group_key} sums ({g_tot}/{g_pub}/{g_int}) "
+                f"!= parent ({p_tot}/{p_pub}/{p_int})"
+            )
 
     identifiers = doc.get("identifiers")
-    _check_tpi(identifiers, "identifiers")
+    _check_tpi(identifiers, "identifiers", extra_required=frozenset({"heldWitnessRevisionKeys"}))
     _check_nonneg_int(identifiers.get("heldWitnessRevisionKeys"), "identifiers.heldWitnessRevisionKeys")
 
     relationships = doc.get("relationships")
-    _check_tpi(relationships, "relationships")
+    r_tot, r_pub, r_int = _check_tpi(
+        relationships,
+        "relationships",
+        extra_required=frozenset({"byRelationshipType"}),
+        extra_allowed=frozenset({"episodes"}),
+    )
     by_rtype = relationships.get("byRelationshipType")
     if not isinstance(by_rtype, Mapping):
         raise ValueError("coverage_ledger.json relationships.byRelationshipType must be an object")
+    rt_tot = rt_pub = rt_int = 0
     for rtype, rcounts in by_rtype.items():
         if not isinstance(rtype, str) or not rtype.strip():
             raise ValueError(f"coverage_ledger.json relationships.byRelationshipType has invalid key {rtype!r}")
-        _check_tpi(rcounts, f"relationships.byRelationshipType.{rtype}")
+        t_i, p_i, i_i = _check_tpi(rcounts, f"relationships.byRelationshipType.{rtype}")
+        rt_tot += t_i
+        rt_pub += p_i
+        rt_int += i_i
+    if by_rtype and (rt_tot != r_tot or rt_pub != r_pub or rt_int != r_int):
+        raise ValueError(
+            f"coverage_ledger.json relationships.byRelationshipType sums ({rt_tot}/{rt_pub}/{rt_int}) "
+            f"!= parent ({r_tot}/{r_pub}/{r_int})"
+        )
     if "episodes" in relationships:
         _check_tpi(relationships.get("episodes"), "relationships.episodes")
 
-    synth = doc.get("syntheticSeedNotes")
-    if not isinstance(synth, Mapping):
-        raise ValueError("coverage_ledger.json missing syntheticSeedNotes object")
+    synth_keys = frozenset({"constructedFixtures", "irsRosterEinIdentifiers", "publicRows"})
+    synth = _check_keys(doc.get("syntheticSeedNotes"), required=synth_keys, allowed=synth_keys, label="syntheticSeedNotes")
     if synth.get("publicRows") != 0 or isinstance(synth.get("publicRows"), bool):
         raise PrivacyAuditError(f"coverage_ledger.json syntheticSeedNotes.publicRows must be 0, got {synth.get('publicRows')!r}")
     fixtures = synth.get("constructedFixtures")
     if not isinstance(fixtures, list) or not fixtures:
         raise ValueError("coverage_ledger.json syntheticSeedNotes.constructedFixtures must be a non-empty list")
+    fixture_keys = frozenset(
+        {"identifierScheme", "identifierValue", "label", "audience", "internalRows", "publicRows", "note"}
+    )
     for idx, item in enumerate(fixtures):
-        if not isinstance(item, Mapping):
-            raise ValueError(f"coverage_ledger.json syntheticSeedNotes.constructedFixtures[{idx}] must be an object")
-        if item.get("publicRows") != 0 or isinstance(item.get("publicRows"), bool):
+        item_m = _check_keys(
+            item,
+            required=fixture_keys,
+            allowed=fixture_keys,
+            label=f"syntheticSeedNotes.constructedFixtures[{idx}]",
+        )
+        if item_m.get("audience") != "internal_evidence_only":
+            raise PrivacyAuditError(
+                f"coverage_ledger.json syntheticSeedNotes.constructedFixtures[{idx}].audience must be "
+                f"'internal_evidence_only', got {item_m.get('audience')!r}"
+            )
+        for str_k in ("identifierScheme", "identifierValue", "label", "note"):
+            sv = item_m.get(str_k)
+            if not isinstance(sv, str) or not sv.strip():
+                raise ValueError(
+                    f"coverage_ledger.json syntheticSeedNotes.constructedFixtures[{idx}].{str_k} must be a non-empty string"
+                )
+        if item_m.get("publicRows") != 0 or isinstance(item_m.get("publicRows"), bool):
             raise PrivacyAuditError(
                 f"coverage_ledger.json syntheticSeedNotes.constructedFixtures[{idx}].publicRows must be 0"
             )
-        _check_nonneg_int(item.get("internalRows"), f"syntheticSeedNotes.constructedFixtures[{idx}].internalRows")
-    _check_tpi(synth.get("irsRosterEinIdentifiers"), "syntheticSeedNotes.irsRosterEinIdentifiers")
+        _check_nonneg_int(item_m.get("internalRows"), f"syntheticSeedNotes.constructedFixtures[{idx}].internalRows")
+    irs_ein = synth.get("irsRosterEinIdentifiers")
+    _check_tpi(
+        irs_ein,
+        "syntheticSeedNotes.irsRosterEinIdentifiers",
+        extra_required=frozenset({"sourceSystem"}),
+    )
+    if irs_ein.get("sourceSystem") != "ein":
+        raise ValueError(
+            f"coverage_ledger.json syntheticSeedNotes.irsRosterEinIdentifiers.sourceSystem must be 'ein', "
+            f"got {irs_ein.get('sourceSystem')!r}"
+        )
 
 
 def _filter_in_set(table: pa.Table, column: str, allowed: pa.Array, *, allow_null: bool = False) -> pa.Table:
@@ -3186,6 +3284,41 @@ def _run_audit_export_dir(
                 )
         violations.extend(_relationship_statutory_violations(rt, f"{rel_name}.parquet"))
 
+    ep_tbl: pa.Table | None = None
+    pr_tbl: pa.Table | None = None
+    if "relationship_episodes" in tables and "projected_relationships" in tables:
+        ep_tbl = tables["relationship_episodes"]
+        pr_tbl = tables["projected_relationships"]
+        if "relationship_key" not in pr_tbl.column_names:
+            violations.append(
+                "projected_relationships.parquet missing required 'relationship_key' column for episode FK check"
+            )
+        elif "relationship_key" in ep_tbl.column_names:
+            pr_keys_raw = _as_string_col(pr_tbl["relationship_key"])
+            ep_keys_raw = _as_string_col(ep_tbl["relationship_key"])
+            if pr_keys_raw.null_count > 0:
+                violations.append("projected_relationships.parquet contains NULL relationship_key values")
+            if ep_keys_raw.null_count > 0:
+                violations.append("relationship_episodes.parquet contains NULL relationship_key values")
+            pr_keys_arr = pc.unique(pc.drop_null(pr_keys_raw))
+            ep_keys_arr = pc.unique(pc.drop_null(ep_keys_raw))
+            if len(ep_keys_arr) > 0:
+                orphan_ep_mask = pc.invert(pc.is_in(ep_keys_arr, value_set=pr_keys_arr))
+                if pc.any(orphan_ep_mask).as_py():
+                    orphan_keys = sorted(ep_keys_arr.filter(orphan_ep_mask).to_pylist())
+                    violations.append(
+                        f"relationship_episodes.parquet references relationship_key(s) absent from "
+                        f"projected_relationships.parquet: {orphan_keys[:5]}"
+                    )
+            if len(pr_keys_arr) > 0:
+                missing_ep_mask = pc.invert(pc.is_in(pr_keys_arr, value_set=ep_keys_arr))
+                if pc.any(missing_ep_mask).as_py():
+                    missing_keys = sorted(pr_keys_arr.filter(missing_ep_mask).to_pylist())
+                    violations.append(
+                        f"projected_relationships.parquet has relationship_key(s) with no matching row in "
+                        f"relationship_episodes.parquet: {missing_keys[:5]}"
+                    )
+
     if "witness_appearance_decisions" in tables:
         wd = tables["witness_appearance_decisions"]
         if wd.num_rows > 0:
@@ -3290,6 +3423,8 @@ def _run_audit_export_dir(
     non_pos = None
     retracted = None
     rt = None
+    ep_tbl = None
+    pr_tbl = None
     wd = None
     non_acc = None
 
@@ -3631,6 +3766,11 @@ def export_public_release(
     internal_rows_dropped += relationships_total - relationships_pub_count
     del rel_raw
     _write_public_table("projected_relationships", rel_pub)
+    pub_rel_keys_arr = (
+        pc.unique(pc.drop_null(_as_string_col(rel_pub["relationship_key"])))
+        if "relationship_key" in rel_pub.column_names and rel_pub.num_rows > 0
+        else pa.array([], type=pa.string())
+    )
     del rel_pub
 
     episodes_counts: dict[str, int] | None = None
@@ -3640,6 +3780,7 @@ def export_public_release(
         ep_pub = _filter_publishable_audience(ep_raw)
         ep_pub = _filter_in_set(ep_pub, "subject_entity_id", pub_entity_arr, allow_null=False)
         ep_pub = _filter_in_set(ep_pub, "object_entity_id", pub_entity_arr, allow_null=False)
+        ep_pub = _filter_in_set(ep_pub, "relationship_key", pub_rel_keys_arr, allow_null=False)
         ep_total = ep_raw.num_rows
         ep_pub_count = ep_pub.num_rows
         episodes_counts = {
@@ -3651,6 +3792,7 @@ def export_public_release(
         del ep_raw
         _write_public_table("relationship_episodes", ep_pub)
         del ep_pub
+    del pub_rel_keys_arr
 
     wd_raw = pq.read_table(verified.table_paths["witness_appearance_decisions"])
     wd_pub = _filter_publishable_audience(wd_raw)

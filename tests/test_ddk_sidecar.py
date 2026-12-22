@@ -1953,6 +1953,96 @@ def test_v68_sidecar_fails_closed_on_container_list_field_id_and_bad_coverage_le
     with pytest.raises(ds.SidecarError, match="non-leaf/unknown field ID"):
         ds.audit_sidecar_bundle(tampered_sidecar)
 
+    # 3. Fail-closed when Avro manifest OCF omits 'schema' metadata OR mismatches table metadata.json schema
+    #    (even if container list field ID 17 is injected, audit_sidecar_bundle MUST NEVER silently bypass!)
+    manifest_ocf_header = ds.inspect_avro_ocf_header(bad_man_bytes)
+    manifest_avro_schema = json.loads(manifest_ocf_header["metadata"]["avro.schema"])
+    # Extract raw data_file record bytes directly by re-encoding a manifest OCF without 'schema' metadata.
+    bad_df_encoded = b"".join(
+        [
+            ds._avro_encode_long(1),  # status = ADDED
+            ds._avro_encode_union(1, ds._avro_encode_long(snap_id)),
+            ds._avro_encode_union(1, ds._avro_encode_long(1)),
+            ds._avro_encode_union(1, ds._avro_encode_long(1)),
+            ds._avro_encode_long(0),  # content = DATA
+            ds._avro_encode_string(manifest["tables"]["person_crosswalk"]["url"]),
+            ds._avro_encode_string("PARQUET"),
+            ds._avro_encode_long(manifest["tables"]["person_crosswalk"]["rows"]),
+            ds._avro_encode_long(manifest["tables"]["person_crosswalk"]["bytes"]),
+            ds._encode_optional_int_long_map({1: 100, 17: 50}),  # container ID 17!
+            ds._encode_optional_int_long_map({1: 1, 17: 2}),
+            ds._encode_optional_int_long_map({1: 0, 17: 0}),
+            ds._encode_optional_long_array((4,)),
+        ]
+    )
+    missing_schema_man_bytes = ds._avro_encode_ocf(
+        manifest_avro_schema,
+        [bad_df_encoded],
+        extra_meta={"schema-id": "0", "partition-spec": "[]", "partition-spec-id": "0", "format-version": "2", "content": "data"},
+    )
+    bad_man_path.write_bytes(missing_schema_man_bytes)
+    with pytest.raises(ds.SidecarError, match="missing required OCF 'schema' metadata"):
+        ds.verify_local_bundle(out_dir)
+
+    missing_schema_arts = tuple(
+        dc_replace(a, data=missing_schema_man_bytes, sha256=hashlib.sha256(missing_schema_man_bytes).hexdigest())
+        if (a.table_name == "person_crosswalk" and a.kind == "manifest")
+        else a
+        for a in sidecar.iceberg_avro_artifacts
+    )
+    with pytest.raises(ds.SidecarError) as exc_missing_schema:
+        ds.audit_sidecar_bundle(dc_replace(sidecar, iceberg_avro_artifacts=missing_schema_arts))
+    msg_missing = str(exc_missing_schema.value)
+    assert "missing required OCF 'schema' metadata" in msg_missing
+    assert "non-leaf/unknown field ID(s): [17]" in msg_missing
+
+    mismatched_schema = deepcopy(pcw_meta["schemas"][0])
+    mismatched_schema["schema-id"] = 99
+    mismatched_man_bytes, _ = ds.build_iceberg_v2_manifest_and_list(
+        iceberg_schema=mismatched_schema,
+        snapshot_id=snap_id,
+        data_file_url=manifest["tables"]["person_crosswalk"]["url"],
+        file_size_in_bytes=manifest["tables"]["person_crosswalk"]["bytes"],
+        record_count=manifest["tables"]["person_crosswalk"]["rows"],
+        manifest_url=f"https://data.spicygov.ai/ddk-catalogs/spicyentities/releases/{pointer['release_id']}/iceberg/person_crosswalk/metadata/manifest-{rel_prefix}.avro",
+        footer_stats=None,
+    )
+    bad_man_path.write_bytes(mismatched_man_bytes)
+    with pytest.raises(ds.SidecarError, match="disagrees with table metadata\\.json schema"):
+        ds.verify_local_bundle(out_dir)
+
+    mismatched_arts = tuple(
+        dc_replace(a, data=mismatched_man_bytes, sha256=hashlib.sha256(mismatched_man_bytes).hexdigest())
+        if (a.table_name == "person_crosswalk" and a.kind == "manifest")
+        else a
+        for a in sidecar.iceberg_avro_artifacts
+    )
+    with pytest.raises(ds.SidecarError, match="disagrees with table metadata\\.json schema"):
+        ds.audit_sidecar_bundle(dc_replace(sidecar, iceberg_avro_artifacts=mismatched_arts))
+
+    # 4. Fail-closed leaf column count mismatch in _read_parquet_footer_stats (default strict_column_count=True)
+    #    and safe omission (never positional misassignment) when strict_column_count=False.
+    pcw_local = export_dir / manifest["tables"]["person_crosswalk"]["path"]
+    with pytest.raises(ds.SidecarError, match="leaf column\\(s\\), expected"):
+        ds._read_parquet_footer_stats(
+            local_path=pcw_local,
+            storage=None,
+            remote_key="spicyentities/releases/test/person_crosswalk.parquet",
+            expected_size=pcw_local.stat().st_size,
+            leaf_field_ids=(1, 2, 3),  # wrong count vs 19 leaf columns!
+        )
+    non_strict_stats = ds._read_parquet_footer_stats(
+        local_path=pcw_local,
+        storage=None,
+        remote_key="spicyentities/releases/test/person_crosswalk.parquet",
+        expected_size=pcw_local.stat().st_size,
+        leaf_field_ids=(1, 2, 3),
+        strict_column_count=False,
+    )
+    assert non_strict_stats.column_sizes == {}
+    assert non_strict_stats.value_counts == {}
+    assert non_strict_stats.null_value_counts == {}
+
 
 @pytest.mark.ddk_integration("DDK_DOCSPEC_BINARY")
 def test_v68_sidecar_real_docspec_recipe_gate(tmp_path: Path) -> None:

@@ -30,8 +30,11 @@ from spicyentities.guards import (
     DIRECT_ANCHOR_METHOD_VERSION,
     EVIDENCE_GRADES,
     EVIDENCE_GRADE_CONFIDENCE,
+    EVIDENCE_GRADE_RECOVERABILITY,
+    EVIDENCE_GRADE_STANDING,
     confidence_for_grade,
     entity_resolution_guards,
+    evidence_axes_for_grade,
 )
 from spicyentities.paths import FIXTURES_DIR
 
@@ -144,6 +147,19 @@ def test_confidence_mapping_is_deterministic_over_ref035_grades() -> None:
         assert confidence_for_grade(grade) == conf
     with pytest.raises(ValueError, match="Unknown REF-035 evidence_grade"):
         confidence_for_grade("0.99")
+
+
+def test_ref035_two_axis_evidence_mapping_covers_every_grade() -> None:
+    """BLOCKER-1 Phase 1: explicit REF-035 two-axis mapping (standing x recoverability)."""
+    assert tuple(EVIDENCE_GRADE_STANDING) == EVIDENCE_GRADES
+    assert tuple(EVIDENCE_GRADE_RECOVERABILITY) == EVIDENCE_GRADES
+    assert evidence_axes_for_grade("E1") == ("both_endpoints", "publisher_authoritative")
+    assert evidence_axes_for_grade("E2") == ("one_endpoint", "publisher_unilateral")
+    assert evidence_axes_for_grade("E3") == ("none", "third_party_pinned")
+    assert evidence_axes_for_grade("E4") == ("operator_adjudication", "operator_record_only")
+    assert evidence_axes_for_grade("E5") == ("derived_closure", "derived_graph_only")
+    with pytest.raises(ValueError, match="Unknown REF-035 evidence_grade"):
+        evidence_axes_for_grade("0.99")
 
 
 def test_entity_matches_schema_preserves_consumer_columns_and_adds_judgement_fk() -> None:
@@ -324,11 +340,22 @@ def test_guard_refuses_blank_or_malformed_method_version(bad_method: str | None)
     assert _violations([_direct_match(method_version=bad_method)], []) == 1
 
 
-@pytest.mark.parametrize(("grade", "bad_conf"), [("E1", 0.99), ("E4", 1.0), ("E5", 0.50), ("E2", None)])
-def test_guard_refuses_confidence_disagreeing_with_evidence_grade(grade: str, bad_conf: float | None) -> None:
+@pytest.mark.parametrize(("grade", "bad_conf"), [("E1", 0.99), ("E4", 1.0), ("E5", 0.50)])
+def test_guard_refuses_confidence_disagreeing_with_evidence_grade(grade: str, bad_conf: float) -> None:
     j = _sample_judgement(evidence_grade=grade)
     m = _judgement_backed_match(j, confidence=bad_conf)
     assert _violations([m], [j]) == 1
+
+
+@pytest.mark.parametrize("grade", EVIDENCE_GRADES)
+def test_guard_allows_null_confidence_while_requiring_evidence_grade(grade: str) -> None:
+    """BLOCKER-1 Phase 1: guard:match-judgement-references-valid allows legacy confidence IS NULL
+    so long as REF-035 evidence_grade and method_version remain valid."""
+    j = _sample_judgement(evidence_grade=grade)
+    m_judged = _judgement_backed_match(j, confidence=None)
+    m_direct = _direct_match(confidence=None)
+    assert _violations([m_direct, m_judged], [j]) == 0
+    assert _violations([_direct_match(evidence_grade=None, confidence=None)], []) == 1
 
 
 def test_guard_refuses_dangling_judgement_id() -> None:

@@ -123,17 +123,20 @@ SELECT
   rel.valid_from,
   rel.valid_through,
   rel.is_current,
+  rel.assumed_open,
   rel.asserted_by
 FROM read_parquet('<RELEASE_ROOT>/projected_relationships.parquet') AS rel
 WHERE rel.relationship_type IN (
     'committee_member',
     'principal_campaign_committee',
     'ultimate_parent',
-    'lobbies_for'
+    'appointed_to'
   )
   AND rel.is_current AND NOT rel.conflict
 LIMIT 25;
 ```
+
+> **Note on LDA lobbying edges (`lobbies_for`, `lobbyist_at`, `lobbied_for`, `affiliated_organization`, `foreign_entity_interest`):** Although LDA relationship types are allowlisted in `guards.RELATIONSHIP_AUDIENCE_RULES`, `projected_relationships.parquet` currently publishes **zero** LDA rows because LDA registrant and client claims remain held pending cross-filing registrant/client grouping evidence (every published edge requires both endpoints to resolve to `publishable` entities).
 
 ### Follow public relationships in DuckDB
 
@@ -143,7 +146,7 @@ Build a new graph beside a local public export. The command checks the public ma
 uv run python -m spicyentities.entity_graph --public-dir /path/to/public --output /path/to/graph.duckdb
 ```
 
-Open the database read-only. Use `links` or `adjacency` for current, undisputed relationships. Each link follows the source assertion from subject to object. For example, an `ultimate_parent` link runs from child to parent. Use `entity_facts` to include historical or disputed evidence.
+Open the database read-only. Use `links` or `adjacency` for current, undisputed relationships; `links` preserves E5 `assumed_open` SEC board/officer/owner roles with an explicit `certainty` column (`'verified_current'` vs `'assumed_open'`). Use `strict_links` (or `entity_graph.query_links(con, include_assumed_open=False)`) to exclude `assumed_open` inferences. Each link follows the source assertion from subject to object. For example, an `ultimate_parent` link runs from child to parent. Use `entity_facts` to include historical or disputed evidence.
 
 ```sql
 SELECT src, dst, kind, evidence, asserted_by, as_of
@@ -194,7 +197,7 @@ Every entity, judgement, and relationship carries an explicit `audience` (`publi
 | Public officials (legislators, federal judges), federal agencies, congressional committees, federal courts | `publishable` | `owner-public-federal-records@2026-12-07` |
 | Public federal org registries (SAM.gov registrants, SEC EDGAR issuers, FEC committees, FDIC institutions, accredited IPEDS schools) | `publishable` | `owner-public-federal-records@2026-12-07` |
 | Owner-ratified hearing witness links untouched by quarantine | `publishable` | `owner-witness-publication@2026-12-06`, `guard:witness-publication-ratified-only` |
-| 16 public institutional relationship types (`committee_member`, FEC candidate/committee links, LDA links, `ultimate_parent`, SEC `director_of`/`officer_of`/`ten_percent_owner_of`) when **both** endpoints are `publishable` | `publishable` | `guards.RELATIONSHIP_AUDIENCE_RULES`, `guard:relationship-audience`, `guard:relationship-audience-rule` |
+| Allowlisted public institutional relationship types (see `guards.RELATIONSHIP_AUDIENCE_RULES` and `datamap/answers/answers.odcs.json`: `committee_member`, `judge_of`, `appointed_by`, `appointed_to`, `former_official_of`, `testified_representing`, FEC candidate/committee links, LDA links once registrant/client grouping lands, `ultimate_parent`, and institutional SEC `director_of`/`officer_of`/`ten_percent_owner_of`) when **both** endpoints are `publishable` | `publishable` | `guards.RELATIONSHIP_AUDIENCE_RULES`, `guard:relationship-audience`, `guard:relationship-audience-rule` |
 | Private individuals (`sec_person` Section 16 reporting owners, clinicians, commenters, unratified or quarantined hearing witnesses) | `internal_evidence_only` | `guard:judgement-audience-within-participants`, `guard:relationship-audience`, `guard:witness-publication-ratified-only` |
 | Provisional school sub-units, constructed test fixtures, free-text SEC insider roles (`insider_other_role_of`, `former_insider_role_of`) | `internal_evidence_only` | `apply_relationship_audience_policy()`, `guard:relationship-audience-rule` |
 | Negative/unsure judgements, review queue, raw witness events, raw CT appearances, identifier claims, relationship mentions | `internal_evidence_only` | Excluded from public export allowlist (`publish_public.FORBIDDEN_INTERNAL_TABLES`) |

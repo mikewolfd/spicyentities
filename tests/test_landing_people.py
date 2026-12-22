@@ -339,3 +339,24 @@ def test_land_and_materialize_people_bulk_rejects_nulls_duplicate_pk_and_bad_anc
     })
     with pytest.raises(ValueError, match="NULL or blank"):
         materialize_people_bulk(landing, null_pid)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("André Carson", "andre carson"),
+        ("Ben Ray Luján", "ben ray lujan"),
+        ("Linda T. Sánchez", "linda t sanchez"),
+        ("Nydia M. Velázquez", "nydia m velazquez"),
+        ("Nanette Diaz Barragán", "nanette diaz barragan"),
+        ('Jesús G. "Chuy" García', "jesus g chuy garcia"),
+        ("Pablo José Hernández", "pablo jose hernandez"),
+        ("Hugh Swinton Legaré", "hugh swinton legare"),
+    ],
+)
+def test_landing_normalized_name_preserves_accented_characters(raw: str, expected: str) -> None:
+    """S1b: landing._normalized_name delegates to names.normalize_name (NFD accent folding) so accented
+    legislator and person names are never mangled by an ASCII-only regex."""
+    from spicyentities.landing import _normalized_name
+
+    assert _normalized_name(raw) == expected == normalize_name(raw)

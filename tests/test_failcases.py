@@ -320,6 +320,32 @@ def test_resolution_that_answers_a_retired_id_as_itself_is_refused(tmp_path, mon
 
 
 @pytest.mark.ddk_integration
+def test_redirected_internal_entity_elevated_to_publishable_is_refused(tmp_path, monkeypatch) -> None:
+    """BLOCKER-2: reverting entity_resolution.sql to inherit redirect-target audience elevates an internal
+    duplicate entity redirecting to a publishable person and must be refused by guard:redirected-audience-never-elevated."""
+    project = _copied_sql(
+        tmp_path,
+        "entity_resolution.sql",
+        "  CASE\n"
+        "    WHEN s.audience = 'publishable' AND COALESCE(r.current_audience, 'publishable') = 'publishable'\n"
+        "      THEN 'publishable'\n"
+        "    ELSE 'internal_evidence_only'\n"
+        "  END AS audience,\n",
+        "  COALESCE(r.current_audience, s.audience) AS audience,\n",
+    )
+
+    def publish_morgan_target(rows, ledger) -> None:
+        morgan = ledger.id_for("person", "bioguide", "X999992")
+        for row in rows["linked/people"]:
+            if row["person_id"] == morgan:
+                row["audience"] = "publishable"
+
+    message = _refusal(tmp_path, monkeypatch, publish_morgan_target, project_path=project)
+    _log("redirected-internal-entity-elevated", ("guard:redirected-audience-never-elevated",), message)
+    assert "Quality counter guard:redirected-audience-never-elevated for answers/entity-resolution failed" in message, message
+
+
+@pytest.mark.ddk_integration
 def test_succession_walk_cut_short_by_its_bound_is_refused(tmp_path, monkeypatch) -> None:
     # One hop reaches BOEM and BSEE from BOEMRE (568) but never MMA: the walk must refuse, not answer null.
     project = _copied_sql(tmp_path, "entity_resolution.sql", "  WHERE walk.hops < 8\n", "  WHERE walk.hops < 1\n")

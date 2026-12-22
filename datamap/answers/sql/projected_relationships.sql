@@ -237,7 +237,7 @@ per_key AS (
     CASE WHEN MAX(date_precision) IS NULL THEN CAST(NULL AS VARCHAR)
          WHEN MIN(date_precision) = MAX(date_precision) THEN MAX(date_precision) ELSE 'mixed' END AS date_precision,
     CASE WHEN MIN(is_pub) = 1 THEN array_to_string(array_sort(array_agg(episode_evidence)), chr(30)) END AS episode_evidence,
-    COUNT(*) > 1 AND (MIN(span_from) <> MAX(span_from) OR MIN(span_through) <> MAX(span_through)) AS conflict,
+    CASE WHEN relationship_type = 'principal_campaign_committee' THEN subject_identifier ELSE '' END AS scope_key,
     MIN(is_pub) AS is_pub
   FROM per_asserter
   GROUP BY
@@ -251,6 +251,71 @@ per_key AS (
     object_system,
     object_identifier,
     object_entity_id
+),
+-- Functional predicates where a subject has at most one target at any date (MAJOR-5):
+--   * ultimate_parent: one ultimate parent per child organization (grouped by subject_entity_id)
+--   * principal_campaign_committee: one PCC per federal candidacy (52 U.S.C. 30102(e); scoped by
+--     subject_identifier so a legislator running for both House and Senate does not false-conflict)
+--   * appointed_by: one appointing president per judge on a given commission date (disjoint
+--     elevations to higher courts by different presidents do not overlap and stay conflict = FALSE)
+-- Same-origin snapshot-window deltas on the same relationship_key (where split_part(asserted_by, ':', 1)
+-- is identical across asserters, e.g. usaspending:recipient-profile vs usaspending:prime-transaction-parent,
+-- or fec:candidate-master vs fec:committee-master vs fec:ccl-linkage) are observation-window differences,
+-- NOT epistemic conflicts; conflict marks competing resolved targets (distinct object_entity_id) whose
+-- episode validity intervals overlap. Read only functional edges (never a second pass over per_key).
+functional_edges AS (
+  SELECT
+    relationship_type,
+    subject_system,
+    subject_identifier,
+    object_system,
+    object_identifier,
+    valid_from,
+    COALESCE(valid_through, DATE '9999-12-31') AS valid_through
+  FROM entity_relationships
+  WHERE relationship_type IN ('ultimate_parent', 'principal_campaign_committee', 'appointed_by')
+),
+functional_keys AS (
+  SELECT subject_system AS source_system, subject_identifier AS source_identifier FROM functional_edges
+  UNION
+  SELECT object_system, object_identifier FROM functional_edges
+),
+functional_idx AS (
+  SELECT i.source_system, i.source_identifier,
+    MIN(COALESCE(r.current_id, COALESCE(i.person_id, i.org_id))) AS entity_id
+  FROM functional_keys AS k
+  JOIN entity_identifiers AS i ON i.source_system = k.source_system AND i.source_identifier = k.source_identifier
+  LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)
+  WHERE (i.valid_from IS NULL OR i.valid_from <= CAST($as_of AS DATE))
+    AND (i.valid_through IS NULL OR i.valid_through >= CAST($as_of AS DATE))
+  GROUP BY i.source_system, i.source_identifier
+),
+functional_episodes AS (
+  SELECT DISTINCT
+    e.relationship_type,
+    s.entity_id AS subject_entity_id,
+    CASE WHEN e.relationship_type = 'principal_campaign_committee' THEN e.subject_identifier ELSE '' END AS scope_key,
+    o.entity_id AS object_entity_id,
+    e.valid_from,
+    e.valid_through
+  FROM functional_idx AS s
+  JOIN functional_edges AS e ON e.subject_system = s.source_system AND e.subject_identifier = s.source_identifier
+  JOIN functional_idx AS o ON o.source_system = e.object_system AND o.source_identifier = e.object_identifier
+),
+competing_targets AS (
+  SELECT DISTINCT
+    a.relationship_type,
+    a.subject_entity_id,
+    a.scope_key,
+    a.object_entity_id
+  FROM functional_episodes AS a
+  JOIN functional_episodes AS b
+    ON a.relationship_type = b.relationship_type
+   AND a.subject_entity_id = b.subject_entity_id
+   AND a.scope_key = b.scope_key
+   AND a.object_entity_id <> b.object_entity_id
+   AND a.valid_from <= b.valid_through
+   AND b.valid_from <= a.valid_through
 ),
 -- E3 section 3 (owner rulings 2026-12-05): one asserter is preferred for what is current, per type. USAspending's
 -- recipient profile names a child's current ultimate parent whenever it names one; the candidate's own Form 2
@@ -293,10 +358,16 @@ SELECT
   k.episode_count,
   k.date_precision,
   k.episode_evidence,
-  k.conflict,
+  ct.object_entity_id IS NOT NULL AS conflict,
   CASE WHEN k.is_pub = 1 THEN 'publishable' ELSE 'internal_evidence_only' END AS audience
--- Pure equi-join with preferred on the build (left) side avoids DataFusion 53's tiny-batch compaction storm
--- from non-equi LIKE filters inside ON while streaming per_key without collecting it into memory.
-FROM preferred AS pf
-RIGHT JOIN per_key AS k ON pf.relationship_type = k.relationship_type
-  AND pf.subject_system = k.subject_system AND pf.subject_identifier = k.subject_identifier
+-- Pure equi-joins with the small competing_targets and preferred sets on the build (left) side avoid
+-- DataFusion 53's tiny-batch compaction storm from non-equi LIKE filters inside ON while streaming per_key.
+FROM competing_targets AS ct
+RIGHT JOIN (
+  preferred AS pf
+  RIGHT JOIN per_key AS k ON pf.relationship_type = k.relationship_type
+    AND pf.subject_system = k.subject_system AND pf.subject_identifier = k.subject_identifier
+) ON ct.relationship_type = k.relationship_type
+  AND ct.subject_entity_id = k.subject_entity_id
+  AND ct.scope_key = k.scope_key
+  AND ct.object_entity_id = k.object_entity_id

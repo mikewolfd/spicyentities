@@ -1,8 +1,9 @@
 """Build the directed entity network from a local SpicyEntities public export (ss-yceh).
 
-`links` is the current, undisputed graph. `entity_facts` retains the complete
-evidence, including historical and disputed assertions. The two views share
-the same compressed sparse row (CSR) tables. Never infer a reverse assertion.
+`links` is the current, undisputed graph (including E5 `assumed_open` SEC roles labeled via
+`certainty`). `strict_links` is the opt-in view excluding `assumed_open` inferences.
+`entity_facts` retains the complete evidence, including historical and disputed assertions.
+The views share the same compressed sparse row (CSR) tables. Never infer a reverse assertion.
 """
 
 from __future__ import annotations
@@ -89,7 +90,7 @@ def _write_graph(con: duckdb.DuckDBPyConnection, publication: ddk_sidecar.Valida
     violations = publish_public._relationship_statutory_violations(facts, entry.table_name)
     if violations:
         raise ValueError("\n".join(violations))
-    for flag in ("is_current", "conflict"):
+    for flag in ("is_current", "conflict", "assumed_open"):
         if not pa.types.is_boolean(facts[flag].type) or facts[flag].null_count:
             raise ValueError(f"Expected explicit boolean {flag} on every relationship")
     con.register("projected", facts)
@@ -161,7 +162,13 @@ def _write_graph(con: duckdb.DuckDBPyConnection, publication: ddk_sidecar.Valida
         JOIN csr_nodes d ON d.node_index = e.dst_index;
 
         CREATE VIEW links AS
-        SELECT 'entities' AS network, * FROM entity_facts WHERE is_current AND NOT conflict;
+        SELECT 'entities' AS network,
+            CASE WHEN assumed_open THEN 'assumed_open' ELSE 'verified_current' END AS certainty,
+            *
+        FROM entity_facts WHERE is_current AND NOT conflict;
+
+        CREATE VIEW strict_links AS
+        SELECT * FROM links WHERE NOT assumed_open;
 
         CREATE VIEW adjacency AS
         SELECT network, src, list(DISTINCT dst ORDER BY dst) AS neighbors FROM links GROUP BY network, src;
@@ -172,6 +179,25 @@ def _write_graph(con: duckdb.DuckDBPyConnection, publication: ddk_sidecar.Valida
         CREATE TABLE graph_source AS
         SELECT ? AS release_id, ? AS lock_sha256, ? AS relationships_sha256, ? AS parent_predicates
     """, [publication.release_id, publication.lock_sha256, entry.sha256, list(PARENT_PREDICATES)])
+
+
+def query_links(
+    con: duckdb.DuckDBPyConnection,
+    *,
+    include_assumed_open: bool = True,
+    kind: str | None = None,
+) -> list[dict[str, object]]:
+    """Query current, undisputed links with an explicit certainty tier and optional strict filter."""
+    view = "links" if include_assumed_open else "strict_links"
+    clauses: list[str] = []
+    params: list[object] = []
+    if kind is not None:
+        clauses.append("kind = ?")
+        params.append(kind)
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    cursor = con.execute(f"SELECT * FROM {view}{where} ORDER BY edge_index", params)
+    cols = [desc[0] for desc in cursor.description]
+    return [dict(zip(cols, row, strict=True)) for row in cursor.fetchall()]
 
 
 def build_graph(public_dir: Path, output: Path) -> None:

@@ -37,6 +37,7 @@ from spicyentities.bundles import OneSlot, Pins, load_pins
 from spicyentities.guards import judgement_id, system_multiplicity, system_pattern
 from spicyentities.label_hygiene import is_poison_org_label
 from spicyentities.ledger import Ledger, load_ledger
+from spicyentities.names import normalize_name
 from spicyentities.relationships import RL4_METHOD, landed_insiders
 from spicyentities.rulings import S8_CONFIRMED_PERSONS, S8_REKIND_SINCE, S8_REKINDED, SHEET, TRUST_MARKERS
 
@@ -257,7 +258,7 @@ def grammar_ok(system: str, value: str) -> bool:
 
 
 def _normalized_name(name: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"[^0-9a-z]+", " ", name.lower())).strip()
+    return normalize_name(name)
 
 
 Node = tuple[str, str]  # (source_system, source_identifier)

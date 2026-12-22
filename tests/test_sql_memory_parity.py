@@ -245,7 +245,7 @@ def test_organization_crosswalk_sql_compact_fixture_parity() -> None:
 
 
 def test_entity_resolution_sql_compact_fixture_parity() -> None:
-    """Rewritten entity_resolution.sql preserves every resolution status, redirect audience, split, and walk."""
+    """Rewritten entity_resolution.sql preserves every resolution status, least-public redirect audience, split, and walk."""
     con = duckdb.connect()
     con.register(
         "people",
@@ -261,11 +261,17 @@ def test_entity_resolution_sql_compact_fixture_parity() -> None:
         "organizations",
         pa.table(
             {
-                "org_id": ["org:active", "org:inactive", "org:merged", "org:split", "org:succ_a", "org:succ_b", "org:future_leaf"],
-                "status": ["active", "inactive", "merged", "split", "active", "active", "active"],
+                "org_id": [
+                    "org:active", "org:inactive", "org:merged", "org:pub_merged",
+                    "org:pub_to_int", "org:int_target", "org:split", "org:succ_a", "org:succ_b", "org:future_leaf",
+                ],
+                "status": [
+                    "active", "inactive", "merged", "merged",
+                    "merged", "active", "split", "active", "active", "active",
+                ],
                 "audience": [
-                    "publishable", "publishable", "internal_evidence_only",
-                    "publishable", "publishable", "publishable", "publishable",
+                    "publishable", "publishable", "internal_evidence_only", "publishable",
+                    "publishable", "internal_evidence_only", "publishable", "publishable", "publishable", "publishable",
                 ],
             }
         ),
@@ -274,8 +280,8 @@ def test_entity_resolution_sql_compact_fixture_parity() -> None:
         "entity_redirects",
         pa.table(
             {
-                "superseded_id": ["person:dup", "person:rekinded", "org:merged"],
-                "current_id": ["person:active", "org:active", "org:split"],
+                "superseded_id": ["person:dup", "person:rekinded", "org:merged", "org:pub_merged", "org:pub_to_int"],
+                "current_id": ["person:active", "org:active", "org:split", "org:active", "org:int_target"],
             }
         ),
     )
@@ -305,7 +311,7 @@ def test_entity_resolution_sql_compact_fixture_parity() -> None:
         "successor_entity_ids", "current_successor_entity_ids", "audience", "as_of",
     ]
     rows = {row["entity_id"]: row for row in (dict(zip(cols, rec, strict=True)) for rec in rel.fetchall())}
-    assert len(rows) == 11
+    assert len(rows) == 14
 
     assert rows["person:active"] == {
         "entity_id": "person:active", "entity_kind": "person", "status": "active",
@@ -315,11 +321,21 @@ def test_entity_resolution_sql_compact_fixture_parity() -> None:
     }
     assert rows["person:dup"]["resolution_status"] == "redirected"
     assert rows["person:dup"]["current_entity_id"] == "person:active"
-    assert rows["person:dup"]["audience"] == "publishable"  # inherits target audience
+    assert rows["person:dup"]["audience"] == "internal_evidence_only"  # least-public: never elevated by redirect target
 
     assert rows["person:rekinded"]["resolution_status"] == "redirected"
     assert rows["person:rekinded"]["current_entity_id"] == "org:active"
-    assert rows["person:rekinded"]["audience"] == "publishable"
+    assert rows["person:rekinded"]["audience"] == "internal_evidence_only"
+
+    assert rows["org:pub_merged"]["resolution_status"] == "redirected"
+    assert rows["org:pub_merged"]["current_entity_id"] == "org:active"
+    assert rows["org:pub_merged"]["audience"] == "publishable"
+
+    assert rows["org:pub_to_int"]["resolution_status"] == "redirected"
+    assert rows["org:pub_to_int"]["current_entity_id"] == "org:int_target"
+    assert rows["org:pub_to_int"]["audience"] == "internal_evidence_only"
+
+    assert rows["org:merged"]["audience"] == "internal_evidence_only"
 
     assert rows["person:withdrawn"]["resolution_status"] == "withdrawn"
     assert rows["person:withdrawn"]["current_entity_id"] is None
@@ -337,6 +353,20 @@ def test_entity_resolution_sql_compact_fixture_parity() -> None:
     assert rows["org:split"]["successor_entity_ids"] == "org:succ_a org:succ_b"
     assert rows["org:split"]["current_successor_entity_ids"] == "org:succ_a org:succ_b"
     assert rows["org:succ_a"]["current_successor_entity_ids"] is None
+
+    # guard:redirected-audience-never-elevated passes cleanly on least-public entity_resolution and catches elevation.
+    guard_rule, = (r for r in entity_resolution_guards() if r["name"] == "guard:redirected-audience-never-elevated")
+    con.execute(f"CREATE TEMP TABLE er_out AS {_read_sql('entity_resolution.sql')}")
+    guard_sql = guard_rule["query"].replace("${object}", "er_out")
+    assert con.execute(guard_sql).fetchone()[0] == 0
+    con.execute("UPDATE er_out SET audience = 'publishable' WHERE entity_id = 'person:dup'")
+    assert con.execute(guard_sql).fetchone()[0] == 1
+    con.execute("UPDATE er_out SET audience = 'publishable' WHERE entity_id = 'org:pub_to_int'")
+    assert con.execute(guard_sql).fetchone()[0] == 2
+    odcs = json.loads((DATAMAP_ROOT / "answers/answers.odcs.json").read_text(encoding="utf-8"))
+    er_obj, = (obj for obj in odcs["schema"] if obj["id"] == "entity_resolution")
+    odcs_guard, = (q for q in er_obj["quality"] if q["name"] == "guard:redirected-audience-never-elevated")
+    assert odcs_guard["query"] == guard_rule["query"]
 
 
 def _base_guard_tables() -> dict[str, list[dict[str, Any]]]:

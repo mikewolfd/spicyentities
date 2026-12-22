@@ -545,7 +545,7 @@
           "name": "audience",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Publication tier of the answering entity (of entity_id itself when none answers).",
+          "description": "Least-public publication tier of entity_id and its answering entity: publishable only when entity_id itself (and any redirect target) is publishable.",
           "required": true
         },
         {
@@ -916,9 +916,9 @@
         },
         {
           "name": "guard:match-judgement-references-valid",
-          "description": "Every entity-matches row carries a REF-035 evidence_grade (E1..E5), deterministic grade-derived confidence, and a non-blank method@version identifier; when judgement_id is set, it resolves to a current (unretracted) positive judgement in entity_judgements agreeing on entity_kind, evidence_grade, and method_version, and referencing the row's (source_system, source_key) on its left or right side.",
+          "description": "Every entity-matches row carries a REF-035 evidence_grade (E1..E5) and a non-blank method@version identifier; when legacy confidence is populated (non-null), it matches the grade proxy; when judgement_id is set, it resolves to a current (unretracted) positive judgement in entity_judgements agreeing on entity_kind, evidence_grade, and method_version, and referencing the row's (source_system, source_key) on its left or right side.",
           "type": "sql",
-          "query": "SELECT COUNT(*) AS violations\nFROM entity_matches AS m\nLEFT JOIN entity_judgements AS j ON j.judgement_id = m.judgement_id\nWHERE m.entity_kind IS NULL\n   OR m.source_system IS NULL\n   OR m.source_key IS NULL\n   OR m.evidence_grade IS NULL\n   OR m.evidence_grade NOT IN ('E1', 'E2', 'E3', 'E4', 'E5')\n   OR m.method_version IS NULL\n   OR TRIM(m.method_version) = ''\n   OR m.method_version <> TRIM(m.method_version)\n   OR m.method_version NOT LIKE '_%@_%'\n   OR m.method_version LIKE '% %'\n   OR m.method_version LIKE '%@%@%'\n   OR m.confidence IS NULL\n   OR NOT COALESCE(ABS(m.confidence - CASE m.evidence_grade WHEN 'E1' THEN CAST(1.0 AS DOUBLE) WHEN 'E2' THEN CAST(0.95 AS DOUBLE) WHEN 'E3' THEN CAST(0.85 AS DOUBLE) WHEN 'E4' THEN CAST(0.75 AS DOUBLE) WHEN 'E5' THEN CAST(0.6 AS DOUBLE) END) <= 1e-9, FALSE)\n   OR (m.match_method = 'judgement_reference' AND m.judgement_id IS NULL)\n   OR (m.judgement_id IS NOT NULL AND (\n         j.judgement_id IS NULL\n      OR j.retracted_at IS NOT NULL\n      OR j.judgement IS NULL OR j.judgement <> 'positive'\n      OR (j.entity_kind IS DISTINCT FROM m.entity_kind)\n      OR j.evidence_grade IS NULL OR j.evidence_grade <> m.evidence_grade\n      OR j.method_version IS NULL OR j.method_version <> m.method_version\n      OR NOT COALESCE(\n           (j.left_source_system = CASE m.source_system WHEN 'irs_eo' THEN 'ein' ELSE m.source_system END AND j.left_source_identifier = m.source_key)\n        OR (j.right_source_system = CASE m.source_system WHEN 'irs_eo' THEN 'ein' ELSE m.source_system END AND j.right_source_identifier = m.source_key),\n           FALSE\n      )\n   ))",
+          "query": "SELECT COUNT(*) AS violations\nFROM entity_matches AS m\nLEFT JOIN entity_judgements AS j ON j.judgement_id = m.judgement_id\nWHERE m.entity_kind IS NULL\n   OR m.source_system IS NULL\n   OR m.source_key IS NULL\n   OR m.evidence_grade IS NULL\n   OR m.evidence_grade NOT IN ('E1', 'E2', 'E3', 'E4', 'E5')\n   OR m.method_version IS NULL\n   OR TRIM(m.method_version) = ''\n   OR m.method_version <> TRIM(m.method_version)\n   OR m.method_version NOT LIKE '_%@_%'\n   OR m.method_version LIKE '% %'\n   OR m.method_version LIKE '%@%@%'\n   OR (m.confidence IS NOT NULL\n       AND NOT COALESCE(ABS(m.confidence - CASE m.evidence_grade WHEN 'E1' THEN CAST(1.0 AS DOUBLE) WHEN 'E2' THEN CAST(0.95 AS DOUBLE) WHEN 'E3' THEN CAST(0.85 AS DOUBLE) WHEN 'E4' THEN CAST(0.75 AS DOUBLE) WHEN 'E5' THEN CAST(0.6 AS DOUBLE) END) <= 1e-9, FALSE))\n   OR (m.match_method = 'judgement_reference' AND m.judgement_id IS NULL)\n   OR (m.judgement_id IS NOT NULL AND (\n         j.judgement_id IS NULL\n      OR j.retracted_at IS NOT NULL\n      OR j.judgement IS NULL OR j.judgement <> 'positive'\n      OR (j.entity_kind IS DISTINCT FROM m.entity_kind)\n      OR j.evidence_grade IS NULL OR j.evidence_grade <> m.evidence_grade\n      OR j.method_version IS NULL OR j.method_version <> m.method_version\n      OR NOT COALESCE(\n           (j.left_source_system = CASE m.source_system WHEN 'irs_eo' THEN 'ein' ELSE m.source_system END AND j.left_source_identifier = m.source_key)\n        OR (j.right_source_system = CASE m.source_system WHEN 'irs_eo' THEN 'ein' ELSE m.source_system END AND j.right_source_identifier = m.source_key),\n           FALSE\n      )\n   ))",
           "mustBe": 0
         },
         {
@@ -954,6 +954,13 @@
           "description": "Only current and redirected IDs answer with a current_entity_id; split and withdrawn IDs answer NULL with their resolution_status, never themselves.",
           "type": "sql",
           "query": "SELECT COUNT(*) AS violations FROM ${object}\nWHERE (resolution_status IN ('split', 'withdrawn') AND current_entity_id IS NOT NULL)\n   OR (resolution_status IN ('current', 'redirected') AND current_entity_id IS NULL)\n   OR (resolution_status = 'redirected' AND current_entity_id = entity_id)\n   OR (resolution_status = 'split' AND successor_entity_ids IS NULL)",
+          "mustBe": 0
+        },
+        {
+          "name": "guard:redirected-audience-never-elevated",
+          "description": "No entity_resolution row may carry audience = 'publishable' while its spine entity (people or organizations) or its redirect target carries audience <> 'publishable' (least-public privacy boundary).",
+          "type": "sql",
+          "query": "WITH internal_spine AS (\n  SELECT person_id AS entity_id FROM people WHERE COALESCE(audience, '') <> 'publishable'\n  UNION ALL\n  SELECT org_id AS entity_id FROM organizations WHERE COALESCE(audience, '') <> 'publishable'\n)\nSELECT\n  (SELECT COUNT(*) FROM internal_spine AS s\n   JOIN ${object} AS er ON er.entity_id = s.entity_id\n   WHERE er.audience = 'publishable')\n  + (SELECT COUNT(*) FROM internal_spine AS t\n     JOIN ${object} AS er ON er.current_entity_id = t.entity_id\n     WHERE er.audience = 'publishable' AND er.current_entity_id <> er.entity_id)\n  AS violations",
           "mustBe": 0
         },
         {
@@ -999,7 +1006,7 @@
       "logicalType": "object",
       "physicalType": "table",
       "dataGranularityDescription": "One standing relationship key whose two endpoints resolve to current entities at as_of.",
-      "description": "Standing relationships projected to current entity IDs: each endpoint resolves through an identifier current at as_of (one redirect hop) or, for a mention, through a current positive judgement. Carries the union interval of all episodes, every asserter, and a conflict flag when asserters disagree on the interval; carries the relationship guards as ODCS quality rules.",
+      "description": "Standing relationships projected to current entity IDs: each endpoint resolves through an identifier current at as_of (one redirect hop) or, for a mention, through a current positive judgement. Carries the union interval of all episodes, every asserter, and a conflict flag when competing resolved targets overlap on a functional predicate; carries the relationship guards as ODCS quality rules.",
       "properties": [
         {
           "name": "relationship_key",
@@ -1144,7 +1151,7 @@
           "name": "conflict",
           "logicalType": "boolean",
           "physicalType": "BOOLEAN",
-          "description": "Whether two asserters state different overall intervals.",
+          "description": "Whether a functional predicate (ultimate_parent, principal_campaign_committee, appointed_by) carries competing resolved targets with overlapping validity spans. Same-origin observation-window deltas on the same target are not conflicts.",
           "required": true
         },
         {

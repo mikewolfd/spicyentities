@@ -515,7 +515,7 @@
       "logicalType": "object",
       "physicalType": "table",
       "dataGranularityDescription": "One deterministic or judgement-backed resolution decision linking a source record to an entity.",
-      "description": "Auditable entity resolution ledger recording match_method, deterministic grade-derived confidence, optional human override provenance, and REF-035 judgement references (judgement_id, evidence_grade, method_version).",
+      "description": "Auditable entity resolution ledger recording match_method, optional deprecated legacy confidence proxy, optional human override provenance, and REF-035 judgement references (judgement_id, evidence_grade, method_version).",
       "properties": [
         {
           "name": "match_id",
@@ -565,8 +565,7 @@
           "name": "confidence",
           "logicalType": "number",
           "physicalType": "DOUBLE",
-          "description": "Deterministic match confidence in [0.0, 1.0] derived from evidence_grade.",
-          "required": true
+          "description": "Deprecated legacy scalar proxy in [0.0, 1.0] derived from evidence_grade when populated; prefer REF-035 evidence_grade (standing and recoverability axes)."
         },
         {
           "name": "override_id",

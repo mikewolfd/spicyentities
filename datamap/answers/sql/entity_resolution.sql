@@ -70,7 +70,11 @@ SELECT
   END AS current_entity_id,
   CASE WHEN s.status = 'split' THEN x.successor_entity_ids END AS successor_entity_ids,
   COALESCE(w.current_successor_entity_ids, renamed.gov_unit_id) AS current_successor_entity_ids,
-  COALESCE(r.current_audience, s.audience) AS audience,
+  CASE
+    WHEN s.audience = 'publishable' AND COALESCE(r.current_audience, 'publishable') = 'publishable'
+      THEN 'publishable'
+    ELSE 'internal_evidence_only'
+  END AS audience,
   CAST($as_of AS DATE) AS as_of
 -- walked uses WITH RECURSIVE (unknown cardinality to DataFusion), so place it on the build side of a RIGHT JOIN
 -- instead of spine LEFT JOIN walked (which built a 991K-row hash table on spine). All three small lookups (r, x, w)

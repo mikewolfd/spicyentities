@@ -65,7 +65,30 @@ JUDGEMENTS = ("positive", "negative", "unsure")
 # vocabularies) through E5 (graph closure). Lower rank = stronger evidence.
 EVIDENCE_GRADES = ("E1", "E2", "E3", "E4", "E5")
 EVIDENCE_GRADE_RANK: Mapping[str, int] = {grade: rank for rank, grade in enumerate(EVIDENCE_GRADES, start=1)}
-# Deterministic match confidence derived from REF-035 evidence_grade (ss-4sa2); never hand-typed.
+# RefSpec docs/decisions.md REF-035 two-axis epistemic classification (ss-bx9u):
+# standing governs warrant (whether the asserter owns endpoint vocabularies);
+# recoverability governs default serving (whether an independent reader can
+# re-derive the claim from bytes the operator did not author). E3 outranks E4
+# on recoverability even though neither owns an endpoint vocabulary.
+EVIDENCE_GRADE_STANDING: Mapping[str, str] = {
+    "E1": "both_endpoints",
+    "E2": "one_endpoint",
+    "E3": "none",
+    "E4": "operator_adjudication",
+    "E5": "derived_closure",
+}
+EVIDENCE_GRADE_RECOVERABILITY: Mapping[str, str] = {
+    "E1": "publisher_authoritative",
+    "E2": "publisher_unilateral",
+    "E3": "third_party_pinned",
+    "E4": "operator_record_only",
+    "E5": "derived_graph_only",
+}
+# DEPRECATED (BLOCKER-1 Phase 1, ss-bx9u): REF-035 evidence grades are two-axis
+# epistemic classifications (standing x recoverability), not scalar probabilities.
+# Retained temporarily for backward compatibility with existing linked/entity-matches
+# consumers; prefer EVIDENCE_GRADE_STANDING, EVIDENCE_GRADE_RECOVERABILITY, and
+# evidence_axes_for_grade().
 EVIDENCE_GRADE_CONFIDENCE: Mapping[str, float] = {
     "E1": 1.0,
     "E2": 0.95,
@@ -162,8 +185,24 @@ def validate_lobbying_link_grade(
         raise ValueError(f"Unknown lobbying link_kind {link_kind!r}")
 
 
+def evidence_axes_for_grade(evidence_grade: str) -> tuple[str, str]:
+    """Return ``(standing, recoverability)`` for a RefSpec REF-035 evidence grade."""
+    if evidence_grade not in EVIDENCE_GRADE_STANDING:
+        raise ValueError(
+            f"Unknown REF-035 evidence_grade {evidence_grade!r}; expected one of {', '.join(EVIDENCE_GRADES)}"
+        )
+    return (
+        EVIDENCE_GRADE_STANDING[evidence_grade],
+        EVIDENCE_GRADE_RECOVERABILITY[evidence_grade],
+    )
+
+
 def confidence_for_grade(evidence_grade: str) -> float:
-    """Return the deterministic consumer-facing confidence mapped from a REF-035 evidence grade."""
+    """Deprecated compatibility shim returning the legacy scalar proxy for a REF-035 evidence grade.
+
+    Prefer ``evidence_axes_for_grade(evidence_grade)`` (``EVIDENCE_GRADE_STANDING`` and
+    ``EVIDENCE_GRADE_RECOVERABILITY``); REF-035 grades are two-axis classifications, not probabilities.
+    """
     if evidence_grade not in EVIDENCE_GRADE_CONFIDENCE:
         raise ValueError(
             f"Unknown REF-035 evidence_grade {evidence_grade!r}; expected one of {', '.join(EVIDENCE_GRADES)}"
@@ -990,10 +1029,11 @@ WHERE idx.entity_id IS NULL OR m.entity_id <> idx.entity_id
     )
     rules.append(_rule(
         "guard:match-judgement-references-valid",
-        "Every entity-matches row carries a REF-035 evidence_grade (E1..E5), deterministic grade-derived confidence, "
-        "and a non-blank method@version identifier; when judgement_id is set, it resolves to a current (unretracted) "
-        "positive judgement in entity_judgements agreeing on entity_kind, evidence_grade, and method_version, and "
-        "referencing the row's (source_system, source_key) on its left or right side.",
+        "Every entity-matches row carries a REF-035 evidence_grade (E1..E5) and a non-blank method@version "
+        "identifier; when legacy confidence is populated (non-null), it matches the grade proxy; when judgement_id "
+        "is set, it resolves to a current (unretracted) positive judgement in entity_judgements agreeing on "
+        "entity_kind, evidence_grade, and method_version, and referencing the row's (source_system, source_key) "
+        "on its left or right side.",
         f"""
 SELECT COUNT(*) AS violations
 FROM entity_matches AS m
@@ -1009,8 +1049,8 @@ WHERE m.entity_kind IS NULL
    OR m.method_version NOT LIKE '_%@_%'
    OR m.method_version LIKE '% %'
    OR m.method_version LIKE '%@%@%'
-   OR m.confidence IS NULL
-   OR NOT COALESCE(ABS(m.confidence - CASE m.evidence_grade {grade_conf_sql} END) <= 1e-9, FALSE)
+   OR (m.confidence IS NOT NULL
+       AND NOT COALESCE(ABS(m.confidence - CASE m.evidence_grade {grade_conf_sql} END) <= 1e-9, FALSE))
    OR (m.match_method = 'judgement_reference' AND m.judgement_id IS NULL)
    OR (m.judgement_id IS NOT NULL AND (
          j.judgement_id IS NULL
@@ -1108,6 +1148,26 @@ WHERE (resolution_status IN ('split', 'withdrawn') AND current_entity_id IS NOT 
    OR (resolution_status IN ('current', 'redirected') AND current_entity_id IS NULL)
    OR (resolution_status = 'redirected' AND current_entity_id = entity_id)
    OR (resolution_status = 'split' AND successor_entity_ids IS NULL)
+""",
+    ))
+    rules.append(_rule(
+        "guard:redirected-audience-never-elevated",
+        "No entity_resolution row may carry audience = 'publishable' while its spine entity (people or organizations) "
+        "or its redirect target carries audience <> 'publishable' (least-public privacy boundary).",
+        """
+WITH internal_spine AS (
+  SELECT person_id AS entity_id FROM people WHERE COALESCE(audience, '') <> 'publishable'
+  UNION ALL
+  SELECT org_id AS entity_id FROM organizations WHERE COALESCE(audience, '') <> 'publishable'
+)
+SELECT
+  (SELECT COUNT(*) FROM internal_spine AS s
+   JOIN ${object} AS er ON er.entity_id = s.entity_id
+   WHERE er.audience = 'publishable')
+  + (SELECT COUNT(*) FROM internal_spine AS t
+     JOIN ${object} AS er ON er.current_entity_id = t.entity_id
+     WHERE er.audience = 'publishable' AND er.current_entity_id <> er.entity_id)
+  AS violations
 """,
     ))
     from . import government

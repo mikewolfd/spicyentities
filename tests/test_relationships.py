@@ -836,3 +836,140 @@ def test_an_undated_filing_refuses_the_open_window_proof() -> None:
     filing beside dated ones."""
     assert "are NULL" in _windows([("a", None)], None, None, 1)
     assert "are NULL" in _windows([("a", "2026-03-10"), ("b", None)], "2026-03-10", "2026-03-10", 2)
+
+
+def test_projected_relationships_conflict_flags_competing_targets_not_same_origin_windows() -> None:
+    """MAJOR-5: same-origin snapshot-window deltas (usaspending:*, fec:*) on one target are NOT conflicts;
+    overlapping competing targets on functional predicates (ultimate_parent, principal_campaign_committee per
+    candidacy, appointed_by) ARE conflicts, while sequential non-overlapping spans and separate House/Senate
+    candidacies stay conflict = False."""
+    con = duckdb.connect()
+    con.execute("""CREATE TABLE entity_identifiers AS SELECT * FROM (VALUES
+        ('organization', 'sam', 'CHILD_SAME01', NULL, 'org:0000000000000001', NULL::DATE, NULL::DATE),
+        ('organization', 'sam', 'CHILD_OVLP02', NULL, 'org:0000000000000002', NULL::DATE, NULL::DATE),
+        ('organization', 'sam', 'CHILD_SEQ003', NULL, 'org:0000000000000003', NULL::DATE, NULL::DATE),
+        ('organization', 'sam', 'PARENT_A0001', NULL, 'org:0000000000000010', NULL::DATE, NULL::DATE),
+        ('organization', 'sam', 'PARENT_B0002', NULL, 'org:0000000000000020', NULL::DATE, NULL::DATE),
+        ('person', 'fec_candidate', 'H0CA00001', 'person:0000000000000001', NULL, NULL::DATE, NULL::DATE),
+        ('person', 'fec_candidate', 'S0CA00001', 'person:0000000000000001', NULL, NULL::DATE, NULL::DATE),
+        ('person', 'fec_candidate', 'H0NY00002', 'person:0000000000000002', NULL, NULL::DATE, NULL::DATE),
+        ('organization', 'fec_committee', 'C00000001', NULL, 'org:0000000000000031', NULL::DATE, NULL::DATE),
+        ('organization', 'fec_committee', 'C00000002', NULL, 'org:0000000000000032', NULL::DATE, NULL::DATE),
+        ('organization', 'fec_committee', 'C00000003', NULL, 'org:0000000000000033', NULL::DATE, NULL::DATE),
+        ('organization', 'fec_committee', 'C00000004', NULL, 'org:0000000000000034', NULL::DATE, NULL::DATE),
+        ('person', 'fjc', '1000001', 'person:0000000000000003', NULL, NULL::DATE, NULL::DATE),
+        ('person', 'fjc', '1000002', 'person:0000000000000004', NULL, NULL::DATE, NULL::DATE),
+        ('person', 'bioguide', 'P000001', 'person:0000000000000011', NULL, NULL::DATE, NULL::DATE),
+        ('person', 'bioguide', 'P000002', 'person:0000000000000012', NULL, NULL::DATE, NULL::DATE),
+        ('organization', 'house_committee', 'hsbu00', NULL, 'org:0000000000000041', NULL::DATE, NULL::DATE),
+        ('organization', 'house_committee', 'hsap00', NULL, 'org:0000000000000042', NULL::DATE, NULL::DATE))
+        AS t(entity_kind, source_system, source_identifier, person_id, org_id, valid_from, valid_through)""")
+    con.execute("CREATE TABLE entity_redirects (superseded_id VARCHAR, current_id VARCHAR)")
+    con.execute("""CREATE TABLE entity_judgements (entity_kind VARCHAR, left_source_system VARCHAR,
+        left_source_identifier VARCHAR, right_source_system VARCHAR, right_source_identifier VARCHAR,
+        judgement VARCHAR, retracted_at TIMESTAMP)""")
+    con.execute("""CREATE TABLE people AS SELECT * FROM (VALUES
+        ('person:0000000000000001', 'publishable'),
+        ('person:0000000000000002', 'publishable'),
+        ('person:0000000000000003', 'publishable'),
+        ('person:0000000000000004', 'publishable'),
+        ('person:0000000000000011', 'publishable'),
+        ('person:0000000000000012', 'publishable')) AS t(person_id, audience)""")
+    con.execute("""CREATE TABLE organizations AS SELECT * FROM (VALUES
+        ('org:0000000000000001', 'publishable'),
+        ('org:0000000000000002', 'publishable'),
+        ('org:0000000000000003', 'publishable'),
+        ('org:0000000000000010', 'publishable'),
+        ('org:0000000000000020', 'publishable'),
+        ('org:0000000000000031', 'publishable'),
+        ('org:0000000000000032', 'publishable'),
+        ('org:0000000000000033', 'publishable'),
+        ('org:0000000000000034', 'publishable'),
+        ('org:0000000000000041', 'publishable'),
+        ('org:0000000000000042', 'publishable')) AS t(org_id, audience)""")
+
+    def mk(rtype: str, sk: str, ss: str, si: str, ok: str, osys: str, oi: str, vf: str, vt: str, asserter: str) -> tuple:
+        key = relationship_key(ss, si, rtype, osys, oi)
+        return (
+            relationship_id(key, asserter, vf), key, rtype, sk, ss, si, ok, osys, oi,
+            date.fromisoformat(vf), date.fromisoformat(vt), None, asserter, "publishable",
+            None, None, "observed_span", "test:loc#1",
+        )
+
+    episodes = [
+        # 1. Same-origin USAspending snapshot delta on ONE ultimate_parent target -> NOT a conflict.
+        mk("ultimate_parent", "organization", "sam", "CHILD_SAME01", "organization", "sam", "PARENT_A0001",
+           "2025-12-09", "2026-11-24", "usaspending:prime-transaction-parent"),
+        mk("ultimate_parent", "organization", "sam", "CHILD_SAME01", "organization", "sam", "PARENT_A0001",
+           "2026-12-05", "2026-12-05", "usaspending:recipient-profile"),
+        # 2. Overlapping competing ultimate_parent targets for CHILD_OVLP02 -> CONFLICT on both.
+        mk("ultimate_parent", "organization", "sam", "CHILD_OVLP02", "organization", "sam", "PARENT_A0001",
+           "2026-01-01", "2026-12-05", "usaspending:prime-transaction-parent"),
+        mk("ultimate_parent", "organization", "sam", "CHILD_OVLP02", "organization", "sam", "PARENT_B0002",
+           "2026-04-01", "2026-06-30", "usaspending:prime-transaction-parent"),
+        # 3. Non-overlapping sequential ultimate_parent episodes (A -> B -> A) -> NOT a conflict (no gap bridging).
+        mk("ultimate_parent", "organization", "sam", "CHILD_SEQ003", "organization", "sam", "PARENT_A0001",
+           "2025-01-01", "2025-06-30", "usaspending:prime-transaction-parent"),
+        mk("ultimate_parent", "organization", "sam", "CHILD_SEQ003", "organization", "sam", "PARENT_B0002",
+           "2025-07-01", "2025-12-31", "usaspending:prime-transaction-parent"),
+        mk("ultimate_parent", "organization", "sam", "CHILD_SEQ003", "organization", "sam", "PARENT_A0001",
+           "2026-01-01", "2026-12-05", "usaspending:recipient-profile"),
+        # 4. Same-origin FEC window delta + separate House & Senate candidacies for person:1 -> NOT a conflict.
+        mk("principal_campaign_committee", "person", "fec_candidate", "H0CA00001", "organization", "fec_committee", "C00000001",
+           "2023-01-01", "2026-12-31", "fec:candidate-master"),
+        mk("principal_campaign_committee", "person", "fec_candidate", "H0CA00001", "organization", "fec_committee", "C00000001",
+           "2025-01-01", "2026-12-31", "fec:ccl-linkage"),
+        mk("principal_campaign_committee", "person", "fec_candidate", "S0CA00001", "organization", "fec_committee", "C00000002",
+           "2025-01-01", "2026-12-31", "fec:candidate-master"),
+        # 5. Competing PCC committees on the SAME candidacy (H0NY00002) in overlapping 2025-2026 -> CONFLICT on both.
+        mk("principal_campaign_committee", "person", "fec_candidate", "H0NY00002", "organization", "fec_committee", "C00000003",
+           "2025-01-01", "2026-12-31", "fec:candidate-master"),
+        mk("principal_campaign_committee", "person", "fec_candidate", "H0NY00002", "organization", "fec_committee", "C00000004",
+           "2025-01-01", "2026-12-31", "fec:ccl-linkage"),
+        # 6. Disjoint appointed_by elevations (1992 District, 2014 Circuit) -> NOT a conflict.
+        mk("appointed_by", "person", "fjc", "1000001", "person", "bioguide", "P000001",
+           "1992-02-10", "1992-02-10", "fjc:service"),
+        mk("appointed_by", "person", "fjc", "1000001", "person", "bioguide", "P000002",
+           "2014-07-31", "2014-07-31", "fjc:service"),
+        # 7. Overlapping same-day dual-president appointed_by -> CONFLICT on both.
+        mk("appointed_by", "person", "fjc", "1000002", "person", "bioguide", "P000001",
+           "2020-05-01", "2020-05-01", "fjc:service"),
+        mk("appointed_by", "person", "fjc", "1000002", "person", "bioguide", "P000002",
+           "2020-05-01", "2020-05-01", "fjc:service"),
+        # 8. Non-functional predicate (committee_member) with two simultaneous targets -> NOT a conflict.
+        mk("committee_member", "person", "bioguide", "P000001", "organization", "house_committee", "hsbu00",
+           "2025-01-03", "2027-01-02", "congress-legislators:membership"),
+        mk("committee_member", "person", "bioguide", "P000001", "organization", "house_committee", "hsap00",
+           "2025-01-03", "2027-01-02", "congress-legislators:membership"),
+    ]
+    con.execute("""CREATE TABLE entity_relationships (
+        relationship_id VARCHAR, relationship_key VARCHAR, relationship_type VARCHAR,
+        subject_kind VARCHAR, subject_system VARCHAR, subject_identifier VARCHAR,
+        object_kind VARCHAR, object_system VARCHAR, object_identifier VARCHAR,
+        valid_from DATE, valid_through DATE, role_detail VARCHAR, asserted_by VARCHAR,
+        audience VARCHAR, first_observed_on DATE, last_observed_on DATE,
+        validity_basis VARCHAR, evidence_locator VARCHAR)""")
+    con.executemany(
+        "INSERT INTO entity_relationships VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        episodes,
+    )
+    got = dict(con.execute(
+        f"SELECT relationship_key, conflict FROM ({_projection_sql('2026-12-05')})"
+    ).fetchall())
+    assert got == {
+        relationship_key("sam", "CHILD_SAME01", "ultimate_parent", "sam", "PARENT_A0001"): False,
+        relationship_key("sam", "CHILD_OVLP02", "ultimate_parent", "sam", "PARENT_A0001"): True,
+        relationship_key("sam", "CHILD_OVLP02", "ultimate_parent", "sam", "PARENT_B0002"): True,
+        relationship_key("sam", "CHILD_SEQ003", "ultimate_parent", "sam", "PARENT_A0001"): False,
+        relationship_key("sam", "CHILD_SEQ003", "ultimate_parent", "sam", "PARENT_B0002"): False,
+        relationship_key("fec_candidate", "H0CA00001", "principal_campaign_committee", "fec_committee", "C00000001"): False,
+        relationship_key("fec_candidate", "S0CA00001", "principal_campaign_committee", "fec_committee", "C00000002"): False,
+        relationship_key("fec_candidate", "H0NY00002", "principal_campaign_committee", "fec_committee", "C00000003"): True,
+        relationship_key("fec_candidate", "H0NY00002", "principal_campaign_committee", "fec_committee", "C00000004"): True,
+        relationship_key("fjc", "1000001", "appointed_by", "bioguide", "P000001"): False,
+        relationship_key("fjc", "1000001", "appointed_by", "bioguide", "P000002"): False,
+        relationship_key("fjc", "1000002", "appointed_by", "bioguide", "P000001"): True,
+        relationship_key("fjc", "1000002", "appointed_by", "bioguide", "P000002"): True,
+        relationship_key("bioguide", "P000001", "committee_member", "house_committee", "hsbu00"): False,
+        relationship_key("bioguide", "P000001", "committee_member", "house_committee", "hsap00"): False,
+    }

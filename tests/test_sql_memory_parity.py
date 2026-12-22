@@ -215,7 +215,7 @@ def test_organization_crosswalk_sql_compact_fixture_parity() -> None:
         "org_id", "as_of", "canonical_name", "org_kind", "parent_org_id", "status", "audience",
         "agency_id", "agency_code", "uei", "ein", "sec_cik", "fec_committee_id",
         "lda_registrant_id", "lda_client_id", "state", "country",
-        "identifier_count", "affiliated_person_count",
+        "identifier_count", "affiliated_person_count", "regulations_gov_agency_codes",
     ]
     rows = {row["org_id"]: row for row in (dict(zip(cols, rec, strict=True)) for rec in rel.fetchall())}
     assert set(rows) == {"org:0001", "org:0002", "org:0003", "org:0004"}
@@ -226,22 +226,100 @@ def test_organization_crosswalk_sql_compact_fixture_parity() -> None:
         "agency_id": None, "agency_code": None, "uei": "UEI000000001", "ein": None, "sec_cik": None,
         "fec_committee_id": None, "lda_registrant_id": None, "lda_client_id": None,
         "state": "VA", "country": "US", "identifier_count": 1, "affiliated_person_count": 0,
+        "regulations_gov_agency_codes": None,
     }
     assert rows["org:0002"]["fec_committee_id"] == "C00000002"
     assert rows["org:0002"]["identifier_count"] == 1
     assert rows["org:0002"]["affiliated_person_count"] == 1  # two episodes for same person count once
+    assert rows["org:0002"]["regulations_gov_agency_codes"] is None
     assert rows["org:0003"] == {
         "org_id": "org:0003", "as_of": AS_OF_DATE, "canonical_name": "Multi Agency Co", "org_kind": "federal_agency",
         "parent_org_id": None, "status": "active", "audience": "publishable",
         "agency_id": "alpha-agency", "agency_code": "AGY", "uei": None, "ein": "123456789",
         "sec_cik": "0000000003", "fec_committee_id": None, "lda_registrant_id": "10001", "lda_client_id": "20001",
         "state": "DC", "country": "US", "identifier_count": 8, "affiliated_person_count": 1,
+        "regulations_gov_agency_codes": ["AGY"],
     }
     assert rows["org:0004"]["identifier_count"] == 0
     assert rows["org:0004"]["uei"] is None
     assert rows["org:0004"]["affiliated_person_count"] == 0
+    assert rows["org:0004"]["regulations_gov_agency_codes"] is None
     older = _read_sql("organization_crosswalk.sql", as_of="2001-06-01")
     assert con.execute(f"SELECT count(affiliated_person_count) FROM ({older}) t").fetchone() == (0,)
+
+
+def test_person_crosswalk_sql_trailing_arrays_and_audience_scoped_identifier_count() -> None:
+    """Wave 2A: person_crosswalk emits fec_candidate_ids, has_multiple_fec_candidates, icpsr_ids, and audience-scoped identifier_count."""
+    con = duckdb.connect()
+    con.register(
+        "people",
+        pa.table(
+            {
+                "person_id": ["person:0001", "person:0002", "person:0003"],
+                "canonical_name": ["Multi Cand", "Internal Person", "Single Cand"],
+                "primary_role": ["legislator", "hearing_witness", "federal_candidate"],
+                "birth_year": pa.array([1960, None, 1975], type=pa.int64()),
+                "status": ["active", "active", "active"],
+                "audience": ["publishable", "internal_evidence_only", "publishable"],
+            },
+        ),
+    )
+    con.register(
+        "entity_identifiers",
+        pa.table(
+            {
+                "entity_kind": ["person"] * 7,
+                "source_system": [
+                    "bioguide", "fec_candidate", "fec_candidate", "icpsr",
+                    "ct_witness_appearance",  # held secondary on publishable person: excluded from pub count
+                    "ct_witness_appearance",  # on internal person: counted for internal person
+                    "fec_candidate",          # single FEC candidate on person:0003
+                ],
+                "source_identifier": [
+                    "B000001", "S0CA00001", "H0CA00001", "12345",
+                    "006a8b9f542c34e0",
+                    "01bf15bf4423cf7b",
+                    "H0NY00003",
+                ],
+                "person_id": [
+                    "person:0001", "person:0001", "person:0001", "person:0001",
+                    "person:0001",
+                    "person:0002",
+                    "person:0003",
+                ],
+                "org_id": pa.array([None] * 7, type=pa.string()),
+                "valid_from": pa.array([None] * 7, type=pa.date32()),
+                "valid_through": pa.array([None] * 7, type=pa.date32()),
+                "audience": [
+                    "publishable", "publishable", "publishable", "publishable",
+                    "internal_evidence_only",
+                    "internal_evidence_only",
+                    "publishable",
+                ],
+            },
+        ),
+    )
+    con.execute(f"""CREATE TABLE projected_relationships AS
+        SELECT 'person' AS subject_kind, 'person:0001' AS subject_entity_id,
+               'organization' AS object_kind, 'org:0001' AS object_entity_id,
+               'k1' AS relationship_key, 'publishable' AS audience, DATE '{AS_OF}' AS as_of""")
+    rel = con.execute(_read_sql("person_crosswalk.sql"))
+    cols = [d[0] for d in rel.description]
+    assert cols[-4:] == ["icpsr_id", "fec_candidate_ids", "has_multiple_fec_candidates", "icpsr_ids"]
+    rows = {r["person_id"]: r for r in (dict(zip(cols, rec, strict=True)) for rec in rel.fetchall())}
+    # person:0001 has 4 publishable IDs + 1 internal held witness ID -> identifier_count == 4 (public count).
+    assert rows["person:0001"]["identifier_count"] == 4
+    assert rows["person:0001"]["fec_candidate_id"] == "H0CA00001"
+    assert rows["person:0001"]["fec_candidate_ids"] == ["H0CA00001", "S0CA00001"]
+    assert rows["person:0001"]["has_multiple_fec_candidates"] is True
+    assert rows["person:0001"]["icpsr_ids"] == ["12345"]
+    # person:0002 is internal -> counts all valid identifiers (1).
+    assert rows["person:0002"]["identifier_count"] == 1
+    assert rows["person:0002"]["fec_candidate_ids"] is None
+    assert rows["person:0002"]["has_multiple_fec_candidates"] is False
+    # person:0003 has 1 FEC candidate -> has_multiple_fec_candidates is False.
+    assert rows["person:0003"]["fec_candidate_ids"] == ["H0NY00003"]
+    assert rows["person:0003"]["has_multiple_fec_candidates"] is False
 
 
 def test_entity_resolution_sql_compact_fixture_parity() -> None:
@@ -577,14 +655,17 @@ def test_certified_organization_crosswalk_zero_row_diff() -> None:
     con.execute(f"CREATE TEMP TABLE rewritten AS {_read_sql('organization_crosswalk.sql')}")
     con.execute(f"CREATE VIEW certified AS SELECT * FROM read_parquet('{cert}')")
 
-    assert [c[0] for c in con.execute("DESCRIBE rewritten").fetchall()] == [
-        c[0] for c in con.execute("DESCRIBE certified").fetchall()
-    ]
+    rewritten_cols = [c[0] for c in con.execute("DESCRIBE rewritten").fetchall()]
+    certified_cols = [c[0] for c in con.execute("DESCRIBE certified").fetchall()]
+    assert rewritten_cols[-1] == "regulations_gov_agency_codes"
+    shared_cols = certified_cols if rewritten_cols[: len(certified_cols)] == certified_cols else rewritten_cols
+    assert rewritten_cols[: len(shared_cols)] == shared_cols
+    col_list = ", ".join(shared_cols)
     rewritten_count = con.execute("SELECT COUNT(*) FROM rewritten").fetchone()[0]
     certified_count = con.execute("SELECT COUNT(*) FROM certified").fetchone()[0]
     assert rewritten_count == certified_count
-    assert con.execute("SELECT COUNT(*) FROM (SELECT * FROM rewritten EXCEPT ALL SELECT * FROM certified)").fetchone()[0] == 0
-    assert con.execute("SELECT COUNT(*) FROM (SELECT * FROM certified EXCEPT ALL SELECT * FROM rewritten)").fetchone()[0] == 0
+    assert con.execute(f"SELECT COUNT(*) FROM (SELECT {col_list} FROM rewritten EXCEPT ALL SELECT {col_list} FROM certified)").fetchone()[0] == 0
+    assert con.execute(f"SELECT COUNT(*) FROM (SELECT {col_list} FROM certified EXCEPT ALL SELECT {col_list} FROM rewritten)").fetchone()[0] == 0
 
 
 def test_certified_entity_resolution_zero_row_diff() -> None:
@@ -602,14 +683,17 @@ def test_certified_entity_resolution_zero_row_diff() -> None:
     con.execute(f"CREATE TEMP TABLE rewritten AS {_read_sql('entity_resolution.sql')}")
     con.execute(f"CREATE VIEW certified AS SELECT * FROM read_parquet('{cert}')")
 
-    assert [c[0] for c in con.execute("DESCRIBE rewritten").fetchall()] == [
-        c[0] for c in con.execute("DESCRIBE certified").fetchall()
-    ]
+    rewritten_cols = [c[0] for c in con.execute("DESCRIBE rewritten").fetchall()]
+    certified_cols = [c[0] for c in con.execute("DESCRIBE certified").fetchall()]
+    assert rewritten_cols[-1] == "regulations_gov_agency_codes"
+    shared_cols = certified_cols if rewritten_cols[: len(certified_cols)] == certified_cols else rewritten_cols
+    assert rewritten_cols[: len(shared_cols)] == shared_cols
+    col_list = ", ".join(shared_cols)
     rewritten_count = con.execute("SELECT COUNT(*) FROM rewritten").fetchone()[0]
     certified_count = con.execute("SELECT COUNT(*) FROM certified").fetchone()[0]
     assert rewritten_count == certified_count
-    assert con.execute("SELECT COUNT(*) FROM (SELECT * FROM rewritten EXCEPT ALL SELECT * FROM certified)").fetchone()[0] == 0
-    assert con.execute("SELECT COUNT(*) FROM (SELECT * FROM certified EXCEPT ALL SELECT * FROM rewritten)").fetchone()[0] == 0
+    assert con.execute(f"SELECT COUNT(*) FROM (SELECT {col_list} FROM rewritten EXCEPT ALL SELECT {col_list} FROM certified)").fetchone()[0] == 0
+    assert con.execute(f"SELECT COUNT(*) FROM (SELECT {col_list} FROM certified EXCEPT ALL SELECT {col_list} FROM rewritten)").fetchone()[0] == 0
 
 
 def test_certified_guard_identity_targets_resolve_zero_violations() -> None:

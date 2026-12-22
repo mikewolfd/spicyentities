@@ -320,7 +320,8 @@ def test_both_crosswalks_use_the_same_dated_public_projection() -> None:
     with duckdb.connect() as con:
         con.execute("""
             CREATE TABLE entity_identifiers(person_id VARCHAR, org_id VARCHAR, entity_kind VARCHAR,
-                source_system VARCHAR, source_identifier VARCHAR, valid_from DATE, valid_through DATE);
+                source_system VARCHAR, source_identifier VARCHAR, valid_from DATE, valid_through DATE,
+                audience VARCHAR);
             CREATE TABLE people AS SELECT unnest(['p1','p2','p3']) AS person_id, 'name' AS canonical_name,
                 'member' AS primary_role, 1960 AS birth_year, 'current' AS status, 'publishable' AS audience;
             CREATE TABLE organizations AS SELECT unnest(['o1','o2']) AS org_id, 'institution' AS canonical_name,
@@ -347,10 +348,27 @@ def test_both_crosswalks_use_the_same_dated_public_projection() -> None:
             assert dict(con.execute(query, {"as_of": "2025-12-31"}).fetchall()) == dict.fromkeys(expected)
 
 
+def _episodes_sql(as_of: str, event_cutoff_date: str | None = None) -> str:
+    from spicyentities.paths import DATAMAP_ROOT
+
+    cutoff = as_of if event_cutoff_date is None else event_cutoff_date
+    return (
+        (DATAMAP_ROOT / "answers/sql/relationship_episodes.sql")
+        .read_text()
+        .replace("$as_of", f"'{as_of}'")
+        .replace("$event_cutoff_date", f"'{cutoff}'")
+    )
+
+
 def _projection_sql(as_of: str) -> str:
     from spicyentities.paths import DATAMAP_ROOT
 
     return (DATAMAP_ROOT / "answers/sql/projected_relationships.sql").read_text().replace("$as_of", f"'{as_of}'")
+
+
+def _run_projection(con: duckdb.DuckDBPyConnection, as_of: str, *, event_cutoff_date: str | None = None) -> str:
+    con.execute(f"CREATE OR REPLACE TEMP TABLE relationship_episodes AS {_episodes_sql(as_of, event_cutoff_date)}")
+    return _projection_sql(as_of)
 
 
 def test_a_mention_judged_to_a_non_edge_system_identifier_projects() -> None:
@@ -381,7 +399,7 @@ def test_a_mention_judged_to_a_non_edge_system_identifier_projects() -> None:
     con.execute("ALTER TABLE entity_relationships ADD COLUMN evidence_locator VARCHAR DEFAULT 'test'")
     con.execute("CREATE TABLE people AS SELECT 'person:aaaaaaaaaaaaaaaa' AS person_id, 'publishable' AS audience")
     con.execute("CREATE TABLE organizations AS SELECT 'org:bbbbbbbbbbbbbbbb' AS org_id, 'publishable' AS audience")
-    rows = con.execute(_projection_sql("2026-11-22")).fetchall()
+    rows = con.execute(_run_projection(con, "2026-11-22")).fetchall()
     cols = [d[0] for d in con.description]
     row, = (dict(zip(cols, r, strict=True)) for r in rows)
     assert (row["subject_entity_id"], row["object_entity_id"], row["is_current"]) == (
@@ -394,7 +412,7 @@ def test_a_mention_judged_to_a_non_edge_system_identifier_projects() -> None:
         ('organization', 'thomas_committee', 'HSBU', NULL, 'org:bbbbbbbbbbbbbbbb', NULL, NULL)""")
     con.execute(f"""INSERT INTO entity_judgements VALUES
         ('organization', 'org_mention', '{mention}', 'thomas_committee', 'HSBU', 'positive', NULL)""")
-    rows = con.execute(_projection_sql("2026-11-22")).fetchall()
+    rows = con.execute(_run_projection(con, "2026-11-22")).fetchall()
     row, = (dict(zip(cols, r, strict=True)) for r in rows)
     assert (row["object_entity_id"], row["episode_count"]) == ("org:bbbbbbbbbbbbbbbb", 1)
 
@@ -538,8 +556,8 @@ def test_insider_roles_with_no_stated_end_stay_current_ten_years_and_say_so() ->
     from spicyentities.guards import OPEN_ENDED_ROLES
 
     assert OPEN_ENDED_ROLES == {"sec:forms345": 10}
-    assert "asserted_by IN ('sec:forms345')" in _projection_sql("2026-11-22")
-    assert "INTERVAL '10 years'" in _projection_sql("2026-11-22")
+    assert "asserted_by IN ('sec:forms345')" in _episodes_sql("2026-11-22")
+    assert "INTERVAL '10 years'" in _episodes_sql("2026-11-22")
     con = duckdb.connect()
     con.execute("""CREATE TABLE entity_identifiers AS SELECT * FROM (VALUES
         ('person', 'sec_person', '0000000001', 'person:aaaaaaaaaaaaaaaa', NULL, NULL::DATE, NULL::DATE),
@@ -570,7 +588,7 @@ def test_insider_roles_with_no_stated_end_stay_current_ten_years_and_say_so() ->
     con.execute("CREATE TABLE people AS SELECT 'x' AS person_id, 'internal_evidence_only' AS audience")
     con.execute("CREATE TABLE organizations AS SELECT 'y' AS org_id, 'publishable' AS audience")
     got = {r[0]: (r[1], r[2]) for r in con.execute(
-        f"SELECT subject_identifier, is_current, assumed_open FROM ({_projection_sql('2026-11-22')})").fetchall()}
+        f"SELECT subject_identifier, is_current, assumed_open FROM ({_run_projection(con, '2026-11-22')})").fetchall()}
     assert got == {"0000000001": (True, True), "0000000002": (False, False), "0000000003": (True, False),
                    "0000000004": (True, True)}
     # F4: the qualifying filing is bounded at as_of. Role 1's period ends Mar 31 and its only filing lands Apr 2, so
@@ -579,7 +597,7 @@ def test_insider_roles_with_no_stated_end_stay_current_ten_years_and_say_so() ->
     # or before Apr 1 qualifies it, current and assumed open (the last-filing predicate said not current). Role 2,
     # last seen 2016-07-01, is within ten years of this earlier as_of.
     got = {r[0]: (r[1], r[2]) for r in con.execute(
-        f"SELECT subject_identifier, is_current, assumed_open FROM ({_projection_sql('2026-04-01')})").fetchall()}
+        f"SELECT subject_identifier, is_current, assumed_open FROM ({_run_projection(con, '2026-04-01')})").fetchall()}
     assert got == {"0000000001": (False, False), "0000000002": (True, True), "0000000003": (True, False),
                    "0000000004": (True, True)}
 
@@ -954,7 +972,7 @@ def test_projected_relationships_conflict_flags_competing_targets_not_same_origi
         episodes,
     )
     got = dict(con.execute(
-        f"SELECT relationship_key, conflict FROM ({_projection_sql('2026-12-05')})"
+        f"SELECT relationship_key, conflict FROM ({_run_projection(con, '2026-12-05')})"
     ).fetchall())
     assert got == {
         relationship_key("sam", "CHILD_SAME01", "ultimate_parent", "sam", "PARENT_A0001"): False,
@@ -1048,7 +1066,7 @@ def test_projected_relationships_conflict_isolates_publishable_rows_from_interna
     got = {
         key: (aud, conf)
         for key, aud, conf in con.execute(
-            f"SELECT relationship_key, audience, conflict FROM ({_projection_sql('2026-12-05')})"
+            f"SELECT relationship_key, audience, conflict FROM ({_run_projection(con, '2026-12-05')})"
         ).fetchall()
     }
     assert got == {
@@ -1061,3 +1079,103 @@ def test_projected_relationships_conflict_isolates_publishable_rows_from_interna
         relationship_key("sam", "CHILD_SAMEID", "ultimate_parent", "sam", "PARENT_PUB01"): ("publishable", False),
         relationship_key("sam", "CHILD_SAMEID", "ultimate_parent", "sam", "PARENT_RED01"): ("publishable", False),
     }
+
+
+def test_relationship_episodes_coalescing_cm_dedup_end_kind_and_span_mismatch() -> None:
+    """Wave 2A: contiguous coalescing without gap bridging, committee_member dedup, end_kind, cutoff param, and observation_span_mismatch."""
+    con = duckdb.connect()
+    mention = "house-committee-code:" + sha256(b"hsag00").hexdigest()[:16]
+    con.execute("""CREATE TABLE entity_identifiers AS SELECT * FROM (VALUES
+        ('person', 'bioguide', 'B000001', 'person:0000000000000001', NULL, NULL::DATE, NULL::DATE),
+        ('person', 'ct_witness_appearance', 'aaaaaaaaaaaaaaaa', 'person:0000000000000001', NULL, NULL::DATE, NULL::DATE),
+        ('person', 'fjc', '1000001', 'person:0000000000000002', NULL, NULL::DATE, NULL::DATE),
+        ('organization', 'house_committee', 'hsag00', NULL, 'org:0000000000000001', NULL::DATE, NULL::DATE),
+        ('organization', 'fjc_court_label', 'ct1', NULL, 'org:0000000000000002', NULL::DATE, NULL::DATE))
+        AS t(entity_kind, source_system, source_identifier, person_id, org_id, valid_from, valid_through)""")
+    con.execute("CREATE TABLE entity_redirects (superseded_id VARCHAR, current_id VARCHAR)")
+    con.execute(f"""CREATE TABLE entity_judgements AS SELECT * FROM (VALUES
+        ('organization', 'house_committee', 'hsag00', 'org_mention', '{mention}', 'positive', NULL::TIMESTAMP))
+        AS t(entity_kind, left_source_system, left_source_identifier, right_source_system, right_source_identifier,
+             judgement, retracted_at)""")
+    con.execute("""CREATE TABLE people AS SELECT * FROM (VALUES
+        ('person:0000000000000001', 'publishable'),
+        ('person:0000000000000002', 'publishable')) AS t(person_id, audience)""")
+    con.execute("""CREATE TABLE organizations AS SELECT * FROM (VALUES
+        ('org:0000000000000001', 'publishable'),
+        ('org:0000000000000002', 'publishable')) AS t(org_id, audience)""")
+
+    def mk(rtype, sk, ss, si, ok, osys, oi, vf, vt, asserter, basis="observed_span", loc="loc#1"):
+        key = relationship_key(ss, si, rtype, osys, oi)
+        return (
+            relationship_id(key, asserter, vf), key, rtype, sk, ss, si, ok, osys, oi,
+            date.fromisoformat(vf), date.fromisoformat(vt) if vt else None, None, asserter, "publishable",
+            date.fromisoformat(vf), date.fromisoformat(vt) if vt else None, basis, loc,
+        )
+
+    rows = [
+        # Contiguous congress:committee-assignments (2021-01-03..2023-01-02 + 2023-01-03..2025-01-02) via org_mention
+        # -> collapses onto house_committee canonical key AND coalesces to 1 episode!
+        mk("committee_member", "person", "bioguide", "B000001", "organization", "org_mention", mention,
+           "2021-01-03", "2023-01-02", "congress:committee-assignments", "congress", "loc#c1"),
+        mk("committee_member", "person", "bioguide", "B000001", "organization", "org_mention", mention,
+           "2023-01-03", "2025-01-02", "congress:committee-assignments", "congress", "loc#c2"),
+        # Gapped congress-legislators:membership (2021-02-01..2022-12-01, then gap, then 2023-03-01..2024-12-01)
+        # -> stays 2 episodes, different overall span -> observation_span_mismatch = True!
+        mk("committee_member", "person", "bioguide", "B000001", "organization", "house_committee", "hsag00",
+           "2021-02-01", "2022-12-01", "congress-legislators:membership", "observed_span", "loc#m1"),
+        mk("committee_member", "person", "bioguide", "B000001", "organization", "house_committee", "hsag00",
+           "2023-03-01", "2024-12-01", "congress-legislators:membership", "observed_span", "loc#m2"),
+        # Open-ended sitting judge -> end_kind = 'open_as_of'
+        mk("judge_of", "person", "fjc", "1000001", "organization", "fjc_court_label", "ct1",
+           "2010-05-01", None, "fjc:service", "stated", "loc#j1"),
+        # Adjacent testified_representing point events (never coalesce!) + custom event_cutoff_date = 2026-12-31
+        mk("testified_representing", "person", "ct_witness_appearance", "aaaaaaaaaaaaaaaa", "organization",
+           "house_committee", "hsag00", "2026-05-01", "2026-05-01",
+           "congressional-tech:witness-appearances", "observed_span", "loc#w1"),
+        mk("testified_representing", "person", "ct_witness_appearance", "aaaaaaaaaaaaaaaa", "organization",
+           "house_committee", "hsag00", "2026-05-02", "2026-05-02",
+           "congressional-tech:witness-appearances", "observed_span", "loc#w2"),
+        mk("testified_representing", "person", "ct_witness_appearance", "aaaaaaaaaaaaaaaa", "organization",
+           "house_committee", "hsag00", "2026-12-31", "2026-12-31",
+           "congressional-tech:witness-appearances", "observed_span", "loc#w3"),
+    ]
+    con.execute("""CREATE TABLE entity_relationships (
+        relationship_id VARCHAR, relationship_key VARCHAR, relationship_type VARCHAR,
+        subject_kind VARCHAR, subject_system VARCHAR, subject_identifier VARCHAR,
+        object_kind VARCHAR, object_system VARCHAR, object_identifier VARCHAR,
+        valid_from DATE, valid_through DATE, role_detail VARCHAR, asserted_by VARCHAR,
+        audience VARCHAR, first_observed_on DATE, last_observed_on DATE,
+        validity_basis VARCHAR, evidence_locator VARCHAR)""")
+    con.executemany("INSERT INTO entity_relationships VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+
+    proj_sql = _run_projection(con, "2026-11-22", event_cutoff_date="2026-12-31")
+    eps = con.execute("""
+        SELECT relationship_key, asserted_by, episode_ordinal, valid_from, valid_through, end_kind, date_precision
+        FROM relationship_episodes ORDER BY relationship_key, asserted_by, episode_ordinal
+    """).fetchall()
+    cm_key = relationship_key("bioguide", "B000001", "committee_member", "house_committee", "hsag00")
+    cm_eps = [e for e in eps if e[0] == cm_key]
+    assert cm_eps == [
+        (cm_key, "congress-legislators:membership", 1, date(2021, 2, 1), date(2022, 12, 1), "exact", "exact_day"),
+        (cm_key, "congress-legislators:membership", 2, date(2023, 3, 1), date(2024, 12, 1), "exact", "exact_day"),
+        (cm_key, "congress:committee-assignments", 1, date(2021, 1, 3), date(2025, 1, 2), "exact", "congress"),
+    ]
+    judge_key = relationship_key("fjc", "1000001", "judge_of", "fjc_court_label", "ct1")
+    assert [e[5] for e in eps if e[0] == judge_key] == ["open_as_of"]
+    wit_key = relationship_key("ct_witness_appearance", "aaaaaaaaaaaaaaaa", "testified_representing", "house_committee", "hsag00")
+    assert [(e[2], e[3], e[5], e[6]) for e in eps if e[0] == wit_key] == [
+        (1, date(2026, 5, 1), "point_event", "exact_day"),
+        (2, date(2026, 5, 2), "point_event", "exact_day"),
+        (3, date(2026, 12, 31), "unknown", "unknown"),
+    ]
+    proj = {r[0]: r[1:] for r in con.execute(
+        f"SELECT relationship_key, object_system, asserted_by, episode_count, observation_span_mismatch FROM ({proj_sql})"
+    ).fetchall()}
+    assert proj[cm_key] == (
+        "house_committee",
+        "congress-legislators:membership; congress:committee-assignments",
+        3,
+        True,
+    )
+    assert proj[judge_key][3] is False
+    assert proj[wit_key][2] == 3 and proj[wit_key][3] is False

@@ -21,15 +21,16 @@ from spicyentities.build import SEED_PARAMETERS, load_fixture_ledger, write_cata
 from spicyentities.build import build_seed_release as strict_build_seed_release
 from spicyentities.ddk_backend import DdkSeedCatalogBackend
 from spicyentities.fixtures import write_fixture_ledger
-from spicyentities.guards import relationship_guards, witness_guards
+from spicyentities.guards import relationship_episodes_guards, relationship_guards, witness_guards
 from spicyentities.ledger import issue, load_ledger
 from spicyentities.paths import CATALOG_PROJECT_PATH
 
 from failcases.cases import CASES, retire_epa_as_split, withdraw_quinn
 
-# Guards ride on the recipe output whose inputs they read; the relationship guards on the projection, the witness
-# guards on the witness answer.
+# Guards ride on the recipe output whose inputs they read; the relationship guards on the projection, the
+# episode guards on relationship-episodes, and the witness guards on the witness answer.
 GUARD_HOMES = {**{rule["name"]: "answers/projected-relationships" for rule in relationship_guards()},
+               **{rule["name"]: "answers/relationship-episodes" for rule in relationship_episodes_guards()},
                **{rule["name"]: "answers/witness-appearance-decisions" for rule in witness_guards(0, 0)}}
 
 # Guard failcases exercise every SQL guard in real DocSpec against the compact synthetic fixture catalog
@@ -550,7 +551,8 @@ def test_new_registrant_sharing_an_ein_gets_a_new_id(tmp_path, monkeypatch) -> N
             "entity_kind": "organization", "valid_from": None, "valid_through": None})
         rows["linked/entity-identifiers"].append({
             "entity_kind": "organization", "source_system": "sec", "source_identifier": "9999999977",
-            "person_id": None, "org_id": registrant, "is_primary": True, "valid_from": None, "valid_through": None})
+            "person_id": None, "org_id": registrant, "is_primary": True, "valid_from": None, "valid_through": None,
+            "audience": "internal_evidence_only"})
 
     monkeypatch.setattr(seed_build, "_seed_source_payloads", with_registrant)
     release = _build_with(tmp_path, monkeypatch, add)

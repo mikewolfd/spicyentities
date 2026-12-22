@@ -1,6 +1,6 @@
 -- Person crosswalk: each person with the identifiers current at $as_of (both validity bounds) projected from the identifier index.
 WITH current_ids AS (
-  SELECT person_id, source_system, source_identifier
+  SELECT person_id, source_system, source_identifier, audience
   FROM entity_identifiers
   WHERE entity_kind = 'person'
     AND (valid_from IS NULL OR valid_from <= CAST($as_of AS DATE))
@@ -16,8 +16,25 @@ projected AS (
     MIN(CASE WHEN source_system = 'fec_candidate' THEN source_identifier END) AS fec_candidate_id,
     MIN(CASE WHEN source_system = 'nppes' THEN source_identifier END) AS npi,
     MIN(CASE WHEN source_system = 'icpsr' THEN source_identifier END) AS icpsr_id,
-    COUNT(source_identifier) AS identifier_count
+    COUNT(CASE WHEN audience = 'publishable' THEN source_identifier END) AS pub_identifier_count,
+    COUNT(source_identifier) AS all_identifier_count
   FROM current_ids
+  GROUP BY person_id
+),
+fec_multi AS (
+  SELECT
+    person_id,
+    array_sort(array_distinct(array_agg(source_identifier))) AS fec_candidate_ids
+  FROM current_ids
+  WHERE source_system = 'fec_candidate'
+  GROUP BY person_id
+),
+icpsr_multi AS (
+  SELECT
+    person_id,
+    array_sort(array_distinct(array_agg(source_identifier))) AS icpsr_ids
+  FROM current_ids
+  WHERE source_system = 'icpsr'
   GROUP BY person_id
 ),
 -- Use only release-matched public relationships, including resolved mentions.
@@ -53,12 +70,20 @@ SELECT
   x.scdb_justice_id,
   x.fec_candidate_id,
   x.npi,
-  COALESCE(x.identifier_count, CAST(0 AS BIGINT)) AS identifier_count,
+  CASE WHEN p.audience = 'publishable'
+       THEN COALESCE(x.pub_identifier_count, CAST(0 AS BIGINT))
+       ELSE COALESCE(x.all_identifier_count, CAST(0 AS BIGINT))
+  END AS identifier_count,
   CASE WHEN snapshot.first_day IS NULL OR
             (snapshot.first_day = CAST($as_of AS DATE) AND snapshot.last_day = CAST($as_of AS DATE))
        THEN COALESCE(ac.affiliation_count, CAST(0 AS BIGINT)) END AS affiliation_count,
-  x.icpsr_id
+  x.icpsr_id,
+  fm.fec_candidate_ids,
+  COALESCE(array_length(fm.fec_candidate_ids) > 1, FALSE) AS has_multiple_fec_candidates,
+  im.icpsr_ids
 FROM people AS p
 CROSS JOIN snapshot
 LEFT JOIN projected AS x ON x.person_id = p.person_id
+LEFT JOIN fec_multi AS fm ON fm.person_id = p.person_id
+LEFT JOIN icpsr_multi AS im ON im.person_id = p.person_id
 LEFT JOIN affil_counts AS ac ON ac.person_id = p.person_id

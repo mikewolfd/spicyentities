@@ -506,6 +506,13 @@
           "logicalType": "date",
           "physicalType": "DATE",
           "description": "Last date the identifier denotes the entity, when it no longer does (for example a predecessor agency's slug)."
+        },
+        {
+          "name": "audience",
+          "logicalType": "string",
+          "physicalType": "VARCHAR",
+          "description": "Publication tier, one of publishable, internal_evidence_only; never wider than the owning entity.",
+          "required": true
         }
       ]
     },

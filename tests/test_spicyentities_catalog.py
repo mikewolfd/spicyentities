@@ -104,6 +104,7 @@ EXPECTED_DATASETS = {
     "answers/person-crosswalk",
     "answers/organization-crosswalk",
     "answers/entity-resolution",
+    "answers/relationship-episodes",
     "answers/projected-relationships",
     "answers/witness-appearance-decisions",
 }
@@ -211,9 +212,9 @@ def test_catalog_structure_pks_zero_isolated_nodes_and_docspec_recipe_gate(
         "end_date",
     } <= agency_cols
 
-    # Verify all 22 SQL recipes (6 materialized + 16 profile/lookup) passed DocSpec's native recipe gate
+    # Verify all 23 SQL recipes (7 materialized + 16 profile/lookup) passed DocSpec's native recipe gate
     recipe_checks = [c for c in report["checks"] if c["group"] == "catalog.recipes"]
-    assert len(recipe_checks) == 22
+    assert len(recipe_checks) == 23
     assert all(c["status"] == "passed" and c["evidence"] == "executed" for c in recipe_checks)
 
     # Verify all 13 `when`-discriminated relationships on linked/entity-matches compiled cleanly
@@ -388,19 +389,27 @@ def test_seed_release_frozen_export_peer_binding_and_live_sql(
     assert cat["selections"][0]["observedAt"] == SEED_OBSERVED_AT
     for name in ("seed-manifest.json", "release-summary.json"):
         assert json.loads((data_dir / name).read_bytes())["releaseId"] == release.release_id
+    episodes_version = release.bindings["answers/relationship-episodes"]
     relationship_version = release.bindings["answers/projected-relationships"]
-    assert len(cat["runs"]) == 2
-    run, = (entry for entry in cat["runs"] if relationship_version in entry["outputs"])
+    assert len(cat["runs"]) == 3
+    run, = (entry for entry in cat["runs"] if episodes_version in entry["outputs"])
+    proj_run, = (entry for entry in cat["runs"] if relationship_version in entry["outputs"])
     counts_run, = (entry for entry in cat["runs"] if relationship_version in entry["inputs"])
+    assert episodes_version in proj_run["inputs"]
     assert set(counts_run["outputs"]) == {release.bindings[f"answers/{kind}-crosswalk"]
                                           for kind in ("person", "organization")}
+    proj_receipt, = (data_dir / "evidence/projection-job").glob("job-*/receipt.json")
+    proj = json.loads(proj_receipt.read_bytes())
+    assert proj_run["reference"]["value"]["requestSha256"] == proj["request"]["sha256"]
+    assert sha256((data_dir / "seed-projections.job.json").read_bytes()).hexdigest() == proj["request"]["sha256"]
     counts_receipt, = (data_dir / "evidence/crosswalk-job").glob("job-*/receipt.json")
     counts = json.loads(counts_receipt.read_bytes())
     assert counts_run["reference"]["value"]["requestSha256"] == counts["request"]["sha256"]
     assert sha256((data_dir / "seed-crosswalks.job.json").read_bytes()).hexdigest() == counts["request"]["sha256"]
     derived = data_dir / "tables/answers/projected-relationships.parquet"
     assert {entry["path"]:entry["sha256"] for entry in counts["inputs"]}[str(derived)] == version_pins[derived.as_uri()]
-    assert datetime.fromisoformat(run["endedAt"]) <= datetime.fromisoformat(counts_run["startedAt"])
+    assert datetime.fromisoformat(run["endedAt"]) <= datetime.fromisoformat(proj_run["startedAt"])
+    assert datetime.fromisoformat(proj_run["endedAt"]) <= datetime.fromisoformat(counts_run["startedAt"])
     started_at, ended_at = (datetime.fromisoformat(run[field]) for field in ("startedAt", "endedAt"))
     assert started_at <= ended_at <= datetime.now(UTC)
     assert started_at != datetime.fromisoformat(SEED_OBSERVED_AT)
@@ -1354,7 +1363,9 @@ class _SeedBackend:
 
     def execute_job(self, *args, job_spec, **kwargs):
         self.calls.append("execute_job")
-        if self.failure == "execute_job" or (self.failure == "crosswalk_job" and job_spec["id"].endswith(":seed-crosswalks")):
+        if (self.failure == "execute_job"
+                or (self.failure == "projection_job" and job_spec["id"].endswith(":seed-projections"))
+                or (self.failure == "crosswalk_job" and job_spec["id"].endswith(":seed-crosswalks"))):
             raise RuntimeError("Injected job failure")
         for output in job_spec["outputs"]:
             pq.write_table(pa.table({"probe": [1]}), output["path"])
@@ -1517,13 +1528,13 @@ def _snapshot(root: Path) -> dict[Path, bytes | Path | None]:
     }
 
 
-@pytest.mark.parametrize("failure", ["execute_job", "crosswalk_job", "build_catalog", "export_frozen_catalog_release", "select"])
+@pytest.mark.parametrize("failure", ["execute_job", "projection_job", "crosswalk_job", "build_catalog", "export_frozen_catalog_release", "select"])
 def test_seed_release_preserves_both_outputs_on_failure(tmp_path, fake_docspec, failure, monkeypatch) -> None:
     catalog = tmp_path / "catalog"
     data = tmp_path / "data"
     backend = _SeedBackend()
     build_seed_release(catalog, data_dir=data, backend=backend, docspec=fake_docspec, fixture_only=True)
-    assert backend.calls == ["execute_job", "execute_job", "build_catalog", "export_frozen_catalog_release"]
+    assert backend.calls == ["execute_job", "execute_job", "execute_job", "build_catalog", "export_frozen_catalog_release"]
     before = _snapshot(tmp_path)
     backend.failure = failure
     if failure == "select":

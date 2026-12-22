@@ -181,7 +181,15 @@ class _FixtureStubBackend:
             "date": pa_module.date32(),
             "timestamp": pa_module.timestamp("us", tz="UTC"),
         }
-        return pa_module.schema([(p["name"], type_map[p["logicalType"]]) for p in schema["properties"]])
+        fields = []
+        for p in schema["properties"]:
+            if p["logicalType"] == "array":
+                item_meta = p["items"]
+                item_type = type_map[item_meta["logicalType"]]
+                fields.append((p["name"], pa_module.list_(pa_module.field("item", item_type, nullable=not item_meta.get("required", False)))))
+            else:
+                fields.append((p["name"], type_map[p["logicalType"]]))
+        return pa_module.schema(fields)
 
     def compile_quality_counters(self, schema: dict[str, Any], table_name: str) -> dict[str, Any]:
         if table_name == "witness_appearance_decisions":
@@ -279,7 +287,7 @@ def test_build_seed_release_fixture_only_runs_without_artifacts_or_real_ledger(
         first_release=True,
         fixture_only=True,
     )
-    assert len(result.bindings) == 43
+    assert len(result.bindings) == 44
     manifest = json.loads((result.data_dir / "seed-manifest.json").read_bytes())
     assert manifest["fixtureOnly"] is True
     assert "fixture_only=True" in manifest["scope"]

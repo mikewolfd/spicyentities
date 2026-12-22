@@ -34,6 +34,11 @@
       "name": "witness-appearance-decisions",
       "contractId": "urn:spicyentities:answers",
       "version": "0.1.0"
+    },
+    {
+      "name": "relationship-episodes",
+      "contractId": "urn:spicyentities:answers",
+      "version": "0.1.0"
     }
   ],
   "inputPorts": [

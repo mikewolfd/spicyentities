@@ -101,6 +101,7 @@ IDENTIFIERS_SCHEMA = pa.schema([
     ("is_primary", pa.bool_()),
     ("valid_from", pa.date32()),
     ("valid_through", pa.date32()),
+    ("audience", pa.string()),
 ])
 
 
@@ -151,6 +152,7 @@ def _base_dataset(num_people: int = 20, num_orgs: int = 80) -> dict[str, list[di
             "is_primary": True,
             "valid_from": None,
             "valid_through": None,
+            "audience": "internal_evidence_only",
         })
 
     for i in range(1, num_orgs + 1):
@@ -185,6 +187,7 @@ def _base_dataset(num_people: int = 20, num_orgs: int = 80) -> dict[str, list[di
             "is_primary": True,
             "valid_from": None,
             "valid_through": None,
+            "audience": "internal_evidence_only",
         })
 
     return {
@@ -788,6 +791,7 @@ def test_intra_entity_judgement_spoof_and_null_related_merge_event_are_refused(t
         "is_primary": False,
         "valid_from": None,
         "valid_through": None,
+        "audience": "internal_evidence_only",
     })
 
     # Case 1: Intra-entity judgement (0000000005 ~ 9000000005) + moving 9000000005 to target in current
@@ -801,6 +805,7 @@ def test_intra_entity_judgement_spoof_and_null_related_merge_event_are_refused(t
         "is_primary": False,
         "valid_from": None,
         "valid_through": None,
+        "audience": "internal_evidence_only",
     })
     for row in curr_spoof["organizations"]:
         if row["org_id"] == superseded:

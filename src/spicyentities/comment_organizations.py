@@ -239,9 +239,12 @@ def resolve_filers(pins: Pins, ids: Mapping[Key, str], orgs: pa.Table, labels: p
 
 
 def land(pins: Pins, ids: Mapping[Key, str], organizations: list[Row], identifiers: list[Row],
-         labels: list[Row]) -> list[Row]:
+         labels: list[Row], *, org_audiences: Mapping[str, str] | None = None) -> list[Row]:
     """Add rows to the normal seed tables, retaining L1 evidence for every new identifier."""
     evidence = []
+    aud_by_org = dict(org_audiences) if org_audiences is not None else {}
+    for org in organizations:
+        aud_by_org.setdefault(org["org_id"], org["audience"])
     for row in decisions(pins):
         anchor = tuple(row["anchor"])
         org_id = ids[anchor]
@@ -251,13 +254,15 @@ def land(pins: Pins, ids: Mapping[Key, str], organizations: list[Row], identifie
         else:
             registration = row["registration"]
             link = row.get("filer_resolution")
+            new_aud = "internal_evidence_only" if row["internal"] else "publishable"
             organizations.append({
                 "org_id": org_id, "org_kind": "sam_registrant" if registration else "irs_exempt_organization",
                 "canonical_name": next(lab for kind, lab, _, _ in row["labels"] if kind == "canonical"),
                 "state": (registration or row["roster"])["state"] or None, "country": None, "parent_org_id": None,
                 "status": "duplicate" if link else "active",
-                "audience": "internal_evidence_only" if row["internal"] else "publishable",
+                "audience": new_aud,
             })
+            aud_by_org[org_id] = new_aud
             if link:
                 labels.append({"entity_id": org_id, "entity_kind": "organization", "label_kind": "canonical",
                                "label": organizations[-1]["canonical_name"], "tenure": 0,
@@ -271,11 +276,12 @@ def land(pins: Pins, ids: Mapping[Key, str], organizations: list[Row], identifie
             labels.append({"entity_id": org_id, "entity_kind": "organization", "label": label,
                            "label_kind": kind, "tenure": tenure, "valid_from": date.fromisoformat(start) if start else None,
                            "valid_through": date.fromisoformat(end) if end else None})
+        id_audience = aud_by_org.get(org_id, "internal_evidence_only" if row["internal"] else "publishable")
         for system, value in _identifiers(row):
             primary = (system, value) == anchor
             identifiers.append({"entity_kind": "organization", "person_id": None, "org_id": org_id,
                                 "source_system": system, "source_identifier": value, "is_primary": primary,
-                                "valid_from": None, "valid_through": None})
+                                "valid_from": None, "valid_through": None, "audience": id_audience})
             holder = (None, None) if primary else anchor
             nonprofit = row["target"].startswith("nonprofit:")
             source = row["review_source"] if nonprofit else SOURCE

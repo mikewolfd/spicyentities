@@ -667,8 +667,10 @@ def test_assembled_people_and_judgements_preserve_private_individual_boundaries(
     # seed-v42 (PR #1, bundles/witness-review/witness.json) consolidated 4 reviewed duplicate witness records
     # (Douglas Holtz-Eakin x3 + Robert Klopp x1) into merged redirects: 64,492 publishable / 9,098 internal
     # (exact total 73,590 preserved).
-    assert by_role_aud[("hearing_witness", "publishable")] == 64_492
-    assert by_role_aud[("hearing_witness", "internal_evidence_only")] == 9_098
+    # Wave 2A (ss-3ejb): WITNESS_REVISION_HOLDS demotes 44 held-primary hearing_witness people pre-DocSpec
+    # without deleting rows: 64,448 publishable / 9,142 internal (total 73,590 unchanged).
+    assert by_role_aud[("hearing_witness", "publishable")] == 64_448
+    assert by_role_aud[("hearing_witness", "internal_evidence_only")] == 9_142
     # Public officials (legislators, Article III judges, non-Article-III federal judges, Senate-nominated
     # executive officials) and registered Senate LDA lobbyists are publishable; constructed fixtures stay internal.
     assert by_role_aud[("legislator", "publishable")] == 13_063

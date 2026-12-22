@@ -104,6 +104,7 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
     f"{PROJECT_URN}:recipe:person-crosswalk",
     f"{PROJECT_URN}:recipe:organization-crosswalk",
     f"{PROJECT_URN}:recipe:entity-resolution",
+    f"{PROJECT_URN}:recipe:relationship-episodes",
     f"{PROJECT_URN}:recipe:projected-relationships",
     f"{PROJECT_URN}:recipe:witness-appearance-decisions",
 })
@@ -427,8 +428,14 @@ AGENCY_VIEW_SOURCES = {"federal_agency_bridges": BRIDGES_MEMBER, "federal_agency
 SEED_RELEASE_ID = f"urn:spicyentities:release:{SEED_VERSION}"
 SEED_AUTHORITY = "urn:spicyentities"
 SEED_OBSERVED_AT = "2026-11-22T00:00:00Z"
-# Recipe parameters the seed build binds: the release's effective date.
-SEED_PARAMETERS: dict[str, str] = {"as_of": SEED_OBSERVED_AT[:10]}
+SEED_EVENT_CUTOFF_DATE = SEED_OBSERVED_AT[:10]
+SEED_CAPTURE_DATE = SEED_OBSERVED_AT[:10]
+# Recipe parameters the seed build binds: the release's effective date, event cutoff, and capture date.
+SEED_PARAMETERS: dict[str, str] = {
+    "as_of": SEED_OBSERVED_AT[:10],
+    "event_cutoff_date": SEED_EVENT_CUTOFF_DATE,
+    "capture_date": SEED_CAPTURE_DATE,
+}
 
 LAYERS: tuple[str, ...] = ("original", "source", "extracted", "linked", "answers")
 REQUIRED_CHECKS: list[str] = ["core.documents", "core.references", "core.datasets", "core.policies"]
@@ -1152,8 +1159,10 @@ def _seed_recipes(
                         raise ValueError(f"Seed recipe requires a local dataset input: {ref}")
                     input_alias = inventory.resolve(ref, namespace, "dataset").alias
                     if input_alias not in schemas or (input_alias in derived and not (
-                        input_alias == "answers/projected-relationships"
-                        and alias in {"answers/person-crosswalk", "answers/organization-crosswalk"}
+                        (input_alias == "answers/relationship-episodes"
+                         and alias == "answers/projected-relationships")
+                        or (input_alias == "answers/projected-relationships"
+                            and alias in {"answers/person-crosswalk", "answers/organization-crosswalk"})
                     )):
                         raise ValueError(f"Seed recipe requires a supplied input dataset: {input_alias}")
                     if bound_inputs.setdefault(name, input_alias) != input_alias:
@@ -1834,13 +1843,21 @@ def _materialize_seed(
         pq.write_table(schemas_by_alias["linked/review-queue"][1].empty_table(), prior_queue)
     input_digests[str(prior_queue)] = sha256(prior_queue.read_bytes()).hexdigest()
 
-    # Parameterized DocSpec views are re-evaluated at each reference. Finish
-    # the projection once, check it, then pin those exact bytes in the second job.
+    # Parameterized DocSpec views are re-evaluated at each reference. Materialize
+    # base answers (including relationship-episodes) first, pin those bytes for
+    # projected-relationships, then pin projected-relationships for the crosswalks.
+    projections = {"answers/projected-relationships"}
     crosswalks = {"answers/person-crosswalk", "answers/organization-crosswalk"}
     batches = (
-        ("seed-materialize", {a: r for a, r in recipes.items() if a not in crosswalks}),
+        ("seed-materialize", {a: r for a, r in recipes.items() if a not in projections and a not in crosswalks}),
+        ("seed-projections", {a: r for a, r in recipes.items() if a in projections}),
         ("seed-crosswalks", {a: r for a, r in recipes.items() if a in crosswalks}),
     )
+    batch_dirs = {
+        "seed-materialize": ("scratch", "job"),
+        "seed-projections": ("projection-scratch", "projection-job"),
+        "seed-crosswalks": ("crosswalk-scratch", "crosswalk-job"),
+    }
     runs = []
     for job_name, batch in batches:
         first = job_name == "seed-materialize"
@@ -1908,7 +1925,8 @@ def _materialize_seed(
                                                          "path": str(prior_path)}
             job_inputs_map["prior_review_queue"] = {"kind": "parquet", "name": "prior_review_queue", "path": str(prior_queue)}
 
-        scratch = backing_dir / ("scratch" if first else "crosswalk-scratch")
+        scratch_name, evidence_name = batch_dirs[job_name]
+        scratch = backing_dir / scratch_name
         scratch.mkdir()
         job_spec = {
             "id": f"urn:spicyentities:job:{job_name}",
@@ -1926,7 +1944,7 @@ def _materialize_seed(
         exec_res = backend.execute_job(
             docspec_bin,
             FIXTURE_DOCSPEC_LIMITS if fixture_only else SEED_JOB_LIMITS,
-            evidence_dir=evidence_dir / ("job" if first else "crosswalk-job"),
+            evidence_dir=evidence_dir / evidence_name,
             timeout=SEED_JOB_TIMEOUT,
             job_spec=job_spec,
             input_digests=bound_input_digests,

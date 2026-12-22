@@ -543,6 +543,7 @@ CLOSED_LISTS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("organizations", "audience", AUDIENCES),
     ("entity_identifiers", "entity_kind", ENTITY_KINDS),
     ("entity_identifiers", "source_system", tuple(SYSTEM_DEFINITIONS)),
+    ("entity_identifiers", "audience", AUDIENCES),
     ("entity_judgements", "entity_kind", ENTITY_KINDS),
     ("entity_judgements", "judgement", JUDGEMENTS),
     ("entity_judgements", "evidence_grade", EVIDENCE_GRADES),
@@ -587,21 +588,35 @@ SELECT COUNT(*) AS violations FROM neg JOIN reach ON reach.origin = neg.a AND re
     ))
     rules.append(_rule(
         "guard:merge-gives-two-once-per-entity-values",
-        f"No entity, after merges, may hold two values current at as_of of a once_per_entity scheme ({', '.join(once)}; read from the RefSpec definitions' multiplicity). An end-dated value (a predecessor's code) does not count.",
+        f"No entity, after identity-equivalence merges, may hold two overlapping validity intervals of a once_per_entity scheme ({', '.join(once)}; read from the RefSpec definitions' multiplicity), including end-dated intervals. Historical reason='merged' predecessors properly end-dated on or before redirect.since stay distinct from their pre-merger peers.",
         _MERGE_EDGES + f"""
 reach(origin, entity_id) AS (
   SELECT a AS origin, a AS entity_id FROM edge
   UNION
   SELECT reach.origin, edge.b FROM reach JOIN edge ON edge.a = reach.entity_id
 ),
-comp AS (SELECT origin AS entity_id, MIN(entity_id) AS rep FROM reach GROUP BY origin)
-SELECT COUNT(*) AS violations FROM (
-  SELECT COALESCE(comp.rep, idx.entity_id) AS rep, idx.entity_kind, idx.source_system
-  FROM idx LEFT JOIN comp ON comp.entity_id = idx.entity_id
-  WHERE idx.source_system IN ({_in(once)}) AND {_valid_at("idx", _AS_OF)}
-  GROUP BY COALESCE(comp.rep, idx.entity_id), idx.entity_kind, idx.source_system
-  HAVING MIN(idx.source_identifier) <> MAX(idx.source_identifier)
-) AS clash
+comp AS (SELECT origin AS entity_id, MIN(entity_id) AS rep FROM reach GROUP BY origin),
+once_vals AS (
+  SELECT COALESCE(comp.rep, idx.entity_id) AS rep, idx.entity_id, idx.entity_kind, idx.source_system,
+         idx.source_identifier, idx.valid_from, idx.valid_through,
+         CASE WHEN r.superseded_id IS NOT NULL AND r.reason = 'merged'
+                   AND idx.valid_through IS NOT NULL AND idx.valid_through <= r.since
+              THEN 1 ELSE 0 END AS ended_by_merge
+  FROM idx
+  LEFT JOIN comp ON comp.entity_id = idx.entity_id
+  LEFT JOIN entity_redirects AS r ON r.superseded_id = idx.entity_id
+  WHERE idx.source_system IN ({_in(once)})
+)
+SELECT COUNT(*) AS violations
+FROM once_vals AS a
+JOIN once_vals AS b
+  ON a.rep = b.rep
+ AND a.entity_kind = b.entity_kind
+ AND a.source_system = b.source_system
+ AND a.source_identifier < b.source_identifier
+WHERE COALESCE(a.valid_through, DATE '9999-12-31') >= COALESCE(b.valid_from, DATE '0001-01-01')
+  AND COALESCE(b.valid_through, DATE '9999-12-31') >= COALESCE(a.valid_from, DATE '0001-01-01')
+  AND (a.entity_id = b.entity_id OR (a.ended_by_merge = 0 AND b.ended_by_merge = 0))
 """,
     ))
     rules.append(_rule(
@@ -635,12 +650,17 @@ WHERE j.retracted_at IS NULL AND j.judgement = 'positive'
 """,
     ))
 
-    # (2) Closed value lists and the method@version shape.
+    # (2) Closed value lists (fused per table to avoid redundant scans) and the method@version shape.
+    closed_by_table: dict[str, list[tuple[str, tuple[str, ...]]]] = {}
     for table, column, values in CLOSED_LISTS:
+        closed_by_table.setdefault(table, []).append((column, values))
+    for table, checks in closed_by_table.items():
+        desc = "; ".join(f"{column} takes only {', '.join(values)}" for column, values in checks) + "."
+        pred = " OR ".join(f"({column} IS NULL OR {column} NOT IN ({_in(values)}))" for column, values in checks)
         rules.append(_rule(
-            f"guard:closed-list:{table}.{column}",
-            f"{table}.{column} takes only {', '.join(values)}.",
-            f"SELECT COUNT(*) AS violations FROM {table} WHERE {column} IS NULL OR {column} NOT IN ({_in(values)})",
+            f"guard:closed-list:{table}",
+            f"{table}: {desc}",
+            f"SELECT COUNT(*) AS violations FROM {table} WHERE {pred}",
         ))
     rules.append(_rule(
         "guard:method-version-shape",
@@ -972,6 +992,29 @@ WHERE c.judgement_id IS NULL OR NOT ({verdict_same})
 SELECT COUNT(*) AS violations FROM prior_review_queue AS p
 LEFT JOIN review_queue AS c ON c.queue_id = p.queue_id
 WHERE p.disposition = 'closed' AND c.queue_id IS NULL AND p.queue_id NOT IN ({_in(sorted(WITHDRAWN_QUEUE_ROWS))})
+""",
+    ))
+
+    # Publication: an identifier is never more public than its owning entity, and held witness keys stay internal.
+    rules.append(_rule(
+        "guard:identifier-audience",
+        "No publishable entity_identifiers row may sit on an internal_evidence_only entity or name a WITNESS_REVISION_HOLDS ct_witness_appearance key.",
+        f"""
+WITH internal_spine AS (
+  SELECT 'person' AS entity_kind, person_id AS entity_id FROM people WHERE COALESCE(audience, '') <> 'publishable'
+  UNION ALL
+  SELECT 'organization', org_id FROM organizations WHERE COALESCE(audience, '') <> 'publishable'
+)
+SELECT
+  (SELECT COUNT(*) FROM entity_identifiers AS i
+   JOIN internal_spine AS s
+     ON s.entity_kind = i.entity_kind AND s.entity_id = COALESCE(i.person_id, i.org_id)
+   WHERE i.audience = 'publishable')
+  + (SELECT COUNT(*) FROM entity_identifiers
+     WHERE audience = 'publishable'
+       AND source_system = 'ct_witness_appearance'
+       AND source_identifier IN ({_in(WITNESS_REVISION_HOLDS)}))
+  AS violations
 """,
     ))
 
@@ -1540,6 +1583,7 @@ unbacked_pub_witness_ids AS (
   WHERE i.entity_kind = 'person'
     AND i.source_system = {system}
     AND p.audience <> 'internal_evidence_only'
+    AND i.audience <> 'internal_evidence_only'
     AND pw.wk IS NULL
     AND NOT (
       i.is_primary = true
@@ -1742,6 +1786,8 @@ RELATIONSHIP_AUDIENCE_RULES: Mapping[str, str] = {
     "testified_representing": PUBLIC_FEDERAL_RECORDS,
 }
 VALIDITY_BASES = ("stated", "observed_span", "cycle", "congress", "filing_period", "tax_year", "snapshot")
+EPISODE_END_KINDS = ("exact", "open_as_of", "unknown", "point_event", "assumed_open_rule")
+EPISODE_DATE_PRECISIONS = ("exact_day", "month", "congress", "year", "mixed", "unknown")
 ASSERTION_BASES = ("publisher_stated", "publisher_stated_name_endpoint", "derived")
 # The closed list of asserters: a stable publisher record family, and the one spicy-regs table its
 # evidence_locator must name. Statutory wall layer 3 rides on it: an asserter outside this list, or a
@@ -1917,6 +1963,24 @@ def disputed_hearing_target(alias: str) -> str:
     )
 
 
+def relationship_episodes_guards() -> list[dict[str, Any]]:
+    """Closed-list quality rules on answers/relationship-episodes."""
+    checks = (
+        ("end_kind", EPISODE_END_KINDS),
+        ("date_precision", EPISODE_DATE_PRECISIONS),
+        ("audience", AUDIENCES),
+    )
+    desc = "; ".join(f"{column} takes only {', '.join(values)}" for column, values in checks) + "."
+    pred = " OR ".join(f"({column} IS NULL OR {column} NOT IN ({_in(values)}))" for column, values in checks)
+    return [
+        _rule(
+            "guard:closed-list:relationship_episodes",
+            f"relationship_episodes: {desc}",
+            f"SELECT COUNT(*) AS violations FROM ${{object}} WHERE {pred}",
+        ),
+    ]
+
+
 def relationship_guards() -> list[dict[str, Any]]:
     """The edge guards, as ODCS SQL quality rules on answers/projected-relationships.
 
@@ -1925,15 +1989,22 @@ def relationship_guards() -> list[dict[str, Any]]:
     organizations, and the projection itself (${object}).
     """
     rules: list[dict[str, Any]] = []
-    for column, values in (("relationship_type", tuple(RELATIONSHIP_TYPES)), ("validity_basis", VALIDITY_BASES),
-                           ("assertion_basis", ASSERTION_BASES), ("audience", AUDIENCES),
-                           ("asserted_by", tuple(RELATIONSHIP_ASSERTERS)),
-                           ("subject_kind", ENTITY_KINDS), ("object_kind", ENTITY_KINDS)):
-        rules.append(_rule(
-            f"guard:closed-list:entity_relationships.{column}",
-            f"entity_relationships.{column} takes only {', '.join(values)}.",
-            f"SELECT COUNT(*) AS violations FROM entity_relationships WHERE {column} IS NULL OR {column} NOT IN ({_in(values)})",
-        ))
+    rel_closed = (
+        ("relationship_type", tuple(RELATIONSHIP_TYPES)),
+        ("validity_basis", VALIDITY_BASES),
+        ("assertion_basis", ASSERTION_BASES),
+        ("audience", AUDIENCES),
+        ("asserted_by", tuple(RELATIONSHIP_ASSERTERS)),
+        ("subject_kind", ENTITY_KINDS),
+        ("object_kind", ENTITY_KINDS),
+    )
+    rel_desc = "; ".join(f"{column} takes only {', '.join(values)}" for column, values in rel_closed) + "."
+    rel_pred = " OR ".join(f"({column} IS NULL OR {column} NOT IN ({_in(values)}))" for column, values in rel_closed)
+    rules.append(_rule(
+        "guard:closed-list:entity_relationships",
+        f"entity_relationships: {rel_desc}",
+        f"SELECT COUNT(*) AS violations FROM entity_relationships WHERE {rel_pred}",
+    ))
     # Endpoint systems are registered, each kind is its system's, each identifier fits its system's grammar.
     grammar = []
     for system in SYSTEM_DEFINITIONS:

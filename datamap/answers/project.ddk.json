@@ -46,6 +46,14 @@
       "role": "application",
       "origin": "rule"
     },
+    "relationship-episodes": {
+      "kind": "dataset",
+      "path": "answers.odcs.json",
+      "object": "relationship_episodes",
+      "catalogId": "urn:spicyentities:dataset:relationship-episodes",
+      "role": "application",
+      "origin": "rule"
+    },
     "witness-appearance-decisions": {
       "kind": "dataset",
       "path": "answers.odcs.json",
@@ -218,6 +226,13 @@
         "port": "witness-appearance-decisions",
         "version": "0.1.0",
         "dataset": "witness-appearance-decisions"
+      },
+      {
+        "product": "answers-product",
+        "direction": "output",
+        "port": "relationship-episodes",
+        "version": "0.1.0",
+        "dataset": "relationship-episodes"
       }
     ],
     "relationships": [
@@ -633,6 +648,167 @@
         "resolution": "required",
         "nulls": "reject",
         "meaning": "Each answer row is one imported identity_review event."
+      },
+      {
+        "id": "urn:spicyentities:relationship:relationship-episodes-edges",
+        "source": {
+          "dataset": "relationship-episodes",
+          "paths": [
+            [
+              {
+                "field": "relationship_key"
+              }
+            ]
+          ]
+        },
+        "target": {
+          "dataset": "/linked/entity-relationships",
+          "paths": [
+            [
+              {
+                "field": "relationship_key"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Each relationship episode summarizes contiguous assertions of one key."
+      },
+      {
+        "id": "urn:spicyentities:relationship:relationship-episodes-subject-person",
+        "source": {
+          "dataset": "relationship-episodes",
+          "paths": [
+            [
+              {
+                "field": "subject_entity_id"
+              }
+            ]
+          ],
+          "when": {
+            "field": "subject_kind",
+            "equals": "person"
+          }
+        },
+        "target": {
+          "dataset": "/linked/people",
+          "paths": [
+            [
+              {
+                "field": "person_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Each relationship episode subject lands on a current person."
+      },
+      {
+        "id": "urn:spicyentities:relationship:relationship-episodes-subject-org",
+        "source": {
+          "dataset": "relationship-episodes",
+          "paths": [
+            [
+              {
+                "field": "subject_entity_id"
+              }
+            ]
+          ],
+          "when": {
+            "field": "subject_kind",
+            "equals": "organization"
+          }
+        },
+        "target": {
+          "dataset": "/linked/organizations",
+          "paths": [
+            [
+              {
+                "field": "org_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Each relationship episode subject lands on a current organization."
+      },
+      {
+        "id": "urn:spicyentities:relationship:relationship-episodes-object-person",
+        "source": {
+          "dataset": "relationship-episodes",
+          "paths": [
+            [
+              {
+                "field": "object_entity_id"
+              }
+            ]
+          ],
+          "when": {
+            "field": "object_kind",
+            "equals": "person"
+          }
+        },
+        "target": {
+          "dataset": "/linked/people",
+          "paths": [
+            [
+              {
+                "field": "person_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Each relationship episode object lands on a current person."
+      },
+      {
+        "id": "urn:spicyentities:relationship:relationship-episodes-object-org",
+        "source": {
+          "dataset": "relationship-episodes",
+          "paths": [
+            [
+              {
+                "field": "object_entity_id"
+              }
+            ]
+          ],
+          "when": {
+            "field": "object_kind",
+            "equals": "organization"
+          }
+        },
+        "target": {
+          "dataset": "/linked/organizations",
+          "paths": [
+            [
+              {
+                "field": "org_id"
+              }
+            ]
+          ]
+        },
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "version_pair",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Each relationship episode object lands on a current organization."
       }
     ],
     "recipes": [
@@ -729,10 +905,47 @@
         "resultDataset": "entity-resolution"
       },
       {
+        "id": "urn:spicyentities:recipe:relationship-episodes",
+        "sql": "sql/relationship_episodes.sql",
+        "dialect": "datafusion",
+        "inputs": {
+          "entity_relationships": "/linked/entity-relationships",
+          "entity_identifiers": "/linked/entity-identifiers",
+          "entity_redirects": "/linked/entity-redirects",
+          "entity_judgements": "/linked/entity-judgements",
+          "people": "/linked/people",
+          "organizations": "/linked/organizations"
+        },
+        "relationships": [
+          "urn:spicyentities:relationship:entity-relationships-subject",
+          "urn:spicyentities:relationship:entity-relationships-object"
+        ],
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "as_of": {
+              "type": "string",
+              "format": "date"
+            },
+            "event_cutoff_date": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          "required": [
+            "as_of",
+            "event_cutoff_date"
+          ],
+          "additionalProperties": false
+        },
+        "resultDataset": "relationship-episodes"
+      },
+      {
         "id": "urn:spicyentities:recipe:projected-relationships",
         "sql": "sql/projected_relationships.sql",
         "dialect": "datafusion",
         "inputs": {
+          "relationship_episodes": "/answers/relationship-episodes",
           "entity_relationships": "/linked/entity-relationships",
           "relationship_mentions": "/source/relationship-mentions",
           "entity_identifiers": "/linked/entity-identifiers",

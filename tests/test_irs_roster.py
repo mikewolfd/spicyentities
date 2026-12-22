@@ -282,6 +282,7 @@ def test_roster_bulk_rows_never_feed_identifier_provenance_holders(
                 "is_primary": False,
                 "valid_from": None,
                 "valid_through": None,
+                "audience": rows["linked/organizations"][0]["audience"],
             })
         return rows
 

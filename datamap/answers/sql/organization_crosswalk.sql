@@ -43,6 +43,14 @@ rare_projected AS (
      OR source_system = 'lda_client'
   GROUP BY org_id
 ),
+reg_gov_multi AS (
+  SELECT
+    org_id,
+    array_sort(array_distinct(array_agg(source_identifier))) AS regulations_gov_agency_codes
+  FROM current_ids
+  WHERE source_system = 'regulations_gov_agency'
+  GROUP BY org_id
+),
 -- Use only release-matched public relationships, including resolved mentions.
 -- A different identifier date cannot stand in for a historical relationship snapshot.
 snapshot AS (
@@ -83,10 +91,12 @@ SELECT
   COALESCE(x.identifier_count, CAST(0 AS BIGINT)) AS identifier_count,
   CASE WHEN snapshot.first_day IS NULL OR
             (snapshot.first_day = CAST($as_of AS DATE) AND snapshot.last_day = CAST($as_of AS DATE))
-       THEN COALESCE(pc.affiliated_person_count, CAST(0 AS BIGINT)) END AS affiliated_person_count
+       THEN COALESCE(pc.affiliated_person_count, CAST(0 AS BIGINT)) END AS affiliated_person_count,
+  rg.regulations_gov_agency_codes
 FROM organizations AS o
 CROSS JOIN snapshot
 LEFT JOIN base_projected AS x ON x.org_id = o.org_id
 LEFT JOIN fec_projected AS f ON f.org_id = o.org_id
 LEFT JOIN rare_projected AS r ON r.org_id = o.org_id
+LEFT JOIN reg_gov_multi AS rg ON rg.org_id = o.org_id
 LEFT JOIN people_counts AS pc ON pc.org_id = o.org_id

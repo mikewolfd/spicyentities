@@ -725,6 +725,7 @@ def fixture_seed_rows(
                 "is_primary": primary,
                 "valid_from": valid_from,
                 "valid_through": valid_through,
+                "audience": spec["row"]["audience"],
             })
         tenure: dict[tuple[str, str], int] = {}
         for label_kind, label, valid_from, valid_through in sorted(

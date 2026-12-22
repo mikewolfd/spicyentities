@@ -569,14 +569,69 @@ def test_person_primary_roles_closed_list_guard_accepts_valid_and_refuses_unknow
     ):
         assert required in PERSON_PRIMARY_ROLES
 
-    rule, = (r for r in entity_resolution_guards() if r["name"] == "guard:closed-list:people.primary_role")
+    rule, = (r for r in entity_resolution_guards() if r["name"] == "guard:closed-list:people")
     assert rule["mustBe"] == 0
 
     con = duckdb.connect(":memory:")
-    valid_tbl = pa.table({"primary_role": pa.array(list(PERSON_PRIMARY_ROLES), type=pa.string())})
+    n_valid = len(PERSON_PRIMARY_ROLES)
+    valid_tbl = pa.table({
+        "primary_role": pa.array(list(PERSON_PRIMARY_ROLES), type=pa.string()),
+        "status": pa.array(["active"] * n_valid, type=pa.string()),
+        "audience": pa.array(["publishable"] * n_valid, type=pa.string()),
+    })
     con.register("people", valid_tbl)
     assert con.execute(rule["query"]).fetchone()[0] == 0
 
-    invalid_tbl = pa.table({"primary_role": pa.array(["legislator", "rogue_role", "", None], type=pa.string())})
+    invalid_tbl = pa.table({
+        "primary_role": pa.array(["legislator", "rogue_role", "", None], type=pa.string()),
+        "status": pa.array(["active"] * 4, type=pa.string()),
+        "audience": pa.array(["publishable"] * 4, type=pa.string()),
+    })
     con.register("people", invalid_tbl)
     assert con.execute(rule["query"]).fetchone()[0] == 3
+
+
+def test_index_once_per_entity_enforces_interval_disjointness_for_end_dated_values() -> None:
+    """Wave 2A: Index.attach rejects overlapping end-dated once_per_entity intervals while permitting disjoint tenures."""
+    from datetime import date
+    from spicyentities.landing import Index, Landing
+
+    queued: list[tuple] = []
+    landing = Landing()
+    idx = Index(landing, lambda *args: queued.append(args))
+    anchor = ("bioguide", "H000001")
+    idx.add_entity({
+        "kind": "person",
+        "anchor": anchor,
+        "identifiers": [("bioguide", "H000001", True, None, None)],
+        "labels": [],
+        "row": {"audience": "publishable"},
+    })
+    # Disjoint end-dated SCDB tenures (Hughes 1910-1916 and 1930-1941) both attach cleanly.
+    assert idx.attach("person", anchor, ("scdb_justice", "63"), source="s", method="m@1", locator="l1",
+                      valid_from=date(1910, 10, 10), valid_through=date(1916, 6, 10))
+    assert idx.attach("person", anchor, ("scdb_justice", "75"), source="s", method="m@1", locator="l2",
+                      valid_from=date(1930, 2, 24), valid_through=date(1941, 6, 30))
+    assert queued == []
+    # Overlapping end-dated value (1915-01-01..1920-01-01 overlaps 1910..1916) must be queued and refused.
+    assert not idx.attach("person", anchor, ("scdb_justice", "64"), source="s", method="m@1", locator="l3",
+                          valid_from=date(1915, 1, 1), valid_through=date(1920, 1, 1))
+    assert len(queued) == 1
+    # Inclusive boundary touch (1916-06-10..1917-01-01) also overlaps and refuses.
+    assert not idx.attach("person", anchor, ("scdb_justice", "65"), source="s", method="m@1", locator="l4",
+                          valid_from=date(1916, 6, 10), valid_through=date(1917, 1, 1))
+    assert len(queued) == 2
+
+
+def test_col_helper_supports_array_properties() -> None:
+    """Wave 2A: _col emits physicalType '<T>[]' and items metadata for array columns."""
+    from spicyentities._seed_data import _col
+
+    prop = _col("fec_candidate_ids", "array", "FEC IDs.", items_type="string")
+    assert prop["logicalType"] == "array"
+    assert prop["physicalType"] == "VARCHAR[]"
+    assert prop["items"] == {"logicalType": "string", "physicalType": "VARCHAR"}
+    req_prop = _col("codes", "array", "Codes.", items_type="string", items_required=True)
+    assert req_prop["items"] == {"logicalType": "string", "physicalType": "VARCHAR", "required": True}
+    with pytest.raises(ValueError, match="items_type"):
+        _col("bad", "array", "Missing items_type.")

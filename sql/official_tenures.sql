@@ -1,29 +1,24 @@
--- Load people, organizations and projected_relationships from one public release.
+-- Load people, organizations, relationship_episodes and projected_relationships from one public release.
 -- Endpoints and interval bounds are inclusive. Pass the same day twice for as-of.
 CREATE OR REPLACE TEMP MACRO official_tenures(range_from, range_through) AS TABLE
-WITH eligible AS (
-  SELECT r.subject_entity_id AS person_id, r.object_entity_id, r.relationship_type,
-         r.relationship_key, r.as_of AS release_date, r.conflict,
-         unnest(string_split(r.episode_evidence, chr(30))) AS episode
-  FROM projected_relationships r
-  JOIN people p ON p.person_id = r.subject_entity_id AND p.audience = 'publishable'
+WITH episodes AS (
+  SELECT e.subject_entity_id AS person_id, e.object_entity_id, e.relationship_type,
+         e.relationship_key, e.as_of AS release_date, r.conflict,
+         e.valid_from, e.valid_through, e.date_precision,
+         e.date_basis AS validity_basis, e.asserted_by, e.evidence_locator
+  FROM relationship_episodes e
+  JOIN projected_relationships r ON r.relationship_key = e.relationship_key
+  JOIN people p ON p.person_id = e.subject_entity_id AND p.audience = 'publishable'
   JOIN (
     SELECT 'person' AS kind, person_id AS id FROM people WHERE audience = 'publishable'
     UNION ALL
     SELECT 'organization', org_id FROM organizations WHERE audience = 'publishable'
-  ) target ON target.kind = r.object_kind AND target.id = r.object_entity_id
-  WHERE r.audience = 'publishable' AND r.subject_kind = 'person'
+  ) target ON target.kind = e.object_kind AND target.id = e.object_entity_id
+  WHERE e.audience = 'publishable' AND r.audience = 'publishable' AND e.subject_kind = 'person'
     AND p.primary_role IN ('legislator', 'executive_official', 'judge', 'non_article_iii_judge')
-    AND r.subject_system <> 'sec_person'
-    AND r.relationship_type IN ('committee_member', 'appointed_to', 'judge_of', 'appointed_by',
+    AND e.subject_system <> 'sec_person'
+    AND e.relationship_type IN ('committee_member', 'appointed_to', 'judge_of', 'appointed_by',
                                 'testified_representing', 'former_official_of', 'director_of', 'officer_of')
-), unpacked AS (
-  SELECT * EXCLUDE (episode), string_split(episode, chr(31)) AS parts FROM eligible
-), episodes AS (
-  SELECT * EXCLUDE (parts), CAST(parts[1] AS DATE) AS valid_from,
-         CAST(nullif(parts[2], '') AS DATE) AS valid_through, parts[3] AS date_precision,
-         parts[4] AS validity_basis, parts[5] AS asserted_by, parts[6] AS evidence_locator
-  FROM unpacked
 )
 SELECT * FROM episodes
 -- For dates known only to a year or month, require the query to cover

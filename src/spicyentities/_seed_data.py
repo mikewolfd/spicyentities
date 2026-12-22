@@ -21,6 +21,8 @@ from spicyentities.guards import (
     DIRECT_ANCHOR_EVIDENCE_GRADE,
     DIRECT_ANCHOR_METHOD_VERSION,
     DISCRIMINATED_SOURCES,
+    EPISODE_DATE_PRECISIONS,
+    EPISODE_END_KINDS,
     EVIDENCE_GRADES,
     EVIDENCE_GRADE_RANK,
     evidence_locator_description,
@@ -43,11 +45,13 @@ from spicyentities.guards import (
     SYSTEM_SOURCES,
     TIME_SCOPED_SYSTEMS,
     VALIDITY_BASES,
+    WITNESS_REVISION_HOLDS,
     anchor_recovery_systems,
     confidence_for_grade,
     crosswalk_agreement_rules,
     entity_resolution_guards,
     judgement_id,
+    relationship_episodes_guards,
     relationship_guards,
     relationship_id,
     relationship_key,
@@ -108,6 +112,16 @@ AS_OF_PARAMETERS: dict[str, Any] = {
     "required": ["as_of"],
     "additionalProperties": False,
 }
+# Episode materialization also takes $event_cutoff_date (ISO date) for hearing placeholder cutoff checks.
+EPISODE_PARAMETERS: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "as_of": {"type": "string", "format": "date"},
+        "event_cutoff_date": {"type": "string", "format": "date"},
+    },
+    "required": ["as_of", "event_cutoff_date"],
+    "additionalProperties": False,
+}
 
 # Crosswalk columns projected from linked/entity-identifiers, by identifier system.
 PERSON_PROJECTIONS: dict[str, str] = {
@@ -135,6 +149,8 @@ def _col(
     pk_pos: int | None = None,
     defn: str | None = None,
     pattern: str | None = None,
+    items_type: str | None = None,
+    items_required: bool = False,
 ) -> dict[str, Any]:
     phys_map = {
         "string": "VARCHAR",
@@ -144,12 +160,25 @@ def _col(
         "date": "DATE",
         "timestamp": "TIMESTAMP WITH TIME ZONE",
     }
+    if logical_type == "array":
+        if items_type is None or items_type not in phys_map:
+            raise ValueError(f"Array column {name!r} requires a valid items_type, got {items_type!r}")
+        physical_type = f"{phys_map[items_type]}[]"
+    else:
+        physical_type = phys_map[logical_type]
     prop: dict[str, Any] = {
         "name": name,
         "logicalType": logical_type,
-        "physicalType": phys_map[logical_type],
+        "physicalType": physical_type,
         "description": description,
     }
+    if logical_type == "array":
+        assert items_type is not None
+        prop["items"] = {
+            "logicalType": items_type,
+            "physicalType": phys_map[items_type],
+            **({"required": True} if items_required else {}),
+        }
     if required or pk_pos is not None:
         prop["required"] = True
     if pk_pos is not None:
@@ -816,6 +845,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("is_primary", "boolean", "Whether this identifier is the entity's primary external anchor (a public canonical ID where one exists); one current anchor per current entity.", required=True),
                 _col("valid_from", "date", "First date the identifier denotes the entity, when known."),
                 _col("valid_through", "date", "Last date the identifier denotes the entity, when it no longer does (for example a predecessor agency's slug)."),
+                _col("audience", "string", f"Publication tier, one of {', '.join(AUDIENCES)}; never wider than the owning entity.", required=True),
             ],
         ),
         _table(
@@ -999,6 +1029,9 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("identifier_count", "integer", "Count of current external identifiers held by this person.", required=True),
                 _col("affiliation_count", "integer", "Distinct published relationship keys connecting this person to an organization, including reviewed mentions resolved at the release date. Counts include historical and disputed links. Queries for other dates have no count."),
                 _col("icpsr_id", "string", "First current Voteview ICPSR code in lexical order. For party changes and re-entry, join all codes through entity-identifiers where source_system is icpsr.", defn="icpsr-id"),
+                _col("fec_candidate_ids", "array", "Sorted distinct current FEC candidate IDs held by this person.", items_type="string"),
+                _col("has_multiple_fec_candidates", "boolean", "Whether this person holds more than one current FEC candidate ID.", required=True),
+                _col("icpsr_ids", "array", "Sorted distinct current Voteview ICPSR codes held by this person.", items_type="string"),
             ],
         ),
         _table(
@@ -1027,6 +1060,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
                 _col("country", "string", "Country code when known."),
                 _col("identifier_count", "integer", "Count of current external identifiers held by this organization.", required=True),
                 _col("affiliated_person_count", "integer", "Distinct people connected to this organization by a published relationship, including reviewed mentions resolved at the release date. Counts include historical and disputed links. Queries for other dates have no count."),
+                _col("regulations_gov_agency_codes", "array", "Sorted distinct current Regulations.gov agency codes held by this organization.", items_type="string"),
             ],
         ),
         _table(
@@ -1078,6 +1112,7 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             _col("episode_evidence", "string", "Publishable episodes separated by ASCII 30. Fields separated by ASCII 31 are valid_from, valid_through (blank if open), date_precision, validity_basis, asserted_by and evidence_locator."),
             _col("conflict", "boolean", "Whether a functional predicate (ultimate_parent, principal_campaign_committee, appointed_by) carries competing resolved targets with overlapping validity spans. Same-origin observation-window deltas on the same target are not conflicts.", required=True),
             _col("audience", "string", "Publication tier: publishable only when every episode and both endpoints are.", required=True),
+            _col("observation_span_mismatch", "boolean", "Whether multiple asserters report different overall spans for this key.", required=True),
         ],
     ))
     l4_tables[0]["odcs"]["quality"] = crosswalk_agreement_rules("person_id", PERSON_PROJECTIONS, "affiliation_count")
@@ -1085,6 +1120,39 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
     l4_tables[2]["odcs"]["quality"] = entity_resolution_guards()
     l4_tables[3]["odcs"]["quality"] = relationship_guards()
     l4_tables.append(_witness_answer_table())
+    episodes_table = _table(
+        "relationship-episodes",
+        role="application",
+        origin="rule",
+        granularity="One coalesced assertion episode per (relationship_key, asserted_by, episode_ordinal) for resolved endpoints at as_of.",
+        description="Coalesced standing relationship episodes projected to current entities at as_of: merges only contiguous or overlapping assertions within one (relationship_key, asserted_by) without bridging gaps or merging distinct point events, and deduplicates committee_member org_mention and house_committee keys in the projection.",
+        properties=[
+            _col("relationship_key", "string", "Canonical edge key (linked/entity-relationships).", pk_pos=1),
+            _col("asserted_by", "string", "Publisher record family asserting the episode.", pk_pos=2),
+            _col("episode_ordinal", "integer", "One-based ordinal of the coalesced episode within (relationship_key, asserted_by).", pk_pos=3),
+            _col("as_of", "date", "Release effective date of the projection.", required=True),
+            _col("relationship_type", "string", "Relationship type.", required=True),
+            _col("subject_kind", "string", "Entity kind of the subject.", required=True),
+            _col("subject_system", "string", "Subject identifier system.", required=True),
+            _col("subject_identifier", "string", "Subject identifier.", required=True),
+            _col("subject_entity_id", "string", "Current entity the subject resolves to.", required=True),
+            _col("object_kind", "string", "Entity kind of the object.", required=True),
+            _col("object_system", "string", "Object identifier system.", required=True),
+            _col("object_identifier", "string", "Object identifier.", required=True),
+            _col("object_entity_id", "string", "Current entity the object resolves to.", required=True),
+            _col("role_detail", "string", "Published title, rank or designation (the greatest across coalesced rows)."),
+            _col("valid_from", "date", "Earliest start date in the coalesced episode (inclusive).", required=True),
+            _col("valid_through", "date", "Latest end date in the coalesced episode (inclusive); null while open."),
+            _col("end_kind", "string", f"How the episode end is classified, one of {', '.join(EPISODE_END_KINDS)}.", required=True),
+            _col("date_precision", "string", f"Resolution of recorded dates, one of {', '.join(EPISODE_DATE_PRECISIONS)}.", required=True),
+            _col("date_basis", "string", f"How the interval is known (linked/entity-relationships.validity_basis), one of {', '.join(VALIDITY_BASES)}.", required=True),
+            _col("observed_at", "date", "Latest publisher observation date across coalesced rows, when dated."),
+            _col("evidence_locator", "string", "Representative source locator for the coalesced episode.", required=True),
+            _col("audience", "string", f"Publication tier, one of {', '.join(AUDIENCES)}: publishable only when every coalesced row and both endpoints are.", required=True),
+        ],
+    )
+    episodes_table["odcs"]["quality"] = relationship_episodes_guards()
+    l4_tables.append(episodes_table)
 
     l0_rels = [
         _rel(
@@ -1268,6 +1336,17 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
         "witness-appearance-decisions-events", "witness-appearance-decisions", ["decision_event_id"],
         "/source/identity-review-events", ["event_id"], cardinality="one_to_one", nulls="reject", resolution="required",
         meaning="Each answer row is one imported identity_review event."))
+    l4_rels.extend([
+        _rel("relationship-episodes-edges", "relationship-episodes", ["relationship_key"], "/linked/entity-relationships", ["relationship_key"],
+             cardinality="many_to_many", nulls="reject", resolution="required", meaning="Each relationship episode summarizes contiguous assertions of one key."),
+        *(
+            _rel(f"relationship-episodes-{role}-{tag}", "relationship-episodes", [f"{role}_entity_id"], f"/linked/{target}", [key],
+                 source_when={"field": f"{role}_kind", "equals": kind}, nulls="reject", resolution="required",
+                 meaning=f"Each relationship episode {role} lands on a current {kind}.")
+            for role in ("subject", "object")
+            for tag, kind, target, key in (("person", "person", "people", "person_id"), ("org", "organization", "organizations", "org_id"))
+        ),
+    ])
 
     l2_recipes = [
         {
@@ -1344,12 +1423,33 @@ def _layer_definitions() -> dict[str, dict[str, Any]]:
             "resultDataset": "entity-resolution",
         },
         {
+            "id": f"{PROJECT_URN}:recipe:relationship-episodes",
+            "sql": "sql/relationship_episodes.sql",
+            "dialect": "datafusion",
+            "inputs": {
+                "entity_relationships": "/linked/entity-relationships",
+                "entity_identifiers": "/linked/entity-identifiers",
+                "entity_redirects": "/linked/entity-redirects",
+                "entity_judgements": "/linked/entity-judgements",
+                "people": "/linked/people",
+                "organizations": "/linked/organizations",
+            },
+            "relationships": [
+                f"{PROJECT_URN}:relationship:entity-relationships-subject",
+                f"{PROJECT_URN}:relationship:entity-relationships-object",
+            ],
+            "parameters": EPISODE_PARAMETERS,
+            "resultDataset": "relationship-episodes",
+        },
+        {
             "id": f"{PROJECT_URN}:recipe:projected-relationships",
             "sql": "sql/projected_relationships.sql",
             "dialect": "datafusion",
-            # The projection reads the edges, the index, redirects and judgements (mention resolution);
-            # the spine and mentions feed the relationship guards carried as ODCS quality rules.
+            # The projection summarizes answers/relationship-episodes; entity_relationships, mentions,
+            # identifiers, redirects, judgements and the spine feed preferred-asserter currency and the
+            # relationship guards carried as ODCS quality rules.
             "inputs": {
+                "relationship_episodes": "/answers/relationship-episodes",
                 "entity_relationships": "/linked/entity-relationships",
                 "relationship_mentions": "/source/relationship-mentions",
                 "entity_identifiers": "/linked/entity-identifiers",
@@ -4484,6 +4584,124 @@ def _build_entity_matches(
     return matches
 
 
+def _apply_witness_revision_holds(
+    people: list[dict[str, Any]],
+    bulk_ppl_people: pa.Table,
+    identifiers: list[dict[str, Any]],
+    bulk_ids: pa.Table,
+    all_judgements: list[dict[str, Any]],
+    *,
+    as_of: str,
+) -> tuple[pa.Table, pa.Table]:
+    """Apply WITNESS_REVISION_HOLDS pre-DocSpec by demoting audience without deleting rows."""
+    holds = frozenset(WITNESS_REVISION_HOLDS)
+    if not holds:
+        return bulk_ppl_people, bulk_ids
+    as_of_date = date.fromisoformat(as_of)
+
+    held_primary_people: set[str] = set()
+    for row in identifiers:
+        if (row["entity_kind"] == "person" and row["is_primary"]
+                and row["source_system"] == "ct_witness_appearance"
+                and row["source_identifier"] in holds
+                and (row["valid_from"] is None or row["valid_from"] <= as_of_date)
+                and (row["valid_through"] is None or row["valid_through"] >= as_of_date)
+                and row["person_id"] is not None):
+            held_primary_people.add(row["person_id"])
+
+    holds_arr = pa.array(sorted(holds), type=pa.string())
+    if bulk_ids.num_rows > 0:
+        as_of_scalar = pa.scalar(as_of_date, type=pa.date32())
+        vf_ok = pc.or_kleene(pc.is_null(bulk_ids["valid_from"]), pc.less_equal(bulk_ids["valid_from"], as_of_scalar))
+        vt_ok = pc.or_kleene(pc.is_null(bulk_ids["valid_through"]), pc.greater_equal(bulk_ids["valid_through"], as_of_scalar))
+        held_primary_mask = pc.and_kleene(
+            pc.and_kleene(
+                pc.and_kleene(pc.equal(bulk_ids["entity_kind"], "person"), bulk_ids["is_primary"]),
+                pc.and_kleene(pc.equal(bulk_ids["source_system"], "ct_witness_appearance"),
+                              pc.is_in(bulk_ids["source_identifier"], value_set=holds_arr)),
+            ),
+            pc.and_kleene(vf_ok, vt_ok),
+        )
+        matched_bulk = bulk_ids.filter(pc.fill_null(held_primary_mask, False))
+        for pid in matched_bulk["person_id"].to_pylist():
+            if pid is not None:
+                held_primary_people.add(pid)
+
+    if held_primary_people:
+        for row in people:
+            if row["person_id"] in held_primary_people:
+                row["audience"] = "internal_evidence_only"
+        if bulk_ppl_people.num_rows > 0:
+            hp_arr = pa.array(sorted(held_primary_people), type=pa.string())
+            aud_idx = bulk_ppl_people.schema.get_field_index("audience")
+            demoted_aud = pc.if_else(
+                pc.fill_null(pc.is_in(bulk_ppl_people["person_id"], value_set=hp_arr), False),
+                pa.scalar("internal_evidence_only", type=pa.string()),
+                bulk_ppl_people["audience"],
+            )
+            bulk_ppl_people = bulk_ppl_people.set_column(
+                aud_idx, bulk_ppl_people.schema.field(aud_idx), demoted_aud
+            )
+
+    internal_people: set[str] = {row["person_id"] for row in people if row["audience"] != "publishable"}
+    if bulk_ppl_people.num_rows > 0:
+        non_pub_bulk = bulk_ppl_people.filter(pc.not_equal(bulk_ppl_people["audience"], "publishable"))
+        internal_people.update(pid for pid in non_pub_bulk["person_id"].to_pylist() if pid is not None)
+
+    held_person_id_pairs: set[tuple[str, str]] = set()
+    if held_primary_people:
+        for row in identifiers:
+            if row["entity_kind"] == "person" and row["person_id"] in held_primary_people:
+                held_person_id_pairs.add((row["source_system"], row["source_identifier"]))
+        if bulk_ids.num_rows > 0:
+            hp_arr = pa.array(sorted(held_primary_people), type=pa.string())
+            hp_rows = bulk_ids.filter(pc.and_kleene(
+                pc.equal(bulk_ids["entity_kind"], "person"),
+                pc.fill_null(pc.is_in(bulk_ids["person_id"], value_set=hp_arr), False),
+            ))
+            for sys_name, val in zip(hp_rows["source_system"].to_pylist(), hp_rows["source_identifier"].to_pylist(), strict=True):
+                held_person_id_pairs.add((sys_name, val))
+
+    for row in identifiers:
+        if ((row["entity_kind"] == "person" and row["person_id"] in internal_people)
+                or (row["source_system"] == "ct_witness_appearance" and row["source_identifier"] in holds)):
+            row["audience"] = "internal_evidence_only"
+
+    if bulk_ids.num_rows > 0:
+        is_held_wk = pc.and_kleene(
+            pc.equal(bulk_ids["source_system"], "ct_witness_appearance"),
+            pc.is_in(bulk_ids["source_identifier"], value_set=holds_arr),
+        )
+        if internal_people:
+            int_arr = pa.array(sorted(internal_people), type=pa.string())
+            is_int_person = pc.and_kleene(
+                pc.equal(bulk_ids["entity_kind"], "person"),
+                pc.fill_null(pc.is_in(bulk_ids["person_id"], value_set=int_arr), False),
+            )
+            demote_id_mask = pc.or_kleene(is_held_wk, is_int_person)
+        else:
+            demote_id_mask = is_held_wk
+        aud_idx = bulk_ids.schema.get_field_index("audience")
+        demoted_id_aud = pc.if_else(
+            pc.fill_null(demote_id_mask, False),
+            pa.scalar("internal_evidence_only", type=pa.string()),
+            bulk_ids["audience"],
+        )
+        bulk_ids = bulk_ids.set_column(aud_idx, bulk_ids.schema.field(aud_idx), demoted_id_aud)
+
+    for j in all_judgements:
+        if j["retracted_at"] is not None:
+            continue
+        left = (j["left_source_system"], j["left_source_identifier"])
+        right = (j["right_source_system"], j["right_source_identifier"])
+        if ((left[0] == "ct_witness_appearance" and left[1] in holds)
+                or (right[0] == "ct_witness_appearance" and right[1] in holds)
+                or (j["entity_kind"] == "person" and (left in held_person_id_pairs or right in held_person_id_pairs))):
+            j["audience"] = "internal_evidence_only"
+
+    return bulk_ppl_people, bulk_ids
+
+
 def _seed_rows_by_dataset(
     sha_by_system: Mapping[str, str],
     agencies: Sequence[Mapping[str, Any]],
@@ -4528,6 +4746,7 @@ def _seed_rows_by_dataset(
                 "person_id": entity_id if kind == "person" else None,
                 "org_id": entity_id if kind == "organization" else None,
                 "is_primary": primary, "valid_from": valid_from, "valid_through": valid_through,
+                "audience": spec["row"]["audience"],
             })
         # tenure numbers the separate intervals of one (kind, name) on an entity by start (R2: A -> B -> A).
         tenure: dict[tuple[str, str], int] = {}
@@ -4563,7 +4782,7 @@ def _seed_rows_by_dataset(
         "entity_kind": pa.array(["organization"] * n), "source_system": reg.entities["anchor_system"],
         "source_identifier": reg.entities["anchor_identifier"], "person_id": nulls, "org_id": org_ids,
         "is_primary": pa.array([True] * n), "valid_from": pa.nulls(n, pa.date32()),
-        "valid_through": pa.nulls(n, pa.date32())})
+        "valid_through": pa.nulls(n, pa.date32()), "audience": reg.entities["audience"]})
     by_anchor = dict(zip(zip(reg.entities["anchor_system"].to_pylist(), reg.entities["anchor_identifier"].to_pylist(),
                              strict=True), org_ids.to_pylist(), strict=True))
     m = reg.labels.num_rows
@@ -4661,6 +4880,10 @@ def _seed_rows_by_dataset(
         for j in (*gov["judgements"], *landing.judgements, *committee_judgements, *name_judgements,
                   *witnesses.judgements, *wave3.extra_judgements, *oge_mention_judgements)
     ]
+    bulk_ppl.people, bulk_ids = _apply_witness_revision_holds(
+        people, bulk_ppl.people, identifiers, bulk_ids, all_judgements, as_of=as_of,
+    )
+    all_ids = pa.concat_tables([pa.Table.from_pylist(identifiers, schema=bulk_ids.schema), bulk_ids])
     edges_bulk, edge_sources = _with_insider_edges(rels, pins)
     extra_edges_all = list(wave3.extra_edges_bulk)
     extra_edge_sources_all = set(wave3.extra_edges_sources)
@@ -4766,7 +4989,12 @@ def _seed_rows_by_dataset(
     match_prefix = {"irs_eo": "irs", "bioguide": "bio", "fec_candidate": "fec", "fjc": "fjc", "nppes": "npi",
                     "sam": "sam", "sec": "sec", "fec_committee": "fec"}
     bulk_orgs, bulk_labels = comment_organizations.resolve_filers(pins, ids, bulk_orgs, bulk_labels, redirects, events)
-    reviewed = comment_organizations.land(pins, ids, organizations, identifiers, labels)
+    org_audiences = {row["org_id"]: row["audience"] for row in organizations}
+    if bulk_orgs.num_rows > 0:
+        org_audiences.update(
+            zip(bulk_orgs["org_id"].to_pylist(), bulk_orgs["audience"].to_pylist(), strict=True)
+        )
+    reviewed = comment_organizations.land(pins, ids, organizations, identifiers, labels, org_audiences=org_audiences)
     from spicyentities import government
     return {
         **government.materialize(government.load_data(pins), ledger),

@@ -265,7 +265,7 @@ new_curr_split_tokens AS (
   )
 ),
 split_walk(root_id, node_id, depth) AS (
-  -- Hop 1: direct lifecycle edges from split_candidates (enforce split/transfer when c_status='split').
+  -- Hop 1: direct lifecycle edges from split_candidates (enforce split when c_status='split').
   SELECT DISTINCT
     sc.entity_id AS root_id,
     ev.related_entity_id AS node_id,
@@ -275,7 +275,7 @@ split_walk(root_id, node_id, depth) AS (
     ON ev.entity_id = sc.entity_id
   WHERE ev.related_entity_id IS NOT NULL
     AND (
-      ev.event_kind IN ('split', 'transfer')
+      ev.event_kind = 'split'
       OR (
         COALESCE(sc.c_status, '') <> 'split'
         AND ev.event_kind IN ('deactivated', 'merged')
@@ -292,7 +292,7 @@ split_walk(root_id, node_id, depth) AS (
     ON ev.entity_id = w.node_id
   WHERE w.depth < 8
     AND ev.related_entity_id IS NOT NULL
-    AND ev.event_kind IN ('split', 'transfer', 'deactivated', 'merged')
+    AND ev.event_kind IN ('split', 'deactivated', 'merged')
 ),
 unbacked_split_entities AS (
   -- Direct successor_entity_ids additions must be backed by a 1-hop lifecycle event (depth = 1).
@@ -339,7 +339,7 @@ unexplained_wiped_split_entities AS (
     AND NOT EXISTS (
       SELECT 1 FROM current_entity_lifecycle_events AS ev
       WHERE ev.entity_id = pt.tok
-        AND ev.event_kind IN ('merged', 'split', 'transfer', 'deactivated')
+        AND ev.event_kind IN ('merged', 'split', 'deactivated')
         AND ev.related_entity_id IS NOT NULL
     )
 ),
@@ -365,7 +365,7 @@ classified AS (
           ) OR EXISTS (
             SELECT 1 FROM current_entity_lifecycle_events AS ev
             WHERE ev.entity_id = p.entity_id
-              AND ev.event_kind IN ('merged', 'split', 'duplicate', 'withdrawn', 'deactivated', 'rekinded', 'terminated')
+              AND ev.event_kind IN ('merged', 'split', 'duplicate', 'withdrawn', 'deactivated', 'rekinded')
           )
           THEN 'caused_vanished'
           ELSE 'unexplained_vanished'
@@ -422,7 +422,7 @@ classified AS (
               AND EXISTS (
                 SELECT 1 FROM current_entity_lifecycle_events AS ev
                 WHERE ev.entity_id = p.entity_id
-                  AND ev.event_kind IN ('split', 'transfer')
+                  AND ev.event_kind = 'split'
                   AND ev.related_entity_id IS NOT NULL
               )
             ) OR (
@@ -430,7 +430,7 @@ classified AS (
               AND EXISTS (
                 SELECT 1 FROM current_entity_lifecycle_events AS ev
                 WHERE ev.entity_id = p.entity_id
-                  AND ev.event_kind IN ('split', 'transfer', 'deactivated', 'merged')
+                  AND ev.event_kind IN ('split', 'deactivated', 'merged')
                   AND ev.related_entity_id IS NOT NULL
               )
             )

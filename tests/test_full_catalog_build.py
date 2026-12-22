@@ -37,11 +37,12 @@ def test_full_catalog_build_passes_all_guards(tmp_path: Path) -> None:
         fixture_only=False,
     )
     assert release.report["decision"] == "passed"
-    assert len(release.bindings) == 43
+    assert len(release.bindings) == 44
     total_entities = sum(release.row_counts[f"linked/{key}"] for key in ("people", "organizations", "government-units"))
     assert total_entities > 900_000
     assert release.row_counts["answers/entity-resolution"] == total_entities
     assert release.row_counts["answers/witness-appearance-decisions"] == WITNESS_EXPECTED["events"]
+    assert release.row_counts["answers/relationship-episodes"] > 0
     assert release.row_counts["answers/projected-relationships"] > 0
 
     manifest = json.loads((release.data_dir / "seed-manifest.json").read_bytes())

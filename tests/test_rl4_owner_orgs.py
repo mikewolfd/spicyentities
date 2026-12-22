@@ -517,6 +517,13 @@ def test_real_rl4_org_owners_project_public_institutional_edges_and_preserve_set
 
     from spicyentities.paths import DATAMAP_ROOT
 
+    ep_sql = (
+        (DATAMAP_ROOT / "answers/sql/relationship_episodes.sql")
+        .read_text()
+        .replace("$as_of", "'2026-11-22'")
+        .replace("$event_cutoff_date", "'2026-11-22'")
+    )
+    con.execute(f"CREATE TEMP TABLE relationship_episodes AS {ep_sql}")
     sql = (DATAMAP_ROOT / "answers/sql/projected_relationships.sql").read_text().replace("$as_of", "'2026-11-22'")
     con.execute(f"CREATE TEMP TABLE proj AS {sql}")
     by_type_aud = Counter(

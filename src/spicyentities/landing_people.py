@@ -51,6 +51,7 @@ IDENTIFIERS_SCHEMA: pa.Schema = pa.schema([
     pa.field("is_primary", pa.bool_(), nullable=False),
     pa.field("valid_from", pa.date32(), nullable=True),
     pa.field("valid_through", pa.date32(), nullable=True),
+    pa.field("audience", pa.string(), nullable=False),
 ])
 
 ENTITY_NAMES_SCHEMA: pa.Schema = pa.schema([
@@ -775,8 +776,10 @@ SELECT
   CAST(NULL AS VARCHAR) AS org_id,
   i.is_primary,
   i.valid_from,
-  i.valid_through
+  i.valid_through,
+  e.audience
 FROM pre_ids AS i
+JOIN pre_entities AS e USING (anchor_system, anchor_identifier)
 JOIN anchor_ids AS a USING (anchor_system, anchor_identifier)
 ORDER BY entity_kind, i.source_system, i.source_identifier
 """).to_arrow_table(),

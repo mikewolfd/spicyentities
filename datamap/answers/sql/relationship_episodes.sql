@@ -1,0 +1,314 @@
+-- Coalesced relationship assertion episodes projected to current entities at $as_of.
+-- One row per (relationship_key, asserted_by, episode_ordinal): endpoints resolve through an identifier
+-- current at $as_of (one redirect hop) or, for a mention, through a current positive judgement.
+-- Projection-only committee_member deduplication collapses org_mention and house_committee assertions for
+-- the same (subject_entity_id, object_entity_id) onto a single canonical key (preferring house_committee),
+-- leaving linked/entity-relationships and all mention judgements untouched.
+-- Coalescing merges only contiguous or overlapping intervals within the same (relationship_key, asserted_by);
+-- it never bridges gaps and never merges distinct point events or unknown-date placeholder hearings.
+WITH obj_keys AS (
+  SELECT DISTINCT object_system AS source_system, object_identifier AS source_identifier
+  FROM entity_relationships
+),
+obj_idx AS (
+  SELECT i.source_system, i.source_identifier,
+    COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id
+  FROM obj_keys AS k
+  JOIN entity_identifiers AS i ON i.source_system = k.source_system AND i.source_identifier = k.source_identifier
+  LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)
+  WHERE (i.valid_from IS NULL OR i.valid_from <= CAST($as_of AS DATE))
+    AND (i.valid_through IS NULL OR i.valid_through >= CAST($as_of AS DATE))
+),
+mention_judgement AS (
+  SELECT j.right_source_system AS source_system, j.right_source_identifier AS source_identifier,
+    j.left_source_system AS other_system, j.left_source_identifier AS other_identifier
+  FROM entity_judgements AS j
+  WHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND j.right_source_system IN ('org_mention', 'person_mention')
+  UNION ALL
+  SELECT j.left_source_system, j.left_source_identifier, j.right_source_system, j.right_source_identifier
+  FROM entity_judgements AS j
+  WHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND j.left_source_system IN ('org_mention', 'person_mention')
+),
+-- One row per (mention, entity): two judgements naming two identifiers of one entity must not double its episodes (R4).
+mention AS (
+  SELECT DISTINCT m.source_system, m.source_identifier,
+    COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id
+  FROM mention_judgement AS m
+  JOIN entity_identifiers AS i ON i.source_system = m.other_system AND i.source_identifier = m.other_identifier
+  LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)
+  WHERE (i.valid_from IS NULL OR i.valid_from <= CAST($as_of AS DATE))
+    AND (i.valid_through IS NULL OR i.valid_through >= CAST($as_of AS DATE))
+),
+pub_spine AS (
+  SELECT person_id AS entity_id FROM people WHERE audience = 'publishable'
+  UNION ALL
+  SELECT org_id AS entity_id FROM organizations WHERE audience = 'publishable'
+),
+obj_endpoint_raw AS (
+  SELECT source_system, source_identifier, MIN(entity_id) AS entity_id
+  FROM (
+    SELECT source_system, source_identifier, entity_id FROM obj_idx
+    UNION ALL
+    SELECT source_system, source_identifier, entity_id FROM mention
+  ) AS u
+  GROUP BY source_system, source_identifier
+),
+obj_endpoint AS (
+  SELECT o.source_system, o.source_identifier, o.entity_id,
+    CASE WHEN a.entity_id IS NOT NULL THEN 1 ELSE 0 END AS is_pub
+  FROM obj_endpoint_raw AS o
+  LEFT JOIN pub_spine AS a ON a.entity_id = o.entity_id
+),
+obj_resolved AS (
+  SELECT
+    e.relationship_key,
+    e.relationship_type,
+    e.subject_kind,
+    e.subject_system,
+    e.subject_identifier,
+    e.object_kind,
+    e.object_system,
+    e.object_identifier,
+    e.valid_from,
+    e.valid_through,
+    e.first_observed_on,
+    e.last_observed_on,
+    e.role_detail,
+    e.validity_basis,
+    e.evidence_locator,
+    e.asserted_by,
+    e.audience,
+    o.entity_id AS object_entity_id,
+    o.is_pub AS object_pub
+  FROM obj_endpoint AS o
+  JOIN entity_relationships AS e ON e.object_system = o.source_system AND e.object_identifier = o.source_identifier
+),
+subj_keys AS (
+  SELECT DISTINCT subject_system AS source_system, subject_identifier AS source_identifier
+  FROM entity_relationships
+),
+subj_idx AS (
+  SELECT i.source_system, i.source_identifier,
+    COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id
+  FROM subj_keys AS k
+  JOIN entity_identifiers AS i ON i.source_system = k.source_system AND i.source_identifier = k.source_identifier
+  LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)
+  WHERE (i.valid_from IS NULL OR i.valid_from <= CAST($as_of AS DATE))
+    AND (i.valid_through IS NULL OR i.valid_through >= CAST($as_of AS DATE))
+),
+subj_endpoint_raw AS (
+  SELECT source_system, source_identifier, MIN(entity_id) AS entity_id
+  FROM (
+    SELECT source_system, source_identifier, entity_id FROM subj_idx
+    UNION ALL
+    SELECT source_system, source_identifier, entity_id FROM mention
+  ) AS u
+  GROUP BY source_system, source_identifier
+),
+subj_endpoint AS (
+  SELECT s.source_system, s.source_identifier, s.entity_id,
+    CASE WHEN a.entity_id IS NOT NULL THEN 1 ELSE 0 END AS is_pub
+  FROM subj_endpoint_raw AS s
+  LEFT JOIN pub_spine AS a ON a.entity_id = s.entity_id
+),
+-- E3 section 2, rule B: a committee naming itself as its connected organization carries no information, so once its
+-- mention resolves (another committee named the same organization) that self-reference projects no edge.
+resolved AS (
+  SELECT
+    e.relationship_key,
+    e.relationship_type,
+    e.subject_kind,
+    e.subject_system,
+    e.subject_identifier,
+    s.entity_id AS subject_entity_id,
+    e.object_kind,
+    e.object_system,
+    e.object_identifier,
+    e.object_entity_id,
+    e.valid_from,
+    e.valid_through,
+    e.first_observed_on,
+    e.last_observed_on,
+    e.role_detail,
+    e.validity_basis,
+    e.evidence_locator,
+    e.asserted_by,
+    -- Precision describes the recorded interval, not an inferred duration of employment.
+    CASE
+      WHEN e.valid_from IS NULL THEN CAST(NULL AS VARCHAR)
+      WHEN e.validity_basis = 'congress' THEN 'congress'
+      WHEN e.validity_basis IN ('cycle', 'tax_year') THEN 'year'
+      WHEN e.validity_basis = 'filing_period' THEN 'month'
+      -- Both witness-org-link bundles use the event cutoff for later meetings and
+      -- January 1 for missing dates, page URL years or the first year of a
+      -- two-year Congress. The stored day cannot establish even a hearing year.
+      WHEN e.relationship_type = 'testified_representing'
+       AND (e.valid_from = CAST($event_cutoff_date AS DATE)
+            OR (EXTRACT(MONTH FROM e.valid_from) = 1 AND EXTRACT(DAY FROM e.valid_from) = 1))
+       THEN 'unknown'
+      -- The covered-position parser can use a year when the disclosure omits the day.
+      WHEN e.relationship_type = 'former_official_of' THEN 'year'
+      ELSE 'exact_day'
+    END AS date_precision,
+    -- Owner rule E5 (R12): a standing role whose source states no end (SEC Forms 3/4/5) stays current for ten
+    -- years past its most recent filing on or before $as_of; closed role types (guards.CLOSED_ROLE_TYPES) are
+    -- never assumed open.
+    CASE WHEN e.asserted_by IN ('sec:forms345') AND e.relationship_type NOT IN ('former_insider_role_of')
+              AND e.valid_from <= CAST($as_of AS DATE)
+              AND COALESCE(e.first_observed_on, e.valid_from) <= CAST($as_of AS DATE)
+              AND COALESCE(e.last_observed_on, e.valid_through) >= CAST($as_of AS DATE) - INTERVAL '10 years'
+         THEN 1 ELSE 0 END AS assumed_flag,
+    CASE WHEN e.audience = 'publishable' AND s.is_pub = 1 AND e.object_pub = 1 THEN 1 ELSE 0 END AS ep_pub
+  FROM subj_endpoint AS s
+  JOIN obj_resolved AS e ON e.subject_system = s.source_system AND e.subject_identifier = s.source_identifier
+  WHERE NOT (e.relationship_type = 'connected_organization' AND s.entity_id = e.object_entity_id)
+),
+-- Projection-only committee_member deduplication: collapse org_mention and house_committee assertions
+-- for the same (subject_entity_id, object_entity_id) onto one canonical key preferring house_committee.
+cm_canonical AS (
+  SELECT
+    subject_entity_id,
+    object_entity_id,
+    relationship_key,
+    subject_system,
+    subject_identifier,
+    object_system,
+    object_identifier
+  FROM (
+    SELECT
+      subject_entity_id,
+      object_entity_id,
+      relationship_key,
+      subject_system,
+      subject_identifier,
+      object_system,
+      object_identifier,
+      ROW_NUMBER() OVER (
+        PARTITION BY subject_entity_id, object_entity_id
+        ORDER BY CASE object_system WHEN 'house_committee' THEN 0 ELSE 1 END, relationship_key
+      ) AS rn
+    FROM (
+      SELECT DISTINCT
+        subject_entity_id,
+        object_entity_id,
+        relationship_key,
+        subject_system,
+        subject_identifier,
+        object_system,
+        object_identifier
+      FROM resolved
+      WHERE relationship_type = 'committee_member'
+    ) AS cm_keys
+  ) AS ranked
+  WHERE rn = 1
+),
+normalized AS (
+  SELECT
+    COALESCE(c.relationship_key, r.relationship_key) AS relationship_key,
+    r.relationship_type,
+    r.subject_kind,
+    COALESCE(c.subject_system, r.subject_system) AS subject_system,
+    COALESCE(c.subject_identifier, r.subject_identifier) AS subject_identifier,
+    r.subject_entity_id,
+    r.object_kind,
+    COALESCE(c.object_system, r.object_system) AS object_system,
+    COALESCE(c.object_identifier, r.object_identifier) AS object_identifier,
+    r.object_entity_id,
+    r.valid_from,
+    r.valid_through,
+    COALESCE(r.valid_through, DATE '9999-12-31') AS end_sort,
+    r.first_observed_on,
+    r.last_observed_on,
+    r.role_detail,
+    r.validity_basis,
+    r.evidence_locator,
+    r.asserted_by,
+    r.date_precision,
+    r.assumed_flag,
+    r.ep_pub
+  FROM resolved AS r
+  LEFT JOIN cm_canonical AS c
+    ON r.relationship_type = 'committee_member'
+   AND c.subject_entity_id = r.subject_entity_id
+   AND c.object_entity_id = r.object_entity_id
+),
+ordered AS (
+  SELECT
+    *,
+    MAX(end_sort) OVER (
+      PARTITION BY relationship_key, asserted_by
+      ORDER BY valid_from, end_sort, evidence_locator
+      ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+    ) AS prev_max_end
+  FROM normalized
+),
+islands AS (
+  SELECT
+    *,
+    SUM(
+      CASE
+        WHEN prev_max_end IS NULL
+          OR date_precision = 'unknown'
+          OR relationship_type IN ('testified_representing', 'appointed_to')
+          OR (prev_max_end < DATE '9999-12-31' AND valid_from > prev_max_end + INTERVAL '1 day')
+        THEN 1
+        ELSE 0
+      END
+    ) OVER (
+      PARTITION BY relationship_key, asserted_by
+      ORDER BY valid_from, end_sort, evidence_locator
+      ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS island_id
+  FROM ordered
+)
+SELECT
+  relationship_key,
+  asserted_by,
+  CAST(island_id AS BIGINT) AS episode_ordinal,
+  CAST($as_of AS DATE) AS as_of,
+  relationship_type,
+  subject_kind,
+  subject_system,
+  subject_identifier,
+  subject_entity_id,
+  object_kind,
+  object_system,
+  object_identifier,
+  object_entity_id,
+  MAX(role_detail) AS role_detail,
+  MIN(valid_from) AS valid_from,
+  CASE WHEN MAX(end_sort) < DATE '9999-12-31' THEN MAX(valid_through) END AS valid_through,
+  CASE
+    WHEN (CASE WHEN MAX(date_precision) IS NULL THEN CAST(NULL AS VARCHAR)
+               WHEN MIN(date_precision) = MAX(date_precision) THEN MAX(date_precision) ELSE 'mixed' END) = 'unknown'
+      THEN 'unknown'
+    WHEN relationship_type IN ('testified_representing', 'appointed_to')
+      THEN 'point_event'
+    WHEN MAX(assumed_flag) = 1
+     AND (MAX(end_sort) = DATE '9999-12-31'
+          OR MAX(valid_through) < CAST($as_of AS DATE))
+      THEN 'assumed_open_rule'
+    WHEN MAX(end_sort) = DATE '9999-12-31'
+      THEN 'open_as_of'
+    ELSE 'exact'
+  END AS end_kind,
+  CASE WHEN MAX(date_precision) IS NULL THEN CAST(NULL AS VARCHAR)
+       WHEN MIN(date_precision) = MAX(date_precision) THEN MAX(date_precision) ELSE 'mixed' END AS date_precision,
+  MIN(validity_basis) AS date_basis,
+  COALESCE(MAX(last_observed_on), MAX(first_observed_on)) AS observed_at,
+  MIN(evidence_locator) AS evidence_locator,
+  CASE WHEN MIN(ep_pub) = 1 THEN 'publishable' ELSE 'internal_evidence_only' END AS audience
+FROM islands
+GROUP BY
+  relationship_key,
+  asserted_by,
+  island_id,
+  relationship_type,
+  subject_kind,
+  subject_system,
+  subject_identifier,
+  subject_entity_id,
+  object_kind,
+  object_system,
+  object_identifier,
+  object_entity_id

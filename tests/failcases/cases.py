@@ -7,7 +7,7 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 from spicyentities._seed_data import SEED_SPONSOR_MENTION, _edge, _judgement
-from spicyentities.guards import relationship_id, relationship_key
+from spicyentities.guards import WITNESS_REVISION_HOLDS, relationship_id, relationship_key
 from spicyentities.ledger import Ledger
 
 Rows = dict[str, list[dict[str, Any]]]
@@ -53,7 +53,7 @@ def dime_wrong_person(rows: Rows, ledger: Ledger) -> None:
     rows["linked/entity-identifiers"].append({
         "entity_kind": "person", "source_system": "bonica_rid", "source_identifier": "cand1610",
         "person_id": ledger.id_for("person", "bioguide", "J000013"), "org_id": None, "is_primary": False,
-        "valid_from": None, "valid_through": None,
+        "valid_from": None, "valid_through": None, "audience": "publishable",
     })
 
 
@@ -74,6 +74,7 @@ def two_ueis(rows: Rows, ledger: Ledger) -> None:
     rows["linked/entity-identifiers"].append({
         "entity_kind": "organization", "source_system": "sam", "source_identifier": "ZZQMY5SGNE99",
         "person_id": None, "org_id": three_m, "is_primary": False, "valid_from": None, "valid_through": None,
+        "audience": "publishable",
     })
 
 
@@ -101,17 +102,17 @@ def renamed_agency(rows: Rows, ledger: Ledger) -> None:
     slug.update(org_id=ROGUE_ORG, is_primary=True, valid_through=None)
 
 
-@case("judgement-outside-the-closed-list", "guard:closed-list:entity_judgements.judgement")
+@case("judgement-outside-the-closed-list", "guard:closed-list:entity_judgements")
 def bad_judgement(rows: Rows, ledger: Ledger) -> None:
     rows["linked/entity-judgements"][0]["judgement"] = "probable"
 
 
-@case("person-primary-role-outside-the-closed-list", "guard:closed-list:people.primary_role")
+@case("person-primary-role-outside-the-closed-list", "guard:closed-list:people")
 def bad_person_primary_role(rows: Rows, ledger: Ledger) -> None:
     rows["linked/people"][0]["primary_role"] = "unknown_civic_role"
 
 
-@case("evidence-grade-as-a-score", "guard:closed-list:entity_judgements.evidence_grade")
+@case("evidence-grade-as-a-score", "guard:closed-list:entity_judgements")
 def float_grade(rows: Rows, ledger: Ledger) -> None:
     rows["linked/entity-judgements"][0]["evidence_grade"] = "0.97"
 
@@ -418,7 +419,7 @@ def duplicate_episode(rows: Rows, ledger: Ledger) -> None:
     rows["linked/entity-relationships"].append({**edge, "relationship_id": "rel-00000000000000e1"})
 
 
-@case("asserter-outside-the-closed-list", "guard:closed-list:entity_relationships.asserted_by")
+@case("asserter-outside-the-closed-list", "guard:closed-list:entity_relationships")
 def unknown_asserter(rows: Rows, ledger: Ledger) -> None:
     _seed_edge(rows, "lobbies_for")["asserted_by"] = "scraper:opensecrets"
 
@@ -437,17 +438,17 @@ def court_two_ids(rows: Rows, ledger: Ledger) -> None:
     rows["linked/entity-identifiers"].append({
         "entity_kind": "organization", "source_system": "courtlistener_court", "source_identifier": "akdx",
         "person_id": None, "org_id": ledger.id_for("organization", "courtlistener_court", "akd"),
-        "is_primary": False, "valid_from": None, "valid_through": None,
+        "is_primary": False, "valid_from": None, "valid_through": None, "audience": "publishable",
     })
 
 
-@case("cgac-indexed-as-a-merge-key", "guard:closed-list:entity_identifiers.source_system")
+@case("cgac-indexed-as-a-merge-key", "guard:closed-list:entity_identifiers")
 def cgac_identifier(rows: Rows, ledger: Ledger) -> None:
     # REF-083: CGAC sits on up to 67 Federal Hierarchy records; it is an attribute, never an identifier.
     rows["linked/entity-identifiers"].append({
         "entity_kind": "organization", "source_system": "cgac", "source_identifier": "075",
         "person_id": None, "org_id": ledger.id_for("organization", "federal_agencies", "health-and-human-services-department"),
-        "is_primary": False, "valid_from": None, "valid_through": None,
+        "is_primary": False, "valid_from": None, "valid_through": None, "audience": "publishable",
     })
 
 
@@ -494,7 +495,7 @@ def malformed_local_identifier(rows: Rows, ledger: Ledger) -> None:
     rows["linked/entity-identifiers"].append({
         "entity_kind": "organization", "source_system": "ecfr_agency", "source_identifier": "Agriculture Department",
         "person_id": None, "org_id": ledger.id_for("organization", "sam", "YLQMY5SGNE55"), "is_primary": False,
-        "valid_from": None, "valid_through": None,
+        "valid_from": None, "valid_through": None, "audience": "publishable",
     })
 
 
@@ -644,13 +645,13 @@ def _add_wpm_witness(
     rows["linked/entity-identifiers"].append({
         "entity_kind": "person", "source_system": "ct_witness_appearance", "source_identifier": primary_wk,
         "person_id": person_id, "org_id": None, "is_primary": True,
-        "valid_from": date(2021, 1, 1), "valid_through": None,
+        "valid_from": date(2021, 1, 1), "valid_through": None, "audience": audience,
     })
     if secondary_wk is not None:
         rows["linked/entity-identifiers"].append({
             "entity_kind": "person", "source_system": "ct_witness_appearance", "source_identifier": secondary_wk,
             "person_id": person_id, "org_id": None, "is_primary": False,
-            "valid_from": date(2022, 1, 1), "valid_through": None,
+            "valid_from": date(2022, 1, 1), "valid_through": None, "audience": audience,
         })
     if with_admission:
         rows["source/witness-public-mint-admissions"].append({
@@ -736,7 +737,7 @@ def fec_candidate_malformed_id_with_pii(rows: Rows, ledger: Ledger) -> None:
     rows["linked/entity-identifiers"].append({
         "entity_kind": "person", "source_system": "fec_candidate", "source_identifier": "H8CA99991-5551234",
         "person_id": ledger.id_for("person", "bioguide", "X999991"), "org_id": None,
-        "is_primary": False, "valid_from": None, "valid_through": None,
+        "is_primary": False, "valid_from": None, "valid_through": None, "audience": "internal_evidence_only",
     })
 
 
@@ -858,3 +859,32 @@ def walk_cycle(rows: Rows, ledger: Ledger) -> None:
     # NCLIS's functions went to IMLS (2010-12-22); a reversed copy of the event sends IMLS back to NCLIS.
     _step(rows, _agency(ledger, "institute-of-museum-and-library-services"), "deactivated",
           _agency(ledger, "national-commission-on-libraries-and-information-science"), "failcase: reversed transfer")
+
+
+@case("overlapping-end-dated-once-per-entity-values", "guard:merge-gives-two-once-per-entity-values")
+def overlapping_end_dated_once_per_entity(rows: Rows, ledger: Ledger) -> None:
+    # Wave 2A: two overlapping historical (end-dated) once_per_entity identifiers on one entity must refuse.
+    three_m = ledger.id_for("organization", "sam", "YLQMY5SGNE55")
+    for lei, vf, vt in (("5493001KJTIIGC8Y1R12", date(2010, 1, 1), date(2015, 12, 31)),
+                        ("5493001KJTIIGC8Y1R13", date(2014, 1, 1), date(2018, 12, 31))):
+        rows["linked/entity-identifiers"].append({
+            "entity_kind": "organization", "source_system": "lei", "source_identifier": lei,
+            "person_id": None, "org_id": three_m, "is_primary": False,
+            "valid_from": vf, "valid_through": vt, "audience": "publishable",
+        })
+
+
+@case("publishable-identifier-on-internal-entity", "guard:identifier-audience")
+def publishable_id_on_internal_entity(rows: Rows, ledger: Ledger) -> None:
+    # Wave 2A: a publishable identifier cannot sit on an internal_evidence_only entity.
+    _row(rows, "linked/entity-identifiers", source_system="bioguide", source_identifier="X999991")["audience"] = "publishable"
+
+
+@case("publishable-witness-revision-hold-identifier", "guard:identifier-audience")
+def publishable_witness_revision_hold_id(rows: Rows, ledger: Ledger) -> None:
+    # Wave 2A: a WITNESS_REVISION_HOLDS ct_witness_appearance key can never carry audience = 'publishable'.
+    rows["linked/entity-identifiers"].append({
+        "entity_kind": "person", "source_system": "ct_witness_appearance", "source_identifier": WITNESS_REVISION_HOLDS[0],
+        "person_id": ledger.id_for("person", "bioguide", "C001054"), "org_id": None, "is_primary": False,
+        "valid_from": date(2020, 1, 1), "valid_through": None, "audience": "publishable",
+    })

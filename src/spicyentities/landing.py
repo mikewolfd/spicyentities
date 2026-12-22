@@ -302,15 +302,25 @@ class Landing:
     nominations: Any = None
 
 
+def _intervals_overlap(
+    vf1: date | None,
+    vt1: date | None,
+    vf2: date | None,
+    vt2: date | None,
+) -> bool:
+    """Inclusive date-interval overlap where None means unbounded."""
+    return (vt1 is None or vf2 is None or vt1 >= vf2) and (vt2 is None or vf1 is None or vt2 >= vf1)
+
+
 class Index:
-    """Entities under construction: each value has one owner, each once_per_entity system one current value."""
+    """Entities under construction: each value has one owner, each once_per_entity system disjoint intervals."""
 
     def __init__(self, landing: Landing, queue: Callable[..., None]) -> None:
         self.landing = landing
         self.queue = queue
         self.specs: dict[Node, dict[str, Any]] = {}
         self.owner: dict[tuple[str, Node], Node] = {}  # (kind, node) -> entity anchor
-        self.current: dict[tuple[Node, str], str] = {}  # (anchor, system) -> current once_per_entity value
+        self.once_intervals: dict[tuple[Node, str], list[tuple[str, date | None, date | None]]] = {}
         # E3 section 6: values that are attributes, never identifiers or merge keys (shared OPEIDs). attach refuses them.
         self.never_keys: set[Node] = set()
 
@@ -320,10 +330,10 @@ class Index:
             raise ValueError(f"Anchor {anchor} fails its system's pattern; check grammar before minting")
         self.specs[anchor] = spec
         self.landing.specs.append(spec)
-        for system, value, _, _, valid_through in list(spec["identifiers"]):
+        for system, value, _, valid_from, valid_through in list(spec["identifiers"]):
             self.owner[(spec["kind"], (system, value))] = anchor
-            if valid_through is None and once_per_entity(system):
-                self.current[(anchor, system)] = value
+            if once_per_entity(system):
+                self.once_intervals.setdefault((anchor, system), []).append((value, valid_from, valid_through))
 
     def entity_of(self, kind: str, node: Node) -> Node | None:
         return self.owner.get((kind, node))
@@ -350,15 +360,16 @@ class Index:
                            kind, node, None, "identifier", None, method, locator, f"proposed holder {anchor[0]}:{anchor[1]}",
                            source)
             return False
-        if valid_through is None and once_per_entity(system):
-            other = self.current.get((anchor, system))
-            if other is not None and other != value:
-                if not quiet:
-                    self.queue(category, f"the entity already holds {system} {other}; {system} is once_per_entity",
-                               kind, node, None, "identifier", None, method, locator,
-                               f"entity anchored at {anchor[0]}:{anchor[1]}", source)
-                return False
-            self.current[(anchor, system)] = value
+        if once_per_entity(system):
+            existing = self.once_intervals.get((anchor, system), ())
+            for other, ovf, ovt in existing:
+                if other != value and _intervals_overlap(valid_from, valid_through, ovf, ovt):
+                    if not quiet:
+                        self.queue(category, f"the entity already holds {system} {other}; {system} is once_per_entity",
+                                   kind, node, None, "identifier", None, method, locator,
+                                   f"entity anchored at {anchor[0]}:{anchor[1]}", source)
+                    return False
+            self.once_intervals.setdefault((anchor, system), []).append((value, valid_from, valid_through))
         self.owner[(kind, node)] = anchor
         self.specs[anchor]["identifiers"].append((system, value, False, valid_from, valid_through))
         return True

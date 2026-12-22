@@ -43,7 +43,7 @@ from urllib.parse import unquote, urlsplit
 
 from spicyentities import lobbying_profiles as lp
 from spicyentities.acquisitions.manifest import sha256_file
-from spicyentities.guards import CURRENT_STATUSES
+from spicyentities.guards import CURRENT_STATUSES, validate_lobbying_link_grade
 from spicyentities.names import normalized_sql
 
 HEARING_RULE = "lda-hearing-lobbying@1"
@@ -117,6 +117,13 @@ def _ensure_optional_views(con: Any) -> None:
         ),
         "in_catalog_digests": (
             "SELECT CAST(NULL AS VARCHAR) AS dataset, CAST(NULL AS VARCHAR) AS file_sha256 WHERE FALSE"
+        ),
+        "in_discrepancy_holds": (
+            "SELECT CAST(NULL AS BIGINT) AS pid, CAST(NULL AS VARCHAR) AS filing_uuid, "
+            "CAST(NULL AS BIGINT) AS entry_index, CAST(NULL AS VARCHAR) AS mapping_judgement_id, "
+            "CAST(NULL AS VARCHAR) AS discrepancy_kind, CAST(NULL AS VARCHAR) AS recommended_action, "
+            "CAST(NULL AS VARCHAR) AS recommended_target_org_id, CAST(NULL AS VARCHAR) AS rationale, "
+            "CAST(NULL AS VARCHAR) AS evidence_locator WHERE FALSE"
         ),
     }
     for name, sql in defaults.items():
@@ -914,6 +921,11 @@ WHERE k.link_kind = 'accepted_identifier'
   AND o.audience = '{PUBLIC_AUDIENCE}'
   AND o.status IN ({lp._quoted(CURRENT_STATUSES)})
   AND k.prior_judgement_id IS NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM in_discrepancy_holds AS dh
+    WHERE dh.filing_uuid IS NOT NULL
+      AND EXISTS (SELECT 1 FROM unnest(k.evidence_locators) AS _el(loc) WHERE contains(_el.loc, dh.filing_uuid))
+  )
   {judg_pub_check}""")
 
     # Public decisions: one row per scoped profile, strictly redacted of internal-only orgs,
@@ -989,7 +1001,12 @@ WHERE audience = '{PUBLIC_AUDIENCE}'
   AND link_kind = 'accepted_identifier'
   AND link_decision = 'accepted'
   AND link_status = 'accepted'
-  AND prior_judgement_id IS NULL""")
+  AND prior_judgement_id IS NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM in_discrepancy_holds AS dh
+    WHERE dh.filing_uuid IS NOT NULL
+      AND EXISTS (SELECT 1 FROM unnest(evidence_locators) AS _el(loc) WHERE contains(_el.loc, dh.filing_uuid))
+  )""")
 
 
 def _verify_invariants(con: Any, *, assert_disjoint_from_comments: bool = True) -> None:
@@ -1102,6 +1119,12 @@ def _verify_invariants(con: Any, *, assert_disjoint_from_comments: bool = True) 
             raise ValueError(
                 f"Population-separation violation: {overlap} difference-cohort ID(s) overlap ss-eych comment_delta"
             )
+
+    # REF-035 evidence-grade enforcement across every emitted link.
+    for link_kind, decision, evidence_grade in con.execute(
+        "SELECT DISTINCT link_kind, decision, evidence_grade FROM hl_links"
+    ).fetchall():
+        validate_lobbying_link_grade(link_kind, decision, evidence_grade)
 
 
 def reconcile(

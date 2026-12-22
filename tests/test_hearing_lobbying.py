@@ -1004,3 +1004,46 @@ def test_decision_id_reused_across_populations_and_negated_ownership_rejected(wo
             comment_profile_check={"client": {"atlas": 999, "overlap": 0}, "registrant": {"atlas": 0, "overlap": 0}},
         )
 
+
+def test_discrepancy_holds_exclude_challenged_filing_from_public_views(world: HearingWorld) -> None:
+    """Explicit discrepancy holds keep challenged filings out of public views without hiding clean filings."""
+    world.identifier("lda_client", "174940", "org:nab")
+    world.organization("org:clean", "CLEAN ORG", state="VA", audience="publishable", anchor=("sam", "CLEANORG0001"))
+    world.client("222001", "70175", "CLEAN ORG", "VA")
+    world.filing("f-clean-222001", "70175", "222001", client_name="CLEAN ORG", registrant_name="R")
+    world.identifier("lda_client", "222001", "org:clean")
+    world.diff_client("222001")
+    world.organization("org:lead", "LEAD ONLY ORG", state="NY", audience="publishable", anchor=("sam", "LEADONLY0001"))
+    world.client("222002", "70175", "LEAD ONLY ORG", "NY")
+    world.diff_client("222002")
+
+    con = world.run()
+    f_nab = rows(con, "SELECT first_filing_uuid FROM hl_decisions WHERE source_identifier = '174940'")[0]["first_filing_uuid"]
+    assert {r["left_identifier"] for r in rows(con, "SELECT left_identifier FROM hl_public_links")} == {"174940", "222001"}
+
+    holds = pa.Table.from_pylist([{
+        "pid": 1, "filing_uuid": f_nab, "entry_index": 0, "mapping_judgement_id": None,
+        "discrepancy_kind": "wrong_affiliate_geography",
+        "recommended_action": "hold_wrong_affiliate_and_reopen_filing",
+        "recommended_target_org_id": None, "rationale": "Test hold", "evidence_locator": None,
+    }], schema=pa.schema([
+        ("pid", pa.int64()), ("filing_uuid", pa.string()), ("entry_index", pa.int64()),
+        ("mapping_judgement_id", pa.string()), ("discrepancy_kind", pa.string()),
+        ("recommended_action", pa.string()), ("recommended_target_org_id", pa.string()),
+        ("rationale", pa.string()), ("evidence_locator", pa.string()),
+    ]))
+    con.register("_test_holds_tbl", holds)
+    con.execute("CREATE OR REPLACE TEMP VIEW in_discrepancy_holds AS SELECT * FROM _test_holds_tbl")
+    hl._build_hearing_tables(con, as_of=AS_OF)
+    hl._verify_invariants(con, assert_disjoint_from_comments=False)
+    assert {r["left_identifier"] for r in rows(con, "SELECT left_identifier FROM hl_public_links")} == {"222001"}
+
+    # Tampered grade on existing_org fails closed via guards.validate_lobbying_link_grade.
+    con.execute(
+        "CREATE OR REPLACE TEMP TABLE hl_links AS SELECT * REPLACE "
+        "(CASE WHEN link_kind = 'existing_org' THEN 'E3' ELSE evidence_grade END AS evidence_grade) FROM hl_links"
+    )
+    assert rows(con, "SELECT 1 FROM hl_links WHERE link_kind = 'existing_org'")
+    with pytest.raises(ValueError, match="existing_org"):
+        hl._verify_invariants(con, assert_disjoint_from_comments=False)
+

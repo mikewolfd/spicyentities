@@ -16,6 +16,7 @@ from typing import Any
 
 import spicy_docs_persons as persons
 
+from .guards import MENTION_SYSTEMS
 from .names import NAME_RULE, normalize_name, registered_key
 
 FORMAT = "spicyentities.resolver.v1"
@@ -148,6 +149,8 @@ class Resolver:
         nil = {"verdict": "ABSTAIN", "entity_id": None}
         ids = None
         if system is not None:
+            if system in MENTION_SYSTEMS:
+                return {**nil, "reason": "mention_key_not_assignable"}
             if system == "entity_id":
                 sql = f"SELECT {_FIELDS} FROM entity e WHERE e.id=?"
                 params = [identifier]

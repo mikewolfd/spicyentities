@@ -835,3 +835,240 @@ def test_load_inputs_verifies_as_of_against_catalog_and_merges_multi_version_fil
     # 4) Malformed as_of in reconcile() is refused.
     with pytest.raises(ValueError):
         lp.reconcile(con, as_of="2026-11-22' OR 1=1 --")
+
+
+PROPOSAL_SCHEMA: list[tuple[str, pa.DataType]] = [
+    ("pid", I), ("client_id", S), ("registrant_id", S), ("filing_uuid", S), ("entry_index", I),
+    ("source_table", S), ("relationship_type", S), ("name", S), ("client_name", S), ("registrant_name", S),
+    ("source_sha256", S), ("evidence_locator", S), ("filing_release", S), ("filing_year", I),
+    ("filing_period", S), ("valid_from", D), ("valid_through", D), ("client_valid_from", D),
+    ("client_valid_through", D), ("dt_posted", S), ("approved_id", S), ("mapping_judgement_id", S),
+    ("mapping_grade", S), ("mapping_method_version", S), ("country", S), ("state", S), ("city", S),
+    ("address", S), ("url", S), ("amendment_status", S), ("period_status", S),
+]
+
+
+def _register_proposals(con: duckdb.DuckDBPyConnection, proposals: list[dict[str, Any]], *,
+                        holds: list[dict[str, Any]] | None = None) -> None:
+    empty_row = {col: None for col, _ in PROPOSAL_SCHEMA}
+    normalized = [{**empty_row, **row} for row in proposals]
+    con.register("_in_proposals_tbl", pa.Table.from_pylist(normalized, schema=pa.schema(PROPOSAL_SCHEMA)))
+    con.execute("CREATE OR REPLACE TEMP VIEW in_proposals AS SELECT * FROM _in_proposals_tbl")
+    if holds is not None:
+        h_schema = pa.schema([
+            ("pid", I), ("filing_uuid", S), ("entry_index", I), ("mapping_judgement_id", S),
+            ("discrepancy_kind", S), ("recommended_action", S), ("recommended_target_org_id", S),
+            ("rationale", S), ("evidence_locator", S),
+        ])
+        h_empty = {f.name: None for f in h_schema}
+        con.register("_in_holds_tbl", pa.Table.from_pylist([{**h_empty, **h} for h in holds], schema=h_schema))
+        con.execute("CREATE OR REPLACE TEMP VIEW in_discrepancy_holds AS SELECT * FROM _in_holds_tbl")
+
+
+def _proposal_world() -> tuple[World, list[dict[str, Any]]]:
+    w = World()
+    # 1. Assigned client (already owned in entity_identifiers on a current org).
+    w.registrant("9001", "Assigned Firm LLC")
+    w.client("1001", "9001", "Assigned Co Inc", self_select=False)
+    w.organization("org:assigned1", "Assigned Co Inc", state="DC", anchor=("sam", "ASSIGNED0001"))
+    w.identifier("lda_client", "1001", "org:assigned1")
+
+    # 2. Proposed E2 self-filer client (same name, client_self_select=True, no existing org lead).
+    w.registrant("9002", "SelfCo Holdings Inc")
+    w.client("1002", "9002", "SelfCo Holdings Inc", self_select=True)
+
+    # 3. Proposed unique name+state existing_org lead (ungraded; distinct from assigned).
+    w.registrant("9003", "Outside Firm LLC")
+    w.client("1003", "9003", "Unique Lead Corp", state="NY", self_select=False)
+    w.organization("org:uniquelead", "Unique Lead Corp", state="NY", anchor=("sam", "UNIQUELEAD01"))
+
+    # 4. Ambiguous client (two active orgs share exact name).
+    w.registrant("9004", "Ambiguous Firm LLC")
+    w.client("1004", "9004", "Twin Name Inc", state="CA", self_select=False)
+    w.organization("org:twin1", "Twin Name Inc", state="CA", anchor=("sam", "TWIN00000001"))
+    w.organization("org:twin2", "Twin Name Inc", state="TX", anchor=("sec", "0001234567"))
+
+    # 5. Held (wrong affiliate geography: Madrid ES vs Brasil affiliate, while client IS an E2 self-filer!).
+    w.registrant("9005", "Santander Holdings USA, Inc.", state="MA")
+    w.client("1005", "9005", "Santander Holdings USA, Inc.", state="MA", self_select=True)
+    w.organization("org:sant_br", "Banco Santander (Brasil) S.A.", state=None, anchor=("sec", "0001471055"))
+    w.organization("org:sant_es", "BANCO SANTANDER, S.A.", state=None, anchor=("sam", "QM43SMYLMDE4"))
+
+    # 6. Ambiguous duplicate split ID (Verisk SEC vs SAM).
+    w.registrant("9006", "Federal Advisors LLC")
+    w.client("1006", "9006", "Insurance Services Office, Inc.", state="NJ", self_select=None)
+    w.organization("org:verisk_sec", "Verisk Analytics, Inc.", state=None, anchor=("sec", "0001442145"))
+    w.organization("org:verisk_sam", "VERISK ANALYTICS, INC.", state="NJ", anchor=("sam", "NA3EHAFMMNB7"))
+
+    # 7. Held (legal-form & state mismatch: 1X Inc CA vs LLC WY).
+    w.registrant("9007", "Miller Firm LLC", state="TX")
+    w.client("1007", "9007", "1X TECHNOLOGIES, INC.", state="CA", self_select=False)
+    w.organization("org:onex_llc", "1X TECHNOLOGIES LLC", state="WY", anchor=("sam", "F63DMWWZSYB8"))
+
+    # 8. Held (prior negative judgement rejecting self-filer pair).
+    w.registrant("9008", "Negated Pair Inc")
+    w.client("1008", "9008", "Negated Pair Inc", self_select=True)
+    w.rows["in_judgements"].append({
+        "judgement_id": "jdg-neg-1008", "entity_kind": "organization",
+        "left_source_system": "lda_client", "left_source_identifier": "1008",
+        "right_source_system": "lda_registrant", "right_source_identifier": "9008",
+        "judgement": "negative", "retracted_at": None,
+    })
+
+    # 9. Held (open prior review-queue hold).
+    w.registrant("9009", "Queued Firm LLC")
+    w.client("1009", "9009", "Queued Firm LLC", self_select=True)
+    w.rows["in_review_queue"].append({
+        "queue_id": "rq-open-1009", "category": "lda-profile-hold",
+        "left_source_system": "lda_client", "left_source_identifier": "1009",
+        "right_source_system": None, "right_source_identifier": None,
+        "disposition": "held", "ruling": None,
+    })
+
+    # 10. Held (absent from retained version, present only in later).
+    w.registrant("9010", "Later Firm LLC", versions=(LATER,))
+    w.client("1010", "9010", "Later Client Inc", versions=(LATER,))
+
+    # 11. Missing (in scope with no record in any pinned LDA source version).
+    w.rows["in_scope"].append({"key_hash": "k-missing", "channel": "client", "ref": "1011", "variant": 0})
+
+    # Positive mention judgements (E5 snapshot mappings) for discrepancy cases.
+    for jid, mention, sys_name, ident in (
+        ("jdg-sant-e5", "lda-foreign-entity:sant", "sec", "0001471055"),
+        ("jdg-verisk-e5", "lda-affiliated-org:verisk", "sec", "0001442145"),
+        ("jdg-onex-e5", "lda-affiliated-org:onex", "sam", "F63DMWWZSYB8"),
+    ):
+        w.rows["in_judgements"].append({
+            "judgement_id": jid, "entity_kind": "organization",
+            "left_source_system": "org_mention", "left_source_identifier": mention,
+            "right_source_system": sys_name, "right_source_identifier": ident,
+            "judgement": "positive", "retracted_at": None,
+        })
+
+    def prop(pid: int, cid: str, rid: str, party: str, *, table: str = "lobbying_affiliated_organizations",
+             rel: str = "affiliated_organization", target: str | None = None, jid: str | None = None,
+             country: str = "US", state: str | None = "DC", city: str | None = "Washington") -> dict[str, Any]:
+        return {
+            "pid": pid, "client_id": cid, "registrant_id": rid,
+            "filing_uuid": f"00000000-0000-0000-0000-{pid:012d}", "entry_index": 0,
+            "source_table": table, "relationship_type": rel, "name": party,
+            "client_name": f"client-{cid}", "registrant_name": f"reg-{rid}",
+            "source_sha256": f"sha256:{pid:064x}",
+            "evidence_locator": f"spicy-regs:{table}@sha256:{'a' * 64}#{pid}",
+            "filing_release": "gen/test", "filing_year": 2026, "filing_period": "first_quarter",
+            "valid_from": date(2026, 1, 1), "valid_through": date(2026, 3, 31),
+            "dt_posted": "2026-03-30 12:00:00+00",
+            "approved_id": target, "mapping_judgement_id": jid,
+            "mapping_grade": "E5" if jid else None,
+            "mapping_method_version": "org-mention-resolve@v1" if jid else None,
+            "country": country, "state": state, "city": city,
+        }
+
+    proposals = [
+        prop(1, "1001", "9001", "Assigned Party Inc", target="org:assigned1"),
+        prop(2, "1002", "9002", "SelfCo Affiliate Inc"),
+        prop(3, "1003", "9003", "Unique Lead Partner Inc", target="org:uniquelead"),
+        prop(4, "1004", "9004", "Twin Partner Inc", target="org:twin1"),
+        prop(5, "1005", "9005", "BANCO SANTANDER, S.A.", table="lobbying_foreign_entities",
+             rel="foreign_entity_interest", target="org:sant_br", jid="jdg-sant-e5",
+             country="ES", state=None, city="Madrid"),
+        prop(6, "1006", "9006", "VERISK ANALYTICS, INC.", target="org:verisk_sec", jid="jdg-verisk-e5",
+             state="NJ", city="Jersey City"),
+        prop(7, "1007", "9007", "1X TECHNOLOGIES, INC.", target="org:onex_llc", jid="jdg-onex-e5",
+             state="CA", city="San Carlos"),
+        prop(8, "1008", "9008", "Negated Affiliate Inc"),
+        prop(9, "1009", "9009", "Queued Affiliate Inc"),
+        prop(10, "1010", "9010", "Later Affiliate Inc"),
+        prop(11, "1011", "9011", "Missing Affiliate Inc"),
+    ]
+    return w, proposals
+
+
+def test_reconcile_proposals_outcomes_discrepancies_and_guards():
+    from spicyentities.guards import validate_lobbying_link_grade
+
+    w, proposals = _proposal_world()
+    con = w.run()
+    _register_proposals(con, proposals)
+    lp.reconcile_proposals(con, as_of=AS_OF)
+
+    by_pid = {r["pid"]: r for r in rows(con, "SELECT * FROM lp_proposal_outcomes ORDER BY pid")}
+    by_cid = {r["client_id"]: r for r in rows(con, "SELECT * FROM lp_client_outcomes ORDER BY client_id")}
+    assert len(by_pid) == 11 and len(by_cid) == 11
+
+    # All 5 outcome buckets exercised and kept strictly distinct.
+    assert by_pid[1]["outcome"] == "assigned" and by_pid[1]["approved_org_id"] == "org:assigned1"
+    assert by_pid[2]["outcome"] == "proposed" and by_pid[2]["approved_org_id"] is None
+    assert by_pid[2]["self_filer_evidence_grade"] == "E2"
+    assert by_pid[3]["outcome"] == "proposed" and by_pid[3]["approved_org_id"] is None
+    assert by_pid[3]["self_filer_evidence_grade"] is None
+    assert by_pid[4]["outcome"] == "ambiguous" and by_pid[4]["approved_org_id"] is None
+    # Santander: client 1005 stays a valid E2 self-filer proposal; proposal 5 is held for wrong affiliate!
+    assert by_cid["1005"]["outcome"] == "proposed" and by_cid["1005"]["self_filer_evidence_grade"] == "E2"
+    assert by_pid[5]["outcome"] == "held" and by_pid[5]["outcome_reason"] == "held_identity_discrepancy"
+    assert by_pid[5]["discrepancy_kinds"] == ["wrong_affiliate_geography"]
+    assert by_pid[5]["recommended_target_org_ids"] == ["org:sant_es"]
+    # Verisk: duplicate split ID held for review as ambiguous, never auto-merged.
+    assert by_pid[6]["outcome"] == "ambiguous" and by_pid[6]["outcome_reason"] == "duplicate_split_id_ambiguous"
+    assert by_pid[6]["discrepancy_kinds"] == ["duplicate_split_id"]
+    # 1X: legal-form & state mismatch held.
+    assert by_pid[7]["outcome"] == "held" and by_pid[7]["outcome_reason"] == "held_identity_discrepancy"
+    assert by_pid[7]["discrepancy_kinds"] == ["legal_form_state_mismatch"]
+    # Prior negative, open hold, later-only version, and missing source record.
+    assert by_pid[8]["outcome"] == "held" and by_pid[8]["outcome_reason"] == "rejected_prior_negative"
+    assert by_pid[9]["outcome"] == "held" and by_pid[9]["outcome_reason"] == "held_prior_review_queue"
+    assert by_pid[10]["outcome"] == "held" and by_pid[10]["outcome_reason"] == "held_source_version"
+    assert by_pid[11]["outcome"] == "missing" and by_pid[11]["outcome_reason"] == "held_no_source_record"
+
+    # Decision IDs are reused from lp_decisions; native keys/dates/locators preserved.
+    dec_ids = {r["source_identifier"]: r["decision_id"] for r in rows(
+        con, "SELECT source_identifier, decision_id FROM lp_decisions WHERE source_system = 'lda_client'"
+    )}
+    for cid, expected in dec_ids.items():
+        assert by_cid[cid]["decision_id"] == expected
+    assert by_pid[5]["valid_from"] == date(2026, 1, 1) and by_pid[5]["knowledge_date"] == date(2026, 3, 30)
+    assert by_pid[5]["evidence_locator"].startswith("spicy-regs:lobbying_foreign_entities@sha256:")
+    assert lp.proposal_summary(con)["totals"]["assigned_from_proposal_count"] == 0
+
+    # REF-035 guardrails reject disallowed merge bases and wrong grades.
+    for bad_basis in ("name", "state", "address", "network", "connected_component", "ein"):
+        with pytest.raises(ValueError, match="Disallowed lobbying merge basis"):
+            validate_lobbying_link_grade("self_filer", "proposed", "E2", basis=bad_basis)
+    with pytest.raises(ValueError, match="must carry E2"):
+        validate_lobbying_link_grade("self_filer", "proposed", "E1")
+    with pytest.raises(ValueError, match="existing_org"):
+        validate_lobbying_link_grade("existing_org", "review_name_state", "E3")
+    with pytest.raises(ValueError, match="must carry E1"):
+        validate_lobbying_link_grade("accepted_identifier", "accepted", "E2")
+
+
+def test_reconcile_proposals_deterministic_replay_and_withdrawal(tmp_path: Path):
+    w, proposals = _proposal_world()
+    con1 = w.run()
+    _register_proposals(con1, proposals)
+    lp.reconcile_proposals(con1, as_of=AS_OF)
+    h1 = lp.export_proposals(con1, tmp_path / "run1")
+
+    # Reversed input order across tables yields byte-identical CSV digests.
+    w_rev = World()
+    w_rev.rows = {name: list(reversed(items)) for name, items in w.rows.items()}
+    con2 = w_rev.run()
+    _register_proposals(con2, list(reversed(proposals)))
+    lp.reconcile_proposals(con2, as_of=AS_OF)
+    h2 = lp.export_proposals(con2, tmp_path / "run2")
+    assert h1 == h2
+
+    # Retracting a challenged judgement withdraws only that proposal and clears proposed_target_org_id.
+    w_wd = copy.deepcopy(w)
+    for row in w_wd.rows["in_judgements"]:
+        if row["judgement_id"] == "jdg-sant-e5":
+            row["retracted_at"] = datetime(2026, 12, 22, 0, 0, tzinfo=UTC)
+    con_wd = w_wd.run()
+    _register_proposals(con_wd, proposals)
+    lp.reconcile_proposals(con_wd, as_of=AS_OF)
+    by_pid = {r["pid"]: r for r in rows(con_wd, "SELECT * FROM lp_proposal_outcomes ORDER BY pid")}
+    assert by_pid[5]["withdrawn"] is True
+    assert by_pid[5]["outcome"] == "held"
+    assert by_pid[5]["outcome_reason"] == "mapping_judgement_retracted"
+    assert by_pid[5]["proposed_target_org_id"] is None
+    assert by_pid[2]["outcome"] == "proposed" and by_pid[2]["withdrawn"] is False

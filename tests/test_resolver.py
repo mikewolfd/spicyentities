@@ -98,6 +98,11 @@ def test_bound_reader_and_filters(packed):
         assert r.resolve("Expired")["verdict"] == "ABSTAIN"
         assert r.resolve(source_system="sam", source_identifier="EXPIRED")["verdict"] == "ABSTAIN"
         assert r.resolve("Old Hart", source_system="sam", source_identifier="ACTIVE")["verdict"] == "ABSTAIN"
+        assert r.resolve(source_system="org_mention", source_identifier="lda-affiliated-org:0123456789abcdef") == {
+            "release_id": r.release_id, "as_of_date": r.as_of.isoformat(),
+            "verdict": "ABSTAIN", "entity_id": None, "reason": "mention_key_not_assignable",
+        }
+        assert r.resolve(source_system="person_mention", source_identifier="witness:0123456789abcdef")["reason"] == "mention_key_not_assignable"
         assert r.resolve(source_system="sam", source_identifier="ACTIVE")["entity_id"] == "org:b"
         redirect = r.resolve(source_system="entity_id", source_identifier="org:d")
         assert redirect["entity_id"] == "org:d"

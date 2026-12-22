@@ -25,7 +25,8 @@ FIELDS = (
     civic._fields("url,filing_uuid,dt_posted," + civic._FILING_ADDRESS)
     + f",registrant STRUCT({civic._fields('id,name,' + civic._ADDRESS)}),"
     + f"client STRUCT({civic._fields('id,name,state,country')}),"
-    + f"affiliated_organizations STRUCT({civic._fields('name,' + civic._ADDRESS)})[]"
+    + f"affiliated_organizations STRUCT({civic._fields('name,' + civic._ADDRESS)})[],"
+    + f"foreign_entities STRUCT({civic._fields('name,address,city,state,country')})[]"
 )
 
 
@@ -142,23 +143,39 @@ def _batch(db, batch, denied):
 
 def _role(role, profile=False):
     affiliate = role == "affiliate"
+    foreign = role == "foreign_entity"
     if affiliate:
         source = "lobbying_affiliated_organizations"
         party = "party"
         key = "item.filing_uuid||'/'||idx"
         table = """(SELECT *,unnest(item.affiliated_organizations) party,
             generate_subscripts(item.affiliated_organizations,1)-1 idx FROM records)"""
+    elif foreign:
+        source = "lobbying_foreign_entities"
+        party = "party"
+        key = "item.filing_uuid||'/'||idx"
+        table = """(SELECT *,unnest(item.foreign_entities) party,
+            generate_subscripts(item.foreign_entities,1)-1 idx FROM records)"""
     else:
         source = f"lobbying_{role}s" if profile else "lobbying_filings"
         party = f"item.{role}"
         key = party + ".id"
         table = "records"
-    system = "lda_affiliate_mention" if affiliate else "lda_" + role
-    valid = "true" if affiliate else f"regexp_full_match({key},{lit(system_pattern(system))})"
+    system = (
+        "lda_affiliate_mention"
+        if affiliate
+        else "lda_foreign_entity_mention"
+        if foreign
+        else "lda_" + role
+    )
+    valid = "true" if (affiliate or foreign) else f"regexp_full_match({key},{lit(system_pattern(system))})"
     if role == "client":
         fields = ["NULL::VARCHAR"] * 6
         if profile:
             fields[3], fields[5] = "item.client.state", "item.client.country"
+    elif foreign:
+        # Hold foreign-entity parties without promoting unclassified names or amounts.
+        fields = ["party.address", "NULL::VARCHAR", "party.city", "party.state", "NULL::VARCHAR", "party.country"]
     elif profile or affiliate:
         fields = [
             party + ".address_1",
@@ -167,13 +184,15 @@ def _role(role, profile=False):
         ]
     else:
         fields = ["item." + f for f in civic._FILING_ADDRESS.split(",")]
-    record = key if affiliate or profile else "item.filing_uuid"
+    record = key if (affiliate or foreign or profile) else "item.filing_uuid"
+    name_guard = "nullif(trim(party.name),'') IS NOT NULL" if foreign else civic._organization(party + ".name")
+    label_expr = "NULL::VARCHAR" if foreign else f"{party}.name"
     return f"""SELECT sha,pos,item.filing_uuid uuid, '{source}' AS source,
         '{role}' AS role, '{system}' AS source_system, {key} AS source_id,
-        {record} AS record_id, {'idx::VARCHAR' if affiliate else 'NULL::VARCHAR'} AS idx,
+        {record} AS record_id, {'idx::VARCHAR' if (affiliate or foreign) else 'NULL::VARCHAR'} AS idx,
         {'NULL::DATE' if profile else 'try_cast(item.dt_posted AS TIMESTAMPTZ)::DATE'} AS posted,
-        {party}.name AS label, {civic._office(fields,'true')}
-        FROM {table} WHERE {valid} AND {civic._organization(party+'.name')}"""
+        {label_expr} AS label, {civic._office(fields,'true')}
+        FROM {table} WHERE {valid} AND {name_guard}"""
 
 
 def _scan(db, raw, distinct, stage, counts, denied):
@@ -181,14 +200,17 @@ def _scan(db, raw, distinct, stage, counts, denied):
     size = 0
     query = " UNION ALL ".join(
         _role(role, profile)
-        for role in ("client", "registrant", "affiliate")
-        for profile in ([False] if role == "affiliate" else [False, True])
+        for role in ("client", "registrant", "affiliate", "foreign_entity")
+        for profile in ([False] if role in ("affiliate", "foreign_entity") else [False, True])
     )
 
     def flush():
         counts["filings"] += _batch(db, batch, denied)
         counts["affiliate_occurrences"] += db.execute(
             "SELECT coalesce(sum(len(item.affiliated_organizations)),0) FROM records"
+        ).fetchone()[0]
+        counts["foreign_entity_occurrences"] += db.execute(
+            "SELECT coalesce(sum(len(item.foreign_entities)),0) FROM records"
         ).fetchone()[0]
         path = stage / f"batch-{counts['objects']}.parquet"
         db.execute(f"COPY ({query}) TO {lit(str(path))} (FORMAT parquet, COMPRESSION zstd)")
@@ -262,43 +284,61 @@ def _compare(db, stage, paths, counts):
         ("lobbying_filings", "client"),
         ("lobbying_filings", "registrant"),
         ("lobbying_affiliated_organizations", "affiliate"),
+        ("lobbying_foreign_entities", "foreign_entity"),
         ("lobbying_clients", "client"),
         ("lobbying_registrants", "registrant"),
     ):
         where = f"source='{source}' AND role='{role}'"
-        total = counts["affiliate_occurrences" if role == "affiliate" else "filings"]
+        total = counts[
+            "affiliate_occurrences"
+            if role == "affiliate"
+            else "foreign_entity_occurrences"
+            if role == "foreign_entity"
+            else "filings"
+        ]
         keys = "source,role,source_system,record_id,source_id,label," + ADDRESS
         db.execute(f"""CREATE OR REPLACE TEMP TABLE candidates AS
             SELECT {keys}, arg_min(struct_pack(sha,pos,uuid,idx,posted), (sha,pos)) AS witness,
                 count(*) AS copies FROM approved WHERE {where} GROUP BY ALL""")
         n, permitted = db.execute("SELECT count(*),coalesce(sum(copies),0) FROM candidates").fetchone()
-        # A withheld address cannot add a fact to an already-covered name.
-        # Compare exact values, including NULL, without normalizing spellings.
-        db.execute(f"CREATE OR REPLACE TEMP TABLE baseline AS SELECT * FROM selected WHERE {where}")
-        # Separate the two equality joins so DuckDB can use a hash table.
-        identity = "record_id,source_id,label"
-        empty = f"coalesce({ADDRESS}) IS NULL"
-        added = db.execute(f"""INSERT INTO additions BY NAME
-            SELECT a.* EXCLUDE(witness,copies), unnest(a.witness)
-            FROM (SELECT * FROM candidates WHERE {empty}) a
-            ANTI JOIN (
-                 SELECT {identity} FROM baseline UNION ALL
-                 SELECT {identity} FROM candidates WHERE NOT ({empty})
-            ) b USING({identity})
-            UNION ALL
-            SELECT a.* EXCLUDE(witness,copies), unnest(a.witness)
-            FROM (SELECT * FROM candidates WHERE NOT ({empty})) a
-            ANTI JOIN baseline b ON a.record_id=b.record_id AND a.source_id=b.source_id
-                AND a.label=b.label AND ({','.join('a.'+k for k in ADDRESS.split(','))})
-                      = ({','.join('b.'+k for k in ADDRESS.split(','))})
-            """).fetchone()[0]
-        addresses = db.execute(f"""UPDATE additions a SET kind='address'
-            WHERE a.source='{source}' AND a.role='{role}'
-            AND EXISTS (SELECT 1 FROM baseline b WHERE a.record_id=b.record_id
-                AND a.source_id=b.source_id AND a.label=b.label)""").fetchone()[0]
+        if role == "foreign_entity":
+            added = db.execute(
+                """INSERT INTO additions BY NAME
+                   SELECT a.* EXCLUDE(witness,copies), unnest(a.witness),
+                     'held_unclassified_foreign_party' AS kind
+                   FROM candidates a"""
+            ).fetchone()[0]
+            addresses = 0
+        else:
+            # A withheld address cannot add a fact to an already-covered name.
+            # Compare exact values, including NULL, without normalizing spellings.
+            db.execute(f"CREATE OR REPLACE TEMP TABLE baseline AS SELECT * FROM selected WHERE {where}")
+            # Separate the two equality joins so DuckDB can use a hash table.
+            identity = "record_id,source_id,label"
+            empty = f"coalesce({ADDRESS}) IS NULL"
+            added = db.execute(f"""INSERT INTO additions BY NAME
+                SELECT a.* EXCLUDE(witness,copies), unnest(a.witness)
+                FROM (SELECT * FROM candidates WHERE {empty}) a
+                ANTI JOIN (
+                     SELECT {identity} FROM baseline UNION ALL
+                     SELECT {identity} FROM candidates WHERE NOT ({empty})
+                ) b USING({identity})
+                UNION ALL
+                SELECT a.* EXCLUDE(witness,copies), unnest(a.witness)
+                FROM (SELECT * FROM candidates WHERE NOT ({empty})) a
+                ANTI JOIN baseline b ON a.record_id=b.record_id AND a.source_id=b.source_id
+                    AND a.label=b.label AND ({','.join('a.'+k for k in ADDRESS.split(','))})
+                          = ({','.join('b.'+k for k in ADDRESS.split(','))})
+                """).fetchone()[0]
+            addresses = db.execute(f"""UPDATE additions a SET kind='address'
+                WHERE a.source='{source}' AND a.role='{role}'
+                AND EXISTS (SELECT 1 FROM baseline b WHERE a.record_id=b.record_id
+                    AND a.source_id=b.source_id AND a.label=b.label)""").fetchone()[0]
+            db.execute("DROP TABLE baseline")
         reports[f"{source}/{role}"] = dict(
             address_only=addresses,
-            name_reports=added - addresses,
+            name_reports=added - addresses if role != "foreign_entity" else 0,
+            held_unclassified_foreign_parties=added if role == "foreign_entity" else 0,
             occurrences=total,
             held=total - permitted,
             repeated=permitted - n,
@@ -306,7 +346,6 @@ def _compare(db, stage, paths, counts):
             incremental=added,
         )
         db.execute("DROP TABLE candidates")
-        db.execute("DROP TABLE baseline")
     return reports
 
 
@@ -327,18 +366,21 @@ def _write(db, objects, target):
                     THEN IF(coalesce(address_line1,address_line2,city,region,postal_code) IS NULL,
                             'registrant_country','registrant_address')
              WHEN kind='address' THEN role||'_reported_address'
+             WHEN role='foreign_entity' THEN 'foreign_entities.name'
              WHEN source='lobbying_filings' THEN role||'.name' ELSE 'name' END AS field_path,
         'lobbying_filings@sha256:'||sha||'#/results/'||pos||CASE WHEN role='affiliate'
              THEN '/affiliated_organizations/'||idx
+             WHEN role='foreign_entity' THEN '/foreign_entities/'||idx
              WHEN source='lobbying_filings' THEN '' ELSE '/'||role END AS locator,
-        CASE WHEN source='lobbying_filings' THEN 'representation_filing' ELSE role||'_profile' END AS scope,
-        CASE WHEN role='affiliate' THEN idx WHEN source<>'lobbying_filings' THEN uuid END AS element_id,
-        IF(source='lobbying_filings' OR role='affiliate','lda:'||uuid,NULL) AS event_id,
-        IF(source='lobbying_filings' OR role='affiliate','filing',NULL) AS event_type,
-        IF(source='lobbying_filings' OR role='affiliate',role,NULL) AS participant_role,
+        CASE WHEN role='foreign_entity' THEN 'held_foreign_entity_mention'
+             WHEN source='lobbying_filings' THEN 'representation_filing' ELSE role||'_profile' END AS scope,
+        CASE WHEN role IN ('affiliate', 'foreign_entity') THEN idx WHEN source<>'lobbying_filings' THEN uuid END AS element_id,
+        IF(source='lobbying_filings' OR role IN ('affiliate', 'foreign_entity'),'lda:'||uuid,NULL) AS event_id,
+        IF(source='lobbying_filings' OR role IN ('affiliate', 'foreign_entity'),'filing',NULL) AS event_type,
+        IF(source='lobbying_filings' OR role IN ('affiliate', 'foreign_entity'),role,NULL) AS participant_role,
         posted AS observed_on, IF(posted IS NULL,'unknown','day') AS precision,
         CASE WHEN source='lobbying_filings' THEN 'filing_posted_utc'
-             WHEN role='affiliate' THEN 'filing' ELSE 'profile_snapshot' END AS date_basis,
+             WHEN role IN ('affiliate', 'foreign_entity') THEN 'filing' ELSE 'profile_snapshot' END AS date_basis,
         CASE WHEN source<>'lobbying_filings' THEN role||'_reported'
              WHEN role='registrant' THEN 'registrant_filing' END AS address_type, {ADDRESS}
         FROM additions JOIN objects USING(sha)""")
@@ -347,7 +389,8 @@ def _write(db, objects, target):
         f"""SELECT count(*),count(DISTINCT fact_id),
         count(*) FILTER (WHERE audience <> 'internal_evidence_only' OR relationship_key IS NOT NULL
             OR (kind='name' AND NOT {civic._organization('value')})
-            OR (kind='address' AND (value IS NOT NULL OR coalesce({ADDRESS}) IS NULL)))
+            OR (kind='address' AND (value IS NOT NULL OR coalesce({ADDRESS}) IS NULL))
+            OR (kind='held_unclassified_foreign_party' AND (value IS NOT NULL OR scope <> 'held_foreign_entity_mention')))
         FROM read_parquet(?)""",
         [str(target)],
     ).fetchone()
@@ -404,7 +447,7 @@ def _finish(root, out, stage, central_sha, selected_sha, counts, refused, denied
 
 
 def run(root, raw, central_sha, selected_sha):
-    for table in ("lobbying_filings", "lobbying_clients", "lobbying_affiliated_organizations"):
+    for table in ("lobbying_filings", "lobbying_clients", "lobbying_affiliated_organizations", "lobbying_foreign_entities"):
         require_allowed(table)
     if not inputs.authorized("raw", "lobbying-filings", "civic"):
         raise ValueError("unapproved source")

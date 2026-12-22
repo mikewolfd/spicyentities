@@ -75,6 +75,46 @@ EVIDENCE_GRADE_CONFIDENCE: Mapping[str, float] = {
 }
 DIRECT_ANCHOR_EVIDENCE_GRADE = "E1"
 DIRECT_ANCHOR_METHOD_VERSION = "anchor:direct@v1"
+# RefSpec REF-035 grade for explicit publisher client_self_select + matching normalized name (ADJUDICATION D8).
+SELF_FILER_EVIDENCE_GRADE = "E2"
+# Bases that may never assign, accept, propose, or grade a lobbying client identity link (ADJUDICATION D9).
+LOBBYING_DISALLOWED_MERGE_BASES = ("name", "state", "address", "network", "connected_component", "ein")
+
+
+def validate_lobbying_link_grade(
+    link_kind: str,
+    decision: str,
+    evidence_grade: str | None,
+    *,
+    basis: str | None = None,
+) -> None:
+    """Enforce RefSpec REF-035 grades and non-merge rules on lobbying client links."""
+    if evidence_grade is not None and evidence_grade not in EVIDENCE_GRADES:
+        raise ValueError(
+            f"Unknown REF-035 evidence_grade {evidence_grade!r}; expected one of {', '.join(EVIDENCE_GRADES)}"
+        )
+    if basis is not None and basis in LOBBYING_DISALLOWED_MERGE_BASES:
+        if decision in ("assigned", "accepted", "proposed") or evidence_grade is not None:
+            raise ValueError(
+                f"Disallowed lobbying merge basis {basis!r} cannot produce decision={decision!r} "
+                f"with evidence_grade={evidence_grade!r}"
+            )
+    if link_kind == "self_filer" and decision == "proposed":
+        if evidence_grade != SELF_FILER_EVIDENCE_GRADE:
+            raise ValueError(
+                f"Proposed self_filer link must carry {SELF_FILER_EVIDENCE_GRADE}, found {evidence_grade!r}"
+            )
+    elif link_kind == "existing_org":
+        if decision in ("assigned", "accepted", "proposed") or evidence_grade is not None:
+            raise ValueError(
+                f"existing_org name/lead link cannot carry decision={decision!r} or "
+                f"evidence_grade={evidence_grade!r}"
+            )
+    elif link_kind == "accepted_identifier" and decision == "accepted":
+        if evidence_grade != DIRECT_ANCHOR_EVIDENCE_GRADE:
+            raise ValueError(
+                f"Accepted identifier link must carry {DIRECT_ANCHOR_EVIDENCE_GRADE}, found {evidence_grade!r}"
+            )
 
 
 def confidence_for_grade(evidence_grade: str) -> float:

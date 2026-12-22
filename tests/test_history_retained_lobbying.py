@@ -157,3 +157,66 @@ def test_oversize_still_requires_authorized_receipt():
     assert reader._permission(dict(mapping=mapping, source_url="https://other/"), sha) == "other_route"
     content["scope"]["reason"] = "restricted"
     assert reader._permission(dict(mapping=mapping), sha) == "unconfirmed_content_not-read"
+
+
+def test_foreign_entities_are_held_without_promoting_names_or_amounts(tmp_path):
+    import pyarrow.parquet as pq
+    from spicyentities.history import assemble
+
+    raw = tmp_path / "raw"
+    filing = dict(
+        FILING,
+        foreign_entities=[
+            dict(
+                name="BANCO SANTANDER, S.A.",
+                contribution=999999,
+                ownership_percentage=100,
+                address="Avda de Cantabria s/n 28660 Boadilla del Mont",
+                city="Madrid",
+                state=None,
+                country="ES",
+            )
+        ],
+    )
+    data = json.dumps(dict(results=[filing])).encode()
+    sha = hashlib.sha256(data).hexdigest()
+    path = raw / f"objects/sha256/{sha[:2]}/{sha}"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(data)
+    objects = {
+        sha: dict(bytes=len(data), object=str(path.relative_to(raw)), source_sha256=sha, sha256=sha, encoding="raw")
+    }
+    with reader._connect(tmp_path) as db:
+        counts, denied = reader.Counter(), {}
+        reader._scan(db, raw, objects, tmp_path, counts, denied)
+        assert counts["foreign_entity_occurrences"] == 1
+        baseline = tmp_path / "baseline.parquet"
+        import pyarrow as pa
+        pq.write_table(
+            pa.Table.from_pylist(
+                [dict(source="lobbying_filings", role="client", record_id=UUID, source_id="17", kind="name",
+                      audience="internal_evidence_only", value="Maple Association",
+                      **dict.fromkeys(reader.ADDRESS.split(","), None))]
+            ),
+            baseline,
+        )
+        stats = reader._compare(db, tmp_path, [str(baseline)], counts)
+        assert stats["lobbying_foreign_entities/foreign_entity"]["held_unclassified_foreign_parties"] == 1
+        out_pq = tmp_path / "output.parquet"
+        reader._write(db, objects, out_pq)
+        rows = pq.read_table(out_pq).to_pylist()
+        fe_rows = [r for r in rows if r["source"] == "lobbying_foreign_entities"]
+        assert len(fe_rows) == 1
+        fe = fe_rows[0]
+        assert fe["kind"] == "held_unclassified_foreign_party"
+        assert fe["value"] is None
+        assert fe["scope"] == "held_foreign_entity_mention"
+        assert fe["locator"].endswith("#/results/0/foreign_entities/0")
+        assert fe["audience"] == "internal_evidence_only"
+        assert "999999" not in repr(rows) and "BANCO SANTANDER" not in repr(rows)
+        assemble.install_alias_guard(db)
+        db.execute("CREATE TEMP TABLE reuse(source_id VARCHAR PRIMARY KEY)")
+        db.execute("CREATE TEMP TABLE owners(source_system VARCHAR, source_id VARCHAR, org_id VARCHAR, valid_from DATE, valid_through DATE)")
+        db.execute(f"CREATE TEMP VIEW facts AS SELECT * FROM read_parquet('{out_pq}')")
+        bases = {r[0]: r[1] for r in db.execute(f"SELECT kind, basis FROM ({assemble.association_sql()})").fetchall()}
+        assert bases["held_unclassified_foreign_party"] == "held"

@@ -316,6 +316,7 @@ def load_inputs(con: Any, inputs: Mapping[str, Any]) -> dict[str, Any]:
 
     if "discrepancy_holds" in inputs:
         h_entry = inputs["discrepancy_holds"]
+        lp._check_statutory_wall(Path(h_entry["path"]))
         con.execute(f"CREATE OR REPLACE TEMP VIEW in_discrepancy_holds AS {lp._pinned_table_sql(h_entry)}")
         read["discrepancy_holds"] = {"path": h_entry["path"], "sha256": h_entry["sha256"]}
 
@@ -908,10 +909,40 @@ FROM lob_edges""")
     # and JSON-parsed `filing_uuid` locator fragments without letting a client discrepancy suppress
     # an unrelated external lobbying firm's (`lda_registrant`) own identity across its other clients.
     hold_cols = lp._table_columns(con, "in_discrepancy_holds")
+    if "source_system" in hold_cols:
+        bad_hold_systems = [
+            row[0]
+            for row in con.execute(
+                f"SELECT DISTINCT lower(TRIM(CAST(source_system AS VARCHAR))) "
+                f"FROM in_discrepancy_holds "
+                f"WHERE NULLIF(TRIM(CAST(source_system AS VARCHAR)), '') IS NOT NULL "
+                f"AND lower(TRIM(CAST(source_system AS VARCHAR))) NOT IN ({lp._quoted(lp.SYSTEMS)}) "
+                f"ORDER BY 1"
+            ).fetchall()
+        ]
+        if bad_hold_systems:
+            raise ValueError(
+                f"Unsupported in_discrepancy_holds.source_system value(s) {bad_hold_systems!r}; "
+                f"expected one of {lp.SYSTEMS}"
+            )
     hold_target_sys = (
-        "NULLIF(TRIM(CAST(source_system AS VARCHAR)), '')"
+        "lower(NULLIF(TRIM(CAST(source_system AS VARCHAR)), ''))"
         if "source_system" in hold_cols
         else "CAST(NULL AS VARCHAR)"
+    )
+    is_self_filer = (
+        "(EXISTS ("
+        "  SELECT 1 FROM lp_decisions AS dc "
+        "  WHERE dc.source_system = 'lda_client' "
+        "    AND dc.source_identifier = f.client_id "
+        "    AND dc.registrant_id = f.registrant_id "
+        "    AND COALESCE(dc.self_select, FALSE)"
+        ") OR EXISTS ("
+        "  SELECT 1 FROM hl_links AS sf "
+        "  WHERE sf.link_kind = 'self_filer' "
+        "    AND sf.left_system = 'lda_client' AND sf.left_identifier = f.client_id "
+        "    AND sf.right_system = 'lda_registrant' AND sf.right_identifier = f.registrant_id"
+        "))"
     )
     loc_filing_uuid = (
         "CASE "
@@ -934,7 +965,11 @@ from_filings AS (
   FROM in_filings AS f
   JOIN clean_holds AS h ON TRIM(f.filing_uuid) = h.filing_uuid
   WHERE f.client_id IS NOT NULL
-    AND (h.target_system IS NULL OR h.target_system = 'lda_client')
+    AND (
+      h.target_system IS NULL
+      OR h.target_system = 'lda_client'
+      OR (h.target_system = 'lda_registrant' AND {is_self_filer})
+    )
   UNION
   SELECT 'lda_registrant' AS source_system, f.registrant_id AS source_identifier
   FROM in_filings AS f
@@ -942,20 +977,8 @@ from_filings AS (
   WHERE f.registrant_id IS NOT NULL
     AND (
       h.target_system = 'lda_registrant'
-      OR f.client_id IS NULL
-      OR EXISTS (
-        SELECT 1 FROM lp_decisions AS dc
-        WHERE dc.source_system = 'lda_client'
-          AND dc.source_identifier = f.client_id
-          AND dc.registrant_id = f.registrant_id
-          AND COALESCE(dc.self_select, FALSE)
-      )
-      OR EXISTS (
-        SELECT 1 FROM hl_links AS sf
-        WHERE sf.link_kind = 'self_filer'
-          AND sf.left_system = 'lda_client' AND sf.left_identifier = f.client_id
-          AND sf.right_system = 'lda_registrant' AND sf.right_identifier = f.registrant_id
-      )
+      OR (f.client_id IS NULL AND h.target_system IS NULL)
+      OR {is_self_filer}
     )
 ),
 from_locators AS (

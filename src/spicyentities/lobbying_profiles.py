@@ -703,6 +703,19 @@ FROM in_proposals""")
     if bad_keys:
         raise ValueError(f"in_proposals has {bad_keys} row(s) missing required native key or locator fields")
 
+    if _table_exists(con, "lp_all"):
+        unscoped_clients = con.execute(
+            "SELECT count(DISTINCT p.client_id) FROM lp_proposal_input AS p "
+            "JOIN lp_all AS a ON a.source_system = 'lda_client' AND a.source_identifier = p.client_id "
+            "LEFT JOIN lp_decisions AS d ON d.source_system = 'lda_client' AND d.source_identifier = p.client_id "
+            "WHERE d.decision_id IS NULL"
+        ).fetchone()[0]
+        if unscoped_clients:
+            raise ValueError(
+                f"{unscoped_clients} proposal client_id(s) exist in pinned LDA data (lp_all) "
+                "but were omitted from in_scope / lp_decisions; include proposal clients in scope before reconcile_proposals"
+            )
+
     if not _table_exists(con, "in_discrepancy_holds"):
         con.execute("""CREATE OR REPLACE TEMP VIEW in_discrepancy_holds AS
 SELECT CAST(NULL AS BIGINT) AS pid, CAST(NULL AS VARCHAR) AS filing_uuid,
@@ -710,6 +723,16 @@ SELECT CAST(NULL AS BIGINT) AS pid, CAST(NULL AS VARCHAR) AS filing_uuid,
   CAST(NULL AS VARCHAR) AS discrepancy_kind, CAST(NULL AS VARCHAR) AS recommended_action,
   CAST(NULL AS VARCHAR) AS recommended_target_org_id, CAST(NULL AS VARCHAR) AS rationale,
   CAST(NULL AS VARCHAR) AS evidence_locator WHERE FALSE""")
+
+    bad_hold_ints = con.execute(
+        "SELECT count(*) FROM in_discrepancy_holds "
+        "WHERE (NULLIF(TRIM(CAST(pid AS VARCHAR)), '') IS NOT NULL "
+        "       AND TRY_CAST(NULLIF(TRIM(CAST(pid AS VARCHAR)), '') AS BIGINT) IS NULL) "
+        "   OR (NULLIF(TRIM(CAST(entry_index AS VARCHAR)), '') IS NOT NULL "
+        "       AND TRY_CAST(NULLIF(TRIM(CAST(entry_index AS VARCHAR)), '') AS BIGINT) IS NULL)"
+    ).fetchone()[0]
+    if bad_hold_ints:
+        raise ValueError(f"in_discrepancy_holds has {bad_hold_ints} row(s) with non-integer pid or entry_index")
 
     judg_cols = _table_columns(con, "in_judgements")
     has_judg_grade = "evidence_grade" in judg_cols
@@ -727,9 +750,7 @@ SELECT CAST(NULL AS BIGINT) AS pid, CAST(NULL AS VARCHAR) AS filing_uuid,
     paren_target = _paren_stripped_sql("o.canonical_name")
     paren_party = _paren_stripped_sql("p.party_name")
     party_suffix = _legal_suffix_sql("p.party_name")
-    org_suffix = _legal_suffix_sql("o.canonical_name")
     party_core = _core_without_suffix_sql("p.party_name")
-    org_core = _core_without_suffix_sql("o.canonical_name")
 
     country_conflicts = " OR ".join(
         "(upper(TRIM(COALESCE(p.country, ''))) <> '' "
@@ -771,27 +792,40 @@ unqualified_matches AS (
   WHERE n.name_key <> '' AND NOT contains(n.canonical_name, '(')
   GROUP BY n.name_key
 ),
+clean_holds AS (
+  SELECT
+    TRY_CAST(NULLIF(TRIM(CAST(pid AS VARCHAR)), '') AS BIGINT) AS pid,
+    NULLIF(TRIM(CAST(filing_uuid AS VARCHAR)), '') AS filing_uuid,
+    TRY_CAST(NULLIF(TRIM(CAST(entry_index AS VARCHAR)), '') AS BIGINT) AS entry_index,
+    NULLIF(TRIM(CAST(mapping_judgement_id AS VARCHAR)), '') AS mapping_judgement_id,
+    NULLIF(TRIM(CAST(discrepancy_kind AS VARCHAR)), '') AS discrepancy_kind,
+    NULLIF(TRIM(CAST(recommended_action AS VARCHAR)), '') AS recommended_action,
+    NULLIF(TRIM(CAST(recommended_target_org_id AS VARCHAR)), '') AS recommended_target_org_id,
+    NULLIF(TRIM(CAST(rationale AS VARCHAR)), '') AS rationale,
+    NULLIF(TRIM(CAST(evidence_locator AS VARCHAR)), '') AS hold_locator
+  FROM in_discrepancy_holds
+),
 explicit_matches AS (
   SELECT p.pid, h.discrepancy_kind, h.recommended_action, h.recommended_target_org_id,
-    h.rationale, h.evidence_locator AS hold_locator
+    h.rationale, h.hold_locator
   FROM lp_proposal_input AS p
-  JOIN in_discrepancy_holds AS h ON h.pid = p.pid
+  JOIN clean_holds AS h ON h.pid = p.pid
   WHERE h.pid IS NOT NULL
   UNION ALL
   SELECT p.pid, h.discrepancy_kind, h.recommended_action, h.recommended_target_org_id,
-    h.rationale, h.evidence_locator AS hold_locator
+    h.rationale, h.hold_locator
   FROM lp_proposal_input AS p
-  JOIN in_discrepancy_holds AS h
-    ON NULLIF(TRIM(CAST(h.filing_uuid AS VARCHAR)), '') = p.filing_uuid
+  JOIN clean_holds AS h
+    ON h.filing_uuid = p.filing_uuid
    AND (h.entry_index IS NULL OR h.entry_index = p.entry_index)
-  WHERE NULLIF(TRIM(CAST(h.filing_uuid AS VARCHAR)), '') IS NOT NULL
+  WHERE h.filing_uuid IS NOT NULL
   UNION ALL
   SELECT p.pid, h.discrepancy_kind, h.recommended_action, h.recommended_target_org_id,
-    h.rationale, h.evidence_locator AS hold_locator
+    h.rationale, h.hold_locator
   FROM lp_proposal_input AS p
-  JOIN in_discrepancy_holds AS h
-    ON NULLIF(TRIM(CAST(h.mapping_judgement_id AS VARCHAR)), '') = p.mapping_judgement_id
-  WHERE NULLIF(TRIM(CAST(h.mapping_judgement_id AS VARCHAR)), '') IS NOT NULL
+  JOIN clean_holds AS h
+    ON h.mapping_judgement_id = p.mapping_judgement_id
+  WHERE h.mapping_judgement_id IS NOT NULL
 ),
 explicit_rows AS (
   SELECT
@@ -1581,12 +1615,12 @@ def _pinned_table_sql(entry: Mapping[str, str]) -> str:
     """Return a DuckDB SELECT over a digest-verified Parquet or CSV file."""
     verified = _verified(entry)
     if Path(entry["path"]).suffix.lower() == ".csv":
-        return f"SELECT * FROM read_csv('{verified}', header = true)"
+        return f"SELECT * FROM read_csv('{verified}', header = true, all_varchar = true)"
     return f"SELECT * FROM '{verified}'"
 
 
 def _check_statutory_wall(path: Path) -> None:
-    lowered = path.stem.lower()
+    lowered = path.stem.lower().replace("-", "_")
     for pattern in (*CONTRIBUTION_TABLE_PATTERNS, *DISCLOSURE_TABLE_PATTERNS):
         if fnmatch.fnmatchcase(lowered, pattern.replace("%", "*")):
             raise ValueError(
@@ -1606,7 +1640,9 @@ def load_inputs(con: Any, inputs: Mapping[str, Any]) -> dict[str, Any]:
     posts = _verified(scope["posts"])
     read["scope_posts"] = dict(scope["posts"])
     refs = "SELECT r.* FROM '{file}' AS r SEMI JOIN (SELECT key_hash FROM '" + posts + "' WHERE candidate_ids = 0) USING (key_hash)"
-    view("in_scope", scope["references"], refs + " WHERE r.channel IN ('client', 'registrant')")
+    view("_in_scope_base", scope["references"], refs + " WHERE r.channel IN ('client', 'registrant')")
+    con.execute("CREATE OR REPLACE TEMP VIEW in_scope AS SELECT * FROM _in_scope_base")
+    read["in_scope"] = read.pop("_in_scope_base")
     view("in_tax_refs", scope["references"], "SELECT DISTINCT key_hash, ref AS ein FROM (" + refs + ") WHERE channel = '990'")
     view("in_name_groups", scope["name_groups"],
          "SELECT key_hash, posts, dockets, agencies, tax_form, lobbying, tax_ids FROM read_csv('{file}', header = true)")
@@ -1661,8 +1697,35 @@ def load_inputs(con: Any, inputs: Mapping[str, Any]) -> dict[str, Any]:
         _check_statutory_wall(Path(p_entry["path"]))
         con.execute(f"CREATE OR REPLACE TEMP VIEW in_proposals AS {_pinned_table_sql(p_entry)}")
         read["proposals"] = {"path": p_entry["path"], "sha256": p_entry["sha256"]}
+        # Ensure every client/registrant named in pinned proposals enters `in_scope` so `reconcile()`
+        # evaluates them cleanly instead of misclassifying unscoped retained/owned profiles as missing.
+        con.execute("""CREATE OR REPLACE TEMP VIEW in_scope AS
+SELECT CAST(key_hash AS VARCHAR) AS key_hash, CAST(channel AS VARCHAR) AS channel,
+  CAST(ref AS VARCHAR) AS ref, CAST(variant AS BIGINT) AS variant
+FROM _in_scope_base
+UNION ALL
+SELECT 'proposal:client:' || cid, 'client', cid, CAST(0 AS BIGINT)
+FROM (
+  SELECT DISTINCT NULLIF(TRIM(CAST(client_id AS VARCHAR)), '') AS cid
+  FROM in_proposals
+  WHERE NULLIF(TRIM(CAST(client_id AS VARCHAR)), '') IS NOT NULL
+) AS pc
+WHERE NOT EXISTS (
+  SELECT 1 FROM _in_scope_base AS b WHERE b.channel = 'client' AND CAST(b.ref AS VARCHAR) = pc.cid
+)
+UNION ALL
+SELECT 'proposal:registrant:' || rid, 'registrant', rid, CAST(0 AS BIGINT)
+FROM (
+  SELECT DISTINCT NULLIF(TRIM(CAST(registrant_id AS VARCHAR)), '') AS rid
+  FROM in_proposals
+  WHERE NULLIF(TRIM(CAST(registrant_id AS VARCHAR)), '') IS NOT NULL
+) AS pr
+WHERE NOT EXISTS (
+  SELECT 1 FROM _in_scope_base AS b WHERE b.channel = 'registrant' AND CAST(b.ref AS VARCHAR) = pr.rid
+)""")
     if "discrepancy_holds" in inputs:
         h_entry = inputs["discrepancy_holds"]
+        _check_statutory_wall(Path(h_entry["path"]))
         con.execute(f"CREATE OR REPLACE TEMP VIEW in_discrepancy_holds AS {_pinned_table_sql(h_entry)}")
         read["discrepancy_holds"] = {"path": h_entry["path"], "sha256": h_entry["sha256"]}
     return {

@@ -1494,10 +1494,77 @@ def test_run_wires_pinned_proposals_discrepancy_holds_and_statutory_wall(
     assert res["proposal_summary"]["by_proposal_outcome"][0]["outcome"] == "held"
     assert (out / "proposal_outcomes.parquet").exists() and (out / "discrepancies.csv").exists()
 
-    # Statutory wall applies to pinned proposals path too.
-    fec_path = root / "fec_contributions.parquet"
-    fec_path.write_bytes(b"blocked")
-    bad_inputs = copy.deepcopy(inputs)
-    bad_inputs["proposals"] = {"path": str(fec_path), "sha256": sha256_file(fec_path)}
-    with pytest.raises(ValueError, match="Statutory wall"):
-        lp.run(bad_inputs, tmp_path / "out_bad")
+    # Statutory wall applies to pinned proposals and discrepancy_holds (including hyphenated stems).
+    for bad_name, key in (
+        ("fec_contributions.parquet", "proposals"),
+        ("fec-contributions.parquet", "proposals"),
+        ("fec-contributions.csv", "discrepancy_holds"),
+    ):
+        bad_path = root / bad_name
+        bad_path.write_bytes(b"blocked")
+        bad_inputs = copy.deepcopy(inputs)
+        bad_inputs[key] = {"path": str(bad_path), "sha256": sha256_file(bad_path)}
+        with pytest.raises(ValueError, match="Statutory wall"):
+            lp.run(bad_inputs, tmp_path / f"out_bad_{bad_name}")
+
+    # Unscoped client in pinned proposals CSV (present in LDA v1_clients, absent from scope.references)
+    # is automatically scoped by load_inputs() and filing-UUID-only CSV holds with blank pid/entry_index work.
+    v1_clients_2 = _write_parquet(root / "v1_extra/lobbying_clients.parquet", client_cols, [
+        {
+            "client_id": "101", "registrant_id": "9001", "registrant_client_number": "01", "name": "Acme Widgets",
+            "state": "DC", "client_self_select": True, "client_government_entity": False,
+            "effective_date": date(2020, 1, 1), "captured_at": datetime(2026, 12, 4),
+        },
+        {
+            "client_id": "0202", "registrant_id": "9002", "registrant_client_number": "01", "name": "Unscoped SelfCo",
+            "state": "VA", "client_self_select": True, "client_government_entity": False,
+            "effective_date": date(2021, 1, 1), "captured_at": datetime(2026, 12, 4),
+        },
+    ])
+    v1_regs_2 = _write_parquet(root / "v1_extra/lobbying_registrants.parquet", reg_cols, [
+        {"registrant_id": "9001", "name": "Acme Widgets", "state": "DC", "captured_at": datetime(2026, 12, 4)},
+        {"registrant_id": "9002", "name": "Unscoped SelfCo", "state": "VA", "captured_at": datetime(2026, 12, 4)},
+    ])
+    proposals_csv = root / "lobbying_proposals.csv"
+    proposals_csv.write_text(
+        "pid,client_id,registrant_id,filing_uuid,entry_index,source_table,relationship_type,name,client_name,registrant_name,source_sha256,evidence_locator,filing_year,dt_posted\n"
+        f"1,0202,9002,f-uuid-only,0,lobbying_affiliated_organizations,affiliated_organization,Affiliate X,Unscoped SelfCo,Unscoped SelfCo,sha256:{'f' * 64},spicy-regs:t@sha256:{'f' * 64}#1,2026,2026-03-01 12:00:00+00\n",
+        encoding="utf-8",
+    )
+    uuid_only_holds = root / "uuid_only_holds.csv"
+    uuid_only_holds.write_text(
+        'pid,filing_uuid,entry_index,mapping_judgement_id,discrepancy_kind,recommended_action,recommended_target_org_id,rationale,evidence_locator\n'
+        '"",f-uuid-only,"","",wrong_affiliate_geography,hold_for_review,"",Blank pid/entry_index hold,""\n',
+        encoding="utf-8",
+    )
+    csv_inputs = copy.deepcopy(inputs)
+    csv_inputs["lda_versions"][0]["clients"] = v1_clients_2
+    csv_inputs["lda_versions"][0]["registrants"] = v1_regs_2
+    csv_inputs["proposals"] = {"path": str(proposals_csv), "sha256": sha256_file(proposals_csv)}
+    csv_inputs["discrepancy_holds"] = {"path": str(uuid_only_holds), "sha256": sha256_file(uuid_only_holds)}
+    csv_res = lp.run(csv_inputs, tmp_path / "out_csv_unscoped")
+    # Client 0202 keeps leading zero, resolves as E2 self-filer client (NOT missing!), while proposal is held by UUID-only CSV hold.
+    assert csv_res["proposal_summary"]["by_client_outcome"][0]["outcome"] == "proposed"
+    assert csv_res["proposal_summary"]["by_proposal_outcome"][0]["outcome"] == "held"
+
+    # Direct reconcile_proposals() fails closed if an existing lp_all client was omitted from in_scope / lp_decisions.
+    w_unscoped = World()
+    w_unscoped.registrant("9500", "Direct Reg LLC")
+    w_unscoped.rows["in_clients"].append({
+        "client_id": "9501", "registrant_id": "9500", "registrant_client_number": "1",
+        "name": "Direct Unscoped Inc", "state": "DC", "client_self_select": False,
+        "client_government_entity": False, "effective_date": date(2020, 1, 1),
+        "captured_at": datetime(2026, 12, 4), "version": RETAINED, "version_rank": 0,
+        "retained": True, "file_sha256": "a" * 64,
+    })
+    con_unscoped = w_unscoped.run()
+    _register_proposals(con_unscoped, [{
+        "pid": 1, "client_id": "9501", "registrant_id": "9500",
+        "filing_uuid": "50000000-0000-0000-0000-000000000001", "entry_index": 0,
+        "source_table": "lobbying_affiliated_organizations", "relationship_type": "affiliated_organization",
+        "name": "P", "client_name": "Direct Unscoped Inc", "registrant_name": "Direct Reg LLC",
+        "source_sha256": "sha256:" + "9" * 64, "evidence_locator": "spicy-regs:t@sha256:" + "9" * 64 + "#1",
+        "filing_year": 2026,
+    }])
+    with pytest.raises(ValueError, match="omitted from in_scope"):
+        lp.reconcile_proposals(con_unscoped, as_of=AS_OF)

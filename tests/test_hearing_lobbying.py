@@ -1174,17 +1174,37 @@ def test_client_discrepancy_hold_preserves_external_registrant_and_holds_self_fi
         pub_dec = decision(con, sys_name, ident, public=True)
         assert pub_dec["outcome"] == "held_identity_discrepancy" and pub_dec["owner_org_id"] is None
 
-    # Explicit source_system='lda_registrant' hold DOES suppress external registrant 70175 while keeping client 223002.
-    apply_holds([{
-        "pid": 3, "filing_uuid": "f-bad-cli-first", "entry_index": 0, "mapping_judgement_id": None,
-        "discrepancy_kind": "wrong_affiliate_geography", "recommended_action": "hold",
-        "recommended_target_org_id": None, "rationale": "Explicit registrant hold", "evidence_locator": None,
-        "source_system": "lda_registrant",
-    }])
+    # Explicit source_system='lda_registrant' hold DOES suppress external registrant 70175 while keeping client 223002,
+    # and uppercase 'LDA_REGISTRANT' normalizes cleanly; on a self-filer pair it symmetrically holds both sides!
+    apply_holds([
+        {
+            "pid": 3, "filing_uuid": "f-bad-cli-first", "entry_index": 0, "mapping_judgement_id": None,
+            "discrepancy_kind": "wrong_affiliate_geography", "recommended_action": "hold",
+            "recommended_target_org_id": None, "rationale": "Explicit registrant hold", "evidence_locator": None,
+            "source_system": "LDA_REGISTRANT",
+        },
+        {
+            "pid": 4, "filing_uuid": "f-self-held", "entry_index": 0, "mapping_judgement_id": None,
+            "discrepancy_kind": "wrong_affiliate_geography", "recommended_action": "hold",
+            "recommended_target_org_id": None, "rationale": "Symmetric self-filer registrant hold", "evidence_locator": None,
+            "source_system": "lda_registrant",
+        },
+    ])
     assert {(r["left_system"], r["left_identifier"]) for r in rows(con, "SELECT left_system, left_identifier FROM hl_public_links")} == {
-        ("lda_client", "223001"), ("lda_client", "223002"), ("lda_client", "223099"), ("lda_registrant", "70199"),
+        ("lda_client", "223001"), ("lda_client", "223002"),
     }
     assert decision(con, "lda_registrant", "70175", public=True)["outcome"] == "held_identity_discrepancy"
+    assert decision(con, "lda_client", "223099", public=True)["outcome"] == "held_identity_discrepancy"
+    assert decision(con, "lda_registrant", "70199", public=True)["outcome"] == "held_identity_discrepancy"
+
+    # Invalid source_system values fail closed instead of silently dropping the hold.
+    with pytest.raises(ValueError, match="Unsupported in_discrepancy_holds.source_system"):
+        apply_holds([{
+            "pid": 5, "filing_uuid": "f-bad-cli-first", "entry_index": 0, "mapping_judgement_id": None,
+            "discrepancy_kind": "wrong_affiliate_geography", "recommended_action": "hold",
+            "recommended_target_org_id": None, "rationale": "Bad system", "evidence_locator": None,
+            "source_system": "client",
+        }])
 
 
 def test_disk_run_loads_pinned_discrepancy_holds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

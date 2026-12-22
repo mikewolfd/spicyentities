@@ -84,7 +84,7 @@ def _canonical_non_symlink_parent(path: Path) -> Path:
 def _resolve_clean_output_dir(output: Path | None, *, mode: str) -> Path:
     if output is not None:
         return _canonical_non_symlink_parent(output)
-    run_root = REPO_ROOT.resolve(strict=True) / ".local" / "refresh-runs" / f"{mode}-{uuid4().hex[:12]}"
+    run_root = REPO_ROOT.resolve(strict=True) / ".local" / "refresh-runs" / mode
     run_root.mkdir(parents=True, exist_ok=True)
     return run_root / "spicyentities-cat"
 
@@ -659,7 +659,7 @@ def _verify_ledger_integrity(ledger_path: Path = ledger.LEDGER_PATH) -> dict[str
         "issuedIds": len(state.ledger.by_anchor),
         "sealedShards": len(state.manifest.shards),
         "sealedLines": state.manifest.sealed,
-        "totalLines": len(state.lines),
+        "totalLines": state.total_lines,
         "headSha256": state.ledger.head_sha256,
         "pinBehind": state.pin_behind,
         "tailOverlap": state.tail_overlap,
@@ -1024,25 +1024,27 @@ def run_refresh(
     effective_prior_data_dir: Path | None = Path(prior_data_dir) if prior_data_dir is not None else None
     try:
         docspec_bin = build.resolve_docspec_binary(docspec)
-        if local and output is None:
-            # Keep each generation addressable for the reader and rollback.
-            output = Path(local["state"]).parent / "catalogs" / uuid4().hex / "spicyentities-cat"
+        managed_default = output is None
+        if local and managed_default:
+            # Stable parent directory so build._prune_generations(keep=3) rotates generations in place.
+            output = Path(local["state"]).parent / "catalogs" / "spicyentities-cat"
         catalog_output = _resolve_clean_output_dir(output, mode=mode)
-        if effective_prior_data_dir is None and overwrite:
+        effective_overwrite = overwrite or managed_default
+        if effective_prior_data_dir is None and effective_overwrite:
             effective_prior_data_dir = _detect_prior_data_dir(catalog_output)
         effective_max_churn = spine_brake.resolve_max_spine_churn_pct(max_spine_churn_pct, environ=env)
         effective_backend = backend or DdkSeedCatalogBackend()
         build_kwargs: dict[str, Any] = {
             "backend": effective_backend,
             "docspec": docspec_bin,
-            "overwrite": overwrite,
+            "overwrite": effective_overwrite,
             "first_release": first_release or (mode == "fixture"),
             "fixture_only": (mode == "fixture"),
             "max_spine_churn_pct": effective_max_churn,
         }
         if local:
             build_kwargs.update(history_manifest=Path(local["history"]), history_sha256=local["history_sha256"])
-            if not first_release and not catalog_output.exists():
+            if not first_release and not catalog_output.exists() and not catalog_output.is_symlink():
                 previous = Path(local["previous_output"])
                 build_kwargs["previous_output"] = previous
                 if effective_prior_data_dir is None:

@@ -44,7 +44,7 @@ Put `/opt/homebrew/bin` first on `PATH`; an older `uv` shim may shadow it.
 ```sh
 uv sync --frozen && uv run pytest -q
 uv run python -m ddk check datamap/project.ddk.json --permit-root datamap
-DDK_DOCSPEC_BINARY=../artifacts/docspec-runtime/darwin-arm64/b7db534f6e2b73afff6c066e3c133cdb212e71f889c76da9e2ee6afa7365bcc2/docspec \
+DDK_DOCSPEC_BINARY=../artifacts/docspec-runtime/darwin-arm64/b3a5d49dc951f4cb2826df10f5bd5eeff5c3f7526f553858ffcd6be09ed09a47/docspec \
 DDK_SPICYGOV_DOCKET_COMMENTS_SQL=../spicygov/datamap/answers/sql/docket-comments.sql \
 DDK_PREVIEW_SPICYENTITIES_DIR=<dir>/spicyentities-cat \
 DDK_PREVIEW_SPICYENTITIES_LOCK_SHA256=<its lockSha256> \

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import gc
 import json
 import os
 import shutil
@@ -548,7 +549,7 @@ SEED_JOB_TIMEOUT = 600
 # The runtime the sibling catalogs (spicygov, spicycongress) also fall back to.
 DOCSPEC_FALLBACK = (
     REPO_ROOT.parent / "artifacts/docspec-runtime/darwin-arm64"
-    / "b7db534f6e2b73afff6c066e3c133cdb212e71f889c76da9e2ee6afa7365bcc2/docspec"
+    / "b3a5d49dc951f4cb2826df10f5bd5eeff5c3f7526f553858ffcd6be09ed09a47/docspec"
 )
 
 
@@ -1011,11 +1012,26 @@ def _accepted_history(
             if history_manifest is None:
                 acquisitions = pinned("original/acquisitions", "acquisition receipts")
                 if retain_history_lock is not None:
-                    from spicyentities.history.catalog import ALIAS, retain_index
+                    from spicyentities.history.catalog import ALIAS, org_identity_digest, retain_index
                     version = version_for(ALIAS)
                     if version is None or acquisitions is None:
                         raise ValueError("No pinned organization history to retain")
-                    retained = retain_index(accepted / "data", acquisitions[0], version["reference"]["value"]["sha256"])
+                    prior_ei = pinned("linked/entity-identifiers", "entity identifiers")
+                    prior_orgs = pinned("linked/organizations", "organizations")
+                    prior_red = pinned("linked/entity-redirects", "entity redirects")
+                    if prior_ei is None or prior_orgs is None or prior_red is None:
+                        raise ValueError(
+                            "Accepted release lacks pinned linked/entity-identifiers, linked/organizations, "
+                            "or linked/entity-redirects required to verify --retain-history-lock"
+                        )
+                    prior_org_digest = org_identity_digest(prior_ei[0], prior_orgs[0], prior_red[0])
+                    del prior_ei, prior_orgs, prior_red
+                    retained = retain_index(
+                        accepted / "data",
+                        acquisitions[0],
+                        version["reference"]["value"]["sha256"],
+                        org_identity_sha256=prior_org_digest,
+                    )
                 elif acquisitions is not None:
                     from spicyentities.history.catalog import check_history_fallback
                     check_history_fallback(acquisitions[0])
@@ -1302,8 +1318,11 @@ def build_seed_release(
             release_id = materialized.release_id
             bindings = materialized.bindings
             row_counts = materialized.row_counts
-            # Release rows_by_alias (and any Arrow bulk tables) before DDK catalog assembly.
+            # Release rows_by_alias (and any Arrow bulk tables / bundle caches) before DDK catalog assembly.
             del materialized
+            _clear_bundle_bytes_cache()
+            gc.collect()
+            pa.default_memory_pool().release_unused()
             result = _finish_seed_release(
                 catalog, backing, staged_proj_file, backend, docspec_bin,
                 catalog_recipes, release_id, bindings, row_counts,
@@ -1367,6 +1386,123 @@ def _check_seed_quality_counters(
                 failures.append(f"Quality counter {rule_id} for {alias} failed. Expected {expected}, got {value!r}")
     if failures:
         raise ValueError("; ".join(failures))
+
+
+@dataclass(frozen=True, slots=True)
+class _PinnedSourceFile:
+    """Reference to an immutable digest-pinned file on disk staged without holding bytes in RAM."""
+
+    path: Path
+    sha256: str
+    byte_size: int
+
+
+def _stream_sha256_and_size(path: Path) -> tuple[str, int]:
+    hasher = sha256()
+    total = 0
+    with path.open("rb") as handle:
+        while chunk := handle.read(1 << 20):
+            hasher.update(chunk)
+            total += len(chunk)
+    return hasher.hexdigest(), total
+
+
+def _atomic_copy_verified(
+    src: Path,
+    dst: Path,
+    *,
+    expected_sha256: str,
+    expected_size: int,
+    mode: int,
+    label: str,
+) -> tuple[str, int]:
+    staged = dst.with_name(f".{dst.name}.{uuid4().hex[:8]}.tmp")
+    hasher = sha256()
+    total = 0
+    try:
+        with src.open("rb") as reader, staged.open("wb") as writer:
+            while chunk := reader.read(1 << 20):
+                hasher.update(chunk)
+                total += len(chunk)
+                writer.write(chunk)
+        actual_sha = hasher.hexdigest()
+        if total != expected_size or actual_sha != expected_sha256:
+            raise ValueError(f"Pinned source file {label} differs from its pin: {src}")
+        os.chmod(staged, mode)
+        os.replace(staged, dst)
+        return actual_sha, total
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
+
+
+def _stage_pinned_source(pinned: _PinnedSourceFile, dst: Path, *, label: str) -> tuple[str, int]:
+    """Stage an immutable pinned file into `dst` via EXDEV-safe read-only hardlink or verified atomic copy."""
+    try:
+        real_src = pinned.path.resolve(strict=True)
+        src_stat = real_src.stat()
+    except OSError as exc:
+        raise ValueError(f"Pinned source file {label} is missing: {pinned.path}") from exc
+    if not real_src.is_file():
+        raise ValueError(f"Pinned source file {label} is not a regular file: {pinned.path}")
+
+    # Strip write bits while preserving existing read-scope (e.g., 0o600 -> 0o400, 0o644 -> 0o444).
+    ro_mode = ((src_stat.st_mode & 0o777) & ~0o222) or 0o444
+    repo_root = REPO_ROOT.resolve()
+    # Never mutate permissions on writable git-tracked review files inside the repo via shared hardlink inodes.
+    can_hardlink = not (real_src.is_relative_to(repo_root) and (src_stat.st_mode & 0o222) != 0)
+
+    if can_hardlink:
+        try:
+            os.link(real_src, dst)
+        except OSError:
+            pass
+        else:
+            try:
+                actual_sha, actual_size = _stream_sha256_and_size(dst)
+                if actual_size != pinned.byte_size or actual_sha != pinned.sha256:
+                    raise ValueError(f"Pinned source file {label} differs from its pin: {pinned.path}")
+                if (dst.stat().st_mode & 0o222) != 0:
+                    try:
+                        os.chmod(dst, ro_mode)
+                    except OSError:
+                        dst.unlink(missing_ok=True)
+                        return _atomic_copy_verified(
+                            real_src,
+                            dst,
+                            expected_sha256=pinned.sha256,
+                            expected_size=pinned.byte_size,
+                            mode=ro_mode,
+                            label=label,
+                        )
+                return actual_sha, actual_size
+            except BaseException:
+                dst.unlink(missing_ok=True)
+                raise
+
+    return _atomic_copy_verified(
+        real_src,
+        dst,
+        expected_sha256=pinned.sha256,
+        expected_size=pinned.byte_size,
+        mode=ro_mode,
+        label=label,
+    )
+
+
+def _clear_bundle_bytes_cache() -> None:
+    """Safely release cached pinned bundle byte buffers from `spicyentities.bundles._BYTES`."""
+    from spicyentities import bundles as _bundles
+
+    cache = getattr(_bundles, "_BYTES", None)
+    if isinstance(cache, dict):
+        for slot in list(cache.values()):
+            lock = getattr(slot, "_lock", None)
+            slots = getattr(slot, "_slots", None)
+            if lock is not None and isinstance(slots, dict):
+                with lock:
+                    slots.clear()
+        cache.clear()
 
 
 def _materialize_seed(
@@ -1441,7 +1577,8 @@ def _materialize_seed(
         # refuses here; only fixture mode builds on the constructed example alone.
         roster = irs_roster.load_roster()
         for name, pinned in roster.files.items():
-            sources[name] = (roster.originals[name], irs_roster.PROVENANCE, pinned.source_url,
+            sources[name] = (_PinnedSourceFile(pinned.path, pinned.sha256, pinned.byte_size),
+                             irs_roster.PROVENANCE, pinned.source_url,
                              ("application/vnd.apache.parquet", ".parquet"))
             observed[name] = (datetime.fromisoformat(pinned.fetched_at).astimezone(UTC), pinned.fetched_at, roster.scope)
         # I1: one read of the pin manifest for the whole build; every bundle consumer reads through this snapshot.
@@ -1450,7 +1587,8 @@ def _materialize_seed(
             suffix = Path(pinned.path).suffix
             media = {".parquet": "application/vnd.apache.parquet", ".jsonl": "application/jsonl", ".md": "text/markdown",
                      ".csv": "text/csv"}.get(suffix, "application/json")
-            sources[name] = (pins.bytes(name), OWNER_FILES.get(name, "retained_phase2_bundle"), pinned.source_url,
+            sources[name] = (_PinnedSourceFile(pinned.path, pinned.sha256, pinned.byte_size),
+                             OWNER_FILES.get(name, "retained_phase2_bundle"), pinned.source_url,
                              (media, suffix))
             # G7: an owner adjudication file was never fetched: its pinned time is when the owner adjudicated and the
             # memo was retained, carried as the observed date and first_seen_at, never as a fetch receipt's fetched_at.
@@ -1487,17 +1625,22 @@ def _materialize_seed(
     retained = prior.retained_history
     history_body = retained.body if retained else history.payload(history_manifest, history_sha256)
     sources[history.SOURCE] = (history_body, "local_organization_history", None, json_input)
-    for idx, (system, (raw_bytes, provenance, url, (media_type, suffix))) in enumerate(sorted(sources.items()), 1):
+    for idx, (system, (payload, provenance, url, (media_type, suffix))) in enumerate(sorted(sources.items()), 1):
         seen_at = observed[system][0] if system in observed else None
         fetched_at = None if system in OWNER_FILES else seen_at
-        digest = sha256(raw_bytes).hexdigest()
-        src_file = sources_dir / f"{system}-{digest[:12]}{suffix}"
-        src_file.write_bytes(raw_bytes)
+        if isinstance(payload, _PinnedSourceFile):
+            src_file = sources_dir / f"{system}-{payload.sha256[:12]}{suffix}"
+            digest, byte_size = _stage_pinned_source(payload, src_file, label=system)
+        else:
+            digest = sha256(payload).hexdigest()
+            byte_size = len(payload)
+            src_file = sources_dir / f"{system}-{digest[:12]}{suffix}"
+            src_file.write_bytes(payload)
         sha_by_system[system] = digest
         originals_rows.append(
             {
                 "sha256": digest,
-                "byte_size": len(raw_bytes),
+                "byte_size": byte_size,
                 "media_type": media_type,
                 "first_seen_at": seen_at or recorded_at,
                 "storage_locator": src_file.relative_to(backing_dir).as_posix(),
@@ -1527,6 +1670,7 @@ def _materialize_seed(
                    if system in {"federal_agencies", "federal_agency_events", *AGENCY_VIEW_SOURCES} else {}),
             }
         )
+    del sources
 
     sam_row = {
         "uei": uei.identifier.value,
@@ -1551,9 +1695,11 @@ def _materialize_seed(
         alias: [{**row, "source_sha256": sha_by_system[system]} for row in rows]
         for system, (alias, rows) in constructed.items()
     })
+    roster_org_sha: str | None = None
     if roster is not None:
-        rows_by_alias[irs_roster.ALIAS] = roster.rows(rows_by_alias[irs_roster.ALIAS],
-                                                      sha_by_system[irs_roster.ORGANIZATIONS])
+        roster_org_sha = sha_by_system[irs_roster.ORGANIZATIONS]
+        rows_by_alias[irs_roster.ALIAS] = roster.rows(rows_by_alias[irs_roster.ALIAS], roster_org_sha)
+        del roster
     rows_by_alias[history.ALIAS] = (
         list(history.local_events(rows_by_alias["linked/entity-lifecycle-events"], sha_by_system[history.SOURCE]))
         if history_manifest is None and retained is None else []
@@ -1570,9 +1716,11 @@ def _materialize_seed(
         _, pa_schema = schemas_by_alias[alias]
         out_pq = tables_dir / f"{alias}.parquet"
         out_pq.parent.mkdir(parents=True, exist_ok=True)
-        if alias == history.ALIAS and (retained or history_manifest is not None):
-            row_counts[alias] = (retained.copy_to(out_pq, pa_schema) if retained
-                                 else history.write_index(history_manifest, history_body, out_pq, pa_schema))
+        if alias == history.ALIAS and retained is not None:
+            # Deferred until linked/entity-identifiers, linked/organizations, and linked/entity-redirects are written.
+            continue
+        if alias == history.ALIAS and history_manifest is not None:
+            row_counts[alias] = history.write_index(history_manifest, history_body, out_pq, pa_schema)
             parquet_paths[alias] = out_pq
             input_digests[str(out_pq)] = stream_digest(out_pq)
             continue
@@ -1586,6 +1734,91 @@ def _materialize_seed(
         input_digests[str(out_pq)] = stream_digest(out_pq)
         row_counts[alias] = table.num_rows
         del table
+
+    if retained is not None:
+        current_org_digest = history.org_identity_digest(
+            parquet_paths["linked/entity-identifiers"],
+            parquet_paths["linked/organizations"],
+            parquet_paths["linked/entity-redirects"],
+        )
+        out_pq = tables_dir / f"{history.ALIAS}.parquet"
+        out_pq.parent.mkdir(parents=True, exist_ok=True)
+        _, pa_schema = schemas_by_alias[history.ALIAS]
+        row_counts[history.ALIAS] = retained.copy_to(
+            out_pq, pa_schema, current_org_identity_sha256=current_org_digest
+        )
+        parquet_paths[history.ALIAS] = out_pq
+        input_digests[str(out_pq)] = stream_digest(out_pq)
+
+    # Extract lightweight provenance metadata from BulkRows Arrow buffers, then release bulk Arrow tables
+    # and cached pinned bundle bytes before invoking DocSpec jobs so Python RAM does not sit alongside DataFusion.
+    bulk_source_digests: dict[str, set[str]] = {}
+    for alias, rows in rows_by_alias.items():
+        if (bulk := getattr(rows, "bulk", None)) is not None:
+            digests = set(getattr(rows, "sources", ()))
+            if "source_sha256" in bulk.column_names:
+                digests.update(bulk["source_sha256"].unique().to_pylist())
+            bulk_source_digests[alias] = digests
+
+    readers: dict[tuple[str, str], list[str]] = defaultdict(list)  # (target, field) -> systems
+    for system, sources_of_system in SYSTEM_SOURCES.items():
+        for target, field, _ in sources_of_system:
+            readers[(target, field)].append(system)
+
+    valid_source_shas = {spec["sha256"] for spec in source_specs}
+    python_holder_keys: set[tuple[str, str]] = set()
+    for (target, field), systems in readers.items():
+        discriminator = DISCRIMINATED_SOURCES.get(target)
+        wanted = set(systems)
+        for row in rows_by_alias[f"source/{target}"]:
+            if row.get(field) is None:
+                continue
+            for system in ((row[discriminator],) if discriminator else systems):
+                if system in wanted:
+                    python_holder_keys.add((system, row[field]))
+
+    needed_bulk_keys: set[tuple[str, str]] = {
+        (row["source_system"], row["source_identifier"])
+        for row in rows_by_alias["linked/entity-identifiers"]
+        if (row["source_system"], row["source_identifier"]) not in python_holder_keys
+    }
+    bulk_holder_shas: dict[tuple[str, str], set[str]] = defaultdict(set)
+    if needed_bulk_keys:
+        import pyarrow.compute as pc
+
+        for (target, field), systems in readers.items():
+            # ss-c56x: BulkRows IRS EO BMF roster rows never feed identifier provenance holders.
+            if f"source/{target}" == irs_roster.ALIAS:
+                continue
+            ds_rows = rows_by_alias[f"source/{target}"]
+            bulk = getattr(ds_rows, "bulk", None)
+            if bulk is None or bulk.num_rows == 0:
+                continue
+            discriminator = DISCRIMINATED_SOURCES.get(target)
+            wanted = set(systems)
+            needed_vals = sorted({val for sys_name, val in needed_bulk_keys if sys_name in wanted})
+            if not needed_vals:
+                continue
+            matched = bulk.filter(pc.is_in(bulk[field], value_set=pa.array(needed_vals, type=pa.string())))
+            if matched.num_rows == 0:
+                continue
+            vals = matched[field].to_pylist()
+            shas = matched["source_sha256"].to_pylist()
+            discs = matched[discriminator].to_pylist() if discriminator else None
+            for i, (val, sha) in enumerate(zip(vals, shas, strict=True)):
+                if val is None or sha not in valid_source_shas:
+                    continue
+                row_systems = (discs[i],) if discs is not None else systems
+                for system in row_systems:
+                    if (system, val) in needed_bulk_keys:
+                        bulk_holder_shas[(system, val)].add(sha)
+
+    for rows in rows_by_alias.values():
+        if getattr(rows, "bulk", None) is not None:
+            rows.bulk = None
+    _clear_bundle_bytes_cache()
+    gc.collect()
+    pa.default_memory_pool().release_unused()
 
     # Retain the previously accepted judgements (or an empty table on a first release)
     # as the history guard's comparand, beside this release's own data.
@@ -1717,6 +1950,7 @@ def _materialize_seed(
         # ss-scgs / ss-i77f: check every active merge-bearing person stratum in the built release against est-v3 + pinned
         # post-estimate audit evidence; runs after DocSpec SQL guards so structural failcases report their named guard.
         precision_gate(pins, judgements=rows_by_alias["linked/entity-judgements"])
+        _clear_bundle_bytes_cache()
 
     for ds_alias in recipes:
         out_pq = parquet_paths[ds_alias]
@@ -1819,22 +2053,14 @@ def _materialize_seed(
         for alias, rows in rows_by_alias.items()
     }
     # A column-wise bulk names its sources wholesale: its rows' own digests, and the files it derives from.
-    for alias, rows in rows_by_alias.items():
-        if (bulk := getattr(rows, "bulk", None)) is not None:
-            digests = set(getattr(rows, "sources", ()))
-            if "source_sha256" in bulk.column_names:
-                digests.update(bulk["source_sha256"].unique().to_pylist())
-            alias_sources[alias] |= {source_ids[digest] for digest in digests}
+    for alias, digests in bulk_source_digests.items():
+        alias_sources[alias] |= {source_ids[digest] for digest in digests}
     # An identifier's provenance is the L1 record that carries its value.
     # One pass per L1 dataset (a discriminated dataset serves many systems; ss-9vzn).
     # Iterating `rows_by_alias[irs_roster.ALIAS]` (a `BulkRows` list subclass in production) visits only its
     # Python constructed-example row(s), never its `.bulk` Arrow slice: IRS EO BMF roster rows are reference
     # records only and must never supply identifier provenance.
     holders: dict[tuple[str, str], set[str]] = defaultdict(set)
-    readers: dict[tuple[str, str], list[str]] = defaultdict(list)  # (target, field) -> systems
-    for system, sources_of_system in SYSTEM_SOURCES.items():
-        for target, field, _ in sources_of_system:
-            readers[(target, field)].append(system)
     for (target, field), systems in readers.items():
         discriminator = DISCRIMINATED_SOURCES.get(target)
         wanted = set(systems)
@@ -1845,44 +2071,11 @@ def _materialize_seed(
                 if system in wanted:
                     holders[(system, row[field])].add(source_ids[row["source_sha256"]])
     # Identifiers re-homed from bulk pools onto Python out_specs (e.g., 1-hop consolidation redirects into
-    # bioguide/fjc entities) carry their L1 claim in the bulk Arrow slice of source/bundle-identifier-claims.
-    needed_bulk_keys: set[tuple[str, str]] = {
-        (row["source_system"], row["source_identifier"])
-        for row in rows_by_alias["linked/entity-identifiers"]
-        if not holders.get((row["source_system"], row["source_identifier"]))
-    }
-    if needed_bulk_keys:
-        import pyarrow as pa
-        import pyarrow.compute as pc
-
-        for (target, field), systems in readers.items():
-            # ss-c56x: BulkRows IRS EO BMF roster rows never feed identifier provenance holders.
-            if f"source/{target}" == irs_roster.ALIAS:
-                continue
-            ds_rows = rows_by_alias[f"source/{target}"]
-            bulk = getattr(ds_rows, "bulk", None)
-            if bulk is None or bulk.num_rows == 0:
-                continue
-            discriminator = DISCRIMINATED_SOURCES.get(target)
-            wanted = set(systems)
-            needed_vals = sorted({val for sys_name, val in needed_bulk_keys if sys_name in wanted})
-            if not needed_vals:
-                continue
-            matched = bulk.filter(pc.is_in(bulk[field], value_set=pa.array(needed_vals, type=pa.string())))
-            if matched.num_rows == 0:
-                continue
-            vals = matched[field].to_pylist()
-            shas = matched["source_sha256"].to_pylist()
-            discs = matched[discriminator].to_pylist() if discriminator else None
-            for i, (val, sha) in enumerate(zip(vals, shas, strict=True)):
-                if val is None or sha not in source_ids:
-                    continue
-                row_systems = (discs[i],) if discs is not None else systems
-                for system in row_systems:
-                    if (system, val) in needed_bulk_keys:
-                        holders[(system, val)].add(source_ids[sha])
-    if roster is not None:
-        roster_source_id = source_ids[sha_by_system[irs_roster.ORGANIZATIONS]]
+    # bioguide/fjc entities) carry their L1 claim in the bulk Arrow slice extracted prior to DocSpec execution.
+    for key, shas in bulk_holder_shas.items():
+        holders[key] |= {source_ids[sha] for sha in shas if sha in source_ids}
+    if roster_org_sha is not None:
+        roster_source_id = source_ids[roster_org_sha]
         if any(roster_source_id in srcs for srcs in holders.values()):
             raise ValueError("IRS EO BMF BulkRows roster rows must never feed identifier provenance holders")
     entity_sources: dict[str, set[str]] = defaultdict(set)

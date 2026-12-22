@@ -197,26 +197,137 @@ def test_two_minted_witnesses_in_one_claim_still_refuse() -> None:
         ledger.resolve([claim], recovery_systems=anchor_recovery_systems())
 
 
-def test_interrupted_issuance_recovers_one_line_and_refuses_two(tmp_path: Path, caplog) -> None:
-    require_ledger_shards()
-    path = _copy_ledger(tmp_path)
+def test_interrupted_issuance_recovers_single_and_multi_line_batches(tmp_path: Path, caplog, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SPICYENTITIES_LEDGER_STORE", raising=False)
+    path, _ = _fresh(tmp_path, 12, shard_lines=10)  # 1 sealed shard (1..10) + 2 tail lines (11..12)
     head = head_path_for(path)
     pinned = head.read_bytes()
     n = json.loads(pinned)["seq"]
+    assert n == 12
+
+    # 1. Single-line interrupted issuance repairs pin from n -> n + 1
     issue([("person", "bioguide", "X999993")], path)
-    head.write_bytes(pinned)  # crash window: the line is synced, the pin was not replaced
+    head.write_bytes(pinned)  # crash window: line synced, pin not replaced
     with caplog.at_level("WARNING"):
         assert load_ledger(path).id_for("person", "bioguide", "X999993")
     assert f"repaired head pin from line {n} to {n + 1}" in caplog.text
     assert json.loads(head.read_bytes())["seq"] == n + 1
+
+    # 2. Repair-then-append during issue()
     head.write_bytes(pinned)
-    issue([("person", "bioguide", "X999994")], path)  # issuance repairs, then appends
+    issue([("person", "bioguide", "X999994")], path)
     assert json.loads(head.read_bytes())["seq"] == n + 2
-    head.write_bytes(pinned)  # now stale by two
-    with pytest.raises(ValueError, match=f"pinned head is line {n} "):
-        load_ledger(path)
-    with pytest.raises(ValueError, match=f"pinned head is line {n} "):
-        issue([("person", "bioguide", "X999995")], path)
+
+    # 3. Multi-line interrupted batch issuance (5 complete, hash-chained lines beyond head.json) recovers cleanly
+    caplog.clear()
+    pinned_before_batch = head.read_bytes()
+    n_batch = json.loads(pinned_before_batch)["seq"]
+    batch_anchors = [("person", "bioguide", f"B9999{i}") for i in range(5)]
+    batch_ids = issue(batch_anchors, path)
+    assert len(batch_ids) == 5
+    head.write_bytes(pinned_before_batch)  # crash window after batch fsync, before _write_pin
+    with caplog.at_level("WARNING"):
+        recovered = load_ledger(path)
+    assert [recovered.id_for(*anc) for anc in batch_anchors] == batch_ids
+    assert f"repaired head pin from line {n_batch} to {n_batch + 5}" in caplog.text
+    assert json.loads(head.read_bytes())["seq"] == n_batch + 5
+
+
+def test_interrupted_batch_recovery_refuses_corruption_truncation_and_tampering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SPICYENTITIES_LEDGER_STORE", raising=False)
+
+    # 1. Truncated trailing line (missing newline) MUST refuse even when earlier suffix lines are valid
+    path1, _ = _fresh(tmp_path / "c1", 12, shard_lines=10)
+    head1 = head_path_for(path1)
+    pinned1 = head1.read_bytes()
+    issue([("person", "bioguide", "T000001"), ("person", "bioguide", "T000002")], path1)
+    head1.write_bytes(pinned1)
+    raw1 = path1.read_bytes()
+    assert raw1.endswith(b"\n")
+    path1.write_bytes(raw1[:-1])  # drop final newline
+    with pytest.raises(ValueError, match="missing a trailing newline"):
+        load_ledger(path1)
+
+    # 2. Malformed partial JSON on trailing line MUST refuse
+    path2, _ = _fresh(tmp_path / "c2", 12, shard_lines=10)
+    head2 = head_path_for(path2)
+    pinned2 = head2.read_bytes()
+    issue([("person", "bioguide", "T000003")], path2)
+    head2.write_bytes(pinned2)
+    path2.write_bytes(path2.read_bytes() + b'{"seq": 14, "truncated":\n')
+    with pytest.raises(ValueError, match="malformed JSON"):
+        load_ledger(path2)
+
+    # 3. Broken hash chain inside trailing suffix MUST refuse
+    path3, _ = _fresh(tmp_path / "c3", 12, shard_lines=10)
+    head3 = head_path_for(path3)
+    pinned3 = head3.read_bytes()
+    issue([("person", "bioguide", "T000004"), ("person", "bioguide", "T000005")], path3)
+    head3.write_bytes(pinned3)
+    lines3 = path3.read_bytes().splitlines(keepends=True)
+    rec = json.loads(lines3[-1])
+    rec["prev_sha256"] = "f" * 64
+    lines3[-1] = (json.dumps(rec, sort_keys=True) + "\n").encode("utf-8")
+    path3.write_bytes(b"".join(lines3))
+    with pytest.raises(ValueError, match="chain broken"):
+        load_ledger(path3)
+
+    # 4. Tampered head.json digest (wrong sha256 at pin seq) MUST refuse
+    path4, _ = _fresh(tmp_path / "c4", 12, shard_lines=10)
+    head4 = head_path_for(path4)
+    issue([("person", "bioguide", "T000006"), ("person", "bioguide", "T000007")], path4)
+    head4.write_text(json.dumps({"seq": 12, "sha256": "a" * 64}) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="pinned head is line 12"):
+        load_ledger(path4)
+
+    # 5. head.json behind manifest.sealed MUST refuse (never recover across already-sealed shards)
+    path5, _ = _fresh(tmp_path / "c5", 12, shard_lines=10)
+    head5 = head_path_for(path5)
+    shard0_lines = (tmp_path / "c5/store/shards" / read_manifest(path5).shards[0].file_name).read_bytes().splitlines(keepends=True)
+    from hashlib import sha256 as _sha256
+    head5.write_text(json.dumps({"seq": 5, "sha256": _sha256(shard0_lines[4]).hexdigest()}) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="pinned head is line 5"):
+        load_ledger(path5)
+
+
+def test_streamed_ledger_parity_and_single_read_issue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Streamed shard verification matches full-chain expectations and issue() does not call load_ledger() twice."""
+    from hashlib import sha256 as _sha256
+
+    import spicyentities.ledger as ledger_mod
+
+    monkeypatch.delenv("SPICYENTITIES_LEDGER_STORE", raising=False)
+    path, ids = _fresh(tmp_path, 35, shard_lines=10)  # 3 sealed shards (1..30) + 5 tail lines (31..35)
+    manifest = read_manifest(path)
+    assert [(s.first, s.last) for s in manifest.shards] == [(1, 10), (11, 20), (21, 30)]
+
+    # Independently concatenate all shards + tail and verify exact parity
+    all_lines: list[bytes] = []
+    for shard in manifest.shards:
+        all_lines.extend((tmp_path / "store/shards" / shard.file_name).read_bytes().splitlines(keepends=True))
+    all_lines.extend(path.read_bytes().splitlines(keepends=True))
+    assert len(all_lines) == 35
+    loaded = load_ledger(path)
+    assert loaded.head_sha256 == _sha256(all_lines[-1]).hexdigest()
+    assert len(loaded.by_anchor) == 35
+    assert [loaded.id_for("person", "bioguide", f"X{i:06d}") for i in range(35)] == ids
+
+    # Verify issue() never triggers a duplicate load_ledger() call
+    load_calls = 0
+    real_load = ledger_mod.load_ledger
+
+    def _spy_load(*args, **kwargs):
+        nonlocal load_calls
+        load_calls += 1
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(ledger_mod, "load_ledger", _spy_load)
+    new_ids = issue([("person", "bioguide", "X000035"), ("person", "bioguide", "X000036")], path)
+    assert len(new_ids) == 2
+    assert load_calls == 0
+    assert real_load(path).id_for("person", "bioguide", "X000036") == new_ids[1]
 
 
 def _fresh(tmp_path: Path, n: int, shard_lines: int) -> tuple[Path, list[str]]:

@@ -1838,6 +1838,59 @@ class WitnessCleanupRecoveryLanding:
     sources: frozenset[str] = field(default_factory=frozenset)
 
 
+def _arrow_type_compatible(actual: pa.DataType, expected: pa.DataType, *, allow_null: bool) -> bool:
+    if actual == expected:
+        return True
+    if pa.types.is_null(actual):
+        return allow_null
+    if pa.types.is_string(expected) or pa.types.is_large_string(expected):
+        return pa.types.is_string(actual) or pa.types.is_large_string(actual) or pa.types.is_string_view(actual)
+    if pa.types.is_integer(expected):
+        return pa.types.is_integer(actual)
+    if pa.types.is_floating(expected):
+        return pa.types.is_floating(actual)
+    if pa.types.is_boolean(expected):
+        return pa.types.is_boolean(actual)
+    if pa.types.is_date(expected):
+        return pa.types.is_date(actual)
+    if pa.types.is_list(expected) or pa.types.is_large_list(expected):
+        return (pa.types.is_list(actual) or pa.types.is_large_list(actual)) and _arrow_type_compatible(
+            actual.value_type, expected.value_type, allow_null=True
+        )
+    return False
+
+
+def _validate_wcr_table(key: str, pin_key: str, table: pa.Table, schema: pa.Schema) -> pa.Table:
+    """Validate columns, types, and nullability against `schema` for both empty and non-empty tables."""
+    actual_names = table.column_names
+    expected_names = schema.names
+    if len(actual_names) != len(set(actual_names)) or set(actual_names) != set(expected_names):
+        missing_cols = sorted(set(expected_names) - set(actual_names))
+        extra_cols = sorted(set(actual_names) - set(expected_names))
+        raise ValueError(
+            f"{BUNDLE_NAME} table {key} ({pin_key}) schema columns mismatch: "
+            f"missing={missing_cols}, extra={extra_cols}"
+        )
+    table = table.select(expected_names)
+    for field in schema:
+        actual_field = table.schema.field(field.name)
+        if not _arrow_type_compatible(
+            actual_field.type,
+            field.type,
+            allow_null=(table.num_rows == 0 or field.nullable),
+        ):
+            raise ValueError(
+                f"{BUNDLE_NAME} table {key} ({pin_key}) column {field.name!r} has incompatible type "
+                f"{actual_field.type} (expected {field.type})"
+            )
+    try:
+        return table.cast(schema, safe=True)
+    except (pa.ArrowInvalid, pa.ArrowTypeError, pa.ArrowNotImplementedError, ValueError) as exc:
+        raise ValueError(
+            f"{BUNDLE_NAME} table {key} ({pin_key}) failed schema validation/cast: {exc}"
+        ) from exc
+
+
 def load_witness_cleanup_recovery_bundle(
     pins: Pins,
     *,
@@ -1852,7 +1905,7 @@ def load_witness_cleanup_recovery_bundle(
         raise ValueError(f"Partial {BUNDLE_NAME} pin set; missing: {missing}")
 
     receipts_pin = pins[WCR_PIN_KEYS["receipts"]]
-    receipts = json.loads(receipts_pin.path.read_text(encoding="utf-8"))
+    receipts = json.loads(pins.bytes(WCR_PIN_KEYS["receipts"]).decode("utf-8"))
     if verify_receipts:
         out_meta = receipts.get("outputs", {})
         for logical, pin_key in WCR_PIN_KEYS.items():
@@ -1862,13 +1915,14 @@ def load_witness_cleanup_recovery_bundle(
             expected = out_meta.get(logical)
             if not expected or expected.get("sha256") != pin.sha256:
                 raise ValueError(f"{BUNDLE_NAME} receipt digest mismatch for {logical} ({pin_key})")
+            if expected.get("bytes") is not None and int(expected["bytes"]) != pin.byte_size:
+                raise ValueError(f"{BUNDLE_NAME} receipt byte size mismatch for {logical} ({pin_key})")
 
     def _rd(key: str, schema: pa.Schema) -> pa.Table:
-        t = pq.read_table(pins[WCR_PIN_KEYS[key]].path)
+        pin_key = WCR_PIN_KEYS[key]
+        t = pins.table(pin_key)
         assert_zero_bio_pii({key: t})
-        if t.num_rows == 0:
-            return _empty_table(schema)
-        return t
+        return _validate_wcr_table(key, pin_key, t, schema)
 
     created_at = _parse_iso_timestamp(receipts.get("created_at")) if receipts.get("created_at") else DEFAULT_CREATED_AT
     sha_by_key = {k: pins[pk].sha256 for k, pk in WCR_PIN_KEYS.items()}

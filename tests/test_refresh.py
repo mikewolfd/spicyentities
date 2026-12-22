@@ -892,7 +892,8 @@ def test_run_full_mode_gates_fail_closed_and_pass_when_verified(
         local.setattr(comment_follow, "follow", lambda config, built, ledger: {
             "ok": config == settings and built is release and ledger == tail_ledger})
         connected = refresh.run_refresh(mode="full", ledger_path=tail_ledger)
-        assert captured["output"].parent.parent == tmp_path.resolve() / "catalogs"
+        assert captured["output"] == tmp_path.resolve() / "catalogs" / "spicyentities-cat"
+        assert captured["overwrite"] is True
         assert connected["ok"] and connected["stages"]["verify"]["checks"]["commentBridge"]["ok"]
         assert captured["history_manifest"] == Path(settings["history"])
         assert captured["history_sha256"] == settings["history_sha256"]
@@ -1035,6 +1036,16 @@ def test_release_refresh_workflow_yaml_contract() -> None:
     assert docspec_job["runs-on"] == "ubuntu-latest"
     assert "workflow_dispatch" in docspec_job["if"]
     assert "inputs.mode == 'publish'" in docspec_job["if"]
+    preflight_step = docspec_job["steps"][0]
+    assert "Preflight" in preflight_step["name"]
+    for secret_name in refresh.REQUIRED_R2_ENV:
+        assert secret_name in preflight_step["env"]
+        assert secret_name in preflight_step["run"]
+    for artifact_var in ("SPICYENTITIES_BUNDLES_ROOT", "SPICYENTITIES_LEDGER_STORE", "SPICYENTITIES_IRS_EO_BMF_ROOT"):
+        assert preflight_step["env"][artifact_var] == f"${{{{ vars.{artifact_var} }}}}"
+        assert artifact_var in preflight_step["run"]
+    rust_build_idx = next(i for i, s in enumerate(docspec_job["steps"]) if "Build and strip DocSpec" in s["name"])
+    assert rust_build_idx > 0
 
     pub_job = jobs["publish-release"]
     assert pub_job["needs"] == ["refresh-check", "build-docspec"]
@@ -1087,3 +1098,86 @@ def test_live_fixture_refresh_run_with_docspec(tmp_path: Path) -> None:
     assert export["tablesExported"] == len(expected)
     assert set(export["privacyAudit"]["tablesAudited"]) == expected
     assert receipt["stages"]["publish"]["status"] == "dry-run"
+
+
+def test_default_refresh_uses_stable_output_dir_and_prunes_generations_to_keep_three(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated default runs share one stable parent dir so build._prune_generations(keep=3) prevents disk leaks."""
+    from tests.test_fixture_build import _FixtureStubBackend
+
+    fake_repo = tmp_path / "repo"
+    fake_repo.mkdir()
+    monkeypatch.setattr(refresh, "REPO_ROOT", fake_repo)
+    monkeypatch.setenv("SPICYENTITIES_BUNDLES_ROOT", "/nonexistent")
+    monkeypatch.setenv("SPICYENTITIES_LEDGER_STORE", "/nonexistent")
+    monkeypatch.setenv("SPICYENTITIES_IRS_EO_BMF_ROOT", "/nonexistent")
+    monkeypatch.setattr(refresh, "check_ddk_project", _stub_ddk_pass)
+    monkeypatch.setattr(
+        refresh,
+        "_verify_public_export",
+        lambda *a, **kw: {"ok": True, "status": "passed", "publicationSha256": "0" * 64},
+    )
+    monkeypatch.setattr(refresh, "_verify_spine_churn_brake", lambda *a, **kw: {"ok": True, "status": "passed"})
+    monkeypatch.setattr(
+        publish_public,
+        "publish_export_to_r2",
+        lambda *a, **kw: {"dryRun": True, "plannedManifestKey": "spicyentities/publication.v1.json"},
+    )
+    monkeypatch.setattr(
+        refresh,
+        "_try_publish_sidecar",
+        lambda *a, **kw: {"available": False, "status": "skipped", "reason": "test"},
+    )
+    monkeypatch.setattr(build, "load_ledger", lambda *a, **kw: pytest.fail("fixture mode must not load prod ledger"))
+    monkeypatch.setattr(build, "load_pins", lambda *a, **kw: pytest.fail("fixture mode must not load Phase 2 pins"))
+    monkeypatch.setattr(build, "precision_gate", lambda *a, **kw: pytest.fail("fixture mode must not run precision gate"))
+
+    fake_docspec = tmp_path / "mock-docspec"
+    fake_docspec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_docspec.chmod(0o700)
+    project = build.write_catalog_declarations(tmp_path / "datamap")
+
+    class _VersionedFixtureBackend(_FixtureStubBackend):
+        def build_catalog(self, project_path: Path, *, metadata: Path, output: Path, **kwargs: Any) -> dict[str, Any]:
+            res = super().build_catalog(project_path, metadata=metadata, output=output, **kwargs)
+            meta = json.loads(metadata.read_bytes())
+            cat = json.loads((output / "catalog.ddk.json").read_bytes())
+            cat["versions"] = meta["versions"]
+            (output / "catalog.ddk.json").write_text(json.dumps(cat), encoding="utf-8")
+            return res
+
+    backend = _VersionedFixtureBackend()
+
+    real_build = build.build_seed_release
+
+    def _build_with_test_project(output_dir: Path, **kwargs: Any) -> build.SeedReleaseResult:
+        kwargs["project_path"] = project
+        return real_build(output_dir, **kwargs)
+
+    monkeypatch.setattr(build, "build_seed_release", _build_with_test_project)
+
+    expected_selector = fake_repo.resolve() / ".local" / "refresh-runs" / "fixture" / "spicyentities-cat"
+    gen_dirs_seen: list[str] = []
+    for _ in range(5):
+        receipt = refresh.run_refresh(
+            mode="fixture",
+            output=None,
+            publish=False,
+            skip_failcases=True,
+            backend=backend,
+            docspec=fake_docspec,
+        )
+        assert receipt["ok"] is True, receipt
+        assert Path(receipt["stages"]["build"]["catalogSelector"]) == expected_selector
+        gen_dirs_seen.append(Path(receipt["stages"]["build"]["catalogDir"]).parent.name)
+
+    assert len(set(gen_dirs_seen)) == 5
+    generations_root = expected_selector.with_name(f".{expected_selector.name}.generations")
+    remaining = sorted(p.name for p in generations_root.iterdir() if p.is_dir() and not p.is_symlink())
+    assert len(remaining) == build.GENERATIONS_KEPT == 3
+    assert set(remaining) == set(gen_dirs_seen[-3:])
+    assert (generations_root / "current").readlink() == Path(gen_dirs_seen[-1])
+    # Only the single stable `fixture` run directory exists under `.local/refresh-runs/` (no uuid4() leakage).
+    assert [p.name for p in (fake_repo / ".local" / "refresh-runs").iterdir()] == ["fixture"]

@@ -188,6 +188,49 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
+      - name: Preflight verify required R2 secrets and pinned artifact directories (fail-closed)
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          SPICYENTITIES_BUNDLES_ROOT: ${{ vars.SPICYENTITIES_BUNDLES_ROOT }}
+          SPICYENTITIES_LEDGER_STORE: ${{ vars.SPICYENTITIES_LEDGER_STORE }}
+          SPICYENTITIES_IRS_EO_BMF_ROOT: ${{ vars.SPICYENTITIES_IRS_EO_BMF_ROOT }}
+        run: |
+          set -euo pipefail
+          MISSING_SECRETS=()
+          for VAR_NAME in R2_ENDPOINT R2_BUCKET_NAME R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY; do
+            if [ -z "${!VAR_NAME:-}" ]; then
+              MISSING_SECRETS+=("${VAR_NAME}")
+            fi
+          done
+
+          MISSING_DIRS=()
+          for VAR_NAME in SPICYENTITIES_BUNDLES_ROOT SPICYENTITIES_LEDGER_STORE SPICYENTITIES_IRS_EO_BMF_ROOT; do
+            if [ -z "${!VAR_NAME:-}" ] || [ ! -d "${!VAR_NAME}" ]; then
+              MISSING_DIRS+=("${VAR_NAME}")
+            fi
+          done
+
+          if [ "${#MISSING_SECRETS[@]}" -gt 0 ] || [ "${#MISSING_DIRS[@]}" -gt 0 ]; then
+            echo "::error::Publish preflight refused fail-closed before DocSpec build: missing required secrets or pinned artifact directories."
+            if [ "${#MISSING_SECRETS[@]}" -gt 0 ]; then
+              echo "Missing required GitHub Secrets (configure under Settings -> Secrets and variables -> Actions -> Secrets):"
+              for S in "${MISSING_SECRETS[@]}"; do
+                echo "  - ${S}"
+              done
+            fi
+            if [ "${#MISSING_DIRS[@]}" -gt 0 ]; then
+              echo "Missing required pinned artifact directories (Variables or mounted runner paths):"
+              for D in "${MISSING_DIRS[@]}"; do
+                echo "  - ${D}"
+              done
+            fi
+            exit 1
+          fi
+          echo "Publish preflight verified all required R2 secrets and pinned artifact directories."
+
       - name: Restore cached DocSpec Linux binary
         id: docspec-cache
         uses: actions/cache/restore@v4

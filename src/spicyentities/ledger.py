@@ -17,11 +17,12 @@ active tail (`ledger/entity-ids.jsonl`), the shard manifest
 line hash) and the head pin (`ledger/head.json`: accepted line count and head
 digest). The chain runs across shards: a shard's first `prev_sha256` is the
 prior shard's last line hash. A missing or changed shard refuses to load, as
-does a shortened (or unpinned extended) chain, except two shapes an interrupted
-write leaves: one synced line beyond the pin (an interrupted issuance) and a
-tail still holding lines a shard already sealed (an interrupted rotation). Both
-are repaired and logged by the next writer, or by a reader that takes the
-exclusive lock to do so.
+does a shortened (or corrupted/unpinned extended) chain, except two shapes an
+interrupted write leaves: one or more complete, newline-terminated,
+hash-chain-valid synced tail lines beyond the pin (an interrupted batch
+issuance) and a tail still holding lines a shard already sealed (an interrupted
+rotation). Both are repaired and logged by the next writer, or by a reader that
+takes the exclusive lock to do so.
 
 Issuance holds an exclusive lock on the ledger directory from read through
 append, syncs the lines, replaces the pin, then rotates: once the tail reaches
@@ -137,23 +138,46 @@ def read_manifest(path: Path) -> Manifest:
     return Manifest(data["store"], data["shardLines"], shards)
 
 
-def _sealed_lines(path: Path, manifest: Manifest) -> list[bytes]:
-    """Every sealed shard's lines, each shard checked against its manifest digest and length."""
+def _stream_file_sha256(path: Path) -> str:
+    hasher = sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1 << 20):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def _finish_shard_digest(handle: Any, shard: Shard, hasher: Any, byte_size: int) -> None:
+    """Drain an open shard handle to verify its manifest digest before surfacing a mid-shard error."""
+    while chunk := handle.read(1 << 20):
+        hasher.update(chunk)
+        byte_size += len(chunk)
+    if byte_size != shard.byte_size or hasher.hexdigest() != shard.sha256:
+        raise ValueError(f"Ledger shard {shard.file_name} differs from its manifest digest")
+
+
+def _verify_sealed_shards(path: Path, manifest: Manifest) -> None:
+    """Stream every sealed shard to verify its manifest byte size, digest, line count, and head hash."""
     manifest_path = manifest_path_for(path)
-    lines: list[bytes] = []
     for shard in manifest.shards:
         shard_path = manifest.shard_path(manifest_path, shard)
         try:
-            body = shard_path.read_bytes()
+            handle = shard_path.open("rb")
         except OSError as exc:
             raise ValueError(f"Ledger shard {shard.file_name} is missing from {shard_path.parent}") from exc
-        if len(body) != shard.byte_size or sha256(body).hexdigest() != shard.sha256:
-            raise ValueError(f"Ledger shard {shard.file_name} differs from its manifest digest")
-        part = body.splitlines(keepends=True)
-        if len(part) != shard.last - shard.first + 1 or sha256(part[-1]).hexdigest() != shard.head_sha256:
-            raise ValueError(f"Ledger shard {shard.file_name} does not hold lines {shard.first}-{shard.last}")
-        lines += part
-    return lines
+        with handle:
+            hasher = sha256()
+            byte_size = 0
+            line_count = 0
+            last_sha: str | None = None
+            for line in handle:
+                hasher.update(line)
+                byte_size += len(line)
+                line_count += 1
+                last_sha = sha256(line).hexdigest()
+            if byte_size != shard.byte_size or hasher.hexdigest() != shard.sha256:
+                raise ValueError(f"Ledger shard {shard.file_name} differs from its manifest digest")
+            if line_count != shard.last - shard.first + 1 or last_sha != shard.head_sha256:
+                raise ValueError(f"Ledger shard {shard.file_name} does not hold lines {shard.first}-{shard.last}")
 
 
 def _issued_agency_slugs() -> dict[str, str]:
@@ -236,29 +260,52 @@ class Ledger:
         return resolved, missing
 
 
-def _read(path: Path, lines: Sequence[bytes]) -> Ledger:
-    by_anchor: dict[Anchor, str] = {}
-    issued: set[str] = set()
-    prev = GENESIS
-    for seq, line in enumerate(lines, 1):
+def _consume_line(
+    path: Path,
+    seq: int,
+    line: bytes,
+    prev: str,
+    by_anchor: dict[Anchor, str],
+    issued: set[str],
+) -> str:
+    if not line.endswith(b"\n"):
+        raise ValueError(f"Ledger line {seq} of {path} is missing a trailing newline")
+    try:
         record = json.loads(line)
-        if record.get("seq") != seq or record.get("prev_sha256") != prev:
-            raise ValueError(f"Ledger chain broken at line {seq} of {path}")
-        kind, entity_id = record["entity_kind"], record["entity_id"]
-        anchor = (kind, record["anchor"]["source_system"], record["anchor"]["source_identifier"])
-        if not ID_PATTERN.fullmatch(entity_id) or not entity_id.startswith(f"{PREFIXES[kind]}:"):
-            raise ValueError(f"Ledger line {seq} issues a malformed {kind} ID {entity_id!r}")
-        if entity_id in issued or anchor in by_anchor:
-            raise ValueError(f"Ledger line {seq} reissues an ID or anchor: {entity_id} {anchor}")
-        issued.add(entity_id)
-        by_anchor[anchor] = entity_id
-        prev = sha256(line).hexdigest()
-    return Ledger(path, by_anchor, prev)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Ledger line {seq} of {path} is malformed JSON: {exc}") from exc
+    if not isinstance(record, dict):
+        raise ValueError(f"Ledger line {seq} of {path} is not a JSON object")
+    if record.get("seq") != seq or record.get("prev_sha256") != prev:
+        raise ValueError(f"Ledger chain broken at line {seq} of {path}")
+    kind = record.get("entity_kind")
+    entity_id = record.get("entity_id")
+    raw_anchor = record.get("anchor")
+    if (
+        not isinstance(kind, str)
+        or kind not in PREFIXES
+        or not isinstance(entity_id, str)
+        or not isinstance(raw_anchor, dict)
+        or not isinstance(raw_anchor.get("source_system"), str)
+        or not isinstance(raw_anchor.get("source_identifier"), str)
+    ):
+        raise ValueError(f"Ledger line {seq} of {path} has malformed fields")
+    anchor = (kind, raw_anchor["source_system"], raw_anchor["source_identifier"])
+    if not ID_PATTERN.fullmatch(entity_id) or not entity_id.startswith(f"{PREFIXES[kind]}:"):
+        raise ValueError(f"Ledger line {seq} issues a malformed {kind} ID {entity_id!r}")
+    if entity_id in issued or anchor in by_anchor:
+        raise ValueError(f"Ledger line {seq} reissues an ID or anchor: {entity_id} {anchor}")
+    issued.add(entity_id)
+    by_anchor[anchor] = entity_id
+    return sha256(line).hexdigest()
 
 
 def _pin(head_path: Path) -> tuple[int, str]:
     pin = json.loads(head_path.read_bytes()) if head_path.exists() else {"seq": 0, "sha256": GENESIS}
-    return pin["seq"], pin["sha256"]
+    seq, head = pin["seq"], pin["sha256"]
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0 or not isinstance(head, str):
+        raise ValueError(f"Ledger head pin {head_path} is malformed")
+    return seq, head
 
 
 def _replace(path: Path, body: bytes) -> None:
@@ -286,46 +333,111 @@ class _State:
 
     ledger: Ledger
     manifest: Manifest
-    lines: list[bytes]  # sealed + tail, without overlap
+    tail_lines: list[bytes]  # unsealed tail lines beyond manifest.sealed
+    total_lines: int  # manifest.sealed + len(tail_lines)
     tail_overlap: int  # tail lines a shard already sealed (an interrupted rotation)
-    pin_behind: bool  # one synced line beyond the pin (an interrupted issuance)
+    pin_seq: int  # accepted line count recorded in head.json
+    pin_behind: bool  # one or more complete, hash-chained tail lines beyond head.json (interrupted issuance)
 
 
 def _verify(path: Path) -> _State:
     manifest = read_manifest(path)
-    sealed = _sealed_lines(path, manifest)
-    tail = path.read_bytes().splitlines(keepends=True) if path.exists() else []
+    manifest_path = manifest_path_for(path)
+    pin_seq, pin_head = _pin(head_path_for(path))
+
+    tail: list[bytes] = []
+    if path.exists():
+        with path.open("rb") as handle:
+            tail = list(handle)
+
     overlap = 0
+    overlap_start = 0
     if tail:
-        first_seq = json.loads(tail[0]).get("seq")
-        if isinstance(first_seq, int) and 1 <= first_seq <= len(sealed):
-            overlap = min(len(sealed) - first_seq + 1, len(tail))
-            if tail[:overlap] != sealed[first_seq - 1:first_seq - 1 + overlap]:
+        if not tail[0].endswith(b"\n"):
+            raise ValueError(f"Ledger tail {path} first line is missing a trailing newline")
+        try:
+            first_record = json.loads(tail[0])
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Ledger tail {path} has malformed JSON at first line: {exc}") from exc
+        if not isinstance(first_record, dict):
+            raise ValueError(f"Ledger tail {path} has malformed record at first line")
+        first_seq = first_record.get("seq")
+        if isinstance(first_seq, int) and not isinstance(first_seq, bool) and 1 <= first_seq <= manifest.sealed:
+            overlap_start = first_seq
+            overlap = min(manifest.sealed - first_seq + 1, len(tail))
+
+    by_anchor: dict[Anchor, str] = {}
+    issued: set[str] = set()
+    prev = GENESIS
+    seq = 0
+    head_at_pin: str | None = GENESIS if pin_seq == 0 else None
+
+    # Stream sealed shards line-by-line instead of loading all shards into memory simultaneously.
+    for shard in manifest.shards:
+        shard_path = manifest.shard_path(manifest_path, shard)
+        try:
+            handle = shard_path.open("rb")
+        except OSError as exc:
+            raise ValueError(f"Ledger shard {shard.file_name} is missing from {shard_path.parent}") from exc
+        with handle:
+            hasher = sha256()
+            byte_size = 0
+            line_count = 0
+            last_sha: str | None = None
+            overlap_mismatch = False
+            for line in handle:
+                hasher.update(line)
+                byte_size += len(line)
+                line_count += 1
+                seq += 1
+                if overlap and overlap_start <= seq < overlap_start + overlap:
+                    if tail[seq - overlap_start] != line:
+                        overlap_mismatch = True
+                try:
+                    prev = _consume_line(path, seq, line, prev, by_anchor, issued)
+                except ValueError:
+                    _finish_shard_digest(handle, shard, hasher, byte_size)
+                    raise
+                last_sha = prev
+                if seq == pin_seq:
+                    head_at_pin = prev
+            if byte_size != shard.byte_size or hasher.hexdigest() != shard.sha256:
+                raise ValueError(f"Ledger shard {shard.file_name} differs from its manifest digest")
+            if line_count != shard.last - shard.first + 1 or last_sha != shard.head_sha256:
+                raise ValueError(f"Ledger shard {shard.file_name} does not hold lines {shard.first}-{shard.last}")
+            if overlap_mismatch:
                 raise ValueError(f"Ledger tail {path} rewrites lines the shards sealed")
-    lines = sealed + tail[overlap:]
-    ledger = _read(path, lines)
-    seq, head = _pin(head_path_for(path))
-    if (seq, head) == (len(lines), ledger.head_sha256):
-        return _State(ledger, manifest, lines, overlap, False)
-    if len(lines) == seq + 1 and seq >= len(sealed) and (sha256(lines[seq - 1]).hexdigest() if seq else GENESIS) == head:
-        return _State(ledger, manifest, lines, overlap, True)
+
+    tail_unsealed = tail[overlap:]
+    for line in tail_unsealed:
+        seq += 1
+        prev = _consume_line(path, seq, line, prev, by_anchor, issued)
+        if seq == pin_seq:
+            head_at_pin = prev
+
+    ledger = Ledger(path, by_anchor, prev)
+    if (pin_seq, pin_head) == (seq, prev):
+        return _State(ledger, manifest, tail_unsealed, seq, overlap, pin_seq, False)
+    if seq > pin_seq and pin_seq >= manifest.sealed and head_at_pin == pin_head:
+        return _State(ledger, manifest, tail_unsealed, seq, overlap, pin_seq, True)
     raise ValueError(
-        f"Ledger {path} ends at line {len(lines)} ({ledger.head_sha256}); its pinned head is line {seq} ({head})"
+        f"Ledger {path} ends at line {seq} ({prev}); its pinned head is line {pin_seq} ({pin_head})"
     )
 
 
 def _drop_sealed(path: Path, state: _State) -> None:
     """Rewrite the tail without the lines the manifest's shards now hold."""
-    _replace(path, b"".join(state.lines[state.manifest.sealed:]))
+    _replace(path, b"".join(state.tail_lines))
     state.tail_overlap = 0
 
 
 def _repair(path: Path, state: _State) -> None:
     if state.pin_behind:
-        seq = len(state.lines) - 1
-        _write_pin(head_path_for(path), len(state.lines), state.ledger.head_sha256)
+        prior_seq = state.pin_seq
+        _write_pin(head_path_for(path), state.total_lines, state.ledger.head_sha256)
         LOG.warning("Ledger %s: repaired head pin from line %d to %d after an interrupted issuance",
-                    path, seq, len(state.lines))
+                    path, prior_seq, state.total_lines)
+        state.pin_seq = state.total_lines
         state.pin_behind = False
     if state.tail_overlap:
         LOG.warning("Ledger %s: dropped %d tail lines shard-sealed before an interrupted rotation",
@@ -361,20 +473,21 @@ def _seal(path: Path, state: _State) -> None:
     manifest_path = manifest_path_for(path)
     manifest = state.manifest
     shards = list(manifest.shards)
-    while len(state.lines) - manifest.sealed >= manifest.shard_lines:
+    while len(state.tail_lines) >= manifest.shard_lines:
         first = manifest.sealed + 1
-        body_lines = state.lines[first - 1:first - 1 + manifest.shard_lines]
+        body_lines = state.tail_lines[:manifest.shard_lines]
         body = b"".join(body_lines)
         shard = Shard(first, first + len(body_lines) - 1, len(body), sha256(body).hexdigest(),
                       sha256(body_lines[-1]).hexdigest())
         target = manifest.shard_path(manifest_path, shard)
         target.parent.mkdir(parents=True, exist_ok=True)
-        if not (target.exists() and sha256(target.read_bytes()).hexdigest() == shard.sha256):
+        if not (target.exists() and _stream_file_sha256(target) == shard.sha256):
             _replace(target, body)
         shards.append(shard)
         manifest = Manifest(manifest.store, manifest.shard_lines, tuple(shards))
         _replace(manifest_path, manifest.to_bytes())
         state.manifest = manifest
+        state.tail_lines = state.tail_lines[manifest.shard_lines:]
         _drop_sealed(path, state)
 
 
@@ -394,7 +507,7 @@ def issue(anchors: Iterable[Anchor], path: Path = LEDGER_PATH, *, now: datetime 
         ledger = state.ledger
         issued = set(ledger.by_anchor.values())
         issued_at = (now or datetime.now(UTC)).isoformat().replace("+00:00", "Z")
-        prev, seq = ledger.head_sha256, len(state.lines)
+        prev, seq = ledger.head_sha256, state.total_lines
         lines: list[bytes] = []
         new: list[str] = []
         for kind, system, identifier in dict.fromkeys(anchors):
@@ -421,9 +534,10 @@ def issue(anchors: Iterable[Anchor], path: Path = LEDGER_PATH, *, now: datetime 
                 handle.flush()
                 os.fsync(handle.fileno())  # the lines are durable before the pin moves
             _write_pin(head_path_for(path), seq, prev)
-            state.lines += lines
+            state.tail_lines += lines
+            state.total_lines = seq
+            state.pin_seq = seq
         _seal(path, state)
-    load_ledger(path)
     return new
 
 
@@ -432,7 +546,7 @@ def seal_prefix(through: int, path: Path = LEDGER_PATH, *, store: str = DEFAULT_
     """Seal lines 1..`through` of an unsharded ledger as its first shard (the one-time migration)."""
     with _locked(path, fcntl.LOCK_EX):
         state = _verify(path)
-        if state.manifest.shards or not 0 < through <= len(state.lines) or through > shard_lines:
+        if state.manifest.shards or not 0 < through <= state.total_lines or through > shard_lines:
             raise ValueError("seal_prefix migrates an unsharded ledger; through must lie within it and one shard")
         state.manifest = Manifest(store, through, ())
         _seal(path, state)
@@ -470,7 +584,7 @@ def upload_shards(path: Path = LEDGER_PATH, *, client: Any, bucket: str, prefix:
     """
     manifest_path = manifest_path_for(path)
     manifest = read_manifest(path)
-    _sealed_lines(path, manifest)  # refuse before uploading anything a shard does not match
+    _verify_sealed_shards(path, manifest)  # refuse before uploading anything a shard does not match
 
     def listed() -> dict[str, int]:
         found: dict[str, int] = {}

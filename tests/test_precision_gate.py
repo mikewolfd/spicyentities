@@ -845,7 +845,7 @@ def test_cluster_diagnostic_clustered_errors_inflate_deff_and_tighten_lower_boun
     assert strat_diag["design_effect"] > 1.0
     assert strat_diag["cluster_n_eff"] < strat_kish["n_eff"]
     assert strat_diag["cluster_lower_bound"] < strat_kish["one_sided_lower"]
-    assert set(strat_diag["clustered_strata"]) == {"s1_clustered", "s3_census"}
+    assert strat_diag["clustered_strata"] == ["s1_clustered", "s3_census"]
 
     # Census clustering alone must NOT inflate design_effect when non-census strata are unclustered.
     census_only_cluster = cluster_precision_diagnostic([
@@ -895,7 +895,7 @@ def test_cluster_diagnostic_unclustered_cluster_size_one_matches_kish_parity() -
         assert diag["kish_frankel_deff"] == pytest.approx(1.0, abs=1e-12)
         assert diag["cluster_n_eff"] == pytest.approx(kish["n_eff"], abs=1e-12)
         assert diag["cluster_lower_bound"] == pytest.approx(kish["one_sided_lower"], abs=1e-12)
-        assert diag["clustered_strata"] == {}
+        assert diag["clustered_strata"] == []
 
     # 3. Multi-stratum unclustered exact parity with pooled_lower().
     multi_kish = pooled_lower([
@@ -1049,3 +1049,212 @@ def test_recall_hold_diagnostic_reports_held_and_hard_strata_without_changing_ga
     assert with_map_holds["one_sided_lower"] == pytest.approx(base["one_sided_lower"], abs=1e-12)
     assert with_map_holds["recall_hold_diagnostic"]["excluded_hard_strata"] == ["person:hard~map-dropped@v1"]
     assert with_map_holds["recall_hold_diagnostic"]["per_stratum"]["person:hard~map-dropped@v1"]["hold_rate"] == 1.0
+
+
+def test_cluster_diagnostic_pairwise_right_side_and_transitive_union_find() -> None:
+    """Blind-review P1 #1: pairwise endpoints (left+right) cluster via union-find connected components,
+    catching right-side entity sharing and transitive (A,B)/(B,C) chains across synthetic and live pinned audits."""
+    from spicyentities.precision import (
+        cluster_precision_diagnostic,
+        cluster_precision_from_records,
+        extract_cluster_endpoints,
+    )
+
+    # 1. Right-side sharing: unique left witness appearances, shared right lda_lobbyist entities (20 clusters x 5).
+    right_shared = [
+        {
+            "left": f"ct_witness_appearance:w{c:02d}_{j}",
+            "right": f"lda_lobbyist:{10_000 + c}",
+            "verdict": "different" if c == 0 else "same",
+        }
+        for c in range(20)
+        for j in range(5)
+    ]
+    kish = pooled_lower([{"N_h": 10_000, "census": False, "n": 100, "successes": 95}])
+    right_diag = cluster_precision_diagnostic([
+        {"stratum": "person:ct_witness_appearance~lda_lobbyist@right-shared@v1", "N_h": 10_000, "records": right_shared},
+    ])
+    assert right_diag["clusters"] == 20
+    assert right_diag["mean_cluster_size"] == pytest.approx(5.0)
+    assert right_diag["icc_rho"] == pytest.approx(1.0, abs=1e-12)
+    assert right_diag["design_effect"] == pytest.approx(5.0, abs=1e-12)
+    assert right_diag["cluster_n_eff"] == pytest.approx(20.0, abs=1e-12)
+    assert right_diag["cluster_n_eff"] < kish["n_eff"]
+    assert right_diag["cluster_lower_bound"] < kish["one_sided_lower"]
+
+    # 2. Transitive chain clustering: (A,B), (B,C), (C,D), (D,E) form 1 connected component of 4 errors;
+    #    19 other chains of length 4 (all successes) give 20 clusters x 4 observations = 80 observations.
+    chain_records = []
+    for c in range(20):
+        for step in range(4):
+            chain_records.append({
+                "left_entity_id": f"E{c}_{step}",
+                "right_entity_id": f"E{c}_{step + 1}",
+                "verdict": "different" if c == 0 else "same",
+            })
+    chain_diag = cluster_precision_from_records(chain_records, N_h=8_000)
+    assert chain_diag["clusters"] == 20
+    assert chain_diag["mean_cluster_size"] == pytest.approx(4.0)
+    assert chain_diag["icc_rho"] == pytest.approx(1.0, abs=1e-12)
+    assert chain_diag["design_effect"] == pytest.approx(4.0, abs=1e-12)
+    assert chain_diag["cluster_n_eff"] == pytest.approx(20.0, abs=1e-12)
+    assert chain_diag["cluster_lower_bound"] < chain_diag["unclustered_lower_bound"]
+
+    # Pairwise source_system:source_identifier extraction preserves shared namespace across left/right sides.
+    assert extract_cluster_endpoints(
+        {
+            "left_source_system": "lda_lobbyist",
+            "left_source_identifier": "10",
+            "right_source_system": "lda_lobbyist",
+            "right_source_identifier": "20",
+        },
+        fallback_id="row:0",
+    ) == ("lda_lobbyist:10", "lda_lobbyist:20")
+
+    # 3. Live pinned audit verification: right-side & transitive union-find surfaces all 48 clustered strata,
+    #    including WFC_MERGE_CTX_CT_LDA_STRATUM (81 clusters, m_kish = 6.08, max_cluster_size = 24).
+    require_phase2_bundles(
+        ESTIMATE_PIN, WITNESS_AUDIT_PIN, WFC_MERGE_CTX_CT_LDA_AUDIT_PIN,
+        "est-labels-a", "est-labels-b",
+    )
+    live = precision_gate()
+    cd = live["cluster_diagnostic"]
+    assert isinstance(cd["clustered_strata"], list)
+    assert len(cd["clustered_strata"]) == 48
+    assert WFC_MERGE_CTX_CT_LDA_STRATUM in cd["clustered_strata"]
+    ctx = cd["per_stratum"][WFC_MERGE_CTX_CT_LDA_STRATUM]
+    assert ctx["clusters"] == 81
+    assert ctx["max_cluster_size"] == 24
+    assert ctx["kish_cluster_size"] == pytest.approx(6.08, abs=1e-12)
+
+
+def test_cluster_diagnostic_single_cluster_noncensus_handles_undefined_psu_variance() -> None:
+    """Blind-review P1 #2: single-cluster non-census strata (C_h == 1, n_h > 1) have 0 between-cluster df;
+    Kish-Frankel SE/DEFF propagate None (never 0.0) and unidentifiable single-cluster ICC does not taint
+    pooled icc_rho while keeping conservative design_effect = float(n_h)."""
+    from spicyentities.precision import cluster_precision_diagnostic
+
+    # 1. Solo C_h == 1, n_h == 10 non-census stratum (8 successes, 2 errors).
+    solo_recs = [{"person_id": "ONLY_ENTITY", "success": i < 8} for i in range(10)]
+    solo = cluster_precision_diagnostic([{"stratum": "solo_1psu", "N_h": 1_000, "records": solo_recs}])
+    assert solo["clusters"] == 1
+    assert solo["icc_identifiable"] is False
+    assert solo["icc_rho"] is None
+    assert solo["per_stratum"]["solo_1psu"]["icc_rho"] is None
+    assert solo["kish_frankel_se"] is None
+    assert solo["kish_frankel_deff"] is None
+    assert solo["per_stratum"]["solo_1psu"]["kish_frankel_deff"] is None
+    assert solo["design_effect"] == pytest.approx(10.0, abs=1e-12)
+    assert solo["cluster_n_eff"] == pytest.approx(1.0, abs=1e-12)
+    assert solo["cluster_lower_bound"] < solo["unclustered_lower_bound"]
+    json.dumps(solo, allow_nan=False)
+
+    # 2. Mixed: identifiable multi-cluster stratum + single-cluster non-census stratum.
+    partial_a = []
+    for p in range(20):
+        errs = 4 if p == 0 else (1 if p == 1 else 0)
+        for j in range(5):
+            partial_a.append({"person_id": f"PA{p:02d}", "success": j >= errs})
+    solo_a = cluster_precision_diagnostic([{"stratum": "s_multi", "N_h": 10_000, "records": partial_a}])
+    mixed = cluster_precision_diagnostic([
+        {"stratum": "s_multi", "N_h": 10_000, "records": partial_a},
+        {"stratum": "s_single_psu", "N_h": 5_000, "records": solo_recs},
+    ])
+    assert mixed["kish_frankel_se"] is None
+    assert mixed["kish_frankel_deff"] is None
+    assert mixed["icc_identifiable"] is True
+    assert mixed["icc_rho"] == pytest.approx(solo_a["icc_rho"], abs=1e-12)
+    assert mixed["design_effect"] > 1.0
+    assert mixed["cluster_n_eff"] < mixed["unclustered_n_eff"]
+    assert mixed["cluster_lower_bound"] < mixed["unclustered_lower_bound"]
+
+    # 3. Single-cluster CENSUS stratum does NOT taint Kish-Frankel SE/DEFF of non-census strata.
+    mixed_with_census = cluster_precision_diagnostic([
+        {"stratum": "s_multi", "N_h": 10_000, "records": partial_a},
+        {"stratum": "s_census_1psu", "N_h": 10, "census": True, "records": solo_recs},
+    ])
+    assert mixed_with_census["kish_frankel_se"] is not None and mixed_with_census["kish_frankel_se"] > 0.0
+    assert mixed_with_census["kish_frankel_deff"] is not None and mixed_with_census["kish_frankel_deff"] > 1.0
+
+
+def test_recall_hold_precedence_no_double_counting_and_metadata_count_parsing() -> None:
+    """Blind-review P1 #3 & P2 #4: truthful held_strata overrides pin holds without crashing or double-counting,
+    duplicate held_strata and conflicting admitted counts refuse, pin+judgement holds reconcile via max() without
+    double-counting, and dict hold metadata prefers explicit count/n/total keys."""
+    from spicyentities.precision import (
+        _build_gate_recall_hold_diagnostic,
+        _extract_nonneg_collection_count,
+    )
+
+    require_phase2_bundles(
+        ESTIMATE_PIN, WITNESS_AUDIT_PIN, "lda-audit-alias", "est-labels-a", "est-labels-b",
+    )
+    pins = load_pins()
+
+    # 1. Truthful held_strata matching LDA_ALIAS_STRATUM (34 admitted + 37 held = 71 total) succeeds via override.
+    truthful = precision_gate(
+        pins,
+        held_strata=[{"stratum": LDA_ALIAS_STRATUM, "held": 37, "total_population": 71}],
+    )
+    alias_row = truthful["recall_hold_diagnostic"]["per_stratum"][LDA_ALIAS_STRATUM]
+    assert alias_row["admitted"] == 34
+    assert alias_row["held"] == 37
+    assert alias_row["excluded"] == 0
+    assert alias_row["total_population"] == 71
+    assert alias_row["hold_rate"] == pytest.approx(37 / 71)
+    assert alias_row["hold_sources"]["resolved_by"] == "caller_override"
+
+    # 2. Duplicate stratum names in held_strata refuse cleanly.
+    with pytest.raises(ValueError, match="Duplicate stratum in held_strata"):
+        precision_gate(
+            pins,
+            held_strata=[
+                {"stratum": "person:hard~dup@v1", "held": 10},
+                {"stratum": "person:hard~dup@v1", "held": 20},
+            ],
+        )
+
+    # 3. Conflicting explicit admitted counts in held_strata refuse cleanly (both evaluated and unevaluated strata).
+    with pytest.raises(ValueError, match="disagrees with evaluated admitted=34"):
+        precision_gate(
+            pins,
+            held_strata=[{"stratum": LDA_ALIAS_STRATUM, "admitted": 99, "held": 37}],
+        )
+    with pytest.raises(ValueError, match="disagrees with evaluated admitted=0"):
+        precision_gate(
+            pins,
+            held_strata=[{"stratum": "person:hard~uneval@v1", "admitted": 10, "held": 5}],
+        )
+
+    # 4. Overlapping pin_held and active unsure judgements reconcile via max() without double-counting.
+    at = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+    overlapping_judgements = [
+        _judgement("person", ("lda_lobbyist", f"L{i}"), ("lda_lobbyist", f"R{i}"), "unsure", "E5",
+                   created_at=at, actor="reconciler:test", method="lda-lobbyist-dedupe-alias@v1")
+        for i in range(37)
+    ]
+    reconciled = _build_gate_recall_hold_diagnostic(
+        [(LDA_ALIAS_STRATUM, {"N_h": 34})],
+        pin_held={LDA_ALIAS_STRATUM: 37},
+        pin_excluded={},
+        judgements=overlapping_judgements,
+        held_strata=None,
+        precision_point=1.0,
+        precision_lower=0.997,
+    )
+    row = reconciled["per_stratum"][LDA_ALIAS_STRATUM]
+    assert row["held"] == 37  # NOT 74!
+    assert row["total_population"] == 71
+    assert row["hold_sources"] == {
+        "pin_held": 37,
+        "pin_excluded": 0,
+        "judgement_held": 37,
+        "resolved_by": "max_pin_judgement",
+    }
+
+    # 5. Dict metadata parsing prefers explicit count/n/total before len(dict) fallback.
+    assert _extract_nonneg_collection_count({"count": 42, "reason": "ambiguous", "sample": []}) == 42
+    assert _extract_nonneg_collection_count({"n": 15, "note": "meta"}) == 15
+    assert _extract_nonneg_collection_count({"total": 9, "note": "meta"}) == 9
+    assert _extract_nonneg_collection_count({"115117~152372": "reason", "121085~148250": "reason"}) == 2
+    assert _extract_nonneg_collection_count({"count": True, "a": 1}) == 2

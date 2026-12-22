@@ -1292,6 +1292,7 @@ def _post_estimate_strata(
     pins: Pins,
     *,
     registry: Sequence[PostEstimateAuditEntry] = POST_ESTIMATE_AUDIT_REGISTRY,
+    collect_diagnostics: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Audited people merge-bearing strata landed after `est-v3`, each backed by its digest-pinned evidence file."""
     out: dict[str, dict[str, Any]] = {}
@@ -1323,6 +1324,8 @@ def _post_estimate_strata(
                 f"Precision gate: digest mismatch for post-estimate audit pin {entry.evidence_pin!r} "
                 f"(pin {pin_sha[:12]}, bytes {raw_sha[:12]})"
             )
+        if collect_diagnostics is not None and raw[:64].lstrip()[:1] == b"{":
+            _collect_json_pin_diagnostic(entry.stratum, raw, collect_diagnostics)
         out[entry.stratum] = {
             "N_h": entry.N_h,
             "census": entry.census,
@@ -1703,8 +1706,6 @@ DEFAULT_CLUSTER_KEYS: tuple[str, ...] = (
     "person_id",
     "entity_id",
     "hearing_id",
-    "left_entity_id",
-    "right_entity_id",
 )
 HELD_JUDGEMENT_VERDICTS: frozenset[str] = frozenset({"unsure", "hold", "held", "abstain", "abstained"})
 _POSITIVE_AUDIT_VERDICTS: frozenset[str] = frozenset({
@@ -1747,52 +1748,99 @@ def _nonempty_scalar(value: Any) -> str | None:
     return None
 
 
-def _extract_cluster_key_with_source(
+def _side_endpoint_key(raw: Any, *, default_ns: str) -> str | None:
+    if (scalar := _nonempty_scalar(raw)) is not None:
+        return f"{default_ns}:{scalar}"
+    if isinstance(raw, Mapping):
+        nested_id = _nonempty_scalar(raw.get("id")) or _nonempty_scalar(raw.get("identifier"))
+        if nested_id is not None:
+            nested_sys = _nonempty_scalar(raw.get("system")) or default_ns
+            return f"{nested_sys}:{nested_id}"
+    return None
+
+
+def _extract_cluster_endpoints_with_source(
     record: Mapping[str, Any],
     *,
     fallback_id: str,
     cluster_keys: Sequence[str] | None = None,
-) -> tuple[str, bool]:
-    """Extract a primary entity/hearing cluster key from an audit record, returning `(key, used_cluster_field)`."""
+) -> tuple[tuple[str, ...], bool]:
+    """Extract 1 (single-entity/hearing) or 2 (pairwise-side) canonical cluster endpoint keys.
+
+    When `cluster_keys` is explicitly passed, extracts the first non-empty key from `cluster_keys`
+    before falling back to row IDs. When `cluster_keys is None`, checks single-entity/hearing keys
+    (`cluster_id`, `person_id`, `entity_id`, `hearing_id`, `target_identifier`, `external_native_id`,
+    `target_anchor_identifier`), then extracts BOTH endpoints of pairwise schemas (`left_entity_id`/
+    `right_entity_id`, `left_source_*`/`right_source_*`, `left`/`right`, `left_witness_key`/
+    `right_witness_key`) under shared namespaces so right-side sharing and transitive `(A, B)/(B, C)`
+    chains union into connected entity components.
+    """
     explicit_keys = DEFAULT_CLUSTER_KEYS if cluster_keys is None else cluster_keys
     for field in explicit_keys:
         if (val := _nonempty_scalar(record.get(field))) is not None:
-            return f"{field}:{val}", True
+            return (f"{field}:{val}",), True
 
     if cluster_keys is None:
         if (target_id := _nonempty_scalar(record.get("target_identifier"))) is not None:
             target_sys = _nonempty_scalar(record.get("target_system")) or "target"
-            return f"{target_sys}:{target_id}", True
+            return (f"{target_sys}:{target_id}",), True
 
         if (ext_id := _nonempty_scalar(record.get("external_native_id"))) is not None:
-            return f"external_native_id:{ext_id}", True
+            return (f"external_native_id:{ext_id}",), True
 
         if (anchor_id := _nonempty_scalar(record.get("target_anchor_identifier"))) is not None:
             anchor_sys = _nonempty_scalar(record.get("target_anchor_system")) or "target_anchor"
-            return f"{anchor_sys}:{anchor_id}", True
+            return (f"{anchor_sys}:{anchor_id}",), True
 
-        if (left_id := _nonempty_scalar(record.get("left_source_identifier"))) is not None:
-            left_sys = _nonempty_scalar(record.get("left_source_system")) or "left_source"
-            return f"{left_sys}:{left_id}", True
+        # Pairwise entity endpoint families (shared canonical namespace across left & right sides).
+        l_ent = _nonempty_scalar(record.get("left_entity_id"))
+        r_ent = _nonempty_scalar(record.get("right_entity_id"))
+        if l_ent is not None or r_ent is not None:
+            return tuple(f"entity_id:{x}" for x in (l_ent, r_ent) if x is not None), True
 
-        raw_left = record.get("left")
-        if (left_scalar := _nonempty_scalar(raw_left)) is not None:
-            return f"left:{left_scalar}", True
-        if isinstance(raw_left, Mapping):
-            nested_id = _nonempty_scalar(raw_left.get("id")) or _nonempty_scalar(raw_left.get("identifier"))
-            if nested_id is not None:
-                nested_sys = _nonempty_scalar(raw_left.get("system")) or "left"
-                return f"{nested_sys}:{nested_id}", True
+        l_src = _nonempty_scalar(record.get("left_source_identifier"))
+        r_src = _nonempty_scalar(record.get("right_source_identifier"))
+        if l_src is not None or r_src is not None:
+            pts: list[str] = []
+            if l_src is not None:
+                l_sys = _nonempty_scalar(record.get("left_source_system")) or "source"
+                pts.append(f"{l_sys}:{l_src}")
+            if r_src is not None:
+                r_sys = _nonempty_scalar(record.get("right_source_system")) or "source"
+                pts.append(f"{r_sys}:{r_src}")
+            return tuple(pts), True
 
-        for field in ("witness_key", "left_witness_key"):
-            if (val := _nonempty_scalar(record.get(field))) is not None:
-                return f"{field}:{val}", True
+        l_side = _side_endpoint_key(record.get("left"), default_ns="side")
+        r_side = _side_endpoint_key(record.get("right"), default_ns="side")
+        if l_side is not None or r_side is not None:
+            return tuple(x for x in (l_side, r_side) if x is not None), True
+
+        l_wk = _nonempty_scalar(record.get("left_witness_key"))
+        r_wk = _nonempty_scalar(record.get("right_witness_key"))
+        if l_wk is not None or r_wk is not None:
+            return tuple(f"witness_key:{x}" for x in (l_wk, r_wk) if x is not None), True
+
+        if (wk := _nonempty_scalar(record.get("witness_key"))) is not None:
+            return (f"witness_key:{wk}",), True
 
     for field in _ROW_FALLBACK_KEYS:
         if (val := _nonempty_scalar(record.get(field))) is not None:
-            return f"row:{val}", False
+            return (f"row:{val}",), False
 
-    return fallback_id, False
+    return (fallback_id,), False
+
+
+def extract_cluster_endpoints(
+    record: Mapping[str, Any],
+    *,
+    fallback_id: str,
+    cluster_keys: Sequence[str] | None = None,
+) -> tuple[str, ...]:
+    """Return 1 or 2 canonical cluster endpoint keys for an audit observation, falling back to `(fallback_id,)`."""
+    endpoints, _ = _extract_cluster_endpoints_with_source(
+        record, fallback_id=fallback_id, cluster_keys=cluster_keys,
+    )
+    return endpoints
 
 
 def extract_cluster_key(
@@ -1802,8 +1850,10 @@ def extract_cluster_key(
     cluster_keys: Sequence[str] | None = None,
 ) -> str:
     """Return the primary entity/hearing cluster key for one audit observation, falling back to `fallback_id`."""
-    key, _ = _extract_cluster_key_with_source(record, fallback_id=fallback_id, cluster_keys=cluster_keys)
-    return key
+    endpoints, _ = _extract_cluster_endpoints_with_source(
+        record, fallback_id=fallback_id, cluster_keys=cluster_keys,
+    )
+    return endpoints[0]
 
 
 def _extract_record_outcome(
@@ -1854,6 +1904,31 @@ def _cp_lower_bound(point: float, n_eff: float, alpha: float = ALPHA) -> float:
     return beta_ppf(alpha, x, b)
 
 
+def _compute_singleton_cluster_stats(n_obs: int, successes: int) -> dict[str, Any]:
+    """O(1) cluster stats for `n_obs` singleton clusters (`cluster_size == 1`): exact unclustered parity."""
+    point = successes / n_obs
+    srs_var = (point * (1.0 - point) / (n_obs - 1)) if n_obs > 1 else 0.0
+    return {
+        "n": n_obs,
+        "successes": successes,
+        "errors": n_obs - successes,
+        "point": point,
+        "clusters": n_obs,
+        "mean_cluster_size": 1.0,
+        "max_cluster_size": 1,
+        "kish_cluster_size": 1.0,
+        "sum_m2": n_obs,
+        "icc_identifiable": False,
+        "icc_rho_raw": None,
+        "icc_rho": 0.0,
+        "design_effect": 1.0,
+        "worst_case_rho1_deff": 1.0,
+        "kish_frankel_var_unit": srs_var,
+        "srs_var_unit": srs_var,
+        "kish_frankel_deff": 1.0,
+    }
+
+
 def _compute_cluster_stats(cluster_totals: Sequence[tuple[int, int]]) -> dict[str, Any]:
     """Clean-room within-stratum cluster statistics from `(m_c, x_c)` cluster size & success totals.
 
@@ -1862,6 +1937,8 @@ def _compute_cluster_stats(cluster_totals: Sequence[tuple[int, int]]) -> dict[st
     `deff = 1 + (m_kish - 1) * icc_rho` (where `m_kish = sum(m_c^2) / n`, identical to `m_bar` for
     equal cluster sizes and `1.0` when all `m_c == 1`), and the Kish-Frankel Taylor-linearized
     cluster ratio variance `Var_KF = (C / (C - 1)) * sum((x_c - p * m_c)^2) / n^2` (without FPC).
+    For single-cluster multi-observation strata (`C == 1, n > 1`), between-cluster PSU variance and
+    ANOVA ICC have 0 degrees of freedom and are reported as `None` while `design_effect = float(n)`.
     """
     if not cluster_totals:
         raise ValueError("cluster_totals must be non-empty")
@@ -1880,6 +1957,10 @@ def _compute_cluster_stats(cluster_totals: Sequence[tuple[int, int]]) -> dict[st
     n_clusters = len(validated)
     n_obs = sum(m_c for m_c, _ in validated)
     successes = sum(x_c for _, x_c in validated)
+
+    if n_obs == n_clusters:
+        return _compute_singleton_cluster_stats(n_obs, successes)
+
     point = successes / n_obs
     mean_cluster_size = n_obs / n_clusters
     max_cluster_size = max(m_c for m_c, _ in validated)
@@ -1887,30 +1968,8 @@ def _compute_cluster_stats(cluster_totals: Sequence[tuple[int, int]]) -> dict[st
     m_kish = sum_m2 / n_obs
     srs_var = (point * (1.0 - point) / (n_obs - 1)) if n_obs > 1 else 0.0
 
-    if n_obs == n_clusters:
-        # Every observation is its own singleton cluster (cluster_size == 1): exact unclustered parity.
-        return {
-            "n": n_obs,
-            "successes": successes,
-            "errors": n_obs - successes,
-            "point": point,
-            "clusters": n_clusters,
-            "mean_cluster_size": 1.0,
-            "max_cluster_size": 1,
-            "kish_cluster_size": 1.0,
-            "sum_m2": sum_m2,
-            "icc_identifiable": False,
-            "icc_rho_raw": None,
-            "icc_rho": 0.0,
-            "design_effect": 1.0,
-            "worst_case_rho1_deff": 1.0,
-            "kish_frankel_var_unit": srs_var,
-            "srs_var_unit": srs_var,
-            "kish_frankel_deff": 1.0,
-        }
-
     if n_clusters == 1:
-        # All observations fall in a single cluster: cannot distinguish observation error from cluster error.
+        # Single-PSU multi-observation stratum (0 between-cluster df): PSU variance and ICC are undefined.
         return {
             "n": n_obs,
             "successes": successes,
@@ -1923,18 +1982,19 @@ def _compute_cluster_stats(cluster_totals: Sequence[tuple[int, int]]) -> dict[st
             "sum_m2": sum_m2,
             "icc_identifiable": False,
             "icc_rho_raw": None,
-            "icc_rho": 1.0,
+            "icc_rho": None,
             "design_effect": float(n_obs),
             "worst_case_rho1_deff": float(n_obs),
-            "kish_frankel_var_unit": 0.0,
+            "kish_frankel_var_unit": None,
             "srs_var_unit": srs_var,
-            "kish_frankel_deff": 1.0,
+            "kish_frankel_deff": None,
         }
 
     # General clustered case: C >= 2 and n > C (algebraically guarantees m0 > 1).
+    # Centered sums of squares avoid catastrophic cancellation near p -> 1.
     m0 = (n_obs - m_kish) / (n_clusters - 1)
-    ssb = max(0.0, sum((x_c * x_c) / m_c for m_c, x_c in validated) - (successes * successes) / n_obs)
-    ssw = max(0.0, sum(x_c * (1.0 - x_c / m_c) for m_c, x_c in validated))
+    ssb = sum(m_c * (x_c / m_c - point) ** 2 for m_c, x_c in validated)
+    ssw = sum(x_c * (m_c - x_c) / m_c for m_c, x_c in validated)
     msb = ssb / (n_clusters - 1)
     msw = ssw / (n_obs - n_clusters)
     denom = msb + (m0 - 1.0) * msw
@@ -1981,10 +2041,27 @@ def cluster_stratum_stats(
     cluster_keys: Sequence[str] | None = None,
     default_success: bool | None = None,
 ) -> dict[str, Any]:
-    """Group audit observation records by primary entity/hearing cluster key and compute cluster stats."""
+    """Group audit observation records by entity/hearing cluster (with union-find over pairwise endpoints)."""
     if not records:
         raise ValueError("cluster_stratum_stats requires at least one audit record")
-    by_cluster: dict[str, list[int]] = {}
+    parent: dict[str, str] = {}
+
+    def _find(node: str) -> str:
+        root = node
+        while parent[root] != root:
+            root = parent[root]
+        while parent[node] != root:
+            nxt = parent[node]
+            parent[node] = root
+            node = nxt
+        return root
+
+    def _union(a: str, b: str) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    obs_reps: list[tuple[str, int]] = []
     unresolved = 0
     cluster_field_hits = 0
     for idx, rec in enumerate(records):
@@ -1992,19 +2069,33 @@ def cluster_stratum_stats(
         if outcome is None:
             unresolved += 1
             continue
-        key, used_cluster_field = _extract_cluster_key_with_source(
+        endpoints, used_cluster_field = _extract_cluster_endpoints_with_source(
             rec, fallback_id=f"__row__:{fallback_prefix}:{idx}", cluster_keys=cluster_keys,
         )
         if used_cluster_field:
             cluster_field_hits += 1
-        pair = by_cluster.get(key)
+        first = endpoints[0]
+        if first not in parent:
+            parent[first] = first
+        for ep in endpoints[1:]:
+            if ep not in parent:
+                parent[ep] = ep
+            _union(first, ep)
+        obs_reps.append((first, 1 if outcome else 0))
+
+    if not obs_reps:
+        raise ValueError("cluster_stratum_stats found no labeled audit records")
+
+    by_cluster: dict[str, list[int]] = {}
+    for rep, succ in obs_reps:
+        root = _find(rep)
+        pair = by_cluster.get(root)
         if pair is None:
-            by_cluster[key] = [1, 1 if outcome else 0]
+            by_cluster[root] = [1, succ]
         else:
             pair[0] += 1
-            pair[1] += 1 if outcome else 0
-    if not by_cluster:
-        raise ValueError("cluster_stratum_stats found no labeled audit records")
+            pair[1] += succ
+
     stats = _compute_cluster_stats([(m_c, x_c) for m_c, x_c in by_cluster.values()])
     stats["unresolved"] = unresolved
     stats["cluster_key_matched_observations"] = cluster_field_hits
@@ -2087,7 +2178,7 @@ def _resolve_stratum_for_cluster_diag(
         successes = _require_nonneg_int(row["successes"], f"Stratum {name!r}.successes")
         if successes > n_sample:
             raise ValueError(f"Stratum {name!r}: successes={successes} > n={n_sample}")
-        stats = _compute_cluster_stats([(1, 1)] * successes + [(1, 0)] * (n_sample - successes))
+        stats = _compute_singleton_cluster_stats(n_sample, successes)
         stats["unresolved"] = 0
         stats["cluster_key_matched_observations"] = 0
         record_backed = False
@@ -2131,9 +2222,11 @@ def _evaluate_cluster_diagnostic(
     kish_rho1 = 0.0
     var_kf = 0.0
     var_srs = 0.0
+    kf_undefined = False
     rho_num = 0.0
     rho_den = 0.0
     any_icc_identifiable = False
+    any_undef_icc_noncensus = False
 
     for w, s in zip(weights, resolved, strict=True):
         if s["census"]:
@@ -2144,18 +2237,33 @@ def _evaluate_cluster_diagnostic(
         kish_uncl += v_uncl
         kish_cl += v_uncl * s["design_effect"]
         kish_rho1 += v_uncl * s["worst_case_rho1_deff"]
-        var_kf += w * w * fpc * s["kish_frankel_var_unit"]
+        if s["kish_frankel_var_unit"] is None:
+            kf_undefined = True
+        else:
+            var_kf += w * w * fpc * s["kish_frankel_var_unit"]
         var_srs += w * w * fpc * s["srs_var_unit"]
         if s["kish_cluster_size"] > 1.0:
-            weight_icc = v_uncl * (s["kish_cluster_size"] - 1.0)
-            rho_num += weight_icc * s["icc_rho"]
-            rho_den += weight_icc
-            if s["icc_identifiable"]:
-                any_icc_identifiable = True
+            if s["icc_rho"] is None:
+                any_undef_icc_noncensus = True
+            else:
+                weight_icc = v_uncl * (s["kish_cluster_size"] - 1.0)
+                rho_num += weight_icc * s["icc_rho"]
+                rho_den += weight_icc
+                if s["icc_identifiable"]:
+                    any_icc_identifiable = True
 
-    pooled_icc_rho = (rho_num / rho_den) if rho_den > 0.0 else 0.0
-    kf_se = math.sqrt(var_kf)
-    kf_deff = (var_kf / var_srs) if var_srs > 0.0 else 1.0
+    if rho_den > 0.0:
+        pooled_icc_rho: float | None = rho_num / rho_den
+    elif any_undef_icc_noncensus:
+        pooled_icc_rho = None
+    else:
+        pooled_icc_rho = 0.0
+    if kf_undefined:
+        kf_se: float | None = None
+        kf_deff: float | None = None
+    else:
+        kf_se = math.sqrt(var_kf)
+        kf_deff = (var_kf / var_srs) if var_srs > 0.0 else 1.0
 
     if kish_uncl == 0.0:
         uncl_n_eff: float | None = None
@@ -2179,7 +2287,7 @@ def _evaluate_cluster_diagnostic(
         worst_lower = _cp_lower_bound(point, worst_n_eff, alpha)
 
     per_stratum: dict[str, dict[str, Any]] = {}
-    clustered_strata: dict[str, dict[str, Any]] = {}
+    clustered_strata: list[str] = []
     for s in sorted(resolved, key=lambda item: item["stratum"]):
         entry = {
             "N_h": s["N_h"],
@@ -2201,7 +2309,7 @@ def _evaluate_cluster_diagnostic(
         }
         per_stratum[s["stratum"]] = entry
         if s["mean_cluster_size"] > 1.0:
-            clustered_strata[s["stratum"]] = entry
+            clustered_strata.append(s["stratum"])
 
     return {
         "report_only": True,
@@ -2240,7 +2348,8 @@ def cluster_precision_diagnostic(
     """Compute a report-only cluster-adjusted precision diagnostic over stratified audit strata.
 
     Each stratum supplies `N_h`, optional `census` (default `False`), optional `stratum`, and one of:
-    - `records`: audit observation dicts (grouped by entity/hearing cluster key, falling back to row ID);
+    - `records`: audit observation dicts (grouped by entity/hearing cluster key or union-find over
+      pairwise endpoints, falling back to individual row IDs);
     - `clusters`: pre-aggregated `(cluster_size, cluster_successes)` pairs;
     - aggregate `n` and `successes` (treated as singleton clusters, `design_effect == 1.0`).
 
@@ -2319,13 +2428,16 @@ def recall_hold_diagnostic(
     precision_point: float | None = None,
     precision_lower: float | None = None,
 ) -> dict[str, Any]:
-    """Compute a report-only coverage, hold-rate, and conservative recall-ceiling diagnostic by stratum.
+    """Compute a report-only coverage, hold-rate, and candidate-pool recall diagnostic by stratum.
 
-    For each stratum with `admitted` (A_h), `held` (H_h), `excluded` (E_h), and `total_population`
-    (T_h = A_h + H_h + E_h), reports `hold_rate = (H_h + E_h) / T_h` and the assumption-free worst-case
-    recall ceiling `conservative_recall_ceiling = A / (A + D)` (attained if every held/excluded candidate
-    were a true match and admitted precision were 1.0), plus `precision_adjusted_recall_ceiling` and
-    `lower_bound_recall_floor` using `(p * A) / (p * A + D)`.
+    For each stratum with `admitted` (`A_h`), `held` (`H_h`), `excluded` (`E_h`), and candidate-pool
+    `total_population` (`T_h = A_h + H_h + E_h`, with `D_h = H_h + E_h`), reports `hold_rate = D_h / T_h`
+    and recall bounds **conditional on the observed candidate pool `A + D` under the worst-case assumption
+    `q = 1`** (that every held/excluded candidate in `D` is a true match; unblocked or never-generated
+    pairs outside `A + D` are not observed):
+    - `conservative_recall_ceiling = A / (A + D)` (attained if admitted precision is 1.0 and `q = 1`);
+    - `precision_adjusted_recall_ceiling = (p * A) / (p * A + D)` (at point precision `p`, `q = 1`);
+    - `lower_bound_recall_floor = (p_lo * A) / (p_lo * A + D)` (at precision lower bound `p_lo`, `q = 1`).
     """
     p_point = None if precision_point is None else _require_unit_float(precision_point, "precision_point")
     p_lower = None if precision_lower is None else _require_unit_float(precision_lower, "precision_lower")
@@ -2367,7 +2479,7 @@ def recall_hold_diagnostic(
         if is_excluded_stratum:
             excluded_hard_strata.append(name)
 
-        per_stratum[name] = {
+        entry: dict[str, Any] = {
             "total_population": stratum_pop,
             "admitted": admitted,
             "held": held,
@@ -2378,6 +2490,9 @@ def recall_hold_diagnostic(
             "conservative_recall_ceiling": (admitted / stratum_pop) if stratum_pop > 0 else None,
             "excluded_stratum": is_excluded_stratum,
         }
+        if isinstance(row.get("hold_sources"), Mapping):
+            entry["hold_sources"] = dict(row["hold_sources"])
+        per_stratum[name] = entry
         total_pop += stratum_pop
         total_admitted += admitted
         total_held += held
@@ -2415,39 +2530,41 @@ def recall_hold_diagnostic(
 
 
 def _extract_nonneg_collection_count(value: Any) -> int:
-    if isinstance(value, (dict, list)):
+    if isinstance(value, Mapping):
+        for count_key in ("count", "n", "total"):
+            raw = value.get(count_key)
+            if type(raw) is int and raw >= 0:
+                return raw
+        return len(value)
+    if isinstance(value, list):
         return len(value)
     if type(value) is int and value >= 0:
         return value
     return 0
 
 
-def _extract_audit_pin_diagnostics(
-    pins: Pins,
-    post: Mapping[str, Mapping[str, Any]],
-) -> tuple[dict[str, list[Mapping[str, Any]]], dict[str, int], dict[str, int]]:
-    """Extract optional per-record cluster rows and held/excluded counts from JSON post-estimate audit pins."""
-    pin_records: dict[str, list[Mapping[str, Any]]] = {}
-    pin_held: dict[str, int] = {}
-    pin_excluded: dict[str, int] = {}
-    for stratum_name, meta in post.items():
-        pin_name = meta["evidence_pin"]
-        if pin_name not in pins:
-            continue
-        try:
-            payload = json.loads(pins.bytes(pin_name))
-        except Exception:  # noqa: BLE001
-            continue
-        if not isinstance(payload, Mapping):
-            continue
-        raw_recs = payload.get("samples") if isinstance(payload.get("samples"), list) else payload.get("sample")
-        if isinstance(raw_recs, list) and raw_recs and all(isinstance(r, Mapping) for r in raw_recs):
-            pin_records[stratum_name] = raw_recs
-        if (held_count := _extract_nonneg_collection_count(payload.get("held"))) > 0:
-            pin_held[stratum_name] = held_count
-        if (excl_count := _extract_nonneg_collection_count(payload.get("excluded"))) > 0:
-            pin_excluded[stratum_name] = excl_count
-    return pin_records, pin_held, pin_excluded
+def _collect_json_pin_diagnostic(
+    stratum_name: str,
+    raw: bytes,
+    out: dict[str, dict[str, Any]],
+) -> None:
+    """Parse already-verified JSON pin bytes once to collect optional per-record cluster & hold metadata."""
+    try:
+        payload = json.loads(raw)
+    except Exception:  # noqa: BLE001
+        return
+    if not isinstance(payload, Mapping):
+        return
+    raw_recs = payload.get("samples") if isinstance(payload.get("samples"), list) else payload.get("sample")
+    recs = raw_recs if (isinstance(raw_recs, list) and raw_recs and all(isinstance(r, Mapping) for r in raw_recs)) else None
+    held_count = _extract_nonneg_collection_count(payload.get("held"))
+    excl_count = _extract_nonneg_collection_count(payload.get("excluded"))
+    if recs is not None or held_count > 0 or excl_count > 0:
+        out[stratum_name] = {
+            "records": recs,
+            "held": held_count,
+            "excluded": excl_count,
+        }
 
 
 def _build_gate_recall_hold_diagnostic(
@@ -2460,78 +2577,103 @@ def _build_gate_recall_hold_diagnostic(
     precision_point: float,
     precision_lower: float,
 ) -> dict[str, Any]:
-    by_stratum: dict[str, dict[str, Any]] = {}
-    for name, s in evaluated_named:
-        by_stratum[name] = {
-            "stratum": name,
-            "admitted": int(s["N_h"]),
-            "held": pin_held.get(name, 0),
-            "excluded": pin_excluded.get(name, 0),
-        }
+    """Assemble per-stratum hold/exclusion accounting without double-counting across sources.
 
-    if judgements is not None:
-        for name, count in person_merge_bearing_hold_counts(judgements).items():
-            if name in by_stratum:
-                by_stratum[name]["held"] += count
-            else:
-                by_stratum[name] = {"stratum": name, "admitted": 0, "held": count, "excluded": 0}
+    Precedence per stratum:
+    1. Caller-supplied `held_strata` overrides pinned and judgement hold counts for that stratum
+       (refusing duplicate stratum names and conflicting explicit `admitted` counts).
+    2. Otherwise, pinned audit holds and active judgement holds (`unsure`/`hold`/`abstain`) are
+       reconciled via `max(pin_held, judgement_held)` to prevent double-counting when the same
+       candidates appear in both sources, with per-source counts preserved in `hold_sources`.
+    """
+    evaluated_admitted = {name: int(s["N_h"]) for name, s in evaluated_named}
+    judgement_holds = person_merge_bearing_hold_counts(judgements) if judgements is not None else {}
 
+    caller_holds: dict[str, dict[str, Any]] = {}
     if held_strata is not None:
         if isinstance(held_strata, Mapping):
             for raw_name, raw_count in held_strata.items():
                 name = str(raw_name)
-                count = _require_nonneg_int(raw_count, f"held_strata[{name!r}]")
-                if name in by_stratum:
-                    by_stratum[name]["held"] += count
-                else:
-                    by_stratum[name] = {"stratum": name, "admitted": 0, "held": count, "excluded": 0}
+                if name in caller_holds:
+                    raise ValueError(f"Duplicate stratum in held_strata: {name!r}")
+                caller_holds[name] = {
+                    "admitted": None,
+                    "held": _require_nonneg_int(raw_count, f"held_strata[{name!r}]"),
+                    "excluded": 0,
+                    "total_population": None,
+                }
         else:
             for idx, entry in enumerate(held_strata):
                 if not isinstance(entry, Mapping):
                     raise TypeError(f"held_strata[{idx}] must be a mapping, got {type(entry).__name__}")
                 name = str(entry.get("stratum", entry.get("stratum_id", f"held_stratum_{idx}")))
-                add_held = _require_nonneg_int(entry.get("held", 0), f"held_strata[{name!r}].held")
-                add_excl = _require_nonneg_int(entry.get("excluded", 0), f"held_strata[{name!r}].excluded")
-                if name in by_stratum:
-                    by_stratum[name]["held"] += add_held
-                    by_stratum[name]["excluded"] += add_excl
-                    if "total_population" in entry and entry["total_population"] is not None:
-                        tot = _require_nonneg_int(
-                            entry["total_population"], f"held_strata[{name!r}].total_population",
-                        )
-                        cur_sum = (
-                            by_stratum[name]["admitted"]
-                            + by_stratum[name]["held"]
-                            + by_stratum[name]["excluded"]
-                        )
-                        if tot < cur_sum:
-                            raise ValueError(
-                                f"held_strata[{name!r}]: total_population={tot} < admitted+held+excluded={cur_sum}"
-                            )
-                        by_stratum[name]["excluded"] += tot - cur_sum
-                else:
-                    admitted = _require_nonneg_int(
-                        entry.get("admitted", 0), f"held_strata[{name!r}].admitted",
+                if name in caller_holds:
+                    raise ValueError(f"Duplicate stratum in held_strata: {name!r}")
+                raw_adm = entry.get("admitted")
+                admitted_val = None if raw_adm is None else _require_nonneg_int(raw_adm, f"held_strata[{name!r}].admitted")
+                expected_adm = evaluated_admitted.get(name, 0)
+                if admitted_val is not None and admitted_val != expected_adm:
+                    raise ValueError(
+                        f"held_strata[{name!r}]: admitted={admitted_val} disagrees with evaluated "
+                        f"admitted={expected_adm}"
                     )
-                    if "total_population" in entry and entry["total_population"] is not None:
-                        tot = _require_nonneg_int(
-                            entry["total_population"], f"held_strata[{name!r}].total_population",
-                        )
-                        cur_sum = admitted + add_held + add_excl
-                        if tot < cur_sum:
-                            raise ValueError(
-                                f"held_strata[{name!r}]: total_population={tot} < admitted+held+excluded={cur_sum}"
-                            )
-                        add_excl += tot - cur_sum
-                    by_stratum[name] = {
-                        "stratum": name,
-                        "admitted": admitted,
-                        "held": add_held,
-                        "excluded": add_excl,
-                    }
+                raw_tot = entry.get("total_population")
+                tot_val = None if raw_tot is None else _require_nonneg_int(raw_tot, f"held_strata[{name!r}].total_population")
+                caller_holds[name] = {
+                    "admitted": admitted_val,
+                    "held": _require_nonneg_int(entry.get("held", 0), f"held_strata[{name!r}].held"),
+                    "excluded": _require_nonneg_int(entry.get("excluded", 0), f"held_strata[{name!r}].excluded"),
+                    "total_population": tot_val,
+                }
+
+    all_strata = sorted(set(evaluated_admitted) | set(judgement_holds) | set(caller_holds))
+    rows: list[dict[str, Any]] = []
+    for name in all_strata:
+        p_held = pin_held.get(name, 0)
+        p_excl = pin_excluded.get(name, 0)
+        j_held = judgement_holds.get(name, 0)
+
+        if name in caller_holds:
+            caller = caller_holds[name]
+            admitted = evaluated_admitted[name] if name in evaluated_admitted else (caller["admitted"] or 0)
+            row: dict[str, Any] = {
+                "stratum": name,
+                "admitted": admitted,
+                "held": caller["held"],
+                "excluded": caller["excluded"],
+                "hold_sources": {
+                    "pin_held": p_held,
+                    "pin_excluded": p_excl,
+                    "judgement_held": j_held,
+                    "caller_held": caller["held"],
+                    "caller_excluded": caller["excluded"],
+                    "resolved_by": "caller_override",
+                },
+            }
+            if caller["total_population"] is not None:
+                row["total_population"] = caller["total_population"]
+        else:
+            admitted = evaluated_admitted.get(name, 0)
+            resolved_held = max(p_held, j_held)
+            row = {
+                "stratum": name,
+                "admitted": admitted,
+                "held": resolved_held,
+                "excluded": p_excl,
+            }
+            if resolved_held > 0 or p_excl > 0:
+                row["hold_sources"] = {
+                    "pin_held": p_held,
+                    "pin_excluded": p_excl,
+                    "judgement_held": j_held,
+                    "resolved_by": "max_pin_judgement" if (p_held > 0 and j_held > 0) else (
+                        "pin" if (p_held > 0 or p_excl > 0) else "judgements"
+                    ),
+                }
+        rows.append(row)
 
     return recall_hold_diagnostic(
-        list(by_stratum.values()),
+        rows,
         precision_point=precision_point,
         precision_lower=precision_lower,
     )
@@ -2574,7 +2716,8 @@ def precision_gate(
         raise ValueError(f"Precision gate: recomputed bound {base_got['one_sided_lower']:.9f} differs from the "
                          f"estimate's reported {reported:.9f}")
     registry = POST_ESTIMATE_AUDIT_REGISTRY if post_estimate_registry is None else post_estimate_registry
-    post = _post_estimate_strata(pins, registry=registry)
+    pin_diag: dict[str, dict[str, Any]] = {}
+    post = _post_estimate_strata(pins, registry=registry, collect_diagnostics=pin_diag)
     if overlap := sorted(set(base_strata) & set(post)):
         raise ValueError(f"Precision gate: post-estimate strata overlap est-v3: {overlap}")
     covered = {**base_strata, **post}
@@ -2602,55 +2745,72 @@ def precision_gate(
 
     got = pooled_lower(evaluated)
 
-    pin_records, pin_held, pin_excluded = _extract_audit_pin_diagnostics(pins, post)
+    pin_held = {name: meta["held"] for name, meta in pin_diag.items() if meta["held"] > 0}
+    pin_excluded = {name: meta["excluded"] for name, meta in pin_diag.items() if meta["excluded"] > 0}
     override_records = cluster_records or {}
-    cluster_rows: list[dict[str, Any]] = []
-    for name, s in evaluated_named:
+    resolved_cluster_strata: list[dict[str, Any]] = []
+    for idx, (name, s) in enumerate(evaluated_named):
+        item: dict[str, Any] | None
         if name in override_records and override_records[name]:
-            cluster_rows.append({
-                "stratum": name,
-                "N_h": s["N_h"],
-                "census": s["census"],
-                "records": override_records[name],
-            })
-        elif name in pin_records and s["n"] > 0:
-            recs = pin_records[name]
+            item = _resolve_stratum_for_cluster_diag(
+                {
+                    "stratum": name,
+                    "N_h": s["N_h"],
+                    "census": s["census"],
+                    "records": override_records[name],
+                },
+                idx,
+                cluster_keys=None,
+            )
+        elif (pin_meta := pin_diag.get(name)) is not None and pin_meta["records"] is not None and s["n"] > 0:
+            recs = pin_meta["records"]
             default_succ = (
                 True if (s["successes"] == s["n"] and len(recs) == s["n"])
                 else (False if (s["successes"] == 0 and len(recs) == s["n"]) else None)
             )
-            candidate_row: dict[str, Any] = {
-                "stratum": name,
-                "N_h": s["N_h"],
-                "census": s["census"],
-                "n": s["n"],
-                "successes": s["successes"],
-                "records": recs,
-                "default_success": default_succ,
-            }
             try:
-                _resolve_stratum_for_cluster_diag(candidate_row, 0, cluster_keys=None)
+                item = _resolve_stratum_for_cluster_diag(
+                    {
+                        "stratum": name,
+                        "N_h": s["N_h"],
+                        "census": s["census"],
+                        "n": s["n"],
+                        "successes": s["successes"],
+                        "records": recs,
+                        "default_success": default_succ,
+                    },
+                    idx,
+                    cluster_keys=None,
+                )
             except (TypeError, ValueError):
                 # Report-only diagnostic must never break the authoritative release gate on schema drift.
-                cluster_rows.append({
+                item = _resolve_stratum_for_cluster_diag(
+                    {
+                        "stratum": name,
+                        "N_h": s["N_h"],
+                        "census": s["census"],
+                        "n": s["n"],
+                        "successes": s["successes"],
+                    },
+                    idx,
+                    cluster_keys=None,
+                )
+        else:
+            item = _resolve_stratum_for_cluster_diag(
+                {
                     "stratum": name,
                     "N_h": s["N_h"],
                     "census": s["census"],
                     "n": s["n"],
                     "successes": s["successes"],
-                })
-            else:
-                cluster_rows.append(candidate_row)
-        else:
-            cluster_rows.append({
-                "stratum": name,
-                "N_h": s["N_h"],
-                "census": s["census"],
-                "n": s["n"],
-                "successes": s["successes"],
-            })
+                },
+                idx,
+                cluster_keys=None,
+            )
+        if item is not None:
+            resolved_cluster_strata.append(item)
 
-    cluster_diag = cluster_precision_diagnostic(cluster_rows)
+    cluster_diag = _evaluate_cluster_diagnostic(resolved_cluster_strata, alpha=ALPHA)
     recall_hold_diag = _build_gate_recall_hold_diagnostic(
         evaluated_named,
         pin_held=pin_held,

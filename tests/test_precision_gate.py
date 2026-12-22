@@ -772,3 +772,280 @@ def test_wave2a_and_wave2b_audit_registry_entries_are_digest_pinned_in_precision
         assert got.successes == want.successes
         assert got.census == want.census
         assert got.expected_sha256 == want.expected_sha256 and want.expected_sha256 is not None
+
+
+def test_cluster_diagnostic_clustered_errors_inflate_deff_and_tighten_lower_bound() -> None:
+    """ss-bx9u Wave 1D: within-entity / within-hearing error clustering (rho > 0) inflates design_effect > 1.0,
+    reduces cluster_n_eff < kish n_eff, and produces a strictly more conservative cluster_lower_bound."""
+    from spicyentities.precision import (
+        cluster_precision_diagnostic,
+        cluster_precision_from_records,
+    )
+
+    # 1. Pure clustering (rho = 1.0): 40 hearings x 5 audit rows = 200 rows; 2 hearings fail completely (10 errors).
+    pure_records = [
+        {"hearing_id": f"H{h:03d}", "verdict": "different" if h < 2 else "same"}
+        for h in range(40)
+        for _ in range(5)
+    ]
+    kish = pooled_lower([{"N_h": 20_000, "census": False, "n": 200, "successes": 190}])
+    diag = cluster_precision_diagnostic([
+        {"stratum": "person:ct_witness_appearance~bioguide@clustered@v1", "N_h": 20_000, "records": pure_records},
+    ])
+    assert diag["report_only"] is True
+    assert diag["observations"] == 200
+    assert diag["clusters"] == 40
+    assert diag["mean_cluster_size"] == pytest.approx(5.0)
+    assert diag["kish_cluster_size"] == pytest.approx(5.0)
+    assert diag["icc_identifiable"] is True
+    assert diag["icc_rho"] == pytest.approx(1.0, abs=1e-12)
+    assert diag["design_effect"] == pytest.approx(5.0, abs=1e-12)
+    assert diag["design_effect"] > 1.0
+    assert diag["unclustered_n_eff"] == pytest.approx(kish["n_eff"], abs=1e-12)
+    assert diag["cluster_n_eff"] == pytest.approx(40.0, abs=1e-12)
+    assert diag["cluster_n_eff"] < kish["n_eff"]
+    assert diag["unclustered_lower_bound"] == pytest.approx(kish["one_sided_lower"], abs=1e-12)
+    assert diag["cluster_lower_bound"] < kish["one_sided_lower"]
+    assert diag["kish_frankel_deff"] > 1.0 and diag["kish_frankel_se"] > 0.0
+
+    # 2. Partial clustering (0 < rho < 1) on person_id: 40 people x 5 rows; 2 people have 4/5 errors, 2 have 1/5.
+    partial_records = []
+    for p in range(40):
+        errs = 4 if p < 2 else (1 if p < 4 else 0)
+        for j in range(5):
+            partial_records.append({"person_id": f"P{p:03d}", "success": j >= errs})
+    partial = cluster_precision_from_records(partial_records, N_h=20_000)
+    assert partial["report_only"] is True
+    assert partial["clusters"] == 40 and partial["mean_cluster_size"] == pytest.approx(5.0)
+    assert 0.0 < partial["icc_rho"] < 1.0
+    expected_deff = 1.0 + (partial["kish_cluster_size"] - 1.0) * partial["icc_rho"]
+    assert partial["design_effect"] == pytest.approx(expected_deff, abs=1e-12)
+    assert 1.0 < partial["design_effect"] < 5.0
+    assert 40.0 < partial["cluster_n_eff"] < kish["n_eff"]
+    assert partial["worst_case_rho1_lower_bound"] < partial["cluster_lower_bound"] < kish["one_sided_lower"]
+
+    # 3. Stratified multi-stratum: clustered non-census (left_entity_id) + unclustered non-census + clustered census.
+    strat_kish = pooled_lower([
+        {"N_h": 10_000, "census": False, "n": 100, "successes": 95},
+        {"N_h": 10_000, "census": False, "n": 100, "successes": 100},
+        {"N_h": 50, "census": True, "n": 50, "successes": 50},
+    ])
+    clustered_s1 = [
+        {"left_entity_id": f"E{c:02d}", "verdict": "different" if c == 0 else "same"}
+        for c in range(20)
+        for _ in range(5)
+    ]
+    census_clustered = [{"person_id": "P_ONLY", "verdict": "same"} for _ in range(50)]
+    strat_diag = cluster_precision_diagnostic([
+        {"stratum": "s1_clustered", "N_h": 10_000, "records": clustered_s1},
+        {"stratum": "s2_unclustered", "N_h": 10_000, "n": 100, "successes": 100},
+        {"stratum": "s3_census", "N_h": 50, "census": True, "records": census_clustered},
+    ])
+    assert strat_diag["unclustered_n_eff"] == pytest.approx(strat_kish["n_eff"], abs=1e-12)
+    assert strat_diag["design_effect"] > 1.0
+    assert strat_diag["cluster_n_eff"] < strat_kish["n_eff"]
+    assert strat_diag["cluster_lower_bound"] < strat_kish["one_sided_lower"]
+    assert set(strat_diag["clustered_strata"]) == {"s1_clustered", "s3_census"}
+
+    # Census clustering alone must NOT inflate design_effect when non-census strata are unclustered.
+    census_only_cluster = cluster_precision_diagnostic([
+        {"stratum": "s_uncl", "N_h": 100, "census": False, "n": 50, "successes": 50},
+        {"stratum": "s_census", "N_h": 100, "census": True, "records": [{"person_id": "P1", "success": True}] * 100},
+    ])
+    assert census_only_cluster["design_effect"] == pytest.approx(1.0, abs=1e-12)
+    assert census_only_cluster["cluster_n_eff"] == pytest.approx(census_only_cluster["unclustered_n_eff"], abs=1e-12)
+
+    # 4. Zero-error clustered audit exposes worst-case rho=1 sensitivity cleanly even when empirical ICC is unidentifiable.
+    zero_err_clustered = [{"entity_id": f"E{c:02d}", "verdict": "same"} for c in range(20) for _ in range(5)]
+    zero_diag = cluster_precision_from_records(zero_err_clustered, N_h=5_000)
+    assert zero_diag["icc_identifiable"] is False
+    assert zero_diag["icc_rho"] == 0.0
+    assert zero_diag["design_effect"] == 1.0
+    assert zero_diag["worst_case_rho1_design_effect"] == pytest.approx(5.0, abs=1e-12)
+    assert zero_diag["worst_case_rho1_n_eff"] == pytest.approx(20.0, abs=1e-12)
+    assert zero_diag["worst_case_rho1_lower_bound"] < zero_diag["unclustered_lower_bound"]
+
+
+def test_cluster_diagnostic_unclustered_cluster_size_one_matches_kish_parity() -> None:
+    """ss-bx9u Wave 1D: unclustered (cluster_size == 1) observations — both with distinct entity IDs and with
+    row-ID fallback when no cluster key exists — yield design_effect == 1.0 and exact Kish n_eff parity."""
+    from spicyentities.precision import (
+        cluster_precision_diagnostic,
+        cluster_precision_from_records,
+        extract_cluster_key,
+    )
+
+    # 1. Distinct entity_id per row (cluster_size = 1).
+    entity_rows = [
+        {"entity_id": f"E{i:04d}", "verdict": "different" if i < 2 else "same"}
+        for i in range(150)
+    ]
+    # 2. No cluster key at all (falls back cleanly to individual row IDs).
+    no_key_rows = [{"verdict": "different" if i < 2 else "same"} for i in range(150)]
+    kish = pooled_lower([{"N_h": 15_000, "census": False, "n": 150, "successes": 148}])
+
+    for recs in (entity_rows, no_key_rows):
+        diag = cluster_precision_diagnostic([{"stratum": "unclustered", "N_h": 15_000, "records": recs}])
+        assert diag["report_only"] is True
+        assert diag["clusters"] == 150
+        assert diag["mean_cluster_size"] == 1.0
+        assert diag["kish_cluster_size"] == 1.0
+        assert diag["icc_rho"] == 0.0
+        assert diag["design_effect"] == 1.0
+        assert diag["kish_frankel_deff"] == pytest.approx(1.0, abs=1e-12)
+        assert diag["cluster_n_eff"] == pytest.approx(kish["n_eff"], abs=1e-12)
+        assert diag["cluster_lower_bound"] == pytest.approx(kish["one_sided_lower"], abs=1e-12)
+        assert diag["clustered_strata"] == {}
+
+    # 3. Multi-stratum unclustered exact parity with pooled_lower().
+    multi_kish = pooled_lower([
+        {"N_h": 12_000, "census": False, "n": 120, "successes": 119},
+        {"N_h": 4_000, "census": False, "n": 80, "successes": 80},
+    ])
+    multi_diag = cluster_precision_diagnostic([
+        {
+            "stratum": "a",
+            "N_h": 12_000,
+            "records": [{"person_id": f"A{i}", "success": i > 0} for i in range(120)],
+        },
+        {
+            "stratum": "b",
+            "N_h": 4_000,
+            "records": [{"judgement_id": f"J{i}", "verdict": "SAME"} for i in range(80)],
+        },
+    ])
+    assert multi_diag["design_effect"] == 1.0
+    assert multi_diag["cluster_n_eff"] == pytest.approx(multi_kish["n_eff"], abs=1e-12)
+    assert multi_diag["cluster_lower_bound"] == pytest.approx(multi_kish["one_sided_lower"], abs=1e-12)
+
+    # 4. Cluster-key extraction precedence, custom cluster_keys isolation, all-census & validation edge cases.
+    assert extract_cluster_key({"person_id": "P1", "hearing_id": "H1"}, fallback_id="row:0") == "person_id:P1"
+    assert extract_cluster_key({"hearing_id": "H1", "left": "x"}, fallback_id="row:0") == "hearing_id:H1"
+    assert extract_cluster_key({"left": "x"}, fallback_id="row:0", cluster_keys=("hearing_id",)) == "row:0"
+    assert extract_cluster_key({"person_id": True}, fallback_id="row:0") == "row:0"
+
+    all_census = cluster_precision_from_records(
+        [{"person_id": "P1", "success": True}, {"person_id": "P1", "success": True}],
+        N_h=2,
+        census=True,
+    )
+    assert all_census["cluster_n_eff"] is None
+    assert all_census["design_effect"] == 1.0
+    assert all_census["cluster_lower_bound"] == 1.0
+    json.dumps(all_census, allow_nan=False)
+
+    with pytest.raises(ValueError, match="disagrees with n="):
+        cluster_precision_diagnostic([
+            {"stratum": "mismatch", "N_h": 100, "n": 5, "successes": 5, "records": [{"success": True}] * 3},
+        ])
+
+
+def test_recall_hold_diagnostic_reports_held_and_hard_strata_without_changing_gate_verdict() -> None:
+    """ss-bx9u Wave 1D: recall_hold_diagnostic reports population, admitted, held/excluded rates, and conservative
+    recall ceilings accurately while keeping the authoritative 0.99 Kish precision_gate verdict unchanged."""
+    from spicyentities.precision import (
+        person_merge_bearing_hold_counts,
+        recall_hold_diagnostic,
+    )
+
+    # 1. Standalone recall_hold_diagnostic across clean, partially held, and fully excluded hard strata.
+    diag = recall_hold_diagnostic(
+        [
+            {"stratum": "s_clean", "admitted": 800, "held": 0, "excluded": 0},
+            {"stratum": "s_partial", "admitted": 100, "held": 50, "excluded": 0},
+            {"stratum": "s_hard_dropped", "admitted": 0, "held": 20, "excluded": 30},
+        ],
+        precision_point=0.995,
+        precision_lower=0.991,
+    )
+    assert diag["report_only"] is True
+    assert diag["total_population"] == 1000
+    assert diag["admitted"] == 900
+    assert diag["held"] == 70
+    assert diag["excluded"] == 30
+    assert diag["held_or_excluded"] == 100
+    assert diag["admitted_rate"] == pytest.approx(0.90)
+    assert diag["hold_rate"] == pytest.approx(0.10)
+    assert diag["conservative_recall_ceiling"] == pytest.approx(0.90)
+    assert diag["precision_adjusted_recall_ceiling"] == pytest.approx((0.995 * 900) / (0.995 * 900 + 100))
+    assert diag["lower_bound_recall_floor"] == pytest.approx((0.991 * 900) / (0.991 * 900 + 100))
+    assert diag["lower_bound_recall_floor"] < diag["precision_adjusted_recall_ceiling"] < diag["conservative_recall_ceiling"]
+    assert diag["strata_total"] == 3
+    assert diag["strata_with_holds"] == 2
+    assert diag["excluded_hard_strata"] == ["s_hard_dropped"]
+    assert diag["per_stratum"]["s_partial"]["hold_rate"] == pytest.approx(50 / 150)
+    assert diag["per_stratum"]["s_hard_dropped"]["hold_rate"] == pytest.approx(1.0)
+    assert diag["per_stratum"]["s_hard_dropped"]["excluded_stratum"] is True
+
+    # 2. person_merge_bearing_hold_counts counts active unsure/hold rows and excludes negatives, retractions, fixtures.
+    at = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+    sample_j = [
+        _judgement("person", ("ct_witness_appearance", "a1"), ("lda_lobbyist", "1"), "unsure", "E5",
+                   created_at=at, actor="reconciler:test", method="hard-stratum@v1"),
+        _judgement("person", ("ct_witness_appearance", "a2"), ("lda_lobbyist", "2"), "hold", "E5",
+                   created_at=at, actor="reconciler:test", method="hard-stratum@v1"),
+        _judgement("person", ("ct_witness_appearance", "a3"), ("lda_lobbyist", "3"), "negative", "E5",
+                   created_at=at, actor="reconciler:test", method="hard-stratum@v1"),
+        _judgement("person", ("ct_witness_appearance", "a4"), ("lda_lobbyist", "4"), "unsure", "E5",
+                   created_at=at, retracted_at=at, actor="reconciler:test", method="hard-stratum@v1"),
+        _judgement("person", ("ct_witness_appearance", "a5"), ("lda_lobbyist", "5"), "unsure", "E5",
+                   created_at=at, actor="owner:adjudication", method="hard-stratum@v1"),
+    ]
+    assert person_merge_bearing_hold_counts(sample_j) == {
+        "person:ct_witness_appearance~lda_lobbyist@hard-stratum@v1": 2,
+    }
+
+    # 3. End-to-end precision_gate(): diagnostics are emitted as report-only and NEVER alter the 0.99 Kish gate.
+    require_phase2_bundles(
+        ESTIMATE_PIN, WITNESS_AUDIT_PIN, VOTEVIEW_R2_DIFF_PIN,
+        CL_FJC_BRIDGE_PIN, SCDB_SCOTUS_BRIDGE_PIN, WITNESS_V2_AUDIT_PIN,
+        "lda-audit-alias", "est-labels-a", "est-labels-b",
+    )
+    base = precision_gate()
+    assert base["cluster_diagnostic"]["report_only"] is True
+    assert base["cluster_diagnostic"]["unclustered_n_eff"] == pytest.approx(base["n_eff"], abs=1e-12)
+    assert base["cluster_diagnostic"]["unclustered_lower_bound"] == pytest.approx(base["one_sided_lower"], abs=1e-12)
+    assert base["recall_hold_diagnostic"]["report_only"] is True
+    assert base["recall_hold_diagnostic"]["per_stratum"][LDA_ALIAS_STRATUM]["admitted"] == 34
+    assert base["recall_hold_diagnostic"]["per_stratum"][LDA_ALIAS_STRATUM]["held"] == 37
+    assert base["recall_hold_diagnostic"]["per_stratum"][LDA_ALIAS_STRATUM]["hold_rate"] == pytest.approx(37 / 71)
+
+    # Adding large held/excluded hard strata and clustered error records keeps the authoritative 0.99 gate identical.
+    clustered_wit_v2 = [
+        {"person_id": f"P{c:02d}", "verdict": "different" if c == 0 else "same"}
+        for c in range(10)
+        for _ in range(5)
+    ]
+    with_diags = precision_gate(
+        held_strata=[
+            {"stratum": "person:hard~dropped@v1", "held": 30_000, "excluded": 20_000},
+            {"stratum": WITNESS_V2_STRATUM, "held": 200},
+        ],
+        cluster_records={WITNESS_V2_STRATUM: clustered_wit_v2},
+    )
+    assert with_diags["one_sided_lower"] == pytest.approx(base["one_sided_lower"], abs=1e-12)
+    assert with_diags["n_eff"] == pytest.approx(base["n_eff"], abs=1e-12)
+    assert with_diags["n"] == base["n"]
+    assert with_diags["one_sided_lower"] >= THRESHOLD
+
+    rh = with_diags["recall_hold_diagnostic"]
+    assert rh["report_only"] is True
+    assert "person:hard~dropped@v1" in rh["excluded_hard_strata"]
+    assert rh["per_stratum"][WITNESS_V2_STRATUM]["held"] == 200
+    assert rh["per_stratum"][WITNESS_V2_STRATUM]["hold_rate"] == pytest.approx(200 / (522 + 200))
+    assert rh["held_or_excluded"] == base["recall_hold_diagnostic"]["held_or_excluded"] + 50_200
+    assert rh["conservative_recall_ceiling"] == pytest.approx(rh["admitted"] / rh["total_population"])
+    assert rh["conservative_recall_ceiling"] < 0.75
+
+    cd = with_diags["cluster_diagnostic"]
+    assert cd["report_only"] is True
+    assert cd["design_effect"] > 1.0
+    assert cd["cluster_n_eff"] < cd["unclustered_n_eff"]
+    assert cd["cluster_lower_bound"] < cd["unclustered_lower_bound"]
+    json.dumps({"cluster_diagnostic": cd, "recall_hold_diagnostic": rh}, allow_nan=False)
+
+    # Mapping shorthand for held_strata also leaves the 0.99 gate unchanged while flagging excluded hard strata.
+    with_map_holds = precision_gate(held_strata={"person:hard~map-dropped@v1": 10_000})
+    assert with_map_holds["one_sided_lower"] == pytest.approx(base["one_sided_lower"], abs=1e-12)
+    assert with_map_holds["recall_hold_diagnostic"]["excluded_hard_strata"] == ["person:hard~map-dropped@v1"]
+    assert with_map_holds["recall_hold_diagnostic"]["per_stratum"]["person:hard~map-dropped@v1"]["hold_rate"] == 1.0

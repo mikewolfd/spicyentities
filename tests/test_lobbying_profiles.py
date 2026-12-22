@@ -1227,3 +1227,277 @@ def test_unvalidated_judgements_self_filer_target_and_assigned_negative_preceden
     ):
         with pytest.raises(ValueError):
             validate_lobbying_link_grade(*args)
+
+
+def test_assigned_client_discrepancy_retraction_owner_negative_and_null_knowledge_date() -> None:
+    """Blocking discrepancies override assigned proposals without crashing lp_client_outcomes,
+    owner-level negatives hold both proposal and client, and missing dates stay NULL."""
+    w = World()
+    # 1. Assigned client with an explicit hold and a structural wrong-affiliate discrepancy.
+    w.registrant("7200", "Firm A LLC")
+    w.client("7201", "7200", "Assigned Discrepancy Co", self_select=False)
+    w.organization("org:asgn_hold", "Assigned Discrepancy Co", state="DC", anchor=("sam", "ASGNHOLD0001"))
+    w.identifier("lda_client", "7201", "org:asgn_hold")
+    w.organization("org:sant_br2", "Banco Santander (Brasil) S.A.", state=None, anchor=("sec", "0001471055"))
+
+    # 2. Assigned client whose ONLY proposals are retracted / unsure (must NOT crash bad_client_assigned).
+    w.client("7202", "7200", "Assigned Retracted Co", self_select=False)
+    w.organization("org:asgn_wd", "Assigned Retracted Co", state="NY", anchor=("sam", "ASGNWD000001"))
+    w.identifier("lda_client", "7202", "org:asgn_wd")
+    w.rows["in_judgements"].extend([
+        {
+            "judgement_id": "jdg-retracted-7202", "entity_kind": "organization",
+            "left_source_system": "org_mention", "left_source_identifier": "lda-affiliated-org:r7202",
+            "right_source_system": "sam", "right_source_identifier": "ASGNWD000001",
+            "judgement": "positive", "retracted_at": datetime(2026, 12, 20, 0, 0, tzinfo=UTC),
+        },
+        {
+            "judgement_id": "jdg-unsure-7202", "entity_kind": "organization",
+            "left_source_system": "org_mention", "left_source_identifier": "lda-affiliated-org:u7202",
+            "right_source_system": "sam", "right_source_identifier": "ASGNWD000001",
+            "judgement": "unsure", "retracted_at": None,
+        },
+    ])
+
+    # 3. Assigned client with a direct negative judgement against its own approved owner org.
+    w.client("7203", "7200", "Assigned Owner Neg Co", self_select=False)
+    w.organization("org:asgn_ownneg", "Assigned Owner Neg Co", state="VA", anchor=("sam", "OWNNEG000001"))
+    w.identifier("lda_client", "7203", "org:asgn_ownneg")
+    w.negative(("lda_client", "7203"), ("sam", "OWNNEG000001"))
+
+    def make_prop(pid: int, cid: str, party: str, *, target: str | None = None, jid: str | None = None,
+                  dt_posted: str | None = "2026-03-30 12:00:00+00", country: str = "US") -> dict[str, Any]:
+        return {
+            "pid": pid, "client_id": cid, "registrant_id": "7200",
+            "filing_uuid": f"30000000-0000-0000-0000-{pid:012d}", "entry_index": 0,
+            "source_table": "lobbying_affiliated_organizations", "relationship_type": "affiliated_organization",
+            "name": party, "client_name": cid, "registrant_name": "Firm A LLC",
+            "source_sha256": f"sha256:{pid:064x}",
+            "evidence_locator": f"spicy-regs:lobbying_affiliated_organizations@sha256:{'d' * 64}#{pid}",
+            "filing_release": "gen/test", "filing_year": 2026, "filing_period": "first_quarter",
+            "valid_from": date(2026, 1, 1), "valid_through": date(2026, 3, 31),
+            "dt_posted": dt_posted, "approved_id": target, "mapping_judgement_id": jid,
+            "mapping_grade": "E5" if jid else None,
+            "mapping_method_version": "org-mention-resolve@v1" if jid else None,
+            "country": country, "state": "DC",
+        }
+
+    proposals = [
+        make_prop(1, "7201", "Explicit Held Party", target="org:asgn_hold", dt_posted=None),
+        make_prop(2, "7201", "BANCO SANTANDER, S.A.", target="org:sant_br2", country="ES"),
+        make_prop(3, "7202", "Retracted Party", target="org:asgn_wd", jid="jdg-retracted-7202"),
+        make_prop(4, "7202", "Unsure Party", target="org:asgn_wd", jid="jdg-unsure-7202"),
+        make_prop(5, "7203", "Owner Neg Party", target="org:asgn_ownneg"),
+    ]
+    holds = [{
+        "pid": 1, "filing_uuid": "30000000-0000-0000-0000-000000000001", "entry_index": 0,
+        "mapping_judgement_id": None, "discrepancy_kind": "wrong_affiliate_geography",
+        "recommended_action": "hold_for_review", "recommended_target_org_id": None,
+        "rationale": "Explicit hold on assigned client filing", "evidence_locator": None,
+    }]
+
+    con = w.run()
+    _register_proposals(con, proposals, holds=holds)
+    lp.reconcile_proposals(con, as_of=AS_OF)
+
+    by_pid = {r["pid"]: r for r in rows(con, "SELECT * FROM lp_proposal_outcomes ORDER BY pid")}
+    by_cid = {r["client_id"]: r for r in rows(con, "SELECT * FROM lp_client_outcomes ORDER BY client_id")}
+
+    # Explicit hold AND structural wrong-affiliate discrepancy both hold proposals even when client is assigned.
+    assert (by_pid[1]["outcome"], by_pid[1]["outcome_reason"], by_pid[1]["approved_org_id"]) == (
+        "held", "held_identity_discrepancy", None
+    )
+    assert (by_pid[2]["outcome"], by_pid[2]["outcome_reason"], by_pid[2]["approved_org_id"]) == (
+        "held", "held_identity_discrepancy", None
+    )
+    # Missing known_on and dt_posted leaves knowledge_date NULL (never fabricated as as_of).
+    assert by_pid[1]["knowledge_date"] is None
+    assert (by_cid["7201"]["outcome"], by_cid["7201"]["approved_org_id"], by_cid["7201"]["held_proposals"]) == (
+        "assigned", "org:asgn_hold", 2
+    )
+
+    # Retracted/unsure proposals on an assigned client hold the proposals without crashing client outcomes.
+    assert (by_pid[3]["outcome"], by_pid[3]["outcome_reason"], by_pid[3]["approved_org_id"]) == (
+        "held", "mapping_judgement_retracted", None
+    )
+    assert (by_pid[4]["outcome"], by_pid[4]["outcome_reason"], by_pid[4]["approved_org_id"]) == (
+        "held", "mapping_judgement_unsure", None
+    )
+    assert (by_cid["7202"]["outcome"], by_cid["7202"]["approved_org_id"], by_cid["7202"]["held_proposals"]) == (
+        "assigned", "org:asgn_wd", 2
+    )
+
+    # Direct negative against the client's own approved owner org holds BOTH proposal and client.
+    assert (by_pid[5]["outcome"], by_pid[5]["outcome_reason"], by_pid[5]["approved_org_id"]) == (
+        "held", "rejected_prior_negative", None
+    )
+    assert (by_cid["7203"]["outcome"], by_cid["7203"]["outcome_reason"], by_cid["7203"]["approved_org_id"]) == (
+        "held", "rejected_prior_negative", None
+    )
+
+
+def test_multi_self_filer_links_fail_closed_without_column_mixing() -> None:
+    """Multiple self_filer links for one client select one coherent winning row (negative > held > proposed)."""
+    w = World()
+    w.registrant("7300", "Multi Self HoldCo")
+    w.client("7301", "7300", "Multi Self HoldCo", self_select=True)
+    w.registrant("7302", "Multi Self NegCo")
+    w.client("7303", "7302", "Multi Self NegCo", self_select=True)
+    con = w.run()
+
+    # Add a second self_filer row for 7301 (held, grade=NULL) alongside its proposed/E2 row,
+    # and a rejected_prior_negative row for 7303 alongside its proposed/E2 row.
+    con.execute("""INSERT INTO lp_links
+        (link_id, link_kind, left_system, left_identifier, right_system, right_identifier,
+         target_org_id, decision, evidence_grade, method_version, prior_judgement_id, evidence)
+    VALUES
+        ('lpl:extra-held', 'self_filer', 'lda_client', '7301', 'lda_registrant', '7399',
+         NULL, 'held_self_select_name_differs', NULL, 'lda-self-filer@1', NULL, '{}'),
+        ('lpl:extra-neg', 'self_filer', 'lda_client', '7303', 'lda_registrant', '7398',
+         NULL, 'rejected_prior_negative', NULL, 'lda-self-filer@1', 'jdg-extra-neg', '{}')""")
+
+    proposals = [
+        {
+            "pid": 1, "client_id": "7301", "registrant_id": "7300",
+            "filing_uuid": "40000000-0000-0000-0000-000000000001", "entry_index": 0,
+            "source_table": "lobbying_affiliated_organizations", "relationship_type": "affiliated_organization",
+            "name": "P1", "client_name": "Multi Self HoldCo", "registrant_name": "Multi Self HoldCo",
+            "source_sha256": "sha256:" + "1" * 64, "evidence_locator": "spicy-regs:t@sha256:" + "1" * 64 + "#1",
+            "filing_year": 2026,
+        },
+        {
+            "pid": 2, "client_id": "7303", "registrant_id": "7302",
+            "filing_uuid": "40000000-0000-0000-0000-000000000002", "entry_index": 0,
+            "source_table": "lobbying_affiliated_organizations", "relationship_type": "affiliated_organization",
+            "name": "P2", "client_name": "Multi Self NegCo", "registrant_name": "Multi Self NegCo",
+            "source_sha256": "sha256:" + "2" * 64, "evidence_locator": "spicy-regs:t@sha256:" + "2" * 64 + "#2",
+            "filing_year": 2026,
+        },
+    ]
+    _register_proposals(con, proposals)
+    lp.reconcile_proposals(con, as_of=AS_OF)
+
+    by_pid = {r["pid"]: r for r in rows(con, "SELECT * FROM lp_proposal_outcomes ORDER BY pid")}
+    by_cid = {r["client_id"]: r for r in rows(con, "SELECT * FROM lp_client_outcomes ORDER BY client_id")}
+    assert (
+        by_pid[1]["outcome"],
+        by_pid[1]["outcome_reason"],
+        by_pid[1]["self_filer_decision"],
+        by_pid[1]["self_filer_evidence_grade"],
+        by_pid[1]["self_filer_registrant_id"],
+    ) == ("held", "held_self_select_name_differs", "held_self_select_name_differs", None, "7399")
+    assert (
+        by_cid["7301"]["outcome"],
+        by_cid["7301"]["self_filer_decision"],
+        by_cid["7301"]["self_filer_evidence_grade"],
+    ) == ("held", "held_self_select_name_differs", None)
+
+    assert (
+        by_pid[2]["outcome"],
+        by_pid[2]["outcome_reason"],
+        by_pid[2]["self_filer_decision"],
+        by_pid[2]["self_filer_evidence_grade"],
+        by_pid[2]["prior_negative_judgement_id"],
+    ) == ("held", "rejected_prior_negative", "rejected_prior_negative", None, "jdg-extra-neg")
+    assert (
+        by_cid["7303"]["outcome"],
+        by_cid["7303"]["outcome_reason"],
+        by_cid["7303"]["self_filer_evidence_grade"],
+    ) == ("held", "rejected_prior_negative", None)
+
+
+def test_run_wires_pinned_proposals_discrepancy_holds_and_statutory_wall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run()/load_inputs() wire pinned proposals + discrepancy_holds end-to-end and enforce statutory wall."""
+    root = tmp_path / "cli_inputs"
+    posts_entry = _write_parquet(
+        root / "name-check.parquet", [("key_hash", S), ("candidate_ids", I)], [{"key_hash": "k-1", "candidate_ids": 0}]
+    )
+    refs_entry = _write_parquet(
+        root / "name-references.parquet",
+        [("key_hash", S), ("channel", S), ("ref", S), ("variant", I)],
+        [{"key_hash": "k-1", "channel": "client", "ref": "101", "variant": 0}],
+    )
+    ng_path = root / "source-trace.csv"
+    ng_path.write_text("key_hash,posts,dockets,agencies,tax_form,lobbying,tax_ids\nk-1,1,1,1,false,true,0\n", encoding="utf-8")
+    ng_entry = {"path": str(ng_path), "sha256": sha256_file(ng_path)}
+    bridge_entry = _write_parquet(root / "anchor-review.parquet", SCHEMAS["in_bridge_leads"], [])
+
+    client_cols = [(c, t) for c, t in SCHEMAS["in_clients"] if c not in ("version", "version_rank", "retained", "file_sha256")]
+    reg_cols = [(c, t) for c, t in SCHEMAS["in_registrants"] if c not in ("version", "version_rank", "retained", "file_sha256")]
+    v1_clients = _write_parquet(root / "v1/lobbying_clients.parquet", client_cols, [{
+        "client_id": "101", "registrant_id": "9001", "registrant_client_number": "01", "name": "Acme Widgets",
+        "state": "DC", "client_self_select": True, "client_government_entity": False,
+        "effective_date": date(2020, 1, 1), "captured_at": datetime(2026, 12, 4),
+    }])
+    v1_regs = _write_parquet(root / "v1/lobbying_registrants.parquet", reg_cols, [{
+        "registrant_id": "9001", "name": "Acme Widgets", "state": "DC", "captured_at": datetime(2026, 12, 4),
+    }])
+    v1_filings = _write_parquet(root / "v1/lobbying_filings.parquet", SCHEMAS["in_filings"], [{
+        "filing_uuid": "f-cli-1", "filing_type_display": "Registration", "filing_year": 2026,
+        "dt_posted": datetime(2026, 3, 1, 12, tzinfo=UTC), "registrant_id": "9001", "registrant_name": "Acme Widgets",
+        "client_id": "101", "client_name": "Acme Widgets", "termination_date": None,
+    }])
+
+    cat_versions, members = [], []
+    for view_name, dataset in lp.CATALOG_TABLES.items():
+        table_path = root / "catalog_tables" / f"{view_name}.parquet"
+        entry = _write_parquet(table_path, SCHEMAS[view_name], [])
+        ver_id = f"ver:{view_name}"
+        members.append(ver_id)
+        cat_versions.append({
+            "id": ver_id, "dataset": dataset,
+            "reference": {"value": {"location": table_path.as_uri(), "sha256": entry["sha256"]}},
+        })
+    fake_catalog = {
+        "releases": [{"id": "rel:test", "members": members}],
+        "versions": cat_versions,
+        "selections": [{"release": "rel:test", "observedAt": "2026-11-22T00:00:00Z"}],
+    }
+    import ddk.catalog_delivery as catalog_delivery
+    monkeypatch.setattr(catalog_delivery, "load_catalog_artifacts",
+                        lambda *a, **kw: SimpleNamespace(catalog=fake_catalog))
+
+    empty_row = {col: None for col, _ in PROPOSAL_SCHEMA}
+    proposals_entry = _write_parquet(root / "lobbying_proposals.parquet", PROPOSAL_SCHEMA, [{
+        **empty_row,
+        "pid": 1, "client_id": "101", "registrant_id": "9001", "filing_uuid": "f-cli-1", "entry_index": 0,
+        "source_table": "lobbying_affiliated_organizations", "relationship_type": "affiliated_organization",
+        "name": "Acme Affiliate", "client_name": "Acme Widgets", "registrant_name": "Acme Widgets",
+        "source_sha256": "sha256:" + "e" * 64, "evidence_locator": "spicy-regs:t@sha256:" + "e" * 64 + "#1",
+        "filing_year": 2026, "dt_posted": "2026-03-01 12:00:00+00",
+    }])
+    holds_csv = root / "discrepancy_holds.csv"
+    holds_csv.write_text(
+        "pid,filing_uuid,entry_index,mapping_judgement_id,discrepancy_kind,recommended_action,recommended_target_org_id,rationale,evidence_locator\n"
+        "1,f-cli-1,0,,wrong_affiliate_geography,hold_for_review,,CLI hold test,\n",
+        encoding="utf-8",
+    )
+    holds_entry = {"path": str(holds_csv), "sha256": sha256_file(holds_csv)}
+
+    inputs = {
+        "scope": {"posts": posts_entry, "references": refs_entry, "name_groups": ng_entry, "bridge_leads": bridge_entry},
+        "lda_versions": [
+            {"version": "v1", "retained": True, "clients": v1_clients, "registrants": v1_regs, "filings": v1_filings},
+        ],
+        "release": {"id": "rel:test", "lock_sha256": "0" * 64, "catalog": str(root / "catalog")},
+        "proposals": proposals_entry,
+        "discrepancy_holds": holds_entry,
+    }
+    out = tmp_path / "out_cli"
+    res = lp.run(inputs, out)
+    assert "proposal_summary" in res and "proposal_outputs_csv_sha256" in res
+    assert set(res["proposal_outputs_csv_sha256"]) == set(lp.PROPOSAL_OUTPUTS)
+    assert res["proposal_summary"]["totals"]["proposals"] == 1
+    assert res["proposal_summary"]["totals"]["discrepancy_rows"] == 1
+    assert res["proposal_summary"]["by_proposal_outcome"][0]["outcome"] == "held"
+    assert (out / "proposal_outcomes.parquet").exists() and (out / "discrepancies.csv").exists()
+
+    # Statutory wall applies to pinned proposals path too.
+    fec_path = root / "fec_contributions.parquet"
+    fec_path.write_bytes(b"blocked")
+    bad_inputs = copy.deepcopy(inputs)
+    bad_inputs["proposals"] = {"path": str(fec_path), "sha256": sha256_file(fec_path)}
+    with pytest.raises(ValueError, match="Statutory wall"):
+        lp.run(bad_inputs, tmp_path / "out_bad")

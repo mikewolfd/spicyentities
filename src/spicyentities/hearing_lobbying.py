@@ -123,7 +123,7 @@ def _ensure_optional_views(con: Any) -> None:
             "CAST(NULL AS BIGINT) AS entry_index, CAST(NULL AS VARCHAR) AS mapping_judgement_id, "
             "CAST(NULL AS VARCHAR) AS discrepancy_kind, CAST(NULL AS VARCHAR) AS recommended_action, "
             "CAST(NULL AS VARCHAR) AS recommended_target_org_id, CAST(NULL AS VARCHAR) AS rationale, "
-            "CAST(NULL AS VARCHAR) AS evidence_locator WHERE FALSE"
+            "CAST(NULL AS VARCHAR) AS evidence_locator, CAST(NULL AS VARCHAR) AS source_system WHERE FALSE"
         ),
     }
     for name, sql in defaults.items():
@@ -313,6 +313,11 @@ def load_inputs(con: Any, inputs: Mapping[str, Any]) -> dict[str, Any]:
         "CREATE OR REPLACE TEMP VIEW in_catalog_digests AS "
         "SELECT * FROM (VALUES " + ", ".join(digest_rows) + ") AS t(dataset, file_sha256)"
     )
+
+    if "discrepancy_holds" in inputs:
+        h_entry = inputs["discrepancy_holds"]
+        con.execute(f"CREATE OR REPLACE TEMP VIEW in_discrepancy_holds AS {lp._pinned_table_sql(h_entry)}")
+        read["discrepancy_holds"] = {"path": h_entry["path"], "sha256": h_entry["sha256"]}
 
     return {
         "population": "hearing_lobbying",
@@ -900,51 +905,97 @@ FROM lob_edges""")
     # --- Strict Fail-Closed Public Views (`audience = 'publishable'` ONLY) ----------------------
 
     # Resolve discrepancy holds against ALL filing UUIDs for a profile (including middle filings)
-    # and exact locator `filing_uuid` JSON keys; ignore blank/whitespace hold UUIDs.
-    con.execute("""CREATE OR REPLACE TEMP TABLE hl_held_profiles AS
+    # and JSON-parsed `filing_uuid` locator fragments without letting a client discrepancy suppress
+    # an unrelated external lobbying firm's (`lda_registrant`) own identity across its other clients.
+    hold_cols = lp._table_columns(con, "in_discrepancy_holds")
+    hold_target_sys = (
+        "NULLIF(TRIM(CAST(source_system AS VARCHAR)), '')"
+        if "source_system" in hold_cols
+        else "CAST(NULL AS VARCHAR)"
+    )
+    loc_filing_uuid = (
+        "CASE "
+        "WHEN strpos(_el.loc, '#') > 0 AND json_valid(substr(_el.loc, strpos(_el.loc, '#') + 1)) "
+        "  THEN NULLIF(TRIM(json_extract_string(substr(_el.loc, strpos(_el.loc, '#') + 1), '$.filing_uuid')), '') "
+        "WHEN json_valid(_el.loc) "
+        "  THEN NULLIF(TRIM(json_extract_string(_el.loc, '$.filing_uuid')), '') "
+        "ELSE NULL END"
+    )
+    con.execute(f"""CREATE OR REPLACE TEMP TABLE hl_held_profiles AS
 WITH clean_holds AS (
-  SELECT DISTINCT NULLIF(TRIM(filing_uuid), '') AS filing_uuid
+  SELECT DISTINCT
+    NULLIF(TRIM(CAST(filing_uuid AS VARCHAR)), '') AS filing_uuid,
+    {hold_target_sys} AS target_system
   FROM in_discrepancy_holds
-  WHERE NULLIF(TRIM(filing_uuid), '') IS NOT NULL
+  WHERE NULLIF(TRIM(CAST(filing_uuid AS VARCHAR)), '') IS NOT NULL
 ),
 from_filings AS (
   SELECT 'lda_client' AS source_system, f.client_id AS source_identifier
   FROM in_filings AS f
   JOIN clean_holds AS h ON TRIM(f.filing_uuid) = h.filing_uuid
   WHERE f.client_id IS NOT NULL
+    AND (h.target_system IS NULL OR h.target_system = 'lda_client')
   UNION
   SELECT 'lda_registrant' AS source_system, f.registrant_id AS source_identifier
   FROM in_filings AS f
   JOIN clean_holds AS h ON TRIM(f.filing_uuid) = h.filing_uuid
   WHERE f.registrant_id IS NOT NULL
+    AND (
+      h.target_system = 'lda_registrant'
+      OR f.client_id IS NULL
+      OR EXISTS (
+        SELECT 1 FROM lp_decisions AS dc
+        WHERE dc.source_system = 'lda_client'
+          AND dc.source_identifier = f.client_id
+          AND dc.registrant_id = f.registrant_id
+          AND COALESCE(dc.self_select, FALSE)
+      )
+      OR EXISTS (
+        SELECT 1 FROM hl_links AS sf
+        WHERE sf.link_kind = 'self_filer'
+          AND sf.left_system = 'lda_client' AND sf.left_identifier = f.client_id
+          AND sf.right_system = 'lda_registrant' AND sf.right_identifier = f.registrant_id
+      )
+    )
 ),
 from_locators AS (
   SELECT k.left_system AS source_system, k.left_identifier AS source_identifier
   FROM hl_links AS k
-  JOIN clean_holds AS h ON EXISTS (
+  JOIN clean_holds AS h ON (
+    (k.left_system = 'lda_client' AND (h.target_system IS NULL OR h.target_system = 'lda_client'))
+    OR (k.left_system = 'lda_registrant' AND h.target_system = 'lda_registrant')
+  ) AND EXISTS (
     SELECT 1 FROM unnest(k.evidence_locators) AS _el(loc)
-    WHERE regexp_extract(_el.loc, '"filing_uuid":"([^"]+)"', 1) = h.filing_uuid
+    WHERE {loc_filing_uuid} = h.filing_uuid
   )
 )
 SELECT DISTINCT source_system, source_identifier
 FROM (SELECT * FROM from_filings UNION ALL SELECT * FROM from_locators)""")
 
-    con.execute("""CREATE OR REPLACE TEMP TABLE hl_held_links AS
+    con.execute(f"""CREATE OR REPLACE TEMP TABLE hl_held_links AS
 WITH clean_holds AS (
-  SELECT DISTINCT NULLIF(TRIM(filing_uuid), '') AS filing_uuid
+  SELECT DISTINCT
+    NULLIF(TRIM(CAST(filing_uuid AS VARCHAR)), '') AS filing_uuid,
+    {hold_target_sys} AS target_system
   FROM in_discrepancy_holds
-  WHERE NULLIF(TRIM(filing_uuid), '') IS NOT NULL
+  WHERE NULLIF(TRIM(CAST(filing_uuid AS VARCHAR)), '') IS NOT NULL
 )
 SELECT DISTINCT k.link_id
 FROM hl_links AS k
-LEFT JOIN hl_held_profiles AS hp
-  ON hp.source_system = k.left_system AND hp.source_identifier = k.left_identifier
-WHERE hp.source_identifier IS NOT NULL
+LEFT JOIN hl_held_profiles AS hp_l
+  ON hp_l.source_system = k.left_system AND hp_l.source_identifier = k.left_identifier
+LEFT JOIN hl_held_profiles AS hp_r
+  ON hp_r.source_system = k.right_system AND hp_r.source_identifier = k.right_identifier
+WHERE hp_l.source_identifier IS NOT NULL
+   OR hp_r.source_identifier IS NOT NULL
    OR EXISTS (
      SELECT 1 FROM clean_holds AS h
-     WHERE EXISTS (
+     WHERE (
+       (k.left_system = 'lda_client' AND (h.target_system IS NULL OR h.target_system = 'lda_client'))
+       OR (k.left_system = 'lda_registrant' AND h.target_system = 'lda_registrant')
+     ) AND EXISTS (
        SELECT 1 FROM unnest(k.evidence_locators) AS _el(loc)
-       WHERE regexp_extract(_el.loc, '"filing_uuid":"([^"]+)"', 1) = h.filing_uuid
+       WHERE {loc_filing_uuid} = h.filing_uuid
      )
    )""")
 

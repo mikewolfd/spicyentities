@@ -739,26 +739,26 @@ SELECT CAST(NULL AS BIGINT) AS pid, CAST(NULL AS VARCHAR) AS filing_uuid,
         for code, toks in _FOREIGN_COUNTRY_TOKENS
     )
 
+    con.execute(f"""CREATE OR REPLACE TEMP TABLE lp_org_norm AS
+SELECT o.org_id, o.canonical_name, o.org_kind, o.state AS org_state, o.status, o.audience,
+  {key('o.canonical_name')} AS name_key,
+  {paren_target} AS paren_stripped_key,
+  {_core_without_suffix_sql('o.canonical_name')} AS core_key,
+  {_legal_suffix_sql('o.canonical_name')} AS legal_suffix,
+  a.anchor_system, a.anchor_identifier
+FROM in_organizations AS o
+LEFT JOIN lp_org_primary AS a USING (org_id)
+WHERE o.{current_org}""")
+
     con.execute(f"""CREATE OR REPLACE TEMP TABLE lp_discrepancies AS
-WITH org_norm AS (
-  SELECT o.org_id, o.canonical_name, o.org_kind, o.state AS org_state, o.status, o.audience,
-    {key('o.canonical_name')} AS name_key,
-    {paren_target} AS paren_stripped_key,
-    {_core_without_suffix_sql('o.canonical_name')} AS core_key,
-    {_legal_suffix_sql('o.canonical_name')} AS legal_suffix,
-    a.anchor_system, a.anchor_identifier
-  FROM in_organizations AS o
-  LEFT JOIN lp_org_primary AS a USING (org_id)
-  WHERE o.{current_org}
-),
-dup_names AS (
+WITH dup_names AS (
   SELECT n.name_key,
     list(DISTINCT n.org_id ORDER BY n.org_id) AS competing_org_ids,
     list(DISTINCT n.org_id || ':' || COALESCE(n.anchor_system, '') || ':' || COALESCE(n.anchor_identifier, '')
          ORDER BY n.org_id || ':' || COALESCE(n.anchor_system, '') || ':' || COALESCE(n.anchor_identifier, '')) AS competing_anchors,
     count(DISTINCT n.org_id) AS org_count,
     count(DISTINCT n.anchor_system || ':' || n.anchor_identifier) FILTER (WHERE n.anchor_system IN ({_quoted(once_systems)})) AS once_anchor_count
-  FROM org_norm AS n
+  FROM lp_org_norm AS n
   WHERE n.name_key <> ''
   GROUP BY n.name_key
   HAVING count(DISTINCT n.org_id) > 1
@@ -767,9 +767,31 @@ unqualified_matches AS (
   SELECT n.name_key,
     list(DISTINCT n.org_id ORDER BY n.org_id) AS unqualified_org_ids,
     count(DISTINCT n.org_id) AS unqualified_count
-  FROM org_norm AS n
+  FROM lp_org_norm AS n
   WHERE n.name_key <> '' AND NOT contains(n.canonical_name, '(')
   GROUP BY n.name_key
+),
+explicit_matches AS (
+  SELECT p.pid, h.discrepancy_kind, h.recommended_action, h.recommended_target_org_id,
+    h.rationale, h.evidence_locator AS hold_locator
+  FROM lp_proposal_input AS p
+  JOIN in_discrepancy_holds AS h ON h.pid = p.pid
+  WHERE h.pid IS NOT NULL
+  UNION ALL
+  SELECT p.pid, h.discrepancy_kind, h.recommended_action, h.recommended_target_org_id,
+    h.rationale, h.evidence_locator AS hold_locator
+  FROM lp_proposal_input AS p
+  JOIN in_discrepancy_holds AS h
+    ON NULLIF(TRIM(CAST(h.filing_uuid AS VARCHAR)), '') = p.filing_uuid
+   AND (h.entry_index IS NULL OR h.entry_index = p.entry_index)
+  WHERE NULLIF(TRIM(CAST(h.filing_uuid AS VARCHAR)), '') IS NOT NULL
+  UNION ALL
+  SELECT p.pid, h.discrepancy_kind, h.recommended_action, h.recommended_target_org_id,
+    h.rationale, h.evidence_locator AS hold_locator
+  FROM lp_proposal_input AS p
+  JOIN in_discrepancy_holds AS h
+    ON NULLIF(TRIM(CAST(h.mapping_judgement_id AS VARCHAR)), '') = p.mapping_judgement_id
+  WHERE NULLIF(TRIM(CAST(h.mapping_judgement_id AS VARCHAR)), '') IS NOT NULL
 ),
 explicit_rows AS (
   SELECT
@@ -782,16 +804,11 @@ explicit_rows AS (
     h.recommended_target_org_id,
     CAST([] AS VARCHAR[]) AS competing_org_ids,
     COALESCE(h.rationale, 'Explicit identity discrepancy hold recorded for review.') AS rationale,
-    COALESCE(h.evidence_locator, p.evidence_locator) AS discrepancy_locator,
+    COALESCE(h.hold_locator, p.evidence_locator) AS discrepancy_locator,
     TRUE AS blocks_proposal
-  FROM lp_proposal_input AS p
-  JOIN in_discrepancy_holds AS h
-    ON (h.pid IS NOT NULL AND h.pid = p.pid)
-    OR (NULLIF(TRIM(h.filing_uuid), '') IS NOT NULL AND NULLIF(TRIM(h.filing_uuid), '') = p.filing_uuid
-        AND (h.entry_index IS NULL OR h.entry_index = p.entry_index))
-    OR (NULLIF(TRIM(h.mapping_judgement_id), '') IS NOT NULL
-        AND NULLIF(TRIM(h.mapping_judgement_id), '') = p.mapping_judgement_id)
-  LEFT JOIN org_norm AS o ON o.org_id = p.approved_id
+  FROM explicit_matches AS h
+  JOIN lp_proposal_input AS p ON p.pid = h.pid
+  LEFT JOIN lp_org_norm AS o ON o.org_id = p.approved_id
 ),
 wrong_affiliate AS (
   SELECT
@@ -813,7 +830,7 @@ wrong_affiliate AS (
     p.evidence_locator AS discrepancy_locator,
     TRUE AS blocks_proposal
   FROM lp_proposal_input AS p
-  JOIN org_norm AS o ON o.org_id = p.approved_id
+  JOIN lp_org_norm AS o ON o.org_id = p.approved_id
   LEFT JOIN unqualified_matches AS u ON u.name_key = {paren_party}
   WHERE contains(o.canonical_name, '(')
     AND NOT contains(COALESCE(p.party_name, ''), '(')
@@ -838,7 +855,7 @@ split_id AS (
     p.evidence_locator AS discrepancy_locator,
     FALSE AS blocks_proposal
   FROM lp_proposal_input AS p
-  JOIN org_norm AS o ON o.org_id = p.approved_id
+  JOIN lp_org_norm AS o ON o.org_id = p.approved_id
   JOIN dup_names AS d ON d.name_key = o.name_key
   WHERE d.once_anchor_count >= 2
 ),
@@ -856,19 +873,19 @@ legal_form_mismatch AS (
       CASE WHEN COALESCE(p.state, '') <> '' THEN ' (' || p.state || ')' ELSE '' END ||
       ' has legal suffix ' || {party_suffix} || ' while mapped org ' || o.org_id || ' (' || o.canonical_name || ')' ||
       CASE WHEN COALESCE(o.org_state, '') <> '' THEN ' (' || o.org_state || ')' ELSE '' END ||
-      ' has legal suffix ' || {org_suffix} ||
+      ' has legal suffix ' || o.legal_suffix ||
       CASE WHEN COALESCE(p.state, '') <> '' AND COALESCE(o.org_state, '') <> '' AND upper(p.state) <> upper(o.org_state)
            THEN ' and conflicting US state (' || upper(p.state) || ' vs ' || upper(o.org_state) || ')'
            ELSE '' END || '; never merge distinct legal forms.' AS rationale,
     p.evidence_locator AS discrepancy_locator,
     TRUE AS blocks_proposal
   FROM lp_proposal_input AS p
-  JOIN org_norm AS o ON o.org_id = p.approved_id
+  JOIN lp_org_norm AS o ON o.org_id = p.approved_id
   WHERE {party_suffix} IS NOT NULL
-    AND {org_suffix} IS NOT NULL
-    AND {party_suffix} <> {org_suffix}
+    AND o.legal_suffix IS NOT NULL
+    AND {party_suffix} <> o.legal_suffix
     AND {party_core} <> ''
-    AND {party_core} = {org_core}
+    AND {party_core} = o.core_key
 ),
 all_disc AS (
   SELECT * FROM explicit_rows
@@ -888,18 +905,32 @@ QUALIFY row_number() OVER (
   ORDER BY recommended_action, recommended_target_org_id NULLS LAST, discrepancy_locator, rationale
 ) = 1""")
 
-    con.execute(f"""CREATE OR REPLACE TEMP TABLE lp_proposal_outcomes AS
-WITH self_links AS (
-  SELECT left_identifier AS client_id,
-    min(decision) AS self_filer_decision,
-    min(evidence_grade) AS self_filer_evidence_grade,
-    min(prior_judgement_id) AS self_filer_negative_id,
-    min(right_identifier) AS self_filer_registrant_id
-  FROM lp_links
-  WHERE link_kind = 'self_filer' AND left_system = 'lda_client'
-  GROUP BY left_identifier
-),
-owner_check AS (
+    # Select one coherent winning self_filer link per client (fail-closed: negative > held > proposed).
+    con.execute("""CREATE OR REPLACE TEMP TABLE lp_proposal_self_links AS
+SELECT
+  left_identifier AS client_id,
+  decision AS self_filer_decision,
+  evidence_grade AS self_filer_evidence_grade,
+  prior_judgement_id AS self_filer_negative_id,
+  right_identifier AS self_filer_registrant_id
+FROM lp_links
+WHERE link_kind = 'self_filer' AND left_system = 'lda_client'
+QUALIFY row_number() OVER (
+  PARTITION BY left_identifier
+  ORDER BY
+    CASE
+      WHEN prior_judgement_id IS NOT NULL OR decision = 'rejected_prior_negative' THEN 0
+      WHEN decision LIKE 'held_%' THEN 1
+      WHEN decision = 'proposed' THEN 2
+      ELSE 3
+    END,
+    decision,
+    right_identifier,
+    link_id
+) = 1""")
+
+    con.execute(f"""CREATE OR REPLACE TEMP TABLE lp_proposal_owners AS
+WITH oc AS (
   SELECT i.source_identifier AS client_id,
     min(i.org_id) AS owner_org_id,
     count(DISTINCT i.org_id) AS owner_count
@@ -911,7 +942,22 @@ owner_check AS (
     AND o.{current_org}
   GROUP BY i.source_identifier
 ),
-client_neg AS (
+owner_neg AS (
+  SELECT oc.client_id,
+    min(n.judgement_id) AS owner_negative_id
+  FROM oc
+  JOIN lp_negatives AS n ON n.a_system = 'lda_client' AND n.a_id = oc.client_id
+  JOIN in_identifiers AS i ON i.source_system = n.b_system AND i.source_identifier = n.b_id
+    AND i.org_id = oc.owner_org_id
+  WHERE oc.owner_count = 1
+  GROUP BY oc.client_id
+)
+SELECT oc.client_id, oc.owner_org_id, oc.owner_count, onn.owner_negative_id
+FROM oc
+LEFT JOIN owner_neg AS onn USING (client_id)""")
+
+    con.execute(f"""CREATE OR REPLACE TEMP TABLE lp_proposal_outcomes AS
+WITH client_neg AS (
   SELECT n.a_id AS client_id, p.pid,
     min(n.judgement_id) AS target_negative_id
   FROM lp_proposal_input AS p
@@ -969,6 +1015,7 @@ base AS (
     d.in_retained,
     oc.owner_org_id AS approved_owner_org_id,
     COALESCE(oc.owner_count, 0) AS approved_owner_count,
+    oc.owner_negative_id,
     sl.self_filer_decision,
     sl.self_filer_evidence_grade,
     sl.self_filer_negative_id,
@@ -986,12 +1033,12 @@ base AS (
     COALESCE(da.discrepancy_kinds, []) AS discrepancy_kinds,
     COALESCE(da.recommended_actions, []) AS recommended_actions,
     COALESCE(da.recommended_target_org_ids, []) AS recommended_target_org_ids,
-    COALESCE(p.known_on, TRY_CAST(p.dt_posted AS TIMESTAMPTZ)::DATE, DATE '{as_of}') AS knowledge_date,
-    COALESCE(sl.self_filer_negative_id, cn.target_negative_id) AS prior_negative_judgement_id
+    COALESCE(p.known_on, TRY_CAST(p.dt_posted AS TIMESTAMPTZ)::DATE) AS knowledge_date,
+    COALESCE(sl.self_filer_negative_id, oc.owner_negative_id, cn.target_negative_id) AS prior_negative_judgement_id
   FROM lp_proposal_input AS p
   LEFT JOIN lp_decisions AS d ON d.source_system = 'lda_client' AND d.source_identifier = p.client_id
-  LEFT JOIN owner_check AS oc ON oc.client_id = p.client_id
-  LEFT JOIN self_links AS sl ON sl.client_id = p.client_id
+  LEFT JOIN lp_proposal_owners AS oc ON oc.client_id = p.client_id
+  LEFT JOIN lp_proposal_self_links AS sl ON sl.client_id = p.client_id
   LEFT JOIN client_neg AS cn ON cn.client_id = p.client_id AND cn.pid = p.pid
   LEFT JOIN disc_agg AS da ON da.pid = p.pid
   LEFT JOIN judg_state AS js ON js.pid = p.pid
@@ -1004,6 +1051,7 @@ classified AS (
       WHEN lp_outcome = 'held_source_version'
         OR len(COALESCE(prior_hold_queue_ids, [])) > 0
         OR self_filer_negative_id IS NOT NULL
+        OR owner_negative_id IS NOT NULL
         OR self_filer_decision LIKE 'held_%'
         THEN 'held'
       WHEN approved_owner_org_id IS NOT NULL AND approved_owner_count = 1
@@ -1022,16 +1070,18 @@ classified AS (
       WHEN mapping_withdrawn
         THEN 'held'
       WHEN mapping_judgement_status IN ('negative', 'unsure', 'missing_from_catalog')
-        OR target_negative_id IS NOT NULL OR self_filer_negative_id IS NOT NULL
+        OR target_negative_id IS NOT NULL
+        OR owner_negative_id IS NOT NULL
+        OR self_filer_negative_id IS NOT NULL
         THEN 'held'
       WHEN lp_outcome = 'held_source_version'
         OR len(COALESCE(prior_hold_queue_ids, [])) > 0
         OR self_filer_decision LIKE 'held_%'
         THEN 'held'
+      WHEN has_explicit_hold OR has_blocking_discrepancy
+        THEN 'held'
       WHEN approved_owner_org_id IS NOT NULL AND approved_owner_count = 1
         THEN 'assigned'
-      WHEN has_blocking_discrepancy
-        THEN 'held'
       WHEN has_duplicate_split_id
         THEN 'ambiguous'
       WHEN self_filer_decision = 'proposed' AND self_filer_evidence_grade = '{SELF_FILER_EVIDENCE_GRADE}'
@@ -1051,7 +1101,10 @@ classified AS (
         THEN 'mapping_judgement_unsure'
       WHEN mapping_judgement_status = 'missing_from_catalog'
         THEN 'mapping_judgement_missing_from_catalog'
-      WHEN mapping_judgement_status = 'negative' OR target_negative_id IS NOT NULL OR self_filer_negative_id IS NOT NULL
+      WHEN mapping_judgement_status = 'negative'
+        OR target_negative_id IS NOT NULL
+        OR owner_negative_id IS NOT NULL
+        OR self_filer_negative_id IS NOT NULL
         THEN 'rejected_prior_negative'
       WHEN lp_outcome = 'held_source_version'
         THEN 'held_source_version'
@@ -1059,10 +1112,10 @@ classified AS (
         THEN 'held_prior_review_queue'
       WHEN self_filer_decision LIKE 'held_%'
         THEN self_filer_decision
-      WHEN approved_owner_org_id IS NOT NULL AND approved_owner_count = 1
-        THEN 'approved_entity_identifier'
       WHEN has_explicit_hold OR has_blocking_discrepancy
         THEN 'held_identity_discrepancy'
+      WHEN approved_owner_org_id IS NOT NULL AND approved_owner_count = 1
+        THEN 'approved_entity_identifier'
       WHEN has_duplicate_split_id
         THEN 'duplicate_split_id_ambiguous'
       WHEN self_filer_decision = 'proposed' AND self_filer_evidence_grade = '{SELF_FILER_EVIDENCE_GRADE}'
@@ -1166,10 +1219,6 @@ WITH agg AS (
     max(valid_through) AS last_valid_through,
     min(knowledge_date) AS first_knowledge_date,
     max(knowledge_date) AS last_knowledge_date,
-    arg_min(approved_org_id, CASE WHEN approved_org_id IS NOT NULL THEN 0 ELSE 1 END) AS approved_org_id,
-    min(self_filer_decision) AS self_filer_decision,
-    min(self_filer_evidence_grade) AS self_filer_evidence_grade,
-    min(self_filer_registrant_id) AS self_filer_registrant_id,
     min(prior_negative_judgement_id) AS prior_negative_judgement_id,
     list(DISTINCT outcome ORDER BY outcome) AS proposal_outcomes_seen,
     list(DISTINCT outcome_reason ORDER BY outcome_reason) AS proposal_reasons_seen
@@ -1186,14 +1235,14 @@ SELECT
   CASE
     WHEN a.outcome = 'missing' THEN 'held_no_source_record'
     WHEN a.outcome = 'assigned' THEN 'approved_entity_identifier'
-    WHEN a.self_filer_decision = 'proposed' AND a.self_filer_evidence_grade = '{SELF_FILER_EVIDENCE_GRADE}'
+    WHEN sl.self_filer_decision = 'proposed' AND sl.self_filer_evidence_grade = '{SELF_FILER_EVIDENCE_GRADE}'
       AND a.outcome = 'proposed' THEN 'self_filer_pair_e2'
     WHEN a.outcome = 'proposed' THEN 'existing_org_name_state_candidate'
     WHEN a.outcome = 'ambiguous' THEN 'existing_org_ambiguous'
     WHEN d.outcome = 'held_source_version' THEN 'held_source_version'
     WHEN len(COALESCE(d.prior_hold_queue_ids, [])) > 0 THEN 'held_prior_review_queue'
-    WHEN a.self_filer_negative_id IS NOT NULL THEN 'rejected_prior_negative'
-    WHEN a.self_filer_decision LIKE 'held_%' THEN a.self_filer_decision
+    WHEN sl.self_filer_negative_id IS NOT NULL OR oc.owner_negative_id IS NOT NULL THEN 'rejected_prior_negative'
+    WHEN sl.self_filer_decision LIKE 'held_%' THEN sl.self_filer_decision
     ELSE 'held_no_anchor_or_grouping_evidence'
   END AS outcome_reason,
   COALESCE(d.profile_basis, 'missing_source_record') AS profile_basis,
@@ -1214,25 +1263,19 @@ SELECT
   a.last_knowledge_date,
   COALESCE(d.versions, []) AS client_versions,
   COALESCE(d.source_locators, []) AS source_locators,
-  a.approved_org_id,
-  a.self_filer_decision,
-  a.self_filer_evidence_grade,
-  a.self_filer_registrant_id,
-  a.prior_negative_judgement_id,
+  CASE WHEN a.outcome = 'assigned' THEN oc.owner_org_id ELSE NULL END AS approved_org_id,
+  sl.self_filer_decision,
+  sl.self_filer_evidence_grade,
+  sl.self_filer_registrant_id,
+  COALESCE(sl.self_filer_negative_id, oc.owner_negative_id, a.prior_negative_judgement_id) AS prior_negative_judgement_id,
   COALESCE(d.prior_hold_queue_ids, []) AS prior_hold_queue_ids,
   COALESCE(d.prior_closed_rulings, []) AS prior_closed_rulings,
   a.proposal_outcomes_seen,
   a.proposal_reasons_seen,
   '{RULE}' AS rule_version
-FROM (
-  SELECT agg.*, sl.self_filer_negative_id
-  FROM agg
-  LEFT JOIN (
-    SELECT left_identifier AS client_id, min(prior_judgement_id) AS self_filer_negative_id
-    FROM lp_links WHERE link_kind = 'self_filer' AND left_system = 'lda_client'
-    GROUP BY left_identifier
-  ) AS sl USING (client_id)
-) AS a
+FROM agg AS a
+LEFT JOIN lp_proposal_owners AS oc ON oc.client_id = a.client_id
+LEFT JOIN lp_proposal_self_links AS sl ON sl.client_id = a.client_id
 LEFT JOIN lp_decisions AS d ON d.source_system = 'lda_client' AND d.source_identifier = a.client_id""")
 
     # Fail-closed invariant verification in Python.
@@ -1320,12 +1363,21 @@ LEFT JOIN lp_decisions AS d ON d.source_system = 'lda_client' AND d.source_ident
         validate_lobbying_link_grade(
             "self_filer", decision, grade, basis=_lobbying_basis_for_link("self_filer", decision)
         )
-    for outcome, proposal_basis in con.execute(
-        "SELECT DISTINCT outcome, proposal_basis FROM lp_proposal_outcomes "
+    bad_name_lead = con.execute(
+        "SELECT count(*) FROM lp_proposal_outcomes "
+        "WHERE proposal_basis = 'existing_org_name_state_candidate' "
+        "AND (outcome = 'assigned' OR approved_org_id IS NOT NULL OR self_filer_evidence_grade IS NOT NULL)"
+    ).fetchone()[0]
+    if bad_name_lead:
+        raise ValueError(
+            f"{bad_name_lead} name+state candidate proposal(s) illegally escalated to assigned or carried a grade"
+        )
+    for outcome, grade in con.execute(
+        "SELECT DISTINCT outcome, self_filer_evidence_grade FROM lp_proposal_outcomes "
         "WHERE proposal_basis = 'existing_org_name_state_candidate'"
     ).fetchall():
-        if outcome == "proposed":
-            validate_lobbying_link_grade("existing_org", "review_name_state", None, basis="name")
+        decision = "review_name_state" if outcome == "proposed" else outcome
+        validate_lobbying_link_grade("existing_org", decision, grade, basis="name")
 
 
 def proposal_summary(con: Any) -> dict[str, Any]:
@@ -1525,6 +1577,23 @@ def release_tables(catalog_dir: Path, lock_sha256: str, release: str) -> dict[st
     return tables
 
 
+def _pinned_table_sql(entry: Mapping[str, str]) -> str:
+    """Return a DuckDB SELECT over a digest-verified Parquet or CSV file."""
+    verified = _verified(entry)
+    if Path(entry["path"]).suffix.lower() == ".csv":
+        return f"SELECT * FROM read_csv('{verified}', header = true)"
+    return f"SELECT * FROM '{verified}'"
+
+
+def _check_statutory_wall(path: Path) -> None:
+    lowered = path.stem.lower()
+    for pattern in (*CONTRIBUTION_TABLE_PATTERNS, *DISCLOSURE_TABLE_PATTERNS):
+        if fnmatch.fnmatchcase(lowered, pattern.replace("%", "*")):
+            raise ValueError(
+                f"Statutory wall: {path.stem} is a contribution or disclosure table; lobbying_profiles refuses it"
+            )
+
+
 def load_inputs(con: Any, inputs: Mapping[str, Any]) -> dict[str, Any]:
     """Register the `in_*` views over digest-verified files. Returns the manifest of what was read."""
     con.execute("SET TimeZone = 'UTC'")
@@ -1587,6 +1656,15 @@ def load_inputs(con: Any, inputs: Mapping[str, Any]) -> dict[str, Any]:
     for name, entry in tables.items():
         view(name, entry, "SELECT * FROM '{file}'")
         read[name]["dataset"] = entry["dataset"]
+    if "proposals" in inputs:
+        p_entry = inputs["proposals"]
+        _check_statutory_wall(Path(p_entry["path"]))
+        con.execute(f"CREATE OR REPLACE TEMP VIEW in_proposals AS {_pinned_table_sql(p_entry)}")
+        read["proposals"] = {"path": p_entry["path"], "sha256": p_entry["sha256"]}
+    if "discrepancy_holds" in inputs:
+        h_entry = inputs["discrepancy_holds"]
+        con.execute(f"CREATE OR REPLACE TEMP VIEW in_discrepancy_holds AS {_pinned_table_sql(h_entry)}")
+        read["discrepancy_holds"] = {"path": h_entry["path"], "sha256": h_entry["sha256"]}
     return {
         "release": {
             "id": release["id"],
@@ -1618,8 +1696,16 @@ def run(inputs: Mapping[str, Any], out: Path, *, traces: Sequence[tuple[str, str
     con = duckdb.connect(config={"threads": 4, "memory_limit": "4GB"})
     manifest = load_inputs(con, inputs)
     reconcile(con, as_of=manifest["release"]["as_of"])
-    result = {"inputs": manifest, "summary": summary(con), "outputs_csv_sha256": export(con, out),
-              "traces": {f"{s}:{i}": trace(con, s, i) for s, i in traces}}
+    result: dict[str, Any] = {
+        "inputs": manifest,
+        "summary": summary(con),
+        "outputs_csv_sha256": export(con, out),
+        "traces": {f"{s}:{i}": trace(con, s, i) for s, i in traces},
+    }
+    if _table_exists(con, "in_proposals"):
+        reconcile_proposals(con, as_of=manifest["release"]["as_of"])
+        result["proposal_summary"] = proposal_summary(con)
+        result["proposal_outputs_csv_sha256"] = export_proposals(con, out)
     (out / "summary.json").write_text(json.dumps(result, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8")
     return result
 
@@ -1634,7 +1720,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     traces = [tuple(t.split(":", 1)) for t in args.trace]
     result = run(json.loads(args.inputs.read_text(encoding="utf-8")), args.out, traces=traces)
-    print(json.dumps({"summary": result["summary"], "outputs_csv_sha256": result["outputs_csv_sha256"]}, indent=2, default=str))
+    printed: dict[str, Any] = {
+        "summary": result["summary"],
+        "outputs_csv_sha256": result["outputs_csv_sha256"],
+    }
+    if "proposal_summary" in result:
+        printed["proposal_summary"] = result["proposal_summary"]
+        printed["proposal_outputs_csv_sha256"] = result["proposal_outputs_csv_sha256"]
+    print(json.dumps(printed, indent=2, default=str))
     return 0
 
 

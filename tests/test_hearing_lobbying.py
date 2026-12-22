@@ -1100,3 +1100,116 @@ def test_discrepancy_holds_exclude_challenged_filing_from_public_views(world: He
     with pytest.raises(ValueError, match="Disallowed lobbying merge basis"):
         hl._verify_invariants(con, assert_disjoint_from_comments=False)
 
+
+def test_client_discrepancy_hold_preserves_external_registrant_and_holds_self_filer(world: HearingWorld) -> None:
+    """Holding one client's filing must NOT suppress an external lobbying firm's own public identity
+    across its unrelated clients, while a self-filer hold or explicit registrant hold still fails closed."""
+    world.organization("org:firm", "EXTERNAL LOBBY FIRM LLC", state="DC", audience="publishable", anchor=("sam", "EXTFIRM00001"))
+    world.identifier("lda_registrant", "70175", "org:firm")
+    world.diff_registrant("70175")
+
+    world.organization("org:badcli", "BAD CLIENT INC", state="VA", audience="publishable", anchor=("sam", "BADCLI000001"))
+    world.client("223001", "70175", "BAD CLIENT INC", "VA", self_select=False)
+    world.filing("f-bad-cli-first", "70175", "223001", posted="2020-01-10", client_name="BAD CLIENT INC", registrant_name="EXTERNAL LOBBY FIRM LLC")
+    world.identifier("lda_client", "223001", "org:badcli")
+    world.diff_client("223001")
+
+    world.organization("org:goodcli", "GOOD CLIENT INC", state="MD", audience="publishable", anchor=("sam", "GOODCLI00001"))
+    world.client("223002", "70175", "GOOD CLIENT INC", "MD", self_select=False)
+    world.filing("f-good-cli", "70175", "223002", posted="2024-05-10", client_name="GOOD CLIENT INC", registrant_name="EXTERNAL LOBBY FIRM LLC")
+    world.identifier("lda_client", "223002", "org:goodcli")
+    world.diff_client("223002")
+
+    # Self-filer pair: holding its filing MUST hold both lda_client and lda_registrant.
+    world.organization("org:selfco", "SELF FILER CORP", state="NY", audience="publishable", anchor=("sam", "SELFCORP0001"))
+    world.registrant("70199", "SELF FILER CORP", "NY")
+    world.client("223099", "70199", "SELF FILER CORP", "NY", self_select=True)
+    world.filing("f-self-held", "70199", "223099", posted="2024-06-01", client_name="SELF FILER CORP", registrant_name="SELF FILER CORP")
+    world.identifier("lda_client", "223099", "org:selfco")
+    world.identifier("lda_registrant", "70199", "org:selfco")
+    world.diff_client("223099")
+    world.diff_registrant("70199")
+
+    con = world.run()
+    # Baseline: firm 70175, both clients, and both sides of self-filer 223099/70199 are public.
+    assert {(r["left_system"], r["left_identifier"]) for r in rows(con, "SELECT left_system, left_identifier FROM hl_public_links")} == {
+        ("lda_registrant", "70175"), ("lda_client", "223001"), ("lda_client", "223002"),
+        ("lda_client", "223099"), ("lda_registrant", "70199"),
+    }
+
+    hold_schema = pa.schema([
+        ("pid", pa.int64()), ("filing_uuid", pa.string()), ("entry_index", pa.int64()),
+        ("mapping_judgement_id", pa.string()), ("discrepancy_kind", pa.string()),
+        ("recommended_action", pa.string()), ("recommended_target_org_id", pa.string()),
+        ("rationale", pa.string()), ("evidence_locator", pa.string()), ("source_system", pa.string()),
+    ])
+
+    def apply_holds(items: list[dict[str, Any]]) -> None:
+        con.register("_test_scoped_holds", pa.Table.from_pylist(items, schema=hold_schema))
+        con.execute("CREATE OR REPLACE TEMP VIEW in_discrepancy_holds AS SELECT * FROM _test_scoped_holds")
+        hl._build_hearing_tables(con, as_of=AS_OF)
+        hl._verify_invariants(con, assert_disjoint_from_comments=False)
+
+    # Hold client 223001's filing (even though it is firm 70175's earliest filing!) AND self-filer 223099's filing.
+    apply_holds([
+        {
+            "pid": 1, "filing_uuid": "f-bad-cli-first", "entry_index": 0, "mapping_judgement_id": None,
+            "discrepancy_kind": "wrong_affiliate_geography", "recommended_action": "hold",
+            "recommended_target_org_id": None, "rationale": "Client-only hold", "evidence_locator": None,
+            "source_system": None,
+        },
+        {
+            "pid": 2, "filing_uuid": "f-self-held", "entry_index": 0, "mapping_judgement_id": None,
+            "discrepancy_kind": "wrong_affiliate_geography", "recommended_action": "hold",
+            "recommended_target_org_id": None, "rationale": "Self-filer hold", "evidence_locator": None,
+            "source_system": None,
+        },
+    ])
+    assert {(r["left_system"], r["left_identifier"]) for r in rows(con, "SELECT left_system, left_identifier FROM hl_public_links")} == {
+        ("lda_registrant", "70175"), ("lda_client", "223002"),
+    }
+    assert decision(con, "lda_registrant", "70175", public=True)["owner_org_id"] == "org:firm"
+    assert decision(con, "lda_client", "223002", public=True)["owner_org_id"] == "org:goodcli"
+    for sys_name, ident in (("lda_client", "223001"), ("lda_client", "223099"), ("lda_registrant", "70199")):
+        pub_dec = decision(con, sys_name, ident, public=True)
+        assert pub_dec["outcome"] == "held_identity_discrepancy" and pub_dec["owner_org_id"] is None
+
+    # Explicit source_system='lda_registrant' hold DOES suppress external registrant 70175 while keeping client 223002.
+    apply_holds([{
+        "pid": 3, "filing_uuid": "f-bad-cli-first", "entry_index": 0, "mapping_judgement_id": None,
+        "discrepancy_kind": "wrong_affiliate_geography", "recommended_action": "hold",
+        "recommended_target_org_id": None, "rationale": "Explicit registrant hold", "evidence_locator": None,
+        "source_system": "lda_registrant",
+    }])
+    assert {(r["left_system"], r["left_identifier"]) for r in rows(con, "SELECT left_system, left_identifier FROM hl_public_links")} == {
+        ("lda_client", "223001"), ("lda_client", "223002"), ("lda_client", "223099"), ("lda_registrant", "70199"),
+    }
+    assert decision(con, "lda_registrant", "70175", public=True)["outcome"] == "held_identity_discrepancy"
+
+
+def test_disk_run_loads_pinned_discrepancy_holds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """hearing_lobbying.run()/load_inputs() wire pinned discrepancy_holds CSV from disk."""
+    inputs, cat_tables = _make_disk_inputs(tmp_path)
+    monkeypatch.setattr(hl, "_catalog_release_tables", lambda catalog_dir, lock, rel: (cat_tables, AS_OF))
+    holds_csv = tmp_path / "holds.csv"
+    holds_csv.write_text(
+        "pid,filing_uuid,entry_index,mapping_judgement_id,discrepancy_kind,recommended_action,recommended_target_org_id,rationale,evidence_locator\n"
+        "1,f-nab-1,0,,wrong_affiliate_geography,hold_for_review,,Disk hold,\n",
+        encoding="utf-8",
+    )
+    inputs["discrepancy_holds"] = {"path": str(holds_csv), "sha256": sha256_file(holds_csv)}
+    res = hl.run(inputs, tmp_path / "out_holds")
+    assert "discrepancy_holds" in res["inputs"]["files"]
+    pub_decs = dict(
+        duckdb.connect().execute(
+            f"SELECT source_system || ':' || source_identifier, outcome "
+            f"FROM '{tmp_path / 'out_holds' / 'public_decisions.parquet'}' "
+            "WHERE source_identifier IN ('134214', '26650')"
+        ).fetchall()
+    )
+    assert pub_decs == {
+        "lda_client:134214": "held_identity_discrepancy",
+        "lda_registrant:26650": "held_identity_discrepancy",
+    }
+
+

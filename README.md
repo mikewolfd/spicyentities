@@ -44,7 +44,7 @@ uv run --frozen python -m spicyentities.viewer \
   --output ./.local/spicyentities-viewer-owners.json
 ```
 
-Pass the generated owners JSON and `viewer/theme.json` to the DDK viewer to browse entity profiles, crosswalk lookups, and standing relationships. You can also run the full 77-case SQL guard refusal suite against the compact fixture catalog:
+Pass the generated owners JSON and `viewer/theme.json` to the DDK viewer to browse entity profiles, crosswalk lookups, and standing relationships. You can also run the SQL guard refusal suite against the compact fixture catalog:
 
 ```sh
 uv run --frozen pytest tests/test_failcases.py --ddk-integration -q

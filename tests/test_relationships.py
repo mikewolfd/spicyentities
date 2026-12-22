@@ -973,3 +973,91 @@ def test_projected_relationships_conflict_flags_competing_targets_not_same_origi
         relationship_key("bioguide", "P000001", "committee_member", "house_committee", "hsbu00"): False,
         relationship_key("bioguide", "P000001", "committee_member", "house_committee", "hsap00"): False,
     }
+
+
+def test_projected_relationships_conflict_isolates_publishable_rows_from_internal_and_mixed_competitors() -> None:
+    """P0 audience-isolation regression:
+    (a) An overlapping internal_evidence_only edge (via edge audience OR via internal target spine) must NOT
+        set conflict = True on a competing publishable edge, while the internal edge retains conflict = True.
+    (b) A mixed-audience relationship_key (one publishable + one internal episode, withheld as internal) must
+        NOT contaminate a competing publishable edge.
+    (c) Two distinct object_identifiers resolving to the same object_entity_id (via redirect) stay conflict = False.
+    """
+    con = duckdb.connect()
+    con.execute("""CREATE TABLE entity_identifiers AS SELECT * FROM (VALUES
+        ('organization', 'sam', 'CHILD_INTEDG', NULL::VARCHAR, 'org:0000000000000101', NULL::DATE, NULL::DATE),
+        ('organization', 'sam', 'CHILD_INTSPN', NULL, 'org:0000000000000102', NULL::DATE, NULL::DATE),
+        ('organization', 'sam', 'CHILD_MIXED1', NULL, 'org:0000000000000103', NULL::DATE, NULL::DATE),
+        ('organization', 'sam', 'CHILD_SAMEID', NULL, 'org:0000000000000104', NULL::DATE, NULL::DATE),
+        ('organization', 'sam', 'PARENT_PUB01', NULL, 'org:0000000000000201', NULL::DATE, NULL::DATE),
+        ('organization', 'sam', 'PARENT_PUB02', NULL, 'org:0000000000000202', NULL::DATE, NULL::DATE),
+        ('organization', 'sam', 'PARENT_INT03', NULL, 'org:0000000000000203', NULL::DATE, NULL::DATE),
+        ('organization', 'sam', 'PARENT_RED01', NULL, 'org:0000000000000299', NULL::DATE, NULL::DATE))
+        AS t(entity_kind, source_system, source_identifier, person_id, org_id, valid_from, valid_through)""")
+    con.execute("""CREATE TABLE entity_redirects AS SELECT * FROM (VALUES
+        ('org:0000000000000299', 'org:0000000000000201')) AS t(superseded_id, current_id)""")
+    con.execute("""CREATE TABLE entity_judgements (entity_kind VARCHAR, left_source_system VARCHAR,
+        left_source_identifier VARCHAR, right_source_system VARCHAR, right_source_identifier VARCHAR,
+        judgement VARCHAR, retracted_at TIMESTAMP)""")
+    con.execute("CREATE TABLE people (person_id VARCHAR, audience VARCHAR)")
+    con.execute("""CREATE TABLE organizations AS SELECT * FROM (VALUES
+        ('org:0000000000000101', 'publishable'),
+        ('org:0000000000000102', 'publishable'),
+        ('org:0000000000000103', 'publishable'),
+        ('org:0000000000000104', 'publishable'),
+        ('org:0000000000000201', 'publishable'),
+        ('org:0000000000000202', 'publishable'),
+        ('org:0000000000000203', 'internal_evidence_only'),
+        ('org:0000000000000299', 'publishable')) AS t(org_id, audience)""")
+
+    def mk(si: str, oi: str, vf: str, vt: str, asserter: str, audience: str) -> tuple:
+        key = relationship_key("sam", si, "ultimate_parent", "sam", oi)
+        return (
+            relationship_id(key, asserter, vf), key, "ultimate_parent",
+            "organization", "sam", si, "organization", "sam", oi,
+            date.fromisoformat(vf), date.fromisoformat(vt), None, asserter, audience,
+            None, None, "observed_span", "test:loc#1",
+        )
+
+    episodes = [
+        # (a1) Publishable edge vs overlapping edge with internal_evidence_only audience
+        mk("CHILD_INTEDG", "PARENT_PUB01", "2026-01-01", "2026-12-05", "usaspending:recipient-profile", "publishable"),
+        mk("CHILD_INTEDG", "PARENT_PUB02", "2026-03-01", "2026-06-01", "usaspending:prime-transaction-parent", "internal_evidence_only"),
+        # (a2) Publishable edge vs overlapping edge targeting an internal_evidence_only spine org
+        mk("CHILD_INTSPN", "PARENT_PUB01", "2026-01-01", "2026-12-05", "usaspending:recipient-profile", "publishable"),
+        mk("CHILD_INTSPN", "PARENT_INT03", "2026-03-01", "2026-06-01", "usaspending:prime-transaction-parent", "publishable"),
+        # (b) Publishable edge vs mixed-audience relationship_key (overlapping episode is publishable, another episode is internal)
+        mk("CHILD_MIXED1", "PARENT_PUB01", "2026-01-01", "2026-12-05", "usaspending:recipient-profile", "publishable"),
+        mk("CHILD_MIXED1", "PARENT_PUB02", "2026-03-01", "2026-06-01", "usaspending:prime-transaction-parent", "publishable"),
+        mk("CHILD_MIXED1", "PARENT_PUB02", "2025-01-01", "2025-06-01", "usaspending:prime-transaction-parent", "internal_evidence_only"),
+        # (c) Two distinct object_identifiers (PARENT_PUB01 and redirected PARENT_RED01) resolving to same object_entity_id
+        mk("CHILD_SAMEID", "PARENT_PUB01", "2026-01-01", "2026-12-05", "usaspending:recipient-profile", "publishable"),
+        mk("CHILD_SAMEID", "PARENT_RED01", "2026-03-01", "2026-06-01", "usaspending:prime-transaction-parent", "publishable"),
+    ]
+    con.execute("""CREATE TABLE entity_relationships (
+        relationship_id VARCHAR, relationship_key VARCHAR, relationship_type VARCHAR,
+        subject_kind VARCHAR, subject_system VARCHAR, subject_identifier VARCHAR,
+        object_kind VARCHAR, object_system VARCHAR, object_identifier VARCHAR,
+        valid_from DATE, valid_through DATE, role_detail VARCHAR, asserted_by VARCHAR,
+        audience VARCHAR, first_observed_on DATE, last_observed_on DATE,
+        validity_basis VARCHAR, evidence_locator VARCHAR)""")
+    con.executemany(
+        "INSERT INTO entity_relationships VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        episodes,
+    )
+    got = {
+        key: (aud, conf)
+        for key, aud, conf in con.execute(
+            f"SELECT relationship_key, audience, conflict FROM ({_projection_sql('2026-12-05')})"
+        ).fetchall()
+    }
+    assert got == {
+        relationship_key("sam", "CHILD_INTEDG", "ultimate_parent", "sam", "PARENT_PUB01"): ("publishable", False),
+        relationship_key("sam", "CHILD_INTEDG", "ultimate_parent", "sam", "PARENT_PUB02"): ("internal_evidence_only", True),
+        relationship_key("sam", "CHILD_INTSPN", "ultimate_parent", "sam", "PARENT_PUB01"): ("publishable", False),
+        relationship_key("sam", "CHILD_INTSPN", "ultimate_parent", "sam", "PARENT_INT03"): ("internal_evidence_only", True),
+        relationship_key("sam", "CHILD_MIXED1", "ultimate_parent", "sam", "PARENT_PUB01"): ("publishable", False),
+        relationship_key("sam", "CHILD_MIXED1", "ultimate_parent", "sam", "PARENT_PUB02"): ("internal_evidence_only", True),
+        relationship_key("sam", "CHILD_SAMEID", "ultimate_parent", "sam", "PARENT_PUB01"): ("publishable", False),
+        relationship_key("sam", "CHILD_SAMEID", "ultimate_parent", "sam", "PARENT_RED01"): ("publishable", False),
+    }

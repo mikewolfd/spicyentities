@@ -263,15 +263,18 @@ def test_entity_resolution_sql_compact_fixture_parity() -> None:
             {
                 "org_id": [
                     "org:active", "org:inactive", "org:merged", "org:pub_merged",
-                    "org:pub_to_int", "org:int_target", "org:split", "org:succ_a", "org:succ_b", "org:future_leaf",
+                    "org:pub_to_int", "org:int_target", "org:pub_to_null", "org:null_target",
+                    "org:pub_dangling", "org:split", "org:succ_a", "org:succ_b", "org:future_leaf",
                 ],
                 "status": [
                     "active", "inactive", "merged", "merged",
-                    "merged", "active", "split", "active", "active", "active",
+                    "merged", "active", "merged", "active",
+                    "merged", "split", "active", "active", "active",
                 ],
                 "audience": [
                     "publishable", "publishable", "internal_evidence_only", "publishable",
-                    "publishable", "internal_evidence_only", "publishable", "publishable", "publishable", "publishable",
+                    "publishable", "internal_evidence_only", "publishable", None,
+                    "publishable", "publishable", "publishable", "publishable", "publishable",
                 ],
             }
         ),
@@ -280,8 +283,14 @@ def test_entity_resolution_sql_compact_fixture_parity() -> None:
         "entity_redirects",
         pa.table(
             {
-                "superseded_id": ["person:dup", "person:rekinded", "org:merged", "org:pub_merged", "org:pub_to_int"],
-                "current_id": ["person:active", "org:active", "org:split", "org:active", "org:int_target"],
+                "superseded_id": [
+                    "person:dup", "person:rekinded", "org:merged", "org:pub_merged",
+                    "org:pub_to_int", "org:pub_to_null", "org:pub_dangling",
+                ],
+                "current_id": [
+                    "person:active", "org:active", "org:split", "org:active",
+                    "org:int_target", "org:null_target", "org:nonexistent_target",
+                ],
             }
         ),
     )
@@ -311,7 +320,7 @@ def test_entity_resolution_sql_compact_fixture_parity() -> None:
         "successor_entity_ids", "current_successor_entity_ids", "audience", "as_of",
     ]
     rows = {row["entity_id"]: row for row in (dict(zip(cols, rec, strict=True)) for rec in rel.fetchall())}
-    assert len(rows) == 14
+    assert len(rows) == 17
 
     assert rows["person:active"] == {
         "entity_id": "person:active", "entity_kind": "person", "status": "active",
@@ -334,6 +343,15 @@ def test_entity_resolution_sql_compact_fixture_parity() -> None:
     assert rows["org:pub_to_int"]["resolution_status"] == "redirected"
     assert rows["org:pub_to_int"]["current_entity_id"] == "org:int_target"
     assert rows["org:pub_to_int"]["audience"] == "internal_evidence_only"
+
+    # Fail-closed redirect target audience: NULL target audience and dangling redirect target stay internal.
+    assert rows["org:pub_to_null"]["resolution_status"] == "redirected"
+    assert rows["org:pub_to_null"]["current_entity_id"] == "org:null_target"
+    assert rows["org:pub_to_null"]["audience"] == "internal_evidence_only"
+
+    assert rows["org:pub_dangling"]["resolution_status"] == "redirected"
+    assert rows["org:pub_dangling"]["current_entity_id"] == "org:nonexistent_target"
+    assert rows["org:pub_dangling"]["audience"] == "internal_evidence_only"
 
     assert rows["org:merged"]["audience"] == "internal_evidence_only"
 

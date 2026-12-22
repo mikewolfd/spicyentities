@@ -136,6 +136,7 @@ def test_acyclic_release_and_failed_refresh_leave_prior_graph_intact(tmp_path: P
     ({"relationship_key": _edge(1, 3)["relationship_key"]}, "directed source identifiers"),
     ({"subject_entity_id": "org:9999999999999999"}, "outside public"),
     ({"relationship_type": "individual_contribution"}, "forbidden or unregistered"),
+    ({"relationship_type": "former_insider_role_of"}, "forbidden or unregistered"),
     ({"conflict": None}, "explicit boolean"),
     ({"is_current": None}, "explicit boolean"),
     ({"assumed_open": None}, "explicit boolean"),
@@ -184,3 +185,4 @@ def test_graph_preserves_assumed_open_sec_links_with_certainty_and_strict_view(t
         assert [(r["kind"], r["certainty"]) for r in strict_only] == [("ultimate_parent", "verified_current")]
         sec_only = graph.query_links(con, include_assumed_open=True, kind="director_of")
         assert [(r["kind"], r["certainty"]) for r in sec_only] == [("director_of", "assumed_open")]
+        assert graph.query_links(con, include_assumed_open=False, kind="director_of") == []

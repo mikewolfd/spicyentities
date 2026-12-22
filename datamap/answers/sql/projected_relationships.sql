@@ -237,7 +237,6 @@ per_key AS (
     CASE WHEN MAX(date_precision) IS NULL THEN CAST(NULL AS VARCHAR)
          WHEN MIN(date_precision) = MAX(date_precision) THEN MAX(date_precision) ELSE 'mixed' END AS date_precision,
     CASE WHEN MIN(is_pub) = 1 THEN array_to_string(array_sort(array_agg(episode_evidence)), chr(30)) END AS episode_evidence,
-    CASE WHEN relationship_type = 'principal_campaign_committee' THEN subject_identifier ELSE '' END AS scope_key,
     MIN(is_pub) AS is_pub
   FROM per_asserter
   GROUP BY
@@ -265,13 +264,15 @@ per_key AS (
 -- episode validity intervals overlap. Read only functional edges (never a second pass over per_key).
 functional_edges AS (
   SELECT
+    relationship_key,
     relationship_type,
     subject_system,
     subject_identifier,
     object_system,
     object_identifier,
     valid_from,
-    COALESCE(valid_through, DATE '9999-12-31') AS valid_through
+    COALESCE(valid_through, DATE '9999-12-31') AS valid_through,
+    audience
   FROM entity_relationships
   WHERE relationship_type IN ('ultimate_parent', 'principal_campaign_committee', 'appointed_by')
 ),
@@ -280,7 +281,10 @@ functional_keys AS (
   UNION
   SELECT object_system, object_identifier FROM functional_edges
 ),
-functional_idx AS (
+-- Resolves direct entity_identifiers only because guards.RELATIONSHIP_TYPES forbids mention systems on
+-- ultimate_parent, principal_campaign_committee, and appointed_by; any future mention-bearing functional
+-- predicate must union `mention` here.
+functional_idx_raw AS (
   SELECT i.source_system, i.source_identifier,
     MIN(COALESCE(r.current_id, COALESCE(i.person_id, i.org_id))) AS entity_id
   FROM functional_keys AS k
@@ -290,24 +294,51 @@ functional_idx AS (
     AND (i.valid_through IS NULL OR i.valid_through >= CAST($as_of AS DATE))
   GROUP BY i.source_system, i.source_identifier
 ),
-functional_episodes AS (
-  SELECT DISTINCT
+-- Keep the small functional_idx_raw set on the LEFT (build) side so pub_spine streams past (matching
+-- obj_endpoint and subj_endpoint above).
+functional_idx AS (
+  SELECT f.source_system, f.source_identifier, f.entity_id,
+    CASE WHEN a.entity_id IS NOT NULL THEN 1 ELSE 0 END AS is_pub
+  FROM functional_idx_raw AS f
+  LEFT JOIN pub_spine AS a ON a.entity_id = f.entity_id
+),
+functional_episodes_raw AS (
+  SELECT
+    e.relationship_key,
     e.relationship_type,
     s.entity_id AS subject_entity_id,
     CASE WHEN e.relationship_type = 'principal_campaign_committee' THEN e.subject_identifier ELSE '' END AS scope_key,
     o.entity_id AS object_entity_id,
     e.valid_from,
-    e.valid_through
+    e.valid_through,
+    CASE WHEN e.audience = 'publishable' AND s.is_pub = 1 AND o.is_pub = 1 THEN 1 ELSE 0 END AS ep_pub
   FROM functional_idx AS s
   JOIN functional_edges AS e ON e.subject_system = s.source_system AND e.subject_identifier = s.source_identifier
   JOIN functional_idx AS o ON o.source_system = e.object_system AND o.source_identifier = e.object_identifier
 ),
-competing_targets AS (
+-- Derive key-level publishability (MIN(ep_pub) per relationship_key, matching per_key.is_pub) via a
+-- single-pass window so mixed-audience keys withheld as internal_evidence_only never contaminate a
+-- competing publishable key.
+functional_episodes AS (
   SELECT DISTINCT
-    a.relationship_type,
-    a.subject_entity_id,
-    a.scope_key,
-    a.object_entity_id
+    relationship_key,
+    relationship_type,
+    subject_entity_id,
+    scope_key,
+    object_entity_id,
+    valid_from,
+    valid_through,
+    MIN(ep_pub) OVER (PARTITION BY relationship_key) AS is_pub
+  FROM functional_episodes_raw
+),
+-- Audience-isolated competing-target detection: a publishable key carries conflict = TRUE only when
+-- another publishable key for a distinct target overlaps its episode span (never leaking withheld
+-- internal assertions into public exports or suppressing public links in entity_graph); an internal
+-- key still flags conflict against any overlapping competitor (internal or publishable).
+competing_targets AS (
+  SELECT
+    a.relationship_key,
+    MAX(CASE WHEN a.is_pub = 1 AND b.is_pub = 1 THEN 1 ELSE 0 END) AS pub_conflict
   FROM functional_episodes AS a
   JOIN functional_episodes AS b
     ON a.relationship_type = b.relationship_type
@@ -316,6 +347,7 @@ competing_targets AS (
    AND a.object_entity_id <> b.object_entity_id
    AND a.valid_from <= b.valid_through
    AND b.valid_from <= a.valid_through
+  GROUP BY a.relationship_key
 ),
 -- E3 section 3 (owner rulings 2026-12-05): one asserter is preferred for what is current, per type. USAspending's
 -- recipient profile names a child's current ultimate parent whenever it names one; the candidate's own Form 2
@@ -358,7 +390,10 @@ SELECT
   k.episode_count,
   k.date_precision,
   k.episode_evidence,
-  ct.object_entity_id IS NOT NULL AS conflict,
+  CASE
+    WHEN k.is_pub = 1 THEN COALESCE(ct.pub_conflict, 0) = 1
+    ELSE ct.relationship_key IS NOT NULL
+  END AS conflict,
   CASE WHEN k.is_pub = 1 THEN 'publishable' ELSE 'internal_evidence_only' END AS audience
 -- Pure equi-joins with the small competing_targets and preferred sets on the build (left) side avoid
 -- DataFusion 53's tiny-batch compaction storm from non-equi LIKE filters inside ON while streaming per_key.
@@ -367,7 +402,4 @@ RIGHT JOIN (
   preferred AS pf
   RIGHT JOIN per_key AS k ON pf.relationship_type = k.relationship_type
     AND pf.subject_system = k.subject_system AND pf.subject_identifier = k.subject_identifier
-) ON ct.relationship_type = k.relationship_type
-  AND ct.subject_entity_id = k.subject_entity_id
-  AND ct.scope_key = k.scope_key
-  AND ct.object_entity_id = k.object_entity_id
+) ON ct.relationship_key = k.relationship_key

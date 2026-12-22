@@ -327,7 +327,7 @@ def test_redirected_internal_entity_elevated_to_publishable_is_refused(tmp_path,
         tmp_path,
         "entity_resolution.sql",
         "  CASE\n"
-        "    WHEN s.audience = 'publishable' AND COALESCE(r.current_audience, 'publishable') = 'publishable'\n"
+        "    WHEN s.audience = 'publishable' AND (r.superseded_id IS NULL OR r.current_audience = 'publishable')\n"
         "      THEN 'publishable'\n"
         "    ELSE 'internal_evidence_only'\n"
         "  END AS audience,\n",

@@ -71,7 +71,7 @@ SELECT
   CASE WHEN s.status = 'split' THEN x.successor_entity_ids END AS successor_entity_ids,
   COALESCE(w.current_successor_entity_ids, renamed.gov_unit_id) AS current_successor_entity_ids,
   CASE
-    WHEN s.audience = 'publishable' AND COALESCE(r.current_audience, 'publishable') = 'publishable'
+    WHEN s.audience = 'publishable' AND (r.superseded_id IS NULL OR r.current_audience = 'publishable')
       THEN 'publishable'
     ELSE 'internal_evidence_only'
   END AS audience,

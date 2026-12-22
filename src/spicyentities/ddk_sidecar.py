@@ -430,6 +430,33 @@ PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
         ),
         caution_summary="Standing structural roles only; campaign contributions (52 U.S.C. 30111(a)(4)) and disclosures (5 U.S.C. 13107) are excluded.",
     ),
+    "relationship_episodes": PublicTableMeta(
+        table_name="relationship_episodes",
+        alias="relationship-episodes",
+        catalog_id="urn:spicyentities:dataset:relationship-episodes",
+        layer="answers",
+        role="application",
+        origin="rule",
+        title="Publishable standing relationship episodes",
+        purpose=(
+            "Contiguous standing relationship episodes per (relationship_key, asserted_by, "
+            "episode_ordinal) projected onto current publishable entity IDs with explicit "
+            "end_kind classification, date_precision, date_basis, and evidence locators."
+        ),
+        usage=(
+            "Filter by relationship_key, subject_entity_id, object_entity_id, relationship_type, "
+            "end_kind, or asserted_by to inspect individual non-bridged service, membership, "
+            "representation, and corporate-parent intervals."
+        ),
+        limitations=(
+            f"Standing structural relationship episodes only—zero money flows or transaction "
+            f"records. Contiguous coalescing never bridges gaps or merges point events. "
+            f"Campaign contribution edges (52 U.S.C. 30111(a)(4)) and financial-disclosure edges "
+            f"(5 U.S.C. 13107) are prohibited and absent. Both endpoints and every episode must "
+            f"be publishable. {STATUTORY_BOUNDARIES_DISCLOSURE}"
+        ),
+        caution_summary="Contiguous publishable standing relationship episodes only; gaps are preserved and contributions (52 U.S.C. 30111(a)(4)) and disclosures (5 U.S.C. 13107) are excluded.",
+    ),
     "witness_appearance_decisions": PublicTableMeta(
         table_name="witness_appearance_decisions",
         alias="witness-appearance-decisions",
@@ -1640,6 +1667,156 @@ _PUBLIC_RELATIONSHIPS: tuple[dict[str, Any], ...] = (
     },
 )
 
+# Additive v68 relationship-episodes edges; included only when `relationship_episodes` is in the catalog.
+_EPISODE_RELATIONSHIPS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "urn:spicyentities:relationship:relationship-episodes-projected-relationships",
+        "source": {"dataset": "relationship-episodes", "paths": [[{"field": "relationship_key"}]]},
+        "target": {"dataset": "projected-relationships", "paths": [[{"field": "relationship_key"}]]},
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "same_release",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Each publishable relationship episode rolls up into its projected standing relationship key.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:projected-relationships-relationship-episodes",
+        "source": {"dataset": "projected-relationships", "paths": [[{"field": "relationship_key"}]]},
+        "target": {"dataset": "relationship-episodes", "paths": [[{"field": "relationship_key"}]]},
+        "match": "equal",
+        "cardinality": "one_to_many",
+        "scope": "same_release",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Follows a projected standing relationship key to its contiguous per-asserter episodes.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:relationship-episodes-subject-person",
+        "source": {
+            "dataset": "relationship-episodes",
+            "paths": [[{"field": "subject_entity_id"}]],
+            "when": {"field": "subject_kind", "equals": "person"},
+        },
+        "target": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "same_release",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Each person relationship episode subject lands on a current publishable person.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:relationship-episodes-subject-org",
+        "source": {
+            "dataset": "relationship-episodes",
+            "paths": [[{"field": "subject_entity_id"}]],
+            "when": {"field": "subject_kind", "equals": "organization"},
+        },
+        "target": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "same_release",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Each organization relationship episode subject lands on a current publishable organization.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:relationship-episodes-object-person",
+        "source": {
+            "dataset": "relationship-episodes",
+            "paths": [[{"field": "object_entity_id"}]],
+            "when": {"field": "object_kind", "equals": "person"},
+        },
+        "target": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "same_release",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Each person relationship episode object lands on a current publishable person.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:relationship-episodes-object-org",
+        "source": {
+            "dataset": "relationship-episodes",
+            "paths": [[{"field": "object_entity_id"}]],
+            "when": {"field": "object_kind", "equals": "organization"},
+        },
+        "target": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
+        "match": "equal",
+        "cardinality": "many_to_one",
+        "scope": "same_release",
+        "resolution": "required",
+        "nulls": "reject",
+        "meaning": "Each organization relationship episode object lands on a current publishable organization.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:people-relationship-episodes-subject",
+        "source": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
+        "target": {
+            "dataset": "relationship-episodes",
+            "paths": [[{"field": "subject_entity_id"}]],
+            "when": {"field": "subject_kind", "equals": "person"},
+        },
+        "match": "equal",
+        "cardinality": "one_to_many",
+        "scope": "same_release",
+        "resolution": "unresolved_allowed",
+        "unresolvedReason": "design_optional",
+        "nulls": "reject",
+        "meaning": "Follows a publishable person to standing relationship episodes where they are the subject.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:people-relationship-episodes-object",
+        "source": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
+        "target": {
+            "dataset": "relationship-episodes",
+            "paths": [[{"field": "object_entity_id"}]],
+            "when": {"field": "object_kind", "equals": "person"},
+        },
+        "match": "equal",
+        "cardinality": "one_to_many",
+        "scope": "same_release",
+        "resolution": "unresolved_allowed",
+        "unresolvedReason": "design_optional",
+        "nulls": "reject",
+        "meaning": "Follows a publishable person to standing relationship episodes where they are the object.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:organizations-relationship-episodes-subject",
+        "source": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
+        "target": {
+            "dataset": "relationship-episodes",
+            "paths": [[{"field": "subject_entity_id"}]],
+            "when": {"field": "subject_kind", "equals": "organization"},
+        },
+        "match": "equal",
+        "cardinality": "one_to_many",
+        "scope": "same_release",
+        "resolution": "unresolved_allowed",
+        "unresolvedReason": "design_optional",
+        "nulls": "reject",
+        "meaning": "Follows a publishable organization to standing relationship episodes where it is the subject.",
+    },
+    {
+        "id": "urn:spicyentities:relationship:organizations-relationship-episodes-object",
+        "source": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
+        "target": {
+            "dataset": "relationship-episodes",
+            "paths": [[{"field": "object_entity_id"}]],
+            "when": {"field": "object_kind", "equals": "organization"},
+        },
+        "match": "equal",
+        "cardinality": "one_to_many",
+        "scope": "same_release",
+        "resolution": "unresolved_allowed",
+        "unresolvedReason": "design_optional",
+        "nulls": "reject",
+        "meaning": "Follows a publishable organization to standing relationship episodes where it is the object.",
+    },
+)
+
 # Public DataFusion SQL recipes strictly referencing the hosted public tables.
 # Parameters use org_id / person_id matching the parent dataset PK so MCP related_rows auto-binds cleanly.
 _ORG_ID_PARAMS: dict[str, Any] = {
@@ -2245,6 +2422,33 @@ _PUBLIC_DERIVATIONS: tuple[dict[str, str], ...] = (
     },
 )
 
+_EPISODE_DERIVATIONS: tuple[dict[str, str], ...] = (
+    {
+        "upstream": "entity-identifiers",
+        "downstream": "relationship-episodes",
+        "label": "Episode endpoint resolution",
+        "meaning": "Resolve standing relationship episode endpoints to current publishable entities.",
+    },
+    {
+        "upstream": "entity-judgements",
+        "downstream": "relationship-episodes",
+        "label": "Episode mention resolution",
+        "meaning": "Apply current positive identity judgements to resolve named episode endpoints.",
+    },
+    {
+        "upstream": "entity-redirects",
+        "downstream": "relationship-episodes",
+        "label": "Episode redirect resolution",
+        "meaning": "Forward superseded episode endpoint IDs in one hop to current publishable entities.",
+    },
+    {
+        "upstream": "relationship-episodes",
+        "downstream": "projected-relationships",
+        "label": "Standing relationship rollup",
+        "meaning": "Aggregate contiguous relationship episodes per key into projected standing relationships.",
+    },
+)
+
 _PUBLIC_LOOKUP_KEYS: tuple[dict[str, Any], ...] = (
     {
         "dataset": "entity-resolution",
@@ -2365,6 +2569,21 @@ _PUBLIC_LOOKUP_KEYS: tuple[dict[str, Any], ...] = (
         "fields": ["lda_lobbyist_id"],
         "cardinality": "one-to-many",
         "meaning": "Senate OPR LDA lobbyist identifier paired with a ratified witness_key.",
+    },
+)
+
+_EPISODE_LOOKUP_KEYS: tuple[dict[str, Any], ...] = (
+    {
+        "dataset": "relationship-episodes",
+        "fields": ["subject_entity_id"],
+        "cardinality": "one-to-many",
+        "meaning": "Look up contiguous standing relationship episodes where entity_id is the subject.",
+    },
+    {
+        "dataset": "relationship-episodes",
+        "fields": ["object_entity_id"],
+        "cardinality": "one-to-many",
+        "meaning": "Look up contiguous standing relationship episodes where entity_id is the object.",
     },
 )
 
@@ -3328,15 +3547,106 @@ class ParquetFooterStats:
     null_value_counts: Mapping[int, int]
 
 
+def _iceberg_leaf_field_ids(properties: Sequence[Mapping[str, Any]]) -> tuple[int, ...]:
+    """Return Parquet leaf-column Iceberg field IDs matching ``ddk.publication.synthesize_iceberg_v2_snapshot``.
+
+    Mirrors ``synthesize_iceberg_v2_snapshot`` and ``odcs_to_iceberg_type`` field-ID allocation:
+    each top-level property allocates ``fid``, a ``list`` property additionally allocates
+    ``element-id`` (the Parquet primitive leaf field ID), and a ``struct`` property allocates IDs
+    for each child property in order.
+    """
+    next_id = [0]
+    leaf_ids: list[int] = []
+
+    def _alloc_id() -> int:
+        next_id[0] += 1
+        return next_id[0]
+
+    def _visit_type(prop: Mapping[str, Any], current_id: int) -> None:
+        logical = str(prop.get("logicalType") or "string").lower()
+        if logical == "object":
+            for sub in prop.get("properties") or ():
+                if not isinstance(sub, Mapping) or "name" not in sub:
+                    continue
+                sub_id = _alloc_id()
+                _visit_type(sub, sub_id)
+        elif logical == "array" and isinstance(prop.get("items"), Mapping):
+            elem_id = _alloc_id()
+            _visit_type(prop["items"], elem_id)
+        else:
+            leaf_ids.append(current_id)
+
+    for prop in properties:
+        fid = _alloc_id()
+        _visit_type(prop, fid)
+    return tuple(leaf_ids)
+
+
+def _iceberg_schema_leaf_field_ids(iceberg_schema: Mapping[str, Any]) -> tuple[int, ...]:
+    """Extract primitive (leaf) field IDs in depth-first order from an Apache Iceberg v2 schema dict."""
+    leaf_ids: list[int] = []
+
+    def _visit(ftype: Any, current_id: int) -> None:
+        if isinstance(ftype, Mapping):
+            tname = ftype.get("type")
+            if tname == "struct":
+                for sub in ftype.get("fields") or ():
+                    if isinstance(sub, Mapping) and isinstance(sub.get("id"), int):
+                        _visit(sub.get("type"), sub["id"])
+                return
+            if tname == "list" and isinstance(ftype.get("element-id"), int):
+                _visit(ftype.get("element"), ftype["element-id"])
+                return
+            if tname == "map":
+                if isinstance(ftype.get("key-id"), int):
+                    _visit(ftype.get("key"), ftype["key-id"])
+                if isinstance(ftype.get("value-id"), int):
+                    _visit(ftype.get("value"), ftype["value-id"])
+                return
+        leaf_ids.append(current_id)
+
+    for field in iceberg_schema.get("fields") or ():
+        if isinstance(field, Mapping) and isinstance(field.get("id"), int):
+            _visit(field.get("type"), field["id"])
+    return tuple(leaf_ids)
+
+
+def _disclosed_field_paths(properties: Sequence[Mapping[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Build recursive DDK disclosure policy field paths including array element paths (`{'each': True}`)."""
+    paths: list[list[dict[str, Any]]] = []
+
+    def _walk(node: Mapping[str, Any], prefix: list[dict[str, Any]]) -> None:
+        paths.append(prefix)
+        logical = str(node.get("logicalType") or "").lower()
+        if logical == "object" and isinstance(node.get("properties"), Sequence):
+            for child in node["properties"]:
+                if isinstance(child, Mapping) and "name" in child:
+                    _walk(child, [*prefix, {"field": str(child["name"])}])
+        elif logical == "array" and isinstance(node.get("items"), Mapping):
+            _walk(node["items"], [*prefix, {"each": True}])
+
+    for prop in properties:
+        if isinstance(prop, Mapping) and "name" in prop:
+            _walk(prop, [{"field": str(prop["name"])}])
+    return paths
+
+
 def _read_parquet_footer_stats(
     *,
     local_path: Path | None,
     storage: Any | None,
     remote_key: str,
     expected_size: int,
-    num_fields: int,
+    num_fields: int | None = None,
+    leaf_field_ids: Sequence[int] | None = None,
 ) -> ParquetFooterStats:
     """Extract real Parquet footer SHA-256 and row-group/column statistics without downloading row data."""
+    if leaf_field_ids is not None:
+        field_ids = tuple(int(fid) for fid in leaf_field_ids)
+    elif num_fields is not None:
+        field_ids = tuple(range(1, int(num_fields) + 1))
+    else:
+        raise ValueError("Either leaf_field_ids or num_fields is required")
     if local_path is not None and local_path.is_file():
         size = local_path.stat().st_size
         if size != expected_size:
@@ -3379,8 +3689,8 @@ def _read_parquet_footer_stats(
             offset = c0.dictionary_page_offset if c0.has_dictionary_page and c0.dictionary_page_offset else c0.data_page_offset
             if isinstance(offset, int) and offset > 0:
                 split_offsets.append(offset)
-        for c_idx in range(min(rg.num_columns, num_fields)):
-            fid = c_idx + 1
+        for c_idx in range(min(rg.num_columns, len(field_ids))):
+            fid = field_ids[c_idx]
             col = rg.column(c_idx)
             col_sizes[fid] = col_sizes.get(fid, 0) + int(col.total_compressed_size)
             val_counts[fid] = val_counts.get(fid, 0) + int(col.num_values)
@@ -3575,10 +3885,12 @@ def decode_iceberg_manifest_data_files(manifest_bytes: bytes) -> list[dict[str, 
             fmt_bytes, pos = _avro_read_bytes(view, pos)
             rec_count, pos = _avro_read_long(view, pos)
             fsize, pos = _avro_read_long(view, pos)
-            # Skip optional maps + split_offsets
+            # Decode optional maps (column_sizes, value_counts, null_value_counts) + split_offsets
+            decoded_maps: list[dict[int, int] | None] = []
             for _ in range(3):
                 u, pos = _avro_read_long(view, pos)
                 if u == 1:
+                    entries_map: dict[int, int] = {}
                     while True:
                         cnt, pos = _avro_read_long(view, pos)
                         if cnt == 0:
@@ -3587,8 +3899,12 @@ def decode_iceberg_manifest_data_files(manifest_bytes: bytes) -> list[dict[str, 
                             cnt = -cnt
                             _, pos = _avro_read_long(view, pos)
                         for _i in range(cnt):
-                            _, pos = _avro_read_long(view, pos)
-                            _, pos = _avro_read_long(view, pos)
+                            k_id, pos = _avro_read_long(view, pos)
+                            v_val, pos = _avro_read_long(view, pos)
+                            entries_map[int(k_id)] = int(v_val)
+                    decoded_maps.append(entries_map)
+                else:
+                    decoded_maps.append(None)
             u, pos = _avro_read_long(view, pos)
             if u == 1:
                 while True:
@@ -3609,6 +3925,9 @@ def decode_iceberg_manifest_data_files(manifest_bytes: bytes) -> list[dict[str, 
                     "file_format": fmt_bytes.decode("utf-8"),
                     "record_count": rec_count,
                     "file_size_in_bytes": fsize,
+                    "column_sizes": decoded_maps[0],
+                    "value_counts": decoded_maps[1],
+                    "null_value_counts": decoded_maps[2],
                 }
             )
     return out
@@ -3897,6 +4216,53 @@ def validate_publication_manifest(
                         f"searchEntities.datasetManifest remote_key {dm_remote_key!r} must stay under 'spicyentities/releases/'"
                     )
 
+    coverage_ledger = manifest.get("coverageLedger")
+    if coverage_ledger is not None:
+        if not isinstance(coverage_ledger, Mapping):
+            raise SidecarError("publication.v1.json coverageLedger must be a JSON object")
+        cl_sha = coverage_ledger.get("sha256")
+        if not isinstance(cl_sha, str) or not _HEX64_RE.fullmatch(cl_sha):
+            raise SidecarError(f"coverageLedger has invalid sha256: {cl_sha!r}")
+        cl_bytes = coverage_ledger.get("bytes")
+        if isinstance(cl_bytes, bool) or not isinstance(cl_bytes, int) or cl_bytes <= 0:
+            raise SidecarError(f"coverageLedger has invalid byte size: {cl_bytes!r}")
+        expected_cl_suffix = f"/{pp.COVERAGE_LEDGER_FILENAME}"
+        try:
+            cl_rel_path = _safe_rel_path(
+                coverage_ledger.get("path") if isinstance(coverage_ledger.get("path"), str) else "",
+                label="coverageLedger.path",
+                allow_equals=False,
+            )
+        except ValueError as exc:
+            raise SidecarError(f"Invalid coverageLedger.path: {exc}") from exc
+        if not cl_rel_path.startswith("releases/") or not cl_rel_path.endswith(expected_cl_suffix):
+            raise SidecarError(
+                f"coverageLedger.path {cl_rel_path!r} must stay under 'releases/' and end with {expected_cl_suffix!r}"
+            )
+        if "url" in coverage_ledger:
+            cl_url = _validate_http_url(
+                str(coverage_ledger.get("url") or "").strip(),
+                allow_insecure_http=allow_insecure_http,
+                allow_path=True,
+            )
+            if not cl_url.startswith(required_url_prefix) or not cl_url.endswith(expected_cl_suffix):
+                raise SidecarError(
+                    f"Fail-closed URL refusal: coverageLedger.url {cl_url!r} must start with "
+                    f"{required_url_prefix!r} and end with {expected_cl_suffix!r}"
+                )
+            try:
+                cl_remote_key = _safe_rel_path(
+                    cl_url[len(clean_origin) + 1 :],
+                    label="coverageLedger.remote_key",
+                    allow_equals=False,
+                )
+            except ValueError as exc:
+                raise SidecarError(f"Fail-closed URL refusal: {exc}") from exc
+            if not cl_remote_key.startswith("spicyentities/releases/"):
+                raise SidecarError(
+                    f"coverageLedger remote_key {cl_remote_key!r} must stay under 'spicyentities/releases/'"
+                )
+
     return ValidatedPublication(
         release_id=release_id.strip(),
         lock_sha256=lock_sha256,
@@ -3985,6 +4351,22 @@ def _convert_property_for_public_odcs(
         out["physicalType"] = "date32"
     elif logical == "timestamp":
         out["physicalType"] = "timestamp<microsecond,UTC>"
+    elif logical == "array":
+        raw_items = out.get("items")
+        if isinstance(raw_items, Mapping):
+            converted_items = _convert_property_for_public_odcs(
+                raw_items,
+                definitions_by_filename,
+                table_name="",
+            )
+            out["items"] = converted_items
+            item_phys = converted_items.get("physicalType")
+            if isinstance(item_phys, str) and item_phys.strip():
+                out["physicalType"] = f"list<{item_phys.strip()}>"
+            else:
+                out["physicalType"] = "list"
+        else:
+            out["physicalType"] = "list"
 
     # Resolve local ../definitions/<file>.json references into inline DDK concept customProperties
     custom_props: list[dict[str, Any]] = [
@@ -4061,6 +4443,12 @@ def load_public_odcs_contracts(
         ("person_crosswalk", "icpsr_id"): 52,
         ("projected_relationships", "date_precision"): 54,
         ("projected_relationships", "episode_evidence"): 54,
+        ("entity_identifiers", "audience"): 68,
+        ("projected_relationships", "observation_span_mismatch"): 68,
+        ("person_crosswalk", "fec_candidate_ids"): 68,
+        ("person_crosswalk", "has_multiple_fec_candidates"): 68,
+        ("person_crosswalk", "icpsr_ids"): 68,
+        ("organization_crosswalk", "regulations_gov_agency_codes"): 68,
     }
     ordered_names = [*(spec.name for spec in pp.publication_tables(release_id)), *PUBLIC_L1_SOURCE_META.keys()]
     for table_name in ordered_names:
@@ -4765,7 +5153,12 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
             if not rkey.startswith(required_sidecar_prefix):
                 violations.append(f"Iceberg snapshot remote_key {rkey!r} outside {required_sidecar_prefix!r}")
 
-    # 4. Inspect EVERY Iceberg v2 Avro manifest data_file URL
+    # 4. Inspect EVERY Iceberg v2 Avro manifest data_file URL and leaf field-ID stats alignment
+    iceberg_meta_by_table: dict[str, dict[str, Any]] = {}
+    for snap in sidecar.bundle.iceberg_snapshots:
+        if snap.metadata_bytes is not None:
+            iceberg_meta_by_table[snap.table_name] = json.loads(snap.metadata_bytes)
+
     avro_tables_seen: dict[str, set[str]] = {}
     for art in sidecar.iceberg_avro_artifacts:
         if not art.remote_key.startswith(required_sidecar_prefix):
@@ -4775,8 +5168,18 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
         if _is_forbidden_table_name(art.table_name) or art.table_name not in hosted:
             violations.append(f"Forbidden table in Avro artifact: {art.table_name!r}")
         avro_tables_seen.setdefault(art.table_name, set()).add(art.kind)
-        inspect_avro_ocf_header(art.data)
+        ocf_info = inspect_avro_ocf_header(art.data)
         if art.kind == "manifest":
+            manifest_schema_raw = ocf_info["metadata"].get("schema")
+            valid_leaf_ids: set[int] = set()
+            if isinstance(manifest_schema_raw, str):
+                manifest_iceberg_schema = json.loads(manifest_schema_raw)
+                valid_leaf_ids = set(_iceberg_schema_leaf_field_ids(manifest_iceberg_schema))
+                meta_doc = iceberg_meta_by_table.get(art.table_name)
+                if meta_doc is not None and meta_doc.get("schemas") and meta_doc["schemas"][0] != manifest_iceberg_schema:
+                    violations.append(
+                        f"Iceberg Avro manifest schema for {art.table_name!r} disagrees with table metadata.json schema"
+                    )
             entries = decode_iceberg_manifest_data_files(art.data)
             if len(entries) != 1:
                 violations.append(f"Iceberg manifest for {art.table_name!r} has {len(entries)} data files, expected 1")
@@ -4788,6 +5191,16 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
                     )
                 if df.get("file_format") != "PARQUET":
                     violations.append(f"Iceberg data_file format for {art.table_name!r} is {df.get('file_format')!r}")
+                if valid_leaf_ids:
+                    for metric_name in ("column_sizes", "value_counts", "null_value_counts"):
+                        metric_map = df.get(metric_name)
+                        if isinstance(metric_map, Mapping):
+                            bad_fids = sorted(set(metric_map) - valid_leaf_ids)
+                            if bad_fids:
+                                violations.append(
+                                    f"Iceberg Avro manifest {metric_name} for {art.table_name!r} contains "
+                                    f"non-leaf/unknown field ID(s): {bad_fids}"
+                                )
     for tname in hosted:
         if avro_tables_seen.get(tname) != {"manifest", "manifest_list"}:
             violations.append(f"Table {tname!r} missing Iceberg Avro manifest or manifest_list")
@@ -4979,7 +5392,7 @@ def build_sidecar_bundle(
         meta = ptbl.meta
         contract = contracts[tname]
         schema_obj = contract["schema"][0]
-        num_fields = len(schema_obj["properties"])
+        leaf_field_ids = _iceberg_leaf_field_ids(schema_obj["properties"])
 
         fstats: ParquetFooterStats | None = None
         if ptbl.local_path is not None or eff_storage is not None:
@@ -4988,7 +5401,7 @@ def build_sidecar_bundle(
                 storage=eff_storage,
                 remote_key=ptbl.remote_key,
                 expected_size=ptbl.size,
-                num_fields=num_fields,
+                leaf_field_ids=leaf_field_ids,
             )
             if fstats.num_rows != ptbl.rows:
                 raise SidecarError(
@@ -5071,6 +5484,22 @@ def build_sidecar_bundle(
 
     # 2. Synthesize shared DDK concept definitions + stage contract JSON bytes to obtain exact sourceSha256
     ordered_catalog_names = [*(s.name for s in pp.publication_tables(publication.release_id)), *PUBLIC_L1_SOURCE_META.keys()]
+    catalog_tables = set(ordered_catalog_names)
+    active_relationships = (
+        (*_PUBLIC_RELATIONSHIPS, *_EPISODE_RELATIONSHIPS)
+        if "relationship_episodes" in catalog_tables
+        else _PUBLIC_RELATIONSHIPS
+    )
+    active_derivations = (
+        (*_PUBLIC_DERIVATIONS, *_EPISODE_DERIVATIONS)
+        if "relationship_episodes" in catalog_tables
+        else _PUBLIC_DERIVATIONS
+    )
+    active_lookup_keys = (
+        (*_PUBLIC_LOOKUP_KEYS, *_EPISODE_LOOKUP_KEYS)
+        if "relationship_episodes" in catalog_tables
+        else _PUBLIC_LOOKUP_KEYS
+    )
     reserved_aliases = {ALL_PUBLIC_CATALOG_META[n].alias for n in ordered_catalog_names} | {"upstream-registries"}
     synthesized_concepts = _synthesize_concept_definitions(contracts, reserved_aliases)
     concept_alias_by_iri = {c["concept"]: c["alias"] for c in synthesized_concepts}
@@ -5121,7 +5550,7 @@ def build_sidecar_bundle(
         "sidecar_prefix": clean_prefix,
         "public_base_url": clean_base,
         "bucket": bucket,
-        "relationships": list(_PUBLIC_RELATIONSHIPS),
+        "relationships": list(active_relationships),
         "recipes": [
             {
                 "id": spec["id"],
@@ -5135,9 +5564,9 @@ def build_sidecar_bundle(
             for spec in _PUBLIC_RECIPE_SPECS
         ],
         **({"peer_imports": clean_peer_imports} if clean_peer_imports else {}),
-        "derivations": list(_PUBLIC_DERIVATIONS),
+        "derivations": list(active_derivations),
         "read_presets": list(_PUBLIC_READ_PRESETS),
-        "lookup_keys": list(_PUBLIC_LOOKUP_KEYS),
+        "lookup_keys": list(active_lookup_keys),
         "search_source_map": deepcopy(dict(_PUBLIC_SEARCH_SOURCE_MAP)),
         "discovery": discovery_ext,
         "product": product_doc,
@@ -5308,9 +5737,7 @@ def build_sidecar_bundle(
             dataset_ids_by_alias[alias] = meta.catalog_id
             extra_aliases.update((alias, tname))
             extra_ids.add(str(contracts[tname]["id"]))
-            disclosed_defs[meta.catalog_id] = [
-                [{"field": str(p["name"])}] for p in contracts[tname]["schema"][0]["properties"]
-            ]
+            disclosed_defs[meta.catalog_id] = _disclosed_field_paths(contracts[tname]["schema"][0]["properties"])
 
         (stage / "product.odps.json").write_text(json_dumps(product_doc) + "\n", encoding="utf-8")
         artifacts_cfg["product"] = {"kind": "product", "path": "product.odps.json"}
@@ -5343,16 +5770,16 @@ def build_sidecar_bundle(
             extra_ids.add(str(rspec["id"]))
 
         project_extensions = {
-            LOOKUP_KEYS_EXT: list(_PUBLIC_LOOKUP_KEYS),
+            LOOKUP_KEYS_EXT: list(active_lookup_keys),
             SEARCH_SOURCE_MAP_EXT: deepcopy(dict(_PUBLIC_SEARCH_SOURCE_MAP)),
-            DERIVATIONS_EXT: list(_PUBLIC_DERIVATIONS),
+            DERIVATIONS_EXT: list(active_derivations),
             READ_PRESETS_EXT: list(_PUBLIC_READ_PRESETS),
             DISCOVERY_EXT: discovery_ext,
         }
         catalog_cfg: dict[str, Any] = {
             "id": catalog_id,
             "ports": catalog_ports,
-            "relationships": list(_PUBLIC_RELATIONSHIPS),
+            "relationships": list(active_relationships),
             "recipes": staged_recipes,
         }
         if clean_peer_imports:
@@ -5460,7 +5887,7 @@ def build_sidecar_bundle(
         meta_path = stage / "metadata.json"
         meta_path.write_text(json_dumps(metadata_doc) + "\n", encoding="utf-8")
 
-        for rel in _PUBLIC_RELATIONSHIPS:
+        for rel in active_relationships:
             extra_ids.add(str(rel["id"]))
 
         policy_doc = {
@@ -5960,8 +6387,13 @@ def verify_local_bundle(bundle_dir: Path | str, *, public_base_url: str = DEFAUL
     if cat_doc.get("audience") != "public":
         raise SidecarError(f"catalog.ddk.json audience must be 'public', got {cat_doc.get('audience')!r}")
 
+    valid_families = (
+        pp.ALLOWED_PUBLIC_TABLE_NAMES,
+        pp.ALLOWED_PUBLIC_TABLE_NAMES | pp.GOVERNMENT_NAMES,
+        frozenset(pp.PUBLIC_TABLE_MAP),
+    )
     hosted = {t.get("table_name") for t in manifest_doc.get("logical_tables", [])}
-    if hosted not in (pp.ALLOWED_PUBLIC_TABLE_NAMES, set(pp.PUBLIC_TABLE_MAP)):
+    if hosted not in valid_families:
         raise SidecarError("Unexpected public table family")
     allowed_aliases = {ALL_PUBLIC_CATALOG_META[t].alias for t in hosted | ALLOWED_PUBLIC_L1_TABLE_NAMES}
     seen_aliases = {str(d.get("alias") or "") for d in (cat_doc.get("datasets") or ())}
@@ -5988,12 +6420,22 @@ def verify_local_bundle(bundle_dir: Path | str, *, public_base_url: str = DEFAUL
         if sha256(meta_bytes).hexdigest() != snap.get("metadata_sha256"):
             raise SidecarError(f"Iceberg metadata SHA-256 mismatch for {tname!r}")
         dp.inspect_iceberg_table_metadata(meta_bytes)
+        meta_doc = json.loads(meta_bytes)
+        valid_leaf_ids = set(_iceberg_schema_leaf_field_ids(meta_doc["schemas"][0]))
         rel_list = f"iceberg/{tname}/metadata/snap-{pointer_doc['release_id'][:16]}.avro"
         rel_man = f"iceberg/{tname}/metadata/manifest-{pointer_doc['release_id'][:16]}.avro"
         inspect_avro_ocf_header((root / rel_list).read_bytes())
         entries = decode_iceberg_manifest_data_files((root / rel_man).read_bytes())
         if len(entries) != 1 or not entries[0]["file_path"].startswith(req_parquet_prefix):
             raise SidecarError(f"Iceberg Avro manifest for {tname!r} points outside {req_parquet_prefix!r}")
+        for metric_name in ("column_sizes", "value_counts", "null_value_counts"):
+            metric_map = entries[0].get(metric_name)
+            if isinstance(metric_map, Mapping):
+                bad_fids = sorted(set(metric_map) - valid_leaf_ids)
+                if bad_fids:
+                    raise SidecarError(
+                        f"Iceberg Avro manifest {metric_name} for {tname!r} contains non-leaf field ID(s): {bad_fids}"
+                    )
         avro_checked += 2
 
     return {
@@ -6056,8 +6498,13 @@ def verify_live_sidecar(
     if cat_doc.get("audience") != "public":
         raise SidecarError(f"Live catalog.ddk.json audience is {cat_doc.get('audience')!r}, expected 'public'")
 
+    valid_families = (
+        pp.ALLOWED_PUBLIC_TABLE_NAMES,
+        pp.ALLOWED_PUBLIC_TABLE_NAMES | pp.GOVERNMENT_NAMES,
+        frozenset(pp.PUBLIC_TABLE_MAP),
+    )
     hosted = {t.get("table_name") for t in manifest_doc.get("logical_tables", [])}
-    if hosted not in (pp.ALLOWED_PUBLIC_TABLE_NAMES, set(pp.PUBLIC_TABLE_MAP)):
+    if hosted not in valid_families:
         raise SidecarError("Unexpected public table family")
     allowed_aliases = {ALL_PUBLIC_CATALOG_META[t].alias for t in hosted | ALLOWED_PUBLIC_L1_TABLE_NAMES}
     hosted_aliases = {PUBLIC_TABLE_META[t].alias for t in hosted}

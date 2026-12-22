@@ -22,7 +22,13 @@ from moto import mock_aws
 
 from spicyentities import publish_public as pp, resolver_pack
 from spicyentities.resolver import DATABASE, SEAL, Resolver
-from spicyentities.guards import DISPUTED_HEARING_UEIS, RELATIONSHIP_AUDIENCE_RULES
+from spicyentities.guards import (
+    DISPUTED_HEARING_UEIS,
+    EPISODE_END_KINDS,
+    RELATIONSHIP_AUDIENCE_RULES,
+    REPRESENTATION_HOLDS,
+    WITNESS_REVISION_HOLDS,
+)
 
 
 def _sha256_file(path: Path) -> str:
@@ -2222,26 +2228,882 @@ def test_search_entities_r2_refuses_local_dataset_json_and_publish_catalog_defau
 
 
 
-def test_revision_holds_preserve_the_ledger_and_supported_appearances():
-    people = pa.table({"person_id": ["primary", "other", "same-spelling"]})
-    ids = pa.table({
-        "person_id": ["primary", "primary", "other", "other", "other", "same-spelling"],
-        "source_system": ["ct_witness_appearance"] * 5 + ["other"],
-        "source_identifier": [
-            "1747815c1d50e40e", "3c59bb11d3ecab98", "1ed341f9e80cea34",
-            "0ebe4713847a4c93", "c513fba146707cb3", "1747815c1d50e40e",
+def _build_synthetic_v68_catalog(
+    root: Path,
+    *,
+    release_id: str = "urn:spicyentities:release:seed-v68:abcdef123456",
+    include_identifier_audience: bool = True,
+    held_witness_audience: str = "internal_evidence_only",
+    synthetic_seed_audience: str = "internal_evidence_only",
+    episode_row_count: int = 2,
+) -> tuple[Path, Path]:
+    """Create a realistic seed-v68 compiled catalog (16 tables, array columns, entity_identifiers.audience)."""
+    cat_dir = root / "catalog"
+    data_dir = root / "data"
+    cat_dir.mkdir(parents=True, exist_ok=True)
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    as_of_day = date(2026, 12, 22)
+    now_ts = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+
+    people = pa.table(
+        {
+            "person_id": [
+                "person:0000000000000002",
+                "person:0000000000000001",
+                "person:9999999999999999",
+            ],
+            "canonical_name": ["Pelosi, Nancy", "Adams, John", "Private Citizen"],
+            "normalized_name": ["nancy pelosi", "john adams", "private citizen"],
+            "birth_year": pa.array([1940, 1955, 1980], type=pa.int64()),
+            "primary_role": ["legislator", "lobbyist", "witness"],
+            "status": ["active", "active", "active"],
+            "audience": ["publishable", "publishable", "internal_evidence_only"],
+        }
+    )
+
+    organizations = pa.table(
+        {
+            "org_id": [
+                "org:0000000000000002",
+                "org:0000000000000001",
+                "org:9999999999999999",
+                "org:9999999999999902",
+            ],
+            "canonical_name": [
+                "Beta Subsidiary LLC",
+                "Alpha Holdings Corp",
+                "Private Family Trust",
+                "Example Medical Association",
+            ],
+            "org_kind": ["corporation", "corporation", "corporation", "trade_association"],
+            "parent_org_id": ["org:0000000000000001", None, None, None],
+            "state": ["CA", "DE", "NV", "DC"],
+            "country": ["US", "US", "US", "US"],
+            "status": ["merged", "active", "active", "active"],
+            "audience": ["publishable", "publishable", "internal_evidence_only", synthetic_seed_audience],
+        }
+    )
+
+    gov_units = pa.table(
+        {
+            "gov_unit_id": pa.array(["gov_unit:0000000000000001"], type=pa.string()),
+            "unit_kind": pa.array(["state"], type=pa.string()),
+            "canonical_name": pa.array(["State of Delaware"], type=pa.string()),
+            "parent_gov_unit_id": pa.array([None], type=pa.string()),
+            "valid_from": pa.array([date(1787, 12, 7)], type=pa.date32()),
+            "valid_through": pa.array([None], type=pa.date32()),
+            "recorded_at": pa.array([now_ts], type=pa.timestamp("us", tz="UTC")),
+            "source_sha256": pa.array(["a" * 64], type=pa.string()),
+            "evidence_locator": pa.array(["census:state:10"], type=pa.string()),
+            "audience": pa.array(["publishable"], type=pa.string()),
+        }
+    )
+    gov_codes = pa.table(
+        {
+            "source_system": pa.array(["census_state_fips"], type=pa.string()),
+            "source_identifier": pa.array(["10"], type=pa.string()),
+            "gov_unit_id": pa.array(["gov_unit:0000000000000001"], type=pa.string()),
+            "valid_from": pa.array([date(1787, 12, 7)], type=pa.date32()),
+            "valid_through": pa.array([None], type=pa.date32()),
+            "recorded_at": pa.array([now_ts], type=pa.timestamp("us", tz="UTC")),
+            "source_sha256": pa.array(["a" * 64], type=pa.string()),
+            "evidence_locator": pa.array(["census:state:10"], type=pa.string()),
+            "audience": pa.array(["publishable"], type=pa.string()),
+        }
+    )
+    gov_events = pa.table(
+        {
+            "gov_unit_id": pa.array(["gov_unit:0000000000000001"], type=pa.string()),
+            "successor_id": pa.array(["gov_unit:0000000000000001"], type=pa.string()),
+            "effective_on": pa.array([date(1787, 12, 7)], type=pa.date32()),
+            "event_kind": pa.array(["created"], type=pa.string()),
+            "recorded_at": pa.array([now_ts], type=pa.timestamp("us", tz="UTC")),
+            "source_sha256": pa.array(["a" * 64], type=pa.string()),
+            "evidence_locator": pa.array(["census:state:10"], type=pa.string()),
+            "audience": pa.array(["publishable"], type=pa.string()),
+        }
+    )
+
+    entity_resolution = pa.table(
+        {
+            "entity_id": [
+                "org:0000000000000002",
+                "person:0000000000000002",
+                "person:0000000000000001",
+                "org:0000000000000001",
+                "gov_unit:0000000000000001",
+                "person:9999999999999999",
+            ],
+            "entity_kind": ["organization", "person", "person", "organization", "gov_unit", "person"],
+            "status": ["merged", "active", "active", "active", "active", "active"],
+            "resolution_status": ["redirected", "current", "current", "current", "current", "current"],
+            "current_entity_id": [
+                "org:0000000000000001",
+                "person:0000000000000002",
+                "person:0000000000000001",
+                "org:0000000000000001",
+                "gov_unit:0000000000000001",
+                "person:9999999999999999",
+            ],
+            "successor_entity_ids": pa.array([None] * 6, type=pa.string()),
+            "current_successor_entity_ids": pa.array([None] * 6, type=pa.string()),
+            "audience": [
+                "publishable",
+                "publishable",
+                "publishable",
+                "publishable",
+                "publishable",
+                "internal_evidence_only",
+            ],
+            "as_of": [as_of_day] * 6,
+        }
+    )
+
+    # DocSpec SQL already computes identifier_count over publishable identifiers only:
+    # person:0000000000000001 has 2 publishable identifiers (+ 1 internal held witness row excluded in SQL).
+    person_crosswalk = pa.table(
+        {
+            "person_id": ["person:0000000000000002", "person:0000000000000001", "person:9999999999999999"],
+            "as_of": pa.array([as_of_day] * 3, type=pa.date32()),
+            "canonical_name": ["Pelosi, Nancy", "Adams, John", "Private Citizen"],
+            "primary_role": ["legislator", "lobbyist", "witness"],
+            "birth_year": pa.array([1940, 1955, 1980], type=pa.int64()),
+            "status": ["active", "active", "active"],
+            "audience": ["publishable", "publishable", "internal_evidence_only"],
+            "bioguide_id": ["P000197", None, None],
+            "fjc_nid": pa.array([None, None, None], type=pa.string()),
+            "courtlistener_person_id": pa.array([None, None, None], type=pa.string()),
+            "scdb_justice_id": pa.array([None, None, None], type=pa.string()),
+            "fec_candidate_id": ["H8CA05035", None, None],
+            "npi": pa.array([None, None, None], type=pa.string()),
+            "identifier_count": pa.array([2, 2, 1], type=pa.int64()),
+            "affiliation_count": pa.array([1, 0, 0], type=pa.int64()),
+            "icpsr_id": ["15448", None, None],
+            "fec_candidate_ids": pa.array([["H8CA05035", "H8CA12011"], None, None], type=pa.list_(pa.string())),
+            "has_multiple_fec_candidates": pa.array([True, False, False], type=pa.bool_()),
+            "icpsr_ids": pa.array([["15448"], None, None], type=pa.list_(pa.string())),
+        }
+    )
+
+    organization_crosswalk = pa.table(
+        {
+            "org_id": [
+                "org:0000000000000002",
+                "org:0000000000000001",
+                "org:9999999999999999",
+                "org:9999999999999902",
+            ],
+            "as_of": pa.array([as_of_day] * 4, type=pa.date32()),
+            "canonical_name": [
+                "Beta Subsidiary LLC",
+                "Alpha Holdings Corp",
+                "Private Family Trust",
+                "Example Medical Association",
+            ],
+            "org_kind": ["corporation", "corporation", "corporation", "trade_association"],
+            "parent_org_id": ["org:0000000000000001", None, None, None],
+            "status": ["merged", "active", "active", "active"],
+            "audience": ["publishable", "publishable", "internal_evidence_only", synthetic_seed_audience],
+            "agency_id": pa.array([None, None, None, None], type=pa.string()),
+            "agency_code": pa.array([None, None, None, None], type=pa.string()),
+            "uei": pa.array([None, None, None, None], type=pa.string()),
+            "ein": pa.array([None, "410417775", "410417776", "999999902"], type=pa.string()),
+            "sec_cik": pa.array([None, "0000123456", None, None], type=pa.string()),
+            "fec_committee_id": pa.array([None, None, None, None], type=pa.string()),
+            "lda_registrant_id": ["R-200", "R-100", "R-999", None],
+            "lda_client_id": pa.array([None, None, None, None], type=pa.string()),
+            "state": ["CA", "DE", "NV", "DC"],
+            "country": ["US", "US", "US", "US"],
+            "identifier_count": pa.array([1, 3, 2, 1], type=pa.int64()),
+            "affiliated_person_count": pa.array([0, 1, 0, 0], type=pa.int64()),
+            "regulations_gov_agency_codes": pa.array([None, ["ALPHA", "ALPHA-SUB"], None, None], type=pa.list_(pa.string())),
+        }
+    )
+
+    id_cols: dict[str, Any] = {
+        "entity_kind": [
+            "person",
+            "person",
+            "person",
+            "person",
+            "person",
+            "person",
+            "organization",
+            "organization",
+            "organization",
+            "organization",
+            "organization",
+            "organization",
+            "organization",
         ],
-        "is_primary": [True, False, False, False, True, True],
-    })
-    today = date(2026, 11, 22)
-    ids = ids.append_column("valid_from", pa.array([today, None, today, None, None, None]))
-    ids = ids.append_column("valid_through", pa.array([None, None, today, date(2025, 1, 1), None, None]))
-    kept, visible, counts = pp._hold_revised_witnesses(people, ids, pa.table({"as_of": [today]}))
-    assert kept["person_id"].to_pylist() == ["other", "same-spelling"]
-    assert visible["source_identifier"].to_pylist() == ["c513fba146707cb3", "1747815c1d50e40e"]
-    crosswalk = kept.append_column("identifier_count", pa.array([2, 1]))
-    assert pp._public_identifier_counts(crosswalk, counts)["identifier_count"].to_pylist() == [1, 1]
-    assert ids.num_rows == 6 and people.num_rows == 3
+        "source_system": [
+            "bioguide",
+            "wikidata",
+            "lda_lobbyist",
+            "ct_witness_appearance",
+            "ct_witness_appearance",  # held revision key on publishable person
+            "ct_witness_appearance",  # private person
+            "sec_cik",
+            "lda_registrant",
+            "ein",  # real IRS roster publishable
+            "lda_registrant",
+            "lda_registrant",
+            "ein",  # real IRS roster internal
+            "ein",  # synthetic seed fixture ein=999999902
+        ],
+        "source_identifier": [
+            "P000197",
+            "Q170581",
+            "10001",
+            "ct:wit:pub-1",
+            WITNESS_REVISION_HOLDS[0],
+            "ct:wit:priv-9",
+            "0000123456",
+            "R-100",
+            "410417775",
+            "R-200",
+            "R-999",
+            "410417776",
+            "999999902",
+        ],
+        "person_id": [
+            "person:0000000000000002",
+            "person:0000000000000002",
+            "person:0000000000000001",
+            "person:0000000000000001",
+            "person:0000000000000001",
+            "person:9999999999999999",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ],
+        "org_id": [
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            "org:0000000000000001",
+            "org:0000000000000001",
+            "org:0000000000000001",
+            "org:0000000000000002",
+            "org:9999999999999999",
+            "org:9999999999999999",
+            "org:9999999999999902",
+        ],
+        "is_primary": [True, False, True, False, False, True, True, False, False, True, True, False, True],
+        "valid_from": pa.array([None] * 13, type=pa.date32()),
+        "valid_through": pa.array([None] * 13, type=pa.date32()),
+    }
+    if include_identifier_audience:
+        id_cols["audience"] = [
+            "publishable",
+            "publishable",
+            "publishable",
+            "publishable",
+            held_witness_audience,
+            "internal_evidence_only",
+            "publishable",
+            "publishable",
+            "publishable",
+            "publishable",
+            "internal_evidence_only",
+            "internal_evidence_only",
+            synthetic_seed_audience,
+        ]
+    entity_identifiers = pa.table(id_cols)
+
+    entity_labels = pa.table(
+        {
+            "entity_id": [
+                "person:0000000000000002",
+                "org:0000000000000001",
+                "person:9999999999999999",
+            ],
+            "label_kind": ["canonical", "canonical", "canonical"],
+            "label": ["Pelosi, Nancy", "Alpha Holdings Corp", "Private Citizen"],
+            "tenure": pa.array([0, 0, 0], type=pa.int64()),
+            "entity_kind": ["person", "organization", "person"],
+            "valid_from": pa.array([None, None, None], type=pa.date32()),
+            "valid_through": pa.array([None, None, None], type=pa.date32()),
+        }
+    )
+
+    entity_lifecycle_events = pa.table(
+        {
+            "event_id": ["ev:2", "ev:1", "ev:priv"],
+            "entity_id": ["org:0000000000000002", "org:0000000000000001", "person:9999999999999999"],
+            "entity_kind": ["organization", "organization", "person"],
+            "event_kind": ["renamed", "created", "created"],
+            "effective_on": [date(2025, 6, 1), date(2020, 1, 1), date(2024, 1, 1)],
+            "related_entity_id": ["org:0000000000000001", None, None],
+            "evidence": ["seed:test#2", "seed:test#1", "seed:test#priv"],
+        }
+    )
+
+    entity_redirects = pa.table(
+        {
+            "superseded_id": ["org:0000000000000002"],
+            "entity_kind": ["organization"],
+            "current_id": ["org:0000000000000001"],
+            "reason": ["merged"],
+            "since": [date(2026, 1, 1)],
+        }
+    )
+
+    entity_judgements = pa.table(
+        {
+            "judgement_id": ["j:pub-pos", "j:priv-neg"],
+            "entity_kind": ["person", "organization"],
+            "left_source_system": ["bioguide", "sec_cik"],
+            "left_source_identifier": ["P000197", "0000123456"],
+            "right_source_system": ["wikidata", "lda_registrant"],
+            "right_source_identifier": ["Q170581", "R-200"],
+            "judgement": ["positive", "negative"],
+            "evidence_grade": ["official_crosswalk", "adjudicated"],
+            "method_version": ["v1", "v1"],
+            "actor": ["pipeline", "reviewer"],
+            "created_at": [now_ts, now_ts],
+            "retracted_at": pa.array([None, None], type=pa.timestamp("us", tz="UTC")),
+            "rationale": ["matched", "distinct"],
+            "audience": ["publishable", "internal_evidence_only"],
+        }
+    )
+
+    ep_evidence_pub2 = "\x1f".join(
+        ["2020-01-01", "", "year", "publisher_stated", "sec:exhibit21", "sec_filings:ex21#1"]
+    )
+    ep_evidence_pub1 = "\x1e".join(
+        "\x1f".join(
+            [
+                f"202{ordinal % 4}-01-03",
+                f"202{(ordinal % 4) + 1}-01-03" if ordinal % 2 == 1 else "",
+                "exact_day",
+                "publisher_stated",
+                "congress:committees",
+                f"congress_committee_members:row-{ordinal:04d}",
+            ]
+        )
+        for ordinal in range(1, episode_row_count + 1)
+    )
+    ep_evidence_priv1 = "\x1f".join(
+        ["2024-01-01", "", "exact_day", "publisher_stated", "internal:hr", "internal_hr:row-1"]
+    )
+    projected_relationships = pa.table(
+        {
+            "relationship_key": ["rk:pub-2", "rk:pub-1", "rk:priv-1"],
+            "as_of": pa.array([as_of_day] * 3, type=pa.date32()),
+            "relationship_type": ["ultimate_parent", "committee_member", "employed_by"],
+            "subject_kind": ["organization", "person", "person"],
+            "subject_system": ["lda_registrant", "bioguide", "ct_witness_appearance"],
+            "subject_identifier": ["R-200", "P000197", "ct:wit:priv-9"],
+            "subject_entity_id": ["org:0000000000000002", "person:0000000000000002", "person:9999999999999999"],
+            "object_kind": ["organization", "organization", "organization"],
+            "object_system": ["sec_cik", "sec_cik", "lda_registrant"],
+            "object_identifier": ["0000123456", "0000123456", "R-999"],
+            "object_entity_id": ["org:0000000000000001", "org:0000000000000001", "org:9999999999999999"],
+            "role_detail": ["Subsidiary", "Chair", "Employee"],
+            "valid_from": pa.array([date(2020, 1, 1), date(2023, 1, 3), date(2024, 1, 1)], type=pa.date32()),
+            "valid_through": pa.array([None, None, None], type=pa.date32()),
+            "is_current": pa.array([True, True, True], type=pa.bool_()),
+            "assumed_open": pa.array([True, False, True], type=pa.bool_()),
+            "asserted_by": ["sec:exhibit21", "congress:committees", "internal:hr"],
+            "episode_count": pa.array([1, episode_row_count, 1], type=pa.int64()),
+            "date_precision": ["year", "exact_day", "exact_day"],
+            "episode_evidence": [ep_evidence_pub2, ep_evidence_pub1, ep_evidence_priv1],
+            "conflict": pa.array([False, False, False], type=pa.bool_()),
+            "audience": ["publishable", "publishable", "internal_evidence_only"],
+            "observation_span_mismatch": pa.array([False, False, False], type=pa.bool_()),
+        }
+    )
+
+    ep_rows: list[dict[str, Any]] = []
+    # Deliberately unsorted order to verify exporter sorts by (relationship_key, asserted_by, episode_ordinal)
+    for ordinal in range(episode_row_count, 0, -1):
+        ep_rows.append(
+            {
+                "relationship_key": f"rk:pub-ep-{ordinal:03d}" if episode_row_count > 2 else "rk:pub-1",
+                "asserted_by": "congress:committees",
+                "episode_ordinal": ordinal,
+                "as_of": as_of_day,
+                "relationship_type": "committee_member",
+                "subject_kind": "person",
+                "subject_system": "bioguide",
+                "subject_identifier": f"P000{ordinal:03d}" if episode_row_count > 2 else "P000197",
+                "subject_entity_id": "person:0000000000000002",
+                "object_kind": "organization",
+                "object_system": "sec_cik",
+                "object_identifier": f"000012{ordinal:04d}" if episode_row_count > 2 else "0000123456",
+                "object_entity_id": "org:0000000000000001",
+                "role_detail": f"Committee Seat #{ordinal}",
+                "valid_from": date(2020 + (ordinal % 4), 1, 3),
+                "valid_through": date(2021 + (ordinal % 4), 1, 3) if ordinal % 2 == 1 else None,
+                "end_kind": "exact" if ordinal % 2 == 1 else "open_as_of",
+                "date_precision": "exact_day",
+                "date_basis": "publisher_stated",
+                "observed_at": as_of_day,
+                "evidence_locator": f"congress_committee_members:row-{ordinal:04d}",
+                "audience": "publishable",
+            }
+        )
+    ep_rows.append(
+        {
+            "relationship_key": "rk:priv-1",
+            "asserted_by": "internal:hr",
+            "episode_ordinal": 1,
+            "as_of": as_of_day,
+            "relationship_type": "employed_by",
+            "subject_kind": "person",
+            "subject_system": "ct_witness_appearance",
+            "subject_identifier": "ct:wit:priv-9",
+            "subject_entity_id": "person:9999999999999999",
+            "object_kind": "organization",
+            "object_system": "lda_registrant",
+            "object_identifier": "R-999",
+            "object_entity_id": "org:9999999999999999",
+            "role_detail": "Private Role",
+            "valid_from": date(2024, 1, 1),
+            "valid_through": None,
+            "end_kind": "unknown",
+            "date_precision": "exact_day",
+            "date_basis": "publisher_stated",
+            "observed_at": as_of_day,
+            "evidence_locator": "internal_hr:row-1",
+            "audience": "internal_evidence_only",
+        }
+    )
+    ep_schema = pa.schema(
+        [
+            pa.field("relationship_key", pa.string()),
+            pa.field("asserted_by", pa.string()),
+            pa.field("episode_ordinal", pa.int64()),
+            pa.field("as_of", pa.date32()),
+            pa.field("relationship_type", pa.string()),
+            pa.field("subject_kind", pa.string()),
+            pa.field("subject_system", pa.string()),
+            pa.field("subject_identifier", pa.string()),
+            pa.field("subject_entity_id", pa.string()),
+            pa.field("object_kind", pa.string()),
+            pa.field("object_system", pa.string()),
+            pa.field("object_identifier", pa.string()),
+            pa.field("object_entity_id", pa.string()),
+            pa.field("role_detail", pa.string()),
+            pa.field("valid_from", pa.date32()),
+            pa.field("valid_through", pa.date32()),
+            pa.field("end_kind", pa.string()),
+            pa.field("date_precision", pa.string()),
+            pa.field("date_basis", pa.string()),
+            pa.field("observed_at", pa.date32()),
+            pa.field("evidence_locator", pa.string()),
+            pa.field("audience", pa.string()),
+        ]
+    )
+    relationship_episodes = pa.Table.from_pylist(ep_rows, schema=ep_schema)
+
+    witness_appearance_decisions = pa.table(
+        {
+            "decision_event_id": ["wd:pub-1", "wd:priv-1"],
+            "as_of": pa.array([as_of_day, as_of_day], type=pa.date32()),
+            "decision": ["accepted", "rejected"],
+            "rule": ["ratified@v1", "quarantined@v1"],
+            "witness_key": ["ct:wit:pub-1", "ct:wit:priv-9"],
+            "witness_key_status": ["live", "live"],
+            "witness_key_current": ["ct:wit:pub-1", "ct:wit:priv-9"],
+            "lda_lobbyist_id": ["10001", None],
+            "occasion": ["119-senate-test", "119-house-priv"],
+            "appearance_source": ["senate", "house"],
+            "meeting_event_id": pa.array([1001, 1002], type=pa.int64()),
+            "chamber": ["senate", "house"],
+            "house_event_id": pa.array([None, 2002], type=pa.int64()),
+            "ct_person_key_display": ["1111111111111111", "2222222222222222"],
+            "queue_id": ["rq-0001", "rq-0002"],
+            "disposition": ["closed", "closed"],
+            "ruling": ["ratified", "quarantined"],
+            "audience": ["publishable", "internal_evidence_only"],
+        }
+    )
+
+    table_map = {
+        "people": people,
+        "organizations": organizations,
+        "entity_resolution": entity_resolution,
+        "person_crosswalk": person_crosswalk,
+        "organization_crosswalk": organization_crosswalk,
+        "entity_identifiers": entity_identifiers,
+        "entity_labels": entity_labels,
+        "entity_lifecycle_events": entity_lifecycle_events,
+        "entity_redirects": entity_redirects,
+        "entity_judgements": entity_judgements,
+        "projected_relationships": projected_relationships,
+        "witness_appearance_decisions": witness_appearance_decisions,
+        "government_units": gov_units,
+        "government_unit_codes": gov_codes,
+        "government_unit_events": gov_events,
+        "relationship_episodes": relationship_episodes,
+    }
+
+    versions = []
+    for spec in pp.publication_tables(release_id):
+        dest = data_dir / "tables" / spec.layer / spec.source_filename
+        digest = _write_src_table(dest, table_map[spec.name])
+        versions.append({"dataset": spec.dataset_key, "reference": {"value": {"sha256": digest}}})
+
+    ddk_doc = {"releases": [{"id": release_id}], "versions": versions}
+    ddk_path = cat_dir / "catalog.ddk.json"
+    ddk_path.write_text(json.dumps(ddk_doc, indent=2), encoding="utf-8")
+    lock_doc = {
+        "releaseId": release_id,
+        "extensions": {
+            "urn:ddk:catalog:output-set": [
+                {"path": "catalog.ddk.json", "sha256": _sha256_file(ddk_path), "role": "catalog"}
+            ]
+        },
+    }
+    (cat_dir / "catalog.lock.json").write_text(json.dumps(lock_doc, indent=2), encoding="utf-8")
+    return cat_dir, data_dir
+
+
+def test_v68_readonly_export_filters_entity_identifiers_audience_without_post_docspec_mutation(
+    tmp_path: Path,
+) -> None:
+    """Wave 2B: post-DocSpec mutation helpers are deleted and rev >= 68 export is strictly read-only."""
+    assert not hasattr(pp, "_hold_revised_witnesses")
+    assert not hasattr(pp, "_public_identifier_counts")
+
+    # 1. Read-only seed-v68 export filters entity_identifiers.audience == 'publishable' without mutating crosswalk counts.
+    cat_dir, data_dir = _build_synthetic_v68_catalog(tmp_path / "ok")
+    out_dir = tmp_path / "out_ok"
+    manifest = pp.export_public_release(cat_dir, out_dir, data_dir=data_dir, published_at="2026-12-22T00:00:00Z")
+    assert len(manifest["tables"]) == 16
+    assert "relationship_episodes" in manifest["tables"]
+    rel_dir = out_dir / manifest["prefix"]
+
+    exported_ids = pq.read_table(rel_dir / "entity_identifiers.parquet")
+    assert set(exported_ids["audience"].to_pylist()) == {"publishable"}
+    assert WITNESS_REVISION_HOLDS[0] not in exported_ids["source_identifier"].to_pylist()
+    assert "999999902" not in exported_ids["source_identifier"].to_pylist()
+
+    # person_crosswalk.identifier_count MUST remain untouched (2, 2) — never decremented in publish_public!
+    pcw = pq.read_table(rel_dir / "person_crosswalk.parquet")
+    counts_by_person = dict(zip(pcw["person_id"].to_pylist(), pcw["identifier_count"].to_pylist(), strict=True))
+    assert counts_by_person == {
+        "person:0000000000000001": 2,
+        "person:0000000000000002": 2,
+    }
+    ep = pq.read_table(rel_dir / "relationship_episodes.parquet")
+    assert ep.num_rows == 2
+    assert ep["episode_ordinal"].to_pylist() == [1, 2]
+    assert set(ep["audience"].to_pylist()) == {"publishable"}
+    assert pp.verify_export_dir(out_dir)["audit"]["passed"] is True
+
+    # 2. Fail closed with ValueError if entity_identifiers.audience is missing on rev >= 68.
+    cat_no_aud, data_no_aud = _build_synthetic_v68_catalog(
+        tmp_path / "missing_aud", include_identifier_audience=False
+    )
+    with pytest.raises(ValueError, match="missing required 'audience' column"):
+        pp.export_public_release(cat_no_aud, tmp_path / "out_missing_aud", data_dir=data_no_aud)
+
+    # 3. Fail closed with PrivacyAuditError if a held witness key is marked publishable on rev >= 68.
+    cat_held_pub, data_held_pub = _build_synthetic_v68_catalog(
+        tmp_path / "held_pub", held_witness_audience="publishable"
+    )
+    with pytest.raises(pp.PrivacyAuditError, match="Revised witness appearance"):
+        pp.export_public_release(cat_held_pub, tmp_path / "out_held_pub", data_dir=data_held_pub)
+
+
+@mock_aws
+def test_v68_coverage_ledger_sidecar_and_r2_upload_order(tmp_path: Path) -> None:
+    """Wave 2B: coverage_ledger.json sidecar has strictly aggregate zero-PII counts and uploads before resolver_pack."""
+    # 1. Seed-v30 writes root coverage_ledger.json locally without changing publication.v1.json or R2 upload count.
+    cat_v30, data_v30 = _build_synthetic_catalog(tmp_path / "v30")
+    out_v30 = tmp_path / "out_v30"
+    man_v30 = pp.export_public_release(cat_v30, out_v30, data_dir=data_v30, published_at="2026-12-22T00:00:00Z")
+    assert "coverageLedger" not in man_v30
+    assert (out_v30 / pp.COVERAGE_LEDGER_FILENAME).is_file()
+    v30_ledger = json.loads((out_v30 / pp.COVERAGE_LEDGER_FILENAME).read_text(encoding="utf-8"))
+    assert v30_ledger["schemaVersion"] == pp.COVERAGE_LEDGER_SCHEMA_VERSION
+    assert v30_ledger["releaseId"] == man_v30["releaseId"]
+
+    # 2. Seed-v68 writes root + release coverage_ledger.json and references it via manifest["coverageLedger"].
+    cat_v68, data_v68 = _build_synthetic_v68_catalog(tmp_path / "v68")
+    out_v68 = tmp_path / "out_v68"
+    man_v68 = pp.export_public_release(
+        cat_v68,
+        out_v68,
+        data_dir=data_v68,
+        published_at="2026-12-22T00:00:00Z",
+        r2_bucket="spicygov-v68-test",
+    )
+    cl_entry = man_v68["coverageLedger"]
+    assert cl_entry["path"] == f"{man_v68['prefix']}/{pp.COVERAGE_LEDGER_FILENAME}"
+    assert cl_entry["url"] == f"{man_v68['baseUrl']}/{cl_entry['path']}"
+
+    root_cl = out_v68 / pp.COVERAGE_LEDGER_FILENAME
+    rel_cl = out_v68 / cl_entry["path"]
+    assert root_cl.read_bytes() == rel_cl.read_bytes()
+    assert len(rel_cl.read_bytes()) == cl_entry["bytes"]
+    assert _sha256_file(rel_cl) == cl_entry["sha256"]
+
+    cl_text = rel_cl.read_text(encoding="utf-8")
+    cl_doc = json.loads(cl_text)
+    assert cl_doc["schemaVersion"] == "spicyentities.coverage_ledger.v1"
+    assert cl_doc["releaseId"] == man_v68["releaseId"]
+    assert cl_doc["lockSha256"] == man_v68["lockSha256"]
+    assert cl_doc["asOf"] == "2026-12-22"
+    assert cl_doc["generatedAt"] == "2026-12-22T00:00:00Z"
+    assert cl_doc["entities"]["people"]["total"] == 3
+    assert cl_doc["entities"]["people"]["publishable"] == 2
+    assert cl_doc["entities"]["people"]["internal"] == 1
+    assert cl_doc["entities"]["people"]["byPrimaryRole"]["witness"] == {
+        "total": 1,
+        "publishable": 0,
+        "internal": 1,
+    }
+    assert cl_doc["entities"]["organizations"]["total"] == 4
+    assert cl_doc["entities"]["organizations"]["publishable"] == 2
+    assert cl_doc["entities"]["organizations"]["internal"] == 2
+    assert cl_doc["identifiers"]["total"] == 13
+    assert cl_doc["identifiers"]["publishable"] == 8
+    assert cl_doc["identifiers"]["internal"] == 5
+    assert cl_doc["identifiers"]["heldWitnessRevisionKeys"] == 1
+    assert cl_doc["relationships"]["total"] == 3
+    assert cl_doc["relationships"]["publishable"] == 2
+    assert cl_doc["relationships"]["internal"] == 1
+    assert cl_doc["relationships"]["episodes"] == {"total": 3, "publishable": 2, "internal": 1}
+    synth = cl_doc["syntheticSeedNotes"]
+    assert synth["publicRows"] == 0
+    assert synth["constructedFixtures"][0]["identifierValue"] == "999999902"
+    assert synth["constructedFixtures"][0]["label"] == "Example Medical Association"
+    assert synth["constructedFixtures"][0]["internalRows"] == 1
+    assert synth["constructedFixtures"][0]["publicRows"] == 0
+    assert synth["irsRosterEinIdentifiers"] == {"sourceSystem": "ein", "total": 3, "publishable": 1, "internal": 2}
+
+    # Strictly aggregate counts: zero private names, zero opaque entity IDs, zero held witness hex keys.
+    for forbidden in ("Private Citizen", "Private Family Trust", "person:0000000000000001", "org:0000000000000001", WITNESS_REVISION_HOLDS[0]):
+        assert forbidden not in cl_text
+
+    # 3. Synthetic ein=999999902 leaking as publishable fails export fail-closed!
+    cat_leak, data_leak = _build_synthetic_v68_catalog(
+        tmp_path / "synth_leak", synthetic_seed_audience="publishable"
+    )
+    with pytest.raises(pp.PrivacyAuditError, match="999999902"):
+        pp.export_public_release(cat_leak, tmp_path / "out_synth_leak", data_dir=data_leak)
+
+    # 4. verify_export_dir fails closed on missing coverageLedger, root/release mismatch, or injected private path.
+    bad_dir = tmp_path / "bad_cl"
+    pp.export_public_release(cat_v68, bad_dir, data_dir=data_v68, published_at="2026-12-22T00:00:00Z")
+    (bad_dir / pp.COVERAGE_LEDGER_FILENAME).write_text("{}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="disagrees with release"):
+        pp.verify_export_dir(bad_dir)
+
+    poisoned_doc = dict(cl_doc)
+    poisoned_doc["syntheticSeedNotes"] = {
+        **cl_doc["syntheticSeedNotes"],
+        "constructedFixtures": [
+            {
+                **cl_doc["syntheticSeedNotes"]["constructedFixtures"][0],
+                "note": "leaked " + "/" + "Users/dev/private.parquet",
+            }
+        ],
+    }
+    poisoned_bytes = (json.dumps(poisoned_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    (bad_dir / pp.COVERAGE_LEDGER_FILENAME).write_bytes(poisoned_bytes)
+    (bad_dir / cl_entry["path"]).write_bytes(poisoned_bytes)
+    bad_man = json.loads((bad_dir / "publication.v1.json").read_text(encoding="utf-8"))
+    bad_man["coverageLedger"]["bytes"] = len(poisoned_bytes)
+    bad_man["coverageLedger"]["sha256"] = hashlib.sha256(poisoned_bytes).hexdigest()
+    (bad_dir / "publication.v1.json").write_text(json.dumps(bad_man, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    with pytest.raises(pp.PrivacyAuditError, match="forbidden private path"):
+        pp.verify_export_dir(bad_dir)
+
+    no_cl_man = dict(bad_man)
+    no_cl_man.pop("coverageLedger")
+    (bad_dir / "publication.v1.json").write_text(json.dumps(no_cl_man, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="missing required coverageLedger"):
+        pp.verify_export_dir(bad_dir)
+
+    # 5. R2 upload order on seed-v68: coverage_ledger uploaded BEFORE resolver_pack and publication.v1.json!
+    bucket = "spicygov-v68-test"
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket=bucket)
+    dry = pp.publish_export_to_r2(out_v68, client=s3, bucket=bucket, prefix="spicyentities", dry_run=True)
+    expected_cl_key = f"spicyentities/{cl_entry['path']}"
+    assert dry["plannedCoverageLedgerKey"] == expected_cl_key
+
+    receipt = pp.publish_export_to_r2(out_v68, client=s3, bucket=bucket, prefix="spicyentities")
+    assert receipt["selectionVerified"] is True
+    assert receipt["uploaded"][-1] == "spicyentities/publication.v1.json"
+    immutable_puts = receipt["uploaded"][:-1]
+    pack_keys = [
+        f"{receipt['resolver']['prefix']}/{DATABASE}",
+        f"{receipt['resolver']['prefix']}/{SEAL}",
+    ]
+    assert immutable_puts[-2:] == pack_keys
+    assert expected_cl_key in immutable_puts[:-2]
+    cl_head = s3.head_object(Bucket=bucket, Key=expected_cl_key)
+    assert cl_head["CacheControl"] == pp.CACHE_CONTROL_IMMUTABLE
+    assert cl_head["ContentType"] == "application/json"
+
+    # Re-publish is idempotent: coverage_ledger is skipped on repeat upload.
+    receipt2 = pp.publish_export_to_r2(out_v68, client=s3, bucket=bucket, prefix="spicyentities")
+    assert expected_cl_key in receipt2["skipped"]
+
+
+def test_v68_relationship_episodes_audit_and_selective_dictionary_encoding(tmp_path: Path) -> None:
+    """Wave 2B: verify selective dict encoding on v68 arrays/episodes and fail-closed episode/witness audits."""
+    cat_dir, data_dir = _build_synthetic_v68_catalog(tmp_path / "cat", episode_row_count=20)
+    out_dir = tmp_path / "out"
+    manifest = pp.export_public_release(cat_dir, out_dir, data_dir=data_dir, published_at="2026-12-22T00:00:00Z")
+    rel_dir = out_dir / manifest["prefix"]
+
+    # 1. Verify selective dictionary encoding on array columns & relationship_episodes
+    def _dict_flags(path: Path) -> dict[str, bool]:
+        pf = pq.ParquetFile(path)
+        rg = pf.metadata.row_group(0)
+        return {rg.column(i).path_in_schema: rg.column(i).has_dictionary_page for i in range(rg.num_columns)}
+
+    pcw_dict = _dict_flags(rel_dir / "person_crosswalk.parquet")
+    assert pcw_dict["fec_candidate_ids.list.element"] is False
+    assert pcw_dict["icpsr_ids.list.element"] is False
+
+    ocw_dict = _dict_flags(rel_dir / "organization_crosswalk.parquet")
+    assert ocw_dict["regulations_gov_agency_codes.list.element"] is False
+
+    ep_path = rel_dir / "relationship_episodes.parquet"
+    ep_dict = _dict_flags(ep_path)
+    for no_dict_col in (
+        "relationship_key",
+        "evidence_locator",
+        "subject_identifier",
+        "object_identifier",
+        "subject_entity_id",
+        "object_entity_id",
+        "role_detail",
+    ):
+        assert ep_dict[no_dict_col] is False, f"{no_dict_col} must NOT be dictionary-encoded"
+    for low_card_col in (
+        "end_kind",
+        "date_precision",
+        "date_basis",
+        "relationship_type",
+        "audience",
+        "asserted_by",
+    ):
+        assert ep_dict[low_card_col] is True, f"{low_card_col} should be dictionary-encoded"
+    ep_pf = pq.ParquetFile(ep_path)
+    for i in range(ep_pf.metadata.row_group(0).num_columns):
+        col_meta = ep_pf.metadata.row_group(0).column(i)
+        if col_meta.has_dictionary_page and col_meta.dictionary_page_offset is not None:
+            dict_bytes = col_meta.data_page_offset - col_meta.dictionary_page_offset
+            assert dict_bytes < 48 * 1024
+
+    # 2. Fail-closed audit mutations on relationship_episodes.parquet
+    ep_orig_bytes = ep_path.read_bytes()
+    ep_orig = pq.read_table(ep_path)
+
+    def _mutate_episodes(rows_override: list[dict[str, Any]], *, drop_col: str | None = None, sort: bool = True) -> None:
+        tbl = pa.Table.from_pylist(rows_override, schema=ep_orig.schema)
+        if drop_col is not None:
+            tbl = tbl.drop([drop_col])
+        if sort:
+            pp._write_optimized_parquet(tbl, ep_path, pp.PUBLIC_TABLE_MAP["relationship_episodes"].sort_keys)
+        else:
+            pq.write_table(tbl, ep_path, compression="zstd", write_page_index=True)
+
+    base_rows = ep_orig.to_pylist()
+    try:
+        # Invalid end_kind
+        bad_ek = [dict(r) for r in base_rows]
+        bad_ek[0]["end_kind"] = "invented_kind"
+        _mutate_episodes(bad_ek)
+        with pytest.raises(pp.PrivacyAuditError, match="invalid end_kind"):
+            pp.audit_export_dir(rel_dir)
+
+        # Missing required column
+        _mutate_episodes(base_rows, drop_col="evidence_locator")
+        with pytest.raises(pp.PrivacyAuditError, match="missing required column"):
+            pp.audit_export_dir(rel_dir)
+
+        # Non-publishable audience
+        bad_aud = [dict(r) for r in base_rows]
+        bad_aud[0]["audience"] = "internal_evidence_only"
+        _mutate_episodes(bad_aud)
+        with pytest.raises(pp.PrivacyAuditError, match="audience != 'publishable'"):
+            pp.audit_export_dir(rel_dir)
+
+        # Non-publishable endpoint
+        bad_ep_id = [dict(r) for r in base_rows]
+        bad_ep_id[0]["subject_entity_id"] = "person:9999999999999999"
+        _mutate_episodes(bad_ep_id)
+        with pytest.raises(pp.PrivacyAuditError, match="outside publishable set"):
+            pp.audit_export_dir(rel_dir)
+
+        # Statutory violation (forbidden predicate AND contribution table locator)
+        bad_stat = [dict(r) for r in base_rows]
+        bad_stat[0]["relationship_type"] = "contributed_to"
+        _mutate_episodes(bad_stat)
+        with pytest.raises(pp.PrivacyAuditError, match="forbidden or unregistered relationship predicate"):
+            pp.audit_export_dir(rel_dir)
+
+        bad_loc = [dict(r) for r in base_rows]
+        bad_loc[0]["evidence_locator"] = "spicy-regs:fec_receipts@2026#row-1"
+        _mutate_episodes(bad_loc)
+        with pytest.raises(pp.PrivacyAuditError, match="52 U\\.S\\.C\\. 30111"):
+            pp.audit_export_dir(rel_dir)
+
+        # Held witness revision key
+        bad_wit = [dict(r) for r in base_rows]
+        bad_wit[0]["subject_system"] = "ct_witness_appearance"
+        bad_wit[0]["subject_identifier"] = WITNESS_REVISION_HOLDS[0]
+        _mutate_episodes(bad_wit)
+        with pytest.raises(pp.PrivacyAuditError, match="Revised witness appearance"):
+            pp.audit_export_dir(rel_dir)
+
+        # Held hearing representation
+        bad_rep = [dict(r) for r in base_rows]
+        bad_rep[0]["relationship_type"] = "testified_representing"
+        bad_rep[0]["subject_system"] = "ct_witness_appearance"
+        bad_rep[0]["subject_identifier"] = REPRESENTATION_HOLDS[0]
+        _mutate_episodes(bad_rep)
+        with pytest.raises(pp.PrivacyAuditError, match="Unsupported hearing representation"):
+            pp.audit_export_dir(rel_dir)
+
+        # Disputed hearing UEI
+        bad_uei = [dict(r) for r in base_rows]
+        bad_uei[0]["relationship_type"] = "testified_representing"
+        bad_uei[0]["object_system"] = "sam"
+        bad_uei[0]["object_identifier"] = DISPUTED_HEARING_UEIS[0]
+        _mutate_episodes(bad_uei)
+        with pytest.raises(pp.PrivacyAuditError, match="Disputed hearing target UEI"):
+            pp.audit_export_dir(rel_dir)
+
+        # Unsorted rows
+        _mutate_episodes(list(reversed(base_rows)), sort=False)
+        with pytest.raises(pp.PrivacyAuditError, match="not sorted"):
+            pp.audit_export_dir(rel_dir)
+    finally:
+        ep_path.write_bytes(ep_orig_bytes)
+
+    # 3. Direct WITNESS_REVISION_HOLDS fail-closed check on witness_appearance_decisions.parquet
+    wd_path = rel_dir / "witness_appearance_decisions.parquet"
+    wd_orig = pq.read_table(wd_path)
+    for col in ("witness_key", "witness_key_current"):
+        wd_rows = wd_orig.to_pylist()
+        wd_rows[0][col] = WITNESS_REVISION_HOLDS[0]
+        pp._write_optimized_parquet(
+            pa.Table.from_pylist(wd_rows, schema=wd_orig.schema),
+            wd_path,
+            pp.PUBLIC_TABLE_MAP["witness_appearance_decisions"].sort_keys,
+        )
+        with pytest.raises(pp.PrivacyAuditError, match="Revised witness appearance"):
+            pp.audit_export_dir(rel_dir)
+    assert set(EPISODE_END_KINDS) == {"exact", "open_as_of", "unknown", "point_event", "assumed_open_rule"}
 
 
 def test_audit_refuses_reinstated_appearance_even_on_an_existing_public_person(tmp_path: Path) -> None:

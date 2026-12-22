@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace as dc_replace
 from datetime import UTC, date, datetime
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1434,3 +1435,549 @@ def test_publish_sidecar_local_dir_uses_origin_cas_not_cdn_weak_or_stale_etag(tm
     finally:
         server.shutdown()
         server.server_close()
+
+
+# ---------------------------------------------------------------------------
+# 6. Wave 2B (seed-v68): array ODCS, Iceberg leaf field IDs, relationship_episodes
+# ---------------------------------------------------------------------------
+
+
+def _build_realistic_v68_16_table_export(
+    root: Path,
+    *,
+    public_base_url: str = "https://data.spicygov.ai",
+    release_id: str = "urn:spicyentities:release:seed-v68:abcdef123456",
+    r2_bucket: str | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    """Create a realistic seed-v68 compiled catalog with exact ODCS types and export all 16 public tables."""
+    cat_dir = root / "compiled-catalog"
+    data_dir = root / "compiled-data"
+    cat_dir.mkdir(parents=True, exist_ok=True)
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    as_of_day = date(2026, 12, 22)
+    now_ts = datetime(2026, 12, 22, 0, 0, tzinfo=UTC)
+
+    people = pa.table(
+        {
+            "person_id": pa.array(["person:0000000000000001", "person:9999999999999999"], type=pa.string()),
+            "canonical_name": pa.array(["Schumer, Charles E.", "Private Citizen"], type=pa.string()),
+            "normalized_name": pa.array(["charles e schumer", "private citizen"], type=pa.string()),
+            "birth_year": pa.array([1950, 1980], type=pa.int64()),
+            "primary_role": pa.array(["legislator", "witness"], type=pa.string()),
+            "status": pa.array(["active", "active"], type=pa.string()),
+            "audience": pa.array(["publishable", "internal_evidence_only"], type=pa.string()),
+        }
+    )
+    organizations = pa.table(
+        {
+            "org_id": pa.array(["org:0000000000000001", "org:0000000000000002", "org:9999999999999999"], type=pa.string()),
+            "canonical_name": pa.array(["Environmental Protection Agency", "Acme Corp", "Private Trust"], type=pa.string()),
+            "org_kind": pa.array(["federal_agency", "sec_registrant", "corporation"], type=pa.string()),
+            "parent_org_id": pa.array([None, None, None], type=pa.string()),
+            "state": pa.array(["DC", "DE", "NV"], type=pa.string()),
+            "country": pa.array(["US", "US", "US"], type=pa.string()),
+            "status": pa.array(["active", "merged", "active"], type=pa.string()),
+            "audience": pa.array(["publishable", "publishable", "internal_evidence_only"], type=pa.string()),
+        }
+    )
+    government_units = pa.table(
+        {
+            "gov_unit_id": pa.array(["gov_unit:0000000000000001"], type=pa.string()),
+            "unit_kind": pa.array(["state"], type=pa.string()),
+            "canonical_name": pa.array(["State of New York"], type=pa.string()),
+            "parent_gov_unit_id": pa.array([None], type=pa.string()),
+            "valid_from": pa.array([date(1788, 7, 26)], type=pa.date32()),
+            "valid_through": pa.array([None], type=pa.date32()),
+            "recorded_at": pa.array([now_ts], type=pa.timestamp("us", tz="UTC")),
+            "source_sha256": pa.array(["a" * 64], type=pa.string()),
+            "evidence_locator": pa.array(["census:state:36"], type=pa.string()),
+            "audience": pa.array(["publishable"], type=pa.string()),
+        }
+    )
+    government_unit_codes = pa.table(
+        {
+            "source_system": pa.array(["census_state_fips"], type=pa.string()),
+            "source_identifier": pa.array(["36"], type=pa.string()),
+            "gov_unit_id": pa.array(["gov_unit:0000000000000001"], type=pa.string()),
+            "valid_from": pa.array([date(1788, 7, 26)], type=pa.date32()),
+            "valid_through": pa.array([None], type=pa.date32()),
+            "recorded_at": pa.array([now_ts], type=pa.timestamp("us", tz="UTC")),
+            "source_sha256": pa.array(["a" * 64], type=pa.string()),
+            "evidence_locator": pa.array(["census:state:36"], type=pa.string()),
+            "audience": pa.array(["publishable"], type=pa.string()),
+        }
+    )
+    government_unit_events = pa.table(
+        {
+            "gov_unit_id": pa.array(["gov_unit:0000000000000001"], type=pa.string()),
+            "successor_id": pa.array(["gov_unit:0000000000000001"], type=pa.string()),
+            "effective_on": pa.array([date(1788, 7, 26)], type=pa.date32()),
+            "event_kind": pa.array(["created"], type=pa.string()),
+            "recorded_at": pa.array([now_ts], type=pa.timestamp("us", tz="UTC")),
+            "source_sha256": pa.array(["a" * 64], type=pa.string()),
+            "evidence_locator": pa.array(["census:state:36"], type=pa.string()),
+            "audience": pa.array(["publishable"], type=pa.string()),
+        }
+    )
+    entity_resolution = pa.table(
+        {
+            "entity_id": pa.array(
+                ["person:0000000000000001", "org:0000000000000001", "org:0000000000000002", "gov_unit:0000000000000001"],
+                type=pa.string(),
+            ),
+            "entity_kind": pa.array(["person", "organization", "organization", "gov_unit"], type=pa.string()),
+            "status": pa.array(["active", "active", "merged", "active"], type=pa.string()),
+            "resolution_status": pa.array(["current", "current", "redirected", "current"], type=pa.string()),
+            "current_entity_id": pa.array(
+                ["person:0000000000000001", "org:0000000000000001", "org:0000000000000001", "gov_unit:0000000000000001"],
+                type=pa.string(),
+            ),
+            "successor_entity_ids": pa.array([None, None, None, None], type=pa.large_string()),
+            "current_successor_entity_ids": pa.array([None, None, None, None], type=pa.large_string()),
+            "audience": pa.array(["publishable", "publishable", "publishable", "publishable"], type=pa.string()),
+            "as_of": pa.array([as_of_day] * 4, type=pa.date32()),
+        }
+    )
+    person_crosswalk = pa.table(
+        {
+            "person_id": pa.array(["person:0000000000000001"], type=pa.string()),
+            "as_of": pa.array([as_of_day], type=pa.date32()),
+            "canonical_name": pa.array(["Schumer, Charles E."], type=pa.string()),
+            "primary_role": pa.array(["legislator"], type=pa.string()),
+            "birth_year": pa.array([1950], type=pa.int64()),
+            "status": pa.array(["active"], type=pa.string()),
+            "audience": pa.array(["publishable"], type=pa.string()),
+            "bioguide_id": pa.array(["S000148"], type=pa.string()),
+            "fjc_nid": pa.array([None], type=pa.string()),
+            "courtlistener_person_id": pa.array([None], type=pa.string()),
+            "scdb_justice_id": pa.array([None], type=pa.string()),
+            "fec_candidate_id": pa.array(["S8NY00082"], type=pa.string()),
+            "npi": pa.array([None], type=pa.string()),
+            "identifier_count": pa.array([3], type=pa.int64()),
+            "affiliation_count": pa.array([1], type=pa.int64()),
+            "icpsr_id": pa.array(["14858"], type=pa.string()),
+            "fec_candidate_ids": pa.array([["H0NY16010", "S8NY00082"]], type=pa.list_(pa.string())),
+            "has_multiple_fec_candidates": pa.array([True], type=pa.bool_()),
+            "icpsr_ids": pa.array([["14858"]], type=pa.list_(pa.string())),
+        }
+    )
+    organization_crosswalk = pa.table(
+        {
+            "org_id": pa.array(["org:0000000000000001", "org:0000000000000002"], type=pa.string()),
+            "as_of": pa.array([as_of_day] * 2, type=pa.date32()),
+            "canonical_name": pa.array(["Environmental Protection Agency", "Acme Corp"], type=pa.string()),
+            "org_kind": pa.array(["federal_agency", "sec_registrant"], type=pa.string()),
+            "parent_org_id": pa.array([None, None], type=pa.string()),
+            "status": pa.array(["active", "merged"], type=pa.string()),
+            "audience": pa.array(["publishable", "publishable"], type=pa.string()),
+            "agency_id": pa.array(["environmental-protection-agency", None], type=pa.string()),
+            "agency_code": pa.array(["EPA", None], type=pa.string()),
+            "uei": pa.array([None, "V7K5K6LMN1P2"], type=pa.string()),
+            "ein": pa.array([None, "410417775"], type=pa.string()),
+            "sec_cik": pa.array([None, "0000066740"], type=pa.string()),
+            "fec_committee_id": pa.array([None, None], type=pa.string()),
+            "lda_registrant_id": pa.array([None, None], type=pa.string()),
+            "lda_client_id": pa.array([None, None], type=pa.string()),
+            "state": pa.array(["DC", "DE"], type=pa.string()),
+            "country": pa.array(["US", "US"], type=pa.string()),
+            "identifier_count": pa.array([1, 2], type=pa.int64()),
+            "affiliated_person_count": pa.array([0, 0], type=pa.int64()),
+            "regulations_gov_agency_codes": pa.array([["EPA", "EPA-HQ"], None], type=pa.list_(pa.string())),
+        }
+    )
+    entity_identifiers = pa.table(
+        {
+            "entity_kind": pa.array(["person", "person", "person", "organization", "organization", "organization"], type=pa.string()),
+            "source_system": pa.array(["bioguide", "ct_witness_appearance", "lda_lobbyist", "regulations_gov_agency", "sam", "sec"], type=pa.string()),
+            "source_identifier": pa.array(["S000148", "df92b930964b5e43", "123456", "EPA", "V7K5K6LMN1P2", "0000066740"], type=pa.string()),
+            "person_id": pa.array(["person:0000000000000001", "person:0000000000000001", "person:0000000000000001", None, None, None], type=pa.string()),
+            "org_id": pa.array([None, None, None, "org:0000000000000001", "org:0000000000000002", "org:0000000000000002"], type=pa.string()),
+            "is_primary": pa.array([True, False, False, True, True, False], type=pa.bool_()),
+            "valid_from": pa.array([date(1999, 1, 3), None, None, None, None, None], type=pa.date32()),
+            "valid_through": pa.array([None, None, None, None, None, None], type=pa.date32()),
+            "audience": pa.array(["publishable"] * 6, type=pa.string()),
+        }
+    )
+    entity_labels = pa.table(
+        {
+            "entity_id": pa.array(["person:0000000000000001", "org:0000000000000001"], type=pa.string()),
+            "label_kind": pa.array(["canonical", "canonical"], type=pa.string()),
+            "label": pa.array(["Schumer, Charles E.", "Environmental Protection Agency"], type=pa.string()),
+            "tenure": pa.array([0, 0], type=pa.int64()),
+            "entity_kind": pa.array(["person", "organization"], type=pa.string()),
+            "valid_from": pa.array([None, None], type=pa.date32()),
+            "valid_through": pa.array([None, None], type=pa.date32()),
+        }
+    )
+    entity_lifecycle_events = pa.table(
+        {
+            "event_id": pa.array(["org:0000000000000001/renamed/1970-12-02"], type=pa.string()),
+            "entity_id": pa.array(["org:0000000000000001"], type=pa.string()),
+            "entity_kind": pa.array(["organization"], type=pa.string()),
+            "event_kind": pa.array(["renamed"], type=pa.string()),
+            "effective_on": pa.array([date(1970, 12, 2)], type=pa.date32()),
+            "related_entity_id": pa.array([None], type=pa.string()),
+            "evidence": pa.array(["seed:test#epa"], type=pa.string()),
+        }
+    )
+    entity_redirects = pa.table(
+        {
+            "superseded_id": pa.array(["org:0000000000000002"], type=pa.string()),
+            "entity_kind": pa.array(["organization"], type=pa.string()),
+            "current_id": pa.array(["org:0000000000000001"], type=pa.string()),
+            "reason": pa.array(["merged"], type=pa.string()),
+            "since": pa.array([date(2026, 1, 1)], type=pa.date32()),
+        }
+    )
+    entity_judgements = pa.table(
+        {
+            "judgement_id": pa.array(["jdg-0000000000000001", "jdg-0000000000000002"], type=pa.string()),
+            "entity_kind": pa.array(["organization", "person"], type=pa.string()),
+            "left_source_system": pa.array(["sam", "bioguide"], type=pa.string()),
+            "left_source_identifier": pa.array(["V7K5K6LMN1P2", "S000148"], type=pa.string()),
+            "right_source_system": pa.array(["sec", "lda_lobbyist"], type=pa.string()),
+            "right_source_identifier": pa.array(["0000066740", "123456"], type=pa.string()),
+            "judgement": pa.array(["positive", "negative"], type=pa.string()),
+            "evidence_grade": pa.array(["E1", "E5"], type=pa.string()),
+            "method_version": pa.array(["sam-sec@1.0", "review@1.0"], type=pa.string()),
+            "actor": pa.array(["owner:test", "owner:test"], type=pa.string()),
+            "created_at": pa.array([now_ts] * 2, type=pa.timestamp("us", tz="UTC")),
+            "retracted_at": pa.array([None, None], type=pa.timestamp("us", tz="UTC")),
+            "rationale": pa.array(["Exact SEC-SAM match", "Distinct individuals"], type=pa.string()),
+            "audience": pa.array(["publishable", "internal_evidence_only"], type=pa.string()),
+        }
+    )
+    projected_relationships = pa.table(
+        {
+            "relationship_key": pa.array(["bioguide:S000148|committee_member|regulations_gov_agency:EPA"], type=pa.string()),
+            "as_of": pa.array([as_of_day], type=pa.date32()),
+            "relationship_type": pa.array(["committee_member"], type=pa.string()),
+            "subject_kind": pa.array(["person"], type=pa.string()),
+            "subject_system": pa.array(["bioguide"], type=pa.string()),
+            "subject_identifier": pa.array(["S000148"], type=pa.string()),
+            "subject_entity_id": pa.array(["person:0000000000000001"], type=pa.string()),
+            "object_kind": pa.array(["organization"], type=pa.string()),
+            "object_system": pa.array(["regulations_gov_agency"], type=pa.string()),
+            "object_identifier": pa.array(["EPA"], type=pa.string()),
+            "object_entity_id": pa.array(["org:0000000000000001"], type=pa.string()),
+            "role_detail": pa.array(["Member"], type=pa.string()),
+            "valid_from": pa.array([date(2025, 1, 3)], type=pa.date32()),
+            "valid_through": pa.array([None], type=pa.date32()),
+            "is_current": pa.array([True], type=pa.bool_()),
+            "assumed_open": pa.array([False], type=pa.bool_()),
+            "asserted_by": pa.array(["congress:committee-assignments"], type=pa.string()),
+            "episode_count": pa.array([1], type=pa.int64()),
+            "date_precision": pa.array(["exact_day"], type=pa.string()),
+            "episode_evidence": pa.array(
+                [
+                    "\x1f".join(
+                        [
+                            "2025-01-03",
+                            "",
+                            "exact_day",
+                            "publisher_stated",
+                            "congress:committee-assignments",
+                            "congress_committee_members:cmte#1",
+                        ]
+                    )
+                ],
+                type=pa.string(),
+            ),
+            "conflict": pa.array([False], type=pa.bool_()),
+            "audience": pa.array(["publishable"], type=pa.string()),
+            "observation_span_mismatch": pa.array([False], type=pa.bool_()),
+        }
+    )
+    relationship_episodes = pa.table(
+        {
+            "relationship_key": pa.array(["bioguide:S000148|committee_member|regulations_gov_agency:EPA"], type=pa.string()),
+            "asserted_by": pa.array(["congress:committee-assignments"], type=pa.string()),
+            "episode_ordinal": pa.array([1], type=pa.int64()),
+            "as_of": pa.array([as_of_day], type=pa.date32()),
+            "relationship_type": pa.array(["committee_member"], type=pa.string()),
+            "subject_kind": pa.array(["person"], type=pa.string()),
+            "subject_system": pa.array(["bioguide"], type=pa.string()),
+            "subject_identifier": pa.array(["S000148"], type=pa.string()),
+            "subject_entity_id": pa.array(["person:0000000000000001"], type=pa.string()),
+            "object_kind": pa.array(["organization"], type=pa.string()),
+            "object_system": pa.array(["regulations_gov_agency"], type=pa.string()),
+            "object_identifier": pa.array(["EPA"], type=pa.string()),
+            "object_entity_id": pa.array(["org:0000000000000001"], type=pa.string()),
+            "role_detail": pa.array(["Member"], type=pa.string()),
+            "valid_from": pa.array([date(2025, 1, 3)], type=pa.date32()),
+            "valid_through": pa.array([None], type=pa.date32()),
+            "end_kind": pa.array(["open_as_of"], type=pa.string()),
+            "date_precision": pa.array(["exact_day"], type=pa.string()),
+            "date_basis": pa.array(["publisher_stated"], type=pa.string()),
+            "observed_at": pa.array([as_of_day], type=pa.date32()),
+            "evidence_locator": pa.array(["congress_committee_members:cmte#1"], type=pa.string()),
+            "audience": pa.array(["publishable"], type=pa.string()),
+        }
+    )
+    witness_appearance_decisions = pa.table(
+        {
+            "decision_event_id": pa.array(["evt-0001"], type=pa.string()),
+            "as_of": pa.array([as_of_day], type=pa.date32()),
+            "decision": pa.array(["accepted"], type=pa.string()),
+            "rule": pa.array(["owner-witness-publication@2026-12-06"], type=pa.string()),
+            "witness_key": pa.array(["df92b930964b5e43"], type=pa.string()),
+            "witness_key_status": pa.array(["live"], type=pa.string()),
+            "witness_key_current": pa.array(["df92b930964b5e43"], type=pa.string()),
+            "lda_lobbyist_id": pa.array(["123456"], type=pa.string()),
+            "occasion": pa.array(["119-senate-test"], type=pa.string()),
+            "appearance_source": pa.array(["senate"], type=pa.string()),
+            "meeting_event_id": pa.array([1001], type=pa.int64()),
+            "chamber": pa.array(["senate"], type=pa.string()),
+            "house_event_id": pa.array([None], type=pa.int64()),
+            "ct_person_key_display": pa.array(["aaaaaaaaaaaaaaaa"], type=pa.string()),
+            "queue_id": pa.array(["rq-0000000000000001"], type=pa.string()),
+            "disposition": pa.array(["closed"], type=pa.string()),
+            "ruling": pa.array(["ratified"], type=pa.string()),
+            "audience": pa.array(["publishable"], type=pa.string()),
+        }
+    )
+
+    table_map = {
+        "people": people,
+        "organizations": organizations,
+        "entity_resolution": entity_resolution,
+        "person_crosswalk": person_crosswalk,
+        "organization_crosswalk": organization_crosswalk,
+        "entity_identifiers": entity_identifiers,
+        "entity_labels": entity_labels,
+        "entity_lifecycle_events": entity_lifecycle_events,
+        "entity_redirects": entity_redirects,
+        "entity_judgements": entity_judgements,
+        "projected_relationships": projected_relationships,
+        "witness_appearance_decisions": witness_appearance_decisions,
+        "government_units": government_units,
+        "government_unit_codes": government_unit_codes,
+        "government_unit_events": government_unit_events,
+        "relationship_episodes": relationship_episodes,
+    }
+
+    versions = []
+    for spec in pp.publication_tables(release_id):
+        dest = data_dir / "tables" / spec.layer / spec.source_filename
+        digest = _write_src_table(dest, table_map[spec.name])
+        versions.append({"dataset": spec.dataset_key, "reference": {"value": {"sha256": digest}}})
+
+    ddk_doc = {"releases": [{"id": release_id}], "versions": versions}
+    ddk_path = cat_dir / "catalog.ddk.json"
+    ddk_path.write_text(json.dumps(ddk_doc), encoding="utf-8")
+    lock_doc = {
+        "releaseId": release_id,
+        "extensions": {
+            "urn:ddk:catalog:output-set": [
+                {"path": "catalog.ddk.json", "sha256": _sha256_file(ddk_path), "role": "catalog"}
+            ]
+        },
+    }
+    (cat_dir / "catalog.lock.json").write_text(json.dumps(lock_doc), encoding="utf-8")
+
+    export_dir = root / "public-export"
+    manifest = pp.export_public_release(
+        cat_dir,
+        export_dir,
+        data_dir=data_dir,
+        base_url=f"{public_base_url.rstrip('/')}/spicyentities",
+        published_at="2026-12-22T07:22:14Z",
+        r2_bucket=r2_bucket,
+    )
+    return export_dir, manifest
+
+
+def test_v68_sidecar_arrays_iceberg_leaf_field_ids_and_relationship_episodes(tmp_path: Path) -> None:
+    """Wave 2B: v68 array ODCS conversion, Iceberg list element-id leaf mapping, and relationship_episodes gating."""
+    export_dir, manifest = _build_realistic_v68_16_table_export(tmp_path)
+    pub = ds.validate_publication_manifest(manifest, public_dir=export_dir)
+    out_dir = tmp_path / "sidecar-v68"
+
+    # 1. Verify ODCS array conversion sets physicalType='list<utf8>' and items.physicalType='utf8'
+    contracts = ds.load_public_odcs_contracts(release_id=pub.release_id)
+    pcw_props = {p["name"]: p for p in contracts["person_crosswalk"]["schema"][0]["properties"]}
+    assert pcw_props["fec_candidate_ids"]["logicalType"] == "array"
+    assert pcw_props["fec_candidate_ids"]["physicalType"] == "list<utf8>"
+    assert pcw_props["fec_candidate_ids"]["items"]["physicalType"] == "utf8"
+    assert pcw_props["icpsr_ids"]["physicalType"] == "list<utf8>"
+    assert pcw_props["icpsr_ids"]["items"]["physicalType"] == "utf8"
+    ocw_props = {p["name"]: p for p in contracts["organization_crosswalk"]["schema"][0]["properties"]}
+    assert ocw_props["regulations_gov_agency_codes"]["logicalType"] == "array"
+    assert ocw_props["regulations_gov_agency_codes"]["physicalType"] == "list<utf8>"
+    assert ocw_props["regulations_gov_agency_codes"]["items"]["physicalType"] == "utf8"
+
+    # 2. Build full 16-table sidecar bundle with schema parity check enabled
+    sidecar = ds.build_sidecar_bundle(
+        pub,
+        output_dir=out_dir / "catalog",
+        bundle_dir=out_dir,
+        bucket="spicy-regs",
+        verify_schema_parity=True,
+    )
+    pointer = json.loads((out_dir / "current.json").read_bytes())
+    assert len(pointer["iceberg_snapshots"]) == 16
+    assert len(sidecar.iceberg_avro_artifacts) == 32
+
+    # 3. Verify catalog.ddk.json: 16 hosted + 13 L1 = 29 datasets, 64 relationships, 43 derivations, array items disclosed
+    cat = json.loads((out_dir / "catalog" / "catalog.ddk.json").read_bytes())
+    assert len(cat["datasets"]) == 29
+    assert len(cat["representations"]) == 16
+    assert len(cat["relationships"]) == 64
+    ds_by_alias = {d["alias"]: d for d in cat["datasets"]}
+    assert "relationship-episodes" in ds_by_alias
+    ds_defs = cat["extensions"]["urn:ddk:catalog:assembly"]["datasetDefinitions"]
+    cat_pcw_props = {p["name"]: p for p in ds_defs["person-crosswalk"]["properties"]}
+    assert cat_pcw_props["fec_candidate_ids"]["items"]["physicalType"] == "utf8"
+    assert cat_pcw_props["icpsr_ids"]["items"]["physicalType"] == "utf8"
+    cat_ocw_props = {p["name"]: p for p in ds_defs["organization-crosswalk"]["properties"]}
+    assert cat_ocw_props["regulations_gov_agency_codes"]["items"]["physicalType"] == "utf8"
+    pe_exts = cat["extensions"]["urn:ddk:catalog:assembly"]["projectExtensions"][0]["extensions"]
+    assert len(pe_exts[ds.DERIVATIONS_EXT]) == 43
+    assert any(e["dataset"] == "relationship-episodes" for e in pe_exts[ds.LOOKUP_KEYS_EXT])
+
+    # 4. Verify exact Iceberg v2 field IDs (17/18/19/20/21 on person_crosswalk, 20/21 on organization_crosswalk, etc.)
+    #    AND verify Avro manifest column stats map strictly to leaf field IDs (NEVER container list IDs 17 or 20!).
+    rel_prefix = pointer["release_id"][:16]
+
+    def _inspect_table_iceberg(tname: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        meta_doc = json.loads((out_dir / "iceberg" / tname / "metadata" / f"{rel_prefix}.metadata.json").read_bytes())
+        man_bytes = (out_dir / "iceberg" / tname / "metadata" / f"manifest-{rel_prefix}.avro").read_bytes()
+        dfs = ds.decode_iceberg_manifest_data_files(man_bytes)
+        assert len(dfs) == 1
+        return meta_doc, dfs[0]
+
+    pcw_meta, pcw_df = _inspect_table_iceberg("person_crosswalk")
+    assert pcw_meta["last-column-id"] == 21
+    pcw_fields = {f["name"]: f for f in pcw_meta["schemas"][0]["fields"]}
+    assert pcw_fields["fec_candidate_ids"]["id"] == 17
+    assert pcw_fields["fec_candidate_ids"]["type"]["element-id"] == 18
+    assert pcw_fields["has_multiple_fec_candidates"]["id"] == 19
+    assert pcw_fields["icpsr_ids"]["id"] == 20
+    assert pcw_fields["icpsr_ids"]["type"]["element-id"] == 21
+    expected_pcw_leaf_ids = set(range(1, 17)) | {18, 19, 21}
+    assert set(pcw_df["column_sizes"]) == expected_pcw_leaf_ids
+    assert set(pcw_df["value_counts"]) == expected_pcw_leaf_ids
+    assert 17 not in pcw_df["column_sizes"] and 20 not in pcw_df["column_sizes"]
+
+    ocw_meta, ocw_df = _inspect_table_iceberg("organization_crosswalk")
+    assert ocw_meta["last-column-id"] == 21
+    ocw_fields = {f["name"]: f for f in ocw_meta["schemas"][0]["fields"]}
+    assert ocw_fields["regulations_gov_agency_codes"]["id"] == 20
+    assert ocw_fields["regulations_gov_agency_codes"]["type"]["element-id"] == 21
+    expected_ocw_leaf_ids = set(range(1, 20)) | {21}
+    assert set(ocw_df["column_sizes"]) == expected_ocw_leaf_ids
+    assert 20 not in ocw_df["column_sizes"]
+
+    pr_meta, pr_df = _inspect_table_iceberg("projected_relationships")
+    assert pr_meta["last-column-id"] == 23
+    assert {f["name"]: f["id"] for f in pr_meta["schemas"][0]["fields"]}["observation_span_mismatch"] == 23
+    assert set(pr_df["column_sizes"]) == set(range(1, 24))
+
+    ei_meta, ei_df = _inspect_table_iceberg("entity_identifiers")
+    assert ei_meta["last-column-id"] == 9
+    assert {f["name"]: f["id"] for f in ei_meta["schemas"][0]["fields"]}["audience"] == 9
+    assert set(ei_df["column_sizes"]) == set(range(1, 10))
+
+    ep_meta, ep_df = _inspect_table_iceberg("relationship_episodes")
+    assert ep_meta["last-column-id"] == 22
+    assert set(ep_df["column_sizes"]) == set(range(1, 23))
+
+    # 5. Offline bundle verifier passes cleanly on all 16 tables / 32 Avro files
+    ver = ds.verify_local_bundle(out_dir)
+    assert ver["verified"] is True
+    assert ver["tables"] == 16
+    assert ver["catalog_datasets"] == 29
+    assert ver["iceberg_avro_checked"] == 32
+
+
+def test_v68_sidecar_fails_closed_on_container_list_field_id_and_bad_coverage_ledger(tmp_path: Path) -> None:
+    """Wave 2B fail-closed guards: non-leaf list container field IDs in Avro manifests and bad coverageLedger entries."""
+    export_dir, manifest = _build_realistic_v68_16_table_export(tmp_path)
+
+    # 1. Fail-closed validate_publication_manifest on tampered coverageLedger
+    bad_sha = deepcopy(manifest)
+    bad_sha["coverageLedger"]["sha256"] = "not-a-sha"
+    with pytest.raises(ds.SidecarError, match="coverageLedger has invalid sha256"):
+        ds.validate_publication_manifest(bad_sha)
+
+    bad_path = deepcopy(manifest)
+    bad_path["coverageLedger"]["path"] = "releases/../evil/coverage_ledger.json"
+    with pytest.raises(ds.SidecarError, match="Invalid coverageLedger\\.path"):
+        ds.validate_publication_manifest(bad_path)
+
+    bad_url = deepcopy(manifest)
+    bad_url["coverageLedger"]["url"] = "https://data.spicygov.ai/generations/coverage_ledger.json"
+    with pytest.raises(ds.SidecarError, match="coverageLedger\\.url"):
+        ds.validate_publication_manifest(bad_url)
+
+    # 2. Fail-closed Avro manifest stats using container list field ID 17 instead of element-id 18
+    pub = ds.validate_publication_manifest(manifest, public_dir=export_dir)
+    out_dir = tmp_path / "sidecar-bad-fid"
+    sidecar = ds.build_sidecar_bundle(pub, output_dir=out_dir / "catalog", bundle_dir=out_dir, bucket="spicy-regs")
+    pointer = json.loads((out_dir / "current.json").read_bytes())
+    rel_prefix = pointer["release_id"][:16]
+    pcw_meta = json.loads((out_dir / "iceberg" / "person_crosswalk" / "metadata" / f"{rel_prefix}.metadata.json").read_bytes())
+    snap_id = pcw_meta["current-snapshot-id"]
+    bad_stats = ds.ParquetFooterStats(
+        byte_size=manifest["tables"]["person_crosswalk"]["bytes"],
+        footer_sha256="0" * 64,
+        num_rows=manifest["tables"]["person_crosswalk"]["rows"],
+        num_row_groups=1,
+        split_offsets=(4,),
+        column_sizes={1: 100, 17: 50},  # 17 is list container, NOT primitive leaf 18!
+        value_counts={1: 1, 17: 2},
+        null_value_counts={1: 0, 17: 0},
+    )
+    bad_man_bytes, _ = ds.build_iceberg_v2_manifest_and_list(
+        iceberg_schema=pcw_meta["schemas"][0],
+        snapshot_id=snap_id,
+        data_file_url=manifest["tables"]["person_crosswalk"]["url"],
+        file_size_in_bytes=manifest["tables"]["person_crosswalk"]["bytes"],
+        record_count=manifest["tables"]["person_crosswalk"]["rows"],
+        manifest_url=f"https://data.spicygov.ai/ddk-catalogs/spicyentities/releases/{pointer['release_id']}/iceberg/person_crosswalk/metadata/manifest-{rel_prefix}.avro",
+        footer_stats=bad_stats,
+    )
+    bad_man_path = out_dir / "iceberg" / "person_crosswalk" / "metadata" / f"manifest-{rel_prefix}.avro"
+    bad_man_path.write_bytes(bad_man_bytes)
+    with pytest.raises(ds.SidecarError, match="non-leaf field ID"):
+        ds.verify_local_bundle(out_dir)
+
+    tampered_arts = tuple(
+        dc_replace(a, data=bad_man_bytes, sha256=hashlib.sha256(bad_man_bytes).hexdigest())
+        if (a.table_name == "person_crosswalk" and a.kind == "manifest")
+        else a
+        for a in sidecar.iceberg_avro_artifacts
+    )
+    tampered_sidecar = dc_replace(sidecar, iceberg_avro_artifacts=tampered_arts)
+    with pytest.raises(ds.SidecarError, match="non-leaf/unknown field ID"):
+        ds.audit_sidecar_bundle(tampered_sidecar)
+
+
+@pytest.mark.ddk_integration("DDK_DOCSPEC_BINARY")
+def test_v68_sidecar_real_docspec_recipe_gate(tmp_path: Path) -> None:
+    """Real DocSpec integration: verify both seed-v30 and seed-v68 sidecar bundles pass DocSpec SQL recipe gate."""
+    docspec_bin = Path(os.environ["DDK_DOCSPEC_BINARY"])
+    for label, builder, expected_tables in (
+        ("v30", _build_realistic_12_table_export, 12),
+        ("v68", _build_realistic_v68_16_table_export, 16),
+    ):
+        export_dir, manifest = builder(tmp_path / label)
+        pub = ds.validate_publication_manifest(manifest, public_dir=export_dir)
+        out_dir = tmp_path / f"sidecar-{label}"
+        sidecar = ds.build_sidecar_bundle(
+            pub,
+            output_dir=out_dir / "catalog",
+            bundle_dir=out_dir,
+            bucket="spicy-regs",
+            docspec=docspec_bin,
+            require_docspec_recipe_gate=True,
+            verify_schema_parity=True,
+        )
+        audit = ds.audit_sidecar_bundle(sidecar)
+        assert audit["passed"] is True
+        assert audit["tables"] == expected_tables
+        assert len(sidecar.iceberg_avro_artifacts) == expected_tables * 2
+        ver = ds.verify_local_bundle(out_dir)
+        assert ver["verified"] is True
+        assert ver["tables"] == expected_tables

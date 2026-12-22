@@ -29,7 +29,6 @@ import re
 import tempfile
 import threading
 import urllib.parse
-from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -45,14 +44,26 @@ from spicyentities.guards import (
     CONTRIBUTION_TABLE_PATTERNS,
     DISCLOSURE_TABLE_PATTERNS,
     DISPUTED_HEARING_UEIS,
+    EPISODE_END_KINDS,
     RELATIONSHIP_AUDIENCE_RULES,
     REPRESENTATION_HOLDS,
     WITNESS_REVISION_HOLDS,
 )
 
 SCHEMA_VERSION = "spicyentities.publication.v1"
+COVERAGE_LEDGER_SCHEMA_VERSION = "spicyentities.coverage_ledger.v1"
+COVERAGE_LEDGER_FILENAME = "coverage_ledger.json"
 DEFAULT_BASE_URL = "https://data.spicygov.ai/spicyentities"
 DEFAULT_R2_PREFIX = "spicyentities"
+_SYNTHETIC_SEED_EIN = "999999902"
+_SYNTHETIC_SEED_ORG_NAME = "Example Medical Association"
+_FORBIDDEN_LEDGER_PATH_RE = re.compile(
+    r"(?:/[Uu]sers/|/[Hh]ome/|\x7e/|\.[g]emini\b|\b[a]ntigravity\b|file://|/[p]rivate/)",
+    re.IGNORECASE,
+)
+_OPAQUE_ENTITY_ID_RE = re.compile(r"\b(?:person|org|gov_unit):[0-9a-f]{16}\b")
+_HEX16_TOKEN_RE = re.compile(r"\b[0-9a-f]{16}\b")
+_HELD_WITNESS_SET: frozenset[str] = frozenset(WITNESS_REVISION_HOLDS)
 
 # Parquet optimization parameters (ss-y27e, ss-bx9u): ZSTD level 6, selective
 # low-cardinality dictionary encoding (<64 KiB dictionary pages), row-group
@@ -131,8 +142,11 @@ PARQUET_NO_DICTIONARY_COLUMNS: frozenset[str] = frozenset(
         "courtlistener_person_id",
         "scdb_justice_id",
         "fec_candidate_id",
+        "fec_candidate_ids",
         "npi",
         "icpsr_id",
+        "icpsr_ids",
+        "regulations_gov_agency_codes",
         "meeting_event_id",
         "house_event_id",
     }
@@ -326,9 +340,46 @@ GOVERNMENT_TABLES = (
     PublicTableSpec("government_unit_events", "linked", "government-unit-events.parquet",
                     ("gov_unit_id", "effective_on", "successor_id", "event_kind")),
 )
-PUBLIC_TABLE_MAP: Mapping[str, PublicTableSpec] = {spec.name: spec for spec in (*PUBLIC_TABLES, *GOVERNMENT_TABLES)}
+EPISODE_TABLES = (
+    PublicTableSpec(
+        "relationship_episodes",
+        "answers",
+        "relationship-episodes.parquet",
+        ("relationship_key", "asserted_by", "episode_ordinal"),
+    ),
+)
+PUBLIC_TABLE_MAP: Mapping[str, PublicTableSpec] = {
+    spec.name: spec for spec in (*PUBLIC_TABLES, *GOVERNMENT_TABLES, *EPISODE_TABLES)
+}
 ALLOWED_PUBLIC_TABLE_NAMES = frozenset(spec.name for spec in PUBLIC_TABLES)
 GOVERNMENT_NAMES = frozenset(spec.name for spec in GOVERNMENT_TABLES)
+EPISODE_NAMES = frozenset(spec.name for spec in EPISODE_TABLES)
+RELATIONSHIP_EPISODES_REQUIRED_COLUMNS: frozenset[str] = frozenset(
+    {
+        "relationship_key",
+        "asserted_by",
+        "episode_ordinal",
+        "as_of",
+        "relationship_type",
+        "subject_kind",
+        "subject_system",
+        "subject_identifier",
+        "subject_entity_id",
+        "object_kind",
+        "object_system",
+        "object_identifier",
+        "object_entity_id",
+        "role_detail",
+        "valid_from",
+        "valid_through",
+        "end_kind",
+        "date_precision",
+        "date_basis",
+        "observed_at",
+        "evidence_locator",
+        "audience",
+    }
+)
 
 
 def seed_revision(release_id: str) -> int | None:
@@ -338,7 +389,10 @@ def seed_revision(release_id: str) -> int | None:
 
 def publication_tables(release_id: str) -> tuple[PublicTableSpec, ...]:
     """A release must carry all tables introduced by its seed revision."""
-    if (seed_revision(release_id) or 0) >= 59:
+    rev = seed_revision(release_id) or 0
+    if rev >= 68:
+        return (*PUBLIC_TABLES, *GOVERNMENT_TABLES, *EPISODE_TABLES)
+    if rev >= 59:
         return (*PUBLIC_TABLES, *GOVERNMENT_TABLES)
     return PUBLIC_TABLES
 
@@ -1873,39 +1927,251 @@ def _held_witness(system, identifier):
                    pc.is_in(identifier, value_set=pa.array(WITNESS_REVISION_HOLDS)))
 
 
-def _hold_revised_witnesses(people: pa.Table, identifiers: pa.Table, crosswalk: pa.Table):
-    """Filter the public copy only. Never substitute a new anchor for a held primary."""
-    if not {"source_system", "source_identifier"} <= set(identifiers.column_names):
-        return people, identifiers, {}
-    mask = _held_witness(identifiers["source_system"], identifiers["source_identifier"])
-    if not pc.any(mask).as_py():
-        return people, identifiers, {}
-    held = identifiers.filter(mask)
-    # Withhold historical keys from search as well, but only current keys
-    # contribute to the primary anchor and the identifier count at as_of.
-    days = pc.unique(crosswalk["as_of"])
-    if len(days) != 1 or days.null_count:
-        raise PrivacyAuditError("Expected one crosswalk date for revised witness appearances")
-    for col, compare in (("valid_from", pc.less_equal), ("valid_through", pc.greater_equal)):
-        held = held.filter(pc.fill_null(compare(held[col], days[0]), True))
-    primary = held.filter(held["is_primary"])["person_id"]
-    people = people.filter(pc.invert(pc.is_in(people["person_id"], value_set=primary)))
-    # The caller restricts every table, including the remaining identifiers,
-    # to those public people before building search and the resolver.
-    return people, identifiers.filter(pc.invert(mask)), Counter(held["person_id"].to_pylist())
+def _grouped_audience_counts(
+    raw_tbl: pa.Table,
+    pub_tbl: pa.Table,
+    key_col: str,
+) -> dict[str, dict[str, int]]:
+    """Compute strictly aggregate total/publishable/internal row counts grouped by a closed-vocabulary column."""
+    if key_col not in raw_tbl.column_names:
+        return {}
+
+    def _counts(tbl: pa.Table) -> dict[str, int]:
+        if tbl.num_rows == 0 or key_col not in tbl.column_names:
+            return {}
+        out: dict[str, int] = {}
+        vc = pc.value_counts(_as_string_col(tbl[key_col]).combine_chunks())
+        for entry in vc.to_pylist():
+            val = entry["values"]
+            k = str(val).strip() if val is not None and str(val).strip() else "unknown"
+            out[k] = out.get(k, 0) + int(entry["counts"])
+        return out
+
+    raw_counts = _counts(raw_tbl)
+    pub_counts = _counts(pub_tbl)
+    all_keys = sorted(set(raw_counts) | set(pub_counts))
+    return {
+        k: {
+            "total": raw_counts.get(k, 0),
+            "publishable": pub_counts.get(k, 0),
+            "internal": raw_counts.get(k, 0) - pub_counts.get(k, 0),
+        }
+        for k in all_keys
+    }
 
 
-def _public_identifier_counts(crosswalk, removed):
-    """Deduct only withheld appearances counted on the release date."""
-    if not removed:
-        return crosswalk
-    col = "identifier_count"
-    positions = pc.index_in(crosswalk["person_id"], value_set=pa.array(list(removed)))
-    delta = pc.fill_null(pc.take(pa.array(list(removed.values())), positions), 0)
-    counts = pc.subtract_checked(crosswalk[col], delta)
-    if pc.any(pc.and_(pc.is_valid(positions), pc.less(counts, 1))).as_py():
-        raise PrivacyAuditError("Revised hearing links would leave a public person without an identifier")
-    return crosswalk.set_column(crosswalk.schema.get_field_index(col), crosswalk.schema.field(col), counts)
+def _extract_as_of(table: pa.Table) -> str | None:
+    if "as_of" not in table.column_names or table.num_rows == 0:
+        return None
+    col = pc.drop_null(table["as_of"])
+    if len(col) == 0:
+        return None
+    max_val = pc.max(col).as_py()
+    if max_val is None:
+        return None
+    return max_val.isoformat() if hasattr(max_val, "isoformat") else str(max_val)
+
+
+def _count_matching_rows(table: pa.Table, column: str, value: str) -> int:
+    if column not in table.column_names or table.num_rows == 0:
+        return 0
+    mask = pc.fill_null(pc.equal(_as_string_col(table[column]), value), False)
+    return int(pc.sum(mask).as_py() or 0)
+
+
+def _count_system_identifier_rows(table: pa.Table, system: str, identifier: str) -> int:
+    if not {"source_system", "source_identifier"} <= set(table.column_names) or table.num_rows == 0:
+        return 0
+    mask = pc.and_(
+        pc.fill_null(pc.equal(_as_string_col(table["source_system"]), system), False),
+        pc.fill_null(pc.equal(_as_string_col(table["source_identifier"]), identifier), False),
+    )
+    return int(pc.sum(mask).as_py() or 0)
+
+
+def _build_coverage_ledger(
+    *,
+    release_id: str,
+    lock_sha256: str,
+    as_of: str,
+    generated_at: str,
+    people_total: int,
+    people_publishable: int,
+    people_by_role: Mapping[str, Mapping[str, int]],
+    orgs_total: int,
+    orgs_publishable: int,
+    orgs_by_kind: Mapping[str, Mapping[str, int]],
+    identifiers_total: int,
+    identifiers_publishable: int,
+    held_witness_revision_keys: int,
+    relationships_total: int,
+    relationships_publishable: int,
+    relationships_by_type: Mapping[str, Mapping[str, int]],
+    episodes_counts: Mapping[str, int] | None,
+    synthetic_internal_rows: int,
+    ein_total: int,
+    ein_publishable: int,
+) -> dict[str, Any]:
+    """Assemble the strictly aggregate, zero-PII ``coverage_ledger.json`` sidecar document."""
+    relationships_section: dict[str, Any] = {
+        "total": relationships_total,
+        "publishable": relationships_publishable,
+        "internal": relationships_total - relationships_publishable,
+        "byRelationshipType": {k: dict(v) for k, v in sorted(relationships_by_type.items())},
+    }
+    if episodes_counts is not None:
+        relationships_section["episodes"] = dict(episodes_counts)
+    return {
+        "schemaVersion": COVERAGE_LEDGER_SCHEMA_VERSION,
+        "releaseId": release_id,
+        "lockSha256": lock_sha256,
+        "asOf": as_of,
+        "generatedAt": generated_at,
+        "entities": {
+            "people": {
+                "total": people_total,
+                "publishable": people_publishable,
+                "internal": people_total - people_publishable,
+                "byPrimaryRole": {k: dict(v) for k, v in sorted(people_by_role.items())},
+            },
+            "organizations": {
+                "total": orgs_total,
+                "publishable": orgs_publishable,
+                "internal": orgs_total - orgs_publishable,
+                "byOrgKind": {k: dict(v) for k, v in sorted(orgs_by_kind.items())},
+            },
+        },
+        "identifiers": {
+            "total": identifiers_total,
+            "publishable": identifiers_publishable,
+            "internal": identifiers_total - identifiers_publishable,
+            "heldWitnessRevisionKeys": held_witness_revision_keys,
+        },
+        "relationships": relationships_section,
+        "syntheticSeedNotes": {
+            "constructedFixtures": [
+                {
+                    "identifierScheme": "ein",
+                    "identifierValue": _SYNTHETIC_SEED_EIN,
+                    "label": _SYNTHETIC_SEED_ORG_NAME,
+                    "audience": "internal_evidence_only",
+                    "internalRows": synthetic_internal_rows,
+                    "publicRows": 0,
+                    "note": (
+                        "Constructed internal seed fixture (ein=999999902, Example Medical Association) "
+                        "used for EIN non-merge-key guard coverage; strictly excluded from public exports."
+                    ),
+                }
+            ],
+            "irsRosterEinIdentifiers": {
+                "sourceSystem": "ein",
+                "total": ein_total,
+                "publishable": ein_publishable,
+                "internal": ein_total - ein_publishable,
+            },
+            "publicRows": 0,
+        },
+    }
+
+
+def _validate_coverage_ledger_doc(
+    doc: Any,
+    raw_text: str,
+    *,
+    expected_release_id: str | None = None,
+    expected_lock_sha256: str | None = None,
+) -> None:
+    """Fail-closed validation of ``coverage_ledger.json`` schema, aggregate counts, and zero private paths/PII."""
+    if not isinstance(doc, Mapping):
+        raise ValueError("coverage_ledger.json must be a JSON object")
+    if doc.get("schemaVersion") != COVERAGE_LEDGER_SCHEMA_VERSION:
+        raise ValueError(
+            f"Unsupported coverage_ledger.json schemaVersion {doc.get('schemaVersion')!r}; "
+            f"expected {COVERAGE_LEDGER_SCHEMA_VERSION!r}"
+        )
+    if expected_release_id is not None and doc.get("releaseId") != expected_release_id:
+        raise ValueError(
+            f"coverage_ledger.json releaseId {doc.get('releaseId')!r} != manifest {expected_release_id!r}"
+        )
+    if expected_lock_sha256 is not None and doc.get("lockSha256") != expected_lock_sha256:
+        raise ValueError(
+            f"coverage_ledger.json lockSha256 {doc.get('lockSha256')!r} != manifest {expected_lock_sha256!r}"
+        )
+    for key in ("releaseId", "lockSha256", "asOf", "generatedAt"):
+        val = doc.get(key)
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"coverage_ledger.json missing valid {key!r}")
+
+    bad_match = _FORBIDDEN_LEDGER_PATH_RE.search(raw_text)
+    if bad_match is not None:
+        raise PrivacyAuditError(f"coverage_ledger.json contains forbidden private path/string {bad_match.group(0)!r}")
+    if _OPAQUE_ENTITY_ID_RE.search(raw_text):
+        raise PrivacyAuditError("coverage_ledger.json must contain strictly aggregate counts, not entity IDs")
+    for token in _HEX16_TOKEN_RE.findall(raw_text):
+        if token in _HELD_WITNESS_SET:
+            raise PrivacyAuditError("coverage_ledger.json must not disclose held witness revision keys")
+
+    def _check_nonneg_int(val: Any, label: str) -> int:
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ValueError(f"coverage_ledger.json {label} must be a non-negative integer, got {val!r}")
+        return val
+
+    def _check_tpi(section: Any, label: str) -> None:
+        if not isinstance(section, Mapping):
+            raise ValueError(f"coverage_ledger.json {label} must be an object")
+        total = _check_nonneg_int(section.get("total"), f"{label}.total")
+        pub = _check_nonneg_int(section.get("publishable"), f"{label}.publishable")
+        internal = _check_nonneg_int(section.get("internal"), f"{label}.internal")
+        if total != pub + internal:
+            raise ValueError(f"coverage_ledger.json {label}: total ({total}) != publishable ({pub}) + internal ({internal})")
+
+    entities = doc.get("entities")
+    if not isinstance(entities, Mapping):
+        raise ValueError("coverage_ledger.json missing entities object")
+    for sub, group_key in (("people", "byPrimaryRole"), ("organizations", "byOrgKind")):
+        sec = entities.get(sub)
+        _check_tpi(sec, f"entities.{sub}")
+        groups = sec.get(group_key)
+        if not isinstance(groups, Mapping):
+            raise ValueError(f"coverage_ledger.json entities.{sub}.{group_key} must be an object")
+        for gname, gcounts in groups.items():
+            if not isinstance(gname, str) or not gname.strip():
+                raise ValueError(f"coverage_ledger.json entities.{sub}.{group_key} has invalid key {gname!r}")
+            _check_tpi(gcounts, f"entities.{sub}.{group_key}.{gname}")
+
+    identifiers = doc.get("identifiers")
+    _check_tpi(identifiers, "identifiers")
+    _check_nonneg_int(identifiers.get("heldWitnessRevisionKeys"), "identifiers.heldWitnessRevisionKeys")
+
+    relationships = doc.get("relationships")
+    _check_tpi(relationships, "relationships")
+    by_rtype = relationships.get("byRelationshipType")
+    if not isinstance(by_rtype, Mapping):
+        raise ValueError("coverage_ledger.json relationships.byRelationshipType must be an object")
+    for rtype, rcounts in by_rtype.items():
+        if not isinstance(rtype, str) or not rtype.strip():
+            raise ValueError(f"coverage_ledger.json relationships.byRelationshipType has invalid key {rtype!r}")
+        _check_tpi(rcounts, f"relationships.byRelationshipType.{rtype}")
+    if "episodes" in relationships:
+        _check_tpi(relationships.get("episodes"), "relationships.episodes")
+
+    synth = doc.get("syntheticSeedNotes")
+    if not isinstance(synth, Mapping):
+        raise ValueError("coverage_ledger.json missing syntheticSeedNotes object")
+    if synth.get("publicRows") != 0 or isinstance(synth.get("publicRows"), bool):
+        raise PrivacyAuditError(f"coverage_ledger.json syntheticSeedNotes.publicRows must be 0, got {synth.get('publicRows')!r}")
+    fixtures = synth.get("constructedFixtures")
+    if not isinstance(fixtures, list) or not fixtures:
+        raise ValueError("coverage_ledger.json syntheticSeedNotes.constructedFixtures must be a non-empty list")
+    for idx, item in enumerate(fixtures):
+        if not isinstance(item, Mapping):
+            raise ValueError(f"coverage_ledger.json syntheticSeedNotes.constructedFixtures[{idx}] must be an object")
+        if item.get("publicRows") != 0 or isinstance(item.get("publicRows"), bool):
+            raise PrivacyAuditError(
+                f"coverage_ledger.json syntheticSeedNotes.constructedFixtures[{idx}].publicRows must be 0"
+            )
+        _check_nonneg_int(item.get("internalRows"), f"syntheticSeedNotes.constructedFixtures[{idx}].internalRows")
+    _check_tpi(synth.get("irsRosterEinIdentifiers"), "syntheticSeedNotes.irsRosterEinIdentifiers")
 
 
 def _filter_in_set(table: pa.Table, column: str, allowed: pa.Array, *, allow_null: bool = False) -> pa.Table:
@@ -2845,16 +3111,31 @@ def _run_audit_export_dir(
                         f"entity_identifiers: {lk} ~ {rk}"
                     )
 
-    # Check BOTH projected_relationships AND entity_relationships (if planted)
+    # Check projected_relationships, relationship_episodes (rev >= 68), AND entity_relationships (if planted)
     rel_count = 0
-    for rel_name in ("projected_relationships", "entity_relationships"):
+    valid_end_kinds_arr = pa.array(EPISODE_END_KINDS, type=pa.string())
+    for rel_name in ("projected_relationships", "relationship_episodes", "entity_relationships"):
         if rel_name not in tables:
             continue
         rt = tables[rel_name]
         if rel_name == "projected_relationships":
             rel_count = rt.num_rows
+        if rel_name == "relationship_episodes":
+            missing_ep_cols = sorted(RELATIONSHIP_EPISODES_REQUIRED_COLUMNS - set(rt.column_names))
+            if missing_ep_cols:
+                violations.append(f"relationship_episodes.parquet missing required column(s): {missing_ep_cols}")
+            if "end_kind" in rt.column_names and rt.num_rows > 0:
+                ek_col = _as_string_col(rt["end_kind"])
+                bad_ek = pc.or_kleene(pc.is_null(ek_col), pc.invert(pc.is_in(ek_col, value_set=valid_end_kinds_arr)))
+                if pc.any(bad_ek).as_py():
+                    bad_vals = sorted({str(v) for v in pc.unique(rt.filter(bad_ek)["end_kind"]).to_pylist()})
+                    violations.append(f"relationship_episodes.parquet contains invalid end_kind value(s): {bad_vals}")
         if {"subject_system", "subject_identifier"} <= set(rt.column_names) and pc.any(
             _held_witness(rt["subject_system"], rt["subject_identifier"])
+        ).as_py():
+            violations.append("Revised witness appearance in public relationships")
+        if {"object_system", "object_identifier"} <= set(rt.column_names) and pc.any(
+            _held_witness(rt["object_system"], rt["object_identifier"])
         ).as_py():
             violations.append("Revised witness appearance in public relationships")
         if {"subject_identifier", "relationship_type"} <= set(rt.column_names) and pc.any(
@@ -2907,6 +3188,15 @@ def _run_audit_export_dir(
 
     if "witness_appearance_decisions" in tables:
         wd = tables["witness_appearance_decisions"]
+        if wd.num_rows > 0:
+            held_wit_arr = pa.array(WITNESS_REVISION_HOLDS, type=pa.string())
+            for wcol in ("witness_key", "witness_key_current"):
+                if wcol in wd.column_names:
+                    ws = _as_string_col(wd[wcol])
+                    if pc.any(pc.fill_null(pc.is_in(ws, value_set=held_wit_arr), False)).as_py():
+                        violations.append(
+                            f"witness_appearance_decisions.parquet.{wcol}: Revised witness appearance in public witness decisions"
+                        )
         if "decision" in wd.column_names and wd.num_rows > 0:
             non_acc = wd.filter(pc.or_kleene(pc.is_null(wd["decision"]), pc.not_equal(wd["decision"], "accepted")))
             if non_acc.num_rows > 0:
@@ -3136,14 +3426,17 @@ def export_public_release(
             "audience": "publishable",
         }
 
-    # 1. Spine tables: people and organizations (publishable only); evict *_raw immediately after projection.
+    # 1. Spine tables: people and organizations (strictly read-only publishable filter); evict *_raw immediately.
+    rev = seed_revision(verified.release_id) or 0
+    eff_published_at = published_at or _utc_now_iso()
+    as_of_str: str | None = None
+
     people_raw = pq.read_table(verified.table_paths["people"])
-    id_raw = pq.read_table(verified.table_paths["entity_identifiers"])
-    pcw_raw = pq.read_table(verified.table_paths["person_crosswalk"])
-    people_pub, id_pub, removed = _hold_revised_witnesses(
-        _filter_publishable_audience(people_raw), _filter_publishable_audience(id_raw), pcw_raw
-    )
-    internal_rows_dropped += people_raw.num_rows - people_pub.num_rows
+    people_pub = _filter_publishable_audience(people_raw)
+    people_total = people_raw.num_rows
+    people_pub_count = people_pub.num_rows
+    people_by_role = _grouped_audience_counts(people_raw, people_pub, "primary_role")
+    internal_rows_dropped += people_total - people_pub_count
     del people_raw
 
     orgs_raw = pq.read_table(verified.table_paths["organizations"])
@@ -3159,7 +3452,12 @@ def export_public_release(
         pub_org_ids = next_org_ids
         pub_org_arr = pa.array(sorted(pub_org_ids), type=pa.string())
         orgs_pub = _filter_in_set(orgs_pub, "parent_org_id", pub_org_arr, allow_null=True)
-    internal_rows_dropped += orgs_raw.num_rows - orgs_pub.num_rows
+    orgs_total = orgs_raw.num_rows
+    orgs_pub_count = orgs_pub.num_rows
+    orgs_by_kind = _grouped_audience_counts(orgs_raw, orgs_pub, "org_kind")
+    synthetic_org_raw = _count_matching_rows(orgs_raw, "canonical_name", _SYNTHETIC_SEED_ORG_NAME)
+    synthetic_org_pub = _count_matching_rows(orgs_pub, "canonical_name", _SYNTHETIC_SEED_ORG_NAME)
+    internal_rows_dropped += orgs_total - orgs_pub_count
     del orgs_raw
 
     pub_people_ids = {v for v in people_pub["person_id"].to_pylist() if v is not None}
@@ -3167,7 +3465,26 @@ def export_public_release(
     pub_entity_ids = pub_people_ids | pub_org_ids
     pub_entity_arr = pa.array(sorted(pub_entity_ids), type=pa.string())
 
-    # 2. entity_identifiers (publishable entities only)
+    # 2. entity_identifiers (strictly read-only audience filter for rev >= 68; legacy endpoint + hold filter for rev < 68)
+    id_raw = pq.read_table(verified.table_paths["entity_identifiers"])
+    identifiers_total = id_raw.num_rows
+    held_witness_revision_keys = (
+        int(pc.sum(_held_witness(id_raw["source_system"], id_raw["source_identifier"])).as_py() or 0)
+        if {"source_system", "source_identifier"} <= set(id_raw.column_names) and id_raw.num_rows > 0
+        else 0
+    )
+    ein_total = _count_matching_rows(id_raw, "source_system", "ein")
+    synthetic_ein_raw = _count_system_identifier_rows(id_raw, "ein", _SYNTHETIC_SEED_EIN)
+    if "audience" in id_raw.column_names:
+        id_pub = _filter_publishable_audience(id_raw)
+    else:
+        if rev >= 68:
+            raise ValueError(
+                f"entity_identifiers.parquet is missing required 'audience' column for {verified.release_id!r}"
+            )
+        id_pub = id_raw
+        if {"source_system", "source_identifier"} <= set(id_pub.column_names) and id_pub.num_rows > 0:
+            id_pub = id_pub.filter(pc.invert(_held_witness(id_pub["source_system"], id_pub["source_identifier"])))
     if "person_id" in id_pub.column_names and "org_id" in id_pub.column_names:
         p_col = id_pub["person_id"]
         o_col = id_pub["org_id"]
@@ -3177,7 +3494,16 @@ def export_public_release(
         id_pub = id_pub.filter(pc.and_kleene(pc.and_kleene(p_ok, o_ok), has_one))
     elif "entity_id" in id_pub.column_names:
         id_pub = _filter_in_set(id_pub, "entity_id", pub_entity_arr, allow_null=False)
-    internal_rows_dropped += id_raw.num_rows - id_pub.num_rows
+    identifiers_pub_count = id_pub.num_rows
+    ein_publishable = _count_matching_rows(id_pub, "source_system", "ein")
+    synthetic_ein_pub = _count_system_identifier_rows(id_pub, "ein", _SYNTHETIC_SEED_EIN)
+    if synthetic_ein_pub > 0 or synthetic_org_pub > 0:
+        raise PrivacyAuditError(
+            f"Constructed synthetic seed fixture ein={_SYNTHETIC_SEED_EIN} ({_SYNTHETIC_SEED_ORG_NAME}) "
+            f"leaked into public export (orgs={synthetic_org_pub}, identifiers={synthetic_ein_pub})"
+        )
+    synthetic_internal_rows = max(synthetic_ein_raw, synthetic_org_raw)
+    internal_rows_dropped += identifiers_total - identifiers_pub_count
     del id_raw
 
     # Write spine tables + entity_identifiers now (keeping pub tables only for search_entities)
@@ -3185,11 +3511,12 @@ def export_public_release(
     _write_public_table("organizations", orgs_pub)
     _write_public_table("entity_identifiers", id_pub)
 
-    # person_crosswalk (write and evict immediately)
+    # person_crosswalk (strictly read-only filter; identifier_count computed in DocSpec SQL)
+    pcw_raw = pq.read_table(verified.table_paths["person_crosswalk"])
+    as_of_str = as_of_str or _extract_as_of(pcw_raw)
     pcw_pub = _filter_in_set(_filter_publishable_audience(pcw_raw), "person_id", pub_people_arr, allow_null=False)
-    pcw_pub = _public_identifier_counts(pcw_pub, removed)
     internal_rows_dropped += pcw_raw.num_rows - pcw_pub.num_rows
-    del pcw_raw, removed
+    del pcw_raw
     _write_public_table("person_crosswalk", pcw_pub)
     del pcw_pub
 
@@ -3222,6 +3549,7 @@ def export_public_release(
     resolution_ids = (pub_entity_ids | gov_unit_ids) if gov_unit_ids else pub_entity_ids
     resolution_arr = pa.array(sorted(resolution_ids), type=pa.string()) if gov_unit_ids else pub_entity_arr
     er_raw = pq.read_table(verified.table_paths["entity_resolution"])
+    as_of_str = as_of_str or _extract_as_of(er_raw)
     er_pub = _filter_publishable_audience(er_raw)
     er_pub = _filter_in_set(er_pub, "entity_id", resolution_arr, allow_null=False)
     er_pub = _filter_in_set(er_pub, "current_entity_id", resolution_arr, allow_null=True)
@@ -3293,13 +3621,36 @@ def export_public_release(
     del ej_pub
 
     rel_raw = pq.read_table(verified.table_paths["projected_relationships"])
+    as_of_str = as_of_str or _extract_as_of(rel_raw)
     rel_pub = _filter_publishable_audience(rel_raw)
     rel_pub = _filter_in_set(rel_pub, "subject_entity_id", pub_entity_arr, allow_null=False)
     rel_pub = _filter_in_set(rel_pub, "object_entity_id", pub_entity_arr, allow_null=False)
-    internal_rows_dropped += rel_raw.num_rows - rel_pub.num_rows
+    relationships_total = rel_raw.num_rows
+    relationships_pub_count = rel_pub.num_rows
+    relationships_by_type = _grouped_audience_counts(rel_raw, rel_pub, "relationship_type")
+    internal_rows_dropped += relationships_total - relationships_pub_count
     del rel_raw
     _write_public_table("projected_relationships", rel_pub)
     del rel_pub
+
+    episodes_counts: dict[str, int] | None = None
+    if "relationship_episodes" in verified.table_paths:
+        ep_raw = pq.read_table(verified.table_paths["relationship_episodes"])
+        as_of_str = as_of_str or _extract_as_of(ep_raw)
+        ep_pub = _filter_publishable_audience(ep_raw)
+        ep_pub = _filter_in_set(ep_pub, "subject_entity_id", pub_entity_arr, allow_null=False)
+        ep_pub = _filter_in_set(ep_pub, "object_entity_id", pub_entity_arr, allow_null=False)
+        ep_total = ep_raw.num_rows
+        ep_pub_count = ep_pub.num_rows
+        episodes_counts = {
+            "total": ep_total,
+            "publishable": ep_pub_count,
+            "internal": ep_total - ep_pub_count,
+        }
+        internal_rows_dropped += ep_total - ep_pub_count
+        del ep_raw
+        _write_public_table("relationship_episodes", ep_pub)
+        del ep_pub
 
     wd_raw = pq.read_table(verified.table_paths["witness_appearance_decisions"])
     wd_pub = _filter_publishable_audience(wd_raw)
@@ -3428,15 +3779,67 @@ def export_public_release(
             require_search_entities=True,
         )
 
-    manifest = {
+    coverage_ledger_doc = _build_coverage_ledger(
+        release_id=verified.release_id,
+        lock_sha256=verified.lock_sha256,
+        as_of=as_of_str or eff_published_at[:10],
+        generated_at=eff_published_at,
+        people_total=people_total,
+        people_publishable=people_pub_count,
+        people_by_role=people_by_role,
+        orgs_total=orgs_total,
+        orgs_publishable=orgs_pub_count,
+        orgs_by_kind=orgs_by_kind,
+        identifiers_total=identifiers_total,
+        identifiers_publishable=identifiers_pub_count,
+        held_witness_revision_keys=held_witness_revision_keys,
+        relationships_total=relationships_total,
+        relationships_publishable=relationships_pub_count,
+        relationships_by_type=relationships_by_type,
+        episodes_counts=episodes_counts,
+        synthetic_internal_rows=synthetic_internal_rows,
+        ein_total=ein_total,
+        ein_publishable=ein_publishable,
+    )
+    coverage_ledger_text = json.dumps(coverage_ledger_doc, indent=2, sort_keys=True) + "\n"
+    _validate_coverage_ledger_doc(
+        coverage_ledger_doc,
+        coverage_ledger_text,
+        expected_release_id=verified.release_id,
+        expected_lock_sha256=verified.lock_sha256,
+    )
+    coverage_ledger_bytes = coverage_ledger_text.encode("utf-8")
+    coverage_ledger_sha256 = sha256(coverage_ledger_bytes).hexdigest()
+
+    root_ledger_path = out_root / COVERAGE_LEDGER_FILENAME
+    staged_root_ledger = root_ledger_path.with_name(f".{COVERAGE_LEDGER_FILENAME}.tmp")
+    staged_root_ledger.write_bytes(coverage_ledger_bytes)
+    os.replace(staged_root_ledger, root_ledger_path)
+
+    coverage_ledger_manifest: dict[str, Any] | None = None
+    if rev >= 68:
+        rel_ledger_path = release_dir / COVERAGE_LEDGER_FILENAME
+        staged_rel_ledger = rel_ledger_path.with_name(f".{COVERAGE_LEDGER_FILENAME}.tmp")
+        staged_rel_ledger.write_bytes(coverage_ledger_bytes)
+        os.replace(staged_rel_ledger, rel_ledger_path)
+        cl_rel_path = f"{rel_prefix}/{COVERAGE_LEDGER_FILENAME}"
+        coverage_ledger_manifest = {
+            "path": cl_rel_path,
+            "url": f"{clean_base}/{cl_rel_path}",
+            "sha256": coverage_ledger_sha256,
+            "bytes": len(coverage_ledger_bytes),
+        }
+
+    manifest: dict[str, Any] = {
         "schemaVersion": SCHEMA_VERSION,
         "releaseId": verified.release_id,
         "lockSha256": verified.lock_sha256,
-        "publishedAt": published_at or _utc_now_iso(),
+        "publishedAt": eff_published_at,
         "baseUrl": clean_base,
         "prefix": rel_prefix,
         "tables": tables_manifest,
         "searchEntities": search_entities_manifest,
+        **({"coverageLedger": coverage_ledger_manifest} if coverage_ledger_manifest is not None else {}),
         "privacyAudit": {
             "passed": True,
             "publishablePeople": audit_report["publishablePeople"],
@@ -3505,10 +3908,13 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
             )
 
     tables = manifest.get("tables") or {}
+    rev = seed_revision(manifest["releaseId"]) or 0
     expected = {spec.name for spec in publication_tables(manifest["releaseId"])}
     missing_required = sorted(expected - set(tables))
     if set(tables).intersection(GOVERNMENT_NAMES - expected):
         raise PrivacyAuditError("Unexpected government table on an earlier release")
+    if set(tables).intersection(EPISODE_NAMES - expected):
+        raise PrivacyAuditError("Unexpected episode table on an earlier release")
     if missing_required:
         raise ValueError(
             "publication.v1.json is missing required public table(s): " + ", ".join(missing_required)
@@ -3535,6 +3941,10 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
         pf = pq.ParquetFile(path)
         if pf.metadata.num_rows != entry["rows"]:
             raise ValueError(f"Table {name!r} row count {pf.metadata.num_rows} != manifest {entry['rows']}")
+        if rev >= 68 and name == "entity_identifiers" and "audience" not in pf.schema_arrow.names:
+            raise ValueError(
+                f"entity_identifiers.parquet is missing required 'audience' column for {manifest['releaseId']!r}"
+            )
 
     search_entry = manifest.get("searchEntities")
     if search_entry is not None:
@@ -3605,6 +4015,50 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
                 f"searchEntities dataset.json SHA-256 {dm_digest} != manifest {dm_entry['sha256']}"
             )
         _validate_search_dataset_manifest_doc(json.loads(dm_bytes.decode("utf-8")))
+
+    coverage_entry = manifest.get("coverageLedger")
+    if rev >= 68 and coverage_entry is None:
+        raise ValueError("publication.v1.json is missing required coverageLedger for seed-v68+ release")
+    if coverage_entry is not None:
+        if not isinstance(coverage_entry, Mapping):
+            raise ValueError("publication.v1.json coverageLedger entry must be a JSON object")
+        cl_rel_path = _validate_manifest_rel_path("coverageLedger", coverage_entry.get("path"))
+        cl_path = (root / cl_rel_path).resolve()
+        try:
+            cl_path.relative_to(release_dir)
+        except ValueError as exc:
+            raise ValueError(f"Manifest coverageLedger path {coverage_entry['path']!r} escapes release dir") from exc
+        expected_cl_path = (release_dir / COVERAGE_LEDGER_FILENAME).resolve()
+        if cl_path != expected_cl_path:
+            raise ValueError(
+                f"Manifest coverageLedger path {cl_rel_path!r} must point to {COVERAGE_LEDGER_FILENAME}"
+            )
+        if not cl_path.is_file():
+            raise FileNotFoundError(f"Manifest coverage_ledger.json missing on disk: {coverage_entry['path']}")
+        root_cl_path = (root / COVERAGE_LEDGER_FILENAME).resolve()
+        if not root_cl_path.is_file():
+            raise FileNotFoundError(f"Root {COVERAGE_LEDGER_FILENAME} missing on disk alongside publication.v1.json")
+        cl_bytes = cl_path.read_bytes()
+        root_cl_bytes = root_cl_path.read_bytes()
+        if cl_bytes != root_cl_bytes:
+            raise ValueError(
+                f"Root {COVERAGE_LEDGER_FILENAME} disagrees with release {coverage_entry['path']}"
+            )
+        cl_expected_bytes = coverage_entry.get("bytes")
+        if isinstance(cl_expected_bytes, bool) or not isinstance(cl_expected_bytes, int) or len(cl_bytes) != cl_expected_bytes:
+            raise ValueError(
+                f"coverage_ledger.json byte size {len(cl_bytes)} != manifest {cl_expected_bytes!r}"
+            )
+        cl_digest = sha256(cl_bytes).hexdigest()
+        if cl_digest != coverage_entry.get("sha256"):
+            raise ValueError(f"coverage_ledger.json SHA-256 {cl_digest} != manifest {coverage_entry.get('sha256')!r}")
+        cl_text = cl_bytes.decode("utf-8")
+        _validate_coverage_ledger_doc(
+            json.loads(cl_text),
+            cl_text,
+            expected_release_id=manifest["releaseId"],
+            expected_lock_sha256=manifest["lockSha256"],
+        )
 
     extra_files = sorted(p.resolve() for p in release_dir.rglob("*.parquet") if p.resolve() not in manifest_paths)
     if extra_files:
@@ -3803,6 +4257,22 @@ def publish_export_to_r2(
                 )
             )
 
+    planned_coverage_ledger_key: str | None = None
+    coverage_entry = manifest.get("coverageLedger")
+    if isinstance(coverage_entry, Mapping):
+        cl_rel_path = _validate_manifest_rel_path("coverageLedger", coverage_entry.get("path"))
+        planned_coverage_ledger_key = f"{clean_prefix}/{cl_rel_path}"
+        planned_immutable.append(
+            (
+                "coverage_ledger",
+                planned_coverage_ledger_key,
+                root / cl_rel_path,
+                int(coverage_entry["bytes"]),
+                str(coverage_entry["sha256"]),
+                "application/json",
+            )
+        )
+
     # DDK resolves public URLs directly to keys under spicyentities/releases/.
     # A nested upload can pass every HEAD check and still point at an older release.
     base = manifest["baseUrl"]
@@ -3814,6 +4284,8 @@ def publish_export_to_r2(
     entries = list(manifest["tables"].values())
     if search_entry:
         entries.extend((search_entry, search_entry["datasetManifest"]))
+    if isinstance(coverage_entry, Mapping):
+        entries.append(coverage_entry)
     for entry in entries:
         if entry.get("url") != f"{base}/{entry['path']}":
             raise ValueError(f"The public URL for {entry['path']} does not match its R2 key")
@@ -3829,6 +4301,7 @@ def publish_export_to_r2(
             "lockSha256": manifest["lockSha256"],
             "plannedParquetKeys": planned_parquet_keys,
             "plannedDatasetManifestKey": planned_dataset_manifest_key,
+            "plannedCoverageLedgerKey": planned_coverage_ledger_key,
             "plannedManifestKey": manifest_key,
             "resolver": None,
             "uploaded": [],
@@ -3860,6 +4333,7 @@ def publish_export_to_r2(
                 "lockSha256": manifest["lockSha256"],
                 "plannedParquetKeys": planned_parquet_keys,
                 "plannedDatasetManifestKey": planned_dataset_manifest_key,
+                "plannedCoverageLedgerKey": planned_coverage_ledger_key,
                 "plannedManifestKey": manifest_key,
                 "resolver": pack,
                 "uploaded": [],

@@ -320,7 +320,11 @@ MATERIALIZED_RECIPE_IDS: frozenset[str] = frozenset({
 # seed-v66 attaches the REF-089 agency identifiers to existing organizations.
 # seed-v67 prevents placeholder hearing dates from establishing a year or current status
 # and withholds organization links where House XML explicitly says the witness did not testify.
-SEED_VERSION = "seed-v67"
+# seed-v68 fixes local redirected-audience elevation and same-origin conflict false positives,
+# adds relationship_episodes, committee_member deduplication, multi-ID crosswalk arrays,
+# pre-DocSpec entity_identifiers.audience holds, coverage_ledger.json, selective Parquet
+# dictionaries with page indexes, origin CAS, and custody/history/ledger hardening.
+SEED_VERSION = "seed-v68"
 # Pinned inputs that decide rows of a linked dataset without being any identifier's L1 record (R8).
 DECIDING_INPUTS: dict[str, tuple[str, ...]] = {
     "linked/organization-history": ("zz-organization-history",),

@@ -187,11 +187,13 @@ def _role(role, profile=False):
     record = key if (affiliate or foreign or profile) else "item.filing_uuid"
     name_guard = "nullif(trim(party.name),'') IS NOT NULL" if foreign else civic._organization(party + ".name")
     label_expr = "NULL::VARCHAR" if foreign else f"{party}.name"
+    # Keep address fields masked on non-organization foreign parties to avoid leaking personal locations.
+    office_allowed = civic._organization(party + ".name") if foreign else "true"
     return f"""SELECT sha,pos,item.filing_uuid uuid, '{source}' AS source,
         '{role}' AS role, '{system}' AS source_system, {key} AS source_id,
         {record} AS record_id, {'idx::VARCHAR' if (affiliate or foreign) else 'NULL::VARCHAR'} AS idx,
         {'NULL::DATE' if profile else 'try_cast(item.dt_posted AS TIMESTAMPTZ)::DATE'} AS posted,
-        {label_expr} AS label, {civic._office(fields,'true')}
+        {label_expr} AS label, {civic._office(fields, office_allowed)}
         FROM {table} WHERE {valid} AND {name_guard}"""
 
 

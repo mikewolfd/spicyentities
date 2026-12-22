@@ -79,6 +79,29 @@ DIRECT_ANCHOR_METHOD_VERSION = "anchor:direct@v1"
 SELF_FILER_EVIDENCE_GRADE = "E2"
 # Bases that may never assign, accept, propose, or grade a lobbying client identity link (ADJUDICATION D9).
 LOBBYING_DISALLOWED_MERGE_BASES = ("name", "state", "address", "network", "connected_component", "ein")
+_VALID_SELF_FILER_DECISIONS = (
+    "proposed",
+    "rejected_prior_negative",
+    "held_registrant_named_as_person",
+    "held_source_version",
+    "held_self_select_name_variant",
+    "held_self_select_name_differs",
+    "held_same_name_self_select_unstated",
+    "held_same_name_not_self_select",
+)
+_VALID_EXISTING_ORG_DECISIONS = (
+    "rejected_prior_negative",
+    "rejected_not_current",
+    "held_separate_kind",
+    "review_name_state",
+    "held_state_unconfirmed",
+    "held_ambiguous_name",
+    "held_noncurrent_label",
+    "held_loose_name",
+    "held_bridge_other_label",
+    "held_ein_never_merge_key",
+)
+_VALID_ACCEPTED_ID_DECISIONS = ("accepted", "rejected_prior_negative", "rejected_not_current")
 
 
 def validate_lobbying_link_grade(
@@ -99,22 +122,44 @@ def validate_lobbying_link_grade(
                 f"Disallowed lobbying merge basis {basis!r} cannot produce decision={decision!r} "
                 f"with evidence_grade={evidence_grade!r}"
             )
-    if link_kind == "self_filer" and decision == "proposed":
-        if evidence_grade != SELF_FILER_EVIDENCE_GRADE:
+    if link_kind == "self_filer":
+        if decision not in _VALID_SELF_FILER_DECISIONS:
+            raise ValueError(
+                f"Invalid self_filer decision {decision!r}; expected one of {', '.join(_VALID_SELF_FILER_DECISIONS)}"
+            )
+        if decision == "proposed" and evidence_grade != SELF_FILER_EVIDENCE_GRADE:
             raise ValueError(
                 f"Proposed self_filer link must carry {SELF_FILER_EVIDENCE_GRADE}, found {evidence_grade!r}"
             )
-    elif link_kind == "existing_org":
-        if decision in ("assigned", "accepted", "proposed") or evidence_grade is not None:
+        if decision != "proposed" and evidence_grade is not None:
             raise ValueError(
-                f"existing_org name/lead link cannot carry decision={decision!r} or "
-                f"evidence_grade={evidence_grade!r}"
+                f"Non-proposed self_filer decision {decision!r} cannot carry evidence_grade={evidence_grade!r}"
             )
-    elif link_kind == "accepted_identifier" and decision == "accepted":
-        if evidence_grade != DIRECT_ANCHOR_EVIDENCE_GRADE:
+    elif link_kind == "existing_org":
+        if decision not in _VALID_EXISTING_ORG_DECISIONS:
+            raise ValueError(
+                f"existing_org name/lead link cannot carry decision={decision!r}"
+            )
+        if evidence_grade is not None:
+            raise ValueError(
+                f"existing_org name/lead link cannot carry evidence_grade={evidence_grade!r}"
+            )
+    elif link_kind == "accepted_identifier":
+        if decision not in _VALID_ACCEPTED_ID_DECISIONS:
+            raise ValueError(
+                f"Invalid accepted_identifier decision {decision!r}; "
+                f"expected one of {', '.join(_VALID_ACCEPTED_ID_DECISIONS)}"
+            )
+        if decision == "accepted" and evidence_grade != DIRECT_ANCHOR_EVIDENCE_GRADE:
             raise ValueError(
                 f"Accepted identifier link must carry {DIRECT_ANCHOR_EVIDENCE_GRADE}, found {evidence_grade!r}"
             )
+        if decision != "accepted" and evidence_grade is not None:
+            raise ValueError(
+                f"Non-accepted identifier decision {decision!r} cannot carry evidence_grade={evidence_grade!r}"
+            )
+    else:
+        raise ValueError(f"Unknown lobbying link_kind {link_kind!r}")
 
 
 def confidence_for_grade(evidence_grade: str) -> float:

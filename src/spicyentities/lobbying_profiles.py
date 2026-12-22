@@ -583,7 +583,21 @@ def reconcile(con: Any, *, as_of: str) -> None:
     for link_kind, decision, evidence_grade in con.execute(
         "SELECT DISTINCT link_kind, decision, evidence_grade FROM lp_links"
     ).fetchall():
-        validate_lobbying_link_grade(link_kind, decision, evidence_grade)
+        basis = _lobbying_basis_for_link(link_kind, decision)
+        validate_lobbying_link_grade(link_kind, decision, evidence_grade, basis=basis)
+
+
+def _lobbying_basis_for_link(link_kind: str, decision: str) -> str | None:
+    if link_kind == "existing_org":
+        if decision == "review_name_state":
+            return "name"
+        if decision == "held_state_unconfirmed":
+            return "state"
+        if decision == "held_ein_never_merge_key":
+            return "ein"
+        if decision in ("held_ambiguous_name", "held_loose_name", "held_noncurrent_label"):
+            return "name"
+    return None
 
 
 def _legal_suffix_sql(expr: str) -> str:
@@ -717,16 +731,11 @@ SELECT CAST(NULL AS BIGINT) AS pid, CAST(NULL AS VARCHAR) AS filing_uuid,
     party_core = _core_without_suffix_sql("p.party_name")
     org_core = _core_without_suffix_sql("o.canonical_name")
 
-    country_mismatch_clauses = " OR ".join(
-        f"(upper(COALESCE(p.country, '')) = '{code}' AND ("
-        + " OR ".join(f"contains(lower(o.canonical_name), '{tok}')" for tok in toks)
-        + "))"
-        for code, toks in _FOREIGN_COUNTRY_TOKENS
-    )
-    foreign_qualifier_conflict = " OR ".join(
-        f"(upper(COALESCE(p.country, '')) <> '{code}' AND COALESCE(p.country, '') <> '' AND ("
-        + " OR ".join(f"contains(lower(regexp_extract(o.canonical_name, '\\(([^)]*)\\)', 1)), '{tok}')" for tok in toks)
-        + "))"
+    country_conflicts = " OR ".join(
+        "(upper(TRIM(COALESCE(p.country, ''))) <> '' "
+        f"AND upper(TRIM(COALESCE(p.country, ''))) <> '{code}' "
+        "AND EXISTS (SELECT 1 FROM unnest(regexp_extract_all(o.canonical_name, '\\(([^)]*)\\)', 1)) AS _pq(q) "
+        f"WHERE regexp_full_match(trim(lower(regexp_replace(_pq.q, '[^a-zA-Z]+', ' ', 'g'))), '({'|'.join(toks)})')))"
         for code, toks in _FOREIGN_COUNTRY_TOKENS
     )
 
@@ -778,9 +787,10 @@ explicit_rows AS (
   FROM lp_proposal_input AS p
   JOIN in_discrepancy_holds AS h
     ON (h.pid IS NOT NULL AND h.pid = p.pid)
-    OR (h.filing_uuid IS NOT NULL AND h.filing_uuid = p.filing_uuid
+    OR (NULLIF(TRIM(h.filing_uuid), '') IS NOT NULL AND NULLIF(TRIM(h.filing_uuid), '') = p.filing_uuid
         AND (h.entry_index IS NULL OR h.entry_index = p.entry_index))
-    OR (h.mapping_judgement_id IS NOT NULL AND h.mapping_judgement_id = p.mapping_judgement_id)
+    OR (NULLIF(TRIM(h.mapping_judgement_id), '') IS NOT NULL
+        AND NULLIF(TRIM(h.mapping_judgement_id), '') = p.mapping_judgement_id)
   LEFT JOIN org_norm AS o ON o.org_id = p.approved_id
 ),
 wrong_affiliate AS (
@@ -809,7 +819,8 @@ wrong_affiliate AS (
     AND NOT contains(COALESCE(p.party_name, ''), '(')
     AND {paren_party} <> ''
     AND {paren_party} = o.paren_stripped_key
-    AND (({foreign_qualifier_conflict}) OR ({country_mismatch_clauses}) OR COALESCE(u.unqualified_count, 0) > 0)
+    AND (({country_conflicts})
+         OR (upper(TRIM(COALESCE(p.country, ''))) = '' AND COALESCE(u.unqualified_count, 0) > 0))
 ),
 split_id AS (
   SELECT
@@ -871,7 +882,11 @@ SELECT
   party_name, mapped_org_id, mapped_org_name, mapping_judgement_id, detection_source, discrepancy_kind,
   recommended_action, recommended_target_org_id, competing_org_ids, rationale, discrepancy_locator,
   blocks_proposal
-FROM all_disc""")
+FROM all_disc
+QUALIFY row_number() OVER (
+  PARTITION BY {_id('lpdisc', 'CAST(pid AS VARCHAR)', 'detection_source', 'discrepancy_kind', 'COALESCE(mapped_org_id, \'\')')}
+  ORDER BY recommended_action, recommended_target_org_id NULLS LAST, discrepancy_locator, rationale
+) = 1""")
 
     con.execute(f"""CREATE OR REPLACE TEMP TABLE lp_proposal_outcomes AS
 WITH self_links AS (
@@ -971,7 +986,7 @@ base AS (
     COALESCE(da.discrepancy_kinds, []) AS discrepancy_kinds,
     COALESCE(da.recommended_actions, []) AS recommended_actions,
     COALESCE(da.recommended_target_org_ids, []) AS recommended_target_org_ids,
-    COALESCE(p.known_on, TRY_CAST(substr(p.dt_posted, 1, 10) AS DATE), DATE '{as_of}') AS knowledge_date,
+    COALESCE(p.known_on, TRY_CAST(p.dt_posted AS TIMESTAMPTZ)::DATE, DATE '{as_of}') AS knowledge_date,
     COALESCE(sl.self_filer_negative_id, cn.target_negative_id) AS prior_negative_judgement_id
   FROM lp_proposal_input AS p
   LEFT JOIN lp_decisions AS d ON d.source_system = 'lda_client' AND d.source_identifier = p.client_id
@@ -986,13 +1001,13 @@ classified AS (
     CASE
       WHEN decision_id IS NULL OR lp_outcome = 'held_no_source_record' OR NOT COALESCE(in_any_version, FALSE)
         THEN 'missing'
-      WHEN approved_owner_org_id IS NOT NULL AND approved_owner_count = 1
-        THEN 'assigned'
       WHEN lp_outcome = 'held_source_version'
         OR len(COALESCE(prior_hold_queue_ids, [])) > 0
         OR self_filer_negative_id IS NOT NULL
         OR self_filer_decision LIKE 'held_%'
         THEN 'held'
+      WHEN approved_owner_org_id IS NOT NULL AND approved_owner_count = 1
+        THEN 'assigned'
       WHEN self_filer_decision = 'proposed' AND self_filer_evidence_grade = '{SELF_FILER_EVIDENCE_GRADE}'
         THEN 'proposed'
       WHEN lp_outcome = 'existing_org_candidate'
@@ -1006,17 +1021,19 @@ classified AS (
         THEN 'missing'
       WHEN mapping_withdrawn
         THEN 'held'
-      WHEN mapping_judgement_status = 'negative' OR target_negative_id IS NOT NULL OR self_filer_negative_id IS NOT NULL
+      WHEN mapping_judgement_status IN ('negative', 'unsure', 'missing_from_catalog')
+        OR target_negative_id IS NOT NULL OR self_filer_negative_id IS NOT NULL
+        THEN 'held'
+      WHEN lp_outcome = 'held_source_version'
+        OR len(COALESCE(prior_hold_queue_ids, [])) > 0
+        OR self_filer_decision LIKE 'held_%'
         THEN 'held'
       WHEN approved_owner_org_id IS NOT NULL AND approved_owner_count = 1
         THEN 'assigned'
-      WHEN has_blocking_discrepancy OR lp_outcome = 'held_source_version'
-           OR len(COALESCE(prior_hold_queue_ids, [])) > 0
+      WHEN has_blocking_discrepancy
         THEN 'held'
       WHEN has_duplicate_split_id
         THEN 'ambiguous'
-      WHEN self_filer_decision LIKE 'held_%'
-        THEN 'held'
       WHEN self_filer_decision = 'proposed' AND self_filer_evidence_grade = '{SELF_FILER_EVIDENCE_GRADE}'
         THEN 'proposed'
       WHEN lp_outcome = 'existing_org_candidate'
@@ -1030,20 +1047,24 @@ classified AS (
         THEN 'held_no_source_record'
       WHEN mapping_withdrawn
         THEN 'mapping_judgement_retracted'
+      WHEN mapping_judgement_status = 'unsure'
+        THEN 'mapping_judgement_unsure'
+      WHEN mapping_judgement_status = 'missing_from_catalog'
+        THEN 'mapping_judgement_missing_from_catalog'
       WHEN mapping_judgement_status = 'negative' OR target_negative_id IS NOT NULL OR self_filer_negative_id IS NOT NULL
         THEN 'rejected_prior_negative'
-      WHEN approved_owner_org_id IS NOT NULL AND approved_owner_count = 1
-        THEN 'approved_entity_identifier'
-      WHEN has_explicit_hold OR has_blocking_discrepancy
-        THEN 'held_identity_discrepancy'
       WHEN lp_outcome = 'held_source_version'
         THEN 'held_source_version'
       WHEN len(COALESCE(prior_hold_queue_ids, [])) > 0
         THEN 'held_prior_review_queue'
-      WHEN has_duplicate_split_id
-        THEN 'duplicate_split_id_ambiguous'
       WHEN self_filer_decision LIKE 'held_%'
         THEN self_filer_decision
+      WHEN approved_owner_org_id IS NOT NULL AND approved_owner_count = 1
+        THEN 'approved_entity_identifier'
+      WHEN has_explicit_hold OR has_blocking_discrepancy
+        THEN 'held_identity_discrepancy'
+      WHEN has_duplicate_split_id
+        THEN 'duplicate_split_id_ambiguous'
       WHEN self_filer_decision = 'proposed' AND self_filer_evidence_grade = '{SELF_FILER_EVIDENCE_GRADE}'
         THEN 'self_filer_pair_e2'
       WHEN lp_outcome = 'existing_org_candidate'
@@ -1094,7 +1115,14 @@ SELECT
   END AS proposal_basis,
   FALSE AS issues_org_id,
   CASE WHEN outcome = 'assigned' THEN approved_owner_org_id ELSE NULL END AS approved_org_id,
-  CASE WHEN outcome = 'proposed' AND NOT mapping_withdrawn THEN approved_id ELSE NULL END AS proposed_target_org_id,
+  CASE
+    WHEN outcome = 'proposed'
+         AND NOT mapping_withdrawn
+         AND mapping_judgement_status = 'current_positive'
+         AND NOT (self_filer_decision = 'proposed' AND self_filer_evidence_grade = '{SELF_FILER_EVIDENCE_GRADE}')
+      THEN approved_id
+    ELSE NULL
+  END AS proposed_target_org_id,
   approved_id AS snapshot_target_org_id,
   mapping_judgement_id,
   mapping_judgement_status,
@@ -1231,6 +1259,16 @@ LEFT JOIN lp_decisions AS d ON d.source_system = 'lda_client' AND d.source_ident
     ).fetchone()[0]
     if bad_withdrawn:
         raise ValueError(f"{bad_withdrawn} withdrawn proposal(s) still exposed a proposed_target_org_id")
+    bad_unvalidated_target = con.execute(
+        "SELECT count(*) FROM lp_proposal_outcomes "
+        "WHERE (mapping_judgement_status IN ('unsure', 'missing_from_catalog', 'negative', 'retracted') "
+        "       AND (outcome = 'proposed' OR proposed_target_org_id IS NOT NULL)) "
+        "OR (proposal_basis = 'self_filer_pair' AND proposed_target_org_id IS NOT NULL)"
+    ).fetchone()[0]
+    if bad_unvalidated_target:
+        raise ValueError(
+            f"{bad_unvalidated_target} proposal(s) surfaced an unvalidated or unrelated proposed_target_org_id"
+        )
     bad_assigned = con.execute(
         "SELECT count(*) FROM lp_proposal_outcomes AS po "
         "LEFT JOIN in_identifiers AS i ON i.entity_kind = 'organization' "
@@ -1241,6 +1279,27 @@ LEFT JOIN lp_decisions AS d ON d.source_system = 'lda_client' AND d.source_ident
     ).fetchone()[0]
     if bad_assigned:
         raise ValueError(f"{bad_assigned} proposal(s) violated assigned vs proposed separation")
+    bad_client_assigned = con.execute(
+        "SELECT count(*) FROM lp_client_outcomes AS co "
+        "LEFT JOIN in_identifiers AS i ON i.entity_kind = 'organization' "
+        "AND i.source_system = 'lda_client' AND i.source_identifier = co.client_id "
+        "AND i.org_id = co.approved_org_id "
+        "WHERE (co.outcome = 'assigned' AND (co.approved_org_id IS NULL OR i.org_id IS NULL)) "
+        "OR (co.outcome <> 'assigned' AND co.approved_org_id IS NOT NULL)"
+    ).fetchone()[0]
+    if bad_client_assigned:
+        raise ValueError(f"{bad_client_assigned} client outcome(s) violated assigned vs approved_org_id invariant")
+    for table, key_col in (
+        ("lp_proposal_input", "pid"),
+        ("lp_proposal_outcomes", "proposal_outcome_id"),
+        ("lp_discrepancies", "discrepancy_id"),
+        ("lp_client_outcomes", "client_id"),
+    ):
+        total_rows, distinct_keys = con.execute(
+            f"SELECT count(*), count(DISTINCT {key_col}) FROM {table}"
+        ).fetchone()
+        if total_rows != distinct_keys:
+            raise ValueError(f"Duplicate primary key {key_col} in {table}: rows={total_rows}, distinct={distinct_keys}")
     bad_client_split = con.execute(
         "SELECT count(*) FROM (SELECT client_id FROM lp_proposal_outcomes "
         "GROUP BY client_id HAVING count(DISTINCT client_outcome) > 1)"
@@ -1258,7 +1317,15 @@ LEFT JOIN lp_decisions AS d ON d.source_system = 'lda_client' AND d.source_ident
         "SELECT DISTINCT self_filer_decision, self_filer_evidence_grade FROM lp_proposal_outcomes "
         "WHERE self_filer_decision IS NOT NULL"
     ).fetchall():
-        validate_lobbying_link_grade("self_filer", decision, grade)
+        validate_lobbying_link_grade(
+            "self_filer", decision, grade, basis=_lobbying_basis_for_link("self_filer", decision)
+        )
+    for outcome, proposal_basis in con.execute(
+        "SELECT DISTINCT outcome, proposal_basis FROM lp_proposal_outcomes "
+        "WHERE proposal_basis = 'existing_org_name_state_candidate'"
+    ).fetchall():
+        if outcome == "proposed":
+            validate_lobbying_link_grade("existing_org", "review_name_state", None, basis="name")
 
 
 def proposal_summary(con: Any) -> dict[str, Any]:

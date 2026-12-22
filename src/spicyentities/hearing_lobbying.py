@@ -899,8 +899,58 @@ FROM lob_edges""")
 
     # --- Strict Fail-Closed Public Views (`audience = 'publishable'` ONLY) ----------------------
 
+    # Resolve discrepancy holds against ALL filing UUIDs for a profile (including middle filings)
+    # and exact locator `filing_uuid` JSON keys; ignore blank/whitespace hold UUIDs.
+    con.execute("""CREATE OR REPLACE TEMP TABLE hl_held_profiles AS
+WITH clean_holds AS (
+  SELECT DISTINCT NULLIF(TRIM(filing_uuid), '') AS filing_uuid
+  FROM in_discrepancy_holds
+  WHERE NULLIF(TRIM(filing_uuid), '') IS NOT NULL
+),
+from_filings AS (
+  SELECT 'lda_client' AS source_system, f.client_id AS source_identifier
+  FROM in_filings AS f
+  JOIN clean_holds AS h ON TRIM(f.filing_uuid) = h.filing_uuid
+  WHERE f.client_id IS NOT NULL
+  UNION
+  SELECT 'lda_registrant' AS source_system, f.registrant_id AS source_identifier
+  FROM in_filings AS f
+  JOIN clean_holds AS h ON TRIM(f.filing_uuid) = h.filing_uuid
+  WHERE f.registrant_id IS NOT NULL
+),
+from_locators AS (
+  SELECT k.left_system AS source_system, k.left_identifier AS source_identifier
+  FROM hl_links AS k
+  JOIN clean_holds AS h ON EXISTS (
+    SELECT 1 FROM unnest(k.evidence_locators) AS _el(loc)
+    WHERE regexp_extract(_el.loc, '"filing_uuid":"([^"]+)"', 1) = h.filing_uuid
+  )
+)
+SELECT DISTINCT source_system, source_identifier
+FROM (SELECT * FROM from_filings UNION ALL SELECT * FROM from_locators)""")
+
+    con.execute("""CREATE OR REPLACE TEMP TABLE hl_held_links AS
+WITH clean_holds AS (
+  SELECT DISTINCT NULLIF(TRIM(filing_uuid), '') AS filing_uuid
+  FROM in_discrepancy_holds
+  WHERE NULLIF(TRIM(filing_uuid), '') IS NOT NULL
+)
+SELECT DISTINCT k.link_id
+FROM hl_links AS k
+LEFT JOIN hl_held_profiles AS hp
+  ON hp.source_system = k.left_system AND hp.source_identifier = k.left_identifier
+WHERE hp.source_identifier IS NOT NULL
+   OR EXISTS (
+     SELECT 1 FROM clean_holds AS h
+     WHERE EXISTS (
+       SELECT 1 FROM unnest(k.evidence_locators) AS _el(loc)
+       WHERE regexp_extract(_el.loc, '"filing_uuid":"([^"]+)"', 1) = h.filing_uuid
+     )
+   )""")
+
     # Public links: ONLY accepted, current, publishable organization links (no internal orgs,
-    # no unreviewed name-only leads, no internal judgements/proposals, no rejected negatives).
+    # no unreviewed name-only leads, no internal judgements/proposals, no rejected negatives,
+    # and no links tied to held discrepancy filings).
     judg_pub_check = (
         f"AND NOT EXISTS (SELECT 1 FROM in_judgements AS j WHERE j.judgement_id = k.prior_judgement_id "
         f"AND j.audience <> '{PUBLIC_AUDIENCE}')"
@@ -921,15 +971,12 @@ WHERE k.link_kind = 'accepted_identifier'
   AND o.audience = '{PUBLIC_AUDIENCE}'
   AND o.status IN ({lp._quoted(CURRENT_STATUSES)})
   AND k.prior_judgement_id IS NULL
-  AND NOT EXISTS (
-    SELECT 1 FROM in_discrepancy_holds AS dh
-    WHERE dh.filing_uuid IS NOT NULL
-      AND EXISTS (SELECT 1 FROM unnest(k.evidence_locators) AS _el(loc) WHERE contains(_el.loc, dh.filing_uuid))
-  )
+  AND NOT EXISTS (SELECT 1 FROM hl_held_links AS hl WHERE hl.link_id = k.link_id)
   {judg_pub_check}""")
 
     # Public decisions: one row per scoped profile, strictly redacted of internal-only orgs,
-    # internal review queues, internal negative judgement IDs, and individual lobbyist person flags.
+    # internal review queues, internal negative judgement IDs, held discrepancy filings, and
+    # individual lobbyist person flags.
     con.execute(f"""CREATE OR REPLACE TEMP TABLE hl_public_decisions AS
 WITH pub_org_counts AS (
   SELECT k.left_system AS source_system, k.left_identifier AS source_identifier,
@@ -942,11 +989,13 @@ WITH pub_org_counts AS (
     AND o.status IN ({lp._quoted(CURRENT_STATUSES)})
     AND k.decision NOT LIKE 'rejected_%'
     AND k.prior_judgement_id IS NULL
+    AND NOT EXISTS (SELECT 1 FROM hl_held_links AS hl WHERE hl.link_id = k.link_id)
   GROUP BY 1, 2
 )
 SELECT d.decision_id, d.source_system, d.source_identifier, d.role, d.cohort,
   d.in_difference_cohort, d.in_hearing_cohort,
   CASE
+    WHEN hp.source_identifier IS NOT NULL THEN 'held_identity_discrepancy'
     WHEN d.outcome = 'held_no_source_record' THEN 'held_no_source_record'
     WHEN d.outcome = 'held_source_version' THEN 'held_source_version'
     WHEN d.outcome = 'already_owned' AND COALESCE(d.owner_org_audience, '') = '{PUBLIC_AUDIENCE}'
@@ -961,12 +1010,13 @@ SELECT d.decision_id, d.source_system, d.source_identifier, d.role, d.cohort,
   d.issues_org_id, d.current_name, d.name_key, d.state, d.retained_name, d.other_names, d.renamed,
   d.in_retained, d.in_later, d.versions, d.registrant_id, d.self_select, d.government_entity,
   d.effective_date, d.first_captured_at,
-  CASE WHEN d.outcome = 'already_owned' AND COALESCE(d.owner_org_audience, '') = '{PUBLIC_AUDIENCE}'
+  CASE WHEN hp.source_identifier IS NULL
+            AND d.outcome = 'already_owned' AND COALESCE(d.owner_org_audience, '') = '{PUBLIC_AUDIENCE}'
             AND COALESCE(pc.pub_accepted, 0) > 0
        THEN d.owner_org_id ELSE NULL END AS owner_org_id,
-  COALESCE(pc.pub_accepted, 0) AS public_accepted_links,
-  COALESCE(pc.pub_review, 0) AS public_review_links,
-  COALESCE(pc.pub_held, 0) AS public_held_links,
+  CASE WHEN hp.source_identifier IS NULL THEN COALESCE(pc.pub_accepted, 0) ELSE 0 END AS public_accepted_links,
+  CASE WHEN hp.source_identifier IS NULL THEN COALESCE(pc.pub_review, 0) ELSE 0 END AS public_review_links,
+  CASE WHEN hp.source_identifier IS NULL THEN COALESCE(pc.pub_held, 0) ELSE 0 END AS public_held_links,
   d.filings, d.amendments, d.registrations, d.counterparties,
   d.first_filing_year, d.last_filing_year, d.first_posted, d.last_posted,
   d.last_termination_date, d.first_filing_uuid, d.last_filing_uuid,
@@ -974,17 +1024,20 @@ SELECT d.decision_id, d.source_system, d.source_identifier, d.role, d.cohort,
     d.evidence_locators,
     loc -> NOT (
       d.owner_org_id IS NOT NULL
-      AND NOT (COALESCE(d.owner_org_audience, '') = '{PUBLIC_AUDIENCE}' AND COALESCE(pc.pub_accepted, 0) > 0)
+      AND (hp.source_identifier IS NOT NULL
+           OR NOT (COALESCE(d.owner_org_audience, '') = '{PUBLIC_AUDIENCE}' AND COALESCE(pc.pub_accepted, 0) > 0))
       AND contains(loc, d.owner_org_id)
     )
   ))) AS evidence_locators,
   '{PUBLIC_AUDIENCE}' AS audience,
   d.hearing_rule_version
 FROM hl_decisions AS d
+LEFT JOIN hl_held_profiles AS hp USING (source_system, source_identifier)
 LEFT JOIN pub_org_counts AS pc USING (source_system, source_identifier)""")
 
     # Public hearing-org links: strictly accepted, current, publishable hearing-org links only
-    # (never publishing unreviewed name leads, internal-only orgs, or rejected/held candidates).
+    # (never publishing unreviewed name leads, internal-only orgs, held discrepancy filings, or
+    # rejected/held candidates).
     con.execute(f"""CREATE OR REPLACE TEMP TABLE hl_public_hearing_org_links AS
 SELECT hearing_link_id, hearing_org_id, hearing_org_name, hearing_org_kind, hearing_org_state,
   hearing_anchor_system, hearing_anchor_identifier, in_focus_subcohort,
@@ -1002,11 +1055,7 @@ WHERE audience = '{PUBLIC_AUDIENCE}'
   AND link_decision = 'accepted'
   AND link_status = 'accepted'
   AND prior_judgement_id IS NULL
-  AND NOT EXISTS (
-    SELECT 1 FROM in_discrepancy_holds AS dh
-    WHERE dh.filing_uuid IS NOT NULL
-      AND EXISTS (SELECT 1 FROM unnest(evidence_locators) AS _el(loc) WHERE contains(_el.loc, dh.filing_uuid))
-  )""")
+  AND NOT EXISTS (SELECT 1 FROM hl_held_links AS hl WHERE hl.link_id = hl_hearing_org_links.link_id)""")
 
 
 def _verify_invariants(con: Any, *, assert_disjoint_from_comments: bool = True) -> None:
@@ -1120,11 +1169,32 @@ def _verify_invariants(con: Any, *, assert_disjoint_from_comments: bool = True) 
                 f"Population-separation violation: {overlap} difference-cohort ID(s) overlap ss-eych comment_delta"
             )
 
+    # Discrepancy-hold isolation across all public views.
+    leaked_held_links = con.execute(
+        "SELECT count(*) FROM hl_public_links AS p JOIN hl_held_links AS hl USING (link_id)"
+    ).fetchone()[0]
+    leaked_held_hearing = con.execute(
+        "SELECT count(*) FROM hl_public_hearing_org_links AS p JOIN hl_held_links AS hl USING (link_id)"
+    ).fetchone()[0]
+    leaked_held_decisions = con.execute(
+        "SELECT count(*) FROM hl_public_decisions AS pd JOIN hl_held_profiles AS hp "
+        "USING (source_system, source_identifier) "
+        "WHERE pd.owner_org_id IS NOT NULL OR pd.public_accepted_links > 0 "
+        "OR pd.public_review_links > 0 OR pd.public_held_links > 0"
+    ).fetchone()[0]
+    if leaked_held_links or leaked_held_hearing or leaked_held_decisions:
+        raise ValueError(
+            f"Discrepancy-hold leak: public_links={leaked_held_links}, "
+            f"public_hearing_org_links={leaked_held_hearing}, public_decisions={leaked_held_decisions}"
+        )
+
     # REF-035 evidence-grade enforcement across every emitted link.
     for link_kind, decision, evidence_grade in con.execute(
         "SELECT DISTINCT link_kind, decision, evidence_grade FROM hl_links"
     ).fetchall():
-        validate_lobbying_link_grade(link_kind, decision, evidence_grade)
+        validate_lobbying_link_grade(
+            link_kind, decision, evidence_grade, basis=lp._lobbying_basis_for_link(link_kind, decision)
+        )
 
 
 def reconcile(

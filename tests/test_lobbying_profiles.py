@@ -1072,3 +1072,158 @@ def test_reconcile_proposals_deterministic_replay_and_withdrawal(tmp_path: Path)
     assert by_pid[5]["outcome_reason"] == "mapping_judgement_retracted"
     assert by_pid[5]["proposed_target_org_id"] is None
     assert by_pid[2]["outcome"] == "proposed" and by_pid[2]["withdrawn"] is False
+
+
+def test_wrong_affiliate_geography_ignores_matching_country_and_false_substrings():
+    w = World()
+    w.registrant("8001", "Test Reg LLC")
+    w.client("8101", "8001", "Test Client Inc", self_select=False)
+    w.organization("org:spain", "Banco Santander (Spain) S.A.", state=None, anchor=("sam", "SPAIN0000001"))
+    w.organization("org:brasil", "Banco Santander (Brasil) S.A.", state=None, anchor=("sec", "0001471055"))
+    w.organization("org:sant_plain", "BANCO SANTANDER, S.A.", state=None, anchor=("sam", "SANTPLAIN001"))
+    w.organization("org:nm", "Acme (New Mexico) Corp", state="NM", anchor=("sam", "ACMENM000001"))
+    w.organization("org:duke", "Acme (Duke) Corp", state="NC", anchor=("sam", "ACMEDUKE0001"))
+    w.organization("org:multi", "Foo (US) (Brasil) S.A.", state=None, anchor=("sam", "FOOMULTI0001"))
+
+    def make_prop(pid: int, party: str, target: str, country: str | None, city: str | None) -> dict[str, Any]:
+        return {
+            "pid": pid, "client_id": "8101", "registrant_id": "8001",
+            "filing_uuid": f"10000000-0000-0000-0000-{pid:012d}", "entry_index": 0,
+            "source_table": "lobbying_foreign_entities", "relationship_type": "foreign_entity_interest",
+            "name": party, "client_name": "Test Client Inc", "registrant_name": "Test Reg LLC",
+            "source_sha256": f"sha256:{pid:064x}",
+            "evidence_locator": f"spicy-regs:lobbying_foreign_entities@sha256:{'b' * 64}#{pid}",
+            "filing_release": "gen/test", "filing_year": 2026, "filing_period": "first_quarter",
+            "valid_from": date(2026, 1, 1), "valid_through": date(2026, 3, 31),
+            "dt_posted": "2026-03-30T23:30:00-04:00",
+            "approved_id": target, "country": country, "city": city,
+        }
+
+    proposals = [
+        make_prop(1, "BANCO SANTANDER, S.A.", "org:spain", "ES", "Madrid"),
+        make_prop(2, "BANCO SANTANDER, S.A.", "org:brasil", "BR", "Sao Paulo"),
+        make_prop(3, "Acme Corp", "org:nm", "US", "New York"),
+        make_prop(4, "Acme Corp", "org:duke", "US", "New York"),
+        make_prop(5, "BANCO SANTANDER, S.A.", "org:brasil", "ES", "Madrid"),
+        make_prop(6, "Foo S.A.", "org:multi", "US", "New York"),
+        make_prop(7, "BANCO SANTANDER, S.A.", "org:brasil", None, None),
+    ]
+    con = w.run()
+    # Duplicate explicit hold rows must deduplicate cleanly on discrepancy_id.
+    dup_hold = {
+        "pid": 1, "filing_uuid": "10000000-0000-0000-0000-000000000001", "entry_index": 0,
+        "mapping_judgement_id": None, "discrepancy_kind": "wrong_affiliate_geography",
+        "recommended_action": "hold_for_review", "recommended_target_org_id": None,
+        "rationale": "dup check", "evidence_locator": None,
+    }
+    _register_proposals(con, proposals, holds=[dup_hold, dup_hold])
+    lp.reconcile_proposals(con, as_of=AS_OF)
+
+    geo_pids = {
+        r["pid"] for r in rows(
+            con,
+            "SELECT pid FROM lp_discrepancies WHERE detection_source = 'structural_check' "
+            "AND discrepancy_kind = 'wrong_affiliate_geography'",
+        )
+    }
+    assert geo_pids == {5, 6, 7}
+    # Duplicate explicit holds collapsed to 1 row.
+    explicit_count = rows(
+        con, "SELECT count(*) AS n FROM lp_discrepancies WHERE detection_source = 'explicit_hold' AND pid = 1"
+    )[0]["n"]
+    assert explicit_count == 1
+    # Non-UTC dt_posted normalized to UTC date (2026-03-30T23:30:00-04:00 -> 2026-03-31).
+    kd = rows(con, "SELECT knowledge_date FROM lp_proposal_outcomes WHERE pid = 1")[0]["knowledge_date"]
+    assert kd == date(2026, 3, 31)
+
+
+def test_unvalidated_judgements_self_filer_target_and_assigned_negative_precedence():
+    from spicyentities.guards import validate_lobbying_link_grade
+
+    w = World()
+    # Self-filer client with an unrelated snapshot approved_id backed by a current positive judgement.
+    w.registrant("7001", "Self HoldCo Inc")
+    w.client("7101", "7001", "Self HoldCo Inc", self_select=True)
+    w.organization("org:unrelated", "Unrelated Corp", state="DC", anchor=("sam", "UNRELATED001"))
+    w.rows["in_judgements"].append({
+        "judgement_id": "jdg-unrel-pos", "entity_kind": "organization",
+        "left_source_system": "org_mention", "left_source_identifier": "lda-affiliated-org:unrel",
+        "right_source_system": "sam", "right_source_identifier": "UNRELATED001",
+        "judgement": "positive", "retracted_at": None,
+    })
+
+    # Unvalidated mapping_judgement_status ('unsure' and 'missing_from_catalog').
+    w.registrant("7002", "Outside Firm Two LLC")
+    w.client("7102", "7002", "Candidate Co", state="NY", self_select=False)
+    w.organization("org:cand", "Candidate Co", state="NY", anchor=("sam", "CANDCO000001"))
+    w.rows["in_judgements"].append({
+        "judgement_id": "jdg-unsure", "entity_kind": "organization",
+        "left_source_system": "org_mention", "left_source_identifier": "lda-affiliated-org:cand",
+        "right_source_system": "sam", "right_source_identifier": "CANDCO000001",
+        "judgement": "unsure", "retracted_at": None,
+    })
+
+    # Assigned client whose self-filer pair carries a current negative judgement.
+    w.registrant("7003", "Assigned Neg Inc")
+    w.client("7103", "7003", "Assigned Neg Inc", self_select=True)
+    w.organization("org:asgn_neg", "Assigned Neg Inc", state="DC", anchor=("sam", "ASGNNEG00001"))
+    w.identifier("lda_client", "7103", "org:asgn_neg")
+    w.negative(("lda_client", "7103"), ("lda_registrant", "7003"))
+
+    def prop(pid: int, cid: str, rid: str, target: str, jid: str) -> dict[str, Any]:
+        return {
+            "pid": pid, "client_id": cid, "registrant_id": rid,
+            "filing_uuid": f"20000000-0000-0000-0000-{pid:012d}", "entry_index": 0,
+            "source_table": "lobbying_affiliated_organizations", "relationship_type": "affiliated_organization",
+            "name": f"Party {pid}", "client_name": cid, "registrant_name": rid,
+            "source_sha256": f"sha256:{pid:064x}",
+            "evidence_locator": f"spicy-regs:lobbying_affiliated_organizations@sha256:{'c' * 64}#{pid}",
+            "filing_release": "gen/test", "filing_year": 2026, "filing_period": "first_quarter",
+            "valid_from": date(2026, 1, 1), "valid_through": date(2026, 3, 31),
+            "dt_posted": "2026-03-30 12:00:00+00",
+            "approved_id": target, "mapping_judgement_id": jid,
+            "mapping_grade": "E5", "mapping_method_version": "org-mention-resolve@v1",
+            "country": "US", "state": "DC",
+        }
+
+    proposals = [
+        prop(1, "7101", "7001", "org:unrelated", "jdg-unrel-pos"),
+        prop(2, "7102", "7002", "org:cand", "jdg-unsure"),
+        prop(3, "7102", "7002", "org:cand", "jdg-does-not-exist"),
+        prop(4, "7103", "7003", "org:asgn_neg", "jdg-unrel-pos"),
+    ]
+    con = w.run()
+    _register_proposals(con, proposals)
+    lp.reconcile_proposals(con, as_of=AS_OF)
+
+    by_pid = {r["pid"]: r for r in rows(con, "SELECT * FROM lp_proposal_outcomes ORDER BY pid")}
+    by_cid = {r["client_id"]: r for r in rows(con, "SELECT * FROM lp_client_outcomes ORDER BY client_id")}
+    # Self-filer E2 does NOT attach unrelated snapshot approved_id.
+    assert by_pid[1]["outcome"] == "proposed" and by_pid[1]["proposal_basis"] == "self_filer_pair"
+    assert by_pid[1]["proposed_target_org_id"] is None and by_pid[1]["snapshot_target_org_id"] == "org:unrelated"
+    # 'unsure' and 'missing_from_catalog' are held with no proposed_target_org_id.
+    assert (by_pid[2]["outcome"], by_pid[2]["outcome_reason"], by_pid[2]["proposed_target_org_id"]) == (
+        "held", "mapping_judgement_unsure", None
+    )
+    assert (by_pid[3]["outcome"], by_pid[3]["outcome_reason"], by_pid[3]["proposed_target_org_id"]) == (
+        "held", "mapping_judgement_missing_from_catalog", None
+    )
+    # Assigned client with registrant negative aligns across proposal and client outcomes (never assigned+NULL).
+    assert (by_pid[4]["outcome"], by_pid[4]["outcome_reason"], by_pid[4]["approved_org_id"]) == (
+        "held", "rejected_prior_negative", None
+    )
+    assert (by_cid["7103"]["outcome"], by_cid["7103"]["outcome_reason"], by_cid["7103"]["approved_org_id"]) == (
+        "held", "rejected_prior_negative", None
+    )
+
+    # Stricter validate_lobbying_link_grade rejects invalid decision/grade/kind combos.
+    for args in (
+        ("self_filer", "accepted", "E1"),
+        ("self_filer", "assigned", "E2"),
+        ("self_filer", "held_source_version", "E2"),
+        ("accepted_identifier", "proposed", "E5"),
+        ("accepted_identifier", "rejected_prior_negative", "E1"),
+        ("unknown_kind", "proposed", "E2"),
+    ):
+        with pytest.raises(ValueError):
+            validate_lobbying_link_grade(*args)

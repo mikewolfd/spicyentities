@@ -175,7 +175,16 @@ def test_foreign_entities_are_held_without_promoting_names_or_amounts(tmp_path):
                 city="Madrid",
                 state=None,
                 country="ES",
-            )
+            ),
+            dict(
+                name="Jane Doe",
+                contribution=100,
+                ownership_percentage=50,
+                address="PO Box 123",
+                city="London",
+                state=None,
+                country="GB",
+            ),
         ],
     )
     data = json.dumps(dict(results=[filing])).encode()
@@ -189,7 +198,7 @@ def test_foreign_entities_are_held_without_promoting_names_or_amounts(tmp_path):
     with reader._connect(tmp_path) as db:
         counts, denied = reader.Counter(), {}
         reader._scan(db, raw, objects, tmp_path, counts, denied)
-        assert counts["foreign_entity_occurrences"] == 1
+        assert counts["foreign_entity_occurrences"] == 2
         baseline = tmp_path / "baseline.parquet"
         import pyarrow as pa
         pq.write_table(
@@ -201,19 +210,26 @@ def test_foreign_entities_are_held_without_promoting_names_or_amounts(tmp_path):
             baseline,
         )
         stats = reader._compare(db, tmp_path, [str(baseline)], counts)
-        assert stats["lobbying_foreign_entities/foreign_entity"]["held_unclassified_foreign_parties"] == 1
+        assert stats["lobbying_foreign_entities/foreign_entity"]["held_unclassified_foreign_parties"] == 2
         out_pq = tmp_path / "output.parquet"
         reader._write(db, objects, out_pq)
         rows = pq.read_table(out_pq).to_pylist()
-        fe_rows = [r for r in rows if r["source"] == "lobbying_foreign_entities"]
-        assert len(fe_rows) == 1
-        fe = fe_rows[0]
+        fe_rows = sorted(
+            (r for r in rows if r["source"] == "lobbying_foreign_entities"),
+            key=lambda r: r["locator"],
+        )
+        assert len(fe_rows) == 2
+        fe, fe_person = fe_rows
         assert fe["kind"] == "held_unclassified_foreign_party"
         assert fe["value"] is None
         assert fe["scope"] == "held_foreign_entity_mention"
         assert fe["locator"].endswith("#/results/0/foreign_entities/0")
         assert fe["audience"] == "internal_evidence_only"
-        assert "999999" not in repr(rows) and "BANCO SANTANDER" not in repr(rows)
+        # Non-organization foreign party keeps its held marker while masking PO Box, city, and country.
+        assert fe_person["locator"].endswith("#/results/0/foreign_entities/1")
+        assert fe_person["kind"] == "held_unclassified_foreign_party"
+        assert all(fe_person[col] is None for col in reader.ADDRESS.split(","))
+        assert "999999" not in repr(rows) and "BANCO SANTANDER" not in repr(rows) and "Jane Doe" not in repr(rows)
         assemble.install_alias_guard(db)
         db.execute("CREATE TEMP TABLE reuse(source_id VARCHAR PRIMARY KEY)")
         db.execute("CREATE TEMP TABLE owners(source_system VARCHAR, source_id VARCHAR, org_id VARCHAR, valid_from DATE, valid_through DATE)")

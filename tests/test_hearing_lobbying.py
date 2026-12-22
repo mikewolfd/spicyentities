@@ -1006,44 +1006,97 @@ def test_decision_id_reused_across_populations_and_negated_ownership_rejected(wo
 
 
 def test_discrepancy_holds_exclude_challenged_filing_from_public_views(world: HearingWorld) -> None:
-    """Explicit discrepancy holds keep challenged filings out of public views without hiding clean filings."""
+    """Explicit discrepancy holds exclude challenged (including middle) filings across all public views."""
     world.identifier("lda_client", "174940", "org:nab")
     world.organization("org:clean", "CLEAN ORG", state="VA", audience="publishable", anchor=("sam", "CLEANORG0001"))
     world.client("222001", "70175", "CLEAN ORG", "VA")
-    world.filing("f-clean-222001", "70175", "222001", client_name="CLEAN ORG", registrant_name="R")
+    world.filing("f-1-early", "70175", "222001", posted="2024-01-10", client_name="CLEAN ORG", registrant_name="R")
+    world.filing("f-2-mid", "70175", "222001", posted="2024-06-10", client_name="CLEAN ORG", registrant_name="R")
+    world.filing("f-3-late", "70175", "222001", posted="2024-12-10", client_name="CLEAN ORG", registrant_name="R")
     world.identifier("lda_client", "222001", "org:clean")
     world.diff_client("222001")
+    world.organization("org:ok", "STILL PUBLIC ORG", state="MD", audience="publishable", anchor=("sam", "STILLPUB0001"))
+    world.client("222003", "70175", "STILL PUBLIC ORG", "MD")
+    world.filing("f-ok-222003", "70175", "222003", client_name="STILL PUBLIC ORG", registrant_name="R")
+    world.identifier("lda_client", "222003", "org:ok")
+    world.diff_client("222003")
     world.organization("org:lead", "LEAD ONLY ORG", state="NY", audience="publishable", anchor=("sam", "LEADONLY0001"))
     world.client("222002", "70175", "LEAD ONLY ORG", "NY")
     world.diff_client("222002")
 
     con = world.run()
     f_nab = rows(con, "SELECT first_filing_uuid FROM hl_decisions WHERE source_identifier = '174940'")[0]["first_filing_uuid"]
-    assert {r["left_identifier"] for r in rows(con, "SELECT left_identifier FROM hl_public_links")} == {"174940", "222001"}
+    assert {r["left_identifier"] for r in rows(con, "SELECT left_identifier FROM hl_public_links")} == {
+        "174940", "222001", "222003"
+    }
 
-    holds = pa.Table.from_pylist([{
-        "pid": 1, "filing_uuid": f_nab, "entry_index": 0, "mapping_judgement_id": None,
-        "discrepancy_kind": "wrong_affiliate_geography",
-        "recommended_action": "hold_wrong_affiliate_and_reopen_filing",
-        "recommended_target_org_id": None, "rationale": "Test hold", "evidence_locator": None,
-    }], schema=pa.schema([
+    hold_schema = pa.schema([
         ("pid", pa.int64()), ("filing_uuid", pa.string()), ("entry_index", pa.int64()),
         ("mapping_judgement_id", pa.string()), ("discrepancy_kind", pa.string()),
         ("recommended_action", pa.string()), ("recommended_target_org_id", pa.string()),
         ("rationale", pa.string()), ("evidence_locator", pa.string()),
-    ]))
-    con.register("_test_holds_tbl", holds)
-    con.execute("CREATE OR REPLACE TEMP VIEW in_discrepancy_holds AS SELECT * FROM _test_holds_tbl")
-    hl._build_hearing_tables(con, as_of=AS_OF)
-    hl._verify_invariants(con, assert_disjoint_from_comments=False)
-    assert {r["left_identifier"] for r in rows(con, "SELECT left_identifier FROM hl_public_links")} == {"222001"}
+    ])
 
-    # Tampered grade on existing_org fails closed via guards.validate_lobbying_link_grade.
+    def set_holds(items: list[dict[str, Any]]) -> None:
+        con.register("_test_holds_tbl", pa.Table.from_pylist(items, schema=hold_schema))
+        con.execute("CREATE OR REPLACE TEMP VIEW in_discrepancy_holds AS SELECT * FROM _test_holds_tbl")
+        hl._build_hearing_tables(con, as_of=AS_OF)
+        hl._verify_invariants(con, assert_disjoint_from_comments=False)
+
+    # Empty/whitespace filing_uuid must be a no-op (never wipes unrelated public links).
+    set_holds([{
+        "pid": 99, "filing_uuid": "", "entry_index": 0, "mapping_judgement_id": None,
+        "discrepancy_kind": "wrong_affiliate_geography", "recommended_action": "hold",
+        "recommended_target_org_id": None, "rationale": "Blank uuid", "evidence_locator": None,
+    }, {
+        "pid": 100, "filing_uuid": "   ", "entry_index": 0, "mapping_judgement_id": None,
+        "discrepancy_kind": "wrong_affiliate_geography", "recommended_action": "hold",
+        "recommended_target_org_id": None, "rationale": "Whitespace uuid", "evidence_locator": None,
+    }])
+    assert {r["left_identifier"] for r in rows(con, "SELECT left_identifier FROM hl_public_links")} == {
+        "174940", "222001", "222003"
+    }
+
+    # Holding f_nab AND middle filing f-2-mid excludes both across ALL 3 public tables while keeping 222003.
+    set_holds([
+        {
+            "pid": 1, "filing_uuid": f_nab, "entry_index": 0, "mapping_judgement_id": None,
+            "discrepancy_kind": "wrong_affiliate_geography",
+            "recommended_action": "hold_wrong_affiliate_and_reopen_filing",
+            "recommended_target_org_id": None, "rationale": "Test hold", "evidence_locator": None,
+        },
+        {
+            "pid": 2, "filing_uuid": "f-2-mid", "entry_index": 0, "mapping_judgement_id": None,
+            "discrepancy_kind": "legal_form_state_mismatch",
+            "recommended_action": "hold_legal_form_state_verification",
+            "recommended_target_org_id": None, "rationale": "Middle filing hold", "evidence_locator": None,
+        },
+    ])
+    assert {r["left_identifier"] for r in rows(con, "SELECT left_identifier FROM hl_public_links")} == {"222003"}
+    assert {r["source_identifier"] for r in rows(con, "SELECT source_identifier FROM hl_public_hearing_org_links")} <= {"222003"}
+    for held_id in ("174940", "222001"):
+        pub_dec = decision(con, "lda_client", held_id, public=True)
+        assert pub_dec["outcome"] == "held_identity_discrepancy"
+        assert pub_dec["owner_org_id"] is None
+        assert (pub_dec["public_accepted_links"], pub_dec["public_review_links"], pub_dec["public_held_links"]) == (0, 0, 0)
+    assert decision(con, "lda_client", "222003", public=True)["owner_org_id"] == "org:ok"
+
+    # Tampered public decision exposing owner_org_id on a held profile fails _verify_invariants.
+    con.execute(
+        "CREATE OR REPLACE TEMP TABLE hl_public_decisions AS SELECT * REPLACE "
+        "(CASE WHEN source_identifier = '174940' THEN 'org:nab' ELSE owner_org_id END AS owner_org_id) "
+        "FROM hl_public_decisions"
+    )
+    with pytest.raises(ValueError, match="Discrepancy-hold leak"):
+        hl._verify_invariants(con, assert_disjoint_from_comments=False)
+
+    # Restore clean public decisions, then verify tampered grade on existing_org fails closed.
+    hl._build_hearing_tables(con, as_of=AS_OF)
     con.execute(
         "CREATE OR REPLACE TEMP TABLE hl_links AS SELECT * REPLACE "
         "(CASE WHEN link_kind = 'existing_org' THEN 'E3' ELSE evidence_grade END AS evidence_grade) FROM hl_links"
     )
     assert rows(con, "SELECT 1 FROM hl_links WHERE link_kind = 'existing_org'")
-    with pytest.raises(ValueError, match="existing_org"):
+    with pytest.raises(ValueError, match="Disallowed lobbying merge basis"):
         hl._verify_invariants(con, assert_disjoint_from_comments=False)
 

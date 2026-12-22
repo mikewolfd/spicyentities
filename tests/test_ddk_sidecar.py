@@ -1400,6 +1400,37 @@ def test_publish_sidecar_local_dir_uses_origin_cas_not_cdn_weak_or_stale_etag(tm
         assert pointer_put["if_match"] == origin_v1_etag
         assert pointer_put["if_match"] != "cdn-weak-stale-etag"
         assert cdn_pointer_heads_before_put == []
+
+        # 3. Fail-fast explicit expected_prior_release_id mismatch: ZERO Avro or catalog PUTs!
+        storage3 = ds.SidecarStorageAdapter(s3, bucket=bucket)
+        with pytest.raises(CatalogError) as exc_mismatch:
+            ds.publish_sidecar(
+                storage=storage3,
+                publication_manifest=export_dir / "publication.v1.json",
+                public_dir=export_dir,
+                public_base_url=base_url,
+                bucket=bucket,
+                fetcher=CleanFetcher(base_url),
+                expected_prior_release_id="0" * 64,
+                observed_at="2026-12-22T00:00:00Z",
+            )
+        assert exc_mismatch.value.code == "CATALOG-REMOTE-CONFLICT"
+        assert storage3.put_keys == []
+
+        storage4 = ds.SidecarStorageAdapter(s3, bucket=bucket)
+        with pytest.raises(CatalogError) as exc_none:
+            ds.publish_sidecar(
+                storage=storage4,
+                publication_manifest=export_dir / "publication.v1.json",
+                public_dir=export_dir,
+                public_base_url=base_url,
+                bucket=bucket,
+                fetcher=CleanFetcher(base_url),
+                expected_prior_release_id="none",
+                observed_at="2026-12-22T00:00:00Z",
+            )
+        assert exc_none.value.code == "CATALOG-REMOTE-CONFLICT"
+        assert storage4.put_keys == []
     finally:
         server.shutdown()
         server.server_close()

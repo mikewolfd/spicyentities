@@ -27,6 +27,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 import urllib.parse
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -392,13 +393,8 @@ FORBIDDEN_ASSERTER_PATTERNS = (
 ALLOWED_RELATIONSHIP_TYPES = frozenset(RELATIONSHIP_AUDIENCE_RULES)
 
 
-_FINGERPRINT_FULL_READ_LIMIT = 64 * 1024
-_FINGERPRINT_EDGE_BYTES = 8 * 1024
-_FINGERPRINT_MID_BYTES = 4 * 1024
-_FILE_SHA256_CACHE_MAX = 512
 _AUDIT_CACHE_MAX = 32
-
-_FILE_SHA256_CACHE: dict[tuple[Any, ...], str] = {}
+_AUDIT_CACHE_LOCK = threading.Lock()
 _AUDIT_CACHE: dict[tuple[Any, ...], tuple[bool, bool, dict[str, Any]]] = {}
 
 
@@ -411,11 +407,17 @@ class _HashingFileSink:
         self.bytes_written = 0
 
     def write(self, data: Any) -> int:
-        mv = memoryview(data)
-        self._hasher.update(mv)
-        written = self._fh.write(mv)
-        self.bytes_written += written
-        return written
+        mv = memoryview(data).cast("B")
+        total = len(mv)
+        offset = 0
+        while offset < total:
+            written = self._fh.write(mv[offset:])
+            if written is None or written <= 0:
+                raise OSError(f"Short write to staged Parquet sink ({offset}/{total} bytes written)")
+            self._hasher.update(mv[offset : offset + written])
+            self.bytes_written += written
+            offset += written
+        return total
 
     def tell(self) -> int:
         return self._fh.tell()
@@ -441,47 +443,12 @@ class _HashingFileSink:
         return self._hasher.hexdigest()
 
 
-def _file_fingerprint(path: Path) -> tuple[Any, ...]:
-    """Tamper-evident file fingerprint combining stat metadata and byte samples.
-
-    Files <= 64 KiB are hashed in full so every byte is covered; larger files hash
-    head (8 KiB) + middle (4 KiB) + tail (8 KiB, covering the Parquet footer).
-    """
-    resolved = path.resolve()
-    st = resolved.stat()
-    size = st.st_size
-    sample_hasher = sha256()
-    with resolved.open("rb") as fh:
-        if size <= _FINGERPRINT_FULL_READ_LIMIT:
-            sample_hasher.update(fh.read())
-            full_digest: str | None = sample_hasher.hexdigest()
-            sample_digest = full_digest
-        else:
-            full_digest = None
-            sample_hasher.update(fh.read(_FINGERPRINT_EDGE_BYTES))
-            mid_pos = max(0, (size - _FINGERPRINT_MID_BYTES) // 2)
-            fh.seek(mid_pos)
-            sample_hasher.update(fh.read(_FINGERPRINT_MID_BYTES))
-            fh.seek(max(0, size - _FINGERPRINT_EDGE_BYTES))
-            sample_hasher.update(fh.read(_FINGERPRINT_EDGE_BYTES))
-            sample_digest = sample_hasher.hexdigest()
-    key = (str(resolved), st.st_dev, st.st_ino, size, st.st_mtime_ns, st.st_ctime_ns, sample_digest)
-    if full_digest is not None:
-        _put_bounded_cache(_FILE_SHA256_CACHE, key, full_digest, _FILE_SHA256_CACHE_MAX)
-    return key
-
-
 def _put_bounded_cache(cache: dict[Any, Any], key: Any, value: Any, max_entries: int) -> None:
     if key in cache:
         del cache[key]
     elif len(cache) >= max_entries:
         del cache[next(iter(cache))]
     cache[key] = value
-
-
-def _record_file_sha256(path: Path, digest: str) -> None:
-    """Bind a freshly computed SHA-256 digest to `path`'s current tamper-evident fingerprint."""
-    _put_bounded_cache(_FILE_SHA256_CACHE, _file_fingerprint(path), digest, _FILE_SHA256_CACHE_MAX)
 
 
 def _sha256_file(path: Path) -> str:
@@ -492,22 +459,30 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _cached_sha256_file(path: Path) -> str:
-    """Return `path`'s SHA-256, reusing hash-on-write/in-process digest when fingerprint matches."""
-    fp = _file_fingerprint(path)
-    cached = _FILE_SHA256_CACHE.get(fp)
-    if cached is not None:
-        return cached
-    digest = _sha256_file(path)
-    _put_bounded_cache(_FILE_SHA256_CACHE, fp, digest, _FILE_SHA256_CACHE_MAX)
-    return digest
+def _dir_sha256_key(
+    root: Path,
+    *,
+    known_hashes: Mapping[Path, str] | None = None,
+) -> tuple[tuple[Any, ...], dict[Path, str]]:
+    """Build a full-content SHA-256 directory key for every Parquet file under `root`.
 
-
-def _dir_fingerprint(root: Path) -> tuple[Any, ...]:
-    """Tamper-evident snapshot fingerprint of every Parquet file under an export release dir."""
-    parquet_files = sorted(root.rglob("*.parquet"))
-    entries = tuple((p.relative_to(root).as_posix(), _file_fingerprint(p)) for p in parquet_files)
-    return (str(root.resolve()), (root / SEARCH_ENTITIES_DIR).exists(), entries)
+    Every file absent from `known_hashes` is hashed in full via `_sha256_file`; no partial-byte
+    sampling or stat-only shortcut is ever used to bypass byte-level integrity.
+    """
+    resolved_root = root.resolve()
+    parquet_files = sorted(resolved_root.rglob("*.parquet"))
+    resolved_hashes: dict[Path, str] = {}
+    entries: list[tuple[str, int, str]] = []
+    for p in parquet_files:
+        rp = p.resolve()
+        size = rp.stat().st_size
+        digest = known_hashes.get(rp) if known_hashes is not None else None
+        if digest is None:
+            digest = _sha256_file(rp)
+        resolved_hashes[rp] = digest
+        entries.append((p.relative_to(resolved_root).as_posix(), size, digest))
+    key = (str(resolved_root), (resolved_root / SEARCH_ENTITIES_DIR).exists(), tuple(entries))
+    return key, resolved_hashes
 
 
 def _lookup_cached_audit(
@@ -515,27 +490,30 @@ def _lookup_cached_audit(
     *,
     require_zstd_and_sort: bool,
     require_search_entities: bool,
-) -> tuple[tuple[Any, ...], dict[str, Any] | None]:
-    fp = _dir_fingerprint(root)
-    cached = _AUDIT_CACHE.get(fp)
-    if cached is not None:
-        cached_zstd, cached_search, report = cached
-        if (cached_zstd or not require_zstd_and_sort) and (cached_search or not require_search_entities):
-            return fp, copy.deepcopy(report)
-    return fp, None
+    known_hashes: Mapping[Path, str] | None = None,
+) -> tuple[tuple[Any, ...], dict[Path, str], dict[str, Any] | None]:
+    dir_key, resolved_hashes = _dir_sha256_key(root, known_hashes=known_hashes)
+    with _AUDIT_CACHE_LOCK:
+        cached = _AUDIT_CACHE.get(dir_key)
+        if cached is not None:
+            cached_zstd, cached_search, report = cached
+            if (cached_zstd or not require_zstd_and_sort) and (cached_search or not require_search_entities):
+                return dir_key, resolved_hashes, copy.deepcopy(report)
+    return dir_key, resolved_hashes, None
 
 
 def _store_cached_audit(
-    fp: tuple[Any, ...],
+    dir_key: tuple[Any, ...],
     *,
     require_zstd_and_sort: bool,
     require_search_entities: bool,
     report: dict[str, Any],
 ) -> None:
-    prev = _AUDIT_CACHE.get(fp)
-    eff_zstd = require_zstd_and_sort or (prev[0] if prev is not None else False)
-    eff_search = require_search_entities or (prev[1] if prev is not None else False)
-    _put_bounded_cache(_AUDIT_CACHE, fp, (eff_zstd, eff_search, copy.deepcopy(report)), _AUDIT_CACHE_MAX)
+    with _AUDIT_CACHE_LOCK:
+        prev = _AUDIT_CACHE.get(dir_key)
+        eff_zstd = require_zstd_and_sort or (prev[0] if prev is not None else False)
+        eff_search = require_search_entities or (prev[1] if prev is not None else False)
+        _put_bounded_cache(_AUDIT_CACHE, dir_key, (eff_zstd, eff_search, copy.deepcopy(report)), _AUDIT_CACHE_MAX)
 
 
 def _verified_upload_etag(fh: BinaryIO, size: int, digest: str) -> str:
@@ -656,6 +634,15 @@ def verify_compiled_catalog(
         raise ValueError(f"catalog.lock.json SHA-256 {lock_sha256} != expected {expected_lock_sha256}")
 
     lock_doc = json.loads(lock_bytes)
+    hashed_files: dict[Path, str] = {}
+
+    def _hash_once(p: Path) -> str:
+        rp = p.resolve()
+        digest = hashed_files.get(rp)
+        if digest is None:
+            digest = _sha256_file(rp)
+            hashed_files[rp] = digest
+        return digest
 
     # 1. Verify every output-set artifact pinned by catalog.lock.json (catalog.ddk.json, recipes, etc.)
     output_set = (lock_doc.get("extensions") or {}).get("urn:ddk:catalog:output-set") or []
@@ -667,7 +654,7 @@ def verify_compiled_catalog(
         target = cat / rel_path
         if not target.is_file():
             raise ValueError(f"Pinned catalog output missing: {rel_path}")
-        actual_sha = _cached_sha256_file(target)
+        actual_sha = _hash_once(target)
         if actual_sha != expected_sha:
             raise ValueError(f"Pinned catalog output {rel_path} SHA-256 {actual_sha} != {expected_sha}")
 
@@ -682,7 +669,7 @@ def verify_compiled_catalog(
             parsed = urllib.parse.urlsplit(raw_path)
             local = Path(urllib.parse.unquote(parsed.path))
             if local.is_file():
-                actual_sha = _cached_sha256_file(local)
+                actual_sha = _hash_once(local)
                 if actual_sha != expected_sha:
                     raise ValueError(f"Pinned file {local} SHA-256 {actual_sha} != {expected_sha}")
                 lock_file_digests[str(local.resolve())] = expected_sha
@@ -690,7 +677,7 @@ def verify_compiled_catalog(
             for base in (cat, data):
                 cand = base / raw_path
                 if cand.is_file():
-                    actual_sha = _cached_sha256_file(cand)
+                    actual_sha = _hash_once(cand)
                     if actual_sha != expected_sha:
                         raise ValueError(f"Pinned parquet {raw_path} SHA-256 {actual_sha} != {expected_sha}")
                     lock_file_digests[str(cand.resolve())] = expected_sha
@@ -734,7 +721,7 @@ def verify_compiled_catalog(
                 f"Source table {spec.name} ({spec.dataset_key}, {src_path}) has no pinned SHA-256 digest in "
                 "catalog.ddk.json or catalog.lock.json"
             )
-        actual_sha = _cached_sha256_file(src_path)
+        actual_sha = _hash_once(src_path)
         if actual_sha != expected_sha:
             raise ValueError(
                 f"Source table {spec.name} ({src_path}) SHA-256 {actual_sha} != pinned {expected_sha}"
@@ -818,6 +805,8 @@ def _select_dictionary_columns(
                 continue
             vals = pc.list_flatten(col)
             parquet_path = f"{field.name}.list.element"
+        elif pa.types.is_nested(ftype):
+            continue
         else:
             vals = pc.dictionary_decode(col) if pa.types.is_dictionary(ftype) else col
             parquet_path = field.name
@@ -856,32 +845,39 @@ def _write_bounded_parquet(
     # Use a 5% headroom margin on Arrow buffer nbytes so Parquet uncompressed row-group size stays <= ceiling.
     target_arrow_bytes = max(1, int(max_row_group_bytes * 0.95)) if max_row_group_bytes >= 1024 else max_row_group_bytes
 
-    with staged.open("wb") as raw_fh:
-        sink = _HashingFileSink(raw_fh)
-        with pq.ParquetWriter(
-            sink,
-            table.schema,
-            compression=compression,
-            compression_level=compression_level,
-            use_dictionary=dict_cols,
-            dictionary_pagesize_limit=PARQUET_DICTIONARY_PAGE_SIZE_LIMIT,
-            write_statistics=write_statistics,
-            write_page_index=write_page_index,
-        ) as writer:
-            n = table.num_rows
-            if n == 0:
-                writer.write_table(table)
-            else:
-                offset = 0
-                while offset < n:
-                    take = min(max_row_group_rows, n - offset)
-                    chunk = table.slice(offset, take)
-                    while take > 1 and chunk.nbytes > target_arrow_bytes:
-                        est = max(1, int(take * (target_arrow_bytes / chunk.nbytes) * 0.9))
-                        take = min(take // 2, est) if est >= take else est
+    try:
+        with staged.open("wb") as raw_fh:
+            sink = _HashingFileSink(raw_fh)
+            with pq.ParquetWriter(
+                sink,
+                table.schema,
+                compression=compression,
+                compression_level=compression_level,
+                use_dictionary=dict_cols,
+                dictionary_pagesize_limit=PARQUET_DICTIONARY_PAGE_SIZE_LIMIT,
+                write_statistics=write_statistics,
+                write_page_index=write_page_index,
+            ) as writer:
+                n = table.num_rows
+                if n == 0:
+                    writer.write_table(table)
+                else:
+                    offset = 0
+                    while offset < n:
+                        take = min(max_row_group_rows, n - offset)
                         chunk = table.slice(offset, take)
-                    writer.write_table(chunk, row_group_size=take)
-                    offset += take
+                        while take > 1 and chunk.nbytes > target_arrow_bytes:
+                            est = max(1, int(take * (target_arrow_bytes / chunk.nbytes) * 0.9))
+                            take = min(take // 2, est) if est >= take else est
+                            chunk = table.slice(offset, take)
+                        writer.write_table(chunk, row_group_size=take)
+                        offset += take
+    except BaseException:
+        try:
+            staged.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return sink.hexdigest, sink.bytes_written
 
 
@@ -910,7 +906,6 @@ def _write_optimized_parquet_with_meta(
         write_statistics=PARQUET_WRITE_STATISTICS,
     )
     os.replace(staged, dest)
-    _record_file_sha256(dest, digest)
     meta = pq.ParquetFile(dest).metadata
     num_rgs = meta.num_row_groups
     max_rg_rows = max((meta.row_group(i).num_rows for i in range(num_rgs)), default=0)
@@ -1731,7 +1726,6 @@ def _write_search_entities_parquet(
         if stale.name != filename:
             stale.unlink()
     os.replace(staged, dest)
-    _record_file_sha256(dest, digest)
 
     pf = pq.ParquetFile(dest)
     meta = pf.metadata
@@ -2181,6 +2175,7 @@ def _check_sorted_and_stats(
         return violations
 
     active_keys = _active_sort_keys(table, sort_keys)
+    active_key_set = set(active_keys)
     schema_names = pf.schema_arrow.names
     # Check compression, page indexes, row-group bounds, and sort-key statistics across row groups
     for rg_idx in range(meta.num_row_groups):
@@ -2193,14 +2188,30 @@ def _check_sorted_and_stats(
                     f"{col_meta.compression}, expected ZSTD"
                 )
                 break
-        for col_idx in range(rg.num_columns):
-            col_meta = rg.column(col_idx)
-            if not (col_meta.has_column_index and col_meta.has_offset_index):
-                violations.append(
-                    f"{label}: row group {rg_idx} column {col_meta.path_in_schema} missing Parquet page index "
-                    "(must be written via PyArrow write_page_index=True)"
+        if rg.num_rows > 0:
+            for col_idx in range(rg.num_columns):
+                col_meta = rg.column(col_idx)
+                if not col_meta.has_offset_index:
+                    violations.append(
+                        f"{label}: row group {rg_idx} column {col_meta.path_in_schema} missing Parquet page index "
+                        "(must be written via PyArrow write_page_index=True)"
+                    )
+                    break
+                # PyArrow disables column-index min/max on columns containing >4096-byte strings
+                # (kDefaultMaxStatisticsSize), while still emitting has_offset_index=True. Require
+                # has_column_index whenever min/max statistics exist or on non-null sort-key columns.
+                col_stats = col_meta.statistics if col_meta.is_stats_set else None
+                has_min_max = bool(col_stats is not None and col_stats.has_min_max)
+                is_non_null_sort_key = (
+                    col_meta.path_in_schema in active_key_set
+                    and (col_stats is None or col_stats.null_count < rg.num_rows)
                 )
-                break
+                if (has_min_max or is_non_null_sort_key) and not col_meta.has_column_index:
+                    violations.append(
+                        f"{label}: row group {rg_idx} column {col_meta.path_in_schema} missing Parquet page index "
+                        "(must be written via PyArrow write_page_index=True)"
+                    )
+                    break
         if rg.num_rows > max_row_group_rows:
             violations.append(
                 f"{label}: row group {rg_idx} has {rg.num_rows} rows, exceeding ceiling {max_row_group_rows}"
@@ -2243,6 +2254,7 @@ def _audit_search_entities_parquet(
     identifiers_rows: int | None = None,
     redirects_rows: int | None = None,
     require_zstd_and_sort: bool,
+    known_sha256: str | None = None,
 ) -> tuple[int, list[str]]:
     """Fail-closed privacy, schema, key-uniqueness, and Parquet optimization audit for `search_entities/part-*.parquet`."""
     violations: list[str] = []
@@ -2254,7 +2266,7 @@ def _audit_search_entities_parquet(
             f"{label}: filename must match 'part-<sha12>.parquet' content-addressed naming"
         )
     else:
-        actual_sha12 = _cached_sha256_file(path)[:12]
+        actual_sha12 = (known_sha256 if known_sha256 is not None else _sha256_file(path))[:12]
         if m.group(1) != actual_sha12:
             violations.append(
                 f"{label}: content-addressed hash prefix {m.group(1)!r} != actual SHA-256 prefix {actual_sha12!r}"
@@ -2533,6 +2545,7 @@ def _run_audit_export_dir(
     *,
     require_zstd_and_sort: bool = True,
     require_search_entities: bool = False,
+    known_hashes: Mapping[Path, str] | None = None,
 ) -> dict[str, Any]:
     """Execute the full PyArrow fail-closed privacy, statutory, and Parquet audit of `root`."""
     parquet_files = sorted(root.rglob("*.parquet"))
@@ -2856,14 +2869,15 @@ def _run_audit_export_dir(
             and rt["object_identifier"].null_count < rt.num_rows
             and rt["relationship_type"].null_count < rt.num_rows
         ):
+            disputed_ueis_arr = pa.array([u.strip().upper() for u in DISPUTED_HEARING_UEIS], type=pa.string())
+            rel_type_norm = pc.utf8_lower(pc.utf8_trim_whitespace(_as_string_col(rt["relationship_type"])))
+            obj_sys_norm = pc.utf8_lower(pc.utf8_trim_whitespace(_as_string_col(rt["object_system"])))
+            obj_id_norm = pc.utf8_upper(pc.utf8_trim_whitespace(_as_string_col(rt["object_identifier"])))
             is_disputed_uei = pc.and_(
-                pc.fill_null(pc.equal(_as_string_col(rt["relationship_type"]), "testified_representing"), False),
+                pc.fill_null(pc.equal(rel_type_norm, "testified_representing"), False),
                 pc.and_(
-                    pc.fill_null(pc.equal(_as_string_col(rt["object_system"]), "sam"), False),
-                    pc.fill_null(
-                        pc.is_in(_as_string_col(rt["object_identifier"]), value_set=pa.array(DISPUTED_HEARING_UEIS)),
-                        False,
-                    ),
+                    pc.fill_null(pc.equal(obj_sys_norm, "sam"), False),
+                    pc.fill_null(pc.is_in(obj_id_norm, value_set=disputed_ueis_arr), False),
                 ),
             )
             if pc.any(is_disputed_uei).as_py():
@@ -2956,7 +2970,8 @@ def _run_audit_export_dir(
                 violations.extend(_check_sorted_and_stats(path, tables[name], spec.sort_keys, f"{name}.parquet"))
 
     # 7. Unified search_entities pack audit (strict publishable privacy + key encoding + page index)
-    # Release all 15 public Arrow tables before reading the large search_entities Parquet table to bound peak RAM.
+    # Release ALL public Arrow tables and local references before reading the large search_entities
+    # Parquet table so peak audit RAM stays bounded.
     orgs_rows = orgs_tbl.num_rows
     people_rows = people_tbl.num_rows
     labels_rows = tables["entity_labels"].num_rows if "entity_labels" in tables else None
@@ -2964,10 +2979,33 @@ def _run_audit_export_dir(
     redirects_rows = tables["entity_redirects"].num_rows if "entity_redirects" in tables else None
     tables_audited = sorted(by_name)
     tables.clear()
-    del people_tbl, orgs_tbl, id_tbl, id_valid_tbl
+    tbl = None
+    non_pub = None
+    people_tbl = None
+    orgs_tbl = None
+    people_id_col = None
+    orgs_id_col = None
+    id_tbl = None
+    id_valid_tbl = None
+    ident_triples_arr = None
+    ident_pairs_arr = None
+    answers = None
+    units = None
+    endpoints = None
+    unit_rows = None
+    oc = None
+    le = None
+    rd = None
+    ej = None
+    non_pos = None
+    retracted = None
+    rt = None
+    wd = None
+    non_acc = None
 
     search_entities_rows = 0
     if search_parquet_path is not None:
+        search_known_sha = known_hashes.get(search_parquet_path.resolve()) if known_hashes is not None else None
         search_entities_rows, se_violations = _audit_search_entities_parquet(
             search_parquet_path,
             pub_orgs_arr=pub_orgs_arr,
@@ -2979,6 +3017,7 @@ def _run_audit_export_dir(
             identifiers_rows=identifiers_rows,
             redirects_rows=redirects_rows,
             require_zstd_and_sort=require_zstd_and_sort,
+            known_sha256=search_known_sha,
         )
         violations.extend(se_violations)
 
@@ -2997,6 +3036,37 @@ def _run_audit_export_dir(
     }
 
 
+def _audit_export_dir_impl(
+    export_dir: Path,
+    *,
+    require_zstd_and_sort: bool = True,
+    require_search_entities: bool = False,
+    known_hashes: Mapping[Path, str] | None = None,
+) -> dict[str, Any]:
+    root = Path(export_dir).resolve(strict=True)
+    dir_key, resolved_hashes, cached = _lookup_cached_audit(
+        root,
+        require_zstd_and_sort=require_zstd_and_sort,
+        require_search_entities=require_search_entities,
+        known_hashes=known_hashes,
+    )
+    if cached is not None:
+        return cached
+    report = _run_audit_export_dir(
+        root,
+        require_zstd_and_sort=require_zstd_and_sort,
+        require_search_entities=require_search_entities,
+        known_hashes=resolved_hashes,
+    )
+    _store_cached_audit(
+        dir_key,
+        require_zstd_and_sort=require_zstd_and_sort,
+        require_search_entities=require_search_entities,
+        report=report,
+    )
+    return report
+
+
 def audit_export_dir(
     export_dir: Path,
     *,
@@ -3005,30 +3075,16 @@ def audit_export_dir(
 ) -> dict[str, Any]:
     """Fail-closed privacy, referential-integrity, statutory-wall, and Parquet audit of an export dir.
 
-    Re-reads EVERY Parquet file under `export_dir` with PyArrow on a fresh or modified directory
-    and raises `PrivacyAuditError` on ANY violation. Reuses an in-process verified audit result
-    when the tamper-evident directory fingerprint is unchanged.
+    Hashes EVERY Parquet file under `export_dir` in full and raises `PrivacyAuditError` on ANY
+    violation. Reuses an in-process verified audit result only when every Parquet file's full
+    SHA-256 digest matches a previously verified export with at least as strong flags.
     """
-    root = Path(export_dir).resolve(strict=True)
-    dir_fp, cached = _lookup_cached_audit(
-        root,
+    return _audit_export_dir_impl(
+        export_dir,
         require_zstd_and_sort=require_zstd_and_sort,
         require_search_entities=require_search_entities,
+        known_hashes=None,
     )
-    if cached is not None:
-        return cached
-    report = _run_audit_export_dir(
-        root,
-        require_zstd_and_sort=require_zstd_and_sort,
-        require_search_entities=require_search_entities,
-    )
-    _store_cached_audit(
-        dir_fp,
-        require_zstd_and_sort=require_zstd_and_sort,
-        require_search_entities=require_search_entities,
-        report=report,
-    )
-    return report
 
 
 _AUDIT_EXPORT_DIR_IMPL = audit_export_dir
@@ -3061,11 +3117,13 @@ def export_public_release(
     internal_rows_dropped = 0
     clean_base = base_url.rstrip("/")
     raw_tables_manifest: dict[str, dict[str, Any]] = {}
+    written_hashes: dict[Path, str] = {}
 
     def _write_public_table(name: str, tbl: pa.Table) -> None:
         spec = PUBLIC_TABLE_MAP[name]
         dest = release_dir / spec.output_filename
         actual_keys, written = _write_optimized_parquet_with_meta(tbl, dest, spec.sort_keys)
+        written_hashes[dest.resolve()] = written.sha256
         rel_path = f"{rel_prefix}/{spec.output_filename}"
         raw_tables_manifest[name] = {
             "path": rel_path,
@@ -3280,6 +3338,7 @@ def export_public_release(
     search_dir = release_dir / SEARCH_ENTITIES_DIR
     search_written = _write_search_entities_parquet(search_tbl, search_dir)
     del search_tbl
+    written_hashes[search_written["path"].resolve()] = search_written["sha256"]
     search_rel_path = f"{rel_prefix}/{SEARCH_ENTITIES_DIR}/{search_written['filename']}"
     search_url = f"{clean_base}/{search_rel_path}"
 
@@ -3355,11 +3414,19 @@ def export_public_release(
     }
 
     # 5. FAIL-CLOSED PRIVACY AUDIT before writing publication.v1.json!
-    audit_report = audit_export_dir(
-        release_dir,
-        require_zstd_and_sort=True,
-        require_search_entities=True,
-    )
+    if audit_export_dir is _AUDIT_EXPORT_DIR_IMPL:
+        audit_report = _audit_export_dir_impl(
+            release_dir,
+            require_zstd_and_sort=True,
+            require_search_entities=True,
+            known_hashes=written_hashes,
+        )
+    else:
+        audit_report = audit_export_dir(
+            release_dir,
+            require_zstd_and_sort=True,
+            require_search_entities=True,
+        )
 
     manifest = {
         "schemaVersion": SCHEMA_VERSION,
@@ -3447,6 +3514,7 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
             "publication.v1.json is missing required public table(s): " + ", ".join(missing_required)
         )
     manifest_paths: set[Path] = set()
+    verified_hashes: dict[Path, str] = {}
     for name, entry in tables.items():
         clean_rel_path = _validate_manifest_rel_path(name, entry.get("path"))
         path = (root / clean_rel_path).resolve()
@@ -3460,9 +3528,10 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
         size = path.stat().st_size
         if size != entry["bytes"]:
             raise ValueError(f"Table {name!r} byte size {size} != manifest {entry['bytes']}")
-        digest = _cached_sha256_file(path)
+        digest = _sha256_file(path)
         if digest != entry["sha256"]:
             raise ValueError(f"Table {name!r} SHA-256 {digest} != manifest {entry['sha256']}")
+        verified_hashes[path] = digest
         pf = pq.ParquetFile(path)
         if pf.metadata.num_rows != entry["rows"]:
             raise ValueError(f"Table {name!r} row count {pf.metadata.num_rows} != manifest {entry['rows']}")
@@ -3492,9 +3561,10 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
         se_size = se_path.stat().st_size
         if se_size != search_entry["bytes"]:
             raise ValueError(f"searchEntities byte size {se_size} != manifest {search_entry['bytes']}")
-        se_digest = _cached_sha256_file(se_path)
+        se_digest = _sha256_file(se_path)
         if se_digest != search_entry["sha256"]:
             raise ValueError(f"searchEntities SHA-256 {se_digest} != manifest {search_entry['sha256']}")
+        verified_hashes[se_path] = se_digest
         if se_match.group(1) != se_digest[:12]:
             raise ValueError(
                 f"searchEntities filename hash {se_match.group(1)!r} != SHA-256 prefix {se_digest[:12]!r}"
@@ -3545,19 +3615,12 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
 
     need_search_audit = search_entry is not None
     if audit_export_dir is _AUDIT_EXPORT_DIR_IMPL:
-        _, cached_audit = _lookup_cached_audit(
+        audit_report = _audit_export_dir_impl(
             release_dir,
             require_zstd_and_sort=True,
             require_search_entities=need_search_audit,
+            known_hashes=verified_hashes,
         )
-        if cached_audit is not None:
-            audit_report = cached_audit
-        else:
-            audit_report = audit_export_dir(
-                release_dir,
-                require_zstd_and_sort=True,
-                require_search_entities=need_search_audit,
-            )
     else:
         audit_report = audit_export_dir(
             release_dir,
@@ -3593,6 +3656,32 @@ def make_r2_client(
             response_checksum_validation="when_required",
         ),
     )
+
+
+def _is_reconcilable_put_error(exc: Exception) -> bool:
+    """True only for conditional-PUT conflicts or transient transport/5xx errors (never 400/403)."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    if isinstance(exc, (BotoCoreError, OSError)):
+        return True
+    if isinstance(exc, ClientError):
+        err = exc.response.get("Error") or {}
+        code = str(err.get("Code") or "")
+        status = (exc.response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+        if code in {
+            "409",
+            "412",
+            "PreconditionFailed",
+            "ConditionalRequestConflict",
+            "RequestTimeout",
+            "InternalError",
+            "ServiceUnavailable",
+            "SlowDown",
+        }:
+            return True
+        if isinstance(status, int) and (status in {408, 409, 412} or 500 <= status < 600):
+            return True
+    return False
 
 
 def _head_object_or_none(client: Any, bucket: str, key: str) -> dict[str, Any] | None:
@@ -3780,18 +3869,17 @@ def publish_export_to_r2(
         # Read origin manifest ETag before uploading immutable objects so concurrent
         # publishes during upload or cutover cannot be silently overwritten.
         pre_head = _head_object_or_none(client, bucket, manifest_key)
-        pre_etag = str(pre_head.get("ETag") or "").strip('"') if pre_head is not None else None
+        pre_etag = str(pre_head.get("ETag") or "").strip('"') if pre_head is not None else ""
         if expected_manifest_etag is not None:
             cas_kwargs: dict[str, str] = {"IfMatch": expected_manifest_etag}
-            pre_matched_expected = pre_etag is not None and pre_etag == expected_manifest_etag.strip('"')
+            pre_matched_expected = bool(pre_etag) and pre_etag == expected_manifest_etag.strip('"')
         elif pre_head is None:
             cas_kwargs = {"IfNoneMatch": "*"}
             pre_matched_expected = True
         else:
-            origin_etag = pre_head.get("ETag")
-            if not origin_etag:
+            if not pre_etag:
                 raise RuntimeError(f"Live manifest {manifest_key} is missing ETag required for CAS")
-            cas_kwargs = {"IfMatch": origin_etag}
+            cas_kwargs = {"IfMatch": str(pre_head["ETag"])}
             pre_matched_expected = True
 
         uploaded, skipped = _upload_immutable_objects(client, bucket, str(manifest["releaseId"]), planned_immutable)
@@ -3805,9 +3893,13 @@ def publish_export_to_r2(
     target_etag = hashlib.md5(manifest_bytes, usedforsecurity=False).hexdigest()
 
     def _head_matches_manifest(head_obj: Mapping[str, Any] | None) -> bool:
+        if head_obj is None:
+            return False
+        cache_control = head_obj.get("CacheControl")
+        if cache_control is not None and cache_control != CACHE_CONTROL_MANIFEST:
+            return False
         return (
-            head_obj is not None
-            and head_obj.get("ContentLength") == len(manifest_bytes)
+            head_obj.get("ContentLength") == len(manifest_bytes)
             and str(head_obj.get("ETag") or "").strip('"') == target_etag
             and metadata.items() <= (head_obj.get("Metadata") or {}).items()
         )
@@ -3824,9 +3916,11 @@ def publish_export_to_r2(
             Metadata=metadata,
         )
     except Exception as put_exc:
+        if not _is_reconcilable_put_error(put_exc):
+            raise
         # Reconcile ambiguous / retried conditional-PUT failures via origin HEAD:
         # only treat as committed when pre-cutover state matched our CAS precondition
-        # and origin transitioned to our exact manifest bytes and metadata.
+        # and origin transitioned to our exact manifest bytes, metadata, and Cache-Control.
         try:
             post_head = _head_object_or_none(client, bucket, manifest_key)
         except Exception:
@@ -3883,6 +3977,8 @@ def publish_catalog(
     defaults to `r2://<bucket>/<prefix>/releases/<slug>/search_entities/part-<sha12>.parquet`
     (direct R2 reads via Wave 2A persistent secrets, avoiding public HTTPS WAF).
     """
+    if not include_resolver_pack and not dry_run:
+        raise ValueError("include_resolver_pack=False is only supported when dry_run=True")
     clean_prefix = validate_r2_prefix(prefix)
     eff_r2_bucket = bucket.strip() if isinstance(bucket, str) and bucket.strip() else None
     if staging_dir is not None:

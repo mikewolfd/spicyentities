@@ -2287,7 +2287,7 @@ def test_audit_rejects_reinstated_hearing_representation(tmp_path: Path, key: st
         pp.audit_export_dir(release)
 
 
-@pytest.mark.parametrize("uei", DISPUTED_HEARING_UEIS)
+@pytest.mark.parametrize("uei", [*DISPUTED_HEARING_UEIS, f" {DISPUTED_HEARING_UEIS[0].lower()} "])
 def test_audit_rejects_disputed_hearing_target_uei(tmp_path: Path, uei: str) -> None:
     _, release = _fresh_release_dir(tmp_path)
     path = release / "projected_relationships.parquet"
@@ -2297,7 +2297,7 @@ def test_audit_rejects_disputed_hearing_target_uei(tmp_path: Path, uei: str) -> 
         relationship_type="testified_representing",
         object_system="sam",
         object_identifier=uei,
-        relationship_key=f"rk:disputed-{uei}",
+        relationship_key=f"rk:disputed-{uei.strip()}",
     )
     inserted = pa.concat_tables([table, pa.Table.from_pylist([row], schema=table.schema)])
     pp._write_optimized_parquet(inserted, path, pp.PUBLIC_TABLE_MAP["projected_relationships"].sort_keys)
@@ -2393,7 +2393,8 @@ def test_selective_dictionary_page_index_and_byte_cap_on_public_tables(tmp_path:
         assert (cm.data_page_offset - cm.dictionary_page_offset) < 64 * 1024
     assert all(cm.has_column_index and cm.has_offset_index for cm in se_by_col.values())
 
-    # 4. Uncompressed byte cap splits wide public tables into multiple bounded row groups
+    # 4. Uncompressed byte cap splits wide public tables into multiple bounded row groups,
+    #    and >4096-byte strings (where PyArrow omits column_index min/max) pass _check_sorted_and_stats!
     wide_n = 200
     wide_tbl = pa.table(
         {
@@ -2409,9 +2410,66 @@ def test_selective_dictionary_page_index_and_byte_cap_on_public_tables(tmp_path:
     )
     assert wide_rgs > 1
     wide_pf = pq.ParquetFile(wide_dest)
+    ep_col = wide_pf.metadata.row_group(0).column(1)
+    assert ep_col.has_offset_index is True
+    assert ep_col.has_column_index is False  # PyArrow kDefaultMaxStatisticsSize = 4096
     for rg_i in range(wide_pf.metadata.num_row_groups):
         rg = wide_pf.metadata.row_group(rg_i)
         assert rg.total_byte_size <= byte_cap
+    assert pp._check_sorted_and_stats(wide_dest, pq.read_table(wide_dest), ("relationship_key",), "wide_rels.parquet") == []
+
+    # 4b. Full audit_export_dir passes when projected_relationships.episode_evidence & search_entities.body > 4096 bytes
+    _, wide_rel_dir = _fresh_release_dir(tmp_path / "wide_audit")
+    pr_path = wide_rel_dir / "projected_relationships.parquet"
+    pr_tbl = pq.read_table(pr_path)
+    long_locator = "seed:ct-witnesses#" + ("z" * 4_500)
+    asserted_vals = pr_tbl["asserted_by"].to_pylist()
+    ep_vals = [
+        f"2026-01-01\x1f2026-01-02\x1fexact\x1fdirect\x1f{ab}\x1f{long_locator if idx == 0 else 'seed:ct-witnesses#1'}"
+        for idx, ab in enumerate(asserted_vals)
+    ]
+    pr_with_ep = pr_tbl.append_column("episode_evidence", pa.array(ep_vals, type=pa.string()))
+    if "episode_count" in pr_with_ep.column_names:
+        ec_idx = pr_with_ep.schema.get_field_index("episode_count")
+        pr_with_ep = pr_with_ep.set_column(
+            ec_idx, pr_with_ep.schema.field(ec_idx), pa.array([1] * pr_tbl.num_rows, type=pr_with_ep.schema.field(ec_idx).type)
+        )
+    else:
+        pr_with_ep = pr_with_ep.append_column("episode_count", pa.array([1] * pr_tbl.num_rows, type=pa.int64()))
+    pp._write_optimized_parquet(
+        pr_with_ep,
+        pr_path,
+        pp.PUBLIC_TABLE_MAP["projected_relationships"].sort_keys,
+    )
+    se_orig = next((wide_rel_dir / pp.SEARCH_ENTITIES_DIR).glob("part-*.parquet"))
+    se_orig_tbl = pq.read_table(se_orig)
+    se_rows = se_orig_tbl.to_pylist()
+    # Prefix with 'zzz-' so the >4096-byte value is the column max, triggering PyArrow's kDefaultMaxStatisticsSize drop.
+    se_rows[0]["body"] = "zzz-long-bio-" + ("z" * 5_000)
+    se_new = pp._write_search_entities_parquet(
+        pa.Table.from_pylist(se_rows, schema=se_orig_tbl.schema), tmp_path / "se_wide_body"
+    )
+    se_orig.unlink()
+    se_new["path"].rename(wide_rel_dir / pp.SEARCH_ENTITIES_DIR / se_new["filename"])
+    pr_wide_pf = pq.ParquetFile(pr_path)
+    ep_wide_cm = pr_wide_pf.metadata.row_group(0).column(pr_wide_pf.schema_arrow.names.index("episode_evidence"))
+    assert ep_wide_cm.has_offset_index is True and ep_wide_cm.has_column_index is False
+    se_wide_pf = pq.ParquetFile(wide_rel_dir / pp.SEARCH_ENTITIES_DIR / se_new["filename"])
+    body_idx = se_wide_pf.schema_arrow.names.index("body")
+    body_cm = se_wide_pf.metadata.row_group(0).column(body_idx)
+    assert body_cm.has_offset_index is True and body_cm.has_column_index is False
+    assert pp.audit_export_dir(wide_rel_dir, require_zstd_and_sort=True, require_search_entities=True)["passed"] is True
+
+    # 4c. Nested Arrow types (struct, map, fixed_size_list) are safely skipped by _select_dictionary_columns
+    nested_tbl = pa.table(
+        {
+            "status": ["active"] * 20,
+            "meta_struct": pa.array([{"k": "v"}] * 20, type=pa.struct([("k", pa.string())])),
+            "meta_map": pa.array([[("a", 1)]] * 20, type=pa.map_(pa.string(), pa.int64())),
+            "fixed_vec": pa.array([["x", "y"]] * 20, type=pa.list_(pa.string(), 2)),
+        }
+    )
+    assert pp._select_dictionary_columns(nested_tbl) == ["status"]
 
     # 5. Audit rejects a public table rewritten without page indexes
     people_path = rel_dir / "people.parquet"
@@ -2419,6 +2477,19 @@ def test_selective_dictionary_page_index_and_byte_cap_on_public_tables(tmp_path:
     pq.write_table(people_tbl, people_path, compression="zstd", compression_level=6, write_statistics=True, write_page_index=False)
     with pytest.raises(pp.PrivacyAuditError, match="missing Parquet page index"):
         pp.audit_export_dir(rel_dir)
+
+    # 6. _write_bounded_parquet removes staged .tmp file on failure
+    bad_staged = tmp_path / "fail.parquet.tmp"
+    with pytest.raises((pa.ArrowException, OSError, ValueError)):
+        pp._write_bounded_parquet(
+            pa.table({"a": [1]}),
+            bad_staged,
+            compression="INVALID_CODEC_XYZ",
+            compression_level=1,
+            max_row_group_rows=10,
+            max_row_group_bytes=1024,
+        )
+    assert not bad_staged.exists()
 
 
 def test_audit_and_sha256_dedup_plus_include_resolver_pack_opt_out(
@@ -2451,9 +2522,10 @@ def test_audit_and_sha256_dedup_plus_include_resolver_pack_opt_out(
     manifest = pp.export_public_release(cat_dir, out_dir)
     rel_dir = out_dir / manifest["prefix"]
     assert audit_calls == 1
-    assert exported_hash_rereads == []
+    assert exported_hash_rereads == []  # hash-on-write: zero post-write re-hashes during export!
 
-    # Subsequent audit_export_dir, verify_export_dir, and dry-run publish reuse verified state (0 extra audits/hashes!)
+    # Subsequent audit_export_dir, verify_export_dir, and dry-run publish verify full file SHA-256s
+    # while reusing the verified audit result (0 extra PyArrow re-audits!).
     assert pp.audit_export_dir(rel_dir, require_zstd_and_sort=True)["passed"] is True
     assert pp.verify_export_dir(out_dir)["audit"]["passed"] is True
 
@@ -2472,9 +2544,8 @@ def test_audit_and_sha256_dedup_plus_include_resolver_pack_opt_out(
     assert fast_dry["dryRun"] is True
     assert fast_dry["resolver"] is None
     assert audit_calls == 1
-    assert exported_hash_rereads == []
 
-    # include_resolver_pack=False is refused fail-closed on live publishes
+    # include_resolver_pack=False is refused fail-closed on live publishes (and fails fast in publish_catalog)
     with pytest.raises(ValueError, match="include_resolver_pack=False is only supported when dry_run=True"):
         pp.publish_export_to_r2(
             out_dir,
@@ -2485,7 +2556,22 @@ def test_audit_and_sha256_dedup_plus_include_resolver_pack_opt_out(
             include_resolver_pack=False,
         )
 
-    # Tampering with an exported Parquet file immediately invalidates both caches and fails closed!
+    def _forbid_export(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("publish_catalog must fail fast before export_public_release")
+
+    monkeypatch.setattr(pp, "export_public_release", _forbid_export)
+    with pytest.raises(ValueError, match="include_resolver_pack=False is only supported when dry_run=True"):
+        pp.publish_catalog(
+            cat_dir,
+            client=object(),
+            bucket="spicygov-public-data",
+            dry_run=False,
+            include_resolver_pack=False,
+        )
+    monkeypatch.undo()
+    monkeypatch.setattr(pp, "_run_audit_export_dir", spy_run_audit)
+
+    # Tampering with an exported Parquet file immediately invalidates audit cache and fails closed!
     people_path = rel_dir / "people.parquet"
     people_tbl = pq.read_table(people_path)
     leak = people_tbl.slice(0, 1).to_pylist()[0]
@@ -2499,6 +2585,87 @@ def test_audit_and_sha256_dedup_plus_include_resolver_pack_opt_out(
     with pytest.raises(pp.PrivacyAuditError, match="audience != 'publishable'"):
         pp.audit_export_dir(rel_dir)
     assert audit_calls == 2
+
+
+def test_midfile_single_byte_tamper_with_restored_mtime_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flipping 1 interior byte (offset 20,000) of a >64 KiB Parquet file with restored mtime fails closed."""
+    out_dir, rel_dir = _fresh_release_dir(tmp_path)
+    manifest_path = out_dir / "publication.v1.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    # Grow projected_relationships.parquet past 64 KiB with compressible ZSTD pages and re-pin manifest
+    pr_path = rel_dir / "projected_relationships.parquet"
+    base_pr = pq.read_table(pr_path)
+    template = base_pr.slice(0, 1).to_pylist()[0]
+    bulk_rows = []
+    for i in range(6_000):
+        r = dict(template)
+        # Put the high-entropy payload inside `relationship_key` (column 0, part of sort_keys) so offset 20,000
+        # lands inside a verified sort-key data page and the ZSTD Parquet file exceeds 64 KiB.
+        h = hashlib.sha256(str(i).encode()).hexdigest()[:24]
+        r["relationship_key"] = f"rk:bulk-{i:05d}-{h}"
+        bulk_rows.append(r)
+    big_pr = pa.Table.from_pylist(bulk_rows, schema=base_pr.schema)
+    actual_keys, written = pp._write_optimized_parquet_with_meta(
+        big_pr, pr_path, pp.PUBLIC_TABLE_MAP["projected_relationships"].sort_keys
+    )
+    assert written.bytes > 64 * 1024, f"expected >64 KiB parquet, got {written.bytes}"
+    manifest["tables"]["projected_relationships"].update(
+        {
+            "sha256": written.sha256,
+            "bytes": written.bytes,
+            "rows": written.rows,
+            "rowGroups": written.num_row_groups,
+            "sortKey": list(actual_keys),
+        }
+    )
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    # Warm _AUDIT_CACHE on the intact >64 KiB export and track full audit runs
+    audit_runs = 0
+    orig_run = pp._run_audit_export_dir
+
+    def spy_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal audit_runs
+        audit_runs += 1
+        return orig_run(*args, **kwargs)
+
+    monkeypatch.setattr(pp, "_run_audit_export_dir", spy_run)
+    assert pp.verify_export_dir(out_dir)["audit"]["passed"] is True
+    assert pp.audit_export_dir(rel_dir, require_zstd_and_sort=True, require_search_entities=True)["passed"] is True
+    assert audit_runs == 1
+
+    # Flip 1 byte in the interior (offset 20,000) and restore exact atime/mtime!
+    orig_stat = pr_path.stat()
+    raw = bytearray(pr_path.read_bytes())
+    raw[20_000] ^= 0xFF
+    pr_path.write_bytes(bytes(raw))
+    os.utime(pr_path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+
+    # verify_export_dir MUST detect the single interior byte flip via full SHA-256, and
+    # audit_export_dir MUST miss _AUDIT_CACHE (re-running full _run_audit_export_dir)!
+    with pytest.raises(ValueError, match="SHA-256"):
+        pp.verify_export_dir(out_dir)
+    try:
+        pp.audit_export_dir(rel_dir, require_zstd_and_sort=True, require_search_entities=True)
+    except (pp.PrivacyAuditError, pa.ArrowInvalid, OSError):
+        pass
+    assert audit_runs == 2
+
+    # Also verify a semantic privacy leak in a >64 KiB file with restored atime/mtime fails closed!
+    leak_rows = list(bulk_rows)
+    leak_rows[3_000] = {**leak_rows[3_000], "audience": "internal_evidence_only"}
+    pp._write_optimized_parquet(
+        pa.Table.from_pylist(leak_rows, schema=base_pr.schema),
+        pr_path,
+        pp.PUBLIC_TABLE_MAP["projected_relationships"].sort_keys,
+    )
+    os.utime(pr_path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+    with pytest.raises(pp.PrivacyAuditError, match="audience != 'publishable'"):
+        pp.audit_export_dir(rel_dir, require_zstd_and_sort=True, require_search_entities=True)
+    assert audit_runs == 3
 
 
 @mock_aws
@@ -2572,3 +2739,18 @@ def test_origin_cas_if_match_concurrent_race_and_conditional_put_reconciliation(
     assert r2.get("reconciledAfterPutError") is True
     live_doc = json.loads(s3.get_object(Bucket=bucket, Key=manifest_key)["Body"].read())
     assert live_doc["releaseId"] == "urn:spicyentities:release:seed-v30:bbbbbbbbbbbb"
+
+    # 4. Deterministic 403 AccessDenied is NEVER reconciled even if live object matches target!
+    def raise_403_on_manifest(**kwargs: Any) -> Any:
+        if kwargs["Key"] == manifest_key:
+            raise ClientError(
+                {"Error": {"Code": "AccessDenied", "Message": "Forbidden"},
+                 "ResponseMetadata": {"HTTPStatusCode": 403}},
+                "PutObject",
+            )
+        return orig_put(**kwargs)
+
+    s3.put_object = raise_403_on_manifest  # type: ignore[method-assign]
+    with pytest.raises(ClientError) as exc_403:
+        pp.publish_export_to_r2(out1, client=s3, bucket=bucket, prefix="spicyentities")
+    assert exc_403.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403

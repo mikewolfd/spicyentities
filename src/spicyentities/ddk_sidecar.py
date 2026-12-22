@@ -5841,14 +5841,25 @@ def publish_sidecar(
         eff_prior, origin_expected_pointer = _resolve_origin_pointer_state(pointer_key, storage=storage)
     elif expected_prior_release_id == "none" or expected_prior_release_id is None:
         eff_prior = None
-        origin_expected_pointer = dp.ExpectedPointer.absent()
+        live_prior, origin_expected_pointer = _resolve_origin_pointer_state(pointer_key, storage=storage)
+        if origin_expected_pointer.kind != "absent":
+            raise CatalogError(
+                "CATALOG-REMOTE-CONFLICT",
+                f"CAS precondition failed: {pointer_key!r} already exists (release_id={live_prior!r}) "
+                "while expected_prior_release_id is None",
+            )
     else:
         eff_prior = expected_prior_release_id
-        _, origin_expected_pointer = _resolve_origin_pointer_state(pointer_key, storage=storage)
+        live_prior, origin_expected_pointer = _resolve_origin_pointer_state(pointer_key, storage=storage)
         if origin_expected_pointer.kind == "absent":
             raise CatalogError(
                 "CATALOG-REMOTE-CONFLICT",
                 f"CAS precondition failed: {pointer_key!r} is absent while expected_prior_release_id={eff_prior!r}",
+            )
+        if live_prior != eff_prior:
+            raise CatalogError(
+                "CATALOG-REMOTE-CONFLICT",
+                f"CAS precondition failed: live release_id {live_prior!r} differs from expected {eff_prior!r}",
             )
 
     read_storage = (

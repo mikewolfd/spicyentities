@@ -1306,3 +1306,100 @@ def test_follow_relationship_parent_to_child_recipes_and_peer_imports(tmp_path: 
         ds._validate_peer_imports({"spicygov": {"id": "urn:spicygov:catalog", "audience": "local", "lockSha256": "a" * 64}})
     with pytest.raises(ds.SidecarError, match="64-hex lockSha256"):
         ds._validate_peer_imports({"spicygov": {"id": "urn:spicygov:catalog", "audience": "public", "lockSha256": "short"}})
+
+
+@mock_aws
+def test_publish_sidecar_local_dir_uses_origin_cas_not_cdn_weak_or_stale_etag(tmp_path: Path) -> None:
+    """Regression: when public_dir/local_path is populated, CDN weak/stale ETag must NEVER poison origin CAS."""
+    bucket = "spicy-regs"
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket=bucket)
+
+    server, loopback = _start_s3_http_server(s3, bucket)
+    base_url = "https://public.example.test"
+    pointer_key = "ddk-catalogs/spicyentities/current.json"
+    try:
+        export_dir, _ = _build_realistic_12_table_export(
+            tmp_path,
+            public_base_url=base_url,
+            r2_bucket=bucket,
+        )
+        pp.publish_export_to_r2(export_dir, client=s3, bucket=bucket, prefix="spicyentities")
+
+        local = ds.AnonymousPublicFetcher(loopback, allow_insecure_http=True)
+        cdn_pointer_heads_before_put: list[str] = []
+        cutover_done = {"done": False}
+
+        class StaleWeakCdnFetcher(ds.AnonymousPublicFetcher):
+            def fetch_url(self, url: str, *, byte_range: tuple[int, int] | None = None) -> tuple[bytes, str | None]:
+                assert url.startswith(base_url + "/")
+                if url.endswith("/" + pointer_key) and not cutover_done["done"]:
+                    # Simulate Cloudflare CDN serving a stale body + weak ETag before cutover.
+                    return b'{"release_id":"stale-cdn-release"}', 'W/"cdn-weak-stale-etag"'
+                return local.fetch_url(loopback + url[len(base_url):], byte_range=byte_range)
+
+            def head_url(self, url: str) -> dict[str, Any]:
+                assert url.startswith(base_url + "/")
+                if url.endswith("/" + pointer_key) and not cutover_done["done"]:
+                    cdn_pointer_heads_before_put.append(url)
+                    return {
+                        "url": url,
+                        "status": 200,
+                        "etag": "cdn-weak-stale-etag",
+                        "size": 34,
+                        "contentType": "application/json",
+                    }
+                return local.head_url(loopback + url[len(base_url):])
+
+        # 1. Seed live v1 sidecar directly via clean origin + loopback fetcher
+        class CleanFetcher(ds.AnonymousPublicFetcher):
+            def fetch_url(self, url: str, *, byte_range: tuple[int, int] | None = None) -> tuple[bytes, str | None]:
+                return local.fetch_url(loopback + url[len(base_url):], byte_range=byte_range)
+
+            def head_url(self, url: str) -> dict[str, Any]:
+                return local.head_url(loopback + url[len(base_url):])
+
+        storage1 = ds.SidecarStorageAdapter(s3, bucket=bucket)
+        receipt1 = ds.publish_sidecar(
+            storage=storage1,
+            publication_manifest=export_dir / "publication.v1.json",
+            public_dir=export_dir,
+            public_base_url=base_url,
+            bucket=bucket,
+            fetcher=CleanFetcher(base_url),
+            observed_at="2026-12-20T00:00:00Z",
+        )
+        origin_v1_etag = ds._clean_etag(s3.head_object(Bucket=bucket, Key=pointer_key)["ETag"])
+        assert origin_v1_etag is not None
+
+        # 2. Publish v2 with local public_dir populated while CDN serves a weak/stale ETag for current.json!
+        storage2 = ds.SidecarStorageAdapter(s3, bucket=bucket)
+        orig_put_bytes = storage2.put_bytes
+
+        def mark_cutover_put(key: str, data: bytes, **kwargs: Any) -> dict[str, Any]:
+            res = orig_put_bytes(key, data, **kwargs)
+            if key == pointer_key:
+                cutover_done["done"] = True
+            return res
+
+        storage2.put_bytes = mark_cutover_put  # type: ignore[method-assign]
+        cdn_fetcher = StaleWeakCdnFetcher(base_url)
+
+        receipt2 = ds.publish_sidecar(
+            storage=storage2,
+            publication_manifest=export_dir / "publication.v1.json",
+            public_dir=export_dir,
+            public_base_url=base_url,
+            bucket=bucket,
+            fetcher=cdn_fetcher,
+            observed_at="2026-12-21T00:00:00Z",
+        )
+        assert receipt2["release_id"] != receipt1["release_id"]
+        # Origin CAS precondition MUST come from R2 origin storage, NEVER from CDN!
+        pointer_put = next(rec for rec in storage2.put_records if rec["key"] == pointer_key)
+        assert pointer_put["if_match"] == origin_v1_etag
+        assert pointer_put["if_match"] != "cdn-weak-stale-etag"
+        assert cdn_pointer_heads_before_put == []
+    finally:
+        server.shutdown()
+        server.server_close()

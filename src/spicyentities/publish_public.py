@@ -20,6 +20,7 @@ CLI usage:
 from __future__ import annotations
 
 import argparse
+import copy
 import fnmatch
 import hashlib
 import json
@@ -42,6 +43,7 @@ import pyarrow.parquet as pq
 from spicyentities.guards import (
     CONTRIBUTION_TABLE_PATTERNS,
     DISCLOSURE_TABLE_PATTERNS,
+    DISPUTED_HEARING_UEIS,
     RELATIONSHIP_AUDIENCE_RULES,
     REPRESENTATION_HOLDS,
     WITNESS_REVISION_HOLDS,
@@ -51,13 +53,100 @@ SCHEMA_VERSION = "spicyentities.publication.v1"
 DEFAULT_BASE_URL = "https://data.spicygov.ai/spicyentities"
 DEFAULT_R2_PREFIX = "spicyentities"
 
-# Parquet optimization parameters (ss-y27e): ZSTD level 6, dictionary encoding,
-# row-group statistics, and 32,768-row groups for fast HTTP Range point lookups.
+# Parquet optimization parameters (ss-y27e, ss-bx9u): ZSTD level 6, selective
+# low-cardinality dictionary encoding (<64 KiB dictionary pages), row-group
+# statistics, 100% column/offset page indexes, and bounded row groups
+# (<= 32,768 rows and <= 32 MiB uncompressed) for fast HTTP Range point lookups.
 PARQUET_COMPRESSION = "zstd"
 PARQUET_COMPRESSION_LEVEL = 6
 PARQUET_ROW_GROUP_SIZE = 32_768
-PARQUET_USE_DICTIONARY = True
+PARQUET_ROW_GROUP_MAX_BYTES = 32 * 1024 * 1024
 PARQUET_WRITE_STATISTICS = True
+PARQUET_WRITE_PAGE_INDEX = True
+PARQUET_DICTIONARY_MAX_DISTINCT = 4_096
+PARQUET_DICTIONARY_MAX_RATIO = 0.25
+PARQUET_DICTIONARY_PAGE_SIZE_LIMIT = 48 * 1024
+# High-cardinality IDs, names, locators, and free-text blobs MUST NOT be
+# dictionary-encoded so point-lookup range reads never fetch bloated dictionary pages.
+PARQUET_NO_DICTIONARY_COLUMNS: frozenset[str] = frozenset(
+    {
+        "entity_id",
+        "org_id",
+        "person_id",
+        "gov_unit_id",
+        "parent_org_id",
+        "parent_gov_unit_id",
+        "current_entity_id",
+        "current_id",
+        "superseded_id",
+        "successor_id",
+        "related_entity_id",
+        "target_entity_id",
+        "subject_entity_id",
+        "object_entity_id",
+        "left_entity_id",
+        "right_entity_id",
+        "successor_entity_ids",
+        "current_successor_entity_ids",
+        "canonical_name",
+        "normalized_name",
+        "label",
+        "title",
+        "summary",
+        "body",
+        "rationale",
+        "evidence",
+        "evidence_locator",
+        "episode_evidence",
+        "role_detail",
+        "occasion",
+        "ct_person_key_display",
+        "relationship_key",
+        "judgement_id",
+        "event_id",
+        "decision_event_id",
+        "queue_id",
+        "member_key",
+        "source_sha256",
+        "source_identifier",
+        "left_source_identifier",
+        "right_source_identifier",
+        "subject_identifier",
+        "object_identifier",
+        "witness_key",
+        "witness_key_current",
+        "lda_lobbyist_id",
+        "identifiers",
+        "agency_id",
+        "agency_code",
+        "uei",
+        "ein",
+        "sec_cik",
+        "fec_committee_id",
+        "lda_registrant_id",
+        "lda_client_id",
+        "bioguide_id",
+        "fjc_nid",
+        "courtlistener_person_id",
+        "scdb_justice_id",
+        "fec_candidate_id",
+        "npi",
+        "icpsr_id",
+        "meeting_event_id",
+        "house_event_id",
+    }
+)
+_NO_DICTIONARY_SUFFIXES: tuple[str, ...] = (
+    "_id",
+    "_ids",
+    "_key",
+    "_identifier",
+    "_locator",
+    "_evidence",
+    "_name",
+    "_sha256",
+)
+_LOW_CARDINALITY_ID_EXCEPTIONS: frozenset[str] = frozenset({"source_id"})
 
 # Unified search_entities pack parameters (ss-dtum): PyArrow ZSTD level 3,
 # page index enabled, deterministic (source_id, member_key) sort order, and
@@ -148,7 +237,7 @@ _ALLOWED_DATASET_MANIFEST_KEYS: frozenset[str] = frozenset(
 )
 
 CACHE_CONTROL_IMMUTABLE = "public, max-age=31536000, immutable"
-CACHE_CONTROL_MANIFEST = "public, max-age=300"
+CACHE_CONTROL_MANIFEST = "no-store"
 
 STATUTORY_NOTICE = (
     "Public SpicyEntities export containing strictly audience='publishable' entities, "
@@ -303,12 +392,150 @@ FORBIDDEN_ASSERTER_PATTERNS = (
 ALLOWED_RELATIONSHIP_TYPES = frozenset(RELATIONSHIP_AUDIENCE_RULES)
 
 
+_FINGERPRINT_FULL_READ_LIMIT = 64 * 1024
+_FINGERPRINT_EDGE_BYTES = 8 * 1024
+_FINGERPRINT_MID_BYTES = 4 * 1024
+_FILE_SHA256_CACHE_MAX = 512
+_AUDIT_CACHE_MAX = 32
+
+_FILE_SHA256_CACHE: dict[tuple[Any, ...], str] = {}
+_AUDIT_CACHE: dict[tuple[Any, ...], tuple[bool, bool, dict[str, Any]]] = {}
+
+
+class _HashingFileSink:
+    """Sequential write-only file wrapper computing SHA-256 and byte count on write."""
+
+    def __init__(self, fh: BinaryIO) -> None:
+        self._fh = fh
+        self._hasher = sha256()
+        self.bytes_written = 0
+
+    def write(self, data: Any) -> int:
+        mv = memoryview(data)
+        self._hasher.update(mv)
+        written = self._fh.write(mv)
+        self.bytes_written += written
+        return written
+
+    def tell(self) -> int:
+        return self._fh.tell()
+
+    def flush(self) -> None:
+        self._fh.flush()
+
+    def seekable(self) -> bool:
+        return False
+
+    def writable(self) -> bool:
+        return True
+
+    def readable(self) -> bool:
+        return False
+
+    @property
+    def closed(self) -> bool:
+        return self._fh.closed
+
+    @property
+    def hexdigest(self) -> str:
+        return self._hasher.hexdigest()
+
+
+def _file_fingerprint(path: Path) -> tuple[Any, ...]:
+    """Tamper-evident file fingerprint combining stat metadata and byte samples.
+
+    Files <= 64 KiB are hashed in full so every byte is covered; larger files hash
+    head (8 KiB) + middle (4 KiB) + tail (8 KiB, covering the Parquet footer).
+    """
+    resolved = path.resolve()
+    st = resolved.stat()
+    size = st.st_size
+    sample_hasher = sha256()
+    with resolved.open("rb") as fh:
+        if size <= _FINGERPRINT_FULL_READ_LIMIT:
+            sample_hasher.update(fh.read())
+            full_digest: str | None = sample_hasher.hexdigest()
+            sample_digest = full_digest
+        else:
+            full_digest = None
+            sample_hasher.update(fh.read(_FINGERPRINT_EDGE_BYTES))
+            mid_pos = max(0, (size - _FINGERPRINT_MID_BYTES) // 2)
+            fh.seek(mid_pos)
+            sample_hasher.update(fh.read(_FINGERPRINT_MID_BYTES))
+            fh.seek(max(0, size - _FINGERPRINT_EDGE_BYTES))
+            sample_hasher.update(fh.read(_FINGERPRINT_EDGE_BYTES))
+            sample_digest = sample_hasher.hexdigest()
+    key = (str(resolved), st.st_dev, st.st_ino, size, st.st_mtime_ns, st.st_ctime_ns, sample_digest)
+    if full_digest is not None:
+        _put_bounded_cache(_FILE_SHA256_CACHE, key, full_digest, _FILE_SHA256_CACHE_MAX)
+    return key
+
+
+def _put_bounded_cache(cache: dict[Any, Any], key: Any, value: Any, max_entries: int) -> None:
+    if key in cache:
+        del cache[key]
+    elif len(cache) >= max_entries:
+        del cache[next(iter(cache))]
+    cache[key] = value
+
+
+def _record_file_sha256(path: Path, digest: str) -> None:
+    """Bind a freshly computed SHA-256 digest to `path`'s current tamper-evident fingerprint."""
+    _put_bounded_cache(_FILE_SHA256_CACHE, _file_fingerprint(path), digest, _FILE_SHA256_CACHE_MAX)
+
+
 def _sha256_file(path: Path) -> str:
     h = sha256()
     with path.open("rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _cached_sha256_file(path: Path) -> str:
+    """Return `path`'s SHA-256, reusing hash-on-write/in-process digest when fingerprint matches."""
+    fp = _file_fingerprint(path)
+    cached = _FILE_SHA256_CACHE.get(fp)
+    if cached is not None:
+        return cached
+    digest = _sha256_file(path)
+    _put_bounded_cache(_FILE_SHA256_CACHE, fp, digest, _FILE_SHA256_CACHE_MAX)
+    return digest
+
+
+def _dir_fingerprint(root: Path) -> tuple[Any, ...]:
+    """Tamper-evident snapshot fingerprint of every Parquet file under an export release dir."""
+    parquet_files = sorted(root.rglob("*.parquet"))
+    entries = tuple((p.relative_to(root).as_posix(), _file_fingerprint(p)) for p in parquet_files)
+    return (str(root.resolve()), (root / SEARCH_ENTITIES_DIR).exists(), entries)
+
+
+def _lookup_cached_audit(
+    root: Path,
+    *,
+    require_zstd_and_sort: bool,
+    require_search_entities: bool,
+) -> tuple[tuple[Any, ...], dict[str, Any] | None]:
+    fp = _dir_fingerprint(root)
+    cached = _AUDIT_CACHE.get(fp)
+    if cached is not None:
+        cached_zstd, cached_search, report = cached
+        if (cached_zstd or not require_zstd_and_sort) and (cached_search or not require_search_entities):
+            return fp, copy.deepcopy(report)
+    return fp, None
+
+
+def _store_cached_audit(
+    fp: tuple[Any, ...],
+    *,
+    require_zstd_and_sort: bool,
+    require_search_entities: bool,
+    report: dict[str, Any],
+) -> None:
+    prev = _AUDIT_CACHE.get(fp)
+    eff_zstd = require_zstd_and_sort or (prev[0] if prev is not None else False)
+    eff_search = require_search_entities or (prev[1] if prev is not None else False)
+    _put_bounded_cache(_AUDIT_CACHE, fp, (eff_zstd, eff_search, copy.deepcopy(report)), _AUDIT_CACHE_MAX)
 
 
 def _verified_upload_etag(fh: BinaryIO, size: int, digest: str) -> str:
@@ -440,7 +667,7 @@ def verify_compiled_catalog(
         target = cat / rel_path
         if not target.is_file():
             raise ValueError(f"Pinned catalog output missing: {rel_path}")
-        actual_sha = _sha256_file(target)
+        actual_sha = _cached_sha256_file(target)
         if actual_sha != expected_sha:
             raise ValueError(f"Pinned catalog output {rel_path} SHA-256 {actual_sha} != {expected_sha}")
 
@@ -455,7 +682,7 @@ def verify_compiled_catalog(
             parsed = urllib.parse.urlsplit(raw_path)
             local = Path(urllib.parse.unquote(parsed.path))
             if local.is_file():
-                actual_sha = _sha256_file(local)
+                actual_sha = _cached_sha256_file(local)
                 if actual_sha != expected_sha:
                     raise ValueError(f"Pinned file {local} SHA-256 {actual_sha} != {expected_sha}")
                 lock_file_digests[str(local.resolve())] = expected_sha
@@ -463,7 +690,7 @@ def verify_compiled_catalog(
             for base in (cat, data):
                 cand = base / raw_path
                 if cand.is_file():
-                    actual_sha = _sha256_file(cand)
+                    actual_sha = _cached_sha256_file(cand)
                     if actual_sha != expected_sha:
                         raise ValueError(f"Pinned parquet {raw_path} SHA-256 {actual_sha} != {expected_sha}")
                     lock_file_digests[str(cand.resolve())] = expected_sha
@@ -507,7 +734,7 @@ def verify_compiled_catalog(
                 f"Source table {spec.name} ({spec.dataset_key}, {src_path}) has no pinned SHA-256 digest in "
                 "catalog.ddk.json or catalog.lock.json"
             )
-        actual_sha = _sha256_file(src_path)
+        actual_sha = _cached_sha256_file(src_path)
         if actual_sha != expected_sha:
             raise ValueError(
                 f"Source table {spec.name} ({src_path}) SHA-256 {actual_sha} != pinned {expected_sha}"
@@ -535,25 +762,190 @@ def _active_sort_keys(table: pa.Table, desired: Sequence[str]) -> tuple[str, ...
     return (table.column_names[0],) if table.column_names else ()
 
 
-def _write_optimized_parquet(table: pa.Table, dest: Path, sort_keys: Sequence[str]) -> tuple[tuple[str, ...], int]:
-    """Sort `table` on `sort_keys` and write ZSTD-6 dictionary+stats Parquet with 32K row groups."""
+@dataclass(frozen=True, slots=True)
+class _ParquetWriteResult:
+    """Metadata and hash-on-write digest returned after writing a bounded Parquet file."""
+
+    path: Path
+    sha256: str
+    bytes: int
+    rows: int
+    num_row_groups: int
+    max_row_group_rows: int
+    max_row_group_uncompressed_bytes: int
+
+
+def _is_dictionary_excluded(column_name: str) -> bool:
+    if column_name in _LOW_CARDINALITY_ID_EXCEPTIONS:
+        return False
+    if column_name in PARQUET_NO_DICTIONARY_COLUMNS:
+        return True
+    return column_name.endswith(_NO_DICTIONARY_SUFFIXES)
+
+
+def _select_dictionary_columns(
+    table: pa.Table,
+    *,
+    max_distinct: int = PARQUET_DICTIONARY_MAX_DISTINCT,
+    max_ratio: float = PARQUET_DICTIONARY_MAX_RATIO,
+    max_unique_bytes: int = PARQUET_DICTIONARY_PAGE_SIZE_LIMIT,
+) -> list[str]:
+    """Return Parquet leaf column paths eligible for low-cardinality dictionary encoding.
+
+    Excludes unique IDs, names, locators, and text blobs, skips booleans/nulls, and
+    only enables dictionary encoding when distinct non-null values stay within
+    `min(max_distinct, int(max_ratio * non_null))` and `max_unique_bytes` (< 64 KiB).
+    For nested `list<primitive>` columns, emits `<name>.list.element` matching PyArrow's
+    compliant Parquet leaf column path.
+    """
+    if table.num_rows == 0:
+        return []
+    selected: list[str] = []
+    for field in table.schema:
+        if _is_dictionary_excluded(field.name):
+            continue
+        ftype = field.type
+        if pa.types.is_boolean(ftype) or pa.types.is_null(ftype):
+            continue
+        col = table[field.name]
+        if pa.types.is_list(ftype) or pa.types.is_large_list(ftype):
+            val_type = ftype.value_type
+            if not (
+                pa.types.is_string(val_type)
+                or pa.types.is_large_string(val_type)
+                or pa.types.is_integer(val_type)
+            ):
+                continue
+            vals = pc.list_flatten(col)
+            parquet_path = f"{field.name}.list.element"
+        else:
+            vals = pc.dictionary_decode(col) if pa.types.is_dictionary(ftype) else col
+            parquet_path = field.name
+        non_null = len(vals) - vals.null_count
+        if non_null == 0:
+            continue
+        cap = min(max_distinct, int(max_ratio * non_null))
+        if cap < 1:
+            continue
+        uniq = pc.unique(pc.drop_null(vals))
+        n_distinct = len(uniq)
+        if 1 <= n_distinct <= cap and uniq.nbytes <= max_unique_bytes:
+            selected.append(parquet_path)
+    return selected
+
+
+def _write_bounded_parquet(
+    table: pa.Table,
+    staged: Path,
+    *,
+    compression: str,
+    compression_level: int,
+    max_row_group_rows: int,
+    max_row_group_bytes: int,
+    write_page_index: bool = PARQUET_WRITE_PAGE_INDEX,
+    write_statistics: bool = PARQUET_WRITE_STATISTICS,
+) -> tuple[str, int]:
+    """Write `table` to `staged` with selective dictionary, page index, bounded RGs, and hash-on-write."""
+    if max_row_group_rows < 1:
+        raise ValueError("max_row_group_rows must be >= 1")
+    if max_row_group_bytes < 1:
+        raise ValueError("max_row_group_bytes must be >= 1")
+
+    staged.parent.mkdir(parents=True, exist_ok=True)
+    dict_cols = _select_dictionary_columns(table)
+    # Use a 5% headroom margin on Arrow buffer nbytes so Parquet uncompressed row-group size stays <= ceiling.
+    target_arrow_bytes = max(1, int(max_row_group_bytes * 0.95)) if max_row_group_bytes >= 1024 else max_row_group_bytes
+
+    with staged.open("wb") as raw_fh:
+        sink = _HashingFileSink(raw_fh)
+        with pq.ParquetWriter(
+            sink,
+            table.schema,
+            compression=compression,
+            compression_level=compression_level,
+            use_dictionary=dict_cols,
+            dictionary_pagesize_limit=PARQUET_DICTIONARY_PAGE_SIZE_LIMIT,
+            write_statistics=write_statistics,
+            write_page_index=write_page_index,
+        ) as writer:
+            n = table.num_rows
+            if n == 0:
+                writer.write_table(table)
+            else:
+                offset = 0
+                while offset < n:
+                    take = min(max_row_group_rows, n - offset)
+                    chunk = table.slice(offset, take)
+                    while take > 1 and chunk.nbytes > target_arrow_bytes:
+                        est = max(1, int(take * (target_arrow_bytes / chunk.nbytes) * 0.9))
+                        take = min(take // 2, est) if est >= take else est
+                        chunk = table.slice(offset, take)
+                    writer.write_table(chunk, row_group_size=take)
+                    offset += take
+    return sink.hexdigest, sink.bytes_written
+
+
+def _write_optimized_parquet_with_meta(
+    table: pa.Table,
+    dest: Path,
+    sort_keys: Sequence[str],
+    *,
+    max_row_group_rows: int = PARQUET_ROW_GROUP_SIZE,
+    max_row_group_bytes: int = PARQUET_ROW_GROUP_MAX_BYTES,
+) -> tuple[tuple[str, ...], _ParquetWriteResult]:
+    """Sort `table` on `sort_keys` and write bounded ZSTD-6 Parquet with selective dict, page index, and hash-on-write."""
     actual_keys = _active_sort_keys(table, sort_keys)
     if table.num_rows > 1 and actual_keys:
         table = table.sort_by([(col, "ascending", "at_end") for col in actual_keys])
     dest.parent.mkdir(parents=True, exist_ok=True)
     staged = dest.with_name(dest.name + ".tmp")
-    pq.write_table(
+    digest, file_bytes = _write_bounded_parquet(
         table,
         staged,
         compression=PARQUET_COMPRESSION,
         compression_level=PARQUET_COMPRESSION_LEVEL,
-        use_dictionary=PARQUET_USE_DICTIONARY,
+        max_row_group_rows=max_row_group_rows,
+        max_row_group_bytes=max_row_group_bytes,
+        write_page_index=PARQUET_WRITE_PAGE_INDEX,
         write_statistics=PARQUET_WRITE_STATISTICS,
-        row_group_size=PARQUET_ROW_GROUP_SIZE,
     )
     os.replace(staged, dest)
-    num_row_groups = pq.ParquetFile(dest).metadata.num_row_groups
-    return actual_keys, num_row_groups
+    _record_file_sha256(dest, digest)
+    meta = pq.ParquetFile(dest).metadata
+    num_rgs = meta.num_row_groups
+    max_rg_rows = max((meta.row_group(i).num_rows for i in range(num_rgs)), default=0)
+    max_rg_uncompressed = max((meta.row_group(i).total_byte_size for i in range(num_rgs)), default=0)
+    return (
+        actual_keys,
+        _ParquetWriteResult(
+            path=dest,
+            sha256=digest,
+            bytes=file_bytes,
+            rows=meta.num_rows,
+            num_row_groups=num_rgs,
+            max_row_group_rows=max_rg_rows,
+            max_row_group_uncompressed_bytes=max_rg_uncompressed,
+        ),
+    )
+
+
+def _write_optimized_parquet(
+    table: pa.Table,
+    dest: Path,
+    sort_keys: Sequence[str],
+    *,
+    max_row_group_rows: int = PARQUET_ROW_GROUP_SIZE,
+    max_row_group_bytes: int = PARQUET_ROW_GROUP_MAX_BYTES,
+) -> tuple[tuple[str, ...], int]:
+    """Sort `table` on `sort_keys` and write ZSTD-6 selective-dict+page-index Parquet with bounded row groups."""
+    actual_keys, written = _write_optimized_parquet_with_meta(
+        table,
+        dest,
+        sort_keys,
+        max_row_group_rows=max_row_group_rows,
+        max_row_group_bytes=max_row_group_bytes,
+    )
+    return actual_keys, written.num_row_groups
 
 
 def _constant_string_array(value: str, n: int) -> pa.Array:
@@ -1317,50 +1709,29 @@ def _write_search_entities_parquet(
     max_row_group_rows: int = SEARCH_PARQUET_ROW_GROUP_SIZE,
     max_row_group_bytes: int = SEARCH_PARQUET_ROW_GROUP_MAX_BYTES,
 ) -> dict[str, Any]:
-    """Write content-addressed `part-<sha12>.parquet` via PyArrow (ZSTD-3, page index, bounded row groups)."""
-    if max_row_group_rows < 1:
-        raise ValueError("max_row_group_rows must be >= 1")
-    if max_row_group_bytes < 1:
-        raise ValueError("max_row_group_bytes must be >= 1")
+    """Write content-addressed `part-<sha12>.parquet` via PyArrow (ZSTD-3, selective dict, page index, bounded RGs)."""
     if table.num_rows > 1:
         table = table.sort_by([(col, "ascending", "at_end") for col in SEARCH_ENTITIES_SORT_KEYS])
 
     search_dir.mkdir(parents=True, exist_ok=True)
     staged = search_dir / ".part.parquet.tmp"
-    # Use a 5% headroom margin on Arrow buffer nbytes so Parquet uncompressed row-group size stays <= ceiling.
-    target_arrow_bytes = max(1, int(max_row_group_bytes * 0.95)) if max_row_group_bytes >= 1024 else max_row_group_bytes
-
-    with pq.ParquetWriter(
+    digest, file_bytes = _write_bounded_parquet(
+        table,
         staged,
-        table.schema,
         compression=SEARCH_PARQUET_COMPRESSION,
         compression_level=SEARCH_PARQUET_COMPRESSION_LEVEL,
-        use_dictionary=PARQUET_USE_DICTIONARY,
-        write_statistics=PARQUET_WRITE_STATISTICS,
+        max_row_group_rows=max_row_group_rows,
+        max_row_group_bytes=max_row_group_bytes,
         write_page_index=SEARCH_PARQUET_WRITE_PAGE_INDEX,
-    ) as writer:
-        n = table.num_rows
-        if n == 0:
-            writer.write_table(table)
-        else:
-            offset = 0
-            while offset < n:
-                take = min(max_row_group_rows, n - offset)
-                chunk = table.slice(offset, take)
-                while take > 1 and chunk.nbytes > target_arrow_bytes:
-                    est = max(1, int(take * (target_arrow_bytes / chunk.nbytes) * 0.9))
-                    take = min(take // 2, est) if est >= take else est
-                    chunk = table.slice(offset, take)
-                writer.write_table(chunk, row_group_size=take)
-                offset += take
-
-    digest = _sha256_file(staged)
+        write_statistics=PARQUET_WRITE_STATISTICS,
+    )
     filename = f"part-{digest[:12]}.parquet"
     dest = search_dir / filename
     for stale in search_dir.glob("part-*.parquet"):
         if stale.name != filename:
             stale.unlink()
     os.replace(staged, dest)
+    _record_file_sha256(dest, digest)
 
     pf = pq.ParquetFile(dest)
     meta = pf.metadata
@@ -1371,7 +1742,7 @@ def _write_search_entities_parquet(
         "path": dest,
         "filename": filename,
         "sha256": digest,
-        "bytes": dest.stat().st_size,
+        "bytes": file_bytes,
         "rows": meta.num_rows,
         "rowGroups": num_rgs,
         "maxRowGroupRows": max_rg_rows,
@@ -1793,8 +2164,16 @@ def _first_unsorted_row(table: pa.Table, sort_keys: Sequence[str], *, batch_size
     return None
 
 
-def _check_sorted_and_stats(path: Path, table: pa.Table, sort_keys: Sequence[str], label: str) -> list[str]:
-    """Verify Parquet ZSTD compression, row-group statistics on sort key, and sorted row order."""
+def _check_sorted_and_stats(
+    path: Path,
+    table: pa.Table,
+    sort_keys: Sequence[str],
+    label: str,
+    *,
+    max_row_group_rows: int = PARQUET_ROW_GROUP_SIZE,
+    max_row_group_bytes: int = PARQUET_ROW_GROUP_MAX_BYTES,
+) -> list[str]:
+    """Verify Parquet ZSTD compression, page indexes, bounded row groups, sort-key stats, and row order."""
     violations: list[str] = []
     pf = pq.ParquetFile(path)
     meta = pf.metadata
@@ -1803,7 +2182,7 @@ def _check_sorted_and_stats(path: Path, table: pa.Table, sort_keys: Sequence[str
 
     active_keys = _active_sort_keys(table, sort_keys)
     schema_names = pf.schema_arrow.names
-    # Check compression and statistics across row groups
+    # Check compression, page indexes, row-group bounds, and sort-key statistics across row groups
     for rg_idx in range(meta.num_row_groups):
         rg = meta.row_group(rg_idx)
         for col_idx in range(rg.num_columns):
@@ -1814,6 +2193,23 @@ def _check_sorted_and_stats(path: Path, table: pa.Table, sort_keys: Sequence[str
                     f"{col_meta.compression}, expected ZSTD"
                 )
                 break
+        for col_idx in range(rg.num_columns):
+            col_meta = rg.column(col_idx)
+            if not (col_meta.has_column_index and col_meta.has_offset_index):
+                violations.append(
+                    f"{label}: row group {rg_idx} column {col_meta.path_in_schema} missing Parquet page index "
+                    "(must be written via PyArrow write_page_index=True)"
+                )
+                break
+        if rg.num_rows > max_row_group_rows:
+            violations.append(
+                f"{label}: row group {rg_idx} has {rg.num_rows} rows, exceeding ceiling {max_row_group_rows}"
+            )
+        if rg.num_rows > 1 and rg.total_byte_size > max_row_group_bytes:
+            violations.append(
+                f"{label}: row group {rg_idx} uncompressed size {rg.total_byte_size} bytes exceeds "
+                f"{max_row_group_bytes} bytes"
+            )
         for key_col in active_keys:
             if key_col in schema_names:
                 c_idx = schema_names.index(key_col)
@@ -1858,7 +2254,7 @@ def _audit_search_entities_parquet(
             f"{label}: filename must match 'part-<sha12>.parquet' content-addressed naming"
         )
     else:
-        actual_sha12 = _sha256_file(path)[:12]
+        actual_sha12 = _cached_sha256_file(path)[:12]
         if m.group(1) != actual_sha12:
             violations.append(
                 f"{label}: content-addressed hash prefix {m.group(1)!r} != actual SHA-256 prefix {actual_sha12!r}"
@@ -2118,44 +2514,27 @@ def _audit_search_entities_parquet(
             )
 
     if require_zstd_and_sort:
-        violations.extend(_check_sorted_and_stats(path, tbl, SEARCH_ENTITIES_SORT_KEYS, label))
-        pf = pq.ParquetFile(path)
-        meta = pf.metadata
-        for rg_idx in range(meta.num_row_groups):
-            rg = meta.row_group(rg_idx)
-            if rg.num_rows > SEARCH_PARQUET_ROW_GROUP_SIZE:
-                violations.append(
-                    f"{label}: row group {rg_idx} has {rg.num_rows} rows, exceeding ceiling {SEARCH_PARQUET_ROW_GROUP_SIZE}"
-                )
-            if rg.num_rows > 1 and rg.total_byte_size > SEARCH_PARQUET_ROW_GROUP_MAX_BYTES:
-                violations.append(
-                    f"{label}: row group {rg_idx} uncompressed size {rg.total_byte_size} bytes exceeds "
-                    f"{SEARCH_PARQUET_ROW_GROUP_MAX_BYTES} bytes"
-                )
-            for col_idx in range(rg.num_columns):
-                c_meta = rg.column(col_idx)
-                if not (c_meta.has_column_index and c_meta.has_offset_index):
-                    violations.append(
-                        f"{label}: row group {rg_idx} column {c_meta.path_in_schema} missing Parquet page index "
-                        "(must be written via PyArrow write_page_index=True)"
-                    )
-                    break
+        violations.extend(
+            _check_sorted_and_stats(
+                path,
+                tbl,
+                SEARCH_ENTITIES_SORT_KEYS,
+                label,
+                max_row_group_rows=SEARCH_PARQUET_ROW_GROUP_SIZE,
+                max_row_group_bytes=SEARCH_PARQUET_ROW_GROUP_MAX_BYTES,
+            )
+        )
 
     return n, violations
 
 
-def audit_export_dir(
-    export_dir: Path,
+def _run_audit_export_dir(
+    root: Path,
     *,
     require_zstd_and_sort: bool = True,
     require_search_entities: bool = False,
 ) -> dict[str, Any]:
-    """Fail-closed privacy, referential-integrity, statutory-wall, and Parquet audit of an export dir.
-
-    Re-reads EVERY Parquet file under `export_dir` with PyArrow and raises `PrivacyAuditError`
-    on ANY violation. Returns a structured audit summary dict when every check passes.
-    """
-    root = Path(export_dir).resolve(strict=True)
+    """Execute the full PyArrow fail-closed privacy, statutory, and Parquet audit of `root`."""
     parquet_files = sorted(root.rglob("*.parquet"))
     if not parquet_files:
         raise PrivacyAuditError(f"No Parquet files found under export directory {root}")
@@ -2470,6 +2849,25 @@ def audit_export_dir(
                           pc.is_in(rt["subject_identifier"], value_set=pa.array(REPRESENTATION_HOLDS)))
         ).as_py():
             violations.append("Unsupported hearing representation in public relationships")
+        if (
+            rt.num_rows > 0
+            and {"object_system", "object_identifier", "relationship_type"} <= set(rt.column_names)
+            and rt["object_system"].null_count < rt.num_rows
+            and rt["object_identifier"].null_count < rt.num_rows
+            and rt["relationship_type"].null_count < rt.num_rows
+        ):
+            is_disputed_uei = pc.and_(
+                pc.fill_null(pc.equal(_as_string_col(rt["relationship_type"]), "testified_representing"), False),
+                pc.and_(
+                    pc.fill_null(pc.equal(_as_string_col(rt["object_system"]), "sam"), False),
+                    pc.fill_null(
+                        pc.is_in(_as_string_col(rt["object_identifier"]), value_set=pa.array(DISPUTED_HEARING_UEIS)),
+                        False,
+                    ),
+                ),
+            )
+            if pc.any(is_disputed_uei).as_py():
+                violations.append("Disputed hearing target UEI in public relationships")
         check_id_col(rel_name, rt, "subject_entity_id", pub_entities_arr, allow_null=False)
         check_id_col(rel_name, rt, "object_entity_id", pub_entities_arr, allow_null=False)
         if (
@@ -2558,6 +2956,16 @@ def audit_export_dir(
                 violations.extend(_check_sorted_and_stats(path, tables[name], spec.sort_keys, f"{name}.parquet"))
 
     # 7. Unified search_entities pack audit (strict publishable privacy + key encoding + page index)
+    # Release all 15 public Arrow tables before reading the large search_entities Parquet table to bound peak RAM.
+    orgs_rows = orgs_tbl.num_rows
+    people_rows = people_tbl.num_rows
+    labels_rows = tables["entity_labels"].num_rows if "entity_labels" in tables else None
+    identifiers_rows = tables["entity_identifiers"].num_rows if "entity_identifiers" in tables else None
+    redirects_rows = tables["entity_redirects"].num_rows if "entity_redirects" in tables else None
+    tables_audited = sorted(by_name)
+    tables.clear()
+    del people_tbl, orgs_tbl, id_tbl, id_valid_tbl
+
     search_entities_rows = 0
     if search_parquet_path is not None:
         search_entities_rows, se_violations = _audit_search_entities_parquet(
@@ -2565,11 +2973,11 @@ def audit_export_dir(
             pub_orgs_arr=pub_orgs_arr,
             pub_people_arr=pub_people_arr,
             pub_entities_arr=pub_entities_arr,
-            orgs_rows=orgs_tbl.num_rows,
-            people_rows=people_tbl.num_rows,
-            labels_rows=tables["entity_labels"].num_rows if "entity_labels" in tables else None,
-            identifiers_rows=tables["entity_identifiers"].num_rows if "entity_identifiers" in tables else None,
-            redirects_rows=tables["entity_redirects"].num_rows if "entity_redirects" in tables else None,
+            orgs_rows=orgs_rows,
+            people_rows=people_rows,
+            labels_rows=labels_rows,
+            identifiers_rows=identifiers_rows,
+            redirects_rows=redirects_rows,
             require_zstd_and_sort=require_zstd_and_sort,
         )
         violations.extend(se_violations)
@@ -2584,9 +2992,46 @@ def audit_export_dir(
         "publishableRelationships": rel_count,
         "publishableSearchEntities": search_entities_rows,
         "searchEntitiesAudited": search_parquet_path is not None,
-        "tablesAudited": sorted(by_name),
+        "tablesAudited": tables_audited,
         "verifiedAt": _utc_now_iso(),
     }
+
+
+def audit_export_dir(
+    export_dir: Path,
+    *,
+    require_zstd_and_sort: bool = True,
+    require_search_entities: bool = False,
+) -> dict[str, Any]:
+    """Fail-closed privacy, referential-integrity, statutory-wall, and Parquet audit of an export dir.
+
+    Re-reads EVERY Parquet file under `export_dir` with PyArrow on a fresh or modified directory
+    and raises `PrivacyAuditError` on ANY violation. Reuses an in-process verified audit result
+    when the tamper-evident directory fingerprint is unchanged.
+    """
+    root = Path(export_dir).resolve(strict=True)
+    dir_fp, cached = _lookup_cached_audit(
+        root,
+        require_zstd_and_sort=require_zstd_and_sort,
+        require_search_entities=require_search_entities,
+    )
+    if cached is not None:
+        return cached
+    report = _run_audit_export_dir(
+        root,
+        require_zstd_and_sort=require_zstd_and_sort,
+        require_search_entities=require_search_entities,
+    )
+    _store_cached_audit(
+        dir_fp,
+        require_zstd_and_sort=require_zstd_and_sort,
+        require_search_entities=require_search_entities,
+        report=report,
+    )
+    return report
+
+
+_AUDIT_EXPORT_DIR_IMPL = audit_export_dir
 
 
 def export_public_release(
@@ -2614,8 +3059,26 @@ def export_public_release(
     release_dir.mkdir(parents=True, exist_ok=True)
 
     internal_rows_dropped = 0
+    clean_base = base_url.rstrip("/")
+    raw_tables_manifest: dict[str, dict[str, Any]] = {}
 
-    # 1. Spine tables: people and organizations (publishable only)
+    def _write_public_table(name: str, tbl: pa.Table) -> None:
+        spec = PUBLIC_TABLE_MAP[name]
+        dest = release_dir / spec.output_filename
+        actual_keys, written = _write_optimized_parquet_with_meta(tbl, dest, spec.sort_keys)
+        rel_path = f"{rel_prefix}/{spec.output_filename}"
+        raw_tables_manifest[name] = {
+            "path": rel_path,
+            "url": f"{clean_base}/{rel_path}",
+            "sha256": written.sha256,
+            "bytes": written.bytes,
+            "rows": written.rows,
+            "rowGroups": written.num_row_groups,
+            "sortKey": list(actual_keys),
+            "audience": "publishable",
+        }
+
+    # 1. Spine tables: people and organizations (publishable only); evict *_raw immediately after projection.
     people_raw = pq.read_table(verified.table_paths["people"])
     id_raw = pq.read_table(verified.table_paths["entity_identifiers"])
     pcw_raw = pq.read_table(verified.table_paths["person_crosswalk"])
@@ -2623,6 +3086,7 @@ def export_public_release(
         _filter_publishable_audience(people_raw), _filter_publishable_audience(id_raw), pcw_raw
     )
     internal_rows_dropped += people_raw.num_rows - people_pub.num_rows
+    del people_raw
 
     orgs_raw = pq.read_table(verified.table_paths["organizations"])
     orgs_pub = _filter_publishable_audience(orgs_raw)
@@ -2638,6 +3102,7 @@ def export_public_release(
         pub_org_arr = pa.array(sorted(pub_org_ids), type=pa.string())
         orgs_pub = _filter_in_set(orgs_pub, "parent_org_id", pub_org_arr, allow_null=True)
     internal_rows_dropped += orgs_raw.num_rows - orgs_pub.num_rows
+    del orgs_raw
 
     pub_people_ids = {v for v in people_pub["person_id"].to_pylist() if v is not None}
     pub_people_arr = pa.array(sorted(pub_people_ids), type=pa.string())
@@ -2655,6 +3120,20 @@ def export_public_release(
     elif "entity_id" in id_pub.column_names:
         id_pub = _filter_in_set(id_pub, "entity_id", pub_entity_arr, allow_null=False)
     internal_rows_dropped += id_raw.num_rows - id_pub.num_rows
+    del id_raw
+
+    # Write spine tables + entity_identifiers now (keeping pub tables only for search_entities)
+    _write_public_table("people", people_pub)
+    _write_public_table("organizations", orgs_pub)
+    _write_public_table("entity_identifiers", id_pub)
+
+    # person_crosswalk (write and evict immediately)
+    pcw_pub = _filter_in_set(_filter_publishable_audience(pcw_raw), "person_id", pub_people_arr, allow_null=False)
+    pcw_pub = _public_identifier_counts(pcw_pub, removed)
+    internal_rows_dropped += pcw_raw.num_rows - pcw_pub.num_rows
+    del pcw_raw, removed
+    _write_public_table("person_crosswalk", pcw_pub)
+    del pcw_pub
 
     # Build lookup sets of publishable identifier keys for judgements and witness decisions
     pub_ident_keys: set[tuple[str, str, str]] = set()
@@ -2671,15 +3150,19 @@ def export_public_release(
             elif ss == "lda_lobbyist":
                 pub_lobbyist_ids.add(si)
 
-    # 3. Remaining public tables
-    government = {}
+    # 3. Remaining public tables: project, evict *_raw, write Parquet with hash-on-write, evict non-search *_pub.
+    gov_unit_ids: set[str] = set()
     if GOVERNMENT_NAMES.intersection(verified.table_paths):
         for name in sorted(GOVERNMENT_NAMES):
-            table = pq.read_table(verified.table_paths[name])
-            _assert_publishable_input(table, name, require_column=True)
-            government[name] = table
-    resolution_ids = pub_entity_ids | (set(government["government_units"]["gov_unit_id"].to_pylist()) if government else set())
-    resolution_arr = pa.array(sorted(resolution_ids), type=pa.string()) if government else pub_entity_arr
+            gov_tbl = pq.read_table(verified.table_paths[name])
+            _assert_publishable_input(gov_tbl, name, require_column=True)
+            if name == "government_units":
+                gov_unit_ids = set(gov_tbl["gov_unit_id"].to_pylist())
+            _write_public_table(name, gov_tbl)
+            del gov_tbl
+
+    resolution_ids = (pub_entity_ids | gov_unit_ids) if gov_unit_ids else pub_entity_ids
+    resolution_arr = pa.array(sorted(resolution_ids), type=pa.string()) if gov_unit_ids else pub_entity_arr
     er_raw = pq.read_table(verified.table_paths["entity_resolution"])
     er_pub = _filter_publishable_audience(er_raw)
     er_pub = _filter_in_set(er_pub, "entity_id", resolution_arr, allow_null=False)
@@ -2687,24 +3170,31 @@ def export_public_release(
     er_pub = _filter_space_separated_ids(er_pub, "successor_entity_ids", resolution_ids)
     er_pub = _filter_space_separated_ids(er_pub, "current_successor_entity_ids", resolution_ids)
     internal_rows_dropped += er_raw.num_rows - er_pub.num_rows
-
-    pcw_pub = _filter_in_set(_filter_publishable_audience(pcw_raw), "person_id", pub_people_arr, allow_null=False)
-    pcw_pub = _public_identifier_counts(pcw_pub, removed)
-    internal_rows_dropped += pcw_raw.num_rows - pcw_pub.num_rows
+    del er_raw, gov_unit_ids, resolution_ids, resolution_arr
+    _write_public_table("entity_resolution", er_pub)
+    del er_pub
 
     ocw_raw = pq.read_table(verified.table_paths["organization_crosswalk"])
     ocw_pub = _filter_in_set(_filter_publishable_audience(ocw_raw), "org_id", pub_org_arr, allow_null=False)
     ocw_pub = _filter_in_set(ocw_pub, "parent_org_id", pub_org_arr, allow_null=True)
     internal_rows_dropped += ocw_raw.num_rows - ocw_pub.num_rows
+    del ocw_raw
+    _write_public_table("organization_crosswalk", ocw_pub)
+    del ocw_pub
 
     lab_raw = pq.read_table(verified.table_paths["entity_labels"])
     lab_pub = _filter_in_set(_filter_publishable_audience(lab_raw), "entity_id", pub_entity_arr, allow_null=False)
     internal_rows_dropped += lab_raw.num_rows - lab_pub.num_rows
+    del lab_raw
+    _write_public_table("entity_labels", lab_pub)
 
     le_raw = pq.read_table(verified.table_paths["entity_lifecycle_events"])
     le_pub = _filter_in_set(_filter_publishable_audience(le_raw), "entity_id", pub_entity_arr, allow_null=False)
     le_pub = _filter_in_set(le_pub, "related_entity_id", pub_entity_arr, allow_null=True)
     internal_rows_dropped += le_raw.num_rows - le_pub.num_rows
+    del le_raw
+    _write_public_table("entity_lifecycle_events", le_pub)
+    del le_pub
 
     rd_raw = pq.read_table(verified.table_paths["entity_redirects"])
     rd_pub = _filter_publishable_audience(rd_raw)
@@ -2713,6 +3203,8 @@ def export_public_release(
     rd_pub = _filter_in_set(rd_pub, "target_entity_id", pub_entity_arr, allow_null=True)
     rd_pub = _filter_in_set(rd_pub, "entity_id", pub_entity_arr, allow_null=True)
     internal_rows_dropped += rd_raw.num_rows - rd_pub.num_rows
+    del rd_raw
+    _write_public_table("entity_redirects", rd_pub)
 
     ej_raw = pq.read_table(verified.table_paths["entity_judgements"])
     ej_pub = _filter_publishable_audience(ej_raw)
@@ -2738,12 +3230,18 @@ def export_public_release(
         if not all(keep_j):
             ej_pub = ej_pub.filter(pa.array(keep_j, type=pa.bool_()))
     internal_rows_dropped += ej_raw.num_rows - ej_pub.num_rows
+    del ej_raw, pub_ident_keys
+    _write_public_table("entity_judgements", ej_pub)
+    del ej_pub
 
     rel_raw = pq.read_table(verified.table_paths["projected_relationships"])
     rel_pub = _filter_publishable_audience(rel_raw)
     rel_pub = _filter_in_set(rel_pub, "subject_entity_id", pub_entity_arr, allow_null=False)
     rel_pub = _filter_in_set(rel_pub, "object_entity_id", pub_entity_arr, allow_null=False)
     internal_rows_dropped += rel_raw.num_rows - rel_pub.num_rows
+    del rel_raw
+    _write_public_table("projected_relationships", rel_pub)
+    del rel_pub
 
     wd_raw = pq.read_table(verified.table_paths["witness_appearance_decisions"])
     wd_pub = _filter_publishable_audience(wd_raw)
@@ -2761,41 +3259,13 @@ def export_public_release(
         if not all(keep_w):
             wd_pub = wd_pub.filter(pa.array(keep_w, type=pa.bool_()))
     internal_rows_dropped += wd_raw.num_rows - wd_pub.num_rows
+    del wd_raw, pub_witness_keys, pub_lobbyist_ids, pub_org_ids, pub_org_arr, pub_people_ids, pub_people_arr, pub_entity_ids, pub_entity_arr
+    _write_public_table("witness_appearance_decisions", wd_pub)
+    del wd_pub
 
-    exported_tables: dict[str, pa.Table] = {
-        **government,
-        "people": people_pub,
-        "organizations": orgs_pub,
-        "entity_resolution": er_pub,
-        "person_crosswalk": pcw_pub,
-        "organization_crosswalk": ocw_pub,
-        "entity_identifiers": id_pub,
-        "entity_labels": lab_pub,
-        "entity_lifecycle_events": le_pub,
-        "entity_redirects": rd_pub,
-        "entity_judgements": ej_pub,
-        "projected_relationships": rel_pub,
-        "witness_appearance_decisions": wd_pub,
+    tables_manifest: dict[str, dict[str, Any]] = {
+        spec.name: raw_tables_manifest[spec.name] for spec in publication_tables(verified.release_id)
     }
-
-    # 4. Sort and write every public Parquet table with ZSTD-6 + dict + stats + 32K row groups
-    clean_base = base_url.rstrip("/")
-    tables_manifest: dict[str, dict[str, Any]] = {}
-    for spec in publication_tables(verified.release_id):
-        tbl = exported_tables[spec.name]
-        dest = release_dir / spec.output_filename
-        actual_keys, num_rgs = _write_optimized_parquet(tbl, dest, spec.sort_keys)
-        rel_path = f"{rel_prefix}/{spec.output_filename}"
-        tables_manifest[spec.name] = {
-            "path": rel_path,
-            "url": f"{clean_base}/{rel_path}",
-            "sha256": _sha256_file(dest),
-            "bytes": dest.stat().st_size,
-            "rows": tbl.num_rows,
-            "rowGroups": num_rgs,
-            "sortKey": list(actual_keys),
-            "audience": "publishable",
-        }
 
     # 4b. Emit unified content-addressed search_entities/part-<sha12>.parquet + dataset.json
     # strictly from the already privacy-filtered publishable tables (5 sources, plural facets).
@@ -2806,8 +3276,10 @@ def export_public_release(
         entity_identifiers=id_pub,
         entity_redirects=rd_pub,
     )
+    del orgs_pub, lab_pub, people_pub, id_pub, rd_pub
     search_dir = release_dir / SEARCH_ENTITIES_DIR
     search_written = _write_search_entities_parquet(search_tbl, search_dir)
+    del search_tbl
     search_rel_path = f"{rel_prefix}/{SEARCH_ENTITIES_DIR}/{search_written['filename']}"
     search_url = f"{clean_base}/{search_rel_path}"
 
@@ -2988,7 +3460,7 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
         size = path.stat().st_size
         if size != entry["bytes"]:
             raise ValueError(f"Table {name!r} byte size {size} != manifest {entry['bytes']}")
-        digest = _sha256_file(path)
+        digest = _cached_sha256_file(path)
         if digest != entry["sha256"]:
             raise ValueError(f"Table {name!r} SHA-256 {digest} != manifest {entry['sha256']}")
         pf = pq.ParquetFile(path)
@@ -3020,7 +3492,7 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
         se_size = se_path.stat().st_size
         if se_size != search_entry["bytes"]:
             raise ValueError(f"searchEntities byte size {se_size} != manifest {search_entry['bytes']}")
-        se_digest = _sha256_file(se_path)
+        se_digest = _cached_sha256_file(se_path)
         if se_digest != search_entry["sha256"]:
             raise ValueError(f"searchEntities SHA-256 {se_digest} != manifest {search_entry['sha256']}")
         if se_match.group(1) != se_digest[:12]:
@@ -3071,11 +3543,27 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
             + ", ".join(p.relative_to(root).as_posix() for p in extra_files)
         )
 
-    audit_report = audit_export_dir(
-        release_dir,
-        require_zstd_and_sort=True,
-        require_search_entities=search_entry is not None,
-    )
+    need_search_audit = search_entry is not None
+    if audit_export_dir is _AUDIT_EXPORT_DIR_IMPL:
+        _, cached_audit = _lookup_cached_audit(
+            release_dir,
+            require_zstd_and_sort=True,
+            require_search_entities=need_search_audit,
+        )
+        if cached_audit is not None:
+            audit_report = cached_audit
+        else:
+            audit_report = audit_export_dir(
+                release_dir,
+                require_zstd_and_sort=True,
+                require_search_entities=need_search_audit,
+            )
+    else:
+        audit_report = audit_export_dir(
+            release_dir,
+            require_zstd_and_sort=True,
+            require_search_entities=need_search_audit,
+        )
     return {"manifest": manifest, "audit": audit_report, "publicationSha256": sha256(manifest_bytes).hexdigest()}
 
 
@@ -3156,10 +3644,14 @@ def publish_export_to_r2(
     dry_run: bool = False,
     expected_manifest_etag: str | None = None,
     expected_manifest_sha256: str | None = None,
+    include_resolver_pack: bool = True,
 ) -> dict[str, Any]:
     """Check the export and resolver before uploading any objects or selecting the release."""
     from . import resolver_pack
     from .resolver import DATABASE, SEAL
+
+    if not include_resolver_pack and not dry_run:
+        raise ValueError("include_resolver_pack=False is only supported when dry_run=True")
 
     clean_prefix = validate_r2_prefix(prefix)
     verified = verify_export_dir(export_dir)
@@ -3239,6 +3731,21 @@ def publish_export_to_r2(
 
     manifest_key = f"{clean_prefix}/publication.v1.json"
 
+    if dry_run and not include_resolver_pack:
+        return {
+            "dryRun": True,
+            "bucket": bucket,
+            "prefix": clean_prefix,
+            "releaseId": manifest["releaseId"],
+            "lockSha256": manifest["lockSha256"],
+            "plannedParquetKeys": planned_parquet_keys,
+            "plannedDatasetManifestKey": planned_dataset_manifest_key,
+            "plannedManifestKey": manifest_key,
+            "resolver": None,
+            "uploaded": [],
+            "skipped": [],
+        }
+
     # A seal binds the exact publication bytes. Keep its key in the receipt
     # and object metadata so the publication never has to include its own hash.
     release_prefix = _validate_manifest_rel_path("release", manifest["prefix"])
@@ -3270,6 +3777,23 @@ def publish_export_to_r2(
                 "skipped": [],
             }
 
+        # Read origin manifest ETag before uploading immutable objects so concurrent
+        # publishes during upload or cutover cannot be silently overwritten.
+        pre_head = _head_object_or_none(client, bucket, manifest_key)
+        pre_etag = str(pre_head.get("ETag") or "").strip('"') if pre_head is not None else None
+        if expected_manifest_etag is not None:
+            cas_kwargs: dict[str, str] = {"IfMatch": expected_manifest_etag}
+            pre_matched_expected = pre_etag is not None and pre_etag == expected_manifest_etag.strip('"')
+        elif pre_head is None:
+            cas_kwargs = {"IfNoneMatch": "*"}
+            pre_matched_expected = True
+        else:
+            origin_etag = pre_head.get("ETag")
+            if not origin_etag:
+                raise RuntimeError(f"Live manifest {manifest_key} is missing ETag required for CAS")
+            cas_kwargs = {"IfMatch": origin_etag}
+            pre_matched_expected = True
+
         uploaded, skipped = _upload_immutable_objects(client, bucket, str(manifest["releaseId"]), planned_immutable)
 
     metadata = {
@@ -3278,13 +3802,42 @@ def publish_export_to_r2(
         "lock-sha256": str(manifest["lockSha256"]),
         "resolver-seal-sha256": pack["sealSha256"],
     }
-    client.put_object(
-        Bucket=bucket, Key=manifest_key, Body=manifest_bytes,
-        **({"IfMatch": expected_manifest_etag} if expected_manifest_etag is not None else {}),
-        ContentType="application/json", CacheControl=CACHE_CONTROL_MANIFEST, Metadata=metadata,
-    )
+    target_etag = hashlib.md5(manifest_bytes, usedforsecurity=False).hexdigest()
+
+    def _head_matches_manifest(head_obj: Mapping[str, Any] | None) -> bool:
+        return (
+            head_obj is not None
+            and head_obj.get("ContentLength") == len(manifest_bytes)
+            and str(head_obj.get("ETag") or "").strip('"') == target_etag
+            and metadata.items() <= (head_obj.get("Metadata") or {}).items()
+        )
+
+    reconciled_head: dict[str, Any] | None = None
+    try:
+        client.put_object(
+            Bucket=bucket,
+            Key=manifest_key,
+            Body=manifest_bytes,
+            **cas_kwargs,
+            ContentType="application/json",
+            CacheControl=CACHE_CONTROL_MANIFEST,
+            Metadata=metadata,
+        )
+    except Exception as put_exc:
+        # Reconcile ambiguous / retried conditional-PUT failures via origin HEAD:
+        # only treat as committed when pre-cutover state matched our CAS precondition
+        # and origin transitioned to our exact manifest bytes and metadata.
+        try:
+            post_head = _head_object_or_none(client, bucket, manifest_key)
+        except Exception:
+            post_head = None
+        if pre_matched_expected and not _head_matches_manifest(pre_head) and _head_matches_manifest(post_head):
+            reconciled_head = post_head
+        else:
+            raise put_exc
+
     uploaded.append(manifest_key)
-    receipt = {
+    receipt: dict[str, Any] = {
         "dryRun": False,
         "selectionVerified": False,
         "bucket": bucket,
@@ -3296,15 +3849,15 @@ def publish_export_to_r2(
         "uploaded": uploaded,
         "skipped": skipped,
     }
-    try:
-        head = _head_object_or_none(client, bucket, manifest_key)
-    except Exception as exc:
-        raise PublicationReadbackError(receipt) from exc
-    if (
-        head is None or head.get("ContentLength") != len(manifest_bytes)
-        or str(head.get("ETag") or "").strip('"') != hashlib.md5(manifest_bytes, usedforsecurity=False).hexdigest()
-        or not metadata.items() <= (head.get("Metadata") or {}).items()
-    ):
+    if reconciled_head is not None:
+        head: dict[str, Any] | None = reconciled_head
+        receipt["reconciledAfterPutError"] = True
+    else:
+        try:
+            head = _head_object_or_none(client, bucket, manifest_key)
+        except Exception as exc:
+            raise PublicationReadbackError(receipt) from exc
+    if not _head_matches_manifest(head):
         raise PublicationReadbackError(receipt)
     receipt["selectionVerified"] = True
     return receipt
@@ -3322,6 +3875,7 @@ def publish_catalog(
     expected_lock_sha256: str | None = None,
     search_input_uri: str | None = None,
     dry_run: bool = False,
+    include_resolver_pack: bool = True,
 ) -> dict[str, Any]:
     """End-to-end export + fail-closed audit + atomic R2 publish under `spicyentities/`.
 
@@ -3342,7 +3896,14 @@ def publish_catalog(
             r2_bucket=eff_r2_bucket,
             r2_prefix=clean_prefix,
         )
-        return publish_export_to_r2(staging_dir, client=client, bucket=bucket, prefix=clean_prefix, dry_run=dry_run)
+        return publish_export_to_r2(
+            staging_dir,
+            client=client,
+            bucket=bucket,
+            prefix=clean_prefix,
+            dry_run=dry_run,
+            include_resolver_pack=include_resolver_pack,
+        )
 
     with tempfile.TemporaryDirectory(prefix="spicyentities-public-") as tmp:
         stage = Path(tmp)
@@ -3356,7 +3917,14 @@ def publish_catalog(
             r2_bucket=eff_r2_bucket,
             r2_prefix=clean_prefix,
         )
-        return publish_export_to_r2(stage, client=client, bucket=bucket, prefix=clean_prefix, dry_run=dry_run)
+        return publish_export_to_r2(
+            stage,
+            client=client,
+            bucket=bucket,
+            prefix=clean_prefix,
+            dry_run=dry_run,
+            include_resolver_pack=include_resolver_pack,
+        )
 
 
 def main(argv: Sequence[str] | None = None) -> int:

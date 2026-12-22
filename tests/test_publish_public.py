@@ -22,7 +22,7 @@ from moto import mock_aws
 
 from spicyentities import publish_public as pp, resolver_pack
 from spicyentities.resolver import DATABASE, SEAL, Resolver
-from spicyentities.guards import RELATIONSHIP_AUDIENCE_RULES
+from spicyentities.guards import DISPUTED_HEARING_UEIS, RELATIONSHIP_AUDIENCE_RULES
 
 
 def _sha256_file(path: Path) -> str:
@@ -1195,6 +1195,7 @@ def test_moto_r2_publish_ordering_idempotency_and_sibling_isolation(tmp_path: Pa
     assert dm_head["Metadata"]["audience"] == "publishable"
 
     m_head = s3.head_object(Bucket=bucket, Key="spicyentities/publication.v1.json")
+    assert pp.CACHE_CONTROL_MANIFEST == "no-store"
     assert m_head["CacheControl"] == pp.CACHE_CONTROL_MANIFEST
     assert m_head["ContentType"] == "application/json"
     uploaded_manifest = json.loads(
@@ -2284,3 +2285,290 @@ def test_audit_rejects_reinstated_hearing_representation(tmp_path: Path, key: st
     pp._write_optimized_parquet(inserted, path, pp.PUBLIC_TABLE_MAP["projected_relationships"].sort_keys)
     with pytest.raises(pp.PrivacyAuditError, match="Unsupported hearing representation"):
         pp.audit_export_dir(release)
+
+
+@pytest.mark.parametrize("uei", DISPUTED_HEARING_UEIS)
+def test_audit_rejects_disputed_hearing_target_uei(tmp_path: Path, uei: str) -> None:
+    _, release = _fresh_release_dir(tmp_path)
+    path = release / "projected_relationships.parquet"
+    table = pq.read_table(path)
+    row = table.slice(0, 1).to_pylist()[0]
+    row.update(
+        relationship_type="testified_representing",
+        object_system="sam",
+        object_identifier=uei,
+        relationship_key=f"rk:disputed-{uei}",
+    )
+    inserted = pa.concat_tables([table, pa.Table.from_pylist([row], schema=table.schema)])
+    pp._write_optimized_parquet(inserted, path, pp.PUBLIC_TABLE_MAP["projected_relationships"].sort_keys)
+    with pytest.raises(pp.PrivacyAuditError, match="Disputed hearing target UEI"):
+        pp.audit_export_dir(release)
+
+
+def test_selective_dictionary_page_index_and_byte_cap_on_public_tables(tmp_path: Path) -> None:
+    """All public tables emit 100% page indexes, selective <64 KiB dicts, and <=32 MiB row-group caps."""
+    out_dir, rel_dir = _fresh_release_dir(tmp_path)
+    manifest = json.loads((out_dir / "publication.v1.json").read_text(encoding="utf-8"))
+
+    # 1. Every exported public table has 100% column/offset page indexes
+    for name, entry in manifest["tables"].items():
+        pq_path = out_dir / entry["path"]
+        pf = pq.ParquetFile(pq_path)
+        for rg_i in range(pf.metadata.num_row_groups):
+            rg = pf.metadata.row_group(rg_i)
+            for col_i in range(rg.num_columns):
+                cm = rg.column(col_i)
+                assert cm.has_column_index and cm.has_offset_index, (
+                    f"{name} rg {rg_i} col {cm.path_in_schema} missing page index"
+                )
+
+    # 2. High-cardinality columns are never dictionary-encoded; low-cardinality enums & list facets are (<64 KiB)
+    n = 1_000
+    tbl = pa.table(
+        {
+            "org_id": [f"org:{i:016d}" for i in range(n)],
+            "canonical_name": [f"Organization Number {i} Incorporated" for i in range(n)],
+            "evidence_locator": [f"seed:sam-entities#row={i}" for i in range(n)],
+            "org_kind": [["corporation", "nonprofit", "federal_agency"][i % 3] for i in range(n)],
+            "state": [["CA", "NY", "TX", "DC"][i % 4] for i in range(n)],
+            "status": ["active"] * n,
+            "audience": ["publishable"] * n,
+        }
+    )
+    dest = tmp_path / "selective.parquet"
+    pp._write_optimized_parquet(tbl, dest, ("org_id",))
+    pf = pq.ParquetFile(dest)
+    rg0 = pf.metadata.row_group(0)
+    by_col = {rg0.column(i).path_in_schema: rg0.column(i) for i in range(rg0.num_columns)}
+    for no_dict_col in ("org_id", "canonical_name", "evidence_locator"):
+        assert not by_col[no_dict_col].has_dictionary_page, f"{no_dict_col} must not use dictionary encoding"
+    for yes_dict_col in ("org_kind", "state", "status", "audience"):
+        cm = by_col[yes_dict_col]
+        assert cm.has_dictionary_page, f"{yes_dict_col} should use dictionary encoding"
+        assert (cm.data_page_offset - cm.dictionary_page_offset) < 64 * 1024
+    assert all(cm.has_column_index and cm.has_offset_index for cm in by_col.values())
+
+    # 3. search_entities selective dictionary covers low-cardinality list facets while skipping `identifiers` & text
+    se_tbl = pa.table(
+        {
+            "source_id": ["organizations"] * n,
+            "member_key": [f"org:{i:016d}" for i in range(n)],
+            "title": [f"Title {i}" for i in range(n)],
+            "summary": [f"Summary text for entity {i}" for i in range(n)],
+            "body": [f"Body text for entity {i} with details" for i in range(n)],
+            "entity_kinds": [["organization"] for _ in range(n)],
+            "org_kinds": [[["corporation", "nonprofit"][i % 2]] for i in range(n)],
+            "states": [[["CA", "NY", "VA"][i % 3]] for i in range(n)],
+            "identifier_schemes": [["sam", "ein"] for _ in range(n)],
+            "identifiers": [[f"org:{i:016d}", f"sam:UEI{i:09d}"] for i in range(n)],
+            "entity_id": [f"org:{i:016d}" for i in range(n)],
+            "org_id": [f"org:{i:016d}" for i in range(n)],
+            "person_id": pa.nulls(n, type=pa.string()),
+            "canonical_name": [f"Org {i}" for i in range(n)],
+            "org_kind": [["corporation", "nonprofit"][i % 2] for i in range(n)],
+            "state": [["CA", "NY", "VA"][i % 3] for i in range(n)],
+            "primary_role": pa.nulls(n, type=pa.string()),
+            "status": ["active"] * n,
+            "entity_kind": ["organization"] * n,
+            "label_kind": pa.nulls(n, type=pa.string()),
+            "label": pa.nulls(n, type=pa.string()),
+            "tenure": pa.nulls(n, type=pa.int64()),
+            "source_system": pa.nulls(n, type=pa.string()),
+            "source_identifier": pa.nulls(n, type=pa.string()),
+            "superseded_id": pa.nulls(n, type=pa.string()),
+            "current_id": pa.nulls(n, type=pa.string()),
+            "reason": pa.nulls(n, type=pa.string()),
+        },
+        schema=pp.SEARCH_ENTITIES_SCHEMA,
+    )
+    se_written = pp._write_search_entities_parquet(se_tbl, tmp_path / "se_selective")
+    se_pf = pq.ParquetFile(se_written["path"])
+    se_rg0 = se_pf.metadata.row_group(0)
+    se_by_col = {se_rg0.column(i).path_in_schema: se_rg0.column(i) for i in range(se_rg0.num_columns)}
+    for no_dict in ("member_key", "title", "summary", "body", "identifiers.list.element", "entity_id", "org_id", "canonical_name"):
+        assert not se_by_col[no_dict].has_dictionary_page, f"search_entities.{no_dict} must not use dictionary"
+    for yes_dict in ("source_id", "entity_kinds.list.element", "org_kinds.list.element", "states.list.element", "identifier_schemes.list.element", "status"):
+        cm = se_by_col[yes_dict]
+        assert cm.has_dictionary_page, f"search_entities.{yes_dict} should use dictionary"
+        assert (cm.data_page_offset - cm.dictionary_page_offset) < 64 * 1024
+    assert all(cm.has_column_index and cm.has_offset_index for cm in se_by_col.values())
+
+    # 4. Uncompressed byte cap splits wide public tables into multiple bounded row groups
+    wide_n = 200
+    wide_tbl = pa.table(
+        {
+            "relationship_key": [f"rk:{i:06d}" for i in range(wide_n)],
+            "episode_evidence": [f"ep-{i}-" + ("x" * 10_000) for i in range(wide_n)],
+            "audience": ["publishable"] * wide_n,
+        }
+    )
+    byte_cap = 256 * 1024
+    wide_dest = tmp_path / "wide_rels.parquet"
+    _, wide_rgs = pp._write_optimized_parquet(
+        wide_tbl, wide_dest, ("relationship_key",), max_row_group_bytes=byte_cap
+    )
+    assert wide_rgs > 1
+    wide_pf = pq.ParquetFile(wide_dest)
+    for rg_i in range(wide_pf.metadata.num_row_groups):
+        rg = wide_pf.metadata.row_group(rg_i)
+        assert rg.total_byte_size <= byte_cap
+
+    # 5. Audit rejects a public table rewritten without page indexes
+    people_path = rel_dir / "people.parquet"
+    people_tbl = pq.read_table(people_path)
+    pq.write_table(people_tbl, people_path, compression="zstd", compression_level=6, write_statistics=True, write_page_index=False)
+    with pytest.raises(pp.PrivacyAuditError, match="missing Parquet page index"):
+        pp.audit_export_dir(rel_dir)
+
+
+def test_audit_and_sha256_dedup_plus_include_resolver_pack_opt_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Export -> audit -> verify -> dry-run runs full audit once, reuses write hashes, and allows skipping resolver."""
+    cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled")
+    out_dir = tmp_path / "public_export"
+
+    audit_calls = 0
+    orig_run_audit = pp._run_audit_export_dir
+
+    def spy_run_audit(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal audit_calls
+        audit_calls += 1
+        return orig_run_audit(*args, **kwargs)
+
+    exported_hash_rereads: list[Path] = []
+    orig_sha = pp._sha256_file
+
+    def spy_sha(path: Path) -> str:
+        resolved = path.resolve()
+        if resolved.is_relative_to(out_dir.resolve()) and resolved.suffix == ".parquet":
+            exported_hash_rereads.append(resolved)
+        return orig_sha(path)
+
+    monkeypatch.setattr(pp, "_run_audit_export_dir", spy_run_audit)
+    monkeypatch.setattr(pp, "_sha256_file", spy_sha)
+
+    manifest = pp.export_public_release(cat_dir, out_dir)
+    rel_dir = out_dir / manifest["prefix"]
+    assert audit_calls == 1
+    assert exported_hash_rereads == []
+
+    # Subsequent audit_export_dir, verify_export_dir, and dry-run publish reuse verified state (0 extra audits/hashes!)
+    assert pp.audit_export_dir(rel_dir, require_zstd_and_sort=True)["passed"] is True
+    assert pp.verify_export_dir(out_dir)["audit"]["passed"] is True
+
+    def _forbid_resolver_build(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("resolver_pack.build must not run when include_resolver_pack=False")
+
+    monkeypatch.setattr(resolver_pack, "build", _forbid_resolver_build)
+    fast_dry = pp.publish_export_to_r2(
+        out_dir,
+        client=None,
+        bucket="spicygov-public-data",
+        prefix="spicyentities",
+        dry_run=True,
+        include_resolver_pack=False,
+    )
+    assert fast_dry["dryRun"] is True
+    assert fast_dry["resolver"] is None
+    assert audit_calls == 1
+    assert exported_hash_rereads == []
+
+    # include_resolver_pack=False is refused fail-closed on live publishes
+    with pytest.raises(ValueError, match="include_resolver_pack=False is only supported when dry_run=True"):
+        pp.publish_export_to_r2(
+            out_dir,
+            client=object(),
+            bucket="spicygov-public-data",
+            prefix="spicyentities",
+            dry_run=False,
+            include_resolver_pack=False,
+        )
+
+    # Tampering with an exported Parquet file immediately invalidates both caches and fails closed!
+    people_path = rel_dir / "people.parquet"
+    people_tbl = pq.read_table(people_path)
+    leak = people_tbl.slice(0, 1).to_pylist()[0]
+    leak["person_id"] = "person:7777777777777777"
+    leak["audience"] = "internal_evidence_only"
+    pp._write_optimized_parquet(
+        pa.concat_tables([people_tbl, pa.Table.from_pylist([leak], schema=people_tbl.schema)]),
+        people_path,
+        ("person_id",),
+    )
+    with pytest.raises(pp.PrivacyAuditError, match="audience != 'publishable'"):
+        pp.audit_export_dir(rel_dir)
+    assert audit_calls == 2
+
+
+@mock_aws
+def test_origin_cas_if_match_concurrent_race_and_conditional_put_reconciliation(tmp_path: Path) -> None:
+    """Manifest cutover uses origin IfMatch/IfNoneMatch CAS and reconciles committed writes without clobbering races."""
+    from botocore.exceptions import ClientError
+
+    cat1, _ = _build_synthetic_catalog(tmp_path / "compiled1", release_id="urn:spicyentities:release:seed-v30:aaaaaaaaaaaa")
+    out1 = tmp_path / "export1"
+    pp.export_public_release(cat1, out1, published_at="2026-12-20T00:00:00Z")
+
+    cat2, _ = _build_synthetic_catalog(tmp_path / "compiled2", release_id="urn:spicyentities:release:seed-v30:bbbbbbbbbbbb")
+    out2 = tmp_path / "export2"
+    pp.export_public_release(cat2, out2, published_at="2026-12-21T00:00:00Z")
+
+    bucket = "spicygov-cas-test"
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket=bucket)
+    manifest_key = "spicyentities/publication.v1.json"
+
+    # 1. First publish with no expected_manifest_etag sends IfNoneMatch='*' and CacheControl='no-store'
+    manifest_puts: list[dict[str, Any]] = []
+    orig_put = s3.put_object
+
+    def record_put(**kwargs: Any) -> Any:
+        if kwargs["Key"] == manifest_key:
+            manifest_puts.append(dict(kwargs))
+        return orig_put(**kwargs)
+
+    s3.put_object = record_put  # type: ignore[method-assign]
+    r1 = pp.publish_export_to_r2(out1, client=s3, bucket=bucket, prefix="spicyentities")
+    assert r1["selectionVerified"] is True
+    assert manifest_puts[-1].get("IfNoneMatch") == "*"
+    assert "IfMatch" not in manifest_puts[-1]
+    assert manifest_puts[-1]["CacheControl"] == "no-store"
+    v1_etag = s3.head_object(Bucket=bucket, Key=manifest_key)["ETag"]
+
+    # 2. Concurrent publish race: another writer advances manifest_key before our cutover PUT -> 412, newer pointer preserved!
+    competitor_bytes = b'{"releaseId":"urn:spicyentities:release:seed-v30:cccccccccccc"}'
+
+    def race_before_manifest_put(**kwargs: Any) -> Any:
+        if kwargs["Key"] == manifest_key:
+            assert kwargs.get("IfMatch") == v1_etag
+            orig_put(Bucket=bucket, Key=manifest_key, Body=competitor_bytes, ContentType="application/json")
+        return orig_put(**kwargs)
+
+    s3.put_object = race_before_manifest_put  # type: ignore[method-assign]
+    with pytest.raises(ClientError) as exc_race:
+        pp.publish_export_to_r2(out2, client=s3, bucket=bucket, prefix="spicyentities")
+    assert exc_race.value.response["ResponseMetadata"]["HTTPStatusCode"] == 412
+    assert s3.get_object(Bucket=bucket, Key=manifest_key)["Body"].read() == competitor_bytes
+
+    # 3. Retried/dropped conditional PUT that actually committed on R2 reconciles via origin HEAD!
+    comp_etag = s3.head_object(Bucket=bucket, Key=manifest_key)["ETag"]
+
+    def commit_then_raise_412(**kwargs: Any) -> Any:
+        if kwargs["Key"] == manifest_key:
+            assert kwargs.get("IfMatch") == comp_etag
+            # Simulate Attempt 1 committing on R2 and transparent retry seeing 412 PreconditionFailed.
+            orig_put(**kwargs)
+            raise ClientError(
+                {"Error": {"Code": "PreconditionFailed", "Message": "Retry saw committed ETag"},
+                 "ResponseMetadata": {"HTTPStatusCode": 412}},
+                "PutObject",
+            )
+        return orig_put(**kwargs)
+
+    s3.put_object = commit_then_raise_412  # type: ignore[method-assign]
+    r2 = pp.publish_export_to_r2(out2, client=s3, bucket=bucket, prefix="spicyentities")
+    assert r2["selectionVerified"] is True
+    assert r2.get("reconciledAfterPutError") is True
+    live_doc = json.loads(s3.get_object(Bucket=bucket, Key=manifest_key)["Body"].read())
+    assert live_doc["releaseId"] == "urn:spicyentities:release:seed-v30:bbbbbbbbbbbb"

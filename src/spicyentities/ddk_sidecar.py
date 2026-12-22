@@ -4930,6 +4930,7 @@ def build_sidecar_bundle(
     expected_prior_release_id: Any = _SENTINEL,
     expected_pointer: dp.ExpectedPointer | None = None,
     storage: Any | None = None,
+    pointer_storage: Any | None = None,
     verify_schema_parity: bool = True,
     observed_at: str | None = None,
     user_agent: str = SIDECAR_USER_AGENT,
@@ -5555,9 +5556,10 @@ def build_sidecar_bundle(
     elif expected_prior_release_id in (_SENTINEL, None):
         eff_expected_pointer = dp.ExpectedPointer.absent()
     else:
-        if eff_storage is not None:
-            raw_ptr = eff_storage.get_bytes(destination.pointer_key)
-            head_ptr = eff_storage.head_object(destination.pointer_key)
+        ptr_storage = pointer_storage if pointer_storage is not None else eff_storage
+        if ptr_storage is not None:
+            raw_ptr = ptr_storage.get_bytes(destination.pointer_key)
+            head_ptr = ptr_storage.head_object(destination.pointer_key)
             etag = head_ptr.get("etag")
             if not etag:
                 raise SidecarError(f"Live pointer {destination.pointer_key!r} is missing ETag required for CAS")
@@ -5628,6 +5630,28 @@ def build_sidecar_bundle(
     )
     audit_sidecar_bundle(sidecar)
     return sidecar
+
+
+def _resolve_origin_pointer_state(
+    pointer_key: str,
+    *,
+    storage: Any,
+) -> tuple[str | None, dp.ExpectedPointer]:
+    """Read live pointer release_id and strong CAS ExpectedPointer strictly from origin storage (never CDN)."""
+    try:
+        head_ptr = storage.head_object(pointer_key)
+        raw_ptr = storage.get_bytes(pointer_key)
+    except Exception as exc:
+        if getattr(exc, "code", None) == "CATALOG-OBJECT-MISSING":
+            return None, dp.ExpectedPointer.absent()
+        raise
+    doc = json.loads(raw_ptr)
+    if not isinstance(doc, Mapping) or not isinstance(doc.get("release_id"), str):
+        raise SidecarError(f"Existing live pointer {pointer_key!r} is missing valid release_id")
+    etag = head_ptr.get("etag")
+    if not etag:
+        raise SidecarError(f"Live pointer {pointer_key!r} is missing ETag required for CAS")
+    return doc["release_id"], dp.ExpectedPointer.present(etag, sha256(raw_ptr).hexdigest(), len(raw_ptr))
 
 
 def _resolve_live_prior_release_id(
@@ -5745,6 +5769,7 @@ def dry_run_sidecar(
             sidecar_prefix=sidecar_prefix,
             expected_prior_release_id=eff_prior,
             storage=active_storage,
+            pointer_storage=storage if storage is not None else active_storage,
             verify_schema_parity=True,
             observed_at=observed_at,
             user_agent=user_agent,
@@ -5813,11 +5838,18 @@ def publish_sidecar(
     )
     pointer_key = f"{clean_prefix}/current.json"
     if expected_prior_release_id == "auto":
-        eff_prior = _resolve_live_prior_release_id(pointer_key, storage=storage, fetcher=active_fetcher)
-    elif expected_prior_release_id == "none":
+        eff_prior, origin_expected_pointer = _resolve_origin_pointer_state(pointer_key, storage=storage)
+    elif expected_prior_release_id == "none" or expected_prior_release_id is None:
         eff_prior = None
+        origin_expected_pointer = dp.ExpectedPointer.absent()
     else:
         eff_prior = expected_prior_release_id
+        _, origin_expected_pointer = _resolve_origin_pointer_state(pointer_key, storage=storage)
+        if origin_expected_pointer.kind == "absent":
+            raise CatalogError(
+                "CATALOG-REMOTE-CONFLICT",
+                f"CAS precondition failed: {pointer_key!r} is absent while expected_prior_release_id={eff_prior!r}",
+            )
 
     read_storage = (
         storage
@@ -5835,7 +5867,9 @@ def publish_sidecar(
             bucket=bucket,
             sidecar_prefix=clean_prefix,
             expected_prior_release_id=eff_prior,
+            expected_pointer=origin_expected_pointer,
             storage=read_storage,
+            pointer_storage=storage,
             verify_schema_parity=True,
             observed_at=observed_at,
             user_agent=user_agent,

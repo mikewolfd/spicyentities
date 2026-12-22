@@ -1024,10 +1024,11 @@ def run_refresh(
     effective_prior_data_dir: Path | None = Path(prior_data_dir) if prior_data_dir is not None else None
     try:
         docspec_bin = build.resolve_docspec_binary(docspec)
-        managed_default = output is None
-        if local and managed_default:
-            # Stable parent directory so build._prune_generations(keep=3) rotates generations in place.
-            output = Path(local["state"]).parent / "catalogs" / "spicyentities-cat"
+        managed_default = output is None and not local
+        if local and output is None:
+            # Keep each local comment-follow generation addressable for the reader and rollback,
+            # so a failed verify/follow never overwrites or prunes the live selection.json catalog.
+            output = Path(local["state"]).parent / "catalogs" / uuid4().hex / "spicyentities-cat"
         catalog_output = _resolve_clean_output_dir(output, mode=mode)
         effective_overwrite = overwrite or managed_default
         if effective_prior_data_dir is None and effective_overwrite:

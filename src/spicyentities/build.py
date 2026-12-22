@@ -1437,7 +1437,13 @@ def _atomic_copy_verified(
 
 
 def _stage_pinned_source(pinned: _PinnedSourceFile, dst: Path, *, label: str) -> tuple[str, int]:
-    """Stage an immutable pinned file into `dst` via EXDEV-safe read-only hardlink or verified atomic copy."""
+    """Stage an immutable pinned file into `dst` via EXDEV-safe read-only hardlink or verified atomic copy.
+
+    Only sources that are already read-only (`(mode & 0o222) == 0`) are hardlinked, and `os.chmod` is never
+    called on a shared hardlink inode (preventing shared-pin permission mutation, `st_ctime_ns` bumps, and
+    verify-before-chmod TOCTOU). Writable sources are staged via an independent verified atomic copy whose
+    dedicated inode is then marked read-only.
+    """
     try:
         real_src = pinned.path.resolve(strict=True)
         src_stat = real_src.stat()
@@ -1448,34 +1454,22 @@ def _stage_pinned_source(pinned: _PinnedSourceFile, dst: Path, *, label: str) ->
 
     # Strip write bits while preserving existing read-scope (e.g., 0o600 -> 0o400, 0o644 -> 0o444).
     ro_mode = ((src_stat.st_mode & 0o777) & ~0o222) or 0o444
-    repo_root = REPO_ROOT.resolve()
-    # Never mutate permissions on writable git-tracked review files inside the repo via shared hardlink inodes.
-    can_hardlink = not (real_src.is_relative_to(repo_root) and (src_stat.st_mode & 0o222) != 0)
+    source_is_readonly = (src_stat.st_mode & 0o222) == 0
 
-    if can_hardlink:
+    if source_is_readonly:
         try:
             os.link(real_src, dst)
         except OSError:
             pass
         else:
             try:
-                actual_sha, actual_size = _stream_sha256_and_size(dst)
-                if actual_size != pinned.byte_size or actual_sha != pinned.sha256:
-                    raise ValueError(f"Pinned source file {label} differs from its pin: {pinned.path}")
                 if (dst.stat().st_mode & 0o222) != 0:
-                    try:
-                        os.chmod(dst, ro_mode)
-                    except OSError:
-                        dst.unlink(missing_ok=True)
-                        return _atomic_copy_verified(
-                            real_src,
-                            dst,
-                            expected_sha256=pinned.sha256,
-                            expected_size=pinned.byte_size,
-                            mode=ro_mode,
-                            label=label,
-                        )
-                return actual_sha, actual_size
+                    dst.unlink(missing_ok=True)
+                else:
+                    actual_sha, actual_size = _stream_sha256_and_size(dst)
+                    if actual_size != pinned.byte_size or actual_sha != pinned.sha256:
+                        raise ValueError(f"Pinned source file {label} differs from its pin: {pinned.path}")
+                    return actual_sha, actual_size
             except BaseException:
                 dst.unlink(missing_ok=True)
                 raise

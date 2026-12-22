@@ -236,7 +236,17 @@ def test_interrupted_issuance_recovers_single_and_multi_line_batches(tmp_path: P
 def test_interrupted_batch_recovery_refuses_corruption_truncation_and_tampering(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from hashlib import sha256 as _sha256
+
     monkeypatch.delenv("SPICYENTITIES_LEDGER_STORE", raising=False)
+
+    def _assert_refuses_without_mutation(path: Path, head: Path, match: str) -> None:
+        before_tail = path.read_bytes()
+        before_head = head.read_bytes()
+        with pytest.raises(ValueError, match=match):
+            load_ledger(path)
+        assert path.read_bytes() == before_tail
+        assert head.read_bytes() == before_head
 
     # 1. Truncated trailing line (missing newline) MUST refuse even when earlier suffix lines are valid
     path1, _ = _fresh(tmp_path / "c1", 12, shard_lines=10)
@@ -247,8 +257,7 @@ def test_interrupted_batch_recovery_refuses_corruption_truncation_and_tampering(
     raw1 = path1.read_bytes()
     assert raw1.endswith(b"\n")
     path1.write_bytes(raw1[:-1])  # drop final newline
-    with pytest.raises(ValueError, match="missing a trailing newline"):
-        load_ledger(path1)
+    _assert_refuses_without_mutation(path1, head1, "missing a trailing newline")
 
     # 2. Malformed partial JSON on trailing line MUST refuse
     path2, _ = _fresh(tmp_path / "c2", 12, shard_lines=10)
@@ -257,8 +266,7 @@ def test_interrupted_batch_recovery_refuses_corruption_truncation_and_tampering(
     issue([("person", "bioguide", "T000003")], path2)
     head2.write_bytes(pinned2)
     path2.write_bytes(path2.read_bytes() + b'{"seq": 14, "truncated":\n')
-    with pytest.raises(ValueError, match="malformed JSON"):
-        load_ledger(path2)
+    _assert_refuses_without_mutation(path2, head2, "malformed JSON")
 
     # 3. Broken hash chain inside trailing suffix MUST refuse
     path3, _ = _fresh(tmp_path / "c3", 12, shard_lines=10)
@@ -271,25 +279,85 @@ def test_interrupted_batch_recovery_refuses_corruption_truncation_and_tampering(
     rec["prev_sha256"] = "f" * 64
     lines3[-1] = (json.dumps(rec, sort_keys=True) + "\n").encode("utf-8")
     path3.write_bytes(b"".join(lines3))
-    with pytest.raises(ValueError, match="chain broken"):
-        load_ledger(path3)
+    _assert_refuses_without_mutation(path3, head3, "chain broken")
 
     # 4. Tampered head.json digest (wrong sha256 at pin seq) MUST refuse
     path4, _ = _fresh(tmp_path / "c4", 12, shard_lines=10)
     head4 = head_path_for(path4)
     issue([("person", "bioguide", "T000006"), ("person", "bioguide", "T000007")], path4)
     head4.write_text(json.dumps({"seq": 12, "sha256": "a" * 64}) + "\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="pinned head is line 12"):
-        load_ledger(path4)
+    _assert_refuses_without_mutation(path4, head4, "pinned head is line 12")
 
     # 5. head.json behind manifest.sealed MUST refuse (never recover across already-sealed shards)
     path5, _ = _fresh(tmp_path / "c5", 12, shard_lines=10)
     head5 = head_path_for(path5)
     shard0_lines = (tmp_path / "c5/store/shards" / read_manifest(path5).shards[0].file_name).read_bytes().splitlines(keepends=True)
-    from hashlib import sha256 as _sha256
     head5.write_text(json.dumps({"seq": 5, "sha256": _sha256(shard0_lines[4]).hexdigest()}) + "\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="pinned head is line 5"):
-        load_ledger(path5)
+    _assert_refuses_without_mutation(path5, head5, "pinned head is line 5")
+
+    # 6. Duplicate entity_id in hash-chained unpinned suffix MUST refuse without mutating files
+    path6, ids6 = _fresh(tmp_path / "c6", 12, shard_lines=10)
+    head6 = head_path_for(path6)
+    prev6 = json.loads(head6.read_bytes())["sha256"]
+    dup_id_line = (
+        json.dumps(
+            {
+                "seq": 13,
+                "entity_id": ids6[0],
+                "entity_kind": "person",
+                "anchor": {"source_system": "bioguide", "source_identifier": "T000098"},
+                "issued_at": "2026-12-04T00:00:00Z",
+                "prev_sha256": prev6,
+            },
+            sort_keys=True,
+        )
+        + "\n"
+    ).encode("utf-8")
+    path6.write_bytes(path6.read_bytes() + dup_id_line)
+    _assert_refuses_without_mutation(path6, head6, "reissues an ID or anchor")
+
+    # 7. Duplicate anchor in hash-chained unpinned suffix MUST refuse without mutating files
+    path7, _ = _fresh(tmp_path / "c7", 12, shard_lines=10)
+    head7 = head_path_for(path7)
+    prev7 = json.loads(head7.read_bytes())["sha256"]
+    dup_anchor_line = (
+        json.dumps(
+            {
+                "seq": 13,
+                "entity_id": "person:deadbeefcafebabe",
+                "entity_kind": "person",
+                "anchor": {"source_system": "bioguide", "source_identifier": "X000000"},
+                "issued_at": "2026-12-04T00:00:00Z",
+                "prev_sha256": prev7,
+            },
+            sort_keys=True,
+        )
+        + "\n"
+    ).encode("utf-8")
+    path7.write_bytes(path7.read_bytes() + dup_anchor_line)
+    _assert_refuses_without_mutation(path7, head7, "reissues an ID or anchor")
+
+    # 8. Boolean `"seq": true` on line 1 MUST be rejected (bool is a Python int subclass where True == 1)
+    path8 = tmp_path / "c8" / "ledger" / "entity-ids.jsonl"
+    path8.parent.mkdir(parents=True)
+    bool_line = (
+        json.dumps(
+            {
+                "seq": True,
+                "entity_id": "person:0123456789abcdef",
+                "entity_kind": "person",
+                "anchor": {"source_system": "bioguide", "source_identifier": "B000001"},
+                "issued_at": "2026-12-04T00:00:00Z",
+                "prev_sha256": "0" * 64,
+            },
+            sort_keys=True,
+        )
+        + "\n"
+    ).encode("utf-8")
+    path8.write_bytes(bool_line)
+    head8 = head_path_for(path8)
+    head8.write_text(json.dumps({"seq": 1, "sha256": _sha256(bool_line).hexdigest()}) + "\n", encoding="utf-8")
+    _assert_refuses_without_mutation(path8, head8, "chain broken at line 1")
 
 
 def test_streamed_ledger_parity_and_single_read_issue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

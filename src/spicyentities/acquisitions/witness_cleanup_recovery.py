@@ -1920,9 +1920,9 @@ def load_witness_cleanup_recovery_bundle(
 
     def _rd(key: str, schema: pa.Schema) -> pa.Table:
         pin_key = WCR_PIN_KEYS[key]
-        t = pins.table(pin_key)
+        t = _validate_wcr_table(key, pin_key, pins.table(pin_key), schema)
         assert_zero_bio_pii({key: t})
-        return _validate_wcr_table(key, pin_key, t, schema)
+        return t
 
     created_at = _parse_iso_timestamp(receipts.get("created_at")) if receipts.get("created_at") else DEFAULT_CREATED_AT
     sha_by_key = {k: pins[pk].sha256 for k, pk in WCR_PIN_KEYS.items()}

@@ -22,37 +22,78 @@ from spicyentities.paths import REPO_ROOT
 from tests.test_fixture_build import _FixtureStubBackend
 
 
-def test_stage_pinned_source_hardlinks_read_only_and_refuses_tampered_bytes(tmp_path: Path) -> None:
-    src = tmp_path / "pinned.parquet"
-    body = b"immutable-pinned-bytes" * 64
-    src.write_bytes(body)
-    src.chmod(0o644)
-    digest = hashlib.sha256(body).hexdigest()
-
-    pinned = build._PinnedSourceFile(src, digest, len(body))
-    gen_dir = tmp_path / "gen1" / "sources"
-    gen_dir.mkdir(parents=True)
-    dst = gen_dir / f"demo-{digest[:12]}.parquet"
-
-    got_sha, got_size = build._stage_pinned_source(pinned, dst, label="demo")
-    assert (got_sha, got_size) == (digest, len(body))
-    assert dst.stat().st_ino == src.stat().st_ino  # zero-copy hardlink on same filesystem
-    assert (dst.stat().st_mode & 0o222) == 0  # read-only protection applied
-
-    # Pruning the generation directory leaves the shared pinned original intact
+def test_stage_pinned_source_hardlinks_read_only_and_refuses_tampered_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import shutil
 
-    shutil.rmtree(tmp_path / "gen1")
-    assert src.exists() and src.read_bytes() == body
+    body = b"immutable-pinned-bytes" * 64
+    digest = hashlib.sha256(body).hexdigest()
 
-    # Tampered file on disk refuses and leaves no destination file behind
-    tampered = tmp_path / "tampered.parquet"
-    tampered.write_bytes(b"corrupted-bytes")
-    bad_pin = build._PinnedSourceFile(tampered, digest, len(body))
-    bad_dst = tmp_path / "bad.parquet"
-    with pytest.raises(ValueError, match="differs from its pin"):
-        build._stage_pinned_source(bad_pin, bad_dst, label="bad")
-    assert not bad_dst.exists()
+    # (a) Already-read-only (0o444) external file hardlinks zero-copy with zero os.chmod calls on the shared inode
+    src_ro = tmp_path / "pinned-ro.parquet"
+    src_ro.write_bytes(body)
+    src_ro.chmod(0o444)
+    ro_stat_before = src_ro.stat()
+    assert (ro_stat_before.st_mode & 0o777) == 0o444
+
+    gen_dir = tmp_path / "gen1" / "sources"
+    gen_dir.mkdir(parents=True)
+    dst_ro = gen_dir / f"demo-ro-{digest[:12]}.parquet"
+    chmod_calls: list[tuple[Any, int]] = []
+    real_chmod = os.chmod
+
+    def _spy_chmod(path: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+        chmod_calls.append((path, mode))
+        real_chmod(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "chmod", _spy_chmod)
+    got_sha, got_size = build._stage_pinned_source(build._PinnedSourceFile(src_ro, digest, len(body)), dst_ro, label="demo-ro")
+    assert (got_sha, got_size) == (digest, len(body))
+    assert dst_ro.stat().st_ino == src_ro.stat().st_ino  # zero-copy hardlink on same filesystem
+    assert (dst_ro.stat().st_mode & 0o777) == 0o444
+    assert chmod_calls == []  # never call os.chmod on a shared hardlink inode
+    ro_stat_after = src_ro.stat()
+    assert (ro_stat_after.st_mode & 0o777) == 0o444
+    assert ro_stat_after.st_mtime_ns == ro_stat_before.st_mtime_ns
+    assert ro_stat_after.st_nlink == 2
+
+    # (b) Writable (0o644) external file stages via independent verified copy; shared source mode & st_ctime_ns untouched
+    src_rw = tmp_path / "pinned-rw.parquet"
+    src_rw.write_bytes(body)
+    src_rw.chmod(0o644)
+    rw_stat_before = src_rw.stat()
+    assert (rw_stat_before.st_mode & 0o777) == 0o644
+
+    dst_rw = gen_dir / f"demo-rw-{digest[:12]}.parquet"
+    got_sha_rw, got_size_rw = build._stage_pinned_source(
+        build._PinnedSourceFile(src_rw, digest, len(body)), dst_rw, label="demo-rw"
+    )
+    assert (got_sha_rw, got_size_rw) == (digest, len(body))
+    assert dst_rw.read_bytes() == body
+    assert dst_rw.stat().st_ino != src_rw.stat().st_ino  # independent inode, never shared with writable pin
+    assert (dst_rw.stat().st_mode & 0o777) == 0o444  # staged copy marked read-only
+    rw_stat_after = src_rw.stat()
+    assert (rw_stat_after.st_mode & 0o777) == 0o644
+    assert rw_stat_after.st_nlink == 1
+    assert rw_stat_after.st_mtime_ns == rw_stat_before.st_mtime_ns
+    assert rw_stat_after.st_ctime_ns == rw_stat_before.st_ctime_ns
+
+    # Pruning the generation directory leaves both shared pinned originals intact
+    shutil.rmtree(tmp_path / "gen1")
+    assert src_ro.exists() and src_ro.read_bytes() == body
+    assert src_rw.exists() and src_rw.read_bytes() == body
+
+    # Tampered file on disk refuses (both read-only hardlink path and writable copy path) and leaves no destination file
+    for label_suffix, mode in (("ro", 0o444), ("rw", 0o644)):
+        tampered = tmp_path / f"tampered-{label_suffix}.parquet"
+        tampered.write_bytes(b"corrupted-bytes")
+        tampered.chmod(mode)
+        bad_pin = build._PinnedSourceFile(tampered, digest, len(body))
+        bad_dst = tmp_path / f"bad-{label_suffix}.parquet"
+        with pytest.raises(ValueError, match="differs from its pin"):
+            build._stage_pinned_source(bad_pin, bad_dst, label=f"bad-{label_suffix}")
+        assert not bad_dst.exists()
 
     # Missing file refuses cleanly
     missing_pin = build._PinnedSourceFile(tmp_path / "absent.parquet", digest, len(body))
@@ -74,7 +115,8 @@ def test_stage_pinned_source_falls_back_to_atomic_copy_on_link_oserror(
     src = tmp_path / "pinned.bin"
     body = b"fallback-payload" * 128
     src.write_bytes(body)
-    src.chmod(0o600)
+    src.chmod(0o400)  # already read-only so os.link is attempted and triggers the OSError fallback
+    before_ctime = src.stat().st_ctime_ns
     digest = hashlib.sha256(body).hexdigest()
 
     dst = tmp_path / "out" / "staged.bin"
@@ -82,22 +124,28 @@ def test_stage_pinned_source_falls_back_to_atomic_copy_on_link_oserror(
     if err.errno == errno.EEXIST:
         dst.write_bytes(b"stale")
 
+    link_calls = 0
+
     def _fail_link(*_args: Any, **_kwargs: Any) -> None:
+        nonlocal link_calls
+        link_calls += 1
         raise err
 
     monkeypatch.setattr(os, "link", _fail_link)
     pinned = build._PinnedSourceFile(src, digest, len(body))
     got_sha, got_size = build._stage_pinned_source(pinned, dst, label="fallback")
+    assert link_calls == 1
     assert (got_sha, got_size) == (digest, len(body))
     assert dst.read_bytes() == body
     assert dst.stat().st_ino != src.stat().st_ino  # copied, not linked
-    assert (dst.stat().st_mode & 0o777) == 0o400  # preserved 0o600 read-scope without write bits
+    assert (dst.stat().st_mode & 0o777) == 0o400  # preserved 0o400 read-scope without write bits
+    assert src.stat().st_ctime_ns == before_ctime
     assert [p.name for p in dst.parent.iterdir()] == ["staged.bin"]  # zero .tmp residue
 
 
 def test_stage_pinned_source_does_not_chmod_writable_repo_files(tmp_path: Path) -> None:
     repo_file = REPO_ROOT / "bundles" / "phase2.pin.json"
-    before_mode = repo_file.stat().st_mode & 0o777
+    before_stat = repo_file.stat()
     body = repo_file.read_bytes()
     pinned = build._PinnedSourceFile(repo_file, hashlib.sha256(body).hexdigest(), len(body))
     dst = tmp_path / "staged-pin.json"
@@ -105,7 +153,9 @@ def test_stage_pinned_source_does_not_chmod_writable_repo_files(tmp_path: Path) 
     assert dst.read_bytes() == body
     assert dst.stat().st_ino != repo_file.stat().st_ino
     assert (dst.stat().st_mode & 0o222) == 0
-    assert (repo_file.stat().st_mode & 0o777) == before_mode
+    after_stat = repo_file.stat()
+    assert (after_stat.st_mode & 0o777) == (before_stat.st_mode & 0o777)
+    assert after_stat.st_ctime_ns == before_stat.st_ctime_ns
 
 
 def test_materialize_seed_clears_bundle_cache_and_drops_bulk_before_docspec(

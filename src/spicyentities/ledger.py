@@ -276,7 +276,8 @@ def _consume_line(
         raise ValueError(f"Ledger line {seq} of {path} is malformed JSON: {exc}") from exc
     if not isinstance(record, dict):
         raise ValueError(f"Ledger line {seq} of {path} is not a JSON object")
-    if record.get("seq") != seq or record.get("prev_sha256") != prev:
+    raw_seq = record.get("seq")
+    if type(raw_seq) is not int or raw_seq != seq or record.get("prev_sha256") != prev:
         raise ValueError(f"Ledger chain broken at line {seq} of {path}")
     kind = record.get("entity_kind")
     entity_id = record.get("entity_id")

@@ -102,15 +102,20 @@ def org_identity_digest(
 ) -> str:
     """Compute a deterministic projected-row digest of the org-identity inputs consumed by organization history.
 
-    Projects only the columns and filters used by `history/assemble.py` and `history/registry.py`, so
-    additive unrelated columns (such as `audience` on `linked/entity-identifiers`), row ordering, or
-    Parquet encoding differences do not invalidate carry-forward when organization identities are unchanged.
+    Projects organization-identity ownership, primary flag, validity bounds, status, audience, and
+    redirects from `linked/entity-identifiers` (non-EIN organizations), `linked/organizations`, and
+    `linked/entity-redirects` (organizations). Additive unrelated columns (such as `audience` on
+    `linked/entity-identifiers`), row ordering, or Parquet encoding differences do not invalidate
+    carry-forward when organization identities are unchanged.
+
+    Note: `--retain-history-lock` gates only these three identity tables and must NOT be used when
+    organization labels, lifecycle events, standing relationships, or identifier attributes change.
     """
     import duckdb
 
     ei_tbl = _read_projected_parquet(
         entity_identifiers,
-        ("entity_kind", "org_id", "source_system", "source_identifier", "valid_from", "valid_through"),
+        ("entity_kind", "org_id", "source_system", "source_identifier", "is_primary", "valid_from", "valid_through"),
         "linked/entity-identifiers",
     )
     org_tbl = _read_projected_parquet(
@@ -135,6 +140,7 @@ def org_identity_digest(
                 CAST(org_id AS VARCHAR),
                 CAST(source_system AS VARCHAR),
                 CAST(source_identifier AS VARCHAR),
+                CAST(is_primary AS VARCHAR),
                 CAST(CAST(valid_from AS DATE) AS VARCHAR),
                 CAST(CAST(valid_through AS DATE) AS VARCHAR)
             ]) AS row_json
@@ -144,6 +150,7 @@ def org_identity_digest(
                 CAST(org_id AS VARCHAR) NULLS FIRST,
                 CAST(source_system AS VARCHAR) NULLS FIRST,
                 CAST(source_identifier AS VARCHAR) NULLS FIRST,
+                CAST(is_primary AS VARCHAR) NULLS FIRST,
                 CAST(CAST(valid_from AS DATE) AS VARCHAR) NULLS FIRST,
                 CAST(CAST(valid_through AS DATE) AS VARCHAR) NULLS FIRST
             """,

@@ -430,3 +430,19 @@ def test_load_wcr_bundle_validates_and_casts_schema_for_empty_and_non_empty_tabl
     )
     with pytest.raises(ValueError, match="failed schema validation/cast"):
         wcr.load_witness_cleanup_recovery_bundle(pins_bad_null)
+
+    # 6. PII hidden inside a pa.string_view() column MUST be caught after schema canonicalization
+    pii_string_view = pa.table(
+        {
+            f.name: pa.array(
+                ["private.witness@example.com" if f.name == "rationale" else "x"],
+                type=pa.string_view() if f.name == "rationale" else f.type,
+            )
+            for f in wcr.WCR_MERGE_LINKS_SCHEMA
+        }
+    )
+    pins_sv_pii = _write_synthetic_wcr_bundle(
+        tmp_path / "string_view_pii", non_empty_redirects=False, override_tables={"merge_links": pii_string_view}
+    )
+    with pytest.raises(ValueError, match="ZERO-PII violation"):
+        wcr.load_witness_cleanup_recovery_bundle(pins_sv_pii)

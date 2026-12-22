@@ -892,8 +892,8 @@ def test_run_full_mode_gates_fail_closed_and_pass_when_verified(
         local.setattr(comment_follow, "follow", lambda config, built, ledger: {
             "ok": config == settings and built is release and ledger == tail_ledger})
         connected = refresh.run_refresh(mode="full", ledger_path=tail_ledger)
-        assert captured["output"] == tmp_path.resolve() / "catalogs" / "spicyentities-cat"
-        assert captured["overwrite"] is True
+        assert captured["output"].parent.parent == tmp_path.resolve() / "catalogs"
+        assert captured["overwrite"] is False
         assert connected["ok"] and connected["stages"]["verify"]["checks"]["commentBridge"]["ok"]
         assert captured["history_manifest"] == Path(settings["history"])
         assert captured["history_sha256"] == settings["history_sha256"]
@@ -1181,3 +1181,147 @@ def test_default_refresh_uses_stable_output_dir_and_prunes_generations_to_keep_t
     assert (generations_root / "current").readlink() == Path(gen_dirs_seen[-1])
     # Only the single stable `fixture` run directory exists under `.local/refresh-runs/` (no uuid4() leakage).
     assert [p.name for p in (fake_repo / ".local" / "refresh-runs").iterdir()] == ["fixture"]
+
+
+def test_local_mode_failed_follow_preserves_previous_catalog_selection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In `local` (comment_follow) mode, failed verify/follow must never overwrite or prune selection.json's catalog."""
+    from tests.test_fixture_build import _FixtureStubBackend
+
+    bundles_root, ledger_store, roster_root = _populate_synthetic_external_artifacts(tmp_path / "ext")
+    monkeypatch.setenv("SPICYENTITIES_BUNDLES_ROOT", str(bundles_root))
+    monkeypatch.setenv("SPICYENTITIES_LEDGER_STORE", str(ledger_store))
+    monkeypatch.setenv("SPICYENTITIES_IRS_EO_BMF_ROOT", str(roster_root))
+    tail_ledger = write_fixture_ledger(tmp_path / "ledger")
+
+    fake_docspec = tmp_path / "mock-docspec"
+    fake_docspec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_docspec.chmod(0o700)
+    project = build.write_catalog_declarations(tmp_path / "datamap")
+
+    class _VersionedFixtureBackend(_FixtureStubBackend):
+        def build_catalog(self, project_path: Path, *, metadata: Path, output: Path, **kwargs: Any) -> dict[str, Any]:
+            res = super().build_catalog(project_path, metadata=metadata, output=output, **kwargs)
+            meta = json.loads(metadata.read_bytes())
+            cat = json.loads((output / "catalog.ddk.json").read_bytes())
+            cat["versions"] = meta["versions"]
+            (output / "catalog.ddk.json").write_text(json.dumps(cat), encoding="utf-8")
+            return res
+
+    backend = _VersionedFixtureBackend()
+    # Build a real prior accepted catalog generation that `state/selection.json` pins
+    prior_cat = (tmp_path / "catalogs" / "accepted-prior" / "spicyentities-cat").resolve()
+    with monkeypatch.context() as prep:
+        prep.setattr(build, "load_ledger", lambda *a, **kw: pytest.fail("prep must not read prod ledger"))
+        prep.setattr(build, "load_pins", lambda *a, **kw: pytest.fail("prep must not read prod pins"))
+        prep.setattr(build, "precision_gate", lambda *a, **kw: None)
+        prior_res = build.build_seed_release(
+            prior_cat,
+            backend=backend,
+            docspec=fake_docspec,
+            project_path=project,
+            first_release=True,
+            fixture_only=True,
+        )
+
+    # Wire real `state/selection.json`, `pins.json`, and `labels/manifest.json` for comment_follow.previous_catalog()
+    state_dir = tmp_path / "state"
+    run_dir = state_dir / "runs" / "run-live-1"
+    (run_dir / "labels").mkdir(parents=True)
+    labels_manifest = {
+        "selected": "v67",
+        "inputs": {
+            "v67": {
+                "catalog": str(prior_res.catalog_dir.resolve(strict=True)),
+                "lock_sha256": prior_res.lock_sha256,
+            }
+        },
+    }
+    manifest_bytes = json.dumps(labels_manifest, sort_keys=True).encode("utf-8")
+    (run_dir / "labels" / "manifest.json").write_bytes(manifest_bytes)
+    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+    (run_dir / "pins.json").write_text(
+        json.dumps({"id": "pins-1", "entities": {"manifest_sha256": manifest_sha}}),
+        encoding="utf-8",
+    )
+    (state_dir / "selection.json").write_text(
+        json.dumps({"run": "run-live-1", "pins": "pins-1"}),
+        encoding="utf-8",
+    )
+    assert comment_follow.previous_catalog(state_dir) == prior_cat
+
+    # Configure local profile and run 4 consecutive full refreshes whose verify/follow stage fails
+    profile_path = tmp_path / "refresh.json"
+    profile_path.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(comment_follow, "DEFAULT_PROFILE", profile_path)
+    monkeypatch.setattr(
+        comment_follow,
+        "profile",
+        lambda p: {
+            "history": str(tmp_path / "history.json"),
+            "history_sha256": "a" * 64,
+            "previous_output": comment_follow.previous_catalog(state_dir),
+            "state": str(state_dir),
+        },
+    )
+    monkeypatch.setattr(refresh, "check_ddk_project", _stub_ddk_pass)
+    expected_items = len(report.load_challenge())
+    monkeypatch.setattr(
+        report,
+        "check_challenge",
+        lambda rel, *, lock=None, path=report.CHALLENGE_PATH: ({"items": expected_items, "violations": 0}, []),
+    )
+    monkeypatch.setattr(
+        refresh,
+        "_verify_precision_gate",
+        lambda *a, **kw: {"ok": True, "status": "passed", "oneSidedLower": 0.996},
+    )
+    monkeypatch.setattr(refresh, "_verify_spine_churn_brake", lambda *a, **kw: {"ok": True, "status": "passed"})
+    monkeypatch.setattr(
+        refresh,
+        "_verify_public_export",
+        lambda *a, **kw: {"ok": True, "status": "passed", "publicationSha256": "0" * 64},
+    )
+    monkeypatch.setattr(
+        comment_follow,
+        "follow",
+        lambda *a, **kw: (_ for _ in ()).throw(ValueError("simulated comment_follow failure")),
+    )
+
+    real_build = build.build_seed_release
+    seen_outputs: list[Path] = []
+
+    def _build_local_attempt(output_dir: Path, **kwargs: Any) -> build.SeedReleaseResult:
+        seen_outputs.append(output_dir)
+        assert kwargs["overwrite"] is False
+        assert kwargs["previous_output"] == prior_cat
+        # Exercise real generation creation in the fresh per-run directory using compact fixture mode
+        return real_build(
+            output_dir,
+            backend=backend,
+            docspec=fake_docspec,
+            project_path=project,
+            overwrite=kwargs["overwrite"],
+            first_release=True,
+            fixture_only=True,
+        )
+
+    monkeypatch.setattr(build, "build_seed_release", _build_local_attempt)
+    monkeypatch.setattr(build, "load_ledger", lambda *a, **kw: pytest.fail("must not read prod ledger"))
+    monkeypatch.setattr(build, "load_pins", lambda *a, **kw: pytest.fail("must not read prod pins"))
+    monkeypatch.setattr(build, "precision_gate", lambda *a, **kw: None)
+
+    for _ in range(4):
+        receipt = refresh.run_refresh(mode="full", output=None, ledger_path=tail_ledger, docspec=fake_docspec)
+        assert receipt["ok"] is False
+        assert receipt["stages"]["build"]["status"] == "passed"
+        assert receipt["stages"]["verify"]["status"] == "failed"
+        assert "simulated comment_follow failure" in receipt["stages"]["verify"]["error"]
+        # Live selection.json's previous_catalog() MUST remain intact after every failed attempt
+        assert comment_follow.previous_catalog(state_dir) == prior_cat
+        assert prior_cat.resolve(strict=True) == prior_res.catalog_dir.resolve(strict=True)
+
+    assert len(set(seen_outputs)) == 4
+    assert all(out != prior_cat and out.parent.parent == (tmp_path / "catalogs").resolve() for out in seen_outputs)

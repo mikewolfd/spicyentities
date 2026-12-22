@@ -350,7 +350,7 @@ def test_retain_index_allows_additive_unrelated_column_when_org_identities_uncha
             },
             {
                 "entity_kind": "organization", "org_id": "org:0000000000000001", "person_id": None,
-                "source_system": "sam", "source_identifier": "UEI000000001", "is_primary": False,
+                "source_system": "sam", "source_identifier": "UEI000000001", "is_primary": True,
                 "valid_from": date(2020, 1, 1), "valid_through": None,
             },
         ],
@@ -389,6 +389,7 @@ def test_retain_index_allows_additive_unrelated_column_when_org_identities_uncha
 
 @pytest.mark.parametrize("mutation", [
     "changed_org_id",
+    "changed_is_primary",
     "changed_valid_through",
     "changed_org_status",
     "changed_org_audience",
@@ -410,6 +411,14 @@ def test_retain_index_refuses_when_projected_org_identities_diverge(tmp_path, mu
             {
                 "entity_kind": "organization", "org_id": "org:0000000000000099", "person_id": None,
                 "source_system": "sam", "source_identifier": "UEI000000001", "is_primary": True,
+                "valid_from": date(2020, 1, 1), "valid_through": None,
+            },
+        ]
+    elif mutation == "changed_is_primary":
+        overrides["identifiers"] = [
+            {
+                "entity_kind": "organization", "org_id": "org:0000000000000001", "person_id": None,
+                "source_system": "sam", "source_identifier": "UEI000000001", "is_primary": False,
                 "valid_from": date(2020, 1, 1), "valid_through": None,
             },
         ]

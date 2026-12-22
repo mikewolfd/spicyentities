@@ -6,9 +6,14 @@ verified SpicyEntities modules (`ddk_backend`, `sources`, `acquisitions.registry
 `publish_public`, and optional `ddk_sidecar`) with zero duplicated policy logic.
 
 CLI usage:
-    python -m spicyentities.refresh check [--check-network] [--strict-network] [--json-report <path>]
+    python -m spicyentities.refresh check [--check-network] [--strict-network] [--comment-bridge] [--json-report <path>]
     python -m spicyentities.refresh run   [--mode fixture|full] [--output <dir>] [--publish]
-                                          [--skip-failcases] [--check-network] [--json-report <path>]
+                                          [--skip-failcases] [--check-network] [--comment-bridge]
+                                          [--history-manifest <path> --history-sha256 <sha256>]
+                                          [--json-report <path>]
+    python -m spicyentities.refresh gc    --dry-run [--artifacts-root <dir>] [--ledger-dir <dir>]
+                                          [--selection-json <path>] [--active-release <name>]
+                                          [--json] [--json-report <path>]
     python -m spicyentities.refresh summary --json-report <path>
 """
 
@@ -34,8 +39,8 @@ from uuid import uuid4
 import pyarrow.parquet as pq
 from refspec.registry.uei_cage_identifiers import SAM_ENTITY_3M_PUBLIC_PIN, parse_sam_entity_public_response
 
-from spicyentities import (agencies, build, bundles, comment_follow, irs_roster, ledger, precision, publish_public,
-                           report, sources, spine_brake)
+from spicyentities import (agencies, artifact_gc, build, bundles, comment_follow, irs_roster, ledger, precision,
+                           publish_public, report, sources, spine_brake)
 from spicyentities.acquisitions.registry import REGISTRY as ACQUISITIONS_REGISTRY
 from spicyentities.ddk_backend import DdkSeedCatalogBackend
 from spicyentities.paths import CATALOG_PROJECT_PATH, DATAMAP_ROOT, FIXTURES_DIR, REPO_ROOT
@@ -944,6 +949,9 @@ def run_refresh(
     ledger_path: Path = ledger.LEDGER_PATH,
     prior_data_dir: Path | None = None,
     max_spine_churn_pct: float | None = None,
+    enable_comment_bridge: bool = False,
+    history_manifest: Path | None = None,
+    history_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Execute the fail-closed refresh pipeline: preflight -> build -> verify -> publish."""
     if mode not in ("fixture", "full"):
@@ -1002,13 +1010,26 @@ def run_refresh(
             "(externalArtifactsAvailable=False); set SPICYENTITIES_BUNDLES_ROOT, "
             "SPICYENTITIES_LEDGER_STORE, and SPICYENTITIES_IRS_EO_BMF_ROOT or run --mode fixture"
         )
+    if (history_manifest is None) != (history_sha256 is None):
+        preflight_ok = False
+        preflight_errors.append(
+            "Both --history-manifest and --history-sha256 must be provided together"
+        )
     local = None
-    if mode == "full" and (settings := comment_follow.configured(env)):
-        try:
-            local = comment_follow.profile(settings)
-        except Exception as exc:
+    if enable_comment_bridge and mode == "full":
+        settings = comment_follow.configured(env)
+        if settings is None:
             preflight_ok = False
-            preflight_errors.append(f"Local refresh settings: {exc}")
+            preflight_errors.append(
+                "Comment bridge enabled (--comment-bridge) but no local refresh config found "
+                "(set SPICYENTITIES_REFRESH_CONFIG or create .local/refresh.json)"
+            )
+        else:
+            try:
+                local = comment_follow.profile(settings)
+            except Exception as exc:
+                preflight_ok = False
+                preflight_errors.append(f"Local refresh settings: {exc}")
     stages["preflight"] = {
         "ok": preflight_ok,
         "status": "passed" if preflight_ok else "failed",
@@ -1043,8 +1064,11 @@ def run_refresh(
             "fixture_only": (mode == "fixture"),
             "max_spine_churn_pct": effective_max_churn,
         }
-        if local:
+        if history_manifest is not None and history_sha256 is not None:
+            build_kwargs.update(history_manifest=Path(history_manifest), history_sha256=history_sha256)
+        elif local:
             build_kwargs.update(history_manifest=Path(local["history"]), history_sha256=local["history_sha256"])
+        if local:
             if not first_release and not catalog_output.exists() and not catalog_output.is_symlink():
                 previous = Path(local["previous_output"])
                 build_kwargs["previous_output"] = previous
@@ -1156,7 +1180,7 @@ def run_refresh(
                 r2_prefix=r2_prefix,
                 search_input_uri=search_input_uri,
             )
-            if local:
+            if enable_comment_bridge and local:
                 verify_checks["commentBridge"] = comment_follow.follow(local, release, ledger_path)
             stages["verify"] = {
                 "ok": True,
@@ -1385,6 +1409,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Fail check if any live upstream probe alerts (implies --check-network)",
     )
     chk.add_argument("--docspec", type=Path, help="Optional explicit path to the DocSpec binary")
+    chk.add_argument(
+        "--comment-bridge",
+        action="store_true",
+        default=False,
+        help="Opt-in to local SpicyGov comment bridge paths and profile checks from .local/refresh.json",
+    )
     chk.add_argument("--json-report", type=Path, help="Optional path to write the structured JSON receipt")
 
     run = sub.add_parser("run", help="Run fail-closed refresh pipeline (dry-run by default; --publish uploads to R2)")
@@ -1446,7 +1476,27 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional explicit input.parquet URI for search_entities/dataset.json",
     )
+    run.add_argument(
+        "--comment-bridge",
+        action="store_true",
+        default=False,
+        help="Opt-in to local SpicyGov comment bridge (.local/refresh.json paths, profile, and follow handoff)",
+    )
+    run.add_argument(
+        "--history-manifest",
+        type=Path,
+        default=None,
+        help="Optional explicit private organization history manifest (requires --history-sha256)",
+    )
+    run.add_argument(
+        "--history-sha256",
+        default=None,
+        help="Required SHA-256 digest when --history-manifest is supplied",
+    )
     run.add_argument("--json-report", type=Path, help="Optional path to write the structured JSON receipt")
+
+    gc_parser = sub.add_parser("gc", help="Read-only pointer-aware dry-run local artifact GC planner")
+    artifact_gc.add_gc_arguments(gc_parser)
 
     summ = sub.add_parser("summary", help="Format a refresh JSON receipt as a Markdown summary")
     summ.add_argument("--json-report", type=Path, required=True, help="Path to a refresh JSON receipt")
@@ -1462,7 +1512,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(format_markdown_summary(receipt), end="")
         return 0
 
-    if args.command == "check" or args.mode == "full":
+    if args.command == "gc":
+        if not args.dry_run:
+            parser.error("gc is strictly read-only and requires --dry-run (no delete mode is supported)")
+        gc_report = artifact_gc.plan_gc(
+            args.artifacts_root,
+            ledger_dir=args.ledger_dir,
+            selection_jsons=args.selection_json,
+            active_releases=args.active_release,
+            dry_run=True,
+        )
+        if args.json_report is not None:
+            _write_json_atomic(args.json_report, gc_report)
+        if args.json_output:
+            print(json.dumps(gc_report, indent=2, sort_keys=True))
+        else:
+            print(gc_report["humanSummary"], end="")
+        return 0
+
+    if getattr(args, "comment_bridge", False) and (
+        args.command == "check" or getattr(args, "mode", None) == "full"
+    ):
         with comment_follow.local_paths():
             return _execute(args)
     return _execute(args)
@@ -1475,13 +1545,22 @@ def _execute(args: argparse.Namespace) -> int:
             strict_network=args.strict_network,
             docspec=args.docspec,
         )
-        if settings := comment_follow.configured(os.environ):
-            try:
-                comment_follow.profile(settings)
-                check = {"ok": True, "status": "passed", "detail": "Local comment bridge configured"}
-            except Exception as exc:
+        if getattr(args, "comment_bridge", False):
+            settings = comment_follow.configured(os.environ)
+            if settings is None:
                 receipt["ok"] = False
-                check = {"ok": False, "status": "failed", "error": str(exc)}
+                check = {
+                    "ok": False,
+                    "status": "failed",
+                    "error": "Comment bridge requested (--comment-bridge) but no local refresh config found",
+                }
+            else:
+                try:
+                    comment_follow.profile(settings)
+                    check = {"ok": True, "status": "passed", "detail": "Local comment bridge configured"}
+                except Exception as exc:
+                    receipt["ok"] = False
+                    check = {"ok": False, "status": "failed", "error": str(exc)}
             receipt["checks"]["commentBridge"] = check
     else:
         receipt = run_refresh(
@@ -1500,6 +1579,9 @@ def _execute(args: argparse.Namespace) -> int:
             search_input_uri=args.search_input_uri,
             prior_data_dir=args.prior_data_dir,
             max_spine_churn_pct=args.max_spine_churn_pct,
+            enable_comment_bridge=args.comment_bridge,
+            history_manifest=args.history_manifest,
+            history_sha256=args.history_sha256,
         )
 
     if args.json_report is not None:

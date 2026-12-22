@@ -18,6 +18,9 @@ from spicyentities.relationships import require_allowed
 from . import civic, inputs, model
 from .runner import lit
 
+# Exact identifier systems this reader validates via `guards.system_pattern`.
+GUARD_SYSTEMS: tuple[str, ...] = ("lda_client", "lda_registrant")
+
 FAMILY = "family:lobbying-filings"
 ROUTE = civic._API["lobbying-filings"]
 ADDRESS = "address_line1,address_line2,city,region,postal_code,country"

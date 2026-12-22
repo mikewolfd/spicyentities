@@ -876,7 +876,7 @@ def test_run_full_mode_gates_fail_closed_and_pass_when_verified(
     assert ok_full["stages"]["verify"]["checks"]["ledgerIntegrity"]["pinBehind"] is False
     assert ok_full["stages"]["publish"]["status"] == "dry-run"
 
-    # Exercise the default local profile through the same full-mode gates.
+    # Exercise the opt-in local comment bridge through the same full-mode gates.
     with monkeypatch.context() as local:
         path = tmp_path / "refresh.json"
         path.write_text("{}")
@@ -891,7 +891,7 @@ def test_run_full_mode_gates_fail_closed_and_pass_when_verified(
         local.setattr(build, "build_seed_release", fake_build)
         local.setattr(comment_follow, "follow", lambda config, built, ledger: {
             "ok": config == settings and built is release and ledger == tail_ledger})
-        connected = refresh.run_refresh(mode="full", ledger_path=tail_ledger)
+        connected = refresh.run_refresh(mode="full", ledger_path=tail_ledger, enable_comment_bridge=True)
         assert captured["output"].parent.parent == tmp_path.resolve() / "catalogs"
         assert captured["overwrite"] is False
         assert connected["ok"] and connected["stages"]["verify"]["checks"]["commentBridge"]["ok"]
@@ -901,11 +901,17 @@ def test_run_full_mode_gates_fail_closed_and_pass_when_verified(
         def fail(*args):
             raise ValueError("registration mismatch")
         local.setattr(comment_follow, "follow", fail)
-        refused = refresh.run_refresh(mode="full", output=tmp_path / "refused", ledger_path=tail_ledger, publish=True)
+        refused = refresh.run_refresh(
+            mode="full",
+            output=tmp_path / "refused",
+            ledger_path=tail_ledger,
+            publish=True,
+            enable_comment_bridge=True,
+        )
         assert not refused["ok"] and refused["stages"]["publish"]["status"] == "skipped"
         assert "registration mismatch" in refused["stages"]["verify"]["error"]
         local.setattr(comment_follow, "profile", fail)
-        failed = refresh.run_refresh(mode="full", ledger_path=tail_ledger)
+        failed = refresh.run_refresh(mode="full", ledger_path=tail_ledger, enable_comment_bridge=True)
         assert failed["stages"]["preflight"]["status"] == "failed"
         assert failed["stages"]["build"]["status"] == "skipped"
         path.unlink()
@@ -1314,7 +1320,13 @@ def test_local_mode_failed_follow_preserves_previous_catalog_selection(
     monkeypatch.setattr(build, "precision_gate", lambda *a, **kw: None)
 
     for _ in range(4):
-        receipt = refresh.run_refresh(mode="full", output=None, ledger_path=tail_ledger, docspec=fake_docspec)
+        receipt = refresh.run_refresh(
+            mode="full",
+            output=None,
+            ledger_path=tail_ledger,
+            docspec=fake_docspec,
+            enable_comment_bridge=True,
+        )
         assert receipt["ok"] is False
         assert receipt["stages"]["build"]["status"] == "passed"
         assert receipt["stages"]["verify"]["status"] == "failed"
@@ -1325,3 +1337,248 @@ def test_local_mode_failed_follow_preserves_previous_catalog_selection(
 
     assert len(set(seen_outputs)) == 4
     assert all(out != prior_cat and out.parent.parent == (tmp_path / "catalogs").resolve() for out in seen_outputs)
+
+
+def test_default_refresh_and_check_ignore_local_profile_and_require_no_spicygov(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Default `check` and `run --mode full` completely ignore `.local/refresh.json` and stale env injections."""
+    stale_docspec = tmp_path / "docspec-runtime" / "3733c0ee-stale" / "docspec"
+    stale_docspec.parent.mkdir(parents=True)
+    stale_docspec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    stale_docspec.chmod(0o700)
+
+    # Plant a realistic `.local/refresh.json` pointing to a stale DDK_DOCSPEC_BINARY and nonexistent spicygov checkout.
+    local_profile = tmp_path / "refresh.json"
+    local_profile.write_text(
+        json.dumps(
+            {
+                "history": str(tmp_path / "missing-history.json"),
+                "history_sha256": "a" * 64,
+                "inputs": str(tmp_path / "missing-inputs.json"),
+                "registrations": str(tmp_path / "missing-reg.json"),
+                "registrations_sha256": "b" * 64,
+                "python": str(tmp_path / "missing-python"),
+                "spicygov": str(tmp_path / "nonexistent-spicygov-checkout"),
+                "state": str(tmp_path / "missing-state"),
+                "matcher": str(tmp_path / "missing-matcher"),
+                "paths": {
+                    "DDK_DOCSPEC_BINARY": str(stale_docspec),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(comment_follow, "DEFAULT_PROFILE", local_profile)
+    monkeypatch.setenv("SPICYENTITIES_REFRESH_CONFIG", str(local_profile))
+    monkeypatch.delenv("DDK_DOCSPEC_BINARY", raising=False)
+    monkeypatch.delenv("SPICYENTITIES_DOCSPEC_BIN", raising=False)
+
+    def _forbid_comment_follow(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("comment_follow must not be invoked unless --comment-bridge is explicitly enabled")
+
+    monkeypatch.setattr(comment_follow, "profile", _forbid_comment_follow)
+    monkeypatch.setattr(comment_follow, "follow", _forbid_comment_follow)
+
+    # 1. Default `main(["check"])` ignores `.local/refresh.json` and never injects stale DDK_DOCSPEC_BINARY.
+    seen_env_in_check: list[str | None] = []
+    orig_run_check = refresh.run_check
+
+    def _spy_run_check(**kwargs: Any) -> dict[str, Any]:
+        import os
+
+        seen_env_in_check.append(os.environ.get("DDK_DOCSPEC_BINARY"))
+        return orig_run_check(**kwargs)
+
+    monkeypatch.setattr(refresh, "run_check", _spy_run_check)
+    monkeypatch.setattr(refresh, "check_ddk_project", _stub_ddk_pass)
+    monkeypatch.setenv("SPICYENTITIES_BUNDLES_ROOT", "/nonexistent")
+    monkeypatch.setenv("SPICYENTITIES_LEDGER_STORE", "/nonexistent")
+    monkeypatch.setenv("SPICYENTITIES_IRS_EO_BMF_ROOT", "/nonexistent")
+
+    rc = refresh.main(["check"])
+    assert rc == 0
+    check_doc = json.loads(capsys.readouterr().out)
+    assert check_doc["ok"] is True
+    assert "commentBridge" not in check_doc["checks"]
+    assert seen_env_in_check == [None]
+
+    # 2. Default `run_refresh(mode="full")` ignores `.local/refresh.json`, never injects history_manifest, and succeeds.
+    bundles_root, ledger_store, roster_root = _populate_synthetic_external_artifacts(tmp_path / "ext")
+    monkeypatch.setenv("SPICYENTITIES_BUNDLES_ROOT", str(bundles_root))
+    monkeypatch.setenv("SPICYENTITIES_LEDGER_STORE", str(ledger_store))
+    monkeypatch.setenv("SPICYENTITIES_IRS_EO_BMF_ROOT", str(roster_root))
+    tail_ledger = write_fixture_ledger(tmp_path / "ledger")
+
+    release = _make_synthetic_release(tmp_path / "full-built", fixture_only=False)
+    monkeypatch.setattr(build, "resolve_docspec_binary", lambda explicit=None: "/mock/docspec")
+    captured_kwargs: dict[str, Any] = {}
+
+    def _spy_build(output: Path, **kwargs: Any) -> build.SeedReleaseResult:
+        import os
+
+        assert os.environ.get("DDK_DOCSPEC_BINARY") is None
+        captured_kwargs.update(kwargs)
+        return release
+
+    monkeypatch.setattr(build, "build_seed_release", _spy_build)
+    expected_items = len(report.load_challenge())
+    monkeypatch.setattr(
+        report,
+        "check_challenge",
+        lambda rel, *, lock=None, path=report.CHALLENGE_PATH: ({"items": expected_items, "violations": 0}, []),
+    )
+    monkeypatch.setattr(
+        precision,
+        "precision_gate",
+        lambda *args, **kwargs: {"threshold": 0.99, "one_sided_lower": 0.996, "point": 0.999, "strata": 8, "release_rows": 100},
+    )
+
+    full_receipt = refresh.run_refresh(mode="full", output=tmp_path / "out-full", ledger_path=tail_ledger)
+    assert full_receipt["ok"] is True
+    assert "commentBridge" not in full_receipt["stages"]["verify"]["checks"]
+    assert "history_manifest" not in captured_kwargs
+    assert "history_sha256" not in captured_kwargs
+    assert "previous_output" not in captured_kwargs
+
+
+def test_explicit_comment_bridge_flag_enables_local_paths_and_fails_closed_when_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Passing `--comment-bridge` opts into local_paths + profile checks and fails closed if unconfigured."""
+    monkeypatch.setattr(refresh, "check_ddk_project", _stub_ddk_pass)
+    monkeypatch.setenv("SPICYENTITIES_BUNDLES_ROOT", "/nonexistent")
+    monkeypatch.setenv("SPICYENTITIES_LEDGER_STORE", "/nonexistent")
+    monkeypatch.setenv("SPICYENTITIES_IRS_EO_BMF_ROOT", "/nonexistent")
+    monkeypatch.delenv("DDK_DOCSPEC_BINARY", raising=False)
+
+    # 1. Missing profile fails closed when `--comment-bridge` is explicitly passed.
+    rc_missing = refresh.main(["check", "--comment-bridge"])
+    assert rc_missing == 1
+    doc_missing = json.loads(capsys.readouterr().out)
+    assert doc_missing["ok"] is False
+    assert doc_missing["checks"]["commentBridge"]["status"] == "failed"
+
+    # 2. Valid profile with `--comment-bridge` injects local_paths() during check and cleans up on exit.
+    local_docspec = tmp_path / "custom-docspec"
+    local_docspec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    local_profile = tmp_path / "refresh.json"
+    local_profile.write_text(
+        json.dumps({"paths": {"DDK_DOCSPEC_BINARY": str(local_docspec)}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(comment_follow, "DEFAULT_PROFILE", local_profile)
+    monkeypatch.setattr(comment_follow, "profile", lambda p: {"ok": True})
+
+    seen_docspec_env: list[str | None] = []
+    orig_run_check = refresh.run_check
+
+    def _spy_check(**kwargs: Any) -> dict[str, Any]:
+        import os
+
+        seen_docspec_env.append(os.environ.get("DDK_DOCSPEC_BINARY"))
+        return orig_run_check(**kwargs)
+
+    monkeypatch.setattr(refresh, "run_check", _spy_check)
+    rc_ok = refresh.main(["check", "--comment-bridge"])
+    assert rc_ok == 0
+    doc_ok = json.loads(capsys.readouterr().out)
+    assert doc_ok["ok"] is True
+    assert doc_ok["checks"]["commentBridge"]["status"] == "passed"
+    assert seen_docspec_env == [str(local_docspec.resolve())]
+
+
+def test_explicit_history_manifest_opt_in_and_fail_closed_pairing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Organization history is strictly opt-in via explicit `--history-manifest` + `--history-sha256`."""
+    bundles_root, ledger_store, roster_root = _populate_synthetic_external_artifacts(tmp_path / "ext")
+    monkeypatch.setenv("SPICYENTITIES_BUNDLES_ROOT", str(bundles_root))
+    monkeypatch.setenv("SPICYENTITIES_LEDGER_STORE", str(ledger_store))
+    monkeypatch.setenv("SPICYENTITIES_IRS_EO_BMF_ROOT", str(roster_root))
+    tail_ledger = write_fixture_ledger(tmp_path / "ledger")
+    monkeypatch.setattr(refresh, "check_ddk_project", _stub_ddk_pass)
+    monkeypatch.setattr(build, "resolve_docspec_binary", lambda explicit=None: "/mock/docspec")
+
+    # Passing only --history-manifest without --history-sha256 fails closed in preflight.
+    bad = refresh.run_refresh(
+        mode="full",
+        output=tmp_path / "out-bad",
+        ledger_path=tail_ledger,
+        history_manifest=tmp_path / "history.json",
+    )
+    assert bad["ok"] is False
+    assert bad["stages"]["preflight"]["status"] == "failed"
+    assert bad["stages"]["build"]["status"] == "skipped"
+
+    # Passing both threads them explicitly to build_seed_release without enabling comment_follow.
+    release = _make_synthetic_release(tmp_path / "built", fixture_only=False)
+    captured: dict[str, Any] = {}
+
+    def _spy_build(output: Path, **kwargs: Any) -> build.SeedReleaseResult:
+        captured.update(kwargs)
+        return release
+
+    monkeypatch.setattr(build, "build_seed_release", _spy_build)
+    expected_items = len(report.load_challenge())
+    monkeypatch.setattr(
+        report,
+        "check_challenge",
+        lambda rel, *, lock=None, path=report.CHALLENGE_PATH: ({"items": expected_items, "violations": 0}, []),
+    )
+    monkeypatch.setattr(
+        precision,
+        "precision_gate",
+        lambda *args, **kwargs: {"threshold": 0.99, "one_sided_lower": 0.996, "point": 0.999, "strata": 8, "release_rows": 100},
+    )
+    manifest_path = tmp_path / "history.json"
+    sha = "c" * 64
+    ok = refresh.run_refresh(
+        mode="full",
+        output=tmp_path / "out-ok",
+        ledger_path=tail_ledger,
+        history_manifest=manifest_path,
+        history_sha256=sha,
+    )
+    assert ok["ok"] is True
+    assert captured["history_manifest"] == manifest_path
+    assert captured["history_sha256"] == sha
+
+
+def test_refresh_gc_subcommand_requires_dry_run_and_refuses_delete_flags(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`refresh gc` runs strictly read-only dry-run and fails closed on missing `--dry-run` or delete flags."""
+    artifacts = tmp_path / "artifacts"
+    (artifacts / "comment-keep").mkdir(parents=True)
+    (artifacts / "spicyentities-old-run").mkdir(parents=True)
+    (artifacts / "spicyentities-old-run" / "temp.bin").write_bytes(b"12345")
+
+    # Missing --dry-run fails closed with argparse error (exit 2).
+    with pytest.raises(SystemExit) as exc_missing:
+        refresh.main(["gc", "--artifacts-root", str(artifacts)])
+    assert exc_missing.value.code == 2
+
+    # Unsupported --delete flag fails closed with argparse error (exit 2).
+    with pytest.raises(SystemExit) as exc_delete:
+        refresh.main(["gc", "--dry-run", "--delete", "--artifacts-root", str(artifacts)])
+    assert exc_delete.value.code == 2
+
+    # Valid read-only dry-run emits structured JSON when `--json` is passed and deletes nothing.
+    report_path = tmp_path / "gc.json"
+    rc = refresh.main(
+        ["gc", "--dry-run", "--artifacts-root", str(artifacts), "--json", "--json-report", str(report_path)]
+    )
+    assert rc == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc == json.loads(report_path.read_text(encoding="utf-8"))
+    assert doc["dryRun"] is True
+    assert doc["deleted"] == 0
+    assert (artifacts / "spicyentities-old-run" / "temp.bin").is_file()
+    assert (artifacts / "comment-keep").is_dir()

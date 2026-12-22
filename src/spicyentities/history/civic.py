@@ -9,11 +9,15 @@ from pathlib import Path
 
 import pyarrow as pa
 
+from spicyentities import guards
 from spicyentities.guards import system_pattern
 from spicyentities.names import normalized_sql
 from spicyentities.relationships import NO_VALUE_NAMES, individual_free, require_allowed
 
 from .runner import lit
+
+# Exact identifier systems this reader validates via `guards.system_pattern`.
+GUARD_SYSTEMS: tuple[str, ...] = ("fec_committee", "lda_client", "lda_registrant")
 
 # The two profile readers extend the existing P4 *identifier* observation
 # path. Neither table is a source of standing relationships.
@@ -145,7 +149,7 @@ def _stats(con, rows, distinct, hold="false"):
 def _committee(con, table, query, cycle=False):
     con.execute(f"CREATE OR REPLACE TEMP VIEW fec_source AS {query}")
     clean = individual_free(con, "fec_source", (), ("committee_id",))
-    bad_id = f"NOT regexp_full_match(committee_id,{lit(system_pattern('fec_committee'))})"
+    bad_id = f"NOT regexp_full_match(committee_id,{lit(guards.system_pattern('fec_committee'))})"
     if cycle:
         bad_id += " OR cycle IS NULL OR NOT regexp_full_match(cycle::VARCHAR,'[0-9]{4}')"
     con.execute(f"CREATE OR REPLACE TEMP VIEW fec_safe AS SELECT * FROM {clean} WHERE NOT ({bad_id})")
@@ -198,7 +202,7 @@ def _profiles(con, table, query, role, filings):
     system = "lda_affiliate_mention" if affiliate else "lda_" + role
     key = "filing_uuid||'/'||affiliated_organization_index" if affiliate else role + "_id"
     valid = ("try_cast(filing_uuid AS UUID) IS NOT NULL AND affiliated_organization_index >= 0"
-             if affiliate else f"regexp_full_match({key},{lit(system_pattern(system))})")
+             if affiliate else f"regexp_full_match({key},{lit(guards.system_pattern(system))})")
     allowed = _organization("name")
     stats = _stats(con, rows, distinct, f"({valid} AND {allowed}) IS NOT TRUE")
     stats["invalid_key_holds"] = con.execute(
@@ -256,7 +260,7 @@ def _filings(con, queries):
         for role in ("client", "registrant"):
             system = "lda_" + role
             name, key = f"core.{role}_name", f"core.{role}_id"
-            id_ok = f"regexp_full_match({key},{lit(system_pattern(system))})"
+            id_ok = f"regexp_full_match({key},{lit(guards.system_pattern(system))})"
             allowed = _organization(name)
             missing, masked = con.execute(f"""SELECT count(*) FILTER(({id_ok}) IS NOT TRUE),
                 count(*) FILTER({id_ok} AND NOT ({allowed})) FROM unique_rows WHERE {valid}""").fetchone()

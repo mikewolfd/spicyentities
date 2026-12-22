@@ -133,9 +133,62 @@ def materialize(con, folder: Path, key: str, sql: str, stats: dict, fingerprint:
     return entry
 
 
-def run(family: str, manifest: Path, pin: str, output: Path) -> Path:
+def _guards_contract_digest(family: str, module: Any) -> str:
+    """Hash only the guards.py contract that history/model.py and this family actually read."""
+    from .. import guards
+
+    guard_systems = sorted(set(getattr(module, "GUARD_SYSTEMS", ())))
+    contract = {
+        "family": family,
+        "audiences": list(guards.AUDIENCES),
+        "relationship_types": {
+            kind: [list(subjects), list(objects)]
+            for kind, (subjects, objects) in sorted(guards.RELATIONSHIP_TYPES.items())
+        },
+        "relationship_asserters": dict(sorted(guards.RELATIONSHIP_ASSERTERS.items())),
+        "locator_namespaces": dict(sorted(guards.LOCATOR_NAMESPACES.items())),
+        "default_locator_namespace": guards.DEFAULT_LOCATOR_NAMESPACE,
+        "seed_locator_pattern": guards.SEED_LOCATOR_PATTERN,
+        "contribution_table_patterns": list(guards.CONTRIBUTION_TABLE_PATTERNS),
+        "disclosure_table_patterns": list(guards.DISCLOSURE_TABLE_PATTERNS),
+        "locator_table_sql": guards._LOCATOR_TABLE,
+        "relationship_key_sql": guards._sql_key(),
+        "prohibited_locators_sql": guards._like_any(
+            guards._LOCATOR_TABLE,
+            tuple(guards.CONTRIBUTION_TABLE_PATTERNS) + tuple(guards.DISCLOSURE_TABLE_PATTERNS),
+        ),
+        "system_patterns": {system: guards.system_pattern(system) for system in guard_systems},
+    }
+    return hashlib.sha256(packed(contract)).hexdigest()
+
+
+def _family_spec(family: str, module: Any, pin: str, selected: list[dict]) -> tuple[dict[str, Any], str]:
     from . import model, inputs as inventory
-    from .. import guards, names
+    from .. import names
+
+    source_code = {
+        Path(p).name: digest(p)
+        for p in [__file__, model.__file__, module.__file__, inventory.__file__, names.__file__]
+    }
+    if family in {"sam", "registry"}:
+        from .. import sam_reconcile
+        source_code["sam_reconcile.py"] = digest(sam_reconcile.__file__)
+        if family == "registry":
+            source_code["sam.py"] = digest(Path(__file__).with_name("sam.py"))
+    spec = {
+        "format": FORMAT,
+        "inputs_sha256": pin,
+        "selected_inputs_sha256": hashlib.sha256(packed(selected)).hexdigest(),
+        "family": family,
+        "reader": source_code,
+        "guards_contract_sha256": _guards_contract_digest(family, module),
+        "engine": duckdb.__version__,
+    }
+    return spec, hashlib.sha256(packed(spec)).hexdigest()
+
+
+def run(family: str, manifest: Path, pin: str, output: Path) -> Path:
+    from . import inputs as inventory
     if family not in FAMILIES:
         raise ValueError("Unknown family")
     module = importlib.import_module(f".{family}", __package__)
@@ -149,16 +202,7 @@ def run(family: str, manifest: Path, pin: str, output: Path) -> Path:
     verified = inventory.verify(manifest, pin, {row["group"] for row in selected})
     if not {packed(row) for row in selected}.issubset({packed(row) for row in verified}):
         raise ValueError("Source selection diverged from verified input inventory")
-    source_code = {Path(p).name: digest(p) for p in
-                   [__file__, model.__file__, module.__file__, inventory.__file__, guards.__file__, names.__file__]}
-    if family in {"sam", "registry"}:
-        from .. import sam_reconcile
-        source_code["sam_reconcile.py"] = digest(sam_reconcile.__file__)
-        if family == "registry":
-            source_code["sam.py"] = digest(Path(__file__).with_name("sam.py"))
-    spec = {"format": FORMAT, "inputs_sha256": pin, "family": family, "reader": source_code,
-            "engine": duckdb.__version__}
-    fingerprint = hashlib.sha256(packed(spec)).hexdigest()
+    spec, fingerprint = _family_spec(family, module, pin, selected)
     folder = output / family / fingerprint
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     if any(p.is_symlink() for p in (output, folder.parent, folder)):

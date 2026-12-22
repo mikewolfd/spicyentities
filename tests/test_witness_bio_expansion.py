@@ -417,6 +417,7 @@ def test_slice_3a_ct_to_ct_guard_requires_admitted_or_external_anchor() -> None:
                 "source_identifier": [r[2] for r in id_rows],
                 "person_id": [r[3] for r in id_rows],
                 "is_primary": [r[4] for r in id_rows],
+                "audience": ["publishable"] * len(id_rows),
             }),
         )
         adm_rows = (

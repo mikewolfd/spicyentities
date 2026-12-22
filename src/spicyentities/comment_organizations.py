@@ -276,7 +276,11 @@ def land(pins: Pins, ids: Mapping[Key, str], organizations: list[Row], identifie
             labels.append({"entity_id": org_id, "entity_kind": "organization", "label": label,
                            "label_kind": kind, "tenure": tenure, "valid_from": date.fromisoformat(start) if start else None,
                            "valid_through": date.fromisoformat(end) if end else None})
-        id_audience = aud_by_org.get(org_id, "internal_evidence_only" if row["internal"] else "publishable")
+        id_audience = (
+            "internal_evidence_only"
+            if row["internal"] or aud_by_org.get(org_id) != "publishable"
+            else "publishable"
+        )
         for system, value in _identifiers(row):
             primary = (system, value) == anchor
             identifiers.append({"entity_kind": "organization", "person_id": None, "org_id": org_id,

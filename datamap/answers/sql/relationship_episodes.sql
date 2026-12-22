@@ -12,7 +12,8 @@ WITH obj_keys AS (
 ),
 obj_idx AS (
   SELECT i.source_system, i.source_identifier,
-    COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id
+    COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id,
+    CASE WHEN i.audience = 'publishable' THEN 1 ELSE 0 END AS id_pub
   FROM obj_keys AS k
   JOIN entity_identifiers AS i ON i.source_system = k.source_system AND i.source_identifier = k.source_identifier
   LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)
@@ -31,13 +32,15 @@ mention_judgement AS (
 ),
 -- One row per (mention, entity): two judgements naming two identifiers of one entity must not double its episodes (R4).
 mention AS (
-  SELECT DISTINCT m.source_system, m.source_identifier,
-    COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id
+  SELECT m.source_system, m.source_identifier,
+    COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id,
+    MIN(CASE WHEN i.audience = 'publishable' THEN 1 ELSE 0 END) AS id_pub
   FROM mention_judgement AS m
   JOIN entity_identifiers AS i ON i.source_system = m.other_system AND i.source_identifier = m.other_identifier
   LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)
   WHERE (i.valid_from IS NULL OR i.valid_from <= CAST($as_of AS DATE))
     AND (i.valid_through IS NULL OR i.valid_through >= CAST($as_of AS DATE))
+  GROUP BY m.source_system, m.source_identifier, COALESCE(r.current_id, COALESCE(i.person_id, i.org_id))
 ),
 pub_spine AS (
   SELECT person_id AS entity_id FROM people WHERE audience = 'publishable'
@@ -45,17 +48,17 @@ pub_spine AS (
   SELECT org_id AS entity_id FROM organizations WHERE audience = 'publishable'
 ),
 obj_endpoint_raw AS (
-  SELECT source_system, source_identifier, MIN(entity_id) AS entity_id
+  SELECT source_system, source_identifier, MIN(entity_id) AS entity_id, MIN(id_pub) AS id_pub
   FROM (
-    SELECT source_system, source_identifier, entity_id FROM obj_idx
+    SELECT source_system, source_identifier, entity_id, id_pub FROM obj_idx
     UNION ALL
-    SELECT source_system, source_identifier, entity_id FROM mention
+    SELECT source_system, source_identifier, entity_id, id_pub FROM mention
   ) AS u
   GROUP BY source_system, source_identifier
 ),
 obj_endpoint AS (
   SELECT o.source_system, o.source_identifier, o.entity_id,
-    CASE WHEN a.entity_id IS NOT NULL THEN 1 ELSE 0 END AS is_pub
+    CASE WHEN a.entity_id IS NOT NULL AND o.id_pub = 1 THEN 1 ELSE 0 END AS is_pub
   FROM obj_endpoint_raw AS o
   LEFT JOIN pub_spine AS a ON a.entity_id = o.entity_id
 ),
@@ -89,7 +92,8 @@ subj_keys AS (
 ),
 subj_idx AS (
   SELECT i.source_system, i.source_identifier,
-    COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id
+    COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id,
+    CASE WHEN i.audience = 'publishable' THEN 1 ELSE 0 END AS id_pub
   FROM subj_keys AS k
   JOIN entity_identifiers AS i ON i.source_system = k.source_system AND i.source_identifier = k.source_identifier
   LEFT JOIN entity_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)
@@ -97,17 +101,17 @@ subj_idx AS (
     AND (i.valid_through IS NULL OR i.valid_through >= CAST($as_of AS DATE))
 ),
 subj_endpoint_raw AS (
-  SELECT source_system, source_identifier, MIN(entity_id) AS entity_id
+  SELECT source_system, source_identifier, MIN(entity_id) AS entity_id, MIN(id_pub) AS id_pub
   FROM (
-    SELECT source_system, source_identifier, entity_id FROM subj_idx
+    SELECT source_system, source_identifier, entity_id, id_pub FROM subj_idx
     UNION ALL
-    SELECT source_system, source_identifier, entity_id FROM mention
+    SELECT source_system, source_identifier, entity_id, id_pub FROM mention
   ) AS u
   GROUP BY source_system, source_identifier
 ),
 subj_endpoint AS (
   SELECT s.source_system, s.source_identifier, s.entity_id,
-    CASE WHEN a.entity_id IS NOT NULL THEN 1 ELSE 0 END AS is_pub
+    CASE WHEN a.entity_id IS NOT NULL AND s.id_pub = 1 THEN 1 ELSE 0 END AS is_pub
   FROM subj_endpoint_raw AS s
   LEFT JOIN pub_spine AS a ON a.entity_id = s.entity_id
 ),
@@ -284,12 +288,10 @@ SELECT
       THEN 'unknown'
     WHEN relationship_type IN ('testified_representing', 'appointed_to')
       THEN 'point_event'
-    WHEN MAX(assumed_flag) = 1
-     AND (MAX(end_sort) = DATE '9999-12-31'
-          OR MAX(valid_through) < CAST($as_of AS DATE))
-      THEN 'assumed_open_rule'
     WHEN MAX(end_sort) = DATE '9999-12-31'
       THEN 'open_as_of'
+    WHEN MAX(assumed_flag) = 1 AND MAX(valid_through) < CAST($as_of AS DATE)
+      THEN 'assumed_open_rule'
     ELSE 'exact'
   END AS end_kind,
   CASE WHEN MAX(date_precision) IS NULL THEN CAST(NULL AS VARCHAR)

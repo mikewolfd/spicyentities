@@ -172,38 +172,44 @@ def _synthetic_graph() -> dict[str, pa.Table]:
             "person", "person", "person", "person",
             "organization", "organization", "organization", "organization",
             "organization", "organization", "organization", "organization",
-            "organization", "organization", "organization",
+            "organization", "organization", "organization", "organization",
         ], pa.string()),
         "source_system": pa.array([
             "bioguide", "fec_candidate", "sec_person", "bioguide",
             "sam", "sam", "sam", "sam",
             "house_committee", "fec_committee", "sec", "sec",
-            "sam", "sam", "sam",
+            "sam", "sam", "sam", "sam",
         ], pa.string()),
         "source_identifier": pa.array([
             "A000001", "H0AL01055", "0001000001", "Z000001",
             "SAMCHILD0001", "SAMPRNT00002", "SAMREDIR0008", "SAMEXPRD0009",
             "hsbu00", "C00697789", "0000000005", "0000000006",
-            "SAMINTRN0007", "SAMMIXED0010", "SAMMIXED0010",
+            "SAMINTRN0007", "SAMMIXED0010", "SAMMIXED0010", "SAMHELDID011",
         ], pa.string()),
         "person_id": pa.array([
             "person:1111111111111111", "person:1111111111111111",
             "person:2222222222222222", "person:3333333333333333",
-            None, None, None, None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None, None, None, None, None,
         ], pa.string()),
         "org_id": pa.array([
             None, None, None, None,
             "org:1111111111111111", "org:2222222222222222", "org:8888888888888888", "org:1111111111111111",
             "org:3333333333333333", "org:4444444444444444", "org:5555555555555555", "org:6666666666666666",
-            "org:7777777777777777", "org:1111111111111111", "org:7777777777777777",
+            "org:7777777777777777", "org:1111111111111111", "org:7777777777777777", "org:1111111111111111",
         ], pa.string()),
-        "valid_from": pa.array([None] * 15, pa.date32()),
+        "valid_from": pa.array([None] * 16, pa.date32()),
         "valid_through": pa.array([
             None, None, None, None,
             None, None, None, date(2020, 12, 31),
             None, None, None, None,
-            None, None, None,
+            None, None, None, None,
         ], pa.date32()),
+        "audience": pa.array([
+            "publishable", "publishable", "internal_evidence_only", "internal_evidence_only",
+            "publishable", "publishable", "publishable", "publishable",
+            "publishable", "publishable", "publishable", "publishable",
+            "internal_evidence_only", "publishable", "internal_evidence_only", "internal_evidence_only",
+        ], pa.string()),
     })
     m_committee = "house-committee-code:" + sha256(b"hsbu00").hexdigest()[:16]
     m_public_org = "fec-connected-org:" + sha256(b"public parent").hexdigest()[:16]
@@ -453,13 +459,16 @@ def test_relationship_audience_and_statutory_guards_in_duckdb() -> None:
     )]
     assert eval_guard("guard:relationship-audience", private_insider) == 1
 
-    # Publishing an edge whose mention resolves to an internal org, is retracted, or uses a mixed identifier refuses.
+    # Publishing an edge whose mention resolves to an internal org, is retracted, uses a mixed identifier,
+    # or is keyed on an internal_evidence_only identifier (even on a publishable entity) refuses.
     for bad_edge in (
         _edge_row("connected_organization", "organization", "fec_committee", "C00697789",
                   "organization", "org_mention", m["internal_org"], audience="publishable"),
         _edge_row("connected_organization", "organization", "fec_committee", "C00697789",
                   "organization", "org_mention", m["retracted"], audience="publishable"),
         _edge_row("ultimate_parent", "organization", "sam", "SAMMIXED0010",
+                  "organization", "sam", "SAMPRNT00002", audience="publishable"),
+        _edge_row("ultimate_parent", "organization", "sam", "SAMHELDID011",
                   "organization", "sam", "SAMPRNT00002", audience="publishable"),
     ):
         assert eval_guard("guard:relationship-audience", [bad_edge]) == 1
@@ -768,9 +777,10 @@ def test_assembled_relationships_publish_public_institutional_edges_and_pass_gua
             "org_id": pa.array([i["org_id"] for i in ids_bulk], pa.string()),
             "valid_from": pa.array([i["valid_from"] for i in ids_bulk], pa.date32()),
             "valid_through": pa.array([i["valid_through"] for i in ids_bulk], pa.date32()),
+            "audience": pa.array([i["audience"] for i in ids_bulk], pa.string()),
         }),
         ids_bulk.bulk.select(["entity_kind", "source_system", "source_identifier", "person_id", "org_id",
-                              "valid_from", "valid_through"]),
+                              "valid_from", "valid_through", "audience"]),
     ])
     judgements_tbl = pa.table({
         "entity_kind": pa.array([j["entity_kind"] for j in assembled_release["linked/entity-judgements"]], pa.string()),

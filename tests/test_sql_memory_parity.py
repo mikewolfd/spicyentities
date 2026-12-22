@@ -685,15 +685,33 @@ def test_certified_entity_resolution_zero_row_diff() -> None:
 
     rewritten_cols = [c[0] for c in con.execute("DESCRIBE rewritten").fetchall()]
     certified_cols = [c[0] for c in con.execute("DESCRIBE certified").fetchall()]
-    assert rewritten_cols[-1] == "regulations_gov_agency_codes"
-    shared_cols = certified_cols if rewritten_cols[: len(certified_cols)] == certified_cols else rewritten_cols
-    assert rewritten_cols[: len(shared_cols)] == shared_cols
-    col_list = ", ".join(shared_cols)
+    assert rewritten_cols == certified_cols
     rewritten_count = con.execute("SELECT COUNT(*) FROM rewritten").fetchone()[0]
     certified_count = con.execute("SELECT COUNT(*) FROM certified").fetchone()[0]
     assert rewritten_count == certified_count
-    assert con.execute(f"SELECT COUNT(*) FROM (SELECT {col_list} FROM rewritten EXCEPT ALL SELECT {col_list} FROM certified)").fetchone()[0] == 0
-    assert con.execute(f"SELECT COUNT(*) FROM (SELECT {col_list} FROM certified EXCEPT ALL SELECT {col_list} FROM rewritten)").fetchone()[0] == 0
+    non_aud = ", ".join(c for c in certified_cols if c != "audience")
+    assert con.execute(f"SELECT COUNT(*) FROM (SELECT {non_aud} FROM rewritten EXCEPT ALL SELECT {non_aud} FROM certified)").fetchone()[0] == 0
+    assert con.execute(f"SELECT COUNT(*) FROM (SELECT {non_aud} FROM certified EXCEPT ALL SELECT {non_aud} FROM rewritten)").fetchone()[0] == 0
+    # Any audience diff vs an older pre-v68 certified catalog must be strictly a redirected internal spine row
+    # that pre-v68 mistakenly elevated to publishable and v68 corrected to internal_evidence_only.
+    unexpected_aud_diffs = con.execute("""
+        WITH spine AS (
+            SELECT person_id AS entity_id, audience FROM people
+            UNION ALL SELECT org_id AS entity_id, audience FROM organizations
+            UNION ALL SELECT gov_unit_id AS entity_id, audience FROM government_units
+        )
+        SELECT COUNT(*)
+        FROM rewritten AS r
+        JOIN certified AS c ON c.entity_id = r.entity_id AND c.entity_kind = r.entity_kind
+        LEFT JOIN spine AS s ON s.entity_id = r.entity_id
+        WHERE r.audience IS DISTINCT FROM c.audience
+          AND NOT (
+              c.audience = 'publishable'
+              AND r.audience = 'internal_evidence_only'
+              AND COALESCE(s.audience, '') <> 'publishable'
+          )
+    """).fetchone()[0]
+    assert unexpected_aud_diffs == 0
 
 
 def test_certified_guard_identity_targets_resolve_zero_violations() -> None:

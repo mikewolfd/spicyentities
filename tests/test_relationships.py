@@ -377,10 +377,10 @@ def test_a_mention_judged_to_a_non_edge_system_identifier_projects() -> None:
     con = duckdb.connect()
     mention = "house-committee-code:" + sha256(b"hsbu00").hexdigest()[:16]
     con.execute("""CREATE TABLE entity_identifiers AS SELECT * FROM (VALUES
-        ('person', 'bioguide', 'X000001', 'person:aaaaaaaaaaaaaaaa', NULL, NULL::DATE, NULL::DATE),
-        ('organization', 'house_committee', 'hsbu00', NULL, 'org:bbbbbbbbbbbbbbbb', NULL::DATE, NULL::DATE),
-        ('organization', 'house_committee', 'hsxx00', NULL, 'org:cccccccccccccccc', NULL::DATE, DATE '2000-01-01'))
-        AS t(entity_kind, source_system, source_identifier, person_id, org_id, valid_from, valid_through)""")
+        ('person', 'bioguide', 'X000001', 'person:aaaaaaaaaaaaaaaa', NULL, NULL::DATE, NULL::DATE, 'publishable'),
+        ('organization', 'house_committee', 'hsbu00', NULL, 'org:bbbbbbbbbbbbbbbb', NULL::DATE, NULL::DATE, 'publishable'),
+        ('organization', 'house_committee', 'hsxx00', NULL, 'org:cccccccccccccccc', NULL::DATE, DATE '2000-01-01', 'publishable'))
+        AS t(entity_kind, source_system, source_identifier, person_id, org_id, valid_from, valid_through, audience)""")
     con.execute("CREATE TABLE entity_redirects (superseded_id VARCHAR, current_id VARCHAR)")
     con.execute(f"""CREATE TABLE entity_judgements AS SELECT * FROM (VALUES
         ('organization', 'house_committee', 'hsbu00', 'org_mention', '{mention}', 'positive', NULL::TIMESTAMP))
@@ -409,7 +409,7 @@ def test_a_mention_judged_to_a_non_edge_system_identifier_projects() -> None:
     # the same entity once: the episode is counted once, not once per judgement. Since RL5 the per-side MIN pairing
     # also collapses the duplicate, so the mention CTE's DISTINCT is defense-in-depth (F8): this passes without it.
     con.execute("""INSERT INTO entity_identifiers VALUES
-        ('organization', 'thomas_committee', 'HSBU', NULL, 'org:bbbbbbbbbbbbbbbb', NULL, NULL)""")
+        ('organization', 'thomas_committee', 'HSBU', NULL, 'org:bbbbbbbbbbbbbbbb', NULL, NULL, 'publishable')""")
     con.execute(f"""INSERT INTO entity_judgements VALUES
         ('organization', 'org_mention', '{mention}', 'thomas_committee', 'HSBU', 'positive', NULL)""")
     rows = con.execute(_run_projection(con, "2026-11-22")).fetchall()
@@ -560,12 +560,12 @@ def test_insider_roles_with_no_stated_end_stay_current_ten_years_and_say_so() ->
     assert "INTERVAL '10 years'" in _episodes_sql("2026-11-22")
     con = duckdb.connect()
     con.execute("""CREATE TABLE entity_identifiers AS SELECT * FROM (VALUES
-        ('person', 'sec_person', '0000000001', 'person:aaaaaaaaaaaaaaaa', NULL, NULL::DATE, NULL::DATE),
-        ('person', 'sec_person', '0000000002', 'person:cccccccccccccccc', NULL, NULL::DATE, NULL::DATE),
-        ('person', 'sec_person', '0000000003', 'person:dddddddddddddddd', NULL, NULL::DATE, NULL::DATE),
-        ('person', 'sec_person', '0000000004', 'person:eeeeeeeeeeeeeeee', NULL, NULL::DATE, NULL::DATE),
-        ('organization', 'sec', '0000000009', NULL, 'org:bbbbbbbbbbbbbbbb', NULL::DATE, NULL::DATE))
-        AS t(entity_kind, source_system, source_identifier, person_id, org_id, valid_from, valid_through)""")
+        ('person', 'sec_person', '0000000001', 'person:aaaaaaaaaaaaaaaa', NULL, NULL::DATE, NULL::DATE, 'publishable'),
+        ('person', 'sec_person', '0000000002', 'person:cccccccccccccccc', NULL, NULL::DATE, NULL::DATE, 'publishable'),
+        ('person', 'sec_person', '0000000003', 'person:dddddddddddddddd', NULL, NULL::DATE, NULL::DATE, 'publishable'),
+        ('person', 'sec_person', '0000000004', 'person:eeeeeeeeeeeeeeee', NULL, NULL::DATE, NULL::DATE, 'publishable'),
+        ('organization', 'sec', '0000000009', NULL, 'org:bbbbbbbbbbbbbbbb', NULL::DATE, NULL::DATE, 'publishable'))
+        AS t(entity_kind, source_system, source_identifier, person_id, org_id, valid_from, valid_through, audience)""")
     con.execute("CREATE TABLE entity_redirects (superseded_id VARCHAR, current_id VARCHAR)")
     con.execute("""CREATE TABLE entity_judgements (entity_kind VARCHAR, left_source_system VARCHAR,
         left_source_identifier VARCHAR, right_source_system VARCHAR, right_source_identifier VARCHAR,
@@ -863,25 +863,25 @@ def test_projected_relationships_conflict_flags_competing_targets_not_same_origi
     candidacies stay conflict = False."""
     con = duckdb.connect()
     con.execute("""CREATE TABLE entity_identifiers AS SELECT * FROM (VALUES
-        ('organization', 'sam', 'CHILD_SAME01', NULL, 'org:0000000000000001', NULL::DATE, NULL::DATE),
-        ('organization', 'sam', 'CHILD_OVLP02', NULL, 'org:0000000000000002', NULL::DATE, NULL::DATE),
-        ('organization', 'sam', 'CHILD_SEQ003', NULL, 'org:0000000000000003', NULL::DATE, NULL::DATE),
-        ('organization', 'sam', 'PARENT_A0001', NULL, 'org:0000000000000010', NULL::DATE, NULL::DATE),
-        ('organization', 'sam', 'PARENT_B0002', NULL, 'org:0000000000000020', NULL::DATE, NULL::DATE),
-        ('person', 'fec_candidate', 'H0CA00001', 'person:0000000000000001', NULL, NULL::DATE, NULL::DATE),
-        ('person', 'fec_candidate', 'S0CA00001', 'person:0000000000000001', NULL, NULL::DATE, NULL::DATE),
-        ('person', 'fec_candidate', 'H0NY00002', 'person:0000000000000002', NULL, NULL::DATE, NULL::DATE),
-        ('organization', 'fec_committee', 'C00000001', NULL, 'org:0000000000000031', NULL::DATE, NULL::DATE),
-        ('organization', 'fec_committee', 'C00000002', NULL, 'org:0000000000000032', NULL::DATE, NULL::DATE),
-        ('organization', 'fec_committee', 'C00000003', NULL, 'org:0000000000000033', NULL::DATE, NULL::DATE),
-        ('organization', 'fec_committee', 'C00000004', NULL, 'org:0000000000000034', NULL::DATE, NULL::DATE),
-        ('person', 'fjc', '1000001', 'person:0000000000000003', NULL, NULL::DATE, NULL::DATE),
-        ('person', 'fjc', '1000002', 'person:0000000000000004', NULL, NULL::DATE, NULL::DATE),
-        ('person', 'bioguide', 'P000001', 'person:0000000000000011', NULL, NULL::DATE, NULL::DATE),
-        ('person', 'bioguide', 'P000002', 'person:0000000000000012', NULL, NULL::DATE, NULL::DATE),
-        ('organization', 'house_committee', 'hsbu00', NULL, 'org:0000000000000041', NULL::DATE, NULL::DATE),
-        ('organization', 'house_committee', 'hsap00', NULL, 'org:0000000000000042', NULL::DATE, NULL::DATE))
-        AS t(entity_kind, source_system, source_identifier, person_id, org_id, valid_from, valid_through)""")
+        ('organization', 'sam', 'CHILD_SAME01', NULL, 'org:0000000000000001', NULL::DATE, NULL::DATE, 'publishable'),
+        ('organization', 'sam', 'CHILD_OVLP02', NULL, 'org:0000000000000002', NULL::DATE, NULL::DATE, 'publishable'),
+        ('organization', 'sam', 'CHILD_SEQ003', NULL, 'org:0000000000000003', NULL::DATE, NULL::DATE, 'publishable'),
+        ('organization', 'sam', 'PARENT_A0001', NULL, 'org:0000000000000010', NULL::DATE, NULL::DATE, 'publishable'),
+        ('organization', 'sam', 'PARENT_B0002', NULL, 'org:0000000000000020', NULL::DATE, NULL::DATE, 'publishable'),
+        ('person', 'fec_candidate', 'H0CA00001', 'person:0000000000000001', NULL, NULL::DATE, NULL::DATE, 'publishable'),
+        ('person', 'fec_candidate', 'S0CA00001', 'person:0000000000000001', NULL, NULL::DATE, NULL::DATE, 'publishable'),
+        ('person', 'fec_candidate', 'H0NY00002', 'person:0000000000000002', NULL, NULL::DATE, NULL::DATE, 'publishable'),
+        ('organization', 'fec_committee', 'C00000001', NULL, 'org:0000000000000031', NULL::DATE, NULL::DATE, 'publishable'),
+        ('organization', 'fec_committee', 'C00000002', NULL, 'org:0000000000000032', NULL::DATE, NULL::DATE, 'publishable'),
+        ('organization', 'fec_committee', 'C00000003', NULL, 'org:0000000000000033', NULL::DATE, NULL::DATE, 'publishable'),
+        ('organization', 'fec_committee', 'C00000004', NULL, 'org:0000000000000034', NULL::DATE, NULL::DATE, 'publishable'),
+        ('person', 'fjc', '1000001', 'person:0000000000000003', NULL, NULL::DATE, NULL::DATE, 'publishable'),
+        ('person', 'fjc', '1000002', 'person:0000000000000004', NULL, NULL::DATE, NULL::DATE, 'publishable'),
+        ('person', 'bioguide', 'P000001', 'person:0000000000000011', NULL, NULL::DATE, NULL::DATE, 'publishable'),
+        ('person', 'bioguide', 'P000002', 'person:0000000000000012', NULL, NULL::DATE, NULL::DATE, 'publishable'),
+        ('organization', 'house_committee', 'hsbu00', NULL, 'org:0000000000000041', NULL::DATE, NULL::DATE, 'publishable'),
+        ('organization', 'house_committee', 'hsap00', NULL, 'org:0000000000000042', NULL::DATE, NULL::DATE, 'publishable'))
+        AS t(entity_kind, source_system, source_identifier, person_id, org_id, valid_from, valid_through, audience)""")
     con.execute("CREATE TABLE entity_redirects (superseded_id VARCHAR, current_id VARCHAR)")
     con.execute("""CREATE TABLE entity_judgements (entity_kind VARCHAR, left_source_system VARCHAR,
         left_source_identifier VARCHAR, right_source_system VARCHAR, right_source_identifier VARCHAR,
@@ -1003,15 +1003,15 @@ def test_projected_relationships_conflict_isolates_publishable_rows_from_interna
     """
     con = duckdb.connect()
     con.execute("""CREATE TABLE entity_identifiers AS SELECT * FROM (VALUES
-        ('organization', 'sam', 'CHILD_INTEDG', NULL::VARCHAR, 'org:0000000000000101', NULL::DATE, NULL::DATE),
-        ('organization', 'sam', 'CHILD_INTSPN', NULL, 'org:0000000000000102', NULL::DATE, NULL::DATE),
-        ('organization', 'sam', 'CHILD_MIXED1', NULL, 'org:0000000000000103', NULL::DATE, NULL::DATE),
-        ('organization', 'sam', 'CHILD_SAMEID', NULL, 'org:0000000000000104', NULL::DATE, NULL::DATE),
-        ('organization', 'sam', 'PARENT_PUB01', NULL, 'org:0000000000000201', NULL::DATE, NULL::DATE),
-        ('organization', 'sam', 'PARENT_PUB02', NULL, 'org:0000000000000202', NULL::DATE, NULL::DATE),
-        ('organization', 'sam', 'PARENT_INT03', NULL, 'org:0000000000000203', NULL::DATE, NULL::DATE),
-        ('organization', 'sam', 'PARENT_RED01', NULL, 'org:0000000000000299', NULL::DATE, NULL::DATE))
-        AS t(entity_kind, source_system, source_identifier, person_id, org_id, valid_from, valid_through)""")
+        ('organization', 'sam', 'CHILD_INTEDG', NULL::VARCHAR, 'org:0000000000000101', NULL::DATE, NULL::DATE, 'publishable'),
+        ('organization', 'sam', 'CHILD_INTSPN', NULL, 'org:0000000000000102', NULL::DATE, NULL::DATE, 'publishable'),
+        ('organization', 'sam', 'CHILD_MIXED1', NULL, 'org:0000000000000103', NULL::DATE, NULL::DATE, 'publishable'),
+        ('organization', 'sam', 'CHILD_SAMEID', NULL, 'org:0000000000000104', NULL::DATE, NULL::DATE, 'publishable'),
+        ('organization', 'sam', 'PARENT_PUB01', NULL, 'org:0000000000000201', NULL::DATE, NULL::DATE, 'publishable'),
+        ('organization', 'sam', 'PARENT_PUB02', NULL, 'org:0000000000000202', NULL::DATE, NULL::DATE, 'publishable'),
+        ('organization', 'sam', 'PARENT_INT03', NULL, 'org:0000000000000203', NULL::DATE, NULL::DATE, 'internal_evidence_only'),
+        ('organization', 'sam', 'PARENT_RED01', NULL, 'org:0000000000000299', NULL::DATE, NULL::DATE, 'publishable'))
+        AS t(entity_kind, source_system, source_identifier, person_id, org_id, valid_from, valid_through, audience)""")
     con.execute("""CREATE TABLE entity_redirects AS SELECT * FROM (VALUES
         ('org:0000000000000299', 'org:0000000000000201')) AS t(superseded_id, current_id)""")
     con.execute("""CREATE TABLE entity_judgements (entity_kind VARCHAR, left_source_system VARCHAR,
@@ -1086,12 +1086,12 @@ def test_relationship_episodes_coalescing_cm_dedup_end_kind_and_span_mismatch() 
     con = duckdb.connect()
     mention = "house-committee-code:" + sha256(b"hsag00").hexdigest()[:16]
     con.execute("""CREATE TABLE entity_identifiers AS SELECT * FROM (VALUES
-        ('person', 'bioguide', 'B000001', 'person:0000000000000001', NULL, NULL::DATE, NULL::DATE),
-        ('person', 'ct_witness_appearance', 'aaaaaaaaaaaaaaaa', 'person:0000000000000001', NULL, NULL::DATE, NULL::DATE),
-        ('person', 'fjc', '1000001', 'person:0000000000000002', NULL, NULL::DATE, NULL::DATE),
-        ('organization', 'house_committee', 'hsag00', NULL, 'org:0000000000000001', NULL::DATE, NULL::DATE),
-        ('organization', 'fjc_court_label', 'ct1', NULL, 'org:0000000000000002', NULL::DATE, NULL::DATE))
-        AS t(entity_kind, source_system, source_identifier, person_id, org_id, valid_from, valid_through)""")
+        ('person', 'bioguide', 'B000001', 'person:0000000000000001', NULL, NULL::DATE, NULL::DATE, 'publishable'),
+        ('person', 'ct_witness_appearance', 'aaaaaaaaaaaaaaaa', 'person:0000000000000001', NULL, NULL::DATE, NULL::DATE, 'publishable'),
+        ('person', 'fjc', '1000001', 'person:0000000000000002', NULL, NULL::DATE, NULL::DATE, 'publishable'),
+        ('organization', 'house_committee', 'hsag00', NULL, 'org:0000000000000001', NULL::DATE, NULL::DATE, 'publishable'),
+        ('organization', 'fjc_court_label', 'ct1', NULL, 'org:0000000000000002', NULL::DATE, NULL::DATE, 'publishable'))
+        AS t(entity_kind, source_system, source_identifier, person_id, org_id, valid_from, valid_through, audience)""")
     con.execute("CREATE TABLE entity_redirects (superseded_id VARCHAR, current_id VARCHAR)")
     con.execute(f"""CREATE TABLE entity_judgements AS SELECT * FROM (VALUES
         ('organization', 'house_committee', 'hsag00', 'org_mention', '{mention}', 'positive', NULL::TIMESTAMP))
@@ -1179,3 +1179,56 @@ def test_relationship_episodes_coalescing_cm_dedup_end_kind_and_span_mismatch() 
     )
     assert proj[judge_key][3] is False
     assert proj[wit_key][2] == 3 and proj[wit_key][3] is False
+
+
+def test_relationship_episodes_identifier_audience_and_open_sec_precedence() -> None:
+    """Internal identifiers on publishable people stay internal, and open-ended SEC roles emit open_as_of."""
+    con = duckdb.connect()
+    con.execute("""CREATE TABLE entity_identifiers AS SELECT * FROM (VALUES
+        ('person', 'ct_witness_appearance', 'bbbbbbbbbbbbbbbb', 'person:0000000000000001', NULL, NULL::DATE, NULL::DATE, 'internal_evidence_only'),
+        ('person', 'sec_person', '0000000099', 'person:0000000000000001', NULL, NULL::DATE, NULL::DATE, 'publishable'),
+        ('organization', 'sec', '0000000088', NULL, 'org:0000000000000001', NULL::DATE, NULL::DATE, 'publishable'))
+        AS t(entity_kind, source_system, source_identifier, person_id, org_id, valid_from, valid_through, audience)""")
+    con.execute("CREATE TABLE entity_redirects (superseded_id VARCHAR, current_id VARCHAR)")
+    con.execute("""CREATE TABLE entity_judgements (entity_kind VARCHAR, left_source_system VARCHAR,
+        left_source_identifier VARCHAR, right_source_system VARCHAR, right_source_identifier VARCHAR,
+        judgement VARCHAR, retracted_at TIMESTAMP)""")
+    con.execute("CREATE TABLE people AS SELECT 'person:0000000000000001' AS person_id, 'publishable' AS audience")
+    con.execute("CREATE TABLE organizations AS SELECT 'org:0000000000000001' AS org_id, 'publishable' AS audience")
+    k_int = relationship_key("ct_witness_appearance", "bbbbbbbbbbbbbbbb", "testified_representing", "sec", "0000000088")
+    k_sec = relationship_key("sec_person", "0000000099", "director_of", "sec", "0000000088")
+    con.execute("""CREATE TABLE entity_relationships (
+        relationship_id VARCHAR, relationship_key VARCHAR, relationship_type VARCHAR,
+        subject_kind VARCHAR, subject_system VARCHAR, subject_identifier VARCHAR,
+        object_kind VARCHAR, object_system VARCHAR, object_identifier VARCHAR,
+        valid_from DATE, valid_through DATE, role_detail VARCHAR, asserted_by VARCHAR,
+        audience VARCHAR, first_observed_on DATE, last_observed_on DATE,
+        validity_basis VARCHAR, evidence_locator VARCHAR)""")
+    con.executemany(
+        "INSERT INTO entity_relationships VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (relationship_id(k_int, "congressional-tech:witness-appearances", "2026-05-01"), k_int,
+             "testified_representing", "person", "ct_witness_appearance", "bbbbbbbbbbbbbbbb",
+             "organization", "sec", "0000000088", date(2026, 5, 1), date(2026, 5, 1), None,
+             "congressional-tech:witness-appearances", "publishable", date(2026, 5, 1), date(2026, 5, 1),
+             "observed_span", "loc#int"),
+            (relationship_id(k_sec, "sec:forms345", "2024-01-01"), k_sec,
+             "director_of", "person", "sec_person", "0000000099",
+             "organization", "sec", "0000000088", date(2024, 1, 1), None, None,
+             "sec:forms345", "publishable", date(2024, 1, 1), date(2026, 4, 1),
+             "stated", "loc#sec"),
+        ],
+    )
+    proj_sql = _run_projection(con, "2026-11-22")
+    ep_map = {
+        r[0]: (r[1], r[2])
+        for r in con.execute("SELECT relationship_key, audience, end_kind FROM relationship_episodes").fetchall()
+    }
+    assert ep_map[k_int] == ("internal_evidence_only", "point_event")
+    assert ep_map[k_sec] == ("publishable", "open_as_of")
+    proj_map = {
+        r[0]: (r[1], r[2])
+        for r in con.execute(f"SELECT relationship_key, audience, assumed_open FROM ({proj_sql})").fetchall()
+    }
+    assert proj_map[k_int] == ("internal_evidence_only", False)
+    assert proj_map[k_sec] == ("publishable", False)

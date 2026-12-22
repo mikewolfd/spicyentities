@@ -330,11 +330,11 @@ def test_build_seed_release_retain_history_lock_enforces_projected_org_identity_
     (prev_res.catalog_dir / "catalog.ddk.json").write_text(json.dumps(cat_doc), encoding="utf-8")
 
     # 2. Allow carry-forward when fixture_only is bypassed on a controlled build with IDENTICAL org identities
-    #    (even if an additive `audience` column existed on prior entity-identifiers.parquet).
+    #    (even if an additive extra column existed on prior entity-identifiers.parquet).
     ei_pq = prev_res.data_dir / "tables/linked/entity-identifiers.parquet"
     ei_tbl = pq.read_table(ei_pq)
-    ei_with_audience = ei_tbl.append_column("audience", pa.repeat("publishable", ei_tbl.num_rows))
-    pq.write_table(ei_with_audience, ei_pq)
+    ei_with_extra = ei_tbl.append_column("extra_audit_col", pa.repeat("publishable", ei_tbl.num_rows))
+    pq.write_table(ei_with_extra, ei_pq)
     for ver in cat_doc["versions"]:
         if ver["dataset"] == "linked/entity-identifiers":
             ver["reference"]["value"]["sha256"] = history_runner.digest(ei_pq)

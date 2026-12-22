@@ -635,3 +635,194 @@ def test_col_helper_supports_array_properties() -> None:
     assert req_prop["items"] == {"logicalType": "string", "physicalType": "VARCHAR", "required": True}
     with pytest.raises(ValueError, match="items_type"):
         _col("bad", "array", "Missing items_type.")
+
+
+@pytest.mark.parametrize(
+    ("entity_kind", "source_system", "reason", "predecessor_end", "redirect_since", "expected_violations"),
+    [
+        # Valid organization historical merger: predecessor identifier ended on or before redirect.since.
+        ("organization", "ipeds_unitid", "merged", "2020-06-30", "2020-07-01", 0),
+        # Invalid: organization merged predecessor identifier lingers past redirect.since.
+        ("organization", "ipeds_unitid", "merged", "2020-07-02", "2020-07-01", 1),
+        # Invalid: duplicate redirect (not a merger) cannot excuse overlapping once_per_entity identifiers.
+        ("organization", "ipeds_unitid", "duplicate", "2020-06-30", "2020-07-01", 1),
+        # Invalid: two humans never merge into one human; person reason='merged' cannot excuse overlaps.
+        ("person", "bioguide", "merged", "2020-06-30", "2020-07-01", 1),
+    ],
+)
+def test_once_per_entity_merge_exemption_is_organization_only_and_bounded_by_since(
+    entity_kind: str,
+    source_system: str,
+    reason: str,
+    predecessor_end: str,
+    redirect_since: str,
+    expected_violations: int,
+) -> None:
+    """guard:merge-gives-two-once-per-entity-values restricts ended_by_merge to organization mergers <= since."""
+    from datetime import date
+
+    import duckdb
+    import pyarrow as pa
+
+    from spicyentities.guards import entity_resolution_guards
+
+    rule, = (r for r in entity_resolution_guards() if r["name"] == "guard:merge-gives-two-once-per-entity-values")
+    prefix = "org" if entity_kind == "organization" else "person"
+    surv = f"{prefix}:0000000000000001"
+    pred = f"{prefix}:0000000000000002"
+    con = duckdb.connect(":memory:")
+    con.register(
+        "entity_identifiers",
+        pa.table({
+            "entity_kind": pa.array([entity_kind, entity_kind], pa.string()),
+            "person_id": pa.array([surv, pred] if entity_kind == "person" else [None, None], pa.string()),
+            "org_id": pa.array([surv, pred] if entity_kind == "organization" else [None, None], pa.string()),
+            "source_system": pa.array([source_system, source_system], pa.string()),
+            "source_identifier": pa.array(["ID_A", "ID_B"], pa.string()),
+            "valid_from": pa.array([date(2015, 1, 1), date(2015, 1, 1)], pa.date32()),
+            "valid_through": pa.array([None, date.fromisoformat(predecessor_end)], pa.date32()),
+        }),
+    )
+    con.register(
+        "entity_redirects",
+        pa.table({
+            "superseded_id": pa.array([pred], pa.string()),
+            "current_id": pa.array([surv], pa.string()),
+            "reason": pa.array([reason], pa.string()),
+            "since": pa.array([date.fromisoformat(redirect_since)], pa.date32()),
+        }),
+    )
+    con.register(
+        "entity_judgements",
+        pa.table({
+            "entity_kind": pa.array([], pa.string()),
+            "left_source_system": pa.array([], pa.string()),
+            "left_source_identifier": pa.array([], pa.string()),
+            "right_source_system": pa.array([], pa.string()),
+            "right_source_identifier": pa.array([], pa.string()),
+            "judgement": pa.array([], pa.string()),
+            "retracted_at": pa.array([], pa.timestamp("us", tz="UTC")),
+        }),
+    )
+    assert int(con.execute(rule["query"]).fetchone()[0]) == expected_violations
+
+
+def test_identifier_audience_and_witness_guards_fail_closed() -> None:
+    """guard:identifier-audience and guard:witness-publication-ratified-only fail closed on NULL and non-held internal keys."""
+    import duckdb
+    import pyarrow as pa
+
+    from spicyentities.guards import WITNESS_REVISION_HOLDS, entity_resolution_guards, witness_guards
+
+    id_rule, = (r for r in entity_resolution_guards() if r["name"] == "guard:identifier-audience")
+    wit_rule, = (r for r in witness_guards(0, 0) if r["name"] == "guard:witness-publication-ratified-only")
+    held_key = WITNESS_REVISION_HOLDS[0]
+
+    con = duckdb.connect(":memory:")
+    con.register(
+        "people",
+        pa.table({
+            "person_id": pa.array(["person:0000000000000001", "person:0000000000000002"], pa.string()),
+            "primary_role": pa.array(["legislator", "hearing_witness"], pa.string()),
+            "audience": pa.array(["publishable", "internal_evidence_only"], pa.string()),
+        }),
+    )
+    con.register(
+        "organizations",
+        pa.table({"org_id": pa.array([], pa.string()), "audience": pa.array([], pa.string())}),
+    )
+    # 1. guard:identifier-audience rejects NULL audience on both internal entities and WITNESS_REVISION_HOLDS keys.
+    con.register(
+        "entity_identifiers",
+        pa.table({
+            "entity_kind": pa.array(["person", "person"], pa.string()),
+            "person_id": pa.array(["person:0000000000000002", "person:0000000000000001"], pa.string()),
+            "org_id": pa.array([None, None], pa.string()),
+            "source_system": pa.array(["bioguide", "ct_witness_appearance"], pa.string()),
+            "source_identifier": pa.array(["X000002", held_key], pa.string()),
+            "is_primary": pa.array([True, False], pa.bool_()),
+            "audience": pa.array([None, None], pa.string()),
+        }),
+    )
+    assert int(con.execute(id_rule["query"]).fetchone()[0]) == 2
+
+    # 2. guard:witness-publication-ratified-only exempts ONLY internal_evidence_only WITNESS_REVISION_HOLDS keys;
+    #    a non-held internal ct_witness_appearance OR a NULL-audience held key on a publishable person still fails.
+    con.register("witness_public_mint_admissions", pa.table({
+        "anchor_witness_key": pa.array([], pa.string()),
+        "audience": pa.array([], pa.string()),
+        "ruling": pa.array([], pa.string()),
+        "primary_role": pa.array([], pa.string()),
+        "method_version": pa.array([], pa.string()),
+        "actor": pa.array([], pa.string()),
+        "admission_tier": pa.array([], pa.string()),
+    }))
+    con.register("entity_judgements", pa.table({
+        "judgement_id": pa.array([], pa.string()),
+        "entity_kind": pa.array([], pa.string()),
+        "left_source_system": pa.array([], pa.string()),
+        "left_source_identifier": pa.array([], pa.string()),
+        "right_source_system": pa.array([], pa.string()),
+        "right_source_identifier": pa.array([], pa.string()),
+        "judgement": pa.array([], pa.string()),
+        "evidence_grade": pa.array([], pa.string()),
+        "method_version": pa.array([], pa.string()),
+        "actor": pa.array([], pa.string()),
+        "retracted_at": pa.array([], pa.timestamp("us", tz="UTC")),
+        "audience": pa.array([], pa.string()),
+    }))
+    con.register("review_queue", pa.table({
+        "category": pa.array([], pa.string()),
+        "disposition": pa.array([], pa.string()),
+        "ruling": pa.array([], pa.string()),
+        "left_source_system": pa.array([], pa.string()),
+        "left_source_identifier": pa.array([], pa.string()),
+        "right_source_system": pa.array([], pa.string()),
+        "right_source_identifier": pa.array([], pa.string()),
+    }))
+    con.register("identity_review_events", pa.table({
+        "decision": pa.array([], pa.string()),
+        "witness_key": pa.array([], pa.string()),
+        "external_native_id": pa.array([], pa.string()),
+        "audience": pa.array([], pa.string()),
+    }))
+    con.register("ct_witness_appearances", pa.table({"audience": pa.array([], pa.string())}))
+    con.register("witness_appearance_decisions", pa.table({
+        "audience": pa.array([], pa.string()),
+        "witness_key": pa.array([], pa.string()),
+        "lda_lobbyist_id": pa.array([], pa.string()),
+    }))
+    wit_sql = wit_rule["query"].replace("${object}", "witness_appearance_decisions")
+
+    # Held key marked internal_evidence_only -> exempted (0 violations).
+    con.register("entity_identifiers", pa.table({
+        "entity_kind": pa.array(["person"], pa.string()),
+        "person_id": pa.array(["person:0000000000000001"], pa.string()),
+        "source_system": pa.array(["ct_witness_appearance"], pa.string()),
+        "source_identifier": pa.array([held_key], pa.string()),
+        "is_primary": pa.array([False], pa.bool_()),
+        "audience": pa.array(["internal_evidence_only"], pa.string()),
+    }))
+    assert int(con.execute(wit_sql).fetchone()[0]) == 0
+
+    # Non-held key marked internal_evidence_only -> NOT exempted (1 violation).
+    con.register("entity_identifiers", pa.table({
+        "entity_kind": pa.array(["person"], pa.string()),
+        "person_id": pa.array(["person:0000000000000001"], pa.string()),
+        "source_system": pa.array(["ct_witness_appearance"], pa.string()),
+        "source_identifier": pa.array(["deadbeefdeadbeef"], pa.string()),
+        "is_primary": pa.array([False], pa.bool_()),
+        "audience": pa.array(["internal_evidence_only"], pa.string()),
+    }))
+    assert int(con.execute(wit_sql).fetchone()[0]) == 1
+
+    # Held key with NULL audience -> NOT exempted (1 violation; fail-closed against SQL 3VL).
+    con.register("entity_identifiers", pa.table({
+        "entity_kind": pa.array(["person"], pa.string()),
+        "person_id": pa.array(["person:0000000000000001"], pa.string()),
+        "source_system": pa.array(["ct_witness_appearance"], pa.string()),
+        "source_identifier": pa.array([held_key], pa.string()),
+        "is_primary": pa.array([False], pa.bool_()),
+        "audience": pa.array([None], pa.string()),
+    }))
+    assert int(con.execute(wit_sql).fetchone()[0]) == 1

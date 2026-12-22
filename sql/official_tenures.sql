@@ -35,10 +35,25 @@ WHERE date_precision IN ('year', 'month', 'exact_day', 'congress')
            AND range_through >= make_date(year(valid_from), 12, 31))
        OR (range_from <= date_trunc('year', valid_through)
            AND range_through >= make_date(year(valid_through), 12, 31)))
-  -- Membership reported only at Congress level supports the full term
-  -- query. It supplies no evidence for a particular day inside the term.
+  -- Membership reported only at Congress level supports queries covering the
+  -- whole episode or at least one complete odd-year two-year Congress term
+  -- [Jan 3 of odd Y, Jan 2 of Y+2] contained inside the episode. It supplies
+  -- no evidence for a single day or partial Congress inside the term.
   AND (date_precision <> 'congress'
-       OR (range_from <= valid_from AND range_through >= valid_through))
+       OR (range_from <= valid_from AND range_through >= valid_through)
+       OR (
+         valid_through IS NOT NULL
+         AND make_date(
+           CASE
+             WHEN year(greatest(range_from, valid_from)) % 2 = 1
+              AND greatest(range_from, valid_from) <= make_date(year(greatest(range_from, valid_from)), 1, 3)
+               THEN year(greatest(range_from, valid_from))
+             WHEN year(greatest(range_from, valid_from)) % 2 = 1
+               THEN year(greatest(range_from, valid_from)) + 2
+             ELSE year(greatest(range_from, valid_from)) + 1
+           END + 2, 1, 2
+         ) <= least(range_through, valid_through)
+       ))
   AND (CASE date_precision
          WHEN 'year' THEN make_date(year(valid_from), 12, 31)
          WHEN 'month' THEN last_day(valid_from)

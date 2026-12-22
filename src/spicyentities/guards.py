@@ -588,7 +588,7 @@ SELECT COUNT(*) AS violations FROM neg JOIN reach ON reach.origin = neg.a AND re
     ))
     rules.append(_rule(
         "guard:merge-gives-two-once-per-entity-values",
-        f"No entity, after identity-equivalence merges, may hold two overlapping validity intervals of a once_per_entity scheme ({', '.join(once)}; read from the RefSpec definitions' multiplicity), including end-dated intervals. Historical reason='merged' predecessors properly end-dated on or before redirect.since stay distinct from their pre-merger peers.",
+        f"No entity, after identity-equivalence merges, may hold two overlapping validity intervals of a once_per_entity scheme ({', '.join(once)}; read from the RefSpec definitions' multiplicity), including end-dated intervals. Historical organization reason='merged' predecessors properly end-dated on or before redirect.since stay distinct from their pre-merger peers.",
         _MERGE_EDGES + f"""
 reach(origin, entity_id) AS (
   SELECT a AS origin, a AS entity_id FROM edge
@@ -599,7 +599,7 @@ comp AS (SELECT origin AS entity_id, MIN(entity_id) AS rep FROM reach GROUP BY o
 once_vals AS (
   SELECT COALESCE(comp.rep, idx.entity_id) AS rep, idx.entity_id, idx.entity_kind, idx.source_system,
          idx.source_identifier, idx.valid_from, idx.valid_through,
-         CASE WHEN r.superseded_id IS NOT NULL AND r.reason = 'merged'
+         CASE WHEN idx.entity_kind = 'organization' AND r.superseded_id IS NOT NULL AND r.reason = 'merged'
                    AND idx.valid_through IS NOT NULL AND idx.valid_through <= r.since
               THEN 1 ELSE 0 END AS ended_by_merge
   FROM idx
@@ -1009,9 +1009,9 @@ SELECT
   (SELECT COUNT(*) FROM entity_identifiers AS i
    JOIN internal_spine AS s
      ON s.entity_kind = i.entity_kind AND s.entity_id = COALESCE(i.person_id, i.org_id)
-   WHERE i.audience = 'publishable')
+   WHERE COALESCE(i.audience, '') <> 'internal_evidence_only')
   + (SELECT COUNT(*) FROM entity_identifiers
-     WHERE audience = 'publishable'
+     WHERE COALESCE(audience, '') <> 'internal_evidence_only'
        AND source_system = 'ct_witness_appearance'
        AND source_identifier IN ({_in(WITNESS_REVISION_HOLDS)}))
   AS violations
@@ -1572,7 +1572,7 @@ published_wks AS (
 ),
 witness_people AS (
   SELECT DISTINCT p.person_id FROM people AS p JOIN entity_identifiers AS i ON i.person_id = p.person_id
-  WHERE p.audience <> 'internal_evidence_only' AND i.entity_kind = 'person' AND i.source_system = {system}
+  WHERE COALESCE(p.audience, '') <> 'internal_evidence_only' AND i.entity_kind = 'person' AND i.source_system = {system}
 ),
 unbacked_pub_witness_ids AS (
   SELECT i.person_id, i.source_identifier
@@ -1582,8 +1582,11 @@ unbacked_pub_witness_ids AS (
   LEFT JOIN valid_admissions AS va ON va.anchor_witness_key = i.source_identifier
   WHERE i.entity_kind = 'person'
     AND i.source_system = {system}
-    AND p.audience <> 'internal_evidence_only'
-    AND i.audience <> 'internal_evidence_only'
+    AND COALESCE(p.audience, '') <> 'internal_evidence_only'
+    AND NOT (
+      COALESCE(i.audience, '') = 'internal_evidence_only'
+      AND COALESCE(i.source_identifier, '') IN ({_in(WITNESS_REVISION_HOLDS)})
+    )
     AND pw.wk IS NULL
     AND NOT (
       i.is_primary = true
@@ -2153,7 +2156,7 @@ WHERE {_like_any('asserted_by', ('%contribut%', '%receipt%', '%itcont%', '%indiv
     # positive judgements, matching answers/projected-relationships), so the check stays well within the pool.
     rules.append(_rule(
         "guard:relationship-audience",
-        "A publishable edge, and a publishable projected edge, names only publishable entities at as_of (direct identifiers or mention resolutions).",
+        "A publishable edge, and a publishable projected edge, names only publishable entities and publishable identifiers at as_of (direct identifiers or mention resolutions).",
         f"""
 WITH aud AS (
   SELECT person_id AS entity_id, audience FROM people UNION ALL SELECT org_id, audience FROM organizations
@@ -2175,7 +2178,10 @@ direct_pub AS (
   LEFT JOIN aud ON aud.entity_id = COALESCE(r.current_id, COALESCE(i.person_id, i.org_id))
   WHERE {_valid_at("i", _AS_OF)}
   GROUP BY i.source_system, i.source_identifier
-  HAVING MIN(COALESCE(aud.audience, '')) = 'publishable' AND MAX(COALESCE(aud.audience, '')) = 'publishable'
+  HAVING MIN(COALESCE(aud.audience, '')) = 'publishable'
+     AND MAX(COALESCE(aud.audience, '')) = 'publishable'
+     AND MIN(COALESCE(i.audience, '')) = 'publishable'
+     AND MAX(COALESCE(i.audience, '')) = 'publishable'
 ),
 mention_j AS (
   SELECT j.right_source_system AS source_system, j.right_source_identifier AS source_identifier,
@@ -2197,7 +2203,10 @@ mention_pub AS (
   LEFT JOIN aud ON aud.entity_id = COALESCE(r.current_id, COALESCE(i.person_id, i.org_id))
   WHERE {_valid_at("i", _AS_OF)}
   GROUP BY m.source_system, m.source_identifier
-  HAVING MIN(COALESCE(aud.audience, '')) = 'publishable' AND MAX(COALESCE(aud.audience, '')) = 'publishable'
+  HAVING MIN(COALESCE(aud.audience, '')) = 'publishable'
+     AND MAX(COALESCE(aud.audience, '')) = 'publishable'
+     AND MIN(COALESCE(i.audience, '')) = 'publishable'
+     AND MAX(COALESCE(i.audience, '')) = 'publishable'
 ),
 pub_endpoint AS (
   SELECT source_system, source_identifier FROM direct_pub

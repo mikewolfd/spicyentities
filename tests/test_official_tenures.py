@@ -72,11 +72,11 @@ def _project_rows(con, rows, as_of):
           ('org:2', 'publishable')
         ) t(org_id, audience);
         CREATE TABLE entity_identifiers AS SELECT * FROM (VALUES
-          ('ct_witness_appearance','aaaaaaaaaaaaaaaa','person:1',NULL,NULL::DATE,NULL::DATE),
-          ('bioguide','B001236','person:1', NULL,NULL::DATE,NULL::DATE),
-          ('house_committee','ssaf00',NULL,'org:1',NULL::DATE,NULL::DATE),
-          ('house_committee','ssag00',NULL,'org:2',NULL::DATE,NULL::DATE)
-        ) t(source_system, source_identifier, person_id, org_id, valid_from, valid_through);
+          ('ct_witness_appearance','aaaaaaaaaaaaaaaa','person:1',NULL,NULL::DATE,NULL::DATE,'publishable'),
+          ('bioguide','B001236','person:1', NULL,NULL::DATE,NULL::DATE,'publishable'),
+          ('house_committee','ssaf00',NULL,'org:1',NULL::DATE,NULL::DATE,'publishable'),
+          ('house_committee','ssag00',NULL,'org:2',NULL::DATE,NULL::DATE,'publishable')
+        ) t(source_system, source_identifier, person_id, org_id, valid_from, valid_through, audience);
         CREATE TABLE entity_redirects (superseded_id VARCHAR, current_id VARCHAR);
         CREATE TABLE entity_judgements (left_source_system VARCHAR,left_source_identifier VARCHAR,
                right_source_system VARCHAR,right_source_identifier VARCHAR,judgement VARCHAR,retracted_at TIMESTAMP);
@@ -200,6 +200,38 @@ def test_congress_level_assignment_requires_whole_term_query():
                        WHERE audience='publishable'""")
         assert not con.execute("FROM official_tenures(DATE '2025-01-03', DATE '2025-01-03')").fetchall()
         assert len(con.execute("FROM official_tenures(DATE '2025-01-03', DATE '2025-02-02')").fetchall()) == 1
+
+
+def test_multi_congress_coalesced_assignment_matches_each_full_congress_and_refuses_partials():
+    rows = [
+        _edge("committee_member", ("bioguide", BIO), ("house_committee", SEAT),
+              DAY("2021-01-03"), "congress:committee-assignments", "congress#117",
+              valid_through=DAY("2023-01-02"), validity="congress") | {"audience": "publishable"},
+        _edge("committee_member", ("bioguide", BIO), ("house_committee", SEAT),
+              DAY("2023-01-03"), "congress:committee-assignments", "congress#118",
+              valid_through=DAY("2025-01-02"), validity="congress") | {"audience": "publishable"},
+    ]
+    with duckdb.connect() as con:
+        _project_rows(con, rows, "2026-11-22")
+        assert con.execute(
+            "SELECT valid_from, valid_through, date_precision FROM relationship_episodes"
+        ).fetchall() == [(DAY("2021-01-03"), DAY("2025-01-02"), "congress")]
+
+        def matches(start: str, end: str) -> int:
+            return con.execute(
+                "SELECT count(*) FROM official_tenures(?::DATE, ?::DATE)", [start, end]
+            ).fetchone()[0]
+
+        # Full single Congresses (117th and 118th) and the full coalesced span match.
+        assert matches("2021-01-03", "2023-01-02") == 1
+        assert matches("2023-01-03", "2025-01-02") == 1
+        assert matches("2021-01-03", "2025-01-02") == 1
+        # Single days, partial Congresses, and cross-boundary 2-year windows must not match.
+        assert matches("2023-06-01", "2023-06-01") == 0
+        assert matches("2023-01-03", "2023-01-03") == 0
+        assert matches("2023-01-04", "2025-01-02") == 0
+        assert matches("2023-01-03", "2025-01-01") == 0
+        assert matches("2022-01-01", "2024-01-01") == 0
 
 
 def test_disclosures_of_prior_service_only_support_observed_filing_years():

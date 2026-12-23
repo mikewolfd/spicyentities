@@ -18,7 +18,7 @@
       "name": "sec-capital-markets",
       "version": "1.0.0",
       "export_tier": "public_clean",
-      "mint_tier": "hybrid",
+      "mint_tier": "tier1_minted",
       "order": 310
     },
     {
@@ -132,24 +132,24 @@
     "sql_guards": [
       {
         "name": "guard:sec-adv-individuals-internal",
-        "description": "Natural-person Form ADV Schedule A/B owners (DE/FE/I = 'I') must never mint into publishable people or publishable relationships.",
+        "description": "Natural-person Form ADV Schedule A/B owners (DE/FE/I = 'I') must remain strictly internal_evidence_only across both entity_relationships and projected_relationships (${object}), including 1-hop entity_redirects to people.",
         "target": "answers/projected-relationships",
         "mustBe": 0,
-        "query": "SELECT COUNT(*) AS violations FROM entity_relationships WHERE asserted_by = 'sec:foia-adv-schedule-ab' AND (subject_kind = 'person' OR object_kind = 'person') AND audience = 'publishable'"
+        "query": "WITH person_ids AS (SELECT person_id AS entity_id FROM people UNION SELECT superseded_id AS entity_id FROM entity_redirects WHERE entity_kind = 'person' OR current_id IN (SELECT person_id FROM people) UNION SELECT current_id AS entity_id FROM entity_redirects WHERE entity_kind = 'person' OR reason = 'rekinded') SELECT (SELECT COUNT(*) FROM entity_relationships AS e LEFT JOIN entity_identifiers AS si ON si.source_system = e.subject_system AND si.source_identifier = e.subject_identifier LEFT JOIN entity_redirects AS sr ON sr.superseded_id = COALESCE(si.person_id, si.org_id) LEFT JOIN person_ids AS sp ON sp.entity_id = COALESCE(sr.current_id, si.person_id, si.org_id) LEFT JOIN entity_identifiers AS oi ON oi.source_system = e.object_system AND oi.source_identifier = e.object_identifier LEFT JOIN entity_redirects AS orr ON orr.superseded_id = COALESCE(oi.person_id, oi.org_id) LEFT JOIN person_ids AS op ON op.entity_id = COALESCE(orr.current_id, oi.person_id, oi.org_id) WHERE lower(COALESCE(e.asserted_by, '')) LIKE '%sec:foia-adv-schedule-ab%' AND COALESCE(e.audience, '') <> 'internal_evidence_only' AND (e.subject_kind = 'person' OR e.object_kind = 'person' OR sp.entity_id IS NOT NULL OR op.entity_id IS NOT NULL)) + (SELECT COUNT(*) FROM ${object} AS p LEFT JOIN entity_redirects AS psr ON psr.superseded_id = p.subject_entity_id LEFT JOIN person_ids AS sp ON sp.entity_id = COALESCE(psr.current_id, p.subject_entity_id) LEFT JOIN entity_redirects AS por ON por.superseded_id = p.object_entity_id LEFT JOIN person_ids AS op ON op.entity_id = COALESCE(por.current_id, p.object_entity_id) WHERE lower(COALESCE(p.asserted_by, '')) LIKE '%sec:foia-adv-schedule-ab%' AND COALESCE(p.audience, '') <> 'internal_evidence_only' AND (p.subject_kind = 'person' OR p.object_kind = 'person' OR sp.entity_id IS NOT NULL OR op.entity_id IS NOT NULL)) AS violations"
       },
       {
         "name": "guard:sec-formd-relatedpersons-internal",
-        "description": "SEC Form D RELATEDPERSONS must remain strictly internal_evidence_only and never mint into publishable people or relationships.",
+        "description": "SEC Form D RELATEDPERSONS must remain strictly internal_evidence_only across both entity_relationships and projected_relationships (${object}), catching relatedperson, related_person, formd_rp, and sec-formd-rp: markers.",
         "target": "answers/projected-relationships",
         "mustBe": 0,
-        "query": "SELECT COUNT(*) AS violations FROM entity_relationships WHERE lower(evidence_locator) LIKE '%relatedperson%' AND audience = 'publishable'"
+        "query": "WITH formd_rp_edges AS (SELECT relationship_key FROM entity_relationships WHERE lower(COALESCE(evidence_locator, '')) LIKE '%relatedperson%' OR lower(COALESCE(evidence_locator, '')) LIKE '%related_person%' OR lower(COALESCE(evidence_locator, '')) LIKE '%formd_rp%' OR lower(COALESCE(evidence_locator, '')) LIKE '%sec-formd-rp:%' OR lower(COALESCE(subject_identifier, '')) LIKE 'sec-formd-rp:%' OR lower(COALESCE(object_identifier, '')) LIKE 'sec-formd-rp:%' OR lower(COALESCE(role_detail, '')) LIKE '%related_person%' OR lower(COALESCE(role_detail, '')) LIKE '%relatedperson%') SELECT (SELECT COUNT(*) FROM entity_relationships AS e WHERE COALESCE(e.audience, '') <> 'internal_evidence_only' AND (lower(COALESCE(e.evidence_locator, '')) LIKE '%relatedperson%' OR lower(COALESCE(e.evidence_locator, '')) LIKE '%related_person%' OR lower(COALESCE(e.evidence_locator, '')) LIKE '%formd_rp%' OR lower(COALESCE(e.evidence_locator, '')) LIKE '%sec-formd-rp:%' OR lower(COALESCE(e.subject_identifier, '')) LIKE 'sec-formd-rp:%' OR lower(COALESCE(e.object_identifier, '')) LIKE 'sec-formd-rp:%' OR lower(COALESCE(e.role_detail, '')) LIKE '%related_person%' OR lower(COALESCE(e.role_detail, '')) LIKE '%relatedperson%')) + (SELECT COUNT(*) FROM ${object} AS p LEFT JOIN formd_rp_edges AS f ON f.relationship_key = p.relationship_key WHERE COALESCE(p.audience, '') <> 'internal_evidence_only' AND (f.relationship_key IS NOT NULL OR lower(COALESCE(p.subject_entity_id, '')) LIKE '%sec-formd-rp:%' OR lower(COALESCE(p.object_entity_id, '')) LIKE '%sec-formd-rp:%' OR lower(COALESCE(p.role_detail, '')) LIKE '%related_person%' OR lower(COALESCE(p.role_detail, '')) LIKE '%relatedperson%')) AS violations"
       },
       {
         "name": "guard:no-ein-merge",
-        "description": "No current positive judgement may merge organizations on bare EIN (including IRS Form 990 Schedule R).",
+        "description": "No current positive judgement may merge organizations on bare EIN and no organization may use EIN as a primary entity anchor.",
         "target": "answers/entity-resolution",
         "mustBe": 0,
-        "query": "SELECT COUNT(*) AS violations FROM entity_judgements WHERE retracted_at IS NULL AND judgement = 'positive' AND (left_source_system = 'ein' OR right_source_system = 'ein')"
+        "query": "SELECT (SELECT COUNT(*) FROM entity_judgements WHERE retracted_at IS NULL AND judgement = 'positive' AND (left_source_system = 'ein' OR right_source_system = 'ein')) + (SELECT COUNT(*) FROM entity_identifiers WHERE source_system = 'ein' AND is_primary = TRUE) AS violations"
       }
     ]
   },

@@ -1,8 +1,11 @@
 """All-year production IRS Form 990 Schedule R connector (`ss-ff6a`, `ss-8lov`).
 
 Production upgrade of Wave 2D's 1-archive local canary (`schedule_r_canary.py`):
-- Processes complete multi-year `irs990_schedule_r` + `irs990_filings` generations
-  with strict SHA-256 input-pin verification and zero remote downloads.
+- Processes complete multi-year ``irs990_schedule_r`` + ``irs990_filings`` generations
+  using single or multi-partition concrete file pins (``schedule_r``, ``schedule_r:*``,
+  ``schedule_r/*``; ``irs990_filings``, ``irs990_filings:*``, ``irs990_filings/*``),
+  digest-verified via ``verify_input_pin()`` while refusing unverified directory pins
+  and remote URLs fail-closed.
 - **Scope Isolation:** Reads strictly Parts II, III, and IV
   (``IdRelatedTaxExemptOrgGrp``, ``IdRelatedOrgTxblPartnershipGrp``,
   ``IdRelatedOrgTxblCorpTrGrp``). Strictly excludes Part V dollar transactions
@@ -10,8 +13,8 @@ Production upgrade of Wave 2D's 1-archive local canary (`schedule_r_canary.py`):
 - **Gaps-and-Islands Tax-Year Episode Collapse:** Joins ``irs990_filings`` for true
   ``tax_year`` (never assumes ``submission_year == tax_year``) and collapses
   contiguous tax-year filings (``tax_year - LAG(tax_year) <= 1``) per
-  ``(relationship_type, subject, object)`` into one dated episode, keeping non-contiguous
-  tenures as separate episodes.
+  ``(relationship_type, subject, object)`` into one dated episode with deterministic
+  ``struct_pack`` tie-breaking on ``arg_min``, keeping non-contiguous tenures separate.
 - **Strict EIN Hygiene & ZERO EIN Merges:** Strips
   ``absent``, ``empty``, ``invalid_format``, ``all_zero``, ``all_nines``,
   ``same_as_filer``, ``not_applicable``, and synthetic placeholder EINs from EIN
@@ -24,9 +27,11 @@ Production upgrade of Wave 2D's 1-archive local canary (`schedule_r_canary.py`):
     (directed ``controlled_related_org -> controlling_exempt_filer_org``; NULL and
     FALSE are NEVER inferred as controlled);
   - ``fiscally_sponsored_by``: Part II when ``controlled_organization IS NOT TRUE``
-    and explicit fiscal-sponsorship wording appears in the filing's Schedule R
-    primary-activity / controller / native XML record (directed
-    ``sponsored_related_org -> sponsor_filer_org``);
+    and ``PrimaryActivitiesTxt`` (not org names or full XML) contains explicit
+    passive/project sponsorship phrasing excluding negations
+    (``fiscally sponsored``, ``fiscal sponsorship project``, ``sponsored project``),
+    directed ``sponsored_related_org -> sponsor_filer_org``; ambiguous
+    ``fiscal sponsor`` mentions route safely to ``affiliated_exempt_org``;
   - ``affiliated_exempt_org``: Part II when non-controlled and non-sponsored
     (directed ``filer_org -> related_org``);
   - ``related_taxable_org``: Parts III/IV when non-controlled
@@ -39,6 +44,7 @@ Production upgrade of Wave 2D's 1-archive local canary (`schedule_r_canary.py`):
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -66,7 +72,9 @@ from spicyentities.connector_spec import (
 from spicyentities.names import normalized_sql
 from spicyentities.nonprofit_review import _BRIDGE_MACROS
 
-CANARY_ARCHIVE_SHA256 = "7c23a1be7eca07a7d1c00088369df03fa308fef6f3ba54fae762cc71bed78452"
+CANARY_ARCHIVE_SHA256 = (
+    "7c23a1be7eca07a7d1c00088369df03fa308fef6f3ba54fae762cc71bed78452"
+)
 
 ALLOWED_SCHEDULE_R_ANCHOR_SYSTEMS: tuple[str, ...] = (
     "sam",
@@ -100,7 +108,11 @@ STRIPPED_EIN_STATUSES: tuple[str, ...] = (
 ANOMALOUS_EIN_STATUSES: tuple[str, ...] = ("same_as_filer", "all_zero", "all_nines")
 
 _REMOTE_SCHEME_RE = re.compile(r"(?i)^(?:https?|s3|r2|gs|ftp)://")
-_FISCAL_SPONSOR_SQL_REGEX = r"(?i)\bfiscal(?:ly)?\s+sponsor(?:ed|ship)?\b"
+# P1-3: Explicit passive/project fiscal sponsorship phrasing ONLY (DuckDB RE2-compatible);
+# negations ("not fiscally sponsored", "no sponsored project", "non-fiscally sponsored") are excluded,
+# and ambiguous "fiscal sponsor" / "fiscal sponsorship program" phrases stay affiliated_exempt_org.
+_FISCAL_SPONSORED_POS_RE = r"(?i)\b(?:fiscally\s+sponsored|fiscal\s+sponsorship\s+project|sponsored\s+project)\b"
+_FISCAL_SPONSORED_NEG_RE = r"(?i)\b(?:not|no|non-)\s*(?:a\s+)?(?:fiscally\s+sponsored|fiscal\s+sponsorship\s+project|sponsored\s+project)\b"
 
 SCHEDULE_R_VISUAL_REVIEW_REF = RawVisualReviewRef(
     ticket_id="ss-ff6a",
@@ -130,11 +142,14 @@ def _connect_duckdb(scratch_dir: Path | None = None) -> duckdb.DuckDBPyConnectio
     return con
 
 
-def _register_parquet_glob_safe(con: duckdb.DuckDBPyConnection, view_name: str, path: Path) -> None:
+def _register_parquet_glob_safe(
+    con: duckdb.DuckDBPyConnection, view_name: str, path: Path
+) -> None:
     resolved = Path(path)
-    if resolved.is_dir():
-        con.register(view_name, ds.dataset(resolved, format="parquet", partitioning="hive"))
-        return
+    if not resolved.is_file():
+        raise ValueError(
+            f"Schedule R refuses non-file / unverified directory Parquet path: {resolved}"
+        )
     raw = str(resolved)
     if any(ch in raw for ch in "*?[]"):
         con.register(view_name, ds.dataset(resolved, format="parquet"))
@@ -142,11 +157,65 @@ def _register_parquet_glob_safe(con: duckdb.DuckDBPyConnection, view_name: str, 
         con.register(view_name, con.read_parquet(raw))
 
 
-def _assert_local_pin(pin: ConnectorInputPin) -> None:
+def _assert_local_file_pin(pin: ConnectorInputPin) -> None:
     if _REMOTE_SCHEME_RE.match(str(pin.path)):
         raise ValueError(f"Schedule R connector forbids remote paths: {pin.path}")
+    if pin.path.is_dir():
+        raise ValueError(
+            f"Schedule R connector refuses unverified directory pin (pass concrete file pins): {pin.path}"
+        )
     if not pin.path.is_file():
         raise FileNotFoundError(f"Schedule R local input file missing: {pin.path}")
+
+
+def _collect_verified_pins(
+    input_pins: Mapping[str, ConnectorInputPin],
+    *,
+    prefix: str,
+    explicit_pin: ConnectorInputPin | None,
+) -> list[tuple[ConnectorInputPin, str]]:
+    """Collect and digest-verify concrete Parquet file pins matching ``prefix``, ``prefix:*``, or ``prefix/*``."""
+    pins_to_verify: list[ConnectorInputPin] = []
+    if explicit_pin is not None:
+        pins_to_verify.append(explicit_pin)
+    else:
+        matched_keys = sorted(
+            k
+            for k in input_pins
+            if k == prefix or k.startswith(f"{prefix}:") or k.startswith(f"{prefix}/")
+        )
+        pins_to_verify.extend(input_pins[k] for k in matched_keys)
+    if not pins_to_verify:
+        raise ValueError(
+            f"ScheduleRConnector requires concrete local file pin(s) matching {prefix!r} (or {prefix + ':*'!r})"
+        )
+    verified: list[tuple[ConnectorInputPin, str]] = []
+    for pin in pins_to_verify:
+        _assert_local_file_pin(pin)
+        actual_sha, _ = verify_input_pin(pin)
+        verified.append((pin, actual_sha))
+    return verified
+
+
+def _register_verified_parquet_union(
+    con: duckdb.DuckDBPyConnection,
+    view_name: str,
+    verified_pins: Sequence[tuple[ConnectorInputPin, str]],
+    *,
+    tag_sha_col: str | None = None,
+) -> None:
+    """Register one or more digest-verified concrete Parquet file pins as a single DuckDB view."""
+    selects: list[str] = []
+    for idx, (pin, sha) in enumerate(verified_pins):
+        sub_view = f"__{view_name}_part_{idx}"
+        _register_parquet_glob_safe(con, sub_view, pin.path)
+        if tag_sha_col is not None:
+            selects.append(f"SELECT *, '{sha}' AS {tag_sha_col} FROM {sub_view}")
+        else:
+            selects.append(f"SELECT * FROM {sub_view}")
+    con.execute(
+        f"CREATE TEMP VIEW {view_name} AS " + " UNION ALL BY NAME ".join(selects)
+    )
 
 
 @dataclass
@@ -168,13 +237,16 @@ class ScheduleRConnector:
             private_individuals_internal=True,
             notes=(
                 "All-year IRS Form 990 Schedule R Parts II-IV org relationships only; excludes Part V "
-                "dollar transactions, collapses contiguous tax years via gaps-and-islands, strips "
-                "unusable/placeholder EINs, never merges organizations on EIN, and uses org_mention "
-                "audit handles to guarantee zero open_held_keys collisions."
+                "dollar transactions, collapses contiguous tax years via gaps-and-islands with "
+                "deterministic arg_min tie-breakers, supports multi-partition concrete file pins, "
+                "strips unusable/placeholder EINs, never merges organizations on EIN, and uses "
+                "org_mention audit handles to guarantee zero open_held_keys collisions."
             ),
         )
     )
-    raw_visual_review_ref: RawVisualReviewRef = field(default_factory=lambda: SCHEDULE_R_VISUAL_REVIEW_REF)
+    raw_visual_review_ref: RawVisualReviewRef = field(
+        default_factory=lambda: SCHEDULE_R_VISUAL_REVIEW_REF
+    )
     lineage_entry_ref: str = "evaluation/lineage.md#irs-form990-schedule-r-all-year"
     identifier_systems: tuple[str, ...] = (
         "ein",
@@ -193,19 +265,13 @@ class ScheduleRConnector:
     )
     asserters: tuple[str, ...] = (SCHEDULE_R_ASSERTER,)
 
-    def _resolve_pins(self, ctx: ConnectorContext) -> tuple[ConnectorInputPin, ConnectorInputPin]:
-        sr = self.schedule_r_pin or ctx.input_pins.get("schedule_r")
-        fl = self.filings_pin or ctx.input_pins.get("irs990_filings")
-        if sr is None or fl is None:
-            raise ValueError("ScheduleRConnector requires local 'schedule_r' and 'irs990_filings' pins")
-        return sr, fl
-
     def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
-        sr_pin, fl_pin = self._resolve_pins(ctx)
-        _assert_local_pin(sr_pin)
-        _assert_local_pin(fl_pin)
-        sr_sha, _ = verify_input_pin(sr_pin)
-        verify_input_pin(fl_pin)
+        sr_verified = _collect_verified_pins(
+            ctx.input_pins, prefix="schedule_r", explicit_pin=self.schedule_r_pin
+        )
+        fl_verified = _collect_verified_pins(
+            ctx.input_pins, prefix="irs990_filings", explicit_pin=self.filings_pin
+        )
 
         orgs_path = ctx.base_tables.get("linked/organizations")
         ids_path = ctx.base_tables.get("linked/entity-identifiers")
@@ -215,7 +281,9 @@ class ScheduleRConnector:
                 "and base_tables['linked/entity-identifiers']"
             )
         labels_path = ctx.base_tables.get("linked/entity-labels")
-        created_at = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
+        created_at = datetime(
+            ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC
+        )
 
         con = _connect_duckdb(ctx.scratch_dir / "duckdb-tmp")
         try:
@@ -230,10 +298,14 @@ class ScheduleRConnector:
                     "SELECT NULL::VARCHAR AS entity_kind, NULL::VARCHAR AS entity_id, "
                     "NULL::VARCHAR AS label_kind, NULL::VARCHAR AS label WHERE FALSE"
                 )
-            _register_parquet_glob_safe(con, "raw_schedule_r", sr_pin.path)
-            _register_parquet_glob_safe(con, "raw_filings", fl_pin.path)
+            _register_verified_parquet_union(
+                con, "raw_schedule_r", sr_verified, tag_sha_col="_pin_sha256"
+            )
+            _register_verified_parquet_union(con, "raw_filings", fl_verified)
 
-            sr_cols = {row[0] for row in con.execute("DESCRIBE raw_schedule_r").fetchall()}
+            sr_cols = {
+                row[0] for row in con.execute("DESCRIBE raw_schedule_r").fetchall()
+            }
             req_sr = {
                 "filing_id",
                 "ein",
@@ -246,17 +318,22 @@ class ScheduleRConnector:
                 "entry_ordinal",
             }
             if missing := sorted(req_sr - sr_cols):
-                raise ValueError(f"schedule_r input missing required columns: {missing}")
+                raise ValueError(
+                    f"schedule_r input missing required columns: {missing}"
+                )
 
-            # Verify no statutory-wall donor/contribution columns leaked into input schema.
             forbidden_cols = {"donor_name", "contributor_name", "contribution_amount"}
             if leaked := sorted(sr_cols & forbidden_cols):
-                raise StatutoryWallViolationError(f"Schedule R input carries forbidden column(s): {leaked}")
+                raise StatutoryWallViolationError(
+                    f"Schedule R input carries forbidden column(s): {leaked}"
+                )
 
             parts_sql = ", ".join(f"'{p}'" for p in ALLOWED_SCHEDULE_R_PARTS)
             elems_sql = ", ".join(f"'{e}'" for e in ALLOWED_SOURCE_ELEMENTS)
             stripped_sql = ", ".join(f"'{s}'" for s in STRIPPED_EIN_STATUSES)
-            allowed_anchor_sql = ", ".join(f"'{s}'" for s in ALLOWED_SCHEDULE_R_ANCHOR_SYSTEMS)
+            allowed_anchor_sql = ", ".join(
+                f"'{s}'" for s in ALLOWED_SCHEDULE_R_ANCHOR_SYSTEMS
+            )
             norm_rel_name = normalized_sql("trim(r.organization_name)")
 
             domicile_expr = (
@@ -265,9 +342,9 @@ class ScheduleRConnector:
                 else (
                     "upper(trim(coalesce("
                     "nullif(regexp_extract(coalesce(r.native_entry_json, ''), "
-                    "'\\}LegalDomicileStateCd\",\"tail\":\"[^\"]*\",\"text\":\"([A-Za-z]{2})\"', 1), ''), "
+                    '\'\\}LegalDomicileStateCd","tail":"[^"]*","text":"([A-Za-z]{2})"\', 1), \'\'), '
                     "nullif(regexp_extract(coalesce(r.native_entry_json, ''), "
-                    "'\\}(?:StateAbbreviationCd|State)\",\"tail\":\"[^\"]*\",\"text\":\"([A-Za-z]{2})\"', 1), ''), "
+                    '\'\\}(?:StateAbbreviationCd|State)","tail":"[^"]*","text":"([A-Za-z]{2})"\', 1), \'\'), '
                     "'')))"
                     if "native_entry_json" in sr_cols
                     else "''"
@@ -278,28 +355,47 @@ class ScheduleRConnector:
                 if "exempt_code_section_raw" in sr_cols
                 else "NULL::VARCHAR"
             )
-            sponsorship_text_parts = []
-            for col in ("primary_activity", "direct_controller_name", "native_entry_json"):
-                if col in sr_cols:
-                    sponsorship_text_parts.append(f"coalesce(r.{col}::VARCHAR, '')")
+            # P1-3: Inspect ONLY PrimaryActivitiesTxt (explicit column or extracted XML node),
+            # NEVER org names or full raw XML!
+            if "primary_activity" in sr_cols:
+                primary_activity_expr = "coalesce(r.primary_activity::VARCHAR, '')"
+            elif "native_entry_json" in sr_cols:
+                primary_activity_expr = (
+                    "coalesce(nullif(regexp_extract(coalesce(r.native_entry_json, ''), "
+                    '\'\\}PrimaryActivitiesTxt","tail":"[^"]*","text":"([^"]+)"\', 1), \'\'), '
+                    "nullif(regexp_extract(coalesce(r.native_entry_json, ''), "
+                    "'\\}PrimaryActivitiesTxt\",\"text\":\"([^\"]+)\"', 1), ''), '')"
+                )
+            else:
+                primary_activity_expr = "''"
+
             sponsorship_expr = (
-                "regexp_matches(" + " || ' ' || ".join(sponsorship_text_parts) + f", '{_FISCAL_SPONSOR_SQL_REGEX}')"
-                if sponsorship_text_parts
-                else "FALSE"
+                f"(regexp_matches({primary_activity_expr}, '{_FISCAL_SPONSORED_POS_RE}') "
+                f"AND NOT regexp_matches({primary_activity_expr}, '{_FISCAL_SPONSORED_NEG_RE}'))"
             )
 
-            base_ids_cols = {row[0] for row in con.execute("DESCRIBE base_ids").fetchall()}
+            base_ids_cols = {
+                row[0] for row in con.execute("DESCRIBE base_ids").fetchall()
+            }
             valid_from_clause = (
-                "AND (valid_from IS NULL OR valid_from <= $as_of)" if "valid_from" in base_ids_cols else ""
+                "AND (valid_from IS NULL OR valid_from <= $as_of)"
+                if "valid_from" in base_ids_cols
+                else ""
             )
             valid_through_clause = (
-                "AND (valid_through IS NULL OR valid_through >= $as_of)" if "valid_through" in base_ids_cols else ""
+                "AND (valid_through IS NULL OR valid_through >= $as_of)"
+                if "valid_through" in base_ids_cols
+                else ""
             )
             i_valid_from_clause = (
-                "AND (i.valid_from IS NULL OR i.valid_from <= $as_of)" if "valid_from" in base_ids_cols else ""
+                "AND (i.valid_from IS NULL OR i.valid_from <= $as_of)"
+                if "valid_from" in base_ids_cols
+                else ""
             )
             i_valid_through_clause = (
-                "AND (i.valid_through IS NULL OR i.valid_through >= $as_of)" if "valid_through" in base_ids_cols else ""
+                "AND (i.valid_through IS NULL OR i.valid_through >= $as_of)"
+                if "valid_through" in base_ids_cols
+                else ""
             )
 
             con.execute(
@@ -377,10 +473,10 @@ class ScheduleRConnector:
                   AND o.status = 'active' AND o.audience = 'publishable'
                   AND bridge_key(l.label) <> '';
 
-                -- Strictly Parts II, III, IV ONLY (Part V dollar transactions & Part VI strictly excluded!).
                 CREATE TEMP TABLE scoped_rows AS
                 SELECT
                     r.filing_id,
+                    r._pin_sha256 AS pin_sha256,
                     trim(coalesce(r.ein::VARCHAR, '')) AS filer_ein,
                     r.part,
                     r.source_element,
@@ -491,6 +587,7 @@ class ScheduleRConnector:
                 CREATE TEMP TABLE unsupported_anchor_filers AS
                 SELECT
                     s.filing_id,
+                    s.pin_sha256,
                     s.entry_ordinal,
                     s.part,
                     s.filer_ein,
@@ -512,7 +609,7 @@ class ScheduleRConnector:
                 """
             )
 
-            # Gaps-and-islands tax-year collapse: contiguous tax years (gap <= 1) merge into 1 episode!
+            # P1-5: Deterministic struct_pack tie-breaking on arg_min in per_year & collapsed!
             rel_claim_tbl = con.execute(
                 """
                 WITH directed AS (
@@ -557,6 +654,7 @@ class ScheduleRConnector:
                         is_controlled,
                         is_fiscally_sponsored,
                         filing_id,
+                        pin_sha256,
                         entry_ordinal,
                         filer_ein,
                         related_ein_raw,
@@ -577,15 +675,16 @@ class ScheduleRConnector:
                         MIN(period_start) AS year_start,
                         MAX(period_end) AS year_end,
                         COUNT(*) AS year_obs,
-                        arg_min(part, entry_ordinal) AS rep_part,
-                        arg_min(exempt_code_section, entry_ordinal) AS rep_exempt_sec,
+                        arg_min(part, struct_pack(ord := entry_ordinal, fid := filing_id)) AS rep_part,
+                        arg_min(exempt_code_section, struct_pack(ord := entry_ordinal, fid := filing_id)) AS rep_exempt_sec,
                         BOOL_OR(is_controlled) AS any_controlled,
                         BOOL_OR(is_fiscally_sponsored) AS any_sponsored,
-                        arg_min(filing_id, entry_ordinal) AS rep_filing_id,
+                        arg_min(filing_id, struct_pack(ord := entry_ordinal, fid := filing_id)) AS rep_filing_id,
+                        arg_min(pin_sha256, struct_pack(ord := entry_ordinal, fid := filing_id)) AS rep_sha256,
                         MIN(entry_ordinal) AS rep_ordinal,
-                        arg_min(filer_ein, entry_ordinal) AS rep_filer_ein,
-                        arg_min(related_ein_raw, entry_ordinal) AS rep_related_ein_raw,
-                        arg_min(effective_ein_status, entry_ordinal) AS rep_ein_status,
+                        arg_min(filer_ein, struct_pack(ord := entry_ordinal, fid := filing_id)) AS rep_filer_ein,
+                        arg_min(related_ein_raw, struct_pack(ord := entry_ordinal, fid := filing_id)) AS rep_related_ein_raw,
+                        arg_min(effective_ein_status, struct_pack(ord := entry_ordinal, fid := filing_id)) AS rep_ein_status,
                         BOOL_AND(both_endpoints_corroborated) AS all_corroborated
                     FROM directed
                     WHERE NOT (subject_system = object_system AND subject_identifier = object_identifier)
@@ -639,15 +738,16 @@ class ScheduleRConnector:
                         MIN(year_start) AS first_observed_on,
                         MAX(year_end) AS last_observed_on,
                         SUM(year_obs) AS observation_count,
-                        arg_min(rep_part, tax_year) AS rep_part,
-                        arg_min(rep_exempt_sec, tax_year) AS rep_exempt_sec,
+                        arg_min(rep_part, struct_pack(yr := tax_year, fid := rep_filing_id)) AS rep_part,
+                        arg_min(rep_exempt_sec, struct_pack(yr := tax_year, fid := rep_filing_id)) AS rep_exempt_sec,
                         BOOL_OR(any_controlled) AS any_controlled,
                         BOOL_OR(any_sponsored) AS any_sponsored,
-                        arg_min(rep_filing_id, tax_year) AS rep_filing_id,
-                        arg_min(rep_ordinal, tax_year) AS rep_ordinal,
-                        arg_min(rep_filer_ein, tax_year) AS rep_filer_ein,
-                        arg_min(rep_related_ein_raw, tax_year) AS rep_related_ein_raw,
-                        arg_min(rep_ein_status, tax_year) AS rep_ein_status,
+                        arg_min(rep_filing_id, struct_pack(yr := tax_year, fid := rep_filing_id)) AS rep_filing_id,
+                        arg_min(rep_sha256, struct_pack(yr := tax_year, fid := rep_filing_id)) AS rep_sha256,
+                        arg_min(rep_ordinal, struct_pack(yr := tax_year, fid := rep_filing_id)) AS rep_ordinal,
+                        arg_min(rep_filer_ein, struct_pack(yr := tax_year, fid := rep_filing_id)) AS rep_filer_ein,
+                        arg_min(rep_related_ein_raw, struct_pack(yr := tax_year, fid := rep_filing_id)) AS rep_related_ein_raw,
+                        arg_min(rep_ein_status, struct_pack(yr := tax_year, fid := rep_filing_id)) AS rep_ein_status,
                         MIN(tax_year) AS first_tax_year,
                         MAX(tax_year) AS last_tax_year,
                         BOOL_AND(all_corroborated) AS all_corroborated
@@ -686,7 +786,7 @@ class ScheduleRConnector:
                         AS role_detail,
                     $asserter::VARCHAR AS asserted_by,
                     $method::VARCHAR AS method_version,
-                    ('spicy-regs:irs990_schedule_r@sha256:' || $sha || '#' || to_json(struct_pack(
+                    ('spicy-regs:irs990_schedule_r@sha256:' || rep_sha256 || '#' || to_json(struct_pack(
                         entry_ordinal := rep_ordinal,
                         filer_ein := rep_filer_ein,
                         filing_id := rep_filing_id,
@@ -704,19 +804,16 @@ class ScheduleRConnector:
                         WHEN all_corroborated THEN 'publishable'
                         ELSE 'internal_evidence_only'
                     END::VARCHAR AS audience,
-                    $sha::VARCHAR AS source_sha256
+                    rep_sha256::VARCHAR AS source_sha256
                 FROM collapsed
                 ORDER BY relationship_type, subject_identifier, object_identifier, valid_from
                 """,
                 {
                     "asserter": SCHEDULE_R_ASSERTER,
                     "method": SCHEDULE_R_METHOD_VERSION,
-                    "sha": sr_sha,
                 },
             ).to_arrow_table()
 
-            # Audit holds use org_mention handles (`schedule-r-audit:<sha16>`, right=None) so
-            # open_held_keys NEVER collides with real catalog anchors!
             anom_sql = ", ".join(f"'{s}'" for s in ANOMALOUS_EIN_STATUSES)
             queue_tbl = con.execute(
                 f"""
@@ -744,7 +841,7 @@ class ScheduleRConnector:
                         'schedule-r-ein-hygiene'::VARCHAR AS category,
                         ('Stripped unusable Schedule R EIN (' || effective_ein_status
                          || '); retained raw text and never merged on EIN')::VARCHAR AS reason,
-                        ('spicy-regs:irs990_schedule_r@sha256:' || $sha || '#' || to_json(struct_pack(
+                        ('spicy-regs:irs990_schedule_r@sha256:' || pin_sha256 || '#' || to_json(struct_pack(
                             entry_ordinal := entry_ordinal,
                             filer_ein := filer_ein,
                             filing_id := filing_id,
@@ -754,7 +851,7 @@ class ScheduleRConnector:
                         ))::VARCHAR)::VARCHAR AS locator,
                         'held'::VARCHAR AS disposition,
                         $ruling::VARCHAR AS ruling,
-                        $sha::VARCHAR AS source_sha256
+                        pin_sha256::VARCHAR AS source_sha256
                     FROM scoped_rows
                     WHERE effective_ein_status IN ({anom_sql})
                 ),
@@ -781,7 +878,7 @@ class ScheduleRConnector:
                         'schedule-r-unsupported-anchor'::VARCHAR AS category,
                         ('Filer primary anchor system ' || raw_anchor_system
                          || ' is outside Schedule R RELATIONSHIP_TYPES signature')::VARCHAR AS reason,
-                        ('spicy-regs:irs990_schedule_r@sha256:' || $sha || '#' || to_json(struct_pack(
+                        ('spicy-regs:irs990_schedule_r@sha256:' || pin_sha256 || '#' || to_json(struct_pack(
                             anchor_system := raw_anchor_system,
                             entry_ordinal := entry_ordinal,
                             filing_id := filing_id,
@@ -789,7 +886,7 @@ class ScheduleRConnector:
                         ))::VARCHAR)::VARCHAR AS locator,
                         'held'::VARCHAR AS disposition,
                         $ruling::VARCHAR AS ruling,
-                        $sha::VARCHAR AS source_sha256
+                        pin_sha256::VARCHAR AS source_sha256
                     FROM unsupported_anchor_filers
                 )
                 SELECT * FROM ein_anomalies
@@ -802,7 +899,6 @@ class ScheduleRConnector:
                     "actor": SCHEDULE_R_ACTOR,
                     "created_at": created_at,
                     "ruling": SCHEDULE_R_QUEUE_RULING,
-                    "sha": sr_sha,
                 },
             ).to_arrow_table()
         finally:
@@ -818,20 +914,31 @@ class ScheduleRConnector:
             if queue_tbl.num_rows > 0
             else JUDGEMENT_OR_QUEUE_SCHEMA.empty_table()
         )
+        all_pins = tuple([p for p, _ in sr_verified] + [p for p, _ in fl_verified])
         output = ConnectorOutput(
             entity_obs=ENTITY_OBS_SCHEMA.empty_table(),
             id_claim=ID_CLAIM_SCHEMA.empty_table(),
             rel_claim=rel_claim,
             label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
             judgement_or_queue=judgement_or_queue,
-            source_pins=(sr_pin, fl_pin),
+            source_pins=all_pins,
         )
-        validate_arrow_table_schema(output.entity_obs, ENTITY_OBS_SCHEMA, label=f"{self.name}.entity_obs")
-        validate_arrow_table_schema(output.id_claim, ID_CLAIM_SCHEMA, label=f"{self.name}.id_claim")
-        validate_arrow_table_schema(output.rel_claim, REL_CLAIM_SCHEMA, label=f"{self.name}.rel_claim")
-        validate_arrow_table_schema(output.label_claim, LABEL_CLAIM_SCHEMA, label=f"{self.name}.label_claim")
         validate_arrow_table_schema(
-            output.judgement_or_queue, JUDGEMENT_OR_QUEUE_SCHEMA, label=f"{self.name}.judgement_or_queue"
+            output.entity_obs, ENTITY_OBS_SCHEMA, label=f"{self.name}.entity_obs"
+        )
+        validate_arrow_table_schema(
+            output.id_claim, ID_CLAIM_SCHEMA, label=f"{self.name}.id_claim"
+        )
+        validate_arrow_table_schema(
+            output.rel_claim, REL_CLAIM_SCHEMA, label=f"{self.name}.rel_claim"
+        )
+        validate_arrow_table_schema(
+            output.label_claim, LABEL_CLAIM_SCHEMA, label=f"{self.name}.label_claim"
+        )
+        validate_arrow_table_schema(
+            output.judgement_or_queue,
+            JUDGEMENT_OR_QUEUE_SCHEMA,
+            label=f"{self.name}.judgement_or_queue",
         )
         return output
 

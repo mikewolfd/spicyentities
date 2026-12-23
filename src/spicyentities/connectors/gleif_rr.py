@@ -1,0 +1,1183 @@
+"""Declarative Wave 3B connector for GLEIF Golden Copy RR-CDF + 5 Crosswalks.
+
+Enforces all three GLEIF Level 2 admission conditions (``evaluation/gleif-profile.md``)
+plus Kill-List #6 composite registration-authority namespacing and crosswalk guards:
+
+1. **Condition 1 (Endpoint Qualification, Fund & Status Hygiene):**
+   - Excludes funds matching ``gleif_profile.py`` (``EntityCategory == 'FUND'``, child of
+     ``IS_SUBFUND_OF`` / ``IS_FEEDER_TO`` / ``IS_FUND-MANAGED_BY``, or registry ID matching
+     ``^S[0-9]{9}$|^805-[0-9]{10}$``).
+   - Admits live active/ISSUED non-fund LEIs involved in valid corroborated accounting
+     consolidations onto existing active ``base`` LEIs or as Tier-2 ``ref_org``
+     (``mint_tier='tier2_ref'``, ``role_or_kind='gleif_legal_entity'``). Never recovers an
+     ID from a parent alone.
+   - Keeps ``LAPSED`` LEIs strictly as date-bounded historical evidence
+     (``valid_through = last_update_date``, ``audience='internal_evidence_only'``).
+   - Holds ``RETIRED``, ``MERGED``, ``DUPLICATE``, ``ANNULLED``, and ``TRANSFERRED`` LEIs
+     in ``review_queue`` (``gleif-status-held``), keyed cleanly on ``org_mention`` with zero
+     ``open_held_keys`` collision.
+   - **ZERO parents from ``repex``** (``guard:gleif-no-repex-edges``): reporting exceptions
+     are strictly read-only audit records and never emit relationship edges.
+
+2. **Condition 2 (Distinct Predicates & Corroboration Tiering):**
+   - Emits distinct predicates ``gleif_direct_parent`` (``IS_DIRECTLY_CONSOLIDATED_BY``)
+     and ``gleif_ultimate_parent`` (``IS_ULTIMATELY_CONSOLIDATED_BY``), never merged into
+     SAM ``ultimate_parent``.
+   - ``ACCOUNTS_FILING`` + ``FULLY_CORROBORATED`` + ``PUBLISHED`` + ``ACTIVE`` (with live
+     non-fund endpoints in period) -> ``audience='publishable'``; all other non-fund
+     consolidations -> ``audience='internal_evidence_only'`` + ``review_queue``
+     (``gleif-uncorroborated-parent-held``, keyed on ``org_mention`` with zero
+     ``open_held_keys`` collision).
+
+3. **Condition 3 (Period Separation & Tarjan SCC Cycle Rejection):**
+   - Derives ``valid_from`` / ``valid_through`` strictly from ``RELATIONSHIP_PERIOD`` while
+     keeping ``ACCOUNTING_PERIOD`` and ``DOCUMENT_FILING_PERIOD`` separated in
+     ``evidence_locator`` JSON.
+   - Runs iterative Tarjan SCC over candidate parent edges (jointly with base parent edges
+     when available), quarantining intra-SCC cycles to ``review_queue``
+     (``gleif-parent-cycle-held``) while preserving acyclic inter-SCC bridges.
+
+4. **Kill #6 & 5 Crosswalks:**
+   - Emits ``gleif_ra_entity`` ALWAYS as composite ``<ra_code>|<jurisdiction>|<native_id>``
+     (excluding sentinel ``RA888888``/``RA999999``).
+   - Crosswalks to ``fdic_cert`` ONLY when ``ra_code == 'RA000744'`` (FDIC — empirically
+     verified against live 2026-12-04 ``lei2`` and ``connectors/banks.py``; strictly
+     refusing SEC EDGAR ``RA000665``, Colorado ``RA000599``, Illinois ``RA000608``,
+     Delaware ``RA000602``, NCUA ``RA000745``, and OCC ``RA000792``) AND FDIC issuer
+     cross-check (normalized bank name + HQ state + active charter) passes.
+   - Emits ``bic`` and ``mic`` secondary ``id_claim`` rows on admitted LEIs; keeps
+     ``isin-lei`` strictly out of org identity claims; respects ``export_tier`` on
+     OpenCorporates ``oc-lei`` (zero public-clean ODbL leakage).
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import re
+import zipfile
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, timedelta
+from hashlib import sha256
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import pyarrow as pa
+import pyarrow.dataset as ds
+import pyarrow.parquet as pq
+
+from spicyentities.connector_spec import (
+    ENTITY_OBS_SCHEMA,
+    ID_CLAIM_SCHEMA,
+    JUDGEMENT_OR_QUEUE_SCHEMA,
+    LABEL_CLAIM_SCHEMA,
+    REL_CLAIM_SCHEMA,
+    ConnectorContext,
+    ConnectorInputPin,
+    ConnectorOutput,
+    ExportTier,
+    MintTier,
+    RawVisualReviewRef,
+    StatutoryWallAttestation,
+    validate_arrow_table_schema,
+    verify_input_pin,
+)
+from spicyentities.connectors.ror_rels import tarjan_scc_cycle_map
+from spicyentities.names import normalize_name
+
+GLEIF_RR_METHOD_VERSION = "gleif-rr-connector@1.0"
+GLEIF_ACTOR = "connector:gleif_rr"
+
+# Empirically verified against live 2026-12-04 GLEIF Golden Copy lei2 + connectors/banks.py:57
+FDIC_GLEIF_RA_CODE = "RA000744"
+SEC_EDGAR_GLEIF_RA_CODE = "RA000665"
+SENTINEL_RA_CODES: frozenset[str] = frozenset({"RA888888", "RA999999"})
+
+HELD_REGISTRATION_STATUSES: frozenset[str] = frozenset(
+    {
+        "RETIRED",
+        "MERGED",
+        "DUPLICATE",
+        "ANNULLED",
+        "TRANSFERRED",
+    }
+)
+FUND_RELATIONSHIP_TYPES: frozenset[str] = frozenset(
+    {
+        "IS_SUBFUND_OF",
+        "IS_FEEDER_TO",
+        "IS_FUND-MANAGED_BY",
+    }
+)
+PREDICATE_BY_RR_TYPE: Mapping[str, str] = {
+    "IS_DIRECTLY_CONSOLIDATED_BY": "gleif_direct_parent",
+    "IS_ULTIMATELY_CONSOLIDATED_BY": "gleif_ultimate_parent",
+}
+
+RULING_STATUS_HELD = "gleif-status-held"
+RULING_UNCORROBORATED_HELD = "gleif-uncorroborated-parent-held"
+RULING_PARENT_CYCLE_HELD = "gleif-parent-cycle-held"
+
+LEI_RE = re.compile(r"^[A-Z0-9]{18}[0-9]{2}$")
+RA_CODE_RE = re.compile(r"^RA[0-9]{6}$")
+JURISDICTION_RE = re.compile(r"^[A-Z]{2}(?:-[A-Z0-9]{1,3})?$")
+GLEIF_RA_ENTITY_RE = re.compile(r"^RA[0-9]{6}\|[A-Z]{2}(?:-[A-Z0-9]{1,3})?\|[^\s\|]{1,64}$")
+FDIC_CERT_RE = re.compile(r"^[1-9][0-9]{0,5}$")
+ISO_BIC_RE = re.compile(r"^[A-Z]{4}[A-Z]{2}[A-Z0-9]{2}(?:[A-Z0-9]{3})?$")
+ISO_MIC_RE = re.compile(r"^[A-Z0-9]{4}$")
+FUND_REGISTRY_ID_RE = re.compile(r"^(?:S[0-9]{9}|805-[0-9]{10})$")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_WS_RE = re.compile(r"\s+")
+
+
+def _clean_text(value: object) -> str:
+    if value is None:
+        return ""
+    return _WS_RE.sub(" ", _CTRL_RE.sub(" ", str(value).replace("\xa0", " "))).strip()
+
+
+def _compact_json(payload: Mapping[str, Any]) -> str:
+    return json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
+
+
+def _mention_hold_id(family: str, *parts: str) -> str:
+    digest = sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+    return f"{family}:{digest}"
+
+
+def format_gleif_ra_entity(
+    ra_code: object,
+    jurisdiction: object,
+    native_id: object,
+) -> str | None:
+    """Format mandatory composite ``<ra_code>|<jurisdiction>|<native_id>`` (killing Kill #6)."""
+    ra = _clean_text(ra_code).upper()
+    jur = _clean_text(jurisdiction).upper()
+    nid = _clean_text(native_id)
+    if not ra or not jur or not nid or ra in SENTINEL_RA_CODES:
+        return None
+    if not RA_CODE_RE.fullmatch(ra) or not JURISDICTION_RE.fullmatch(jur):
+        return None
+    val = f"{ra}|{jur}|{nid}"
+    return val if GLEIF_RA_ENTITY_RE.fullmatch(val) else None
+
+
+def _parse_iso_date(raw: object) -> date | None:
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    text = _clean_text(raw)
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+
+
+def _extract_state_2(region_or_jur: object) -> str | None:
+    text = _clean_text(region_or_jur).upper()
+    if text.startswith("US-") and len(text) == 5 and text[3:].isalpha():
+        return text[3:]
+    if len(text) == 2 and text.isalpha():
+        return text
+    return None
+
+
+def _open_duckdb() -> duckdb.DuckDBPyConnection:
+    con = duckdb.connect(":memory:")
+    con.execute("SET memory_limit = '2GB'")
+    con.execute("SET threads = 3")
+    con.execute("SET preserve_insertion_order = false")
+    con.execute("SET TimeZone = 'UTC'")
+    return con
+
+
+def _register_parquet_literal(con: duckdb.DuckDBPyConnection, view_name: str, parquet_path: Path) -> None:
+    raw = str(parquet_path)
+    if any(ch in raw for ch in "*?[]"):
+        con.register(view_name, ds.dataset(parquet_path, format="parquet"))
+    else:
+        con.register(view_name, con.read_parquet(raw))
+
+
+def _load_base_state(
+    base_tables: Mapping[str, Path],
+) -> tuple[
+    dict[str, str],
+    dict[str, dict[str, Any]],
+    set[tuple[str, str]],
+]:
+    """Load active base LEIs, active base FDIC certs (for RA000744 check), and existing parent edges."""
+    active_leis: dict[str, str] = {}
+    base_fdic_by_cert: dict[str, dict[str, Any]] = {}
+    base_parent_edges: set[tuple[str, str]] = set()
+
+    ids_path = base_tables.get("linked/entity-identifiers")
+    orgs_path = base_tables.get("linked/organizations")
+    rels_path = base_tables.get("linked/entity-relationships")
+    if ids_path is None or not Path(ids_path).is_file():
+        return active_leis, base_fdic_by_cert, base_parent_edges
+
+    con = _open_duckdb()
+    try:
+        _register_parquet_literal(con, "base_ids", Path(ids_path))
+        has_orgs = orgs_path is not None and Path(orgs_path).is_file()
+        if has_orgs:
+            _register_parquet_literal(con, "base_orgs", Path(orgs_path))
+            for lei, org_id in con.execute(
+                """
+                SELECT DISTINCT UPPER(TRIM(i.source_identifier)), i.org_id
+                FROM base_ids AS i
+                JOIN base_orgs AS o ON o.org_id = i.org_id
+                WHERE i.entity_kind = 'organization'
+                  AND i.source_system = 'lei'
+                  AND o.status = 'active'
+                  AND o.audience = 'publishable'
+                """
+            ).fetchall():
+                if lei and LEI_RE.fullmatch(lei):
+                    active_leis[lei] = str(org_id)
+
+            for cert, org_id, cname, st, status in con.execute(
+                """
+                SELECT DISTINCT TRIM(i.source_identifier), i.org_id, o.canonical_name, o.state, o.status
+                FROM base_ids AS i
+                JOIN base_orgs AS o ON o.org_id = i.org_id
+                WHERE i.entity_kind = 'organization'
+                  AND i.source_system = 'fdic_cert'
+                  AND o.audience = 'publishable'
+                """
+            ).fetchall():
+                if cert and FDIC_CERT_RE.fullmatch(cert):
+                    base_fdic_by_cert[cert] = {
+                        "org_id": str(org_id),
+                        "norm_name": normalize_name(str(cname or "")),
+                        "state": _clean_text(st).upper(),
+                        "active": str(status) == "active",
+                    }
+        else:
+            for lei, org_id in con.execute(
+                """
+                SELECT DISTINCT UPPER(TRIM(source_identifier)), org_id
+                FROM base_ids
+                WHERE entity_kind = 'organization'
+                  AND source_system = 'lei'
+                  AND audience = 'publishable'
+                """
+            ).fetchall():
+                if lei and LEI_RE.fullmatch(lei):
+                    active_leis[lei] = str(org_id or "")
+
+        if rels_path is not None and Path(rels_path).is_file():
+            _register_parquet_literal(con, "base_rels", Path(rels_path))
+            for s_id, o_id in con.execute(
+                """
+                SELECT UPPER(TRIM(subject_identifier)), UPPER(TRIM(object_identifier))
+                FROM base_rels
+                WHERE subject_system = 'lei'
+                  AND object_system = 'lei'
+                  AND relationship_type IN ('gleif_direct_parent', 'gleif_ultimate_parent')
+                  AND audience = 'publishable'
+                """
+            ).fetchall():
+                if s_id and o_id:
+                    base_parent_edges.add((str(s_id), str(o_id)))
+    finally:
+        con.close()
+
+    return active_leis, base_fdic_by_cert, base_parent_edges
+
+
+def _iter_parquet_or_csv_dicts(path: Path) -> Iterable[dict[str, Any]]:
+    """Stream row dicts from either a Parquet table, a single-CSV ZIP, or a plain CSV."""
+    path = Path(path)
+    if path.suffix.lower() == ".parquet":
+        pf = pq.ParquetFile(path)
+        for batch in pf.iter_batches(batch_size=16_384):
+            yield from batch.to_pylist()
+        return
+
+    if zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path, "r") as zf:
+            csv_members = [
+                info.filename
+                for info in zf.infolist()
+                if not info.is_dir()
+                and not info.filename.startswith("__MACOSX/")
+                and info.filename.lower().endswith(".csv")
+            ]
+            if len(csv_members) != 1:
+                raise ValueError(f"Expected 1 CSV member in {path.name}, found {len(csv_members)}")
+            with zf.open(csv_members[0], "r") as raw:
+                reader = csv.DictReader(io.TextIOWrapper(raw, encoding="utf-8-sig", newline=""))
+                yield from reader
+        return
+
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        yield from reader
+
+
+def _normalize_rr_row(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Accept either spicy-regs ``gleif_relationships`` schema or raw GLEIF RR-CDF CSV columns."""
+    if "child_lei" in raw:
+        return {
+            "child_lei": _clean_text(raw.get("child_lei")).upper(),
+            "child_node_type": _clean_text(raw.get("child_node_type") or "LEI").upper(),
+            "parent_lei": _clean_text(raw.get("parent_lei")).upper(),
+            "parent_node_type": _clean_text(raw.get("parent_node_type") or "LEI").upper(),
+            "relationship_type": _clean_text(raw.get("relationship_type")).upper(),
+            "relationship_status": _clean_text(raw.get("relationship_status")).upper(),
+            "registration_status": _clean_text(raw.get("registration_status")).upper(),
+            "validation_sources": _clean_text(raw.get("validation_sources")).upper(),
+            "validation_documents": _clean_text(raw.get("validation_documents")).upper(),
+            "validation_reference": _clean_text(raw.get("validation_reference")) or None,
+            "relationship_period_start": _clean_text(raw.get("relationship_period_start")) or None,
+            "relationship_period_end": _clean_text(raw.get("relationship_period_end")) or None,
+            "accounting_period_start": _clean_text(raw.get("accounting_period_start")) or None,
+            "accounting_period_end": _clean_text(raw.get("accounting_period_end")) or None,
+            "document_filing_period_start": _clean_text(raw.get("document_filing_period_start")) or None,
+            "document_filing_period_end": _clean_text(raw.get("document_filing_period_end")) or None,
+            "last_update_date": _clean_text(raw.get("last_update_date")) or None,
+        }
+
+    periods: dict[str, tuple[str | None, str | None]] = {
+        "RELATIONSHIP_PERIOD": (None, None),
+        "ACCOUNTING_PERIOD": (None, None),
+        "DOCUMENT_FILING_PERIOD": (None, None),
+    }
+    for n in range(1, 6):
+        pt = _clean_text(raw.get(f"Relationship.Period.{n}.periodType")).upper()
+        if pt in periods and periods[pt] == (None, None):
+            periods[pt] = (
+                _clean_text(raw.get(f"Relationship.Period.{n}.startDate")) or None,
+                _clean_text(raw.get(f"Relationship.Period.{n}.endDate")) or None,
+            )
+    rel_s, rel_e = periods["RELATIONSHIP_PERIOD"]
+    acct_s, acct_e = periods["ACCOUNTING_PERIOD"]
+    file_s, file_e = periods["DOCUMENT_FILING_PERIOD"]
+    return {
+        "child_lei": _clean_text(raw.get("Relationship.StartNode.NodeID")).upper(),
+        "child_node_type": _clean_text(raw.get("Relationship.StartNode.NodeIDType") or "LEI").upper(),
+        "parent_lei": _clean_text(raw.get("Relationship.EndNode.NodeID")).upper(),
+        "parent_node_type": _clean_text(raw.get("Relationship.EndNode.NodeIDType") or "LEI").upper(),
+        "relationship_type": _clean_text(raw.get("Relationship.RelationshipType")).upper(),
+        "relationship_status": _clean_text(raw.get("Relationship.RelationshipStatus")).upper(),
+        "registration_status": _clean_text(raw.get("Registration.RegistrationStatus")).upper(),
+        "validation_sources": _clean_text(raw.get("Registration.ValidationSources")).upper(),
+        "validation_documents": _clean_text(raw.get("Registration.ValidationDocuments")).upper(),
+        "validation_reference": _clean_text(raw.get("Registration.ValidationReference")) or None,
+        "relationship_period_start": rel_s,
+        "relationship_period_end": rel_e,
+        "accounting_period_start": acct_s,
+        "accounting_period_end": acct_e,
+        "document_filing_period_start": file_s,
+        "document_filing_period_end": file_e,
+        "last_update_date": _clean_text(raw.get("Registration.LastUpdateDate")) or None,
+    }
+
+
+def _normalize_lei2_row(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Accept either spicy-regs ``gleif_lei_entities`` schema or raw GLEIF LEI2 CSV columns."""
+    if "lei" in raw:
+        lei = _clean_text(raw.get("lei")).upper()
+        ra_code = _clean_text(raw.get("registration_authority_id")).upper() or None
+        ra_id = _clean_text(raw.get("registration_authority_entity_id")) or None
+        jur = _clean_text(raw.get("legal_jurisdiction")).upper() or None
+        composite = _clean_text(raw.get("gleif_ra_entity")) or format_gleif_ra_entity(ra_code, jur, ra_id)
+        if composite and not GLEIF_RA_ENTITY_RE.fullmatch(composite):
+            composite = None
+        return {
+            "lei": lei,
+            "legal_name": _clean_text(raw.get("legal_name")),
+            "legal_jurisdiction": jur,
+            "hq_country": _clean_text(raw.get("hq_country")).upper() or None,
+            "hq_region": _clean_text(raw.get("hq_region")).upper() or None,
+            "entity_category": _clean_text(raw.get("entity_category")).upper(),
+            "entity_status": _clean_text(raw.get("entity_status")).upper(),
+            "registration_status": _clean_text(raw.get("registration_status")).upper(),
+            "registration_authority_id": ra_code,
+            "registration_authority_entity_id": ra_id,
+            "gleif_ra_entity": composite,
+            "last_update_date": _clean_text(raw.get("last_update_date")) or None,
+        }
+
+    lei = _clean_text(raw.get("LEI")).upper()
+    ra_code = _clean_text(raw.get("Entity.RegistrationAuthority.RegistrationAuthorityID")).upper() or None
+    ra_id = _clean_text(raw.get("Entity.RegistrationAuthority.RegistrationAuthorityEntityID")) or None
+    jur = _clean_text(raw.get("Entity.LegalJurisdiction")).upper() or None
+    return {
+        "lei": lei,
+        "legal_name": _clean_text(raw.get("Entity.LegalName")),
+        "legal_jurisdiction": jur,
+        "hq_country": _clean_text(raw.get("Entity.HeadquartersAddress.Country")).upper() or None,
+        "hq_region": _clean_text(raw.get("Entity.HeadquartersAddress.Region")).upper() or None,
+        "entity_category": _clean_text(raw.get("Entity.EntityCategory")).upper(),
+        "entity_status": _clean_text(raw.get("Entity.EntityStatus")).upper(),
+        "registration_status": _clean_text(raw.get("Registration.RegistrationStatus")).upper(),
+        "registration_authority_id": ra_code,
+        "registration_authority_entity_id": ra_id,
+        "gleif_ra_entity": format_gleif_ra_entity(ra_code, jur, ra_id),
+        "last_update_date": _clean_text(raw.get("Registration.LastUpdateDate")) or None,
+    }
+
+
+def _load_fdic_reference(pin: ConnectorInputPin | None) -> dict[str, dict[str, Any]]:
+    """Load optional pinned FDIC active-charter reference table for RA000744 cross-checks."""
+    if pin is None:
+        return {}
+    verify_input_pin(pin)
+    out: dict[str, dict[str, Any]] = {}
+    for row in _iter_parquet_or_csv_dicts(Path(pin.path)):
+        cert = _clean_text(row.get("fdic_cert") or row.get("cert") or row.get("CERT"))
+        if not FDIC_CERT_RE.fullmatch(cert):
+            continue
+        name = _clean_text(row.get("bank_name") or row.get("name") or row.get("NAME"))
+        state = _clean_text(row.get("state") or row.get("hq_state") or row.get("STALP")).upper()
+        raw_active = row.get("active")
+        if isinstance(raw_active, bool):
+            active = raw_active
+        else:
+            active_str = _clean_text(raw_active if raw_active is not None else row.get("ACTIVE")).upper()
+            active = active_str in {"1", "TRUE", "Y", "YES", "ACTIVE"}
+        out[cert] = {
+            "norm_name": normalize_name(name),
+            "state": state,
+            "active": active,
+        }
+    return out
+
+
+def _table_from_rows(rows: list[dict[str, Any]], schema: pa.Schema) -> pa.Table:
+    if not rows:
+        return schema.empty_table()
+    return pa.Table.from_pylist(rows, schema=schema)
+
+
+@dataclass(frozen=True, slots=True)
+class GleifRrConnector:
+    """Declarative Wave 3B connector for GLEIF Golden Copy RR-CDF + 5 Crosswalks."""
+
+    name: str = "gleif_rr"
+    version: str = "3b.1.0"
+    export_tier: ExportTier = "public_clean"
+    mint_tier: MintTier = "hybrid"
+    statutory_wall_attestation: StatutoryWallAttestation = field(
+        default_factory=lambda: StatutoryWallAttestation(
+            excludes_52_usc_30111_a_4=True,
+            excludes_5_usc_13107=True,
+            excludes_daniel_anderl_pii=True,
+            ein_never_merge_key=True,
+            private_individuals_internal=True,
+            notes=(
+                "GLEIF Golden Copy legal-entity institutional relationships and crosswalks only; "
+                "enforces all 3 GLEIF L2 conditions, zero parents from repex, Kill #6 composite "
+                "gleif_ra_entity namespacing, ISIN non-org isolation, and OpenCorporates export_tier wall."
+            ),
+        )
+    )
+    raw_visual_review_ref: RawVisualReviewRef = field(
+        default_factory=lambda: RawVisualReviewRef(
+            ticket_id="ss-9hoc",
+            review_doc_path="evaluation/gleif-profile.md",
+            original_path="raw/gleif/20261204-0800-gleif-goldencopy-rr-golden-copy.zip",
+            original_sha256="7d5b45833807de3609c84b58e81c6974b7898a8434ee685cd2a2bf9a8179e72e",
+            locator_or_page="20261204-0800-gleif-goldencopy-rr-golden-copy.csv#lines:289325,322429",
+            viewed_image_path="evaluation/visual-reviews/gleif-20261204-review.png",
+            sample_limits=(
+                "2026-12-04 08:00 UTC GLEIF Golden Copy triplet (lei2 3,517,020 rows; rr 494,606 rows; "
+                "repex 6,525,903 rows) visually reviewed; crosswalk CSV visual reviews required before 3-INT Step 5."
+            ),
+            disposition="valid",
+        )
+    )
+    lineage_entry_ref: str = "evaluation/lineage.md#gleif-goldencopy-rr"
+    identifier_systems: tuple[str, ...] = ("lei", "gleif_ra_entity", "bic", "mic", "fdic_cert")
+    relationship_types: tuple[str, ...] = ("gleif_direct_parent", "gleif_ultimate_parent")
+    asserters: tuple[str, ...] = ("gleif:rr-cdf",)
+
+    def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
+        """Extract GLEIF L2 direct/ultimate consolidation edges, Tier-2 LEIs, and crosswalk claims."""
+        if "gleif_rr" not in ctx.input_pins:
+            raise ValueError("GleifRrConnector requires pinned input 'gleif_rr' in ctx.input_pins")
+
+        rr_pin = ctx.input_pins["gleif_rr"]
+        rr_sha, _ = verify_input_pin(rr_pin)
+        used_pins: list[ConnectorInputPin] = [rr_pin]
+
+        lei2_pin = ctx.input_pins.get("gleif_lei2")
+        lei2_sha = rr_sha
+        if lei2_pin is not None:
+            lei2_sha, _ = verify_input_pin(lei2_pin)
+            used_pins.append(lei2_pin)
+
+        # If repex pin is supplied, verify pin only; NEVER read it for parent edges (guard:gleif-no-repex-edges)!
+        repex_pin = ctx.input_pins.get("gleif_repex")
+        if repex_pin is not None:
+            verify_input_pin(repex_pin)
+
+        bic_pin = ctx.input_pins.get("gleif_bic")
+        mic_pin = ctx.input_pins.get("gleif_mic")
+        oc_pin = ctx.input_pins.get("gleif_oc")
+        fdic_ref_pin = ctx.input_pins.get("fdic_reference")
+        # gleif_isin is strictly a security reference in spicy-regs and NEVER emitted into spicyentities!
+
+        now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
+        snap_date = _parse_iso_date(rr_pin.observed_at) or ctx.as_of
+
+        base_active_leis, base_fdic_by_cert, base_parent_edges = _load_base_state(ctx.base_tables)
+        fdic_ref_by_cert = _load_fdic_reference(fdic_ref_pin)
+        if fdic_ref_pin is not None:
+            used_pins.append(fdic_ref_pin)
+
+        # Pass 1 over RR-CDF: identify fund children and collect consolidation rows.
+        fund_child_leis: set[str] = set()
+        consolidation_rows: list[dict[str, Any]] = []
+        for raw_row in _iter_parquet_or_csv_dicts(Path(rr_pin.path)):
+            row = _normalize_rr_row(raw_row)
+            rtype = row["relationship_type"]
+            child = row["child_lei"]
+            parent = row["parent_lei"]
+            if rtype in FUND_RELATIONSHIP_TYPES:
+                if LEI_RE.fullmatch(child):
+                    fund_child_leis.add(child)
+                continue
+            if rtype not in PREDICATE_BY_RR_TYPE:
+                continue
+            if row["child_node_type"] != "LEI" or row["parent_node_type"] != "LEI":
+                continue
+            if not LEI_RE.fullmatch(child) or not LEI_RE.fullmatch(parent):
+                continue
+            consolidation_rows.append(row)
+
+        # Load L1 LEI metadata (scoped to base LEIs + consolidation endpoints + crosswalk endpoints).
+        needed_leis: set[str] = set(base_active_leis)
+        for row in consolidation_rows:
+            needed_leis.add(row["child_lei"])
+            needed_leis.add(row["parent_lei"])
+
+        l1_by_lei: dict[str, dict[str, Any]] = {}
+        queue_rows: list[dict[str, Any]] = []
+        held_status_leis: set[str] = set()
+
+        if lei2_pin is not None:
+            for raw_l1 in _iter_parquet_or_csv_dicts(Path(lei2_pin.path)):
+                rec = _normalize_lei2_row(raw_l1)
+                lei = rec["lei"]
+                if not LEI_RE.fullmatch(lei):
+                    continue
+                is_fund = (
+                    rec["entity_category"] == "FUND"
+                    or lei in fund_child_leis
+                    or bool(
+                        rec["registration_authority_entity_id"]
+                        and FUND_REGISTRY_ID_RE.fullmatch(rec["registration_authority_entity_id"])
+                    )
+                )
+                rec["is_fund"] = is_fund
+                rec["is_live"] = (
+                    rec["entity_status"] == "ACTIVE" and rec["registration_status"] == "ISSUED"
+                )
+                rec["is_lapsed"] = rec["registration_status"] == "LAPSED"
+                rec["is_held_status"] = rec["registration_status"] in HELD_REGISTRATION_STATUSES
+
+                # Hold RETIRED/MERGED/DUPLICATE/ANNULLED/TRANSFERRED entities cleanly in review_queue
+                # without emitting entity_obs/id_claim/label_claim (and keyed on org_mention so zero
+                # open_held_keys collision!).
+                if rec["is_held_status"] and (lei in needed_leis or not needed_leis):
+                    held_status_leis.add(lei)
+                    hold_loc = (
+                        f"gleif:gleif_lei_entities@sha256:{lei2_sha}"
+                        f"#{_compact_json({'lei': lei, 'entity_status': rec['entity_status'], 'registration_status': rec['registration_status']})}"
+                    )
+                    queue_rows.append(
+                        {
+                            "record_kind": "review_queue",
+                            "entity_kind": "organization",
+                            "left_source_system": "org_mention",
+                            "left_source_identifier": _mention_hold_id("gleif-status", lei, rec["registration_status"]),
+                            "right_source_system": None,
+                            "right_source_identifier": None,
+                            "verdict_or_proposed": "held",
+                            "evidence_grade": None,
+                            "method_version": GLEIF_RR_METHOD_VERSION,
+                            "actor": GLEIF_ACTOR,
+                            "created_at": now_utc,
+                            "retracted_at": None,
+                            "rationale_or_detail": (
+                                f"GLEIF Condition 1 hold: LEI {lei} has registration_status="
+                                f"{rec['registration_status']} (entity_status={rec['entity_status']})"
+                            ),
+                            "audience": "internal_evidence_only",
+                            "category": RULING_STATUS_HELD,
+                            "reason": f"LEI registration status {rec['registration_status']} requires review",
+                            "locator": hold_loc,
+                            "disposition": "held",
+                            "ruling": RULING_STATUS_HELD,
+                            "source_sha256": lei2_sha,
+                        }
+                    )
+                if lei in needed_leis or rec["gleif_ra_entity"] is not None:
+                    l1_by_lei[lei] = rec
+
+        def _is_endpoint_fund(lei: str) -> bool:
+            if lei in fund_child_leis:
+                return True
+            meta = l1_by_lei.get(lei)
+            return bool(meta and meta["is_fund"])
+
+        def _is_endpoint_live(lei: str) -> bool:
+            meta = l1_by_lei.get(lei)
+            if meta is not None:
+                return bool(meta["is_live"]) and not bool(meta["is_fund"])
+            # Fail-closed when L1 metadata is absent: only existing active base LEIs count as live.
+            return lei in base_active_leis and lei not in fund_child_leis
+
+        def _is_endpoint_lapsed(lei: str) -> bool:
+            meta = l1_by_lei.get(lei)
+            return bool(meta and meta["is_lapsed"])
+
+        # Step 2: Classify consolidation rows under Conditions 1-3 BEFORE cycle check.
+        # Build joint directed parent graph over all non-fund candidate pairs (including base parent edges).
+        candidate_edges: list[dict[str, Any]] = []
+        cycle_graph_pairs: list[tuple[str, str]] = list(base_parent_edges)
+
+        for row in consolidation_rows:
+            child = row["child_lei"]
+            parent = row["parent_lei"]
+            if _is_endpoint_fund(child) or _is_endpoint_fund(parent):
+                continue
+            if child in held_status_leis or parent in held_status_leis:
+                continue
+
+            predicate = PREDICATE_BY_RR_TYPE[row["relationship_type"]]
+            rel_start_dt = _parse_iso_date(row["relationship_period_start"])
+            rel_end_dt = _parse_iso_date(row["relationship_period_end"])
+            last_upd_dt = _parse_iso_date(row["last_update_date"])
+
+            if rel_start_dt is not None:
+                valid_from = rel_start_dt
+                valid_through = rel_end_dt
+                validity_basis = "stated"
+            else:
+                valid_from = last_upd_dt or snap_date
+                valid_through = rel_end_dt
+                validity_basis = "snapshot"
+
+            # Never emit inverted intervals.
+            if valid_through is not None and valid_through < valid_from:
+                continue
+
+            in_period = valid_from <= snap_date and (valid_through is None or valid_through >= snap_date)
+            both_live = _is_endpoint_live(child) and _is_endpoint_live(parent)
+            either_lapsed = _is_endpoint_lapsed(child) or _is_endpoint_lapsed(parent)
+
+            # Lapsed endpoints remain strictly historical (bounded valid_through, never current).
+            if either_lapsed and valid_through is None:
+                lapsed_dates = [
+                    d
+                    for lei in (child, parent)
+                    if _is_endpoint_lapsed(lei)
+                    and (d := _parse_iso_date((l1_by_lei.get(lei) or {}).get("last_update_date"))) is not None
+                ]
+                bounded_end = min(lapsed_dates) if lapsed_dates else (snap_date - timedelta(days=1))
+                valid_through = max(valid_from, bounded_end)
+
+            corroborated_accounts = (
+                row["validation_documents"] == "ACCOUNTS_FILING"
+                and row["validation_sources"] == "FULLY_CORROBORATED"
+                and row["registration_status"] == "PUBLISHED"
+                and row["relationship_status"] == "ACTIVE"
+                and in_period
+                and both_live
+                and not either_lapsed
+            )
+
+            # Separate RELATIONSHIP_PERIOD from ACCOUNTING_PERIOD & DOCUMENT_FILING_PERIOD in evidence_locator JSON!
+            ev_payload = {
+                "accounting_period": [row["accounting_period_start"], row["accounting_period_end"]],
+                "child_lei": child,
+                "document_filing_period": [row["document_filing_period_start"], row["document_filing_period_end"]],
+                "kind": row["relationship_type"],
+                "parent_lei": parent,
+                "period_type": "RELATIONSHIP_PERIOD",
+                "registration_status": row["registration_status"],
+                "relationship_period": [row["relationship_period_start"], row["relationship_period_end"]],
+                "relationship_status": row["relationship_status"],
+                "validation_documents": row["validation_documents"] or None,
+                "validation_ref": row["validation_reference"],
+                "validation_sources": row["validation_sources"] or None,
+            }
+            ev_locator = f"gleif:gleif_relationships@sha256:{rr_sha}#{_compact_json(ev_payload)}"
+
+            # Self-loops are always quarantined as cycles.
+            if child == parent:
+                queue_rows.append(
+                    {
+                        "record_kind": "review_queue",
+                        "entity_kind": "organization",
+                        "left_source_system": "org_mention",
+                        "left_source_identifier": _mention_hold_id("gleif-cycle", child, parent, predicate),
+                        "right_source_system": None,
+                        "right_source_identifier": None,
+                        "verdict_or_proposed": "held",
+                        "evidence_grade": None,
+                        "method_version": GLEIF_RR_METHOD_VERSION,
+                        "actor": GLEIF_ACTOR,
+                        "created_at": now_utc,
+                        "retracted_at": None,
+                        "rationale_or_detail": f"Quarantined GLEIF self-loop {child} -> {parent} ({predicate})",
+                        "audience": "internal_evidence_only",
+                        "category": RULING_PARENT_CYCLE_HELD,
+                        "reason": "GLEIF parent self-loop rejected under Condition 3",
+                        "locator": ev_locator,
+                        "disposition": "held",
+                        "ruling": RULING_PARENT_CYCLE_HELD,
+                        "source_sha256": rr_sha,
+                    }
+                )
+                continue
+
+            candidate_edges.append(
+                {
+                    "child_lei": child,
+                    "parent_lei": parent,
+                    "predicate": predicate,
+                    "valid_from": valid_from,
+                    "valid_through": valid_through,
+                    "validity_basis": validity_basis,
+                    "corroborated_accounts": corroborated_accounts,
+                    "both_live": both_live,
+                    "either_lapsed": either_lapsed,
+                    "validation_documents": row["validation_documents"],
+                    "validation_sources": row["validation_sources"],
+                    "registration_status": row["registration_status"],
+                    "relationship_status": row["relationship_status"],
+                    "ev_locator": ev_locator,
+                }
+            )
+            cycle_graph_pairs.append((child, parent))
+
+        # Step 3: Iterative Tarjan SCC across all candidate parent pairs jointly.
+        # Reject intra-SCC edges (scc[child] == scc[parent]) while PRESERVING acyclic inter-SCC bridges!
+        scc_map = tarjan_scc_cycle_map(cycle_graph_pairs)
+
+        rel_rows: list[dict[str, Any]] = []
+        admitted_tier2_leis: set[str] = set()
+        seen_rel_pk: set[tuple[str, str, str, date]] = set()
+        acyclic_edges: list[dict[str, Any]] = []
+
+        # Pass 3a: quarantine intra-SCC cycles (preserving acyclic inter-SCC bridges) and
+        # finalize Tier-2 LEI admission strictly from corroborated ACCOUNTS_FILING edges first.
+        for edge in candidate_edges:
+            child = edge["child_lei"]
+            parent = edge["parent_lei"]
+            predicate = edge["predicate"]
+            ev_locator = edge["ev_locator"]
+
+            child_scc = scc_map.get(child)
+            if child_scc is not None and child_scc == scc_map.get(parent):
+                queue_rows.append(
+                    {
+                        "record_kind": "review_queue",
+                        "entity_kind": "organization",
+                        "left_source_system": "org_mention",
+                        "left_source_identifier": _mention_hold_id("gleif-cycle", child, parent, predicate),
+                        "right_source_system": None,
+                        "right_source_identifier": None,
+                        "verdict_or_proposed": "held",
+                        "evidence_grade": None,
+                        "method_version": GLEIF_RR_METHOD_VERSION,
+                        "actor": GLEIF_ACTOR,
+                        "created_at": now_utc,
+                        "retracted_at": None,
+                        "rationale_or_detail": (
+                            f"Quarantined GLEIF intra-SCC parent cycle edge {child} -> {parent} ({predicate})"
+                        ),
+                        "audience": "internal_evidence_only",
+                        "category": RULING_PARENT_CYCLE_HELD,
+                        "reason": "GLEIF parent edge participates in a directed strongly connected component cycle",
+                        "locator": ev_locator,
+                        "disposition": "held",
+                        "ruling": RULING_PARENT_CYCLE_HELD,
+                        "source_sha256": rr_sha,
+                    }
+                )
+                continue
+
+            acyclic_edges.append(edge)
+            if edge["corroborated_accounts"]:
+                can_resolve_child = child in base_active_leis or (
+                    ctx.allow_tier2_mint
+                    and child in l1_by_lei
+                    and bool(normalize_name(l1_by_lei[child]["legal_name"]))
+                )
+                can_resolve_parent = parent in base_active_leis or (
+                    ctx.allow_tier2_mint
+                    and parent in l1_by_lei
+                    and bool(normalize_name(l1_by_lei[parent]["legal_name"]))
+                )
+                if can_resolve_child and can_resolve_parent:
+                    if child not in base_active_leis:
+                        admitted_tier2_leis.add(child)
+                    if parent not in base_active_leis:
+                        admitted_tier2_leis.add(parent)
+
+        # Pass 3b: emit publishable corroborated edges and internal_evidence_only + review_queue
+        # holds for uncorroborated/lapsed edges (order-independent!).
+        resolved_leis = set(base_active_leis) | admitted_tier2_leis
+        for edge in acyclic_edges:
+            child = edge["child_lei"]
+            parent = edge["parent_lei"]
+            predicate = edge["predicate"]
+            ev_locator = edge["ev_locator"]
+
+            if edge["corroborated_accounts"]:
+                if child not in resolved_leis or parent not in resolved_leis:
+                    continue
+                audience = "publishable"
+            else:
+                # Scope uncorroborated holds to edges touching at least one resolved/scoped LEI when
+                # resolved_leis is populated (prevents flooding review_queue with unrelated global pairs).
+                if not resolved_leis or child in resolved_leis or parent in resolved_leis:
+                    queue_rows.append(
+                        {
+                            "record_kind": "review_queue",
+                            "entity_kind": "organization",
+                            "left_source_system": "org_mention",
+                            "left_source_identifier": _mention_hold_id("gleif-uncorrob", child, parent, predicate),
+                            "right_source_system": None,
+                            "right_source_identifier": None,
+                            "verdict_or_proposed": "held",
+                            "evidence_grade": None,
+                            "method_version": GLEIF_RR_METHOD_VERSION,
+                            "actor": GLEIF_ACTOR,
+                            "created_at": now_utc,
+                            "retracted_at": None,
+                            "rationale_or_detail": (
+                                f"GLEIF Condition 2 hold: {child} -> {parent} ({predicate}) "
+                                f"documents={edge['validation_documents'] or 'NONE'} "
+                                f"sources={edge['validation_sources'] or 'NONE'} "
+                                f"reg={edge['registration_status']} rel={edge['relationship_status']}"
+                            ),
+                            "audience": "internal_evidence_only",
+                            "category": RULING_UNCORROBORATED_HELD,
+                            "reason": "GLEIF consolidation lacks FULLY_CORROBORATED ACCOUNTS_FILING or active PUBLISHED endpoints",
+                            "locator": ev_locator,
+                            "disposition": "held",
+                            "ruling": RULING_UNCORROBORATED_HELD,
+                            "source_sha256": rr_sha,
+                        }
+                    )
+                if child not in resolved_leis or parent not in resolved_leis:
+                    continue
+                audience = "internal_evidence_only"
+
+            pk = (child, predicate, parent, edge["valid_from"])
+            if pk in seen_rel_pk:
+                continue
+            seen_rel_pk.add(pk)
+
+            role_detail = _compact_json(
+                {
+                    "documents": edge["validation_documents"] or None,
+                    "sources": edge["validation_sources"] or None,
+                }
+            )
+            rel_rows.append(
+                {
+                    "relationship_type": predicate,
+                    "subject_kind": "organization",
+                    "subject_system": "lei",
+                    "subject_identifier": child,
+                    "subject_mention_text": None,
+                    "object_kind": "organization",
+                    "object_system": "lei",
+                    "object_identifier": parent,
+                    "object_mention_text": None,
+                    "valid_from": edge["valid_from"],
+                    "valid_through": edge["valid_through"],
+                    "validity_basis": edge["validity_basis"],
+                    "first_observed_on": snap_date,
+                    "last_observed_on": snap_date,
+                    "observation_count": 1,
+                    "role_detail": role_detail,
+                    "asserted_by": "gleif:rr-cdf",
+                    "method_version": GLEIF_RR_METHOD_VERSION,
+                    "evidence_locator": ev_locator,
+                    "assertion_basis": "publisher_stated",
+                    "audience": audience,
+                    "source_sha256": rr_sha,
+                }
+            )
+
+        # Step 4: Emit Tier-2 entity_obs + label_claim for admitted non-fund live LEIs.
+        entity_obs_rows: list[dict[str, Any]] = []
+        label_rows: list[dict[str, Any]] = []
+        id_claim_rows: list[dict[str, Any]] = []
+        seen_id_claims: set[tuple[str, str, str]] = set()
+
+        for lei in sorted(admitted_tier2_leis):
+            meta = l1_by_lei[lei]
+            cname = meta["legal_name"]
+            norm = normalize_name(cname)
+            if not cname or not norm:
+                continue
+            obs_loc = f"gleif:gleif_lei_entities@sha256:{lei2_sha}#{_compact_json({'lei': lei, 'tier': 'tier2_ref'})}"
+            entity_obs_rows.append(
+                {
+                    "obs_key": f"gleif:lei:{lei}",
+                    "entity_kind": "organization",
+                    "anchor_system": "lei",
+                    "anchor_identifier": lei,
+                    "canonical_name": cname,
+                    "normalized_name": norm,
+                    "role_or_kind": "gleif_legal_entity",
+                    "parent_anchor_system": None,
+                    "parent_anchor_identifier": None,
+                    "state": _extract_state_2(meta.get("hq_region") or meta.get("legal_jurisdiction")),
+                    "country": meta.get("hq_country"),
+                    "birth_year": None,
+                    "status": "active",
+                    "audience": "publishable",
+                    "mint_tier": "tier2_ref",
+                    "source_sha256": lei2_sha,
+                    "evidence_locator": obs_loc,
+                }
+            )
+            label_rows.append(
+                {
+                    "entity_kind": "organization",
+                    "anchor_system": "lei",
+                    "anchor_identifier": lei,
+                    "label_kind": "canonical",
+                    "label": cname,
+                    "tenure": 0,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "source_sha256": lei2_sha,
+                }
+            )
+
+        # Eligible LEI anchors for secondary id_claims (base active LEIs + newly admitted Tier-2 LEIs).
+        eligible_lei_anchors: set[str] = set(base_active_leis) | admitted_tier2_leis
+
+        # Step 5: Emit composite gleif_ra_entity (Kill #6) + strictly guarded RA000744 FDIC crosswalk.
+        if lei2_pin is not None:
+            for lei in sorted(eligible_lei_anchors):
+                meta = l1_by_lei.get(lei)
+                if meta is None or meta["is_fund"] or meta["is_held_status"]:
+                    continue
+                is_lapsed = meta["is_lapsed"]
+                claim_valid_through = (
+                    (_parse_iso_date(meta.get("last_update_date")) or (snap_date - timedelta(days=1)))
+                    if is_lapsed
+                    else None
+                )
+                claim_audience = "internal_evidence_only" if is_lapsed else "publishable"
+
+                composite_ra = meta.get("gleif_ra_entity")
+                if composite_ra and GLEIF_RA_ENTITY_RE.fullmatch(composite_ra):
+                    ck = (lei, "gleif_ra_entity", composite_ra)
+                    if ck not in seen_id_claims:
+                        seen_id_claims.add(ck)
+                        id_claim_rows.append(
+                            {
+                                "entity_kind": "organization",
+                                "anchor_system": "lei",
+                                "anchor_identifier": lei,
+                                "source_system": "gleif_ra_entity",
+                                "source_identifier": composite_ra,
+                                "is_primary": False,
+                                "valid_from": None,
+                                "valid_through": claim_valid_through,
+                                "audience": claim_audience,
+                                "evidence_grade": "E2",
+                                "method_version": GLEIF_RR_METHOD_VERSION,
+                                "source_sha256": lei2_sha,
+                                "evidence_locator": (
+                                    f"gleif:gleif_lei_entities@sha256:{lei2_sha}"
+                                    f"#{_compact_json({'gleif_ra_entity': composite_ra, 'lei': lei})}"
+                                ),
+                            }
+                        )
+
+                # Kill #6 FDIC crosswalk: ONLY RA000744 (FDIC) + active charter + normalized name + HQ state!
+                ra_code = meta.get("registration_authority_id")
+                native_id = meta.get("registration_authority_entity_id") or ""
+                if (
+                    ra_code == FDIC_GLEIF_RA_CODE
+                    and not is_lapsed
+                    and meta["is_live"]
+                    and FDIC_CERT_RE.fullmatch(native_id)
+                ):
+                    hq_state = _extract_state_2(meta.get("hq_region") or meta.get("legal_jurisdiction")) or ""
+                    lei_norm = normalize_name(meta["legal_name"])
+                    ref_entry = fdic_ref_by_cert.get(native_id) or base_fdic_by_cert.get(native_id)
+                    existing_base_fdic = base_fdic_by_cert.get(native_id)
+                    same_base_owner = (
+                        existing_base_fdic is None
+                        or existing_base_fdic["org_id"] == base_active_leis.get(lei)
+                    )
+                    if (
+                        ref_entry is not None
+                        and ref_entry["active"]
+                        and lei_norm
+                        and lei_norm == ref_entry["norm_name"]
+                        and hq_state
+                        and hq_state == ref_entry["state"]
+                        and same_base_owner
+                    ):
+                        ck_fdic = (lei, "fdic_cert", native_id)
+                        if ck_fdic not in seen_id_claims:
+                            seen_id_claims.add(ck_fdic)
+                            id_claim_rows.append(
+                                {
+                                    "entity_kind": "organization",
+                                    "anchor_system": "lei",
+                                    "anchor_identifier": lei,
+                                    "source_system": "fdic_cert",
+                                    "source_identifier": native_id,
+                                    "is_primary": False,
+                                    "valid_from": None,
+                                    "valid_through": None,
+                                    "audience": "publishable",
+                                    "evidence_grade": "E3",
+                                    "method_version": GLEIF_RR_METHOD_VERSION,
+                                    "source_sha256": lei2_sha,
+                                    "evidence_locator": (
+                                        f"gleif:gleif_lei_entities@sha256:{lei2_sha}"
+                                        f"#{_compact_json({'fdic_cert': native_id, 'hq_state': hq_state, 'lei': lei, 'ra_code': FDIC_GLEIF_RA_CODE})}"
+                                    ),
+                                }
+                            )
+
+        # Step 6: Official BIC & MIC crosswalks -> secondary id_claims on eligible LEIs.
+        if bic_pin is not None:
+            bic_sha, _ = verify_input_pin(bic_pin)
+            used_pins.append(bic_pin)
+            for row in _iter_parquet_or_csv_dicts(Path(bic_pin.path)):
+                lei = _clean_text(row.get("lei") or row.get("LEI")).upper()
+                bic = _clean_text(row.get("bic") or row.get("BIC")).upper()
+                if lei not in eligible_lei_anchors or not ISO_BIC_RE.fullmatch(bic):
+                    continue
+                ck = (lei, "bic", bic)
+                if ck in seen_id_claims:
+                    continue
+                seen_id_claims.add(ck)
+                id_claim_rows.append(
+                    {
+                        "entity_kind": "organization",
+                        "anchor_system": "lei",
+                        "anchor_identifier": lei,
+                        "source_system": "bic",
+                        "source_identifier": bic,
+                        "is_primary": False,
+                        "valid_from": None,
+                        "valid_through": None,
+                        "audience": "publishable",
+                        "evidence_grade": "E2",
+                        "method_version": GLEIF_RR_METHOD_VERSION,
+                        "source_sha256": bic_sha,
+                        "evidence_locator": (
+                            f"gleif:gleif_crosswalk_bic@sha256:{bic_sha}"
+                            f"#{_compact_json({'bic': bic, 'lei': lei})}"
+                        ),
+                    }
+                )
+
+        if mic_pin is not None:
+            mic_sha, _ = verify_input_pin(mic_pin)
+            used_pins.append(mic_pin)
+            for row in _iter_parquet_or_csv_dicts(Path(mic_pin.path)):
+                lei = _clean_text(row.get("lei") or row.get("LEI")).upper()
+                mic = _clean_text(row.get("mic") or row.get("MIC")).upper()
+                if lei not in eligible_lei_anchors or not ISO_MIC_RE.fullmatch(mic):
+                    continue
+                ck = (lei, "mic", mic)
+                if ck in seen_id_claims:
+                    continue
+                seen_id_claims.add(ck)
+                id_claim_rows.append(
+                    {
+                        "entity_kind": "organization",
+                        "anchor_system": "lei",
+                        "anchor_identifier": lei,
+                        "source_system": "mic",
+                        "source_identifier": mic,
+                        "is_primary": False,
+                        "valid_from": None,
+                        "valid_through": None,
+                        "audience": "publishable",
+                        "evidence_grade": "E2",
+                        "method_version": GLEIF_RR_METHOD_VERSION,
+                        "source_sha256": mic_sha,
+                        "evidence_locator": (
+                            f"gleif:gleif_crosswalk_mic@sha256:{mic_sha}"
+                            f"#{_compact_json({'lei': lei, 'mic': mic})}"
+                        ),
+                    }
+                )
+
+        # OpenCorporates crosswalk strictly respects export_tier (ODbL): NEVER emit under public_clean!
+        if oc_pin is not None and ctx.include_enclave_sources and self.export_tier == "enclave_only":
+            verify_input_pin(oc_pin)
+            used_pins.append(oc_pin)
+
+        # Deterministic sort across all five output tables.
+        entity_obs_rows.sort(key=lambda r: r["obs_key"])
+        id_claim_rows.sort(
+            key=lambda r: (r["anchor_identifier"], r["source_system"], r["source_identifier"])
+        )
+        rel_rows.sort(
+            key=lambda r: (
+                r["relationship_type"],
+                r["subject_identifier"],
+                r["object_identifier"],
+                r["valid_from"],
+            )
+        )
+        label_rows.sort(key=lambda r: (r["anchor_identifier"], r["label_kind"], r["label"], r["tenure"]))
+        queue_rows.sort(key=lambda r: (r["category"], r["left_source_identifier"], r["locator"]))
+
+        out = ConnectorOutput(
+            entity_obs=_table_from_rows(entity_obs_rows, ENTITY_OBS_SCHEMA),
+            id_claim=_table_from_rows(id_claim_rows, ID_CLAIM_SCHEMA),
+            rel_claim=_table_from_rows(rel_rows, REL_CLAIM_SCHEMA),
+            label_claim=_table_from_rows(label_rows, LABEL_CLAIM_SCHEMA),
+            judgement_or_queue=_table_from_rows(queue_rows, JUDGEMENT_OR_QUEUE_SCHEMA),
+            source_pins=tuple(used_pins),
+        )
+        validate_arrow_table_schema(out.entity_obs, ENTITY_OBS_SCHEMA, label="gleif_rr.entity_obs")
+        validate_arrow_table_schema(out.id_claim, ID_CLAIM_SCHEMA, label="gleif_rr.id_claim")
+        validate_arrow_table_schema(out.rel_claim, REL_CLAIM_SCHEMA, label="gleif_rr.rel_claim")
+        validate_arrow_table_schema(out.label_claim, LABEL_CLAIM_SCHEMA, label="gleif_rr.label_claim")
+        validate_arrow_table_schema(out.judgement_or_queue, JUDGEMENT_OR_QUEUE_SCHEMA, label="gleif_rr.judgement_or_queue")
+        return out
+
+
+__all__ = [
+    "FDIC_GLEIF_RA_CODE",
+    "FUND_RELATIONSHIP_TYPES",
+    "GLEIF_ACTOR",
+    "GLEIF_RA_ENTITY_RE",
+    "GLEIF_RR_METHOD_VERSION",
+    "HELD_REGISTRATION_STATUSES",
+    "ISO_BIC_RE",
+    "ISO_MIC_RE",
+    "PREDICATE_BY_RR_TYPE",
+    "RULING_PARENT_CYCLE_HELD",
+    "RULING_STATUS_HELD",
+    "RULING_UNCORROBORATED_HELD",
+    "SEC_EDGAR_GLEIF_RA_CODE",
+    "SENTINEL_RA_CODES",
+    "GleifRrConnector",
+    "format_gleif_ra_entity",
+]

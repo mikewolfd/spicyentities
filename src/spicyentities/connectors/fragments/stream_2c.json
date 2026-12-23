@@ -1,0 +1,281 @@
+{
+  "stream": "2C",
+  "schema_version": "spicyentities.connector_fragment.v1",
+  "description": "Wave 2C declarative integration manifest for DOJ FARA, OFAC SDN, SAM Exclusions, OMB OIRA Meetings, FEC Deep Registrations, GSA IOLP Federal Leases, and ROR v2.16/v2.17 relationships.",
+  "connectors": [
+    {
+      "name": "fara",
+      "module": "spicyentities.connectors.fara",
+      "class": "FaraConnector",
+      "export_tier": "public_clean",
+      "mint_tier": "tier1_minted"
+    },
+    {
+      "name": "ofac",
+      "module": "spicyentities.connectors.ofac",
+      "class": "OfacConnector",
+      "export_tier": "public_clean",
+      "mint_tier": "tier2_ref"
+    },
+    {
+      "name": "sam_excl",
+      "module": "spicyentities.connectors.sam_excl",
+      "class": "SamExclConnector",
+      "export_tier": "public_clean",
+      "mint_tier": "tier2_ref"
+    },
+    {
+      "name": "oira",
+      "module": "spicyentities.connectors.oira",
+      "class": "OiraConnector",
+      "export_tier": "public_clean",
+      "mint_tier": "tier2_ref"
+    },
+    {
+      "name": "fec_deep",
+      "module": "spicyentities.connectors.fec_deep",
+      "class": "FecDeepConnector",
+      "export_tier": "public_clean",
+      "mint_tier": "tier2_ref"
+    },
+    {
+      "name": "gsa_iolp",
+      "module": "spicyentities.connectors.gsa_iolp",
+      "class": "GsaIolpConnector",
+      "export_tier": "public_clean",
+      "mint_tier": "tier2_ref"
+    },
+    {
+      "name": "ror_rels",
+      "module": "spicyentities.connectors.ror_rels",
+      "class": "RorRelsConnector",
+      "export_tier": "public_clean",
+      "mint_tier": "tier2_ref"
+    }
+  ],
+  "refspec": {
+    "expected_definition_names_add": [
+      "fara-reg-id",
+      "ofac-uid",
+      "sam-exclusion-id"
+    ],
+    "definitions": {
+      "fara-reg-id": {
+        "system": "fara_reg",
+        "entity_kind": "organization",
+        "pattern": "^[0-9]{1,6}$",
+        "multiplicity": "once_per_entity",
+        "concept_urn": "urn:ddk:lobbying:concept:fara-reg-id",
+        "fixture": "tests/spicyentities/fixtures/fara-reg-ids-sample.json"
+      },
+      "ofac-uid": {
+        "system": "ofac_uid",
+        "entity_kind": "organization",
+        "pattern": "^[0-9]{1,10}$",
+        "multiplicity": "once_per_entity",
+        "concept_urn": "urn:ddk:sanctions:concept:ofac-uid",
+        "fixture": "tests/spicyentities/fixtures/ofac-uids-sample.json"
+      },
+      "sam-exclusion-id": {
+        "system": "sam_exclusion_id",
+        "entity_kind": "organization",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+        "multiplicity": "multiple",
+        "concept_urn": "urn:ddk:procurement:concept:sam-exclusion-id",
+        "fixture": "tests/spicyentities/fixtures/sam-exclusion-ids-sample.json"
+      }
+    }
+  },
+  "guards": {
+    "system_definitions": {
+      "fara_reg": "fara-reg-id",
+      "ofac_uid": "ofac-uid",
+      "sam_exclusion_id": "sam-exclusion-id"
+    },
+    "relationship_types": {
+      "fara_represents_principal": [
+        ["fara_reg"],
+        ["org_mention"]
+      ],
+      "fara_agent_at": [
+        [
+          "bioguide",
+          "lda_lobbyist",
+          "ct_witness_appearance",
+          "senate_nomination",
+          "fec_candidate"
+        ],
+        ["fara_reg"]
+      ],
+      "ofac_related_to": [
+        ["ofac_uid"],
+        ["ofac_uid"]
+      ],
+      "excluded_by_agency": [
+        ["sam", "sam_exclusion_id"],
+        ["federal_agencies", "org_mention"]
+      ],
+      "oira_meeting_with": [
+        ["org_mention"],
+        ["federal_agencies"]
+      ],
+      "affiliated_committee": [
+        ["fec_committee"],
+        ["org_mention"]
+      ],
+      "leases_facility_from": [
+        ["federal_agencies"],
+        ["org_mention"]
+      ],
+      "ror_parent_of": [
+        ["ror"],
+        ["ror"]
+      ],
+      "ror_successor_of": [
+        ["ror"],
+        ["ror"]
+      ]
+    },
+    "relationship_asserters": {
+      "doj:fara-principals": "fara_foreign_principals",
+      "doj:fara-short-forms": "fara_short_forms",
+      "treasury:ofac-sdn": "ofac_entity_observations",
+      "sam:exclusions": "sam_exclusion_observations",
+      "omb:oira-meetings": "oira_meetings",
+      "fec:registration-statements": "fec_registration_statements",
+      "gsa:iolp-leases": "gsa_iolp_leases",
+      "ror:relationships": "ror_relationships"
+    },
+    "locator_namespaces": {
+      "ror:relationships": "ror"
+    },
+    "relationship_audience_rules": {
+      "fara_represents_principal": "PUBLIC_FEDERAL_RECORDS",
+      "fara_agent_at": "PUBLIC_FEDERAL_RECORDS",
+      "ofac_related_to": "PUBLIC_FEDERAL_RECORDS",
+      "excluded_by_agency": "PUBLIC_FEDERAL_RECORDS",
+      "oira_meeting_with": "PUBLIC_FEDERAL_RECORDS",
+      "affiliated_committee": "PUBLIC_FEDERAL_RECORDS",
+      "leases_facility_from": "PUBLIC_FEDERAL_RECORDS",
+      "ror_parent_of": "PUBLIC_FEDERAL_RECORDS",
+      "ror_successor_of": "PUBLIC_FEDERAL_RECORDS"
+    },
+    "sql_guards": [
+      {
+        "name": "guard:sam-exclusions-no-individuals",
+        "description": "No SAM exclusion edge or identifier may publish a natural-person Individual debarment.",
+        "query": "SELECT COUNT(*) AS violations FROM entity_relationships WHERE relationship_type = 'excluded_by_agency' AND (subject_kind <> 'organization' OR subject_system NOT IN ('sam', 'sam_exclusion_id'))"
+      },
+      {
+        "name": "guard:ofac-no-individual-public-export",
+        "description": "OFAC UIDs key only non-individual organizations, vessels, and aircraft in public exports.",
+        "query": "SELECT COUNT(*) AS violations FROM entity_identifiers WHERE source_system = 'ofac_uid' AND entity_kind <> 'organization'"
+      },
+      {
+        "name": "guard:ror-d6-successor-not-merge",
+        "description": "ROR successor links remain directed temporal relationship edges and never auto-merge distinct ROR entities.",
+        "query": "SELECT COUNT(*) AS violations FROM entity_judgements WHERE retracted_at IS NULL AND judgement = 'positive' AND method_version LIKE 'ror-rels%' AND left_source_system = 'ror' AND right_source_system = 'ror'"
+      }
+    ]
+  },
+  "rulings": {
+    "fara-solo-individual-held": {
+      "section": 0,
+      "disposition": "held",
+      "text": "DOJ FARA registrant appears to be a solo natural person (short-form self-match or personal-name form): held out of corporate organization minting"
+    },
+    "fara-inverted-dates-held": {
+      "section": 0,
+      "disposition": "held",
+      "text": "DOJ FARA foreign-principal or short-form record has termination_date earlier than registration_date: held without emitting inverted interval"
+    },
+    "sam-excl-inverted-dates-held": {
+      "section": 0,
+      "disposition": "held",
+      "text": "SAM exclusion record carries termination_date earlier than active_date: held without emitting inverted interval"
+    },
+    "oira-unmapped-agency-held": {
+      "section": 0,
+      "disposition": "held",
+      "text": "OMB OIRA meeting row carries an agency_code outside the curated federal_agencies crosswalk: held without fuzzy agency guessing"
+    },
+    "oira-requestor-uncorroborated-held": {
+      "section": 0,
+      "disposition": "held",
+      "text": "OMB OIRA requestor_organization text lacks external non-name corroboration: kept as org_mention without name-only merge"
+    },
+    "gsa-iolp-inverted-dates-held": {
+      "section": 0,
+      "disposition": "held",
+      "text": "GSA IOLP lease record carries lease_expiration_date earlier than lease_effective_date: held without emitting inverted interval"
+    },
+    "gsa-iolp-lessor-uncorroborated-held": {
+      "section": 0,
+      "disposition": "held",
+      "text": "GSA IOLP facility/lessor string lacks corroborated organization anchor: kept as org_mention without name-only merge or building-as-org minting"
+    },
+    "ror-parent-cycle-held": {
+      "section": 0,
+      "disposition": "held",
+      "text": "ROR parent/child relationship participates in a directed strongly connected component cycle (Tarjan SCC >= 2): quarantined from ror_parent_of"
+    }
+  },
+  "lineage_entries": [
+    {
+      "anchor": "doj-fara",
+      "pair": "fara_reg <-> lda_registrant",
+      "asserting_source": "DOJ FARA Unit bulk exports (fara_registrants, fara_foreign_principals, fara_short_forms)",
+      "copies_from": "Independent statutory registry (22 U.S.C. 611 et seq.; separate from Senate LDA)",
+      "evidence": "DOJ FARA eFile bulk exports under generations/fara/5f4e62b9e0585667c67c30fb2718fc14e4716e7becd96209daf73fb7a39e9304",
+      "reading": "Independent federal issuer; FARA exemption boundary makes DOJ FARA and Senate LDA distinct primary streams."
+    },
+    {
+      "anchor": "treasury-ofac-sdn",
+      "pair": "ofac_uid <-> sam / lei",
+      "asserting_source": "U.S. Treasury OFAC SDN Enhanced XML (ofac_entity_observations)",
+      "copies_from": "Independent U.S. Treasury sanctions authority",
+      "evidence": "Treasury Sanctions List Service SDN_ENHANCED.ZIP under generations/ofac-sanctions/913afbe2206b2bcf1f89acecaa062a7bc0959f994cd7197d444db78ea1dfb05d",
+      "reading": "Independent of GLEIF LEI and SAM registrant master; however SAM Exclusions cites OFAC actions, so OFAC <-> SAM Exclusions overlap is NOT two independent sanctions sources."
+    },
+    {
+      "anchor": "sam-exclusions",
+      "pair": "sam_exclusion_id <-> ofac_uid / sam",
+      "asserting_source": "GSA SAM.gov Exclusions (sam_exclusion_observations)",
+      "copies_from": "Aggregates agency debarments and OFAC reciprocal sanctions (~25,046 OFAC rows)",
+      "evidence": "SAM Exclusions bulk extract under generations/sam-exclusions/ff5e3e33412a69b49d13abf9df58f304552d08c6d34a7a11fbccb46ea4a18810",
+      "reading": "Treat OFAC <-> SAM Exclusions overlap as copied downstream propagation, never two independent sanctions authorities; UEI links back to SAM entity registration."
+    },
+    {
+      "anchor": "omb-oira-meetings",
+      "pair": "oira_meetings <-> federal_agencies / regulations.gov",
+      "asserting_source": "OMB OIRA Executive Order 12866 meeting log (oira_meetings)",
+      "copies_from": "Independent White House OIRA log (keyed by RIN)",
+      "evidence": "reginfo.gov OIRA XML exports under generations/oira-meetings/f81b363f09f6f93b38edf256d89075872abd63b9a1dd5fcc7aa5dea16c22f9eb",
+      "reading": "Independent executive-review log; requestor_organization strings are unvetted free text and never auto-merge by name."
+    },
+    {
+      "anchor": "fec-deep-registrations",
+      "pair": "fec_committee (Form 1 / lobbyist bundling) <-> connected_organization",
+      "asserting_source": "FEC bulk lobbyist registrations & Form 1 registration statements (fec_lobbyist_registrations, fec_registration_statements)",
+      "copies_from": "Same FEC Form 1 statutory filing stream as fec_committee_history; strictly isolated from 52 U.S.C. 30111(a)(4) receipts/contributions/org_committee_links",
+      "evidence": "generations/fec-query/a5d5bd3c4bcdbe047e6d0a7fe23e215b5e6d127b69017ba236a80fc676c5842f",
+      "reading": "Same publisher as FEC committee master (not independent corroboration against FEC committee master); zero contributor/commenter tables read."
+    },
+    {
+      "anchor": "gsa-iolp",
+      "pair": "gsa_iolp_leases <-> federal_agencies",
+      "asserting_source": "GSA Inventory of Owned and Leased Properties (gsa_iolp_leases, gsa_iolp_properties)",
+      "copies_from": "Independent GSA PBS real-property inventory",
+      "evidence": "generations/gsa-iolp/7aa9c9073a16bd0429a84db73cf0946f971b1b4e6def1d4344f69d570f437c1c",
+      "reading": "Physical facilities are never minted as organizations; only unambiguous agency facility leases emit edges and uncorroborated lessor strings stay held."
+    },
+    {
+      "anchor": "ror-relationships",
+      "pair": "ror <-> ror (parent/child/successor/predecessor)",
+      "asserting_source": "ROR v2.16/v2.17 curated registry relationships",
+      "copies_from": "ROR curated registry (mutually synced with Wikidata P6782; independent of SAM/USAspending)",
+      "evidence": "Pinned ROR archive v2.16-2026-11-19-ror-data.zip (sha256:40bdfe53bcf8c5216ce9f1af35ab07b4851aa6083738654ac6c570834f98136b)",
+      "reading": "Independent of SAM/USAspending parent hierarchies; obeys ADJUDICATION D6 (successors are directed temporal edges, never identity merges)."
+    }
+  ]
+}

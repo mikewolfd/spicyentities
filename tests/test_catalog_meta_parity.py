@@ -219,8 +219,28 @@ def test_fail_closed_validation_errors(tmp_path: Path) -> None:
     # Orphan .sql file in recipes/
     d_orphan = _copy_meta("orphan_sql")
     (d_orphan / "recipes" / "stale_orphan.sql").write_text("SELECT 1\n", encoding="utf-8")
-    with pytest.raises(cm.CatalogMetaError, match="Unreferenced SQL files"):
+    with pytest.raises(cm.CatalogMetaError, match="Unexpected entries"):
         cm.load_catalog_meta(d_orphan)
+
+    # Case-variant .SQL orphan in recipes/
+    d_upper_sql = _copy_meta("upper_sql")
+    (d_upper_sql / "recipes" / "EXTRA.SQL").write_text("SELECT 1\n", encoding="utf-8")
+    with pytest.raises(cm.CatalogMetaError, match="Unexpected entries"):
+        cm.load_catalog_meta(d_upper_sql)
+
+    # Nested subdirectory / nested SQL file in recipes/
+    d_nested = _copy_meta("nested_sql")
+    nested_dir = d_nested / "recipes" / "nested"
+    nested_dir.mkdir()
+    (nested_dir / "extra.sql").write_text("SELECT 1\n", encoding="utf-8")
+    with pytest.raises(cm.CatalogMetaError, match="Unexpected entries"):
+        cm.load_catalog_meta(d_nested)
+
+    # Unexpected non-SQL file in recipes/
+    d_extra_file = _copy_meta("extra_file")
+    (d_extra_file / "recipes" / "README.txt").write_text("unexpected\n", encoding="utf-8")
+    with pytest.raises(cm.CatalogMetaError, match="Unexpected entries"):
+        cm.load_catalog_meta(d_extra_file)
 
     # Symlink SQL file rejected
     d_symlink = _copy_meta("symlink_sql")
@@ -231,6 +251,101 @@ def test_fail_closed_validation_errors(tmp_path: Path) -> None:
     sql_path.symlink_to(target)
     with pytest.raises(cm.CatalogMetaError, match="symlink"):
         cm.load_catalog_meta(d_symlink)
+
+    # Symlinked meta_dir leaf rejected
+    d_real = _copy_meta("real_meta_dir")
+    d_symlink_root = tmp_path / "symlink_meta_dir"
+    d_symlink_root.symlink_to(d_real)
+    with pytest.raises(cm.CatalogMetaError, match="Refusing symlink catalog metadata directory"):
+        cm.load_catalog_meta(d_symlink_root)
+
+    # Symlinked JSON file inside meta_dir rejected
+    d_symlink_json = _copy_meta("symlink_json")
+    outside_json = tmp_path / "outside_presets.json"
+    outside_json.write_text((d_symlink_json / "read_presets.json").read_text(encoding="utf-8"), encoding="utf-8")
+    (d_symlink_json / "read_presets.json").unlink()
+    (d_symlink_json / "read_presets.json").symlink_to(outside_json)
+    with pytest.raises(cm.CatalogMetaError, match="Refusing symlink metadata file"):
+        cm.load_catalog_meta(d_symlink_json)
+
+    # Symlinked recipes/ directory rejected
+    d_symlink_recipes = _copy_meta("symlink_recipes")
+    outside_recipes = tmp_path / "outside_recipes"
+    shutil.copytree(d_symlink_recipes / "recipes", outside_recipes)
+    shutil.rmtree(d_symlink_recipes / "recipes")
+    (d_symlink_recipes / "recipes").symlink_to(outside_recipes)
+    with pytest.raises(cm.CatalogMetaError, match="Missing or invalid recipes directory"):
+        cm.load_catalog_meta(d_symlink_recipes)
+
+    # Malformed JSON rejected
+    d_malformed = _copy_meta("malformed_json")
+    (d_malformed / "read_presets.json").write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(cm.CatalogMetaError, match="Failed to parse catalog metadata JSON"):
+        cm.load_catalog_meta(d_malformed)
+
+    # Duplicate JSON keys rejected
+    d_dup_keys = _copy_meta("dup_json_keys")
+    (d_dup_keys / "derivations.json").write_text(
+        '{"base": [], "base": [], "episodes": []}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(cm.CatalogMetaError, match="Duplicate JSON object key"):
+        cm.load_catalog_meta(d_dup_keys)
+
+    # NaN / Infinity JSON constants rejected
+    for token in ("NaN", "Infinity", "-Infinity"):
+        d_const = _copy_meta(f"json_const_{token}")
+        (d_const / "read_presets.json").write_text(
+            f'[{{"id": "preset-1", "limit": {token}}}]\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(cm.CatalogMetaError, match="Disallowed JSON constant"):
+            cm.load_catalog_meta(d_const)
+
+    # Unknown placeholder in upstream_l1.json.not_rehosted_notice rejected
+    d_notice_ph = _copy_meta("bad_notice_placeholder")
+    upstream_notice = json.loads((d_notice_ph / "upstream_l1.json").read_text(encoding="utf-8"))
+    upstream_notice["not_rehosted_notice"] = "Notice ${UNDECLARED_VAR} "
+    (d_notice_ph / "upstream_l1.json").write_text(json.dumps(upstream_notice), encoding="utf-8")
+    with pytest.raises(cm.CatalogMetaError, match="Unknown placeholder"):
+        cm.load_catalog_meta(d_notice_ph)
+
+    # Duplicate relationship ID within base and across base/episodes rejected
+    d_dup_rel_base = _copy_meta("dup_rel_base")
+    rels = json.loads((d_dup_rel_base / "relationships.json").read_text(encoding="utf-8"))
+    rels["base"].append(dict(rels["base"][0]))
+    (d_dup_rel_base / "relationships.json").write_text(json.dumps(rels), encoding="utf-8")
+    with pytest.raises(cm.CatalogMetaError, match="Duplicate relationship id"):
+        cm.load_catalog_meta(d_dup_rel_base)
+
+    d_dup_rel_cross = _copy_meta("dup_rel_cross")
+    rels = json.loads((d_dup_rel_cross / "relationships.json").read_text(encoding="utf-8"))
+    rels["episodes"][0]["id"] = rels["base"][0]["id"]
+    (d_dup_rel_cross / "relationships.json").write_text(json.dumps(rels), encoding="utf-8")
+    with pytest.raises(cm.CatalogMetaError, match="Duplicate relationship id"):
+        cm.load_catalog_meta(d_dup_rel_cross)
+
+    d_empty_rel_id = _copy_meta("empty_rel_id")
+    rels = json.loads((d_empty_rel_id / "relationships.json").read_text(encoding="utf-8"))
+    rels["base"][0]["id"] = ""
+    (d_empty_rel_id / "relationships.json").write_text(json.dumps(rels), encoding="utf-8")
+    with pytest.raises(cm.CatalogMetaError, match="must be a non-empty string"):
+        cm.load_catalog_meta(d_empty_rel_id)
+
+    # Flipped hosted_parquet rejected in both tables.json and upstream_l1.json
+    d_flipped_table = _copy_meta("flipped_table_hosted")
+    tables = json.loads((d_flipped_table / "tables.json").read_text(encoding="utf-8"))
+    tables["people"]["hosted_parquet"] = False
+    (d_flipped_table / "tables.json").write_text(json.dumps(tables), encoding="utf-8")
+    with pytest.raises(cm.CatalogMetaError, match="hosted_parquet=False, expected True"):
+        cm.load_catalog_meta(d_flipped_table)
+
+    d_flipped_l1 = _copy_meta("flipped_l1_hosted")
+    upstream = json.loads((d_flipped_l1 / "upstream_l1.json").read_text(encoding="utf-8"))
+    upstream["sources"]["bioguide_members_ref"]["hosted_parquet"] = True
+    (d_flipped_l1 / "upstream_l1.json").write_text(json.dumps(upstream), encoding="utf-8")
+    with pytest.raises(cm.CatalogMetaError, match="hosted_parquet=True, expected False"):
+        cm.load_catalog_meta(d_flipped_l1)
 
     # Non-boolean hosted_parquet rejected (int 1 is not bool)
     d_bool = _copy_meta("bad_bool")

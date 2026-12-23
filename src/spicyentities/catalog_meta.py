@@ -95,6 +95,19 @@ class CatalogMeta:
     statutory_boundaries_disclosure: str
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise CatalogMetaError(f"Duplicate JSON object key: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise CatalogMetaError(f"Disallowed JSON constant: {token!r}")
+
+
 def _read_json(path: Path, *, root_resolved: Path) -> Any:
     if path.is_symlink():
         raise CatalogMetaError(f"Refusing symlink metadata file: {path}")
@@ -104,7 +117,13 @@ def _read_json(path: Path, *, root_resolved: Path) -> Any:
     if not resolved.is_relative_to(root_resolved):
         raise CatalogMetaError(f"Metadata file escapes catalog_meta root: {path}")
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except CatalogMetaError as exc:
+        raise CatalogMetaError(f"Invalid catalog metadata JSON {path}: {exc}") from exc
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise CatalogMetaError(f"Failed to parse catalog metadata JSON {path}: {exc}") from exc
 
@@ -334,11 +353,14 @@ def _parse_recipes(
                 reconstructed[key] = value
         specs.append(reconstructed)
 
-    disk_sql_files = {p.name for p in recipes_dir.iterdir() if p.suffix == ".sql"}
-    orphan_sql = sorted(disk_sql_files - seen_filenames)
-    if orphan_sql:
+    unexpected_entries = sorted(
+        child.name
+        for child in recipes_dir.iterdir()
+        if child.is_symlink() or not child.is_file() or child.name not in seen_filenames
+    )
+    if unexpected_entries:
         raise CatalogMetaError(
-            f"Unreferenced SQL files in {recipes_dir}: {orphan_sql}"
+            f"Unexpected entries in {recipes_dir}: {unexpected_entries}"
         )
 
     return tuple(specs)
@@ -360,6 +382,8 @@ def load_catalog_meta(
         raise CatalogMetaError("statutory_boundaries_disclosure must be a non-empty string")
 
     root = DEFAULT_CATALOG_META_DIR if meta_dir is None else Path(meta_dir)
+    if root.is_symlink():
+        raise CatalogMetaError(f"Refusing symlink catalog metadata directory: {root}")
     if not root.is_dir():
         raise CatalogMetaError(f"Catalog metadata directory does not exist: {root}")
     root_resolved = root.resolve()
@@ -384,6 +408,11 @@ def load_catalog_meta(
     not_rehosted_notice = upstream_raw["not_rehosted_notice"]
     if not isinstance(not_rehosted_notice, str) or not not_rehosted_notice:
         raise CatalogMetaError("upstream_l1.json.not_rehosted_notice must be a non-empty string")
+    not_rehosted_notice = _expand_placeholders(
+        not_rehosted_notice,
+        base_vars,
+        context="upstream_l1.json.not_rehosted_notice",
+    )
     upstream_vars = {
         **base_vars,
         "UPSTREAM_L1_NOT_REHOSTED": not_rehosted_notice,
@@ -433,6 +462,18 @@ def load_catalog_meta(
     episode_relationships = _parse_dict_tuple(
         relationships_raw["episodes"], context="relationships.json.episodes"
     )
+    seen_relationship_ids: set[str] = set()
+    for section, rels in (
+        ("relationships.json.base", public_relationships),
+        ("relationships.json.episodes", episode_relationships),
+    ):
+        for idx, rel in enumerate(rels):
+            rel_id = rel.get("id")
+            if not isinstance(rel_id, str) or not rel_id:
+                raise CatalogMetaError(f"{section}[{idx}].id must be a non-empty string")
+            if rel_id in seen_relationship_ids:
+                raise CatalogMetaError(f"Duplicate relationship id in {section}: {rel_id!r}")
+            seen_relationship_ids.add(rel_id)
 
     derivations_raw = _require_exact_keys(
         _read_json(root / "derivations.json", root_resolved=root_resolved),

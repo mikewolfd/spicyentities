@@ -165,8 +165,16 @@ def _compact_json(payload: Mapping[str, Any]) -> str:
 def _load_publishable_people_index(
     con: duckdb.DuckDBPyConnection,
     base_tables: Mapping[str, Path],
+    *,
+    as_of: date,
 ) -> dict[str, tuple[str, str]]:
-    """Map unique normalized full names of already-publishable spine people to (anchor_system, anchor_id)."""
+    """Map unambiguous normalized full names of publishable non-judicial spine people to (anchor_system, anchor_id).
+
+    Name multiplicity is computed across ALL active/inactive ``base_people`` (including
+    judges and ``internal_evidence_only`` records) BEFORE filtering to publishable
+    non-judicial roles so a namesake collision with a judge or internal person is
+    never treated as unambiguous. Identifiers are filtered to ``as_of`` validity.
+    """
     people_path = base_tables.get("linked/people")
     ids_path = base_tables.get("linked/entity-identifiers")
     if people_path is None or ids_path is None:
@@ -175,15 +183,30 @@ def _load_publishable_people_index(
         return {}
     _register_parquet_literal(con, "base_people", Path(people_path))
     _register_parquet_literal(con, "base_ids", Path(ids_path))
-    rows = con.execute(
+    # Step 1: count distinct people per normalized name across ALL active/inactive base_people.
+    all_people_rows = con.execute(
         """
-        WITH pub_people AS (
-            SELECT person_id, canonical_name, normalized_name, primary_role
-            FROM base_people
-            WHERE audience = 'publishable'
-              AND status IN ('active', 'inactive')
-        ),
-        primary_ids AS (
+        SELECT person_id, canonical_name, normalized_name, primary_role, audience
+        FROM base_people
+        WHERE status IN ('active', 'inactive')
+        """
+    ).fetchall()
+    all_by_name: dict[str, set[str]] = {}
+    eligible_people: dict[str, str] = {}
+    for person_id, canonical_name, normalized_name, primary_role, audience in all_people_rows:
+        key = normalize_name(normalized_name or canonical_name)
+        if not key or len(key.split()) < 2:
+            continue
+        pid = str(person_id)
+        all_by_name.setdefault(key, set()).add(pid)
+        if audience == "publishable" and primary_role in _PUBLISHABLE_PERSON_ROLES:
+            eligible_people[pid] = key
+
+    # Step 2: load as_of-valid primary identifiers for eligible publishable people.
+    id_rows = con.execute(
+        """
+        SELECT person_id, source_system, source_identifier
+        FROM (
             SELECT person_id, source_system, source_identifier,
                    ROW_NUMBER() OVER (
                        PARTITION BY person_id
@@ -193,28 +216,20 @@ def _load_publishable_people_index(
             WHERE entity_kind = 'person'
               AND audience = 'publishable'
               AND person_id IS NOT NULL
+              AND (valid_from IS NULL OR valid_from <= ?)
+              AND (valid_through IS NULL OR valid_through >= ?)
               AND source_system IN ('bioguide', 'lda_lobbyist', 'ct_witness_appearance', 'senate_nomination', 'fec_candidate')
         )
-        SELECT p.person_id, p.canonical_name, p.normalized_name, p.primary_role,
-               i.source_system, i.source_identifier
-        FROM pub_people AS p
-        JOIN primary_ids AS i ON i.person_id = p.person_id AND i.rn = 1
-        """
+        WHERE rn = 1
+        """,
+        [as_of, as_of],
     ).fetchall()
-    by_name: dict[str, list[tuple[str, str, str]]] = {}
-    for person_id, canonical_name, normalized_name, primary_role, src_sys, src_id in rows:
-        if primary_role not in _PUBLISHABLE_PERSON_ROLES:
-            continue
-        key = normalize_name(normalized_name or canonical_name)
-        if not key or len(key.split()) < 2:
-            continue
-        by_name.setdefault(key, []).append((str(person_id), str(src_sys), str(src_id)))
+    anchor_by_pid = {str(pid): (str(src_sys), str(src_id)) for pid, src_sys, src_id in id_rows}
+
     unique_map: dict[str, tuple[str, str]] = {}
-    for key, matches in by_name.items():
-        distinct_people = {m[0] for m in matches}
-        if len(distinct_people) == 1:
-            _, src_sys, src_id = matches[0]
-            unique_map[key] = (src_sys, src_id)
+    for pid, key in eligible_people.items():
+        if len(all_by_name.get(key, ())) == 1 and pid in anchor_by_pid:
+            unique_map[key] = anchor_by_pid[pid]
     return unique_map
 
 
@@ -357,25 +372,22 @@ class FaraConnector:
                     continue
 
                 reg_d = _parse_date(r_date)
-                term_d = _parse_date(t_date)
+                raw_term_d = _parse_date(t_date)
+                term_d = raw_term_d
                 status_clean = clean_fara_text(r_status).lower()
-
-                locator_payload: dict[str, Any] = {
-                    "registration_number": reg_clean,
-                    "registration_status": status_clean or "unknown",
-                }
-                if src_rec_id:
-                    locator_payload["source_record_id"] = clean_fara_text(src_rec_id)
-                if term_d is None and status_clean not in _TERMINATED_STATUSES:
-                    locator_payload["open_status_basis"] = FARA_OPEN_STATUS_BASIS
-                    locator_payload["recheck_on_refresh"] = True
-                reg_locator = (
-                    f"spicy-regs:fara_registrants@sha256:{reg_pin.sha256}"
-                    f"#{_compact_json(locator_payload)}"
-                )
 
                 # Solo-individual registrant guard
                 if _is_solo_individual_registrant(name_clean, sf_tokens_by_reg.get(reg_clean, set())):
+                    solo_payload: dict[str, Any] = {
+                        "registration_number": reg_clean,
+                        "registration_status": status_clean or "unknown",
+                    }
+                    if src_rec_id:
+                        solo_payload["source_record_id"] = clean_fara_text(src_rec_id)
+                    solo_locator = (
+                        f"spicy-regs:fara_registrants@sha256:{reg_pin.sha256}"
+                        f"#{_compact_json(solo_payload)}"
+                    )
                     queue_rows.append({
                         "record_kind": "review_queue",
                         "entity_kind": "organization",
@@ -393,20 +405,65 @@ class FaraConnector:
                         "audience": "internal_evidence_only",
                         "category": "fara-solo-individual-registrant",
                         "reason": "registrant name matches solo individual pattern or short-form agent name without corporate suffix",
-                        "locator": reg_locator,
+                        "locator": solo_locator,
                         "disposition": "held",
                         "ruling": FARA_RULING_SOLO_INDIVIDUAL,
                         "source_sha256": reg_pin.sha256,
                     })
                     continue
 
-                if reg_d is not None and term_d is not None and term_d < reg_d:
-                    term_d = None  # Don't emit inverted dates on id_claim; keep raw status in locator.
+                inverted_reg_dates = reg_d is not None and term_d is not None and term_d < reg_d
+                if inverted_reg_dates:
+                    term_d = None  # Hold inverted date in review_queue; never emit valid_from > valid_through.
 
                 is_terminated = (term_d is not None) or (status_clean in _TERMINATED_STATUSES)
                 effective_valid_through = term_d
                 if is_terminated and effective_valid_through is None:
-                    effective_valid_through = max_filing_by_reg.get(reg_clean) or reg_d
+                    candidates = [d for d in (reg_d, max_filing_by_reg.get(reg_clean)) if d is not None]
+                    effective_valid_through = max(candidates) if candidates else None
+
+                # Compute reg_locator AFTER date normalization so metadata accurately reflects normalized dates.
+                locator_payload: dict[str, Any] = {
+                    "registration_number": reg_clean,
+                    "registration_status": status_clean or "unknown",
+                }
+                if src_rec_id:
+                    locator_payload["source_record_id"] = clean_fara_text(src_rec_id)
+                if inverted_reg_dates and raw_term_d is not None:
+                    locator_payload["inverted_termination_held"] = True
+                    locator_payload["raw_reg_date"] = str(reg_d)
+                    locator_payload["raw_termination_date"] = str(raw_term_d)
+                if effective_valid_through is None and status_clean not in _TERMINATED_STATUSES:
+                    locator_payload["open_status_basis"] = FARA_OPEN_STATUS_BASIS
+                    locator_payload["recheck_on_refresh"] = True
+                reg_locator = (
+                    f"spicy-regs:fara_registrants@sha256:{reg_pin.sha256}"
+                    f"#{_compact_json(locator_payload)}"
+                )
+
+                if inverted_reg_dates:
+                    queue_rows.append({
+                        "record_kind": "review_queue",
+                        "entity_kind": "organization",
+                        "left_source_system": "fara_reg",
+                        "left_source_identifier": reg_clean,
+                        "right_source_system": None,
+                        "right_source_identifier": None,
+                        "verdict_or_proposed": "held",
+                        "evidence_grade": None,
+                        "method_version": FARA_METHOD_VERSION,
+                        "actor": "connector:fara",
+                        "created_at": now_utc,
+                        "retracted_at": None,
+                        "rationale_or_detail": f"Inverted FARA registrant dates ({reg_d} > {raw_term_d}) for {name_clean}",
+                        "audience": "internal_evidence_only",
+                        "category": "fara-inverted-dates",
+                        "reason": "registrant termination_date precedes registration_date",
+                        "locator": reg_locator,
+                        "disposition": "held",
+                        "ruling": FARA_RULING_INVERTED_DATES,
+                        "source_sha256": reg_pin.sha256,
+                    })
 
                 admitted_regs[reg_clean] = (name_clean, reg_d, effective_valid_through)
                 entity_obs_rows.append({
@@ -598,7 +655,7 @@ class FaraConnector:
 
             # 3. Optional short forms -> fara_agent_at ONLY for unambiguous already-publishable spine people
             if sf_pin is not None and sf_rows:
-                pub_people = _load_publishable_people_index(con, ctx.base_tables)
+                pub_people = _load_publishable_people_index(con, ctx.base_tables, as_of=ctx.as_of)
                 if pub_people:
                     sf_agg: dict[tuple[str, str, str, date], dict[str, Any]] = {}
                     for r_num, first_n, last_n, sf_date, t_date, sf_status, src_rec_id in sf_rows:
@@ -619,6 +676,32 @@ class FaraConnector:
                         term_d = _parse_date(t_date)
                         status_clean = clean_fara_text(sf_status).lower()
                         if term_d is not None and term_d < valid_from:
+                            inv_sf_loc = (
+                                f"spicy-regs:fara_short_forms@sha256:{sf_pin.sha256}"
+                                f"#{_compact_json({'registration_number': reg_clean, 'subject': f'{subj_sys}:{subj_id}', 'raw_sf_date': str(valid_from), 'raw_term_date': str(term_d)})}"
+                            )
+                            queue_rows.append({
+                                "record_kind": "review_queue",
+                                "entity_kind": "person",
+                                "left_source_system": subj_sys,
+                                "left_source_identifier": subj_id,
+                                "right_source_system": None,
+                                "right_source_identifier": None,
+                                "verdict_or_proposed": "held",
+                                "evidence_grade": None,
+                                "method_version": FARA_METHOD_VERSION,
+                                "actor": "connector:fara",
+                                "created_at": now_utc,
+                                "retracted_at": None,
+                                "rationale_or_detail": f"Inverted FARA short-form dates ({valid_from} > {term_d}) on reg {reg_clean}",
+                                "audience": "internal_evidence_only",
+                                "category": "fara-inverted-dates",
+                                "reason": "short-form termination_date precedes short_form_date",
+                                "locator": inv_sf_loc,
+                                "disposition": "held",
+                                "ruling": FARA_RULING_INVERTED_DATES,
+                                "source_sha256": sf_pin.sha256,
+                            })
                             continue
 
                         last_obs = max_filing_by_reg.get(reg_clean)
@@ -678,7 +761,7 @@ class FaraConnector:
                                 "asserted_by": "doj:fara-short-forms",
                                 "method_version": FARA_METHOD_VERSION,
                                 "evidence_locator": sf_locator,
-                                "assertion_basis": "publisher_stated",
+                                "assertion_basis": "derived",
                                 "audience": "publishable",
                                 "source_sha256": sf_pin.sha256,
                             }
@@ -686,6 +769,13 @@ class FaraConnector:
                             existing_sf["observation_count"] += 1
                             if last_obs_eff > existing_sf["last_observed_on"]:
                                 existing_sf["last_observed_on"] = last_obs_eff
+                            if existing_sf["valid_through"] is not None:
+                                if valid_through is None:
+                                    existing_sf["valid_through"] = None
+                                    existing_sf["validity_basis"] = "observed_span"
+                                    existing_sf["evidence_locator"] = sf_locator
+                                elif valid_through > existing_sf["valid_through"]:
+                                    existing_sf["valid_through"] = valid_through
                     rel_rows.extend(sf_agg.values())
         finally:
             con.close()

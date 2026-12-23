@@ -68,6 +68,14 @@ ALLOWED_COMMITTEE_ID_STATUSES: frozenset[str] = frozenset({"valid", "source_id_s
 DISALLOWED_AFFILIATION_STATUSES: frozenset[str] = frozenset({"source_reported_none", "source_empty"})
 
 _EXTRA_FORBIDDEN_PATTERNS: tuple[str, ...] = (
+    "*contribution*",
+    "*receipt*",
+    "*comment*",
+    "*disclosure*",
+    "*itcont*",
+    "*org_committee_links*",
+    "*indiv*",
+    "*dime*",
     "*disbursement*",
     "*schedule_a*",
     "*sched_a*",
@@ -83,6 +91,10 @@ _FORBIDDEN_COLUMNS: frozenset[str] = frozenset({
     "contributor_last_name",
     "donor_name",
     "indiv_name",
+    "receipt_amount",
+    "disbursement_amount",
+    "commenter_name",
+    "comment_text",
 })
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _WS_RE = re.compile(r"\s+")
@@ -127,8 +139,16 @@ def _matches_forbidden_pattern(token: str) -> bool:
 
 def assert_fec_pin_allowed(pin_key: str, pin: ConnectorInputPin) -> None:
     """Statutory Wall Layer 1: fail closed on any forbidden or non-allowlisted FEC input pin."""
-    stem = Path(pin.path).stem
-    candidates = (pin_key, pin.system, stem, Path(pin.path).name)
+    pin_path = Path(pin.path)
+    candidates: list[str] = [
+        pin_key,
+        pin.system,
+        pin.scope,
+        str(pin_path),
+        pin_path.stem,
+        pin_path.name,
+        *pin_path.parts,
+    ]
     for token in candidates:
         if _matches_forbidden_pattern(token):
             raise StatutoryWallViolationError(
@@ -271,6 +291,7 @@ class FecDeepConnector:
                           AND is_lobbyist IS TRUE
                           AND source_cycle IS NOT NULL
                           AND source_cycle BETWEEN 1976 AND 2030
+                          AND CAST(source_cycle AS INTEGER) % 2 = 0
                     ),
                     distinct_cycles AS (
                         SELECT committee_id, cycle,
@@ -302,21 +323,8 @@ class FecDeepConnector:
                     v_through = date(int(max_cycle), 12, 31)
                     tenure_int = int(tenure)
 
-                    flag_key = (cid, "matching_alias", "lobbyist_bundled_committee", tenure_int)
-                    if flag_key not in seen_labels:
-                        seen_labels.add(flag_key)
-                        label_rows.append({
-                            "entity_kind": "organization",
-                            "anchor_system": "fec_committee",
-                            "anchor_identifier": cid,
-                            "label_kind": "matching_alias",
-                            "label": "lobbyist_bundled_committee",
-                            "tenure": tenure_int,
-                            "valid_from": v_from,
-                            "valid_through": v_through,
-                            "source_sha256": lob_pin.sha256,
-                        })
-
+                    # Emit committee-specific cycle-bounded alias only (NEVER attach a shared
+                    # literal matching_alias across distinct PACs so name matchers cannot collide!).
                     cleaned_name = _clean_text(rep_name)
                     if cleaned_name and normalize_name(cleaned_name) not in _NO_VALUE_SET:
                         name_key = (cid, "alias", cleaned_name, tenure_int)

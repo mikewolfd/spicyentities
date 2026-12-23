@@ -26,6 +26,7 @@ from spicyentities.connectors.gsa_iolp import (
     GSA_IOLP_RULING_INVERTED_DATES,
     GSA_IOLP_RULING_UNCORROBORATED_LESSOR,
     GsaIolpConnector,
+    resolve_facility_agency_slug,
 )
 
 AS_OF = date(2026, 12, 23)
@@ -42,6 +43,21 @@ def _write_pin(path: Path, table: pa.Table) -> ConnectorInputPin:
         observed_at="2026-11-24T06:43:04Z",
         scope=f"test:{path.stem}",
     )
+
+
+def test_resolve_facility_agency_slug_guards_ambiguous_short_prefixes() -> None:
+    # P2-8: Short ambiguous 2-3 char tokens MUST NOT false-match commercial/geographic buildings!
+    assert resolve_facility_agency_slug("VA BEACH PLAZA", "N/A") is None
+    assert resolve_facility_agency_slug("ICE HOUSE", "N/A") is None
+    assert resolve_facility_agency_slug("DOE RUN BUILDING", "N/A") is None
+    assert resolve_facility_agency_slug("DOT PLAZA", "N/A") is None
+    assert resolve_facility_agency_slug("SEC TOWER", "N/A") is None
+    # Unambiguous phrases, qualified prefixes, and explicit agency_code column DO resolve cleanly!
+    assert resolve_facility_agency_slug("VA MEDICAL CENTER", "N/A") == "veterans-affairs-department"
+    assert resolve_facility_agency_slug("ICE HSI BOSTON", "N/A") == "u-s-immigration-and-customs-enforcement"
+    assert resolve_facility_agency_slug("DEPARTMENT OF ENERGY LAB", "N/A") == "energy-department"
+    assert resolve_facility_agency_slug("2 UNION PLAZA", "N/A", agency_code="DOE") == "energy-department"
+    assert resolve_facility_agency_slug("2 UNION PLAZA", "N/A", agency_code="DOT") == "transportation-department"
 
 
 def test_gsa_iolp_never_mints_buildings_and_guards_dates_and_lessors(tmp_path: Path) -> None:
@@ -82,6 +98,22 @@ def test_gsa_iolp_never_mints_buildings_and_guards_dates_and_lessors(tmp_path: P
             "lease_expiration_date": date(2034, 7, 26),
             "snapshot_date": date(2026, 11, 24),
             "source_record_id": "rec-2",
+        },
+        {
+            # P2-8: Ambiguous short prefix ("VA BEACH PLAZA", "ICE HOUSE") -> MUST NOT false-match!
+            "location_code": "VA1001",
+            "asset_name": "VA BEACH PLAZA",
+            "installation_name": "ICE HOUSE",
+            "gsa_region": "3",
+            "city": "VIRGINIA BEACH",
+            "state": "VA",
+            "ownership": "leased",
+            "asset_type": "BUILDING",
+            "lease_number": "LVA01001",
+            "lease_effective_date": date(2022, 1, 1),
+            "lease_expiration_date": date(2032, 1, 1),
+            "snapshot_date": date(2026, 11, 24),
+            "source_record_id": "rec-ambig",
         },
         {
             # Inverted effective > expiration dates -> held in review_queue, NOT emitted in rel_claim!
@@ -154,6 +186,8 @@ def test_gsa_iolp_never_mints_buildings_and_guards_dates_and_lessors(tmp_path: P
     assert rels[0]["object_identifier"].startswith("gsa-iolp-facility:")
     assert rels[0]["valid_from"] == date(2021, 8, 20)
     assert rels[0]["valid_through"] == date(2031, 8, 19)
+    # P2-7: last_observed_on is snapshot_date (2026-11-24), NEVER future expiration date (2031-08-19)!
+    assert rels[0]["last_observed_on"] == date(2026, 11, 24)
     loc = json.loads(rels[0]["evidence_locator"].split("#", 1)[1])
     assert loc["lease_number"] == "LCT00286"
 
@@ -169,10 +203,12 @@ def test_gsa_iolp_never_mints_buildings_and_guards_dates_and_lessors(tmp_path: P
         GSA_IOLP_RULING_UNCORROBORATED_LESSOR,
     }
 
-    # Street-address-only buildings never leaked
+    # Street-address-only & ambiguous short-prefix buildings never leaked
     serialized = json.dumps([rels, out.label_claim.to_pylist(), q_rows], default=str)
     assert "2 UNION PLAZA" not in serialized
     assert "7654 NATURAL BRIDGE ROAD" not in serialized
+    assert "VA BEACH PLAZA" not in serialized
+    assert "ICE HOUSE" not in serialized
 
 
 def test_gsa_iolp_refuses_tampered_pin(tmp_path: Path) -> None:

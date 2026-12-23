@@ -288,20 +288,26 @@ def extract_ofac_relationships(relationships_json: object) -> list[tuple[str, st
     return results
 
 
-def _tarjan_cyclic_nodes(edges: list[tuple[str, str]]) -> set[str]:
-    """Return nodes participating in any strongly connected component of size >= 2."""
+def _tarjan_scc_cycle_map(edges: list[tuple[str, str]]) -> dict[str, int]:
+    """Map nodes participating in any directed cycle (SCC size >= 2 or self-loop) to their SCC ID."""
     adj: dict[str, list[str]] = {}
     nodes: set[str] = set()
+    self_loops: set[str] = set()
     for u, v in edges:
+        if u == v:
+            self_loops.add(u)
+            nodes.add(u)
+            continue
         adj.setdefault(u, []).append(v)
         nodes.add(u)
         nodes.add(v)
     index_counter = 0
+    scc_counter = 0
     indices: dict[str, int] = {}
     lowlink: dict[str, int] = {}
     stack: list[str] = []
     on_stack: set[str] = set()
-    cyclic: set[str] = set()
+    node_scc: dict[str, int] = {}
 
     for start in sorted(nodes):
         if start in indices:
@@ -339,9 +345,11 @@ def _tarjan_cyclic_nodes(edges: list[tuple[str, str]]) -> set[str]:
                         comp.append(w)
                         if w == v:
                             break
-                    if len(comp) >= 2:
-                        cyclic.update(comp)
-    return cyclic
+                    if len(comp) >= 2 or (len(comp) == 1 and comp[0] in self_loops):
+                        for member in comp:
+                            node_scc[member] = scc_counter
+                        scc_counter += 1
+    return node_scc
 
 
 def _snapshot_date_from_locator(source_locator_json: object, fallback: date) -> date:
@@ -567,12 +575,13 @@ class OfacConnector:
             cand for cand in raw_rel_candidates
             if cand[0] in admitted_uids and cand[1] in admitted_uids and cand[0] != cand[1]
         ]
-        # Reject cycles (Tarjan SCC >= 2)
-        cyclic_nodes = _tarjan_cyclic_nodes([(u, v) for u, v, *_ in filtered_edges])
+        # Reject intra-SCC cyclic edges (Tarjan SCC >= 2) while preserving acyclic inter-SCC bridges!
+        scc_map = _tarjan_scc_cycle_map([(u, v) for u, v, *_ in filtered_edges])
 
         rel_agg: dict[tuple[str, str, date], dict[str, Any]] = {}
         for subj_uid, obj_uid, rel_type, obs_date, ev_locator in filtered_edges:
-            if subj_uid in cyclic_nodes and obj_uid in cyclic_nodes:
+            subj_scc = scc_map.get(subj_uid)
+            if subj_scc is not None and subj_scc == scc_map.get(obj_uid):
                 continue
             rkey = (subj_uid, obj_uid, obs_date)
             existing = rel_agg.get(rkey)

@@ -4,8 +4,10 @@ Consumes a digest-pinned local ROR v2.16 or v2.17 schema-v2 archive (``.zip`` or
 ``.json``) without any network downloads.
 
 Hard structural & policy invariants:
-1. Canonical 9-char ``ror-id`` normalization: strips ``https://ror.org/`` /
-   ``http://ror.org/`` and validates ``^0[a-hj-km-np-tv-z0-9]{6}[0-9]{2}$``.
+1. Canonical full-URL ``ror-id`` normalization: emits canonical
+   ``https://ror.org/<9-char>`` matching RefSpec ``ror-id.json``
+   (``^https://ror\\.org/0[a-hj-km-np-tv-z0-9]{6}[0-9]{2}$``), accepting
+   ``https://``, ``http://``, ``ror.org/``, or bare 9-char inputs.
 2. Canonical reciprocal folding:
    - ``(X parent P)`` and ``(P child X)`` fold into ONE directed ``ror_parent_of``
      edge ``(subject=X [child] -> object=P [parent])`` matching ``ultimate_parent``
@@ -18,13 +20,14 @@ Hard structural & policy invariants:
    redirects for ``successor`` / ``predecessor`` / ``withdrawn`` records! Emits
    ONLY directed ``ror_successor_of`` edges in ``rel_claim``.
 4. Tarjan SCC Cycle Guard: runs Tarjan strongly connected components over the
-   directed ``ror_parent_of`` graph; any edge inside an SCC of size ``>= 2`` is
-   quarantined out of ``rel_claim`` and routed to ``review_queue``
-   (``ror-parent-cycle-held``).
+   directed ``ror_parent_of`` graph; edges whose endpoints share the same cyclic
+   SCC (size ``>= 2``) are quarantined out of ``rel_claim`` and routed to
+   ``review_queue`` (``ror-parent-cycle-held``), while preserving acyclic
+   inter-SCC bridges.
 5. Spine Scope Guard: when ``ctx.base_tables`` provides ``linked/entity-identifiers``,
    scopes edges to active publishable ``ror`` spine IDs (optionally admitting an
    immediate ``tier2_ref`` parent ``entity_obs`` for a spine ROR child when
-   ``ctx.allow_tier2_mint=True``).
+   ``ctx.allow_tier2_mint=True`` and ``normalize_name(parent_name)`` is non-empty).
 """
 
 from __future__ import annotations
@@ -59,7 +62,9 @@ from spicyentities.connector_spec import (
 )
 from spicyentities.names import normalize_name
 
-ROR_ID_RE = re.compile(r"^0[a-hj-km-np-tv-z0-9]{6}[0-9]{2}$")
+ROR_SHORT_ID_RE = re.compile(r"^0[a-hj-km-np-tv-z0-9]{6}[0-9]{2}$")
+ROR_ID_RE = re.compile(r"^https://ror\.org/0[a-hj-km-np-tv-z0-9]{6}[0-9]{2}$")
+ROR_URL_PREFIX = "https://ror.org/"
 ROR_RELS_METHOD_VERSION = "ror-rels-connector@1.0"
 ROR_RULING_PARENT_CYCLE = "ror-parent-cycle-held"
 
@@ -78,7 +83,7 @@ def _compact_json(payload: Mapping[str, Any]) -> str:
 
 
 def normalize_ror_id(raw: object) -> str | None:
-    """Strip https://ror.org/ prefix and validate canonical 9-char ROR identifier."""
+    """Normalize a ROR URL or 9-char token to canonical ``https://ror.org/<9-char>``."""
     text = _clean_text(raw)
     if not text:
         return None
@@ -86,8 +91,11 @@ def normalize_ror_id(raw: object) -> str | None:
         if text.lower().startswith(prefix):
             text = text[len(prefix):]
             break
-    candidate = text.strip("/").lower()
-    return candidate if ROR_ID_RE.fullmatch(candidate) else None
+    short_id = text.strip("/").lower()
+    if not ROR_SHORT_ID_RE.fullmatch(short_id):
+        return None
+    canonical = f"{ROR_URL_PREFIX}{short_id}"
+    return canonical if ROR_ID_RE.fullmatch(canonical) else None
 
 
 def _open_duckdb() -> duckdb.DuckDBPyConnection:
@@ -115,14 +123,19 @@ def _load_base_ror_ids(con: duckdb.DuckDBPyConnection, base_tables: Mapping[str,
     _register_parquet_literal(con, "base_ror_ids", Path(ids_path))
     rows = con.execute(
         """
-        SELECT DISTINCT LOWER(TRIM(source_identifier))
+        SELECT DISTINCT TRIM(source_identifier)
         FROM base_ror_ids
         WHERE entity_kind = 'organization'
           AND source_system = 'ror'
           AND audience = 'publishable'
         """
     ).fetchall()
-    return {str(r[0]) for r in rows if r[0]}
+    out: set[str] = set()
+    for (raw_id,) in rows:
+        norm = normalize_ror_id(raw_id)
+        if norm is not None:
+            out.add(norm)
+    return out
 
 
 def _extract_ror_display_name(record: Mapping[str, Any]) -> str:
@@ -188,24 +201,27 @@ def _load_ror_records(path: Path) -> tuple[str, list[Mapping[str, Any]]]:
     return path.name, data
 
 
-def tarjan_scc_cycle_nodes(edges: list[tuple[str, str]]) -> set[str]:
-    """Return all nodes participating in any directed cycle (SCC size >= 2 or self-loop)."""
+def tarjan_scc_cycle_map(edges: list[tuple[str, str]]) -> dict[str, int]:
+    """Map each node participating in a directed cycle (SCC size >= 2 or self-loop) to its SCC ID."""
     adj: dict[str, list[str]] = {}
     nodes: set[str] = set()
-    cyclic: set[str] = set()
+    self_loops: set[str] = set()
     for u, v in edges:
         if u == v:
-            cyclic.add(u)
+            self_loops.add(u)
+            nodes.add(u)
             continue
         adj.setdefault(u, []).append(v)
         nodes.add(u)
         nodes.add(v)
 
     index_counter = 0
+    scc_counter = 0
     indices: dict[str, int] = {}
     lowlink: dict[str, int] = {}
     stack: list[str] = []
     on_stack: set[str] = set()
+    node_scc: dict[str, int] = {}
 
     for start in sorted(nodes):
         if start in indices:
@@ -243,9 +259,16 @@ def tarjan_scc_cycle_nodes(edges: list[tuple[str, str]]) -> set[str]:
                         comp.append(w)
                         if w == v:
                             break
-                    if len(comp) >= 2:
-                        cyclic.update(comp)
-    return cyclic
+                    if len(comp) >= 2 or (len(comp) == 1 and comp[0] in self_loops):
+                        for member in comp:
+                            node_scc[member] = scc_counter
+                        scc_counter += 1
+    return node_scc
+
+
+def tarjan_scc_cycle_nodes(edges: list[tuple[str, str]]) -> set[str]:
+    """Return all nodes participating in any directed cycle (SCC size >= 2 or self-loop)."""
+    return set(tarjan_scc_cycle_map(edges))
 
 
 def _snapshot_date_from_filename(name: str, fallback: date) -> date:
@@ -383,7 +406,7 @@ class RorRelsConnector:
                 and ctx.allow_tier2_mint
                 and self.emit_immediate_parent_tier2
                 and parent_id in meta_by_id
-                and meta_by_id[parent_id]["name"]
+                and bool(normalize_name(meta_by_id[parent_id]["name"]))
             ):
                 scoped_parent_edges[(child_id, parent_id)] = flags
                 tier2_parent_ids.add(parent_id)
@@ -393,8 +416,9 @@ class RorRelsConnector:
             if base_ror_ids is None or (pred_id in base_ror_ids and succ_id in base_ror_ids):
                 scoped_successor_edges[(pred_id, succ_id)] = flags
 
-        # Tarjan SCC cycle guard on ror_parent_of!
-        cyclic_nodes = tarjan_scc_cycle_nodes(list(scoped_parent_edges.keys()))
+        # Tarjan SCC cycle guard on ror_parent_of (only edges inside the SAME cyclic SCC are quarantined;
+        # acyclic inter-SCC bridges between two distinct cycles are preserved!).
+        scc_map = tarjan_scc_cycle_map(list(scoped_parent_edges.keys()))
         rel_rows: list[dict[str, Any]] = []
         queue_rows: list[dict[str, Any]] = []
         admitted_tier2_parents: set[str] = set()
@@ -406,7 +430,8 @@ class RorRelsConnector:
                 f"ror:ror_relationships@sha256:{pin.sha256}"
                 f"#{_compact_json({'member': member_name, 'child': child_id, 'parent': parent_id, 'reciprocal': reciprocal})}"
             )
-            if child_id in cyclic_nodes and parent_id in cyclic_nodes:
+            child_scc = scc_map.get(child_id)
+            if child_scc is not None and child_scc == scc_map.get(parent_id):
                 queue_rows.append({
                     "record_kind": "review_queue",
                     "entity_kind": "organization",
@@ -590,7 +615,10 @@ __all__ = [
     "ROR_ID_RE",
     "ROR_RELS_METHOD_VERSION",
     "ROR_RULING_PARENT_CYCLE",
+    "ROR_SHORT_ID_RE",
+    "ROR_URL_PREFIX",
     "RorRelsConnector",
     "normalize_ror_id",
+    "tarjan_scc_cycle_map",
     "tarjan_scc_cycle_nodes",
 ]

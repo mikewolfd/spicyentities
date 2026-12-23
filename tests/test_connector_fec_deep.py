@@ -51,6 +51,8 @@ def _write_pin(path: Path, table: pa.Table, system: str = "fec_committee") -> Co
         ("fec_disbursements", "fec_disbursements.parquet"),
         ("house_disclosure", "house_disclosure_2024.parquet"),
         ("fec_lobbyist_registrations", "fec_receipts_shadow.parquet"),
+        ("fec_lobbyist_registrations", "nested_contributions/fec_lobbyist_registrations.parquet"),
+        ("fec_registration_statements", "comments_archive/fec_registration_statements.parquet"),
     ],
 )
 def test_fec_deep_statutory_wall_refuses_forbidden_tables_fail_closed(
@@ -67,7 +69,8 @@ def test_fec_deep_statutory_wall_refuses_forbidden_tables_fail_closed(
         FecDeepConnector().extract(ctx)
 
 
-def test_fec_deep_refuses_forbidden_contributor_column_inside_allowed_filename(tmp_path: Path) -> None:
+@pytest.mark.parametrize("bad_col", ["contributor_name", "receipt_amount", "disbursement_amount", "commenter_name", "comment_text"])
+def test_fec_deep_refuses_forbidden_contributor_column_inside_allowed_filename(tmp_path: Path, bad_col: str) -> None:
     pin = _write_pin(
         tmp_path / "fec_lobbyist_registrations.parquet",
         pa.Table.from_pylist([
@@ -77,7 +80,7 @@ def test_fec_deep_refuses_forbidden_contributor_column_inside_allowed_filename(t
                 "committee_id_status": "source_id_shape",
                 "is_lobbyist": True,
                 "source_cycle": 2024,
-                "contributor_name": "INDIVIDUAL DONOR",
+                bad_col: "FORBIDDEN VALUE",
             }
         ]),
     )
@@ -87,7 +90,7 @@ def test_fec_deep_refuses_forbidden_contributor_column_inside_allowed_filename(t
         scratch_dir=tmp_path / "scratch",
         input_pins={"fec_lobbyist_registrations": pin},
     )
-    with pytest.raises(StatutoryWallViolationError, match="contributor"):
+    with pytest.raises(StatutoryWallViolationError, match=bad_col):
         FecDeepConnector().extract(ctx)
 
 
@@ -116,6 +119,15 @@ def test_fec_deep_collapses_lobbyist_cycles_and_emits_affiliated_committees(tmp_
             "committee_id_status": "valid",
             "filed_date": date(2022, 4, 15),
             "source_cycle": 2022,
+        },
+        {
+            # P1-5: Odd-year cycle 2023 MUST be skipped so even-year 2-year tenures never overlap!
+            "committee_id": "C00894600",
+            "committee_name": "GOOD PAC",
+            "is_lobbyist": True,
+            "committee_id_status": "source_id_shape",
+            "filed_date": date(2023, 4, 15),
+            "source_cycle": 2023,
         },
         {
             # Gap of one cycle (2024 skipped) -> second tenure for 2026!
@@ -212,13 +224,14 @@ def test_fec_deep_collapses_lobbyist_cycles_and_emits_affiliated_committees(tmp_
 
     assert out.entity_obs.num_rows == 0
 
-    # Lobbyist bundling contiguous cycle tenures: [2019-01-01..2022-12-31] (tenure 0) and [2025-01-01..2026-12-31] (tenure 1)
+    # P1-5: Even-year lobbyist cycles collapse into non-overlapping committee-specific alias tenures,
+    # and ZERO shared literal "lobbyist_bundled_committee" matching_alias rows are emitted!
     lbls = out.label_claim.to_pylist()
-    bundling_flags = [r for r in lbls if r["label_kind"] == "matching_alias" and r["label"] == "lobbyist_bundled_committee"]
-    assert len(bundling_flags) == 2
-    assert [(r["tenure"], r["valid_from"], r["valid_through"]) for r in bundling_flags] == [
-        (0, date(2019, 1, 1), date(2022, 12, 31)),
-        (1, date(2025, 1, 1), date(2026, 12, 31)),
+    assert not any(r["label"] == "lobbyist_bundled_committee" for r in lbls)
+    aliases = [r for r in lbls if r["label_kind"] == "alias" and r["anchor_identifier"] == "C00894600"]
+    assert [(r["tenure"], r["label"], r["valid_from"], r["valid_through"]) for r in aliases] == [
+        (0, "GOOD PAC", date(2019, 1, 1), date(2022, 12, 31)),
+        (1, "GOOD PAC", date(2025, 1, 1), date(2026, 12, 31)),
     ]
 
     # Affiliated committee edge: ONLY GOODLANDER ALLIANCE, zero person_mention, zero PII

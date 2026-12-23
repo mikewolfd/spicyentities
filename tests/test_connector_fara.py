@@ -89,6 +89,35 @@ def _write_base_people(base_dir: Path) -> dict[str, Path]:
                 "status": "active",
                 "audience": "internal_evidence_only",
             },
+            # P1-4: Namesake collision between publishable lobbyist and a judge!
+            {
+                "person_id": "person:5555555555555555",
+                "canonical_name": "Morgan Judgeclash",
+                "normalized_name": "morgan judgeclash",
+                "birth_year": 1968,
+                "primary_role": "lobbyist",
+                "status": "active",
+                "audience": "publishable",
+            },
+            {
+                "person_id": "person:6666666666666666",
+                "canonical_name": "Morgan Judgeclash",
+                "normalized_name": "morgan judgeclash",
+                "birth_year": 1955,
+                "primary_role": "judge",
+                "status": "active",
+                "audience": "publishable",
+            },
+            # P1-4: Expired identifier (valid_through < as_of) must NOT match!
+            {
+                "person_id": "person:7777777777777777",
+                "canonical_name": "Expired Agent",
+                "normalized_name": "expired agent",
+                "birth_year": 1960,
+                "primary_role": "lobbyist",
+                "status": "active",
+                "audience": "publishable",
+            },
         ]),
         people_path,
     )
@@ -101,7 +130,7 @@ def _write_base_people(base_dir: Path) -> dict[str, Path]:
                 "person_id": "person:1111111111111111",
                 "org_id": None,
                 "is_primary": True,
-                "valid_from": None,
+                "valid_from": date(2015, 1, 1),
                 "valid_through": None,
                 "audience": "publishable",
             },
@@ -137,6 +166,39 @@ def _write_base_people(base_dir: Path) -> dict[str, Path]:
                 "valid_from": None,
                 "valid_through": None,
                 "audience": "internal_evidence_only",
+            },
+            {
+                "entity_kind": "person",
+                "source_system": "lda_lobbyist",
+                "source_identifier": "55555",
+                "person_id": "person:5555555555555555",
+                "org_id": None,
+                "is_primary": True,
+                "valid_from": None,
+                "valid_through": None,
+                "audience": "publishable",
+            },
+            {
+                "entity_kind": "person",
+                "source_system": "fjc",
+                "source_identifier": "1234567",
+                "person_id": "person:6666666666666666",
+                "org_id": None,
+                "is_primary": True,
+                "valid_from": None,
+                "valid_through": None,
+                "audience": "publishable",
+            },
+            {
+                "entity_kind": "person",
+                "source_system": "lda_lobbyist",
+                "source_identifier": "77777",
+                "person_id": "person:7777777777777777",
+                "org_id": None,
+                "is_primary": True,
+                "valid_from": date(2010, 1, 1),
+                "valid_through": date(2020, 12, 31),
+                "audience": "publishable",
             },
         ]),
         ids_path,
@@ -188,6 +250,16 @@ def test_fara_connector_quirks_privacy_and_glob_safe_paths(tmp_path: Path) -> No
             "termination_date": None,
             "registration_status": "no_termination_reported",
             "source_record_id": "reg-7811",
+        },
+        {
+            # P1-3: Corporate registrant with inverted termination_date < registration_date -> held in queue,
+            # reg_locator built AFTER normalization, and valid_through >= valid_from clamped!
+            "registration_number": "7812",
+            "registrant_name": "Inverted Corp LLC",
+            "registration_date": date(2024, 6, 1),
+            "termination_date": date(2021, 1, 1),
+            "registration_status": "terminated",
+            "source_record_id": "reg-7812",
         },
     ])
     fp_table = pa.Table.from_pylist([
@@ -266,6 +338,74 @@ def test_fara_connector_quirks_privacy_and_glob_safe_paths(tmp_path: Path) -> No
             "source_record_id": "sf-1",
         },
         {
+            # Duplicate short-form row for Jane Policy on same valid_from with earlier stated end -> open wins!
+            "registration_number": "0042",
+            "registrant_name": "O'Connor Strategies LLC",
+            "registration_date": date(2020, 1, 15),
+            "short_form_first_name": "Jane",
+            "short_form_last_name": "Policy",
+            "short_form_date": date(2022, 4, 1),
+            "termination_date": date(2023, 1, 1),
+            "short_form_status": "terminated",
+            "address_1": "123 Secret Home St",
+            "address_2": None,
+            "city": "Washington",
+            "state": "DC",
+            "zip": "20006",
+            "source_record_id": "sf-1b",
+        },
+        {
+            # P2-8: Inverted short-form dates for publishable Jane Policy -> held in review_queue!
+            "registration_number": "0042",
+            "registrant_name": "O'Connor Strategies LLC",
+            "registration_date": date(2020, 1, 15),
+            "short_form_first_name": "Jane",
+            "short_form_last_name": "Policy",
+            "short_form_date": date(2024, 5, 1),
+            "termination_date": date(2022, 1, 1),
+            "short_form_status": "terminated",
+            "address_1": "123 Secret Home St",
+            "address_2": None,
+            "city": "Washington",
+            "state": "DC",
+            "zip": "20006",
+            "source_record_id": "sf-1c",
+        },
+        {
+            # P1-4: Collides with a judge of the same name -> MUST NOT match!
+            "registration_number": "0042",
+            "registrant_name": "O'Connor Strategies LLC",
+            "registration_date": date(2020, 1, 15),
+            "short_form_first_name": "Morgan",
+            "short_form_last_name": "Judgeclash",
+            "short_form_date": date(2022, 4, 1),
+            "termination_date": None,
+            "short_form_status": "no_termination_reported",
+            "address_1": "500 Court Rd",
+            "address_2": None,
+            "city": "Washington",
+            "state": "DC",
+            "zip": "20006",
+            "source_record_id": "sf-judge",
+        },
+        {
+            # P1-4: Expired base identifier at as_of -> MUST NOT match!
+            "registration_number": "0042",
+            "registrant_name": "O'Connor Strategies LLC",
+            "registration_date": date(2020, 1, 15),
+            "short_form_first_name": "Expired",
+            "short_form_last_name": "Agent",
+            "short_form_date": date(2022, 4, 1),
+            "termination_date": None,
+            "short_form_status": "no_termination_reported",
+            "address_1": "600 Old Rd",
+            "address_2": None,
+            "city": "Washington",
+            "state": "DC",
+            "zip": "20006",
+            "source_record_id": "sf-expired",
+        },
+        {
             # Ambiguous name (two John Smiths in base) -> dropped
             "registration_number": "0042",
             "registrant_name": "O'Connor Strategies LLC",
@@ -322,7 +462,13 @@ def test_fara_connector_quirks_privacy_and_glob_safe_paths(tmp_path: Path) -> No
             "registration_number": "0042",
             "principal_name": "Former Tourism Board",
             "stamped_date": date(2022, 11, 30),
-        }
+        },
+        {
+            # Filing predates registrant 7812's reg_date -> valid_through must clamp to max(reg_d, max_filing)!
+            "registration_number": "7812",
+            "principal_name": "Old Filing",
+            "stamped_date": date(2023, 1, 15),
+        },
     ])
 
     pins = {
@@ -348,19 +494,25 @@ def test_fara_connector_quirks_privacy_and_glob_safe_paths(tmp_path: Path) -> No
     validate_arrow_table_schema(out.label_claim, LABEL_CLAIM_SCHEMA, label="label_claim")
     validate_arrow_table_schema(out.judgement_or_queue, JUDGEMENT_OR_QUEUE_SCHEMA, label="judgement_or_queue")
 
-    # Only corporate registrant 0042 minted; leading zero preserved; cp1252 cleaned; solo individuals excluded!
-    obs_rows = out.entity_obs.to_pylist()
-    assert len(obs_rows) == 1
-    assert obs_rows[0]["anchor_identifier"] == "0042"
-    assert obs_rows[0]["canonical_name"] == "O’Connor Strategies LLC"
-    assert obs_rows[0]["mint_tier"] == "tier1_minted"
+    # Corporate registrants 0042 & 7812 minted; leading zero preserved; cp1252 cleaned; solo individuals excluded!
+    obs_rows = {r["anchor_identifier"]: r for r in out.entity_obs.to_pylist()}
+    assert set(obs_rows) == {"0042", "7812"}
+    assert obs_rows["0042"]["canonical_name"] == "O’Connor Strategies LLC"
+    assert obs_rows["0042"]["mint_tier"] == "tier1_minted"
+    # P1-3: inverted registrant 7812 clamped to valid_from <= valid_through & recorded in locator
+    id_by_reg = {r["anchor_identifier"]: r for r in out.id_claim.to_pylist()}
+    assert id_by_reg["7812"]["valid_from"] == date(2024, 6, 1)
+    assert id_by_reg["7812"]["valid_through"] == date(2024, 6, 1)
+    inv_reg_loc = json.loads(obs_rows["7812"]["evidence_locator"].split("#", 1)[1])
+    assert inv_reg_loc["inverted_termination_held"] is True
+    assert inv_reg_loc["raw_termination_date"] == "2021-01-01"
 
-    # Solo individual registrants 7810 & 7811 + inverted principal date held in review_queue
+    # Solo individual registrants 7810 & 7811 + inverted registrant/principal/short-form dates held in review_queue
     q_rows = out.judgement_or_queue.to_pylist()
     solo_holds = [r for r in q_rows if r["ruling"] == FARA_RULING_SOLO_INDIVIDUAL]
     assert {r["left_source_identifier"] for r in solo_holds} == {"7810", "7811"}
     inv_holds = [r for r in q_rows if r["ruling"] == FARA_RULING_INVERTED_DATES]
-    assert len(inv_holds) == 1
+    assert len(inv_holds) == 3  # registrant 7812 + principal fp-4 + short-form sf-1c
 
     # Verify principal edges & blank termination_date guards
     rels = out.rel_claim.to_pylist()
@@ -393,19 +545,22 @@ def test_fara_connector_quirks_privacy_and_glob_safe_paths(tmp_path: Path) -> No
     assert closed_loc["principal_key_mode"] == "native_principal_id"
     assert closed_loc["native_principal_id"] == "NP-99"
 
-    # Short-form agent cross-link: ONLY unambiguous publishable Jane Policy emitted, ZERO address PII!
+    # Short-form agent cross-link: ONLY unambiguous publishable Jane Policy emitted, assertion_basis='derived', ZERO address PII!
     sf_rels = [r for r in rels if r["relationship_type"] == "fara_agent_at"]
     assert len(sf_rels) == 1
     assert sf_rels[0]["subject_system"] == "lda_lobbyist"
     assert sf_rels[0]["subject_identifier"] == "15922"
     assert sf_rels[0]["object_identifier"] == "0042"
+    assert sf_rels[0]["assertion_basis"] == "derived"
+    assert sf_rels[0]["observation_count"] == 2
     assert sf_rels[0]["validity_basis"] == "observed_span"
+    assert sf_rels[0]["valid_through"] is None
     sf_loc = json.loads(sf_rels[0]["evidence_locator"].split("#", 1)[1])
     assert sf_loc["open_status_basis"] == FARA_OPEN_STATUS_BASIS
     assert sf_loc["recheck_on_refresh"] is True
 
     # Ensure zero short-form residential address PII leaked anywhere in any table
-    serialized = json.dumps([obs_rows, out.id_claim.to_pylist(), rels, out.label_claim.to_pylist(), q_rows], default=str)
+    serialized = json.dumps([list(obs_rows.values()), out.id_claim.to_pylist(), rels, out.label_claim.to_pylist(), q_rows], default=str)
     for forbidden in ("123 Secret Home St", "Apt 4B", "999 Private Ave", "888 Hidden Rd", "777 Solo Ln"):
         assert forbidden not in serialized
 

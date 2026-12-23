@@ -165,7 +165,7 @@ def test_ofac_filters_individuals_parses_xml_ast_and_guards_cycles(tmp_path: Pat
             "source_record_id": "rec-9001",
         },
         {
-            # 2-cycle pair: 7001 <-> 7002 -> both edges rejected by cycle guard!
+            # Two separate 2-cycles (7001<->7002 and 8001<->8002) with acyclic inter-SCC bridge 7002 -> 8001!
             "entity_id": "7001",
             "entity_type_raw": "Entity",
             "primary_names_json": json.dumps(["CYCLE SHELL A"]),
@@ -181,9 +181,32 @@ def test_ofac_filters_individuals_parses_xml_ast_and_guards_cycles(tmp_path: Pat
             "primary_names_json": json.dumps(["CYCLE AIRCRAFT B"]),
             "names_json": "[]",
             "identifiers_json": "[]",
-            "relationships_json": _xml_relationships([("7001", "Linked To")]),
+            "relationships_json": _xml_relationships([
+                ("7001", "Linked To"),
+                ("8001", "Subsidiary Of"),
+            ]),
             "source_locator_json": locator_4632,
             "source_record_id": "rec-7002",
+        },
+        {
+            "entity_id": "8001",
+            "entity_type_raw": "Entity",
+            "primary_names_json": json.dumps(["CYCLE SHELL C"]),
+            "names_json": "[]",
+            "identifiers_json": "[]",
+            "relationships_json": _xml_relationships([("8002", "Linked To")]),
+            "source_locator_json": locator_4632,
+            "source_record_id": "rec-8001",
+        },
+        {
+            "entity_id": "8002",
+            "entity_type_raw": "Entity",
+            "primary_names_json": json.dumps(["CYCLE SHELL D"]),
+            "names_json": "[]",
+            "identifiers_json": "[]",
+            "relationships_json": _xml_relationships([("8001", "Linked To")]),
+            "source_locator_json": locator_4632,
+            "source_record_id": "rec-8002",
         },
     ])
 
@@ -204,7 +227,7 @@ def test_ofac_filters_individuals_parses_xml_ast_and_guards_cycles(tmp_path: Pat
 
     # Individual 9001 completely excluded from public tables
     obs_ids = {r["anchor_identifier"] for r in out.entity_obs.to_pylist()}
-    assert obs_ids == {"4632", "4243", "7001", "7002"}
+    assert obs_ids == {"4632", "4243", "7001", "7002", "8001", "8002"}
     assert "9001" not in obs_ids
 
     # Institutional LEI emitted, passports strictly dropped
@@ -223,15 +246,14 @@ def test_ofac_filters_individuals_parses_xml_ast_and_guards_cycles(tmp_path: Pat
     assert ("4632", "SBC ALIAS") in aliases
     assert ("4243", "EBANO VESSEL") in aliases
 
-    # Relationships: ONLY acyclic non-individual 4632 -> 4243 survives (no individual, no self-loop, no 7001<->7002 cycle!)
-    rels = out.rel_claim.to_pylist()
-    assert len(rels) == 1
-    assert rels[0]["subject_identifier"] == "4632"
-    assert rels[0]["object_identifier"] == "4243"
-    assert rels[0]["relationship_type"] == "ofac_related_to"
-    assert rels[0]["role_detail"] == "Owned or Controlled By"
-    assert rels[0]["valid_from"] == date(2026, 12, 18)
-    loc_data = json.loads(rels[0]["evidence_locator"].split("#", 1)[1])
+    # Relationships: acyclic 4632 -> 4243 AND inter-SCC bridge 7002 -> 8001 survive (intra-SCC cycles & individual dropped!)
+    rels = {(r["subject_identifier"], r["object_identifier"]): r for r in out.rel_claim.to_pylist()}
+    assert set(rels) == {("4632", "4243"), ("7002", "8001")}
+    edge = rels[("4632", "4243")]
+    assert edge["relationship_type"] == "ofac_related_to"
+    assert edge["role_detail"] == "Owned or Controlled By"
+    assert edge["valid_from"] == date(2026, 12, 18)
+    loc_data = json.loads(edge["evidence_locator"].split("#", 1)[1])
     assert loc_data["member_name"] == "SDN_ENHANCED.XML"
     assert loc_data["source_xpath"] == "/*[1]/*[4]/*[77]"
 

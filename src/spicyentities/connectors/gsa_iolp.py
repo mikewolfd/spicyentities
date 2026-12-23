@@ -59,7 +59,49 @@ _WS_RE = re.compile(r"\s+")
 _NO_VALUE_SET = frozenset(NO_VALUE_NAMES)
 
 # Verified against spicyentities.agencies.load_agency_view() (RefSpec Agency Registry View 1.9).
-# Strict leading-token agency prefixes found in GSA IOLP asset_name / installation_name.
+# Exact agency-code lookup used ONLY when an explicit agency-code column is present.
+EXACT_AGENCY_CODE_SLUGS: Mapping[str, str] = {
+    "ATF": "alcohol-tobacco-firearms-and-explosives-bureau",
+    "BLM": "land-management-bureau",
+    "BOP": "prisons-bureau",
+    "CBP": "u-s-customs-and-border-protection",
+    "DEA": "drug-enforcement-administration",
+    "DHS": "homeland-security-department",
+    "DOD": "defense-department",
+    "DOE": "energy-department",
+    "DOI": "interior-department",
+    "DOJ": "justice-department",
+    "DOL": "labor-department",
+    "DOT": "transportation-department",
+    "EPA": "environmental-protection-agency",
+    "FAA": "federal-aviation-administration",
+    "FBI": "federal-bureau-of-investigation",
+    "FCC": "federal-communications-commission",
+    "FDA": "food-and-drug-administration",
+    "FEMA": "federal-emergency-management-agency",
+    "FTC": "federal-trade-commission",
+    "FWS": "fish-and-wildlife-service",
+    "GSA": "general-services-administration",
+    "HHS": "health-and-human-services-department",
+    "HUD": "housing-and-urban-development-department",
+    "ICE": "u-s-immigration-and-customs-enforcement",
+    "IRS": "internal-revenue-service",
+    "NOAA": "national-oceanic-and-atmospheric-administration",
+    "OSHA": "occupational-safety-and-health-administration",
+    "SBA": "small-business-administration",
+    "SEC": "securities-and-exchange-commission",
+    "SSA": "social-security-administration",
+    "USCG": "coast-guard",
+    "USCIS": "u-s-citizenship-and-immigration-services",
+    "USDA": "agriculture-department",
+    "VA": "veterans-affairs-department",
+}
+
+# Strict unambiguous free-text leading phrases/prefixes in GSA IOLP asset_name / installation_name.
+# Short ambiguous 2-3 char tokens that collide with state abbreviations or English words
+# (e.g. "VA BEACH PLAZA", "ICE HOUSE", "DOE RUN", "DOT PLAZA", "SEC BLDG") are NEVER matched bare;
+# they require either an explicit agency_code column, a full agency name, or a qualified federal
+# sub-office phrase (e.g. "ICE HSI", "ICE ERO", "VA MEDICAL", "VA CLINIC", "U.S. DOE").
 CURATED_FACILITY_AGENCY_PREFIXES: tuple[tuple[str, str], ...] = (
     ("SOCIAL SECURITY ADMINISTRATION", "social-security-administration"),
     ("INTERNAL REVENUE SERVICE", "internal-revenue-service"),
@@ -81,39 +123,31 @@ CURATED_FACILITY_AGENCY_PREFIXES: tuple[tuple[str, str], ...] = (
     ("DEPARTMENT OF LABOR", "labor-department"),
     ("DEPARTMENT OF ENERGY", "energy-department"),
     ("DEPARTMENT OF THE INTERIOR", "interior-department"),
+    ("DEPARTMENT OF TRANSPORTATION", "transportation-department"),
+    ("ICE HSI", "u-s-immigration-and-customs-enforcement"),
+    ("ICE ERO", "u-s-immigration-and-customs-enforcement"),
+    ("ICE OPLA", "u-s-immigration-and-customs-enforcement"),
+    ("VA MEDICAL", "veterans-affairs-department"),
+    ("VA CLINIC", "veterans-affairs-department"),
+    ("VA HOSPITAL", "veterans-affairs-department"),
+    ("VA CBOC", "veterans-affairs-department"),
+    ("VA REGIONAL", "veterans-affairs-department"),
+    ("VA VET CENTER", "veterans-affairs-department"),
+    ("VA HEALTHCARE", "veterans-affairs-department"),
+    ("VA HEALTH CARE", "veterans-affairs-department"),
+    ("U.S. DOE", "energy-department"),
+    ("US DOE", "energy-department"),
+    ("U.S. DOT", "transportation-department"),
+    ("US DOT", "transportation-department"),
+    ("USDA", "agriculture-department"),
+    ("OSHA", "occupational-safety-and-health-administration"),
+    ("USCIS", "u-s-citizenship-and-immigration-services"),
+    ("FEMA", "federal-emergency-management-agency"),
+    ("NOAA", "national-oceanic-and-atmospheric-administration"),
+    ("USCG", "coast-guard"),
     ("SSA", "social-security-administration"),
     ("IRS", "internal-revenue-service"),
     ("FBI", "federal-bureau-of-investigation"),
-    ("USDA", "agriculture-department"),
-    ("ICE", "u-s-immigration-and-customs-enforcement"),
-    ("CBP", "u-s-customs-and-border-protection"),
-    ("EPA", "environmental-protection-agency"),
-    ("FDA", "food-and-drug-administration"),
-    ("OSHA", "occupational-safety-and-health-administration"),
-    ("USCIS", "u-s-citizenship-and-immigration-services"),
-    ("ATF", "alcohol-tobacco-firearms-and-explosives-bureau"),
-    ("DEA", "drug-enforcement-administration"),
-    ("FEMA", "federal-emergency-management-agency"),
-    ("NOAA", "national-oceanic-and-atmospheric-administration"),
-    ("SBA", "small-business-administration"),
-    ("SEC", "securities-and-exchange-commission"),
-    ("FTC", "federal-trade-commission"),
-    ("FCC", "federal-communications-commission"),
-    ("GSA", "general-services-administration"),
-    ("FAA", "federal-aviation-administration"),
-    ("BLM", "land-management-bureau"),
-    ("FWS", "fish-and-wildlife-service"),
-    ("USCG", "coast-guard"),
-    ("BOP", "prisons-bureau"),
-    ("VA", "veterans-affairs-department"),
-    ("DHS", "homeland-security-department"),
-    ("DOJ", "justice-department"),
-    ("DOL", "labor-department"),
-    ("DOT", "transportation-department"),
-    ("DOE", "energy-department"),
-    ("HUD", "housing-and-urban-development-department"),
-    ("HHS", "health-and-human-services-department"),
-    ("DOI", "interior-department"),
 )
 _PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
     (re.compile(rf"(?i)^(?:U\.?S\.?\s+)?{re.escape(prefix)}(?:\b|[\s,/-])"), slug)
@@ -166,8 +200,16 @@ def _register_parquet_literal(con: duckdb.DuckDBPyConnection, view_name: str, pa
         con.register(view_name, con.read_parquet(raw))
 
 
-def resolve_facility_agency_slug(asset_name: str, installation_name: str) -> str | None:
-    """Resolve an unmistakable leading federal agency prefix from asset_name or installation_name."""
+def resolve_facility_agency_slug(
+    asset_name: str,
+    installation_name: str,
+    *,
+    agency_code: str = "",
+) -> str | None:
+    """Resolve a federal agency slug from an explicit agency_code or unmistakable agency phrase."""
+    code = _clean_text(agency_code).upper()
+    if code and code in EXACT_AGENCY_CODE_SLUGS:
+        return EXACT_AGENCY_CODE_SLUGS[code]
     for candidate in (_clean_text(asset_name), _clean_text(installation_name)):
         if not candidate or normalize_name(candidate) in _NO_VALUE_SET:
             continue
@@ -235,27 +277,31 @@ class GsaIolpConnector:
             _register_parquet_literal(con, "gsa_leases_raw", Path(lease_pin.path))
             prop_by_loc: dict[str, tuple[str, str, str]] = {}
             prop_rows_for_labels: list[tuple[Any, ...]] = []
+            lease_cols = {str(r[0]).lower() for r in con.execute("DESCRIBE gsa_leases_raw").fetchall()}
+            lease_ag_expr = "agency_code" if "agency_code" in lease_cols else "NULL::VARCHAR AS agency_code"
             if prop_pin is not None:
                 _register_parquet_literal(con, "gsa_props_raw", Path(prop_pin.path))
+                prop_cols = {str(r[0]).lower() for r in con.execute("DESCRIBE gsa_props_raw").fetchall()}
+                prop_ag_expr = "agency_code" if "agency_code" in prop_cols else "NULL::VARCHAR AS agency_code"
                 prop_rows_for_labels = con.execute(
-                    """
+                    f"""
                     SELECT location_code, asset_name, installation_name, city, state,
-                           ownership, building_status, snapshot_date
+                           ownership, building_status, snapshot_date, {prop_ag_expr}
                     FROM gsa_props_raw
                     ORDER BY location_code ASC
                     """
                 ).fetchall()
-                for loc_code, p_asset, p_inst, _city, _st, _own, b_status, _snap in prop_rows_for_labels:
+                for loc_code, p_asset, p_inst, _city, _st, _own, b_status, _snap, _pag in prop_rows_for_labels:
                     lc = _clean_text(loc_code)
                     if lc:
                         prop_by_loc[lc] = (_clean_text(p_asset), _clean_text(p_inst), _clean_text(b_status))
 
             lease_rows = con.execute(
-                """
+                f"""
                 SELECT location_code, asset_name, installation_name, gsa_region,
                        city, state, ownership, asset_type, lease_number,
                        lease_effective_date, lease_expiration_date, snapshot_date,
-                       source_record_id
+                       source_record_id, {lease_ag_expr}
                 FROM gsa_leases_raw
                 ORDER BY COALESCE(lease_number, '') ASC, COALESCE(location_code, '') ASC
                 """
@@ -283,6 +329,7 @@ class GsaIolpConnector:
             exp_date_raw,
             snap_date_raw,
             src_rec_id,
+            lease_ag_code_raw,
         ) in lease_rows:
             loc_code = _clean_text(location_code)
             lease_num = _clean_text(lease_number)
@@ -341,7 +388,9 @@ class GsaIolpConnector:
                 })
                 continue
 
-            agency_slug = resolve_facility_agency_slug(asset_clean, inst_clean)
+            agency_slug = resolve_facility_agency_slug(
+                asset_clean, inst_clean, agency_code=_clean_text(lease_ag_code_raw)
+            )
             if agency_slug is None:
                 continue  # Unmapped physical buildings/addresses stay strictly out of organizations & rel_claim!
 
@@ -355,7 +404,9 @@ class GsaIolpConnector:
 
             valid_from = eff_d or snap_d or ctx.as_of
             validity_basis = "stated" if eff_d is not None else "snapshot"
-            last_obs = max(d for d in (valid_from, exp_d, snap_d) if d is not None)
+            # last_observed_on comes strictly from snapshot/as_of, NEVER future lease_expiration_date!
+            obs_anchor = snap_d or ctx.as_of
+            last_obs = max(valid_from, obs_anchor)
             obj_mention_id = mention_identifier("gsa-iolp-facility", facility_norm)
 
             role_parts = [p for p in (f"lease:{lease_num}" if lease_num else "", f"region:{_clean_text(gsa_region)}" if _clean_text(gsa_region) else "", _clean_text(ownership)) if p]
@@ -438,8 +489,10 @@ class GsaIolpConnector:
 
         # Optional owned/managed property metadata labels on corroborated federal_agencies (zero org minting!)
         if prop_pin is not None:
-            for loc_code, p_asset, p_inst, city, state, ownership, _b_status, snap_d_raw in prop_rows_for_labels:
-                agency_slug = resolve_facility_agency_slug(_clean_text(p_asset), _clean_text(p_inst))
+            for loc_code, p_asset, p_inst, city, state, ownership, _b_status, snap_d_raw, prop_ag_raw in prop_rows_for_labels:
+                agency_slug = resolve_facility_agency_slug(
+                    _clean_text(p_asset), _clean_text(p_inst), agency_code=_clean_text(prop_ag_raw)
+                )
                 if agency_slug is None:
                     continue
                 lc = _clean_text(loc_code)
@@ -500,6 +553,7 @@ def _table_from_rows(rows: list[dict[str, Any]], schema: pa.Schema) -> pa.Table:
 
 __all__ = [
     "CURATED_FACILITY_AGENCY_PREFIXES",
+    "EXACT_AGENCY_CODE_SLUGS",
     "GSA_IOLP_METHOD_VERSION",
     "GSA_IOLP_RULING_INVERTED_DATES",
     "GSA_IOLP_RULING_UNCORROBORATED_LESSOR",

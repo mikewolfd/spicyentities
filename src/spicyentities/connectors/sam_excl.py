@@ -61,6 +61,12 @@ NPI_RE = re.compile(r"^[0-9]{10}$")
 SAM_EXCL_METHOD_VERSION = "sam-excl-connector@1.0"
 SAM_EXCL_RULING_INVERTED_DATES = "sam-excl-inverted-dates-held"
 
+ALLOWED_SAM_EXCL_CLASSIFICATIONS: tuple[str, ...] = (
+    "firm",
+    "special entity designation",
+    "vessel",
+)
+
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _WS_RE = re.compile(r"\s+")
 _NO_VALUE_SET = frozenset(NO_VALUE_NAMES)
@@ -252,7 +258,7 @@ class SamExclConnector:
             base_sam_ueis = _load_base_sam_ueis(con, ctx.base_tables)
             agency_map = _load_agency_code_map(con, ctx.base_tables)
 
-            # HARD PRIVACY FILTER IN DUCKDB: zero Individual debarments or personal-name rows ever selected.
+            # HARD PRIVACY FILTER IN DUCKDB: explicit non-individual allowlist + blank personal name fields.
             rows = con.execute(
                 """
                 SELECT native_id, classification_raw, name_raw, uei, cage_code, npi,
@@ -260,8 +266,9 @@ class SamExclConnector:
                        active_date_raw, termination_date_raw, creation_date_raw,
                        snapshot_date, record_status_raw
                 FROM sam_excl_raw
-                WHERE COALESCE(LOWER(TRIM(classification_raw)), '') <> 'individual'
-                  AND COALESCE(LOWER(TRIM(classification_raw)), '') <> ''
+                WHERE LOWER(TRIM(COALESCE(classification_raw, ''))) IN (
+                    'firm', 'special entity designation', 'vessel'
+                )
                   AND NULLIF(TRIM(COALESCE(first_name_raw, '')), '') IS NULL
                   AND NULLIF(TRIM(COALESCE(middle_name_raw, '')), '') IS NULL
                   AND NULLIF(TRIM(COALESCE(last_name_raw, '')), '') IS NULL
@@ -381,7 +388,8 @@ class SamExclConnector:
                 continue
 
             obs_key = f"sam_excl:{anchor_sys}:{anchor_id}"
-            if emit_obs_needed and obs_key not in emitted_obs:
+            is_new_obs = emit_obs_needed and obs_key not in emitted_obs
+            if is_new_obs:
                 emitted_obs.add(obs_key)
                 rec_inactive = _clean_text(rec_status_raw).lower() in {"inactive", "expired", "terminated"}
                 entity_obs_rows.append({
@@ -424,7 +432,7 @@ class SamExclConnector:
                     "evidence_locator": ev_locator,
                 })
 
-            lbl_kind = "canonical" if emit_obs_needed else "alias"
+            lbl_kind = "canonical" if is_new_obs else "alias"
             lk = (anchor_sys, anchor_id, lbl_kind, name_clean)
             if lk not in seen_labels:
                 seen_labels.add(lk)
@@ -461,7 +469,9 @@ class SamExclConnector:
             type_clean = _clean_text(excl_type_raw)
             role_parts = [p for p in (prog_clean, type_clean) if p]
             role_detail = ":".join(role_parts) if role_parts else None
-            last_obs = max(d for d in (valid_from, term_d, snapshot_d) if d is not None)
+            # Observed date derives strictly from snapshot/as_of, NEVER future termination_date!
+            obs_anchor = snapshot_d or ctx.as_of
+            last_obs = max(valid_from, obs_anchor)
 
             rkey = (anchor_sys, anchor_id, obj_sys, obj_id, valid_from)
             existing = rel_agg.get(rkey)
@@ -532,6 +542,7 @@ def _table_from_rows(rows: list[dict[str, Any]], schema: pa.Schema) -> pa.Table:
 
 
 __all__ = [
+    "ALLOWED_SAM_EXCL_CLASSIFICATIONS",
     "CAGE_RE",
     "CURATED_EXCLUDING_AGENCY_SLUGS",
     "NPI_RE",

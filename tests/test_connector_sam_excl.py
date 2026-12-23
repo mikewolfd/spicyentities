@@ -160,6 +160,72 @@ def test_sam_excl_strict_individual_filter_uei_linking_and_indefinite_dates(tmp_
             "record_status_raw": "Active",
         },
         {
+            # P2-8: Unknown classification outside allowlist -> dropped!
+            "native_id": "33333333-3333-4333-8333-333333333333",
+            "classification_raw": "UnknownClass",
+            "name_raw": "UNKNOWN CLASS ENTITY",
+            "prefix_raw": "",
+            "first_name_raw": "",
+            "middle_name_raw": "",
+            "last_name_raw": "",
+            "suffix_raw": "",
+            "uei": "",
+            "cage_code": "",
+            "npi": "",
+            "exclusion_program_raw": "Procurement",
+            "excluding_agency_raw": "EPA",
+            "exclusion_type_raw": "Ineligible",
+            "active_date_raw": "2024-01-01",
+            "termination_date_raw": "Indefinite",
+            "creation_date_raw": "2024-01-01",
+            "snapshot_date": "2026-11-25",
+            "record_status_raw": "Active",
+        },
+        {
+            # P1-2: Multi-exclusion non-base UEI with two different name spellings ->
+            # MUST emit ONE entity_obs, ONE canonical label, and ONE alias label (no duplicate canonical)!
+            "native_id": "44444444-4444-4444-8444-444444444441",
+            "classification_raw": "Firm",
+            "name_raw": "MULTI EXCL CORP",
+            "prefix_raw": "",
+            "first_name_raw": "",
+            "middle_name_raw": "",
+            "last_name_raw": "",
+            "suffix_raw": "",
+            "uei": "NEWUEI123456",
+            "cage_code": "",
+            "npi": "",
+            "exclusion_program_raw": "Procurement",
+            "excluding_agency_raw": "EPA",
+            "exclusion_type_raw": "Ineligible",
+            "active_date_raw": "2024-01-01",
+            "termination_date_raw": "2029-01-01",
+            "creation_date_raw": "2024-01-01",
+            "snapshot_date": "2026-11-25",
+            "record_status_raw": "Active",
+        },
+        {
+            "native_id": "44444444-4444-4444-8444-444444444442",
+            "classification_raw": "Firm",
+            "name_raw": "MULTI EXCL CORPORATION",
+            "prefix_raw": "",
+            "first_name_raw": "",
+            "middle_name_raw": "",
+            "last_name_raw": "",
+            "suffix_raw": "",
+            "uei": "NEWUEI123456",
+            "cage_code": "",
+            "npi": "",
+            "exclusion_program_raw": "Nonprocurement",
+            "excluding_agency_raw": "HHS",
+            "exclusion_type_raw": "Ineligible",
+            "active_date_raw": "2025-01-01",
+            "termination_date_raw": "2030-01-01",
+            "creation_date_raw": "2025-01-01",
+            "snapshot_date": "2026-11-25",
+            "record_status_raw": "Active",
+        },
+        {
             # Inverted dates -> held in review_queue
             "native_id": "22222222-2222-4222-8222-222222222222",
             "classification_raw": "Firm",
@@ -198,7 +264,7 @@ def test_sam_excl_strict_individual_filter_uei_linking_and_indefinite_dates(tmp_
     validate_arrow_table_schema(out.label_claim, LABEL_CLAIM_SCHEMA, label="label_claim")
     validate_arrow_table_schema(out.judgement_or_queue, JUDGEMENT_OR_QUEUE_SCHEMA, label="judgement_or_queue")
 
-    # ZERO individuals leaked anywhere!
+    # ZERO individuals or unlisted classifications leaked anywhere!
     all_json = json.dumps(
         [out.entity_obs.to_pylist(), out.id_claim.to_pylist(), out.rel_claim.to_pylist(), out.label_claim.to_pylist(), out.judgement_or_queue.to_pylist()],
         default=str,
@@ -206,13 +272,22 @@ def test_sam_excl_strict_individual_filter_uei_linking_and_indefinite_dates(tmp_
     assert "000020f5-00d2-4829-b6f7-760fd61ff53f" not in all_json
     assert "11111111-1111-4111-8111-111111111111" not in all_json
     assert "SUSPICIOUS SOLE PROP" not in all_json
+    assert "UNKNOWN CLASS ENTITY" not in all_json
 
-    # Existing SAM UEI did NOT re-emit entity_obs; non-UEI firm emitted tier2_ref entity_obs
-    obs_rows = out.entity_obs.to_pylist()
-    assert len(obs_rows) == 1
-    assert obs_rows[0]["anchor_system"] == "sam_exclusion_id"
-    assert obs_rows[0]["anchor_identifier"] == "c11dcac9-e974-4e97-9350-077d697b8909"
-    assert obs_rows[0]["mint_tier"] == "tier2_ref"
+    # Existing SAM UEI did NOT re-emit entity_obs; non-UEI firm & non-base UEI each emitted ONE tier2_ref entity_obs
+    obs_by_anchor = {(r["anchor_system"], r["anchor_identifier"]): r for r in out.entity_obs.to_pylist()}
+    assert set(obs_by_anchor) == {
+        ("sam_exclusion_id", "c11dcac9-e974-4e97-9350-077d697b8909"),
+        ("sam", "NEWUEI123456"),
+    }
+    assert all(r["mint_tier"] == "tier2_ref" for r in obs_by_anchor.values())
+
+    # P1-2: Multi-exclusion non-base UEI NEWUEI123456 MUST have strictly ONE canonical label and ONE alias!
+    multi_labels = [r for r in out.label_claim.to_pylist() if r["anchor_identifier"] == "NEWUEI123456"]
+    assert [(r["label_kind"], r["label"]) for r in multi_labels] == [
+        ("alias", "MULTI EXCL CORPORATION"),
+        ("canonical", "MULTI EXCL CORP"),
+    ]
 
     # id_claim: secondary sam_exclusion_id attached to existing SAM UEI + primary on non-UEI firm; ZERO nppes on org!
     id_rows = out.id_claim.to_pylist()
@@ -223,14 +298,13 @@ def test_sam_excl_strict_individual_filter_uei_linking_and_indefinite_dates(tmp_
     assert by_excl["46f774dc-79c1-4a03-b480-21a39b3069c8"]["is_primary"] is False
 
     # Relationships: OFAC curated slug + Indefinite + CAGE/NPI metadata, and CUSTOM_LOCAL_BOARD org_mention
-    rels = {r["subject_identifier"]: r for r in out.rel_claim.to_pylist()}
-    assert set(rels) == {"XPZTY4KVJL51", "c11dcac9-e974-4e97-9350-077d697b8909"}
-    ofac_rel = rels["XPZTY4KVJL51"]
+    rels = {(r["subject_identifier"], r["object_identifier"]): r for r in out.rel_claim.to_pylist()}
+    ofac_rel = rels[("XPZTY4KVJL51", "foreign-assets-control-office")]
     assert ofac_rel["relationship_type"] == "excluded_by_agency"
     assert ofac_rel["object_system"] == "federal_agencies"
-    assert ofac_rel["object_identifier"] == "foreign-assets-control-office"
     assert ofac_rel["valid_from"] == date(2023, 2, 24)
     assert ofac_rel["valid_through"] is None
+    assert ofac_rel["last_observed_on"] == date(2026, 11, 25)
     assert ofac_rel["validity_basis"] == "stated"
     assert ofac_rel["role_detail"] == "Reciprocal:Prohibition/Restriction"
     loc = json.loads(ofac_rel["evidence_locator"].split("#", 1)[1])
@@ -239,12 +313,14 @@ def test_sam_excl_strict_individual_filter_uei_linking_and_indefinite_dates(tmp_
     assert loc["excluding_agency_raw"] == "OFAC"
     assert loc["termination_date_raw"] == "Indefinite"
 
-    unmapped_rel = rels["c11dcac9-e974-4e97-9350-077d697b8909"]
+    unmapped_rel = next(r for r in rels.values() if r["subject_identifier"] == "c11dcac9-e974-4e97-9350-077d697b8909")
     assert unmapped_rel["object_system"] == "org_mention"
     assert unmapped_rel["object_identifier"].startswith("sam-excl-agency:")
     assert unmapped_rel["validity_basis"] == "observed_span"
     assert unmapped_rel["valid_from"] == date(2025, 5, 1)
     assert unmapped_rel["valid_through"] == date(2028, 5, 1)
+    # P2-7: last_observed_on is snapshot_date (2026-11-25), NEVER future termination date (2028-05-01)!
+    assert unmapped_rel["last_observed_on"] == date(2026, 11, 25)
 
     # Inverted dates held in review_queue
     q_rows = out.judgement_or_queue.to_pylist()

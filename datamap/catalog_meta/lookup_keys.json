@@ -1,0 +1,183 @@
+{
+  "base": [
+    {
+      "dataset": "entity-resolution",
+      "fields": [
+        "current_entity_id"
+      ],
+      "cardinality": "one-to-many",
+      "meaning": "Current answering entity_id; multiple superseded IDs may redirect to one current_entity_id."
+    },
+    {
+      "dataset": "person-crosswalk",
+      "fields": [
+        "bioguide_id"
+      ],
+      "cardinality": "partial",
+      "meaning": "Congressional Bioguide member ID (bioguide, e.g. P000197, S000148) linking members of Congress."
+    },
+    {
+      "dataset": "person-crosswalk",
+      "fields": [
+        "fjc_nid"
+      ],
+      "cardinality": "partial",
+      "meaning": "Federal Judicial Center judge NID identifying federal judges."
+    },
+    {
+      "dataset": "person-crosswalk",
+      "fields": [
+        "courtlistener_person_id"
+      ],
+      "cardinality": "partial",
+      "meaning": "CourtListener numeric person ID identifying Article III and non-Article-III federal judges."
+    },
+    {
+      "dataset": "person-crosswalk",
+      "fields": [
+        "scdb_justice_id"
+      ],
+      "cardinality": "partial",
+      "meaning": "Supreme Court Database (SCDB) current numeric justice ID identifying U.S. Supreme Court justices."
+    },
+    {
+      "dataset": "person-crosswalk",
+      "fields": [
+        "fec_candidate_id"
+      ],
+      "cardinality": "partial",
+      "meaning": "FEC candidate identifier (e.g. P80001571) projected when current at as_of."
+    },
+    {
+      "dataset": "organization-crosswalk",
+      "fields": [
+        "uei"
+      ],
+      "cardinality": "partial",
+      "meaning": "SAM.gov 12-character Unique Entity Identifier (UEI) linking federal contractors and grantees."
+    },
+    {
+      "dataset": "organization-crosswalk",
+      "fields": [
+        "sec_cik"
+      ],
+      "cardinality": "partial",
+      "meaning": "SEC 10-digit zero-padded Central Index Key (CIK) identifying EDGAR filers and public issuers."
+    },
+    {
+      "dataset": "organization-crosswalk",
+      "fields": [
+        "fec_committee_id"
+      ],
+      "cardinality": "partial",
+      "meaning": "FEC committee identifier (e.g. C00000935) linking PACs and campaign committees."
+    },
+    {
+      "dataset": "organization-crosswalk",
+      "fields": [
+        "agency_code"
+      ],
+      "cardinality": "partial",
+      "meaning": "Regulations.gov agency code (e.g. EPA, FDA) linking federal agencies to SpicyGov dockets."
+    },
+    {
+      "dataset": "organization-crosswalk",
+      "fields": [
+        "ein"
+      ],
+      "cardinality": "one-to-many",
+      "meaning": "IRS 9-digit Employer Identification Number (crosswalk attribute only; never a merge key)."
+    },
+    {
+      "dataset": "entity-identifiers",
+      "fields": [
+        "source_system",
+        "source_identifier"
+      ],
+      "cardinality": "one-to-many",
+      "meaning": "Universal cross-registry lookup across bioguide, fjc, courtlistener_person, scdb_justice, sam (UEI), sec (CIK), fec_committee, regulations_gov_agency (agency_code), and ct_witness_appearance (witness_key)."
+    },
+    {
+      "dataset": "entity-identifiers",
+      "fields": [
+        "person_id"
+      ],
+      "cardinality": "one-to-many",
+      "meaning": "Look up all external identifiers held by one publishable person_id."
+    },
+    {
+      "dataset": "entity-identifiers",
+      "fields": [
+        "org_id"
+      ],
+      "cardinality": "one-to-many",
+      "meaning": "Look up all external identifiers held by one publishable org_id."
+    },
+    {
+      "dataset": "entity-labels",
+      "fields": [
+        "entity_id"
+      ],
+      "cardinality": "one-to-many",
+      "meaning": "Look up canonical, former, DBA, short, and alias names recorded for one entity_id."
+    },
+    {
+      "dataset": "entity-lifecycle-events",
+      "fields": [
+        "entity_id"
+      ],
+      "cardinality": "one-to-many",
+      "meaning": "Look up dated rename, merge, split, and succession events for one entity_id."
+    },
+    {
+      "dataset": "projected-relationships",
+      "fields": [
+        "subject_entity_id"
+      ],
+      "cardinality": "one-to-many",
+      "meaning": "Look up standing relationships where entity_id is the subject."
+    },
+    {
+      "dataset": "projected-relationships",
+      "fields": [
+        "object_entity_id"
+      ],
+      "cardinality": "one-to-many",
+      "meaning": "Look up standing relationships where entity_id is the object."
+    },
+    {
+      "dataset": "witness-appearance-decisions",
+      "fields": [
+        "witness_key"
+      ],
+      "cardinality": "one-to-many",
+      "meaning": "Congressional Tech 16-hex witness appearance key (witness_key) linking ratified hearing witness appearances."
+    },
+    {
+      "dataset": "witness-appearance-decisions",
+      "fields": [
+        "lda_lobbyist_id"
+      ],
+      "cardinality": "one-to-many",
+      "meaning": "Senate OPR LDA lobbyist identifier paired with a ratified witness_key."
+    }
+  ],
+  "episodes": [
+    {
+      "dataset": "relationship-episodes",
+      "fields": [
+        "subject_entity_id"
+      ],
+      "cardinality": "one-to-many",
+      "meaning": "Look up contiguous standing relationship episodes where entity_id is the subject."
+    },
+    {
+      "dataset": "relationship-episodes",
+      "fields": [
+        "object_entity_id"
+      ],
+      "cardinality": "one-to-many",
+      "meaning": "Look up contiguous standing relationship episodes where entity_id is the object."
+    }
+  ]
+}

@@ -1,0 +1,350 @@
+[
+  {
+    "id": "urn:spicyentities:recipe:org-projected-relationships",
+    "filename": "org_projected_relationships.sql",
+    "title": "Organization standing relationships",
+    "notes": [
+      "Returns all publishable standing relationships where the organization is either subject or object."
+    ],
+    "dialect": "datafusion",
+    "inputs": {
+      "organizations": "organizations",
+      "projected_relationships": "projected-relationships"
+    },
+    "relationships": [
+      "urn:spicyentities:relationship:organizations-projected-relationships-subject",
+      "urn:spicyentities:relationship:organizations-projected-relationships-object"
+    ],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "org_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "org_id"
+      ],
+      "additionalProperties": false
+    },
+    "resultDataset": "projected-relationships",
+    "sql_file": "recipes/org_projected_relationships.sql"
+  },
+  {
+    "id": "urn:spicyentities:recipe:org-entity-identifiers",
+    "filename": "org_entity_identifiers.sql",
+    "title": "Organization cross-registry identifiers",
+    "notes": [
+      "Lists all external registry identifiers (SAM UEI, SEC CIK, EIN, agency codes, FEC, LDA) held by an organization."
+    ],
+    "dialect": "datafusion",
+    "inputs": {
+      "organizations": "organizations",
+      "entity_identifiers": "entity-identifiers"
+    },
+    "relationships": [
+      "urn:spicyentities:relationship:organizations-entity-identifiers"
+    ],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "org_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "org_id"
+      ],
+      "additionalProperties": false
+    },
+    "resultDataset": "entity-identifiers",
+    "sql_file": "recipes/org_entity_identifiers.sql"
+  },
+  {
+    "id": "urn:spicyentities:recipe:org-entity-labels",
+    "filename": "org_entity_labels.sql",
+    "title": "Organization canonical, DBA, former, and alias labels",
+    "notes": [
+      "Lists all dated canonical, short, DBA, former, and alias labels recorded for an organization."
+    ],
+    "dialect": "datafusion",
+    "inputs": {
+      "organizations": "organizations",
+      "entity_labels": "entity-labels"
+    },
+    "relationships": [
+      "urn:spicyentities:relationship:organizations-entity-labels"
+    ],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "org_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "org_id"
+      ],
+      "additionalProperties": false
+    },
+    "resultDataset": "entity-labels",
+    "sql_file": "recipes/org_entity_labels.sql"
+  },
+  {
+    "id": "urn:spicyentities:recipe:org-crosswalk",
+    "filename": "org_crosswalk.sql",
+    "title": "Organization cross-registry identifier crosswalk",
+    "notes": [
+      "Returns the projected current-identifier crosswalk row for an organization."
+    ],
+    "dialect": "datafusion",
+    "inputs": {
+      "organizations": "organizations",
+      "organization_crosswalk": "organization-crosswalk"
+    },
+    "relationships": [
+      "urn:spicyentities:relationship:organizations-organization-crosswalk"
+    ],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "org_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "org_id"
+      ],
+      "additionalProperties": false
+    },
+    "resultDataset": "organization-crosswalk",
+    "sql_file": "recipes/org_crosswalk.sql"
+  },
+  {
+    "id": "urn:spicyentities:recipe:org-entity-redirects",
+    "filename": "org_entity_redirects.sql",
+    "title": "Organization superseded and incoming entity redirects",
+    "notes": [
+      "Returns one-hop redirects where the organization is either superseded_id or current_id."
+    ],
+    "dialect": "datafusion",
+    "inputs": {
+      "organizations": "organizations",
+      "entity_redirects": "entity-redirects"
+    },
+    "relationships": [
+      "urn:spicyentities:relationship:organizations-entity-redirects-superseded",
+      "urn:spicyentities:relationship:organizations-entity-redirects-current"
+    ],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "org_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "org_id"
+      ],
+      "additionalProperties": false
+    },
+    "resultDataset": "entity-redirects",
+    "sql_file": "recipes/org_entity_redirects.sql"
+  },
+  {
+    "id": "urn:spicyentities:recipe:person-projected-relationships",
+    "filename": "person_projected_relationships.sql",
+    "title": "Person standing relationships",
+    "notes": [
+      "Returns all publishable standing relationships (appointments, committee memberships, lobbying, witness representation) where the person is subject or object."
+    ],
+    "dialect": "datafusion",
+    "inputs": {
+      "people": "people",
+      "projected_relationships": "projected-relationships"
+    },
+    "relationships": [
+      "urn:spicyentities:relationship:people-projected-relationships-subject",
+      "urn:spicyentities:relationship:people-projected-relationships-object"
+    ],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "person_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "person_id"
+      ],
+      "additionalProperties": false
+    },
+    "resultDataset": "projected-relationships",
+    "sql_file": "recipes/person_projected_relationships.sql"
+  },
+  {
+    "id": "urn:spicyentities:recipe:person-entity-identifiers",
+    "filename": "person_entity_identifiers.sql",
+    "title": "Person cross-registry identifiers",
+    "notes": [
+      "Lists all external registry identifiers (Bioguide, FJC, CourtListener, FEC, LDA, witness keys) held by a person."
+    ],
+    "dialect": "datafusion",
+    "inputs": {
+      "people": "people",
+      "entity_identifiers": "entity-identifiers"
+    },
+    "relationships": [
+      "urn:spicyentities:relationship:people-entity-identifiers"
+    ],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "person_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "person_id"
+      ],
+      "additionalProperties": false
+    },
+    "resultDataset": "entity-identifiers",
+    "sql_file": "recipes/person_entity_identifiers.sql"
+  },
+  {
+    "id": "urn:spicyentities:recipe:person-entity-labels",
+    "filename": "person_entity_labels.sql",
+    "title": "Person canonical, former, and alias labels",
+    "notes": [
+      "Lists all dated canonical, short, former, and alias labels recorded for a person."
+    ],
+    "dialect": "datafusion",
+    "inputs": {
+      "people": "people",
+      "entity_labels": "entity-labels"
+    },
+    "relationships": [
+      "urn:spicyentities:relationship:people-entity-labels"
+    ],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "person_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "person_id"
+      ],
+      "additionalProperties": false
+    },
+    "resultDataset": "entity-labels",
+    "sql_file": "recipes/person_entity_labels.sql"
+  },
+  {
+    "id": "urn:spicyentities:recipe:person-crosswalk",
+    "filename": "person_crosswalk.sql",
+    "title": "Person cross-registry identifier crosswalk",
+    "notes": [
+      "Returns the projected current-identifier crosswalk row for a person."
+    ],
+    "dialect": "datafusion",
+    "inputs": {
+      "people": "people",
+      "person_crosswalk": "person-crosswalk"
+    },
+    "relationships": [
+      "urn:spicyentities:relationship:people-person-crosswalk"
+    ],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "person_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "person_id"
+      ],
+      "additionalProperties": false
+    },
+    "resultDataset": "person-crosswalk",
+    "sql_file": "recipes/person_crosswalk.sql"
+  },
+  {
+    "id": "urn:spicyentities:recipe:person-entity-redirects",
+    "filename": "person_entity_redirects.sql",
+    "title": "Person superseded and incoming entity redirects",
+    "notes": [
+      "Returns one-hop redirects where the person is either superseded_id or current_id."
+    ],
+    "dialect": "datafusion",
+    "inputs": {
+      "people": "people",
+      "entity_redirects": "entity-redirects"
+    },
+    "relationships": [
+      "urn:spicyentities:relationship:people-entity-redirects-superseded",
+      "urn:spicyentities:relationship:people-entity-redirects-current"
+    ],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "person_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "person_id"
+      ],
+      "additionalProperties": false
+    },
+    "resultDataset": "entity-redirects",
+    "sql_file": "recipes/person_entity_redirects.sql"
+  },
+  {
+    "id": "urn:spicyentities:recipe:person-witness-appearances",
+    "filename": "person_witness_appearances.sql",
+    "title": "Person ratified congressional witness appearances (2-hop)",
+    "notes": [
+      "Traverses 2 hops from people through entity-identifiers (ct_witness_appearance or lda_lobbyist) to owner-ratified witness-appearance-decisions."
+    ],
+    "dialect": "datafusion",
+    "inputs": {
+      "people": "people",
+      "entity_identifiers": "entity-identifiers",
+      "witness_appearance_decisions": "witness-appearance-decisions"
+    },
+    "relationships": [
+      "urn:spicyentities:relationship:people-entity-identifiers",
+      "urn:spicyentities:relationship:entity-identifiers-witness-appearance-decisions-witness-key",
+      "urn:spicyentities:relationship:entity-identifiers-witness-appearance-decisions-lda-lobbyist"
+    ],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "person_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "person_id"
+      ],
+      "additionalProperties": false
+    },
+    "resultDataset": "witness-appearance-decisions",
+    "sql_file": "recipes/person_witness_appearances.sql"
+  }
+]

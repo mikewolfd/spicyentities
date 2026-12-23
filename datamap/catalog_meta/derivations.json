@@ -1,0 +1,264 @@
+{
+  "base": [
+    {
+      "upstream": "bioguide-members-ref",
+      "downstream": "people",
+      "label": "Legislator spine ingestion",
+      "meaning": "Populate canonical person rows for U.S. Senators and Representatives from Bioguide."
+    },
+    {
+      "upstream": "bioguide-members-ref",
+      "downstream": "entity-identifiers",
+      "label": "Bioguide ID index",
+      "meaning": "Index official Congressional Bioguide IDs against canonical person_id records."
+    },
+    {
+      "upstream": "fjc-judges-ref",
+      "downstream": "people",
+      "label": "Federal judge spine ingestion",
+      "meaning": "Populate canonical person rows for Article III federal judges from the FJC directory."
+    },
+    {
+      "upstream": "fjc-judges-ref",
+      "downstream": "entity-identifiers",
+      "label": "FJC NID index",
+      "meaning": "Index Federal Judicial Center judge NIDs against canonical person_id records."
+    },
+    {
+      "upstream": "fec-candidates-ref",
+      "downstream": "people",
+      "label": "Federal candidate ingestion",
+      "meaning": "Resolve FEC federal candidate registrations onto publishable people."
+    },
+    {
+      "upstream": "fec-candidates-ref",
+      "downstream": "entity-identifiers",
+      "label": "FEC candidate ID index",
+      "meaning": "Index FEC candidate_id values against canonical person_id records."
+    },
+    {
+      "upstream": "federal-agencies",
+      "downstream": "organizations",
+      "label": "Federal agency spine ingestion",
+      "meaning": "Populate canonical organization rows and parent hierarchy for federal agencies from RefSpec."
+    },
+    {
+      "upstream": "federal-agencies",
+      "downstream": "entity-identifiers",
+      "label": "Federal agency IDs & codes",
+      "meaning": "Index Federal Register slugs and Regulations.gov agency codes against org_id records."
+    },
+    {
+      "upstream": "federal-agencies",
+      "downstream": "entity-lifecycle-events",
+      "label": "Agency rename & succession history",
+      "meaning": "Record historical federal agency renames, splits, and mergers in lifecycle events."
+    },
+    {
+      "upstream": "agency-fiscal-codes",
+      "downstream": "entity-identifiers",
+      "label": "USAspending fiscal code index",
+      "meaning": "Attach CGAC, OMB toptier, and subtier fiscal codes to federal agency entities."
+    },
+    {
+      "upstream": "sam-entities-ref",
+      "downstream": "organizations",
+      "label": "SAM.gov registrant ingestion",
+      "meaning": "Populate canonical organization rows for public SAM.gov federal contractors and grantees."
+    },
+    {
+      "upstream": "sam-entities-ref",
+      "downstream": "entity-identifiers",
+      "label": "SAM UEI & CAGE index",
+      "meaning": "Index SAM.gov 12-character UEI identifiers against canonical org_id records."
+    },
+    {
+      "upstream": "sec-issuers-ref",
+      "downstream": "organizations",
+      "label": "SEC issuer ingestion",
+      "meaning": "Populate canonical organization rows for SEC EDGAR registrants and public issuers."
+    },
+    {
+      "upstream": "sec-issuers-ref",
+      "downstream": "entity-identifiers",
+      "label": "SEC CIK index",
+      "meaning": "Index 10-digit zero-padded SEC CIK identifiers against canonical org_id records."
+    },
+    {
+      "upstream": "sec-issuers-ref",
+      "downstream": "entity-judgements",
+      "label": "SEC cross-registry matching",
+      "meaning": "Supply SEC EDGAR corporate issuer records for high-precision cross-registry match judgements."
+    },
+    {
+      "upstream": "irs-exempt-organizations-ref",
+      "downstream": "organizations",
+      "label": "IRS nonprofit ingestion",
+      "meaning": "Populate canonical organization rows for tax-exempt nonprofits from IRS EO BMF."
+    },
+    {
+      "upstream": "irs-exempt-organizations-ref",
+      "downstream": "entity-identifiers",
+      "label": "IRS EIN index",
+      "meaning": "Index IRS Employer Identification Numbers for publishable tax-exempt organizations."
+    },
+    {
+      "upstream": "irs-exempt-organizations-ref",
+      "downstream": "entity-judgements",
+      "label": "IRS EO cross-registry matching",
+      "meaning": "Supply IRS EO BMF records as corroborating evidence for organization match judgements."
+    },
+    {
+      "upstream": "irs527-ein-attributes",
+      "downstream": "entity-judgements",
+      "label": "IRS 527 EIN corroboration",
+      "meaning": "Supply IRS Form 8871 EIN attributes as corroborating evidence in political-committee matching."
+    },
+    {
+      "upstream": "nppes-providers-ref",
+      "downstream": "organizations",
+      "label": "Organizational NPI ingestion",
+      "meaning": "Populate canonical organization rows for public organizational healthcare providers (no individual clinicians)."
+    },
+    {
+      "upstream": "nppes-providers-ref",
+      "downstream": "entity-identifiers",
+      "label": "Organizational NPI index",
+      "meaning": "Index 10-digit CMS NPI identifiers for publishable healthcare organizations."
+    },
+    {
+      "upstream": "fec-committees-ref",
+      "downstream": "organizations",
+      "label": "FEC committee ingestion",
+      "meaning": "Populate canonical organization rows for FEC registered political committees (rosters only, no contributions)."
+    },
+    {
+      "upstream": "fec-committees-ref",
+      "downstream": "entity-identifiers",
+      "label": "FEC committee ID index",
+      "meaning": "Index FEC committee_id identifiers against canonical org_id records."
+    },
+    {
+      "upstream": "lda-registrants-ref",
+      "downstream": "organizations",
+      "label": "LDA registrant ingestion",
+      "meaning": "Populate canonical organization rows for registered Senate LDA lobbying firms."
+    },
+    {
+      "upstream": "lda-registrants-ref",
+      "downstream": "entity-identifiers",
+      "label": "LDA registrant ID index",
+      "meaning": "Index Senate LDA registrant_id values against canonical org_id records."
+    },
+    {
+      "upstream": "lda-clients-ref",
+      "downstream": "organizations",
+      "label": "LDA client ingestion",
+      "meaning": "Populate canonical organization rows for Senate LDA lobbying client organizations."
+    },
+    {
+      "upstream": "lda-clients-ref",
+      "downstream": "entity-identifiers",
+      "label": "LDA client ID index",
+      "meaning": "Index Senate LDA client_id values against canonical org_id records."
+    },
+    {
+      "upstream": "people",
+      "downstream": "person-crosswalk",
+      "label": "Person identifier crosswalk",
+      "meaning": "Project each publishable person's current external identifiers onto one crosswalk row."
+    },
+    {
+      "upstream": "entity-identifiers",
+      "downstream": "person-crosswalk",
+      "label": "Current person identifiers",
+      "meaning": "Join active Bioguide, FJC, CourtListener person, SCDB justice, FEC candidate, and NPI identifiers as of the release date."
+    },
+    {
+      "upstream": "organizations",
+      "downstream": "organization-crosswalk",
+      "label": "Organization identifier crosswalk",
+      "meaning": "Project each publishable organization's current external identifiers onto one crosswalk row."
+    },
+    {
+      "upstream": "entity-identifiers",
+      "downstream": "organization-crosswalk",
+      "label": "Current organization identifiers",
+      "meaning": "Join active SAM UEI, SEC CIK, EIN, agency code, FEC committee, and LDA identifiers."
+    },
+    {
+      "upstream": "people",
+      "downstream": "entity-resolution",
+      "label": "Person ID resolution",
+      "meaning": "Map each issued publishable person ID to its current answering entity or successors."
+    },
+    {
+      "upstream": "organizations",
+      "downstream": "entity-resolution",
+      "label": "Organization ID resolution",
+      "meaning": "Map each issued publishable organization ID to its current answering entity or successors."
+    },
+    {
+      "upstream": "entity-redirects",
+      "downstream": "entity-resolution",
+      "label": "One-hop redirects",
+      "meaning": "Resolve merged and duplicate publishable IDs in one hop to their current entity."
+    },
+    {
+      "upstream": "entity-lifecycle-events",
+      "downstream": "entity-resolution",
+      "label": "Succession history",
+      "meaning": "Walk split and succession lifecycle events to compute current_successor_entity_ids."
+    },
+    {
+      "upstream": "entity-identifiers",
+      "downstream": "projected-relationships",
+      "label": "Standing relationship projection",
+      "meaning": "Resolve standing role, membership, and parent-company endpoints to current publishable entities."
+    },
+    {
+      "upstream": "entity-judgements",
+      "downstream": "projected-relationships",
+      "label": "Mention endpoint resolution",
+      "meaning": "Apply current positive identity judgements to resolve named relationship endpoints."
+    },
+    {
+      "upstream": "entity-redirects",
+      "downstream": "projected-relationships",
+      "label": "Redirect resolution",
+      "meaning": "Forward superseded endpoint IDs in one hop to current publishable entities."
+    },
+    {
+      "upstream": "entity-judgements",
+      "downstream": "witness-appearance-decisions",
+      "label": "Ratified witness matches",
+      "meaning": "Publish only witness-to-lobbyist appearances backed by current owner-ratified positive judgements."
+    }
+  ],
+  "episodes": [
+    {
+      "upstream": "entity-identifiers",
+      "downstream": "relationship-episodes",
+      "label": "Episode endpoint resolution",
+      "meaning": "Resolve standing relationship episode endpoints to current publishable entities."
+    },
+    {
+      "upstream": "entity-judgements",
+      "downstream": "relationship-episodes",
+      "label": "Episode mention resolution",
+      "meaning": "Apply current positive identity judgements to resolve named episode endpoints."
+    },
+    {
+      "upstream": "entity-redirects",
+      "downstream": "relationship-episodes",
+      "label": "Episode redirect resolution",
+      "meaning": "Forward superseded episode endpoint IDs in one hop to current publishable entities."
+    },
+    {
+      "upstream": "relationship-episodes",
+      "downstream": "projected-relationships",
+      "label": "Standing relationship rollup",
+      "meaning": "Aggregate contiguous relationship episodes per key into projected standing relationships."
+    }
+  ]
+}

@@ -1,0 +1,213 @@
+{
+  "organizations": {
+    "dataset": "organizations",
+    "keyFields": [
+      "org_id"
+    ],
+    "keyEncoding": "raw",
+    "directTextFields": [
+      "canonical_name"
+    ],
+    "snippetSourceFields": {
+      "title": [
+        "canonical_name"
+      ],
+      "summary": [
+        "canonical_name",
+        "org_kind",
+        "state",
+        "country",
+        "status"
+      ],
+      "body": [
+        "canonical_name",
+        "org_kind",
+        "state",
+        "country",
+        "status",
+        "org_id"
+      ]
+    },
+    "derivedFieldSources": {
+      "entity_kinds": [
+        "org_id"
+      ],
+      "org_kinds": [
+        "org_kind"
+      ],
+      "states": [
+        "state"
+      ],
+      "identifier_schemes": [
+        "org_id"
+      ],
+      "identifiers": [
+        "org_id"
+      ]
+    }
+  },
+  "people": {
+    "dataset": "people",
+    "keyFields": [
+      "person_id"
+    ],
+    "keyEncoding": "raw",
+    "directTextFields": [
+      "canonical_name"
+    ],
+    "snippetSourceFields": {
+      "title": [
+        "canonical_name"
+      ],
+      "summary": [
+        "canonical_name",
+        "primary_role",
+        "status"
+      ],
+      "body": [
+        "canonical_name",
+        "primary_role",
+        "status",
+        "person_id"
+      ]
+    },
+    "derivedFieldSources": {
+      "entity_kinds": [
+        "person_id"
+      ],
+      "org_kinds": [
+        "primary_role"
+      ],
+      "identifier_schemes": [
+        "person_id"
+      ],
+      "identifiers": [
+        "person_id"
+      ]
+    }
+  },
+  "entity_labels": {
+    "dataset": "entity-labels",
+    "keyFields": [
+      "entity_id",
+      "label_kind",
+      "label",
+      "tenure"
+    ],
+    "keyEncoding": "at",
+    "directTextFields": [
+      "label"
+    ],
+    "snippetSourceFields": {
+      "title": [
+        "label",
+        "label_kind"
+      ],
+      "summary": [
+        "label_kind",
+        "entity_kind",
+        "entity_id"
+      ],
+      "body": [
+        "label",
+        "label_kind",
+        "entity_kind",
+        "entity_id"
+      ]
+    },
+    "derivedFieldSources": {
+      "entity_kinds": [
+        "entity_kind"
+      ],
+      "org_kinds": [
+        "label_kind"
+      ],
+      "identifiers": [
+        "entity_id"
+      ]
+    }
+  },
+  "entity_identifiers": {
+    "dataset": "entity-identifiers",
+    "keyFields": [
+      "entity_kind",
+      "source_system",
+      "source_identifier"
+    ],
+    "keyEncoding": "at",
+    "directTextFields": [
+      "source_identifier"
+    ],
+    "snippetSourceFields": {
+      "title": [
+        "source_system",
+        "source_identifier"
+      ],
+      "summary": [
+        "source_system",
+        "source_identifier",
+        "entity_kind",
+        "person_id",
+        "org_id"
+      ],
+      "body": [
+        "source_system",
+        "source_identifier",
+        "entity_kind",
+        "person_id",
+        "org_id"
+      ]
+    },
+    "derivedFieldSources": {
+      "entity_kinds": [
+        "entity_kind"
+      ],
+      "identifier_schemes": [
+        "source_system"
+      ],
+      "identifiers": [
+        "source_system",
+        "source_identifier",
+        "person_id",
+        "org_id"
+      ]
+    }
+  },
+  "entity_redirects": {
+    "dataset": "entity-redirects",
+    "keyFields": [
+      "superseded_id"
+    ],
+    "keyEncoding": "raw",
+    "directTextFields": [
+      "superseded_id"
+    ],
+    "snippetSourceFields": {
+      "title": [
+        "superseded_id",
+        "current_id"
+      ],
+      "summary": [
+        "superseded_id",
+        "current_id",
+        "entity_kind",
+        "reason"
+      ],
+      "body": [
+        "superseded_id",
+        "current_id",
+        "entity_kind",
+        "reason"
+      ]
+    },
+    "derivedFieldSources": {
+      "entity_kinds": [
+        "entity_kind"
+      ],
+      "identifiers": [
+        "superseded_id",
+        "current_id"
+      ]
+    }
+  }
+}

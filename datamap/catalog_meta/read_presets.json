@@ -1,0 +1,229 @@
+[
+  {
+    "id": "public-legislators",
+    "dataset": "person-crosswalk",
+    "title": "Publishable members of Congress with cross-registry IDs",
+    "columns": [
+      "person_id",
+      "canonical_name",
+      "bioguide_id",
+      "fec_candidate_id",
+      "identifier_count"
+    ],
+    "filters": [
+      {
+        "column": "primary_role",
+        "op": "eq",
+        "value": "legislator"
+      }
+    ],
+    "sort": [
+      {
+        "column": "identifier_count",
+        "direction": "desc"
+      },
+      {
+        "column": "person_id",
+        "direction": "asc"
+      }
+    ],
+    "limit": 25
+  },
+  {
+    "id": "federal-agencies",
+    "dataset": "organization-crosswalk",
+    "title": "Federal agencies with Federal Register and Regulations.gov codes",
+    "columns": [
+      "org_id",
+      "canonical_name",
+      "agency_id",
+      "agency_code",
+      "identifier_count"
+    ],
+    "filters": [
+      {
+        "column": "org_kind",
+        "op": "eq",
+        "value": "federal_agency"
+      }
+    ],
+    "sort": [
+      {
+        "column": "canonical_name",
+        "direction": "asc"
+      },
+      {
+        "column": "org_id",
+        "direction": "asc"
+      }
+    ],
+    "limit": 25
+  },
+  {
+    "id": "sec-registrants",
+    "dataset": "organization-crosswalk",
+    "title": "SEC EDGAR registrants with CIK, UEI, and EIN crosswalks",
+    "columns": [
+      "org_id",
+      "canonical_name",
+      "sec_cik",
+      "uei",
+      "ein",
+      "state",
+      "identifier_count"
+    ],
+    "filters": [
+      {
+        "column": "org_kind",
+        "op": "eq",
+        "value": "sec_registrant"
+      }
+    ],
+    "sort": [
+      {
+        "column": "identifier_count",
+        "direction": "desc"
+      },
+      {
+        "column": "org_id",
+        "direction": "asc"
+      }
+    ],
+    "limit": 25
+  },
+  {
+    "id": "congressional-committees",
+    "dataset": "organizations",
+    "title": "Congressional committees in the organization spine",
+    "columns": [
+      "org_id",
+      "canonical_name",
+      "parent_org_id",
+      "status"
+    ],
+    "filters": [
+      {
+        "column": "org_kind",
+        "op": "eq",
+        "value": "congressional_committee"
+      }
+    ],
+    "sort": [
+      {
+        "column": "canonical_name",
+        "direction": "asc"
+      },
+      {
+        "column": "org_id",
+        "direction": "asc"
+      }
+    ],
+    "limit": 25
+  },
+  {
+    "id": "current-standing-relationships",
+    "dataset": "projected-relationships",
+    "title": "Current standing civic and corporate relationships",
+    "columns": [
+      "relationship_type",
+      "subject_kind",
+      "subject_entity_id",
+      "object_kind",
+      "object_entity_id",
+      "role_detail",
+      "valid_from",
+      "asserted_by"
+    ],
+    "filters": [
+      {
+        "column": "is_current",
+        "op": "eq",
+        "value": true
+      }
+    ],
+    "sort": [
+      {
+        "column": "valid_from",
+        "direction": "desc"
+      },
+      {
+        "column": "relationship_key",
+        "direction": "asc"
+      }
+    ],
+    "limit": 25
+  },
+  {
+    "id": "ratified-witness-decisions",
+    "dataset": "witness-appearance-decisions",
+    "title": "Owner-ratified congressional witness appearance links",
+    "columns": [
+      "decision_event_id",
+      "witness_key",
+      "lda_lobbyist_id",
+      "chamber",
+      "occasion",
+      "rule"
+    ],
+    "sort": [
+      {
+        "column": "witness_key",
+        "direction": "asc"
+      },
+      {
+        "column": "decision_event_id",
+        "direction": "asc"
+      }
+    ],
+    "limit": 25
+  },
+  {
+    "id": "entity-redirects-history",
+    "dataset": "entity-redirects",
+    "title": "Recent superseded entity ID redirects",
+    "columns": [
+      "superseded_id",
+      "entity_kind",
+      "current_id",
+      "reason",
+      "since"
+    ],
+    "sort": [
+      {
+        "column": "since",
+        "direction": "desc"
+      },
+      {
+        "column": "superseded_id",
+        "direction": "asc"
+      }
+    ],
+    "limit": 25
+  },
+  {
+    "id": "positive-match-judgements",
+    "dataset": "entity-judgements",
+    "title": "Publishable positive identity match judgements",
+    "columns": [
+      "judgement_id",
+      "entity_kind",
+      "left_source_system",
+      "left_source_identifier",
+      "right_source_system",
+      "right_source_identifier",
+      "evidence_grade",
+      "method_version"
+    ],
+    "sort": [
+      {
+        "column": "created_at",
+        "direction": "desc"
+      },
+      {
+        "column": "judgement_id",
+        "direction": "asc"
+      }
+    ],
+    "limit": 25
+  }
+]

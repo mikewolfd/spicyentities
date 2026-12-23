@@ -1,0 +1,2202 @@
+{
+  "base": [
+    {
+      "id": "urn:spicyentities:relationship:organizations-parent",
+      "source": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "parent_org_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "unresolved_allowed",
+      "unresolvedReason": "design_optional",
+      "nulls": "skip",
+      "meaning": "Links a subagency or subsidiary to its parent publishable organization."
+    },
+    {
+      "id": "urn:spicyentities:relationship:entity-identifiers-person",
+      "source": {
+        "dataset": "entity-identifiers",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "person"
+        }
+      },
+      "target": {
+        "dataset": "people",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Each publishable person identifier resolves to its holding person."
+    },
+    {
+      "id": "urn:spicyentities:relationship:entity-identifiers-org",
+      "source": {
+        "dataset": "entity-identifiers",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "organization"
+        }
+      },
+      "target": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Each publishable organization identifier resolves to its holding organization."
+    },
+    {
+      "id": "urn:spicyentities:relationship:person-crosswalk-people",
+      "source": {
+        "dataset": "person-crosswalk",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "people",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "one_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Each person crosswalk row projects one canonical publishable person."
+    },
+    {
+      "id": "urn:spicyentities:relationship:organization-crosswalk-organizations",
+      "source": {
+        "dataset": "organization-crosswalk",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "one_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Each organization crosswalk row projects one canonical publishable organization."
+    },
+    {
+      "id": "urn:spicyentities:relationship:entity-resolution-person",
+      "source": {
+        "dataset": "entity-resolution",
+        "paths": [
+          [
+            {
+              "field": "entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "person"
+        }
+      },
+      "target": {
+        "dataset": "people",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "one_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Each person resolution row maps one issued publishable person ID."
+    },
+    {
+      "id": "urn:spicyentities:relationship:entity-resolution-org",
+      "source": {
+        "dataset": "entity-resolution",
+        "paths": [
+          [
+            {
+              "field": "entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "organization"
+        }
+      },
+      "target": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "one_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Each organization resolution row maps one issued publishable organization ID."
+    },
+    {
+      "id": "urn:spicyentities:relationship:entity-resolution-current-person",
+      "source": {
+        "dataset": "entity-resolution",
+        "paths": [
+          [
+            {
+              "field": "current_entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "person"
+        }
+      },
+      "target": {
+        "dataset": "people",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "skip",
+      "meaning": "Each answering person resolution lands on a current publishable person."
+    },
+    {
+      "id": "urn:spicyentities:relationship:entity-resolution-current-org",
+      "source": {
+        "dataset": "entity-resolution",
+        "paths": [
+          [
+            {
+              "field": "current_entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "organization"
+        }
+      },
+      "target": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "skip",
+      "meaning": "Each answering organization resolution lands on a current publishable organization."
+    },
+    {
+      "id": "urn:spicyentities:relationship:projected-relationships-subject-person",
+      "source": {
+        "dataset": "projected-relationships",
+        "paths": [
+          [
+            {
+              "field": "subject_entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "subject_kind",
+          "equals": "person"
+        }
+      },
+      "target": {
+        "dataset": "people",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Each projected person subject lands on a current publishable person."
+    },
+    {
+      "id": "urn:spicyentities:relationship:projected-relationships-subject-org",
+      "source": {
+        "dataset": "projected-relationships",
+        "paths": [
+          [
+            {
+              "field": "subject_entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "subject_kind",
+          "equals": "organization"
+        }
+      },
+      "target": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Each projected organization subject lands on a current publishable organization."
+    },
+    {
+      "id": "urn:spicyentities:relationship:projected-relationships-object-person",
+      "source": {
+        "dataset": "projected-relationships",
+        "paths": [
+          [
+            {
+              "field": "object_entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "object_kind",
+          "equals": "person"
+        }
+      },
+      "target": {
+        "dataset": "people",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Each projected person object lands on a current publishable person."
+    },
+    {
+      "id": "urn:spicyentities:relationship:projected-relationships-object-org",
+      "source": {
+        "dataset": "projected-relationships",
+        "paths": [
+          [
+            {
+              "field": "object_entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "object_kind",
+          "equals": "organization"
+        }
+      },
+      "target": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Each projected organization object lands on a current publishable organization."
+    },
+    {
+      "id": "urn:spicyentities:relationship:entity-labels-person",
+      "source": {
+        "dataset": "entity-labels",
+        "paths": [
+          [
+            {
+              "field": "entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "person"
+        }
+      },
+      "target": {
+        "dataset": "people",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Each person label names a publishable person."
+    },
+    {
+      "id": "urn:spicyentities:relationship:entity-labels-org",
+      "source": {
+        "dataset": "entity-labels",
+        "paths": [
+          [
+            {
+              "field": "entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "organization"
+        }
+      },
+      "target": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Each organization label names a publishable organization."
+    },
+    {
+      "id": "urn:spicyentities:relationship:entity-lifecycle-person",
+      "source": {
+        "dataset": "entity-lifecycle-events",
+        "paths": [
+          [
+            {
+              "field": "entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "person"
+        }
+      },
+      "target": {
+        "dataset": "people",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Each person lifecycle event applies to a publishable person."
+    },
+    {
+      "id": "urn:spicyentities:relationship:entity-lifecycle-org",
+      "source": {
+        "dataset": "entity-lifecycle-events",
+        "paths": [
+          [
+            {
+              "field": "entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "organization"
+        }
+      },
+      "target": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Each organization lifecycle event applies to a publishable organization."
+    },
+    {
+      "id": "urn:spicyentities:relationship:entity-redirects-superseded-person",
+      "source": {
+        "dataset": "entity-redirects",
+        "paths": [
+          [
+            {
+              "field": "superseded_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "person"
+        }
+      },
+      "target": {
+        "dataset": "people",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "one_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Each superseded person ID names a retired publishable person record."
+    },
+    {
+      "id": "urn:spicyentities:relationship:entity-redirects-superseded-org",
+      "source": {
+        "dataset": "entity-redirects",
+        "paths": [
+          [
+            {
+              "field": "superseded_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "organization"
+        }
+      },
+      "target": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "one_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Each superseded organization ID names a retired publishable organization record."
+    },
+    {
+      "id": "urn:spicyentities:relationship:entity-redirects-current-person",
+      "source": {
+        "dataset": "entity-redirects",
+        "paths": [
+          [
+            {
+              "field": "current_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "person"
+        }
+      },
+      "target": {
+        "dataset": "people",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Each redirected person resolves in one hop to a current publishable person."
+    },
+    {
+      "id": "urn:spicyentities:relationship:entity-redirects-current-org",
+      "source": {
+        "dataset": "entity-redirects",
+        "paths": [
+          [
+            {
+              "field": "current_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "organization"
+        }
+      },
+      "target": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Each redirected organization resolves in one hop to a current publishable organization."
+    },
+    {
+      "id": "urn:spicyentities:relationship:entity-judgements-left",
+      "source": {
+        "dataset": "entity-judgements",
+        "paths": [
+          [
+            {
+              "field": "entity_kind"
+            }
+          ],
+          [
+            {
+              "field": "left_source_system"
+            }
+          ],
+          [
+            {
+              "field": "left_source_identifier"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "entity-identifiers",
+        "paths": [
+          [
+            {
+              "field": "entity_kind"
+            }
+          ],
+          [
+            {
+              "field": "source_system"
+            }
+          ],
+          [
+            {
+              "field": "source_identifier"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "The left side of each publishable positive judgement names an indexed publishable identifier."
+    },
+    {
+      "id": "urn:spicyentities:relationship:entity-judgements-right",
+      "source": {
+        "dataset": "entity-judgements",
+        "paths": [
+          [
+            {
+              "field": "entity_kind"
+            }
+          ],
+          [
+            {
+              "field": "right_source_system"
+            }
+          ],
+          [
+            {
+              "field": "right_source_identifier"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "entity-identifiers",
+        "paths": [
+          [
+            {
+              "field": "entity_kind"
+            }
+          ],
+          [
+            {
+              "field": "source_system"
+            }
+          ],
+          [
+            {
+              "field": "source_identifier"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "The right side of each publishable positive judgement names an indexed publishable identifier."
+    },
+    {
+      "id": "urn:spicyentities:relationship:entity-lifecycle-related-person",
+      "source": {
+        "dataset": "entity-lifecycle-events",
+        "paths": [
+          [
+            {
+              "field": "related_entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "person"
+        }
+      },
+      "target": {
+        "dataset": "people",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "skip",
+      "meaning": "When a person lifecycle event names a related successor or target entity, it resolves to a publishable person."
+    },
+    {
+      "id": "urn:spicyentities:relationship:entity-lifecycle-related-org",
+      "source": {
+        "dataset": "entity-lifecycle-events",
+        "paths": [
+          [
+            {
+              "field": "related_entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "organization"
+        }
+      },
+      "target": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "skip",
+      "meaning": "When an organization lifecycle event names a related successor or target entity, it resolves to a publishable organization."
+    },
+    {
+      "id": "urn:spicyentities:relationship:witness-appearance-decisions-witness-key",
+      "source": {
+        "dataset": "witness-appearance-decisions",
+        "paths": [
+          [
+            {
+              "field": "witness_key"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "entity-identifiers",
+        "paths": [
+          [
+            {
+              "field": "source_identifier"
+            }
+          ]
+        ],
+        "when": {
+          "all": [
+            {
+              "field": "entity_kind",
+              "equals": "person"
+            },
+            {
+              "field": "source_system",
+              "equals": "ct_witness_appearance"
+            }
+          ]
+        }
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Each ratified witness appearance key resolves to its indexed ct_witness_appearance person identifier."
+    },
+    {
+      "id": "urn:spicyentities:relationship:witness-appearance-decisions-witness-key-current",
+      "source": {
+        "dataset": "witness-appearance-decisions",
+        "paths": [
+          [
+            {
+              "field": "witness_key_current"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "entity-identifiers",
+        "paths": [
+          [
+            {
+              "field": "source_identifier"
+            }
+          ]
+        ],
+        "when": {
+          "all": [
+            {
+              "field": "entity_kind",
+              "equals": "person"
+            },
+            {
+              "field": "source_system",
+              "equals": "ct_witness_appearance"
+            }
+          ]
+        }
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "skip",
+      "meaning": "Each current witness appearance key resolves to its indexed ct_witness_appearance person identifier."
+    },
+    {
+      "id": "urn:spicyentities:relationship:witness-appearance-decisions-lda-lobbyist",
+      "source": {
+        "dataset": "witness-appearance-decisions",
+        "paths": [
+          [
+            {
+              "field": "lda_lobbyist_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "entity-identifiers",
+        "paths": [
+          [
+            {
+              "field": "source_identifier"
+            }
+          ]
+        ],
+        "when": {
+          "all": [
+            {
+              "field": "entity_kind",
+              "equals": "person"
+            },
+            {
+              "field": "source_system",
+              "equals": "lda_lobbyist"
+            }
+          ]
+        }
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Each ratified witness decision's Senate LDA lobbyist ID resolves to its indexed lda_lobbyist person identifier."
+    },
+    {
+      "id": "urn:spicyentities:relationship:federal-agencies-parent",
+      "source": {
+        "dataset": "federal-agencies",
+        "paths": [
+          [
+            {
+              "field": "parent_agency_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "federal-agencies",
+        "paths": [
+          [
+            {
+              "field": "agency_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "version_pair",
+      "resolution": "unresolved_allowed",
+      "unresolvedReason": "design_optional",
+      "nulls": "skip",
+      "meaning": "Links sub-tier federal agencies to their parent Cabinet department or independent agency."
+    },
+    {
+      "id": "urn:spicyentities:relationship:fec-candidates-principal-committee",
+      "source": {
+        "dataset": "fec-candidates-ref",
+        "paths": [
+          [
+            {
+              "field": "principal_committee_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "fec-committees-ref",
+        "paths": [
+          [
+            {
+              "field": "committee_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "version_pair",
+      "resolution": "unresolved_allowed",
+      "unresolvedReason": "design_optional",
+      "nulls": "skip",
+      "meaning": "Links FEC federal candidates to their designated principal campaign committee."
+    },
+    {
+      "id": "urn:spicyentities:relationship:lda-clients-registrant",
+      "source": {
+        "dataset": "lda-clients-ref",
+        "paths": [
+          [
+            {
+              "field": "registrant_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "lda-registrants-ref",
+        "paths": [
+          [
+            {
+              "field": "registrant_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "version_pair",
+      "resolution": "unresolved_allowed",
+      "nulls": "reject",
+      "meaning": "Links each Senate LDA lobbying client record to its filing registrant."
+    },
+    {
+      "id": "urn:spicyentities:relationship:organizations-child-organizations",
+      "source": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "parent_org_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "one_to_many",
+      "scope": "same_release",
+      "resolution": "unresolved_allowed",
+      "unresolvedReason": "design_optional",
+      "nulls": "reject",
+      "meaning": "Follows a parent publishable organization to its child subagencies or subsidiaries."
+    },
+    {
+      "id": "urn:spicyentities:relationship:organizations-projected-relationships-subject",
+      "source": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "projected-relationships",
+        "paths": [
+          [
+            {
+              "field": "subject_entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "subject_kind",
+          "equals": "organization"
+        }
+      },
+      "match": "equal",
+      "cardinality": "one_to_many",
+      "scope": "same_release",
+      "resolution": "unresolved_allowed",
+      "unresolvedReason": "design_optional",
+      "nulls": "reject",
+      "meaning": "Follows a publishable organization to standing relationships where it is the subject."
+    },
+    {
+      "id": "urn:spicyentities:relationship:organizations-projected-relationships-object",
+      "source": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "projected-relationships",
+        "paths": [
+          [
+            {
+              "field": "object_entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "object_kind",
+          "equals": "organization"
+        }
+      },
+      "match": "equal",
+      "cardinality": "one_to_many",
+      "scope": "same_release",
+      "resolution": "unresolved_allowed",
+      "unresolvedReason": "design_optional",
+      "nulls": "reject",
+      "meaning": "Follows a publishable organization to standing relationships where it is the object."
+    },
+    {
+      "id": "urn:spicyentities:relationship:organizations-entity-identifiers",
+      "source": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "entity-identifiers",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "organization"
+        }
+      },
+      "match": "equal",
+      "cardinality": "one_to_many",
+      "scope": "same_release",
+      "resolution": "unresolved_allowed",
+      "unresolvedReason": "design_optional",
+      "nulls": "reject",
+      "meaning": "Follows a publishable organization to all external registry identifiers it holds."
+    },
+    {
+      "id": "urn:spicyentities:relationship:organizations-entity-labels",
+      "source": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "entity-labels",
+        "paths": [
+          [
+            {
+              "field": "entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "organization"
+        }
+      },
+      "match": "equal",
+      "cardinality": "one_to_many",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Follows a publishable organization to its canonical, DBA, former, short, and alias names."
+    },
+    {
+      "id": "urn:spicyentities:relationship:organizations-organization-crosswalk",
+      "source": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "organization-crosswalk",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "one_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Follows a publishable organization to its projected cross-registry identifier crosswalk row."
+    },
+    {
+      "id": "urn:spicyentities:relationship:organizations-entity-redirects-superseded",
+      "source": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "entity-redirects",
+        "paths": [
+          [
+            {
+              "field": "superseded_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "organization"
+        }
+      },
+      "match": "equal",
+      "cardinality": "one_to_one",
+      "scope": "same_release",
+      "resolution": "unresolved_allowed",
+      "unresolvedReason": "design_optional",
+      "nulls": "reject",
+      "meaning": "Follows a superseded publishable organization ID to its one-hop redirect record."
+    },
+    {
+      "id": "urn:spicyentities:relationship:organizations-entity-redirects-current",
+      "source": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "entity-redirects",
+        "paths": [
+          [
+            {
+              "field": "current_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "organization"
+        }
+      },
+      "match": "equal",
+      "cardinality": "one_to_many",
+      "scope": "same_release",
+      "resolution": "unresolved_allowed",
+      "unresolvedReason": "design_optional",
+      "nulls": "reject",
+      "meaning": "Follows a current publishable organization to superseded IDs that redirect to it."
+    },
+    {
+      "id": "urn:spicyentities:relationship:organizations-entity-resolution",
+      "source": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "entity-resolution",
+        "paths": [
+          [
+            {
+              "field": "entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "organization"
+        }
+      },
+      "match": "equal",
+      "cardinality": "one_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Follows a publishable organization to its authoritative ID resolution and succession row."
+    },
+    {
+      "id": "urn:spicyentities:relationship:organizations-entity-lifecycle-events",
+      "source": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "entity-lifecycle-events",
+        "paths": [
+          [
+            {
+              "field": "entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "organization"
+        }
+      },
+      "match": "equal",
+      "cardinality": "one_to_many",
+      "scope": "same_release",
+      "resolution": "unresolved_allowed",
+      "unresolvedReason": "design_optional",
+      "nulls": "reject",
+      "meaning": "Follows a publishable organization to dated rename, merge, split, and succession events."
+    },
+    {
+      "id": "urn:spicyentities:relationship:people-projected-relationships-subject",
+      "source": {
+        "dataset": "people",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "projected-relationships",
+        "paths": [
+          [
+            {
+              "field": "subject_entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "subject_kind",
+          "equals": "person"
+        }
+      },
+      "match": "equal",
+      "cardinality": "one_to_many",
+      "scope": "same_release",
+      "resolution": "unresolved_allowed",
+      "unresolvedReason": "design_optional",
+      "nulls": "reject",
+      "meaning": "Follows a publishable person to standing relationships where they are the subject."
+    },
+    {
+      "id": "urn:spicyentities:relationship:people-projected-relationships-object",
+      "source": {
+        "dataset": "people",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "projected-relationships",
+        "paths": [
+          [
+            {
+              "field": "object_entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "object_kind",
+          "equals": "person"
+        }
+      },
+      "match": "equal",
+      "cardinality": "one_to_many",
+      "scope": "same_release",
+      "resolution": "unresolved_allowed",
+      "unresolvedReason": "design_optional",
+      "nulls": "reject",
+      "meaning": "Follows a publishable person to standing relationships where they are the object."
+    },
+    {
+      "id": "urn:spicyentities:relationship:people-entity-identifiers",
+      "source": {
+        "dataset": "people",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "entity-identifiers",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "person"
+        }
+      },
+      "match": "equal",
+      "cardinality": "one_to_many",
+      "scope": "same_release",
+      "resolution": "unresolved_allowed",
+      "unresolvedReason": "design_optional",
+      "nulls": "reject",
+      "meaning": "Follows a publishable person to all external registry identifiers they hold."
+    },
+    {
+      "id": "urn:spicyentities:relationship:people-entity-labels",
+      "source": {
+        "dataset": "people",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "entity-labels",
+        "paths": [
+          [
+            {
+              "field": "entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "person"
+        }
+      },
+      "match": "equal",
+      "cardinality": "one_to_many",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Follows a publishable person to their canonical, former, short, and alias names."
+    },
+    {
+      "id": "urn:spicyentities:relationship:people-person-crosswalk",
+      "source": {
+        "dataset": "people",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "person-crosswalk",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "one_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Follows a publishable person to their projected cross-registry identifier crosswalk row."
+    },
+    {
+      "id": "urn:spicyentities:relationship:people-entity-redirects-superseded",
+      "source": {
+        "dataset": "people",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "entity-redirects",
+        "paths": [
+          [
+            {
+              "field": "superseded_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "person"
+        }
+      },
+      "match": "equal",
+      "cardinality": "one_to_one",
+      "scope": "same_release",
+      "resolution": "unresolved_allowed",
+      "unresolvedReason": "design_optional",
+      "nulls": "reject",
+      "meaning": "Follows a superseded publishable person ID to its one-hop redirect record."
+    },
+    {
+      "id": "urn:spicyentities:relationship:people-entity-redirects-current",
+      "source": {
+        "dataset": "people",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "entity-redirects",
+        "paths": [
+          [
+            {
+              "field": "current_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "person"
+        }
+      },
+      "match": "equal",
+      "cardinality": "one_to_many",
+      "scope": "same_release",
+      "resolution": "unresolved_allowed",
+      "unresolvedReason": "design_optional",
+      "nulls": "reject",
+      "meaning": "Follows a current publishable person to superseded IDs that redirect to them."
+    },
+    {
+      "id": "urn:spicyentities:relationship:people-entity-resolution",
+      "source": {
+        "dataset": "people",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "entity-resolution",
+        "paths": [
+          [
+            {
+              "field": "entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "person"
+        }
+      },
+      "match": "equal",
+      "cardinality": "one_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Follows a publishable person to their authoritative ID resolution and succession row."
+    },
+    {
+      "id": "urn:spicyentities:relationship:people-entity-lifecycle-events",
+      "source": {
+        "dataset": "people",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "entity-lifecycle-events",
+        "paths": [
+          [
+            {
+              "field": "entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "entity_kind",
+          "equals": "person"
+        }
+      },
+      "match": "equal",
+      "cardinality": "one_to_many",
+      "scope": "same_release",
+      "resolution": "unresolved_allowed",
+      "unresolvedReason": "design_optional",
+      "nulls": "reject",
+      "meaning": "Follows a publishable person to dated rename, merge, split, and succession events."
+    },
+    {
+      "id": "urn:spicyentities:relationship:entity-identifiers-witness-appearance-decisions-witness-key",
+      "source": {
+        "dataset": "entity-identifiers",
+        "paths": [
+          [
+            {
+              "field": "source_identifier"
+            }
+          ]
+        ],
+        "when": {
+          "all": [
+            {
+              "field": "entity_kind",
+              "equals": "person"
+            },
+            {
+              "field": "source_system",
+              "equals": "ct_witness_appearance"
+            }
+          ]
+        }
+      },
+      "target": {
+        "dataset": "witness-appearance-decisions",
+        "paths": [
+          [
+            {
+              "field": "witness_key"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "one_to_many",
+      "scope": "same_release",
+      "resolution": "unresolved_allowed",
+      "unresolvedReason": "design_optional",
+      "nulls": "reject",
+      "meaning": "Follows a person's ct_witness_appearance identifier to ratified congressional witness decisions."
+    },
+    {
+      "id": "urn:spicyentities:relationship:entity-identifiers-witness-appearance-decisions-lda-lobbyist",
+      "source": {
+        "dataset": "entity-identifiers",
+        "paths": [
+          [
+            {
+              "field": "source_identifier"
+            }
+          ]
+        ],
+        "when": {
+          "all": [
+            {
+              "field": "entity_kind",
+              "equals": "person"
+            },
+            {
+              "field": "source_system",
+              "equals": "lda_lobbyist"
+            }
+          ]
+        }
+      },
+      "target": {
+        "dataset": "witness-appearance-decisions",
+        "paths": [
+          [
+            {
+              "field": "lda_lobbyist_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "one_to_many",
+      "scope": "same_release",
+      "resolution": "unresolved_allowed",
+      "unresolvedReason": "design_optional",
+      "nulls": "reject",
+      "meaning": "Follows a person's lda_lobbyist identifier to ratified congressional witness decisions."
+    },
+    {
+      "id": "urn:spicyentities:relationship:entity-identifiers-entity-judgements-left",
+      "source": {
+        "dataset": "entity-identifiers",
+        "paths": [
+          [
+            {
+              "field": "entity_kind"
+            }
+          ],
+          [
+            {
+              "field": "source_system"
+            }
+          ],
+          [
+            {
+              "field": "source_identifier"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "entity-judgements",
+        "paths": [
+          [
+            {
+              "field": "entity_kind"
+            }
+          ],
+          [
+            {
+              "field": "left_source_system"
+            }
+          ],
+          [
+            {
+              "field": "left_source_identifier"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "one_to_many",
+      "scope": "same_release",
+      "resolution": "unresolved_allowed",
+      "unresolvedReason": "design_optional",
+      "nulls": "reject",
+      "meaning": "Follows an indexed external identifier to publishable positive judgements where it is the left side."
+    },
+    {
+      "id": "urn:spicyentities:relationship:entity-identifiers-entity-judgements-right",
+      "source": {
+        "dataset": "entity-identifiers",
+        "paths": [
+          [
+            {
+              "field": "entity_kind"
+            }
+          ],
+          [
+            {
+              "field": "source_system"
+            }
+          ],
+          [
+            {
+              "field": "source_identifier"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "entity-judgements",
+        "paths": [
+          [
+            {
+              "field": "entity_kind"
+            }
+          ],
+          [
+            {
+              "field": "right_source_system"
+            }
+          ],
+          [
+            {
+              "field": "right_source_identifier"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "one_to_many",
+      "scope": "same_release",
+      "resolution": "unresolved_allowed",
+      "unresolvedReason": "design_optional",
+      "nulls": "reject",
+      "meaning": "Follows an indexed external identifier to publishable positive judgements where it is the right side."
+    }
+  ],
+  "episodes": [
+    {
+      "id": "urn:spicyentities:relationship:relationship-episodes-projected-relationships",
+      "source": {
+        "dataset": "relationship-episodes",
+        "paths": [
+          [
+            {
+              "field": "relationship_key"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "projected-relationships",
+        "paths": [
+          [
+            {
+              "field": "relationship_key"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Each publishable relationship episode rolls up into its projected standing relationship key."
+    },
+    {
+      "id": "urn:spicyentities:relationship:projected-relationships-relationship-episodes",
+      "source": {
+        "dataset": "projected-relationships",
+        "paths": [
+          [
+            {
+              "field": "relationship_key"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "relationship-episodes",
+        "paths": [
+          [
+            {
+              "field": "relationship_key"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "one_to_many",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Follows a projected standing relationship key to its contiguous per-asserter episodes."
+    },
+    {
+      "id": "urn:spicyentities:relationship:relationship-episodes-subject-person",
+      "source": {
+        "dataset": "relationship-episodes",
+        "paths": [
+          [
+            {
+              "field": "subject_entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "subject_kind",
+          "equals": "person"
+        }
+      },
+      "target": {
+        "dataset": "people",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Each person relationship episode subject lands on a current publishable person."
+    },
+    {
+      "id": "urn:spicyentities:relationship:relationship-episodes-subject-org",
+      "source": {
+        "dataset": "relationship-episodes",
+        "paths": [
+          [
+            {
+              "field": "subject_entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "subject_kind",
+          "equals": "organization"
+        }
+      },
+      "target": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Each organization relationship episode subject lands on a current publishable organization."
+    },
+    {
+      "id": "urn:spicyentities:relationship:relationship-episodes-object-person",
+      "source": {
+        "dataset": "relationship-episodes",
+        "paths": [
+          [
+            {
+              "field": "object_entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "object_kind",
+          "equals": "person"
+        }
+      },
+      "target": {
+        "dataset": "people",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Each person relationship episode object lands on a current publishable person."
+    },
+    {
+      "id": "urn:spicyentities:relationship:relationship-episodes-object-org",
+      "source": {
+        "dataset": "relationship-episodes",
+        "paths": [
+          [
+            {
+              "field": "object_entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "object_kind",
+          "equals": "organization"
+        }
+      },
+      "target": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "match": "equal",
+      "cardinality": "many_to_one",
+      "scope": "same_release",
+      "resolution": "required",
+      "nulls": "reject",
+      "meaning": "Each organization relationship episode object lands on a current publishable organization."
+    },
+    {
+      "id": "urn:spicyentities:relationship:people-relationship-episodes-subject",
+      "source": {
+        "dataset": "people",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "relationship-episodes",
+        "paths": [
+          [
+            {
+              "field": "subject_entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "subject_kind",
+          "equals": "person"
+        }
+      },
+      "match": "equal",
+      "cardinality": "one_to_many",
+      "scope": "same_release",
+      "resolution": "unresolved_allowed",
+      "unresolvedReason": "design_optional",
+      "nulls": "reject",
+      "meaning": "Follows a publishable person to standing relationship episodes where they are the subject."
+    },
+    {
+      "id": "urn:spicyentities:relationship:people-relationship-episodes-object",
+      "source": {
+        "dataset": "people",
+        "paths": [
+          [
+            {
+              "field": "person_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "relationship-episodes",
+        "paths": [
+          [
+            {
+              "field": "object_entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "object_kind",
+          "equals": "person"
+        }
+      },
+      "match": "equal",
+      "cardinality": "one_to_many",
+      "scope": "same_release",
+      "resolution": "unresolved_allowed",
+      "unresolvedReason": "design_optional",
+      "nulls": "reject",
+      "meaning": "Follows a publishable person to standing relationship episodes where they are the object."
+    },
+    {
+      "id": "urn:spicyentities:relationship:organizations-relationship-episodes-subject",
+      "source": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "relationship-episodes",
+        "paths": [
+          [
+            {
+              "field": "subject_entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "subject_kind",
+          "equals": "organization"
+        }
+      },
+      "match": "equal",
+      "cardinality": "one_to_many",
+      "scope": "same_release",
+      "resolution": "unresolved_allowed",
+      "unresolvedReason": "design_optional",
+      "nulls": "reject",
+      "meaning": "Follows a publishable organization to standing relationship episodes where it is the subject."
+    },
+    {
+      "id": "urn:spicyentities:relationship:organizations-relationship-episodes-object",
+      "source": {
+        "dataset": "organizations",
+        "paths": [
+          [
+            {
+              "field": "org_id"
+            }
+          ]
+        ]
+      },
+      "target": {
+        "dataset": "relationship-episodes",
+        "paths": [
+          [
+            {
+              "field": "object_entity_id"
+            }
+          ]
+        ],
+        "when": {
+          "field": "object_kind",
+          "equals": "organization"
+        }
+      },
+      "match": "equal",
+      "cardinality": "one_to_many",
+      "scope": "same_release",
+      "resolution": "unresolved_allowed",
+      "unresolvedReason": "design_optional",
+      "nulls": "reject",
+      "meaning": "Follows a publishable organization to standing relationship episodes where it is the object."
+    }
+  ]
+}

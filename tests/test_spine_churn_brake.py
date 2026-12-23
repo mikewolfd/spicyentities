@@ -1123,4 +1123,607 @@ def test_multi_hop_succession_walk_passes_as_caused_split(tmp_path: Path) -> Non
     assert _sql_guard_violations(prior, current_bad, max_churn_pct=1.0) == 1
 
 
+# --- Wave 0D: Tier-2 promotion redirect support (`ref_org:` / `ref_person:`) ----------
+
+
+def _ref_oid(n: int) -> str:
+    return f"ref_org:{n:016x}"
+
+
+def _ref_pid(n: int) -> str:
+    return f"ref_person:{n:016x}"
+
+
+def _add_tier2_entities(
+    data: dict[str, list[dict[str, Any]]],
+    *,
+    num_ref_orgs: int = 20,
+    num_ref_people: int = 10,
+    as_of: date = date(2026, 12, 22),
+) -> None:
+    for i in range(1, num_ref_orgs + 1):
+        rid = _ref_oid(i)
+        data["organizations"].append({
+            "org_id": rid,
+            "canonical_name": f"Ref Org {i}",
+            "org_kind": "irs_exempt_reference",
+            "parent_org_id": None,
+            "state": "VA",
+            "country": "US",
+            "status": "active",
+            "audience": "publishable",
+        })
+        data["entity_resolution"].append({
+            "entity_id": rid,
+            "entity_kind": "organization",
+            "status": "active",
+            "resolution_status": "current",
+            "current_entity_id": rid,
+            "successor_entity_ids": None,
+            "current_successor_entity_ids": None,
+            "audience": "publishable",
+            "as_of": as_of,
+        })
+    for i in range(1, num_ref_people + 1):
+        rid = _ref_pid(i)
+        data["people"].append({
+            "person_id": rid,
+            "canonical_name": f"Ref Person {i}",
+            "normalized_name": f"ref person {i}",
+            "birth_year": None,
+            "primary_role": "lobbyist",
+            "status": "active",
+            "audience": "internal_evidence_only",
+        })
+        data["entity_resolution"].append({
+            "entity_id": rid,
+            "entity_kind": "person",
+            "status": "active",
+            "resolution_status": "current",
+            "current_entity_id": rid,
+            "successor_entity_ids": None,
+            "current_successor_entity_ids": None,
+            "audience": "internal_evidence_only",
+            "as_of": as_of,
+        })
+
+
+def test_verified_tier2_promotions_pass_as_accounted_promotions_both_representations(tmp_path: Path) -> None:
+    """Verified `tier2_promotion` redirects classify promoted `ref_org:` / `ref_person:` as `accounted_promotion`
+    (not unexplained vanish and not counted against the 2% caused-churn cap), in both removed-from-spine and
+    retained-redirected representations."""
+    prior_data = _base_dataset(num_people=20, num_orgs=50)
+    _add_tier2_entities(prior_data, num_ref_orgs=20, num_ref_people=10)
+    prior = _write_release_dir(tmp_path / "prior", prior_data)
+
+    # Representation A: 10 ref_org + 5 ref_person (15% of prior spine, > 2% cap) leave spine tables and are replaced
+    # by newly minted canonical org:/person: entries plus verified `tier2_promotion` redirects.
+    curr_removed = _base_dataset(num_people=20, num_orgs=50)
+    _add_tier2_entities(curr_removed, num_ref_orgs=20, num_ref_people=10)
+    promoted_orgs = {_ref_oid(i): _oid(500 + i) for i in range(1, 11)}
+    promoted_people = {_ref_pid(i): _pid(500 + i) for i in range(1, 6)}
+    as_of = date(2026, 12, 23)
+
+    curr_removed["organizations"] = [r for r in curr_removed["organizations"] if r["org_id"] not in promoted_orgs]
+    curr_removed["people"] = [r for r in curr_removed["people"] if r["person_id"] not in promoted_people]
+    curr_removed["entity_resolution"] = [
+        r for r in curr_removed["entity_resolution"]
+        if r["entity_id"] not in promoted_orgs and r["entity_id"] not in promoted_people
+    ]
+    for ref_id, canon_id in promoted_orgs.items():
+        curr_removed["organizations"].append({
+            "org_id": canon_id,
+            "canonical_name": f"Promoted {canon_id}",
+            "org_kind": "nonprofit",
+            "parent_org_id": None,
+            "state": "VA",
+            "country": "US",
+            "status": "active",
+            "audience": "publishable",
+        })
+        curr_removed["entity_resolution"].append({
+            "entity_id": canon_id,
+            "entity_kind": "organization",
+            "status": "active",
+            "resolution_status": "current",
+            "current_entity_id": canon_id,
+            "successor_entity_ids": None,
+            "current_successor_entity_ids": None,
+            "audience": "publishable",
+            "as_of": as_of,
+        })
+        curr_removed["entity_redirects"].append({
+            "superseded_id": ref_id,
+            "entity_kind": "organization",
+            "current_id": canon_id,
+            "reason": "tier2_promotion",
+            "since": as_of,
+        })
+    for ref_id, canon_id in promoted_people.items():
+        curr_removed["people"].append({
+            "person_id": canon_id,
+            "canonical_name": f"Promoted {canon_id}",
+            "normalized_name": f"promoted {canon_id}",
+            "birth_year": None,
+            "primary_role": "lobbyist",
+            "status": "active",
+            "audience": "internal_evidence_only",
+        })
+        curr_removed["entity_resolution"].append({
+            "entity_id": canon_id,
+            "entity_kind": "person",
+            "status": "active",
+            "resolution_status": "current",
+            "current_entity_id": canon_id,
+            "successor_entity_ids": None,
+            "current_successor_entity_ids": None,
+            "audience": "internal_evidence_only",
+            "as_of": as_of,
+        })
+        curr_removed["entity_redirects"].append({
+            "superseded_id": ref_id,
+            "entity_kind": "person",
+            "current_id": canon_id,
+            "reason": "tier2_promotion",
+            "since": as_of,
+        })
+
+    cur_a = _write_release_dir(tmp_path / "curr-removed", curr_removed)
+    rep_a = check_spine_churn(prior, cur_a)
+    assert rep_a["passed"] is True
+    assert rep_a["unexplainedChurnCount"] == 0
+    assert rep_a["causedChurnCount"] == 0
+    assert rep_a["spineShrinkageCount"] == 0
+    assert rep_a["accountedPromotionCount"] == 15
+    assert rep_a["accountedPromotionPct"] == pytest.approx(0.15)
+    assert len(rep_a["samples"]["accountedPromotions"]) == 10
+    assert _sql_guard_violations(prior, cur_a) == 0
+
+    # Representation B: ref_org / ref_person stay in entity_resolution as redirected -> canon_id
+    # (half also kept in member table, half kept only in entity_resolution + entity_redirects).
+    curr_retained = _base_dataset(num_people=20, num_orgs=50)
+    _add_tier2_entities(curr_retained, num_ref_orgs=20, num_ref_people=10)
+    drop_from_member = {_ref_oid(i) for i in range(6, 11)}
+    curr_retained["organizations"] = [r for r in curr_retained["organizations"] if r["org_id"] not in drop_from_member]
+    for row in curr_retained["entity_resolution"]:
+        if row["entity_id"] in promoted_orgs:
+            row["status"] = "merged"
+            row["resolution_status"] = "redirected"
+            row["current_entity_id"] = promoted_orgs[row["entity_id"]]
+        elif row["entity_id"] in promoted_people:
+            row["status"] = "merged"
+            row["resolution_status"] = "redirected"
+            row["current_entity_id"] = promoted_people[row["entity_id"]]
+    for ref_id, canon_id in promoted_orgs.items():
+        curr_retained["organizations"].append({
+            "org_id": canon_id,
+            "canonical_name": f"Promoted {canon_id}",
+            "org_kind": "nonprofit",
+            "parent_org_id": None,
+            "state": "VA",
+            "country": "US",
+            "status": "active",
+            "audience": "publishable",
+        })
+        curr_retained["entity_resolution"].append({
+            "entity_id": canon_id,
+            "entity_kind": "organization",
+            "status": "active",
+            "resolution_status": "current",
+            "current_entity_id": canon_id,
+            "successor_entity_ids": None,
+            "current_successor_entity_ids": None,
+            "audience": "publishable",
+            "as_of": as_of,
+        })
+        curr_retained["entity_redirects"].append({
+            "superseded_id": ref_id,
+            "entity_kind": "organization",
+            "current_id": canon_id,
+            "reason": "tier2_promotion",
+            "since": as_of,
+        })
+    for ref_id, canon_id in promoted_people.items():
+        curr_retained["people"].append({
+            "person_id": canon_id,
+            "canonical_name": f"Promoted {canon_id}",
+            "normalized_name": f"promoted {canon_id}",
+            "birth_year": None,
+            "primary_role": "lobbyist",
+            "status": "active",
+            "audience": "internal_evidence_only",
+        })
+        curr_retained["entity_resolution"].append({
+            "entity_id": canon_id,
+            "entity_kind": "person",
+            "status": "active",
+            "resolution_status": "current",
+            "current_entity_id": canon_id,
+            "successor_entity_ids": None,
+            "current_successor_entity_ids": None,
+            "audience": "internal_evidence_only",
+            "as_of": as_of,
+        })
+        curr_retained["entity_redirects"].append({
+            "superseded_id": ref_id,
+            "entity_kind": "person",
+            "current_id": canon_id,
+            "reason": "tier2_promotion",
+            "since": as_of,
+        })
+
+    cur_b = _write_release_dir(tmp_path / "curr-retained", curr_retained)
+    rep_b = check_spine_churn(prior, cur_b)
+    assert rep_b["passed"] is True
+    assert rep_b["unexplainedChurnCount"] == 0
+    assert rep_b["causedChurnCount"] == 0
+    assert rep_b["accountedPromotionCount"] == 15
+    assert _sql_guard_violations(prior, cur_b) == 0
+
+    # Release N+2 identical to cur_b: already-promoted rows are unchanged (not re-counted).
+    rep_next = check_spine_churn(cur_b, cur_b)
+    assert rep_next["passed"] is True
+    assert rep_next["accountedPromotionCount"] == 0
+    assert rep_next["totalChurnCount"] == 0
+
+
+def test_tier2_promotion_into_existing_canonical_preserves_shrinkage_and_churn_caps(tmp_path: Path) -> None:
+    """Promoting ref_org rows onto ALREADY-EXISTING canonical orgs accounts for expected row collapse without
+    relaxing the 0 unexplained-vanish tolerance or the 2% caused-churn cap."""
+    prior_data = _base_dataset(num_people=20, num_orgs=60)
+    _add_tier2_entities(prior_data, num_ref_orgs=20, num_ref_people=0)
+    prior = _write_release_dir(tmp_path / "prior", prior_data)
+
+    # 10 ref_org rows (10% of spine) promote onto existing canonical org:1..org:10 and leave spine tables.
+    curr_data = _base_dataset(num_people=20, num_orgs=60)
+    _add_tier2_entities(curr_data, num_ref_orgs=20, num_ref_people=0)
+    promoted = {_ref_oid(i): _oid(i) for i in range(1, 11)}
+    as_of = date(2026, 12, 23)
+    curr_data["organizations"] = [r for r in curr_data["organizations"] if r["org_id"] not in promoted]
+    curr_data["entity_resolution"] = [r for r in curr_data["entity_resolution"] if r["entity_id"] not in promoted]
+    for ref_id, existing_org in promoted.items():
+        curr_data["entity_redirects"].append({
+            "superseded_id": ref_id,
+            "entity_kind": "organization",
+            "current_id": existing_org,
+            "reason": "tier2_promotion",
+            "since": as_of,
+        })
+
+    cur_ok = _write_release_dir(tmp_path / "curr-ok", curr_data)
+    rep = check_spine_churn(prior, cur_ok)
+    assert rep["passed"] is True
+    assert rep["priorSpineCount"] == 100
+    assert rep["currentSpineCount"] == 90
+    assert rep["spineShrinkageCount"] == 0
+    assert rep["accountedPromotionCount"] == 10
+    assert rep["unexplainedChurnCount"] == 0
+    assert rep["causedChurnCount"] == 0
+    assert _sql_guard_violations(prior, cur_ok) == 0
+
+    # Adding 3% caused canonical merges alongside valid promotions MUST still trip the 2% caused-churn cap!
+    for idx in range(11, 14):
+        sup = _oid(idx)
+        tgt = _oid(1)
+        for row in curr_data["organizations"]:
+            if row["org_id"] == sup:
+                row["status"] = "merged"
+        for row in curr_data["entity_resolution"]:
+            if row["entity_id"] == sup:
+                row["status"] = "merged"
+                row["resolution_status"] = "redirected"
+                row["current_entity_id"] = tgt
+        curr_data["entity_redirects"].append({
+            "superseded_id": sup,
+            "entity_kind": "organization",
+            "current_id": tgt,
+            "reason": "merged",
+            "since": as_of,
+        })
+        curr_data["entity_lifecycle_events"].append({
+            "event_id": f"{sup}/merged/2026-12-23/{tgt}",
+            "entity_id": sup,
+            "entity_kind": "organization",
+            "event_kind": "merged",
+            "effective_on": as_of,
+            "related_entity_id": tgt,
+            "evidence": "audited merge",
+        })
+    cur_over_cap = _write_release_dir(tmp_path / "curr-over-cap", curr_data)
+    with pytest.raises(SpineChurnError, match="exceeds max_spine_churn_pct=2.00%") as exc_cap:
+        check_spine_churn(prior, cur_over_cap)
+    assert exc_cap.value.report["causedMergedCount"] == 3
+    assert exc_cap.value.report["accountedPromotionCount"] == 10
+    assert _sql_guard_violations(prior, cur_over_cap, max_churn_pct=0.02) == 3
+
+
+@pytest.mark.parametrize("case", [
+    "ref_org_vanish_no_redirect",
+    "ref_person_vanish_no_redirect",
+    "dangling_target_org",
+    "withdrawn_target_org",
+    "ref_to_ref_target",
+    "cross_kind_ref_org_to_person",
+    "cross_kind_ref_person_to_org",
+    "canonical_org_spoofs_tier2_promotion_vanish",
+    "canonical_org_spoofs_tier2_promotion_redirect",
+    "conflicting_duplicate_redirects",
+    "entity_resolution_disagrees_with_redirect",
+    "member_present_resolution_missing",
+    "repoint_already_promoted_ref_org",
+])
+def test_invalid_or_unverified_tier2_promotion_fails_closed(tmp_path: Path, case: str) -> None:
+    """Every invalid, dangling, cross-kind, ambiguous, or spoofed Tier-2 disappearance/promotion fails closed
+    as unexplained churn (even when `max_churn_pct=1.0`)."""
+    as_of = date(2026, 12, 23)
+    prior_data = _base_dataset(num_people=10, num_orgs=20)
+    _add_tier2_entities(prior_data, num_ref_orgs=5, num_ref_people=5)
+    curr_data = _base_dataset(num_people=10, num_orgs=20)
+    _add_tier2_entities(curr_data, num_ref_orgs=5, num_ref_people=5)
+
+    ref_org = _ref_oid(1)
+    ref_person = _ref_pid(1)
+    canon_org = _oid(1)
+    canon_org_b = _oid(2)
+    canon_person = _pid(1)
+
+    if case == "ref_org_vanish_no_redirect":
+        curr_data["organizations"] = [r for r in curr_data["organizations"] if r["org_id"] != ref_org]
+        curr_data["entity_resolution"] = [r for r in curr_data["entity_resolution"] if r["entity_id"] != ref_org]
+    elif case == "ref_person_vanish_no_redirect":
+        curr_data["people"] = [r for r in curr_data["people"] if r["person_id"] != ref_person]
+        curr_data["entity_resolution"] = [r for r in curr_data["entity_resolution"] if r["entity_id"] != ref_person]
+    elif case == "dangling_target_org":
+        curr_data["organizations"] = [r for r in curr_data["organizations"] if r["org_id"] != ref_org]
+        curr_data["entity_resolution"] = [r for r in curr_data["entity_resolution"] if r["entity_id"] != ref_org]
+        curr_data["entity_redirects"].append({
+            "superseded_id": ref_org,
+            "entity_kind": "organization",
+            "current_id": _oid(9999),
+            "reason": "tier2_promotion",
+            "since": as_of,
+        })
+    elif case == "withdrawn_target_org":
+        curr_data["organizations"] = [r for r in curr_data["organizations"] if r["org_id"] != ref_org]
+        curr_data["entity_resolution"] = [r for r in curr_data["entity_resolution"] if r["entity_id"] != ref_org]
+        for row in curr_data["organizations"]:
+            if row["org_id"] == canon_org:
+                row["status"] = "withdrawn"
+        for row in curr_data["entity_resolution"]:
+            if row["entity_id"] == canon_org:
+                row["status"] = "withdrawn"
+                row["resolution_status"] = "withdrawn"
+                row["current_entity_id"] = None
+        curr_data["entity_redirects"].append({
+            "superseded_id": ref_org,
+            "entity_kind": "organization",
+            "current_id": canon_org,
+            "reason": "tier2_promotion",
+            "since": as_of,
+        })
+    elif case == "ref_to_ref_target":
+        curr_data["organizations"] = [r for r in curr_data["organizations"] if r["org_id"] != ref_org]
+        curr_data["entity_resolution"] = [r for r in curr_data["entity_resolution"] if r["entity_id"] != ref_org]
+        curr_data["entity_redirects"].append({
+            "superseded_id": ref_org,
+            "entity_kind": "organization",
+            "current_id": _ref_oid(2),
+            "reason": "tier2_promotion",
+            "since": as_of,
+        })
+    elif case == "cross_kind_ref_org_to_person":
+        curr_data["organizations"] = [r for r in curr_data["organizations"] if r["org_id"] != ref_org]
+        curr_data["entity_resolution"] = [r for r in curr_data["entity_resolution"] if r["entity_id"] != ref_org]
+        curr_data["entity_redirects"].append({
+            "superseded_id": ref_org,
+            "entity_kind": "organization",
+            "current_id": canon_person,
+            "reason": "tier2_promotion",
+            "since": as_of,
+        })
+    elif case == "cross_kind_ref_person_to_org":
+        curr_data["people"] = [r for r in curr_data["people"] if r["person_id"] != ref_person]
+        curr_data["entity_resolution"] = [r for r in curr_data["entity_resolution"] if r["entity_id"] != ref_person]
+        curr_data["entity_redirects"].append({
+            "superseded_id": ref_person,
+            "entity_kind": "person",
+            "current_id": canon_org,
+            "reason": "tier2_promotion",
+            "since": as_of,
+        })
+    elif case == "canonical_org_spoofs_tier2_promotion_vanish":
+        spoofed = _oid(5)
+        curr_data["organizations"] = [r for r in curr_data["organizations"] if r["org_id"] != spoofed]
+        curr_data["entity_resolution"] = [r for r in curr_data["entity_resolution"] if r["entity_id"] != spoofed]
+        curr_data["entity_redirects"].append({
+            "superseded_id": spoofed,
+            "entity_kind": "organization",
+            "current_id": canon_org,
+            "reason": "tier2_promotion",
+            "since": as_of,
+        })
+    elif case == "canonical_org_spoofs_tier2_promotion_redirect":
+        spoofed = _oid(5)
+        for row in curr_data["entity_resolution"]:
+            if row["entity_id"] == spoofed:
+                row["status"] = "merged"
+                row["resolution_status"] = "redirected"
+                row["current_entity_id"] = canon_org
+        curr_data["entity_redirects"].append({
+            "superseded_id": spoofed,
+            "entity_kind": "organization",
+            "current_id": canon_org,
+            "reason": "tier2_promotion",
+            "since": as_of,
+        })
+        # Even if a lifecycle event exists, reason='tier2_promotion' cannot excuse a canonical merge.
+        curr_data["entity_lifecycle_events"].append({
+            "event_id": f"{spoofed}/merged/2026-12-23/{canon_org}",
+            "entity_id": spoofed,
+            "entity_kind": "organization",
+            "event_kind": "merged",
+            "effective_on": as_of,
+            "related_entity_id": canon_org,
+            "evidence": "mislabelled tier2_promotion on canonical org",
+        })
+    elif case == "conflicting_duplicate_redirects":
+        curr_data["organizations"] = [r for r in curr_data["organizations"] if r["org_id"] != ref_org]
+        curr_data["entity_resolution"] = [r for r in curr_data["entity_resolution"] if r["entity_id"] != ref_org]
+        curr_data["entity_redirects"].extend([
+            {
+                "superseded_id": ref_org,
+                "entity_kind": "organization",
+                "current_id": canon_org,
+                "reason": "tier2_promotion",
+                "since": as_of,
+            },
+            {
+                "superseded_id": ref_org,
+                "entity_kind": "organization",
+                "current_id": canon_org_b,
+                "reason": "tier2_promotion",
+                "since": as_of,
+            },
+        ])
+    elif case == "entity_resolution_disagrees_with_redirect":
+        for row in curr_data["entity_resolution"]:
+            if row["entity_id"] == ref_org:
+                row["status"] = "merged"
+                row["resolution_status"] = "redirected"
+                row["current_entity_id"] = canon_org_b
+        curr_data["entity_redirects"].append({
+            "superseded_id": ref_org,
+            "entity_kind": "organization",
+            "current_id": canon_org,
+            "reason": "tier2_promotion",
+            "since": as_of,
+        })
+    elif case == "member_present_resolution_missing":
+        curr_data["entity_resolution"] = [r for r in curr_data["entity_resolution"] if r["entity_id"] != ref_org]
+        curr_data["entity_redirects"].append({
+            "superseded_id": ref_org,
+            "entity_kind": "organization",
+            "current_id": canon_org,
+            "reason": "tier2_promotion",
+            "since": as_of,
+        })
+    elif case == "repoint_already_promoted_ref_org":
+        for row in prior_data["entity_resolution"]:
+            if row["entity_id"] == ref_org:
+                row["status"] = "merged"
+                row["resolution_status"] = "redirected"
+                row["current_entity_id"] = canon_org
+        for row in curr_data["entity_resolution"]:
+            if row["entity_id"] == ref_org:
+                row["status"] = "merged"
+                row["resolution_status"] = "redirected"
+                row["current_entity_id"] = canon_org_b
+        curr_data["entity_redirects"].append({
+            "superseded_id": ref_org,
+            "entity_kind": "organization",
+            "current_id": canon_org_b,
+            "reason": "tier2_promotion",
+            "since": as_of,
+        })
+    else:
+        raise AssertionError(f"Unhandled case {case}")
+
+    prior = _write_release_dir(tmp_path / f"prior-{case}", prior_data)
+    current = _write_release_dir(tmp_path / f"curr-{case}", curr_data)
+    with pytest.raises(SpineChurnError, match="unexplained spine churn") as exc_info:
+        check_spine_churn(prior, current, max_churn_pct=1.0)
+    assert exc_info.value.report["unexplainedChurnCount"] >= 1
+    assert exc_info.value.report["accountedPromotionCount"] == 0
+    assert _sql_guard_violations(prior, current, max_churn_pct=1.0) >= 1
+
+
+def test_end_to_end_ledger_promote_reference_id_passes_spine_brake(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end integration: `mint_reference_id` -> `promote_reference_id` -> `spine_brake.check_spine_churn`."""
+    from spicyentities.ledger import issue, mint_reference_id, promote_reference_id
+
+    monkeypatch.delenv("SPICYENTITIES_LEDGER_STORE", raising=False)
+    ledger_path = tmp_path / "ledger" / "entity-ids.jsonl"
+    issue(
+        [("organization", "sam", "EXISTING0001")],
+        ledger_path,
+        shard_lines=10,
+        store=tmp_path / "store",
+        now=datetime(2026, 12, 22, tzinfo=UTC),
+    )
+
+    ref_org = mint_reference_id("organization", "irs_eo_bmf", "410417775")
+    promo = promote_reference_id(
+        ref_org,
+        entity_kind="organization",
+        source_system="sam",
+        source_identifier="YLQMY5SGNE55",
+        reference_source_system="irs_eo_bmf",
+        reference_source_identifier="410417775",
+        path=ledger_path,
+        now=datetime(2026, 12, 23, tzinfo=UTC),
+    )
+
+    as_of_prior = date(2026, 12, 22)
+    as_of_curr = date(2026, 12, 23)
+    prior_data = _base_dataset(num_people=10, num_orgs=20)
+    prior_data["organizations"].append({
+        "org_id": ref_org,
+        "canonical_name": "3M Foundation",
+        "org_kind": "irs_exempt_reference",
+        "parent_org_id": None,
+        "state": "MN",
+        "country": "US",
+        "status": "active",
+        "audience": "publishable",
+    })
+    prior_data["entity_resolution"].append({
+        "entity_id": ref_org,
+        "entity_kind": "organization",
+        "status": "active",
+        "resolution_status": "current",
+        "current_entity_id": ref_org,
+        "successor_entity_ids": None,
+        "current_successor_entity_ids": None,
+        "audience": "publishable",
+        "as_of": as_of_prior,
+    })
+
+    curr_data = _base_dataset(num_people=10, num_orgs=20)
+    curr_data["organizations"].append({
+        "org_id": promo.canonical_id,
+        "canonical_name": "3M Foundation",
+        "org_kind": "nonprofit",
+        "parent_org_id": None,
+        "state": "MN",
+        "country": "US",
+        "status": "active",
+        "audience": "publishable",
+    })
+    curr_data["entity_resolution"].append({
+        "entity_id": promo.canonical_id,
+        "entity_kind": "organization",
+        "status": "active",
+        "resolution_status": "current",
+        "current_entity_id": promo.canonical_id,
+        "successor_entity_ids": None,
+        "current_successor_entity_ids": None,
+        "audience": "publishable",
+        "as_of": as_of_curr,
+    })
+    curr_data["entity_redirects"].append(promo.redirect.as_entity_redirect_row())
+
+    prior = _write_release_dir(tmp_path / "prior-e2e", prior_data)
+    current = _write_release_dir(tmp_path / "curr-e2e", curr_data)
+    rep = check_spine_churn(prior, current)
+    assert rep["passed"] is True
+    assert rep["unexplainedChurnCount"] == 0
+    assert rep["causedChurnCount"] == 0
+    assert rep["accountedPromotionCount"] == 1
+    assert rep["samples"]["accountedPromotions"] == [ref_org]
+    assert _sql_guard_violations(prior, current) == 0
+
+
 

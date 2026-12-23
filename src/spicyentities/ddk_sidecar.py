@@ -153,6 +153,20 @@ class PublicTableMeta:
     hosted_parquet: bool = True
 
 
+# Tables whose rows only say that one thing goes with another. The viewer shows them
+# inside the connections of the tables they join, not in the list of datasets.
+LINKING_TAG = "kind:linking"
+LINKING_TABLES = frozenset(
+    {
+        "entity_identifiers",
+        "entity_judgements",
+        "entity_redirects",
+        "entity_resolution",
+        "witness_appearance_decisions",
+    }
+)
+
+
 PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
     "people": PublicTableMeta(
         table_name="people",
@@ -5150,6 +5164,8 @@ def load_public_odcs_contracts(
         ]
         if not meta.hosted_parquet:
             tags.append("custody:upstream-reference")
+        if table_name in LINKING_TABLES:
+            tags.append(LINKING_TAG)
         schema_obj: dict[str, Any] = {
             "id": table_name,
             "name": table_name,

@@ -395,6 +395,12 @@ def test_build_sidecar_wire_parity_odcs_iceberg_and_discovery(tmp_path: Path) ->
     assert len(cat["representations"]) == 12
     assert {p["name"] for p in cat["products"]} == {"SpicyEntities", "Upstream Federal Registries"}
 
+    # Only the tables that join others are marked as linking tables
+    assert ds.LINKING_TABLES <= ds.PUBLIC_TABLE_META.keys()
+    assert {d["alias"] for d in cat["datasets"] if "kind:linking" in d["contract"]["tags"]} == {
+        ds.PUBLIC_TABLE_META[t].alias for t in ds.LINKING_TABLES & pp.ALLOWED_PUBLIC_TABLE_NAMES
+    }
+
     # Verify plain-English ODCS v3.2.0 purpose/usage/limitations and statutory boundaries
     for d in cat["datasets"]:
         desc = d["contract"]["description"]

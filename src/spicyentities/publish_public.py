@@ -49,6 +49,7 @@ from spicyentities.guards import (
     REPRESENTATION_HOLDS,
     WITNESS_REVISION_HOLDS,
 )
+from spicyentities.search_export import write_search_entities_duckdb
 
 SCHEMA_VERSION = "spicyentities.publication.v1"
 COVERAGE_LEDGER_SCHEMA_VERSION = "spicyentities.coverage_ledger.v1"
@@ -3736,9 +3737,12 @@ def export_public_release(
     internal_rows_dropped += identifiers_total - identifiers_pub_count
     del id_raw
 
-    # Write spine tables + entity_identifiers now (keeping pub tables only for search_entities)
+    # Write spine tables + entity_identifiers now and release people_pub/orgs_pub immediately;
+    # keep id_pub only long enough to extract publishable identifier lookup sets below.
     _write_public_table("people", people_pub)
+    del people_pub
     _write_public_table("organizations", orgs_pub)
+    del orgs_pub
     _write_public_table("entity_identifiers", id_pub)
 
     # person_crosswalk (strictly read-only filter; identifier_count computed in DocSpec SQL)
@@ -3764,8 +3768,10 @@ def export_public_release(
                 pub_witness_keys.add(si)
             elif ss == "lda_lobbyist":
                 pub_lobbyist_ids.add(si)
+        del ek_list, ss_list, si_list
+    del id_pub
 
-    # 3. Remaining public tables: project, evict *_raw, write Parquet with hash-on-write, evict non-search *_pub.
+    # 3. Remaining public tables: project, evict *_raw, write Parquet with hash-on-write, evict *_pub.
     gov_unit_ids: set[str] = set()
     if GOVERNMENT_NAMES.intersection(verified.table_paths):
         for name in sorted(GOVERNMENT_NAMES):
@@ -3803,6 +3809,7 @@ def export_public_release(
     internal_rows_dropped += lab_raw.num_rows - lab_pub.num_rows
     del lab_raw
     _write_public_table("entity_labels", lab_pub)
+    del lab_pub
 
     le_raw = pq.read_table(verified.table_paths["entity_lifecycle_events"])
     le_pub = _filter_in_set(_filter_publishable_audience(le_raw), "entity_id", pub_entity_arr, allow_null=False)
@@ -3821,6 +3828,7 @@ def export_public_release(
     internal_rows_dropped += rd_raw.num_rows - rd_pub.num_rows
     del rd_raw
     _write_public_table("entity_redirects", rd_pub)
+    del rd_pub
 
     ej_raw = pq.read_table(verified.table_paths["entity_judgements"])
     ej_pub = _filter_publishable_audience(ej_raw)
@@ -3914,18 +3922,19 @@ def export_public_release(
     }
 
     # 4b. Emit unified content-addressed search_entities/part-<sha12>.parquet + dataset.json
-    # strictly from the already privacy-filtered publishable tables (5 sources, plural facets).
-    search_tbl, search_stats = build_search_entities_table(
-        orgs_pub,
-        lab_pub,
-        people_pub,
-        entity_identifiers=id_pub,
-        entity_redirects=rd_pub,
-    )
-    del orgs_pub, lab_pub, people_pub, id_pub, rd_pub
+    # by streaming the already-written, privacy-filtered publishable Parquet files through DuckDB
+    # (5 sources, plural facets, bounded RSS < 2 GiB).
+    pa.default_memory_pool().release_unused()
     search_dir = release_dir / SEARCH_ENTITIES_DIR
-    search_written = _write_search_entities_parquet(search_tbl, search_dir)
-    del search_tbl
+    search_written = write_search_entities_duckdb(
+        release_dir / PUBLIC_TABLE_MAP["organizations"].output_filename,
+        release_dir / PUBLIC_TABLE_MAP["entity_labels"].output_filename,
+        release_dir / PUBLIC_TABLE_MAP["people"].output_filename,
+        search_dir,
+        entity_identifiers=release_dir / PUBLIC_TABLE_MAP["entity_identifiers"].output_filename,
+        entity_redirects=release_dir / PUBLIC_TABLE_MAP["entity_redirects"].output_filename,
+    )
+    search_stats = search_written["stats"]
     written_hashes[search_written["path"].resolve()] = search_written["sha256"]
     search_rel_path = f"{rel_prefix}/{SEARCH_ENTITIES_DIR}/{search_written['filename']}"
     search_url = f"{clean_base}/{search_rel_path}"

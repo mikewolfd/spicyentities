@@ -3958,3 +3958,126 @@ def test_origin_cas_if_match_concurrent_race_and_conditional_put_reconciliation(
     with pytest.raises(ClientError) as exc_403:
         pp.publish_export_to_r2(out1, client=s3, bucket=bucket, prefix="spicyentities")
     assert exc_403.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+
+
+def test_export_public_release_streams_search_entities_via_duckdb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """export_public_release streams Parquet paths through write_search_entities_duckdb and passes full audit."""
+    import pyarrow.compute as pc
+
+    cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled")
+    out_dir = tmp_path / "public_export"
+
+    duckdb_calls: list[dict[str, Any]] = []
+    orig_duckdb_writer = pp.write_search_entities_duckdb
+
+    def spy_duckdb_writer(
+        organizations: Any,
+        entity_labels: Any,
+        people: Any,
+        search_dir: Any,
+        *,
+        entity_identifiers: Any = None,
+        entity_redirects: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        duckdb_calls.append(
+            {
+                "organizations": organizations,
+                "entity_labels": entity_labels,
+                "people": people,
+                "search_dir": search_dir,
+                "entity_identifiers": entity_identifiers,
+                "entity_redirects": entity_redirects,
+            }
+        )
+        return orig_duckdb_writer(
+            organizations,
+            entity_labels,
+            people,
+            search_dir,
+            entity_identifiers=entity_identifiers,
+            entity_redirects=entity_redirects,
+            **kwargs,
+        )
+
+    def _forbid_legacy_builder(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("export_public_release must not call in-memory build_search_entities_table()")
+
+    def _forbid_legacy_writer(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("export_public_release must not call legacy _write_search_entities_parquet()")
+
+    monkeypatch.setattr(pp, "write_search_entities_duckdb", spy_duckdb_writer)
+    monkeypatch.setattr(pp, "build_search_entities_table", _forbid_legacy_builder)
+    monkeypatch.setattr(pp, "_write_search_entities_parquet", _forbid_legacy_writer)
+
+    manifest = pp.export_public_release(cat_dir, out_dir)
+    release_dir = (out_dir / manifest["prefix"]).resolve()
+
+    assert len(duckdb_calls) == 1
+    call = duckdb_calls[0]
+    for key, filename in (
+        ("organizations", "organizations.parquet"),
+        ("entity_labels", "entity_labels.parquet"),
+        ("people", "people.parquet"),
+        ("entity_identifiers", "entity_identifiers.parquet"),
+        ("entity_redirects", "entity_redirects.parquet"),
+    ):
+        assert isinstance(call[key], Path), f"{key} must be streamed from Parquet Path, not in-memory Table"
+        assert call[key].resolve() == release_dir / filename
+    assert Path(call["search_dir"]).resolve() == release_dir / pp.SEARCH_ENTITIES_DIR
+
+    se = manifest["searchEntities"]
+    se_path = out_dir / se["path"]
+    assert se_path.is_file()
+    assert se["sha256"] == _sha256_file(se_path)
+    assert se["bytes"] == se_path.stat().st_size
+    assert se["rows"] == 14
+    assert se["rowGroups"] >= 1
+    assert se["maxRowGroupRows"] == 14
+    assert se["maxRowGroupUncompressedBytes"] > 0
+    assert se["sortKey"] == ["source_id", "member_key"]
+
+    # Direct fail-closed _audit_search_entities_parquet(..., require_zstd_and_sort=True) check
+    orgs_tbl = pq.read_table(release_dir / "organizations.parquet")
+    people_tbl = pq.read_table(release_dir / "people.parquet")
+    labels_tbl = pq.read_table(release_dir / "entity_labels.parquet")
+    id_tbl = pq.read_table(release_dir / "entity_identifiers.parquet")
+    rd_tbl = pq.read_table(release_dir / "entity_redirects.parquet")
+    pub_orgs = pc.unique(orgs_tbl["org_id"])
+    pub_people = pc.unique(people_tbl["person_id"])
+    pub_entities = pc.unique(pa.chunked_array([pub_orgs, pub_people]))
+    n_aud, violations = pp._audit_search_entities_parquet(
+        se_path,
+        pub_orgs_arr=pub_orgs,
+        pub_people_arr=pub_people,
+        pub_entities_arr=pub_entities,
+        orgs_rows=orgs_tbl.num_rows,
+        people_rows=people_tbl.num_rows,
+        labels_rows=labels_tbl.num_rows,
+        identifiers_rows=id_tbl.num_rows,
+        redirects_rows=rd_tbl.num_rows,
+        require_zstd_and_sort=True,
+    )
+    assert violations == []
+    assert n_aud == se["rows"] == 14
+
+    # Confirm 100% row/column/stats parity with legacy build_search_entities_table on the same exported tables
+    monkeypatch.undo()
+    legacy_tbl, legacy_stats = pp.build_search_entities_table(
+        orgs_tbl,
+        labels_tbl,
+        people_tbl,
+        entity_identifiers=id_tbl,
+        entity_redirects=rd_tbl,
+    )
+    assert pq.read_table(se_path).equals(legacy_tbl)
+    assert se["rowsBySource"] == legacy_stats["rowsBySource"]
+    assert se["buildStats"] == {
+        "droppedOverlongKeys": legacy_stats["droppedOverlongKeys"],
+        "droppedInvalidRows": legacy_stats["droppedInvalidRows"],
+        "dedupedRows": legacy_stats["dedupedRows"],
+    }
+    assert pp.verify_export_dir(out_dir)["audit"]["passed"] is True
+

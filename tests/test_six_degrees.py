@@ -1,0 +1,384 @@
+"""Comprehensive tests for `sql/six_degrees.sql` and `entity_graph.find_shortest_paths`."""
+
+from __future__ import annotations
+
+from datetime import date
+import math
+import random
+import time
+
+import duckdb
+import pyarrow as pa
+
+from spicyentities import entity_graph as eg
+
+
+def _build_csr_con(
+    num_nodes: int,
+    edges: list[tuple[int, int, int, int]],
+    *,
+    extra_degree_override: dict[int, tuple[int, int]] | None = None,
+) -> duckdb.DuckDBPyConnection:
+    """Create an in-memory DuckDB connection with `graph_nodes` and `graph_topology` tables.
+
+    Each edge tuple is `(src_idx, dst_idx, rel_type_id, flags)`.
+    `extra_degree_override` optionally sets `(link_degree, strict_degree)` for specific nodes
+    (useful to test hub thresholds cleanly without materializing thousands of dummy leaves).
+    """
+    sorted_edges = sorted(edges, key=lambda e: (e[0], e[1], e[2]))
+    out_counts = [0] * num_nodes
+    in_counts = [0] * num_nodes
+    link_degs = [0] * num_nodes
+    strict_degs = [0] * num_nodes
+
+    topo_rows = []
+    for edge_idx, (src, dst, rel_type_id, flags) in enumerate(sorted_edges):
+        out_counts[src] += 1
+        in_counts[dst] += 1
+        if flags & eg.FLAG_IS_LINK:
+            link_degs[src] += 1
+            link_degs[dst] += 1
+        if flags & eg.FLAG_IS_STRICT_LINK:
+            strict_degs[src] += 1
+            strict_degs[dst] += 1
+        topo_rows.append(
+            {
+                "edge_idx": edge_idx,
+                "src_idx": src,
+                "dst_idx": dst,
+                "rel_type_id": rel_type_id,
+                "flags": flags,
+                "valid_from": date(2025, 1, 1),
+                "valid_through": None,
+                "episode_count": 1,
+            }
+        )
+
+    if extra_degree_override:
+        for nidx, (ldeg, sdeg) in extra_degree_override.items():
+            link_degs[nidx] = ldeg
+            strict_degs[nidx] = sdeg
+
+    node_rows = []
+    offset = 0
+    for i in range(num_nodes):
+        eid = f"org:{i:016x}"
+        node_rows.append(
+            {
+                "node_idx": i,
+                "node": f"organization:{eid}",
+                "entity_id": eid,
+                "entity_kind": 1,
+                "out_offset": offset,
+                "out_degree": out_counts[i],
+                "in_degree": in_counts[i],
+                "link_degree": link_degs[i],
+                "strict_degree": strict_degs[i],
+                "canonical_name": f"Entity {i}",
+            }
+        )
+        offset += out_counts[i]
+
+    topo_tbl = pa.Table.from_pylist(topo_rows, schema=eg.GRAPH_TOPOLOGY_SCHEMA)
+    eg._validate_topology_flags(topo_tbl["flags"])
+    nodes_tbl = pa.Table.from_pylist(node_rows, schema=eg.GRAPH_NODES_SCHEMA)
+
+    con = duckdb.connect(":memory:", config={"enable_external_access": False})
+    con.register("_nodes_src", nodes_tbl)
+    con.register("_topo_src", topo_tbl)
+    con.execute("CREATE TABLE graph_nodes AS SELECT * FROM _nodes_src")
+    con.execute("CREATE TABLE graph_topology AS SELECT * FROM _topo_src")
+    con.unregister("_nodes_src")
+    con.unregister("_topo_src")
+    eg.register_six_degrees_macro(con)
+    return con
+
+
+def _run_both(
+    con: duckdb.DuckDBPyConnection,
+    src_idx: int,
+    dst_idx: int,
+    *,
+    max_hops: int = 6,
+    include_assumed_open: bool = False,
+    tier1_hub_cap: int = 250,
+    tier2_hub_cap: int = 5000,
+    max_paths: int = 5,
+) -> list[dict]:
+    """Run BOTH `sql/six_degrees.sql` and `find_shortest_paths` and assert 100% parity."""
+    src_id = f"org:{src_idx:016x}"
+    dst_id = f"org:{dst_idx:016x}"
+    sql_rows = con.execute(
+        """
+        SELECT tier, hops, path_weight, node_indices, edge_indices, edge_dirs
+        FROM six_degrees(
+            ?, ?, max_hops := ?, include_assumed_open := ?,
+            tier1_hub_cap := ?, tier2_hub_cap := ?, max_paths := ?
+        )
+    """,
+        [src_id, dst_id, max_hops, include_assumed_open, tier1_hub_cap, tier2_hub_cap, max_paths],
+    ).fetchall()
+    py_rows = eg.find_shortest_paths(
+        con,
+        src_id,
+        dst_id,
+        max_hops=max_hops,
+        include_assumed_open=include_assumed_open,
+        tier1_hub_cap=tier1_hub_cap,
+        tier2_hub_cap=tier2_hub_cap,
+        max_paths=max_paths,
+    )
+
+    sql_norm = [
+        (int(r[0]), int(r[1]), round(float(r[2]), 10), list(r[3]), list(r[4]), list(r[5]))
+        for r in sql_rows
+    ]
+    py_norm = [
+        (r["tier"], r["hops"], round(r["path_weight"], 10), r["node_indices"], r["edge_indices"], r["edge_dirs"])
+        for r in py_rows
+    ]
+    assert py_norm == sql_norm, f"SQL vs Python mismatch ({src_idx} -> {dst_idx}):\nPY:  {py_norm}\nSQL: {sql_norm}"
+    return py_rows
+
+
+STRICT = eg.FLAG_IS_CURRENT | eg.FLAG_IS_LINK | eg.FLAG_IS_STRICT_LINK  # 97
+ASSUMED = eg.FLAG_IS_CURRENT | eg.FLAG_ASSUMED_OPEN | eg.FLAG_IS_LINK  # 35
+SRC_CONFLICT = eg.FLAG_IS_CURRENT | eg.FLAG_SOURCE_CONFLICT | eg.FLAG_CONFLICT  # 21
+CYC_QUAR = eg.FLAG_IS_CURRENT | eg.FLAG_CYCLE_QUARANTINED | eg.FLAG_CONFLICT  # 25
+HISTORICAL = 0
+
+
+def test_strict_links_default_vs_include_assumed_open() -> None:
+    # 0 -> 1 (strict), 1 -> 4 (assumed_open) [2 hops via assumed_open]
+    # 0 -> 2 -> 3 -> 4 (all strict) [3 hops via strict_links]
+    edges = [
+        (0, 1, 0, STRICT),
+        (1, 4, 1, ASSUMED),
+        (0, 2, 0, STRICT),
+        (2, 3, 0, STRICT),
+        (3, 4, 0, STRICT),
+    ]
+    with _build_csr_con(5, edges) as con:
+        strict_res = _run_both(con, 0, 4, include_assumed_open=False)
+        assert len(strict_res) == 1
+        assert strict_res[0]["hops"] == 3
+        assert strict_res[0]["node_indices"] == [0, 2, 3, 4]
+
+        open_res = _run_both(con, 0, 4, include_assumed_open=True)
+        assert len(open_res) == 2
+        assert open_res[0]["hops"] == 2
+        assert open_res[0]["node_indices"] == [0, 1, 4]
+        assert open_res[1]["hops"] == 3
+        assert open_res[1]["node_indices"] == [0, 2, 3, 4]
+
+
+def test_never_traverses_conflict_cycle_quarantined_or_historical_edges() -> None:
+    edges = [
+        (0, 1, 0, SRC_CONFLICT),
+        (1, 4, 0, STRICT),
+        (0, 2, 0, CYC_QUAR),
+        (2, 4, 0, STRICT),
+        (0, 3, 0, HISTORICAL),
+        (3, 4, 0, STRICT),
+    ]
+    with _build_csr_con(5, edges) as con:
+        assert _run_both(con, 0, 4, include_assumed_open=False) == []
+        assert _run_both(con, 0, 4, include_assumed_open=True) == []
+
+
+def test_hub_capping_allows_arrival_and_departure_blocks_passthrough() -> None:
+    # Node 2 is Tier-2 hub (deg 300: >250, <=5000)
+    # Node 3 is Megahub (deg 6000: >5000)
+    # Node 4 is Megahub 2 (deg 6000: >5000)
+    # Edges: 0 -> 1 -> 3 (arrival at megahub via low-deg 1)
+    #        0 -> 3 -> 5 (passthrough megahub -> MUST be blocked in Tier 1 & Tier 2)
+    #        0 -> 2 -> 6 (passthrough Tier-2 hub -> blocked in Tier 1, allowed in Tier 2)
+    #        3 -> 4 (direct 1-hop edge between two megahubs -> allowed in Tier 1!)
+    edges = [
+        (0, 1, 0, STRICT),
+        (1, 3, 0, STRICT),
+        (0, 3, 0, STRICT),
+        (3, 5, 0, STRICT),
+        (0, 2, 0, STRICT),
+        (2, 6, 0, STRICT),
+        (3, 4, 0, STRICT),
+    ]
+    overrides = {2: (300, 300), 3: (6000, 6000), 4: (6000, 6000)}
+    with _build_csr_con(7, edges, extra_degree_override=overrides) as con:
+        # Arrival AT megahub 3 allowed in Tier 1 (1-hop direct and 2-hop via low-deg 1)
+        arr = _run_both(con, 0, 3)
+        assert [p["tier"] for p in arr] == [1, 1]
+        assert [p["node_indices"] for p in arr] == [[0, 3], [0, 1, 3]]
+
+        # Departure FROM megahub 3 allowed in Tier 1
+        dep = _run_both(con, 3, 0)
+        assert [p["tier"] for p in dep] == [1, 1]
+        assert [p["node_indices"] for p in dep] == [[3, 0], [3, 1, 0]]
+
+        # Direct 1-hop between two megahubs 3 -> 4 allowed in Tier 1
+        direct_megahubs = _run_both(con, 3, 4)
+        assert len(direct_megahubs) == 1
+        assert direct_megahubs[0]["tier"] == 1
+        assert direct_megahubs[0]["hops"] == 1
+        assert direct_megahubs[0]["path_weight"] == 0.0
+
+        # Pass-through megahub 3 (0 -> 3 -> 5) BLOCKED in BOTH Tier 1 and Tier 2!
+        assert _run_both(con, 0, 5) == []
+
+        # Pass-through Tier-2 hub 2 (0 -> 2 -> 6) falls back cleanly to Tier 2!
+        t2 = _run_both(con, 0, 6)
+        assert len(t2) == 1
+        assert t2[0]["tier"] == 2
+        assert t2[0]["hops"] == 2
+        assert t2[0]["node_indices"] == [0, 2, 6]
+        assert math.isclose(t2[0]["path_weight"], math.log2(300), rel_tol=1e-12)
+
+
+def test_tier1_preferred_over_tier2_and_log2_degree_ranking() -> None:
+    # 0 -> 1 -> 5 (2 hops through Tier-2 hub 1, deg=500)
+    # 0 -> 2 -> 3 -> 4 -> 5 (4 hops through Tier-1 low-deg nodes)
+    edges = [
+        (0, 1, 0, STRICT),
+        (1, 5, 0, STRICT),
+        (0, 2, 0, STRICT),
+        (2, 3, 0, STRICT),
+        (3, 4, 0, STRICT),
+        (4, 5, 0, STRICT),
+    ]
+    with _build_csr_con(6, edges, extra_degree_override={1: (500, 500)}) as con:
+        res = _run_both(con, 0, 5)
+        assert len(res) == 1
+        assert res[0]["tier"] == 1
+        assert res[0]["hops"] == 4
+        assert res[0]["node_indices"] == [0, 2, 3, 4, 5]
+
+    # Within same tier & hop count, lower sum(log2(greatest(deg, 2))) wins!
+    # 0 -> 1(deg=100) -> 4 vs 0 -> 2(deg=16) -> 4 vs 0 -> 3(deg=2) -> 4
+    edges2 = [
+        (0, 1, 0, STRICT), (1, 4, 0, STRICT),
+        (0, 2, 0, STRICT), (2, 4, 0, STRICT),
+        (0, 3, 0, STRICT), (3, 4, 0, STRICT),
+    ]
+    with _build_csr_con(5, edges2, extra_degree_override={1: (100, 100), 2: (16, 16), 3: (2, 2)}) as con:
+        ranked = _run_both(con, 0, 4)
+        assert [p["node_indices"] for p in ranked] == [[0, 3, 4], [0, 2, 4], [0, 1, 4]]
+        assert math.isclose(ranked[0]["path_weight"], math.log2(2))
+        assert math.isclose(ranked[1]["path_weight"], math.log2(16))
+        assert math.isclose(ranked[2]["path_weight"], math.log2(100))
+
+
+def test_edge_dirs_parallel_edges_zero_hop_and_edge_cases() -> None:
+    # 0 -> 1 (+1), 2 -> 1 (-1), 2 -> 3 (+1), 4 -> 3 (-1)
+    # Plus parallel edges between 0 and 1: rel_type 0 is ASSUMED (smaller edge_idx), rel_type 1 is STRICT.
+    edges = [
+        (0, 1, 0, ASSUMED),  # edge_idx = 0
+        (0, 1, 1, STRICT),   # edge_idx = 1
+        (2, 1, 0, STRICT),   # edge_idx = 2
+        (2, 3, 0, STRICT),   # edge_idx = 3
+        (4, 3, 0, STRICT),   # edge_idx = 4
+    ]
+    with _build_csr_con(5, edges, extra_degree_override={0: (9000, 9000)}) as con:
+        strict_res = _run_both(con, 0, 4, include_assumed_open=False)
+        assert len(strict_res) == 1
+        assert strict_res[0]["node_indices"] == [0, 1, 2, 3, 4]
+        assert strict_res[0]["edge_indices"] == [1, 2, 3, 4]
+        assert strict_res[0]["edge_dirs"] == [1, -1, 1, -1]
+
+        # With include_assumed_open=True, deduplicates parallel (0, 1) picking smaller edge_idx=0!
+        open_res = _run_both(con, 0, 4, include_assumed_open=True)
+        assert len(open_res) == 1
+        assert open_res[0]["edge_indices"] == [0, 2, 3, 4]
+        assert open_res[0]["edge_dirs"] == [1, -1, 1, -1]
+
+        # 0-hop self path works even on megahub & max_hops=0
+        zero = _run_both(con, 0, 0, max_hops=0)
+        assert len(zero) == 1
+        assert zero[0]["tier"] == 1
+        assert zero[0]["hops"] == 0
+        assert zero[0]["path_weight"] == 0.0
+        assert zero[0]["node_indices"] == [0]
+        assert zero[0]["edge_indices"] == []
+        assert zero[0]["edge_dirs"] == []
+
+        # Boundary conditions: max_hops=0 (s!=t), max_hops=-1, max_paths=0, missing entity
+        assert _run_both(con, 0, 4, max_hops=0) == []
+        assert _run_both(con, 0, 4, max_hops=-1) == []
+        assert _run_both(con, 0, 4, max_paths=0) == []
+        assert eg.find_shortest_paths(con, "org:missing", f"org:{0:016x}") == []
+        assert con.execute("SELECT * FROM six_degrees('org:missing', ?)", [f"org:{0:016x}"]).fetchall() == []
+
+
+def test_randomized_sql_vs_python_100pct_parity() -> None:
+    """Fuzz 25 diverse random graphs with hubs, parallel edges, cycles, and mixed flags for exact parity."""
+    rng = random.Random(20261223)
+    flag_choices = [STRICT, STRICT, STRICT, ASSUMED, SRC_CONFLICT, CYC_QUAR, HISTORICAL]
+
+    for trial in range(25):
+        n = rng.randint(8, 16)
+        m = rng.randint(n, n * 3)
+        edges = []
+        for _ in range(m):
+            u = rng.randrange(n)
+            v = rng.randrange(n)
+            rel_t = rng.randrange(4)
+            flg = rng.choice(flag_choices)
+            edges.append((u, v, rel_t, flg))
+        # Ensure occasional artificial hub degrees to exercise Tier 1 / Tier 2 boundaries
+        overrides = {}
+        if trial % 3 == 0:
+            overrides[rng.randrange(n)] = (10, 10)
+            overrides[rng.randrange(n)] = (25, 25)
+        with _build_csr_con(n, edges, extra_degree_override=overrides) as con:
+            for _ in range(6):
+                s = rng.randrange(n)
+                t = rng.randrange(n)
+                max_hops = rng.choice([1, 2, 3, 4, 6])
+                inc_open = rng.choice([False, True])
+                max_paths = rng.choice([1, 3, 5])
+                _run_both(
+                    con,
+                    s,
+                    t,
+                    max_hops=max_hops,
+                    include_assumed_open=inc_open,
+                    tier1_hub_cap=4,
+                    tier2_hub_cap=12,
+                    max_paths=max_paths,
+                )
+
+
+def test_asymmetric_hub_fanout_speed_and_cache_invalidation() -> None:
+    # Build asymmetric graph: low-deg chain 0 -> 1 -> 2 -> 3 -> 4 -> 5,
+    # where node 5 is a real hub connected to 3,500 leaf nodes (6..3505).
+    num_nodes = 3506
+    edges = [
+        (0, 1, 0, STRICT),
+        (1, 2, 0, STRICT),
+        (2, 3, 0, STRICT),
+        (3, 4, 0, STRICT),
+        (4, 5, 0, STRICT),
+        *[(5, i, 1, STRICT) for i in range(6, num_nodes)],
+    ]
+    with _build_csr_con(num_nodes, edges) as con:
+        idx = eg.load_csr_index(con)
+        src_id = f"org:{0:016x}"
+        dst_id = f"org:{5:016x}"
+        t0 = time.perf_counter()
+        res = eg.find_shortest_paths(con, src_id, dst_id, max_hops=6, max_paths=5, index=idx)
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        assert len(res) == 1
+        assert res[0]["hops"] == 5
+        assert res[0]["node_indices"] == [0, 1, 2, 3, 4, 5]
+        assert elapsed_ms < 25.0, f"Asymmetric hub BiBFS took {elapsed_ms:.2f} ms (budget < 25 ms)"
+
+        # Verify reverse direction (starting FROM hub 5 to low-deg 0) is also fast and exact!
+        t1 = time.perf_counter()
+        res_rev = eg.find_shortest_paths(con, dst_id, src_id, max_hops=6, max_paths=5, index=idx)
+        elapsed_rev_ms = (time.perf_counter() - t1) * 1000
+        assert len(res_rev) == 1
+        assert res_rev[0]["node_indices"] == [5, 4, 3, 2, 1, 0]
+        assert elapsed_rev_ms < 25.0
+
+        # Verify cache invalidation when graph_topology mutates on the same connection
+        con.execute("UPDATE graph_topology SET flags = 21 WHERE src_idx = 2 AND dst_idx = 3")
+        assert eg.find_shortest_paths(con, src_id, dst_id, max_hops=6) == []

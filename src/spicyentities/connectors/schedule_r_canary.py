@@ -74,7 +74,17 @@ from spicyentities.nonprofit_review import _BRIDGE_MACROS
 CANARY_ARCHIVE_SHA256 = "7c23a1be7eca07a7d1c00088369df03fa308fef6f3ba54fae762cc71bed78452"
 CANARY_INDEX_SHA256 = "3906ff84e87285f3a3cf2ba328505b1ba348d9814f5dc95864fa7d1f9575a58e"
 CANARY_MAX_ARCHIVES = 1
+MAX_CANARY_ARCHIVES = CANARY_MAX_ARCHIVES
 CANARY_MAX_ORG_ROWS = 21_435
+
+ALLOWED_SCHEDULE_R_ANCHOR_SYSTEMS: tuple[str, ...] = (
+    "sam",
+    "sec",
+    "ipeds_unitid",
+    "ipeds_system",
+    "ror",
+    "fec_committee",
+)
 
 SCHEDULE_R_ASSERTER = "irs990:schedule-r"
 SCHEDULE_R_METHOD_VERSION = "irs990-schedule-r-canary@v1"
@@ -177,7 +187,15 @@ class ScheduleRCanaryConnector:
     )
     raw_visual_review_ref: RawVisualReviewRef = field(default_factory=lambda: SCHEDULE_R_VISUAL_REVIEW_REF)
     lineage_entry_ref: str = "evaluation/lineage.md#irs-form990-schedule-r-canary"
-    identifier_systems: tuple[str, ...] = ("ein", "sam", "sec", "ipeds_unitid", "ror", "fec_committee")
+    identifier_systems: tuple[str, ...] = (
+        "ein",
+        "sam",
+        "sec",
+        "ipeds_unitid",
+        "ipeds_system",
+        "ror",
+        "fec_committee",
+    )
     relationship_types: tuple[str, ...] = (
         "affiliated_exempt_org",
         "controlled_by_exempt_org",
@@ -242,33 +260,65 @@ class ScheduleRCanaryConnector:
             if missing := sorted(req_sr - sr_cols):
                 raise ValueError(f"schedule_r input missing required columns: {missing}")
 
-            # 1) Strict 1-archive canary check: refuse multi-archive or wrong archive digest!
-            if "source_locator_json" in sr_cols:
-                archive_digests = [
-                    str(row[0]).removeprefix("sha256:")
-                    for row in con.execute(
-                        """
-                        SELECT DISTINCT json_extract_string(source_locator_json, '$.archive_sha256')
-                        FROM raw_schedule_r
-                        WHERE json_extract_string(source_locator_json, '$.archive_sha256') IS NOT NULL
-                        """
-                    ).fetchall()
-                    if row[0]
-                ]
-                if len(archive_digests) > CANARY_MAX_ARCHIVES:
-                    raise ValueError(
-                        f"Schedule R canary allows at most {CANARY_MAX_ARCHIVES} local archive; "
-                        f"found {len(archive_digests)} distinct archives: {archive_digests[:5]}"
-                    )
-                if (
-                    self.enforce_canary_archive_sha
-                    and archive_digests
-                    and archive_digests != [CANARY_ARCHIVE_SHA256]
-                ):
-                    raise ValueError(
-                        f"Schedule R canary archive SHA mismatch: expected {CANARY_ARCHIVE_SHA256}, "
-                        f"got {archive_digests}"
-                    )
+            # 1) Strict 1-archive canary check: require source_locator_json, non-null archive_sha256
+            #    on EVERY row, exactly 1 archive matching CANARY_ARCHIVE_SHA256, and row cap!
+            if "source_locator_json" not in sr_cols:
+                raise ValueError(
+                    "Schedule R canary requires 'source_locator_json' with archive_sha256 provenance"
+                )
+            parts_sql = ", ".join(f"'{p}'" for p in ALLOWED_SCHEDULE_R_PARTS)
+            elems_sql = ", ".join(f"'{e}'" for e in ALLOWED_SOURCE_ELEMENTS)
+
+            org_row_count = int(
+                con.execute(
+                    f"""
+                    SELECT COUNT(*)
+                    FROM raw_schedule_r
+                    WHERE part IN ({parts_sql}) AND source_element IN ({elems_sql})
+                    """
+                ).fetchone()[0]
+            )
+            if org_row_count > CANARY_MAX_ORG_ROWS:
+                raise ValueError(
+                    f"Schedule R canary exceeded single-archive cap ({org_row_count} > {CANARY_MAX_ORG_ROWS})"
+                )
+
+            missing_archive_rows = int(
+                con.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM raw_schedule_r
+                    WHERE nullif(trim(coalesce(json_extract_string(source_locator_json, '$.archive_sha256'), '')), '') IS NULL
+                    """
+                ).fetchone()[0]
+            )
+            if missing_archive_rows > 0:
+                raise ValueError(
+                    f"Schedule R canary refused {missing_archive_rows} row(s) missing source_locator_json.archive_sha256"
+                )
+
+            archive_digests = [
+                str(row[0]).removeprefix("sha256:")
+                for row in con.execute(
+                    """
+                    SELECT DISTINCT trim(json_extract_string(source_locator_json, '$.archive_sha256'))
+                    FROM raw_schedule_r
+                    """
+                ).fetchall()
+                if row[0]
+            ]
+            if len(archive_digests) > CANARY_MAX_ARCHIVES:
+                raise ValueError(
+                    f"Schedule R canary allows at most {CANARY_MAX_ARCHIVES} local archive; "
+                    f"found {len(archive_digests)} distinct archives: {archive_digests[:5]}"
+                )
+            if not archive_digests:
+                raise ValueError("Schedule R canary requires at least one verified local archive row")
+            if self.enforce_canary_archive_sha and archive_digests != [CANARY_ARCHIVE_SHA256]:
+                raise ValueError(
+                    f"Schedule R canary archive SHA mismatch: expected {CANARY_ARCHIVE_SHA256}, "
+                    f"got {archive_digests}"
+                )
 
             domicile_expr = (
                 "upper(trim(coalesce(r.domicile_state::VARCHAR, '')))"
@@ -295,10 +345,31 @@ class ScheduleRCanaryConnector:
                 else "''"
             )
 
-            parts_sql = ", ".join(f"'{p}'" for p in ALLOWED_SCHEDULE_R_PARTS)
-            elems_sql = ", ".join(f"'{e}'" for e in ALLOWED_SOURCE_ELEMENTS)
             stripped_sql = ", ".join(f"'{s}'" for s in STRIPPED_EIN_STATUSES)
+            allowed_anchor_sql = ", ".join(f"'{s}'" for s in ALLOWED_SCHEDULE_R_ANCHOR_SYSTEMS)
             norm_rel_name = normalized_sql("trim(r.organization_name)")
+
+            base_ids_cols = {row[0] for row in con.execute("DESCRIBE base_ids").fetchall()}
+            valid_from_clause = (
+                "AND (valid_from IS NULL OR valid_from <= $as_of)"
+                if "valid_from" in base_ids_cols
+                else ""
+            )
+            valid_through_clause = (
+                "AND (valid_through IS NULL OR valid_through >= $as_of)"
+                if "valid_through" in base_ids_cols
+                else ""
+            )
+            i_valid_from_clause = (
+                "AND (i.valid_from IS NULL OR i.valid_from <= $as_of)"
+                if "valid_from" in base_ids_cols
+                else ""
+            )
+            i_valid_through_clause = (
+                "AND (i.valid_through IS NULL OR i.valid_through >= $as_of)"
+                if "valid_through" in base_ids_cols
+                else ""
+            )
 
             con.execute(
                 f"""
@@ -310,27 +381,58 @@ class ScheduleRCanaryConnector:
                 FROM base_ids
                 WHERE entity_kind = 'organization'
                   AND is_primary = TRUE
-                  AND valid_through IS NULL
+                  AND source_system IN ({allowed_anchor_sql})
+                  {valid_from_clause}
+                  {valid_through_clause}
+                QUALIFY COUNT(*) OVER (PARTITION BY org_id) = 1
+                """,
+                {"as_of": ctx.as_of},
+            )
+            con.execute(
+                f"""
+                CREATE TEMP TABLE all_primary_anchors AS
+                SELECT
+                    org_id,
+                    source_system AS anchor_system,
+                    source_identifier AS anchor_identifier
+                FROM base_ids
+                WHERE entity_kind = 'organization'
+                  AND is_primary = TRUE
                   AND source_system <> 'ein'
-                QUALIFY COUNT(*) OVER (PARTITION BY org_id) = 1;
-
+                  {valid_from_clause}
+                  {valid_through_clause}
+                QUALIFY COUNT(*) OVER (PARTITION BY org_id) = 1
+                """,
+                {"as_of": ctx.as_of},
+            )
+            con.execute(
+                f"""
                 CREATE TEMP TABLE pub_ein_unique AS
                 SELECT
                     i.source_identifier AS ein,
                     i.org_id,
                     pa.anchor_system,
                     pa.anchor_identifier,
+                    apa.anchor_system AS raw_anchor_system,
+                    apa.anchor_identifier AS raw_anchor_identifier,
                     upper(trim(coalesce(o.state, ''))) AS org_state,
                     o.canonical_name
                 FROM base_ids AS i
                 JOIN base_orgs AS o ON o.org_id = i.org_id
-                JOIN primary_anchors AS pa ON pa.org_id = i.org_id
+                LEFT JOIN primary_anchors AS pa ON pa.org_id = i.org_id
+                LEFT JOIN all_primary_anchors AS apa ON apa.org_id = i.org_id
                 WHERE i.entity_kind = 'organization'
                   AND i.source_system = 'ein'
                   AND o.status = 'active'
                   AND o.audience = 'publishable'
-                QUALIFY COUNT(DISTINCT i.org_id) OVER (PARTITION BY i.source_identifier) = 1;
-
+                  {i_valid_from_clause}
+                  {i_valid_through_clause}
+                QUALIFY COUNT(DISTINCT i.org_id) OVER (PARTITION BY i.source_identifier) = 1
+                """,
+                {"as_of": ctx.as_of},
+            )
+            con.execute(
+                f"""
                 CREATE TEMP TABLE org_name_keys AS
                 SELECT o.org_id, bridge_key(o.canonical_name) AS name_key
                 FROM base_orgs AS o
@@ -347,7 +449,7 @@ class ScheduleRCanaryConnector:
                 CREATE TEMP TABLE scoped_rows AS
                 SELECT
                     r.filing_id,
-                    trim(r.ein::VARCHAR) AS filer_ein,
+                    trim(coalesce(r.ein::VARCHAR, '')) AS filer_ein,
                     r.part,
                     r.source_element,
                     trim(coalesce(r.organization_name::VARCHAR, '')) AS related_name,
@@ -359,12 +461,14 @@ class ScheduleRCanaryConnector:
                         WHEN trim(coalesce(r.related_ein_raw::VARCHAR, '')) = '' THEN 'absent'
                         WHEN trim(r.related_ein_raw::VARCHAR) = '000000000' THEN 'all_zero'
                         WHEN trim(r.related_ein_raw::VARCHAR) = '999999999' THEN 'all_nines'
-                        WHEN trim(r.related_ein_raw::VARCHAR) = trim(r.ein::VARCHAR) THEN 'same_as_filer'
+                        WHEN trim(r.related_ein_raw::VARCHAR) = trim(coalesce(r.ein::VARCHAR, '')) THEN 'same_as_filer'
                         WHEN NOT regexp_full_match(trim(r.related_ein_raw::VARCHAR), '^[0-9]{{9}}$')
                             OR trim(r.related_ein_raw::VARCHAR) IN (
                                 '111111111', '222222222', '333333333', '444444444',
-                                '555555555', '666666666', '777777777', '888888888'
+                                '555555555', '666666666', '777777777', '888888888',
+                                '123456789', '987654321', '012345678', '999999901', '999999902'
                             )
+                            OR regexp_matches(trim(r.related_ein_raw::VARCHAR), '^[0-9]00000000$')
                             THEN 'invalid_format'
                         ELSE 'reported'
                     END AS effective_ein_status,
@@ -387,11 +491,12 @@ class ScheduleRCanaryConnector:
                     ) AS period_end
                 FROM raw_schedule_r AS r
                 JOIN raw_filings AS f
-                  ON f.filing_id = r.filing_id AND trim(f.ein::VARCHAR) = trim(r.ein::VARCHAR)
+                  ON f.filing_id = r.filing_id AND trim(coalesce(f.ein::VARCHAR, '')) = trim(coalesce(r.ein::VARCHAR, ''))
                 WHERE r.part IN ({parts_sql})
                   AND r.source_element IN ({elems_sql});
 
-                -- Resolve filer and related endpoints strictly by corroborated EIN + normalized name + domicile.
+                -- Resolve filer and related endpoints strictly by corroborated EIN + normalized name + domicile
+                -- AND only onto Schedule R signature-allowed anchor systems (other-anchor targets fall back to org_mention!).
                 CREATE TEMP TABLE resolved_rows AS
                 SELECT
                     s.*,
@@ -401,6 +506,7 @@ class ScheduleRCanaryConnector:
                     CASE
                         WHEN s.effective_ein_status = 'reported'
                          AND ro.org_id IS NOT NULL
+                         AND ro.anchor_system IS NOT NULL
                          AND ro.org_id <> fo.org_id
                          AND EXISTS (
                              SELECT 1 FROM org_name_keys AS rk
@@ -417,6 +523,7 @@ class ScheduleRCanaryConnector:
                     CASE
                         WHEN s.effective_ein_status = 'reported'
                          AND ro.org_id IS NOT NULL
+                         AND ro.anchor_system IS NOT NULL
                          AND ro.org_id <> fo.org_id
                          AND EXISTS (
                              SELECT 1 FROM org_name_keys AS rk
@@ -434,6 +541,7 @@ class ScheduleRCanaryConnector:
                     CASE
                         WHEN s.effective_ein_status = 'reported'
                          AND ro.org_id IS NOT NULL
+                         AND ro.anchor_system IS NOT NULL
                          AND ro.org_id <> fo.org_id
                          AND EXISTS (
                              SELECT 1 FROM org_name_keys AS rk
@@ -451,6 +559,7 @@ class ScheduleRCanaryConnector:
                 FROM scoped_rows AS s
                 JOIN pub_ein_unique AS fo
                   ON fo.ein = s.filer_ein
+                 AND fo.anchor_system IS NOT NULL
                  AND EXISTS (
                      SELECT 1 FROM org_name_keys AS fk
                      WHERE fk.org_id = fo.org_id
@@ -463,6 +572,30 @@ class ScheduleRCanaryConnector:
                   AND s.period_start IS NOT NULL
                   AND s.period_end IS NOT NULL
                   AND s.period_start <= s.period_end;
+
+                -- Filers whose corroborated catalog entity uses an anchor system outside Schedule R's
+                -- RELATIONSHIP_TYPES signature (e.g., lei/fdic_cert/lda_client) are held in review_queue.
+                CREATE TEMP TABLE unsupported_anchor_filers AS
+                SELECT
+                    s.filing_id,
+                    s.entry_ordinal,
+                    s.part,
+                    s.filer_ein,
+                    s.related_name,
+                    s.related_ein_raw,
+                    s.effective_ein_status,
+                    fo.raw_anchor_system,
+                    fo.raw_anchor_identifier
+                FROM scoped_rows AS s
+                JOIN pub_ein_unique AS fo
+                  ON fo.ein = s.filer_ein
+                 AND fo.anchor_system IS NULL
+                 AND fo.raw_anchor_system IS NOT NULL
+                 AND EXISTS (
+                     SELECT 1 FROM org_name_keys AS fk
+                     WHERE fk.org_id = fo.org_id
+                       AND fk.name_key = bridge_key(s.filer_name)
+                 );
                 """
             )
 
@@ -585,43 +718,80 @@ class ScheduleRCanaryConnector:
                 },
             ).to_arrow_table()
 
-            # Emit auditable review_queue holds for explicit EIN anomalies (same_as_filer, all_zero, all_nines).
+            # Emit auditable review_queue holds for explicit EIN anomalies AND unsupported filer anchors.
             anom_sql = ", ".join(f"'{s}'" for s in ANOMALOUS_EIN_STATUSES)
             queue_tbl = con.execute(
                 f"""
-                SELECT
-                    'review_queue'::VARCHAR AS record_kind,
-                    'organization'::VARCHAR AS entity_kind,
-                    'ein'::VARCHAR AS left_source_system,
-                    filer_ein::VARCHAR AS left_source_identifier,
-                    CAST(NULL AS VARCHAR) AS right_source_system,
-                    CAST(NULL AS VARCHAR) AS right_source_identifier,
-                    'hold'::VARCHAR AS verdict_or_proposed,
-                    CAST(NULL AS VARCHAR) AS evidence_grade,
-                    $method::VARCHAR AS method_version,
-                    $actor::VARCHAR AS actor,
-                    CAST($created_at AS TIMESTAMPTZ) AS created_at,
-                    CAST(NULL AS TIMESTAMPTZ) AS retracted_at,
-                    ('Schedule R Part ' || part || ' stripped anomalous related_ein_raw='
-                     || related_ein_raw || ' (status=' || effective_ein_status
-                     || ') for related_name=' || related_name)::VARCHAR AS rationale_or_detail,
-                    'internal_evidence_only'::VARCHAR AS audience,
-                    'schedule-r-ein-hygiene'::VARCHAR AS category,
-                    ('Stripped unusable Schedule R EIN (' || effective_ein_status
-                     || '); retained raw text and never merged on EIN')::VARCHAR AS reason,
-                    ('spicy-regs:irs990_schedule_r@sha256:' || $sha || '#' || to_json(struct_pack(
-                        entry_ordinal := entry_ordinal,
-                        filing_id := filing_id,
-                        part := part,
-                        related_ein_raw := related_ein_raw,
-                        related_ein_status := effective_ein_status
-                    ))::VARCHAR)::VARCHAR AS locator,
-                    'held'::VARCHAR AS disposition,
-                    $ruling::VARCHAR AS ruling,
-                    $sha::VARCHAR AS source_sha256
-                FROM scoped_rows
-                WHERE effective_ein_status IN ({anom_sql})
-                ORDER BY filing_id, entry_ordinal
+                WITH ein_anomalies AS (
+                    SELECT
+                        'review_queue'::VARCHAR AS record_kind,
+                        'organization'::VARCHAR AS entity_kind,
+                        'ein'::VARCHAR AS left_source_system,
+                        filer_ein::VARCHAR AS left_source_identifier,
+                        CAST(NULL AS VARCHAR) AS right_source_system,
+                        CAST(NULL AS VARCHAR) AS right_source_identifier,
+                        'hold'::VARCHAR AS verdict_or_proposed,
+                        CAST(NULL AS VARCHAR) AS evidence_grade,
+                        $method::VARCHAR AS method_version,
+                        $actor::VARCHAR AS actor,
+                        CAST($created_at AS TIMESTAMPTZ) AS created_at,
+                        CAST(NULL AS TIMESTAMPTZ) AS retracted_at,
+                        ('Schedule R Part ' || part || ' stripped anomalous related_ein_raw='
+                         || related_ein_raw || ' (status=' || effective_ein_status
+                         || ') for related_name=' || related_name)::VARCHAR AS rationale_or_detail,
+                        'internal_evidence_only'::VARCHAR AS audience,
+                        'schedule-r-ein-hygiene'::VARCHAR AS category,
+                        ('Stripped unusable Schedule R EIN (' || effective_ein_status
+                         || '); retained raw text and never merged on EIN')::VARCHAR AS reason,
+                        ('spicy-regs:irs990_schedule_r@sha256:' || $sha || '#' || to_json(struct_pack(
+                            entry_ordinal := entry_ordinal,
+                            filing_id := filing_id,
+                            part := part,
+                            related_ein_raw := related_ein_raw,
+                            related_ein_status := effective_ein_status
+                        ))::VARCHAR)::VARCHAR AS locator,
+                        'held'::VARCHAR AS disposition,
+                        $ruling::VARCHAR AS ruling,
+                        $sha::VARCHAR AS source_sha256
+                    FROM scoped_rows
+                    WHERE effective_ein_status IN ({anom_sql})
+                ),
+                unsupported_anchors AS (
+                    SELECT
+                        'review_queue'::VARCHAR AS record_kind,
+                        'organization'::VARCHAR AS entity_kind,
+                        raw_anchor_system::VARCHAR AS left_source_system,
+                        raw_anchor_identifier::VARCHAR AS left_source_identifier,
+                        CAST(NULL AS VARCHAR) AS right_source_system,
+                        CAST(NULL AS VARCHAR) AS right_source_identifier,
+                        'hold'::VARCHAR AS verdict_or_proposed,
+                        CAST(NULL AS VARCHAR) AS evidence_grade,
+                        $method::VARCHAR AS method_version,
+                        $actor::VARCHAR AS actor,
+                        CAST($created_at AS TIMESTAMPTZ) AS created_at,
+                        CAST(NULL AS TIMESTAMPTZ) AS retracted_at,
+                        ('Schedule R filer EIN ' || filer_ein || ' is anchored on ' || raw_anchor_system
+                         || ':' || raw_anchor_identifier || ' outside Schedule R signature systems')::VARCHAR
+                            AS rationale_or_detail,
+                        'internal_evidence_only'::VARCHAR AS audience,
+                        'schedule-r-unsupported-anchor'::VARCHAR AS category,
+                        ('Filer primary anchor system ' || raw_anchor_system
+                         || ' is outside Schedule R RELATIONSHIP_TYPES signature')::VARCHAR AS reason,
+                        ('spicy-regs:irs990_schedule_r@sha256:' || $sha || '#' || to_json(struct_pack(
+                            anchor_system := raw_anchor_system,
+                            entry_ordinal := entry_ordinal,
+                            filing_id := filing_id,
+                            part := part
+                        ))::VARCHAR)::VARCHAR AS locator,
+                        'held'::VARCHAR AS disposition,
+                        $ruling::VARCHAR AS ruling,
+                        $sha::VARCHAR AS source_sha256
+                    FROM unsupported_anchor_filers
+                )
+                SELECT * FROM ein_anomalies
+                UNION ALL
+                SELECT * FROM unsupported_anchors
+                ORDER BY category, left_source_identifier, locator
                 """,
                 {
                     "method": SCHEDULE_R_METHOD_VERSION,
@@ -663,6 +833,7 @@ class ScheduleRCanaryConnector:
 
 
 __all__ = [
+    "ALLOWED_SCHEDULE_R_ANCHOR_SYSTEMS",
     "ALLOWED_SCHEDULE_R_PARTS",
     "ALLOWED_SOURCE_ELEMENTS",
     "ANOMALOUS_EIN_STATUSES",
@@ -670,6 +841,7 @@ __all__ = [
     "CANARY_INDEX_SHA256",
     "CANARY_MAX_ARCHIVES",
     "CANARY_MAX_ORG_ROWS",
+    "MAX_CANARY_ARCHIVES",
     "SCHEDULE_R_ACTOR",
     "SCHEDULE_R_ASSERTER",
     "SCHEDULE_R_METHOD_VERSION",

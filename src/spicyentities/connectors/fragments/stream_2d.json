@@ -190,16 +190,19 @@
       "bank-sam-abbrev-review": "bank-sam-abbrev-review",
       "ct-disclosure-hearing-hold": "ct-disclosure-unverified-held",
       "ct-disclosure-dated-employment-gap": "ct-disclosure-unverified-held",
+      "ct-disclosure-invalid-dates": "ct-disclosure-unverified-held",
       "ct-disclosure-passage-unverified": "ct-disclosure-unverified-held",
       "ct-disclosure-matcher-proposal": "ct-disclosure-unverified-held",
       "ct-disclosure-unverified-held": "ct-disclosure-unverified-held",
       "usaspending-parent-cycle": "usaspending-cycle-held",
       "fdp-foundation-blocked": "fdp-foundation-held",
+      "fdp-conflicting-uei-held": "fdp-foundation-held",
       "fdp-invalid-uei-held": "fdp-foundation-held",
       "fdp-ambiguous-target-held": "fdp-foundation-held",
       "fdp-uncorroborated-name-held": "fdp-foundation-held",
       "historical-ein-conflict": "historical-ein-conflict-held",
-      "schedule-r-ein-hygiene": "schedule-r-ein-hygiene-held"
+      "schedule-r-ein-hygiene": "schedule-r-ein-hygiene-held",
+      "schedule-r-unsupported-anchor": "schedule-r-ein-hygiene-held"
     }
   },
   "evaluation_lineage_md": [
@@ -259,7 +262,7 @@
       "ticket_id": "ss-4gai",
       "review_doc_path": "evaluation/visual-reviews/fac-2025-single-audits.md",
       "original_path": "raw/fac/2025/general.csv",
-      "disposition": "valid"
+      "disposition": "unresolved_gap"
     },
     {
       "connector": "banks-fdic-lei-sam",
@@ -281,7 +284,8 @@
       "connector": "ct-witness-disclosures",
       "ticket_id": "ss-4gai",
       "review_doc_path": "evaluation/visual-reviews/ct-witness-disclosures.md",
-      "original_path": "raw/congressional-tech/witness_career_claims.parquet",
+      "original_path": "WIT-S1/raw/ct-release-679a3112/witnesses.parquet",
+      "original_sha256": "aa93f0907b020a3e043dfa4826859d48f5b62a8b4010d5dad3224c88fd0fd784",
       "disposition": "valid"
     },
     {
@@ -289,14 +293,14 @@
       "ticket_id": "ss-4gai",
       "review_doc_path": "evaluation/visual-reviews/fdp-clearinghouse-ueis.md",
       "original_path": "raw/fdp/fdp_clearinghouse_organizations.parquet",
-      "disposition": "valid"
+      "disposition": "unresolved_gap"
     },
     {
       "connector": "historical-eins",
       "ticket_id": "ss-4gai",
       "review_doc_path": "evaluation/visual-reviews/historical-eins.md",
       "original_path": "raw/historical-eins/historical_ein_reconciliation.parquet",
-      "disposition": "valid"
+      "disposition": "unresolved_gap"
     },
     {
       "connector": "irs990-schedule-r-canary",

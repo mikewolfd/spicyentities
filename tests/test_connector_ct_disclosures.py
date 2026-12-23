@@ -591,3 +591,427 @@ def test_ct_disclosures_all_four_wave0t_fixes_and_kill7(tmp_path: Path) -> None:
     assert review_by_id["clm-6-held-key"]["hearing_hold_blocked"] is True
     assert review_by_id["clm-7-disputed-uei"]["hearing_hold_blocked"] is True
     assert review_by_id["clm-9-proposal"]["state"] == "candidate"
+
+
+def test_ct_disclosures_p1_secondary_disputed_uei_inverted_dates_lei_anchor_and_dup_count(
+    tmp_path: Path,
+) -> None:
+    """P1-3 & P2-4 regressions: secondary disputed UEI on active+replay, inverted fiduciary dates,
+    non-signature lei anchor, duplicate observation_count increment, and exact v1/v2 pin bytes."""
+    disputed_uei = DISPUTED_HEARING_UEIS[0]
+    w_ok = "b1b2c3d4e5f60001"
+    w_prop = "b1b2c3d4e5f60002"
+
+    base_dir = tmp_path / "base"
+    base_dir.mkdir()
+    pq.write_table(
+        pa.table({
+            "org_id": ["org-clean", "org-sec-disputed", "org-lei-only"],
+            "org_kind": ["sam_registrant", "sec_registrant", "gleif_org"],
+            "status": ["active"] * 3,
+            "audience": ["publishable"] * 3,
+        }),
+        base_dir / "orgs.parquet",
+    )
+    pq.write_table(
+        pa.table({
+            "person_id": ["per-1", "per-2"],
+            "status": ["active", "active"],
+            "audience": ["publishable", "publishable"],
+        }),
+        base_dir / "people.parquet",
+    )
+    # org-sec-disputed has primary SEC CIK + SECONDARY disputed SAM UEI!
+    # org-lei-only has primary LEI (outside CT RELATIONSHIP_TYPES allowed systems!).
+    pq.write_table(
+        pa.table({
+            "entity_kind": ["organization", "organization", "organization", "organization", "person", "person"],
+            "org_id": ["org-clean", "org-sec-disputed", "org-sec-disputed", "org-lei-only", None, None],
+            "person_id": [None, None, None, None, "per-1", "per-2"],
+            "source_system": ["sam", "sec", "sam", "lei", "ct_witness_appearance", "ct_witness_appearance"],
+            "source_identifier": [
+                "ACME11111111",
+                "0000320193",
+                disputed_uei,
+                "5493001KJTIIGC8Y1R12",
+                w_ok,
+                w_prop,
+            ],
+            "is_primary": [True, True, False, True, False, False],
+            "valid_through": pa.array([None] * 6, type=pa.date32()),
+        }),
+        base_dir / "ids.parquet",
+    )
+
+    body_text = "Trustee at Acme Corp and Advisor to Secondary Disputed Corp and LEI Corp."
+    bb = body_text.encode("utf-8")
+    bsha = "3" * 64
+    q_acme = "Acme Corp"
+    qs = bb.index(q_acme.encode("utf-8"))
+    qe = qs + len(q_acme.encode("utf-8"))
+
+    bodies_pin = _pin_parquet(
+        tmp_path / "bodies.parquet",
+        pa.table({
+            "body_sha": [bsha],
+            "text": [body_text],
+            "text_sha256": [sha256(bb).hexdigest()],
+            "parser_version": ["ct-pdf@2"],
+        }),
+    )
+    appearances_pin = _pin_parquet(
+        tmp_path / "appearances.parquet",
+        pa.table({
+            "witness_key": [w_ok, w_prop],
+            "entity_id": ["per-1", "per-2"],
+            "reason": ["verified", "verified"],
+        }),
+    )
+    claims_schema = pa.schema([
+        pa.field("claim_id", pa.string()),
+        pa.field("witness_key", pa.string()),
+        pa.field("body_sha", pa.string()),
+        pa.field("byte_start", pa.int64()),
+        pa.field("byte_end", pa.int64()),
+        pa.field("evidence_quote", pa.string()),
+        pa.field("claim_type", pa.string()),
+        pa.field("role", pa.string()),
+        pa.field("organization", pa.string()),
+        pa.field("normalized_organization", pa.string()),
+        pa.field("start_year", pa.int64()),
+        pa.field("end_year", pa.int64()),
+        pa.field("date_scope", pa.string()),
+        pa.field("as_of_date", pa.date32()),
+        pa.field("spicyentities_org_id", pa.string()),
+        pa.field("spicyentities_org_match_tier", pa.string()),
+        pa.field("attachment_status", pa.string()),
+        pa.field("audience", pa.string()),
+    ])
+    claims_pin = _pin_parquet(
+        tmp_path / "claims.parquet",
+        pa.Table.from_pylist(
+            [
+                # 1) Secondary disputed UEI on active_org_id -> BLOCKED!
+                {
+                    "claim_id": "c-sec-disputed-active",
+                    "witness_key": w_ok,
+                    "body_sha": bsha,
+                    "byte_start": qs,
+                    "byte_end": qe,
+                    "evidence_quote": q_acme,
+                    "claim_type": "represented_entity",
+                    "role": "Director",
+                    "organization": "Secondary Disputed Corp",
+                    "normalized_organization": "secondary disputed corp",
+                    "start_year": None,
+                    "end_year": None,
+                    "date_scope": "hearing_only",
+                    "as_of_date": date(2024, 5, 1),
+                    "spicyentities_org_id": "org-sec-disputed",
+                    "spicyentities_org_match_tier": "exact",
+                    "attachment_status": "accepted_at_appearance",
+                    "audience": "public",
+                },
+                # 2) Secondary disputed UEI proposed via matcher (replay_org_id) -> hearing_hold_blocked!
+                {
+                    "claim_id": "c-sec-disputed-replay",
+                    "witness_key": w_prop,
+                    "body_sha": bsha,
+                    "byte_start": qs,
+                    "byte_end": qe,
+                    "evidence_quote": q_acme,
+                    "claim_type": "represented_entity",
+                    "role": "Counsel",
+                    "organization": "Secondary Disputed Corp",
+                    "normalized_organization": "secondary disputed corp",
+                    "start_year": None,
+                    "end_year": None,
+                    "date_scope": "hearing_only",
+                    "as_of_date": date(2024, 5, 1),
+                    "spicyentities_org_id": None,
+                    "spicyentities_org_match_tier": None,
+                    "attachment_status": "accepted_at_appearance",
+                    "audience": "public",
+                },
+                # 3) Inverted fiduciary dates (start_year=2024 > end_year=2021) -> review_queue!
+                {
+                    "claim_id": "c-inv-fiduciary",
+                    "witness_key": w_ok,
+                    "body_sha": bsha,
+                    "byte_start": qs,
+                    "byte_end": qe,
+                    "evidence_quote": q_acme,
+                    "claim_type": "fiduciary",
+                    "role": "Trustee",
+                    "organization": "Acme Corp",
+                    "normalized_organization": "acme corp",
+                    "start_year": 2024,
+                    "end_year": 2021,
+                    "date_scope": "role_exact",
+                    "as_of_date": date(2024, 5, 1),
+                    "spicyentities_org_id": "org-clean",
+                    "spicyentities_org_match_tier": "exact",
+                    "attachment_status": "accepted_at_appearance",
+                    "audience": "public",
+                },
+                # 4) Non-signature LEI anchor -> routed to review_queue (NEVER emitted on rel_claim!)
+                {
+                    "claim_id": "c-lei-anchor",
+                    "witness_key": w_ok,
+                    "body_sha": bsha,
+                    "byte_start": qs,
+                    "byte_end": qe,
+                    "evidence_quote": q_acme,
+                    "claim_type": "fiduciary",
+                    "role": "Board Member",
+                    "organization": "LEI Corp",
+                    "normalized_organization": "lei corp",
+                    "start_year": 2020,
+                    "end_year": 2023,
+                    "date_scope": "role_exact",
+                    "as_of_date": date(2024, 5, 1),
+                    "spicyentities_org_id": "org-lei-only",
+                    "spicyentities_org_match_tier": "exact",
+                    "attachment_status": "accepted_at_appearance",
+                    "audience": "public",
+                },
+                # 5 & 6) Two verified claims for same episode -> observation_count == 2!
+                {
+                    "claim_id": "c-dup-1",
+                    "witness_key": w_ok,
+                    "body_sha": bsha,
+                    "byte_start": qs,
+                    "byte_end": qe,
+                    "evidence_quote": q_acme,
+                    "claim_type": "fiduciary",
+                    "role": "Trustee",
+                    "organization": "Acme Corp",
+                    "normalized_organization": "acme corp",
+                    "start_year": 2020,
+                    "end_year": 2022,
+                    "date_scope": "role_exact",
+                    "as_of_date": date(2024, 5, 1),
+                    "spicyentities_org_id": "org-clean",
+                    "spicyentities_org_match_tier": "exact",
+                    "attachment_status": "accepted_at_appearance",
+                    "audience": "public",
+                },
+                {
+                    "claim_id": "c-dup-2",
+                    "witness_key": w_ok,
+                    "body_sha": bsha,
+                    "byte_start": qs,
+                    "byte_end": qe,
+                    "evidence_quote": q_acme,
+                    "claim_type": "fiduciary",
+                    "role": "Trustee",
+                    "organization": "Acme Corp",
+                    "normalized_organization": "acme corp",
+                    "start_year": 2020,
+                    "end_year": 2023,
+                    "date_scope": "role_exact",
+                    "as_of_date": date(2024, 5, 1),
+                    "spicyentities_org_id": "org-clean",
+                    "spicyentities_org_match_tier": "exact",
+                    "attachment_status": "accepted_at_appearance",
+                    "audience": "public",
+                },
+            ],
+            schema=claims_schema,
+        ),
+    )
+
+    def _matcher(raw: str | None, _norm: str | None) -> _StubMatch | None:
+        if raw == "Secondary Disputed Corp":
+            return _StubMatch(org_id="org-sec-disputed", match_tier="exact")
+        if raw == "Acme Corp":
+            return _StubMatch(org_id="org-clean", match_tier="exact")
+        if raw == "LEI Corp":
+            return _StubMatch(org_id="org-lei-only", match_tier="exact")
+        return None
+
+    connector = CtWitnessDisclosuresConnector(
+        claims_pin=claims_pin,
+        bodies_pin=bodies_pin,
+        appearances_pin=appearances_pin,
+        expected_parser_version="ct-pdf@2",
+        matcher_fn=_matcher,
+    )
+    out = connector.extract(
+        ConnectorContext(
+            as_of=date(2026, 12, 23),
+            base_tables={
+                "linked/organizations": base_dir / "orgs.parquet",
+                "linked/people": base_dir / "people.parquet",
+                "linked/entity-identifiers": base_dir / "ids.parquet",
+            },
+            scratch_dir=tmp_path / "scratch",
+        )
+    )
+
+    rels = out.rel_claim.to_pylist()
+    assert len(rels) == 1
+    assert rels[0]["relationship_type"] == "fiduciary_of"
+    assert rels[0]["object_identifier"] == "ACME11111111"
+    assert rels[0]["observation_count"] == 2
+    assert rels[0]["valid_through"] == date(2023, 12, 31)
+
+    queues = out.judgement_or_queue.to_pylist()
+    assert len(queues) == 4
+    by_claim = {json.loads(q["locator"].split("#", 1)[1])["claim_id"]: q for q in queues}
+    assert by_claim["c-sec-disputed-active"]["category"] == "ct-disclosure-hearing-hold"
+    assert by_claim["c-sec-disputed-replay"]["category"] == "ct-disclosure-hearing-hold"
+    assert by_claim["c-inv-fiduciary"]["category"] == "ct-disclosure-invalid-dates"
+    assert by_claim["c-lei-anchor"]["category"] == "ct-disclosure-unverified-held"
+
+    # P2-4: mismatched expected_parser_version MUST fail closed!
+    with pytest.raises(ValueError, match="Stale parser_version"):
+        CtWitnessDisclosuresConnector(
+            claims_pin=claims_pin,
+            bodies_pin=bodies_pin,
+            appearances_pin=appearances_pin,
+            expected_parser_version="ct-pdf@999",
+        ).extract(
+            ConnectorContext(
+                as_of=date(2026, 12, 23),
+                base_tables={
+                    "linked/organizations": base_dir / "orgs.parquet",
+                    "linked/people": base_dir / "people.parquet",
+                    "linked/entity-identifiers": base_dir / "ids.parquet",
+                },
+                scratch_dir=tmp_path / "scratch2",
+            )
+        )
+
+
+def test_ct_disclosures_p1_exact_v1_manifest_pin_ignores_sibling_v2_decoy(tmp_path: Path) -> None:
+    """P1-3 regression: pinning publication.v1.json parses exact SHA-verified bytes even when a
+    decoy publication.v2.json sits in the same directory."""
+    from spicyentities.connectors.ct_disclosures import (
+        _connect_duckdb,
+        _register_public_release_v2_or_v1,
+    )
+
+    pub_dir = tmp_path / "pub_mix"
+    (pub_dir / "tables").mkdir(parents=True)
+
+    orgs_p = pub_dir / "tables" / "organizations.parquet"
+    ppl_p = pub_dir / "tables" / "people.parquet"
+    ids_p = pub_dir / "tables" / "entity-identifiers.parquet"
+    lbls_p = pub_dir / "tables" / "entity-labels.parquet"
+    rels_p = pub_dir / "tables" / "projected-relationships.parquet"
+    pq.write_table(
+        pa.table({
+            "org_id": ["org-v1-only"],
+            "org_kind": ["sam_registrant"],
+            "status": ["active"],
+            "audience": ["publishable"],
+        }),
+        orgs_p,
+    )
+    pq.write_table(
+        pa.table({
+            "person_id": ["per-v1"],
+            "status": ["active"],
+            "audience": ["publishable"],
+        }),
+        ppl_p,
+    )
+    pq.write_table(
+        pa.table({
+            "entity_kind": ["organization"],
+            "org_id": ["org-v1-only"],
+            "person_id": [None],
+            "source_system": ["sam"],
+            "source_identifier": ["V1ONLY111111"],
+            "is_primary": [True],
+            "valid_through": pa.array([None], type=pa.date32()),
+            "audience": ["publishable"],
+        }),
+        ids_p,
+    )
+    pq.write_table(
+        pa.table({
+            "entity_kind": ["organization"],
+            "entity_id": ["org-v1-only"],
+            "label_kind": ["alias"],
+            "label": ["V1 Only Org"],
+            "audience": ["publishable"],
+        }),
+        lbls_p,
+    )
+    pq.write_table(
+        pa.table({
+            "relationship_type": pa.array([], type=pa.string()),
+            "subject_id": pa.array([], type=pa.string()),
+            "object_id": pa.array([], type=pa.string()),
+            "audience": pa.array([], type=pa.string()),
+        }),
+        rels_p,
+    )
+
+    lock_sha = "7" * 64
+    v1_doc = {
+        "schemaVersion": "spicyentities.publication.v1",
+        "releaseId": "rel-v1-exact",
+        "lockSha256": lock_sha,
+        "publishedAt": "2026-12-23T00:00:00Z",
+        "privacyAudit": {"passed": True},
+        "tables": {
+            "organizations": {
+                "path": "tables/organizations.parquet",
+                "audience": "publishable",
+                "sha256": sha256(orgs_p.read_bytes()).hexdigest(),
+                "bytes": orgs_p.stat().st_size,
+                "rows": 1,
+            },
+            "people": {
+                "path": "tables/people.parquet",
+                "audience": "publishable",
+                "sha256": sha256(ppl_p.read_bytes()).hexdigest(),
+                "bytes": ppl_p.stat().st_size,
+                "rows": 1,
+            },
+            "entity_identifiers": {
+                "path": "tables/entity-identifiers.parquet",
+                "audience": "publishable",
+                "sha256": sha256(ids_p.read_bytes()).hexdigest(),
+                "bytes": ids_p.stat().st_size,
+                "rows": 1,
+            },
+            "entity_labels": {
+                "path": "tables/entity-labels.parquet",
+                "audience": "publishable",
+                "sha256": sha256(lbls_p.read_bytes()).hexdigest(),
+                "bytes": lbls_p.stat().st_size,
+                "rows": 1,
+            },
+            "projected_relationships": {
+                "path": "tables/projected-relationships.parquet",
+                "audience": "publishable",
+                "sha256": sha256(rels_p.read_bytes()).hexdigest(),
+                "bytes": rels_p.stat().st_size,
+                "rows": 0,
+            },
+        },
+    }
+    v1_path = pub_dir / "publication.v1.json"
+    v1_bytes = json.dumps(v1_doc).encode("utf-8")
+    v1_path.write_bytes(v1_bytes)
+
+    # Plant a corrupt decoy publication.v2.json right next to publication.v1.json!
+    (pub_dir / "publication.v2.json").write_text('{"schemaVersion": 2, "broken": true}', encoding="utf-8")
+
+    con = _connect_duckdb(tmp_path / "duckdb-tmp")
+    try:
+        rel_id, got_lock = _register_public_release_v2_or_v1(
+            con,
+            publication_pin={"path": str(v1_path), "sha256": sha256(v1_bytes).hexdigest()},
+            expected_lock=lock_sha,
+        )
+        assert rel_id == "rel-v1-exact"
+        assert got_lock == lock_sha
+        rows = con.execute("SELECT org_id FROM organizations").fetchall()
+        assert rows == [("org-v1-only",)]
+    finally:
+        con.close()

@@ -231,14 +231,14 @@ def test_fac_extract_enforces_all_guards_and_glob_safe_paths(tmp_path: Path) -> 
     assert output.entity_obs.num_rows == 0
     assert output.rel_claim.num_rows == 0
 
-    # Check non-merge EIN attachments (clean + split SAM + bare-EIN SAM; NEVER self-audit, multi-ID, or conflict).
+    # Check non-merge EIN attachments:
+    # - A1B2C3D4E5F6 -> 541234567 attaches cleanly;
+    # - B2C3D4E5F6G7 (316025986) and C3D4E5F6G7H8 (751234567) are owned by distinct IPEDS orgs in base_ids
+    #   so P1-5 ein_held_by_other_org blocks bare id_claim attachment (B2C3D4E5F6G7 still gets split judgement!);
+    # - Self-audit, multi-UEI, multi-EIN, and conflicting EIN NEVER attach.
     id_rows = output.id_claim.to_pylist()
     attached_pairs = {(r["anchor_identifier"], r["source_identifier"]) for r in id_rows}
-    assert ("A1B2C3D4E5F6", "541234567") in attached_pairs
-    assert ("B2C3D4E5F6G7", "316025986") in attached_pairs
-    assert ("C3D4E5F6G7H8", "751234567") in attached_pairs
-    # Self-audit, multi-UEI, multi-EIN, and conflicting EIN must NEVER attach.
-    assert not any(r["anchor_identifier"] in {"E5F6G7H8J9K1", "F6G7H8J9K1L2", "G7H8J9K1L2M3", "D4E5F6G7H8J9"} for r in id_rows)
+    assert attached_pairs == {("A1B2C3D4E5F6", "541234567")}
     assert all(r["source_system"] == "ein" and r["is_primary"] is False for r in id_rows)
     assert all(r["method_version"] == FAC_METHOD_EIN for r in id_rows)
 
@@ -290,3 +290,128 @@ def test_fac_rejects_tampered_pin_digest(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         FacSingleAuditConnector().extract(ctx)
+
+
+def test_fac_p1_shared_ein_multi_id_inconsistency_and_conflicting_ipeds(tmp_path: Path) -> None:
+    """P1-5 & P2-1 regressions:
+    1) Batch shared-EIN across two SAM UEIs is blocked from id_claim and held;
+    2) Conflicting EIN on a multi-ID report prevents a sibling clean report for the same UEI from attaching;
+    3) Existing conflicting ipeds_unitid on a SAM org blocks positive split judgement."""
+    base_dir = tmp_path / "base"
+    base_dir.mkdir()
+    orgs_path = base_dir / "organizations.parquet"
+    ids_path = base_dir / "entity-identifiers.parquet"
+    labels_path = base_dir / "entity-labels.parquet"
+
+    pq.write_table(
+        pa.table({
+            "org_id": [
+                "org-batch-1",
+                "org-batch-2",
+                "org-multi-hide",
+                "org-sam-has-ipeds",
+                "org-ipeds-target",
+            ],
+            "canonical_name": [
+                "Batch Org One",
+                "Batch Org Two",
+                "Multi Hide Institute",
+                "Eastern State University",
+                "Eastern State University",
+            ],
+            "org_kind": [
+                "sam_registrant",
+                "sam_registrant",
+                "sam_registrant",
+                "sam_registrant",
+                "ipeds_institution",
+            ],
+            "state": ["VA", "VA", "MD", "NC", "NC"],
+            "status": ["active"] * 5,
+            "audience": ["publishable"] * 5,
+        }),
+        orgs_path,
+    )
+    pq.write_table(
+        pa.table({
+            "entity_kind": ["organization"] * 7,
+            "org_id": [
+                "org-batch-1",
+                "org-batch-2",
+                "org-multi-hide",
+                "org-sam-has-ipeds",
+                "org-sam-has-ipeds",
+                "org-ipeds-target",
+                "org-ipeds-target",
+            ],
+            "source_system": [
+                "sam",
+                "sam",
+                "sam",
+                "sam",
+                "ipeds_unitid",
+                "ipeds_unitid",
+                "ein",
+            ],
+            "source_identifier": [
+                "BATCH1111111",
+                "BATCH2222222",
+                "MULT13333333",
+                "C1NFL4444444",
+                "999001",
+                "999002",
+                "831234567",
+            ],
+            "is_primary": [True, True, True, True, False, True, False],
+            "valid_from": pa.array([None] * 7, type=pa.date32()),
+            "valid_through": pa.array([None] * 7, type=pa.date32()),
+        }),
+        ids_path,
+    )
+    pq.write_table(
+        pa.table({
+            "entity_kind": pa.array([], type=pa.string()),
+            "entity_id": pa.array([], type=pa.string()),
+            "label_kind": pa.array([], type=pa.string()),
+            "label": pa.array([], type=pa.string()),
+        }),
+        labels_path,
+    )
+
+    csv_text = "\n".join([
+        "report_id,audit_year,fac_accepted_date,fy_start_date,fy_end_date,auditee_uei,auditee_ein,auditor_ein,is_public,resubmission_status,resubmission_version,is_multiple_eins,is_additional_ueis,is_secondary_auditors,auditee_name,auditee_state",
+        # 1) Batch shared-EIN across two distinct SAM UEIs -> BOTH blocked!
+        "R-B1,2025,2025-10-01,2024-07-01,2025-06-30,BATCH1111111,811234567,991111111,t,most_recent,1,No,No,No,Batch Org One,VA",
+        "R-B2,2025,2025-10-01,2024-07-01,2025-06-30,BATCH2222222,811234567,991111112,t,most_recent,1,No,No,No,Batch Org Two,VA",
+        # 2) Same UEI reports 821111111 on clean report and 822222222 on multi-ID report -> inconsistent_reported_ein!
+        "R-M1,2025,2025-10-01,2024-07-01,2025-06-30,MULT13333333,821111111,991111113,t,most_recent,1,No,No,No,Multi Hide Institute,MD",
+        "R-M2,2025,2025-10-02,2024-07-01,2025-06-30,MULT13333333,822222222,991111113,t,most_recent,1,Yes,No,No,Multi Hide Institute,MD",
+        # 3) SAM org already holds ipeds_unitid=999001, shares EIN+name+state with ipeds_unitid=999002 -> held, NOT merged!
+        "R-C1,2025,2025-10-01,2024-07-01,2025-06-30,C1NFL4444444,831234567,991111114,t,most_recent,1,No,No,No,Eastern State University,NC",
+    ]) + "\n"
+
+    pin = _write_pin(tmp_path / "general.csv", csv_text.encode("utf-8"))
+    out = FacSingleAuditConnector().extract(
+        ConnectorContext(
+            as_of=date(2026, 12, 23),
+            base_tables={
+                "linked/organizations": orgs_path,
+                "linked/entity-identifiers": ids_path,
+                "linked/entity-labels": labels_path,
+            },
+            scratch_dir=tmp_path / "scratch",
+            input_pins={"fac_general": pin},
+        )
+    )
+
+    # Zero id_claims and zero positive judgements!
+    assert out.id_claim.num_rows == 0
+    jq = out.judgement_or_queue.to_pylist()
+    assert not any(r["record_kind"] == "judgement" for r in jq)
+
+    by_left_cat = {(r["left_source_identifier"], r["category"]) for r in jq}
+    assert ("BATCH1111111", "fac-ein-conflict-held") in by_left_cat
+    assert ("BATCH2222222", "fac-ein-conflict-held") in by_left_cat
+    assert ("MULT13333333", "fac-ein-conflict-held") in by_left_cat
+    assert ("MULT13333333", "fac-multi-id-held") in by_left_cat
+    assert ("C1NFL4444444", "fac-split-bare-ein-held") in by_left_cat

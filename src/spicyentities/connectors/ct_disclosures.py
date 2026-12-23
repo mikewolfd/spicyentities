@@ -64,7 +64,14 @@ from spicyentities.connector_spec import (
     validate_arrow_table_schema,
     verify_input_pin,
 )
-from spicyentities.entity_graph import _load_public_release, _public_table
+from spicyentities.entity_graph import (
+    PUBLICATION_V2_SCHEMA_VERSION,
+    _GraphTablePartPin,
+    _GraphTablePin,
+    _LoadedPublicRelease,
+    _parse_local_publication_v2,
+    _public_table,
+)
 from spicyentities.guards import DISPUTED_HEARING_UEIS, WITNESS_REVISION_HOLDS
 from spicyentities.hearing_representation import (
     AMBIGUOUS_LABELS,
@@ -99,11 +106,27 @@ _PUBLIC_TABLES_REQUIRED: tuple[str, ...] = (
     "projected_relationships",
 )
 
+ALLOWED_CT_ORG_SYSTEMS: tuple[str, ...] = (
+    "federal_agencies",
+    "house_committee",
+    "courtlistener_court",
+    "sam",
+    "sec",
+    "ipeds_unitid",
+    "ipeds_system",
+    "fdic_cert",
+    "ror",
+    "fec_committee",
+)
+
+_MIN_VALID_YEAR = 1700
+_MAX_VALID_YEAR = 2100
+
 _DEFAULT_VISUAL_REVIEW = RawVisualReviewRef(
     ticket_id="ss-4gai",
     review_doc_path="evaluation/visual-reviews/ct-witness-disclosures.md",
-    original_path="raw/congressional-tech/witness_career_claims.parquet",
-    original_sha256="0" * 64,
+    original_path="WIT-S1/raw/ct-release-679a3112/witnesses.parquet",
+    original_sha256="aa93f0907b020a3e043dfa4826859d48f5b62a8b4010d5dad3224c88fd0fd784",
     locator_or_page="witness_career_claims.parquet#claim_type=employment",
     viewed_image_path="evaluation/visual-reviews/ct-disclosure-passage-sample.png",
     sample_limits=(
@@ -198,16 +221,92 @@ def _require_zero(con: duckdb.DuckDBPyConnection, query: str, reason: str) -> No
         raise ValueError(reason)
 
 
+def _parse_verified_v1_manifest(
+    manifest: Mapping[str, Any], *, public_dir: Path
+) -> _LoadedPublicRelease:
+    """Fail-closed parser for exact SHA-verified ``publication.v1.json`` bytes."""
+    if not isinstance(manifest, Mapping):
+        raise ValueError("publication.v1.json must be a JSON object")
+    if manifest.get("schemaVersion") != "spicyentities.publication.v1":
+        raise ValueError(
+            f"Unsupported publication schemaVersion {manifest.get('schemaVersion')!r}; "
+            f"expected 'spicyentities.publication.v1' or {PUBLICATION_V2_SCHEMA_VERSION!r}"
+        )
+    privacy = manifest.get("privacyAudit")
+    if not isinstance(privacy, Mapping) or privacy.get("passed") is not True:
+        raise ValueError("Fail-closed privacy refusal: publication.v1.json missing privacyAudit.passed == true")
+    release_id = str(manifest.get("releaseId") or "")
+    lock_sha256 = str(manifest.get("lockSha256") or "")
+    published_at = str(manifest.get("publishedAt") or "")
+    if not release_id or not is_hex64(lock_sha256) or not published_at:
+        raise ValueError("publication.v1.json missing valid releaseId, lockSha256, or publishedAt")
+    tables = manifest.get("tables")
+    if not isinstance(tables, Mapping) or not tables:
+        raise ValueError("publication.v1.json missing non-empty tables mapping")
+
+    pdir = public_dir.resolve(strict=True)
+    parsed_tables: dict[str, _GraphTablePin] = {}
+    for name in _PUBLIC_TABLES_REQUIRED:
+        entry = tables.get(name)
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"Public publication missing required table: {name}")
+        audience = str(entry.get("audience") or "")
+        if audience != "publishable":
+            raise ValueError(f"Not a public table in the selected release: {name}")
+        rel_path = str(entry.get("path") or "")
+        if not rel_path or rel_path.startswith("/") or ".." in Path(rel_path).parts:
+            raise ValueError(f"{name}: unsafe relative path {rel_path!r}")
+        local_path = (pdir / rel_path).resolve()
+        if not local_path.is_relative_to(pdir):
+            raise ValueError(f"{name}: path escapes public_dir: {rel_path!r}")
+        t_sha = str(entry.get("sha256") or "")
+        t_size = int(entry.get("size", entry.get("bytes", -1)))
+        t_rows = int(entry.get("rows", -1))
+        if not is_hex64(t_sha) or t_size < 0 or t_rows < 0:
+            raise ValueError(f"{name}: invalid sha256, size, or rows in publication.v1.json")
+        part = _GraphTablePartPin(
+            part_id="single",
+            local_path=local_path,
+            sha256=t_sha,
+            size=t_size,
+            rows=t_rows,
+            partition_values={},
+        )
+        parsed_tables[name] = _GraphTablePin(
+            table_name=name,
+            sha256=t_sha,
+            size=t_size,
+            rows=t_rows,
+            audience=audience,
+            parts=(part,),
+            partition_keys=(),
+            local_path=local_path,
+        )
+    return _LoadedPublicRelease(
+        schema_version=str(manifest.get("schemaVersion") or "spicyentities.publication.v1"),
+        release_id=release_id,
+        lock_sha256=lock_sha256,
+        published_at=published_at,
+        tables=parsed_tables,
+    )
+
+
 def _register_public_release_v2_or_v1(
     con: duckdb.DuckDBPyConnection,
     *,
     publication_pin: Mapping[str, Any],
     expected_lock: str,
 ) -> tuple[str, str]:
-    """Load public registry tables supporting BOTH ``publication.v2.json`` ``parts[]`` and ``v1``."""
+    """Load public registry tables directly from exact SHA-verified bytes of ``publication_pin``."""
     pub_path = _checked_file(Path(publication_pin["path"]), str(publication_pin["sha256"]))
-    pub_dir = pub_path.parent
-    loaded = _load_public_release(pub_dir)
+    manifest = json.loads(pub_path.read_bytes())
+    if not isinstance(manifest, Mapping):
+        raise ValueError("Publication manifest must be a JSON object")
+    pub_dir = pub_path.parent.resolve(strict=True)
+    if manifest.get("schemaVersion") == PUBLICATION_V2_SCHEMA_VERSION:
+        loaded = _parse_local_publication_v2(manifest, public_dir=pub_dir)
+    else:
+        loaded = _parse_verified_v1_manifest(manifest, public_dir=pub_dir)
     if loaded.lock_sha256 != expected_lock or not expected_lock:
         raise ValueError("Incompatible registry lockSha256")
     for name in _PUBLIC_TABLES_REQUIRED:
@@ -329,20 +428,34 @@ def _compare_disclosures_sql(
 ) -> None:
     """Core Wave 0T hardened comparison SQL with BLOB byte-slicing & hearing-hold checks."""
     missing_rev_state = "held" if require_revision else "unverified"
+    allowed_org_sys_sql = ", ".join(f"'{s}'" for s in ALLOWED_CT_ORG_SYSTEMS)
     con.execute(
         f"""
         CREATE TEMP VIEW orgs AS
         SELECT org_id, org_kind FROM organizations
         WHERE status = 'active' AND audience = 'publishable';
 
+        -- Restrict org_anchors strictly to CT RELATIONSHIP_TYPES allowed object systems.
         CREATE TEMP VIEW org_anchors AS
         SELECT
             org_id,
             source_system AS anchor_system,
             source_identifier AS anchor_identifier
         FROM entity_identifiers
-        WHERE entity_kind = 'organization' AND is_primary = TRUE AND valid_through IS NULL
+        WHERE entity_kind = 'organization'
+          AND is_primary = TRUE
+          AND valid_through IS NULL
+          AND source_system IN ({allowed_org_sys_sql})
         QUALIFY COUNT(*) OVER (PARTITION BY org_id) = 1;
+
+        -- Detect DISPUTED_HEARING_UEIS across ALL entity_identifiers (primary OR secondary!).
+        CREATE TEMP VIEW disputed_org_ids AS
+        SELECT DISTINCT i.org_id
+        FROM entity_identifiers AS i
+        JOIN disputed_ueis AS du ON du.uei = upper(trim(coalesce(i.source_identifier, '')))
+        WHERE i.entity_kind = 'organization'
+          AND i.source_system = 'sam'
+          AND i.org_id IS NOT NULL;
 
         CREATE TEMP VIEW persons AS
         SELECT
@@ -391,7 +504,7 @@ def _compare_disclosures_sql(
             ) AS passage_verified,
             (
                 hw.witness_key IS NOT NULL
-                OR (oa.anchor_system = 'sam' AND du.uei IS NOT NULL)
+                OR d_act.org_id IS NOT NULL
             ) AS hearing_hold_blocked,
             CASE
                 WHEN c.attachment_status IS DISTINCT FROM 'accepted_at_appearance' THEN 'unattached'
@@ -417,7 +530,7 @@ def _compare_disclosures_sql(
         LEFT JOIN orgs AS o ON o.org_id = c.spicyentities_org_id
         LEFT JOIN org_anchors AS oa ON oa.org_id = o.org_id
         LEFT JOIN held_witness_keys AS hw ON hw.witness_key = c.witness_key
-        LEFT JOIN disputed_ueis AS du ON du.uei = upper(coalesce(oa.anchor_identifier, ''))
+        LEFT JOIN disputed_org_ids AS d_act ON d_act.org_id = o.org_id
         WHERE c.claim_type IN ('listed_affiliation', 'employment', 'fiduciary', 'represented_entity');
         """
     )
@@ -482,7 +595,8 @@ def _compare_disclosures_sql(
         ),
         assessed AS (
             SELECT
-                c.*,
+                c.* EXCLUDE (hearing_hold_blocked),
+                (c.hearing_hold_blocked OR d_rep.org_id IS NOT NULL) AS hearing_hold_blocked,
                 s.target AS replay_org_id,
                 s.tier AS replay_tier,
                 o.org_kind AS replay_kind,
@@ -498,7 +612,7 @@ def _compare_disclosures_sql(
                     FALSE
                 ) AS both_role_years,
                 CASE
-                    WHEN c.hearing_hold_blocked THEN 'hearing_hold'
+                    WHEN c.hearing_hold_blocked OR d_rep.org_id IS NOT NULL THEN 'hearing_hold'
                     WHEN c.comparison_person_id IS NULL THEN 'person_review'
                     WHEN c.appearance IN ('held', 'unattached') THEN 'appearance_review'
                     WHEN c.original_org_id IS NOT NULL AND c.active_org_id IS NULL THEN 'inactive_original'
@@ -514,6 +628,7 @@ def _compare_disclosures_sql(
             LEFT JOIN suggestions AS s USING (claim_id)
             LEFT JOIN orgs AS o ON o.org_id = s.target
             LEFT JOIN org_anchors AS oa ON oa.org_id = o.org_id
+            LEFT JOIN disputed_org_ids AS d_rep ON d_rep.org_id = s.target
             LEFT JOIN prior AS p ON c.person_id = p.person_id AND c.active_org_id = p.org_id
             LEFT JOIN listing AS l ON l.witness_key = c.witness_key AND l.person_id = c.person_id
         )
@@ -642,6 +757,7 @@ class CtWitnessDisclosuresConnector:
     appearances_pin: ConnectorInputPin | None = None
     house_oath_pin: ConnectorInputPin | None = None
     publication_pin: Mapping[str, Any] | None = None
+    expected_parser_version: str | None = None
     matcher_fn: Callable[[str | None, str | None], OrgMatcherResult | None] | None = None
     require_revision: bool = True
     name: str = "ct-witness-disclosures"
@@ -716,6 +832,10 @@ class CtWitnessDisclosuresConnector:
         extra_holds: set[str] = set()
         if house_oath_pin is not None:
             oath_doc = json.loads(house_oath_pin.path.read_bytes())
+            if not isinstance(oath_doc, Mapping) or oath_doc.get("schema_version") != 1:
+                raise ValueError(
+                    f"Invalid house_oath_pin schema_version: {oath_doc.get('schema_version')!r} (expected 1)"
+                )
             for item in oath_doc.get("corrections", ()):
                 if item.get("testified") is False and item.get("witness_key"):
                     extra_holds.add(str(item["witness_key"]))
@@ -796,9 +916,26 @@ class CtWitnessDisclosuresConnector:
                 _register_parquet_glob_safe(con, "body_source", bodies_pin.path)
                 _require_zero(
                     con,
-                    "SELECT body_sha FROM body_source WHERE text IS NULL OR sha256(text) IS DISTINCT FROM text_sha256",
-                    "Stale or corrupted passage body digest",
+                    """
+                    SELECT body_sha FROM body_source
+                    WHERE text IS NULL
+                       OR sha256(text) IS DISTINCT FROM text_sha256
+                       OR nullif(trim(coalesce(parser_version, '')), '') IS NULL
+                    """,
+                    "Stale, missing parser_version, or corrupted passage body digest",
                 )
+                if self.expected_parser_version is not None:
+                    mismatch_parser = int(
+                        con.execute(
+                            "SELECT COUNT(*) FROM body_source WHERE parser_version IS DISTINCT FROM ?",
+                            [self.expected_parser_version],
+                        ).fetchone()[0]
+                    )
+                    if mismatch_parser > 0:
+                        raise ValueError(
+                            f"Stale parser_version in bodies_pin ({mismatch_parser} row(s) != "
+                            f"{self.expected_parser_version!r})"
+                        )
                 _require_zero(
                     con,
                     "SELECT body_sha FROM body_source GROUP BY 1 HAVING COUNT(*) <> 1",
@@ -859,7 +996,7 @@ class CtWitnessDisclosuresConnector:
 
         rel_rows: list[dict[str, Any]] = []
         queue_rows: list[dict[str, Any]] = []
-        seen_episode_keys: set[tuple[str, str, str, date]] = set()
+        episode_index_by_key: dict[tuple[str, str, str, date], int] = {}
 
         for (
             claim_id,
@@ -903,11 +1040,28 @@ class CtWitnessDisclosuresConnector:
             org_text = str(organization or "")
             role_text = str(role or "")
             norm_org = normalize_org_label(org_text)
+            confirmed_entry = HEARING_CONFIRMED_PARTIES.get(str(witness_key))
+            confirmed_target_matches = (
+                confirmed_entry is not None
+                and active_org_system == confirmed_entry[1]
+                and active_org_identifier == confirmed_entry[2]
+            )
             role_blocked = (
                 claim_type in ("listed_affiliation", "represented_entity")
                 and (unsupported_role(role_text, org_text) or norm_org in AMBIGUOUS_LABELS)
-                and witness_key not in HEARING_CONFIRMED_PARTIES
+                and not confirmed_target_matches
             )
+
+            # Validate start_year / end_year bounds across ALL 4 predicates (no inverted or out-of-range years!).
+            invalid_date_range = False
+            if start_year is not None and not (_MIN_VALID_YEAR <= int(start_year) <= _MAX_VALID_YEAR):
+                invalid_date_range = True
+            if end_year is not None and not (_MIN_VALID_YEAR <= int(end_year) <= _MAX_VALID_YEAR):
+                invalid_date_range = True
+            if start_year is not None and end_year is not None and int(start_year) > int(end_year):
+                invalid_date_range = True
+            if start_year is None and end_year is not None:
+                invalid_date_range = True
 
             # Determine if this claim qualifies to emit a verified relationship edge.
             can_emit_edge = (
@@ -916,6 +1070,7 @@ class CtWitnessDisclosuresConnector:
                 and bool(passage_verified)
                 and not bool(hearing_hold_blocked)
                 and not role_blocked
+                and not invalid_date_range
                 and active_org_system is not None
                 and active_org_identifier is not None
                 and not bool(missing_employment_period)
@@ -962,9 +1117,19 @@ class CtWitnessDisclosuresConnector:
                     f"{active_org_system}:{active_org_identifier}",
                     valid_from,
                 )
-                if ep_key in seen_episode_keys:
+                if ep_key in episode_index_by_key:
+                    existing = rel_rows[episode_index_by_key[ep_key]]
+                    existing["observation_count"] += 1
+                    if valid_through is not None and (
+                        existing["valid_through"] is None or valid_through > existing["valid_through"]
+                    ):
+                        existing["valid_through"] = valid_through
+                    existing["first_observed_on"] = min(existing["first_observed_on"], valid_from, obs_day)
+                    existing["last_observed_on"] = max(
+                        existing["last_observed_on"], valid_through or obs_day, obs_day
+                    )
                     continue
-                seen_episode_keys.add(ep_key)
+                episode_index_by_key[ep_key] = len(rel_rows)
                 rel_rows.append({
                     "relationship_type": predicate,
                     "subject_kind": "person",
@@ -998,6 +1163,9 @@ class CtWitnessDisclosuresConnector:
             elif role_blocked:
                 reason = "Unsupported role or ambiguous hearing label per hearing_representation.py"
                 category = "ct-disclosure-hearing-hold"
+            elif invalid_date_range:
+                reason = f"Inverted or out-of-range start_year={start_year}/end_year={end_year} held"
+                category = "ct-disclosure-invalid-dates"
             elif missing_employment_period:
                 reason = "dated_employment_gap: employment claim lacks role_exact start_year/end_year (Kill #7)"
                 category = "ct-disclosure-dated-employment-gap"
@@ -1007,6 +1175,9 @@ class CtWitnessDisclosuresConnector:
             elif state == "candidate":
                 reason = f"Org-matcher proposal ({replay_tier or 'matcher'}) requires audit before landing"
                 category = "ct-disclosure-matcher-proposal"
+            elif state == "reported" and (active_org_system is None or active_org_identifier is None):
+                reason = "Resolved organization anchor is outside CT RELATIONSHIP_TYPES allowed systems"
+                category = "ct-disclosure-unverified-held"
             else:
                 reason = f"Disclosure claim state={state}, appearance={appearance} held for review"
                 category = "ct-disclosure-unverified-held"

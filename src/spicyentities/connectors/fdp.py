@@ -91,11 +91,10 @@ _DEFAULT_VISUAL_REVIEW = RawVisualReviewRef(
     locator_or_page="fdp_clearinghouse_organizations.parquet#uei",
     viewed_image_path="evaluation/visual-reviews/fdp-clearinghouse-sample.png",
     sample_limits=(
-        "Bounded visual review of FDP Expanded Clearinghouse active university UEI profiles "
-        "(376 active UEIs), verifying legal_name/common_name, SUNY UEI, and strict campus vs "
-        "separate research foundation separation."
+        "Pending 2-INT attachment of pinned FDP Clearinghouse SHA-256 and rendered visual review "
+        "(376 active university UEIs, SUNY UEI, and strict campus vs separate foundation separation)."
     ),
-    disposition="valid",
+    disposition="unresolved_gap",
 )
 
 
@@ -618,6 +617,35 @@ class FdpClearinghouseConnector:
                         "audience": "internal_evidence_only",
                         "category": "fdp-foundation-blocked",
                         "reason": "SAM UEI belongs to a separate university foundation; campus merge forbidden",
+                        "locator": locator,
+                        "disposition": "held",
+                        "ruling": FDP_QUEUE_RULING,
+                        "source_sha256": actual_sha,
+                    })
+                    continue
+
+                conflicting_existing_ueis = sorted(target_org["sam_ueis"] - {uei})
+                if conflicting_existing_ueis:
+                    jq_rows.append({
+                        "record_kind": "review_queue",
+                        "entity_kind": "organization",
+                        "left_source_system": "sam",
+                        "left_source_identifier": uei,
+                        "right_source_system": target_org["anchor_system"],
+                        "right_source_identifier": target_org["anchor_identifier"],
+                        "verdict_or_proposed": "hold",
+                        "evidence_grade": None,
+                        "method_version": FDP_METHOD_VERSION,
+                        "actor": FDP_ACTOR,
+                        "created_at": created_at,
+                        "retracted_at": None,
+                        "rationale_or_detail": (
+                            f"Target {target_org['canonical_name']!r} already holds different SAM UEI(s): "
+                            f"{conflicting_existing_ueis}; refusing conflicting UEI {uei}"
+                        ),
+                        "audience": "internal_evidence_only",
+                        "category": "fdp-conflicting-uei-held",
+                        "reason": "Target university already holds a different SAM UEI (once_per_entity conflict)",
                         "locator": locator,
                         "disposition": "held",
                         "ruling": FDP_QUEUE_RULING,

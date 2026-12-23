@@ -25,6 +25,7 @@ from spicyentities.connector_spec import (
 )
 from spicyentities.connectors.schedule_r_canary import (
     CANARY_ARCHIVE_SHA256,
+    MAX_CANARY_ARCHIVES,
     SCHEDULE_R_ASSERTER,
     SCHEDULE_R_QUEUE_RULING,
     SCHEDULE_R_VISUAL_REVIEW_REF,
@@ -110,6 +111,8 @@ def test_schedule_r_canary_visual_review_fragment_and_memory_limit(
     assert connector.raw_visual_review_ref == SCHEDULE_R_VISUAL_REVIEW_REF
     assert connector.raw_visual_review_ref.ticket_id == "ss-ff6a"
     assert connector.raw_visual_review_ref.original_sha256 == CANARY_ARCHIVE_SHA256
+    assert MAX_CANARY_ARCHIVES == 1
+    assert "ipeds_system" in connector.identifier_systems
 
     frag = json.loads(STREAM_2D_FRAGMENT.read_text(encoding="utf-8"))
     guards_frag = frag["guards_py"]
@@ -404,6 +407,127 @@ def test_schedule_r_canary_refuses_multi_archive_bulk_input(tmp_path: Path) -> N
     )
     with pytest.raises(ValueError, match="at most 1 local archive"):
         ScheduleRCanaryConnector().extract(ctx)
+
+
+def test_schedule_r_canary_refuses_missing_source_locator_and_holds_lei_filer(tmp_path: Path) -> None:
+    """P1-2 & P2-2 regressions: refuse missing source_locator_json, hold lei-anchored filer, strip placeholders."""
+    base_dir = tmp_path / "base"
+    base_dir.mkdir()
+    orgs_path = base_dir / "organizations.parquet"
+    ids_path = base_dir / "entity-identifiers.parquet"
+    pq.write_table(
+        pa.table({
+            "org_id": ["org-lei-filer", "org-sam-filer", "org-placeholder-target"],
+            "canonical_name": ["LEI Anchored Foundation", "Clean SAM Filer Inc", "Placeholder Test Org"],
+            "state": ["NY", "IN", "IN"],
+            "status": ["active"] * 3,
+            "audience": ["publishable"] * 3,
+        }),
+        orgs_path,
+    )
+    pq.write_table(
+        pa.table({
+            "entity_kind": ["organization"] * 6,
+            "org_id": [
+                "org-lei-filer",
+                "org-lei-filer",
+                "org-sam-filer",
+                "org-sam-filer",
+                "org-placeholder-target",
+                "org-placeholder-target",
+            ],
+            "source_system": ["lei", "ein", "sam", "ein", "sam", "ein"],
+            "source_identifier": [
+                "5493001KJTIIGC8Y1R12",
+                "131111222",
+                "CLEAN1111111",
+                "350883520",
+                "PLCHD2222222",
+                "999999902",
+            ],
+            "is_primary": [True, False, True, False, True, False],
+            "valid_from": pa.array([None] * 6, type=pa.date32()),
+            "valid_through": pa.array([None] * 6, type=pa.date32()),
+        }),
+        ids_path,
+    )
+    base_tables = {"linked/organizations": orgs_path, "linked/entity-identifiers": ids_path}
+
+    filings_tbl = pa.table({
+        "filing_id": ["F-LEI", "F-SAM"],
+        "ein": ["131111222", "350883520"],
+        "organization_name": ["LEI Anchored Foundation", "Clean SAM Filer Inc"],
+        "tax_year": ["2021", "2021"],
+        "tax_period_begin": ["2021-01-01", "2021-01-01"],
+        "tax_period_end": ["2021-12-31", "2021-12-31"],
+        "submission_year": [2023, 2023],
+    })
+    fl_pin = _pin_parquet(tmp_path / "fl.parquet", filings_tbl)
+
+    # 1) Missing source_locator_json column MUST fail closed!
+    sr_no_loc = pa.table({
+        "filing_id": ["F-SAM"],
+        "ein": ["350883520"],
+        "part": ["II"],
+        "source_element": ["IdRelatedTaxExemptOrgGrp"],
+        "organization_name": ["Some Affiliate"],
+        "related_ein_raw": [None],
+        "related_ein_status": ["absent"],
+        "controlled_organization": [False],
+        "entry_ordinal": [1],
+    })
+    with pytest.raises(ValueError, match="source_locator_json"):
+        ScheduleRCanaryConnector().extract(
+            ConnectorContext(
+                as_of=date(2026, 12, 23),
+                base_tables=base_tables,
+                scratch_dir=tmp_path / "s1",
+                input_pins={
+                    "schedule_r": _pin_parquet(tmp_path / "sr_noloc.parquet", sr_no_loc),
+                    "irs990_filings": fl_pin,
+                },
+            )
+        )
+
+    # 2) lei-anchored filer is held in review_queue (NEVER emits invalid 'lei' rel_claim!) AND
+    #    synthetic placeholder EIN 999999902 is stripped to org_mention!
+    canary_loc = json.dumps({"archive_sha256": f"sha256:{CANARY_ARCHIVE_SHA256}"})
+    sr_lei = pa.table({
+        "filing_id": ["F-LEI", "F-SAM"],
+        "ein": ["131111222", "350883520"],
+        "part": ["II", "II"],
+        "source_element": ["IdRelatedTaxExemptOrgGrp", "IdRelatedTaxExemptOrgGrp"],
+        "organization_name": ["Affiliate of LEI Filer", "Placeholder Test Org"],
+        "related_ein_raw": [None, "999999902"],
+        "related_ein_status": ["absent", "reported"],
+        "controlled_organization": [False, False],
+        "entry_ordinal": [1, 2],
+        "source_locator_json": [canary_loc, canary_loc],
+    })
+    out = ScheduleRCanaryConnector().extract(
+        ConnectorContext(
+            as_of=date(2026, 12, 23),
+            base_tables=base_tables,
+            scratch_dir=tmp_path / "s2",
+            input_pins={
+                "schedule_r": _pin_parquet(tmp_path / "sr_lei.parquet", sr_lei),
+                "irs990_filings": fl_pin,
+            },
+        )
+    )
+    rels = out.rel_claim.to_pylist()
+    assert len(rels) == 1
+    assert rels[0]["subject_system"] == "sam"
+    # Synthetic placeholder EIN 999999902 stripped -> org_mention!
+    assert rels[0]["object_system"] == "org_mention"
+    assert rels[0]["audience"] == "internal_evidence_only"
+
+    # LEI filer routed cleanly to review_queue!
+    jq = out.judgement_or_queue.to_pylist()
+    assert len(jq) == 1
+    assert jq[0]["category"] == "schedule-r-unsupported-anchor"
+    assert jq[0]["left_source_system"] == "lei"
+    assert jq[0]["disposition"] == "held"
 
 
 def test_wave2d_zero_private_paths_in_tracked_files() -> None:

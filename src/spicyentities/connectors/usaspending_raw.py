@@ -209,6 +209,20 @@ def recover_action_date_triples(
     if observed_span_episodes.num_rows == 0:
         return ACTION_DATE_TRIPLES_SCHEMA.empty_table()
 
+    # Early-exit BEFORE extracting the ZIP when no observed_span rows exist!
+    check_con = _connect_duckdb()
+    try:
+        check_con.register("episodes_pre", observed_span_episodes)
+        has_observed = int(
+            check_con.execute(
+                "SELECT COUNT(*) FROM episodes_pre WHERE validity_basis = 'observed_span'"
+            ).fetchone()[0]
+        )
+    finally:
+        check_con.close()
+    if has_observed == 0:
+        return ACTION_DATE_TRIPLES_SCHEMA.empty_table()
+
     owned_tmp: tempfile.TemporaryDirectory[str] | None = None
     if scratch_dir is None:
         owned_tmp = tempfile.TemporaryDirectory(prefix="usaspending-triples-")
@@ -244,8 +258,8 @@ def recover_action_date_triples(
                 """
                 CREATE TEMP TABLE target_pairs AS
                 SELECT
-                    subject_identifier AS child_uei,
-                    object_identifier AS parent_uei,
+                    upper(trim(subject_identifier)) AS child_uei,
+                    upper(trim(object_identifier)) AS parent_uei,
                     CAST(valid_from AS DATE) AS first_day,
                     CAST(valid_through AS DATE) AS last_day,
                     CAST(observation_count AS BIGINT) AS expected_count
@@ -256,6 +270,7 @@ def recover_action_date_triples(
                     child_uei VARCHAR,
                     parent_uei VARCHAR,
                     action_date DATE,
+                    raw_action_date VARCHAR,
                     member VARCHAR,
                     row_number BIGINT,
                     locator VARCHAR
@@ -265,7 +280,8 @@ def recover_action_date_triples(
 
             # Stream each extracted CSV member independently through DuckDB, numbering 1-indexed
             # data rows per member (matching f743077 `enumerate(rows, 1)`), preserving file order
-            # ONLY inside the per-member row_number scan!
+            # ONLY inside the per-member row_number scan! Use try_cast on action_date so malformed
+            # dates on unrelated rows in a 9.47M-row CSV never crash; fail closed on matched rows!
             for member_name, csv_path in member_files:
                 con.execute("SET preserve_insertion_order = true")
                 raw_csv_str = str(csv_path)
@@ -292,9 +308,10 @@ def recover_action_date_triples(
                     INSERT INTO matched_triples
                     WITH numbered AS (
                         SELECT
-                            trim(recipient_uei) AS child_uei,
-                            trim(recipient_parent_uei) AS parent_uei,
-                            CAST(trim(action_date) AS DATE) AS action_date,
+                            upper(trim(coalesce(recipient_uei, ''))) AS child_uei,
+                            upper(trim(coalesce(recipient_parent_uei, ''))) AS parent_uei,
+                            try_cast(trim(action_date) AS DATE) AS action_date,
+                            trim(coalesce(action_date, '')) AS raw_action_date,
                             ROW_NUMBER() OVER () AS row_number
                         FROM {src_expr}
                     )
@@ -302,6 +319,7 @@ def recover_action_date_triples(
                         n.child_uei,
                         n.parent_uei,
                         n.action_date,
+                        n.raw_action_date,
                         $member::VARCHAR AS member,
                         n.row_number,
                         ($prefix || '#' || $member || '/' || n.row_number::VARCHAR)::VARCHAR AS locator
@@ -312,6 +330,21 @@ def recover_action_date_triples(
                     {"member": member_name, "prefix": expected_prefix},
                 )
             con.execute("SET preserve_insertion_order = false")
+
+            # Fail closed ONLY if a matched target row had a malformed / NULL action_date!
+            bad_matched_dates = con.execute(
+                """
+                SELECT child_uei, parent_uei, raw_action_date, member, row_number
+                FROM matched_triples
+                WHERE action_date IS NULL
+                LIMIT 5
+                """
+            ).fetchall()
+            if bad_matched_dates:
+                raise ValueError(
+                    f"Unreconciled parent transaction dates: matched row(s) have invalid action_date: "
+                    f"{bad_matched_dates}"
+                )
 
             # Enforce f743077 invariants in DuckDB SQL:
             # 1) len(actual) == observation_count
@@ -463,6 +496,7 @@ class UsaspendingRawConnector:
         ids_path = ctx.base_tables.get("linked/entity-identifiers")
         if ids_path is None:
             raise ValueError("UsaspendingRawConnector requires base_tables['linked/entity-identifiers']")
+        orgs_path = ctx.base_tables.get("linked/organizations")
 
         ep_sha = ep_pin.sha256
         ed_sha = ed_pin.sha256
@@ -471,6 +505,11 @@ class UsaspendingRawConnector:
         con = _connect_duckdb(ctx.scratch_dir / "duckdb-tmp")
         try:
             _register_parquet_glob_safe(con, "base_ids", ids_path)
+            if orgs_path is not None and orgs_path.exists():
+                _register_parquet_glob_safe(con, "base_orgs", orgs_path)
+                has_base_orgs = True
+            else:
+                has_base_orgs = False
             _register_parquet_glob_safe(con, "rl5_endpoints", ep_pin.path)
             _register_parquet_glob_safe(con, "rl5_edges", ed_pin.path)
 
@@ -489,7 +528,42 @@ class UsaspendingRawConnector:
                     f"Circular CorpFam USAspending derivative refused ({corpfam_rows} row(s))"
                 )
 
-            # 1) Mint Tier-2 ref_org for missing parent SAM UEIs absent from base snapshot.
+            # Fail closed on OpenDataFoundation enclave strings inside rl5_edges or rl5_endpoints in public_clean mode!
+            if self.export_tier == "public_clean":
+                enclave_edge_rows = int(
+                    con.execute(
+                        """
+                        SELECT COUNT(*)
+                        FROM rl5_edges
+                        WHERE regexp_matches(lower(coalesce(asserted_by, '')), 'opendatafoundation|open_data_foundation|odf_enclave')
+                           OR regexp_matches(lower(coalesce(method_version, '')), 'opendatafoundation|open_data_foundation|odf_enclave')
+                           OR regexp_matches(lower(coalesce(evidence_locator, '')), 'opendatafoundation|open_data_foundation|odf_enclave')
+                        """
+                    ).fetchone()[0]
+                )
+                ep_cols = {row[0] for row in con.execute("DESCRIBE rl5_endpoints").fetchall()}
+                ep_checks = [
+                    f"regexp_matches(lower(coalesce({col}::VARCHAR, '')), 'opendatafoundation|open_data_foundation|odf_enclave')"
+                    for col in ("source_system", "name_source", "profile_category", "asserters")
+                    if col in ep_cols
+                ]
+                enclave_ep_rows = (
+                    int(
+                        con.execute(
+                            f"SELECT COUNT(*) FROM rl5_endpoints WHERE {' OR '.join(ep_checks)}"
+                        ).fetchone()[0]
+                    )
+                    if ep_checks
+                    else 0
+                )
+                if enclave_edge_rows > 0 or enclave_ep_rows > 0:
+                    raise ValueError(
+                        f"OpenDataFoundation enclave row refused in public_clean mode "
+                        f"(edges={enclave_edge_rows}, endpoints={enclave_ep_rows})"
+                    )
+
+            # 1) Mint Tier-2 ref_org for missing parent SAM UEIs absent from base snapshot
+            #    (deduplicated strictly by UEI / obs_key!).
             indiv_sql = ", ".join(f"'{v}'" for v in sorted(INDIVIDUAL_TYPES | {"individual"}))
             norm_name_sql = normalized_sql("trim(e.name)")
             if ctx.allow_tier2_mint:
@@ -500,7 +574,7 @@ class UsaspendingRawConnector:
                         FROM base_ids
                         WHERE entity_kind = 'organization' AND source_system = 'sam'
                     ),
-                    missing_parents AS (
+                    missing_parents_raw AS (
                         SELECT
                             upper(trim(e.source_identifier)) AS uei,
                             trim(e.name) AS canonical_name,
@@ -510,10 +584,19 @@ class UsaspendingRawConnector:
                         FROM rl5_endpoints AS e
                         ANTI JOIN existing_sam AS b ON b.uei = upper(trim(e.source_identifier))
                         WHERE coalesce(e.edges_as_parent, 0) > 0
-                          AND regexp_full_match(upper(trim(e.source_identifier)), '^[A-Z0-9]{{12}}$')
+                          AND regexp_full_match(upper(trim(e.source_identifier)), '^[A-HJ-NP-Z0-9]{{12}}$')
                           AND nullif(trim(coalesce(e.name, '')), '') IS NOT NULL
                           AND {norm_name_sql} <> ''
                           AND lower(trim(coalesce(e.profile_category, ''))) NOT IN ({indiv_sql})
+                    ),
+                    missing_parents AS (
+                        SELECT
+                            uei,
+                            arg_max(canonical_name, edges_as_parent) AS canonical_name,
+                            arg_max(normalized_name, edges_as_parent) AS normalized_name,
+                            MAX(edges_as_parent) AS edges_as_parent
+                        FROM missing_parents_raw
+                        GROUP BY uei
                     )
                     SELECT
                         ('usaspending-tier2-parent:' || uei)::VARCHAR AS obs_key,
@@ -622,17 +705,43 @@ class UsaspendingRawConnector:
                     "CREATE TEMP TABLE triple_rep (child_uei VARCHAR, parent_uei VARCHAR, rep_locator VARCHAR)"
                 )
 
-            # Only publish edges whose BOTH endpoints exist (base snapshot OR newly minted Tier-2 parent)
+            # Only publish edges whose BOTH endpoints resolve to active publishable orgs
+            # (base snapshot active publishable SAM org OR newly minted publishable Tier-2 parent)
             # and are NOT cyclic!
             con.register("minted_obs", entity_obs_tbl)
-            rel_claim_tbl = con.execute(
+            base_ids_cols = {row[0] for row in con.execute("DESCRIBE base_ids").fetchall()}
+            bi_vf = "AND (i.valid_from IS NULL OR i.valid_from <= $as_of)" if "valid_from" in base_ids_cols else ""
+            bi_vt = "AND (i.valid_through IS NULL OR i.valid_through >= $as_of)" if "valid_through" in base_ids_cols else ""
+            bi_aud = "AND coalesce(i.audience, 'publishable') = 'publishable'" if "audience" in base_ids_cols else ""
+            if has_base_orgs:
+                known_sam_cte = f"""
+                    SELECT DISTINCT upper(trim(i.source_identifier)) AS uei
+                    FROM base_ids AS i
+                    JOIN base_orgs AS o ON o.org_id = i.org_id
+                    WHERE i.entity_kind = 'organization'
+                      AND i.source_system = 'sam'
+                      AND o.status = 'active'
+                      AND o.audience = 'publishable'
+                      {bi_vf}
+                      {bi_vt}
+                      {bi_aud}
                 """
+            else:
+                known_sam_cte = f"""
+                    SELECT DISTINCT upper(trim(i.source_identifier)) AS uei
+                    FROM base_ids AS i
+                    WHERE i.entity_kind = 'organization'
+                      AND i.source_system = 'sam'
+                      {bi_vf}
+                      {bi_vt}
+                      {bi_aud}
+                """
+            rel_claim_tbl = con.execute(
+                f"""
                 WITH known_sam AS (
-                    SELECT DISTINCT upper(trim(source_identifier)) AS uei
-                    FROM base_ids
-                    WHERE entity_kind = 'organization' AND source_system = 'sam'
+                    {known_sam_cte}
                     UNION
-                    SELECT anchor_identifier AS uei FROM minted_obs
+                    SELECT anchor_identifier AS uei FROM minted_obs WHERE audience = 'publishable'
                 )
                 SELECT
                     e.relationship_type,
@@ -654,7 +763,9 @@ class UsaspendingRawConnector:
                     e.asserted_by,
                     e.method_version,
                     CASE
-                        WHEN e.validity_basis = 'observed_span' AND t.rep_locator IS NOT NULL
+                        WHEN e.asserted_by = 'usaspending:prime-transaction-parent'
+                         AND e.validity_basis = 'observed_span'
+                         AND t.rep_locator IS NOT NULL
                             THEN t.rep_locator
                         ELSE e.evidence_locator
                     END AS evidence_locator,
@@ -672,7 +783,8 @@ class UsaspendingRawConnector:
                 ANTI JOIN cyclic_pairs AS cyc
                   ON cyc.child_uei = e.subject_identifier AND cyc.parent_uei = e.object_identifier
                 ORDER BY e.subject_identifier, e.object_identifier, e.asserted_by, e.valid_from
-                """
+                """,
+                {"as_of": ctx.as_of} if "$as_of" in known_sam_cte else None,
             ).to_arrow_table()
 
             # 4) Emit review_queue rows for quarantined directed cycles (including the 6 2-cycles)

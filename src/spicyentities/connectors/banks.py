@@ -168,31 +168,33 @@ class BankSamBridgeConnector:
             if missing_core:
                 raise ValueError(f"bank_pairs input missing required columns: {missing_core}")
 
-            # Build normalized expressions adapting gracefully to both full comment_bank_pairs.py
-            # parquet exports and minimal/augmented test fixtures carrying GLEIF RA or raw streets.
+            # Fail closed on every authority, status, branch, and SAM street/locality column:
+            # missing columns MUST NEVER fabricate passing defaults; rows lacking explicit
+            # RA000744 authority, non-branch HQ role, ISSUED LEI, or independent SAM street/locality
+            # evidence route strictly into review_queue!
             ra_expr = (
                 "upper(trim(coalesce(registration_authority_id::VARCHAR, '')))"
                 if "registration_authority_id" in cols
                 else (
                     "upper(trim(coalesce(registered_at_id::VARCHAR, '')))"
                     if "registered_at_id" in cols
-                    else f"'{FDIC_GLEIF_RA_ID}'"
+                    else "''"
                 )
             )
             val_ra_expr = (
                 "upper(trim(coalesce(validated_at_id::VARCHAR, '')))"
                 if "validated_at_id" in cols
-                else ra_expr
+                else "''"
             )
             val_as_expr = (
                 "trim(coalesce(validated_as::VARCHAR, ''))"
                 if "validated_as" in cols
-                else "trim(coalesce(cert::VARCHAR, ''))"
+                else "''"
             )
             corrob_expr = (
                 "upper(trim(coalesce(corroboration_level::VARCHAR, '')))"
                 if "corroboration_level" in cols
-                else "'FULLY_CORROBORATED'"
+                else "''"
             )
             eft_expr = (
                 "nullif(trim(coalesce(entity_eft_indicator::VARCHAR, '')), '')"
@@ -200,34 +202,34 @@ class BankSamBridgeConnector:
                 else "NULL::VARCHAR"
             )
             role_expr = (
-                "lower(trim(coalesce(address_role::VARCHAR, 'headquarters')))"
+                "lower(trim(coalesce(address_role::VARCHAR, '')))"
                 if "address_role" in cols
-                else "'headquarters'"
+                else "''"
             )
             branch_expr = (
-                "coalesce(is_branch::BOOLEAN, FALSE)"
+                "coalesce(is_branch::BOOLEAN, TRUE)"
                 if "is_branch" in cols
-                else "FALSE"
+                else "TRUE"
             )
             lei_status_expr = (
                 "upper(trim(coalesce(lei_status::VARCHAR, '')))"
                 if "lei_status" in cols
-                else "'ISSUED'"
+                else "''"
             )
             rep_cert_expr = (
-                "coalesce(repeated_certificate::BOOLEAN, FALSE)"
+                "coalesce(repeated_certificate::BOOLEAN, TRUE)"
                 if "repeated_certificate" in cols
-                else "FALSE"
+                else "TRUE"
             )
             one_to_one_expr = (
-                "coalesce(one_to_one::BOOLEAN, TRUE)"
+                "coalesce(one_to_one::BOOLEAN, FALSE)"
                 if "one_to_one" in cols
-                else "TRUE"
+                else "FALSE"
             )
             complete_obs_expr = (
                 "coalesce(CAST(complete_observations AS BIGINT), 0)"
                 if "complete_observations" in cols
-                else "1::BIGINT"
+                else "0::BIGINT"
             )
             signup_expr = "try_cast(signup AS DATE)" if "signup" in cols else "NULL::DATE"
             expires_expr = "try_cast(expires AS DATE)" if "expires" in cols else "NULL::DATE"
@@ -236,38 +238,42 @@ class BankSamBridgeConnector:
             )
             created_expr = "try_cast(created_on AS DATE)" if "created_on" in cols else "NULL::DATE"
             reg_status_expr = (
-                "trim(coalesce(registration_status::VARCHAR, 'Active'))"
+                "trim(coalesce(registration_status::VARCHAR, ''))"
                 if "registration_status" in cols
-                else "'Active'"
+                else "''"
             )
             excl_expr = (
-                "upper(trim(coalesce(exclusion_status_flag::VARCHAR, 'N')))"
+                "upper(trim(coalesce(exclusion_status_flag::VARCHAR, '')))"
                 if "exclusion_status_flag" in cols
-                else "'N'"
+                else "''"
             )
-            city_expr = "bridge_key(coalesce(city::VARCHAR, ''))" if "city" in cols else "coalesce(town::VARCHAR, '')"
+            city_expr = (
+                "bridge_key(coalesce(city::VARCHAR, ''))"
+                if "city" in cols
+                else ("bridge_key(coalesce(town::VARCHAR, ''))" if "town" in cols else "''")
+            )
             sam_city_expr = (
                 "bridge_key(coalesce(sam_city::VARCHAR, ''))"
                 if "sam_city" in cols
-                else city_expr
+                else "''"
             )
             st_expr = "upper(trim(coalesce(st::VARCHAR, '')))" if "st" in cols else "''"
             sam_st_expr = (
                 "upper(trim(coalesce(sam_state::VARCHAR, '')))"
                 if "sam_state" in cols
-                else st_expr
+                else "''"
             )
             zip5_expr = "trim(coalesce(zip5::VARCHAR, ''))[:5]" if "zip5" in cols else "''"
             sam_zip5_expr = (
                 "trim(coalesce(sam_zip5::VARCHAR, ''))[:5]"
                 if "sam_zip5" in cols
-                else zip5_expr
+                else "''"
             )
             hq_street_expr = "coalesce(street::VARCHAR, '')" if "street" in cols else "''"
             sam_street_expr = (
                 "coalesce(sam_street::VARCHAR, '')"
                 if "sam_street" in cols
-                else hq_street_expr
+                else "''"
             )
             if "street_check" in cols:
                 street_check_expr = "lower(trim(coalesce(street_check::VARCHAR, 'no_physical_record')))"
@@ -286,7 +292,7 @@ class BankSamBridgeConnector:
             else:
                 street_check_expr = "'no_physical_record'"
             verified_flag_expr = (
-                "coalesce(exact_hq_verified::BOOLEAN, TRUE)"
+                "coalesce(exact_hq_verified::BOOLEAN, FALSE)"
                 if "exact_hq_verified" in cols
                 else "TRUE"
             )
@@ -308,13 +314,13 @@ class BankSamBridgeConnector:
 
                 CREATE TEMP TABLE normalized_pairs AS
                 SELECT
-                    upper(trim(lei::VARCHAR)) AS lei,
-                    trim(cert::VARCHAR) AS cert,
-                    upper(trim(uei::VARCHAR)) AS uei,
-                    trim(bank_name::VARCHAR) AS bank_name,
-                    trim(legal_business_name::VARCHAR) AS legal_business_name,
-                    bridge_key(bank_name::VARCHAR) AS bank_key,
-                    bridge_key(legal_business_name::VARCHAR) AS sam_key,
+                    upper(trim(coalesce(lei::VARCHAR, ''))) AS lei,
+                    trim(coalesce(cert::VARCHAR, '')) AS cert,
+                    upper(trim(coalesce(uei::VARCHAR, ''))) AS uei,
+                    trim(coalesce(bank_name::VARCHAR, '')) AS bank_name,
+                    trim(coalesce(legal_business_name::VARCHAR, '')) AS legal_business_name,
+                    bridge_key(coalesce(bank_name::VARCHAR, '')) AS bank_key,
+                    bridge_key(coalesce(legal_business_name::VARCHAR, '')) AS sam_key,
                     {city_expr} AS bank_city,
                     {sam_city_expr} AS sam_city,
                     {st_expr} AS bank_state,
@@ -343,7 +349,7 @@ class BankSamBridgeConnector:
                     {excl_expr} AS exclusion_status_flag,
                     {verified_flag_expr} AS exact_hq_verified,
                     {source_locator_expr} AS source_record_loc,
-                    COUNT(*) OVER (PARTITION BY upper(trim(uei::VARCHAR))) AS uei_row_count
+                    COUNT(*) OVER (PARTITION BY upper(trim(coalesce(uei::VARCHAR, '')))) AS uei_row_count
                 FROM raw_bank_pairs;
 
                 CREATE TEMP TABLE evaluated_pairs AS
@@ -392,7 +398,9 @@ class BankSamBridgeConnector:
                         AND p.address_role = 'headquarters'
                         AND NOT p.is_branch
                         AND p.street_check = 'same_street'
-                        AND (p.hq_street = '' OR bridge_key(p.hq_street) = bridge_key(p.sam_street))
+                        AND bridge_key(p.hq_street) <> ''
+                        AND bridge_key(p.sam_street) <> ''
+                        AND bridge_key(p.hq_street) = bridge_key(p.sam_street)
                         AND p.lei_status = 'ISSUED'
                         AND p.input_one_to_one
                         AND NOT p.repeated_certificate

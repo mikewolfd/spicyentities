@@ -331,3 +331,188 @@ def test_usaspending_f743077_invariants_and_corpfam_enclave_refusals(tmp_path: P
         assert_not_corpfam_or_enclave("usaspending:corpfam-supplier-edges")
     with pytest.raises(ValueError, match="enclave"):
         assert_not_corpfam_or_enclave("opendatafoundation_uei_dump.parquet", export_tier="public_clean")
+
+
+def test_usaspending_p1_unrelated_malformed_date_enclave_row_and_inactive_org(tmp_path: Path) -> None:
+    """P1-4 & P2-5 regressions: NOT-A-DATE on unrelated CSV row succeeds; malformed matched row fails;
+    row-level OpenDataFoundation enclave fails; inactive base org stays internal; duplicate UEIs dedupe."""
+    header = "recipient_uei,recipient_name,recipient_parent_uei,recipient_parent_name,action_date\n"
+    zip_pin = _make_bulk_zip(
+        tmp_path / "mixed_dates.zip",
+        {
+            "part1.csv": header
+            + "NOISE1111111,Noise Org,NOISE2222222,Noise Parent,NOT-A-DATE\n"
+            + "chld11111111,Alpha Sub,prnt22222222,Parent Corp,2026-03-15\n",
+        },
+    )
+    ep = pa.Table.from_pylist([
+        {
+            "subject_identifier": "CHLD11111111",
+            "object_identifier": "PRNT22222222",
+            "valid_from": date(2026, 3, 15),
+            "valid_through": date(2026, 3, 15),
+            "validity_basis": "observed_span",
+            "observation_count": 1,
+            "evidence_locator": f"usaspending:prime_transaction@sha256:{zip_pin.sha256}#summary",
+        }
+    ])
+    # Unrelated NOT-A-DATE row MUST NOT crash!
+    triples = recover_action_date_triples(bulk_zip_pin=zip_pin, observed_span_episodes=ep)
+    assert triples.num_rows == 1
+    assert triples.to_pylist()[0]["action_date"] == date(2026, 3, 15)
+    assert triples.to_pylist()[0]["row_number"] == 2
+
+    # Matched row with NOT-A-DATE MUST fail closed!
+    bad_zip = _make_bulk_zip(
+        tmp_path / "bad_matched.zip",
+        {"part1.csv": header + "CHLD11111111,Alpha Sub,PRNT22222222,Parent Corp,NOT-A-DATE\n"},
+    )
+    bad_ep = pa.Table.from_pylist([
+        {
+            "subject_identifier": "CHLD11111111",
+            "object_identifier": "PRNT22222222",
+            "valid_from": date(2026, 3, 15),
+            "valid_through": date(2026, 3, 15),
+            "validity_basis": "observed_span",
+            "observation_count": 1,
+            "evidence_locator": f"usaspending:prime_transaction@sha256:{bad_zip.sha256}#summary",
+        }
+    ])
+    with pytest.raises(ValueError, match="invalid action_date"):
+        recover_action_date_triples(bulk_zip_pin=bad_zip, observed_span_episodes=bad_ep)
+
+    # Inactive base org + duplicate parent UEI rows in rl5_endpoints!
+    base_dir = tmp_path / "base"
+    base_dir.mkdir()
+    pq.write_table(
+        pa.table({
+            "org_id": ["org-inactive"],
+            "status": ["inactive"],
+            "audience": ["publishable"],
+        }),
+        base_dir / "orgs.parquet",
+    )
+    pq.write_table(
+        pa.table({
+            "entity_kind": ["organization"],
+            "org_id": ["org-inactive"],
+            "source_system": ["sam"],
+            "source_identifier": ["CHLD11111111"],
+            "is_primary": [True],
+            "valid_through": pa.array([None], type=pa.date32()),
+        }),
+        base_dir / "ids.parquet",
+    )
+    ep_path = tmp_path / "ep_dup.parquet"
+    pq.write_table(
+        pa.Table.from_pylist([
+            {
+                "source_system": "sam",
+                "source_identifier": "PRNT22222222",
+                "entity_kind": "organization",
+                "name": "Parent Corp",
+                "name_source": "usaspending",
+                "profile_category": "business",
+                "edges_as_child": 0,
+                "edges_as_parent": 1,
+            },
+            {
+                "source_system": "sam",
+                "source_identifier": "PRNT22222222",
+                "entity_kind": "organization",
+                "name": "Parent Corp",
+                "name_source": "usaspending",
+                "profile_category": "business",
+                "edges_as_child": 0,
+                "edges_as_parent": 3,
+            },
+        ]),
+        ep_path,
+    )
+    ed_path = tmp_path / "ed_inact.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "relationship_type": "ultimate_parent",
+                    "subject_identifier": "CHLD11111111",
+                    "object_identifier": "PRNT22222222",
+                    "valid_from": date(2026, 12, 5),
+                    "valid_through": date(2026, 12, 5),
+                    "validity_basis": "snapshot",
+                    "first_observed_on": date(2026, 12, 5),
+                    "last_observed_on": date(2026, 12, 5),
+                    "observation_count": 1,
+                    "role_detail": None,
+                    "asserted_by": "usaspending:recipient-profile",
+                    "method_version": "rl5-usaspending-parent@1",
+                    "evidence_locator": f"usaspending:recipient_profile@sha256:{'b' * 64}#line=1",
+                    "assertion_basis": "publisher_stated",
+                }
+            ],
+            schema=pa.schema([
+                pa.field("relationship_type", pa.string()),
+                pa.field("subject_identifier", pa.string()),
+                pa.field("object_identifier", pa.string()),
+                pa.field("valid_from", pa.date32()),
+                pa.field("valid_through", pa.date32()),
+                pa.field("validity_basis", pa.string()),
+                pa.field("first_observed_on", pa.date32()),
+                pa.field("last_observed_on", pa.date32()),
+                pa.field("observation_count", pa.int64()),
+                pa.field("role_detail", pa.string()),
+                pa.field("asserted_by", pa.string()),
+                pa.field("method_version", pa.string()),
+                pa.field("evidence_locator", pa.string()),
+                pa.field("assertion_basis", pa.string()),
+            ]),
+        ),
+        ed_path,
+    )
+    out = UsaspendingRawConnector().extract(
+        ConnectorContext(
+            as_of=date(2026, 12, 23),
+            base_tables={
+                "linked/organizations": base_dir / "orgs.parquet",
+                "linked/entity-identifiers": base_dir / "ids.parquet",
+            },
+            scratch_dir=tmp_path / "scratch_dup",
+            input_pins={
+                "rl5_endpoint_ueis": _pin_file(ep_path),
+                "rl5_ultimate_parent_edges": _pin_file(ed_path),
+            },
+        )
+    )
+    # Duplicate UEI deduplicated to 1 obs_key; inactive child org forces audience='internal_evidence_only'!
+    assert out.entity_obs.num_rows == 1
+    assert out.rel_claim.to_pylist()[0]["audience"] == "internal_evidence_only"
+
+    # Row-level OpenDataFoundation enclave string inside rl5_endpoints MUST fail closed in public_clean mode!
+    ep_enclave_path = tmp_path / "ep_enclave.parquet"
+    pq.write_table(
+        pa.Table.from_pylist([
+            {
+                "source_system": "sam",
+                "source_identifier": "PRNT22222222",
+                "entity_kind": "organization",
+                "name": "Parent Corp",
+                "name_source": "opendatafoundation_mirror",
+                "profile_category": "business",
+                "edges_as_child": 0,
+                "edges_as_parent": 1,
+            }
+        ]),
+        ep_enclave_path,
+    )
+    with pytest.raises(ValueError, match="OpenDataFoundation enclave"):
+        UsaspendingRawConnector().extract(
+            ConnectorContext(
+                as_of=date(2026, 12, 23),
+                base_tables={"linked/entity-identifiers": base_dir / "ids.parquet"},
+                scratch_dir=tmp_path / "scratch_enc",
+                input_pins={
+                    "rl5_endpoint_ueis": _pin_file(ep_enclave_path),
+                    "rl5_ultimate_parent_edges": _pin_file(ed_path),
+                },
+            )
+        )

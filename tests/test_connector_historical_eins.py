@@ -286,3 +286,47 @@ def test_historical_eins_bounds_crosswalk_empty_and_never_merges(tmp_path: Path)
     ):
         assert expected_outcome in reasons
     assert all(r["disposition"] == "held" and r["ruling"] == HISTORICAL_EIN_QUEUE_RULING for r in jq)
+
+
+def test_historical_eins_p2_null_ein_routes_cleanly_to_review_queue(tmp_path: Path) -> None:
+    """P2-3 regression: NULL EIN coalesces safely without producing NULL review_queue fields."""
+    base_tables = _write_base_tables(tmp_path / "base")
+    src_sha = "d" * 64
+    cohort_tbl = pa.Table.from_pylist(
+        [
+            {
+                "org_id": "org-empty-ok",
+                "ein": None,
+                "valid_from": date(2019, 1, 1),
+                "valid_through": date(2020, 12, 31),
+                "reported_name": "National Civic Archive Inc",
+                "reported_state": "DC",
+                "evidence_locator": f"irs990:filings@sha256:{src_sha}#filing=2021099",
+            }
+        ],
+        schema=pa.schema([
+            pa.field("org_id", pa.string()),
+            pa.field("ein", pa.string()),
+            pa.field("valid_from", pa.date32()),
+            pa.field("valid_through", pa.date32()),
+            pa.field("reported_name", pa.string()),
+            pa.field("reported_state", pa.string()),
+            pa.field("evidence_locator", pa.string()),
+        ]),
+    )
+    pin = _pin_parquet(tmp_path / "null_ein.parquet", cohort_tbl)
+    out = HistoricalEinsConnector().extract(
+        ConnectorContext(
+            as_of=date(2026, 12, 23),
+            base_tables=base_tables,
+            scratch_dir=tmp_path / "scratch",
+            input_pins={"historical_eins": pin},
+        )
+    )
+    assert out.id_claim.num_rows == 0
+    jq = out.judgement_or_queue.to_pylist()
+    assert len(jq) == 1
+    assert jq[0]["record_kind"] == "review_queue"
+    assert "invalid_or_placeholder_ein" in jq[0]["reason"]
+    assert jq[0]["rationale_or_detail"] is not None
+    assert jq[0]["locator"] is not None

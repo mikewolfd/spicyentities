@@ -108,11 +108,11 @@ _DEFAULT_VISUAL_REVIEW = RawVisualReviewRef(
     locator_or_page="general.csv#row=2",
     viewed_image_path="evaluation/visual-reviews/fac-2025-general-sample.png",
     sample_limits=(
-        "Bounded visual audit of retained FAC 2025 general.csv rows covering public/most_recent "
-        "filtering, self-audit EIN collisions, multi-UEI/multi-EIN companion flags, and IPEDS/SAM "
-        "split profiles (see plans/fac-nic.md)."
+        "Pending 2-INT attachment of pinned FAC 2025 general.csv SHA-256 and rendered visual review "
+        "covering public/most_recent filtering, self-audit EIN collisions, multi-UEI/multi-EIN "
+        "companion flags, and IPEDS/SAM split profiles (see plans/fac-nic.md)."
     ),
-    disposition="valid",
+    disposition="unresolved_gap",
 )
 
 
@@ -344,12 +344,28 @@ class FacSingleAuditConnector:
                 WHERE source_system = 'ein'
                 GROUP BY org_id;
 
+                CREATE TEMP TABLE ein_owners AS
+                SELECT source_identifier AS ein, list(DISTINCT org_id) AS owner_orgs
+                FROM valid_base_ids
+                WHERE source_system = 'ein'
+                GROUP BY source_identifier;
+
+                -- Count reported_ein_count across ALL current public reports for each UEI
+                -- (including multi-ID and self-audit reports) so conflicting EINs cannot hide!
                 CREATE TEMP TABLE fac_uei_ein_counts AS
                 SELECT auditee_uei,
                        COUNT(DISTINCT auditee_ein) AS reported_ein_count
                 FROM fac_reports
-                WHERE valid_uei AND valid_ein AND NOT is_multi_id AND NOT is_self_audit
+                WHERE valid_uei AND valid_ein
                 GROUP BY auditee_uei;
+
+                -- Detect batch shared-EIN collisions across distinct SAM UEIs.
+                CREATE TEMP TABLE batch_ein_counts AS
+                SELECT auditee_ein AS ein,
+                       COUNT(DISTINCT auditee_uei) AS distinct_target_ueis
+                FROM fac_reports
+                WHERE valid_uei AND valid_ein
+                GROUP BY auditee_ein;
                 """
             )
             con.execute(
@@ -372,6 +388,9 @@ class FacSingleAuditConnector:
                     o.canonical_name AS sam_canonical_name,
                     upper(trim(coalesce(o.state, ''))) AS sam_state,
                     t.ein AS existing_ein,
+                    (eo.ein IS NOT NULL AND (u.org_id IS NULL OR NOT list_contains(eo.owner_orgs, u.org_id)))
+                        AS ein_held_by_other_org,
+                    coalesce(bec.distinct_target_ueis, 0) AS batch_uei_count,
                     CASE
                         WHEN r.is_multi_id THEN 'multi_id_held'
                         WHEN r.is_self_audit THEN 'self_audit_held'
@@ -389,14 +408,17 @@ class FacSingleAuditConnector:
                     END AS outcome
                 FROM fac_reports AS r
                 LEFT JOIN fac_uei_ein_counts AS c ON c.auditee_uei = r.auditee_uei
+                LEFT JOIN batch_ein_counts AS bec ON bec.ein = r.auditee_ein
                 LEFT JOIN sam_owners AS u ON u.uei = r.auditee_uei
                 LEFT JOIN base_orgs AS o ON o.org_id = u.org_id
                 LEFT JOIN existing_org_eins AS t ON t.org_id = u.org_id
+                LEFT JOIN ein_owners AS eo ON eo.ein = r.auditee_ein
                 """,
                 {"as_of": ctx.as_of},
             )
 
-            # 1) Corroborated non-merge EIN attachments onto existing active publishable SAM entities.
+            # 1) Corroborated non-merge EIN attachments onto existing active publishable SAM entities
+            #    (blocking EINs already owned by a distinct org or claimed by > 1 SAM UEI in the batch!).
             id_claim_tbl = con.execute(
                 """
                 WITH grouped AS (
@@ -409,6 +431,8 @@ class FacSingleAuditConnector:
                         MIN(source_record) AS first_record
                     FROM screened
                     WHERE outcome = 'attach_ein'
+                      AND NOT ein_held_by_other_org
+                      AND batch_uei_count = 1
                     GROUP BY auditee_uei, auditee_ein
                 )
                 SELECT
@@ -499,7 +523,19 @@ class FacSingleAuditConnector:
                         f.sam_state <> ''
                         AND upper(trim(coalesce(ip_org.state, ''))) = f.sam_state
                         AND (f.fac_auditee_state = '' OR f.fac_auditee_state = f.sam_state)
-                    ) AS state_aligned
+                    ) AS state_aligned,
+                    EXISTS (
+                        SELECT 1 FROM valid_base_ids AS x
+                        WHERE x.org_id = f.sam_org_id
+                          AND x.source_system = 'ipeds_unitid'
+                          AND x.source_identifier <> ip_id.source_identifier
+                    ) AS sam_has_conflicting_ipeds,
+                    EXISTS (
+                        SELECT 1 FROM valid_base_ids AS x
+                        WHERE x.org_id = ip_id.org_id
+                          AND x.source_system = 'sam'
+                          AND x.source_identifier <> f.auditee_uei
+                    ) AS ipeds_has_conflicting_sam
                 FROM clean_fac_sam AS f
                 JOIN valid_base_ids AS ein_id
                   ON ein_id.source_system = 'ein'
@@ -523,7 +559,7 @@ class FacSingleAuditConnector:
             )
 
             # Corroborated 1:1 split proposals -> positive judgements (left=sam, right=ipeds_unitid;
-            # EIN NEVER appears as a judgement endpoint!).
+            # EIN NEVER appears as a judgement endpoint; conflicting existing once_per_entity IDs blocked!).
             split_judgements_tbl = con.execute(
                 """
                 SELECT
@@ -556,6 +592,8 @@ class FacSingleAuditConnector:
                 FROM scored_splits
                 WHERE name_aligned AND fac_name_aligned AND state_aligned
                   AND ipeds_per_sam = 1 AND sam_per_ipeds = 1
+                  AND NOT sam_has_conflicting_ipeds
+                  AND NOT ipeds_has_conflicting_sam
                 ORDER BY auditee_uei, ipeds_unitid
                 """,
                 {
@@ -567,7 +605,8 @@ class FacSingleAuditConnector:
             ).to_arrow_table()
 
             # Held review_queue rows: multi-ID companion holds, self-audits, EIN conflicts,
-            # inconsistent reported EINs, and uncorroborated bare-EIN IPEDS/SAM overlaps.
+            # shared-EIN / batch-shared-EIN blocks, inconsistent reported EINs, and uncorroborated
+            # or conflicting IPEDS/SAM overlaps.
             queue_holds_tbl = con.execute(
                 """
                 WITH report_holds AS (
@@ -624,6 +663,48 @@ class FacSingleAuditConnector:
                         'uei_ambiguous'
                     )
                 ),
+                shared_ein_attach_holds AS (
+                    SELECT
+                        'review_queue'::VARCHAR AS record_kind,
+                        'organization'::VARCHAR AS entity_kind,
+                        'sam'::VARCHAR AS left_source_system,
+                        s.auditee_uei::VARCHAR AS left_source_identifier,
+                        'ein'::VARCHAR AS right_source_system,
+                        s.auditee_ein::VARCHAR AS right_source_identifier,
+                        'hold'::VARCHAR AS verdict_or_proposed,
+                        CAST(NULL AS VARCHAR) AS evidence_grade,
+                        $method_ein::VARCHAR AS method_version,
+                        $actor::VARCHAR AS actor,
+                        CAST($created_at AS TIMESTAMPTZ) AS created_at,
+                        CAST(NULL AS TIMESTAMPTZ) AS retracted_at,
+                        ('FAC EIN attachment held: ein_held_by_other_org=' || s.ein_held_by_other_org::VARCHAR
+                         || ', batch_uei_count=' || s.batch_uei_count::VARCHAR
+                         || ' on report ' || s.report_id)::VARCHAR AS rationale_or_detail,
+                        'internal_evidence_only'::VARCHAR AS audience,
+                        'fac-ein-conflict-held'::VARCHAR AS category,
+                        'Shared EIN held by distinct org or multiple FAC SAM UEIs; blocked from bare EIN attachment'::VARCHAR
+                            AS reason,
+                        ('fac:general@sha256:' || $sha || '#' || to_json(struct_pack(
+                            auditee_ein := s.auditee_ein,
+                            outcome := 'shared_ein_held',
+                            record := s.source_record,
+                            report_id := s.report_id
+                        ))::VARCHAR)::VARCHAR AS locator,
+                        'held'::VARCHAR AS disposition,
+                        $ruling::VARCHAR AS ruling,
+                        $sha::VARCHAR AS source_sha256
+                    FROM screened AS s
+                    WHERE s.outcome = 'attach_ein'
+                      AND (s.ein_held_by_other_org OR s.batch_uei_count > 1)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM scored_splits AS sp
+                          WHERE sp.sam_org_id = s.sam_org_id
+                            AND sp.auditee_ein = s.auditee_ein
+                            AND sp.name_aligned AND sp.fac_name_aligned AND sp.state_aligned
+                            AND sp.ipeds_per_sam = 1 AND sp.sam_per_ipeds = 1
+                            AND NOT sp.sam_has_conflicting_ipeds AND NOT sp.ipeds_has_conflicting_sam
+                      )
+                ),
                 bare_ein_split_holds AS (
                     SELECT
                         'review_queue'::VARCHAR AS record_kind,
@@ -638,16 +719,18 @@ class FacSingleAuditConnector:
                         $actor::VARCHAR AS actor,
                         CAST($created_at AS TIMESTAMPTZ) AS created_at,
                         CAST(NULL AS TIMESTAMPTZ) AS retracted_at,
-                        ('Shared EIN ' || auditee_ein || ' without 1:1 corroborated name+state alignment '
+                        ('Shared EIN ' || auditee_ein || ' held '
                          || '(name_aligned=' || name_aligned::VARCHAR
                          || ', fac_name_aligned=' || fac_name_aligned::VARCHAR
                          || ', state_aligned=' || state_aligned::VARCHAR
                          || ', ipeds_per_sam=' || ipeds_per_sam::VARCHAR
-                         || ', sam_per_ipeds=' || sam_per_ipeds::VARCHAR || ')')::VARCHAR
+                         || ', sam_per_ipeds=' || sam_per_ipeds::VARCHAR
+                         || ', sam_has_conflicting_ipeds=' || sam_has_conflicting_ipeds::VARCHAR
+                         || ', ipeds_has_conflicting_sam=' || ipeds_has_conflicting_sam::VARCHAR || ')')::VARCHAR
                             AS rationale_or_detail,
                         'internal_evidence_only'::VARCHAR AS audience,
                         'fac-split-bare-ein-held'::VARCHAR AS category,
-                        'EIN is never a standalone merge key; split lacks 1:1 name+state corroboration'::VARCHAR
+                        'EIN is never a standalone merge key; split lacks 1:1 conflict-free name+state corroboration'::VARCHAR
                             AS reason,
                         ('fac:general@sha256:' || $sha || '#' || to_json(struct_pack(
                             auditee_ein := auditee_ein,
@@ -661,9 +744,12 @@ class FacSingleAuditConnector:
                     WHERE NOT (
                         name_aligned AND fac_name_aligned AND state_aligned
                         AND ipeds_per_sam = 1 AND sam_per_ipeds = 1
+                        AND NOT sam_has_conflicting_ipeds AND NOT ipeds_has_conflicting_sam
                     )
                 )
                 SELECT * FROM report_holds
+                UNION ALL
+                SELECT * FROM shared_ein_attach_holds
                 UNION ALL
                 SELECT * FROM bare_ein_split_holds
                 ORDER BY record_kind, category, left_source_identifier, locator

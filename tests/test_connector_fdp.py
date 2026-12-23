@@ -236,3 +236,71 @@ def test_fdp_suny_missing_uei_aliases_and_strict_foundation_isolation(tmp_path: 
     assert "MWFOUND22222" in held_by_uei
     assert held_by_uei["MWFOUND22222"]["category"] == "fdp-invalid-uei-held"
     assert all(q["disposition"] == "held" and q["ruling"] == FDP_QUEUE_RULING for q in queues)
+
+
+def test_fdp_p2_conflicting_existing_sam_uei_held_in_review_queue(tmp_path: Path) -> None:
+    """P2-1 regression: target university already holding a different SAM UEI routes to review_queue."""
+    base_dir = tmp_path / "base"
+    base_dir.mkdir()
+    orgs_path = base_dir / "organizations.parquet"
+    ids_path = base_dir / "entity-identifiers.parquet"
+    labels_path = base_dir / "entity-labels.parquet"
+
+    pq.write_table(
+        pa.table({
+            "org_id": ["org-pacific"],
+            "canonical_name": ["Pacific Tech University"],
+            "org_kind": ["ipeds_institution"],
+            "state": ["CA"],
+            "domain": ["pacifictech.edu"],
+            "status": ["active"],
+            "audience": ["publishable"],
+        }),
+        orgs_path,
+    )
+    pq.write_table(
+        pa.table({
+            "entity_kind": ["organization", "organization"],
+            "org_id": ["org-pacific", "org-pacific"],
+            "source_system": ["ipeds_unitid", "sam"],
+            "source_identifier": ["190001", "EXSTNG111111"],
+            "is_primary": [True, False],
+            "valid_through": pa.array([None, None], type=pa.date32()),
+        }),
+        ids_path,
+    )
+    pq.write_table(
+        pa.table({
+            "entity_kind": pa.array([], type=pa.string()),
+            "entity_id": pa.array([], type=pa.string()),
+            "label_kind": pa.array([], type=pa.string()),
+            "label": pa.array([], type=pa.string()),
+        }),
+        labels_path,
+    )
+
+    csv_text = "\n".join([
+        "uei,fdp_id,legal_name,common_name,state,domain,opeid,ipeds_unitid,ror_id,status,organization_type",
+        "NEWUE1222222,FDP-PAC,Pacific Tech University,Pacific Tech,CA,pacifictech.edu,,190001,,active,university",
+    ]) + "\n"
+    pin = _write_pin(tmp_path / "fdp.csv", csv_text.encode("utf-8"))
+
+    out = FdpClearinghouseConnector().extract(
+        ConnectorContext(
+            as_of=date(2026, 12, 23),
+            base_tables={
+                "linked/organizations": orgs_path,
+                "linked/entity-identifiers": ids_path,
+                "linked/entity-labels": labels_path,
+            },
+            scratch_dir=tmp_path / "scratch",
+            input_pins={"fdp_roster": pin},
+        )
+    )
+    assert out.id_claim.num_rows == 0
+    jq = out.judgement_or_queue.to_pylist()
+    assert len(jq) == 1
+    assert jq[0]["record_kind"] == "review_queue"
+    assert jq[0]["category"] == "fdp-conflicting-uei-held"
+    assert jq[0]["disposition"] == "held"
+    assert jq[0]["ruling"] == FDP_QUEUE_RULING

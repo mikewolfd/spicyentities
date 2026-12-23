@@ -63,10 +63,10 @@ _DEFAULT_VISUAL_REVIEW = RawVisualReviewRef(
     locator_or_page="historical_ein_reconciliation.parquet#row=1",
     viewed_image_path="evaluation/visual-reviews/historical-eins-sample.png",
     sample_limits=(
-        "Bounded visual audit of 1,358 historical EIN reconciliation rows on crosswalk-empty "
-        "public organizations against primary IRS Form 990 / SEC / SAM filings."
+        "Pending 2-INT attachment of pinned historical EIN cohort SHA-256 and rendered visual review "
+        "(1,358 historical EIN reconciliation rows on crosswalk-empty public orgs against IRS 990/SEC/SAM)."
     ),
-    disposition="valid",
+    disposition="unresolved_gap",
 )
 
 
@@ -247,7 +247,7 @@ class HistoricalEinsConnector:
                     coalesce(nullif({org_id_expr}, ''), by_anchor.org_id) AS target_org_id,
                     coalesce(pa.anchor_system, {anc_sys_expr}) AS resolved_anchor_system,
                     coalesce(pa.anchor_identifier, {anc_id_expr}) AS resolved_anchor_identifier,
-                    trim(r.ein::VARCHAR) AS ein,
+                    trim(coalesce(r.ein::VARCHAR, '')) AS ein,
                     try_cast(r.valid_from AS DATE) AS valid_from,
                     try_cast(r.valid_through AS DATE) AS valid_through,
                     trim(coalesce(r.reported_name::VARCHAR, '')) AS reported_name,

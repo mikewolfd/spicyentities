@@ -1352,7 +1352,7 @@
         "meaning": "Discriminated fec_committee identifier join to an L1 record in source/bundle-identifier-claims that carries it."
       },
       {
-        "id": "urn:spicyentities:relationship:entity-identifiers-lda-registrant",
+        "id": "urn:spicyentities:relationship:entity-identifiers-lda-registrant-lda-registrants-ref",
         "source": {
           "dataset": "entity-identifiers",
           "paths": [
@@ -1385,7 +1385,44 @@
         "meaning": "Discriminated lda_registrant identifier join to an L1 record in source/lda-registrants-ref that carries it."
       },
       {
-        "id": "urn:spicyentities:relationship:entity-identifiers-lda-client",
+        "id": "urn:spicyentities:relationship:entity-identifiers-lda-registrant-bundle-identifier-claims",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "lda_registrant"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "lda_registrant"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated lda_registrant identifier join to an L1 record in source/bundle-identifier-claims that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-lda-client-lda-clients-ref",
         "source": {
           "dataset": "entity-identifiers",
           "paths": [
@@ -1416,6 +1453,43 @@
         "resolution": "unresolved_allowed",
         "nulls": "reject",
         "meaning": "Discriminated lda_client identifier join to an L1 record in source/lda-clients-ref that carries it."
+      },
+      {
+        "id": "urn:spicyentities:relationship:entity-identifiers-lda-client-bundle-identifier-claims",
+        "source": {
+          "dataset": "entity-identifiers",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "lda_client"
+          }
+        },
+        "target": {
+          "dataset": "/source/bundle-identifier-claims",
+          "paths": [
+            [
+              {
+                "field": "source_identifier"
+              }
+            ]
+          ],
+          "when": {
+            "field": "source_system",
+            "equals": "lda_client"
+          }
+        },
+        "match": "equal",
+        "cardinality": "many_to_many",
+        "scope": "version_pair",
+        "resolution": "unresolved_allowed",
+        "nulls": "reject",
+        "meaning": "Discriminated lda_client identifier join to an L1 record in source/bundle-identifier-claims that carries it."
       },
       {
         "id": "urn:spicyentities:relationship:entity-identifiers-regulations-gov-agency-federal-agencies",

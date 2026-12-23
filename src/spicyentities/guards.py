@@ -339,8 +339,8 @@ _LEGACY_SOURCES: Mapping[str, tuple[tuple[str, str, bool], ...]] = {
     "sec": (("sec-issuers-ref", "cik", True), _CLAIMS),
     "ein": (("irs-exempt-organizations-ref", "ein", True), ("sec-issuers-ref", "ein", False), _CLAIMS),
     "fec_committee": (("fec-committees-ref", "committee_id", True), _CLAIMS),
-    "lda_registrant": (("lda-registrants-ref", "registrant_id", True),),
-    "lda_client": (("lda-clients-ref", "client_id", True),),
+    "lda_registrant": (("lda-registrants-ref", "registrant_id", True), _CLAIMS),
+    "lda_client": (("lda-clients-ref", "client_id", True), _CLAIMS),
     # A dual-code agency's codes (E3 section 14) are carried by their claims; a single code by its agency row too.
     "regulations_gov_agency": (("federal-agencies", "agency_code", False), _CLAIMS),
     "federal_agencies": (("federal-agencies", "agency_id", True),),
@@ -2435,30 +2435,107 @@ WHERE retracted_at IS NULL AND judgement = 'positive'
     ))
     rules.append(_rule(
         "guard:sec-section16-private-10pct-internal",
-        "Natural-person sec_person ten_percent_owner_of edges and sec_reporting_trust/family-vehicle edges MUST remain internal_evidence_only even if the same person is a publishable officer/director elsewhere or the trust redirected.",
+        "Natural-person sec_person ten_percent_owner_of edges and sec_reporting_trust/family-vehicle edges MUST remain internal_evidence_only in both entity_relationships and projected_relationships, across both subject and object sides, even if the same person is a publishable officer/director elsewhere or the trust redirected.",
         """
-SELECT COUNT(*) AS violations
-FROM entity_relationships AS e
-LEFT JOIN entity_identifiers AS si
-  ON si.entity_kind = 'organization'
- AND si.source_system = e.subject_system
- AND si.source_identifier = e.subject_identifier
-LEFT JOIN entity_redirects AS sr
-  ON sr.superseded_id = si.org_id
-LEFT JOIN organizations AS so
-  ON so.org_id = COALESCE(sr.current_id, si.org_id)
-WHERE COALESCE(e.audience, '') <> 'internal_evidence_only'
-  AND ((e.relationship_type = 'ten_percent_owner_of' AND e.subject_system = 'sec_person')
-    OR COALESCE(so.org_kind, '') = 'sec_reporting_trust')
+WITH trust_orgs AS (
+  SELECT o.org_id
+  FROM organizations AS o
+  WHERE o.org_kind = 'sec_reporting_trust'
+  UNION
+  SELECT COALESCE(r.current_id, o.org_id) AS org_id
+  FROM organizations AS o
+  LEFT JOIN entity_redirects AS r ON r.superseded_id = o.org_id
+  WHERE o.org_kind = 'sec_reporting_trust'
+  UNION
+  SELECT r.superseded_id AS org_id
+  FROM organizations AS o
+  JOIN entity_redirects AS r ON r.current_id = o.org_id
+  WHERE o.org_kind = 'sec_reporting_trust'
+)
+SELECT
+  (SELECT COUNT(*) FROM entity_relationships AS e
+   LEFT JOIN entity_identifiers AS si
+     ON si.entity_kind = 'organization'
+    AND si.source_system = e.subject_system
+    AND si.source_identifier = e.subject_identifier
+   LEFT JOIN entity_redirects AS sr
+     ON sr.superseded_id = si.org_id
+   LEFT JOIN trust_orgs AS st_raw ON st_raw.org_id = si.org_id
+   LEFT JOIN trust_orgs AS st_cur ON st_cur.org_id = COALESCE(sr.current_id, si.org_id)
+   LEFT JOIN entity_identifiers AS oi
+     ON oi.entity_kind = 'organization'
+    AND oi.source_system = e.object_system
+    AND oi.source_identifier = e.object_identifier
+   LEFT JOIN entity_redirects AS orr
+     ON orr.superseded_id = oi.org_id
+   LEFT JOIN trust_orgs AS ot_raw ON ot_raw.org_id = oi.org_id
+   LEFT JOIN trust_orgs AS ot_cur ON ot_cur.org_id = COALESCE(orr.current_id, oi.org_id)
+   WHERE COALESCE(e.audience, '') <> 'internal_evidence_only'
+     AND ((e.relationship_type = 'ten_percent_owner_of' AND e.subject_system = 'sec_person')
+       OR st_raw.org_id IS NOT NULL
+       OR st_cur.org_id IS NOT NULL
+       OR ot_raw.org_id IS NOT NULL
+       OR ot_cur.org_id IS NOT NULL))
+  + (SELECT COUNT(*) FROM ${object} AS p
+     LEFT JOIN trust_orgs AS pst ON pst.org_id = p.subject_entity_id
+     LEFT JOIN trust_orgs AS pot ON pot.org_id = p.object_entity_id
+     WHERE COALESCE(p.audience, '') <> 'internal_evidence_only'
+       AND ((p.relationship_type = 'ten_percent_owner_of' AND p.subject_system = 'sec_person')
+         OR pst.org_id IS NOT NULL
+         OR pot.org_id IS NOT NULL))
+  AS violations
 """,
     ))
     rules.append(_rule(
         "guard:no-judicial-private-boards",
-        "Daniel Anderl Judicial Security Act: judicial people (fjc, courtlistener_person, scdb_justice) cannot appear as subjects on nonprofit_officer_or_director_of or political_org_director_of edges.",
+        "Daniel Anderl Judicial Security Act: judicial people (fjc, courtlistener_person, scdb_justice, or primary_role judge/non_article_iii_judge, across any co-held identifier or redirect) cannot appear as subjects on nonprofit_officer_or_director_of or political_org_director_of edges in entity_relationships or projected_relationships.",
         """
-SELECT COUNT(*) AS violations FROM entity_relationships
-WHERE relationship_type IN ('nonprofit_officer_or_director_of', 'political_org_director_of')
-  AND subject_system IN ('fjc', 'courtlistener_person', 'scdb_justice')
+WITH judicial_people AS (
+  SELECT COALESCE(r.current_id, p.person_id) AS person_id
+  FROM people AS p
+  LEFT JOIN entity_redirects AS r ON r.superseded_id = p.person_id
+  WHERE p.primary_role IN ('judge', 'non_article_iii_judge')
+  UNION
+  SELECT p.person_id AS person_id
+  FROM people AS p
+  WHERE p.primary_role IN ('judge', 'non_article_iii_judge')
+  UNION
+  SELECT COALESCE(r.current_id, i.person_id) AS person_id
+  FROM entity_identifiers AS i
+  LEFT JOIN entity_redirects AS r ON r.superseded_id = i.person_id
+  WHERE i.entity_kind = 'person'
+    AND i.person_id IS NOT NULL
+    AND i.source_system IN ('fjc', 'courtlistener_person', 'scdb_justice')
+  UNION
+  SELECT i.person_id AS person_id
+  FROM entity_identifiers AS i
+  WHERE i.entity_kind = 'person'
+    AND i.person_id IS NOT NULL
+    AND i.source_system IN ('fjc', 'courtlistener_person', 'scdb_justice')
+)
+SELECT
+  (SELECT COUNT(*) FROM entity_relationships AS e
+   LEFT JOIN entity_identifiers AS si
+     ON si.entity_kind = 'person'
+    AND si.source_system = e.subject_system
+    AND si.source_identifier = e.subject_identifier
+   LEFT JOIN entity_redirects AS sr
+     ON sr.superseded_id = si.person_id
+   LEFT JOIN judicial_people AS jp_cur
+     ON jp_cur.person_id = COALESCE(sr.current_id, si.person_id)
+   LEFT JOIN judicial_people AS jp_raw
+     ON jp_raw.person_id = si.person_id
+   WHERE e.relationship_type IN ('nonprofit_officer_or_director_of', 'political_org_director_of')
+     AND (e.subject_system IN ('fjc', 'courtlistener_person', 'scdb_justice')
+       OR jp_cur.person_id IS NOT NULL
+       OR jp_raw.person_id IS NOT NULL))
+  + (SELECT COUNT(*) FROM ${object} AS p
+     LEFT JOIN judicial_people AS jp
+       ON jp.person_id = p.subject_entity_id
+     WHERE p.relationship_type IN ('nonprofit_officer_or_director_of', 'political_org_director_of')
+       AND (p.subject_system IN ('fjc', 'courtlistener_person', 'scdb_justice')
+         OR jp.person_id IS NOT NULL))
+  AS violations
 """,
     ))
     rules.append(_rule(

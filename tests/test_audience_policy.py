@@ -22,11 +22,13 @@ from hashlib import sha256
 import duckdb
 import pyarrow as pa
 import pytest
+from _artifacts import require_ledger_shards, require_phase2_bundles
 
 from spicyentities import discovery
 from spicyentities._seed_data import _seed_rows_by_dataset
 from spicyentities.agencies import load_agency_view, seed_agencies
 from spicyentities.build import SEED_OBSERVED_AT
+from spicyentities.bundles import load_pins
 from spicyentities.guards import (
     RELATIONSHIP_AUDIENCE_RULES,
     RELATIONSHIP_TYPES,
@@ -37,9 +39,6 @@ from spicyentities.guards import (
 )
 from spicyentities.landing_registrants import ANCHORED
 from spicyentities.ledger import load_ledger
-from spicyentities.bundles import load_pins
-
-from _artifacts import require_ledger_shards, require_phase2_bundles
 from spicyentities.relationships import (
     apply_relationship_audience_policy,
     require_allowed,
@@ -429,6 +428,49 @@ def test_apply_relationship_audience_policy_promotes_only_eligible_public_edges(
         audience_rules={},
     )
     assert set(none_public["audience"].to_pylist()) == {"internal_evidence_only"}
+
+
+def test_apply_relationship_audience_policy_keeps_publishable_sec_person_10pct_owner_internal() -> None:
+    """P1-3 regression: even when a sec_person is publishable (officer/director under
+    SEC_SECTION16_OFFICERS_DIRECTORS), natural-person sec_person ten_percent_owner_of edges MUST
+    remain internal_evidence_only while institutional sec -> sec ten_percent_owner_of stays publishable.
+    """
+    graph = _synthetic_graph()
+    # Promote person:2222222222222222 (sec_person:0001000001) to publishable (as an officer/director).
+    people_rows = [
+        {**r, "audience": "publishable"} if r["person_id"] == "person:2222222222222222" else r
+        for r in graph["people"].to_pylist()
+    ]
+    id_rows = [
+        {**r, "audience": "publishable"}
+        if r["source_system"] == "sec_person" and r["source_identifier"] == "0001000001"
+        else r
+        for r in graph["identifiers"].to_pylist()
+    ]
+    edges = _edges_arrow([
+        _edge_row("director_of", "person", "sec_person", "0001000001", "organization", "sec", "0000000005",
+                  asserted_by="sec:forms345"),
+        _edge_row("officer_of", "person", "sec_person", "0001000001", "organization", "sec", "0000000005",
+                  asserted_by="sec:forms345"),
+        _edge_row("ten_percent_owner_of", "person", "sec_person", "0001000001", "organization", "sec", "0000000005",
+                  asserted_by="sec:forms345"),
+        _edge_row("ten_percent_owner_of", "organization", "sec", "0000000006", "organization", "sec", "0000000005",
+                  asserted_by="sec:forms345"),
+    ])
+    out = apply_relationship_audience_policy(
+        edges,
+        people=pa.Table.from_pylist(people_rows, schema=graph["people"].schema),
+        organizations=graph["organizations"],
+        identifiers=pa.Table.from_pylist(id_rows, schema=graph["identifiers"].schema),
+        judgements=graph["judgements"],
+        redirects=graph["redirects"],
+    )
+    assert out["audience"].to_pylist() == [
+        "publishable",
+        "publishable",
+        "internal_evidence_only",
+        "publishable",
+    ]
 
 
 def test_relationship_audience_and_statutory_guards_in_duckdb() -> None:

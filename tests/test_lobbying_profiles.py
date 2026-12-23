@@ -19,8 +19,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from spicyentities import _seed_data
-from spicyentities import landing
+from spicyentities import _seed_data, landing
 from spicyentities import lobbying_profiles as lp
 from spicyentities.acquisitions.manifest import sha256_file
 
@@ -1573,7 +1572,10 @@ def test_run_wires_pinned_proposals_discrepancy_holds_and_statutory_wall(
 def test_d8_amendment_scoped_corporate_lda_registrant_admission_and_exclusions() -> None:
     """Ratified 2026-12-23 ADJUDICATION D8 Amendment regression tests."""
     from spicyentities import landing_registrants
-    from spicyentities.guards import EXCLUDED_HOUSE_COLLISION_IDS, EXCLUDED_LDA_REGISTRANT_IDS
+    from spicyentities.guards import (
+        EXCLUDED_HOUSE_COLLISION_IDS,
+        EXCLUDED_LDA_REGISTRANT_IDS,
+    )
 
     # Raw unscoped can_anchor contract stays fail-closed for both lda_client and lda_registrant.
     assert lp.can_anchor("lda_client") is False
@@ -1664,3 +1666,36 @@ def test_d8_amendment_scoped_corporate_lda_registrant_admission_and_exclusions()
         )
         is True
     )
+
+    # P2-1 regression: reject truthiness coercion on bool/int admission flags & invalid counts.
+    for bad_bool in ("false", "true", 0, 1, None):
+        with pytest.raises(TypeError, match="scoped_corporate_anchor"):
+            lp.can_anchor("lda_registrant", scoped_corporate_anchor=bad_bool)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="is_named_as_own_lobbyist"):
+            lp.can_anchor_lda_registrant(
+                "401105821",
+                name="CAPITOL POLICY PARTNERS LLC",
+                is_named_as_own_lobbyist=bad_bool,  # type: ignore[arg-type]
+            )
+        with pytest.raises(TypeError, match="corroborated_external_match"):
+            lp.can_anchor_lda_registrant(
+                "401105821",
+                name="CAPITOL POLICY TEAM",
+                corroborated_external_match=bad_bool,  # type: ignore[arg-type]
+            )
+    for bad_int in (True, False, "1", None, 1.5):
+        with pytest.raises(TypeError, match="house_collision_count"):
+            lp.can_anchor_lda_registrant(
+                "401105821",
+                name="CAPITOL POLICY PARTNERS LLC",
+                house_collision_count=bad_int,  # type: ignore[arg-type]
+            )
+        with pytest.raises(TypeError, match="distinct_lobbyist_count"):
+            lp.can_anchor_lda_registrant(
+                "401105821",
+                name="CAPITOL POLICY PARTNERS LLC",
+                distinct_lobbyist_count=bad_int,  # type: ignore[arg-type]
+            )
+    assert lp.can_anchor_lda_registrant("401105821", name="CAPITOL POLICY PARTNERS LLC", house_collision_count=0) is False
+    assert lp.can_anchor_lda_registrant("401105821", name="CAPITOL POLICY PARTNERS LLC", house_collision_count=-1) is False
+    assert lp.can_anchor_lda_registrant("401105821", name="CAPITOL POLICY PARTNERS LLC", distinct_lobbyist_count=-1) is False

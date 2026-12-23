@@ -1223,11 +1223,15 @@ def apply_relationship_audience_policy(
     4. For ``connected_organization``, subject and object do not resolve to the same entity (E3 section 2 rule B
        self-references carry no information and are excluded from ``answers/projected-relationships``).
 
-    5. A hearing claim passes the registration, source revision and representation reviews.
+    5. A hearing claim passes the registration, source revision and representation reviews, and
+    6. Natural-person ``sec_person`` ``ten_percent_owner_of`` edges stay ``internal_evidence_only``
+       even when the reporting owner is ``publishable`` as an officer or director elsewhere under
+       ``SEC_SECTION16_OFFICERS_DIRECTORS`` (institutional ``sec -> sec`` ``ten_percent_owner_of``
+       remains eligible for ``publishable``).
 
-    Every other edge — including any edge touching a private individual (``sec_person``, unratified or
-    quarantined witness, clinician), provisional sub-unit, constructed fixture, unresolved endpoint, or a
-    predicate outside ``audience_rules`` — stays ``internal_evidence_only``.
+    Every other edge — including any edge touching a private individual (unpromoted ``sec_person``,
+    unratified or quarantined witness, clinician), provisional sub-unit, constructed fixture,
+    unresolved endpoint, or a predicate outside ``audience_rules`` — stays ``internal_evidence_only``.
     """
     import duckdb
     import pyarrow as pa
@@ -1257,6 +1261,7 @@ def apply_relationship_audience_policy(
         f"CASE WHEN e.relationship_type IN ({allowed_sql}) "
         f"AND NOT {disputed_hearing_target('e')} "
         "AND e.asserted_by <> 'seed:constructed' "
+        "AND NOT (e.relationship_type = 'ten_percent_owner_of' AND e.subject_system = 'sec_person') "
         "AND s.entity_id IS NOT NULL AND o.entity_id IS NOT NULL "
         "AND NOT (e.relationship_type = 'connected_organization' AND s.entity_id = o.entity_id) "
         "THEN 'publishable' ELSE 'internal_evidence_only' END AS audience"

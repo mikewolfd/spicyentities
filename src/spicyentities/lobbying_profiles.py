@@ -130,6 +130,10 @@ def can_anchor(system: str, *, scoped_corporate_anchor: bool = False) -> bool:
       pass ``scoped_corporate_anchor=True`` (and enforce ``can_anchor_lda_registrant(...)``) for
       admitted non-colliding Senate-era corporate registrants only.
     """
+    if not isinstance(scoped_corporate_anchor, bool):
+        raise TypeError(
+            f"scoped_corporate_anchor must be a bool, got {type(scoped_corporate_anchor).__name__}"
+        )
     if system == "lda_registrant" and scoped_corporate_anchor:
         return True
     return system_multiplicity(system) == "once_per_entity"
@@ -169,6 +173,22 @@ def can_anchor_lda_registrant(
         STRICT_LEGAL_ENTITY_REGEX,
     )
 
+    if not isinstance(is_named_as_own_lobbyist, bool):
+        raise TypeError(
+            f"is_named_as_own_lobbyist must be a bool, got {type(is_named_as_own_lobbyist).__name__}"
+        )
+    if not isinstance(corroborated_external_match, bool):
+        raise TypeError(
+            f"corroborated_external_match must be a bool, got {type(corroborated_external_match).__name__}"
+        )
+    if isinstance(house_collision_count, bool) or not isinstance(house_collision_count, int):
+        raise TypeError(
+            f"house_collision_count must be an int, got {type(house_collision_count).__name__}"
+        )
+    if isinstance(distinct_lobbyist_count, bool) or not isinstance(distinct_lobbyist_count, int):
+        raise TypeError(
+            f"distinct_lobbyist_count must be an int, got {type(distinct_lobbyist_count).__name__}"
+        )
     if not isinstance(registrant_id, str):
         return False
     rid = registrant_id.strip()
@@ -179,10 +199,14 @@ def can_anchor_lda_registrant(
         return False
     if rid in EXCLUDED_LDA_REGISTRANT_IDS:
         return False
-    if house_collision_count > 1:
+    if house_collision_count < 1 or house_collision_count > 1:
+        return False
+    if distinct_lobbyist_count < 0:
         return False
     if house_registrant_id is not None:
-        hid = str(house_registrant_id).strip()
+        if not isinstance(house_registrant_id, str):
+            return False
+        hid = house_registrant_id.strip()
         if hid and hid in EXCLUDED_HOUSE_COLLISION_IDS:
             return False
     if not isinstance(name, str) or not name.strip():

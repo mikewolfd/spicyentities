@@ -19,12 +19,20 @@ import pytest
 
 from spicyentities import (
     ddk_sidecar as ds,
+)
+from spicyentities import (
     guards,
-    publish_public as pp,
     rulings,
     spine_brake,
 )
-from spicyentities.base_snapshot import freeze_base_snapshot, load_base_snapshot
+from spicyentities import (
+    publish_public as pp,
+)
+from spicyentities.base_snapshot import (
+    _build_l1_holder_index,
+    freeze_base_snapshot,
+    load_base_snapshot,
+)
 from spicyentities.build import build_seed_release, write_catalog_declarations
 from spicyentities.connector_engine import EngineOptions, run_connectors
 from spicyentities.connector_spec import (
@@ -38,6 +46,7 @@ from spicyentities.connectors import (
     CongressAnchorsConnector,
     FecDeepConnector,
     HistoricalEinsConnector,
+    LdaLobbyingConnector,
     OfacConnector,
     OiraConnector,
     ScheduleRCanaryConnector,
@@ -339,70 +348,166 @@ def test_wave2_sql_guards_catch_violations_and_pass_on_clean_tables() -> None:
         )
         assert con.execute(q_catchall).fetchone()[0] == 1
 
-        # 3f. guard:sec-section16-private-10pct-internal (person 10% owner + trust + redirected trust)
-        q_s16 = rel_rules["guard:sec-section16-private-10pct-internal"]
+        # 3f. guard:sec-section16-private-10pct-internal (person 10% owner + trust subject/object + pre/post-redirect + projected_relationships)
+        q_s16 = rel_rules["guard:sec-section16-private-10pct-internal"].replace("${object}", "projected_relationships")
         con.register(
             "organizations",
             pa.table({
-                "org_id": ["org:0000000000000001", "org:0000000000000002"],
-                "org_kind": ["sec_registrant", "sec_reporting_trust"],
+                "org_id": [
+                    "org:0000000000000001",
+                    "org:0000000000000002",
+                    "org:0000000000000003",
+                    "org:0000000000000004",
+                ],
+                "org_kind": [
+                    "sec_registrant",
+                    "sec_reporting_trust",  # redirect target trust
+                    "sec_reporting_trust",  # pre-redirect trust that redirects to org:0004
+                    "sec_registrant",
+                ],
             }),
         )
         con.register(
             "entity_redirects",
             pa.table({
-                "superseded_id": ["org:0000000000000099"],
-                "current_id": ["org:0000000000000002"],
+                "superseded_id": ["org:0000000000000099", "org:0000000000000003"],
+                "current_id": ["org:0000000000000002", "org:0000000000000004"],
             }),
         )
         con.register(
             "entity_identifiers",
             pa.table({
-                "entity_kind": ["organization", "organization"],
-                "org_id": ["org:0000000000000001", "org:0000000000000099"],
-                "source_system": ["sec", "sec"],
-                "source_identifier": ["0000066740", "0001111111"],
+                "entity_kind": ["organization", "organization", "organization", "organization"],
+                "org_id": [
+                    "org:0000000000000001",
+                    "org:0000000000000099",
+                    "org:0000000000000003",
+                    "org:0000000000000002",
+                ],
+                "source_system": ["sec", "sec", "sec", "sec"],
+                "source_identifier": ["0000066740", "0001111111", "0001111112", "0001111113"],
             }),
         )
+        empty_proj = pa.table({
+            "relationship_type": pa.array([], type=pa.string()),
+            "subject_system": pa.array([], type=pa.string()),
+            "subject_identifier": pa.array([], type=pa.string()),
+            "subject_entity_id": pa.array([], type=pa.string()),
+            "object_entity_id": pa.array([], type=pa.string()),
+            "audience": pa.array([], type=pa.string()),
+        })
+        con.register("projected_relationships", empty_proj)
         con.register(
             "entity_relationships",
             pa.table({
                 "relationship_type": ["director_of", "ten_percent_owner_of", "ten_percent_owner_of"],
                 "subject_system": ["sec_person", "sec", "sec_person"],
                 "subject_identifier": ["0002000001", "0000066740", "0002000001"],
+                "object_system": ["sec", "sec", "sec"],
+                "object_identifier": ["0000066740", "0000066740", "0000066740"],
                 "audience": ["publishable", "publishable", "internal_evidence_only"],
             }),
         )
         assert con.execute(q_s16).fetchone()[0] == 0
+        # Violations in entity_relationships: person 10%, post-redirect trust subject, pre-redirect trust subject, trust object
         con.register(
             "entity_relationships",
             pa.table({
+                "relationship_type": ["ten_percent_owner_of", "director_of", "director_of", "director_of"],
+                "subject_system": ["sec_person", "sec", "sec", "sec_person"],
+                "subject_identifier": ["0002000001", "0001111111", "0001111112", "0002000001"],
+                "object_system": ["sec", "sec", "sec", "sec"],
+                "object_identifier": ["0000066740", "0000066740", "0000066740", "0001111113"],
+                "audience": ["publishable", "publishable", "publishable", "publishable"],
+            }),
+        )
+        assert con.execute(q_s16).fetchone()[0] == 4
+        # Violations in projected_relationships (${object}) as well (person 10% + object trust)
+        con.register(
+            "projected_relationships",
+            pa.table({
                 "relationship_type": ["ten_percent_owner_of", "director_of"],
-                "subject_system": ["sec_person", "sec"],
-                "subject_identifier": ["0002000001", "0001111111"],
+                "subject_system": ["sec_person", "sec_person"],
+                "subject_identifier": ["0002000001", "0002000001"],
+                "subject_entity_id": ["person:0000000000000001", "person:0000000000000001"],
+                "object_entity_id": ["org:0000000000000001", "org:0000000000000004"],
                 "audience": ["publishable", "publishable"],
             }),
         )
-        assert con.execute(q_s16).fetchone()[0] == 2
+        assert con.execute(q_s16).fetchone()[0] == 6
 
-        # 3g. guard:no-judicial-private-boards
-        q_jud = rel_rules["guard:no-judicial-private-boards"]
+        # 3g. guard:no-judicial-private-boards (direct judicial systems + multi-ID judge bypass + projected_relationships)
+        q_jud = rel_rules["guard:no-judicial-private-boards"].replace("${object}", "projected_relationships")
+        con.register(
+            "people",
+            pa.table({
+                "person_id": [
+                    "person:0000000000000010",  # clean legislator
+                    "person:0000000000000020",  # multi-ID judge (senate_nomination + fjc)
+                    "person:0000000000000030",  # primary_role='judge' via bioguide
+                ],
+                "primary_role": ["legislator", "nominee", "judge"],
+            }),
+        )
+        con.register(
+            "entity_redirects",
+            pa.table({
+                "superseded_id": pa.array([], type=pa.string()),
+                "current_id": pa.array([], type=pa.string()),
+            }),
+        )
+        con.register(
+            "entity_identifiers",
+            pa.table({
+                "entity_kind": ["person", "person", "person", "person"],
+                "person_id": [
+                    "person:0000000000000010",
+                    "person:0000000000000020",
+                    "person:0000000000000020",
+                    "person:0000000000000030",
+                ],
+                "source_system": ["bioguide", "senate_nomination", "fjc", "bioguide"],
+                "source_identifier": ["S000148", "117-pn-123", "1390001", "J000001"],
+            }),
+        )
+        con.register("projected_relationships", empty_proj)
         con.register(
             "entity_relationships",
             pa.table({
                 "relationship_type": ["nonprofit_officer_or_director_of"],
                 "subject_system": ["bioguide"],
+                "subject_identifier": ["S000148"],
             }),
         )
         assert con.execute(q_jud).fetchone()[0] == 0
+        # Catch direct fjc/courtlistener_person + multi-ID senate_nomination co-holding fjc + primary_role='judge' bioguide!
         con.register(
             "entity_relationships",
             pa.table({
-                "relationship_type": ["nonprofit_officer_or_director_of", "political_org_director_of"],
-                "subject_system": ["fjc", "courtlistener_person"],
+                "relationship_type": [
+                    "nonprofit_officer_or_director_of",
+                    "political_org_director_of",
+                    "nonprofit_officer_or_director_of",
+                    "political_org_director_of",
+                ],
+                "subject_system": ["fjc", "courtlistener_person", "senate_nomination", "bioguide"],
+                "subject_identifier": ["1390001", "999", "117-pn-123", "J000001"],
             }),
         )
-        assert con.execute(q_jud).fetchone()[0] == 2
+        assert con.execute(q_jud).fetchone()[0] == 4
+        # Catch projected_relationships (${object}) violation for multi-ID judge as well
+        con.register(
+            "projected_relationships",
+            pa.table({
+                "relationship_type": ["nonprofit_officer_or_director_of"],
+                "subject_system": ["senate_nomination"],
+                "subject_identifier": ["117-pn-123"],
+                "subject_entity_id": ["person:0000000000000020"],
+                "object_entity_id": ["org:0000000000000001"],
+                "audience": ["publishable"],
+            }),
+        )
+        assert con.execute(q_jud).fetchone()[0] == 5
 
         # 3h. guard:sam-exclusions-no-individuals
         q_sam = rel_rules["guard:sam-exclusions-no-individuals"]
@@ -568,10 +673,13 @@ def test_wave2_multi_connector_end_to_end_engine_guards_spine_brake_v2_csr_and_i
 
     # Pre-issue Tier-1 ledger anchors required by 2A (CongressAnchors) and 2B (SecSection16)
     new_sec_person_cik = "0008887771"
+    new_lda_reg_id = "401199881"
+    new_lda_client_id = "901199882"
     issue(
         [
             ("organization", "congressional_institution", "us-congress"),
             ("organization", "congressional_institution", "us-senate"),
+            ("organization", "lda_registrant", new_lda_reg_id),
             ("person", "sec_person", new_sec_person_cik),
         ],
         path=ledger_tail,
@@ -580,7 +688,84 @@ def test_wave2_multi_connector_end_to_end_engine_guards_spine_brake_v2_csr_and_i
 
     pins_dir = tmp_path / "pins"
 
-    # --- Stream 2A: CongressAnchorsConnector ---
+    # --- Stream 2A: LdaLobbyingConnector + CongressAnchorsConnector ---
+    lda_regs_tbl = pa.Table.from_pylist([
+        {
+            "registrant_id": new_lda_reg_id,
+            "house_registrant_id": "51999",
+            "name": "CAPITOL POLICY PARTNERS LLC",
+            "state": "DC",
+            "country": "US",
+        },
+        {
+            # Excluded House-era collision ID (37155) -> MUST NOT mint!
+            "registrant_id": "21596",
+            "house_registrant_id": "37155",
+            "name": "KSCW, INC.",
+            "state": "DC",
+            "country": "US",
+        },
+    ])
+    lda_regs_pin = _make_parquet_pin(pins_dir / "2a", "lobbying_registrants.parquet", lda_regs_tbl, system="lda_registrant")
+    lda_clients_tbl = pa.Table.from_pylist([
+        {
+            "client_id": new_lda_client_id,
+            "registrant_id": new_lda_reg_id,
+            "name": "CLEAN GRID ADVOCACY CORP",
+            "client_self_select": False,
+            "client_government_entity": False,
+            "state": "VA",
+            "country": "US",
+        },
+    ])
+    lda_clients_pin = _make_parquet_pin(pins_dir / "2a", "lobbying_clients.parquet", lda_clients_tbl, system="lda_client")
+    lda_edges_tbl = pa.Table.from_pylist(
+        [
+            {
+                "relationship_type": "lobbies_for",
+                "subject_kind": "organization",
+                "subject_system": "lda_registrant",
+                "subject_identifier": new_lda_reg_id,
+                "object_kind": "organization",
+                "object_system": "lda_client",
+                "object_identifier": new_lda_client_id,
+                "valid_from": date(2025, 1, 1),
+                "valid_through": date(2025, 12, 31),
+                "validity_basis": "filing_period",
+                "first_observed_on": date(2025, 1, 1),
+                "last_observed_on": date(2025, 12, 31),
+                "observation_count": 2,
+                "role_detail": None,
+                "asserted_by": "lda:filing",
+                "method_version": "rl-extract@2",
+                "evidence_locator": f"spicy-regs:lobbying_filings@sha256:{'d' * 64}#{{\"subject_id\":\"{new_lda_reg_id}\",\"object_id\":\"{new_lda_client_id}\"}}",
+                "assertion_basis": "publisher_stated",
+                "audience": "publishable",
+            }
+        ],
+        schema=pa.schema([
+            ("relationship_type", pa.string()),
+            ("subject_kind", pa.string()),
+            ("subject_system", pa.string()),
+            ("subject_identifier", pa.string()),
+            ("object_kind", pa.string()),
+            ("object_system", pa.string()),
+            ("object_identifier", pa.string()),
+            ("valid_from", pa.date32()),
+            ("valid_through", pa.date32()),
+            ("validity_basis", pa.string()),
+            ("first_observed_on", pa.date32()),
+            ("last_observed_on", pa.date32()),
+            ("observation_count", pa.int64()),
+            ("role_detail", pa.string()),
+            ("asserted_by", pa.string()),
+            ("method_version", pa.string()),
+            ("evidence_locator", pa.string()),
+            ("assertion_basis", pa.string()),
+            ("audience", pa.string()),
+        ]),
+    )
+    lda_edges_pin = _make_parquet_pin(pins_dir / "2a", "rl_edges.parquet", lda_edges_tbl, system="lda_edges")
     fom_table = pa.table(
         {
             "mention_system": ["org_mention", "org_mention", "org_mention"],
@@ -846,6 +1031,7 @@ def test_wave2_multi_connector_end_to_end_engine_guards_spine_brake_v2_csr_and_i
 
     # Assemble multi-stream batch using isolated connector_input_pins (verifying FecDeepConnector allowlist!)
     batch = (
+        LdaLobbyingConnector(),
         CongressAnchorsConnector(),
         SecSection16Connector(),
         OfacConnector(),
@@ -862,6 +1048,11 @@ def test_wave2_multi_connector_end_to_end_engine_guards_spine_brake_v2_csr_and_i
         ledger=ledger,
         options=EngineOptions(as_of=AS_OF, include_enclave_sources=False, allow_tier2_mint=True),
         connector_input_pins={
+            "lda-lobbying": {
+                "lobbying_registrants": lda_regs_pin,
+                "lobbying_clients": lda_clients_pin,
+                "rl_edges": lda_edges_pin,
+            },
             "congress-anchors": {"former_official_mentions": fom_pin},
             "sec_s16": {"rl4-standing-edges": rl4_pin},
             "ofac": {"ofac_entity_observations": ofac_pin},
@@ -871,7 +1062,7 @@ def test_wave2_multi_connector_end_to_end_engine_guards_spine_brake_v2_csr_and_i
             "irs990-schedule-r-canary": {"schedule_r": sched_r_pin, "irs990_filings": filings_pin},
         },
     )
-    assert len(build_out.connector_summaries) == 7
+    assert len(build_out.connector_summaries) == 8
 
     # Verify merged tables contain outputs from ALL 4 streams & enforce hard walls
     with duckdb.connect() as db:
@@ -897,11 +1088,45 @@ def test_wave2_multi_connector_end_to_end_engine_guards_spine_brake_v2_csr_and_i
         db.register("prior_entity_judgements", db.read_parquet(str(build_out.prior_judgements_path)))
         db.register("prior_review_queue", db.read_parquet(str(build_out.prior_review_queue_path)))
 
-        # Stream 2A: us-congress & us-senate minted; catch-all bucket excluded from positive judgements
+        # Stream 2A: us-congress, us-senate, and scoped corporate lda_registrant/lda_client minted; House collision excluded!
         assert db.execute(
             "SELECT COUNT(*) FROM entity_identifiers WHERE source_system = 'congressional_institution' "
             "AND source_identifier IN ('us-congress', 'us-senate')"
         ).fetchone()[0] == 2
+        assert db.execute(
+            "SELECT COUNT(*) FROM entity_identifiers WHERE source_system = 'lda_registrant' "
+            "AND source_identifier = ?",
+            [new_lda_reg_id],
+        ).fetchone()[0] == 1
+        assert db.execute(
+            "SELECT COUNT(*) FROM entity_identifiers WHERE source_system = 'lda_registrant' "
+            "AND source_identifier = '21596'"
+        ).fetchone()[0] == 0
+        assert db.execute(
+            "SELECT COUNT(*) FROM entity_identifiers WHERE source_system = 'lda_client' "
+            "AND source_identifier = ?",
+            [new_lda_client_id],
+        ).fetchone()[0] == 1
+
+        # P1-1 regression: post-LdaLobbyingConnector L1 holder index covers ALL lda_registrant & lda_client rows
+        # (including newly minted ones carried only in bundle-identifier-claims) and freeze_base_snapshot() succeeds!
+        post_l1_paths = {
+            f"source/{p.stem}": p for p in sorted((build_out.tables_dir / "source").glob("*.parquet"))
+        }
+        post_l1_idx = tmp_path / "post-lda-l1-holder-index.parquet"
+        _build_l1_holder_index(post_l1_paths, post_l1_idx)
+        db.register("post_l1_holder", db.read_parquet(str(post_l1_idx)))
+        missing_lda_holders = db.execute(
+            """
+            SELECT COUNT(*)
+            FROM entity_identifiers AS i
+            LEFT JOIN post_l1_holder AS h
+              ON h.source_system = i.source_system AND h.source_identifier = i.source_identifier
+            WHERE i.source_system IN ('lda_registrant', 'lda_client')
+              AND h.source_identifier IS NULL
+            """
+        ).fetchone()[0]
+        assert missing_lda_holders == 0
 
         # Stream 2B: sec_person director_of publishable, ten_percent_owner_of STRICTLY internal_evidence_only!
         s16_rows = dict(
@@ -978,6 +1203,54 @@ def test_wave2_multi_connector_end_to_end_engine_guards_spine_brake_v2_csr_and_i
         for rule in guards.relationship_guards():
             cnt = int(db.execute(_df_to_duckdb(rule["query"], "projected_relationships")).fetchone()[0])
             assert cnt == 0, f"Guard failed: {rule['name']} returned {cnt} violations"
+
+    # P1-1 end-to-end roundtrip: build_seed_release(LdaLobbyingConnector) -> freeze_base_snapshot() -> load_base_snapshot()!
+    post_lda_res = build_seed_release(
+        tmp_path / "post-lda-cat",
+        backend=_OfflineDdkBackend(),
+        docspec=fake_docspec,
+        project_path=project,
+        base_snapshot=snap_dir,
+        connectors=(
+            LdaLobbyingConnector(
+                input_pins={
+                    "lobbying_registrants": lda_regs_pin,
+                    "lobbying_clients": lda_clients_pin,
+                    "rl_edges": lda_edges_pin,
+                }
+            ),
+        ),
+        ledger_path=ledger_tail,
+    )
+    post_lda_snap_dir = tmp_path / "post-lda-snapshot"
+    post_lda_manifest = freeze_base_snapshot(
+        catalog_dir=post_lda_res.catalog_dir,
+        data_dir=post_lda_res.data_dir,
+        output_dir=post_lda_snap_dir,
+        ledger_path=ledger_tail,
+    )
+    post_lda_base = load_base_snapshot(post_lda_snap_dir, expected_lock_sha256=post_lda_manifest.lock_sha256)
+    with duckdb.connect() as snap_db:
+        snap_db.register("ids", snap_db.read_parquet(str(post_lda_base.tables["linked/entity-identifiers"])))
+        snap_db.register("holders", snap_db.read_parquet(str(post_lda_base.l1_holder_index)))
+        assert snap_db.execute(
+            "SELECT COUNT(*) FROM ids WHERE source_system = 'lda_registrant' AND source_identifier = ?",
+            [new_lda_reg_id],
+        ).fetchone()[0] == 1
+        assert snap_db.execute(
+            "SELECT COUNT(*) FROM ids WHERE source_system = 'lda_client' AND source_identifier = ?",
+            [new_lda_client_id],
+        ).fetchone()[0] == 1
+        assert snap_db.execute(
+            """
+            SELECT COUNT(*)
+            FROM ids AS i
+            LEFT JOIN holders AS h
+              ON h.source_system = i.source_system AND h.source_identifier = i.source_identifier
+            WHERE i.source_system IN ('lda_registrant', 'lda_client')
+              AND h.source_identifier IS NULL
+            """
+        ).fetchone()[0] == 0
 
     # Write materialized L4 answer tables into engine_out_dir/tables/answers/ so spine_brake & publish_public read them
     answers_dir = build_out.tables_dir / "answers"

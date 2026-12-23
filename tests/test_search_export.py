@@ -826,8 +826,14 @@ def test_write_search_entities_sharded_unique_partitions_size_cap_and_union_pari
     single_dir = tmp_path / "single"
     sharded_dir = tmp_path / "sharded"
     sharded_dir.mkdir(parents=True, exist_ok=True)
-    stale = sharded_dir / "part-stale-0000-000000000000.parquet"
-    stale.write_bytes(b"stale")
+    stale_flat = sharded_dir / "part-000000000000.parquet"
+    stale_flat.write_bytes(b"stale-flat")
+    stale_nested_dir = sharded_dir / "source_id=stale_source" / "shard_bucket=99"
+    stale_nested_dir.mkdir(parents=True, exist_ok=True)
+    stale_nested = stale_nested_dir / "part-deadbeef0000.parquet"
+    stale_nested.write_bytes(b"stale-nested")
+    dataset_sidecar = sharded_dir / "dataset.json"
+    dataset_sidecar.write_text('{"keep": true}\n', encoding="utf-8")
 
     single = se.write_search_entities_duckdb(
         orgs,
@@ -849,7 +855,10 @@ def test_write_search_entities_sharded_unique_partitions_size_cap_and_union_pari
         entity_redirects=redirects,
         max_shard_bytes=max_shard_bytes,
     )
-    assert not stale.exists()
+    assert not stale_flat.exists()
+    assert not stale_nested.exists()
+    assert not (sharded_dir / "source_id=stale_source").exists()
+    assert dataset_sidecar.is_file()  # unrelated files untouched
     assert sharded["partitionKeys"] == ["source_id", "shard_bucket"]
     assert sharded["rows"] == single["rows"]
     assert sharded["stats"] == single["stats"]
@@ -868,18 +877,27 @@ def test_write_search_entities_sharded_unique_partitions_size_cap_and_union_pari
 
         buckets_by_source.setdefault(entry["sourceId"], []).append(entry["shardBucket"])
         assert entry["bytes"] <= max_shard_bytes
+        assert entry["partId"] == f"source_id={entry['sourceId']}/shard_bucket={entry['shardBucket']}"
+        assert entry["filename"] == f"part-{entry['sha256'][:12]}.parquet"
+        assert pp._SEARCH_PART_FILENAME_RE.fullmatch(entry["filename"]) is not None
+        expected_path = (
+            sharded_dir
+            / f"source_id={entry['sourceId']}"
+            / f"shard_bucket={entry['shardBucket']}"
+            / entry["filename"]
+        )
+        assert entry["path"] == expected_path
         assert entry["path"].is_file()
-        assert entry["filename"] == f"part-{entry['sourceId']}-{entry['shardBucket']}-{entry['sha256'][:12]}.parquet"
         assert entry["minMemberKey"] <= entry["maxMemberKey"]
         if entry["sourceId"] in prev_max_by_source:
             assert prev_max_by_source[entry["sourceId"]] < entry["minMemberKey"]
         prev_max_by_source[entry["sourceId"]] = entry["maxMemberKey"]
 
         _assert_parquet_layout(entry["path"])
-        # Validate DDK ExternalParquetObjectSpec partition_values & metadata compatibility
+        # Validate DDK ExternalParquetObjectSpec partition_values & Hive remote_key compatibility
         spec = dp.ExternalParquetObjectSpec(
             table_name="search_entities",
-            remote_key=f"spicyentities/releases/test/search_entities/{entry['filename']}",
+            remote_key=f"spicyentities/releases/test/search_entities/{entry['partId']}/{entry['filename']}",
             sha256=entry["sha256"],
             size=entry["bytes"],
             rows=entry["rows"],
@@ -887,22 +905,22 @@ def test_write_search_entities_sharded_unique_partitions_size_cap_and_union_pari
         )
         assert dict(spec.partition_values) == pvals
 
-    # Sequential zero-padded buckets starting at "0000" per non-empty source
+    # Sequential 2-digit zero-padded buckets starting at "00" per non-empty source
     for src, buckets in buckets_by_source.items():
-        assert buckets == [f"{i:04d}" for i in range(len(buckets))], f"Non-sequential buckets for {src}: {buckets}"
+        assert buckets == [f"{i:02d}" for i in range(len(buckets))], f"Non-sequential buckets for {src}: {buckets}"
     assert len(buckets_by_source["organizations"]) >= 2
 
     # Lossless union parity vs single-file DuckDB output (both DuckDB EXCEPT and sorted Arrow equality)
     con = duckdb.connect()
     try:
-        glob_path = (sharded_dir / "part-*.parquet").as_posix()
+        glob_path = (sharded_dir / "source_id=*" / "shard_bucket=*" / "part-*.parquet").as_posix()
         d1 = con.execute(
-            f"SELECT COUNT(*) FROM (SELECT * FROM read_parquet('{glob_path}') "
+            f"SELECT COUNT(*) FROM (SELECT * FROM read_parquet('{glob_path}', hive_partitioning=false) "
             f"EXCEPT SELECT * FROM read_parquet('{single['path'].as_posix()}'))"
         ).fetchone()[0]
         d2 = con.execute(
             f"SELECT COUNT(*) FROM (SELECT * FROM read_parquet('{single['path'].as_posix()}') "
-            f"EXCEPT SELECT * FROM read_parquet('{glob_path}'))"
+            f"EXCEPT SELECT * FROM read_parquet('{glob_path}', hive_partitioning=false))"
         ).fetchone()[0]
         assert d1 == 0 and d2 == 0
     finally:
@@ -912,6 +930,229 @@ def test_write_search_entities_sharded_unique_partitions_size_cap_and_union_pari
     single_tbl = pq.read_table(single["path"])
     assert union_tbl.schema == single_tbl.schema
     assert union_tbl.equals(single_tbl)
+
+
+def test_write_search_entities_sharded_single_huge_row_terminates_cleanly(tmp_path: Path) -> None:
+    """A single row exceeding max_shard_bytes terminates cleanly (solo and mixed) without recursion loops."""
+    # High-entropy-like non-repeating payload so even ZSTD-3 output exceeds tight max_shard_bytes.
+    huge_payload = "".join(f"{(i * 2654435761) & 0xFFFFFFFF:08x}" for i in range(8_000))  # 64 KiB incompressible hex
+
+    # 1. Solo 1-row org exceeding max_shard_bytes
+    solo_orgs = pa.table(
+        {
+            "org_id": ["org:0000000000000001"],
+            "canonical_name": [huge_payload],
+            "audience": ["publishable"],
+        }
+    )
+    cap = 16 * 1024
+    res_solo = se.write_search_entities_sharded(
+        solo_orgs,
+        _empty_labels(),
+        _empty_people(),
+        tmp_path / "solo_huge",
+        max_shard_bytes=cap,
+    )
+    assert res_solo["shardCount"] == 1
+    assert res_solo["rows"] == 1
+    assert res_solo["shards"][0]["rows"] == 1
+    assert res_solo["shards"][0]["bytes"] > cap
+    assert res_solo["shards"][0]["partId"] == "source_id=organizations/shard_bucket=00"
+    _assert_parquet_layout(res_solo["shards"][0]["path"])
+
+    # 2. Mixed table: normal small rows + 1 huge row -> isolates huge row into its own 1-row shard cleanly
+    mixed_orgs = pa.table(
+        {
+            "org_id": [f"org:{i:016d}" for i in range(12)],
+            "canonical_name": [huge_payload if i == 5 else f"Small Org {i:02d}" for i in range(12)],
+            "audience": ["publishable"] * 12,
+        }
+    )
+    res_mixed = se.write_search_entities_sharded(
+        mixed_orgs,
+        _empty_labels(),
+        _empty_people(),
+        tmp_path / "mixed_huge",
+        max_shard_bytes=cap,
+    )
+    assert res_mixed["rows"] == 12
+    assert res_mixed["shardCount"] >= 2
+    for shard in res_mixed["shards"]:
+        if shard["rows"] > 1:
+            assert shard["bytes"] <= cap
+    single_mixed = se.write_search_entities_duckdb(
+        mixed_orgs,
+        _empty_labels(),
+        _empty_people(),
+        tmp_path / "mixed_single",
+    )
+    union_tbl = pa.concat_tables([pq.read_table(s["path"]) for s in res_mixed["shards"]])
+    assert union_tbl.equals(pq.read_table(single_mixed["path"]))
+
+
+def test_write_search_entities_sharded_partial_empty_sources_and_stale_pruning(tmp_path: Path) -> None:
+    """Sharded mode emits only non-empty sources and prunes stale source/bucket dirs on rewrite."""
+    orgs = pa.table(
+        {
+            "org_id": ["org:0000000000000001", "org:0000000000000002"],
+            "canonical_name": ["Alpha Org", "Beta Org"],
+            "org_kind": ["corporation", "nonprofit"],
+            "state": ["CA", "NY"],
+            "audience": ["publishable", "publishable"],
+        }
+    )
+    people = pa.table(
+        {
+            "person_id": ["person:0000000000000001"],
+            "canonical_name": ["Doe, Jane"],
+            "primary_role": ["lobbyist"],
+            "audience": ["publishable"],
+        }
+    )
+    out_dir = tmp_path / "partial_sharded"
+    # Seed a stale source directory that should be pruned once the new 2-source write commits.
+    stale_lbl_dir = out_dir / "source_id=entity_labels" / "shard_bucket=00"
+    stale_lbl_dir.mkdir(parents=True, exist_ok=True)
+    (stale_lbl_dir / "part-111111111111.parquet").write_bytes(b"old-labels")
+
+    res = se.write_search_entities_sharded(
+        orgs,
+        _empty_labels(),
+        people,
+        out_dir,
+        entity_identifiers=None,
+        entity_redirects=None,
+    )
+    assert res["rows"] == 3
+    assert res["shardCount"] == 2
+    assert [s["partId"] for s in res["shards"]] == [
+        "source_id=organizations/shard_bucket=00",
+        "source_id=people/shard_bucket=00",
+    ]
+    assert not (out_dir / "source_id=entity_labels").exists()
+
+    single = se.write_search_entities_duckdb(orgs, _empty_labels(), people, tmp_path / "partial_single")
+    union_tbl = pa.concat_tables([pq.read_table(s["path"]) for s in res["shards"]])
+    assert union_tbl.equals(pq.read_table(single["path"]))
+
+
+def test_glob_metacharacter_paths_temp_dir_and_input_parquet(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Paths containing glob metacharacters (`dir[1]`) work cleanly for temp_directory and input Parquets."""
+    orgs, labels, people, identifiers, redirects = _rich_synthetic_tables()
+    legacy_tbl, legacy_stats = pp.build_search_entities_table(
+        orgs,
+        labels,
+        people,
+        entity_identifiers=identifiers,
+        entity_redirects=redirects,
+    )
+
+    # Exercise multi-bucket enrichment inside a glob-metacharacter temp_directory AND input directory.
+    monkeypatch.setattr(se, "_ENRICHMENT_ROWS_PER_BUCKET", 2)
+    in_dir = tmp_path / "inputs[1]"
+    in_dir.mkdir(parents=True, exist_ok=True)
+    spill_parent = tmp_path / "dir[1]"
+    spill_parent.mkdir(parents=True, exist_ok=True)
+
+    p_orgs = in_dir / "organizations.parquet"
+    p_labels = in_dir / "entity_labels.parquet"
+    p_people = in_dir / "people.parquet"
+    p_idents = in_dir / "entity_identifiers.parquet"
+    p_redir = in_dir / "entity_redirects.parquet"
+    pq.write_table(orgs, p_orgs)
+    pq.write_table(labels, p_labels)
+    pq.write_table(people, p_people)
+    pq.write_table(identifiers, p_idents)
+    pq.write_table(redirects, p_redir)
+
+    res_single = se.write_search_entities_duckdb(
+        p_orgs,
+        p_labels,
+        p_people,
+        tmp_path / "out_single[1]",
+        entity_identifiers=p_idents,
+        entity_redirects=p_redir,
+        temp_directory=spill_parent,
+    )
+    assert res_single["stats"] == legacy_stats
+    assert pq.read_table(res_single["path"]).equals(legacy_tbl)
+
+    res_sharded = se.write_search_entities_sharded(
+        p_orgs,
+        p_labels,
+        p_people,
+        tmp_path / "out_sharded[1]",
+        entity_identifiers=p_idents,
+        entity_redirects=p_redir,
+        temp_directory=spill_parent,
+    )
+    assert res_sharded["stats"] == legacy_stats
+    union_tbl = pa.concat_tables([pq.read_table(s["path"]) for s in res_sharded["shards"]])
+    assert union_tbl.equals(legacy_tbl)
+
+
+def test_missing_required_columns_fail_closed(tmp_path: Path) -> None:
+    """Missing required columns on non-empty tables raise KeyError instead of silently dropping rows."""
+    pub_orgs = pa.table(
+        {
+            "org_id": ["org:0000000000000001"],
+            "canonical_name": ["Alpha Corp"],
+            "audience": ["publishable"],
+        }
+    )
+    pub_people = pa.table(
+        {
+            "person_id": ["person:0000000000000001"],
+            "canonical_name": ["Doe, Jane"],
+            "audience": ["publishable"],
+        }
+    )
+    pub_labels = pa.table(
+        {
+            "entity_id": ["org:0000000000000001"],
+            "label_kind": ["alias"],
+            "label": ["Alpha"],
+        }
+    )
+    pub_redirects = pa.table(
+        {
+            "superseded_id": ["org:0000000000000001"],
+            "current_id": ["org:0000000000000001"],
+        }
+    )
+
+    for col in ("org_id", "canonical_name"):
+        out = tmp_path / f"missing_org_{col}"
+        with pytest.raises(KeyError, match=col):
+            se.write_search_entities_duckdb(pub_orgs.drop_columns([col]), _empty_labels(), pub_people, out)
+        assert list(out.glob("*")) == []
+
+    for col in ("person_id", "canonical_name"):
+        out = tmp_path / f"missing_ppl_{col}"
+        with pytest.raises(KeyError, match=col):
+            se.write_search_entities_duckdb(pub_orgs, _empty_labels(), pub_people.drop_columns([col]), out)
+        assert list(out.glob("*")) == []
+
+    for col in ("entity_id", "label_kind", "label"):
+        out = tmp_path / f"missing_lbl_{col}"
+        with pytest.raises(KeyError, match=col):
+            se.write_search_entities_duckdb(pub_orgs, pub_labels.drop_columns([col]), pub_people, out)
+        assert list(out.glob("*")) == []
+
+    for col in ("superseded_id", "current_id"):
+        out = tmp_path / f"missing_rd_{col}"
+        with pytest.raises(KeyError, match=col):
+            se.write_search_entities_duckdb(
+                pub_orgs,
+                _empty_labels(),
+                pub_people,
+                out,
+                entity_redirects=pub_redirects.drop_columns([col]),
+            )
+        assert list(out.glob("*")) == []
 
 
 def test_live_release_parity_if_env_configured(tmp_path: Path) -> None:

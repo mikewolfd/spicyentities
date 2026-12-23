@@ -31,6 +31,7 @@ from typing import Any, BinaryIO
 import duckdb
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 TableInput = Path | str | pa.Table
@@ -321,6 +322,7 @@ class _PreparedSearchContext:
     deduped_rows: int
     valid_ident_count: int
     enrichment_paths: tuple[Path, ...] = ()
+    enrichment_registered: bool = False
     enrichment_ready: bool = False
 
     @property
@@ -337,6 +339,51 @@ class _PreparedSearchContext:
         }
 
 
+_GLOB_METACHARS = frozenset("*?[]")
+
+
+def _has_glob_metachars(path: Path) -> bool:
+    s = path.as_posix()
+    return any(ch in _GLOB_METACHARS for ch in s)
+
+
+def _register_parquet_files(
+    con: duckdb.DuckDBPyConnection,
+    view_name: str,
+    raw_reg_name: str,
+    paths: Sequence[Path],
+) -> bool:
+    """Bind literal Parquet path(s) to a DuckDB TEMP VIEW without glob expansion.
+
+    DuckDB expands `*`, `?`, `[`, `]` in `read_parquet(...)` paths (even inside an explicit
+    list). Whenever any path contains a glob metacharacter, registers a `pyarrow.dataset`
+    directly so literal paths such as `dir[1]/file.parquet` read cleanly without globbing.
+    Returns True if registered via `pyarrow.dataset` under `raw_reg_name`.
+    """
+    if not paths:
+        raise ValueError(f"Cannot register empty Parquet path list for {view_name!r}")
+    if any(_has_glob_metachars(p) for p in paths):
+        dset = ds.dataset([p.as_posix() for p in paths], format="parquet")
+        con.register(raw_reg_name, dset)
+        con.execute(f"CREATE TEMP VIEW {view_name} AS SELECT * FROM {raw_reg_name}")
+        return True
+    if len(paths) == 1:
+        source_sql = f"read_parquet({_sql_quote(paths[0].as_posix())})"
+    else:
+        path_list_sql = ", ".join(_sql_quote(p.as_posix()) for p in paths)
+        source_sql = f"read_parquet([{path_list_sql}])"
+    con.execute(f"CREATE TEMP VIEW {view_name} AS SELECT * FROM {source_sql}")
+    return False
+
+
+def _require_columns(schema: pa.Schema | None, required: Sequence[str], label: str) -> None:
+    """Fail closed with KeyError when any required column is absent from a non-empty input table."""
+    present = set(schema.names) if schema is not None else set()
+    missing = [col for col in required if col not in present]
+    if missing:
+        raise KeyError(f"search_entities builder refused {label}: missing required column(s): {missing}")
+
+
 def _register_source(
     con: duckdb.DuckDBPyConnection,
     name: str,
@@ -350,7 +397,7 @@ def _register_source(
         return source.schema
     path = Path(source).resolve(strict=True)
     schema = pq.read_schema(path)
-    con.execute(f"CREATE TEMP VIEW __src_{name} AS SELECT * FROM read_parquet({_sql_quote(path.as_posix())})")
+    _register_parquet_files(con, f"__src_{name}", f"__raw_{name}", (path,))
     return schema
 
 
@@ -491,12 +538,18 @@ def _prepare_search_context(
     n_id_in = _assert_publishable_sql(con, "entity_identifiers", schemas["entity_identifiers"], require_column=False)
     n_rd_in = _assert_publishable_sql(con, "entity_redirects", schemas["entity_redirects"], require_column=False)
 
-    # 2. Spine ID validation
+    # 2. Required column & spine ID validation
+    if n_orgs > 0:
+        _require_columns(schemas["organizations"], ("org_id", "canonical_name"), "organizations")
+    if n_people > 0:
+        _require_columns(schemas["people"], ("person_id", "canonical_name"), "people")
     _assert_valid_spine_ids_sql(con, "__src_organizations", "org_id", "organizations", n_orgs)
     _assert_valid_spine_ids_sql(con, "__src_people", "person_id", "people", n_people)
 
-    con.execute("CREATE TEMP VIEW __pub_orgs AS SELECT CAST(org_id AS VARCHAR) AS org_id FROM __src_organizations")
-    con.execute("CREATE TEMP VIEW __pub_people AS SELECT CAST(person_id AS VARCHAR) AS person_id FROM __src_people")
+    org_id_view_expr = _col_varchar(schemas["organizations"], "org_id")
+    person_id_view_expr = _col_varchar(schemas["people"], "person_id")
+    con.execute(f"CREATE TEMP VIEW __pub_orgs AS SELECT {org_id_view_expr} AS org_id FROM __src_organizations")
+    con.execute(f"CREATE TEMP VIEW __pub_people AS SELECT {person_id_view_expr} AS person_id FROM __src_people")
     con.execute(
         """
         CREATE TEMP VIEW __pub_entities AS
@@ -614,6 +667,7 @@ def _prepare_search_context(
     lbl_kept = 0
     lbl_schema = schemas["entity_labels"]
     if lbl_schema is not None and n_labels_in > 0:
+        _require_columns(lbl_schema, ("entity_id", "label_kind", "label"), "entity_labels")
         eid_e = _col_varchar(lbl_schema, "entity_id")
         lkind_e = _col_varchar(lbl_schema, "label_kind")
         lbl_e = _col_varchar(lbl_schema, "label")
@@ -727,6 +781,7 @@ def _prepare_search_context(
     rd_kept = 0
     rd_schema = schemas["entity_redirects"]
     if rd_schema is not None and n_rd_in > 0:
+        _require_columns(rd_schema, ("superseded_id", "current_id"), "entity_redirects")
         _assert_valid_spine_ids_sql(
             con, "__src_entity_redirects", "superseded_id", "entity_redirects.superseded_id", n_rd_in
         )
@@ -862,12 +917,11 @@ def _ensure_ident_enrichment(ctx: _PreparedSearchContext) -> None:
             )
             enr_paths.append(enr_path)
         ctx.enrichment_paths = tuple(enr_paths)
-        glob_pattern = (ctx.spill_dir / "ident_enrichment_*.parquet").as_posix()
-        ctx.con.execute(
-            f"""
-            CREATE TEMP VIEW __entity_ident_enrichment AS
-            SELECT * FROM read_parquet({_sql_quote(glob_pattern)})
-            """
+        ctx.enrichment_registered = _register_parquet_files(
+            ctx.con,
+            "__entity_ident_enrichment",
+            "__raw_ident_enrichment",
+            enr_paths,
         )
     ctx.enrichment_ready = True
 
@@ -875,6 +929,9 @@ def _ensure_ident_enrichment(ctx: _PreparedSearchContext) -> None:
 def _drop_ident_enrichment(ctx: _PreparedSearchContext) -> None:
     if ctx.enrichment_ready:
         ctx.con.execute("DROP VIEW IF EXISTS __entity_ident_enrichment")
+        if ctx.enrichment_registered:
+            ctx.con.unregister("__raw_ident_enrichment")
+            ctx.enrichment_registered = False
         for enr_path in ctx.enrichment_paths:
             enr_path.unlink(missing_ok=True)
         ctx.enrichment_paths = ()
@@ -1629,10 +1686,10 @@ def write_search_entities_duckdb(
 
             filename = f"part-{digest[:12]}.parquet"
             dest = out_dir / filename
+            os.replace(staged, dest)
             for stale in out_dir.glob("part-*.parquet"):
                 if stale.name != filename:
-                    stale.unlink()
-            os.replace(staged, dest)
+                    stale.unlink(missing_ok=True)
 
             num_rows, num_rgs, max_rg_rows, max_rg_uncompressed = _inspect_parquet_footer(dest)
             stats = ctx.stats_dict()
@@ -1831,11 +1888,14 @@ def write_search_entities_sharded(
 ) -> dict[str, Any]:
     """Stream-build composite `(source_id, shard_bucket)` Parquet shards (`<= max_shard_bytes` each).
 
-    Emits unique `(source_id, shard_bucket)` partition tuples compatible with DDK and DocSpec
-    (`partition_keys=("source_id", "shard_bucket")`, `partition_values={"source_id": ...,
-    "shard_bucket": "0000"}`), with contiguous non-overlapping ascending `member_key` ranges,
-    selective dictionaries, `write_page_index=True`, `write_batch_size=128`, ZSTD-3, and
-    lossless union parity with `write_search_entities_duckdb()`.
+    Emits Hive-nested shards at
+    `source_id=<source_id>/shard_bucket=<shard_bucket>/part-<sha12>.parquet` with 2-digit
+    zero-padded `shard_bucket` (`"00"`, `"01"`, ..., widening naturally past 99), unique DDK
+    and DocSpec `partition_values` (`partition_keys=("source_id", "shard_bucket")`),
+    `"partId": "source_id=<source_id>/shard_bucket=<shard_bucket>"`, contiguous non-overlapping
+    ascending `member_key` ranges, selective dictionaries, `write_page_index=True`,
+    `write_batch_size=128`, ZSTD-3, and lossless union parity with
+    `write_search_entities_duckdb()`.
     """
     if max_shard_bytes < 1:
         raise ValueError("max_shard_bytes must be >= 1")
@@ -1975,35 +2035,35 @@ def write_search_entities_sharded(
 
             _drop_ident_enrichment(ctx)
 
-            # Assign sequential zero-padded shard_bucket per source_id and commit atomically.
+            # Assign sequential 2-digit zero-padded shard_bucket per source_id (widening past 99),
+            # commit all new Hive-nested shards via os.replace() first, then clean up stale outputs.
             bucket_by_source: dict[str, int] = {}
-            planned_commits: list[tuple[_StagedShard, str, str, Path]] = []
-            new_filenames: set[str] = set()
+            planned_commits: list[tuple[_StagedShard, str, str, str, Path]] = []
+            new_paths: set[Path] = set()
             seen_partitions: set[tuple[str, str]] = set()
             for shard in staged_shards:
                 b_idx = bucket_by_source.get(shard.source_id, 0)
                 bucket_by_source[shard.source_id] = b_idx + 1
-                shard_bucket = f"{b_idx:04d}"
+                shard_bucket = f"{b_idx:02d}"
                 pkey = (shard.source_id, shard_bucket)
                 if pkey in seen_partitions:
                     raise RuntimeError(f"Duplicate shard partition tuple generated: {pkey!r}")
                 seen_partitions.add(pkey)
-                filename = f"part-{shard.source_id}-{shard_bucket}-{shard.sha256[:12]}.parquet"
-                dest = out_dir / filename
-                planned_commits.append((shard, shard_bucket, filename, dest))
-                new_filenames.add(filename)
-
-            for stale in out_dir.glob("part-*.parquet"):
-                if stale.name not in new_filenames:
-                    stale.unlink()
+                part_id = f"source_id={shard.source_id}/shard_bucket={shard_bucket}"
+                filename = f"part-{shard.sha256[:12]}.parquet"
+                dest = out_dir / f"source_id={shard.source_id}" / f"shard_bucket={shard_bucket}" / filename
+                planned_commits.append((shard, shard_bucket, part_id, filename, dest))
+                new_paths.add(dest.resolve())
 
             shard_entries: list[dict[str, Any]] = []
-            for shard, shard_bucket, filename, dest in planned_commits:
+            for shard, shard_bucket, part_id, filename, dest in planned_commits:
+                dest.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(shard.staged_path, dest)
                 shard_entries.append(
                     {
                         "path": dest,
                         "filename": filename,
+                        "partId": part_id,
                         "sourceId": shard.source_id,
                         "shardBucket": shard_bucket,
                         "partitionValues": {
@@ -2022,6 +2082,24 @@ def write_search_entities_sharded(
                     }
                 )
             staged_shards.clear()
+
+            # Unlink stale Parquet files and prune now-empty shard dirs ONLY after new commits land.
+            for stale in out_dir.rglob("part-*.parquet"):
+                if stale.resolve() not in new_paths:
+                    stale.unlink(missing_ok=True)
+            for source_dir in sorted(out_dir.glob("source_id=*")):
+                if not source_dir.is_dir():
+                    continue
+                for bucket_dir in sorted(source_dir.glob("shard_bucket=*")):
+                    if bucket_dir.is_dir():
+                        try:
+                            bucket_dir.rmdir()
+                        except OSError:
+                            pass
+                try:
+                    source_dir.rmdir()
+                except OSError:
+                    pass
 
             stats = ctx.stats_dict()
             return {

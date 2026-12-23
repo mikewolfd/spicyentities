@@ -633,3 +633,175 @@ def test_promote_reference_id_and_redirect_fail_closed(
             source_system="sam",
             source_identifier="YLQMY5SGNE55",
         )
+
+
+def test_promotion_redirect_direct_construction_enforces_ein_and_refspec_invariants() -> None:
+    """P2-2: Direct PromotionRedirect construction validates source_system/source_identifier invariants."""
+    ref_org = mint_reference_id("organization", "irs_eo_bmf", "410417775")
+    canon_org = "org:0123456789abcdef"
+
+    with pytest.raises(ValueError, match="EIN != merge key"):
+        PromotionRedirect(
+            from_id=ref_org,
+            to_id=canon_org,
+            entity_kind="organization",
+            source_system="ein",
+            source_identifier="410417775",
+        )
+    with pytest.raises(ValueError, match="keys 'person'"):
+        PromotionRedirect(
+            from_id=ref_org,
+            to_id=canon_org,
+            entity_kind="organization",
+            source_system="bioguide",
+            source_identifier="A000001",
+        )
+    with pytest.raises(ValueError, match="RefSpec grammar"):
+        PromotionRedirect(
+            from_id=ref_org,
+            to_id=canon_org,
+            entity_kind="organization",
+            source_system="sec",
+            source_identifier="NOT-A-CIK",
+        )
+    with pytest.raises(ValueError, match="invalid source_system"):
+        PromotionRedirect(
+            from_id=ref_org,
+            to_id=canon_org,
+            entity_kind="organization",
+            source_system="BAD-SYS",
+            source_identifier="12345",
+        )
+
+
+def test_concurrent_multithreaded_cache_builds_never_collide_or_clobber_newer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-1: Concurrent cache builders/readers serialize cleanly with unique temp files and never clobber newer heads."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import spicyentities.ledger as ledger_mod
+
+    monkeypatch.delenv("SPICYENTITIES_LEDGER_STORE", raising=False)
+    monkeypatch.delenv("SPICYENTITIES_LEDGER_INDEX_CACHE", raising=False)
+
+    path, ids = _fresh_sharded(tmp_path, 35, shard_lines=10)
+    cache_path = tmp_path / "cache" / "ledger_index.parquet"
+
+    def _worker(i: int) -> tuple[int, str]:
+        if i % 2 == 0:
+            idx = build_ledger_index_cache(path, cache_path=cache_path)
+        else:
+            idx = load_ledger_index(path, cache_path=cache_path)
+        return len(idx), idx.id_for("person", "bioguide", f"X{i % 35:06d}")
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_worker, range(16)))
+
+    for i, (count, got_id) in enumerate(results):
+        assert count == 35
+        assert got_id == ids[i % 35]
+
+    # Zero stale temp files remain in the cache directory.
+    leftovers = [p.name for p in cache_path.parent.iterdir() if p.name.endswith(".tmp")]
+    assert leftovers == []
+    assert load_ledger_index(path, cache_path=cache_path).from_cache is True
+
+    # Stale-overwrite protection: an older snapshot (seq=20) MUST NOT clobber the strictly newer
+    # verified on-disk cache (seq=35 matching current head.json).
+    stale_table = pq.read_table(cache_path).slice(0, 20)
+    parquet_sha, skipped_newer = ledger_mod._write_verified_index_parquet(
+        path,
+        stale_table,
+        cache_path,
+        head_seq=20,
+        head_sha256="a" * 64,
+        manifest_sha256="",
+        tail_size=0,
+        tail_sha256="",
+    )
+    assert skipped_newer is True
+    assert parquet_sha is None
+    still_new = load_ledger_index(path, cache_path=cache_path)
+    assert still_new.from_cache is True
+    assert still_new.head_seq == 35
+
+
+def test_ledger_index_sidecar_rejects_boolean_int_subclasses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-3: Sidecar JSON boolean `true`/`false` values (int subclasses) fail closed on row_count and tail_size."""
+    monkeypatch.delenv("SPICYENTITIES_LEDGER_STORE", raising=False)
+    monkeypatch.delenv("SPICYENTITIES_LEDGER_INDEX_CACHE", raising=False)
+
+    # 1. row_count=True on a 1-row ledger (True == 1 in Python) MUST be rejected.
+    path1, ids1 = _fresh_sharded(tmp_path / "one", 1, shard_lines=10)
+    cache1 = tmp_path / "one" / "cache" / "ledger_index.parquet"
+    build_ledger_index_cache(path1, cache_path=cache1)
+    sc1 = index_checksum_path_for(cache1)
+    doc1 = json.loads(sc1.read_bytes())
+    doc1["row_count"] = True
+    sc1.write_text(json.dumps(doc1), encoding="utf-8")
+    rebuilt1 = load_ledger_index(path1, cache_path=cache1)
+    assert rebuilt1.from_cache is False
+    assert rebuilt1.id_for("person", "bioguide", "X000000") == ids1[0]
+    assert type(json.loads(sc1.read_bytes())["row_count"]) is int
+
+    # 2. tail_size=False on a 0-byte tail (False == 0 in Python) MUST be rejected.
+    empty_path = tmp_path / "empty" / "entity-ids.jsonl"
+    empty_path.parent.mkdir(parents=True)
+    cache0 = tmp_path / "empty" / "cache" / "ledger_index.parquet"
+    build_ledger_index_cache(empty_path, cache_path=cache0)
+    sc0 = index_checksum_path_for(cache0)
+    doc0 = json.loads(sc0.read_bytes())
+    doc0["tail_size"] = False
+    sc0.write_text(json.dumps(doc0), encoding="utf-8")
+    rebuilt0 = load_ledger_index(empty_path, cache_path=cache0)
+    assert rebuilt0.from_cache is False
+    assert type(json.loads(sc0.read_bytes())["tail_size"]) is int
+
+
+def test_ledger_index_glob_metacharacters_in_cache_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-3: DuckDB Parquet queries treat cache_path literally and never expand `[]*?` glob metacharacters."""
+    import pyarrow as pa
+
+    monkeypatch.delenv("SPICYENTITIES_LEDGER_STORE", raising=False)
+    monkeypatch.delenv("SPICYENTITIES_LEDGER_INDEX_CACHE", raising=False)
+
+    path, ids = _fresh_sharded(tmp_path, 25, shard_lines=10)
+    cache_dir = tmp_path / "glob[dir]"
+    cache_dir.mkdir()
+    cache_path = cache_dir / "cache[1]*?.parquet"
+    # Write a colliding sibling Parquet file that DuckDB's glob expansion of `cache[1]*?.parquet` would otherwise hit!
+    decoy_path = cache_dir / "cache1xx.parquet"
+    pq.write_table(
+        pa.table({
+            "entity_kind": pa.array(["person"], type=pa.string()),
+            "source_system": pa.array(["bioguide"], type=pa.string()),
+            "source_identifier": pa.array(["X000000"], type=pa.string()),
+            "entity_id": pa.array(["person:0000000000000000"], type=pa.string()),
+            "seq": pa.array([1], type=pa.int64()),
+        }),
+        decoy_path,
+    )
+
+    build_ledger_index_cache(path, cache_path=cache_path)
+    idx = load_ledger_index(path, cache_path=cache_path)
+    assert idx.from_cache is True
+
+    # Exercise BOTH DuckDB lookup paths directly (forward join + reverse ID lookup).
+    all_anchors = [("person", "bioguide", f"X{i:06d}") for i in range(25)]
+    duckdb_forward = idx._lookup_duckdb(all_anchors)
+    assert duckdb_forward[("person", "bioguide", "X000000")] == ids[0]
+    assert len(duckdb_forward) == 25
+
+    reverse = idx.lookup_by_entity_ids([ids[0], ids[24]])
+    assert reverse == {
+        ids[0]: ("person", "bioguide", "X000000"),
+        ids[24]: ("person", "bioguide", "X000024"),
+    }

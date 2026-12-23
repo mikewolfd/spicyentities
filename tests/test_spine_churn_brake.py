@@ -1448,6 +1448,7 @@ def test_tier2_promotion_into_existing_canonical_preserves_shrinkage_and_churn_c
     "canonical_org_spoofs_tier2_promotion_vanish",
     "canonical_org_spoofs_tier2_promotion_redirect",
     "conflicting_duplicate_redirects",
+    "pipe_delimiter_spoof_duplicate_redirect",
     "entity_resolution_disagrees_with_redirect",
     "member_present_resolution_missing",
     "repoint_already_promoted_ref_org",
@@ -1582,6 +1583,25 @@ def test_invalid_or_unverified_tier2_promotion_fails_closed(tmp_path: Path, case
                 "entity_kind": "organization",
                 "current_id": canon_org_b,
                 "reason": "tier2_promotion",
+                "since": as_of,
+            },
+        ])
+    elif case == "pipe_delimiter_spoof_duplicate_redirect":
+        curr_data["organizations"] = [r for r in curr_data["organizations"] if r["org_id"] != ref_org]
+        curr_data["entity_resolution"] = [r for r in curr_data["entity_resolution"] if r["entity_id"] != ref_org]
+        curr_data["entity_redirects"].extend([
+            {
+                "superseded_id": ref_org,
+                "entity_kind": "organization",
+                "current_id": canon_org,
+                "reason": "tier2_promotion",
+                "since": as_of,
+            },
+            {
+                "superseded_id": ref_org,
+                "entity_kind": "",
+                "current_id": canon_org,
+                "reason": "tier2_promotion|organization",
                 "since": as_of,
             },
         ])

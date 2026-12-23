@@ -42,13 +42,14 @@ import logging
 import os
 import re
 import secrets
+import tempfile
+import threading
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from hashlib import blake2b, sha256
 from pathlib import Path
-import tempfile
 from typing import Any
 
 from spicyentities.paths import REPO_ROOT
@@ -228,6 +229,13 @@ class PromotionRedirect:
             )
         if self.from_id == self.to_id:
             raise ValueError("PromotionRedirect.from_id and to_id must differ")
+        _validate_source_anchor_parts(
+            self.entity_kind,
+            self.source_system,
+            self.source_identifier,
+            allowed_kinds=REFERENCE_PREFIXES,
+            context="PromotionRedirect",
+        )
         if self.since:
             date.fromisoformat(self.since)
         if (self.reference_source_system is None) != (self.reference_source_identifier is None):
@@ -540,18 +548,33 @@ def _pin(head_path: Path) -> tuple[int, str]:
 
 
 def _replace(path: Path, body: bytes) -> None:
-    """Write `body` to `path` atomically and durably (staged file, fsync, rename, directory fsync)."""
-    staged = path.with_name(path.name + ".tmp")
-    with staged.open("wb") as handle:
-        handle.write(body)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(staged, path)
-    directory = os.open(path.parent, os.O_RDONLY)
+    """Write `body` to `path` atomically and durably (unique temp file, fsync, rename, directory fsync)."""
+    staged: Path | None = None
     try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            staged = Path(handle.name)
+            handle.write(body)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(staged, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    except BaseException:
+        if staged is not None:
+            try:
+                staged.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
 
 
 def _write_pin(head_path: Path, seq: int, head: str) -> None:
@@ -716,6 +739,67 @@ def index_cache_path_for(path: Path = LEDGER_PATH, *, cache_path: Path | None = 
 def index_checksum_path_for(cache_path: Path) -> Path:
     """Sidecar integrity/checksum manifest paired with `ledger_index.parquet`."""
     return cache_path.with_name(cache_path.name + ".sha256.json")
+
+
+def index_lock_path_for(cache_path: Path) -> Path:
+    """Sibling flock file serializing atomic `(parquet, sidecar)` cache updates."""
+    return cache_path.with_name(cache_path.name + ".lock")
+
+
+_CACHE_THREAD_LOCKS_GUARD = threading.Lock()
+_CACHE_THREAD_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _cache_thread_lock_for(lock_path: Path) -> threading.Lock:
+    key = lock_path.resolve()
+    with _CACHE_THREAD_LOCKS_GUARD:
+        lock = _CACHE_THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _CACHE_THREAD_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def _cache_write_lock(cache_path: Path) -> Iterator[None]:
+    """Serialize concurrent thread and process writers updating `(cache_path, checksum_path)`."""
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = index_lock_path_for(cache_path)
+    tlock = _cache_thread_lock_for(lock_path)
+    with tlock:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+
+@contextmanager
+def _cache_read_lock(cache_path: Path) -> Iterator[None]:
+    """Acquire a shared flock on the sibling cache lock when present (degrades gracefully on read-only dirs)."""
+    lock_path = index_lock_path_for(cache_path)
+    try:
+        fd = os.open(lock_path, os.O_RDONLY)
+    except OSError:
+        yield
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _register_parquet_literal(con: Any, view_name: str, parquet_path: Path) -> None:
+    """Register one Parquet file by exact literal path without expanding DuckDB glob metacharacters (`*`, `?`, `[`, `]`)."""
+    raw = str(parquet_path)
+    if any(ch in raw for ch in "*?[]"):
+        import pyarrow.dataset as ds
+
+        con.register(view_name, ds.dataset(parquet_path, format="parquet"))
+    else:
+        con.register(view_name, con.read_parquet(raw))
 
 
 def _index_arrow_schema() -> Any:
@@ -883,7 +967,7 @@ class LedgerIndex:
                 con.register("ledger_idx", self._memory_table)
             else:
                 assert self.cache_path is not None
-                con.register("ledger_idx", con.read_parquet(str(self.cache_path)))
+                _register_parquet_literal(con, "ledger_idx", self.cache_path)
             con.register("req_anchors", req_table)
             rows = con.execute(
                 """
@@ -923,7 +1007,7 @@ class LedgerIndex:
                 con.register("ledger_idx", self._memory_table)
             else:
                 assert self.cache_path is not None
-                con.register("ledger_idx", con.read_parquet(str(self.cache_path)))
+                _register_parquet_literal(con, "ledger_idx", self.cache_path)
             con.register("req_ids", req_table)
             rows = con.execute(
                 """
@@ -981,18 +1065,10 @@ class LedgerIndex:
         return Ledger(self.path, by_anchor, self.head_sha256).resolve(claims, recovery_systems=recovery)
 
 
-def _try_open_verified_cache(
-    path: Path,
-    cache_path: Path,
-    *,
-    verify_shards: bool = False,
-) -> LedgerIndex | None:
-    """Open `cache_path` iff its Parquet schema metadata, checksum sidecar, and ledger head/manifest/tail all match."""
+def _inspect_on_disk_cache(cache_path: Path) -> tuple[int, str, str, int, str, str] | None:
+    """Return verified `(head_seq, head_sha256, manifest_sha256, tail_size, tail_sha256, parquet_sha256)` or `None`."""
     import pyarrow.parquet as pq
 
-    pin_seq, pin_head, manifest_sha256, tail_size, tail_sha256 = _ledger_fingerprint(
-        path, verify_shards=verify_shards
-    )
     checksum_path = index_checksum_path_for(cache_path)
     if not cache_path.is_file() or not checksum_path.is_file():
         return None
@@ -1002,26 +1078,37 @@ def _try_open_verified_cache(
         return None
     if not isinstance(sidecar, dict):
         return None
+    head_seq = sidecar.get("head_seq")
+    head_sha256 = sidecar.get("head_sha256")
+    row_count = sidecar.get("row_count")
+    manifest_sha256 = sidecar.get("manifest_sha256")
+    tail_size = sidecar.get("tail_size")
+    tail_sha256 = sidecar.get("tail_sha256")
+    parquet_bytes = sidecar.get("parquet_bytes")
+    parquet_sha256 = sidecar.get("parquet_sha256")
     if (
         sidecar.get("version") != LEDGER_INDEX_VERSION
-        or type(sidecar.get("head_seq")) is not int
-        or sidecar.get("head_seq") != pin_seq
-        or sidecar.get("head_sha256") != pin_head
-        or sidecar.get("row_count") != pin_seq
-        or sidecar.get("manifest_sha256") != manifest_sha256
-        or sidecar.get("tail_size") != tail_size
-        or sidecar.get("tail_sha256") != tail_sha256
-        or type(sidecar.get("parquet_bytes")) is not int
-        or not isinstance(sidecar.get("parquet_sha256"), str)
+        or type(head_seq) is not int
+        or head_seq < 0
+        or not isinstance(head_sha256, str)
+        or type(row_count) is not int
+        or row_count != head_seq
+        or not isinstance(manifest_sha256, str)
+        or type(tail_size) is not int
+        or tail_size < 0
+        or not isinstance(tail_sha256, str)
+        or type(parquet_bytes) is not int
+        or parquet_bytes < 0
+        or not isinstance(parquet_sha256, str)
     ):
         return None
     try:
-        if cache_path.stat().st_size != sidecar["parquet_bytes"]:
+        if cache_path.stat().st_size != parquet_bytes:
             return None
         actual_parquet_sha256 = _stream_file_sha256(cache_path)
     except OSError:
         return None
-    if actual_parquet_sha256 != sidecar["parquet_sha256"]:
+    if actual_parquet_sha256 != parquet_sha256:
         return None
     try:
         pf = pq.ParquetFile(cache_path)
@@ -1034,14 +1121,47 @@ def _try_open_verified_cache(
         return None
     meta = schema.metadata
     if (
-        num_rows != pin_seq
+        num_rows != head_seq
         or _meta_get(meta, "version") != LEDGER_INDEX_VERSION
-        or _meta_get(meta, "head_seq") != str(pin_seq)
-        or _meta_get(meta, "head_sha256") != pin_head
-        or _meta_get(meta, "row_count") != str(pin_seq)
+        or _meta_get(meta, "head_seq") != str(head_seq)
+        or _meta_get(meta, "head_sha256") != head_sha256
+        or _meta_get(meta, "row_count") != str(head_seq)
         or _meta_get(meta, "manifest_sha256") != manifest_sha256
         or _meta_get(meta, "tail_size") != str(tail_size)
         or _meta_get(meta, "tail_sha256") != tail_sha256
+    ):
+        return None
+    return head_seq, head_sha256, manifest_sha256, tail_size, tail_sha256, actual_parquet_sha256
+
+
+def _try_open_verified_cache(
+    path: Path,
+    cache_path: Path,
+    *,
+    verify_shards: bool = False,
+) -> LedgerIndex | None:
+    """Open `cache_path` iff its Parquet schema metadata, checksum sidecar, and ledger head/manifest/tail all match."""
+    pin_seq, pin_head, manifest_sha256, tail_size, tail_sha256 = _ledger_fingerprint(
+        path, verify_shards=verify_shards
+    )
+    with _cache_read_lock(cache_path):
+        inspected = _inspect_on_disk_cache(cache_path)
+    if inspected is None:
+        return None
+    (
+        cached_seq,
+        cached_head,
+        cached_manifest,
+        cached_tail_size,
+        cached_tail_sha,
+        actual_parquet_sha256,
+    ) = inspected
+    if (cached_seq, cached_head, cached_manifest, cached_tail_size, cached_tail_sha) != (
+        pin_seq,
+        pin_head,
+        manifest_sha256,
+        tail_size,
+        tail_sha256,
     ):
         return None
     return LedgerIndex(
@@ -1195,7 +1315,7 @@ def _assert_unique_and_sort_parquet(scratch_parquet: Path) -> Any:
 
     con = duckdb.connect(":memory:", config={"threads": 2})
     try:
-        con.register("raw_ledger", con.read_parquet(str(scratch_parquet)))
+        _register_parquet_literal(con, "raw_ledger", scratch_parquet)
         dup_id = con.execute(
             """
             WITH dups AS (
@@ -1252,6 +1372,7 @@ def _assert_unique_and_sort_parquet(scratch_parquet: Path) -> Any:
 
 
 def _write_verified_index_parquet(
+    path: Path,
     sorted_table: Any,
     cache_path: Path,
     *,
@@ -1260,8 +1381,15 @@ def _write_verified_index_parquet(
     manifest_sha256: str,
     tail_size: int,
     tail_sha256: str,
-) -> str:
-    """Atomically write `ledger_index.parquet` with pinned schema metadata and paired `.sha256.json` sidecar."""
+) -> tuple[str | None, bool]:
+    """Atomically write `ledger_index.parquet` + `.sha256.json` under an exclusive sibling cache lock.
+
+    Returns `(parquet_sha256, skipped_newer)`:
+    - If a concurrent writer already published an identical verified cache for `(head_seq, head_sha256, ...)`,
+      returns `(existing_parquet_sha256, False)` without redundant writes.
+    - If a concurrent writer already published a strictly newer verified cache matching current `head.json`,
+      preserves that newer cache on disk and returns `(None, True)`.
+    """
     import pyarrow.parquet as pq
 
     meta = _index_schema_metadata(
@@ -1273,51 +1401,93 @@ def _write_verified_index_parquet(
     )
     schema = _index_arrow_schema().with_metadata(meta)
     table_with_meta = sorted_table.cast(schema)
+    checksum_path = index_checksum_path_for(cache_path)
 
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    staged = cache_path.with_name(f".{cache_path.name}.{os.getpid()}.tmp")
-    try:
-        pq.write_table(
-            table_with_meta,
-            staged,
-            compression="zstd",
-            row_group_size=_INDEX_ROW_GROUP_SIZE,
-            use_dictionary=["entity_kind", "source_system"],
-            write_statistics=True,
-        )
-        with staged.open("rb") as handle:
-            os.fsync(handle.fileno())
-        parquet_bytes = staged.stat().st_size
-        parquet_sha256 = _stream_file_sha256(staged)
-        os.replace(staged, cache_path)
-        directory = os.open(cache_path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    except BaseException:
-        try:
-            staged.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    with _cache_write_lock(cache_path):
+        existing = _inspect_on_disk_cache(cache_path)
+        if existing is not None:
+            ex_seq, ex_head, ex_manifest, ex_tail_size, ex_tail_sha, ex_parquet_sha = existing
+            if (ex_seq, ex_head, ex_manifest, ex_tail_size, ex_tail_sha) == (
+                head_seq,
+                head_sha256,
+                manifest_sha256,
+                tail_size,
+                tail_sha256,
+            ):
+                return ex_parquet_sha, False
+            if ex_seq > head_seq:
+                try:
+                    cur_seq, cur_head = _pin(head_path_for(path))
+                except (OSError, ValueError, json.JSONDecodeError):
+                    cur_seq, cur_head = -1, ""
+                if (ex_seq, ex_head) == (cur_seq, cur_head):
+                    return None, True
 
-    sidecar = {
-        "version": LEDGER_INDEX_VERSION,
-        "head_seq": head_seq,
-        "head_sha256": head_sha256,
-        "row_count": head_seq,
-        "manifest_sha256": manifest_sha256,
-        "tail_size": tail_size,
-        "tail_sha256": tail_sha256,
-        "parquet_bytes": parquet_bytes,
-        "parquet_sha256": parquet_sha256,
-    }
-    _replace(
-        index_checksum_path_for(cache_path),
-        (json.dumps(sidecar, sort_keys=True) + "\n").encode("utf-8"),
-    )
-    return parquet_sha256
+        staged_parquet: Path | None = None
+        staged_sidecar: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=cache_path.parent,
+                prefix=f".{cache_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_pq:
+                staged_parquet = Path(tmp_pq.name)
+            pq.write_table(
+                table_with_meta,
+                staged_parquet,
+                compression="zstd",
+                row_group_size=_INDEX_ROW_GROUP_SIZE,
+                use_dictionary=["entity_kind", "source_system"],
+                write_statistics=True,
+            )
+            with staged_parquet.open("rb") as handle:
+                os.fsync(handle.fileno())
+            parquet_bytes = staged_parquet.stat().st_size
+            parquet_sha256 = _stream_file_sha256(staged_parquet)
+
+            sidecar = {
+                "version": LEDGER_INDEX_VERSION,
+                "head_seq": head_seq,
+                "head_sha256": head_sha256,
+                "row_count": head_seq,
+                "manifest_sha256": manifest_sha256,
+                "tail_size": tail_size,
+                "tail_sha256": tail_sha256,
+                "parquet_bytes": parquet_bytes,
+                "parquet_sha256": parquet_sha256,
+            }
+            sidecar_bytes = (json.dumps(sidecar, sort_keys=True) + "\n").encode("utf-8")
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=checksum_path.parent,
+                prefix=f".{checksum_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_sc:
+                staged_sidecar = Path(tmp_sc.name)
+                tmp_sc.write(sidecar_bytes)
+                tmp_sc.flush()
+                os.fsync(tmp_sc.fileno())
+
+            os.replace(staged_parquet, cache_path)
+            staged_parquet = None
+            os.replace(staged_sidecar, checksum_path)
+            staged_sidecar = None
+            directory = os.open(cache_path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except BaseException:
+            for leftover in (staged_parquet, staged_sidecar):
+                if leftover is not None:
+                    try:
+                        leftover.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            raise
+    return parquet_sha256, False
 
 
 def _build_verified_index(
@@ -1358,7 +1528,8 @@ def _build_verified_index(
                 _, _, manifest_sha256, tail_size, tail_sha256 = _ledger_fingerprint(path, verify_shards=False)
 
     try:
-        parquet_sha256 = _write_verified_index_parquet(
+        parquet_sha256, skipped_newer = _write_verified_index_parquet(
+            path,
             sorted_table,
             cache_path,
             head_seq=seq,
@@ -1383,6 +1554,18 @@ def _build_verified_index(
             parquet_sha256=None,
             from_cache=False,
             read_only_fallback=True,
+            _memory_table=sorted_table,
+        )
+
+    if skipped_newer:
+        return LedgerIndex(
+            path=path,
+            cache_path=None,
+            head_seq=seq,
+            head_sha256=head_sha,
+            parquet_sha256=None,
+            from_cache=False,
+            read_only_fallback=False,
             _memory_table=sorted_table,
         )
 

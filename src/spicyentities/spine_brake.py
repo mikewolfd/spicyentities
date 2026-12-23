@@ -372,11 +372,16 @@ tier2_promotion_unique AS (
     c.entity_kind,
     c.target_id
   FROM tier2_promotion_candidates AS c
-  WHERE (
-    SELECT COUNT(DISTINCT COALESCE(rd.current_id, '') || '|' || COALESCE(rd.reason, '') || '|' || COALESCE(rd.entity_kind, ''))
+  WHERE NOT EXISTS (
+    SELECT 1
     FROM current_entity_redirects AS rd
     WHERE rd.superseded_id = c.entity_id
-  ) = 1
+      AND (
+        rd.current_id IS DISTINCT FROM c.target_id
+        OR rd.reason IS DISTINCT FROM 'tier2_promotion'
+        OR rd.entity_kind IS DISTINCT FROM c.entity_kind
+      )
+  )
 ),
 verified_tier2_promotions AS (
   SELECT DISTINCT
@@ -436,7 +441,11 @@ classified AS (
           WHEN EXISTS (
             SELECT 1 FROM current_entity_redirects AS rd
             WHERE rd.superseded_id = p.entity_id
-              AND COALESCE(rd.reason, '') <> 'tier2_promotion'
+              AND rd.reason IN ('merged', 'duplicate', 'rekinded')
+          ) AND NOT EXISTS (
+            SELECT 1 FROM current_entity_redirects AS rd_bad
+            WHERE rd_bad.superseded_id = p.entity_id
+              AND (rd_bad.reason IS NULL OR rd_bad.reason NOT IN ('merged', 'duplicate', 'rekinded'))
           ) OR EXISTS (
             SELECT 1 FROM current_entity_lifecycle_events AS ev
             WHERE ev.entity_id = p.entity_id
@@ -471,7 +480,7 @@ classified AS (
               WHERE rd.superseded_id = p.entity_id
                 AND rd.current_id = c.current_entity_id
                 AND rd.superseded_id <> rd.current_id
-                AND COALESCE(rd.reason, '') <> 'tier2_promotion'
+                AND rd.reason IN ('merged', 'duplicate', 'rekinded')
             ) AND (
               EXISTS (
                 SELECT 1 FROM current_entity_lifecycle_events AS ev

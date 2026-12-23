@@ -2,27 +2,14 @@
 
 Publishes a strictly ``publishable``-only DDK remote catalog sidecar under
 ``ddk-catalogs/spicyentities/`` pointing zero-copy via Iceberg v2 metadata and DDK
-``ddk-remote-pointer-v1`` pins at already-live immutable entity-sorted ZSTD Parquet files under
-``https://data.spicygov.ai/spicyentities/releases/<slug>/*.parquet``.
+``ddk-remote-pointer-v1`` pins at immutable entity-sorted ZSTD Parquet files under
+``https://data.spicygov.ai/spicyentities/releases/<slug>/``.
 
-Safety invariants enforced fail-closed:
-- Strictly allows ONLY the public tables in ``publish_public.PUBLIC_TABLES``; zero internal
-  or quarantine tables (e.g. ``identity_review_events``, ``ct_witness_appearances``,
-  ``review_queue``, ``entity_relationships``) may appear anywhere in the catalog, Iceberg
-  snapshots, manifests, or discovery metadata.
-- Requires ``publication.v1.json`` to carry ``privacyAudit.passed == True`` and
-  ``audience == 'publishable'`` on every table.
-- Hard-refuses any R2 key outside ``ddk-catalogs/spicyentities/`` and any ``.parquet`` PUT.
-- Uploads immutable ``ddk-catalogs/spicyentities/releases/<release_id>/*`` objects first (with
-  HEAD verification), runs pre-cutover readback, and only then atomically updates
-  ``ddk-catalogs/spicyentities/current.json`` (``Cache-Control: no-store``) with CAS.
-- Strictly additive: never deletes or modifies ``ddk-catalogs/spicy-regs/``,
-  ``spicyentities/publication.v1.json``, ``publication.v2.json``, or ``generations/``.
-
-CLI usage:
-    python -m spicyentities.ddk_sidecar build   --output-dir <dir> [--publication-manifest <path> | --public-dir <dir> | --publication-url <url>]
-    python -m spicyentities.ddk_sidecar verify  [--bundle-dir <dir> | --live]
-    python -m spicyentities.ddk_sidecar publish [--dry-run] [--publication-manifest <path> | --public-dir <dir> | --publication-url <url>]
+Supports both single-file ``spicyentities.publication.v1`` and multi-part
+``spicyentities.publication.v2`` (``parts[]`` with composite ``(key, shard_bucket)``
+partitions), delegating static catalog metadata to ``spicyentities.catalog_meta`` and
+Iceberg v2 Avro OCF, footer stats, name-mapping, staging, and readback to
+``data-design-kit >= 0.3.5``.
 """
 
 from __future__ import annotations
@@ -30,7 +17,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace as dc_replace
 from datetime import UTC, datetime
 from hashlib import sha256
 import ipaddress
@@ -47,17 +34,20 @@ from urllib.parse import urlsplit
 import urllib.request
 from uuid import NAMESPACE_URL, uuid5
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
+from ddk import iceberg_avro as _ia
 from ddk.catalog import assemble_catalog
 from ddk.catalog_access import CatalogError
 from ddk.catalog_delivery import export_frozen_catalog_release
 from ddk.documents import json_dumps
 import ddk.publication as dp
+from ddk.publication import IcebergAvroArtifact, IcebergDataFileSpec, ParquetFooterStats
 
+from spicyentities import catalog_meta as _cm
 from spicyentities import publish_public as pp
+from spicyentities.catalog_meta import PublicTableMeta
 from spicyentities.paths import REPO_ROOT
+
+AVRO_CONTENT_TYPE = dp.AVRO_CONTENT_TYPE
 
 SIDECAR_PREFIX = "ddk-catalogs/spicyentities"
 SIDECAR_POINTER_KEY = f"{SIDECAR_PREFIX}/current.json"
@@ -88,2709 +78,85 @@ DISCOVERY_EXT = "urn:ddk:publisher:discovery"
 DERIVATIONS_EXT = "urn:ddk:lineage:derivations"
 READ_PRESETS_EXT = "urn:ddk:read-presets"
 
+PUBLICATION_V2_SCHEMA_VERSION = "spicyentities.publication.v2"
+SUPPORTED_PUBLICATION_SCHEMAS: frozenset[str] = frozenset({pp.SCHEMA_VERSION, PUBLICATION_V2_SCHEMA_VERSION})
+
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_PART_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _SAFE_PART_WITH_EQ_RE = re.compile(r"^[A-Za-z0-9._=-]{1,128}$")
 _SENTINEL: Any = object()
 
-STATUTORY_BOUNDARIES_DISCLOSURE = (
-    "Strictly publishable-only public slice: private individuals (internal_evidence_only), "
-    "unratified or quarantined witness appearances, negative or retracted identity judgements, "
-    "and internal review queues are excluded and enforced fail-closed. Campaign contribution "
-    "edges (52 U.S.C. 30111(a)(4)) and financial-disclosure edges (5 U.S.C. 13107) are strictly "
-    "prohibited and excluded."
-)
+# Declarative catalog metadata externalized under datamap/catalog_meta/.
+_CATALOG_META = _cm.load_catalog_meta()
+STATUTORY_BOUNDARIES_DISCLOSURE: str = _CATALOG_META.statutory_boundaries_disclosure
+PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = _CATALOG_META.public_table_meta
+_UPSTREAM_L1_NOT_REHOSTED: str = _CATALOG_META.upstream_l1_not_rehosted
+PUBLIC_L1_SOURCE_META: Mapping[str, PublicTableMeta] = _CATALOG_META.public_l1_source_meta
+ALLOWED_PUBLIC_L1_TABLE_NAMES: frozenset[str] = _CATALOG_META.allowed_public_l1_table_names
+ALL_PUBLIC_CATALOG_META: Mapping[str, PublicTableMeta] = _CATALOG_META.all_public_catalog_meta
+ALL_PUBLIC_CATALOG_TABLE_NAMES: frozenset[str] = _CATALOG_META.all_public_catalog_table_names
+_PUBLIC_RELATIONSHIPS: tuple[dict[str, Any], ...] = _CATALOG_META.public_relationships
+_EPISODE_RELATIONSHIPS: tuple[dict[str, Any], ...] = _CATALOG_META.episode_relationships
+_PUBLIC_RECIPE_SPECS: tuple[dict[str, Any], ...] = _CATALOG_META.public_recipe_specs
+PUBLIC_RECIPE_IDS: frozenset[str] = _CATALOG_META.public_recipe_ids
+_PUBLIC_DERIVATIONS: tuple[dict[str, str], ...] = _CATALOG_META.public_derivations
+_EPISODE_DERIVATIONS: tuple[dict[str, str], ...] = _CATALOG_META.episode_derivations
+_PUBLIC_LOOKUP_KEYS: tuple[dict[str, Any], ...] = _CATALOG_META.public_lookup_keys
+_EPISODE_LOOKUP_KEYS: tuple[dict[str, Any], ...] = _CATALOG_META.episode_lookup_keys
+_PUBLIC_SEARCH_SOURCE_MAP: Mapping[str, dict[str, Any]] = _CATALOG_META.public_search_source_map
+_PUBLIC_READ_PRESETS: tuple[dict[str, Any], ...] = _CATALOG_META.public_read_presets
 
-# Forbidden internal / non-public dataset names and aliases that MUST NEVER appear in the sidecar.
-# Note: non-sensitive public government bulk registries in PUBLIC_L1_SOURCE_META may appear as
-# metadata-only L1 provenance datasets in catalog.ddk.json, but are STILL strictly refused in
-# publication.v1.json, versions, representations, logical_tables, and Iceberg snapshots.
-FORBIDDEN_SIDECAR_NAMES: frozenset[str] = frozenset(
-    {
-        *pp.FORBIDDEN_INTERNAL_TABLES,
-        "entity_relationships",
-        "entity-relationships",
-        "identifier_attributes",
-        "identifier-attributes",
-        "acquisitions",
-        "originals",
-        "normalized_entity_names",
-        "normalized-entity-names",
-    }
-)
+FORBIDDEN_SIDECAR_NAMES: frozenset[str] = frozenset({
+    *pp.FORBIDDEN_INTERNAL_TABLES,
+    "entity_relationships", "entity-relationships",
+    "identifier_attributes", "identifier-attributes",
+    "acquisitions", "originals",
+    "normalized_entity_names", "normalized-entity-names",
+})
 
 
 class SidecarError(RuntimeError):
     """Raised fail-closed when DDK sidecar validation, privacy auditing, or publishing fails."""
 
 
-@dataclass(frozen=True, slots=True)
-class PublicTableMeta:
-    """Metadata mapping one public SpicyEntities table to its DDK layer, role, origin, and title."""
-
-    table_name: str
-    alias: str
-    catalog_id: str
-    layer: str
-    role: str
-    origin: str
-    title: str
-    purpose: str
-    usage: str
-    limitations: str
-    caution_summary: str
-    publisher_name: str = "SpicyEntities civic entity catalog"
-    hosted_parquet: bool = True
+def _wrap_ddk_avro(fn: Any) -> Any:
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except CatalogError as exc:
+            if getattr(exc, "code", None) == "CATALOG-PUBLICATION":
+                raise SidecarError(str(exc)) from exc
+            raise
+    _wrapped.__name__ = getattr(fn, "__name__", "_wrapped")
+    return _wrapped
 
 
-PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
-    "people": PublicTableMeta(
-        table_name="people",
-        alias="people",
-        catalog_id="urn:spicyentities:dataset:people",
-        layer="linked",
-        role="derived",
-        origin="rule",
-        title="Publishable civic people",
-        purpose=(
-            "Canonical person spine for publishable public officials, legislators, Senate-nominated "
-            "executive officials, Article III and non-Article-III federal judges, public FEC federal "
-            "candidates, registered Senate LDA lobbyists, and owner-ratified, audited official, or "
-            "corroborated public-official and repeat congressional hearing witnesses (hearing_witness, "
-            "owner-witness-publication@2026-12-08-v3) keyed by opaque issued person_id values."
-        ),
-        usage=(
-            "Look up a person by person_id (sorted ascending for fast HTTPS Parquet range pruning) "
-            "or join from entity-identifiers and person-crosswalk to resolve external registry IDs."
-        ),
-        limitations=(
-            f"Contains only audience='publishable' people; private citizens, uncorroborated 1-hearing "
-            f"private witnesses, unratified or quarantined witnesses, SEC reporting owners, commenters, "
-            f"and clinicians are withheld. "
-            f"{STATUTORY_BOUNDARIES_DISCLOSURE}"
-        ),
-        caution_summary="Publishable public officials, federal candidates, registered lobbyists, and ratified/official/corroborated repeat witnesses only; uncorroborated private individuals are omitted.",
-    ),
-    "organizations": PublicTableMeta(
-        table_name="organizations",
-        alias="organizations",
-        catalog_id="urn:spicyentities:dataset:organizations",
-        layer="linked",
-        role="derived",
-        origin="rule",
-        title="Publishable civic and federal organizations",
-        purpose=(
-            "Canonical organization spine covering federal agencies, congressional committees, "
-            "federal courts, SAM.gov registrants, SEC filers, FEC political committees, lobbying "
-            "firms, schools, and FDIC-insured institutions keyed by opaque org_id values."
-        ),
-        usage=(
-            "Filter by org_id, org_kind, state, or parent_org_id, or join via entity-identifiers "
-            "and organization-crosswalk to bridge UEI, CIK, EIN, agency codes, and FEC committees."
-        ),
-        limitations=(
-            f"Contains only audience='publishable' organizations; provisional sub-units, private "
-            f"internal evidence entries, and constructed fixtures are excluded. "
-            f"{STATUTORY_BOUNDARIES_DISCLOSURE}"
-        ),
-        caution_summary="Publishable organizations from pinned federal registry captures; not a live upstream query.",
-    ),
-    **{
-        spec.name: PublicTableMeta(
-            table_name=spec.name, alias=spec.name.replace("_", "-"),
-            catalog_id=f"urn:spicyentities:dataset:{spec.name.replace('_', '-')}",
-            layer="linked", role="derived", origin="rule", title=spec.name.replace("_", " ").capitalize(),
-            purpose=purpose, usage="Follow gov_unit_id through the dated unit codes and entity resolution.",
-            limitations="Limited to reviewed Census geography and verified state and territorial courts.",
-            caution_summary="Statistical areas do not establish government authority. Preserve all split successors.",
-        )
-        for spec, purpose in zip(pp.GOVERNMENT_TABLES, (
-            "Government units and statistical areas with state or territorial parents.",
-            "Dated assignments of Census and CourtListener codes to permanent IDs.",
-            "Immediate boundary changes with effective dates and observation times.",
-        ), strict=True)
-    },
-    "entity_resolution": PublicTableMeta(
-        table_name="entity_resolution",
-        alias="entity-resolution",
-        catalog_id="urn:spicyentities:dataset:entity-resolution",
-        layer="answers",
-        role="application",
-        origin="rule",
-        title="Entity ID resolution and succession map",
-        purpose=(
-            "Authoritative ID-to-current-entity lookup mapping every publishable issued entity_id "
-            "to its current answering entity, one-hop redirect target, or split successors."
-        ),
-        usage=(
-            "Filter by entity_id (primary lookup key) or current_entity_id to check whether an "
-            "opaque ID is current, redirected, split, or withdrawn as of the release date."
-        ),
-        limitations=(
-            f"Covers only publishable entity IDs; internal_evidence_only and rekinded internal IDs "
-            f"are excluded fail-closed. {STATUTORY_BOUNDARIES_DISCLOSURE}"
-        ),
-        caution_summary="Check resolution_status before joining: split and withdrawn IDs have null current_entity_id.",
-    ),
-    "person_crosswalk": PublicTableMeta(
-        table_name="person_crosswalk",
-        alias="person-crosswalk",
-        catalog_id="urn:spicyentities:dataset:person-crosswalk",
-        layer="answers",
-        role="application",
-        origin="rule",
-        title="Person cross-registry identifier crosswalk",
-        purpose=(
-            "Ready-to-join projection placing each publishable person's current Bioguide ID, "
-            "FJC judge NID, CourtListener person ID, SCDB justice ID, FEC candidate ID, and NPI "
-            "alongside their canonical person_id."
-        ),
-        usage=(
-            "Filter by bioguide_id, fjc_nid, courtlistener_person_id, scdb_justice_id, "
-            "fec_candidate_id, primary_role, or person_id to map public officials across "
-            "legislative, federal judicial, and campaign-committee registries."
-        ),
-        limitations=(
-            f"Includes direct identifiers current at as_of for publishable people. Each column "
-            f"shows the first current ID in lexical order. For all Voteview ICPSR codes and FEC "
-            f"candidate IDs, use entity-identifiers. "
-            f"{STATUTORY_BOUNDARIES_DISCLOSURE}"
-        ),
-        caution_summary="Projects one current identifier per system at as_of; inspect entity-identifiers for complete ID sets.",
-    ),
-    "organization_crosswalk": PublicTableMeta(
-        table_name="organization_crosswalk",
-        alias="organization-crosswalk",
-        catalog_id="urn:spicyentities:dataset:organization-crosswalk",
-        layer="answers",
-        role="application",
-        origin="rule",
-        title="Organization cross-registry identifier crosswalk",
-        purpose=(
-            "Ready-to-join projection placing each publishable organization's current SAM UEI, "
-            "SEC CIK, EIN, Regulations.gov agency_code, Federal Register agency_id, FEC committee "
-            "ID, and Senate LDA IDs alongside its canonical org_id."
-        ),
-        usage=(
-            "Filter by uei, sec_cik, fec_committee_id, agency_code, agency_id, ein, or org_kind "
-            "to bridge federal agencies, companies, nonprofits, and PACs across datasets."
-        ),
-        limitations=(
-            f"EIN is exposed strictly as a crosswalk attribute and is never used as an automated "
-            f"merge key because distinct entities can share an EIN. Covers publishable "
-            f"organizations only. {STATUTORY_BOUNDARIES_DISCLOSURE}"
-        ),
-        caution_summary="EIN is a crosswalk attribute only, never a merge key; inspect entity-identifiers for multi-valued systems.",
-    ),
-    "entity_identifiers": PublicTableMeta(
-        table_name="entity_identifiers",
-        alias="entity-identifiers",
-        catalog_id="urn:spicyentities:dataset:entity-identifiers",
-        layer="linked",
-        role="derived",
-        origin="rule",
-        title="Cross-registry entity identifier index",
-        purpose=(
-            "Single authoritative identity join surface mapping every publishable "
-            "(entity_kind, source_system, source_identifier) triple across 50+ federal and civic "
-            "identifier systems to its holding person_id or org_id."
-        ),
-        usage=(
-            "Filter by source_system and source_identifier (e.g. bioguide, sam, sec, "
-            "fec_committee, regulations_gov_agency, ct_witness_appearance) or by person_id/org_id "
-            "to retrieve all current and historical external identifiers."
-        ),
-        limitations=(
-            f"Contains only identifiers owned by publishable entities; internal or quarantined "
-            f"identifier claims are omitted. Retired identifiers carry valid_through end dates. "
-            f"{STATUTORY_BOUNDARIES_DISCLOSURE}"
-        ),
-        caution_summary="Includes historical identifiers with valid_through dates; check validity window for point-in-time joins.",
-    ),
-    "entity_labels": PublicTableMeta(
-        table_name="entity_labels",
-        alias="entity-labels",
-        catalog_id="urn:spicyentities:dataset:entity-labels",
-        layer="linked",
-        role="derived",
-        origin="rule",
-        title="Canonical, former, DBA, and alias entity names",
-        purpose=(
-            "Dated name history recording canonical, doing-business-as (dba), former, short, and "
-            "alias labels for every publishable person and organization across tenures."
-        ),
-        usage=(
-            "Filter by entity_id (sorted ascending) or label_kind to trace agency renames, "
-            "corporate DBA names, and historical aliases without confusing names for identity keys."
-        ),
-        limitations=(
-            f"Covers publishable entities only. Names are non-unique descriptive labels, never "
-            f"join keys; always join through entity-identifiers or opaque entity IDs. "
-            f"{STATUTORY_BOUNDARIES_DISCLOSURE}"
-        ),
-        caution_summary="Names are descriptive labels only, never identity keys; same-name entities remain distinct.",
-    ),
-    "entity_judgements": PublicTableMeta(
-        table_name="entity_judgements",
-        alias="entity-judgements",
-        catalog_id="urn:spicyentities:dataset:entity-judgements",
-        layer="linked",
-        role="evidence",
-        origin="rule",
-        title="Publishable positive cross-registry match judgements",
-        purpose=(
-            "Append-only provenance ledger of current, unretracted positive identity judgements "
-            "linking pairs of publishable external identifiers with RefSpec E1–E5 evidence grades, "
-            "combining deterministic rule reconcilers, owner-ratified rules, and human adjudications "
-            "(distinguished by actor and method_version)."
-        ),
-        usage=(
-            "Filter by left_source_system/left_source_identifier, right_source_system/"
-            "right_source_identifier, evidence_grade, actor, or judgement_id to audit why two registry "
-            "identifiers were linked to the same entity."
-        ),
-        limitations=(
-            f"Public slice includes strictly current, unretracted positive judgements where both "
-            f"endpoints belong to publishable entities; most rows come from deterministic reconciler "
-            f"rules with owner-ratified rules and human adjudications recorded under actor='owner:*'. "
-            f"Negative, unsure, retracted, and quarantined review judgements stay internal_evidence_only. "
-            f"{STATUTORY_BOUNDARIES_DISCLOSURE}"
-        ),
-        caution_summary="Contains only current positive judgements (rule reconcilers plus owner-ratified/adjudicated rows); negative and retracted rows are withheld.",
-    ),
-    "entity_lifecycle_events": PublicTableMeta(
-        table_name="entity_lifecycle_events",
-        alias="entity-lifecycle-events",
-        catalog_id="urn:spicyentities:dataset:entity-lifecycle-events",
-        layer="linked",
-        role="derived",
-        origin="rule",
-        title="Dated entity lifecycle and succession events",
-        purpose=(
-            "Dated history of renames, merges, splits, deactivations, reactivations, and "
-            "succession transitions affecting publishable entities with source citations."
-        ),
-        usage=(
-            "Filter by entity_id, event_kind, or effective_on to understand why an agency or "
-            "organization changed names, merged, split, or redirected."
-        ),
-        limitations=(
-            f"Filtered strictly to events whose entity_id and optional related_entity_id belong "
-            f"to publishable entities. {STATUTORY_BOUNDARIES_DISCLOSURE}"
-        ),
-        caution_summary="Reflects documented lifecycle transitions in the pinned release; use entity-resolution for resolved current IDs.",
-    ),
-    "entity_redirects": PublicTableMeta(
-        table_name="entity_redirects",
-        alias="entity-redirects",
-        catalog_id="urn:spicyentities:dataset:entity-redirects",
-        layer="linked",
-        role="derived",
-        origin="rule",
-        title="One-hop superseded entity ID redirects",
-        purpose=(
-            "Permanent one-hop redirect map forwarding superseded publishable entity IDs "
-            "(merged, duplicate, or rekinded) to their current answering entity ID."
-        ),
-        usage=(
-            "Look up superseded_id (sorted ascending) to forward older published entity references "
-            "to current_id in a single hop."
-        ),
-        limitations=(
-            f"Contains only redirects where both superseded_id and current_id are publishable. "
-            f"Split entities appear in entity-lifecycle-events and entity-resolution rather than "
-            f"single-target redirects. {STATUTORY_BOUNDARIES_DISCLOSURE}"
-        ),
-        caution_summary="Single-hop redirects only; for split entities with multiple successors consult entity-resolution.",
-    ),
-    "projected_relationships": PublicTableMeta(
-        table_name="projected_relationships",
-        alias="projected-relationships",
-        catalog_id="urn:spicyentities:dataset:projected-relationships",
-        layer="answers",
-        role="application",
-        origin="rule",
-        title="Publishable standing civic and corporate relationships",
-        purpose=(
-            "Standing role, membership, Senate-confirmed appointment, revolving-door covered-position, "
-            "committee, lobbying representation, sponsorship, and corporate parent relationships "
-            "projected onto current publishable entity IDs with validity intervals, asserters, and "
-            "conflict flags."
-        ),
-        usage=(
-            "Filter by subject_entity_id, object_entity_id, relationship_type, or is_current to "
-            "trace standing structural links such as committee memberships, Senate-confirmed "
-            "appointments (appointed_to), former official revolving-door links (former_official_of), "
-            "campaign committees, connected organizations, lobbying clients, and SAM ultimate parents."
-        ),
-        limitations=(
-            f"Standing structural relationships only—zero money flows or transaction records. "
-            f"Campaign contribution edges (52 U.S.C. 30111(a)(4)) and financial-disclosure edges "
-            f"(5 U.S.C. 13107) are prohibited and absent. Both endpoints and every episode must "
-            f"be publishable. {STATUTORY_BOUNDARIES_DISCLOSURE}"
-        ),
-        caution_summary="Standing structural roles only; campaign contributions (52 U.S.C. 30111(a)(4)) and disclosures (5 U.S.C. 13107) are excluded.",
-    ),
-    "relationship_episodes": PublicTableMeta(
-        table_name="relationship_episodes",
-        alias="relationship-episodes",
-        catalog_id="urn:spicyentities:dataset:relationship-episodes",
-        layer="answers",
-        role="application",
-        origin="rule",
-        title="Publishable standing relationship episodes",
-        purpose=(
-            "Contiguous standing relationship episodes per (relationship_key, asserted_by, "
-            "episode_ordinal) projected onto current publishable entity IDs with explicit "
-            "end_kind classification, date_precision, date_basis, and evidence locators."
-        ),
-        usage=(
-            "Filter by relationship_key, subject_entity_id, object_entity_id, relationship_type, "
-            "end_kind, or asserted_by to inspect individual non-bridged service, membership, "
-            "representation, and corporate-parent intervals."
-        ),
-        limitations=(
-            f"Standing structural relationship episodes only—zero money flows or transaction "
-            f"records. Contiguous coalescing never bridges gaps or merges point events. "
-            f"Campaign contribution edges (52 U.S.C. 30111(a)(4)) and financial-disclosure edges "
-            f"(5 U.S.C. 13107) are prohibited and absent. Both endpoints and every episode must "
-            f"be publishable. {STATUTORY_BOUNDARIES_DISCLOSURE}"
-        ),
-        caution_summary="Contiguous publishable standing relationship episodes only; gaps are preserved and contributions (52 U.S.C. 30111(a)(4)) and disclosures (5 U.S.C. 13107) are excluded.",
-    ),
-    "witness_appearance_decisions": PublicTableMeta(
-        table_name="witness_appearance_decisions",
-        alias="witness-appearance-decisions",
-        catalog_id="urn:spicyentities:dataset:witness-appearance-decisions",
-        layer="answers",
-        role="application",
-        origin="rule",
-        title="Ratified congressional witness appearance decisions",
-        purpose=(
-            "Owner-ratified linkage surface joining Congressional Tech hearing witness_key "
-            "appearances to Senate LDA lobbyist identifiers and hearing meeting metadata."
-        ),
-        usage=(
-            "Filter by witness_key (16-hex Congressional Tech appearance key), lda_lobbyist_id, "
-            "chamber, or house_event_id. Join to entity-identifiers where "
-            "source_system = 'ct_witness_appearance'."
-        ),
-        limitations=(
-            f"Strictly contains accepted, owner-ratified publishable witness decisions with zero "
-            f"quarantined or unratified pairs. ct_person_key_display is display-only and must "
-            f"never be used as a join key. {STATUTORY_BOUNDARIES_DISCLOSURE}"
-        ),
-        caution_summary="Owner-ratified accepted witness links only; ct_person_key_display is for display only, never a join key.",
-    ),
-}
-
-_UPSTREAM_L1_NOT_REHOSTED = (
-    "Schema and provenance metadata only — rows are hosted by the upstream federal publisher "
-    "rather than re-hosted as Parquet in SpicyEntities. "
-)
-
-# Strictly non-sensitive public federal bulk registries surfaced as metadata-only L1 provenance datasets.
-# Zero private individuals, zero witness appearances, zero review queues, zero re-hosted Parquet files.
-PUBLIC_L1_SOURCE_META: Mapping[str, PublicTableMeta] = {
-    "bioguide_members_ref": PublicTableMeta(
-        table_name="bioguide_members_ref",
-        alias="bioguide-members-ref",
-        catalog_id="urn:spicyentities:dataset:bioguide-members-ref",
-        layer="source",
-        role="source_record",
-        origin="third_party",
-        title="U.S. Congress Bioguide Member Directory",
-        purpose=(
-            "Upstream bulk directory of U.S. Senators and Representatives keyed by Bioguide ID, "
-            "supplying canonical legislator names, birth/death years, chamber, state, and party."
-        ),
-        usage=(
-            "Reference schema for the Bioguide legislator feed normalized into SpicyEntities people, "
-            "entity-identifiers, and entity-labels."
-        ),
-        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
-        caution_summary="Upstream public federal directory (schema & provenance only; not re-hosted as Parquet).",
-        publisher_name="Office of the Historian, U.S. House of Representatives / congress-legislators",
-        hosted_parquet=False,
-    ),
-    "fjc_judges_ref": PublicTableMeta(
-        table_name="fjc_judges_ref",
-        alias="fjc-judges-ref",
-        catalog_id="urn:spicyentities:dataset:fjc-judges-ref",
-        layer="source",
-        role="source_record",
-        origin="third_party",
-        title="Federal Judicial Center Biographical Directory",
-        purpose=(
-            "Upstream bulk roster of Article III federal judges keyed by FJC NID, supplying "
-            "judicial names, birth/death years, commission dates, and primary CourtListener court IDs."
-        ),
-        usage=(
-            "Reference schema for the FJC biographical feed normalized into SpicyEntities people, "
-            "entity-identifiers, and entity-labels."
-        ),
-        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
-        caution_summary="Upstream public federal judicial roster (schema & provenance only; not re-hosted as Parquet).",
-        publisher_name="Federal Judicial Center (FJC)",
-        hosted_parquet=False,
-    ),
-    "federal_agencies": PublicTableMeta(
-        table_name="federal_agencies",
-        alias="federal-agencies",
-        catalog_id="urn:spicyentities:dataset:federal-agencies",
-        layer="source",
-        role="source_record",
-        origin="rule",
-        title="Federal Register & RefSpec Agency Registry",
-        purpose=(
-            "Canonical upstream roster of U.S. federal departments, independent agencies, and "
-            "sub-tier bureaus compiled from the Federal Register API, GSA Federal Hierarchy, "
-            "and Regulations.gov agency codes."
-        ),
-        usage=(
-            "Reference schema for the RefSpec Agency Registry View feeding SpicyEntities "
-            "organizations, entity-identifiers, entity-labels, and entity-lifecycle-events."
-        ),
-        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
-        caution_summary="Pinned RefSpec Agency Registry View (schema & provenance only; not re-hosted as Parquet).",
-        publisher_name="Office of the Federal Register & RefSpec Agency Registry View",
-        hosted_parquet=False,
-    ),
-    "agency_fiscal_codes": PublicTableMeta(
-        table_name="agency_fiscal_codes",
-        alias="agency-fiscal-codes",
-        catalog_id="urn:spicyentities:dataset:agency-fiscal-codes",
-        layer="source",
-        role="source_record",
-        origin="third_party",
-        title="USAspending Federal Agency Fiscal Codes",
-        purpose=(
-            "Upstream mapping of CGAC, OMB toptier, and subtier fiscal codes attached to "
-            "Federal Hierarchy agency records."
-        ),
-        usage=(
-            "Reference schema for federal agency budget/fiscal code bridges normalized into "
-            "SpicyEntities entity-identifiers."
-        ),
-        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
-        caution_summary="Upstream USAspending/OMB fiscal code bridge (schema & provenance only; not re-hosted as Parquet).",
-        publisher_name="U.S. Treasury Bureau of the Fiscal Service (USAspending / OMB)",
-        hosted_parquet=False,
-    ),
-    "sam_entities_ref": PublicTableMeta(
-        table_name="sam_entities_ref",
-        alias="sam-entities-ref",
-        catalog_id="urn:spicyentities:dataset:sam-entities-ref",
-        layer="source",
-        role="source_record",
-        origin="third_party",
-        title="SAM.gov Public Entity Registrations",
-        purpose=(
-            "Upstream public federal contractor and grant recipient registrations keyed by "
-            "12-character Unique Entity Identifier (UEI), including legal names, CAGE codes, "
-            "and corporate parent links."
-        ),
-        usage=(
-            "Reference schema for the public SAM.gov extract normalized into SpicyEntities "
-            "organizations, entity-identifiers, entity-labels, and parent-company projected-relationships."
-        ),
-        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
-        caution_summary="Upstream public SAM.gov bulk extract (schema & provenance only; not re-hosted as Parquet).",
-        publisher_name="U.S. General Services Administration (SAM.gov)",
-        hosted_parquet=False,
-    ),
-    "sec_issuers_ref": PublicTableMeta(
-        table_name="sec_issuers_ref",
-        alias="sec-issuers-ref",
-        catalog_id="urn:spicyentities:dataset:sec-issuers-ref",
-        layer="source",
-        role="source_record",
-        origin="third_party",
-        title="SEC EDGAR Public Issuers & Filers",
-        purpose=(
-            "Upstream bulk roster of SEC EDGAR corporate registrants and public issuers keyed by "
-            "10-digit zero-padded Central Index Key (CIK)."
-        ),
-        usage=(
-            "Reference schema for public SEC EDGAR issuer metadata feeding SpicyEntities "
-            "organizations, entity-identifiers, entity-labels, and cross-registry entity-judgements."
-        ),
-        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
-        caution_summary="Upstream public SEC EDGAR issuer feed (schema & provenance only; not re-hosted as Parquet).",
-        publisher_name="U.S. Securities and Exchange Commission (EDGAR)",
-        hosted_parquet=False,
-    ),
-    "irs_exempt_organizations_ref": PublicTableMeta(
-        table_name="irs_exempt_organizations_ref",
-        alias="irs-exempt-organizations-ref",
-        catalog_id="urn:spicyentities:dataset:irs-exempt-organizations-ref",
-        layer="source",
-        role="source_record",
-        origin="third_party",
-        title="IRS Exempt Organizations Business Master File",
-        purpose=(
-            "Upstream public tax-exempt nonprofit registry keyed by 9-digit Employer Identification "
-            "Number (EIN), including legal name, NTEE classification, and state."
-        ),
-        usage=(
-            "Reference schema for the IRS EO BMF public extract feeding SpicyEntities "
-            "organizations, entity-identifiers, entity-labels, and corroborating entity-judgements."
-        ),
-        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
-        caution_summary="Upstream IRS EO BMF public bulk file (schema & provenance only; not re-hosted as Parquet).",
-        publisher_name="Internal Revenue Service (IRS EO BMF)",
-        hosted_parquet=False,
-    ),
-    "irs527_ein_attributes": PublicTableMeta(
-        table_name="irs527_ein_attributes",
-        alias="irs527-ein-attributes",
-        catalog_id="urn:spicyentities:dataset:irs527-ein-attributes",
-        layer="source",
-        role="source_record",
-        origin="third_party",
-        title="IRS Section 527 Political Organization EINs",
-        purpose=(
-            "Upstream corroborating EIN attributes from IRS Form 8871 political organization "
-            "notices used to support cross-registry entity matching (never as a standalone merge key)."
-        ),
-        usage=(
-            "Reference schema for IRS Form 8871 attributes feeding corroborating cross-registry "
-            "evidence in entity-judgements."
-        ),
-        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
-        caution_summary="Upstream IRS Form 8871 attribute feed (schema & provenance only; not re-hosted as Parquet).",
-        publisher_name="Internal Revenue Service (Form 8871)",
-        hosted_parquet=False,
-    ),
-    "nppes_providers_ref": PublicTableMeta(
-        table_name="nppes_providers_ref",
-        alias="nppes-providers-ref",
-        catalog_id="urn:spicyentities:dataset:nppes-providers-ref",
-        layer="source",
-        role="source_record",
-        origin="third_party",
-        title="CMS NPPES Organizational Provider Registry",
-        purpose=(
-            "Upstream CMS National Plan and Provider Enumeration System registry keyed by "
-            "10-digit NPI, used strictly for public organizational healthcare entities."
-        ),
-        usage=(
-            "Reference schema for CMS NPPES organizational records feeding SpicyEntities "
-            "organizations, entity-identifiers, and cross-registry entity-judgements."
-        ),
-        limitations=(
-            f"Individual private clinicians are excluded from public SpicyEntities exports. "
-            f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}"
-        ),
-        caution_summary="Upstream CMS NPPES bulk registry (organizational entities only; schema & provenance only).",
-        publisher_name="Centers for Medicare & Medicaid Services (CMS NPPES)",
-        hosted_parquet=False,
-    ),
-    "fec_candidates_ref": PublicTableMeta(
-        table_name="fec_candidates_ref",
-        alias="fec-candidates-ref",
-        catalog_id="urn:spicyentities:dataset:fec-candidates-ref",
-        layer="source",
-        role="source_record",
-        origin="third_party",
-        title="FEC Federal Candidate Registrations",
-        purpose=(
-            "Upstream bulk federal candidate master registry keyed by FEC candidate_id, "
-            "supplying candidate names, offices sought, parties, and principal campaign committees."
-        ),
-        usage=(
-            "Reference schema for FEC candidate master records normalized into SpicyEntities "
-            "people, entity-identifiers, and candidate-committee projected-relationships."
-        ),
-        limitations=(
-            f"Candidate registration roster only; campaign contribution records are strictly "
-            f"excluded under 52 U.S.C. 30111(a)(4). {_UPSTREAM_L1_NOT_REHOSTED}"
-            f"{STATUTORY_BOUNDARIES_DISCLOSURE}"
-        ),
-        caution_summary="Upstream FEC candidate master roster only (no contribution records; schema & provenance only).",
-        publisher_name="Federal Election Commission (FEC)",
-        hosted_parquet=False,
-    ),
-    "fec_committees_ref": PublicTableMeta(
-        table_name="fec_committees_ref",
-        alias="fec-committees-ref",
-        catalog_id="urn:spicyentities:dataset:fec-committees-ref",
-        layer="source",
-        role="source_record",
-        origin="third_party",
-        title="FEC Registered Political Committees",
-        purpose=(
-            "Upstream bulk registered political committee roster (campaign committees, PACs, "
-            "and party committees) keyed by FEC committee_id."
-        ),
-        usage=(
-            "Reference schema for FEC committee master records normalized into SpicyEntities "
-            "organizations, entity-identifiers, entity-labels, and projected-relationships."
-        ),
-        limitations=(
-            f"Committee registration roster only; contribution receipts and donor records are "
-            f"strictly excluded under 52 U.S.C. 30111(a)(4). {_UPSTREAM_L1_NOT_REHOSTED}"
-            f"{STATUTORY_BOUNDARIES_DISCLOSURE}"
-        ),
-        caution_summary="Upstream FEC committee master roster only (no contribution records; schema & provenance only).",
-        publisher_name="Federal Election Commission (FEC)",
-        hosted_parquet=False,
-    ),
-    "lda_registrants_ref": PublicTableMeta(
-        table_name="lda_registrants_ref",
-        alias="lda-registrants-ref",
-        catalog_id="urn:spicyentities:dataset:lda-registrants-ref",
-        layer="source",
-        role="source_record",
-        origin="third_party",
-        title="Senate LDA Lobbying Registrants",
-        purpose=(
-            "Upstream bulk registry of registered lobbying firms and self-filing organizations "
-            "from Senate Lobbying Disclosure Act filings keyed by registrant_id."
-        ),
-        usage=(
-            "Reference schema for Senate LDA registrant records normalized into SpicyEntities "
-            "organizations, entity-identifiers, entity-labels, and lobbying projected-relationships."
-        ),
-        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
-        caution_summary="Upstream Senate LDA registrant bulk feed (schema & provenance only; not re-hosted as Parquet).",
-        publisher_name="U.S. Senate Office of Public Records (LDA)",
-        hosted_parquet=False,
-    ),
-    "lda_clients_ref": PublicTableMeta(
-        table_name="lda_clients_ref",
-        alias="lda-clients-ref",
-        catalog_id="urn:spicyentities:dataset:lda-clients-ref",
-        layer="source",
-        role="source_record",
-        origin="third_party",
-        title="Senate LDA Lobbying Clients",
-        purpose=(
-            "Upstream bulk registry of organizations represented in Senate Lobbying Disclosure "
-            "Act filings keyed by client_id and linked to filing registrants."
-        ),
-        usage=(
-            "Reference schema for Senate LDA client records normalized into SpicyEntities "
-            "organizations, entity-identifiers, entity-labels, and lobbying projected-relationships."
-        ),
-        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
-        caution_summary="Upstream Senate LDA client bulk feed (schema & provenance only; not re-hosted as Parquet).",
-        publisher_name="U.S. Senate Office of Public Records (LDA)",
-        hosted_parquet=False,
-    ),
-}
-
-ALLOWED_PUBLIC_L1_TABLE_NAMES: frozenset[str] = frozenset(PUBLIC_L1_SOURCE_META)
-ALL_PUBLIC_CATALOG_META: Mapping[str, PublicTableMeta] = {
-    **PUBLIC_TABLE_META,
-    **PUBLIC_L1_SOURCE_META,
-}
-ALL_PUBLIC_CATALOG_TABLE_NAMES: frozenset[str] = frozenset(ALL_PUBLIC_CATALOG_META)
-
-# Relationships strictly within the public tables (same-release scope).
-_PUBLIC_RELATIONSHIPS: tuple[dict[str, Any], ...] = (
-    {
-        "id": "urn:spicyentities:relationship:organizations-parent",
-        "source": {"dataset": "organizations", "paths": [[{"field": "parent_org_id"}]]},
-        "target": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "same_release",
-        "resolution": "unresolved_allowed",
-        "unresolvedReason": "design_optional",
-        "nulls": "skip",
-        "meaning": "Links a subagency or subsidiary to its parent publishable organization.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:entity-identifiers-person",
-        "source": {
-            "dataset": "entity-identifiers",
-            "paths": [[{"field": "person_id"}]],
-            "when": {"field": "entity_kind", "equals": "person"},
-        },
-        "target": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Each publishable person identifier resolves to its holding person.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:entity-identifiers-org",
-        "source": {
-            "dataset": "entity-identifiers",
-            "paths": [[{"field": "org_id"}]],
-            "when": {"field": "entity_kind", "equals": "organization"},
-        },
-        "target": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Each publishable organization identifier resolves to its holding organization.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:person-crosswalk-people",
-        "source": {"dataset": "person-crosswalk", "paths": [[{"field": "person_id"}]]},
-        "target": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
-        "match": "equal",
-        "cardinality": "one_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Each person crosswalk row projects one canonical publishable person.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:organization-crosswalk-organizations",
-        "source": {"dataset": "organization-crosswalk", "paths": [[{"field": "org_id"}]]},
-        "target": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
-        "match": "equal",
-        "cardinality": "one_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Each organization crosswalk row projects one canonical publishable organization.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:entity-resolution-person",
-        "source": {
-            "dataset": "entity-resolution",
-            "paths": [[{"field": "entity_id"}]],
-            "when": {"field": "entity_kind", "equals": "person"},
-        },
-        "target": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
-        "match": "equal",
-        "cardinality": "one_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Each person resolution row maps one issued publishable person ID.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:entity-resolution-org",
-        "source": {
-            "dataset": "entity-resolution",
-            "paths": [[{"field": "entity_id"}]],
-            "when": {"field": "entity_kind", "equals": "organization"},
-        },
-        "target": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
-        "match": "equal",
-        "cardinality": "one_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Each organization resolution row maps one issued publishable organization ID.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:entity-resolution-current-person",
-        "source": {
-            "dataset": "entity-resolution",
-            "paths": [[{"field": "current_entity_id"}]],
-            "when": {"field": "entity_kind", "equals": "person"},
-        },
-        "target": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "skip",
-        "meaning": "Each answering person resolution lands on a current publishable person.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:entity-resolution-current-org",
-        "source": {
-            "dataset": "entity-resolution",
-            "paths": [[{"field": "current_entity_id"}]],
-            "when": {"field": "entity_kind", "equals": "organization"},
-        },
-        "target": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "skip",
-        "meaning": "Each answering organization resolution lands on a current publishable organization.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:projected-relationships-subject-person",
-        "source": {
-            "dataset": "projected-relationships",
-            "paths": [[{"field": "subject_entity_id"}]],
-            "when": {"field": "subject_kind", "equals": "person"},
-        },
-        "target": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Each projected person subject lands on a current publishable person.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:projected-relationships-subject-org",
-        "source": {
-            "dataset": "projected-relationships",
-            "paths": [[{"field": "subject_entity_id"}]],
-            "when": {"field": "subject_kind", "equals": "organization"},
-        },
-        "target": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Each projected organization subject lands on a current publishable organization.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:projected-relationships-object-person",
-        "source": {
-            "dataset": "projected-relationships",
-            "paths": [[{"field": "object_entity_id"}]],
-            "when": {"field": "object_kind", "equals": "person"},
-        },
-        "target": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Each projected person object lands on a current publishable person.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:projected-relationships-object-org",
-        "source": {
-            "dataset": "projected-relationships",
-            "paths": [[{"field": "object_entity_id"}]],
-            "when": {"field": "object_kind", "equals": "organization"},
-        },
-        "target": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Each projected organization object lands on a current publishable organization.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:entity-labels-person",
-        "source": {
-            "dataset": "entity-labels",
-            "paths": [[{"field": "entity_id"}]],
-            "when": {"field": "entity_kind", "equals": "person"},
-        },
-        "target": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Each person label names a publishable person.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:entity-labels-org",
-        "source": {
-            "dataset": "entity-labels",
-            "paths": [[{"field": "entity_id"}]],
-            "when": {"field": "entity_kind", "equals": "organization"},
-        },
-        "target": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Each organization label names a publishable organization.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:entity-lifecycle-person",
-        "source": {
-            "dataset": "entity-lifecycle-events",
-            "paths": [[{"field": "entity_id"}]],
-            "when": {"field": "entity_kind", "equals": "person"},
-        },
-        "target": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Each person lifecycle event applies to a publishable person.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:entity-lifecycle-org",
-        "source": {
-            "dataset": "entity-lifecycle-events",
-            "paths": [[{"field": "entity_id"}]],
-            "when": {"field": "entity_kind", "equals": "organization"},
-        },
-        "target": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Each organization lifecycle event applies to a publishable organization.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:entity-redirects-superseded-person",
-        "source": {
-            "dataset": "entity-redirects",
-            "paths": [[{"field": "superseded_id"}]],
-            "when": {"field": "entity_kind", "equals": "person"},
-        },
-        "target": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
-        "match": "equal",
-        "cardinality": "one_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Each superseded person ID names a retired publishable person record.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:entity-redirects-superseded-org",
-        "source": {
-            "dataset": "entity-redirects",
-            "paths": [[{"field": "superseded_id"}]],
-            "when": {"field": "entity_kind", "equals": "organization"},
-        },
-        "target": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
-        "match": "equal",
-        "cardinality": "one_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Each superseded organization ID names a retired publishable organization record.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:entity-redirects-current-person",
-        "source": {
-            "dataset": "entity-redirects",
-            "paths": [[{"field": "current_id"}]],
-            "when": {"field": "entity_kind", "equals": "person"},
-        },
-        "target": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Each redirected person resolves in one hop to a current publishable person.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:entity-redirects-current-org",
-        "source": {
-            "dataset": "entity-redirects",
-            "paths": [[{"field": "current_id"}]],
-            "when": {"field": "entity_kind", "equals": "organization"},
-        },
-        "target": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Each redirected organization resolves in one hop to a current publishable organization.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:entity-judgements-left",
-        "source": {
-            "dataset": "entity-judgements",
-            "paths": [
-                [{"field": "entity_kind"}],
-                [{"field": "left_source_system"}],
-                [{"field": "left_source_identifier"}],
-            ],
-        },
-        "target": {
-            "dataset": "entity-identifiers",
-            "paths": [
-                [{"field": "entity_kind"}],
-                [{"field": "source_system"}],
-                [{"field": "source_identifier"}],
-            ],
-        },
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "The left side of each publishable positive judgement names an indexed publishable identifier.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:entity-judgements-right",
-        "source": {
-            "dataset": "entity-judgements",
-            "paths": [
-                [{"field": "entity_kind"}],
-                [{"field": "right_source_system"}],
-                [{"field": "right_source_identifier"}],
-            ],
-        },
-        "target": {
-            "dataset": "entity-identifiers",
-            "paths": [
-                [{"field": "entity_kind"}],
-                [{"field": "source_system"}],
-                [{"field": "source_identifier"}],
-            ],
-        },
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "The right side of each publishable positive judgement names an indexed publishable identifier.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:entity-lifecycle-related-person",
-        "source": {
-            "dataset": "entity-lifecycle-events",
-            "paths": [[{"field": "related_entity_id"}]],
-            "when": {"field": "entity_kind", "equals": "person"},
-        },
-        "target": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "skip",
-        "meaning": "When a person lifecycle event names a related successor or target entity, it resolves to a publishable person.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:entity-lifecycle-related-org",
-        "source": {
-            "dataset": "entity-lifecycle-events",
-            "paths": [[{"field": "related_entity_id"}]],
-            "when": {"field": "entity_kind", "equals": "organization"},
-        },
-        "target": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "skip",
-        "meaning": "When an organization lifecycle event names a related successor or target entity, it resolves to a publishable organization.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:witness-appearance-decisions-witness-key",
-        "source": {
-            "dataset": "witness-appearance-decisions",
-            "paths": [[{"field": "witness_key"}]],
-        },
-        "target": {
-            "dataset": "entity-identifiers",
-            "paths": [[{"field": "source_identifier"}]],
-            "when": {
-                "all": [
-                    {"field": "entity_kind", "equals": "person"},
-                    {"field": "source_system", "equals": "ct_witness_appearance"},
-                ]
-            },
-        },
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Each ratified witness appearance key resolves to its indexed ct_witness_appearance person identifier.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:witness-appearance-decisions-witness-key-current",
-        "source": {
-            "dataset": "witness-appearance-decisions",
-            "paths": [[{"field": "witness_key_current"}]],
-        },
-        "target": {
-            "dataset": "entity-identifiers",
-            "paths": [[{"field": "source_identifier"}]],
-            "when": {
-                "all": [
-                    {"field": "entity_kind", "equals": "person"},
-                    {"field": "source_system", "equals": "ct_witness_appearance"},
-                ]
-            },
-        },
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "skip",
-        "meaning": "Each current witness appearance key resolves to its indexed ct_witness_appearance person identifier.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:witness-appearance-decisions-lda-lobbyist",
-        "source": {
-            "dataset": "witness-appearance-decisions",
-            "paths": [[{"field": "lda_lobbyist_id"}]],
-        },
-        "target": {
-            "dataset": "entity-identifiers",
-            "paths": [[{"field": "source_identifier"}]],
-            "when": {
-                "all": [
-                    {"field": "entity_kind", "equals": "person"},
-                    {"field": "source_system", "equals": "lda_lobbyist"},
-                ]
-            },
-        },
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Each ratified witness decision's Senate LDA lobbyist ID resolves to its indexed lda_lobbyist person identifier.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:federal-agencies-parent",
-        "source": {"dataset": "federal-agencies", "paths": [[{"field": "parent_agency_id"}]]},
-        "target": {"dataset": "federal-agencies", "paths": [[{"field": "agency_id"}]]},
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "version_pair",
-        "resolution": "unresolved_allowed",
-        "unresolvedReason": "design_optional",
-        "nulls": "skip",
-        "meaning": "Links sub-tier federal agencies to their parent Cabinet department or independent agency.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:fec-candidates-principal-committee",
-        "source": {"dataset": "fec-candidates-ref", "paths": [[{"field": "principal_committee_id"}]]},
-        "target": {"dataset": "fec-committees-ref", "paths": [[{"field": "committee_id"}]]},
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "version_pair",
-        "resolution": "unresolved_allowed",
-        "unresolvedReason": "design_optional",
-        "nulls": "skip",
-        "meaning": "Links FEC federal candidates to their designated principal campaign committee.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:lda-clients-registrant",
-        "source": {"dataset": "lda-clients-ref", "paths": [[{"field": "registrant_id"}]]},
-        "target": {"dataset": "lda-registrants-ref", "paths": [[{"field": "registrant_id"}]]},
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "version_pair",
-        "resolution": "unresolved_allowed",
-        "nulls": "reject",
-        "meaning": "Links each Senate LDA lobbying client record to its filing registrant.",
-    },
-    # Parent -> child traversals from organizations (fixes 0/6 follow_relationship ACTION-STALE-CONTEXT)
-    {
-        "id": "urn:spicyentities:relationship:organizations-child-organizations",
-        "source": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
-        "target": {"dataset": "organizations", "paths": [[{"field": "parent_org_id"}]]},
-        "match": "equal",
-        "cardinality": "one_to_many",
-        "scope": "same_release",
-        "resolution": "unresolved_allowed",
-        "unresolvedReason": "design_optional",
-        "nulls": "reject",
-        "meaning": "Follows a parent publishable organization to its child subagencies or subsidiaries.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:organizations-projected-relationships-subject",
-        "source": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
-        "target": {
-            "dataset": "projected-relationships",
-            "paths": [[{"field": "subject_entity_id"}]],
-            "when": {"field": "subject_kind", "equals": "organization"},
-        },
-        "match": "equal",
-        "cardinality": "one_to_many",
-        "scope": "same_release",
-        "resolution": "unresolved_allowed",
-        "unresolvedReason": "design_optional",
-        "nulls": "reject",
-        "meaning": "Follows a publishable organization to standing relationships where it is the subject.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:organizations-projected-relationships-object",
-        "source": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
-        "target": {
-            "dataset": "projected-relationships",
-            "paths": [[{"field": "object_entity_id"}]],
-            "when": {"field": "object_kind", "equals": "organization"},
-        },
-        "match": "equal",
-        "cardinality": "one_to_many",
-        "scope": "same_release",
-        "resolution": "unresolved_allowed",
-        "unresolvedReason": "design_optional",
-        "nulls": "reject",
-        "meaning": "Follows a publishable organization to standing relationships where it is the object.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:organizations-entity-identifiers",
-        "source": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
-        "target": {
-            "dataset": "entity-identifiers",
-            "paths": [[{"field": "org_id"}]],
-            "when": {"field": "entity_kind", "equals": "organization"},
-        },
-        "match": "equal",
-        "cardinality": "one_to_many",
-        "scope": "same_release",
-        "resolution": "unresolved_allowed",
-        "unresolvedReason": "design_optional",
-        "nulls": "reject",
-        "meaning": "Follows a publishable organization to all external registry identifiers it holds.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:organizations-entity-labels",
-        "source": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
-        "target": {
-            "dataset": "entity-labels",
-            "paths": [[{"field": "entity_id"}]],
-            "when": {"field": "entity_kind", "equals": "organization"},
-        },
-        "match": "equal",
-        "cardinality": "one_to_many",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Follows a publishable organization to its canonical, DBA, former, short, and alias names.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:organizations-organization-crosswalk",
-        "source": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
-        "target": {"dataset": "organization-crosswalk", "paths": [[{"field": "org_id"}]]},
-        "match": "equal",
-        "cardinality": "one_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Follows a publishable organization to its projected cross-registry identifier crosswalk row.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:organizations-entity-redirects-superseded",
-        "source": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
-        "target": {
-            "dataset": "entity-redirects",
-            "paths": [[{"field": "superseded_id"}]],
-            "when": {"field": "entity_kind", "equals": "organization"},
-        },
-        "match": "equal",
-        "cardinality": "one_to_one",
-        "scope": "same_release",
-        "resolution": "unresolved_allowed",
-        "unresolvedReason": "design_optional",
-        "nulls": "reject",
-        "meaning": "Follows a superseded publishable organization ID to its one-hop redirect record.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:organizations-entity-redirects-current",
-        "source": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
-        "target": {
-            "dataset": "entity-redirects",
-            "paths": [[{"field": "current_id"}]],
-            "when": {"field": "entity_kind", "equals": "organization"},
-        },
-        "match": "equal",
-        "cardinality": "one_to_many",
-        "scope": "same_release",
-        "resolution": "unresolved_allowed",
-        "unresolvedReason": "design_optional",
-        "nulls": "reject",
-        "meaning": "Follows a current publishable organization to superseded IDs that redirect to it.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:organizations-entity-resolution",
-        "source": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
-        "target": {
-            "dataset": "entity-resolution",
-            "paths": [[{"field": "entity_id"}]],
-            "when": {"field": "entity_kind", "equals": "organization"},
-        },
-        "match": "equal",
-        "cardinality": "one_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Follows a publishable organization to its authoritative ID resolution and succession row.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:organizations-entity-lifecycle-events",
-        "source": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
-        "target": {
-            "dataset": "entity-lifecycle-events",
-            "paths": [[{"field": "entity_id"}]],
-            "when": {"field": "entity_kind", "equals": "organization"},
-        },
-        "match": "equal",
-        "cardinality": "one_to_many",
-        "scope": "same_release",
-        "resolution": "unresolved_allowed",
-        "unresolvedReason": "design_optional",
-        "nulls": "reject",
-        "meaning": "Follows a publishable organization to dated rename, merge, split, and succession events.",
-    },
-    # Parent -> child traversals from people
-    {
-        "id": "urn:spicyentities:relationship:people-projected-relationships-subject",
-        "source": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
-        "target": {
-            "dataset": "projected-relationships",
-            "paths": [[{"field": "subject_entity_id"}]],
-            "when": {"field": "subject_kind", "equals": "person"},
-        },
-        "match": "equal",
-        "cardinality": "one_to_many",
-        "scope": "same_release",
-        "resolution": "unresolved_allowed",
-        "unresolvedReason": "design_optional",
-        "nulls": "reject",
-        "meaning": "Follows a publishable person to standing relationships where they are the subject.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:people-projected-relationships-object",
-        "source": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
-        "target": {
-            "dataset": "projected-relationships",
-            "paths": [[{"field": "object_entity_id"}]],
-            "when": {"field": "object_kind", "equals": "person"},
-        },
-        "match": "equal",
-        "cardinality": "one_to_many",
-        "scope": "same_release",
-        "resolution": "unresolved_allowed",
-        "unresolvedReason": "design_optional",
-        "nulls": "reject",
-        "meaning": "Follows a publishable person to standing relationships where they are the object.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:people-entity-identifiers",
-        "source": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
-        "target": {
-            "dataset": "entity-identifiers",
-            "paths": [[{"field": "person_id"}]],
-            "when": {"field": "entity_kind", "equals": "person"},
-        },
-        "match": "equal",
-        "cardinality": "one_to_many",
-        "scope": "same_release",
-        "resolution": "unresolved_allowed",
-        "unresolvedReason": "design_optional",
-        "nulls": "reject",
-        "meaning": "Follows a publishable person to all external registry identifiers they hold.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:people-entity-labels",
-        "source": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
-        "target": {
-            "dataset": "entity-labels",
-            "paths": [[{"field": "entity_id"}]],
-            "when": {"field": "entity_kind", "equals": "person"},
-        },
-        "match": "equal",
-        "cardinality": "one_to_many",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Follows a publishable person to their canonical, former, short, and alias names.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:people-person-crosswalk",
-        "source": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
-        "target": {"dataset": "person-crosswalk", "paths": [[{"field": "person_id"}]]},
-        "match": "equal",
-        "cardinality": "one_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Follows a publishable person to their projected cross-registry identifier crosswalk row.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:people-entity-redirects-superseded",
-        "source": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
-        "target": {
-            "dataset": "entity-redirects",
-            "paths": [[{"field": "superseded_id"}]],
-            "when": {"field": "entity_kind", "equals": "person"},
-        },
-        "match": "equal",
-        "cardinality": "one_to_one",
-        "scope": "same_release",
-        "resolution": "unresolved_allowed",
-        "unresolvedReason": "design_optional",
-        "nulls": "reject",
-        "meaning": "Follows a superseded publishable person ID to its one-hop redirect record.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:people-entity-redirects-current",
-        "source": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
-        "target": {
-            "dataset": "entity-redirects",
-            "paths": [[{"field": "current_id"}]],
-            "when": {"field": "entity_kind", "equals": "person"},
-        },
-        "match": "equal",
-        "cardinality": "one_to_many",
-        "scope": "same_release",
-        "resolution": "unresolved_allowed",
-        "unresolvedReason": "design_optional",
-        "nulls": "reject",
-        "meaning": "Follows a current publishable person to superseded IDs that redirect to them.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:people-entity-resolution",
-        "source": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
-        "target": {
-            "dataset": "entity-resolution",
-            "paths": [[{"field": "entity_id"}]],
-            "when": {"field": "entity_kind", "equals": "person"},
-        },
-        "match": "equal",
-        "cardinality": "one_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Follows a publishable person to their authoritative ID resolution and succession row.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:people-entity-lifecycle-events",
-        "source": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
-        "target": {
-            "dataset": "entity-lifecycle-events",
-            "paths": [[{"field": "entity_id"}]],
-            "when": {"field": "entity_kind", "equals": "person"},
-        },
-        "match": "equal",
-        "cardinality": "one_to_many",
-        "scope": "same_release",
-        "resolution": "unresolved_allowed",
-        "unresolvedReason": "design_optional",
-        "nulls": "reject",
-        "meaning": "Follows a publishable person to dated rename, merge, split, and succession events.",
-    },
-    # Parent -> child traversals from entity-identifiers (2nd hop to witness decisions & match judgements)
-    {
-        "id": "urn:spicyentities:relationship:entity-identifiers-witness-appearance-decisions-witness-key",
-        "source": {
-            "dataset": "entity-identifiers",
-            "paths": [[{"field": "source_identifier"}]],
-            "when": {
-                "all": [
-                    {"field": "entity_kind", "equals": "person"},
-                    {"field": "source_system", "equals": "ct_witness_appearance"},
-                ]
-            },
-        },
-        "target": {
-            "dataset": "witness-appearance-decisions",
-            "paths": [[{"field": "witness_key"}]],
-        },
-        "match": "equal",
-        "cardinality": "one_to_many",
-        "scope": "same_release",
-        "resolution": "unresolved_allowed",
-        "unresolvedReason": "design_optional",
-        "nulls": "reject",
-        "meaning": "Follows a person's ct_witness_appearance identifier to ratified congressional witness decisions.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:entity-identifiers-witness-appearance-decisions-lda-lobbyist",
-        "source": {
-            "dataset": "entity-identifiers",
-            "paths": [[{"field": "source_identifier"}]],
-            "when": {
-                "all": [
-                    {"field": "entity_kind", "equals": "person"},
-                    {"field": "source_system", "equals": "lda_lobbyist"},
-                ]
-            },
-        },
-        "target": {
-            "dataset": "witness-appearance-decisions",
-            "paths": [[{"field": "lda_lobbyist_id"}]],
-        },
-        "match": "equal",
-        "cardinality": "one_to_many",
-        "scope": "same_release",
-        "resolution": "unresolved_allowed",
-        "unresolvedReason": "design_optional",
-        "nulls": "reject",
-        "meaning": "Follows a person's lda_lobbyist identifier to ratified congressional witness decisions.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:entity-identifiers-entity-judgements-left",
-        "source": {
-            "dataset": "entity-identifiers",
-            "paths": [
-                [{"field": "entity_kind"}],
-                [{"field": "source_system"}],
-                [{"field": "source_identifier"}],
-            ],
-        },
-        "target": {
-            "dataset": "entity-judgements",
-            "paths": [
-                [{"field": "entity_kind"}],
-                [{"field": "left_source_system"}],
-                [{"field": "left_source_identifier"}],
-            ],
-        },
-        "match": "equal",
-        "cardinality": "one_to_many",
-        "scope": "same_release",
-        "resolution": "unresolved_allowed",
-        "unresolvedReason": "design_optional",
-        "nulls": "reject",
-        "meaning": "Follows an indexed external identifier to publishable positive judgements where it is the left side.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:entity-identifiers-entity-judgements-right",
-        "source": {
-            "dataset": "entity-identifiers",
-            "paths": [
-                [{"field": "entity_kind"}],
-                [{"field": "source_system"}],
-                [{"field": "source_identifier"}],
-            ],
-        },
-        "target": {
-            "dataset": "entity-judgements",
-            "paths": [
-                [{"field": "entity_kind"}],
-                [{"field": "right_source_system"}],
-                [{"field": "right_source_identifier"}],
-            ],
-        },
-        "match": "equal",
-        "cardinality": "one_to_many",
-        "scope": "same_release",
-        "resolution": "unresolved_allowed",
-        "unresolvedReason": "design_optional",
-        "nulls": "reject",
-        "meaning": "Follows an indexed external identifier to publishable positive judgements where it is the right side.",
-    },
-)
-
-# Additive v68 relationship-episodes edges; included only when `relationship_episodes` is in the catalog.
-_EPISODE_RELATIONSHIPS: tuple[dict[str, Any], ...] = (
-    {
-        "id": "urn:spicyentities:relationship:relationship-episodes-projected-relationships",
-        "source": {"dataset": "relationship-episodes", "paths": [[{"field": "relationship_key"}]]},
-        "target": {"dataset": "projected-relationships", "paths": [[{"field": "relationship_key"}]]},
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Each publishable relationship episode rolls up into its projected standing relationship key.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:projected-relationships-relationship-episodes",
-        "source": {"dataset": "projected-relationships", "paths": [[{"field": "relationship_key"}]]},
-        "target": {"dataset": "relationship-episodes", "paths": [[{"field": "relationship_key"}]]},
-        "match": "equal",
-        "cardinality": "one_to_many",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Follows a projected standing relationship key to its contiguous per-asserter episodes.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:relationship-episodes-subject-person",
-        "source": {
-            "dataset": "relationship-episodes",
-            "paths": [[{"field": "subject_entity_id"}]],
-            "when": {"field": "subject_kind", "equals": "person"},
-        },
-        "target": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Each person relationship episode subject lands on a current publishable person.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:relationship-episodes-subject-org",
-        "source": {
-            "dataset": "relationship-episodes",
-            "paths": [[{"field": "subject_entity_id"}]],
-            "when": {"field": "subject_kind", "equals": "organization"},
-        },
-        "target": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Each organization relationship episode subject lands on a current publishable organization.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:relationship-episodes-object-person",
-        "source": {
-            "dataset": "relationship-episodes",
-            "paths": [[{"field": "object_entity_id"}]],
-            "when": {"field": "object_kind", "equals": "person"},
-        },
-        "target": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Each person relationship episode object lands on a current publishable person.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:relationship-episodes-object-org",
-        "source": {
-            "dataset": "relationship-episodes",
-            "paths": [[{"field": "object_entity_id"}]],
-            "when": {"field": "object_kind", "equals": "organization"},
-        },
-        "target": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
-        "match": "equal",
-        "cardinality": "many_to_one",
-        "scope": "same_release",
-        "resolution": "required",
-        "nulls": "reject",
-        "meaning": "Each organization relationship episode object lands on a current publishable organization.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:people-relationship-episodes-subject",
-        "source": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
-        "target": {
-            "dataset": "relationship-episodes",
-            "paths": [[{"field": "subject_entity_id"}]],
-            "when": {"field": "subject_kind", "equals": "person"},
-        },
-        "match": "equal",
-        "cardinality": "one_to_many",
-        "scope": "same_release",
-        "resolution": "unresolved_allowed",
-        "unresolvedReason": "design_optional",
-        "nulls": "reject",
-        "meaning": "Follows a publishable person to standing relationship episodes where they are the subject.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:people-relationship-episodes-object",
-        "source": {"dataset": "people", "paths": [[{"field": "person_id"}]]},
-        "target": {
-            "dataset": "relationship-episodes",
-            "paths": [[{"field": "object_entity_id"}]],
-            "when": {"field": "object_kind", "equals": "person"},
-        },
-        "match": "equal",
-        "cardinality": "one_to_many",
-        "scope": "same_release",
-        "resolution": "unresolved_allowed",
-        "unresolvedReason": "design_optional",
-        "nulls": "reject",
-        "meaning": "Follows a publishable person to standing relationship episodes where they are the object.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:organizations-relationship-episodes-subject",
-        "source": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
-        "target": {
-            "dataset": "relationship-episodes",
-            "paths": [[{"field": "subject_entity_id"}]],
-            "when": {"field": "subject_kind", "equals": "organization"},
-        },
-        "match": "equal",
-        "cardinality": "one_to_many",
-        "scope": "same_release",
-        "resolution": "unresolved_allowed",
-        "unresolvedReason": "design_optional",
-        "nulls": "reject",
-        "meaning": "Follows a publishable organization to standing relationship episodes where it is the subject.",
-    },
-    {
-        "id": "urn:spicyentities:relationship:organizations-relationship-episodes-object",
-        "source": {"dataset": "organizations", "paths": [[{"field": "org_id"}]]},
-        "target": {
-            "dataset": "relationship-episodes",
-            "paths": [[{"field": "object_entity_id"}]],
-            "when": {"field": "object_kind", "equals": "organization"},
-        },
-        "match": "equal",
-        "cardinality": "one_to_many",
-        "scope": "same_release",
-        "resolution": "unresolved_allowed",
-        "unresolvedReason": "design_optional",
-        "nulls": "reject",
-        "meaning": "Follows a publishable organization to standing relationship episodes where it is the object.",
-    },
-)
-
-# Public DataFusion SQL recipes strictly referencing the hosted public tables.
-# Parameters use org_id / person_id matching the parent dataset PK so MCP related_rows auto-binds cleanly.
-_ORG_ID_PARAMS: dict[str, Any] = {
-    "type": "object",
-    "properties": {"org_id": {"type": "string", "minLength": 1}},
-    "required": ["org_id"],
-    "additionalProperties": False,
-}
-_PERSON_ID_PARAMS: dict[str, Any] = {
-    "type": "object",
-    "properties": {"person_id": {"type": "string", "minLength": 1}},
-    "required": ["person_id"],
-    "additionalProperties": False,
-}
-
-_PUBLIC_RECIPE_SPECS: tuple[dict[str, Any], ...] = (
-    {
-        "id": "urn:spicyentities:recipe:org-projected-relationships",
-        "filename": "org_projected_relationships.sql",
-        "title": "Organization standing relationships",
-        "notes": [
-            "Returns all publishable standing relationships where the organization is either subject or object.",
-        ],
-        "dialect": "datafusion",
-        "inputs": {
-            "organizations": "organizations",
-            "projected_relationships": "projected-relationships",
-        },
-        "relationships": [
-            "urn:spicyentities:relationship:organizations-projected-relationships-subject",
-            "urn:spicyentities:relationship:organizations-projected-relationships-object",
-        ],
-        "parameters": _ORG_ID_PARAMS,
-        "resultDataset": "projected-relationships",
-        "sql_text": (
-            "-- Standing relationships where $org_id is either subject or object.\n"
-            "SELECT r.*\n"
-            "FROM projected_relationships AS r\n"
-            "JOIN organizations AS o\n"
-            "  ON o.org_id = $org_id\n"
-            " AND (\n"
-            "   (r.subject_kind = 'organization' AND r.subject_entity_id = o.org_id)\n"
-            "   OR (r.object_kind = 'organization' AND r.object_entity_id = o.org_id)\n"
-            " )\n"
-            "ORDER BY r.is_current DESC, r.valid_from DESC, r.relationship_key\n"
-        ),
-    },
-    {
-        "id": "urn:spicyentities:recipe:org-entity-identifiers",
-        "filename": "org_entity_identifiers.sql",
-        "title": "Organization cross-registry identifiers",
-        "notes": [
-            "Lists all external registry identifiers (SAM UEI, SEC CIK, EIN, agency codes, FEC, LDA) held by an organization.",
-        ],
-        "dialect": "datafusion",
-        "inputs": {
-            "organizations": "organizations",
-            "entity_identifiers": "entity-identifiers",
-        },
-        "relationships": [
-            "urn:spicyentities:relationship:organizations-entity-identifiers",
-        ],
-        "parameters": _ORG_ID_PARAMS,
-        "resultDataset": "entity-identifiers",
-        "sql_text": (
-            "-- External registry identifiers held by $org_id.\n"
-            "SELECT i.*\n"
-            "FROM entity_identifiers AS i\n"
-            "JOIN organizations AS o\n"
-            "  ON i.entity_kind = 'organization'\n"
-            " AND i.org_id = o.org_id\n"
-            "WHERE o.org_id = $org_id\n"
-            "ORDER BY i.is_primary DESC, i.source_system, i.source_identifier\n"
-        ),
-    },
-    {
-        "id": "urn:spicyentities:recipe:org-entity-labels",
-        "filename": "org_entity_labels.sql",
-        "title": "Organization canonical, DBA, former, and alias labels",
-        "notes": [
-            "Lists all dated canonical, short, DBA, former, and alias labels recorded for an organization.",
-        ],
-        "dialect": "datafusion",
-        "inputs": {
-            "organizations": "organizations",
-            "entity_labels": "entity-labels",
-        },
-        "relationships": [
-            "urn:spicyentities:relationship:organizations-entity-labels",
-        ],
-        "parameters": _ORG_ID_PARAMS,
-        "resultDataset": "entity-labels",
-        "sql_text": (
-            "-- Canonical, short, DBA, former, and alias names recorded for $org_id.\n"
-            "SELECT l.*\n"
-            "FROM entity_labels AS l\n"
-            "JOIN organizations AS o\n"
-            "  ON l.entity_kind = 'organization'\n"
-            " AND l.entity_id = o.org_id\n"
-            "WHERE o.org_id = $org_id\n"
-            "ORDER BY\n"
-            "  CASE l.label_kind\n"
-            "    WHEN 'canonical' THEN 0\n"
-            "    WHEN 'short' THEN 1\n"
-            "    WHEN 'dba' THEN 2\n"
-            "    WHEN 'former' THEN 3\n"
-            "    ELSE 4\n"
-            "  END,\n"
-            "  l.valid_from NULLS FIRST,\n"
-            "  l.tenure,\n"
-            "  l.label\n"
-        ),
-    },
-    {
-        "id": "urn:spicyentities:recipe:org-crosswalk",
-        "filename": "org_crosswalk.sql",
-        "title": "Organization cross-registry identifier crosswalk",
-        "notes": [
-            "Returns the projected current-identifier crosswalk row for an organization.",
-        ],
-        "dialect": "datafusion",
-        "inputs": {
-            "organizations": "organizations",
-            "organization_crosswalk": "organization-crosswalk",
-        },
-        "relationships": [
-            "urn:spicyentities:relationship:organizations-organization-crosswalk",
-        ],
-        "parameters": _ORG_ID_PARAMS,
-        "resultDataset": "organization-crosswalk",
-        "sql_text": (
-            "-- Projected cross-registry identifier crosswalk for $org_id.\n"
-            "SELECT x.*\n"
-            "FROM organization_crosswalk AS x\n"
-            "JOIN organizations AS o\n"
-            "  ON x.org_id = o.org_id\n"
-            "WHERE o.org_id = $org_id\n"
-            "ORDER BY x.org_id\n"
-        ),
-    },
-    {
-        "id": "urn:spicyentities:recipe:org-entity-redirects",
-        "filename": "org_entity_redirects.sql",
-        "title": "Organization superseded and incoming entity redirects",
-        "notes": [
-            "Returns one-hop redirects where the organization is either superseded_id or current_id.",
-        ],
-        "dialect": "datafusion",
-        "inputs": {
-            "organizations": "organizations",
-            "entity_redirects": "entity-redirects",
-        },
-        "relationships": [
-            "urn:spicyentities:relationship:organizations-entity-redirects-superseded",
-            "urn:spicyentities:relationship:organizations-entity-redirects-current",
-        ],
-        "parameters": _ORG_ID_PARAMS,
-        "resultDataset": "entity-redirects",
-        "sql_text": (
-            "-- One-hop redirects touching $org_id (either superseded_id or current_id).\n"
-            "SELECT r.*\n"
-            "FROM entity_redirects AS r\n"
-            "JOIN organizations AS o\n"
-            "  ON r.entity_kind = 'organization'\n"
-            " AND (r.superseded_id = o.org_id OR r.current_id = o.org_id)\n"
-            "WHERE o.org_id = $org_id\n"
-            "ORDER BY r.since DESC, r.superseded_id\n"
-        ),
-    },
-    {
-        "id": "urn:spicyentities:recipe:person-projected-relationships",
-        "filename": "person_projected_relationships.sql",
-        "title": "Person standing relationships",
-        "notes": [
-            "Returns all publishable standing relationships (appointments, committee memberships, lobbying, witness representation) where the person is subject or object.",
-        ],
-        "dialect": "datafusion",
-        "inputs": {
-            "people": "people",
-            "projected_relationships": "projected-relationships",
-        },
-        "relationships": [
-            "urn:spicyentities:relationship:people-projected-relationships-subject",
-            "urn:spicyentities:relationship:people-projected-relationships-object",
-        ],
-        "parameters": _PERSON_ID_PARAMS,
-        "resultDataset": "projected-relationships",
-        "sql_text": (
-            "-- Standing relationships where $person_id is either subject or object.\n"
-            "SELECT r.*\n"
-            "FROM projected_relationships AS r\n"
-            "JOIN people AS p\n"
-            "  ON p.person_id = $person_id\n"
-            " AND (\n"
-            "   (r.subject_kind = 'person' AND r.subject_entity_id = p.person_id)\n"
-            "   OR (r.object_kind = 'person' AND r.object_entity_id = p.person_id)\n"
-            " )\n"
-            "ORDER BY r.is_current DESC, r.valid_from DESC, r.relationship_key\n"
-        ),
-    },
-    {
-        "id": "urn:spicyentities:recipe:person-entity-identifiers",
-        "filename": "person_entity_identifiers.sql",
-        "title": "Person cross-registry identifiers",
-        "notes": [
-            "Lists all external registry identifiers (Bioguide, FJC, CourtListener, FEC, LDA, witness keys) held by a person.",
-        ],
-        "dialect": "datafusion",
-        "inputs": {
-            "people": "people",
-            "entity_identifiers": "entity-identifiers",
-        },
-        "relationships": [
-            "urn:spicyentities:relationship:people-entity-identifiers",
-        ],
-        "parameters": _PERSON_ID_PARAMS,
-        "resultDataset": "entity-identifiers",
-        "sql_text": (
-            "-- External registry identifiers held by $person_id.\n"
-            "SELECT i.*\n"
-            "FROM entity_identifiers AS i\n"
-            "JOIN people AS p\n"
-            "  ON i.entity_kind = 'person'\n"
-            " AND i.person_id = p.person_id\n"
-            "WHERE p.person_id = $person_id\n"
-            "ORDER BY i.is_primary DESC, i.source_system, i.source_identifier\n"
-        ),
-    },
-    {
-        "id": "urn:spicyentities:recipe:person-entity-labels",
-        "filename": "person_entity_labels.sql",
-        "title": "Person canonical, former, and alias labels",
-        "notes": [
-            "Lists all dated canonical, short, former, and alias labels recorded for a person.",
-        ],
-        "dialect": "datafusion",
-        "inputs": {
-            "people": "people",
-            "entity_labels": "entity-labels",
-        },
-        "relationships": [
-            "urn:spicyentities:relationship:people-entity-labels",
-        ],
-        "parameters": _PERSON_ID_PARAMS,
-        "resultDataset": "entity-labels",
-        "sql_text": (
-            "-- Canonical, short, former, and alias names recorded for $person_id.\n"
-            "SELECT l.*\n"
-            "FROM entity_labels AS l\n"
-            "JOIN people AS p\n"
-            "  ON l.entity_kind = 'person'\n"
-            " AND l.entity_id = p.person_id\n"
-            "WHERE p.person_id = $person_id\n"
-            "ORDER BY\n"
-            "  CASE l.label_kind\n"
-            "    WHEN 'canonical' THEN 0\n"
-            "    WHEN 'short' THEN 1\n"
-            "    WHEN 'dba' THEN 2\n"
-            "    WHEN 'former' THEN 3\n"
-            "    ELSE 4\n"
-            "  END,\n"
-            "  l.valid_from NULLS FIRST,\n"
-            "  l.tenure,\n"
-            "  l.label\n"
-        ),
-    },
-    {
-        "id": "urn:spicyentities:recipe:person-crosswalk",
-        "filename": "person_crosswalk.sql",
-        "title": "Person cross-registry identifier crosswalk",
-        "notes": [
-            "Returns the projected current-identifier crosswalk row for a person.",
-        ],
-        "dialect": "datafusion",
-        "inputs": {
-            "people": "people",
-            "person_crosswalk": "person-crosswalk",
-        },
-        "relationships": [
-            "urn:spicyentities:relationship:people-person-crosswalk",
-        ],
-        "parameters": _PERSON_ID_PARAMS,
-        "resultDataset": "person-crosswalk",
-        "sql_text": (
-            "-- Projected cross-registry identifier crosswalk for $person_id.\n"
-            "SELECT x.*\n"
-            "FROM person_crosswalk AS x\n"
-            "JOIN people AS p\n"
-            "  ON x.person_id = p.person_id\n"
-            "WHERE p.person_id = $person_id\n"
-            "ORDER BY x.person_id\n"
-        ),
-    },
-    {
-        "id": "urn:spicyentities:recipe:person-entity-redirects",
-        "filename": "person_entity_redirects.sql",
-        "title": "Person superseded and incoming entity redirects",
-        "notes": [
-            "Returns one-hop redirects where the person is either superseded_id or current_id.",
-        ],
-        "dialect": "datafusion",
-        "inputs": {
-            "people": "people",
-            "entity_redirects": "entity-redirects",
-        },
-        "relationships": [
-            "urn:spicyentities:relationship:people-entity-redirects-superseded",
-            "urn:spicyentities:relationship:people-entity-redirects-current",
-        ],
-        "parameters": _PERSON_ID_PARAMS,
-        "resultDataset": "entity-redirects",
-        "sql_text": (
-            "-- One-hop redirects touching $person_id (either superseded_id or current_id).\n"
-            "SELECT r.*\n"
-            "FROM entity_redirects AS r\n"
-            "JOIN people AS p\n"
-            "  ON r.entity_kind = 'person'\n"
-            " AND (r.superseded_id = p.person_id OR r.current_id = p.person_id)\n"
-            "WHERE p.person_id = $person_id\n"
-            "ORDER BY r.since DESC, r.superseded_id\n"
-        ),
-    },
-    {
-        "id": "urn:spicyentities:recipe:person-witness-appearances",
-        "filename": "person_witness_appearances.sql",
-        "title": "Person ratified congressional witness appearances (2-hop)",
-        "notes": [
-            "Traverses 2 hops from people through entity-identifiers (ct_witness_appearance or lda_lobbyist) to owner-ratified witness-appearance-decisions.",
-        ],
-        "dialect": "datafusion",
-        "inputs": {
-            "people": "people",
-            "entity_identifiers": "entity-identifiers",
-            "witness_appearance_decisions": "witness-appearance-decisions",
-        },
-        "relationships": [
-            "urn:spicyentities:relationship:people-entity-identifiers",
-            "urn:spicyentities:relationship:entity-identifiers-witness-appearance-decisions-witness-key",
-            "urn:spicyentities:relationship:entity-identifiers-witness-appearance-decisions-lda-lobbyist",
-        ],
-        "parameters": _PERSON_ID_PARAMS,
-        "resultDataset": "witness-appearance-decisions",
-        "sql_text": (
-            "-- 2-hop traversal: people -> entity_identifiers -> witness_appearance_decisions.\n"
-            "SELECT w.*\n"
-            "FROM witness_appearance_decisions AS w\n"
-            "WHERE EXISTS (\n"
-            "  SELECT 1\n"
-            "  FROM people AS p\n"
-            "  JOIN entity_identifiers AS i\n"
-            "    ON i.entity_kind = 'person'\n"
-            "   AND i.person_id = p.person_id\n"
-            "  WHERE p.person_id = $person_id\n"
-            "    AND (\n"
-            "      (i.source_system = 'ct_witness_appearance'\n"
-            "        AND (i.source_identifier = w.witness_key OR i.source_identifier = w.witness_key_current))\n"
-            "      OR (i.source_system = 'lda_lobbyist' AND i.source_identifier = w.lda_lobbyist_id)\n"
-            "    )\n"
-            ")\n"
-            "ORDER BY w.decision, w.decision_event_id\n"
-        ),
-    },
-)
-
-PUBLIC_RECIPE_IDS: frozenset[str] = frozenset(spec["id"] for spec in _PUBLIC_RECIPE_SPECS)
-
-_PUBLIC_DERIVATIONS: tuple[dict[str, str], ...] = (
-    # L1 upstream bulk government registries -> L3 canonical entity spine & evidence
-    {
-        "upstream": "bioguide-members-ref",
-        "downstream": "people",
-        "label": "Legislator spine ingestion",
-        "meaning": "Populate canonical person rows for U.S. Senators and Representatives from Bioguide.",
-    },
-    {
-        "upstream": "bioguide-members-ref",
-        "downstream": "entity-identifiers",
-        "label": "Bioguide ID index",
-        "meaning": "Index official Congressional Bioguide IDs against canonical person_id records.",
-    },
-    {
-        "upstream": "fjc-judges-ref",
-        "downstream": "people",
-        "label": "Federal judge spine ingestion",
-        "meaning": "Populate canonical person rows for Article III federal judges from the FJC directory.",
-    },
-    {
-        "upstream": "fjc-judges-ref",
-        "downstream": "entity-identifiers",
-        "label": "FJC NID index",
-        "meaning": "Index Federal Judicial Center judge NIDs against canonical person_id records.",
-    },
-    {
-        "upstream": "fec-candidates-ref",
-        "downstream": "people",
-        "label": "Federal candidate ingestion",
-        "meaning": "Resolve FEC federal candidate registrations onto publishable people.",
-    },
-    {
-        "upstream": "fec-candidates-ref",
-        "downstream": "entity-identifiers",
-        "label": "FEC candidate ID index",
-        "meaning": "Index FEC candidate_id values against canonical person_id records.",
-    },
-    {
-        "upstream": "federal-agencies",
-        "downstream": "organizations",
-        "label": "Federal agency spine ingestion",
-        "meaning": "Populate canonical organization rows and parent hierarchy for federal agencies from RefSpec.",
-    },
-    {
-        "upstream": "federal-agencies",
-        "downstream": "entity-identifiers",
-        "label": "Federal agency IDs & codes",
-        "meaning": "Index Federal Register slugs and Regulations.gov agency codes against org_id records.",
-    },
-    {
-        "upstream": "federal-agencies",
-        "downstream": "entity-lifecycle-events",
-        "label": "Agency rename & succession history",
-        "meaning": "Record historical federal agency renames, splits, and mergers in lifecycle events.",
-    },
-    {
-        "upstream": "agency-fiscal-codes",
-        "downstream": "entity-identifiers",
-        "label": "USAspending fiscal code index",
-        "meaning": "Attach CGAC, OMB toptier, and subtier fiscal codes to federal agency entities.",
-    },
-    {
-        "upstream": "sam-entities-ref",
-        "downstream": "organizations",
-        "label": "SAM.gov registrant ingestion",
-        "meaning": "Populate canonical organization rows for public SAM.gov federal contractors and grantees.",
-    },
-    {
-        "upstream": "sam-entities-ref",
-        "downstream": "entity-identifiers",
-        "label": "SAM UEI & CAGE index",
-        "meaning": "Index SAM.gov 12-character UEI identifiers against canonical org_id records.",
-    },
-    {
-        "upstream": "sec-issuers-ref",
-        "downstream": "organizations",
-        "label": "SEC issuer ingestion",
-        "meaning": "Populate canonical organization rows for SEC EDGAR registrants and public issuers.",
-    },
-    {
-        "upstream": "sec-issuers-ref",
-        "downstream": "entity-identifiers",
-        "label": "SEC CIK index",
-        "meaning": "Index 10-digit zero-padded SEC CIK identifiers against canonical org_id records.",
-    },
-    {
-        "upstream": "sec-issuers-ref",
-        "downstream": "entity-judgements",
-        "label": "SEC cross-registry matching",
-        "meaning": "Supply SEC EDGAR corporate issuer records for high-precision cross-registry match judgements.",
-    },
-    {
-        "upstream": "irs-exempt-organizations-ref",
-        "downstream": "organizations",
-        "label": "IRS nonprofit ingestion",
-        "meaning": "Populate canonical organization rows for tax-exempt nonprofits from IRS EO BMF.",
-    },
-    {
-        "upstream": "irs-exempt-organizations-ref",
-        "downstream": "entity-identifiers",
-        "label": "IRS EIN index",
-        "meaning": "Index IRS Employer Identification Numbers for publishable tax-exempt organizations.",
-    },
-    {
-        "upstream": "irs-exempt-organizations-ref",
-        "downstream": "entity-judgements",
-        "label": "IRS EO cross-registry matching",
-        "meaning": "Supply IRS EO BMF records as corroborating evidence for organization match judgements.",
-    },
-    {
-        "upstream": "irs527-ein-attributes",
-        "downstream": "entity-judgements",
-        "label": "IRS 527 EIN corroboration",
-        "meaning": "Supply IRS Form 8871 EIN attributes as corroborating evidence in political-committee matching.",
-    },
-    {
-        "upstream": "nppes-providers-ref",
-        "downstream": "organizations",
-        "label": "Organizational NPI ingestion",
-        "meaning": "Populate canonical organization rows for public organizational healthcare providers (no individual clinicians).",
-    },
-    {
-        "upstream": "nppes-providers-ref",
-        "downstream": "entity-identifiers",
-        "label": "Organizational NPI index",
-        "meaning": "Index 10-digit CMS NPI identifiers for publishable healthcare organizations.",
-    },
-    {
-        "upstream": "fec-committees-ref",
-        "downstream": "organizations",
-        "label": "FEC committee ingestion",
-        "meaning": "Populate canonical organization rows for FEC registered political committees (rosters only, no contributions).",
-    },
-    {
-        "upstream": "fec-committees-ref",
-        "downstream": "entity-identifiers",
-        "label": "FEC committee ID index",
-        "meaning": "Index FEC committee_id identifiers against canonical org_id records.",
-    },
-    {
-        "upstream": "lda-registrants-ref",
-        "downstream": "organizations",
-        "label": "LDA registrant ingestion",
-        "meaning": "Populate canonical organization rows for registered Senate LDA lobbying firms.",
-    },
-    {
-        "upstream": "lda-registrants-ref",
-        "downstream": "entity-identifiers",
-        "label": "LDA registrant ID index",
-        "meaning": "Index Senate LDA registrant_id values against canonical org_id records.",
-    },
-    {
-        "upstream": "lda-clients-ref",
-        "downstream": "organizations",
-        "label": "LDA client ingestion",
-        "meaning": "Populate canonical organization rows for Senate LDA lobbying client organizations.",
-    },
-    {
-        "upstream": "lda-clients-ref",
-        "downstream": "entity-identifiers",
-        "label": "LDA client ID index",
-        "meaning": "Index Senate LDA client_id values against canonical org_id records.",
-    },
-    # L3 canonical entity spine & evidence -> L4 answers & crosswalks
-    {
-        "upstream": "people",
-        "downstream": "person-crosswalk",
-        "label": "Person identifier crosswalk",
-        "meaning": "Project each publishable person's current external identifiers onto one crosswalk row.",
-    },
-    {
-        "upstream": "entity-identifiers",
-        "downstream": "person-crosswalk",
-        "label": "Current person identifiers",
-        "meaning": "Join active Bioguide, FJC, CourtListener person, SCDB justice, FEC candidate, and NPI identifiers as of the release date.",
-    },
-    {
-        "upstream": "organizations",
-        "downstream": "organization-crosswalk",
-        "label": "Organization identifier crosswalk",
-        "meaning": "Project each publishable organization's current external identifiers onto one crosswalk row.",
-    },
-    {
-        "upstream": "entity-identifiers",
-        "downstream": "organization-crosswalk",
-        "label": "Current organization identifiers",
-        "meaning": "Join active SAM UEI, SEC CIK, EIN, agency code, FEC committee, and LDA identifiers.",
-    },
-    {
-        "upstream": "people",
-        "downstream": "entity-resolution",
-        "label": "Person ID resolution",
-        "meaning": "Map each issued publishable person ID to its current answering entity or successors.",
-    },
-    {
-        "upstream": "organizations",
-        "downstream": "entity-resolution",
-        "label": "Organization ID resolution",
-        "meaning": "Map each issued publishable organization ID to its current answering entity or successors.",
-    },
-    {
-        "upstream": "entity-redirects",
-        "downstream": "entity-resolution",
-        "label": "One-hop redirects",
-        "meaning": "Resolve merged and duplicate publishable IDs in one hop to their current entity.",
-    },
-    {
-        "upstream": "entity-lifecycle-events",
-        "downstream": "entity-resolution",
-        "label": "Succession history",
-        "meaning": "Walk split and succession lifecycle events to compute current_successor_entity_ids.",
-    },
-    {
-        "upstream": "entity-identifiers",
-        "downstream": "projected-relationships",
-        "label": "Standing relationship projection",
-        "meaning": "Resolve standing role, membership, and parent-company endpoints to current publishable entities.",
-    },
-    {
-        "upstream": "entity-judgements",
-        "downstream": "projected-relationships",
-        "label": "Mention endpoint resolution",
-        "meaning": "Apply current positive identity judgements to resolve named relationship endpoints.",
-    },
-    {
-        "upstream": "entity-redirects",
-        "downstream": "projected-relationships",
-        "label": "Redirect resolution",
-        "meaning": "Forward superseded endpoint IDs in one hop to current publishable entities.",
-    },
-    {
-        "upstream": "entity-judgements",
-        "downstream": "witness-appearance-decisions",
-        "label": "Ratified witness matches",
-        "meaning": "Publish only witness-to-lobbyist appearances backed by current owner-ratified positive judgements.",
-    },
-)
-
-_EPISODE_DERIVATIONS: tuple[dict[str, str], ...] = (
-    {
-        "upstream": "entity-identifiers",
-        "downstream": "relationship-episodes",
-        "label": "Episode endpoint resolution",
-        "meaning": "Resolve standing relationship episode endpoints to current publishable entities.",
-    },
-    {
-        "upstream": "entity-judgements",
-        "downstream": "relationship-episodes",
-        "label": "Episode mention resolution",
-        "meaning": "Apply current positive identity judgements to resolve named episode endpoints.",
-    },
-    {
-        "upstream": "entity-redirects",
-        "downstream": "relationship-episodes",
-        "label": "Episode redirect resolution",
-        "meaning": "Forward superseded episode endpoint IDs in one hop to current publishable entities.",
-    },
-    {
-        "upstream": "relationship-episodes",
-        "downstream": "projected-relationships",
-        "label": "Standing relationship rollup",
-        "meaning": "Aggregate contiguous relationship episodes per key into projected standing relationships.",
-    },
-)
-
-_PUBLIC_LOOKUP_KEYS: tuple[dict[str, Any], ...] = (
-    {
-        "dataset": "entity-resolution",
-        "fields": ["current_entity_id"],
-        "cardinality": "one-to-many",
-        "meaning": "Current answering entity_id; multiple superseded IDs may redirect to one current_entity_id.",
-    },
-    {
-        "dataset": "person-crosswalk",
-        "fields": ["bioguide_id"],
-        "cardinality": "partial",
-        "meaning": "Congressional Bioguide member ID (bioguide, e.g. P000197, S000148) linking members of Congress.",
-    },
-    {
-        "dataset": "person-crosswalk",
-        "fields": ["fjc_nid"],
-        "cardinality": "partial",
-        "meaning": "Federal Judicial Center judge NID identifying federal judges.",
-    },
-    {
-        "dataset": "person-crosswalk",
-        "fields": ["courtlistener_person_id"],
-        "cardinality": "partial",
-        "meaning": "CourtListener numeric person ID identifying Article III and non-Article-III federal judges.",
-    },
-    {
-        "dataset": "person-crosswalk",
-        "fields": ["scdb_justice_id"],
-        "cardinality": "partial",
-        "meaning": "Supreme Court Database (SCDB) current numeric justice ID identifying U.S. Supreme Court justices.",
-    },
-    {
-        "dataset": "person-crosswalk",
-        "fields": ["fec_candidate_id"],
-        "cardinality": "partial",
-        "meaning": "FEC candidate identifier (e.g. P80001571) projected when current at as_of.",
-    },
-    {
-        "dataset": "organization-crosswalk",
-        "fields": ["uei"],
-        "cardinality": "partial",
-        "meaning": "SAM.gov 12-character Unique Entity Identifier (UEI) linking federal contractors and grantees.",
-    },
-    {
-        "dataset": "organization-crosswalk",
-        "fields": ["sec_cik"],
-        "cardinality": "partial",
-        "meaning": "SEC 10-digit zero-padded Central Index Key (CIK) identifying EDGAR filers and public issuers.",
-    },
-    {
-        "dataset": "organization-crosswalk",
-        "fields": ["fec_committee_id"],
-        "cardinality": "partial",
-        "meaning": "FEC committee identifier (e.g. C00000935) linking PACs and campaign committees.",
-    },
-    {
-        "dataset": "organization-crosswalk",
-        "fields": ["agency_code"],
-        "cardinality": "partial",
-        "meaning": "Regulations.gov agency code (e.g. EPA, FDA) linking federal agencies to SpicyGov dockets.",
-    },
-    {
-        "dataset": "organization-crosswalk",
-        "fields": ["ein"],
-        "cardinality": "one-to-many",
-        "meaning": "IRS 9-digit Employer Identification Number (crosswalk attribute only; never a merge key).",
-    },
-    {
-        "dataset": "entity-identifiers",
-        "fields": ["source_system", "source_identifier"],
-        "cardinality": "one-to-many",
-        "meaning": "Universal cross-registry lookup across bioguide, fjc, courtlistener_person, scdb_justice, sam (UEI), sec (CIK), fec_committee, regulations_gov_agency (agency_code), and ct_witness_appearance (witness_key).",
-    },
-    {
-        "dataset": "entity-identifiers",
-        "fields": ["person_id"],
-        "cardinality": "one-to-many",
-        "meaning": "Look up all external identifiers held by one publishable person_id.",
-    },
-    {
-        "dataset": "entity-identifiers",
-        "fields": ["org_id"],
-        "cardinality": "one-to-many",
-        "meaning": "Look up all external identifiers held by one publishable org_id.",
-    },
-    {
-        "dataset": "entity-labels",
-        "fields": ["entity_id"],
-        "cardinality": "one-to-many",
-        "meaning": "Look up canonical, former, DBA, short, and alias names recorded for one entity_id.",
-    },
-    {
-        "dataset": "entity-lifecycle-events",
-        "fields": ["entity_id"],
-        "cardinality": "one-to-many",
-        "meaning": "Look up dated rename, merge, split, and succession events for one entity_id.",
-    },
-    {
-        "dataset": "projected-relationships",
-        "fields": ["subject_entity_id"],
-        "cardinality": "one-to-many",
-        "meaning": "Look up standing relationships where entity_id is the subject.",
-    },
-    {
-        "dataset": "projected-relationships",
-        "fields": ["object_entity_id"],
-        "cardinality": "one-to-many",
-        "meaning": "Look up standing relationships where entity_id is the object.",
-    },
-    {
-        "dataset": "witness-appearance-decisions",
-        "fields": ["witness_key"],
-        "cardinality": "one-to-many",
-        "meaning": "Congressional Tech 16-hex witness appearance key (witness_key) linking ratified hearing witness appearances.",
-    },
-    {
-        "dataset": "witness-appearance-decisions",
-        "fields": ["lda_lobbyist_id"],
-        "cardinality": "one-to-many",
-        "meaning": "Senate OPR LDA lobbyist identifier paired with a ratified witness_key.",
-    },
-)
-
-_EPISODE_LOOKUP_KEYS: tuple[dict[str, Any], ...] = (
-    {
-        "dataset": "relationship-episodes",
-        "fields": ["subject_entity_id"],
-        "cardinality": "one-to-many",
-        "meaning": "Look up contiguous standing relationship episodes where entity_id is the subject.",
-    },
-    {
-        "dataset": "relationship-episodes",
-        "fields": ["object_entity_id"],
-        "cardinality": "one-to-many",
-        "meaning": "Look up contiguous standing relationship episodes where entity_id is the object.",
-    },
-)
-
-_PUBLIC_SEARCH_SOURCE_MAP: Mapping[str, dict[str, Any]] = {
-    "organizations": {
-        "dataset": "organizations",
-        "keyFields": ["org_id"],
-        "keyEncoding": "raw",
-        "directTextFields": ["canonical_name"],
-        "snippetSourceFields": {
-            "title": ["canonical_name"],
-            "summary": ["canonical_name", "org_kind", "state", "country", "status"],
-            "body": ["canonical_name", "org_kind", "state", "country", "status", "org_id"],
-        },
-        "derivedFieldSources": {
-            "entity_kinds": ["org_id"],
-            "org_kinds": ["org_kind"],
-            "states": ["state"],
-            "identifier_schemes": ["org_id"],
-            "identifiers": ["org_id"],
-        },
-    },
-    "people": {
-        "dataset": "people",
-        "keyFields": ["person_id"],
-        "keyEncoding": "raw",
-        "directTextFields": ["canonical_name"],
-        "snippetSourceFields": {
-            "title": ["canonical_name"],
-            "summary": ["canonical_name", "primary_role", "status"],
-            "body": ["canonical_name", "primary_role", "status", "person_id"],
-        },
-        "derivedFieldSources": {
-            "entity_kinds": ["person_id"],
-            "org_kinds": ["primary_role"],
-            "identifier_schemes": ["person_id"],
-            "identifiers": ["person_id"],
-        },
-    },
-    "entity_labels": {
-        "dataset": "entity-labels",
-        "keyFields": ["entity_id", "label_kind", "label", "tenure"],
-        "keyEncoding": "at",
-        "directTextFields": ["label"],
-        "snippetSourceFields": {
-            "title": ["label", "label_kind"],
-            "summary": ["label_kind", "entity_kind", "entity_id"],
-            "body": ["label", "label_kind", "entity_kind", "entity_id"],
-        },
-        "derivedFieldSources": {
-            "entity_kinds": ["entity_kind"],
-            "org_kinds": ["label_kind"],
-            "identifiers": ["entity_id"],
-        },
-    },
-    "entity_identifiers": {
-        "dataset": "entity-identifiers",
-        "keyFields": ["entity_kind", "source_system", "source_identifier"],
-        "keyEncoding": "at",
-        "directTextFields": ["source_identifier"],
-        "snippetSourceFields": {
-            "title": ["source_system", "source_identifier"],
-            "summary": ["source_system", "source_identifier", "entity_kind", "person_id", "org_id"],
-            "body": ["source_system", "source_identifier", "entity_kind", "person_id", "org_id"],
-        },
-        "derivedFieldSources": {
-            "entity_kinds": ["entity_kind"],
-            "identifier_schemes": ["source_system"],
-            "identifiers": ["source_system", "source_identifier", "person_id", "org_id"],
-        },
-    },
-    "entity_redirects": {
-        "dataset": "entity-redirects",
-        "keyFields": ["superseded_id"],
-        "keyEncoding": "raw",
-        "directTextFields": ["superseded_id"],
-        "snippetSourceFields": {
-            "title": ["superseded_id", "current_id"],
-            "summary": ["superseded_id", "current_id", "entity_kind", "reason"],
-            "body": ["superseded_id", "current_id", "entity_kind", "reason"],
-        },
-        "derivedFieldSources": {
-            "entity_kinds": ["entity_kind"],
-            "identifiers": ["superseded_id", "current_id"],
-        },
-    },
-}
-
-_PUBLIC_READ_PRESETS: tuple[dict[str, Any], ...] = (
-    {
-        "id": "public-legislators",
-        "dataset": "person-crosswalk",
-        "title": "Publishable members of Congress with cross-registry IDs",
-        "columns": ["person_id", "canonical_name", "bioguide_id", "fec_candidate_id", "identifier_count"],
-        "filters": [{"column": "primary_role", "op": "eq", "value": "legislator"}],
-        "sort": [
-            {"column": "identifier_count", "direction": "desc"},
-            {"column": "person_id", "direction": "asc"},
-        ],
-        "limit": 25,
-    },
-    {
-        "id": "federal-agencies",
-        "dataset": "organization-crosswalk",
-        "title": "Federal agencies with Federal Register and Regulations.gov codes",
-        "columns": ["org_id", "canonical_name", "agency_id", "agency_code", "identifier_count"],
-        "filters": [{"column": "org_kind", "op": "eq", "value": "federal_agency"}],
-        "sort": [
-            {"column": "canonical_name", "direction": "asc"},
-            {"column": "org_id", "direction": "asc"},
-        ],
-        "limit": 25,
-    },
-    {
-        "id": "sec-registrants",
-        "dataset": "organization-crosswalk",
-        "title": "SEC EDGAR registrants with CIK, UEI, and EIN crosswalks",
-        "columns": ["org_id", "canonical_name", "sec_cik", "uei", "ein", "state", "identifier_count"],
-        "filters": [{"column": "org_kind", "op": "eq", "value": "sec_registrant"}],
-        "sort": [
-            {"column": "identifier_count", "direction": "desc"},
-            {"column": "org_id", "direction": "asc"},
-        ],
-        "limit": 25,
-    },
-    {
-        "id": "congressional-committees",
-        "dataset": "organizations",
-        "title": "Congressional committees in the organization spine",
-        "columns": ["org_id", "canonical_name", "parent_org_id", "status"],
-        "filters": [{"column": "org_kind", "op": "eq", "value": "congressional_committee"}],
-        "sort": [
-            {"column": "canonical_name", "direction": "asc"},
-            {"column": "org_id", "direction": "asc"},
-        ],
-        "limit": 25,
-    },
-    {
-        "id": "current-standing-relationships",
-        "dataset": "projected-relationships",
-        "title": "Current standing civic and corporate relationships",
-        "columns": [
-            "relationship_type",
-            "subject_kind",
-            "subject_entity_id",
-            "object_kind",
-            "object_entity_id",
-            "role_detail",
-            "valid_from",
-            "asserted_by",
-        ],
-        "filters": [{"column": "is_current", "op": "eq", "value": True}],
-        "sort": [
-            {"column": "valid_from", "direction": "desc"},
-            {"column": "relationship_key", "direction": "asc"},
-        ],
-        "limit": 25,
-    },
-    {
-        "id": "ratified-witness-decisions",
-        "dataset": "witness-appearance-decisions",
-        "title": "Owner-ratified congressional witness appearance links",
-        "columns": ["decision_event_id", "witness_key", "lda_lobbyist_id", "chamber", "occasion", "rule"],
-        "sort": [
-            {"column": "witness_key", "direction": "asc"},
-            {"column": "decision_event_id", "direction": "asc"},
-        ],
-        "limit": 25,
-    },
-    {
-        "id": "entity-redirects-history",
-        "dataset": "entity-redirects",
-        "title": "Recent superseded entity ID redirects",
-        "columns": ["superseded_id", "entity_kind", "current_id", "reason", "since"],
-        "sort": [
-            {"column": "since", "direction": "desc"},
-            {"column": "superseded_id", "direction": "asc"},
-        ],
-        "limit": 25,
-    },
-    {
-        "id": "positive-match-judgements",
-        "dataset": "entity-judgements",
-        "title": "Publishable positive identity match judgements",
-        "columns": [
-            "judgement_id",
-            "entity_kind",
-            "left_source_system",
-            "left_source_identifier",
-            "right_source_system",
-            "right_source_identifier",
-            "evidence_grade",
-            "method_version",
-        ],
-        "sort": [
-            {"column": "created_at", "direction": "desc"},
-            {"column": "judgement_id", "direction": "asc"},
-        ],
-        "limit": 25,
-    },
-)
+# Native ddk 0.3.5 Iceberg Avro OCF, Parquet footer leaf-ID stats, and name-mapping delegations.
+inspect_avro_ocf_header = _wrap_ddk_avro(dp.inspect_avro_ocf_header)
+build_iceberg_v2_manifest_and_list = _wrap_ddk_avro(dp.build_iceberg_v2_manifest_and_list)
+decode_iceberg_manifest_list = _wrap_ddk_avro(dp.decode_iceberg_manifest_list)
+decode_iceberg_manifest_data_files = _wrap_ddk_avro(dp.decode_iceberg_manifest_data_files)
+_read_parquet_footer_stats = _wrap_ddk_avro(dp.read_parquet_footer_stats)
+_build_iceberg_name_mapping = _wrap_ddk_avro(dp.build_iceberg_name_mapping)
+_validate_iceberg_name_mapping = dp.validate_iceberg_name_mapping
+_validate_iceberg_manifest_avro_schema = dp.validate_iceberg_manifest_avro_schema
+_validate_iceberg_manifest_list_avro_schema = dp.validate_iceberg_manifest_list_avro_schema
+_iceberg_leaf_field_ids = dp.iceberg_leaf_field_ids
+_iceberg_schema_leaf_field_ids = dp.iceberg_schema_leaf_field_ids
+_avro_encode_long = _wrap_ddk_avro(_ia._avro_encode_long)
+_avro_encode_bytes = _wrap_ddk_avro(_ia._avro_encode_bytes)
+_avro_encode_string = _wrap_ddk_avro(_ia._avro_encode_string)
+_avro_encode_union = _wrap_ddk_avro(_ia._avro_encode_union)
+_avro_encode_array = _wrap_ddk_avro(_ia._avro_encode_array)
+_avro_encode_map = _wrap_ddk_avro(_ia._avro_encode_map)
+_avro_encode_ocf = _wrap_ddk_avro(_ia._avro_encode_ocf)
+_avro_read_long = _wrap_ddk_avro(_ia._avro_read_long)
+_encode_optional_int_long_map = _wrap_ddk_avro(_ia._encode_optional_int_long_map)
+_encode_optional_long_array = _wrap_ddk_avro(_ia._encode_optional_long_array)
 
 
-# ---------------------------------------------------------------------------
-# Path, URL, and prefix fail-closed validators
-# ---------------------------------------------------------------------------
+def _is_non_bool_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
 
 
 def _safe_rel_path(value: str, *, label: str = "key", allow_equals: bool = True) -> str:
@@ -2818,37 +184,11 @@ def validate_sidecar_prefix(prefix: str) -> str:
     return clean
 
 
-def _is_loopback_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    mapped = getattr(ip_obj, "ipv4_mapped", None)
-    if mapped is not None:
-        return _is_loopback_ip(mapped)
-    return bool(ip_obj.is_loopback)
-
-
-def _is_disallowed_ip(
-    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
-    *,
-    allow_loopback: bool = False,
-) -> bool:
-    mapped = getattr(ip_obj, "ipv4_mapped", None)
-    if mapped is not None:
-        return _is_disallowed_ip(mapped, allow_loopback=allow_loopback)
-    if ip_obj.is_loopback:
-        return not allow_loopback
-    return bool(
-        not ip_obj.is_global
-        or ip_obj.is_private
-        or ip_obj.is_link_local
-        or ip_obj.is_multicast
-        or ip_obj.is_reserved
-        or ip_obj.is_unspecified
-    )
-
-
-def _is_loopback_host(host_clean: str, ip_literal: ipaddress.IPv4Address | ipaddress.IPv6Address | None) -> bool:
-    if ip_literal is not None:
-        return _is_loopback_ip(ip_literal)
-    return host_clean == "localhost" or host_clean.endswith(".localhost")
+def _is_loopback_host(host: str, ip_lit: ipaddress.IPv4Address | ipaddress.IPv6Address | None) -> bool:
+    if ip_lit is not None:
+        mapped = getattr(ip_lit, "ipv4_mapped", None)
+        return bool((mapped or ip_lit).is_loopback)
+    return host == "localhost" or host.endswith(".localhost")
 
 
 def _validate_http_url(url: str, *, allow_insecure_http: bool = False, allow_path: bool = True) -> str:
@@ -2862,33 +202,29 @@ def _validate_http_url(url: str, *, allow_insecure_http: bool = False, allow_pat
         raise ValueError(f"URL must not contain credentials: {url!r}")
     if not allow_path and parts.path not in {"", "/"}:
         raise ValueError(f"public_base_url must not contain a path: {url!r}")
-    hostname = parts.hostname
-    if not parts.netloc or not hostname:
+    if not parts.netloc or not parts.hostname:
         raise ValueError(f"URL requires host: {url!r}")
-
-    host_clean = hostname.strip("[]").lower()
+    host = parts.hostname.strip("[]").lower()
     try:
-        ip_literal: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(host_clean)
+        ip_lit: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(host)
     except ValueError:
-        ip_literal = None
-
-    if ip_literal is not None:
-        if _is_disallowed_ip(ip_literal, allow_loopback=allow_insecure_http):
-            raise ValueError(f"URL resolves to disallowed IP {ip_literal}: {url!r}")
-    elif _is_loopback_host(host_clean, None) and not allow_insecure_http:
+        ip_lit = None
+    if ip_lit is not None:
+        eff_ip = getattr(ip_lit, "ipv4_mapped", None) or ip_lit
+        disallowed = (not allow_insecure_http) if eff_ip.is_loopback else (
+            not eff_ip.is_global or eff_ip.is_private or eff_ip.is_link_local or eff_ip.is_multicast or eff_ip.is_reserved or eff_ip.is_unspecified
+        )
+        if disallowed:
+            raise ValueError(f"URL resolves to disallowed IP {ip_lit}: {url!r}")
+    elif _is_loopback_host(host, None) and not allow_insecure_http:
         raise ValueError(f"Loopback URL requires allow_insecure_http=True: {url!r}")
-
     scheme = parts.scheme.lower()
-    clean = raw.rstrip("/") if not allow_path else raw
-    if scheme == "https":
-        return clean
-    if scheme == "http" and allow_insecure_http and _is_loopback_host(host_clean, ip_literal):
-        return clean
+    if scheme == "https" or (scheme == "http" and allow_insecure_http and _is_loopback_host(host, ip_lit)):
+        return raw if allow_path else raw.rstrip("/")
     raise ValueError(f"URL must use https (or loopback http with allow_insecure_http=True): {url!r}")
 
 
 def validate_public_base_url(url: str, *, allow_insecure_http: bool = False) -> str:
-    """Validate and normalize the public HTTPS origin (or loopback HTTP in tests)."""
     return _validate_http_url(url, allow_insecure_http=allow_insecure_http, allow_path=False)
 
 
@@ -2898,8 +234,7 @@ def _clean_etag(etag: Any) -> str | None:
     text = str(etag).strip()
     if text.startswith("W/"):
         text = text[2:].strip()
-    text = text.strip('"')
-    return text or None
+    return text.strip('"') or None
 
 
 def _http_status_from_client_error(exc: Exception) -> int | None:
@@ -2915,8 +250,7 @@ def _http_status_from_client_error(exc: Exception) -> int | None:
             return 412
     meta = resp.get("ResponseMetadata")
     if isinstance(meta, Mapping) and isinstance(meta.get("HTTPStatusCode"), int):
-        status = meta["HTTPStatusCode"]
-        return 412 if status == 409 else status
+        return 412 if meta["HTTPStatusCode"] == 409 else meta["HTTPStatusCode"]
     return None
 
 
@@ -2927,9 +261,7 @@ def _parse_utc_timestamp(value: str, *, label: str) -> datetime:
         dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
     except ValueError as exc:
         raise SidecarError(f"Invalid ISO-8601 timestamp for {label}: {value!r}") from exc
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    return dt.astimezone(UTC)
+    return (dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt).astimezone(UTC)
 
 
 def _format_utc_timestamp(dt: datetime) -> str:
@@ -2938,61 +270,29 @@ def _format_utc_timestamp(dt: datetime) -> str:
 
 def _is_forbidden_table_name(name: str) -> bool:
     low = name.strip().lower()
-    if low in FORBIDDEN_SIDECAR_NAMES:
-        return True
-    if low.replace("-", "_") in FORBIDDEN_SIDECAR_NAMES or low.replace("_", "-") in FORBIDDEN_SIDECAR_NAMES:
-        return True
-    return any(low.startswith(pref) for pref in pp.FORBIDDEN_TABLE_PREFIXES)
-
-
-# ---------------------------------------------------------------------------
-# Strictly isolated, zero-copy, additive R2 storage adapter + HTTP fetcher
-# ---------------------------------------------------------------------------
+    return (
+        low in FORBIDDEN_SIDECAR_NAMES
+        or low.replace("-", "_") in FORBIDDEN_SIDECAR_NAMES
+        or low.replace("_", "-") in FORBIDDEN_SIDECAR_NAMES
+        or any(low.startswith(pref) for pref in pp.FORBIDDEN_TABLE_PREFIXES)
+    )
 
 
 class SidecarStorageAdapter:
-    """DDK ``ObjectStoragePort`` over R2/S3 enforcing zero-copy and strict ``ddk-catalogs/spicyentities/`` isolation.
+    """DDK ``ObjectStoragePort`` over R2/S3 enforcing zero-copy and strict ``ddk-catalogs/spicyentities/`` isolation."""
 
-    Invariants enforced on every write:
-    - Hard-refuses any ``.parquet`` PUT (``CATALOG-ZERO-COPY-VIOLATION``).
-    - Hard-refuses any key outside ``ddk-catalogs/spicyentities/`` (``CATALOG-WRITE-OUTSIDE-PREFIX``).
-    - Non-pointer writes MUST live under ``ddk-catalogs/spicyentities/releases/``, use create-only
-      ``IfNoneMatch='*'``, and carry ``Cache-Control: public, max-age=31536000, immutable``.
-    - Pointer writes (``current.json``) MUST carry CAS (``if_none_match=True`` or ``if_match=<etag>``)
-      and ``Cache-Control: no-store``.
-    - Every PUT is followed by ``head_object`` size verification.
-    - ``delete_object`` is always refused (strictly additive).
-    """
-
-    def __init__(
-        self,
-        client: Any,
-        *,
-        bucket: str = DEFAULT_BUCKET,
-        sidecar_prefix: str = SIDECAR_PREFIX,
-        pointer_key: str | None = None,
-    ) -> None:
+    def __init__(self, client: Any, *, bucket: str = DEFAULT_BUCKET, sidecar_prefix: str = SIDECAR_PREFIX, pointer_key: str | None = None) -> None:
         for method_name in ("head_object", "get_object", "put_object"):
             if not callable(getattr(client, method_name, None)):
                 raise TypeError(f"S3/R2 storage client requires callable {method_name}()")
-        resolved_bucket = bucket.strip()
-        if not resolved_bucket:
+        if not bucket.strip():
             raise ValueError(f"Invalid bucket: {bucket!r}")
-        self.client = client
-        self.bucket = resolved_bucket
-        self.thread_safe = False
+        self.client, self.bucket, self.thread_safe = client, bucket.strip(), False
         self.sidecar_prefix = validate_sidecar_prefix(sidecar_prefix)
         self.releases_prefix = f"{self.sidecar_prefix}/releases"
-        resolved_pointer = (
-            _safe_rel_path(pointer_key, label="pointer_key", allow_equals=False)
-            if pointer_key is not None
-            else f"{self.sidecar_prefix}/current.json"
-        )
+        resolved_pointer = _safe_rel_path(pointer_key, label="pointer_key", allow_equals=False) if pointer_key is not None else f"{self.sidecar_prefix}/current.json"
         if not resolved_pointer.startswith(f"{self.sidecar_prefix}/") or resolved_pointer.lower().endswith(".parquet"):
-            raise ValueError(
-                f"pointer_key {resolved_pointer!r} must reside strictly under {self.sidecar_prefix + '/'!r} "
-                "and must not be .parquet"
-            )
+            raise ValueError(f"pointer_key {resolved_pointer!r} must reside strictly under {self.sidecar_prefix + '/'!r} and must not be .parquet")
         self.pointer_key = resolved_pointer
         self.put_keys: list[str] = []
         self.put_records: list[dict[str, Any]] = []
@@ -3005,32 +305,14 @@ class SidecarStorageAdapter:
             if _http_status_from_client_error(exc) == 404:
                 raise CatalogError("CATALOG-OBJECT-MISSING", f"Remote object missing: {safe_key}") from exc
             raise
-        return {
-            "key": safe_key,
-            "etag": _clean_etag(resp.get("ETag")),
-            "size": resp.get("ContentLength"),
-            "contentType": resp.get("ContentType"),
-        }
+        return {"key": safe_key, "etag": _clean_etag(resp.get("ETag")), "size": resp.get("ContentLength"), "contentType": resp.get("ContentType")}
 
-    def get_bytes(
-        self,
-        key: str,
-        *,
-        byte_range: tuple[int, int] | None = None,
-        if_match: str | None = None,
-    ) -> bytes:
+    def get_bytes(self, key: str, *, byte_range: tuple[int, int] | None = None, if_match: str | None = None) -> bytes:
         safe_key = _safe_rel_path(key, allow_equals=True)
         kwargs: dict[str, Any] = {"Bucket": self.bucket, "Key": safe_key}
         if byte_range is not None:
             start, end = byte_range
-            if (
-                not isinstance(start, int)
-                or isinstance(start, bool)
-                or not isinstance(end, int)
-                or isinstance(end, bool)
-                or start < 0
-                or end < start
-            ):
+            if not _is_non_bool_int(start) or not _is_non_bool_int(end) or start < 0 or end < start:
                 raise ValueError(f"Invalid byte_range for {safe_key!r}: {byte_range!r}")
             kwargs["Range"] = f"bytes={start}-{end}"
         if if_match is not None:
@@ -3048,110 +330,51 @@ class SidecarStorageAdapter:
         try:
             return bytes(body.read())
         finally:
-            close = getattr(body, "close", None)
-            if callable(close):
+            if callable(close := getattr(body, "close", None)):
                 close()
 
-    def put_bytes(
-        self,
-        key: str,
-        data: bytes,
-        *,
-        content_type: str = "application/octet-stream",
-        if_match: str | None = None,
-        if_none_match: bool = False,
-    ) -> dict[str, Any]:
+    def put_bytes(self, key: str, data: bytes, *, content_type: str = "application/octet-stream", if_match: str | None = None, if_none_match: bool = False) -> dict[str, Any]:
         safe_key = _safe_rel_path(key, allow_equals=True)
         if safe_key.lower().endswith(".parquet"):
-            raise CatalogError(
-                "CATALOG-ZERO-COPY-VIOLATION",
-                f"Zero-copy DDK sidecar forbids uploading Parquet objects: {safe_key!r}",
-            )
-        prefix_slash = f"{self.sidecar_prefix}/"
-        if not safe_key.startswith(prefix_slash):
-            raise CatalogError(
-                "CATALOG-WRITE-OUTSIDE-PREFIX",
-                f"DDK sidecar refuses writes outside isolated prefix {prefix_slash!r}: {safe_key!r}",
-            )
+            raise CatalogError("CATALOG-ZERO-COPY-VIOLATION", f"Zero-copy DDK sidecar forbids uploading Parquet objects: {safe_key!r}")
+        if not safe_key.startswith(f"{self.sidecar_prefix}/"):
+            raise CatalogError("CATALOG-WRITE-OUTSIDE-PREFIX", f"DDK sidecar refuses writes outside isolated prefix {self.sidecar_prefix + '/'!r}: {safe_key!r}")
         if if_match is not None and if_none_match:
             raise ValueError("Cannot specify both if_match and if_none_match")
-
         clean_if_match = _clean_etag(if_match) if if_match is not None else None
         if safe_key == self.pointer_key:
             if not if_none_match and not clean_if_match:
-                raise CatalogError(
-                    "CATALOG-REMOTE-CONFLICT",
-                    f"CAS precondition (if_none_match=True or if_match) is required when writing {safe_key!r}",
-                )
+                raise CatalogError("CATALOG-REMOTE-CONFLICT", f"CAS precondition (if_none_match=True or if_match) is required when writing {safe_key!r}")
             cache_control = CACHE_CONTROL_POINTER
         else:
-            releases_slash = f"{self.releases_prefix}/"
-            if not safe_key.startswith(releases_slash):
-                raise CatalogError(
-                    "CATALOG-WRITE-OUTSIDE-PREFIX",
-                    f"Non-pointer sidecar writes must live under {releases_slash!r}: {safe_key!r}",
-                )
+            if not safe_key.startswith(f"{self.releases_prefix}/"):
+                raise CatalogError("CATALOG-WRITE-OUTSIDE-PREFIX", f"Non-pointer sidecar writes must live under {self.releases_prefix + '/'!r}: {safe_key!r}")
             if not if_none_match or clean_if_match is not None:
-                raise CatalogError(
-                    "CATALOG-REMOTE-CONFLICT",
-                    f"Immutable release artifact {safe_key!r} requires create-only if_none_match=True",
-                )
+                raise CatalogError("CATALOG-REMOTE-CONFLICT", f"Immutable release artifact {safe_key!r} requires create-only if_none_match=True")
             cache_control = CACHE_CONTROL_IMMUTABLE
 
         payload = bytes(data)
-        kwargs: dict[str, Any] = {
-            "Bucket": self.bucket,
-            "Key": safe_key,
-            "Body": payload,
-            "ContentType": content_type,
-            "CacheControl": cache_control,
-        }
+        kwargs: dict[str, Any] = {"Bucket": self.bucket, "Key": safe_key, "Body": payload, "ContentType": content_type, "CacheControl": cache_control}
         if clean_if_match is not None:
             kwargs["IfMatch"] = clean_if_match
         if if_none_match:
             kwargs["IfNoneMatch"] = "*"
-
         try:
             resp = self.client.put_object(**kwargs)
         except Exception as exc:
             if _http_status_from_client_error(exc) == 412:
                 raise CatalogError("CATALOG-REMOTE-CONFLICT", f"CAS precondition failed writing {safe_key}") from exc
             raise
-
         head = self.head_object(safe_key)
         if head.get("size") != len(payload):
-            raise CatalogError(
-                "CATALOG-REMOTE-IO",
-                f"Uploaded object {safe_key!r} failed HEAD size check ({head.get('size')} != {len(payload)})",
-            )
-
-        etag = _clean_etag(resp.get("ETag")) or head.get("etag")
-        digest = sha256(payload).hexdigest()
-        record = {
-            "key": safe_key,
-            "etag": etag,
-            "sha256": digest,
-            "bytes": len(payload),
-            "content_type": content_type,
-            "cache_control": cache_control,
-            "if_match": clean_if_match,
-            "if_none_match": if_none_match,
-        }
+            raise CatalogError("CATALOG-REMOTE-IO", f"Uploaded object {safe_key!r} failed HEAD size check ({head.get('size')} != {len(payload)})")
+        etag, digest = _clean_etag(resp.get("ETag")) or head.get("etag"), sha256(payload).hexdigest()
         self.put_keys.append(safe_key)
-        self.put_records.append(record)
-        return {
-            "key": safe_key,
-            "etag": etag,
-            "sha256": digest,
-            "bytes": len(payload),
-            "cacheControl": cache_control,
-        }
+        self.put_records.append({"key": safe_key, "etag": etag, "sha256": digest, "bytes": len(payload), "content_type": content_type, "cache_control": cache_control, "if_match": clean_if_match, "if_none_match": if_none_match})
+        return {"key": safe_key, "etag": etag, "sha256": digest, "bytes": len(payload), "cacheControl": cache_control}
 
     def delete_object(self, key: str) -> None:
-        raise CatalogError(
-            "CATALOG-READONLY-DELETE",
-            f"DDK sidecar storage is strictly additive; refusing delete of {key!r}",
-        )
+        raise CatalogError("CATALOG-READONLY-DELETE", f"DDK sidecar storage is strictly additive; refusing delete of {key!r}")
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -3164,21 +387,10 @@ class AnonymousPublicFetcher:
 
     thread_safe = True
 
-    def __init__(
-        self,
-        public_base_url: str = DEFAULT_PUBLIC_BASE_URL,
-        *,
-        user_agent: str = SIDECAR_USER_AGENT,
-        timeout: float = 30.0,
-        allow_insecure_http: bool = False,
-    ) -> None:
-        self.public_base_url = validate_public_base_url(
-            public_base_url,
-            allow_insecure_http=allow_insecure_http,
-        )
+    def __init__(self, public_base_url: str = DEFAULT_PUBLIC_BASE_URL, *, user_agent: str = SIDECAR_USER_AGENT, timeout: float = 30.0, allow_insecure_http: bool = False) -> None:
+        self.public_base_url = validate_public_base_url(public_base_url, allow_insecure_http=allow_insecure_http)
         self.user_agent = (user_agent or "").strip() or SIDECAR_USER_AGENT
-        self.timeout = float(timeout)
-        self.allow_insecure_http = bool(allow_insecure_http)
+        self.timeout, self.allow_insecure_http = float(timeout), bool(allow_insecure_http)
         handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
         if self.allow_insecure_http:
             handlers.insert(0, urllib.request.ProxyHandler({}))
@@ -3191,126 +403,69 @@ class AnonymousPublicFetcher:
             raise CatalogError("CATALOG-REMOTE-IO", f"Key {rel_key!r} escaped public_base_url")
         return url
 
-    def _request_headers(self, *, byte_range: tuple[int, int] | None = None) -> dict[str, str]:
-        headers = {
-            "User-Agent": self.user_agent,
-            "Cache-Control": "no-cache",
-            "Accept-Encoding": "identity",
-        }
-        if byte_range is not None:
-            start, end = byte_range
-            if (
-                not isinstance(start, int)
-                or isinstance(start, bool)
-                or not isinstance(end, int)
-                or isinstance(end, bool)
-                or start < 0
-                or end < start
-            ):
-                raise ValueError(f"Invalid byte_range: {byte_range!r}")
-            headers["Range"] = f"bytes={start}-{end}"
-        return headers
-
-    def fetch_url(
-        self,
-        url: str,
-        *,
-        byte_range: tuple[int, int] | None = None,
-    ) -> tuple[bytes, str | None]:
+    def _open(self, url: str, *, method: str, headers: dict[str, str], on_404_missing: bool = False) -> tuple[int, Any, bytes]:
         clean_url = _validate_http_url(url, allow_insecure_http=self.allow_insecure_http, allow_path=True)
-        req = urllib.request.Request(
-            clean_url,
-            method="GET",
-            headers=self._request_headers(byte_range=byte_range),
-        )
         try:
-            with self._opener.open(req, timeout=self.timeout) as resp:
+            with self._opener.open(urllib.request.Request(clean_url, method=method, headers=headers), timeout=self.timeout) as resp:
                 status = getattr(resp, "status", 200)
                 if status in {301, 302, 303, 307, 308}:
                     raise CatalogError("CATALOG-REMOTE-REDIRECT", f"Refusing HTTP {status} redirect for {clean_url}")
-                if byte_range is not None and status != 206:
-                    raise CatalogError(
-                        "CATALOG-REMOTE-INCOMPLETE",
-                        f"Expected HTTP 206 Partial Content for range read of {clean_url}, got HTTP {status}",
-                    )
-                if byte_range is None:
-                    body = resp.read()
-                else:
-                    start, end = byte_range
+                if method == "HEAD":
+                    return status, resp.headers, b""
+                if "Range" in headers:
+                    if status != 206:
+                        raise CatalogError("CATALOG-REMOTE-INCOMPLETE", f"Expected HTTP 206 Partial Content for range read of {clean_url}, got HTTP {status}")
+                    start, end = (int(x) for x in headers["Range"].removeprefix("bytes=").split("-", 1))
                     size = end - start + 1
-                    content_range = resp.headers.get("Content-Range") or ""
+                    crange = resp.headers.get("Content-Range") or ""
                     body = resp.read(size + 1)
-                    if not content_range.startswith(f"bytes {start}-{end}/") or len(body) != size:
-                        raise CatalogError(
-                            "CATALOG-REMOTE-INCOMPLETE",
-                            f"Unexpected HTTP range for {clean_url}: {content_range!r}",
-                        )
-                etag = _clean_etag(resp.headers.get("ETag"))
-                return body, etag
+                    if not crange.startswith(f"bytes {start}-{end}/") or len(body) != size:
+                        raise CatalogError("CATALOG-REMOTE-INCOMPLETE", f"Unexpected HTTP range for {clean_url}: {crange!r}")
+                    return status, resp.headers, body
+                return status, resp.headers, resp.read()
         except urllib.error.HTTPError as exc:
             if exc.code in {301, 302, 303, 307, 308}:
                 raise CatalogError("CATALOG-REMOTE-REDIRECT", f"Refusing HTTP {exc.code} redirect for {clean_url}") from exc
-            err = CatalogError("CATALOG-REMOTE-IO", f"HTTP {exc.code} fetching {clean_url}")
+            if on_404_missing and exc.code == 404:
+                raise CatalogError("CATALOG-OBJECT-MISSING", f"Remote object missing (HTTP 404): {clean_url}") from exc
+            err = CatalogError("CATALOG-REMOTE-IO", f"HTTP {exc.code} on {method} {clean_url}")
             setattr(err, "http_status", exc.code)
             raise err from exc
         except urllib.error.URLError as exc:
-            raise CatalogError("CATALOG-REMOTE-IO", f"Failed to fetch {clean_url}: {exc.reason}") from exc
+            raise CatalogError("CATALOG-REMOTE-IO", f"Failed {method} {clean_url}: {exc.reason}") from exc
+
+    def fetch_url(self, url: str, *, byte_range: tuple[int, int] | None = None) -> tuple[bytes, str | None]:
+        headers = {"User-Agent": self.user_agent, "Cache-Control": "no-cache", "Accept-Encoding": "identity"}
+        if byte_range is not None:
+            start, end = byte_range
+            if not _is_non_bool_int(start) or not _is_non_bool_int(end) or start < 0 or end < start:
+                raise ValueError(f"Invalid byte_range: {byte_range!r}")
+            headers["Range"] = f"bytes={start}-{end}"
+        _, resp_headers, body = self._open(url, method="GET", headers=headers)
+        return body, _clean_etag(resp_headers.get("ETag"))
 
     def head_url(self, url: str) -> dict[str, Any]:
         clean_url = _validate_http_url(url, allow_insecure_http=self.allow_insecure_http, allow_path=True)
-        req = urllib.request.Request(
-            clean_url,
-            method="HEAD",
-            headers={"User-Agent": self.user_agent, "Accept-Encoding": "identity"},
-        )
-        try:
-            with self._opener.open(req, timeout=self.timeout) as resp:
-                status = getattr(resp, "status", 200)
-                if status in {301, 302, 303, 307, 308}:
-                    raise CatalogError("CATALOG-REMOTE-REDIRECT", f"Refusing HTTP {status} redirect on HEAD {clean_url}")
-                if status not in {200, 206}:
-                    err = CatalogError("CATALOG-REMOTE-IO", f"HTTP {status} on HEAD {clean_url}")
-                    setattr(err, "http_status", status)
-                    raise err
-                raw_len = resp.headers.get("Content-Length")
-                size = int(raw_len) if raw_len is not None and raw_len.isdigit() else None
-                return {
-                    "url": clean_url,
-                    "status": status,
-                    "etag": _clean_etag(resp.headers.get("ETag")),
-                    "size": size,
-                    "contentType": resp.headers.get("Content-Type"),
-                }
-        except urllib.error.HTTPError as exc:
-            if exc.code in {301, 302, 303, 307, 308}:
-                raise CatalogError("CATALOG-REMOTE-REDIRECT", f"Refusing HTTP {exc.code} redirect on HEAD {clean_url}") from exc
-            if exc.code == 404:
-                raise CatalogError("CATALOG-OBJECT-MISSING", f"Remote object missing (HTTP 404): {clean_url}") from exc
-            err = CatalogError("CATALOG-REMOTE-IO", f"HTTP {exc.code} on HEAD {clean_url}")
-            setattr(err, "http_status", exc.code)
-            raise err from exc
-        except urllib.error.URLError as exc:
-            raise CatalogError("CATALOG-REMOTE-IO", f"Failed HEAD {clean_url}: {exc.reason}") from exc
+        status, hdrs, _ = self._open(clean_url, method="HEAD", headers={"User-Agent": self.user_agent, "Accept-Encoding": "identity"}, on_404_missing=True)
+        if status not in {200, 206}:
+            err = CatalogError("CATALOG-REMOTE-IO", f"HTTP {status} on HEAD {clean_url}")
+            setattr(err, "http_status", status)
+            raise err
+        raw_len = hdrs.get("Content-Length")
+        return {"url": clean_url, "status": status, "etag": _clean_etag(hdrs.get("ETag")), "size": int(raw_len) if raw_len is not None and raw_len.isdigit() else None, "contentType": hdrs.get("Content-Type")}
 
     def head_key(self, rel_key: str) -> dict[str, Any]:
         safe_key = _safe_rel_path(rel_key, allow_equals=True)
         meta = self.head_url(self.url_for_key(safe_key))
-        return {
-            "key": safe_key,
-            "etag": meta["etag"],
-            "size": meta["size"],
-            "contentType": meta["contentType"],
-        }
+        return {"key": safe_key, "etag": meta["etag"], "size": meta["size"], "contentType": meta["contentType"]}
 
     def get_range(self, rel_key: str, start: int, end: int) -> bytes:
-        url = self.url_for_key(rel_key)
         try:
-            body, _ = self.fetch_url(url, byte_range=(start, end))
+            return self.fetch_url(self.url_for_key(rel_key), byte_range=(start, end))[0]
         except Exception as exc:
             if getattr(exc, "http_status", None) == 404:
                 raise CatalogError("CATALOG-OBJECT-MISSING", f"Remote object missing: {rel_key}") from exc
             raise
-        return body
 
     def __call__(self, rel_key: str) -> tuple[bytes, str | None]:
         return self.fetch_url(self.url_for_key(rel_key))
@@ -3327,1043 +482,38 @@ class PublicHttpReadOnlyStorage:
     def head_object(self, key: str) -> dict[str, Any]:
         return self.fetcher.head_key(key)
 
-    def get_bytes(
-        self,
-        key: str,
-        *,
-        byte_range: tuple[int, int] | None = None,
-        if_match: str | None = None,
-    ) -> bytes:
+    def get_bytes(self, key: str, *, byte_range: tuple[int, int] | None = None, if_match: str | None = None) -> bytes:
         safe_key = _safe_rel_path(key, allow_equals=True)
         if byte_range is not None:
             if byte_range[1] - byte_range[0] + 1 > MAX_PARQUET_FOOTER_BYTES:
                 raise SidecarError(f"Parquet range exceeds {MAX_PARQUET_FOOTER_BYTES}-byte budget for {safe_key}")
             return self.fetcher.get_range(safe_key, byte_range[0], byte_range[1])
         try:
-            body, _ = self.fetcher(safe_key)
+            return self.fetcher(safe_key)[0]
         except Exception as exc:
             if getattr(exc, "http_status", None) == 404:
                 raise CatalogError("CATALOG-OBJECT-MISSING", f"Remote object missing: {safe_key}") from exc
             raise
-        return body
 
-    def put_bytes(
-        self,
-        key: str,
-        data: bytes,
-        *,
-        content_type: str = "application/octet-stream",
-        if_match: str | None = None,
-        if_none_match: bool = False,
-    ) -> dict[str, Any]:
-        raise CatalogError(
-            "CATALOG-READONLY-DRYRUN",
-            f"Read-only dry-run storage forbids writes (refused PUT {key!r})",
-        )
-
-
-# ---------------------------------------------------------------------------
-# Pure-Python deterministic Avro OCF encoder/decoder for Iceberg v2 manifests
-# ---------------------------------------------------------------------------
-
-
-def _avro_encode_long(value: int) -> bytes:
-    zigzag = (value << 1) ^ (value >> 63)
-    if zigzag < 0:
-        zigzag &= (1 << 64) - 1
-    out = bytearray()
-    while (zigzag & ~0x7F) != 0:
-        out.append((zigzag & 0x7F) | 0x80)
-        zigzag >>= 7
-    out.append(zigzag & 0x7F)
-    return bytes(out)
-
-
-def _avro_encode_bytes(data: bytes) -> bytes:
-    return _avro_encode_long(len(data)) + data
-
-
-def _avro_encode_string(text: str) -> bytes:
-    return _avro_encode_bytes(text.encode("utf-8"))
-
-
-def _avro_encode_union(index: int, encoded: bytes = b"") -> bytes:
-    return _avro_encode_long(index) + encoded
-
-
-def _avro_encode_array(encoded_items: Sequence[bytes]) -> bytes:
-    if not encoded_items:
-        return b"\x00"
-    return _avro_encode_long(len(encoded_items)) + b"".join(encoded_items) + b"\x00"
-
-
-def _avro_encode_map(entries: Mapping[str, bytes]) -> bytes:
-    if not entries:
-        return b"\x00"
-    chunks = [_avro_encode_long(len(entries))]
-    for key in sorted(entries):
-        chunks.append(_avro_encode_string(key))
-        chunks.append(_avro_encode_bytes(entries[key]))
-    chunks.append(b"\x00")
-    return b"".join(chunks)
-
-
-def _avro_encode_ocf(
-    schema_doc: Mapping[str, Any],
-    records_payloads: Sequence[bytes],
-    *,
-    extra_meta: Mapping[str, str] = (),
-) -> bytes:
-    schema_bytes = json_dumps(schema_doc, sort_keys=True).encode("utf-8")
-    meta: dict[str, bytes] = {
-        "avro.codec": b"null",
-        "avro.schema": schema_bytes,
-    }
-    for k, v in dict(extra_meta).items():
-        meta[str(k)] = str(v).encode("utf-8")
-    records_blob = b"".join(records_payloads)
-    sync_marker = sha256(schema_bytes + records_blob).digest()[:16]
-    header = b"Obj\x01" + _avro_encode_map(meta) + sync_marker
-    if not records_payloads:
-        return header
-    block = (
-        _avro_encode_long(len(records_payloads))
-        + _avro_encode_long(len(records_blob))
-        + records_blob
-        + sync_marker
-    )
-    return header + block
-
-
-def _avro_read_long(buf: memoryview, pos: int) -> tuple[int, int]:
-    shift = 0
-    val = 0
-    while True:
-        if pos >= len(buf):
-            raise SidecarError(f"Truncated Avro varint at offset {pos}")
-        if shift > 63:
-            raise SidecarError(f"Avro varint overflow at offset {pos}")
-        b = buf[pos]
-        pos += 1
-        if shift == 63 and b > 1:
-            raise SidecarError(f"Avro varint overflow at offset {pos - 1}")
-        val |= (b & 0x7F) << shift
-        if (b & 0x80) == 0:
-            break
-        shift += 7
-    decoded = (val >> 1) ^ -(val & 1)
-    return decoded, pos
-
-
-def _avro_read_bytes(buf: memoryview, pos: int) -> tuple[bytes, int]:
-    length, pos = _avro_read_long(buf, pos)
-    if length < 0 or pos + length > len(buf):
-        raise SidecarError(f"Malformed Avro byte length {length} at offset {pos}")
-    return bytes(buf[pos : pos + length]), pos + length
-
-
-def inspect_avro_ocf_header(data: bytes) -> dict[str, Any]:
-    """Validate an Avro Object Container File header, block count, and sync markers."""
-    if len(data) < 20 or data[:4] != b"Obj\x01":
-        raise SidecarError("Invalid Avro OCF magic header (expected b'Obj\\x01')")
-    view = memoryview(data)
-    pos = 4
-    meta: dict[str, str] = {}
-    while True:
-        count, pos = _avro_read_long(view, pos)
-        if count == 0:
-            break
-        if count < 0:
-            count = -count
-            _block_bytes, pos = _avro_read_long(view, pos)
-            if _block_bytes < 0 or pos + _block_bytes > len(view):
-                raise SidecarError(f"Malformed Avro header metadata block size {_block_bytes} at offset {pos}")
-        for _ in range(count):
-            k_bytes, pos = _avro_read_bytes(view, pos)
-            v_bytes, pos = _avro_read_bytes(view, pos)
-            meta[k_bytes.decode("utf-8")] = v_bytes.decode("utf-8")
-    if pos + 16 > len(view):
-        raise SidecarError("Truncated Avro OCF sync marker")
-    sync_marker = bytes(view[pos : pos + 16])
-    pos += 16
-    schema = json.loads(meta["avro.schema"])
-    blocks: list[bytes] = []
-    record_count = 0
-    while pos < len(view):
-        cnt, pos = _avro_read_long(view, pos)
-        blen, pos = _avro_read_long(view, pos)
-        if cnt < 0 or blen < 0 or pos + blen + 16 > len(view):
-            raise SidecarError(f"Malformed Avro OCF block (count={cnt}, bytes={blen}) at offset {pos}")
-        block_data = bytes(view[pos : pos + blen])
-        pos += blen
-        tail_sync = bytes(view[pos : pos + 16])
-        pos += 16
-        if tail_sync != sync_marker:
-            raise SidecarError("Avro OCF block sync marker mismatch")
-        record_count += cnt
-        blocks.append(block_data)
-    return {
-        "metadata": meta,
-        "schema": schema,
-        "record_count": record_count,
-        "blocks": blocks,
-    }
-
-
-def _iceberg_kv_int_long_schema(name: str, key_id: int, val_id: int) -> list[Any]:
-    return [
-        "null",
-        {
-            "type": "array",
-            "logicalType": "map",
-            "items": {
-                "type": "record",
-                "name": name,
-                "fields": [
-                    {"name": "key", "type": "int", "field-id": key_id},
-                    {"name": "value", "type": "long", "field-id": val_id},
-                ],
-            },
-        },
-    ]
-
-
-def _encode_optional_int_long_map(mapping: Mapping[int, int] | None) -> bytes:
-    if not mapping:
-        return _avro_encode_union(0)
-    items = [
-        _avro_encode_long(int(k)) + _avro_encode_long(int(v))
-        for k, v in sorted(mapping.items())
-    ]
-    return _avro_encode_union(1, _avro_encode_array(items))
-
-
-def _encode_optional_long_array(values: Sequence[int] | None) -> bytes:
-    if not values:
-        return _avro_encode_union(0)
-    return _avro_encode_union(1, _avro_encode_array([_avro_encode_long(int(v)) for v in values]))
+    def put_bytes(self, key: str, data: bytes, *, content_type: str = "application/octet-stream", if_match: str | None = None, if_none_match: bool = False) -> dict[str, Any]:
+        raise CatalogError("CATALOG-READONLY-DRYRUN", f"Read-only dry-run storage forbids writes (refused PUT {key!r})")
 
 
 @dataclass(frozen=True, slots=True)
-class ParquetFooterStats:
-    """Real Parquet row-group and column metrics extracted zero-copy from a Parquet footer."""
-
-    byte_size: int
-    footer_sha256: str
-    num_rows: int
-    num_row_groups: int
-    split_offsets: tuple[int, ...]
-    column_sizes: Mapping[int, int]
-    value_counts: Mapping[int, int]
-    null_value_counts: Mapping[int, int]
-
-
-def _iceberg_leaf_field_ids(properties: Sequence[Mapping[str, Any]]) -> tuple[int, ...]:
-    """Return Parquet leaf-column Iceberg field IDs matching ``ddk.publication.synthesize_iceberg_v2_snapshot``.
-
-    Mirrors ``synthesize_iceberg_v2_snapshot`` and ``odcs_to_iceberg_type`` field-ID allocation:
-    each top-level property allocates ``fid``, a ``list`` property additionally allocates
-    ``element-id`` (the Parquet primitive leaf field ID), and a ``struct`` property allocates IDs
-    for each child property in order.
-    """
-    next_id = [0]
-    leaf_ids: list[int] = []
-
-    def _alloc_id() -> int:
-        next_id[0] += 1
-        return next_id[0]
-
-    def _visit_type(prop: Mapping[str, Any], current_id: int) -> None:
-        logical = str(prop.get("logicalType") or "string").lower()
-        if logical == "object":
-            for sub in prop.get("properties") or ():
-                if not isinstance(sub, Mapping) or "name" not in sub:
-                    continue
-                sub_id = _alloc_id()
-                _visit_type(sub, sub_id)
-        elif logical == "array" and isinstance(prop.get("items"), Mapping):
-            elem_id = _alloc_id()
-            _visit_type(prop["items"], elem_id)
-        else:
-            leaf_ids.append(current_id)
-
-    for prop in properties:
-        fid = _alloc_id()
-        _visit_type(prop, fid)
-    return tuple(leaf_ids)
-
-
-def _iceberg_schema_leaf_field_ids(iceberg_schema: Mapping[str, Any]) -> tuple[int, ...]:
-    """Extract primitive (leaf) field IDs in depth-first order from an Apache Iceberg v2 schema dict."""
-    leaf_ids: list[int] = []
-
-    def _visit(ftype: Any, current_id: int) -> None:
-        if isinstance(ftype, Mapping):
-            tname = ftype.get("type")
-            if tname == "struct":
-                for sub in ftype.get("fields") or ():
-                    if isinstance(sub, Mapping) and isinstance(sub.get("id"), int):
-                        _visit(sub.get("type"), sub["id"])
-                return
-            if tname == "list" and isinstance(ftype.get("element-id"), int):
-                _visit(ftype.get("element"), ftype["element-id"])
-                return
-            if tname == "map":
-                if isinstance(ftype.get("key-id"), int):
-                    _visit(ftype.get("key"), ftype["key-id"])
-                if isinstance(ftype.get("value-id"), int):
-                    _visit(ftype.get("value"), ftype["value-id"])
-                return
-        leaf_ids.append(current_id)
-
-    for field in iceberg_schema.get("fields") or ():
-        if isinstance(field, Mapping) and isinstance(field.get("id"), int):
-            _visit(field.get("type"), field["id"])
-    return tuple(leaf_ids)
-
-
-def _disclosed_field_paths(properties: Sequence[Mapping[str, Any]]) -> list[list[dict[str, Any]]]:
-    """Build recursive DDK disclosure policy field paths including array element paths (`{'each': True}`)."""
-    paths: list[list[dict[str, Any]]] = []
-
-    def _walk(node: Mapping[str, Any], prefix: list[dict[str, Any]]) -> None:
-        paths.append(prefix)
-        logical = str(node.get("logicalType") or "").lower()
-        if logical == "object" and isinstance(node.get("properties"), Sequence):
-            for child in node["properties"]:
-                if isinstance(child, Mapping) and "name" in child:
-                    _walk(child, [*prefix, {"field": str(child["name"])}])
-        elif logical == "array" and isinstance(node.get("items"), Mapping):
-            _walk(node["items"], [*prefix, {"each": True}])
-
-    for prop in properties:
-        if isinstance(prop, Mapping) and "name" in prop:
-            _walk(prop, [{"field": str(prop["name"])}])
-    return paths
-
-
-def _read_parquet_footer_stats(
-    *,
-    local_path: Path | None,
-    storage: Any | None,
-    remote_key: str,
-    expected_size: int,
-    num_fields: int | None = None,
-    leaf_field_ids: Sequence[int] | None = None,
-    strict_column_count: bool = True,
-) -> ParquetFooterStats:
-    """Extract real Parquet footer SHA-256 and row-group/column statistics without downloading row data."""
-    if leaf_field_ids is not None:
-        field_ids = tuple(int(fid) for fid in leaf_field_ids)
-    elif num_fields is not None:
-        field_ids = tuple(range(1, int(num_fields) + 1))
-    else:
-        raise ValueError("Either leaf_field_ids or num_fields is required")
-    if local_path is not None and local_path.is_file():
-        size = local_path.stat().st_size
-        if size != expected_size:
-            raise SidecarError(f"Local Parquet {local_path} size {size} != manifest {expected_size}")
-        with local_path.open("rb") as fh:
-            header = fh.read(4)
-            fh.seek(size - 8)
-            trailer = fh.read(8)
-            flen = int.from_bytes(trailer[:4], "little")
-            if header != b"PAR1" or trailer[4:] != b"PAR1" or not 0 < flen <= size - 12:
-                raise SidecarError(f"Invalid Parquet magic/footer in {local_path}")
-            fh.seek(size - 8 - flen)
-            footer = fh.read(flen)
-        pf = pq.ParquetFile(local_path)
-    elif storage is not None:
-        head = storage.head_object(remote_key)
-        size = head.get("size")
-        if size is not None and int(size) != expected_size:
-            raise SidecarError(f"Remote Parquet {remote_key!r} HEAD size {size} != manifest {expected_size}")
-        header = storage.get_bytes(remote_key, byte_range=(0, 3))
-        trailer = storage.get_bytes(remote_key, byte_range=(expected_size - 8, expected_size - 1))
-        flen = int.from_bytes(trailer[:4], "little")
-        if header != b"PAR1" or trailer[4:] != b"PAR1" or not 0 < flen <= expected_size - 12:
-            raise SidecarError(f"Invalid remote Parquet magic/footer for {remote_key!r}")
-        footer = storage.get_bytes(remote_key, byte_range=(expected_size - 8 - flen, expected_size - 9))
-        pf = pq.ParquetFile(pa.BufferReader(header + footer + trailer))
-    else:
-        raise SidecarError(f"Neither local_path nor storage available to inspect Parquet footer for {remote_key!r}")
-
-    footer_sha = sha256(footer).hexdigest()
-    meta = pf.metadata
-    schema_matches_leaf_ids = meta.num_columns == len(field_ids)
-    if strict_column_count and not schema_matches_leaf_ids:
-        raise SidecarError(
-            f"Parquet schema for {remote_key!r} has {meta.num_columns} leaf column(s), "
-            f"expected {len(field_ids)} matching Iceberg schema leaf field IDs"
-        )
-    split_offsets: list[int] = []
-    col_sizes: dict[int, int] = {}
-    val_counts: dict[int, int] = {}
-    null_counts: dict[int, int] = {}
-    for rg_idx in range(meta.num_row_groups):
-        rg = meta.row_group(rg_idx)
-        if strict_column_count and rg.num_columns != len(field_ids):
-            raise SidecarError(
-                f"Parquet row group {rg_idx} for {remote_key!r} has {rg.num_columns} leaf column(s), "
-                f"expected {len(field_ids)} matching Iceberg schema leaf field IDs"
-            )
-        if rg.num_columns > 0:
-            c0 = rg.column(0)
-            offset = c0.dictionary_page_offset if c0.has_dictionary_page and c0.dictionary_page_offset else c0.data_page_offset
-            if isinstance(offset, int) and offset > 0:
-                split_offsets.append(offset)
-        if schema_matches_leaf_ids and rg.num_columns == len(field_ids):
-            for c_idx in range(rg.num_columns):
-                fid = field_ids[c_idx]
-                col = rg.column(c_idx)
-                col_sizes[fid] = col_sizes.get(fid, 0) + int(col.total_compressed_size)
-                val_counts[fid] = val_counts.get(fid, 0) + int(col.num_values)
-                if col.is_stats_set and col.statistics is not None and col.statistics.has_null_count:
-                    null_counts[fid] = null_counts.get(fid, 0) + int(col.statistics.null_count)
-
-    return ParquetFooterStats(
-        byte_size=expected_size,
-        footer_sha256=footer_sha,
-        num_rows=int(meta.num_rows),
-        num_row_groups=int(meta.num_row_groups),
-        split_offsets=tuple(split_offsets),
-        column_sizes=col_sizes,
-        value_counts=val_counts,
-        null_value_counts=null_counts,
-    )
-
-
-def _build_iceberg_name_mapping(iceberg_schema: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Build an Apache Iceberg v2 Name Mapping (``schema.name-mapping.default``) from a table schema.
-
-    Zero-copy public Parquet files do not embed Parquet ``field_id`` metadata; Iceberg engines
-    (including DuckDB ``iceberg_scan()``) require ``schema.name-mapping.default`` in table
-    properties to resolve un-ID'd Parquet columns and list elements to their Iceberg field IDs.
-    """
-    if not isinstance(iceberg_schema, Mapping):
-        raise SidecarError("Iceberg schema must be a mapping when building name mapping")
-    top_fields = iceberg_schema.get("fields")
-    if not isinstance(top_fields, Sequence) or isinstance(top_fields, (str, bytes)):
-        raise SidecarError("Iceberg schema is missing a valid 'fields' sequence")
-
-    seen_ids: set[int] = set()
-
-    def _require_field_id(val: Any, *, label: str) -> int:
-        if type(val) is not int or val <= 0:
-            raise SidecarError(f"Invalid Iceberg field ID for {label}: {val!r}")
-        if val in seen_ids:
-            raise SidecarError(f"Duplicate Iceberg field ID {val} for {label}")
-        seen_ids.add(val)
-        return val
-
-    def _require_name(val: Any, *, label: str) -> str:
-        if not isinstance(val, str) or not val.strip():
-            raise SidecarError(f"Invalid Iceberg field name for {label}: {val!r}")
-        return val
-
-    def _entry_for_type(field_id: int, names: list[str], ftype: Any, *, path: str) -> dict[str, Any]:
-        entry: dict[str, Any] = {"field-id": field_id, "names": names}
-        if isinstance(ftype, Mapping):
-            tname = ftype.get("type")
-            if tname == "struct":
-                raw_sub = ftype.get("fields")
-                if not isinstance(raw_sub, Sequence) or isinstance(raw_sub, (str, bytes)):
-                    raise SidecarError(f"Iceberg struct {path} is missing a valid 'fields' sequence")
-                sub_fields: list[dict[str, Any]] = []
-                for idx, sub in enumerate(raw_sub):
-                    if not isinstance(sub, Mapping):
-                        raise SidecarError(f"Iceberg struct {path}.fields[{idx}] must be a mapping")
-                    sub_name = _require_name(sub.get("name"), label=f"{path}.fields[{idx}].name")
-                    sub_id = _require_field_id(sub.get("id"), label=f"{path}.{sub_name}")
-                    sub_fields.append(
-                        _entry_for_type(sub_id, [sub_name], sub.get("type"), path=f"{path}.{sub_name}")
-                    )
-                if sub_fields:
-                    entry["fields"] = sub_fields
-            elif tname == "list":
-                elem_id = _require_field_id(ftype.get("element-id"), label=f"{path}.element-id")
-                if "element" not in ftype:
-                    raise SidecarError(f"Iceberg list {path} is missing 'element' type")
-                entry["fields"] = [
-                    _entry_for_type(elem_id, ["element"], ftype["element"], path=f"{path}.element")
-                ]
-            elif tname == "map":
-                key_id = _require_field_id(ftype.get("key-id"), label=f"{path}.key-id")
-                val_id = _require_field_id(ftype.get("value-id"), label=f"{path}.value-id")
-                if "key" not in ftype or "value" not in ftype:
-                    raise SidecarError(f"Iceberg map {path} is missing 'key' or 'value' type")
-                entry["fields"] = [
-                    _entry_for_type(key_id, ["key"], ftype["key"], path=f"{path}.key"),
-                    _entry_for_type(val_id, ["value"], ftype["value"], path=f"{path}.value"),
-                ]
-            else:
-                raise SidecarError(f"Unsupported Iceberg complex type {tname!r} at {path}")
-        elif not isinstance(ftype, str) or not ftype.strip():
-            raise SidecarError(f"Invalid Iceberg field type {ftype!r} at {path}")
-        return entry
-
-    result: list[dict[str, Any]] = []
-    for idx, field in enumerate(top_fields):
-        if not isinstance(field, Mapping):
-            raise SidecarError(f"Iceberg schema fields[{idx}] must be a mapping")
-        fname = _require_name(field.get("name"), label=f"fields[{idx}].name")
-        fid = _require_field_id(field.get("id"), label=fname)
-        result.append(_entry_for_type(fid, [fname], field.get("type"), path=fname))
-    return result
-
-
-def _unwrap_nullable_avro_type(avro_type: Any) -> tuple[bool, Any]:
-    """Return ``(is_default_null_union, inner_type)`` for an Avro field type.
-
-    Per the Avro specification, a nullable union with ``"default": null`` must place ``"null"``
-    first (``["null", T]``). Reversed or malformed unions return ``(False, None)``.
-    """
-    if isinstance(avro_type, list):
-        if len(avro_type) == 2 and avro_type[0] == "null" and avro_type[1] != "null":
-            return True, avro_type[1]
-        return False, None
-    return False, avro_type
-
-
-def _validate_iceberg_manifest_avro_schema(avro_schema: Any, *, table_name: str) -> list[str]:
-    """Validate Iceberg v2 ``manifest_entry`` Avro schema requirements needed by Iceberg engines."""
-    violations: list[str] = []
-    if not isinstance(avro_schema, Mapping) or avro_schema.get("type") != "record":
-        return [f"Iceberg Avro manifest for {table_name!r} has invalid top-level Avro record schema"]
-    top_fields = {
-        str(f.get("name")): f
-        for f in (avro_schema.get("fields") or ())
-        if isinstance(f, Mapping) and f.get("name")
-    }
-    data_file_field = top_fields.get("data_file")
-    if not isinstance(data_file_field, Mapping) or data_file_field.get("field-id") != 2:
-        return [f"Iceberg Avro manifest for {table_name!r} is missing data_file (field-id 2)"]
-    df_nullable, df_type = _unwrap_nullable_avro_type(data_file_field.get("type"))
-    if df_nullable or not isinstance(df_type, Mapping) or df_type.get("type") != "record":
-        return [f"Iceberg Avro manifest for {table_name!r} data_file must be a non-null Avro record"]
-    df_fields = {
-        str(f.get("name")): f
-        for f in (df_type.get("fields") or ())
-        if isinstance(f, Mapping) and f.get("name")
-    }
-    split_field = df_fields.get("split_offsets")
-    if not isinstance(split_field, Mapping) or split_field.get("field-id") != 132:
-        violations.append(
-            f"Iceberg Avro manifest for {table_name!r} is missing data_file.split_offsets (field-id 132)"
-        )
-    else:
-        if "default" not in split_field or split_field.get("default") is not None:
-            violations.append(
-                f"Iceberg Avro manifest for {table_name!r} data_file.split_offsets (132) must have default null"
-            )
-        is_nullable, split_arr = _unwrap_nullable_avro_type(split_field.get("type"))
-        if (
-            not is_nullable
-            or not isinstance(split_arr, Mapping)
-            or split_arr.get("type") != "array"
-            or split_arr.get("element-id") != 133
-            or split_arr.get("items") != "long"
-        ):
-            violations.append(
-                f"Iceberg Avro manifest for {table_name!r} data_file.split_offsets (132) "
-                "must declare nullable array<long> with element-id 133"
-            )
-    return violations
-
-
-def _validate_iceberg_manifest_list_avro_schema(avro_schema: Any, *, table_name: str) -> list[str]:
-    """Validate Iceberg v2 ``manifest_file`` Avro schema including optional ``partitions`` (507/508)."""
-    violations: list[str] = []
-    if not isinstance(avro_schema, Mapping) or avro_schema.get("type") != "record":
-        return [f"Iceberg Avro manifest_list for {table_name!r} has invalid top-level Avro record schema"]
-    fields = {
-        str(f.get("name")): f
-        for f in (avro_schema.get("fields") or ())
-        if isinstance(f, Mapping) and f.get("name")
-    }
-    partitions_field = fields.get("partitions")
-    if not isinstance(partitions_field, Mapping) or partitions_field.get("field-id") != 507:
-        return [
-            f"Iceberg Avro manifest_list for {table_name!r} is missing optional partitions field (field-id 507)"
-        ]
-    if "default" not in partitions_field or partitions_field.get("default") is not None:
-        violations.append(
-            f"Iceberg Avro manifest_list for {table_name!r} partitions (field-id 507) must have default null"
-        )
-    is_nullable, part_arr = _unwrap_nullable_avro_type(partitions_field.get("type"))
-    if (
-        not is_nullable
-        or not isinstance(part_arr, Mapping)
-        or part_arr.get("type") != "array"
-        or part_arr.get("element-id") != 508
-    ):
-        violations.append(
-            f"Iceberg Avro manifest_list for {table_name!r} partitions (field-id 507) "
-            "must declare nullable array with element-id 508"
-        )
-        return violations
-    items_rec = part_arr.get("items")
-    if not isinstance(items_rec, Mapping) or items_rec.get("type") != "record":
-        violations.append(
-            f"Iceberg Avro manifest_list for {table_name!r} partitions element-id 508 must be a field_summary record"
-        )
-        return violations
-    summary_fields = {
-        str(f.get("name")): f
-        for f in (items_rec.get("fields") or ())
-        if isinstance(f, Mapping) and f.get("name")
-    }
-    expected_summary_specs = (
-        ("contains_null", 509, False, "boolean"),
-        ("contains_nan", 518, True, "boolean"),
-        ("lower_bound", 510, True, "bytes"),
-        ("upper_bound", 511, True, "bytes"),
-    )
-    for fname, fid, expect_nullable, expect_prim in expected_summary_specs:
-        fspec = summary_fields.get(fname)
-        if not isinstance(fspec, Mapping) or fspec.get("field-id") != fid:
-            violations.append(
-                f"Iceberg Avro manifest_list for {table_name!r} partitions.r508 missing {fname} (field-id {fid})"
-            )
-            continue
-        f_nullable, f_inner = _unwrap_nullable_avro_type(fspec.get("type"))
-        if f_nullable != expect_nullable or f_inner != expect_prim:
-            violations.append(
-                f"Iceberg Avro manifest_list for {table_name!r} partitions.r508.{fname} (field-id {fid}) "
-                f"has invalid type {fspec.get('type')!r}"
-            )
-        if expect_nullable and ("default" not in fspec or fspec.get("default") is not None):
-            violations.append(
-                f"Iceberg Avro manifest_list for {table_name!r} partitions.r508.{fname} (field-id {fid}) "
-                "must have default null"
-            )
-    return violations
-
-
-def _json_contains_bool(obj: Any) -> bool:
-    if type(obj) is bool:
-        return True
-    if isinstance(obj, Mapping):
-        return any(_json_contains_bool(v) for v in obj.values())
-    if isinstance(obj, list):
-        return any(_json_contains_bool(item) for item in obj)
-    return False
-
-
-def _validate_iceberg_name_mapping(
-    meta_doc: Mapping[str, Any],
-    expected_schema: Mapping[str, Any],
-    *,
-    table_name: str,
-) -> list[str]:
-    """Validate ``properties['schema.name-mapping.default']`` in Iceberg v2 ``metadata.json``."""
-    props = meta_doc.get("properties")
-    if not isinstance(props, Mapping):
-        return [f"Iceberg table metadata.json for {table_name!r} is missing properties['schema.name-mapping.default']"]
-    raw_mapping = props.get("schema.name-mapping.default")
-    if not isinstance(raw_mapping, str) or not raw_mapping.strip():
-        return [f"Iceberg table metadata.json for {table_name!r} is missing properties['schema.name-mapping.default']"]
-    try:
-        parsed_mapping = json.loads(raw_mapping)
-    except ValueError as exc:
-        return [f"Iceberg table metadata.json for {table_name!r} has invalid schema.name-mapping.default JSON: {exc}"]
-    if _json_contains_bool(parsed_mapping):
-        return [
-            f"Iceberg table metadata.json for {table_name!r} schema.name-mapping.default must not contain boolean values"
-        ]
-    try:
-        expected_mapping = _build_iceberg_name_mapping(expected_schema)
-    except SidecarError as exc:
-        return [f"Iceberg table metadata.json for {table_name!r} has invalid schema for name mapping: {exc}"]
-    if parsed_mapping != expected_mapping:
-        return [
-            f"Iceberg table metadata.json for {table_name!r} schema.name-mapping.default disagrees with schemas[0]"
-        ]
-    return []
-
-
-def build_iceberg_v2_manifest_and_list(
-    *,
-    iceberg_schema: Mapping[str, Any],
-    snapshot_id: int,
-    data_file_url: str,
-    file_size_in_bytes: int,
-    record_count: int,
-    manifest_url: str,
-    footer_stats: ParquetFooterStats | None = None,
-) -> tuple[bytes, bytes]:
-    """Build deterministic Iceberg v2 Avro OCF data manifest and manifest-list files.
-
-    Both files follow the Apache Iceberg v2 specification and point zero-copy at ``data_file_url``.
-    """
-    manifest_schema = {
-        "type": "record",
-        "name": "manifest_entry",
-        "fields": [
-            {"name": "status", "type": "int", "field-id": 0},
-            {"name": "snapshot_id", "type": ["null", "long"], "default": None, "field-id": 1},
-            {"name": "sequence_number", "type": ["null", "long"], "default": None, "field-id": 3},
-            {"name": "file_sequence_number", "type": ["null", "long"], "default": None, "field-id": 4},
-            {
-                "name": "data_file",
-                "type": {
-                    "type": "record",
-                    "name": "r2",
-                    "fields": [
-                        {"name": "content", "type": "int", "field-id": 134},
-                        {"name": "file_path", "type": "string", "field-id": 100},
-                        {"name": "file_format", "type": "string", "field-id": 101},
-                        {"name": "partition", "type": {"type": "record", "name": "r102", "fields": []}, "field-id": 102},
-                        {"name": "record_count", "type": "long", "field-id": 103},
-                        {"name": "file_size_in_bytes", "type": "long", "field-id": 104},
-                        {
-                            "name": "column_sizes",
-                            "type": _iceberg_kv_int_long_schema("k117_v118", 117, 118),
-                            "default": None,
-                            "field-id": 108,
-                        },
-                        {
-                            "name": "value_counts",
-                            "type": _iceberg_kv_int_long_schema("k119_v120", 119, 120),
-                            "default": None,
-                            "field-id": 109,
-                        },
-                        {
-                            "name": "null_value_counts",
-                            "type": _iceberg_kv_int_long_schema("k121_v122", 121, 122),
-                            "default": None,
-                            "field-id": 110,
-                        },
-                        {
-                            "name": "split_offsets",
-                            "type": ["null", {"type": "array", "element-id": 133, "items": "long"}],
-                            "default": None,
-                            "field-id": 132,
-                        },
-                    ],
-                },
-                "field-id": 2,
-            },
-        ],
-    }
-
-    data_file_encoded = b"".join(
-        [
-            _avro_encode_long(0),  # content = DATA (0)
-            _avro_encode_string(data_file_url),
-            _avro_encode_string("PARQUET"),
-            # partition: empty record (0 bytes)
-            _avro_encode_long(record_count),
-            _avro_encode_long(file_size_in_bytes),
-            _encode_optional_int_long_map(footer_stats.column_sizes if footer_stats else None),
-            _encode_optional_int_long_map(footer_stats.value_counts if footer_stats else None),
-            _encode_optional_int_long_map(footer_stats.null_value_counts if footer_stats else None),
-            _encode_optional_long_array(footer_stats.split_offsets if footer_stats else None),
-        ]
-    )
-    manifest_entry_encoded = b"".join(
-        [
-            _avro_encode_long(1),  # status = ADDED (1)
-            _avro_encode_union(1, _avro_encode_long(snapshot_id)),
-            _avro_encode_union(1, _avro_encode_long(1)),  # sequence_number
-            _avro_encode_union(1, _avro_encode_long(1)),  # file_sequence_number
-            data_file_encoded,
-        ]
-    )
-    manifest_bytes = _avro_encode_ocf(
-        manifest_schema,
-        [manifest_entry_encoded],
-        extra_meta={
-            "schema": json_dumps(iceberg_schema, sort_keys=True),
-            "schema-id": "0",
-            "partition-spec": "[]",
-            "partition-spec-id": "0",
-            "format-version": "2",
-            "content": "data",
-        },
-    )
-
-    manifest_list_schema = {
-        "type": "record",
-        "name": "manifest_file",
-        "fields": [
-            {"name": "manifest_path", "type": "string", "field-id": 500},
-            {"name": "manifest_length", "type": "long", "field-id": 501},
-            {"name": "partition_spec_id", "type": "int", "field-id": 502},
-            {"name": "content", "type": "int", "field-id": 517},
-            {"name": "sequence_number", "type": "long", "field-id": 515},
-            {"name": "min_sequence_number", "type": "long", "field-id": 516},
-            {"name": "added_snapshot_id", "type": "long", "field-id": 503},
-            {"name": "added_files_count", "type": "int", "field-id": 504},
-            {"name": "existing_files_count", "type": "int", "field-id": 505},
-            {"name": "deleted_files_count", "type": "int", "field-id": 506},
-            {"name": "added_rows_count", "type": "long", "field-id": 512},
-            {"name": "existing_rows_count", "type": "long", "field-id": 513},
-            {"name": "deleted_rows_count", "type": "long", "field-id": 514},
-            {
-                "name": "partitions",
-                "type": [
-                    "null",
-                    {
-                        "type": "array",
-                        "element-id": 508,
-                        "items": {
-                            "type": "record",
-                            "name": "r508",
-                            "fields": [
-                                {"name": "contains_null", "type": "boolean", "field-id": 509},
-                                {"name": "contains_nan", "type": ["null", "boolean"], "default": None, "field-id": 518},
-                                {"name": "lower_bound", "type": ["null", "bytes"], "default": None, "field-id": 510},
-                                {"name": "upper_bound", "type": ["null", "bytes"], "default": None, "field-id": 511},
-                            ],
-                        },
-                    },
-                ],
-                "default": None,
-                "field-id": 507,
-            },
-        ],
-    }
-    manifest_list_record = b"".join(
-        [
-            _avro_encode_string(manifest_url),
-            _avro_encode_long(len(manifest_bytes)),
-            _avro_encode_long(0),  # partition_spec_id
-            _avro_encode_long(0),  # content = DATA (0)
-            _avro_encode_long(1),  # sequence_number
-            _avro_encode_long(1),  # min_sequence_number
-            _avro_encode_long(snapshot_id),
-            _avro_encode_long(1),  # added_files_count
-            _avro_encode_long(0),  # existing_files_count
-            _avro_encode_long(0),  # deleted_files_count
-            _avro_encode_long(record_count),  # added_rows_count
-            _avro_encode_long(0),  # existing_rows_count
-            _avro_encode_long(0),  # deleted_rows_count
-            _avro_encode_union(1, _avro_encode_array(())),  # partitions = [] for unpartitioned spec-id 0
-        ]
-    )
-    manifest_list_bytes = _avro_encode_ocf(
-        manifest_list_schema,
-        [manifest_list_record],
-        extra_meta={
-            "snapshot-id": str(snapshot_id),
-            "sequence-number": "1",
-            "format-version": "2",
-        },
-    )
-    return manifest_bytes, manifest_list_bytes
-
-
-def decode_iceberg_manifest_list(manifest_list_bytes: bytes) -> list[dict[str, Any]]:
-    """Decode ``manifest_file`` entries (including optional ``partitions`` summaries) from an Avro manifest list."""
-    parsed = inspect_avro_ocf_header(manifest_list_bytes)
-    field_names = {
-        str(f.get("name"))
-        for f in (parsed["schema"].get("fields") or ())
-        if isinstance(f, Mapping) and f.get("name")
-    }
-    has_partitions = "partitions" in field_names
-    out: list[dict[str, Any]] = []
-    for block in parsed["blocks"]:
-        view = memoryview(block)
-        pos = 0
-        while pos < len(view):
-            mp_bytes, pos = _avro_read_bytes(view, pos)
-            mlen, pos = _avro_read_long(view, pos)
-            pspec_id, pos = _avro_read_long(view, pos)
-            content, pos = _avro_read_long(view, pos)
-            seq_num, pos = _avro_read_long(view, pos)
-            min_seq_num, pos = _avro_read_long(view, pos)
-            added_snap_id, pos = _avro_read_long(view, pos)
-            added_files, pos = _avro_read_long(view, pos)
-            existing_files, pos = _avro_read_long(view, pos)
-            deleted_files, pos = _avro_read_long(view, pos)
-            added_rows, pos = _avro_read_long(view, pos)
-            existing_rows, pos = _avro_read_long(view, pos)
-            deleted_rows, pos = _avro_read_long(view, pos)
-            partitions: list[dict[str, Any]] | None = None
-            if has_partitions:
-                u, pos = _avro_read_long(view, pos)
-                if u == 1:
-                    partitions = []
-                    while True:
-                        cnt, pos = _avro_read_long(view, pos)
-                        if cnt == 0:
-                            break
-                        block_byte_size: int | None = None
-                        if cnt < 0:
-                            cnt = -cnt
-                            block_byte_size, pos = _avro_read_long(view, pos)
-                            if block_byte_size < 0 or pos + block_byte_size > len(view):
-                                raise SidecarError(
-                                    f"Malformed Avro array block byte size {block_byte_size} at offset {pos}"
-                                )
-                        block_start_pos = pos
-                        for _i in range(cnt):
-                            if pos >= len(view):
-                                raise SidecarError("Truncated Avro partitions.r508 record")
-                            raw_null = view[pos]
-                            if raw_null not in (0, 1):
-                                raise SidecarError(
-                                    f"Invalid Avro boolean byte {raw_null} for partitions.r508.contains_null"
-                                )
-                            contains_null = bool(raw_null)
-                            pos += 1
-                            u_nan, pos = _avro_read_long(view, pos)
-                            contains_nan: bool | None = None
-                            if u_nan == 1:
-                                if pos >= len(view):
-                                    raise SidecarError("Truncated Avro partitions.r508.contains_nan")
-                                raw_nan = view[pos]
-                                if raw_nan not in (0, 1):
-                                    raise SidecarError(
-                                        f"Invalid Avro boolean byte {raw_nan} for partitions.r508.contains_nan"
-                                    )
-                                contains_nan = bool(raw_nan)
-                                pos += 1
-                            elif u_nan != 0:
-                                raise SidecarError(
-                                    f"Invalid Avro union branch {u_nan} for partitions.r508.contains_nan"
-                                )
-                            u_lo, pos = _avro_read_long(view, pos)
-                            lower_bound: bytes | None = None
-                            if u_lo == 1:
-                                lower_bound, pos = _avro_read_bytes(view, pos)
-                            elif u_lo != 0:
-                                raise SidecarError(
-                                    f"Invalid Avro union branch {u_lo} for partitions.r508.lower_bound"
-                                )
-                            u_hi, pos = _avro_read_long(view, pos)
-                            upper_bound: bytes | None = None
-                            if u_hi == 1:
-                                upper_bound, pos = _avro_read_bytes(view, pos)
-                            elif u_hi != 0:
-                                raise SidecarError(
-                                    f"Invalid Avro union branch {u_hi} for partitions.r508.upper_bound"
-                                )
-                            partitions.append(
-                                {
-                                    "contains_null": contains_null,
-                                    "contains_nan": contains_nan,
-                                    "lower_bound": lower_bound,
-                                    "upper_bound": upper_bound,
-                                }
-                            )
-                        if block_byte_size is not None and (pos - block_start_pos) != block_byte_size:
-                            raise SidecarError(
-                                f"Avro array block consumed {pos - block_start_pos} bytes, declared {block_byte_size}"
-                            )
-                elif u != 0:
-                    raise SidecarError(f"Invalid Avro union branch {u} for manifest_list.partitions")
-            out.append(
-                {
-                    "manifest_path": mp_bytes.decode("utf-8"),
-                    "manifest_length": mlen,
-                    "partition_spec_id": pspec_id,
-                    "content": content,
-                    "sequence_number": seq_num,
-                    "min_sequence_number": min_seq_num,
-                    "added_snapshot_id": added_snap_id,
-                    "added_files_count": added_files,
-                    "existing_files_count": existing_files,
-                    "deleted_files_count": deleted_files,
-                    "added_rows_count": added_rows,
-                    "existing_rows_count": existing_rows,
-                    "deleted_rows_count": deleted_rows,
-                    "partitions": partitions,
-                }
-            )
-    if len(out) != parsed["record_count"]:
-        raise SidecarError(
-            f"Decoded {len(out)} Avro manifest_list record(s), OCF header declared {parsed['record_count']}"
-        )
-    return out
-
-
-def decode_iceberg_manifest_data_files(manifest_bytes: bytes) -> list[dict[str, Any]]:
-    """Decode `file_path`, `file_format`, `record_count`, and `file_size_in_bytes` from our Avro manifest."""
-    parsed = inspect_avro_ocf_header(manifest_bytes)
-    out: list[dict[str, Any]] = []
-    for block in parsed["blocks"]:
-        view = memoryview(block)
-        pos = 0
-        while pos < len(view):
-            status, pos = _avro_read_long(view, pos)
-            # snapshot_id union
-            u, pos = _avro_read_long(view, pos)
-            snap_id = None
-            if u == 1:
-                snap_id, pos = _avro_read_long(view, pos)
-            # sequence_number union
-            u, pos = _avro_read_long(view, pos)
-            if u == 1:
-                _, pos = _avro_read_long(view, pos)
-            # file_sequence_number union
-            u, pos = _avro_read_long(view, pos)
-            if u == 1:
-                _, pos = _avro_read_long(view, pos)
-            content, pos = _avro_read_long(view, pos)
-            fp_bytes, pos = _avro_read_bytes(view, pos)
-            fmt_bytes, pos = _avro_read_bytes(view, pos)
-            rec_count, pos = _avro_read_long(view, pos)
-            fsize, pos = _avro_read_long(view, pos)
-            # Decode optional maps (column_sizes, value_counts, null_value_counts) + split_offsets
-            decoded_maps: list[dict[int, int] | None] = []
-            for _ in range(3):
-                u, pos = _avro_read_long(view, pos)
-                if u == 1:
-                    entries_map: dict[int, int] = {}
-                    while True:
-                        cnt, pos = _avro_read_long(view, pos)
-                        if cnt == 0:
-                            break
-                        if cnt < 0:
-                            cnt = -cnt
-                            _, pos = _avro_read_long(view, pos)
-                        for _i in range(cnt):
-                            k_id, pos = _avro_read_long(view, pos)
-                            v_val, pos = _avro_read_long(view, pos)
-                            entries_map[int(k_id)] = int(v_val)
-                    decoded_maps.append(entries_map)
-                else:
-                    decoded_maps.append(None)
-            u, pos = _avro_read_long(view, pos)
-            if u == 1:
-                while True:
-                    cnt, pos = _avro_read_long(view, pos)
-                    if cnt == 0:
-                        break
-                    if cnt < 0:
-                        cnt = -cnt
-                        _, pos = _avro_read_long(view, pos)
-                    for _i in range(cnt):
-                        _, pos = _avro_read_long(view, pos)
-            out.append(
-                {
-                    "status": status,
-                    "snapshot_id": snap_id,
-                    "content": content,
-                    "file_path": fp_bytes.decode("utf-8"),
-                    "file_format": fmt_bytes.decode("utf-8"),
-                    "record_count": rec_count,
-                    "file_size_in_bytes": fsize,
-                    "column_sizes": decoded_maps[0],
-                    "value_counts": decoded_maps[1],
-                    "null_value_counts": decoded_maps[2],
-                }
-            )
-    return out
-
-
-# ---------------------------------------------------------------------------
-# Fail-closed publication manifest validation & ODCS v3.2.0 contract assembly
-# ---------------------------------------------------------------------------
+class ValidatedPublicTablePart:
+    part_id: str
+    remote_key: str
+    url: str
+    sha256: str
+    size: int
+    rows: int
+    row_groups: int
+    partition_values: Mapping[str, str] = field(default_factory=dict)
+    local_path: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class ValidatedPublicTable:
-    """One validated immutable public Parquet table from ``publication.v1.json``."""
-
     table_name: str
     meta: PublicTableMeta
     remote_key: str
@@ -4374,12 +524,12 @@ class ValidatedPublicTable:
     row_groups: int
     sort_key: tuple[str, ...]
     local_path: Path | None = None
+    partition_keys: tuple[str, ...] = ()
+    parts: tuple[ValidatedPublicTablePart, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class ValidatedPublication:
-    """Fail-closed validated ``publication.v1.json`` payload restricted to the public tables."""
-
     release_id: str
     lock_sha256: str
     published_at: str
@@ -4389,6 +539,51 @@ class ValidatedPublication:
     privacy_audit: Mapping[str, Any]
     tables: Mapping[str, ValidatedPublicTable]
     raw_manifest: Mapping[str, Any]
+    schema_version: str = pp.SCHEMA_VERSION
+
+
+def _validate_release_url(
+    raw_url: Any, *, clean_origin: str, req_prefix: str, label: str, allow_insecure_http: bool, allow_equals: bool = False, suffix: str | None = None
+) -> tuple[str, str]:
+    clean_url = _validate_http_url(str(raw_url or "").strip(), allow_insecure_http=allow_insecure_http, allow_path=True)
+    if not clean_url.startswith(req_prefix):
+        raise SidecarError(f"Fail-closed URL refusal: {label}.url {clean_url!r} must start with {req_prefix!r}")
+    if suffix is not None and not clean_url.endswith(suffix):
+        raise SidecarError(f"{label}.url {clean_url!r} must end with {suffix!r}")
+    try:
+        rkey = _safe_rel_path(clean_url[len(clean_origin) + 1 :], label=f"{label}.remote_key", allow_equals=allow_equals)
+    except ValueError as exc:
+        raise SidecarError(f"Fail-closed URL refusal: {exc}") from exc
+    if not rkey.startswith("spicyentities/releases/"):
+        raise SidecarError(f"{label} remote_key {rkey!r} must stay under 'spicyentities/releases/'")
+    return clean_url, rkey
+
+
+def _validate_rel_path(raw_path: Any, *, label: str, allow_equals: bool = False, suffix: str | None = None) -> str:
+    try:
+        rel = _safe_rel_path(raw_path if isinstance(raw_path, str) else "", label=label, allow_equals=allow_equals)
+    except ValueError as exc:
+        raise SidecarError(f"Invalid {label}: {exc}") from exc
+    if not rel.startswith("releases/") or (suffix is not None and not rel.endswith(suffix)):
+        raise SidecarError(f"{label} {rel!r} must stay under 'releases/'" + (f" and end with {suffix!r}" if suffix else ""))
+    return rel
+
+
+def _validate_file_pin(
+    entry: Any, *, label: str, suffix: str, clean_origin: str, req_prefix: str, allow_insecure_http: bool, require_rows: bool = False, require_url: bool = False
+) -> None:
+    if not isinstance(entry, Mapping):
+        raise SidecarError(f"{label} must be a JSON object")
+    sha, size = entry.get("sha256"), entry.get("bytes")
+    if not isinstance(sha, str) or not _HEX64_RE.fullmatch(sha):
+        raise SidecarError(f"{label} has invalid sha256: {sha!r}")
+    if not _is_non_bool_int(size) or size <= 0:
+        raise SidecarError(f"{label} has invalid byte size: {size!r}")
+    if require_rows and (not _is_non_bool_int(entry.get("rows")) or entry["rows"] < 0):
+        raise SidecarError(f"{label} has invalid row count: {entry.get('rows')!r}")
+    _validate_rel_path(entry.get("path"), label=f"{label}.path", allow_equals=False, suffix=suffix)
+    if require_url or "url" in entry:
+        _validate_release_url(entry.get("url"), clean_origin=clean_origin, req_prefix=req_prefix, label=label, allow_insecure_http=allow_insecure_http, allow_equals=False, suffix=suffix)
 
 
 def validate_publication_manifest(
@@ -4398,1008 +593,470 @@ def validate_publication_manifest(
     public_dir: Path | None = None,
     allow_insecure_http: bool = False,
 ) -> ValidatedPublication:
-    """Fail-closed validation of ``publication.v1.json`` ensuring strictly publishable-only 12 tables."""
+    """Fail-closed validation of ``publication.v1.json`` or multi-part ``publication.v2.json``."""
     clean_origin = validate_public_base_url(public_base_url, allow_insecure_http=allow_insecure_http)
     if not isinstance(manifest, Mapping):
-        raise SidecarError("publication.v1.json must be a JSON object")
-    if manifest.get("schemaVersion") != pp.SCHEMA_VERSION:
-        raise SidecarError(
-            f"Unsupported publication schemaVersion {manifest.get('schemaVersion')!r}; expected {pp.SCHEMA_VERSION!r}"
-        )
+        raise SidecarError("publication manifest must be a JSON object")
+    schema_version = manifest.get("schemaVersion")
+    if schema_version not in SUPPORTED_PUBLICATION_SCHEMAS:
+        raise SidecarError(f"Unsupported publication schemaVersion {schema_version!r}; expected {pp.SCHEMA_VERSION!r} or {PUBLICATION_V2_SCHEMA_VERSION!r}")
+    is_v2 = schema_version == PUBLICATION_V2_SCHEMA_VERSION
 
     audit = manifest.get("privacyAudit")
     if not isinstance(audit, Mapping) or audit.get("passed") is not True:
-        raise SidecarError(
-            "Fail-closed privacy refusal: publication.v1.json is missing privacyAudit.passed == true"
-        )
-
-    release_id = manifest.get("releaseId")
-    lock_sha256 = manifest.get("lockSha256")
-    published_at = manifest.get("publishedAt")
+        raise SidecarError("Fail-closed privacy refusal: publication manifest is missing privacyAudit.passed == true")
+    release_id, lock_sha256 = manifest.get("releaseId"), manifest.get("lockSha256")
     if not isinstance(release_id, str) or not release_id.strip():
-        raise SidecarError("publication.v1.json missing valid releaseId")
+        raise SidecarError("publication manifest missing valid releaseId")
     if not isinstance(lock_sha256, str) or not _HEX64_RE.fullmatch(lock_sha256):
-        raise SidecarError(f"publication.v1.json has invalid lockSha256: {lock_sha256!r}")
-    eff_published_at = _format_utc_timestamp(_parse_utc_timestamp(str(published_at or ""), label="publishedAt"))
+        raise SidecarError(f"publication manifest has invalid lockSha256: {lock_sha256!r}")
+    eff_published_at = _format_utc_timestamp(_parse_utc_timestamp(str(manifest.get("publishedAt") or ""), label="publishedAt"))
 
     raw_tables = manifest.get("tables")
     if not isinstance(raw_tables, Mapping) or not raw_tables:
-        raise SidecarError("publication.v1.json missing non-empty tables mapping")
-
-    # Fail-closed check for forbidden or non-allowlisted tables
+        raise SidecarError("publication manifest missing non-empty tables mapping")
+    expected_specs = pp.publication_tables(release_id)
+    expected_names = {s.name for s in expected_specs}
     for name in sorted(raw_tables):
         if _is_forbidden_table_name(name):
-            raise SidecarError(
-                f"Fail-closed privacy refusal: forbidden internal/quarantine table {name!r} in publication manifest"
-            )
-        if name not in {s.name for s in pp.publication_tables(release_id)}:
-            raise SidecarError(
-                f"Fail-closed privacy refusal: non-allowlisted table {name!r} in publication manifest"
-            )
+            raise SidecarError(f"Fail-closed privacy refusal: forbidden internal/quarantine table {name!r} in publication manifest")
+        if name not in expected_names:
+            raise SidecarError(f"Fail-closed privacy refusal: non-allowlisted table {name!r} in publication manifest")
+    if missing := sorted(expected_names - set(raw_tables)):
+        raise SidecarError(f"publication manifest is missing required public table(s): {', '.join(missing)}")
 
-    missing_tables = sorted({s.name for s in pp.publication_tables(release_id)} - set(raw_tables))
-    if missing_tables:
-        raise SidecarError(
-            f"publication.v1.json is missing required public table(s): {', '.join(missing_tables)}"
-        )
-
-    required_url_prefix = f"{clean_origin}/spicyentities/releases/"
+    req_prefix = f"{clean_origin}/spicyentities/releases/"
+    resolved_dir = Path(public_dir).resolve(strict=True) if public_dir is not None else None
     validated_tables: dict[str, ValidatedPublicTable] = {}
-    resolved_public_dir = Path(public_dir).resolve(strict=True) if public_dir is not None else None
 
-    for spec in pp.publication_tables(release_id):
-        name = spec.name
-        entry = raw_tables[name]
+    for spec in expected_specs:
+        name, entry = spec.name, raw_tables[spec.name]
         if not isinstance(entry, Mapping):
             raise SidecarError(f"Table entry {name!r} must be a JSON object")
         if entry.get("audience") != "publishable":
-            raise SidecarError(
-                f"Fail-closed privacy refusal: table {name!r} has audience={entry.get('audience')!r}, "
-                "expected 'publishable'"
-            )
-        t_sha = entry.get("sha256")
-        if not isinstance(t_sha, str) or not _HEX64_RE.fullmatch(t_sha):
-            raise SidecarError(f"Table {name!r} has invalid sha256: {t_sha!r}")
-        t_bytes = entry.get("bytes")
-        t_rows = entry.get("rows")
-        if isinstance(t_bytes, bool) or not isinstance(t_bytes, int) or t_bytes <= 0:
+            raise SidecarError(f"Fail-closed privacy refusal: table {name!r} has audience={entry.get('audience')!r}, expected 'publishable'")
+        t_bytes, t_rows = entry.get("bytes"), entry.get("rows")
+        if not _is_non_bool_int(t_bytes) or t_bytes <= 0:
             raise SidecarError(f"Table {name!r} has invalid byte size: {t_bytes!r}")
-        if isinstance(t_rows, bool) or not isinstance(t_rows, int) or t_rows < 0:
+        if not _is_non_bool_int(t_rows) or t_rows < 0:
             raise SidecarError(f"Table {name!r} has invalid row count: {t_rows!r}")
+        sort_key = tuple(str(k) for k in (entry.get("sortKey") or spec.sort_keys))
 
-        raw_url = str(entry.get("url") or "").strip()
-        clean_url = _validate_http_url(raw_url, allow_insecure_http=allow_insecure_http, allow_path=True)
-        if not clean_url.startswith(required_url_prefix):
-            raise SidecarError(
-                f"Fail-closed URL refusal: table {name!r} URL {clean_url!r} must start with {required_url_prefix!r}"
-            )
-        if not clean_url.endswith(f"/{name}.parquet"):
-            raise SidecarError(
-                f"Table {name!r} URL {clean_url!r} must end with '/{name}.parquet'"
-            )
-        remote_key = _safe_rel_path(clean_url[len(clean_origin) + 1 :], label=f"{name}.remote_key", allow_equals=False)
-        if not remote_key.startswith("spicyentities/releases/"):
-            raise SidecarError(f"Table {name!r} remote_key {remote_key!r} must stay under 'spicyentities/releases/'")
+        if is_v2:
+            raw_pkeys = entry.get("partitionKeys", [])
+            if not isinstance(raw_pkeys, list) or not all(isinstance(k, str) and k.strip() for k in raw_pkeys) or len(set(raw_pkeys)) != len(raw_pkeys):
+                raise SidecarError(f"Table {name!r} has invalid partitionKeys: {raw_pkeys!r}")
+            partition_keys = tuple(raw_pkeys)
+            raw_parts = entry.get("parts")
+            if not isinstance(raw_parts, list) or not raw_parts:
+                raise SidecarError(f"Table {name!r} in publication.v2 must declare non-empty parts[]")
+        else:
+            partition_keys = ()
+            raw_parts = [{
+                "partId": "single",
+                "partitionValues": {},
+                "path": entry.get("path"),
+                "url": entry.get("url"),
+                "sha256": entry.get("sha256"),
+                "bytes": t_bytes,
+                "rows": t_rows,
+                "rowGroups": entry.get("rowGroups", 1),
+            }]
 
-        local_path: Path | None = None
-        if resolved_public_dir is not None:
-            rel_path = entry.get("path")
-            if isinstance(rel_path, str) and rel_path.strip():
-                cand = (resolved_public_dir / _safe_rel_path(rel_path, label=f"{name}.path", allow_equals=False)).resolve()
-                try:
-                    cand.relative_to(resolved_public_dir)
-                except ValueError as exc:
-                    raise SidecarError(f"Local table path escapes public_dir: {rel_path!r}") from exc
+        parts: list[ValidatedPublicTablePart] = []
+        seen_ids: set[str] = set()
+        seen_pvals: set[tuple[tuple[str, str], ...]] = set()
+        seen_rkeys: set[str] = set()
+        expected_pkey_set = set(partition_keys)
+        for idx, part in enumerate(raw_parts):
+            if not isinstance(part, Mapping):
+                raise SidecarError(f"Table {name!r}.parts[{idx}] must be a JSON object")
+            pid, p_sha, p_bytes, p_rows = part.get("partId"), part.get("sha256"), part.get("bytes"), part.get("rows")
+            if not isinstance(pid, str) or not pid.strip() or pid in seen_ids:
+                raise SidecarError(f"Table {name!r}.parts[{idx}] has missing or duplicate partId: {pid!r}")
+            seen_ids.add(pid)
+            if not isinstance(p_sha, str) or not _HEX64_RE.fullmatch(p_sha):
+                raise SidecarError(f"Table {name!r} has invalid sha256: {p_sha!r}")
+            if not _is_non_bool_int(p_bytes) or p_bytes <= 0 or not _is_non_bool_int(p_rows) or p_rows < 0:
+                raise SidecarError(f"Table {name!r}.parts[{idx}] has invalid bytes/rows")
+            raw_pvals = part.get("partitionValues", {})
+            if not isinstance(raw_pvals, Mapping):
+                raise SidecarError(f"Table {name!r}.parts[{idx}].partitionValues must be a JSON object")
+            pvals = {str(k): str(v) for k, v in raw_pvals.items()}
+            if set(pvals) != expected_pkey_set:
+                raise SidecarError(f"Table {name!r}.parts[{idx}].partitionValues keys {sorted(pvals)} != {sorted(expected_pkey_set)}")
+            pv_key = tuple(sorted(pvals.items()))
+            if pv_key in seen_pvals:
+                raise SidecarError(f"Table {name!r} has duplicate partitionValues {pvals!r} across parts[]")
+            seen_pvals.add(pv_key)
+            allow_eq = is_v2
+            suffix = f"/{name}.parquet" if (not partition_keys and len(raw_parts) == 1) else ".parquet"
+            p_url, p_rkey = _validate_release_url(part.get("url"), clean_origin=clean_origin, req_prefix=req_prefix, label=f"table {name!r}", allow_insecure_http=allow_insecure_http, allow_equals=allow_eq, suffix=suffix)
+            if p_rkey in seen_rkeys:
+                raise SidecarError(f"Table {name!r} has duplicate remote_key {p_rkey!r}")
+            seen_rkeys.add(p_rkey)
+            if is_v2 and "path" in part:
+                _validate_rel_path(part.get("path"), label=f"{name}.parts[{idx}].path", allow_equals=True, suffix=suffix)
+            local_path: Path | None = None
+            if resolved_dir is not None and isinstance(part.get("path"), str) and part["path"].strip():
+                cand = (resolved_dir / _safe_rel_path(part["path"], label=f"{name}.path", allow_equals=allow_eq)).resolve()
+                if not cand.is_relative_to(resolved_dir):
+                    raise SidecarError(f"Local table path escapes public_dir: {part['path']!r}")
                 if cand.is_file():
                     local_path = cand
+            parts.append(ValidatedPublicTablePart(part_id=pid, remote_key=p_rkey, url=p_url, sha256=p_sha, size=p_bytes, rows=p_rows, row_groups=int(part.get("rowGroups") or 1), partition_values=pvals, local_path=local_path))
 
+        if sum(p.rows for p in parts) != t_rows or sum(p.size for p in parts) != t_bytes:
+            raise SidecarError(f"Table {name!r} parts totals disagree with table rows/bytes")
+        top_sha = entry.get("sha256")
+        if top_sha is not None and (not isinstance(top_sha, str) or not _HEX64_RE.fullmatch(top_sha)):
+            raise SidecarError(f"Table {name!r} has invalid sha256: {top_sha!r}")
+        t_sha = top_sha or (parts[0].sha256 if len(parts) == 1 else sha256("\n".join(f"{p.part_id}:{p.sha256}:{p.size}:{p.rows}" for p in parts).encode("utf-8")).hexdigest())
         validated_tables[name] = ValidatedPublicTable(
-            table_name=name,
-            meta=PUBLIC_TABLE_META[name],
-            remote_key=remote_key,
-            url=clean_url,
-            sha256=t_sha,
-            size=t_bytes,
-            rows=t_rows,
-            row_groups=int(entry.get("rowGroups") or 1),
-            sort_key=tuple(str(k) for k in (entry.get("sortKey") or spec.sort_keys)),
-            local_path=local_path,
+            table_name=name, meta=PUBLIC_TABLE_META[name], remote_key=parts[0].remote_key, url=parts[0].url,
+            sha256=t_sha, size=t_bytes, rows=t_rows, row_groups=sum(p.row_groups for p in parts),
+            sort_key=sort_key, local_path=parts[0].local_path if len(parts) == 1 else None,
+            partition_keys=partition_keys, parts=tuple(parts),
         )
 
-    # Optional additive `searchEntities` pack (ss-dtum): validate fail-closed when present
-    # while keeping backward compatibility with pre-ss-dtum publication.v1.json manifests.
-    search_entities = manifest.get("searchEntities")
-    if search_entities is not None:
-        if not isinstance(search_entities, Mapping):
-            raise SidecarError("publication.v1.json searchEntities must be a JSON object")
-        if search_entities.get("audience") != "publishable":
-            raise SidecarError(
-                f"Fail-closed privacy refusal: searchEntities has audience={search_entities.get('audience')!r}, "
-                "expected 'publishable'"
-            )
-        se_sha = search_entities.get("sha256")
-        if not isinstance(se_sha, str) or not _HEX64_RE.fullmatch(se_sha):
-            raise SidecarError(f"searchEntities has invalid sha256: {se_sha!r}")
-        se_bytes = search_entities.get("bytes")
-        se_rows = search_entities.get("rows")
-        if isinstance(se_bytes, bool) or not isinstance(se_bytes, int) or se_bytes <= 0:
-            raise SidecarError(f"searchEntities has invalid byte size: {se_bytes!r}")
-        if isinstance(se_rows, bool) or not isinstance(se_rows, int) or se_rows < 0:
-            raise SidecarError(f"searchEntities has invalid row count: {se_rows!r}")
-        se_url = _validate_http_url(
-            str(search_entities.get("url") or "").strip(),
-            allow_insecure_http=allow_insecure_http,
-            allow_path=True,
-        )
-        if not se_url.startswith(required_url_prefix):
-            raise SidecarError(
-                f"Fail-closed URL refusal: searchEntities URL {se_url!r} must start with {required_url_prefix!r}"
-            )
-        expected_suffix = f"/{pp.SEARCH_ENTITIES_DIR}/part-{se_sha[:12]}.parquet"
-        if not se_url.endswith(expected_suffix):
-            raise SidecarError(
-                f"searchEntities URL {se_url!r} must end with {expected_suffix!r}"
-            )
-        try:
-            se_remote_key = _safe_rel_path(
-                se_url[len(clean_origin) + 1 :],
-                label="searchEntities.remote_key",
-                allow_equals=False,
-            )
-        except ValueError as exc:
-            raise SidecarError(f"Fail-closed URL refusal: {exc}") from exc
-        if not se_remote_key.startswith("spicyentities/releases/"):
-            raise SidecarError(
-                f"searchEntities remote_key {se_remote_key!r} must stay under 'spicyentities/releases/'"
-            )
-        if "path" in search_entities:
-            raw_se_path = search_entities.get("path")
-            try:
-                se_rel_path = _safe_rel_path(
-                    raw_se_path if isinstance(raw_se_path, str) else "",
-                    label="searchEntities.path",
-                    allow_equals=False,
-                )
-            except ValueError as exc:
-                raise SidecarError(f"Invalid searchEntities.path: {exc}") from exc
-            if not se_rel_path.startswith("releases/") or not se_rel_path.endswith(expected_suffix):
-                raise SidecarError(
-                    f"searchEntities.path {se_rel_path!r} must stay under 'releases/' and end with {expected_suffix!r}"
-                )
-        raw_sources = search_entities.get("sources")
-        if raw_sources is not None:
+    if (se := manifest.get("searchEntities")) is not None:
+        if not isinstance(se, Mapping):
+            raise SidecarError("publication searchEntities must be a JSON object")
+        if se.get("audience") != "publishable":
+            raise SidecarError(f"Fail-closed privacy refusal: searchEntities has audience={se.get('audience')!r}, expected 'publishable'")
+        if not _is_non_bool_int(se.get("bytes")) or se["bytes"] <= 0 or not _is_non_bool_int(se.get("rows")) or se["rows"] < 0:
+            raise SidecarError("searchEntities has invalid bytes/rows")
+        if is_v2 and isinstance(se.get("parts"), list):
+            if not se["parts"]:
+                raise SidecarError("searchEntities.parts must be non-empty")
+            seen_se_pv: set[tuple[tuple[str, str], ...]] = set()
+            s_rows = s_bytes = 0
+            for idx, part in enumerate(se["parts"]):
+                if not isinstance(part, Mapping) or not isinstance(part.get("sha256"), str) or not _HEX64_RE.fullmatch(part["sha256"]):
+                    raise SidecarError(f"searchEntities.parts[{idx}] has invalid sha256")
+                if not _is_non_bool_int(part.get("bytes")) or part["bytes"] <= 0 or not _is_non_bool_int(part.get("rows")) or part["rows"] < 0:
+                    raise SidecarError(f"searchEntities.parts[{idx}] has invalid bytes/rows")
+                pv = tuple(sorted((str(k), str(v)) for k, v in (part.get("partitionValues") or {}).items()))
+                if pv in seen_se_pv:
+                    raise SidecarError(f"searchEntities has duplicate partitionValues {dict(pv)!r}")
+                seen_se_pv.add(pv)
+                sfx = f"/part-{part['sha256'][:12]}.parquet"
+                _validate_release_url(part.get("url"), clean_origin=clean_origin, req_prefix=req_prefix, label=f"searchEntities.parts[{idx}]", allow_insecure_http=allow_insecure_http, allow_equals=True, suffix=sfx)
+                if "path" in part:
+                    _validate_rel_path(part.get("path"), label=f"searchEntities.parts[{idx}].path", allow_equals=True, suffix=sfx)
+                s_rows += part["rows"]
+                s_bytes += part["bytes"]
+            if s_rows != se["rows"] or s_bytes != se["bytes"]:
+                raise SidecarError("searchEntities parts totals disagree with top-level rows/bytes")
+        else:
+            se_sha = se.get("sha256")
+            if not isinstance(se_sha, str) or not _HEX64_RE.fullmatch(se_sha):
+                raise SidecarError(f"searchEntities has invalid sha256: {se_sha!r}")
+            sfx = f"/{pp.SEARCH_ENTITIES_DIR}/part-{se_sha[:12]}.parquet"
+            _validate_release_url(se.get("url"), clean_origin=clean_origin, req_prefix=req_prefix, label="searchEntities", allow_insecure_http=allow_insecure_http, allow_equals=False, suffix=sfx)
+            if "path" in se:
+                _validate_rel_path(se.get("path"), label="searchEntities.path", allow_equals=False, suffix=sfx)
+        if (raw_sources := se.get("sources")) is not None:
             if not isinstance(raw_sources, list) or not raw_sources or not all(isinstance(s, str) for s in raw_sources):
                 raise SidecarError("searchEntities.sources must be a non-empty list of source IDs")
             for src in raw_sources:
                 if _is_forbidden_table_name(src) or src not in pp.SEARCH_ENTITIES_SOURCES:
-                    raise SidecarError(
-                        f"Fail-closed privacy refusal: disallowed searchEntities source {src!r}"
-                    )
-        if "keyEncoding" in search_entities:
-            raw_enc = search_entities.get("keyEncoding")
-            allowed_encs = (
-                dict(pp.SEARCH_ENTITIES_KEY_ENCODING),
-                dict(pp.LEGACY_SEARCH_ENTITIES_KEY_ENCODING),
-            )
+                    raise SidecarError(f"Fail-closed privacy refusal: disallowed searchEntities source {src!r}")
+        if "keyEncoding" in se:
+            raw_enc = se.get("keyEncoding")
+            allowed_encs = (dict(pp.SEARCH_ENTITIES_KEY_ENCODING), dict(pp.LEGACY_SEARCH_ENTITIES_KEY_ENCODING))
             if not isinstance(raw_enc, Mapping) or dict(raw_enc) not in allowed_encs:
-                raise SidecarError(
-                    f"searchEntities.keyEncoding must be one of {allowed_encs!r}, got {raw_enc!r}"
-                )
+                raise SidecarError(f"searchEntities.keyEncoding must be one of {allowed_encs!r}, got {raw_enc!r}")
             if raw_sources is not None and set(raw_enc) != set(raw_sources):
-                raise SidecarError(
-                    f"searchEntities.keyEncoding keys {sorted(raw_enc)} != searchEntities.sources {sorted(raw_sources)}"
-                )
-        if "datasetManifest" in search_entities:
-            dm = search_entities.get("datasetManifest")
-            if not isinstance(dm, Mapping):
-                raise SidecarError("searchEntities.datasetManifest must be a JSON object")
-            dm_sha = dm.get("sha256")
-            if not isinstance(dm_sha, str) or not _HEX64_RE.fullmatch(dm_sha):
-                raise SidecarError(f"searchEntities.datasetManifest has invalid sha256: {dm_sha!r}")
-            dm_bytes = dm.get("bytes")
-            if isinstance(dm_bytes, bool) or not isinstance(dm_bytes, int) or dm_bytes <= 0:
-                raise SidecarError(f"searchEntities.datasetManifest has invalid byte size: {dm_bytes!r}")
-            expected_dm_suffix = f"/{pp.SEARCH_ENTITIES_DIR}/{pp.SEARCH_ENTITIES_DATASET_FILENAME}"
-            raw_dm_path = dm.get("path")
-            try:
-                dm_rel_path = _safe_rel_path(
-                    raw_dm_path if isinstance(raw_dm_path, str) else "",
-                    label="searchEntities.datasetManifest.path",
-                    allow_equals=False,
-                )
-            except ValueError as exc:
-                raise SidecarError(f"Invalid searchEntities.datasetManifest.path: {exc}") from exc
-            if not dm_rel_path.startswith("releases/") or not dm_rel_path.endswith(expected_dm_suffix):
-                raise SidecarError(
-                    f"searchEntities.datasetManifest.path {dm_rel_path!r} must stay under 'releases/' "
-                    f"and end with {expected_dm_suffix!r}"
-                )
-            if "url" in dm:
-                dm_url = _validate_http_url(
-                    str(dm.get("url") or "").strip(),
-                    allow_insecure_http=allow_insecure_http,
-                    allow_path=True,
-                )
-                if not dm_url.startswith(required_url_prefix) or not dm_url.endswith(expected_dm_suffix):
-                    raise SidecarError(
-                        f"Fail-closed URL refusal: searchEntities.datasetManifest.url {dm_url!r} must start with "
-                        f"{required_url_prefix!r} and end with {expected_dm_suffix!r}"
-                    )
-                try:
-                    dm_remote_key = _safe_rel_path(
-                        dm_url[len(clean_origin) + 1 :],
-                        label="searchEntities.datasetManifest.remote_key",
-                        allow_equals=False,
-                    )
-                except ValueError as exc:
-                    raise SidecarError(f"Fail-closed URL refusal: {exc}") from exc
-                if not dm_remote_key.startswith("spicyentities/releases/"):
-                    raise SidecarError(
-                        f"searchEntities.datasetManifest remote_key {dm_remote_key!r} must stay under 'spicyentities/releases/'"
-                    )
+                raise SidecarError(f"searchEntities.keyEncoding keys {sorted(raw_enc)} != searchEntities.sources {sorted(raw_sources)}")
+        if "datasetManifest" in se:
+            _validate_file_pin(se.get("datasetManifest"), label="searchEntities.datasetManifest", suffix=f"/{pp.SEARCH_ENTITIES_DIR}/{pp.SEARCH_ENTITIES_DATASET_FILENAME}", clean_origin=clean_origin, req_prefix=req_prefix, allow_insecure_http=allow_insecure_http)
 
-    coverage_ledger = manifest.get("coverageLedger")
-    if coverage_ledger is not None:
-        if not isinstance(coverage_ledger, Mapping):
-            raise SidecarError("publication.v1.json coverageLedger must be a JSON object")
-        cl_sha = coverage_ledger.get("sha256")
-        if not isinstance(cl_sha, str) or not _HEX64_RE.fullmatch(cl_sha):
-            raise SidecarError(f"coverageLedger has invalid sha256: {cl_sha!r}")
-        cl_bytes = coverage_ledger.get("bytes")
-        if isinstance(cl_bytes, bool) or not isinstance(cl_bytes, int) or cl_bytes <= 0:
-            raise SidecarError(f"coverageLedger has invalid byte size: {cl_bytes!r}")
-        expected_cl_suffix = f"/{pp.COVERAGE_LEDGER_FILENAME}"
-        try:
-            cl_rel_path = _safe_rel_path(
-                coverage_ledger.get("path") if isinstance(coverage_ledger.get("path"), str) else "",
-                label="coverageLedger.path",
-                allow_equals=False,
-            )
-        except ValueError as exc:
-            raise SidecarError(f"Invalid coverageLedger.path: {exc}") from exc
-        if not cl_rel_path.startswith("releases/") or not cl_rel_path.endswith(expected_cl_suffix):
-            raise SidecarError(
-                f"coverageLedger.path {cl_rel_path!r} must stay under 'releases/' and end with {expected_cl_suffix!r}"
-            )
-        if "url" in coverage_ledger:
-            cl_url = _validate_http_url(
-                str(coverage_ledger.get("url") or "").strip(),
-                allow_insecure_http=allow_insecure_http,
-                allow_path=True,
-            )
-            if not cl_url.startswith(required_url_prefix) or not cl_url.endswith(expected_cl_suffix):
-                raise SidecarError(
-                    f"Fail-closed URL refusal: coverageLedger.url {cl_url!r} must start with "
-                    f"{required_url_prefix!r} and end with {expected_cl_suffix!r}"
-                )
-            try:
-                cl_remote_key = _safe_rel_path(
-                    cl_url[len(clean_origin) + 1 :],
-                    label="coverageLedger.remote_key",
-                    allow_equals=False,
-                )
-            except ValueError as exc:
-                raise SidecarError(f"Fail-closed URL refusal: {exc}") from exc
-            if not cl_remote_key.startswith("spicyentities/releases/"):
-                raise SidecarError(
-                    f"coverageLedger remote_key {cl_remote_key!r} must stay under 'spicyentities/releases/'"
-                )
+    if (cl := manifest.get("coverageLedger")) is not None:
+        _validate_file_pin(cl, label="coverageLedger", suffix=f"/{pp.COVERAGE_LEDGER_FILENAME}", clean_origin=clean_origin, req_prefix=req_prefix, allow_insecure_http=allow_insecure_http)
+
+    if is_v2 and (ga := manifest.get("graphArtifacts")) is not None:
+        if not isinstance(ga, Mapping) or ga.get("audience") != "publishable":
+            raise SidecarError("Fail-closed privacy refusal: graphArtifacts must be a publishable JSON object")
+        for gkey, gfile in (("topology", "graph_topology.parquet"), ("nodes", "graph_nodes.parquet")):
+            _validate_file_pin(ga.get(gkey), label=f"graphArtifacts.{gkey}", suffix=f"/{gfile}", clean_origin=clean_origin, req_prefix=req_prefix, allow_insecure_http=allow_insecure_http, require_rows=True)
 
     return ValidatedPublication(
-        release_id=release_id.strip(),
-        lock_sha256=lock_sha256,
-        published_at=eff_published_at,
+        release_id=release_id.strip(), lock_sha256=lock_sha256, published_at=eff_published_at,
         base_url=str(manifest.get("baseUrl") or f"{clean_origin}/spicyentities").rstrip("/"),
-        prefix=str(manifest.get("prefix") or "").strip("/"),
-        public_base_url=clean_origin,
-        privacy_audit=dict(audit),
-        tables=validated_tables,
-        raw_manifest=dict(manifest),
+        prefix=str(manifest.get("prefix") or "").strip("/"), public_base_url=clean_origin,
+        privacy_audit=dict(audit), tables=validated_tables, raw_manifest=dict(manifest), schema_version=schema_version,
     )
 
 
-def _load_datamap_definitions(datamap_dir: Path) -> dict[str, dict[str, Any]]:
-    defs_dir = datamap_dir / "definitions"
-    out: dict[str, dict[str, Any]] = {}
-    if not defs_dir.is_dir():
-        return out
-    for path in sorted(defs_dir.glob("*.json")):
-        out[path.name] = json.loads(path.read_text(encoding="utf-8"))
-    return out
+def _disclosed_field_paths(properties: Sequence[Mapping[str, Any]]) -> list[list[dict[str, Any]]]:
+    paths: list[list[dict[str, Any]]] = []
+    def _walk(node: Mapping[str, Any], prefix: list[dict[str, Any]]) -> None:
+        paths.append(prefix)
+        logical = str(node.get("logicalType") or "").lower()
+        if logical == "object" and isinstance(node.get("properties"), Sequence):
+            for child in node["properties"]:
+                if isinstance(child, Mapping) and "name" in child:
+                    _walk(child, [*prefix, {"field": str(child["name"])}])
+        elif logical == "array" and isinstance(node.get("items"), Mapping):
+            _walk(node["items"], [*prefix, {"each": True}])
+    for prop in properties:
+        if isinstance(prop, Mapping) and "name" in prop:
+            _walk(prop, [{"field": str(prop["name"])}])
+    return paths
 
 
 _PUBLIC_SUPPLEMENTAL_CONCEPTS: Mapping[tuple[str, str], tuple[str, str, str]] = {
-    (
-        "witness_appearance_decisions",
-        "lda_lobbyist_id",
-    ): (
-        "urn:ddk:lobbying:concept:lda-lobbyist-id",
-        "identifier",
-        "Senate Lobbying Disclosure Act identifier for a registered individual lobbyist.",
-    ),
-    (
-        "witness_appearance_decisions",
-        "meeting_event_id",
-    ): (
-        "urn:ddk:legislative:concept:event-id",
-        "identifier",
-        "Congress.gov identifier for a congressional meeting or hearing.",
-    ),
-    (
-        "witness_appearance_decisions",
-        "house_event_id",
-    ): (
-        "urn:ddk:legislative:concept:event-id",
-        "identifier",
-        "Congress.gov identifier for a congressional meeting or hearing.",
-    ),
-    (
-        "organization_crosswalk",
-        "agency_id",
-    ): (
-        "urn:ddk:regulatory:concept:federal-register-agency",
-        "identifier",
-        "Agency slug as represented by the Federal Register's agency registry.",
-    ),
-    (
-        "federal_agencies",
-        "agency_id",
-    ): (
-        "urn:ddk:regulatory:concept:federal-register-agency",
-        "identifier",
-        "Agency slug as represented by the Federal Register's agency registry.",
-    ),
+    ("witness_appearance_decisions", "lda_lobbyist_id"): ("urn:ddk:lobbying:concept:lda-lobbyist-id", "identifier", "Senate Lobbying Disclosure Act identifier for a registered individual lobbyist."),
+    ("witness_appearance_decisions", "meeting_event_id"): ("urn:ddk:legislative:concept:event-id", "identifier", "Congress.gov identifier for a congressional meeting or hearing."),
+    ("witness_appearance_decisions", "house_event_id"): ("urn:ddk:legislative:concept:event-id", "identifier", "Congress.gov identifier for a congressional meeting or hearing."),
+    ("organization_crosswalk", "agency_id"): ("urn:ddk:regulatory:concept:federal-register-agency", "identifier", "Agency slug as represented by the Federal Register's agency registry."),
+    ("federal_agencies", "agency_id"): ("urn:ddk:regulatory:concept:federal-register-agency", "identifier", "Agency slug as represented by the Federal Register's agency registry."),
 }
+_ARROW_PHYS: Mapping[str, str] = {"string": "utf8", "integer": "int64", "number": "float64", "boolean": "bool", "date": "date32", "timestamp": "timestamp<microsecond,UTC>"}
 
 
-def _convert_property_for_public_odcs(
-    prop: Mapping[str, Any],
-    definitions_by_filename: Mapping[str, Mapping[str, Any]],
-    *,
-    table_name: str = "",
-) -> dict[str, Any]:
-    """Convert a SpicyEntities SQL-typed ODCS property into a self-contained DDK Arrow-profile property."""
+def _convert_property_for_public_odcs(prop: Mapping[str, Any], defs: Mapping[str, Mapping[str, Any]], *, table_name: str = "") -> dict[str, Any]:
     out = deepcopy(dict(prop))
     logical = out.get("logicalType")
-    if logical == "string":
-        out["physicalType"] = "utf8"
-    elif logical == "integer":
-        out["physicalType"] = "int64"
-    elif logical == "number":
-        out["physicalType"] = "float64"
-    elif logical == "boolean":
-        out["physicalType"] = "bool"
-    elif logical == "date":
-        out["physicalType"] = "date32"
-    elif logical == "timestamp":
-        out["physicalType"] = "timestamp<microsecond,UTC>"
+    if logical in _ARROW_PHYS:
+        out["physicalType"] = _ARROW_PHYS[logical]
     elif logical == "array":
-        raw_items = out.get("items")
-        if isinstance(raw_items, Mapping):
-            converted_items = _convert_property_for_public_odcs(
-                raw_items,
-                definitions_by_filename,
-                table_name="",
-            )
-            out["items"] = converted_items
-            item_phys = converted_items.get("physicalType")
-            if isinstance(item_phys, str) and item_phys.strip():
-                out["physicalType"] = f"list<{item_phys.strip()}>"
-            else:
-                out["physicalType"] = "list"
+        if isinstance(raw_items := out.get("items"), Mapping):
+            items = _convert_property_for_public_odcs(raw_items, defs)
+            out["items"] = items
+            item_phys = items.get("physicalType")
+            out["physicalType"] = f"list<{item_phys.strip()}>" if isinstance(item_phys, str) and item_phys.strip() else "list"
         else:
             out["physicalType"] = "list"
-
-    # Resolve local ../definitions/<file>.json references into inline DDK concept customProperties
-    custom_props: list[dict[str, Any]] = [
-        deepcopy(cp) for cp in (out.get("customProperties") or ()) if isinstance(cp, Mapping)
-    ]
-    existing_ddk_props = {
-        cp.get("property") for cp in custom_props if cp.get("vendor") == "ddk" and isinstance(cp.get("property"), str)
-    }
-    raw_auth = out.get("authoritativeDefinitions") or ()
-    for item in raw_auth:
-        if not isinstance(item, Mapping):
-            continue
-        url_val = str(item.get("url") or "").strip()
-        if item.get("type") == "definition" and url_val.startswith("../definitions/"):
-            fname = url_val.removeprefix("../definitions/")
-            def_doc = definitions_by_filename.get(fname)
-            if def_doc is not None:
-                if "conceptDescription" not in existing_ddk_props and isinstance(def_doc.get("description"), str):
-                    custom_props.append(
-                        {"vendor": "ddk", "property": "conceptDescription", "value": def_doc["description"].strip()}
-                    )
-                    existing_ddk_props.add("conceptDescription")
-                for cp in def_doc.get("customProperties") or ():
-                    if isinstance(cp, Mapping) and cp.get("vendor") == "ddk":
-                        pname = cp.get("property")
-                        if isinstance(pname, str) and pname not in existing_ddk_props:
-                            custom_props.append(deepcopy(dict(cp)))
-                            existing_ddk_props.add(pname)
-    supplemental = _PUBLIC_SUPPLEMENTAL_CONCEPTS.get((table_name, str(out.get("name") or "")))
-    if supplemental is not None and "concept" not in existing_ddk_props:
-        c_iri, c_kind, c_desc = supplemental
-        custom_props.append({"vendor": "ddk", "property": "concept", "value": c_iri})
-        custom_props.append({"vendor": "ddk", "property": "conceptKind", "value": c_kind})
-        custom_props.append({"vendor": "ddk", "property": "conceptDescription", "value": c_desc})
-        existing_ddk_props.update({"concept", "conceptKind", "conceptDescription"})
-    # Strip local relative authoritativeDefinitions (concept links are re-attached cleanly during staging)
+    cprops = [deepcopy(cp) for cp in (out.get("customProperties") or ()) if isinstance(cp, Mapping)]
+    seen = {cp.get("property") for cp in cprops if cp.get("vendor") == "ddk" and isinstance(cp.get("property"), str)}
+    for item in out.get("authoritativeDefinitions") or ():
+        if isinstance(item, Mapping) and item.get("type") == "definition" and str(item.get("url") or "").strip().startswith("../definitions/"):
+            def_doc = defs.get(str(item["url"]).strip().removeprefix("../definitions/"))
+            if def_doc is None:
+                continue
+            if "conceptDescription" not in seen and isinstance(def_doc.get("description"), str):
+                cprops.append({"vendor": "ddk", "property": "conceptDescription", "value": def_doc["description"].strip()})
+                seen.add("conceptDescription")
+            for cp in def_doc.get("customProperties") or ():
+                if isinstance(cp, Mapping) and cp.get("vendor") == "ddk" and isinstance(cp.get("property"), str) and cp["property"] not in seen:
+                    cprops.append(deepcopy(dict(cp)))
+                    seen.add(cp["property"])
+    if (supp := _PUBLIC_SUPPLEMENTAL_CONCEPTS.get((table_name, str(out.get("name") or "")))) and "concept" not in seen:
+        cprops.extend([{"vendor": "ddk", "property": k, "value": v} for k, v in zip(("concept", "conceptKind", "conceptDescription"), supp, strict=True)])
     out.pop("authoritativeDefinitions", None)
-    if custom_props:
-        out["customProperties"] = custom_props
+    if cprops:
+        out["customProperties"] = cprops
     else:
         out.pop("customProperties", None)
     return out
 
 
-def load_public_odcs_contracts(
-    *,
-    release_id: str = "",
-    datamap_dir: Path = REPO_ROOT / "datamap",
-    version: str = DEFAULT_VERSION,
-) -> dict[str, dict[str, Any]]:
+def load_public_odcs_contracts(*, release_id: str = "", datamap_dir: Path = REPO_ROOT / "datamap", version: str = DEFAULT_VERSION) -> dict[str, dict[str, Any]]:
     """Build clean ODCS ``v3.2.0`` contracts for the hosted public tables and 13 public L1 upstream registries."""
-    source_path = datamap_dir / "source" / "registries.odcs.json"
-    linked_path = datamap_dir / "linked" / "linked.odcs.json"
-    answers_path = datamap_dir / "answers" / "answers.odcs.json"
-    if not source_path.is_file() or not linked_path.is_file() or not answers_path.is_file():
+    paths = (datamap_dir / "source/registries.odcs.json", datamap_dir / "linked/linked.odcs.json", datamap_dir / "answers/answers.odcs.json")
+    if not all(p.is_file() for p in paths):
         raise SidecarError(f"Missing SpicyEntities ODCS contracts under {datamap_dir}")
-
-    source_doc = json.loads(source_path.read_text(encoding="utf-8"))
-    linked_doc = json.loads(linked_path.read_text(encoding="utf-8"))
-    answers_doc = json.loads(answers_path.read_text(encoding="utf-8"))
-    raw_schemas: dict[str, Mapping[str, Any]] = {}
-    for doc in (source_doc, linked_doc, answers_doc):
-        for s_obj in doc.get("schema") or ():
-            if isinstance(s_obj, Mapping) and isinstance(s_obj.get("name"), str):
-                raw_schemas[s_obj["name"]] = s_obj
-
-    definitions = _load_datamap_definitions(datamap_dir)
-    contracts: dict[str, dict[str, Any]] = {}
-
-    # Keep the immutable schemas of earlier public files. Never infer columns from
-    # whatever happens to be in an input file, which would bypass parity checks.
+    raw_schemas = {s["name"]: s for p in paths for s in (json.loads(p.read_text(encoding="utf-8")).get("schema") or ()) if isinstance(s, Mapping) and isinstance(s.get("name"), str)}
+    defs_dir = datamap_dir / "definitions"
+    defs = {p.name: json.loads(p.read_text(encoding="utf-8")) for p in sorted(defs_dir.glob("*.json"))} if defs_dir.is_dir() else {}
     revision = pp.seed_revision(release_id)
     introduced = {
-        ("person_crosswalk", "icpsr_id"): 52,
-        ("projected_relationships", "date_precision"): 54,
-        ("entity_identifiers", "audience"): 68,
-        ("projected_relationships", "observation_span_mismatch"): 68,
-        ("person_crosswalk", "fec_candidate_ids"): 68,
-        ("person_crosswalk", "has_multiple_fec_candidates"): 68,
-        ("person_crosswalk", "icpsr_ids"): 68,
-        ("organization_crosswalk", "regulations_gov_agency_codes"): 68,
+        ("person_crosswalk", "icpsr_id"): 52, ("projected_relationships", "date_precision"): 54,
+        ("entity_identifiers", "audience"): 68, ("projected_relationships", "observation_span_mismatch"): 68,
+        ("person_crosswalk", "fec_candidate_ids"): 68, ("person_crosswalk", "has_multiple_fec_candidates"): 68,
+        ("person_crosswalk", "icpsr_ids"): 68, ("organization_crosswalk", "regulations_gov_agency_codes"): 68,
     }
-    # Retired historical columns spliced back strictly for immutable historical revisions
-    # that shipped them on disk (seed-v54..seed-v68). Each release emits an independent
-    # standalone Iceberg metadata.json with schema.name-mapping.default (not a shared
-    # multi-snapshot evolution chain), so the sequential field-ID shift on
-    # projected_relationships (last-column-id 23 -> 22 on seed-v69+) is valid.
-    retired: tuple[tuple[str, int, int, str, Mapping[str, Any]], ...] = (
-        (
-            "projected_relationships",
-            54,
-            68,
-            "date_precision",
-            {
-                "name": "episode_evidence",
-                "logicalType": "string",
-                "physicalType": "VARCHAR",
-                "description": (
-                    "Publishable episodes separated by ASCII 30. Fields separated by ASCII 31 "
-                    "are valid_from, valid_through (blank if open), date_precision, "
-                    "validity_basis, asserted_by and evidence_locator."
-                ),
-            },
-        ),
-    )
-    ordered_names = [*(spec.name for spec in pp.publication_tables(release_id)), *PUBLIC_L1_SOURCE_META.keys()]
-    for table_name in ordered_names:
-        if table_name not in raw_schemas:
-            raise SidecarError(f"Public table {table_name!r} missing from {datamap_dir} ODCS contracts")
-        meta = ALL_PUBLIC_CATALOG_META[table_name]
-        raw_schema = raw_schemas[table_name]
-        raw_props: list[Mapping[str, Any]] = [
-            prop
-            for prop in (raw_schema.get("properties") or ())
-            if isinstance(prop, Mapping)
-            and (revision is None or introduced.get((table_name, prop["name"]), 0) <= revision)
-        ]
-        if revision is not None:
-            for ret_table, first_rev, last_rev, after_col, ret_prop in retired:
-                if ret_table == table_name and first_rev <= revision <= last_rev:
-                    if not any(p.get("name") == ret_prop["name"] for p in raw_props):
-                        insert_at = next(
-                            (idx + 1 for idx, p in enumerate(raw_props) if p.get("name") == after_col),
-                            len(raw_props),
-                        )
-                        raw_props.insert(insert_at, ret_prop)
-        converted_props = [
-            _convert_property_for_public_odcs(prop, definitions, table_name=table_name)
-            for prop in raw_props
-        ]
-        tags = [
-            "ddk-domain:spicyentities",
-            "audience:publishable",
-            f"layer:{meta.layer}",
-        ]
-        if not meta.hosted_parquet:
-            tags.append("custody:upstream-reference")
-        schema_obj: dict[str, Any] = {
-            "id": table_name,
-            "name": table_name,
-            "businessName": meta.title,
-            "logicalType": "object",
-            "physicalType": "table",
-            "dataGranularityDescription": str(
-                raw_schema.get("dataGranularityDescription") or meta.purpose
-            ),
-            "description": meta.purpose,
+    # Historical column spliced back strictly for immutable releases seed-v54..seed-v68.
+    retired_ep_ev = {
+        "name": "episode_evidence", "logicalType": "string", "physicalType": "VARCHAR",
+        "description": "Publishable episodes separated by ASCII 30. Fields separated by ASCII 31 are valid_from, valid_through (blank if open), date_precision, validity_basis, asserted_by and evidence_locator.",
+    }
+    contracts: dict[str, dict[str, Any]] = {}
+    for tname in [*(s.name for s in pp.publication_tables(release_id)), *PUBLIC_L1_SOURCE_META.keys()]:
+        if tname not in raw_schemas:
+            raise SidecarError(f"Public table {tname!r} missing from {datamap_dir} ODCS contracts")
+        meta, raw_schema = ALL_PUBLIC_CATALOG_META[tname], raw_schemas[tname]
+        raw_props = [p for p in (raw_schema.get("properties") or ()) if isinstance(p, Mapping) and (revision is None or introduced.get((tname, p["name"]), 0) <= revision)]
+        if revision is not None and tname == "projected_relationships" and 54 <= revision <= 68 and not any(p.get("name") == "episode_evidence" for p in raw_props):
+            idx = next((i + 1 for i, p in enumerate(raw_props) if p.get("name") == "date_precision"), len(raw_props))
+            raw_props.insert(idx, retired_ep_ev)
+        tags = ["ddk-domain:spicyentities", "audience:publishable", f"layer:{meta.layer}", *(() if meta.hosted_parquet else ("custody:upstream-reference",))]
+        contracts[tname] = {
+            "apiVersion": "v3.2.0", "kind": "DataContract", "id": f"urn:spicyentities:contract:{meta.alias}",
+            "version": version, "name": meta.title, "status": "active", "domain": "spicyentities",
+            "description": {"purpose": meta.purpose, "usage": meta.usage, "limitations": meta.limitations},
             "tags": tags,
-            "properties": converted_props,
-        }
-        contracts[table_name] = {
-            "apiVersion": "v3.2.0",
-            "kind": "DataContract",
-            "id": f"urn:spicyentities:contract:{meta.alias}",
-            "version": version,
-            "name": meta.title,
-            "status": "active",
-            "domain": "spicyentities",
-            "description": {
-                "purpose": meta.purpose,
-                "usage": meta.usage,
-                "limitations": meta.limitations,
-            },
-            "tags": tags,
-            "schema": [schema_obj],
+            "schema": [{
+                "id": tname, "name": tname, "businessName": meta.title, "logicalType": "object", "physicalType": "table",
+                "dataGranularityDescription": str(raw_schema.get("dataGranularityDescription") or meta.purpose),
+                "description": meta.purpose, "tags": tags,
+                "properties": [_convert_property_for_public_odcs(p, defs, table_name=tname) for p in raw_props],
+            }],
         }
     return contracts
 
 
-def _synthesize_concept_definitions(
-    contracts: Mapping[str, Mapping[str, Any]],
-    reserved_aliases: set[str],
-) -> list[dict[str, Any]]:
-    """Synthesize standalone DDK ``kind: definition`` artifacts from ODCS ``ddk.concept`` annotations."""
+def _synthesize_concept_definitions(contracts: Mapping[str, Mapping[str, Any]], reserved_aliases: set[str]) -> list[dict[str, Any]]:
     by_iri: dict[str, dict[str, Any]] = {}
     for contract in contracts.values():
-        schema_obj = (contract.get("schema") or [{}])[0]
-        for prop in schema_obj.get("properties") or ():
+        for prop in ((contract.get("schema") or [{}])[0]).get("properties") or ():
             if not isinstance(prop, Mapping):
                 continue
-            cp_concept: str | None = None
-            cp_kind: str | None = None
-            cp_desc: str | None = None
-            cp_exact: list[str] = []
-            cp_close: list[str] = []
+            iri = kind = desc = None
+            exact: list[str] = []
+            close: list[str] = []
             for cp in prop.get("customProperties") or ():
                 if not isinstance(cp, Mapping) or cp.get("vendor") != "ddk":
                     continue
-                pname = cp.get("property")
-                val = cp.get("value")
+                pname, val = cp.get("property"), cp.get("value")
                 if pname == "concept" and isinstance(val, str) and val.strip():
-                    cp_concept = val.strip()
+                    iri = val.strip()
                 elif pname == "conceptKind" and val in {"identifier", "attribute"}:
-                    cp_kind = val
+                    kind = val
                 elif pname == "conceptDescription" and isinstance(val, str) and val.strip():
-                    cp_desc = val.strip()
+                    desc = val.strip()
                 elif pname in {"exactMatch", "closeMatch"}:
                     vals = [val] if isinstance(val, str) else list(val) if isinstance(val, Sequence) else []
-                    cleaned = [v.strip() for v in vals if isinstance(v, str) and v.strip()]
-                    if pname == "exactMatch":
-                        cp_exact.extend(cleaned)
-                    else:
-                        cp_close.extend(cleaned)
-            if cp_concept is not None:
-                bucket = by_iri.setdefault(
-                    cp_concept,
-                    {"kinds": [], "descriptions": [], "exact": set(), "close": set()},
-                )
-                if cp_kind is not None:
-                    bucket["kinds"].append(cp_kind)
-                if cp_desc is not None:
-                    bucket["descriptions"].append(cp_desc)
-                bucket["exact"].update(cp_exact)
-                bucket["close"].update(cp_close)
-
-    used_aliases = set(reserved_aliases) | {"product"}
-    synthesized: list[dict[str, Any]] = []
-    for concept_iri in sorted(by_iri):
-        info = by_iri[concept_iri]
-        tail = re.sub(r"[^a-z0-9-]+", "-", concept_iri.rsplit(":", 1)[-1].lower()).strip("-") or "concept"
-        alias = f"concept-{tail}"
-        suffix = 2
-        while alias in used_aliases:
-            alias = f"concept-{tail}-{suffix}"
-            suffix += 1
-        used_aliases.add(alias)
-        concept_kind = info["kinds"][0] if info["kinds"] else "attribute"
-        custom_props: list[dict[str, Any]] = [
-            {"vendor": "ddk", "property": "concept", "value": concept_iri},
-            {"vendor": "ddk", "property": "conceptKind", "value": concept_kind},
-        ]
-        extra_ids: set[str] = {concept_iri}
-        if info["exact"]:
-            sorted_exact = sorted(info["exact"])
-            custom_props.append({"vendor": "ddk", "property": "exactMatch", "value": sorted_exact})
-            extra_ids.update(sorted_exact)
-        if info["close"]:
-            sorted_close = sorted(info["close"])
-            custom_props.append({"vendor": "ddk", "property": "closeMatch", "value": sorted_close})
-            extra_ids.update(sorted_close)
-        def_doc: dict[str, Any] = {
-            **({"description": info["descriptions"][0]} if info["descriptions"] else {}),
-            "customProperties": custom_props,
-        }
-        synthesized.append(
-            {
-                "alias": alias,
-                "concept": concept_iri,
-                "conceptKind": concept_kind,
-                "document": def_doc,
-                "extra_ids": sorted(extra_ids),
-            }
-        )
-    return synthesized
+                    (exact if pname == "exactMatch" else close).extend(v.strip() for v in vals if isinstance(v, str) and v.strip())
+            if iri is not None:
+                b = by_iri.setdefault(iri, {"kinds": [], "descriptions": [], "exact": set(), "close": set()})
+                if kind:
+                    b["kinds"].append(kind)
+                if desc:
+                    b["descriptions"].append(desc)
+                b["exact"].update(exact)
+                b["close"].update(close)
+    used = set(reserved_aliases) | {"product"}
+    out: list[dict[str, Any]] = []
+    for iri in sorted(by_iri):
+        info = by_iri[iri]
+        tail = re.sub(r"[^a-z0-9-]+", "-", iri.rsplit(":", 1)[-1].lower()).strip("-") or "concept"
+        alias, n = f"concept-{tail}", 2
+        while alias in used:
+            alias, n = f"concept-{tail}-{n}", n + 1
+        used.add(alias)
+        ckind = info["kinds"][0] if info["kinds"] else "attribute"
+        cprops: list[dict[str, Any]] = [{"vendor": "ddk", "property": "concept", "value": iri}, {"vendor": "ddk", "property": "conceptKind", "value": ckind}]
+        extra: set[str] = {iri}
+        for mk in ("exactMatch", "closeMatch"):
+            if info[mk.removesuffix("Match")]:
+                vals = sorted(info[mk.removesuffix("Match")])
+                cprops.append({"vendor": "ddk", "property": mk, "value": vals})
+                extra.update(vals)
+        doc = {**({"description": info["descriptions"][0]} if info["descriptions"] else {}), "customProperties": cprops}
+        out.append({"alias": alias, "concept": iri, "conceptKind": ckind, "document": doc, "extra_ids": sorted(extra)})
+    return out
 
 
 def _attach_concept_links(contract_doc: dict[str, Any], concept_alias_by_iri: Mapping[str, str]) -> None:
-    """Attach relative ``../definitions/<alias>.json`` definition links to properties carrying ``ddk.concept``."""
     for schema_obj in contract_doc.get("schema") or ():
         if not isinstance(schema_obj, dict):
             continue
         for prop in schema_obj.get("properties") or ():
             if not isinstance(prop, dict):
                 continue
-            concept_iri = next(
-                (
-                    cp.get("value").strip()
-                    for cp in (prop.get("customProperties") or ())
-                    if isinstance(cp, Mapping)
-                    and cp.get("vendor") == "ddk"
-                    and cp.get("property") == "concept"
-                    and isinstance(cp.get("value"), str)
-                    and cp.get("value").strip()
-                ),
-                None,
-            )
-            if concept_iri and concept_iri in concept_alias_by_iri:
-                alias = concept_alias_by_iri[concept_iri]
-                prop["authoritativeDefinitions"] = [
-                    {"type": "definition", "url": f"../definitions/{alias}.json"}
-                ]
+            iri = next((cp["value"].strip() for cp in (prop.get("customProperties") or ()) if isinstance(cp, Mapping) and cp.get("vendor") == "ddk" and cp.get("property") == "concept" and isinstance(cp.get("value"), str) and cp["value"].strip()), None)
+            if iri and iri in concept_alias_by_iri:
+                prop["authoritativeDefinitions"] = [{"type": "definition", "url": f"../definitions/{concept_alias_by_iri[iri]}.json"}]
 
 
-def _build_public_discovery_extension(
-    *,
-    publication: ValidatedPublication,
-    contracts: Mapping[str, Mapping[str, Any]],
-    contract_sha256_by_table: Mapping[str, str],
-    observed_at: str,
-    version: str,
-) -> dict[str, Any]:
-    """Build ``urn:ddk:publisher:discovery`` (schemaVersion 1) strictly filtered to the public tables."""
-    pub_manifest_url = f"{publication.base_url.rstrip('/')}/publication.v1.json"
-    evidence = [
-        {
-            "label": f"SpicyEntities public publication manifest ({publication.release_id})",
-            "url": pub_manifest_url,
-            "sourceVersion": publication.release_id,
-        }
-    ]
+def _build_public_discovery_extension(*, publication: ValidatedPublication, contracts: Mapping[str, Mapping[str, Any]], contract_sha256_by_table: Mapping[str, str], observed_at: str, version: str) -> dict[str, Any]:
+    mname = "publication.v2.json" if publication.schema_version == PUBLICATION_V2_SCHEMA_VERSION else "publication.v1.json"
+    evidence = [{"label": f"SpicyEntities public publication manifest ({publication.release_id})", "url": f"{publication.base_url.rstrip('/')}/{mname}", "sourceVersion": publication.release_id}]
     coverage = {
-        "population": (
-            "Publishable U.S. civic people (legislators, federal judges, owner-ratified congressional "
-            "witnesses) and organizations (federal agencies, congressional committees, courts, SAM.gov "
-            "registrants, SEC filers, FEC political committees, lobbying firms, schools, and banks)."
-        ),
-        "inclusion": (
-            f"Strictly audience='publishable' records from certified release {publication.release_id} "
-            f"(lock SHA-256 {publication.lock_sha256[:16]}), audited fail-closed before publication."
-        ),
+        "population": "Publishable U.S. civic people (legislators, federal judges, owner-ratified congressional witnesses) and organizations (federal agencies, congressional committees, courts, SAM.gov registrants, SEC filers, FEC political committees, lobbying firms, schools, and banks).",
+        "inclusion": f"Strictly audience='publishable' records from certified release {publication.release_id} (lock SHA-256 {publication.lock_sha256[:16]}), audited fail-closed before publication.",
         "exclusions": STATUTORY_BOUNDARIES_DISCLOSURE,
     }
-
-    def _dataset_target(table_name: str) -> dict[str, Any]:
-        meta = ALL_PUBLIC_CATALOG_META[table_name]
-        contract = contracts[table_name]
-        return {
-            "kind": "dataset",
-            "datasetId": meta.catalog_id,
-            "definition": {
-                "contractId": str(contract["id"]),
-                "version": str(contract.get("version") or version),
-                "object": table_name,
-                "sourceSha256": contract_sha256_by_table[table_name],
-            },
-        }
-
-    upstream_coverage = {
-        "population": (
-            "Public U.S. federal bulk registry feeds ingested as upstream L1 inputs into the "
-            "SpicyEntities entity spine."
-        ),
-        "inclusion": (
-            f"Metadata and ODCS schema declarations for the 13 non-sensitive public federal "
-            f"registries feeding certified release {publication.release_id}; rows remain hosted "
-            f"by each upstream federal publisher rather than re-hosted as Parquet."
-        ),
+    upstream_cov = {
+        "population": "Public U.S. federal bulk registry feeds ingested as upstream L1 inputs into the SpicyEntities entity spine.",
+        "inclusion": f"Metadata and ODCS schema declarations for the 13 non-sensitive public federal registries feeding certified release {publication.release_id}; rows remain hosted by each upstream federal publisher rather than re-hosted as Parquet.",
         "exclusions": STATUTORY_BOUNDARIES_DISCLOSURE,
     }
-
-    def _dataset_terms(table_name: str, meta: PublicTableMeta) -> list[dict[str, str]]:
+    def _tgt(tn: str) -> dict[str, Any]:
+        meta, c = ALL_PUBLIC_CATALOG_META[tn], contracts[tn]
+        return {"kind": "dataset", "datasetId": meta.catalog_id, "definition": {"contractId": str(c["id"]), "version": str(c.get("version") or version), "object": tn, "sourceSha256": contract_sha256_by_table[tn]}}
+    def _terms(tn: str, meta: PublicTableMeta) -> list[dict[str, str]]:
         if meta.hosted_parquet:
-            return [
-                {
-                    "label": (
-                        "Derived civic entity crosswalk combining U.S. federal public-domain works "
-                        "(17 U.S.C. § 105) and CC0 1.0 registries (ROR, Wikidata, congress-legislators); "
-                        "subject to statutory restrictions in cautions (52 U.S.C. § 30111(a)(4), 5 U.S.C. § 13107)"
-                    ),
-                    "scope": "derivedView",
-                    "url": "https://creativecommons.org/publicdomain/zero/1.0/",
-                }
-            ]
-        if table_name == "bioguide_members_ref":
-            return [
-                {
-                    "label": (
-                        "U.S. federal government work (17 U.S.C. § 105) combined with CC0 1.0 "
-                        "community enrichment (unitedstates/congress-legislators)"
-                    ),
-                    "scope": "data",
-                    "url": "https://creativecommons.org/publicdomain/zero/1.0/",
-                }
-            ]
-        if table_name in {"fec_candidates_ref", "fec_committees_ref"}:
-            return [
-                {
-                    "label": (
-                        "U.S. federal government work (17 U.S.C. § 105); subject to statutory "
-                        "restrictions under 52 U.S.C. § 30111(a)(4) (see cautions)"
-                    ),
-                    "scope": "data",
-                    "url": "https://www.law.cornell.edu/uscode/text/52/30111",
-                }
-            ]
-        return [
-            {
-                "label": (
-                    "U.S. federal government work (public domain under 17 U.S.C. § 105); "
-                    "check statutory restrictions and scope notes in cautions"
-                ),
-                "scope": "data",
-                "url": "https://www.law.cornell.edu/uscode/text/17/105",
-            }
-        ]
+            return [{"label": "Derived civic entity crosswalk combining U.S. federal public-domain works (17 U.S.C. § 105) and CC0 1.0 registries (ROR, Wikidata, congress-legislators); subject to statutory restrictions in cautions (52 U.S.C. § 30111(a)(4), 5 U.S.C. § 13107)", "scope": "derivedView", "url": "https://creativecommons.org/publicdomain/zero/1.0/"}]
+        if tn == "bioguide_members_ref":
+            return [{"label": "U.S. federal government work (17 U.S.C. § 105) combined with CC0 1.0 community enrichment (unitedstates/congress-legislators)", "scope": "data", "url": "https://creativecommons.org/publicdomain/zero/1.0/"}]
+        if tn in {"fec_candidates_ref", "fec_committees_ref"}:
+            return [{"label": "U.S. federal government work (17 U.S.C. § 105); subject to statutory restrictions under 52 U.S.C. § 30111(a)(4) (see cautions)", "scope": "data", "url": "https://www.law.cornell.edu/uscode/text/52/30111"}]
+        return [{"label": "U.S. federal government work (public domain under 17 U.S.C. § 105); check statutory restrictions and scope notes in cautions", "scope": "data", "url": "https://www.law.cornell.edu/uscode/text/17/105"}]
 
     records: list[dict[str, Any]] = []
-    for tname in [*(spec.name for spec in pp.publication_tables(publication.release_id)), *PUBLIC_L1_SOURCE_META.keys()]:
-        meta = ALL_PUBLIC_CATALOG_META[tname]
-        record: dict[str, Any] = {
-            "target": _dataset_target(tname),
-            "coverage": coverage if meta.hosted_parquet else upstream_coverage,
-            "dates": [{"kind": "dataUpdated", "value": observed_at}],
-            "publishers": [
-                {
-                    "name": meta.publisher_name,
-                }
-            ],
-            "terms": _dataset_terms(tname, meta),
-            "cautions": [
-                {
-                    "summary": meta.caution_summary,
-                    "details": meta.limitations,
-                    "evidence": evidence,
-                }
-            ],
-            "unknowns": [
-                {
-                    "fact": "External registry completeness",
-                    "reason": (
-                        "Records reflect the pinned public release snapshot rather than a live "
-                        "upstream query; unacquired external registries and internal_evidence_only "
-                        "records are absent."
-                        if meta.hosted_parquet
-                        else (
-                            "Upstream bulk registry rows are not re-hosted in SpicyEntities; "
-                            "inspect the linked L3/L4 tables for live queryable publishable records."
-                        )
-                    ),
-                }
-            ],
+    for tn in [*(s.name for s in pp.publication_tables(publication.release_id)), *PUBLIC_L1_SOURCE_META.keys()]:
+        meta = ALL_PUBLIC_CATALOG_META[tn]
+        rec: dict[str, Any] = {
+            "target": _tgt(tn), "coverage": coverage if meta.hosted_parquet else upstream_cov,
+            "dates": [{"kind": "dataUpdated", "value": observed_at}], "publishers": [{"name": meta.publisher_name}],
+            "terms": _terms(tn, meta), "cautions": [{"summary": meta.caution_summary, "details": meta.limitations, "evidence": evidence}],
+            "unknowns": [{"fact": "External registry completeness", "reason": "Records reflect the pinned public release snapshot rather than a live upstream query; unacquired external registries and internal_evidence_only records are absent." if meta.hosted_parquet else "Upstream bulk registry rows are not re-hosted in SpicyEntities; inspect the linked L3/L4 tables for live queryable publishable records."}],
         }
         if meta.hosted_parquet:
-            record["citation"] = {
-                "text": (
-                    f"SpicyEntities civic entity catalog ({meta.title}), release "
-                    f"{publication.release_id} (lock SHA-256 {publication.lock_sha256[:16]})."
-                ),
-                "originalIdentifier": meta.catalog_id,
-            }
-        records.append(record)
+            rec["citation"] = {"text": f"SpicyEntities civic entity catalog ({meta.title}), release {publication.release_id} (lock SHA-256 {publication.lock_sha256[:16]}).", "originalIdentifier": meta.catalog_id}
+        records.append(rec)
 
-    reviewed_on = observed_at[:10]
     guides = [
         {
             "id": "urn:spicyentities:guide:public-crosswalks",
             "title": "Resolve civic people and organizations across federal registries",
             "question": "How do I map an external identifier (Bioguide, UEI, SEC CIK, FEC committee, or agency code) to a canonical SpicyEntities entity?",
-            "summary": (
-                "Start with person-crosswalk or organization-crosswalk for direct current identifier "
-                "columns, or query entity-identifiers by (source_system, source_identifier) for full "
-                "multi-valued and historical coverage. Check entity-resolution and entity-redirects "
-                "to confirm whether an issued ID is current, redirected, or split."
-            ),
-            "author": {"name": "SpicyEntities"},
-            "reviewedOn": reviewed_on,
+            "summary": "Start with person-crosswalk or organization-crosswalk for direct current identifier columns, or query entity-identifiers by (source_system, source_identifier) for full multi-valued and historical coverage. Check entity-resolution and entity-redirects to confirm whether an issued ID is current, redirected, or split.",
+            "author": {"name": "SpicyEntities"}, "reviewedOn": observed_at[:10],
             "reviewTrigger": "Review when public schemas, crosswalk columns, or privacy boundaries change.",
-            "coverage": coverage,
-            "links": [
-                {"label": "People spine", "purpose": PUBLIC_TABLE_META["people"].purpose, "target": _dataset_target("people")},
-                {"label": "Organizations spine", "purpose": PUBLIC_TABLE_META["organizations"].purpose, "target": _dataset_target("organizations")},
-                {"label": "Person crosswalk", "purpose": PUBLIC_TABLE_META["person_crosswalk"].purpose, "target": _dataset_target("person_crosswalk")},
-                {"label": "Organization crosswalk", "purpose": PUBLIC_TABLE_META["organization_crosswalk"].purpose, "target": _dataset_target("organization_crosswalk")},
-                {"label": "Entity identifiers index", "purpose": PUBLIC_TABLE_META["entity_identifiers"].purpose, "target": _dataset_target("entity_identifiers")},
-                {"label": "Entity resolution map", "purpose": PUBLIC_TABLE_META["entity_resolution"].purpose, "target": _dataset_target("entity_resolution")},
-                {"label": "Entity redirects", "purpose": PUBLIC_TABLE_META["entity_redirects"].purpose, "target": _dataset_target("entity_redirects")},
-            ],
-            "evidence": evidence,
+            "coverage": coverage, "evidence": evidence,
+            "links": [{"label": lbl, "purpose": PUBLIC_TABLE_META[tn].purpose, "target": _tgt(tn)} for lbl, tn in (("People spine", "people"), ("Organizations spine", "organizations"), ("Person crosswalk", "person_crosswalk"), ("Organization crosswalk", "organization_crosswalk"), ("Entity identifiers index", "entity_identifiers"), ("Entity resolution map", "entity_resolution"), ("Entity redirects", "entity_redirects"))],
         },
         {
             "id": "urn:spicyentities:guide:public-relationships-and-evidence",
             "title": "Trace standing relationships, match judgements, and statutory boundaries",
             "question": "What standing civic or corporate relationships are published, what evidence backs cross-registry matches, and what is excluded by statute?",
-            "summary": (
-                "Use projected-relationships for publishable standing roles, committee memberships, "
-                "campaign committees, lobbying representation, and SAM corporate parents. Inspect "
-                "entity-judgements for RefSpec E1–E5 match provenance, entity-lifecycle-events and "
-                "entity-labels for historical renames and splits, and witness-appearance-decisions "
-                "for owner-ratified hearing witness links. Contribution and financial-disclosure edges "
-                "are excluded by statute."
-            ),
-            "author": {"name": "SpicyEntities"},
-            "reviewedOn": reviewed_on,
+            "summary": "Use projected-relationships for publishable standing roles, committee memberships, campaign committees, lobbying representation, and SAM corporate parents. Inspect entity-judgements for RefSpec E1–E5 match provenance, entity-lifecycle-events and entity-labels for historical renames and splits, and witness-appearance-decisions for owner-ratified hearing witness links. Contribution and financial-disclosure edges are excluded by statute.",
+            "author": {"name": "SpicyEntities"}, "reviewedOn": observed_at[:10],
             "reviewTrigger": "Review when relationship audience rules or statutory exclusions change.",
-            "coverage": coverage,
-            "links": [
-                {"label": "Projected standing relationships", "purpose": PUBLIC_TABLE_META["projected_relationships"].purpose, "target": _dataset_target("projected_relationships")},
-                {"label": "Positive match judgements", "purpose": PUBLIC_TABLE_META["entity_judgements"].purpose, "target": _dataset_target("entity_judgements")},
-                {"label": "Lifecycle events", "purpose": PUBLIC_TABLE_META["entity_lifecycle_events"].purpose, "target": _dataset_target("entity_lifecycle_events")},
-                {"label": "Entity names and labels", "purpose": PUBLIC_TABLE_META["entity_labels"].purpose, "target": _dataset_target("entity_labels")},
-                {"label": "Ratified witness decisions", "purpose": PUBLIC_TABLE_META["witness_appearance_decisions"].purpose, "target": _dataset_target("witness_appearance_decisions")},
-            ],
-            "evidence": evidence,
+            "coverage": coverage, "evidence": evidence,
+            "links": [{"label": lbl, "purpose": PUBLIC_TABLE_META[tn].purpose, "target": _tgt(tn)} for lbl, tn in (("Projected standing relationships", "projected_relationships"), ("Positive match judgements", "entity_judgements"), ("Lifecycle events", "entity_lifecycle_events"), ("Entity names and labels", "entity_labels"), ("Ratified witness decisions", "witness_appearance_decisions"))],
         },
     ]
-
-    return {
-        "schemaVersion": 1,
-        "records": records,
-        "guides": guides,
-    }
+    return {"schemaVersion": 1, "records": records, "guides": guides}
 
 
-def _build_odps_product(
-    *,
-    publication: ValidatedPublication,
-    contracts: Mapping[str, Mapping[str, Any]],
-    sidecar_prefix: str,
-    observed_at: str,
-    version: str,
-) -> dict[str, Any]:
-    output_ports = [
-        {
-            "name": PUBLIC_TABLE_META[spec.name].alias,
-            "version": str(contracts[spec.name].get("version") or version),
-            "contractId": str(contracts[spec.name]["id"]),
-        }
-        for spec in pp.publication_tables(publication.release_id)
-    ]
-    return {
-        "apiVersion": "v1.1.0",
-        "kind": "DataProduct",
-        "id": DEFAULT_PRODUCT_ID,
-        "name": "SpicyEntities",
-        "version": version,
-        "status": "active",
-        "domain": "spicyentities",
+def _build_odps_products(*, publication: ValidatedPublication, contracts: Mapping[str, Mapping[str, Any]], sidecar_prefix: str, observed_at: str, version: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    mname = "publication.v2.json" if publication.schema_version == PUBLICATION_V2_SCHEMA_VERSION else "publication.v1.json"
+    public_prod = {
+        "apiVersion": "v1.1.0", "kind": "DataProduct", "id": DEFAULT_PRODUCT_ID, "name": "SpicyEntities", "version": version, "status": "active", "domain": "spicyentities",
         "description": {
-            "purpose": (
-                "Zero-copy public DDK catalog and Iceberg v2 metadata sidecar over publishable-only "
-                "SpicyEntities civic people, organizations, cross-registry identifiers, positive "
-                "match judgements, and standing relationships."
-            ),
-            "usage": (
-                f"Discover the public tables, ODCS v3.2.0 contracts, lookup keys, starter read "
-                f"presets, and immutable ZSTD Parquet URLs from "
-                f"{publication.public_base_url}/{sidecar_prefix}/current.json."
-            ),
+            "purpose": "Zero-copy public DDK catalog and Iceberg v2 metadata sidecar over publishable-only SpicyEntities civic people, organizations, cross-registry identifiers, positive match judgements, and standing relationships.",
+            "usage": f"Discover the public tables, ODCS v3.2.0 contracts, lookup keys, starter read presets, and immutable ZSTD Parquet URLs from {publication.public_base_url}/{sidecar_prefix}/current.json.",
             "limitations": STATUTORY_BOUNDARIES_DISCLOSURE,
         },
-        "outputPorts": output_ports,
+        "outputPorts": [{"name": PUBLIC_TABLE_META[s.name].alias, "version": str(contracts[s.name].get("version") or version), "contractId": str(contracts[s.name]["id"])} for s in pp.publication_tables(publication.release_id)],
         "customProperties": [
-            {"property": "zeroCopySidecar", "value": True},
-            {"property": "sidecarPrefix", "value": sidecar_prefix},
-            {"property": "sourceReleaseId", "value": publication.release_id},
-            {"property": "sourceLockSha256", "value": publication.lock_sha256},
-            {"property": "publicationManifestUrl", "value": f"{publication.base_url}/publication.v1.json"},
-            {"property": "observedAt", "value": observed_at},
+            {"property": "zeroCopySidecar", "value": True}, {"property": "sidecarPrefix", "value": sidecar_prefix},
+            {"property": "sourceReleaseId", "value": publication.release_id}, {"property": "sourceLockSha256", "value": publication.lock_sha256},
+            {"property": "publicationManifestUrl", "value": f"{publication.base_url}/{mname}"}, {"property": "observedAt", "value": observed_at},
             {"property": "audienceScope", "value": "publishable"},
         ],
     }
-
-
-def _build_upstream_odps_product(
-    *,
-    publication: ValidatedPublication,
-    contracts: Mapping[str, Mapping[str, Any]],
-    observed_at: str,
-    version: str,
-) -> dict[str, Any]:
-    output_ports = [
-        {
-            "name": meta.alias,
-            "version": str(contracts[tname].get("version") or version),
-            "contractId": str(contracts[tname]["id"]),
-        }
-        for tname, meta in PUBLIC_L1_SOURCE_META.items()
-    ]
-    return {
-        "apiVersion": "v1.1.0",
-        "kind": "DataProduct",
-        "id": UPSTREAM_PRODUCT_ID,
-        "name": "Upstream Federal Registries",
-        "version": version,
-        "status": "active",
-        "type": "source-aligned",
-        "domain": "spicyentities",
+    upstream_prod = {
+        "apiVersion": "v1.1.0", "kind": "DataProduct", "id": UPSTREAM_PRODUCT_ID, "name": "Upstream Federal Registries", "version": version, "status": "active", "type": "source-aligned", "domain": "spicyentities",
         "description": {
-            "purpose": (
-                "Schema and provenance declarations for the 13 non-sensitive public U.S. federal "
-                "bulk registries ingested into SpicyEntities L3 entity resolution."
-            ),
-            "usage": (
-                "Trace upstream authority registries into SpicyEntities people, organizations, "
-                "entity-identifiers, and entity-judgements. Rows remain hosted by each federal "
-                "publisher rather than re-hosted as Parquet."
-            ),
+            "purpose": "Schema and provenance declarations for the 13 non-sensitive public U.S. federal bulk registries ingested into SpicyEntities L3 entity resolution.",
+            "usage": "Trace upstream authority registries into SpicyEntities people, organizations, entity-identifiers, and entity-judgements. Rows remain hosted by each federal publisher rather than re-hosted as Parquet.",
             "limitations": f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
         },
-        "outputPorts": output_ports,
-        "customProperties": [
-            {"property": "metadataOnlyProvenance", "value": True},
-            {"property": "sourceReleaseId", "value": publication.release_id},
-            {"property": "observedAt", "value": observed_at},
-            {"property": "audienceScope", "value": "publishable"},
-        ],
+        "outputPorts": [{"name": m.alias, "version": str(contracts[tn].get("version") or version), "contractId": str(contracts[tn]["id"])} for tn, m in PUBLIC_L1_SOURCE_META.items()],
+        "customProperties": [{"property": "metadataOnlyProvenance", "value": True}, {"property": "sourceReleaseId", "value": publication.release_id}, {"property": "observedAt", "value": observed_at}, {"property": "audienceScope", "value": "publishable"}],
     }
-
-
-# ---------------------------------------------------------------------------
-# Sidecar bundle assembly, fail-closed auditing, dry-run, publish, and verify
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class IcebergAvroArtifact:
-    """One immutable Iceberg v2 Avro artifact (manifest or manifest-list) belonging to a table snapshot."""
-
-    table_name: str
-    kind: str  # "manifest" or "manifest_list"
-    rel_key: str
-    remote_key: str
-    url: str
-    data: bytes
-    sha256: str
+    return public_prod, upstream_prod
 
 
 @dataclass(frozen=True)
 class SidecarBundle:
-    """Assembled, audited zero-copy DDK sidecar bundle ready for dry-run, verification, or R2 publish."""
-
     bundle: dp.ExternalGenerationBundle
     publication: ValidatedPublication
     iceberg_avro_artifacts: tuple[IcebergAvroArtifact, ...]
@@ -5408,113 +1065,158 @@ class SidecarBundle:
     observed_at: str
 
 
-def make_sidecar_destination(
-    *,
-    bucket: str = DEFAULT_BUCKET,
-    sidecar_prefix: str = SIDECAR_PREFIX,
-    public_base_url: str = DEFAULT_PUBLIC_BASE_URL,
-    allow_insecure_http: bool = False,
-) -> dp.RemoteDestination:
-    """Build the DDK ``RemoteDestination`` strictly scoped to ``ddk-catalogs/spicyentities/``."""
+def make_sidecar_destination(*, bucket: str = DEFAULT_BUCKET, sidecar_prefix: str = SIDECAR_PREFIX, public_base_url: str = DEFAULT_PUBLIC_BASE_URL, allow_insecure_http: bool = False) -> dp.RemoteDestination:
     clean_prefix = validate_sidecar_prefix(sidecar_prefix)
     clean_base = validate_public_base_url(public_base_url, allow_insecure_http=allow_insecure_http)
-    clean_bucket = bucket.strip()
-    if not clean_bucket:
+    if not bucket.strip():
         raise ValueError(f"Invalid bucket: {bucket!r}")
-    return dp.RemoteDestination(
-        owned_prefix=f"s3://{clean_bucket}",
-        release_prefix=f"{clean_prefix}/releases",
-        pointer_key=f"{clean_prefix}/current.json",
-        properties={"public_base_url": clean_base, "bucket": clean_bucket},
-    )
+    return dp.RemoteDestination(owned_prefix=f"s3://{bucket.strip()}", release_prefix=f"{clean_prefix}/releases", pointer_key=f"{clean_prefix}/current.json", properties={"public_base_url": clean_base, "bucket": bucket.strip()})
 
 
 def _canonical_json_bytes(obj: Any) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
+def _valid_public_families() -> tuple[frozenset[str], ...]:
+    return (pp.ALLOWED_PUBLIC_TABLE_NAMES, pp.ALLOWED_PUBLIC_TABLE_NAMES | pp.GOVERNMENT_NAMES, frozenset(pp.PUBLIC_TABLE_MAP))
+
+
+def _check_catalog_datasets(cat_doc: Mapping[str, Any], hosted: set[str], *, label: str) -> tuple[set[str], set[str], list[str]]:
+    violations: list[str] = []
+    if cat_doc.get("audience") != "public":
+        violations.append(f"{label} catalog.ddk.json audience is {cat_doc.get('audience')!r}, expected 'public'")
+    catalog_tables = hosted | ALLOWED_PUBLIC_L1_TABLE_NAMES
+    allowed_aliases = {ALL_PUBLIC_CATALOG_META[t].alias for t in catalog_tables}
+    hosted_aliases = {PUBLIC_TABLE_META[t].alias for t in hosted}
+    seen_aliases: set[str] = set()
+    for ds_entry in cat_doc.get("datasets") or ():
+        alias, obj_name = str(ds_entry.get("alias") or ""), str((ds_entry.get("definition") or {}).get("object") or "")
+        seen_aliases.add(alias)
+        if _is_forbidden_table_name(alias) or _is_forbidden_table_name(obj_name):
+            violations.append(f"Forbidden internal dataset in {label} catalog.ddk.json: alias={alias!r}, object={obj_name!r}")
+        if alias not in allowed_aliases or obj_name not in catalog_tables:
+            violations.append(f"Non-allowlisted dataset in {label} catalog.ddk.json: alias={alias!r}, object={obj_name!r}")
+    if seen_aliases != allowed_aliases:
+        violations.append(f"{label} catalog.ddk.json datasets {sorted(seen_aliases)} != expected public catalog datasets")
+    if {str(v.get("dataset") or "") for v in (cat_doc.get("versions") or ())} != hosted_aliases:
+        violations.append(f"{label} catalog.ddk.json versions != expected hosted public tables")
+    return seen_aliases, hosted_aliases, violations
+
+
+def _verify_iceberg_table_artifacts(
+    *, table_name: str, meta_bytes: bytes | None, ml_bytes: bytes, man_bytes: bytes, expected_man_url: str | None, expected_data_files: int, req_parquet_prefix: str, non_leaf_label: str = "non-leaf field ID(s)"
+) -> list[str]:
+    violations: list[str] = []
+    expected_schema: Mapping[str, Any] | None = None
+    valid_leaf_ids: set[int] = set()
+    part_spec: list[Mapping[str, Any]] = []
+    if meta_bytes is None:
+        violations.append(f"Iceberg table metadata.json schema missing for {table_name!r}; cannot verify Avro manifest")
+    else:
+        dp.inspect_iceberg_table_metadata(meta_bytes)
+        meta_doc = json.loads(meta_bytes)
+        schemas = meta_doc.get("schemas") if isinstance(meta_doc, Mapping) else None
+        if not isinstance(schemas, Sequence) or not schemas or not isinstance(schemas[0], Mapping):
+            violations.append(f"Iceberg table metadata.json schema missing for {table_name!r}; cannot verify Avro manifest")
+        else:
+            expected_schema = schemas[0]
+            valid_leaf_ids = set(_iceberg_schema_leaf_field_ids(expected_schema))
+            if not valid_leaf_ids:
+                violations.append(f"Iceberg table metadata.json schema for {table_name!r} has no primitive leaf field IDs")
+            violations.extend(_validate_iceberg_name_mapping(meta_doc, expected_schema, table_name=table_name))
+        pspecs = meta_doc.get("partition-specs") if isinstance(meta_doc, Mapping) else None
+        if isinstance(pspecs, Sequence) and pspecs and isinstance(pspecs[0], Mapping) and isinstance(pspecs[0].get("fields"), Sequence):
+            part_spec = [f for f in pspecs[0]["fields"] if isinstance(f, Mapping)]
+
+    ml_ocf = inspect_avro_ocf_header(ml_bytes)
+    violations.extend(_validate_iceberg_manifest_list_avro_schema(ml_ocf["schema"], table_name=table_name))
+    ml_entries = decode_iceberg_manifest_list(ml_bytes)
+    ml0: Mapping[str, Any] | None = ml_entries[0] if len(ml_entries) == 1 else None
+    if ml0 is None:
+        violations.append(f"Iceberg manifest_list for {table_name!r} has {len(ml_entries)} manifest entries, expected 1")
+    else:
+        if not part_spec:
+            if ml0["partition_spec_id"] != 0 or ml0["partitions"] != []:
+                violations.append(f"Iceberg manifest_list for {table_name!r} must declare partition_spec_id=0 and partitions=[]")
+        elif ml0["partition_spec_id"] != 0 or not isinstance(ml0["partitions"], list) or len(ml0["partitions"]) != len(part_spec):
+            violations.append(f"Iceberg manifest_list for {table_name!r} partitions summary disagrees with partition_spec")
+        if expected_man_url is not None and ml0["manifest_path"] != expected_man_url:
+            violations.append(f"Iceberg manifest_list for {table_name!r} manifest_path {ml0['manifest_path']!r} != {expected_man_url!r}")
+        if not man_bytes.startswith(b"Obj\x01") and ml0["manifest_length"] != len(man_bytes):
+            violations.append(f"Iceberg manifest_list for {table_name!r} manifest_length {ml0['manifest_length']} != {len(man_bytes)}")
+            return violations
+
+    man_ocf = inspect_avro_ocf_header(man_bytes)
+    violations.extend(_validate_iceberg_manifest_avro_schema(man_ocf["schema"], table_name=table_name))
+    man_schema_raw = man_ocf["metadata"].get("schema")
+    if not isinstance(man_schema_raw, str) or not man_schema_raw.strip():
+        violations.append(f"Iceberg Avro manifest for {table_name!r} is missing required OCF 'schema' metadata")
+    else:
+        try:
+            man_schema = json.loads(man_schema_raw)
+        except ValueError as exc:
+            violations.append(f"Iceberg Avro manifest for {table_name!r} has invalid OCF 'schema' JSON: {exc}")
+        else:
+            if expected_schema is not None and man_schema != expected_schema:
+                violations.append(f"Iceberg Avro manifest schema for {table_name!r} disagrees with table metadata.json schema")
+
+    entries = decode_iceberg_manifest_data_files(man_bytes, partition_spec=part_spec)
+    if len(entries) != expected_data_files:
+        violations.append(f"Iceberg manifest for {table_name!r} has {len(entries)} data files, expected {expected_data_files}")
+    for df in entries:
+        fp = str(df.get("file_path") or "")
+        if not fp.startswith(req_parquet_prefix):
+            violations.append(f"Iceberg data_file URL {fp!r} for {table_name!r} outside {req_parquet_prefix!r}")
+        if df.get("file_format") != "PARQUET":
+            violations.append(f"Iceberg data_file format for {table_name!r} is {df.get('file_format')!r}")
+        for mname in ("column_sizes", "value_counts", "null_value_counts"):
+            if isinstance(mmap := df.get(mname), Mapping) and (bad := sorted(set(mmap) - valid_leaf_ids)):
+                violations.append(f"Iceberg Avro manifest {mname} for {table_name!r} contains {non_leaf_label}: {bad}")
+    if ml0 is not None and ml0["manifest_length"] != len(man_bytes):
+        violations.append(f"Iceberg manifest_list for {table_name!r} manifest_length {ml0['manifest_length']} != {len(man_bytes)}")
+    return violations
+
+
 def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
     """Fail-closed privacy, allowlist, zero-copy URL, and prefix isolation audit of a built sidecar bundle."""
-    violations: list[str] = []
-    clean_origin = sidecar.publication.public_base_url
-    required_parquet_prefix = f"{clean_origin}/spicyentities/releases/"
-    required_sidecar_prefix = f"{sidecar.sidecar_prefix}/"
-
-    # 1. Publication manifest privacy audit
-    if sidecar.publication.privacy_audit.get("passed") is not True:
-        violations.append("publication.v1.json privacyAudit.passed is not True")
-
-    # 2. Inspect compiled catalog.ddk.json
-    cat_doc = json.loads((sidecar.bundle.catalog_dir / "catalog.ddk.json").read_bytes())
-    if cat_doc.get("audience") != "public":
-        violations.append(f"catalog.ddk.json audience is {cat_doc.get('audience')!r}, expected 'public'")
-
+    req_parquet_prefix = f"{sidecar.publication.public_base_url}/spicyentities/releases/"
+    req_sidecar_prefix = f"{sidecar.sidecar_prefix}/"
     hosted = {spec.name for spec in pp.publication_tables(sidecar.publication.release_id)}
-    catalog_tables = hosted | ALLOWED_PUBLIC_L1_TABLE_NAMES
-    allowed_catalog_aliases = {ALL_PUBLIC_CATALOG_META[t].alias for t in catalog_tables}
-    hosted_aliases = {PUBLIC_TABLE_META[t].alias for t in hosted}
-    cat_aliases: set[str] = set()
-    for ds in cat_doc.get("datasets") or ():
-        alias = str(ds.get("alias") or "")
-        obj_name = str((ds.get("definition") or {}).get("object") or "")
-        cat_aliases.add(alias)
-        if _is_forbidden_table_name(alias) or _is_forbidden_table_name(obj_name):
-            violations.append(f"Forbidden internal dataset in catalog.ddk.json: alias={alias!r}, object={obj_name!r}")
-        if alias not in allowed_catalog_aliases or obj_name not in catalog_tables:
-            violations.append(f"Non-allowlisted dataset in catalog.ddk.json: alias={alias!r}, object={obj_name!r}")
-    if cat_aliases != allowed_catalog_aliases:
-        violations.append(
-            f"catalog.ddk.json dataset aliases {sorted(cat_aliases)} != expected public catalog aliases {sorted(allowed_catalog_aliases)}"
-        )
-
-    version_datasets = {str(v.get("dataset") or "") for v in (cat_doc.get("versions") or ())}
-    if version_datasets != hosted_aliases:
-        violations.append(
-            f"catalog.ddk.json versions datasets {sorted(version_datasets)} != strictly hosted public aliases {sorted(hosted_aliases)}"
-        )
-
+    cat_doc = json.loads((sidecar.bundle.catalog_dir / "catalog.ddk.json").read_bytes())
+    _, hosted_aliases, violations = _check_catalog_datasets(cat_doc, hosted, label="bundle")
+    if sidecar.publication.privacy_audit.get("passed") is not True:
+        violations.append("publication manifest privacyAudit.passed is not True")
     for rep in cat_doc.get("representations") or ():
-        loc = str(rep.get("location") or "")
-        if not loc.startswith(required_parquet_prefix):
-            violations.append(
-                f"Representation {rep.get('id')!r} location {loc!r} must start with {required_parquet_prefix!r}"
-            )
+        if not str(rep.get("location") or "").startswith(req_parquet_prefix):
+            violations.append(f"Representation {rep.get('id')!r} location outside {req_parquet_prefix!r}")
 
-    # Verify urn:ddk:publisher:discovery targets ONLY the 25 allowlisted public datasets (12 hosted + 13 L1 upstream)
     asm_ext = (cat_doc.get("extensions") or {}).get("urn:ddk:catalog:assembly") or {}
-    allowed_ds_ids = {ALL_PUBLIC_CATALOG_META[t].catalog_id for t in catalog_tables}
+    allowed_ds_ids = {ALL_PUBLIC_CATALOG_META[t].catalog_id for t in (hosted | ALLOWED_PUBLIC_L1_TABLE_NAMES)}
     found_discovery = False
     for pe in asm_ext.get("projectExtensions") or ():
-        exts = pe.get("extensions") if isinstance(pe, Mapping) else None
-        if isinstance(exts, Mapping) and DISCOVERY_EXT in exts:
+        if isinstance(exts := pe.get("extensions") if isinstance(pe, Mapping) else None, Mapping) and DISCOVERY_EXT in exts:
             found_discovery = True
             disc = exts[DISCOVERY_EXT]
-            rec_ids: set[str] = set()
+            rec_ids = set()
             for rec in disc.get("records") or ():
                 tgt = rec.get("target") or {}
-                ds_id = str(tgt.get("datasetId") or "")
-                obj_name = str((tgt.get("definition") or {}).get("object") or "")
+                ds_id, obj_name = str(tgt.get("datasetId") or ""), str((tgt.get("definition") or {}).get("object") or "")
                 rec_ids.add(ds_id)
                 if ds_id not in allowed_ds_ids or _is_forbidden_table_name(obj_name):
-                    violations.append(f"Forbidden dataset in urn:ddk:publisher:discovery record: {ds_id!r} ({obj_name!r})")
+                    violations.append(f"Forbidden dataset in urn:ddk:publisher:discovery: {ds_id!r}")
             if rec_ids != allowed_ds_ids:
                 violations.append("urn:ddk:publisher:discovery records do not match exact public catalog datasets")
             for guide in disc.get("guides") or ():
                 for lnk in guide.get("links") or ():
-                    tgt = lnk.get("target") or {}
-                    if tgt.get("kind") == "dataset" and tgt.get("datasetId") not in allowed_ds_ids:
+                    if (tgt := lnk.get("target") or {}).get("kind") == "dataset" and tgt.get("datasetId") not in allowed_ds_ids:
                         violations.append(f"Forbidden dataset link in discovery guide: {tgt.get('datasetId')!r}")
     if not found_discovery:
         violations.append("catalog.ddk.json is missing urn:ddk:publisher:discovery project extension")
 
-    # Verify urn:ddk:search:source-map strictly maps allowlisted public tables with Wave 2C / Juice encoding
     search_map = (cat_doc.get("extensions") or {}).get(SEARCH_SOURCE_MAP_EXT)
     dataset_defs = asm_ext.get("datasetDefinitions") or {}
     if not isinstance(search_map, Mapping) or set(search_map) != set(pp.SEARCH_ENTITIES_SOURCES):
-        violations.append(
-            f"catalog.ddk.json {SEARCH_SOURCE_MAP_EXT} must map exact public search sources "
-            f"{sorted(pp.SEARCH_ENTITIES_SOURCES)}"
-        )
+        violations.append(f"catalog.ddk.json {SEARCH_SOURCE_MAP_EXT} must map exact public search sources")
     else:
         for sid, target in search_map.items():
             if not isinstance(target, Mapping):
@@ -5523,45 +1225,23 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
             ds_alias = str(target.get("dataset") or "")
             if ds_alias not in hosted_aliases or _is_forbidden_table_name(ds_alias):
                 violations.append(f"{SEARCH_SOURCE_MAP_EXT}.{sid} references non-hosted dataset {ds_alias!r}")
-            ds_schema = dataset_defs.get(ds_alias) if isinstance(dataset_defs, Mapping) else None
-            ds_cols = {
-                str(p.get("name") or "")
-                for p in ((ds_schema or {}).get("properties") or ())
-                if isinstance(p, Mapping) and p.get("name")
-            }
-            snips = target.get("snippetSourceFields")
-            if not isinstance(snips, Mapping) or not snips.get("title") or not snips.get("summary") or not snips.get("body"):
-                violations.append(
-                    f"{SEARCH_SOURCE_MAP_EXT}.{sid} must declare snippetSourceFields for title, summary, and body"
-                )
-            elif ds_cols:
-                for field_name, cols in snips.items():
-                    if not isinstance(cols, list) or not cols or any(c not in ds_cols for c in cols):
-                        violations.append(
-                            f"{SEARCH_SOURCE_MAP_EXT}.{sid}.snippetSourceFields.{field_name} references undisclosed column(s)"
-                        )
-            derived = target.get("derivedFieldSources")
+            ds_cols = {str(p.get("name") or "") for p in ((dataset_defs.get(ds_alias) or {}).get("properties") or ()) if isinstance(p, Mapping) and p.get("name")} if isinstance(dataset_defs, Mapping) else set()
+            snips, derived = target.get("snippetSourceFields"), target.get("derivedFieldSources")
+            if not isinstance(snips, Mapping) or not all(snips.get(k) for k in ("title", "summary", "body")):
+                violations.append(f"{SEARCH_SOURCE_MAP_EXT}.{sid} missing snippetSourceFields")
+            elif ds_cols and any(not isinstance(c, list) or not c or any(x not in ds_cols for x in c) for c in snips.values()):
+                violations.append(f"{SEARCH_SOURCE_MAP_EXT}.{sid}.snippetSourceFields references undisclosed column")
             if not isinstance(derived, Mapping) or not derived:
-                violations.append(f"{SEARCH_SOURCE_MAP_EXT}.{sid} must declare derivedFieldSources")
-            elif ds_cols:
-                for field_name, cols in derived.items():
-                    if not isinstance(cols, list) or not cols or any(c not in ds_cols for c in cols):
-                        violations.append(
-                            f"{SEARCH_SOURCE_MAP_EXT}.{sid}.derivedFieldSources.{field_name} references undisclosed column(s)"
-                        )
+                violations.append(f"{SEARCH_SOURCE_MAP_EXT}.{sid} missing derivedFieldSources")
+            elif ds_cols and any(not isinstance(c, list) or not c or any(x not in ds_cols for x in c) for c in derived.values()):
+                violations.append(f"{SEARCH_SOURCE_MAP_EXT}.{sid}.derivedFieldSources references undisclosed column")
         for sid, expected_enc in pp.SEARCH_ENTITIES_KEY_ENCODING.items():
             if search_map.get(sid, {}).get("keyEncoding") != expected_enc:
-                violations.append(
-                    f"{SEARCH_SOURCE_MAP_EXT}.{sid} must declare keyEncoding={expected_enc!r}"
-                )
+                violations.append(f"{SEARCH_SOURCE_MAP_EXT}.{sid} must declare keyEncoding={expected_enc!r}")
 
-    # Verify public recipes reference strictly hosted public datasets and disclosed relationships
     cat_recipes = cat_doc.get("recipes") or ()
-    seen_recipe_ids = {str(r.get("id") or "") for r in cat_recipes if isinstance(r, Mapping)}
-    if seen_recipe_ids != set(PUBLIC_RECIPE_IDS):
-        violations.append(
-            f"catalog.ddk.json recipes {sorted(seen_recipe_ids)} != expected {sorted(PUBLIC_RECIPE_IDS)}"
-        )
+    if {str(r.get("id") or "") for r in cat_recipes if isinstance(r, Mapping)} != set(PUBLIC_RECIPE_IDS):
+        violations.append("catalog.ddk.json recipes do not match expected PUBLIC_RECIPE_IDS")
     cat_rel_ids = {str(r.get("id") or "") for r in (cat_doc.get("relationships") or ()) if isinstance(r, Mapping)}
     for recipe in cat_recipes:
         if not isinstance(recipe, Mapping):
@@ -5573,270 +1253,110 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
         for rel_id in recipe.get("relationships") or ():
             if rel_id not in cat_rel_ids:
                 violations.append(f"Recipe {rid!r} references undisclosed relationship {rel_id!r}")
-        res_ds = recipe.get("resultDataset")
-        if res_ds is not None and (res_ds not in hosted_aliases or _is_forbidden_table_name(str(res_ds))):
+        if (res_ds := recipe.get("resultDataset")) is not None and (res_ds not in hosted_aliases or _is_forbidden_table_name(str(res_ds))):
             violations.append(f"Recipe {rid!r} resultDataset references non-hosted dataset {res_ds!r}")
 
-    # 3. Inspect pointer (current.json) and release.manifest.json
     pointer_doc = json.loads(sidecar.bundle.plan.pointer_bytes)
     manifest_doc = json.loads(sidecar.bundle.plan.manifest_bytes)
     if pointer_doc.get("schema_version") != "ddk-remote-pointer-v1":
         violations.append(f"Pointer schema_version is {pointer_doc.get('schema_version')!r}, expected 'ddk-remote-pointer-v1'")
-
-    logical_names = {t.get("table_name") for t in (manifest_doc.get("logical_tables") or ())}
-    if logical_names != set(hosted):
-        violations.append(f"release.manifest.json logical_tables {sorted(logical_names)} != public tables")
-    for lt in manifest_doc.get("logical_tables") or ():
-        tname = str(lt.get("table_name") or "")
-        if _is_forbidden_table_name(tname):
-            violations.append(f"Forbidden table in release.manifest.json logical_tables: {tname!r}")
-        for member in lt.get("members") or ():
-            murl = str(member.get("url") or "")
-            if not murl.startswith(required_parquet_prefix):
-                violations.append(f"Logical table {tname!r} member URL {murl!r} outside {required_parquet_prefix!r}")
-
-    for label, snaps in (
-        ("current.json", pointer_doc.get("iceberg_snapshots") or ()),
-        ("release.manifest.json", manifest_doc.get("iceberg_snapshots") or ()),
-    ):
-        snap_names = {s.get("table_name") for s in snaps}
-        if snap_names != set(hosted):
-            violations.append(f"{label} iceberg_snapshots {sorted(snap_names)} != public tables")
+    logical_tables = manifest_doc.get("logical_tables") or ()
+    if {t.get("table_name") for t in logical_tables} != hosted:
+        violations.append("release.manifest.json logical_tables != public tables")
+    member_counts = {}
+    for lt in logical_tables:
+        tn = str(lt.get("table_name") or "")
+        members = lt.get("members") or ()
+        member_counts[tn] = len(members)
+        if _is_forbidden_table_name(tn) or any(not str(m.get("url") or "").startswith(req_parquet_prefix) for m in members):
+            violations.append(f"Logical table {tn!r} has forbidden name or member URL outside {req_parquet_prefix!r}")
+    for lbl, snaps in (("current.json", pointer_doc.get("iceberg_snapshots") or ()), ("release.manifest.json", manifest_doc.get("iceberg_snapshots") or ())):
+        if {s.get("table_name") for s in snaps} != hosted:
+            violations.append(f"{lbl} iceberg_snapshots != public tables")
         for snap in snaps:
-            tname = str(snap.get("table_name") or "")
-            if _is_forbidden_table_name(tname):
-                violations.append(f"Forbidden table in {label} iceberg_snapshots: {tname!r}")
-            rkey = str(snap.get("remote_key") or "")
-            if not rkey.startswith(required_sidecar_prefix):
-                violations.append(f"Iceberg snapshot remote_key {rkey!r} outside {required_sidecar_prefix!r}")
+            if _is_forbidden_table_name(str(snap.get("table_name") or "")) or not str(snap.get("remote_key") or "").startswith(req_sidecar_prefix):
+                violations.append(f"{lbl} iceberg_snapshot {snap.get('table_name')!r} violates prefix or allowlist")
 
-    # 4. Inspect EVERY Iceberg v2 metadata.json name mapping and Avro manifest/manifest-list artifact
-    iceberg_meta_by_table: dict[str, dict[str, Any]] = {}
-    for snap in sidecar.bundle.iceberg_snapshots:
-        if snap.metadata_bytes is not None:
-            iceberg_meta_by_table[snap.table_name] = json.loads(snap.metadata_bytes)
-
-    manifest_art_by_table: dict[str, IcebergAvroArtifact] = {
-        art.table_name: art for art in sidecar.iceberg_avro_artifacts if art.kind == "manifest"
-    }
-    avro_tables_seen: dict[str, set[str]] = {}
+    meta_bytes_by_table = {s.table_name: s.metadata_bytes for s in sidecar.bundle.iceberg_snapshots if s.table_name}
+    avro_by_table: dict[str, dict[str, IcebergAvroArtifact]] = {}
     for art in sidecar.iceberg_avro_artifacts:
-        if not art.remote_key.startswith(required_sidecar_prefix):
-            violations.append(f"Avro artifact remote_key {art.remote_key!r} outside {required_sidecar_prefix!r}")
-        if art.remote_key.lower().endswith(".parquet"):
-            violations.append(f"Zero-copy violation: Avro artifact ends with .parquet: {art.remote_key!r}")
-        if _is_forbidden_table_name(art.table_name) or art.table_name not in hosted:
-            violations.append(f"Forbidden table in Avro artifact: {art.table_name!r}")
-        avro_tables_seen.setdefault(art.table_name, set()).add(art.kind)
-        ocf_info = inspect_avro_ocf_header(art.data)
-        if art.kind == "manifest_list":
-            violations.extend(
-                _validate_iceberg_manifest_list_avro_schema(ocf_info["schema"], table_name=art.table_name)
-            )
-            ml_entries = decode_iceberg_manifest_list(art.data)
-            if len(ml_entries) != 1:
-                violations.append(
-                    f"Iceberg manifest_list for {art.table_name!r} has {len(ml_entries)} manifest entries, expected 1"
-                )
-            else:
-                if ml_entries[0]["partition_spec_id"] != 0 or ml_entries[0]["partitions"] != []:
-                    violations.append(
-                        f"Iceberg manifest_list for {art.table_name!r} must declare partition_spec_id=0 and partitions=[]"
-                    )
-                expected_man = manifest_art_by_table.get(art.table_name)
-                if expected_man is not None:
-                    if ml_entries[0]["manifest_path"] != expected_man.url:
-                        violations.append(
-                            f"Iceberg manifest_list for {art.table_name!r} manifest_path "
-                            f"{ml_entries[0]['manifest_path']!r} != {expected_man.url!r}"
-                        )
-                    if ml_entries[0]["manifest_length"] != len(expected_man.data):
-                        violations.append(
-                            f"Iceberg manifest_list for {art.table_name!r} manifest_length "
-                            f"{ml_entries[0]['manifest_length']} != {len(expected_man.data)}"
-                        )
-        elif art.kind == "manifest":
-            violations.extend(
-                _validate_iceberg_manifest_avro_schema(ocf_info["schema"], table_name=art.table_name)
-            )
-            meta_doc = iceberg_meta_by_table.get(art.table_name)
-            meta_schemas = meta_doc.get("schemas") if isinstance(meta_doc, Mapping) else None
-            expected_iceberg_schema: Mapping[str, Any] | None = None
-            valid_leaf_ids: set[int] = set()
-            if not isinstance(meta_schemas, Sequence) or not meta_schemas or not isinstance(meta_schemas[0], Mapping):
-                violations.append(
-                    f"Iceberg table metadata.json schema missing for {art.table_name!r}; cannot verify Avro manifest"
-                )
-            else:
-                expected_iceberg_schema = meta_schemas[0]
-                valid_leaf_ids = set(_iceberg_schema_leaf_field_ids(expected_iceberg_schema))
-                if not valid_leaf_ids:
-                    violations.append(
-                        f"Iceberg table metadata.json schema for {art.table_name!r} has no primitive leaf field IDs"
-                    )
-                assert meta_doc is not None
-                violations.extend(
-                    _validate_iceberg_name_mapping(meta_doc, expected_iceberg_schema, table_name=art.table_name)
-                )
-            manifest_schema_raw = ocf_info["metadata"].get("schema")
-            if not isinstance(manifest_schema_raw, str) or not manifest_schema_raw.strip():
-                violations.append(
-                    f"Iceberg Avro manifest for {art.table_name!r} is missing required OCF 'schema' metadata"
-                )
-            else:
-                try:
-                    manifest_iceberg_schema = json.loads(manifest_schema_raw)
-                except ValueError as exc:
-                    violations.append(
-                        f"Iceberg Avro manifest for {art.table_name!r} has invalid OCF 'schema' JSON: {exc}"
-                    )
-                else:
-                    if expected_iceberg_schema is not None and manifest_iceberg_schema != expected_iceberg_schema:
-                        violations.append(
-                            f"Iceberg Avro manifest schema for {art.table_name!r} disagrees with table metadata.json schema"
-                        )
-            entries = decode_iceberg_manifest_data_files(art.data)
-            if len(entries) != 1:
-                violations.append(f"Iceberg manifest for {art.table_name!r} has {len(entries)} data files, expected 1")
-            for df in entries:
-                fp = str(df.get("file_path") or "")
-                if not fp.startswith(required_parquet_prefix):
-                    violations.append(
-                        f"Iceberg data_file URL {fp!r} for {art.table_name!r} outside {required_parquet_prefix!r}"
-                    )
-                if df.get("file_format") != "PARQUET":
-                    violations.append(f"Iceberg data_file format for {art.table_name!r} is {df.get('file_format')!r}")
-                for metric_name in ("column_sizes", "value_counts", "null_value_counts"):
-                    metric_map = df.get(metric_name)
-                    if isinstance(metric_map, Mapping):
-                        bad_fids = sorted(set(metric_map) - valid_leaf_ids)
-                        if bad_fids:
-                            violations.append(
-                                f"Iceberg Avro manifest {metric_name} for {art.table_name!r} contains "
-                                f"non-leaf/unknown field ID(s): {bad_fids}"
-                            )
-    for tname in hosted:
-        if avro_tables_seen.get(tname) != {"manifest", "manifest_list"}:
-            violations.append(f"Table {tname!r} missing Iceberg Avro manifest or manifest_list")
+        rkey = art.remote_key or ""
+        if not rkey.startswith(req_sidecar_prefix) or rkey.lower().endswith(".parquet") or _is_forbidden_table_name(art.table_name) or art.table_name not in hosted:
+            violations.append(f"Avro artifact {rkey!r} ({art.table_name!r}) violates zero-copy/prefix/allowlist")
+        avro_by_table.setdefault(art.table_name, {})[art.kind] = art
+    for tn in sorted(hosted):
+        arts = avro_by_table.get(tn) or {}
+        if set(arts) != {"manifest", "manifest_list"}:
+            violations.append(f"Table {tn!r} missing Iceberg Avro manifest or manifest_list")
+            continue
+        violations.extend(_verify_iceberg_table_artifacts(table_name=tn, meta_bytes=meta_bytes_by_table.get(tn), ml_bytes=arts["manifest_list"].data, man_bytes=arts["manifest"].data, expected_man_url=arts["manifest"].url, expected_data_files=member_counts.get(tn, 1), req_parquet_prefix=req_parquet_prefix, non_leaf_label="non-leaf/unknown field ID(s)"))
 
-    # 5. Verify EVERY planned R2 upload key is strictly inside ddk-catalogs/spicyentities/ and zero .parquet
     for art in sidecar.bundle.plan.publish_command.get("catalog_artifacts") or ():
         rkey = str(art.get("remote_key") or "")
-        if not rkey.startswith(f"{sidecar.sidecar_prefix}/releases/"):
-            violations.append(f"Planned catalog artifact {rkey!r} outside {sidecar.sidecar_prefix}/releases/")
-        if rkey.lower().endswith(".parquet"):
-            violations.append(f"Zero-copy violation: planned catalog artifact is .parquet: {rkey!r}")
-    ptr_key = str((sidecar.bundle.plan.publish_command.get("destination") or {}).get("pointer_key") or "")
-    if ptr_key != f"{sidecar.sidecar_prefix}/current.json":
-        violations.append(f"Pointer key {ptr_key!r} != expected {sidecar.sidecar_prefix + '/current.json'!r}")
-
+        if not rkey.startswith(f"{sidecar.sidecar_prefix}/releases/") or rkey.lower().endswith(".parquet"):
+            violations.append(f"Planned catalog artifact {rkey!r} violates zero-copy or sidecar prefix")
+    if (sidecar.bundle.plan.publish_command.get("destination") or {}).get("pointer_key") != f"{sidecar.sidecar_prefix}/current.json":
+        violations.append("Pointer key != sidecar_prefix/current.json")
     if violations:
         raise SidecarError("Sidecar fail-closed privacy/safety audit failed:\n- " + "\n- ".join(violations))
-
-    return {
-        "passed": True,
-        "audience": "public",
-        "tables": len(hosted),
-        "icebergSnapshots": len(sidecar.bundle.iceberg_snapshots),
-        "icebergAvroArtifacts": len(sidecar.iceberg_avro_artifacts),
-        "sidecarPrefix": sidecar.sidecar_prefix,
-        "sourceReleaseId": sidecar.publication.release_id,
-    }
+    return {"passed": True, "audience": "public", "tables": len(hosted), "icebergSnapshots": len(sidecar.bundle.iceberg_snapshots), "icebergAvroArtifacts": len(sidecar.iceberg_avro_artifacts), "sidecarPrefix": sidecar.sidecar_prefix, "sourceReleaseId": sidecar.publication.release_id}
 
 
 def load_publication_manifest(
-    *,
-    publication_manifest: Path | None = None,
-    public_dir: Path | None = None,
-    publication_url: str = DEFAULT_PUBLICATION_URL,
-    fetcher: AnonymousPublicFetcher | None = None,
-    public_base_url: str = DEFAULT_PUBLIC_BASE_URL,
-    user_agent: str = SIDECAR_USER_AGENT,
-    allow_insecure_http: bool = False,
-    verify_local_export: bool = True,
+    *, publication_manifest: Path | None = None, public_dir: Path | None = None, publication_url: str = DEFAULT_PUBLICATION_URL,
+    fetcher: AnonymousPublicFetcher | None = None, public_base_url: str = DEFAULT_PUBLIC_BASE_URL, user_agent: str = SIDECAR_USER_AGENT,
+    allow_insecure_http: bool = False, verify_local_export: bool = True,
 ) -> ValidatedPublication:
-    """Load and fail-closed validate ``publication.v1.json`` from local path, export dir, or HTTPS URL."""
-    eff_public_dir = public_dir
+    eff_dir = public_dir
     if publication_manifest is not None:
         mpath = Path(publication_manifest).resolve(strict=True)
         raw = json.loads(mpath.read_text(encoding="utf-8"))
-        if eff_public_dir is None and (mpath.parent / str(raw.get("prefix") or "")).is_dir():
-            eff_public_dir = mpath.parent
+        if eff_dir is None and (mpath.parent / str(raw.get("prefix") or "")).is_dir():
+            eff_dir = mpath.parent
     elif public_dir is not None:
         pdir = Path(public_dir).resolve(strict=True)
-        if verify_local_export:
+        v2, v1 = pdir / "publication.v2.json", pdir / "publication.v1.json"
+        if verify_local_export and v1.is_file():
             verified = pp.verify_export_dir(pdir)
-            raw = verified["manifest"]
+            raw = json.loads(v2.read_text(encoding="utf-8")) if v2.is_file() else verified["manifest"]
         else:
-            raw = json.loads((pdir / "publication.v1.json").read_text(encoding="utf-8"))
+            raw = json.loads((v2 if v2.is_file() else v1).read_text(encoding="utf-8"))
     else:
-        active_fetcher = fetcher or AnonymousPublicFetcher(
-            public_base_url,
-            user_agent=user_agent,
-            allow_insecure_http=allow_insecure_http,
-        )
-        body, _ = active_fetcher.fetch_url(publication_url)
-        raw = json.loads(body)
-
-    return validate_publication_manifest(
-        raw,
-        public_base_url=public_base_url,
-        public_dir=eff_public_dir,
-        allow_insecure_http=allow_insecure_http,
-    )
+        active = fetcher or AnonymousPublicFetcher(public_base_url, user_agent=user_agent, allow_insecure_http=allow_insecure_http)
+        raw = json.loads(active.fetch_url(publication_url)[0])
+    return validate_publication_manifest(raw, public_base_url=public_base_url, public_dir=eff_dir, allow_insecure_http=allow_insecure_http)
 
 
 def _resolve_docspec_binary(docspec: Path | str | None = None) -> Path | None:
-    """Resolve an optional native DocSpec executable for zero-row SQL recipe gating."""
-    candidates: list[Path] = []
     if docspec is not None:
         p = Path(docspec).expanduser()
         if not p.is_file() or not os.access(p, os.X_OK):
             raise SidecarError(f"Requested DocSpec binary is not executable: {p}")
         return p.resolve()
-    for env_var in ("DDK_DOCSPEC_BINARY", "SPICYENTITIES_DOCSPEC_BIN"):
-        raw = os.environ.get(env_var)
-        if raw and raw.strip():
-            candidates.append(Path(raw.strip()).expanduser())
-    which = shutil.which("docspec")
-    if which:
-        candidates.append(Path(which))
+    cands = [Path(raw.strip()).expanduser() for ev in ("DDK_DOCSPEC_BINARY", "SPICYENTITIES_DOCSPEC_BIN") if (raw := os.environ.get(ev)) and raw.strip()]
+    if which := shutil.which("docspec"):
+        cands.append(Path(which))
     try:
         from spicyentities.build import DOCSPEC_FALLBACK
-
-        candidates.append(Path(DOCSPEC_FALLBACK))
+        cands.append(Path(DOCSPEC_FALLBACK))
     except Exception:
         pass
-    for cand in candidates:
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return cand.resolve()
-    return None
+    return next((c.resolve() for c in cands if c.is_file() and os.access(c, os.X_OK)), None)
 
 
-def _validate_peer_imports(
-    peer_imports: Mapping[str, Mapping[str, Any]] | None,
-) -> dict[str, dict[str, str]]:
-    """Fail-closed validation of optional cross-catalog public DDK imports (`ss-k8lf`)."""
+def _validate_peer_imports(peer_imports: Mapping[str, Mapping[str, Any]] | None) -> dict[str, dict[str, str]]:
     if not peer_imports:
         return {}
     clean: dict[str, dict[str, str]] = {}
     for alias, decl in sorted(peer_imports.items()):
-        if not isinstance(alias, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", alias):
-            raise SidecarError(f"Invalid peer import alias: {alias!r}")
-        if not isinstance(decl, Mapping):
-            raise SidecarError(f"Peer import {alias!r} must be a mapping")
-        peer_id = str(decl.get("id") or "").strip()
-        audience = str(decl.get("audience") or "").strip()
-        lock_sha = str(decl.get("lockSha256") or "").strip()
-        if not peer_id:
-            raise SidecarError(f"Peer import {alias!r} requires a non-empty id")
-        if audience != "public":
-            raise SidecarError(
-                f"Fail-closed privacy refusal: public sidecar peer import {alias!r} must have audience='public', got {audience!r}"
-            )
-        if not _HEX64_RE.fullmatch(lock_sha):
-            raise SidecarError(f"Peer import {alias!r} requires a 64-hex lockSha256, got {lock_sha!r}")
-        clean[alias] = {"id": peer_id, "audience": "public", "lockSha256": lock_sha}
+        if not isinstance(alias, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", alias) or not isinstance(decl, Mapping):
+            raise SidecarError(f"Invalid peer import {alias!r}")
+        pid, aud, lsha = str(decl.get("id") or "").strip(), str(decl.get("audience") or "").strip(), str(decl.get("lockSha256") or "").strip()
+        if not pid or not _HEX64_RE.fullmatch(lsha):
+            raise SidecarError(f"Peer import {alias!r} requires non-empty id and 64-hex lockSha256")
+        if aud != "public":
+            raise SidecarError(f"Fail-closed privacy refusal: public sidecar peer import {alias!r} must have audience='public', got {aud!r}")
+        clean[alias] = {"id": pid, "audience": "public", "lockSha256": lsha}
     return clean
 
 
@@ -5867,685 +1387,223 @@ def build_sidecar_bundle(
     peer_imports: Mapping[str, Mapping[str, Any]] | None = None,
     peer_catalogs: Mapping[str, Any] | None = None,
 ) -> SidecarBundle:
-    """Build and fail-closed audit a zero-copy DDK remote catalog sidecar bundle over the public tables."""
+    """Build and fail-closed audit a zero-copy DDK remote catalog sidecar bundle over v1 or v2 public tables."""
     clean_prefix = validate_sidecar_prefix(sidecar_prefix)
     clean_base = validate_public_base_url(publication.public_base_url, allow_insecure_http=allow_insecure_http)
     clean_peer_imports = _validate_peer_imports(peer_imports)
     resolved_docspec = _resolve_docspec_binary(docspec)
     if require_docspec_recipe_gate and resolved_docspec is None:
-        raise SidecarError(
-            "DocSpec binary is required for recipe SQL gating (pass --docspec or set DDK_DOCSPEC_BINARY)."
-        )
-    eff_observed_at = (
-        _format_utc_timestamp(_parse_utc_timestamp(observed_at, label="observed_at"))
-        if observed_at is not None
-        else publication.published_at
-    )
-    destination = make_sidecar_destination(
-        bucket=bucket,
-        sidecar_prefix=clean_prefix,
-        public_base_url=clean_base,
-        allow_insecure_http=allow_insecure_http,
-    )
-
+        raise SidecarError("DocSpec binary is required for recipe SQL gating (pass --docspec or set DDK_DOCSPEC_BINARY).")
+    eff_observed_at = _format_utc_timestamp(_parse_utc_timestamp(observed_at, label="observed_at")) if observed_at is not None else publication.published_at
+    destination = make_sidecar_destination(bucket=bucket, sidecar_prefix=clean_prefix, public_base_url=clean_base, allow_insecure_http=allow_insecure_http)
     contracts = load_public_odcs_contracts(datamap_dir=datamap_dir, version=version, release_id=publication.release_id)
-    eff_storage = storage
-    if eff_storage is None and any(t.local_path is None for t in publication.tables.values()):
-        eff_storage = PublicHttpReadOnlyStorage(
-            AnonymousPublicFetcher(clean_base, user_agent=user_agent, allow_insecure_http=allow_insecure_http)
-        )
+    eff_storage = storage or (PublicHttpReadOnlyStorage(AnonymousPublicFetcher(clean_base, user_agent=user_agent, allow_insecure_http=allow_insecure_http)) if any(p.local_path is None for t in publication.tables.values() for p in t.parts) else None)
 
-    # 1. Verify Parquet schema parity + extract real Parquet footer SHA-256 and row-group stats
     parity_reports: list[dict[str, Any]] = []
+    footer_stats_by_part: dict[tuple[str, str], ParquetFooterStats] = {}
     footer_stats_by_table: dict[str, ParquetFooterStats] = {}
     external_tables: list[dp.ExternalTableSpec] = []
+    pub_specs = pp.publication_tables(publication.release_id)
 
-    for spec in pp.publication_tables(publication.release_id):
-        tname = spec.name
-        ptbl = publication.tables[tname]
-        meta = ptbl.meta
-        contract = contracts[tname]
-        schema_obj = contract["schema"][0]
-        leaf_field_ids = _iceberg_leaf_field_ids(schema_obj["properties"])
+    for spec in pub_specs:
+        tname, ptbl = spec.name, publication.tables[spec.name]
+        meta, contract, schema_obj = ptbl.meta, contracts[tname], contracts[tname]["schema"][0]
+        leaf_ids = _iceberg_leaf_field_ids(schema_obj["properties"])
+        is_single = len(ptbl.parts) == 1 and not ptbl.partition_keys
+        ext_members: list[dp.ExternalParquetObjectSpec] = []
+        for idx, part in enumerate(ptbl.parts):
+            fstats: ParquetFooterStats | None = None
+            if part.local_path is not None or eff_storage is not None:
+                fstats = _read_parquet_footer_stats(local_path=part.local_path, storage=eff_storage, remote_key=part.remote_key, expected_size=part.size, leaf_field_ids=leaf_ids, strict_column_count=verify_schema_parity)
+                if fstats.num_rows != part.rows:
+                    raise SidecarError(f"Parquet footer row count {fstats.num_rows} != publication rows {part.rows} for {tname!r}/{part.part_id!r}")
+                footer_stats_by_part[(tname, part.remote_key)] = fstats
+                if idx == 0:
+                    footer_stats_by_table[tname] = fstats
+            if verify_schema_parity:
+                target = part.local_path if part.local_path is not None else (part.remote_key if eff_storage is not None else part.url)
+                p_kwargs: dict[str, Any] = {"table_name": tname, "profile": None, "expected_size": part.size, "expected_footer_sha256": fstats.footer_sha256 if fstats else None, "normalize_arrow_encodings": False, "check_column_order": True}
+                if part.local_path is None and eff_storage is not None:
+                    p_kwargs.update(storage=eff_storage, remote_key=part.remote_key)
+                elif part.local_path is None:
+                    p_kwargs.update(allow_insecure_http=allow_insecure_http, user_agent=user_agent)
+                parity_reports.append({"remote_key": part.remote_key, **dp.verify_parquet_schema_parity(target, schema_obj, **p_kwargs)})
+            ext_members.append(dp.ExternalParquetObjectSpec(table_name=tname, remote_key=part.remote_key, sha256=part.sha256, size=part.size, rows=part.rows, url=part.url, footer_sha256=fstats.footer_sha256 if fstats else None, partition_values=dict(part.partition_values), output_name=tname if is_single else f"{tname}__part_{idx:04d}", allow_insecure_http=allow_insecure_http))
+        external_tables.append(dp.ExternalTableSpec(table_name=tname, contract=contract, members=tuple(ext_members), partition_keys=ptbl.partition_keys, contract_object=tname, catalog_id=meta.catalog_id, title=meta.title, description=meta.purpose, default_integer="long", schema_profile=None, normalize_arrow_encodings=False, check_column_order=True, source_mode="pinned", role=meta.role, origin=meta.origin, layer=meta.layer, row_meaning=str(schema_obj["dataGranularityDescription"])))
 
-        fstats: ParquetFooterStats | None = None
-        if ptbl.local_path is not None or eff_storage is not None:
-            fstats = _read_parquet_footer_stats(
-                local_path=ptbl.local_path,
-                storage=eff_storage,
-                remote_key=ptbl.remote_key,
-                expected_size=ptbl.size,
-                leaf_field_ids=leaf_field_ids,
-                strict_column_count=verify_schema_parity,
-            )
-            if fstats.num_rows != ptbl.rows:
-                raise SidecarError(
-                    f"Parquet footer row count {fstats.num_rows} != publication.v1.json rows {ptbl.rows} for {tname!r}"
-                )
-            footer_stats_by_table[tname] = fstats
+    ordered_names = [*(s.name for s in pub_specs), *PUBLIC_L1_SOURCE_META.keys()]
+    has_ep = "relationship_episodes" in set(ordered_names)
+    active_rels = (*_PUBLIC_RELATIONSHIPS, *_EPISODE_RELATIONSHIPS) if has_ep else _PUBLIC_RELATIONSHIPS
+    active_derivs = (*_PUBLIC_DERIVATIONS, *_EPISODE_DERIVATIONS) if has_ep else _PUBLIC_DERIVATIONS
+    active_lks = (*_PUBLIC_LOOKUP_KEYS, *_EPISODE_LOOKUP_KEYS) if has_ep else _PUBLIC_LOOKUP_KEYS
 
-        if verify_schema_parity:
-            if ptbl.local_path is not None:
-                parity = dp.verify_parquet_schema_parity(
-                    ptbl.local_path,
-                    schema_obj,
-                    table_name=tname,
-                    profile=None,
-                    expected_size=ptbl.size,
-                    expected_footer_sha256=fstats.footer_sha256 if fstats else None,
-                    normalize_arrow_encodings=False,
-                    check_column_order=True,
-                )
-            elif eff_storage is not None:
-                parity = dp.verify_parquet_schema_parity(
-                    ptbl.remote_key,
-                    schema_obj,
-                    table_name=tname,
-                    profile=None,
-                    storage=eff_storage,
-                    remote_key=ptbl.remote_key,
-                    expected_size=ptbl.size,
-                    expected_footer_sha256=fstats.footer_sha256 if fstats else None,
-                    normalize_arrow_encodings=False,
-                    check_column_order=True,
-                )
-            else:
-                parity = dp.verify_parquet_schema_parity(
-                    ptbl.url,
-                    schema_obj,
-                    table_name=tname,
-                    profile=None,
-                    expected_size=ptbl.size,
-                    expected_footer_sha256=fstats.footer_sha256 if fstats else None,
-                    allow_insecure_http=allow_insecure_http,
-                    user_agent=user_agent,
-                    normalize_arrow_encodings=False,
-                    check_column_order=True,
-                )
-            parity_reports.append({"remote_key": ptbl.remote_key, **parity})
+    concepts = _synthesize_concept_definitions(contracts, {ALL_PUBLIC_CATALOG_META[n].alias for n in ordered_names} | {"upstream-registries"})
+    concept_alias = {c["concept"]: c["alias"] for c in concepts}
+    staged_bytes: dict[str, bytes] = {}
+    staged_sha: dict[str, str] = {}
+    for tn in ordered_names:
+        c_copy = deepcopy(contracts[tn])
+        _attach_concept_links(c_copy, concept_alias)
+        staged_bytes[tn] = (json_dumps(c_copy) + "\n").encode("utf-8")
+        staged_sha[tn] = sha256(staged_bytes[tn]).hexdigest()
 
-        member_spec = dp.ExternalParquetObjectSpec(
-            table_name=tname,
-            remote_key=ptbl.remote_key,
-            sha256=ptbl.sha256,
-            size=ptbl.size,
-            rows=ptbl.rows,
-            url=ptbl.url,
-            footer_sha256=fstats.footer_sha256 if fstats else None,
-            output_name=tname,
-            allow_insecure_http=allow_insecure_http,
-        )
-        external_tables.append(
-            dp.ExternalTableSpec(
-                table_name=tname,
-                contract=contract,
-                members=(member_spec,),
-                partition_keys=(),
-                contract_object=tname,
-                catalog_id=meta.catalog_id,
-                title=meta.title,
-                description=meta.purpose,
-                default_integer="long",
-                schema_profile=None,
-                normalize_arrow_encodings=False,
-                check_column_order=True,
-                source_mode="pinned",
-                role=meta.role,
-                origin=meta.origin,
-                layer=meta.layer,
-                row_meaning=str(schema_obj["dataGranularityDescription"]),
-            )
-        )
+    discovery_ext = _build_public_discovery_extension(publication=publication, contracts=contracts, contract_sha256_by_table=staged_sha, observed_at=eff_observed_at, version=version)
+    product_doc, upstream_prod = _build_odps_products(publication=publication, contracts=contracts, sidecar_prefix=clean_prefix, observed_at=eff_observed_at, version=version)
 
-    # 2. Synthesize shared DDK concept definitions + stage contract JSON bytes to obtain exact sourceSha256
-    ordered_catalog_names = [*(s.name for s in pp.publication_tables(publication.release_id)), *PUBLIC_L1_SOURCE_META.keys()]
-    catalog_tables = set(ordered_catalog_names)
-    active_relationships = (
-        (*_PUBLIC_RELATIONSHIPS, *_EPISODE_RELATIONSHIPS)
-        if "relationship_episodes" in catalog_tables
-        else _PUBLIC_RELATIONSHIPS
-    )
-    active_derivations = (
-        (*_PUBLIC_DERIVATIONS, *_EPISODE_DERIVATIONS)
-        if "relationship_episodes" in catalog_tables
-        else _PUBLIC_DERIVATIONS
-    )
-    active_lookup_keys = (
-        (*_PUBLIC_LOOKUP_KEYS, *_EPISODE_LOOKUP_KEYS)
-        if "relationship_episodes" in catalog_tables
-        else _PUBLIC_LOOKUP_KEYS
-    )
-    reserved_aliases = {ALL_PUBLIC_CATALOG_META[n].alias for n in ordered_catalog_names} | {"upstream-registries"}
-    synthesized_concepts = _synthesize_concept_definitions(contracts, reserved_aliases)
-    concept_alias_by_iri = {c["concept"]: c["alias"] for c in synthesized_concepts}
-
-    staged_contract_bytes: dict[str, bytes] = {}
-    staged_contract_sha256: dict[str, str] = {}
-    for tname in ordered_catalog_names:
-        c_copy = deepcopy(contracts[tname])
-        _attach_concept_links(c_copy, concept_alias_by_iri)
-        c_bytes = (json_dumps(c_copy) + "\n").encode("utf-8")
-        staged_contract_bytes[tname] = c_bytes
-        staged_contract_sha256[tname] = sha256(c_bytes).hexdigest()
-
-    # 3. Build urn:ddk:publisher:discovery (12 hosted + 13 upstream L1) and ODPS products
-    discovery_ext = _build_public_discovery_extension(
-        publication=publication,
-        contracts=contracts,
-        contract_sha256_by_table=staged_contract_sha256,
-        observed_at=eff_observed_at,
-        version=version,
-    )
-    product_doc = _build_odps_product(
-        publication=publication,
-        contracts=contracts,
-        sidecar_prefix=clean_prefix,
-        observed_at=eff_observed_at,
-        version=version,
-    )
-    upstream_product_doc = _build_upstream_odps_product(
-        publication=publication,
-        contracts=contracts,
-        observed_at=eff_observed_at,
-        version=version,
-    )
-
-    # 4. Compute deterministic release_id seed_hex committing to every release-shaping input
-    seed_payload = {
-        "dataset": dataset,
-        "catalog_id": catalog_id,
-        "project_id": project_id,
-        "version": version,
-        "authority": authority,
-        "purpose": purpose,
-        "observed_at": eff_observed_at,
-        "audience": DEFAULT_AUDIENCE,
-        "source_release_id": publication.release_id,
-        "source_lock_sha256": publication.lock_sha256,
-        "iceberg_format_revision": ICEBERG_METADATA_FORMAT_REVISION,
-        "sidecar_prefix": clean_prefix,
-        "public_base_url": clean_base,
-        "bucket": bucket,
-        "relationships": list(active_relationships),
-        "recipes": [
-            {
-                "id": spec["id"],
-                "title": spec["title"],
-                "inputs": dict(spec["inputs"]),
-                "relationships": list(spec["relationships"]),
-                "parameters": deepcopy(spec["parameters"]),
-                "resultDataset": spec["resultDataset"],
-                "sql_sha256": sha256(spec["sql_text"].encode("utf-8")).hexdigest(),
-            }
-            for spec in _PUBLIC_RECIPE_SPECS
-        ],
+    seed_hex = sha256(_canonical_json_bytes({
+        "dataset": dataset, "catalog_id": catalog_id, "project_id": project_id, "version": version, "authority": authority,
+        "purpose": purpose, "observed_at": eff_observed_at, "audience": DEFAULT_AUDIENCE, "source_release_id": publication.release_id,
+        "source_lock_sha256": publication.lock_sha256, "iceberg_format_revision": ICEBERG_METADATA_FORMAT_REVISION,
+        "sidecar_prefix": clean_prefix, "public_base_url": clean_base, "bucket": bucket, "relationships": list(active_rels),
+        "recipes": [{"id": s["id"], "title": s["title"], "inputs": dict(s["inputs"]), "relationships": list(s["relationships"]), "parameters": deepcopy(s["parameters"]), "resultDataset": s["resultDataset"], "sql_sha256": sha256(s["sql_text"].encode("utf-8")).hexdigest()} for s in _PUBLIC_RECIPE_SPECS],
         **({"peer_imports": clean_peer_imports} if clean_peer_imports else {}),
-        "derivations": list(active_derivations),
-        "read_presets": list(_PUBLIC_READ_PRESETS),
-        "lookup_keys": list(active_lookup_keys),
-        "search_source_map": deepcopy(dict(_PUBLIC_SEARCH_SOURCE_MAP)),
-        "discovery": discovery_ext,
-        "product": product_doc,
-        "upstream_product": upstream_product_doc,
-        "concepts": [{"alias": c["alias"], "document": c["document"]} for c in synthesized_concepts],
-        "upstream_l1_contracts": [
-            {
-                "table_name": tname,
-                "contract_sha256": staged_contract_sha256[tname],
-            }
-            for tname in PUBLIC_L1_SOURCE_META
-        ],
-        "tables": [
-            {
-                "table_name": spec.name,
-                "contract_sha256": staged_contract_sha256[spec.name],
-                "remote_key": publication.tables[spec.name].remote_key,
-                "url": publication.tables[spec.name].url,
-                "sha256": publication.tables[spec.name].sha256,
-                "size": publication.tables[spec.name].size,
-                "rows": publication.tables[spec.name].rows,
-                "footer_sha256": (
-                    footer_stats_by_table[spec.name].footer_sha256
-                    if spec.name in footer_stats_by_table
-                    else None
-                ),
-            }
-            for spec in pp.publication_tables(publication.release_id)
-        ],
-    }
-    seed_hex = sha256(_canonical_json_bytes(seed_payload)).hexdigest()
+        "derivations": list(active_derivs), "read_presets": list(_PUBLIC_READ_PRESETS), "lookup_keys": list(active_lks),
+        "search_source_map": deepcopy(dict(_PUBLIC_SEARCH_SOURCE_MAP)), "discovery": discovery_ext, "product": product_doc,
+        "upstream_product": upstream_prod, "concepts": [{"alias": c["alias"], "document": c["document"]} for c in concepts],
+        "upstream_l1_contracts": [{"table_name": tn, "contract_sha256": staged_sha[tn]} for tn in PUBLIC_L1_SOURCE_META],
+        "tables": [{"table_name": s.name, "contract_sha256": staged_sha[s.name], "partition_keys": list(publication.tables[s.name].partition_keys), "parts": [{"part_id": p.part_id, "remote_key": p.remote_key, "url": p.url, "sha256": p.sha256, "size": p.size, "rows": p.rows, "partition_values": dict(p.partition_values), "footer_sha256": footer_stats_by_part[(s.name, p.remote_key)].footer_sha256 if (s.name, p.remote_key) in footer_stats_by_part else None} for p in publication.tables[s.name].parts]} for s in pub_specs],
+    })).hexdigest()
     eff_operation = f"external-{seed_hex[:16]}"
     ts_ms = int(_parse_utc_timestamp(eff_observed_at, label="observed_at").timestamp() * 1000)
 
-    # 5. Synthesize Iceberg v2 .metadata.json + deterministic Avro OCF manifest & manifest-list per table
     iceberg_specs: list[dp.IcebergTableSnapshotSpec] = []
     iceberg_by_table: dict[str, dp.IcebergTableSnapshotSpec] = {}
     avro_artifacts: list[IcebergAvroArtifact] = []
-
+    rel_prefix_url = f"{clean_base}/{destination.release_prefix}/{seed_hex}"
     for ext_table in external_tables:
-        tname = ext_table.table_name
-        ptbl = publication.tables[tname]
-        schema_obj = contracts[tname]["schema"][0]
-
-        rel_meta_key = f"iceberg/{tname}/metadata/{seed_hex[:16]}.metadata.json"
-        rel_manifest_key = f"iceberg/{tname}/metadata/manifest-{seed_hex[:16]}.avro"
-        rel_list_key = f"iceberg/{tname}/metadata/snap-{seed_hex[:16]}.avro"
-
-        table_loc = f"{clean_base}/{destination.release_prefix}/{seed_hex}/iceberg/{tname}"
-        meta_loc = f"{clean_base}/{destination.release_prefix}/{seed_hex}/{rel_meta_key}"
-        manifest_loc = f"{clean_base}/{destination.release_prefix}/{seed_hex}/{rel_manifest_key}"
-        manifest_list_loc = f"{clean_base}/{destination.release_prefix}/{seed_hex}/{rel_list_key}"
-
-        table_uuid = str(uuid5(NAMESPACE_URL, f"{catalog_id}:{tname}"))
-        snapshot_seed = {
-            "table": tname,
-            "members": [{"remote_key": ptbl.remote_key, "sha256": ptbl.sha256, "size": ptbl.size, "rows": ptbl.rows}],
-        }
-        snapshot_id = int.from_bytes(sha256(_canonical_json_bytes(snapshot_seed)).digest()[:8], "big") & ((1 << 63) - 1)
-        if snapshot_id == 0:
-            snapshot_id = 1
-
-        snap = dp.synthesize_iceberg_v2_snapshot(
-            table_name=tname,
-            properties=schema_obj["properties"],
-            table_location=table_loc,
-            metadata_location=meta_loc,
-            table_uuid=table_uuid,
-            snapshot_id=snapshot_id,
-            timestamp_ms=ts_ms,
-            manifest_list=manifest_list_loc,
-            partition_keys=(),
-            summary={
-                "operation": "append",
-                "total-records": str(ptbl.rows),
-                "total-data-files": "1",
-                "total-files-size": str(ptbl.size),
-                "ddk.external-custody": "immutable-zero-copy",
-                "spicyentities.audience": "publishable",
-                "spicyentities.source-release": publication.release_id,
-            },
-            remote_rel_key=rel_meta_key,
-            include_bytes=True,
-            default_integer="long",
+        tname, ptbl = ext_table.table_name, publication.tables[ext_table.table_name]
+        rel_meta, rel_man, rel_list = f"iceberg/{tname}/metadata/{seed_hex[:16]}.metadata.json", f"iceberg/{tname}/metadata/manifest-{seed_hex[:16]}.avro", f"iceberg/{tname}/metadata/snap-{seed_hex[:16]}.avro"
+        snap_id = (int.from_bytes(sha256(_canonical_json_bytes({"table": tname, "members": [{"remote_key": p.remote_key, "sha256": p.sha256, "size": p.size, "rows": p.rows} for p in ptbl.parts]})).digest()[:8], "big") & ((1 << 63) - 1)) or 1
+        data_files = tuple(IcebergDataFileSpec(file_path=p.url, file_size_in_bytes=p.size, record_count=p.rows, partition_values=dict(p.partition_values), footer_stats=footer_stats_by_part.get((tname, p.remote_key))) for p in ptbl.parts)
+        raw_snap = dp.synthesize_iceberg_v2_snapshot(
+            table_name=tname, properties=contracts[tname]["schema"][0]["properties"], table_location=f"{rel_prefix_url}/iceberg/{tname}",
+            metadata_location=f"{rel_prefix_url}/{rel_meta}", table_uuid=str(uuid5(NAMESPACE_URL, f"{catalog_id}:{tname}")),
+            snapshot_id=snap_id, timestamp_ms=ts_ms, manifest_list=f"{rel_prefix_url}/{rel_list}", partition_keys=ptbl.partition_keys,
+            summary={"operation": "append", "total-records": str(ptbl.rows), "total-data-files": str(len(ptbl.parts)), "total-files-size": str(ptbl.size), "ddk.external-custody": "immutable-zero-copy", "spicyentities.audience": "publishable", "spicyentities.source-release": publication.release_id},
+            remote_rel_key=rel_meta, include_bytes=True, default_integer="long", include_name_mapping=True,
+            data_files=data_files, manifest_url=f"{rel_prefix_url}/{rel_man}", manifest_rel_key=rel_man, manifest_list_rel_key=rel_list,
         )
-        assert snap.metadata_bytes is not None
-        iceberg_meta_doc = json.loads(snap.metadata_bytes)
-        iceberg_props = dict(iceberg_meta_doc.get("properties") or {})
-        iceberg_props["schema.name-mapping.default"] = json_dumps(
-            _build_iceberg_name_mapping(iceberg_meta_doc["schemas"][0]),
-            sort_keys=True,
-        )
-        iceberg_meta_doc["properties"] = iceberg_props
-        meta_bytes_with_mapping = (json_dumps(iceberg_meta_doc, sort_keys=True) + "\n").encode("utf-8")
-        snap = dp.IcebergTableSnapshotSpec.from_metadata(
-            meta_bytes_with_mapping,
-            metadata_location=meta_loc,
-            table_name=tname,
-            include_bytes=True,
-            remote_rel_key=rel_meta_key,
-        )
+        pinned_avro = tuple(dc_replace(a, remote_key=f"{destination.release_prefix}/{seed_hex}/{a.rel_key}") for a in raw_snap.avro_artifacts)
+        snap = dc_replace(raw_snap, avro_artifacts=pinned_avro)
         iceberg_specs.append(snap)
         iceberg_by_table[tname] = snap
+        avro_artifacts.extend(pinned_avro)
 
-        manifest_bytes, manifest_list_bytes = build_iceberg_v2_manifest_and_list(
-            iceberg_schema=iceberg_meta_doc["schemas"][0],
-            snapshot_id=snapshot_id,
-            data_file_url=ptbl.url,
-            file_size_in_bytes=ptbl.size,
-            record_count=ptbl.rows,
-            manifest_url=manifest_loc,
-            footer_stats=footer_stats_by_table.get(tname),
-        )
-        avro_artifacts.append(
-            IcebergAvroArtifact(
-                table_name=tname,
-                kind="manifest",
-                rel_key=rel_manifest_key,
-                remote_key=f"{destination.release_prefix}/{seed_hex}/{rel_manifest_key}",
-                url=manifest_loc,
-                data=manifest_bytes,
-                sha256=sha256(manifest_bytes).hexdigest(),
-            )
-        )
-        avro_artifacts.append(
-            IcebergAvroArtifact(
-                table_name=tname,
-                kind="manifest_list",
-                rel_key=rel_list_key,
-                remote_key=f"{destination.release_prefix}/{seed_hex}/{rel_list_key}",
-                url=manifest_list_loc,
-                data=manifest_list_bytes,
-                sha256=sha256(manifest_list_bytes).hexdigest(),
-            )
-        )
-
-    # 6. Assemble verified public DDK catalog via ddk.catalog.assemble_catalog
     cat_dir = Path(output_dir).resolve()
     cat_dir.parent.mkdir(parents=True, exist_ok=True)
-
     with tempfile.TemporaryDirectory(prefix="spicyentities-ddk-sidecar-") as tmp_dir:
         stage = Path(tmp_dir)
         (stage / "contracts").mkdir(parents=True, exist_ok=True)
-        artifacts_cfg: dict[str, Any] = {}
+        artifacts_cfg: dict[str, Any] = {"product": {"kind": "product", "path": "product.odps.json"}, "upstream-registries": {"kind": "product", "path": "upstream-registries.odps.json"}}
         catalog_ports: list[dict[str, Any]] = []
-        dataset_ids_by_alias: dict[str, str] = {}
+        ds_ids: dict[str, str] = {}
         disclosed_defs: dict[str, list[list[dict[str, Any]]]] = {}
-        extra_aliases: set[str] = set()
-        extra_ids: set[str] = set()
-
-        if synthesized_concepts:
+        extra_aliases: set[str] = {"upstream-registries"}
+        extra_ids: set[str] = {str(r["id"]) for r in active_rels}
+        if concepts:
             (stage / "definitions").mkdir(parents=True, exist_ok=True)
-            for c_spec in synthesized_concepts:
-                def_rel = f"definitions/{c_spec['alias']}.json"
-                (stage / def_rel).write_text(json_dumps(c_spec["document"]) + "\n", encoding="utf-8")
-                artifacts_cfg[c_spec["alias"]] = {"kind": "definition", "path": def_rel}
-                extra_aliases.add(c_spec["alias"])
-                extra_ids.update(c_spec["extra_ids"])
-
-        for tname in ordered_catalog_names:
-            meta = ALL_PUBLIC_CATALOG_META[tname]
-            alias = meta.alias
-            contract_rel = f"contracts/{alias}.odcs.json"
-            (stage / contract_rel).write_bytes(staged_contract_bytes[tname])
-            artifacts_cfg[alias] = {
-                "kind": "dataset",
-                "path": contract_rel,
-                "object": tname,
-                "catalogId": meta.catalog_id,
-                "role": meta.role,
-                "origin": meta.origin,
-            }
-            catalog_ports.append(
-                {
-                    "product": "product" if meta.hosted_parquet else "upstream-registries",
-                    "direction": "output",
-                    "port": alias,
-                    "version": version,
-                    "dataset": alias,
-                }
-            )
-            dataset_ids_by_alias[alias] = meta.catalog_id
-            extra_aliases.update((alias, tname))
-            extra_ids.add(str(contracts[tname]["id"]))
-            disclosed_defs[meta.catalog_id] = _disclosed_field_paths(contracts[tname]["schema"][0]["properties"])
-
+            for c in concepts:
+                (stage / f"definitions/{c['alias']}.json").write_text(json_dumps(c["document"]) + "\n", encoding="utf-8")
+                artifacts_cfg[c["alias"]] = {"kind": "definition", "path": f"definitions/{c['alias']}.json"}
+                extra_aliases.add(c["alias"])
+                extra_ids.update(c["extra_ids"])
+        for tn in ordered_names:
+            meta = ALL_PUBLIC_CATALOG_META[tn]
+            (stage / f"contracts/{meta.alias}.odcs.json").write_bytes(staged_bytes[tn])
+            artifacts_cfg[meta.alias] = {"kind": "dataset", "path": f"contracts/{meta.alias}.odcs.json", "object": tn, "catalogId": meta.catalog_id, "role": meta.role, "origin": meta.origin}
+            catalog_ports.append({"product": "product" if meta.hosted_parquet else "upstream-registries", "direction": "output", "port": meta.alias, "version": version, "dataset": meta.alias})
+            ds_ids[meta.alias] = meta.catalog_id
+            extra_aliases.update((meta.alias, tn))
+            extra_ids.add(str(contracts[tn]["id"]))
+            disclosed_defs[meta.catalog_id] = _disclosed_field_paths(contracts[tn]["schema"][0]["properties"])
         (stage / "product.odps.json").write_text(json_dumps(product_doc) + "\n", encoding="utf-8")
-        artifacts_cfg["product"] = {"kind": "product", "path": "product.odps.json"}
-        (stage / "upstream-registries.odps.json").write_text(
-            json_dumps(upstream_product_doc) + "\n", encoding="utf-8"
-        )
-        artifacts_cfg["upstream-registries"] = {"kind": "product", "path": "upstream-registries.odps.json"}
-        extra_aliases.add("upstream-registries")
-
+        (stage / "upstream-registries.odps.json").write_text(json_dumps(upstream_prod) + "\n", encoding="utf-8")
         (stage / "recipes").mkdir(parents=True, exist_ok=True)
-        staged_recipes: list[dict[str, Any]] = []
-        disclosed_recipe_ids: list[str] = []
-        for rspec in _PUBLIC_RECIPE_SPECS:
-            sql_rel = f"recipes/{rspec['filename']}"
-            (stage / sql_rel).write_text(rspec["sql_text"], encoding="utf-8")
-            staged_recipes.append(
-                {
-                    "id": rspec["id"],
-                    "title": rspec["title"],
-                    "notes": list(rspec["notes"]),
-                    "sql": sql_rel,
-                    "dialect": rspec["dialect"],
-                    "inputs": dict(rspec["inputs"]),
-                    "relationships": list(rspec["relationships"]),
-                    "parameters": deepcopy(rspec["parameters"]),
-                    "resultDataset": rspec["resultDataset"],
-                }
-            )
-            disclosed_recipe_ids.append(str(rspec["id"]))
-            extra_ids.add(str(rspec["id"]))
-
-        project_extensions = {
-            LOOKUP_KEYS_EXT: list(active_lookup_keys),
-            SEARCH_SOURCE_MAP_EXT: deepcopy(dict(_PUBLIC_SEARCH_SOURCE_MAP)),
-            DERIVATIONS_EXT: list(active_derivations),
-            READ_PRESETS_EXT: list(_PUBLIC_READ_PRESETS),
-            DISCOVERY_EXT: discovery_ext,
-        }
-        catalog_cfg: dict[str, Any] = {
-            "id": catalog_id,
-            "ports": catalog_ports,
-            "relationships": list(active_relationships),
-            "recipes": staged_recipes,
-        }
+        staged_recipes = []
+        for rs in _PUBLIC_RECIPE_SPECS:
+            (stage / f"recipes/{rs['filename']}").write_text(rs["sql_text"], encoding="utf-8")
+            staged_recipes.append({"id": rs["id"], "title": rs["title"], "notes": list(rs["notes"]), "sql": f"recipes/{rs['filename']}", "dialect": rs["dialect"], "inputs": dict(rs["inputs"]), "relationships": list(rs["relationships"]), "parameters": deepcopy(rs["parameters"]), "resultDataset": rs["resultDataset"]})
+            extra_ids.add(str(rs["id"]))
+        project_extensions = {LOOKUP_KEYS_EXT: list(active_lks), SEARCH_SOURCE_MAP_EXT: deepcopy(dict(_PUBLIC_SEARCH_SOURCE_MAP)), DERIVATIONS_EXT: list(active_derivs), READ_PRESETS_EXT: list(_PUBLIC_READ_PRESETS), DISCOVERY_EXT: discovery_ext}
+        catalog_cfg: dict[str, Any] = {"id": catalog_id, "ports": catalog_ports, "relationships": list(active_rels), "recipes": staged_recipes}
         if clean_peer_imports:
             catalog_cfg["imports"] = deepcopy(clean_peer_imports)
-            for decl in clean_peer_imports.values():
-                extra_ids.add(decl["id"])
-
-        project_doc = {
-            "specVersion": "0.1",
-            "kind": "project",
-            "id": project_id,
-            "version": version,
-            "extensions": project_extensions,
-            "artifacts": artifacts_cfg,
-            "imports": {},
-            "requiredChecks": ["core.documents", "core.references", "core.datasets", "core.policies"],
-            "catalog": catalog_cfg,
-        }
+            extra_ids.update(d["id"] for d in clean_peer_imports.values())
         project_path = stage / "project.ddk.json"
-        project_path.write_text(json_dumps(project_doc) + "\n", encoding="utf-8")
+        project_path.write_text(json_dumps({"specVersion": "0.1", "kind": "project", "id": project_id, "version": version, "extensions": project_extensions, "artifacts": artifacts_cfg, "imports": {}, "requiredChecks": ["core.documents", "core.references", "core.datasets", "core.policies"], "catalog": catalog_cfg}) + "\n", encoding="utf-8")
 
         meta_rec = {"uri": f"urn:ddk:external-metadata:{seed_hex}"}
-        meta_versions: list[dict[str, Any]] = []
-        meta_representations: list[dict[str, Any]] = []
-        version_ids: list[str] = []
-        rep_ids: list[str] = []
-        granted_locations: list[str] = []
+        meta_versions, meta_reps, version_ids, rep_ids, granted_locs = [], [], [], [], []
+        for spec in pub_specs:
+            tn, ptbl = spec.name, publication.tables[spec.name]
+            alias, single = ptbl.meta.alias, len(ptbl.parts) == 1 and not ptbl.partition_keys
+            if single:
+                p0 = ptbl.parts[0]
+                ver_digest, loc = p0.sha256, p0.url
+                ref_val: dict[str, Any] = {"location": loc, "sha256": p0.sha256, "remoteKey": p0.remote_key, **({"footerSha256": footer_stats_by_part[(tn, p0.remote_key)].footer_sha256} if (tn, p0.remote_key) in footer_stats_by_part else {})}
+            else:
+                ver_digest = sha256(_canonical_json_bytes([[p.remote_key, p.sha256, p.size, p.rows] for p in ptbl.parts])).hexdigest()
+                loc = f"{clean_base}/spicyentities/{publication.prefix}/{tn}" if publication.prefix.startswith("releases/") else ptbl.parts[0].url
+                ref_val = {"location": loc, "sha256": ver_digest}
+            vid, rid = f"urn:ddk:version:external:{alias}:{ver_digest[:16]}", f"urn:ddk:rep:external:{alias}:{ver_digest[:16]}"
+            version_ids.append(vid)
+            rep_ids.append(rid)
+            granted_locs.extend([loc, *(p.url for p in ptbl.parts)])
+            meta_versions.append({"id": vid, "dataset": alias, "reference": {"scheme": "urn:ddk:version:external-parquet-sha256", "authority": authority, "value": ref_val}, "retention": "present", "scope": f"External immutable publishable Parquet release for {tn} ({publication.release_id})", "record": meta_rec, "sources": []})
+            rep_entry: dict[str, Any] = {"id": rid, "version": vid, "kind": "table", "availability": "available", "location": loc, "mediaType": "application/vnd.apache.parquet", "byteSize": ptbl.size, "rowCount": ptbl.rows, "record": meta_rec, "icebergSnapshot": iceberg_by_table[tn].to_catalog_dict()}
+            if single and (tn, ptbl.parts[0].remote_key) in footer_stats_by_part:
+                rep_entry["footerSha256"] = footer_stats_by_part[(tn, ptbl.parts[0].remote_key)].footer_sha256
+            if not single:
+                rep_entry["members"] = [{"path": p.url, "sha256": p.sha256, "byteSize": p.size, "rowCount": p.rows, **({"footerSha256": footer_stats_by_part[(tn, p.remote_key)].footer_sha256} if (tn, p.remote_key) in footer_stats_by_part else {}), **({"partitionValues": dict(p.partition_values)} if p.partition_values else {})} for p in ptbl.parts]
+            meta_reps.append(rep_entry)
 
-        for spec in pp.publication_tables(publication.release_id):
-            tname = spec.name
-            ptbl = publication.tables[tname]
-            alias = ptbl.meta.alias
-            ver_id = f"urn:ddk:version:external:{alias}:{ptbl.sha256[:16]}"
-            rep_id = f"urn:ddk:rep:external:{alias}:{ptbl.sha256[:16]}"
-            version_ids.append(ver_id)
-            rep_ids.append(rep_id)
-            granted_locations.append(ptbl.url)
+        ext_rel_id = f"urn:ddk:release:external:{seed_hex[:24]}"
+        meta_path, policy_path = stage / "metadata.json", stage / "disclosure.policy.json"
+        meta_path.write_text(json_dumps({"versions": meta_versions, "representations": meta_reps, "releases": [{"id": ext_rel_id, "reference": {"scheme": "urn:ddk:external-release", "authority": authority, "value": publication.release_id}, "members": sorted(version_ids), "membership": "complete", "record": meta_rec}], "selections": [{"authority": authority, "purpose": purpose, "release": ext_rel_id, "observedAt": eff_observed_at, "record": meta_rec}]}) + "\n", encoding="utf-8")
+        policy_path.write_text(json_dumps({"identifiers": sorted({catalog_id, project_id, DEFAULT_PRODUCT_ID, UPSTREAM_PRODUCT_ID, authority, ext_rel_id, *ds_ids.values(), *version_ids, *rep_ids, *extra_ids}), "aliases": sorted(extra_aliases), "locations": sorted(set(granted_locs)), "nativeReferences": sorted({*version_ids, ext_rel_id}), "definitionFields": disclosed_defs, "recipes": sorted(str(r["id"]) for r in _PUBLIC_RECIPE_SPECS), "descriptions": True, "projectExtensions": [{"project": {"id": project_id, "version": version}, "extensions": sorted(project_extensions)}]}) + "\n", encoding="utf-8")
 
-            ref_val: dict[str, Any] = {
-                "location": ptbl.url,
-                "sha256": ptbl.sha256,
-                "remoteKey": ptbl.remote_key,
-            }
-            if tname in footer_stats_by_table:
-                ref_val["footerSha256"] = footer_stats_by_table[tname].footer_sha256
-
-            meta_versions.append(
-                {
-                    "id": ver_id,
-                    "dataset": alias,
-                    "reference": {
-                        "scheme": "urn:ddk:version:external-parquet-sha256",
-                        "authority": authority,
-                        "value": ref_val,
-                    },
-                    "retention": "present",
-                    "scope": f"External immutable publishable Parquet release for {tname} ({publication.release_id})",
-                    "record": meta_rec,
-                    "sources": [],
-                }
-            )
-            rep_entry: dict[str, Any] = {
-                "id": rep_id,
-                "version": ver_id,
-                "kind": "table",
-                "availability": "available",
-                "location": ptbl.url,
-                "mediaType": "application/vnd.apache.parquet",
-                "byteSize": ptbl.size,
-                "rowCount": ptbl.rows,
-                "record": meta_rec,
-                "icebergSnapshot": iceberg_by_table[tname].to_catalog_dict(),
-            }
-            if tname in footer_stats_by_table:
-                rep_entry["footerSha256"] = footer_stats_by_table[tname].footer_sha256
-            meta_representations.append(rep_entry)
-
-        ext_release_id = f"urn:ddk:release:external:{seed_hex[:24]}"
-        metadata_doc = {
-            "versions": meta_versions,
-            "representations": meta_representations,
-            "releases": [
-                {
-                    "id": ext_release_id,
-                    "reference": {
-                        "scheme": "urn:ddk:external-release",
-                        "authority": authority,
-                        "value": publication.release_id,
-                    },
-                    "members": sorted(version_ids),
-                    "membership": "complete",
-                    "record": meta_rec,
-                }
-            ],
-            "selections": [
-                {
-                    "authority": authority,
-                    "purpose": purpose,
-                    "release": ext_release_id,
-                    "observedAt": eff_observed_at,
-                    "record": meta_rec,
-                }
-            ],
-        }
-        meta_path = stage / "metadata.json"
-        meta_path.write_text(json_dumps(metadata_doc) + "\n", encoding="utf-8")
-
-        for rel in active_relationships:
-            extra_ids.add(str(rel["id"]))
-
-        policy_doc = {
-            "identifiers": sorted(
-                {
-                    catalog_id,
-                    project_id,
-                    DEFAULT_PRODUCT_ID,
-                    UPSTREAM_PRODUCT_ID,
-                    authority,
-                    ext_release_id,
-                    *dataset_ids_by_alias.values(),
-                    *version_ids,
-                    *rep_ids,
-                    *extra_ids,
-                }
-            ),
-            "aliases": sorted(extra_aliases),
-            "locations": sorted(set(granted_locations)),
-            "nativeReferences": sorted({*version_ids, ext_release_id}),
-            "definitionFields": disclosed_defs,
-            "recipes": sorted(disclosed_recipe_ids),
-            "descriptions": True,
-            "projectExtensions": [
-                {
-                    "project": {"id": project_id, "version": version},
-                    "extensions": sorted(project_extensions),
-                }
-            ],
-        }
-        policy_path = stage / "disclosure.policy.json"
-        policy_path.write_text(json_dumps(policy_doc) + "\n", encoding="utf-8")
-
-        assemble_kwargs: dict[str, Any] = {
-            "metadata": meta_path,
-            "metadata_adapter": "local",
-            "exports": ("dcat", "graph"),
-            "output": cat_dir,
-            "current_selection": (authority, purpose),
-            "audience": DEFAULT_AUDIENCE,
-            "disclosure_policy": policy_path,
-            "permitted_roots": (stage,),
-        }
+        akw: dict[str, Any] = {"metadata": meta_path, "metadata_adapter": "local", "exports": ("dcat", "graph"), "output": cat_dir, "current_selection": (authority, purpose), "audience": DEFAULT_AUDIENCE, "disclosure_policy": policy_path, "permitted_roots": (stage,)}
         if resolved_docspec is not None:
-            assemble_kwargs["docspec"] = resolved_docspec
-            assemble_kwargs["required_groups"] = ("catalog.recipes",)
+            akw.update(docspec=resolved_docspec, required_groups=("catalog.recipes",))
         if peer_catalogs:
-            assemble_kwargs["peer_catalogs"] = peer_catalogs
-        assembled = assemble_catalog(project_path, **assemble_kwargs)
+            akw["peer_catalogs"] = peer_catalogs
+        assembled = assemble_catalog(project_path, **akw)
         if assembled.report.get("decision") != "passed":
             raise SidecarError(f"DDK public catalog assembly failed: {json_dumps(assembled.report)}")
 
-    # 7. Bind Iceberg snapshots to catalog.lock.json, freeze release, and build ddk-remote-pointer-v1 plan
-    orig_lock_bytes = (cat_dir / "catalog.lock.json").read_bytes()
-    bound_lock_bytes = dp.bind_iceberg_snapshots_to_lock(orig_lock_bytes, iceberg_specs)
-    (cat_dir / "catalog.lock.json").write_bytes(bound_lock_bytes)
-
+    (cat_dir / "catalog.lock.json").write_bytes(dp.bind_iceberg_snapshots_to_lock((cat_dir / "catalog.lock.json").read_bytes(), iceberg_specs))
     frozen_release = export_frozen_catalog_release(cat_dir)
 
     completed_outputs: dict[str, dict[str, Any]] = {}
     logical_tables: list[dp.LogicalTableSpec] = []
-    for spec in pp.publication_tables(publication.release_id):
-        tname = spec.name
-        ptbl = publication.tables[tname]
-        completed_outputs[tname] = {
-            "sha256": ptbl.sha256,
-            "size": ptbl.size,
-            "rows": ptbl.rows,
-        }
-        member_spec = dp.LogicalTableMemberSpec(
-            output_name=tname,
-            partition_values={},
-            remote_rel_key=ptbl.remote_key,
-            content_type="application/vnd.apache.parquet",
-            external_url=ptbl.url,
-            preserve_remote_key=True,
-            footer_sha256=footer_stats_by_table[tname].footer_sha256 if tname in footer_stats_by_table else None,
-            allow_insecure_http=allow_insecure_http,
-        )
-        logical_tables.append(
-            dp.LogicalTableSpec(
-                table_name=tname,
-                partition_keys=(),
-                members=(member_spec,),
-                iceberg_snapshot=iceberg_by_table[tname],
-                source_mode="pinned",
-            )
-        )
+    for ext_table in external_tables:
+        tname = ext_table.table_name
+        l_members = []
+        for m in ext_table.members:
+            out_name = m.output_name or tname
+            completed_outputs[out_name] = {"sha256": m.sha256, "size": m.size, "rows": m.rows}
+            l_members.append(dp.LogicalTableMemberSpec(output_name=out_name, partition_values=dict(m.partition_values), remote_rel_key=m.remote_key, content_type="application/vnd.apache.parquet", external_url=m.url, preserve_remote_key=True, footer_sha256=m.footer_sha256, allow_insecure_http=allow_insecure_http))
+        logical_tables.append(dp.LogicalTableSpec(table_name=tname, partition_keys=ext_table.partition_keys, members=tuple(l_members), iceberg_snapshot=iceberg_by_table[tname], source_mode="pinned"))
 
-    has_explicit_exp_ptr = (expected_pointer is not None) or (expected_prior_release_id is not _SENTINEL)
+    has_exp_ptr = (expected_pointer is not None) or (expected_prior_release_id is not _SENTINEL)
     if expected_pointer is not None:
-        eff_expected_pointer = expected_pointer
+        eff_exp_ptr = expected_pointer
     elif expected_prior_release_id in (_SENTINEL, None):
-        eff_expected_pointer = dp.ExpectedPointer.absent()
+        eff_exp_ptr = dp.ExpectedPointer.absent()
     else:
-        ptr_storage = pointer_storage if pointer_storage is not None else eff_storage
-        if ptr_storage is not None:
-            raw_ptr = ptr_storage.get_bytes(destination.pointer_key)
-            head_ptr = ptr_storage.head_object(destination.pointer_key)
-            etag = head_ptr.get("etag")
+        ptr_s = pointer_storage if pointer_storage is not None else eff_storage
+        if ptr_s is not None:
+            raw_ptr, etag = ptr_s.get_bytes(destination.pointer_key), ptr_s.head_object(destination.pointer_key).get("etag")
             if not etag:
                 raise SidecarError(f"Live pointer {destination.pointer_key!r} is missing ETag required for CAS")
-            eff_expected_pointer = dp.ExpectedPointer.present(etag, sha256(raw_ptr).hexdigest(), len(raw_ptr))
+            eff_exp_ptr = dp.ExpectedPointer.present(etag, sha256(raw_ptr).hexdigest(), len(raw_ptr))
         else:
-            eff_expected_pointer = dp.ExpectedPointer.absent()
+            eff_exp_ptr = dp.ExpectedPointer.absent()
 
-    job_inputs = {
-        "dataset": dataset,
-        "operation": eff_operation,
-        "expected_epoch": 1,
-        "expected_selection_revision": 1,
-        "job_request_digest": seed_hex,
-        "policy_id": "urn:ddk:policy:external-generation-bridge:1",
-        "candidate": {"manifest": {"digest": seed_hex}},
-        "accepted_qualification": {"status": "passed", "mode": "external-generation-bridge"},
-        "completed_outputs": completed_outputs,
-    }
     plan = dp.build_remote_publication_plan(
-        job_inputs=job_inputs,
-        catalog_release=frozen_release,
-        logical_tables=logical_tables,
-        destination=destination,
-        operation=eff_operation,
-        expected_pointer=eff_expected_pointer,
-        release_id=seed_hex,
-        compact_pointer=True,
+        job_inputs={"dataset": dataset, "operation": eff_operation, "expected_epoch": 1, "expected_selection_revision": 1, "job_request_digest": seed_hex, "policy_id": "urn:ddk:policy:external-generation-bridge:1", "candidate": {"manifest": {"digest": seed_hex}}, "accepted_qualification": {"status": "passed", "mode": "external-generation-bridge"}, "completed_outputs": completed_outputs},
+        catalog_release=frozen_release, logical_tables=logical_tables, destination=destination, operation=eff_operation, expected_pointer=eff_exp_ptr, release_id=seed_hex, compact_pointer=True,
     )
-
     if bundle_dir is not None:
         bdir = Path(bundle_dir).resolve()
         bdir.mkdir(parents=True, exist_ok=True)
@@ -6553,337 +1611,66 @@ def build_sidecar_bundle(
         (bdir / "release.manifest.json").write_bytes(plan.manifest_bytes)
         for snap in iceberg_specs:
             if snap.metadata_bytes is not None and snap.remote_rel_key:
-                snap_path = bdir / snap.remote_rel_key
-                snap_path.parent.mkdir(parents=True, exist_ok=True)
-                snap_path.write_bytes(snap.metadata_bytes)
-        for art in avro_artifacts:
-            art_path = bdir / art.rel_key
-            art_path.parent.mkdir(parents=True, exist_ok=True)
-            art_path.write_bytes(art.data)
+                p = bdir / snap.remote_rel_key
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(snap.metadata_bytes)
+            for art in snap.avro_artifacts:
+                p = bdir / art.rel_key
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(art.data)
 
-    ext_bundle = dp.ExternalGenerationBundle(
-        release_id=plan.release_id,
-        dataset=dataset,
-        operation=eff_operation,
-        destination=destination,
-        catalog_dir=cat_dir,
-        catalog_release=frozen_release,
-        plan=plan,
-        tables=tuple(external_tables),
-        iceberg_snapshots=tuple(iceberg_specs),
-        schema_parity=tuple(parity_reports),
-        lock_sha256=frozen_release.lock_sha256,
-        catalog_sha256=frozen_release.catalog_sha256,
-        expected_prior_release_id=... if expected_prior_release_id is _SENTINEL else expected_prior_release_id,
-        has_explicit_expected_pointer=has_explicit_exp_ptr,
-    )
     sidecar = SidecarBundle(
-        bundle=ext_bundle,
-        publication=publication,
-        iceberg_avro_artifacts=tuple(avro_artifacts),
-        footer_stats_by_table=footer_stats_by_table,
-        sidecar_prefix=clean_prefix,
-        observed_at=eff_observed_at,
+        bundle=dp.ExternalGenerationBundle(release_id=plan.release_id, dataset=dataset, operation=eff_operation, destination=destination, catalog_dir=cat_dir, catalog_release=frozen_release, plan=plan, tables=tuple(external_tables), iceberg_snapshots=tuple(iceberg_specs), schema_parity=tuple(parity_reports), lock_sha256=frozen_release.lock_sha256, catalog_sha256=frozen_release.catalog_sha256, expected_prior_release_id=... if expected_prior_release_id is _SENTINEL else expected_prior_release_id, has_explicit_expected_pointer=has_exp_ptr),
+        publication=publication, iceberg_avro_artifacts=tuple(avro_artifacts), footer_stats_by_table=footer_stats_by_table, sidecar_prefix=clean_prefix, observed_at=eff_observed_at,
     )
     audit_sidecar_bundle(sidecar)
     return sidecar
 
 
-def _resolve_origin_pointer_state(
-    pointer_key: str,
-    *,
-    storage: Any,
-) -> tuple[str | None, dp.ExpectedPointer]:
-    """Read live pointer release_id and strong CAS ExpectedPointer strictly from origin storage (never CDN)."""
+def _read_pointer_release(pointer_key: str, *, storage: Any | None = None, fetcher: AnonymousPublicFetcher | None = None, require_etag: bool = False) -> tuple[str | None, dp.ExpectedPointer]:
     try:
-        head_ptr = storage.head_object(pointer_key)
-        raw_ptr = storage.get_bytes(pointer_key)
+        head_ptr = storage.head_object(pointer_key) if (require_etag and storage is not None) else {}
+        raw_ptr = storage.get_bytes(pointer_key) if storage is not None else (fetcher(pointer_key)[0] if fetcher is not None else None)
     except Exception as exc:
-        if getattr(exc, "code", None) == "CATALOG-OBJECT-MISSING":
+        if getattr(exc, "http_status", None) == 404 or getattr(exc, "code", None) == "CATALOG-OBJECT-MISSING":
             return None, dp.ExpectedPointer.absent()
         raise
+    if raw_ptr is None:
+        return None, dp.ExpectedPointer.absent()
     doc = json.loads(raw_ptr)
     if not isinstance(doc, Mapping) or not isinstance(doc.get("release_id"), str):
         raise SidecarError(f"Existing live pointer {pointer_key!r} is missing valid release_id")
-    etag = head_ptr.get("etag")
-    if not etag:
+    if not require_etag:
+        return doc["release_id"], dp.ExpectedPointer.absent()
+    if not (etag := head_ptr.get("etag")):
         raise SidecarError(f"Live pointer {pointer_key!r} is missing ETag required for CAS")
     return doc["release_id"], dp.ExpectedPointer.present(etag, sha256(raw_ptr).hexdigest(), len(raw_ptr))
 
 
-def _resolve_live_prior_release_id(
-    pointer_key: str,
-    *,
-    storage: Any | None = None,
-    fetcher: AnonymousPublicFetcher | None = None,
-) -> str | None:
-    raw: bytes | None = None
-    if storage is not None:
-        try:
-            raw = storage.get_bytes(pointer_key)
-        except Exception as exc:
-            if getattr(exc, "code", None) == "CATALOG-OBJECT-MISSING":
-                return None
-            raise
-    elif fetcher is not None:
-        try:
-            raw, _ = fetcher(pointer_key)
-        except Exception as exc:
-            if getattr(exc, "http_status", None) == 404 or getattr(exc, "code", None) == "CATALOG-OBJECT-MISSING":
-                return None
-            raise
-    if raw is None:
-        return None
-    doc = json.loads(raw)
-    if not isinstance(doc, Mapping) or not isinstance(doc.get("release_id"), str):
-        raise SidecarError(f"Existing live pointer {pointer_key!r} is missing valid release_id")
-    return doc["release_id"]
+def _resolve_origin_pointer_state(pointer_key: str, *, storage: Any) -> tuple[str | None, dp.ExpectedPointer]:
+    return _read_pointer_release(pointer_key, storage=storage, require_etag=True)
 
 
-def _upload_iceberg_avro_artifacts(
-    sidecar: SidecarBundle,
-    storage: SidecarStorageAdapter | Any,
-) -> tuple[list[str], list[str]]:
-    """Upload immutable Iceberg v2 Avro manifest & manifest-list artifacts idempotently before cutover."""
-    uploaded: list[str] = []
-    reused: list[str] = []
-    for art in sidecar.iceberg_avro_artifacts:
-        try:
-            existing = storage.head_object(art.remote_key)
-        except Exception as exc:
-            if getattr(exc, "code", None) != "CATALOG-OBJECT-MISSING":
-                raise
-            existing = None
-        if existing is not None:
-            existing_bytes = storage.get_bytes(art.remote_key)
-            if sha256(existing_bytes).hexdigest() == art.sha256:
-                reused.append(art.remote_key)
-                continue
-            raise CatalogError(
-                "CATALOG-REMOTE-CONFLICT",
-                f"Existing immutable Iceberg Avro artifact {art.remote_key!r} differs from staged bytes",
-            )
-        storage.put_bytes(
-            art.remote_key,
-            art.data,
-            content_type="application/avro",
-            if_none_match=True,
-        )
-        uploaded.append(art.remote_key)
-    return uploaded, reused
+def _resolve_live_prior_release_id(pointer_key: str, *, storage: Any | None = None, fetcher: AnonymousPublicFetcher | None = None) -> str | None:
+    return _read_pointer_release(pointer_key, storage=storage, fetcher=fetcher, require_etag=False)[0]
 
 
 def dry_run_sidecar(
-    *,
-    publication_manifest: Path | None = None,
-    public_dir: Path | None = None,
-    publication_url: str = DEFAULT_PUBLICATION_URL,
-    public_base_url: str = DEFAULT_PUBLIC_BASE_URL,
-    sidecar_prefix: str = SIDECAR_PREFIX,
-    bucket: str = DEFAULT_BUCKET,
-    storage: Any | None = None,
-    fetcher: AnonymousPublicFetcher | None = None,
-    output_dir: Path | str | None = None,
-    bundle_dir: Path | str | None = None,
-    expected_prior_release_id: Any = "auto",
-    observed_at: str | None = None,
-    user_agent: str = SIDECAR_USER_AGENT,
-    allow_insecure_http: bool = False,
-    docspec: Path | str | None = None,
-    require_docspec_recipe_gate: bool = False,
+    *, publication_manifest: Path | None = None, public_dir: Path | None = None, publication_url: str = DEFAULT_PUBLICATION_URL,
+    public_base_url: str = DEFAULT_PUBLIC_BASE_URL, sidecar_prefix: str = SIDECAR_PREFIX, bucket: str = DEFAULT_BUCKET,
+    storage: Any | None = None, fetcher: AnonymousPublicFetcher | None = None, output_dir: Path | str | None = None,
+    bundle_dir: Path | str | None = None, expected_prior_release_id: Any = "auto", observed_at: str | None = None,
+    user_agent: str = SIDECAR_USER_AGENT, allow_insecure_http: bool = False, docspec: Path | str | None = None, require_docspec_recipe_gate: bool = False,
 ) -> dict[str, Any]:
-    """Run a zero-write dry run verifying privacy, schema parity, Iceberg metadata, and upload plan."""
-    active_fetcher = fetcher or AnonymousPublicFetcher(
-        public_base_url,
-        user_agent=user_agent,
-        allow_insecure_http=allow_insecure_http,
-    )
+    active_fetcher = fetcher or AnonymousPublicFetcher(public_base_url, user_agent=user_agent, allow_insecure_http=allow_insecure_http)
     active_storage = storage if storage is not None else PublicHttpReadOnlyStorage(active_fetcher)
-    publication = load_publication_manifest(
-        publication_manifest=publication_manifest,
-        public_dir=public_dir,
-        publication_url=publication_url,
-        fetcher=active_fetcher,
-        public_base_url=public_base_url,
-        user_agent=user_agent,
-        allow_insecure_http=allow_insecure_http,
-    )
+    publication = load_publication_manifest(publication_manifest=publication_manifest, public_dir=public_dir, publication_url=publication_url, fetcher=active_fetcher, public_base_url=public_base_url, user_agent=user_agent, allow_insecure_http=allow_insecure_http)
     pointer_key = f"{validate_sidecar_prefix(sidecar_prefix)}/current.json"
-    if expected_prior_release_id == "auto":
-        eff_prior = _resolve_live_prior_release_id(pointer_key, storage=active_storage, fetcher=active_fetcher)
-    elif expected_prior_release_id == "none":
-        eff_prior = None
-    else:
-        eff_prior = expected_prior_release_id
-
+    eff_prior = _resolve_live_prior_release_id(pointer_key, storage=active_storage, fetcher=active_fetcher) if expected_prior_release_id == "auto" else (None if expected_prior_release_id == "none" else expected_prior_release_id)
     with tempfile.TemporaryDirectory(prefix="spicyentities-ddk-dryrun-") as tmp_dir:
-        cat_out = Path(output_dir) if output_dir is not None else Path(tmp_dir) / "catalog"
-        sidecar = build_sidecar_bundle(
-            publication,
-            output_dir=cat_out,
-            bundle_dir=bundle_dir,
-            bucket=bucket,
-            sidecar_prefix=sidecar_prefix,
-            expected_prior_release_id=eff_prior,
-            storage=active_storage,
-            pointer_storage=storage if storage is not None else active_storage,
-            verify_schema_parity=True,
-            observed_at=observed_at,
-            user_agent=user_agent,
-            allow_insecure_http=allow_insecure_http,
-            docspec=docspec,
-            require_docspec_recipe_gate=require_docspec_recipe_gate,
-        )
-        dry_receipt = dp.dry_run_remote_publication(
-            sidecar.bundle,
-            storage=active_storage,
-            expected_prior_release_id=eff_prior,
-            verify_schema_parity=False,
-            allow_insecure_http=allow_insecure_http,
-        )
-
-    return {
-        **dry_receipt,
-        "dry_run": True,
-        "source_release_id": publication.release_id,
-        "source_lock_sha256": publication.lock_sha256,
-        "tables": len(publication.tables),
-        "iceberg_snapshots": len(sidecar.bundle.iceberg_snapshots),
-        "iceberg_avro_artifacts": len(sidecar.iceberg_avro_artifacts),
-        "planned_avro_keys": [a.remote_key for a in sidecar.iceberg_avro_artifacts],
-        "schema_parity_passed": len(sidecar.bundle.schema_parity),
-        "lock_sha256": sidecar.bundle.lock_sha256,
-        "catalog_sha256": sidecar.bundle.catalog_sha256,
-        "observed_at": sidecar.observed_at,
-    }
-
-
-def publish_sidecar(
-    *,
-    storage: SidecarStorageAdapter | Any,
-    publication_manifest: Path | None = None,
-    public_dir: Path | None = None,
-    publication_url: str = DEFAULT_PUBLICATION_URL,
-    public_base_url: str = DEFAULT_PUBLIC_BASE_URL,
-    sidecar_prefix: str = SIDECAR_PREFIX,
-    bucket: str = DEFAULT_BUCKET,
-    fetcher: AnonymousPublicFetcher | None = None,
-    output_dir: Path | str | None = None,
-    bundle_dir: Path | str | None = None,
-    expected_prior_release_id: Any = "auto",
-    observed_at: str | None = None,
-    user_agent: str = SIDECAR_USER_AGENT,
-    allow_insecure_http: bool = False,
-    docspec: Path | str | None = None,
-    require_docspec_recipe_gate: bool = False,
-) -> dict[str, Any]:
-    """Publish zero-copy DDK sidecar + Iceberg v2 metadata atomically under ``ddk-catalogs/spicyentities/``."""
-    clean_prefix = validate_sidecar_prefix(sidecar_prefix)
-    active_fetcher = fetcher or AnonymousPublicFetcher(
-        public_base_url,
-        user_agent=user_agent,
-        allow_insecure_http=allow_insecure_http,
-    )
-    publication = load_publication_manifest(
-        publication_manifest=publication_manifest,
-        public_dir=public_dir,
-        publication_url=publication_url,
-        fetcher=active_fetcher,
-        public_base_url=public_base_url,
-        user_agent=user_agent,
-        allow_insecure_http=allow_insecure_http,
-    )
-    pointer_key = f"{clean_prefix}/current.json"
-    if expected_prior_release_id == "auto":
-        eff_prior, origin_expected_pointer = _resolve_origin_pointer_state(pointer_key, storage=storage)
-    elif expected_prior_release_id == "none" or expected_prior_release_id is None:
-        eff_prior = None
-        live_prior, origin_expected_pointer = _resolve_origin_pointer_state(pointer_key, storage=storage)
-        if origin_expected_pointer.kind != "absent":
-            raise CatalogError(
-                "CATALOG-REMOTE-CONFLICT",
-                f"CAS precondition failed: {pointer_key!r} already exists (release_id={live_prior!r}) "
-                "while expected_prior_release_id is None",
-            )
-    else:
-        eff_prior = expected_prior_release_id
-        live_prior, origin_expected_pointer = _resolve_origin_pointer_state(pointer_key, storage=storage)
-        if origin_expected_pointer.kind == "absent":
-            raise CatalogError(
-                "CATALOG-REMOTE-CONFLICT",
-                f"CAS precondition failed: {pointer_key!r} is absent while expected_prior_release_id={eff_prior!r}",
-            )
-        if live_prior != eff_prior:
-            raise CatalogError(
-                "CATALOG-REMOTE-CONFLICT",
-                f"CAS precondition failed: live release_id {live_prior!r} differs from expected {eff_prior!r}",
-            )
-
-    read_storage = (
-        storage
-        if all(t.local_path is None for t in publication.tables.values())
-        and _storage_has_key(storage, publication.tables["people"].remote_key)
-        else PublicHttpReadOnlyStorage(active_fetcher)
-    )
-
-    with tempfile.TemporaryDirectory(prefix="spicyentities-ddk-publish-") as tmp_dir:
-        cat_out = Path(output_dir) if output_dir is not None else Path(tmp_dir) / "catalog"
-        sidecar = build_sidecar_bundle(
-            publication,
-            output_dir=cat_out,
-            bundle_dir=bundle_dir,
-            bucket=bucket,
-            sidecar_prefix=clean_prefix,
-            expected_prior_release_id=eff_prior,
-            expected_pointer=origin_expected_pointer,
-            storage=read_storage,
-            pointer_storage=storage,
-            verify_schema_parity=True,
-            observed_at=observed_at,
-            user_agent=user_agent,
-            allow_insecure_http=allow_insecure_http,
-            docspec=docspec,
-            require_docspec_recipe_gate=require_docspec_recipe_gate,
-        )
-        # 1. Upload immutable Iceberg v2 Avro manifest + manifest_list objects FIRST (strictly under releases/<id>/)
-        avro_uploaded, avro_reused = _upload_iceberg_avro_artifacts(sidecar, storage)
-
-        # 2. Upload immutable catalog + Iceberg metadata.json artifacts, run pre-cutover readback,
-        #    atomically PUT current.json (Cache-Control: no-store + CAS), and verify live readback!
-        pub_receipt = dp.publish_and_verify_remote_publication(
-            sidecar.bundle,
-            storage=storage,
-            anonymous_fetch=active_fetcher,
-            expected_prior_release_id=eff_prior,
-            verify_schema_parity=False,
-            verify_member_bytes=False,
-            allow_insecure_http=allow_insecure_http,
-            user_agent=active_fetcher.user_agent,
-        )
-
-        # 3. Independently verify live manifest_list & manifest Avro objects over anonymous fetch
-        avro_verified = 0
-        for art in sidecar.iceberg_avro_artifacts:
-            raw_bytes, _ = active_fetcher(art.remote_key)
-            if sha256(raw_bytes).hexdigest() != art.sha256:
-                raise SidecarError(f"Live readback SHA-256 mismatch for Iceberg Avro artifact {art.remote_key!r}")
-            inspect_avro_ocf_header(raw_bytes)
-            avro_verified += 1
-
-    return {
-        **pub_receipt,
-        "pointer_sha256": sidecar.bundle.plan.pointer_sha256,
-        "lock_sha256": sidecar.bundle.lock_sha256,
-        "catalog_sha256": sidecar.bundle.catalog_sha256,
-        "source_release_id": publication.release_id,
-        "source_lock_sha256": publication.lock_sha256,
-        "tables": len(publication.tables),
-        "iceberg_snapshots": len(sidecar.bundle.iceberg_snapshots),
-        "iceberg_avro_uploaded": avro_uploaded,
-        "iceberg_avro_reused": avro_reused,
-        "iceberg_avro_verified": avro_verified,
-        "observed_at": sidecar.observed_at,
-    }
+        sidecar = build_sidecar_bundle(publication, output_dir=Path(output_dir) if output_dir is not None else Path(tmp_dir) / "catalog", bundle_dir=bundle_dir, bucket=bucket, sidecar_prefix=sidecar_prefix, expected_prior_release_id=eff_prior, storage=active_storage, pointer_storage=storage if storage is not None else active_storage, verify_schema_parity=True, observed_at=observed_at, user_agent=user_agent, allow_insecure_http=allow_insecure_http, docspec=docspec, require_docspec_recipe_gate=require_docspec_recipe_gate)
+        dry_receipt = dp.dry_run_remote_publication(sidecar.bundle, storage=active_storage, expected_prior_release_id=eff_prior, verify_schema_parity=False, allow_insecure_http=allow_insecure_http)
+    return {**dry_receipt, "dry_run": True, "source_release_id": publication.release_id, "source_lock_sha256": publication.lock_sha256, "tables": len(publication.tables), "iceberg_snapshots": len(sidecar.bundle.iceberg_snapshots), "iceberg_avro_artifacts": len(sidecar.iceberg_avro_artifacts), "planned_avro_keys": [a.remote_key for a in sidecar.iceberg_avro_artifacts], "schema_parity_passed": len(sidecar.bundle.schema_parity), "lock_sha256": sidecar.bundle.lock_sha256, "catalog_sha256": sidecar.bundle.catalog_sha256, "observed_at": sidecar.observed_at}
 
 
 def _storage_has_key(storage: Any, key: str) -> bool:
@@ -6894,370 +1681,179 @@ def _storage_has_key(storage: Any, key: str) -> bool:
         return False
 
 
-def verify_local_bundle(bundle_dir: Path | str, *, public_base_url: str = DEFAULT_PUBLIC_BASE_URL) -> dict[str, Any]:
-    """Verify a locally materialized sidecar bundle directory fail-closed."""
-    root = Path(bundle_dir).resolve(strict=True)
-    pointer_path = root / "current.json"
-    manifest_path = root / "release.manifest.json"
-    cat_path = root / "catalog" / "catalog.ddk.json"
-    lock_path = root / "catalog" / "catalog.lock.json"
-    for p in (pointer_path, manifest_path, cat_path, lock_path):
-        if not p.is_file():
-            raise SidecarError(f"Missing required sidecar bundle artifact: {p}")
+def publish_sidecar(
+    *, storage: SidecarStorageAdapter | Any, publication_manifest: Path | None = None, public_dir: Path | None = None,
+    publication_url: str = DEFAULT_PUBLICATION_URL, public_base_url: str = DEFAULT_PUBLIC_BASE_URL, sidecar_prefix: str = SIDECAR_PREFIX,
+    bucket: str = DEFAULT_BUCKET, fetcher: AnonymousPublicFetcher | None = None, output_dir: Path | str | None = None,
+    bundle_dir: Path | str | None = None, expected_prior_release_id: Any = "auto", observed_at: str | None = None,
+    user_agent: str = SIDECAR_USER_AGENT, allow_insecure_http: bool = False, docspec: Path | str | None = None, require_docspec_recipe_gate: bool = False,
+) -> dict[str, Any]:
+    clean_prefix = validate_sidecar_prefix(sidecar_prefix)
+    active_fetcher = fetcher or AnonymousPublicFetcher(public_base_url, user_agent=user_agent, allow_insecure_http=allow_insecure_http)
+    publication = load_publication_manifest(publication_manifest=publication_manifest, public_dir=public_dir, publication_url=publication_url, fetcher=active_fetcher, public_base_url=public_base_url, user_agent=user_agent, allow_insecure_http=allow_insecure_http)
+    pointer_key = f"{clean_prefix}/current.json"
+    live_prior, origin_ptr = _resolve_origin_pointer_state(pointer_key, storage=storage)
+    if expected_prior_release_id == "auto":
+        eff_prior = live_prior
+    elif expected_prior_release_id in ("none", None):
+        eff_prior = None
+        if origin_ptr.kind != "absent":
+            raise CatalogError("CATALOG-REMOTE-CONFLICT", f"CAS precondition failed: {pointer_key!r} already exists (release_id={live_prior!r}) while expected_prior_release_id is None")
+    else:
+        eff_prior = expected_prior_release_id
+        if origin_ptr.kind == "absent" or live_prior != eff_prior:
+            raise CatalogError("CATALOG-REMOTE-CONFLICT", f"CAS precondition failed: live release_id {live_prior!r} differs from expected {eff_prior!r}")
 
-    pointer_doc = json.loads(pointer_path.read_bytes())
-    manifest_bytes = manifest_path.read_bytes()
-    manifest_doc = json.loads(manifest_bytes)
-    cat_doc = json.loads(cat_path.read_bytes())
+    read_storage = storage if all(p.local_path is None for t in publication.tables.values() for p in t.parts) and _storage_has_key(storage, publication.tables["people"].parts[0].remote_key) else PublicHttpReadOnlyStorage(active_fetcher)
+    with tempfile.TemporaryDirectory(prefix="spicyentities-ddk-publish-") as tmp_dir:
+        sidecar = build_sidecar_bundle(publication, output_dir=Path(output_dir) if output_dir is not None else Path(tmp_dir) / "catalog", bundle_dir=bundle_dir, bucket=bucket, sidecar_prefix=clean_prefix, expected_prior_release_id=eff_prior, expected_pointer=origin_ptr, storage=read_storage, pointer_storage=storage, verify_schema_parity=True, observed_at=observed_at, user_agent=user_agent, allow_insecure_http=allow_insecure_http, docspec=docspec, require_docspec_recipe_gate=require_docspec_recipe_gate)
+        pub_receipt = dp.publish_and_verify_remote_publication(sidecar.bundle, storage=storage, anonymous_fetch=active_fetcher, expected_prior_release_id=eff_prior, verify_schema_parity=False, verify_member_bytes=False, allow_insecure_http=allow_insecure_http, user_agent=active_fetcher.user_agent)
+
+    avro_keys = {a.remote_key for a in sidecar.iceberg_avro_artifacts if a.remote_key is not None}
+    return {
+        **pub_receipt, "pointer_sha256": sidecar.bundle.plan.pointer_sha256, "lock_sha256": sidecar.bundle.lock_sha256,
+        "catalog_sha256": sidecar.bundle.catalog_sha256, "source_release_id": publication.release_id, "source_lock_sha256": publication.lock_sha256,
+        "tables": len(publication.tables), "iceberg_snapshots": len(sidecar.bundle.iceberg_snapshots),
+        "iceberg_avro_uploaded": [k for k in pub_receipt.get("uploaded_keys", ()) if k in avro_keys],
+        "iceberg_avro_reused": [k for k in pub_receipt.get("reused_keys", ()) if k in avro_keys],
+        "iceberg_avro_verified": len(sidecar.iceberg_avro_artifacts), "observed_at": sidecar.observed_at,
+    }
+
+
+def verify_local_bundle(bundle_dir: Path | str, *, public_base_url: str = DEFAULT_PUBLIC_BASE_URL) -> dict[str, Any]:
+    root = Path(bundle_dir).resolve(strict=True)
+    for rel in ("current.json", "release.manifest.json", "catalog/catalog.ddk.json", "catalog/catalog.lock.json"):
+        if not (root / rel).is_file():
+            raise SidecarError(f"Missing required sidecar bundle artifact: {root / rel}")
+    pointer_doc = json.loads((root / "current.json").read_bytes())
+    manifest_bytes = (root / "release.manifest.json").read_bytes()
+    manifest_doc, cat_doc = json.loads(manifest_bytes), json.loads((root / "catalog/catalog.ddk.json").read_bytes())
     if pointer_doc.get("schema_version") != "ddk-remote-pointer-v1":
         raise SidecarError(f"Invalid pointer schema_version: {pointer_doc.get('schema_version')!r}")
-    rm_pin = pointer_doc.get("release_manifest") or {}
-    if sha256(manifest_bytes).hexdigest() != rm_pin.get("sha256"):
+    if sha256(manifest_bytes).hexdigest() != (pointer_doc.get("release_manifest") or {}).get("sha256"):
         raise SidecarError("release.manifest.json SHA-256 disagrees with current.json pin")
-    if cat_doc.get("audience") != "public":
-        raise SidecarError(f"catalog.ddk.json audience must be 'public', got {cat_doc.get('audience')!r}")
-
-    valid_families = (
-        pp.ALLOWED_PUBLIC_TABLE_NAMES,
-        pp.ALLOWED_PUBLIC_TABLE_NAMES | pp.GOVERNMENT_NAMES,
-        frozenset(pp.PUBLIC_TABLE_MAP),
-    )
-    hosted = {t.get("table_name") for t in manifest_doc.get("logical_tables", [])}
-    if hosted not in valid_families:
+    logical_tables = manifest_doc.get("logical_tables", [])
+    hosted = {t.get("table_name") for t in logical_tables}
+    if hosted not in _valid_public_families():
         raise SidecarError("Unexpected public table family")
-    allowed_aliases = {ALL_PUBLIC_CATALOG_META[t].alias for t in hosted | ALLOWED_PUBLIC_L1_TABLE_NAMES}
-    seen_aliases = {str(d.get("alias") or "") for d in (cat_doc.get("datasets") or ())}
-    if seen_aliases != allowed_aliases:
-        raise SidecarError(
-            f"catalog.ddk.json datasets {sorted(seen_aliases)} != expected public catalog datasets"
-        )
+    seen_aliases, hosted_aliases, cat_violations = _check_catalog_datasets(cat_doc, hosted, label="local")
+    if cat_violations:
+        raise SidecarError(cat_violations[0])
 
-    hosted_aliases = {PUBLIC_TABLE_META[t].alias for t in hosted}
-    version_datasets = {str(v.get("dataset") or "") for v in (cat_doc.get("versions") or ())}
-    if version_datasets != hosted_aliases:
-        raise SidecarError(
-            f"catalog.ddk.json versions {sorted(version_datasets)} != expected hosted public tables"
-        )
-
-    req_parquet_prefix = f"{public_base_url.rstrip('/')}/spicyentities/releases/"
-    req_sidecar_url_prefix = f"{public_base_url.rstrip('/')}/{SIDECAR_PREFIX}/"
+    member_counts = {str(t.get("table_name") or ""): len(t.get("members") or ()) for t in logical_tables}
+    req_parquet_prefix, req_sidecar_prefix, rel_id = f"{public_base_url.rstrip('/')}/spicyentities/releases/", f"{public_base_url.rstrip('/')}/{SIDECAR_PREFIX}/", pointer_doc["release_id"]
     avro_checked = 0
     for snap in pointer_doc.get("iceberg_snapshots") or ():
-        tname = str(snap.get("table_name") or "")
-        if _is_forbidden_table_name(tname) or tname not in hosted:
-            raise SidecarError(f"Forbidden table in Iceberg snapshots: {tname!r}")
-        rel_meta = f"iceberg/{tname}/metadata/{pointer_doc['release_id'][:16]}.metadata.json"
+        tn = str(snap.get("table_name") or "")
+        if _is_forbidden_table_name(tn) or tn not in hosted:
+            raise SidecarError(f"Forbidden table in Iceberg snapshots: {tn!r}")
+        rel_meta, rel_list, rel_man = f"iceberg/{tn}/metadata/{rel_id[:16]}.metadata.json", f"iceberg/{tn}/metadata/snap-{rel_id[:16]}.avro", f"iceberg/{tn}/metadata/manifest-{rel_id[:16]}.avro"
         meta_bytes = (root / rel_meta).read_bytes()
         if sha256(meta_bytes).hexdigest() != snap.get("metadata_sha256"):
-            raise SidecarError(f"Iceberg metadata SHA-256 mismatch for {tname!r}")
-        dp.inspect_iceberg_table_metadata(meta_bytes)
-        meta_doc = json.loads(meta_bytes)
-        meta_schemas = meta_doc.get("schemas")
-        if not isinstance(meta_schemas, Sequence) or not meta_schemas or not isinstance(meta_schemas[0], Mapping):
-            raise SidecarError(f"Iceberg table metadata.json for {tname!r} missing valid schemas[0]")
-        expected_iceberg_schema = meta_schemas[0]
-        valid_leaf_ids = set(_iceberg_schema_leaf_field_ids(expected_iceberg_schema))
-        if not valid_leaf_ids:
-            raise SidecarError(f"Iceberg table metadata.json for {tname!r} has no primitive leaf field IDs")
-        nm_violations = _validate_iceberg_name_mapping(meta_doc, expected_iceberg_schema, table_name=tname)
-        if nm_violations:
-            raise SidecarError(nm_violations[0])
-        rel_list = f"iceberg/{tname}/metadata/snap-{pointer_doc['release_id'][:16]}.avro"
-        rel_man = f"iceberg/{tname}/metadata/manifest-{pointer_doc['release_id'][:16]}.avro"
+            raise SidecarError(f"Iceberg metadata SHA-256 mismatch for {tn!r}")
         ml_url = str(snap.get("manifest_list") or "")
-        expected_ml_suffix = f"/releases/{pointer_doc['release_id']}/{rel_list}"
-        if not ml_url.startswith(req_sidecar_url_prefix) or not ml_url.endswith(expected_ml_suffix):
-            raise SidecarError(f"Iceberg snapshot manifest_list URL {ml_url!r} is invalid for {tname!r}")
-        expected_man_url = ml_url[: -len(rel_list)] + rel_man
-        ml_bytes = (root / rel_list).read_bytes()
-        ml_ocf = inspect_avro_ocf_header(ml_bytes)
-        ml_schema_violations = _validate_iceberg_manifest_list_avro_schema(ml_ocf["schema"], table_name=tname)
-        if ml_schema_violations:
-            raise SidecarError(ml_schema_violations[0])
-        ml_entries = decode_iceberg_manifest_list(ml_bytes)
-        if len(ml_entries) != 1:
-            raise SidecarError(f"Iceberg Avro manifest_list for {tname!r} has {len(ml_entries)} entries, expected 1")
-        if ml_entries[0]["partition_spec_id"] != 0 or ml_entries[0]["partitions"] != []:
-            raise SidecarError(
-                f"Iceberg Avro manifest_list for {tname!r} must declare partition_spec_id=0 and partitions=[]"
-            )
-        if ml_entries[0]["manifest_path"] != expected_man_url:
-            raise SidecarError(
-                f"Iceberg Avro manifest_list for {tname!r} manifest_path "
-                f"{ml_entries[0]['manifest_path']!r} != {expected_man_url!r}"
-            )
-        man_bytes = (root / rel_man).read_bytes()
-        man_ocf = inspect_avro_ocf_header(man_bytes)
-        man_schema_violations = _validate_iceberg_manifest_avro_schema(man_ocf["schema"], table_name=tname)
-        if man_schema_violations:
-            raise SidecarError(man_schema_violations[0])
-        man_schema_raw = man_ocf["metadata"].get("schema")
-        if not isinstance(man_schema_raw, str) or not man_schema_raw.strip():
-            raise SidecarError(f"Iceberg Avro manifest for {tname!r} is missing required OCF 'schema' metadata")
-        try:
-            man_iceberg_schema = json.loads(man_schema_raw)
-        except ValueError as exc:
-            raise SidecarError(f"Iceberg Avro manifest for {tname!r} has invalid OCF 'schema' JSON: {exc}") from exc
-        if man_iceberg_schema != expected_iceberg_schema:
-            raise SidecarError(f"Iceberg Avro manifest schema for {tname!r} disagrees with table metadata.json schema")
-        entries = decode_iceberg_manifest_data_files(man_bytes)
-        if len(entries) != 1 or not entries[0]["file_path"].startswith(req_parquet_prefix):
-            raise SidecarError(f"Iceberg Avro manifest for {tname!r} points outside {req_parquet_prefix!r}")
-        for metric_name in ("column_sizes", "value_counts", "null_value_counts"):
-            metric_map = entries[0].get(metric_name)
-            if isinstance(metric_map, Mapping):
-                bad_fids = sorted(set(metric_map) - valid_leaf_ids)
-                if bad_fids:
-                    raise SidecarError(
-                        f"Iceberg Avro manifest {metric_name} for {tname!r} contains non-leaf field ID(s): {bad_fids}"
-                    )
-        if ml_entries[0]["manifest_length"] != len(man_bytes):
-            raise SidecarError(
-                f"Iceberg Avro manifest_list for {tname!r} manifest_length "
-                f"{ml_entries[0]['manifest_length']} != manifest-{pointer_doc['release_id'][:16]}.avro ({len(man_bytes)} bytes)"
-            )
+        if not ml_url.startswith(req_sidecar_prefix) or not ml_url.endswith(f"/releases/{rel_id}/{rel_list}"):
+            raise SidecarError(f"Iceberg snapshot manifest_list URL {ml_url!r} is invalid for {tn!r}")
+        if violations := _verify_iceberg_table_artifacts(table_name=tn, meta_bytes=meta_bytes, ml_bytes=(root / rel_list).read_bytes(), man_bytes=(root / rel_man).read_bytes(), expected_man_url=ml_url[: -len(rel_list)] + rel_man, expected_data_files=member_counts.get(tn, 1), req_parquet_prefix=req_parquet_prefix):
+            raise SidecarError(violations[0])
         avro_checked += 2
-
-    return {
-        "verified": True,
-        "release_id": pointer_doc["release_id"],
-        "tables": len(hosted_aliases),
-        "catalog_datasets": len(seen_aliases),
-        "upstream_l1_sources": len(PUBLIC_L1_SOURCE_META),
-        "iceberg_snapshots": len(pointer_doc.get("iceberg_snapshots") or ()),
-        "iceberg_avro_checked": avro_checked,
-    }
+    return {"verified": True, "release_id": rel_id, "tables": len(hosted_aliases), "catalog_datasets": len(seen_aliases), "upstream_l1_sources": len(PUBLIC_L1_SOURCE_META), "iceberg_snapshots": len(pointer_doc.get("iceberg_snapshots") or ()), "iceberg_avro_checked": avro_checked}
 
 
 def verify_live_sidecar(
-    *,
-    public_base_url: str = DEFAULT_PUBLIC_BASE_URL,
-    sidecar_prefix: str = SIDECAR_PREFIX,
-    bucket: str = DEFAULT_BUCKET,
-    fetcher: AnonymousPublicFetcher | None = None,
-    expected_release_id: str | None = None,
-    user_agent: str = SIDECAR_USER_AGENT,
-    timeout: float = 30.0,
-    allow_insecure_http: bool = False,
+    *, public_base_url: str = DEFAULT_PUBLIC_BASE_URL, sidecar_prefix: str = SIDECAR_PREFIX, bucket: str = DEFAULT_BUCKET,
+    fetcher: AnonymousPublicFetcher | None = None, expected_release_id: str | None = None, user_agent: str = SIDECAR_USER_AGENT,
+    timeout: float = 30.0, allow_insecure_http: bool = False,
 ) -> dict[str, Any]:
-    """Independently verify live anonymous HTTPS readback of pointer, manifest, catalog, and Iceberg v2 artifacts."""
-    clean_base = validate_public_base_url(public_base_url, allow_insecure_http=allow_insecure_http)
-    clean_prefix = validate_sidecar_prefix(sidecar_prefix)
-    active_fetcher = fetcher or AnonymousPublicFetcher(
-        clean_base,
-        user_agent=user_agent,
-        timeout=timeout,
-        allow_insecure_http=allow_insecure_http,
-    )
-    destination = make_sidecar_destination(
-        bucket=bucket,
-        sidecar_prefix=clean_prefix,
-        public_base_url=clean_base,
-        allow_insecure_http=allow_insecure_http,
-    )
-    readback = dp.verify_http_consumer_readback(
-        active_fetcher,
-        destination,
-        expected_release_id=expected_release_id,
-        verify_member_bytes=False,
-        allow_insecure_http=allow_insecure_http,
-        user_agent=active_fetcher.user_agent,
-        timeout=timeout,
-    )
+    clean_base, clean_prefix = validate_public_base_url(public_base_url, allow_insecure_http=allow_insecure_http), validate_sidecar_prefix(sidecar_prefix)
+    active = fetcher or AnonymousPublicFetcher(clean_base, user_agent=user_agent, timeout=timeout, allow_insecure_http=allow_insecure_http)
+    dest = make_sidecar_destination(bucket=bucket, sidecar_prefix=clean_prefix, public_base_url=clean_base, allow_insecure_http=allow_insecure_http)
+    try:
+        readback = dp.verify_http_consumer_readback(active, dest, expected_release_id=expected_release_id, verify_member_bytes=False, allow_insecure_http=allow_insecure_http, user_agent=active.user_agent, timeout=timeout)
+    except CatalogError:
+        raise
+    except ValueError as exc:
+        raise SidecarError(str(exc)) from exc
 
-    # Privacy & Iceberg Avro manifest_list verification over live anonymous HTTPS
-    manifest_doc = readback["manifest"]
-    cat_art = next(
-        (a for a in (manifest_doc.get("catalog_artifacts") or ()) if a.get("name") == "catalog.ddk.json"),
-        None,
-    )
-    if cat_art is None:
-        raise SidecarError("Live release.manifest.json missing catalog.ddk.json artifact")
-    cat_raw, _ = active_fetcher(cat_art["remote_key"])
-    cat_doc = json.loads(cat_raw)
-    if cat_doc.get("audience") != "public":
-        raise SidecarError(f"Live catalog.ddk.json audience is {cat_doc.get('audience')!r}, expected 'public'")
-
-    valid_families = (
-        pp.ALLOWED_PUBLIC_TABLE_NAMES,
-        pp.ALLOWED_PUBLIC_TABLE_NAMES | pp.GOVERNMENT_NAMES,
-        frozenset(pp.PUBLIC_TABLE_MAP),
-    )
-    hosted = {t.get("table_name") for t in manifest_doc.get("logical_tables", [])}
-    if hosted not in valid_families:
+    manifest_doc, cat_doc = readback["manifest"], readback["catalog"]
+    logical_tables = manifest_doc.get("logical_tables", [])
+    hosted = {t.get("table_name") for t in logical_tables}
+    if hosted not in _valid_public_families():
         raise SidecarError("Unexpected public table family")
-    allowed_aliases = {ALL_PUBLIC_CATALOG_META[t].alias for t in hosted | ALLOWED_PUBLIC_L1_TABLE_NAMES}
-    hosted_aliases = {PUBLIC_TABLE_META[t].alias for t in hosted}
-    live_aliases = {str(d.get("alias") or "") for d in (cat_doc.get("datasets") or ())}
-    if live_aliases != allowed_aliases:
-        raise SidecarError(f"Live catalog.ddk.json datasets {sorted(live_aliases)} != public catalog datasets")
-    live_version_datasets = {str(v.get("dataset") or "") for v in (cat_doc.get("versions") or ())}
-    if live_version_datasets != hosted_aliases:
-        raise SidecarError(f"Live catalog.ddk.json versions {sorted(live_version_datasets)} != hosted public tables")
+    live_aliases, hosted_aliases, cat_violations = _check_catalog_datasets(cat_doc, hosted, label="live")
+    if cat_violations:
+        raise SidecarError(cat_violations[0])
 
-    req_parquet_prefix = f"{clean_base}/spicyentities/releases/"
-    req_release_prefix = f"{clean_base}/{clean_prefix}/releases/{readback['release_id']}/"
-    manifest_lists_verified = 0
-    manifests_verified = 0
+    req_parquet_prefix, req_rel_prefix = f"{clean_base}/spicyentities/releases/", f"{clean_base}/{clean_prefix}/releases/{readback['release_id']}/"
+    member_counts = {str(t.get("table_name") or ""): len(t.get("members") or ()) for t in logical_tables}
+    ml_verified = man_verified = 0
     for snap in manifest_doc.get("iceberg_snapshots") or ():
-        tname = str(snap.get("table_name") or "")
-        if _is_forbidden_table_name(tname) or tname not in hosted:
-            raise SidecarError(f"Live Iceberg snapshot contains forbidden table {tname!r}")
-
-        meta_url = str(snap.get("metadata_location") or "")
-        if not meta_url.startswith(req_release_prefix):
-            raise SidecarError(f"Live Iceberg metadata_location {meta_url!r} outside {req_release_prefix!r}")
-        meta_bytes, _ = active_fetcher.fetch_url(meta_url)
-        if sha256(meta_bytes).hexdigest() != snap.get("metadata_sha256"):
-            raise SidecarError(f"Live Iceberg metadata SHA-256 mismatch for {tname!r}")
-        dp.inspect_iceberg_table_metadata(meta_bytes)
-        meta_doc = json.loads(meta_bytes)
-        meta_schemas = meta_doc.get("schemas")
-        if not isinstance(meta_schemas, Sequence) or not meta_schemas or not isinstance(meta_schemas[0], Mapping):
-            raise SidecarError(f"Live Iceberg table metadata.json for {tname!r} missing valid schemas[0]")
-        expected_iceberg_schema = meta_schemas[0]
-        valid_leaf_ids = set(_iceberg_schema_leaf_field_ids(expected_iceberg_schema))
-        if not valid_leaf_ids:
-            raise SidecarError(f"Live Iceberg table metadata.json for {tname!r} has no primitive leaf field IDs")
-        nm_violations = _validate_iceberg_name_mapping(meta_doc, expected_iceberg_schema, table_name=tname)
-        if nm_violations:
-            raise SidecarError(nm_violations[0])
-
-        ml_url = str(snap.get("manifest_list") or "")
-        if not ml_url.startswith(req_release_prefix):
-            raise SidecarError(f"Live Iceberg manifest_list URL {ml_url!r} outside {req_release_prefix!r}")
-        ml_bytes, _ = active_fetcher.fetch_url(ml_url)
-        ml_ocf = inspect_avro_ocf_header(ml_bytes)
-        ml_schema_violations = _validate_iceberg_manifest_list_avro_schema(ml_ocf["schema"], table_name=tname)
-        if ml_schema_violations:
-            raise SidecarError(ml_schema_violations[0])
+        tn = str(snap.get("table_name") or "")
+        if _is_forbidden_table_name(tn) or tn not in hosted:
+            raise SidecarError(f"Live Iceberg snapshot contains forbidden table {tn!r}")
+        meta_url, ml_url = str(snap.get("metadata_location") or ""), str(snap.get("manifest_list") or "")
+        if not meta_url.startswith(req_rel_prefix) or not ml_url.startswith(req_rel_prefix):
+            raise SidecarError(f"Live Iceberg URL for {tn!r} outside {req_rel_prefix!r}")
+        meta_bytes, ml_bytes = active.fetch_url(meta_url)[0], active.fetch_url(ml_url)[0]
         ml_entries = decode_iceberg_manifest_list(ml_bytes)
-        if len(ml_entries) != 1:
-            raise SidecarError(f"Live Iceberg manifest_list for {tname!r} has {len(ml_entries)} entries, expected 1")
-        if ml_entries[0]["partition_spec_id"] != 0 or ml_entries[0]["partitions"] != []:
-            raise SidecarError(
-                f"Live Iceberg manifest_list for {tname!r} must declare partition_spec_id=0 and partitions=[]"
-            )
+        if len(ml_entries) != 1 or not ml_entries[0]["manifest_path"].startswith(req_rel_prefix):
+            raise SidecarError(f"Live Iceberg manifest_list for {tn!r} invalid")
         man_url = ml_entries[0]["manifest_path"]
-        if not man_url.startswith(req_release_prefix):
-            raise SidecarError(f"Live Iceberg manifest_path {man_url!r} outside {req_release_prefix!r}")
-        manifest_lists_verified += 1
-
-        man_bytes, _ = active_fetcher.fetch_url(man_url)
-        if len(man_bytes) != ml_entries[0]["manifest_length"]:
-            raise SidecarError(
-                f"Live Iceberg manifest for {tname!r} length {len(man_bytes)} != manifest_list manifest_length "
-                f"{ml_entries[0]['manifest_length']}"
-            )
-        man_ocf = inspect_avro_ocf_header(man_bytes)
-        man_schema_violations = _validate_iceberg_manifest_avro_schema(man_ocf["schema"], table_name=tname)
-        if man_schema_violations:
-            raise SidecarError(man_schema_violations[0])
-        man_schema_raw = man_ocf["metadata"].get("schema")
-        if not isinstance(man_schema_raw, str) or not man_schema_raw.strip():
-            raise SidecarError(f"Live Iceberg Avro manifest for {tname!r} is missing required OCF 'schema' metadata")
-        try:
-            man_iceberg_schema = json.loads(man_schema_raw)
-        except ValueError as exc:
-            raise SidecarError(
-                f"Live Iceberg Avro manifest for {tname!r} has invalid OCF 'schema' JSON: {exc}"
-            ) from exc
-        if man_iceberg_schema != expected_iceberg_schema:
-            raise SidecarError(
-                f"Live Iceberg Avro manifest schema for {tname!r} disagrees with table metadata.json schema"
-            )
-        entries = decode_iceberg_manifest_data_files(man_bytes)
-        if len(entries) != 1 or not entries[0]["file_path"].startswith(req_parquet_prefix):
-            raise SidecarError(f"Live Iceberg Avro manifest for {tname!r} points outside {req_parquet_prefix!r}")
-        if entries[0].get("file_format") != "PARQUET":
-            raise SidecarError(
-                f"Live Iceberg Avro manifest for {tname!r} has file_format={entries[0].get('file_format')!r}"
-            )
-        for metric_name in ("column_sizes", "value_counts", "null_value_counts"):
-            metric_map = entries[0].get(metric_name)
-            if isinstance(metric_map, Mapping):
-                bad_fids = sorted(set(metric_map) - valid_leaf_ids)
-                if bad_fids:
-                    raise SidecarError(
-                        f"Live Iceberg Avro manifest {metric_name} for {tname!r} contains non-leaf field ID(s): {bad_fids}"
-                    )
-        manifests_verified += 1
-    for lt in manifest_doc.get("logical_tables") or ():
-        for m in lt.get("members") or ():
-            if not str(m.get("url") or "").startswith(req_parquet_prefix):
-                raise SidecarError(f"Live member URL {m.get('url')!r} outside {req_parquet_prefix!r}")
-
-    return {
-        "verified": True,
-        "release_id": readback["release_id"],
-        "pointer_key": destination.pointer_key,
-        "pointer_url": f"{clean_base}/{destination.pointer_key}",
-        "tables": len(hosted_aliases),
-        "catalog_datasets": len(live_aliases),
-        "upstream_l1_sources": len(PUBLIC_L1_SOURCE_META),
-        "verified_iceberg_snapshots": len(readback["verified_iceberg_snapshots"]),
-        "verified_manifest_lists": manifest_lists_verified,
-        "verified_manifests": manifests_verified,
-        "verified_members": len(readback["verified_members"]),
-        "public_bytes_read": readback["public_bytes_read"],
-    }
+        ml_verified += 1
+        man_bytes = active.fetch_url(man_url)[0]
+        if violations := _verify_iceberg_table_artifacts(table_name=tn, meta_bytes=meta_bytes, ml_bytes=ml_bytes, man_bytes=man_bytes, expected_man_url=man_url, expected_data_files=member_counts.get(tn, 1), req_parquet_prefix=req_parquet_prefix):
+            raise SidecarError(violations[0])
+        man_verified += 1
+    if any(not str(m.get("url") or "").startswith(req_parquet_prefix) for lt in logical_tables for m in (lt.get("members") or ())):
+        raise SidecarError(f"Live member URL outside {req_parquet_prefix!r}")
+    return {"verified": True, "release_id": readback["release_id"], "pointer_key": dest.pointer_key, "pointer_url": f"{clean_base}/{dest.pointer_key}", "tables": len(hosted_aliases), "catalog_datasets": len(live_aliases), "upstream_l1_sources": len(PUBLIC_L1_SOURCE_META), "verified_iceberg_snapshots": len(readback["verified_iceberg_snapshots"]), "verified_manifest_lists": ml_verified, "verified_manifests": man_verified, "verified_members": len(readback["verified_members"]), "public_bytes_read": readback["public_bytes_read"]}
 
 
 def _json_safe(value: Any) -> Any:
     if isinstance(value, Mapping):
         return {str(k): _json_safe(v) for k, v in value.items()}
     if isinstance(value, (set, frozenset)):
-        return sorted(_json_safe(item) for item in value)
+        return sorted(_json_safe(i) for i in value)
     if isinstance(value, (list, tuple)):
-        return [_json_safe(item) for item in value]
-    if isinstance(value, Path):
-        return str(value)
-    return value
+        return [_json_safe(i) for i in value]
+    return str(value) if isinstance(value, Path) else value
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="python -m spicyentities.ddk_sidecar",
-        description="Build, verify, and publish SpicyEntities zero-copy DDK remote catalog sidecar.",
-    )
+    parser = argparse.ArgumentParser(prog="python -m spicyentities.ddk_sidecar", description="Build, verify, and publish SpicyEntities zero-copy DDK remote catalog sidecar.")
     sub = parser.add_subparsers(dest="command", required=True)
-
-    def _add_source_args(p: argparse.ArgumentParser) -> None:
-        p.add_argument("--publication-manifest", type=Path, help="Path to local publication.v1.json")
-        p.add_argument("--public-dir", type=Path, help="Path to local exported public directory holding publication.v1.json")
-        p.add_argument("--catalog-dir", type=Path, help="Optional compiled catalog directory to export publishable-only tables before building sidecar")
-        p.add_argument("--data-dir", type=Path, help="Optional companion data directory for --catalog-dir")
-        p.add_argument("--publication-url", default=DEFAULT_PUBLICATION_URL, help="Live HTTPS URL to publication.v1.json")
-        p.add_argument("--public-base-url", default=DEFAULT_PUBLIC_BASE_URL, help="Public HTTPS origin (default: https://data.spicygov.ai)")
-        p.add_argument("--sidecar-prefix", default=SIDECAR_PREFIX, help=f"Isolated R2 sidecar prefix (default: {SIDECAR_PREFIX})")
-        p.add_argument("--bucket", default=os.environ.get("R2_BUCKET_NAME") or DEFAULT_BUCKET, help="R2 bucket name")
-        p.add_argument("--observed-at", default=None, help="Optional ISO-8601 UTC timestamp override")
-        p.add_argument("--user-agent", default=SIDECAR_USER_AGENT, help="Explicit HTTP User-Agent")
-        p.add_argument("--docspec", type=Path, default=None, help="Optional native DocSpec executable for recipe SQL gating")
-        p.add_argument("--allow-insecure-http", action="store_true", help="Permit loopback http:// URLs for local tests only")
-
+    def _src(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--publication-manifest", type=Path)
+        p.add_argument("--public-dir", type=Path)
+        p.add_argument("--catalog-dir", type=Path)
+        p.add_argument("--data-dir", type=Path)
+        p.add_argument("--publication-url", default=DEFAULT_PUBLICATION_URL)
+        p.add_argument("--public-base-url", default=DEFAULT_PUBLIC_BASE_URL)
+        p.add_argument("--sidecar-prefix", default=SIDECAR_PREFIX)
+        p.add_argument("--bucket", default=os.environ.get("R2_BUCKET_NAME") or DEFAULT_BUCKET)
+        p.add_argument("--observed-at", default=None)
+        p.add_argument("--user-agent", default=SIDECAR_USER_AGENT)
+        p.add_argument("--docspec", type=Path, default=None)
+        p.add_argument("--allow-insecure-http", action="store_true")
     bld = sub.add_parser("build", help="Build and audit a local zero-copy DDK sidecar bundle")
-    _add_source_args(bld)
-    bld.add_argument("--output-dir", type=Path, required=True, help="Output directory for sidecar bundle (catalog/, current.json, release.manifest.json, iceberg/)")
-
-    ver = sub.add_parser("verify", help="Verify either a local sidecar bundle directory or live HTTPS readback")
-    ver_mode = ver.add_mutually_exclusive_group(required=True)
-    ver_mode.add_argument("--bundle-dir", type=Path, help="Local sidecar bundle directory to verify")
-    ver_mode.add_argument("--live", action="store_true", help="Verify live anonymous HTTPS readback")
+    _src(bld)
+    bld.add_argument("--output-dir", type=Path, required=True)
+    ver = sub.add_parser("verify", help="Verify a local sidecar bundle or live HTTPS readback")
+    vm = ver.add_mutually_exclusive_group(required=True)
+    vm.add_argument("--bundle-dir", type=Path)
+    vm.add_argument("--live", action="store_true")
     ver.add_argument("--public-base-url", default=DEFAULT_PUBLIC_BASE_URL)
     ver.add_argument("--sidecar-prefix", default=SIDECAR_PREFIX)
     ver.add_argument("--bucket", default=os.environ.get("R2_BUCKET_NAME") or DEFAULT_BUCKET)
     ver.add_argument("--expected-release-id", default=None)
     ver.add_argument("--user-agent", default=SIDECAR_USER_AGENT)
     ver.add_argument("--allow-insecure-http", action="store_true")
-
     pub = sub.add_parser("publish", help="Dry-run or publish zero-copy DDK sidecar atomically to R2")
-    _add_source_args(pub)
-    pub.add_argument("--endpoint", default=os.environ.get("R2_ENDPOINT"), help="R2 S3 endpoint URL (or R2_ENDPOINT env)")
-    pub.add_argument("--bundle-dir", type=Path, default=None, help="Optional directory to persist built bundle files")
-    pub.add_argument("--expect-prior-release-id", default="auto", help="CAS prior release: 'auto', 'none', or 64-hex release_id")
-    pub.add_argument("--dry-run", action="store_true", help="Verify schema parity, privacy, and upload plan without writing to R2")
-
+    _src(pub)
+    pub.add_argument("--endpoint", default=os.environ.get("R2_ENDPOINT"))
+    pub.add_argument("--bundle-dir", type=Path, default=None)
+    pub.add_argument("--expect-prior-release-id", default="auto")
+    pub.add_argument("--dry-run", action="store_true")
     return parser
 
 
@@ -7268,12 +1864,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command in {"build", "publish"} and getattr(args, "catalog_dir", None) is not None:
             with tempfile.TemporaryDirectory(prefix="spicyentities-sidecar-export-") as stage_export:
                 stage_dir = Path(stage_export)
-                pp.export_public_release(
-                    args.catalog_dir,
-                    stage_dir,
-                    data_dir=args.data_dir,
-                    base_url=f"{args.public_base_url.rstrip('/')}/spicyentities",
-                )
+                pp.export_public_release(args.catalog_dir, stage_dir, data_dir=args.data_dir, base_url=f"{args.public_base_url.rstrip('/')}/spicyentities")
                 return _run_with_public_dir(args, parser, public_dir=stage_dir)
         return _run_with_public_dir(args, parser, public_dir=getattr(args, "public_dir", None))
     except Exception as exc:
@@ -7281,99 +1872,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
 
-def _run_with_public_dir(
-    args: argparse.Namespace,
-    parser: argparse.ArgumentParser,
-    *,
-    public_dir: Path | None,
-) -> int:
+def _run_with_public_dir(args: argparse.Namespace, parser: argparse.ArgumentParser, *, public_dir: Path | None) -> int:
+    common = dict(publication_manifest=getattr(args, "publication_manifest", None), public_dir=public_dir, publication_url=getattr(args, "publication_url", DEFAULT_PUBLICATION_URL), public_base_url=args.public_base_url, sidecar_prefix=args.sidecar_prefix, bucket=args.bucket, observed_at=getattr(args, "observed_at", None), user_agent=args.user_agent, allow_insecure_http=args.allow_insecure_http, docspec=getattr(args, "docspec", None))
     if args.command == "build":
         out_root = args.output_dir.resolve()
-        publication = load_publication_manifest(
-            publication_manifest=args.publication_manifest,
-            public_dir=public_dir,
-            publication_url=args.publication_url,
-            public_base_url=args.public_base_url,
-            user_agent=args.user_agent,
-            allow_insecure_http=args.allow_insecure_http,
-        )
-        sidecar = build_sidecar_bundle(
-            publication,
-            output_dir=out_root / "catalog",
-            bundle_dir=out_root,
-            bucket=args.bucket,
-            sidecar_prefix=args.sidecar_prefix,
-            observed_at=args.observed_at,
-            user_agent=args.user_agent,
-            allow_insecure_http=args.allow_insecure_http,
-            docspec=args.docspec,
-        )
-        result: dict[str, Any] = {
-            "status": "built",
-            "output_dir": str(out_root),
-            "release_id": sidecar.bundle.release_id,
-            "source_release_id": publication.release_id,
-            "lock_sha256": sidecar.bundle.lock_sha256,
-            "catalog_sha256": sidecar.bundle.catalog_sha256,
-            "tables": len(publication.tables),
-            "iceberg_snapshots": len(sidecar.bundle.iceberg_snapshots),
-            "iceberg_avro_artifacts": len(sidecar.iceberg_avro_artifacts),
-            "schema_parity_passed": len(sidecar.bundle.schema_parity),
-        }
+        pub = load_publication_manifest(publication_manifest=args.publication_manifest, public_dir=public_dir, publication_url=args.publication_url, public_base_url=args.public_base_url, user_agent=args.user_agent, allow_insecure_http=args.allow_insecure_http)
+        sc = build_sidecar_bundle(pub, output_dir=out_root / "catalog", bundle_dir=out_root, bucket=args.bucket, sidecar_prefix=args.sidecar_prefix, observed_at=args.observed_at, user_agent=args.user_agent, allow_insecure_http=args.allow_insecure_http, docspec=args.docspec)
+        result: dict[str, Any] = {"status": "built", "output_dir": str(out_root), "release_id": sc.bundle.release_id, "source_release_id": pub.release_id, "lock_sha256": sc.bundle.lock_sha256, "catalog_sha256": sc.bundle.catalog_sha256, "tables": len(pub.tables), "iceberg_snapshots": len(sc.bundle.iceberg_snapshots), "iceberg_avro_artifacts": len(sc.iceberg_avro_artifacts), "schema_parity_passed": len(sc.bundle.schema_parity)}
     elif args.command == "verify":
-        if args.bundle_dir is not None:
-            result = verify_local_bundle(args.bundle_dir, public_base_url=args.public_base_url)
-        else:
-            result = verify_live_sidecar(
-                public_base_url=args.public_base_url,
-                sidecar_prefix=args.sidecar_prefix,
-                bucket=args.bucket,
-                expected_release_id=args.expected_release_id,
-                user_agent=args.user_agent,
-                allow_insecure_http=args.allow_insecure_http,
-            )
+        result = verify_local_bundle(args.bundle_dir, public_base_url=args.public_base_url) if args.bundle_dir is not None else verify_live_sidecar(public_base_url=args.public_base_url, sidecar_prefix=args.sidecar_prefix, bucket=args.bucket, expected_release_id=args.expected_release_id, user_agent=args.user_agent, allow_insecure_http=args.allow_insecure_http)
     else:
         validate_sidecar_prefix(args.sidecar_prefix)
         if args.dry_run:
-            result = dry_run_sidecar(
-                publication_manifest=args.publication_manifest,
-                public_dir=public_dir,
-                publication_url=args.publication_url,
-                public_base_url=args.public_base_url,
-                sidecar_prefix=args.sidecar_prefix,
-                bucket=args.bucket,
-                bundle_dir=args.bundle_dir,
-                expected_prior_release_id=args.expect_prior_release_id,
-                observed_at=args.observed_at,
-                user_agent=args.user_agent,
-                allow_insecure_http=args.allow_insecure_http,
-                docspec=args.docspec,
-            )
+            result = dry_run_sidecar(**common, bundle_dir=args.bundle_dir, expected_prior_release_id=args.expect_prior_release_id)
         else:
             if not args.endpoint:
                 parser.error("publish requires --endpoint or R2_ENDPOINT (unless --dry-run)")
-            client = pp.make_r2_client(args.endpoint)
-            storage = SidecarStorageAdapter(
-                client,
-                bucket=args.bucket,
-                sidecar_prefix=args.sidecar_prefix,
-            )
-            result = publish_sidecar(
-                storage=storage,
-                publication_manifest=args.publication_manifest,
-                public_dir=public_dir,
-                publication_url=args.publication_url,
-                public_base_url=args.public_base_url,
-                sidecar_prefix=args.sidecar_prefix,
-                bucket=args.bucket,
-                bundle_dir=args.bundle_dir,
-                expected_prior_release_id=args.expect_prior_release_id,
-                observed_at=args.observed_at,
-                user_agent=args.user_agent,
-                allow_insecure_http=args.allow_insecure_http,
-                docspec=args.docspec,
-            )
-
+            storage = SidecarStorageAdapter(pp.make_r2_client(args.endpoint), bucket=args.bucket, sidecar_prefix=args.sidecar_prefix)
+            result = publish_sidecar(storage=storage, **common, bundle_dir=args.bundle_dir, expected_prior_release_id=args.expect_prior_release_id)
     sys.stdout.write(json.dumps(_json_safe(result), indent=2, sort_keys=True) + "\n")
     return 0
 

@@ -315,3 +315,129 @@ def test_resolve_docspec_binary_accepts_spicyentities_env_var(
 
     monkeypatch.setenv("DDK_DOCSPEC_BINARY", str(bin_b))
     assert resolve_docspec_binary() == str(bin_b.resolve())
+
+
+def test_guard_entity_kind_id_column_accepts_tier2_ref_prefixes() -> None:
+    import duckdb
+    from spicyentities.guards import entity_resolution_guards
+
+    rule, = (r for r in entity_resolution_guards() if r["name"] == "guard:entity-kind-id-column")
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE entity_identifiers (entity_kind VARCHAR, person_id VARCHAR, org_id VARCHAR)")
+        con.execute("CREATE TABLE entity_labels (entity_kind VARCHAR, entity_id VARCHAR)")
+        con.execute("CREATE TABLE entity_lifecycle_events (entity_kind VARCHAR, event_kind VARCHAR, entity_id VARCHAR, related_entity_id VARCHAR)")
+        con.execute("CREATE TABLE entity_redirects (entity_kind VARCHAR, reason VARCHAR, superseded_id VARCHAR, current_id VARCHAR)")
+
+        # Valid Tier-1 + Tier-2 prefixes produce 0 violations.
+        con.execute(
+            "INSERT INTO entity_identifiers VALUES "
+            "('person', 'person:0123456789abcdef', NULL), "
+            "('person', 'ref_person:0123456789abcdef', NULL), "
+            "('organization', NULL, 'org:0123456789abcdef'), "
+            "('organization', NULL, 'ref_org:0123456789abcdef')"
+        )
+        con.execute(
+            "INSERT INTO entity_labels VALUES "
+            "('person', 'person:0123456789abcdef'), "
+            "('person', 'ref_person:0123456789abcdef'), "
+            "('organization', 'org:0123456789abcdef'), "
+            "('organization', 'ref_org:0123456789abcdef')"
+        )
+        con.execute(
+            "INSERT INTO entity_redirects VALUES "
+            "('organization', 'tier2_promotion', 'ref_org:0123456789abcdef', 'org:0123456789abcdef')"
+        )
+        assert con.execute(rule["query"]).fetchone()[0] == 0
+
+        # Cross-kind or unknown prefix fails closed.
+        con.execute("INSERT INTO entity_labels VALUES ('person', 'ref_org:0123456789abcdef'), ('organization', 'bad:1234')")
+        assert con.execute(rule["query"]).fetchone()[0] == 2
+    finally:
+        con.close()
+
+
+def test_build_seed_release_base_snapshot_and_connectors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ddk.catalog import build_catalog as ddk_build_catalog
+    from spicyentities.base_snapshot import freeze_base_snapshot
+    from spicyentities.ddk_backend import DdkSeedCatalogBackend
+
+    monkeypatch.setenv("SPICYENTITIES_BUNDLES_ROOT", "/nonexistent")
+    monkeypatch.setenv("SPICYENTITIES_LEDGER_STORE", "/nonexistent")
+
+    class _OfflineDdk(DdkSeedCatalogBackend):
+        def compile_quality_counters(self, schema: Any, table_name: str) -> dict[str, Any]:
+            return {"queries": [], "rules": []}
+
+        def execute_job(
+            self, docspec_bin: str, limits: Any, *, evidence_dir: Path, timeout: int,
+            job_spec: Any, input_digests: Any, spec_path: Path,
+        ) -> dict[str, Any]:
+            for out in job_spec["outputs"]:
+                cols = out["settings"]["columns"]
+                out_path = Path(out["path"])
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                pq.write_table(pa.table({c: pa.array([], type=pa.string()) for c in cols}), out_path)
+            return {"status": "succeeded", "queries": []}
+
+        def build_catalog(
+            self, project_path: Path, *, metadata: Path, metadata_adapter: str,
+            required_groups: tuple[str, ...], exports: tuple[str, ...], output: Path,
+            current_selection: tuple[str, str], permitted_roots: tuple[Path, ...],
+            docspec: str, docspec_limits: Any, docspec_evidence_dir: Path,
+        ) -> Any:
+            return ddk_build_catalog(
+                project_path, metadata=metadata, metadata_adapter=metadata_adapter,
+                required_groups=(), exports=exports, output=output,
+                current_selection=current_selection, permitted_roots=permitted_roots,
+            )
+
+    fake_docspec = tmp_path / "mock-docspec"
+    fake_docspec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_docspec.chmod(0o700)
+    project = write_catalog_declarations(tmp_path / "datamap")
+    ledger_tail = write_fixture_ledger(tmp_path / "ledger")
+
+    # --connectors without --base-snapshot refuses fail-closed.
+    with pytest.raises(ValueError, match="--connectors requires --base-snapshot"):
+        build_seed_release(
+            tmp_path / "bad-cat",
+            backend=_OfflineDdk(),
+            docspec=fake_docspec,
+            project_path=project,
+            connectors=["spicyentities.connector_engine"],
+        )
+
+    # Build a fixture release, freeze as a base snapshot, and rebuild via --base-snapshot.
+    base_res = build_seed_release(
+        tmp_path / "base-cat",
+        backend=_OfflineDdk(),
+        docspec=fake_docspec,
+        project_path=project,
+        first_release=True,
+        fixture_only=True,
+    )
+    snap_dir = tmp_path / "frozen-snap"
+    freeze_base_snapshot(
+        catalog_dir=base_res.catalog_dir,
+        data_dir=base_res.data_dir,
+        output_dir=snap_dir,
+        expected_lock_sha256=base_res.lock_sha256,
+        ledger_path=ledger_tail,
+    )
+    incr_res = build_seed_release(
+        tmp_path / "incr-cat",
+        backend=_OfflineDdk(),
+        docspec=fake_docspec,
+        project_path=project,
+        base_snapshot=snap_dir,
+        connectors=[],
+        ledger_path=ledger_tail,
+    )
+    assert len(incr_res.bindings) == 44
+    summary = json.loads((incr_res.data_dir / "release-summary.json").read_bytes())
+    assert summary["baseSnapshot"] is True
+    manifest = json.loads((incr_res.data_dir / "seed-manifest.json").read_bytes())
+    assert manifest["baseSnapshot"]["lockSha256"] == base_res.lock_sha256

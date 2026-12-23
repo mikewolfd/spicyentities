@@ -49,9 +49,28 @@ from spicyentities.guards import (
     REPRESENTATION_HOLDS,
     WITNESS_REVISION_HOLDS,
 )
-from spicyentities.search_export import write_search_entities_duckdb
+from spicyentities.search_export import (
+    write_search_entities_duckdb,
+    write_search_entities_sharded,
+)
 
 SCHEMA_VERSION = "spicyentities.publication.v1"
+SCHEMA_VERSION_V2 = "spicyentities.publication.v2"
+DEFAULT_V2_SHARD_MAX_BYTES = 64 * 1024 * 1024
+SHARDED_TABLE_PARTITION_COLUMNS: Mapping[str, str] = {
+    "projected_relationships": "relationship_type",
+    "relationship_episodes": "relationship_type",
+    "organization_crosswalk": "org_kind",
+    "organizations": "org_kind",
+    "entity_identifiers": "entity_kind",
+    "entity_labels": "entity_kind",
+}
+ALWAYS_PARTITIONED_V2_TABLES: frozenset[str] = frozenset(
+    {"projected_relationships", "relationship_episodes", "organization_crosswalk"}
+)
+GRAPH_ARTIFACT_FILENAMES: frozenset[str] = frozenset({"graph_topology.parquet", "graph_nodes.parquet"})
+_SAFE_PARTITION_VAL_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_SHARD_BUCKET_DIR_RE = re.compile(r"^shard_bucket=([0-9]{2,6})$")
 COVERAGE_LEDGER_SCHEMA_VERSION = "spicyentities.coverage_ledger.v1"
 COVERAGE_LEDGER_FILENAME = "coverage_ledger.json"
 DEFAULT_BASE_URL = "https://data.spicygov.ai/spicyentities"
@@ -62,7 +81,7 @@ _FORBIDDEN_LEDGER_PATH_RE = re.compile(
     r"(?:/[Uu]sers/|/[Hh]ome/|\x7e/|\.[g]emini\b|\b[a]ntigravity\b|file://|/[p]rivate/)",
     re.IGNORECASE,
 )
-_OPAQUE_ENTITY_ID_RE = re.compile(r"\b(?:person|org|gov_unit):[0-9a-f]{16}\b", re.IGNORECASE)
+_OPAQUE_ENTITY_ID_RE = re.compile(r"\b(?:person|org|ref_person|ref_org|gov_unit):[0-9a-f]{16}\b", re.IGNORECASE)
 _HEX16_TOKEN_RE = re.compile(r"\b[0-9a-f]{16}\b", re.IGNORECASE)
 _HELD_WITNESS_SET: frozenset[str] = frozenset(k.lower() for k in WITNESS_REVISION_HOLDS)
 
@@ -3043,6 +3062,9 @@ def _run_audit_export_dir(
     violations: list[str] = []
     by_name: dict[str, Path] = {}
     search_parquet_files: list[Path] = []
+    v2_table_shards: dict[str, list[tuple[str, str, str, Path]]] = {}
+    v2_search_shards: list[tuple[str, str, Path]] = []
+    graph_artifact_files: dict[str, Path] = {}
     for path in parquet_files:
         rel = path.relative_to(root)
         rel_posix = rel.as_posix()
@@ -3051,9 +3073,40 @@ def _run_audit_export_dir(
         if low_stem in FORBIDDEN_INTERNAL_TABLES or any(low_stem.startswith(pref) for pref in FORBIDDEN_TABLE_PREFIXES):
             violations.append(f"Forbidden internal/quarantine table present in export: {rel_posix}")
             continue
+        if len(rel.parts) == 1 and rel.parts[0] in GRAPH_ARTIFACT_FILENAMES:
+            graph_artifact_files[rel.parts[0]] = path
+            continue
         if len(rel.parts) == 2 and rel.parts[0] == SEARCH_ENTITIES_DIR:
             search_parquet_files.append(path)
             continue
+        if (
+            len(rel.parts) == 4
+            and rel.parts[0] == SEARCH_ENTITIES_DIR
+            and rel.parts[1].startswith("source_id=")
+            and _SHARD_BUCKET_DIR_RE.fullmatch(rel.parts[2])
+            and _SEARCH_PART_FILENAME_RE.fullmatch(rel.parts[3])
+        ):
+            src_val = rel.parts[1].removeprefix("source_id=")
+            if src_val not in SEARCH_ENTITIES_SOURCES:
+                violations.append(f"Disallowed search_entities shard source_id={src_val!r}: {rel_posix}")
+            else:
+                v2_search_shards.append((src_val, rel.parts[2].removeprefix("shard_bucket="), path))
+            continue
+        if (
+            len(rel.parts) == 4
+            and rel.parts[0] in SHARDED_TABLE_PARTITION_COLUMNS
+            and _SHARD_BUCKET_DIR_RE.fullmatch(rel.parts[2])
+            and _SEARCH_PART_FILENAME_RE.fullmatch(rel.parts[3])
+        ):
+            dom_col = SHARDED_TABLE_PARTITION_COLUMNS[rel.parts[0]]
+            prefix_eq = f"{dom_col}="
+            if rel.parts[1].startswith(prefix_eq):
+                dom_val = rel.parts[1].removeprefix(prefix_eq)
+                if _SAFE_PARTITION_VAL_RE.fullmatch(dom_val):
+                    v2_table_shards.setdefault(rel.parts[0], []).append(
+                        (dom_col, dom_val, rel.parts[2].removeprefix("shard_bucket="), path)
+                    )
+                    continue
         if len(rel.parts) != 1:
             violations.append(f"Unexpected nested Parquet file in export: {rel_posix}")
             continue
@@ -3492,6 +3545,45 @@ def _run_audit_export_dir(
     # Release ALL public Arrow tables and local references before reading the large search_entities
     # Parquet table so peak audit RAM stays bounded.
     orgs_rows = orgs_tbl.num_rows
+    # Audit any v2 composite-sharded table parts & search shards present in release_dir.
+    for tname, shard_items in sorted(v2_table_shards.items()):
+        total_shard_rows = 0
+        spec_for_shard = PUBLIC_TABLE_MAP.get(tname)
+        for dom_col, dom_val, _bucket, spath in shard_items:
+            sm = _SEARCH_PART_FILENAME_RE.fullmatch(spath.name)
+            s_sha = (known_hashes.get(spath.resolve()) if known_hashes is not None else None) or _sha256_file(spath)
+            if sm is None or sm.group(1) != s_sha[:12]:
+                violations.append(f"v2 shard {spath.relative_to(root).as_posix()} filename hash disagrees with SHA-256")
+            stbl = pq.read_table(spath)
+            total_shard_rows += stbl.num_rows
+            if "audience" in stbl.column_names and stbl.num_rows > 0:
+                bad_aud = stbl.filter(pc.or_kleene(pc.is_null(stbl["audience"]), pc.not_equal(stbl["audience"], "publishable")))
+                if bad_aud.num_rows > 0:
+                    violations.append(f"v2 shard {spath.relative_to(root).as_posix()} contains non-publishable rows")
+            if dom_col not in stbl.column_names:
+                violations.append(f"v2 shard {spath.relative_to(root).as_posix()} dropped physical partition column {dom_col!r}")
+            elif stbl.num_rows > 0:
+                bad_dom = stbl.filter(pc.or_kleene(pc.is_null(stbl[dom_col]), pc.not_equal(stbl[dom_col], dom_val)))
+                if bad_dom.num_rows > 0:
+                    violations.append(f"v2 shard {spath.relative_to(root).as_posix()} contains values outside {dom_col}={dom_val!r}")
+            if require_zstd_and_sort and spec_for_shard is not None:
+                violations.extend(
+                    _check_sorted_and_stats(spath, stbl, spec_for_shard.sort_keys, spath.relative_to(root).as_posix())
+                )
+        if tname in tables and total_shard_rows != tables[tname].num_rows:
+            violations.append(f"v2 shards for {tname!r} row count {total_shard_rows} != unsharded table rows {tables[tname].num_rows}")
+
+    for src_val, _bucket, spath in v2_search_shards:
+        sm = _SEARCH_PART_FILENAME_RE.fullmatch(spath.name)
+        s_sha = (known_hashes.get(spath.resolve()) if known_hashes is not None else None) or _sha256_file(spath)
+        if sm is None or sm.group(1) != s_sha[:12]:
+            violations.append(f"v2 search shard {spath.relative_to(root).as_posix()} filename hash disagrees with SHA-256")
+        stbl = pq.read_table(spath, columns=["source_id"])
+        if stbl.num_rows > 0:
+            bad_src = stbl.filter(pc.or_kleene(pc.is_null(stbl["source_id"]), pc.not_equal(stbl["source_id"], src_val)))
+            if bad_src.num_rows > 0:
+                violations.append(f"v2 search shard {spath.relative_to(root).as_posix()} contains source_id != {src_val!r}")
+
     people_rows = people_tbl.num_rows
     labels_rows = tables["entity_labels"].num_rows if "entity_labels" in tables else None
     identifiers_rows = tables["entity_identifiers"].num_rows if "entity_identifiers" in tables else None
@@ -3611,6 +3703,278 @@ def audit_export_dir(
 _AUDIT_EXPORT_DIR_IMPL = audit_export_dir
 
 
+def _write_sharded_public_table(
+    tbl: pa.Table,
+    *,
+    table_name: str,
+    domain_col: str,
+    sort_keys: tuple[str, ...],
+    release_dir: Path,
+    rel_prefix: str,
+    clean_base: str,
+    max_shard_bytes: int,
+    written_hashes: dict[Path, str],
+) -> dict[str, Any]:
+    """Shard a publishable table into composite `(domain_col, shard_bucket)` Parquet parts (`<= max_shard_bytes`).
+
+    Keeps `domain_col` physically inside every Parquet part and guarantees unique
+    `(domain_col, shard_bucket)` tuples compatible with DDK and DocSpec.
+    """
+    if max_shard_bytes < 1:
+        raise ValueError(f"shard_max_bytes must be >= 1, got {max_shard_bytes!r}")
+    if domain_col not in tbl.column_names:
+        raise ValueError(f"Cannot shard {table_name!r}: missing partition column {domain_col!r}")
+    col = tbl[domain_col]
+    if col.null_count > 0:
+        raise ValueError(f"Cannot shard {table_name!r}: NULL value in partition column {domain_col!r}")
+    distinct_vals = sorted({str(v) for v in pc.unique(col).to_pylist()})
+    for val in distinct_vals:
+        if not _SAFE_PARTITION_VAL_RE.fullmatch(val):
+            raise ValueError(f"Unsafe partition value {val!r} in {table_name}.{domain_col}")
+
+    actual_keys = _active_sort_keys(tbl, sort_keys)
+    table_dir = release_dir / table_name
+    table_dir.mkdir(parents=True, exist_ok=True)
+    parts: list[dict[str, Any]] = []
+    seen_pvals: set[tuple[str, str]] = set()
+    seq = [0]
+
+    def _write_slice_bounded(slice_tbl: pa.Table, stage_dir: Path) -> list[tuple[Path, _ParquetWriteResult]]:
+        seq[0] += 1
+        tmp_path = stage_dir / f".part-{seq[0]:06d}.parquet.tmp"
+        _, res = _write_optimized_parquet_with_meta(slice_tbl, tmp_path, actual_keys)
+        if res.bytes <= max_shard_bytes or slice_tbl.num_rows <= 1:
+            return [(tmp_path, res)]
+        tmp_path.unlink(missing_ok=True)
+        mid = slice_tbl.num_rows // 2
+        return _write_slice_bounded(slice_tbl.slice(0, mid), stage_dir) + _write_slice_bounded(
+            slice_tbl.slice(mid, slice_tbl.num_rows - mid), stage_dir
+        )
+
+    with tempfile.TemporaryDirectory(prefix=f".shard-{table_name}-", dir=table_dir) as tmp_stage:
+        stage_dir = Path(tmp_stage)
+        for dom_val in distinct_vals:
+            sub = tbl.filter(pc.equal(tbl[domain_col], dom_val))
+            if actual_keys and sub.num_rows > 1:
+                sub = sub.sort_by([(k, "ascending") for k in actual_keys])
+            slices = _write_slice_bounded(sub, stage_dir)
+            for b_idx, (tmp_path, written) in enumerate(slices):
+                bucket = f"{b_idx:02d}"
+                pkey = (dom_val, bucket)
+                if pkey in seen_pvals:
+                    raise RuntimeError(f"Duplicate partition tuple {pkey!r} in {table_name!r}")
+                seen_pvals.add(pkey)
+                part_id = f"{domain_col}={dom_val}/shard_bucket={bucket}"
+                fname = f"part-{written.sha256[:12]}.parquet"
+                dest = table_dir / f"{domain_col}={dom_val}" / f"shard_bucket={bucket}" / fname
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(tmp_path, dest)
+                written_hashes[dest.resolve()] = written.sha256
+                part_rel = f"{rel_prefix}/{table_name}/{part_id}/{fname}"
+                parts.append(
+                    {
+                        "partId": part_id,
+                        "partitionValues": {domain_col: dom_val, "shard_bucket": bucket},
+                        "path": part_rel,
+                        "url": f"{clean_base}/{part_rel}",
+                        "sha256": written.sha256,
+                        "bytes": written.bytes,
+                        "rows": written.rows,
+                        "rowGroups": written.num_row_groups,
+                    }
+                )
+
+    return {
+        "audience": "publishable",
+        "rows": sum(p["rows"] for p in parts),
+        "bytes": sum(p["bytes"] for p in parts),
+        "sortKey": list(actual_keys),
+        "partitionKeys": [domain_col, "shard_bucket"],
+        "parts": parts,
+    }
+
+
+def _emit_publication_v2(
+    *,
+    v1_manifest: Mapping[str, Any],
+    out_root: Path,
+    release_dir: Path,
+    rel_prefix: str,
+    clean_base: str,
+    shard_max_bytes: int | None,
+    emit_graph_artifacts: bool,
+    written_hashes: dict[Path, str],
+) -> dict[str, Any]:
+    """Emit additive `publication.v2.json` with composite `(key, shard_bucket)` shards and optional CSR graph artifacts."""
+    v2_tables: dict[str, dict[str, Any]] = {}
+    for tname, v1_entry in v1_manifest["tables"].items():
+        dom_col = SHARDED_TABLE_PARTITION_COLUMNS.get(tname)
+        should_shard = (
+            shard_max_bytes is not None
+            and dom_col is not None
+            and int(v1_entry["rows"]) > 0
+            and (tname in ALWAYS_PARTITIONED_V2_TABLES or int(v1_entry["bytes"]) > shard_max_bytes)
+        )
+        if should_shard:
+            assert shard_max_bytes is not None and dom_col is not None
+            tbl = pq.read_table(out_root / v1_entry["path"])
+            v2_tables[tname] = _write_sharded_public_table(
+                tbl,
+                table_name=tname,
+                domain_col=dom_col,
+                sort_keys=PUBLIC_TABLE_MAP[tname].sort_keys,
+                release_dir=release_dir,
+                rel_prefix=rel_prefix,
+                clean_base=clean_base,
+                max_shard_bytes=shard_max_bytes,
+                written_hashes=written_hashes,
+            )
+            del tbl
+        else:
+            v2_tables[tname] = {
+                "audience": "publishable",
+                "rows": int(v1_entry["rows"]),
+                "bytes": int(v1_entry["bytes"]),
+                "sortKey": list(v1_entry["sortKey"]),
+                "partitionKeys": [],
+                "path": v1_entry["path"],
+                "url": v1_entry["url"],
+                "sha256": v1_entry["sha256"],
+                "parts": [
+                    {
+                        "partId": "single",
+                        "partitionValues": {},
+                        "path": v1_entry["path"],
+                        "url": v1_entry["url"],
+                        "sha256": v1_entry["sha256"],
+                        "bytes": int(v1_entry["bytes"]),
+                        "rows": int(v1_entry["rows"]),
+                        "rowGroups": int(v1_entry["rowGroups"]),
+                    }
+                ],
+            }
+
+    v1_se = v1_manifest["searchEntities"]
+    if shard_max_bytes is not None and int(v1_se["rows"]) > 0:
+        search_dir = release_dir / SEARCH_ENTITIES_DIR
+        with tempfile.TemporaryDirectory(prefix=".search-sharded-", dir=release_dir) as tmp_se:
+            sharded_res = write_search_entities_sharded(
+                release_dir / PUBLIC_TABLE_MAP["organizations"].output_filename,
+                release_dir / PUBLIC_TABLE_MAP["entity_labels"].output_filename,
+                release_dir / PUBLIC_TABLE_MAP["people"].output_filename,
+                Path(tmp_se),
+                entity_identifiers=release_dir / PUBLIC_TABLE_MAP["entity_identifiers"].output_filename,
+                entity_redirects=release_dir / PUBLIC_TABLE_MAP["entity_redirects"].output_filename,
+                max_shard_bytes=shard_max_bytes,
+            )
+            se_parts: list[dict[str, Any]] = []
+            for shard in sharded_res["shards"]:
+                src_path = Path(shard["path"])
+                rel_within = src_path.relative_to(Path(tmp_se).resolve()).as_posix()
+                dest_path = search_dir / rel_within
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(src_path, dest_path)
+                written_hashes[dest_path.resolve()] = shard["sha256"]
+                part_rel = f"{rel_prefix}/{SEARCH_ENTITIES_DIR}/{rel_within}"
+                se_parts.append(
+                    {
+                        "partId": shard["partId"],
+                        "partitionValues": dict(shard["partitionValues"]),
+                        "path": part_rel,
+                        "url": f"{clean_base}/{part_rel}",
+                        "sha256": shard["sha256"],
+                        "bytes": int(shard["bytes"]),
+                        "rows": int(shard["rows"]),
+                        "rowGroups": int(shard["rowGroups"]),
+                    }
+                )
+        v2_search_entities: dict[str, Any] = {
+            "collection": v1_se["collection"],
+            "audience": "publishable",
+            "rows": int(sharded_res["rows"]),
+            "bytes": int(sharded_res["bytes"]),
+            "partitionKeys": list(sharded_res["partitionKeys"]),
+            "keyEncoding": dict(v1_se["keyEncoding"]),
+            "sources": list(v1_se["sources"]),
+            "parts": se_parts,
+            "datasetManifest": dict(v1_se["datasetManifest"]),
+        }
+    else:
+        v2_search_entities = {
+            "collection": v1_se["collection"],
+            "audience": "publishable",
+            "rows": int(v1_se["rows"]),
+            "bytes": int(v1_se["bytes"]),
+            "partitionKeys": [],
+            "keyEncoding": dict(v1_se["keyEncoding"]),
+            "sources": list(v1_se["sources"]),
+            "parts": [
+                {
+                    "partId": "single",
+                    "partitionValues": {},
+                    "path": v1_se["path"],
+                    "url": v1_se["url"],
+                    "sha256": v1_se["sha256"],
+                    "bytes": int(v1_se["bytes"]),
+                    "rows": int(v1_se["rows"]),
+                    "rowGroups": int(v1_se["rowGroups"]),
+                }
+            ],
+            "datasetManifest": dict(v1_se["datasetManifest"]),
+        }
+
+    v2_manifest: dict[str, Any] = {
+        "schemaVersion": SCHEMA_VERSION_V2,
+        "releaseId": v1_manifest["releaseId"],
+        "lockSha256": v1_manifest["lockSha256"],
+        "publishedAt": v1_manifest["publishedAt"],
+        "baseUrl": clean_base,
+        "prefix": rel_prefix,
+        "tables": v2_tables,
+        "searchEntities": v2_search_entities,
+        **({"coverageLedger": dict(v1_manifest["coverageLedger"])} if "coverageLedger" in v1_manifest else {}),
+        "privacyAudit": dict(v1_manifest["privacyAudit"]),
+        "statutoryNotice": v1_manifest["statutoryNotice"],
+    }
+    v2_path = out_root / "publication.v2.json"
+    staged_v2 = v2_path.with_name("publication.v2.json.tmp")
+    staged_v2.write_text(json.dumps(v2_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(staged_v2, v2_path)
+
+    if emit_graph_artifacts:
+        from spicyentities.entity_graph import export_csr_parquet
+
+        try:
+            csr_res = export_csr_parquet(out_root, release_dir)
+        except BaseException:
+            v2_path.unlink(missing_ok=True)
+            raise
+        topo_rel = f"{rel_prefix}/graph_topology.parquet"
+        nodes_rel = f"{rel_prefix}/graph_nodes.parquet"
+        written_hashes[(release_dir / "graph_topology.parquet").resolve()] = csr_res["topology"]["sha256"]
+        written_hashes[(release_dir / "graph_nodes.parquet").resolve()] = csr_res["nodes"]["sha256"]
+        v2_manifest["graphArtifacts"] = {
+            "audience": "publishable",
+            "topology": {
+                "path": topo_rel,
+                "url": f"{clean_base}/{topo_rel}",
+                "sha256": csr_res["topology"]["sha256"],
+                "bytes": int(csr_res["topology"]["bytes"]),
+                "rows": int(csr_res["topology"]["rows"]),
+            },
+            "nodes": {
+                "path": nodes_rel,
+                "url": f"{clean_base}/{nodes_rel}",
+                "sha256": csr_res["nodes"]["sha256"],
+                "bytes": int(csr_res["nodes"]["bytes"]),
+                "rows": int(csr_res["nodes"]["rows"]),
+            },
+        }
+        staged_v2.write_text(json.dumps(v2_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(staged_v2, v2_path)
+    return v2_manifest
+
+
 def export_public_release(
     catalog_dir: Path,
     output_dir: Path,
@@ -3622,8 +3986,11 @@ def export_public_release(
     search_input_uri: str | None = None,
     r2_bucket: str | None = None,
     r2_prefix: str = DEFAULT_R2_PREFIX,
+    emit_v2: bool = False,
+    shard_max_bytes: int | None = None,
+    emit_graph_artifacts: bool = False,
 ) -> dict[str, Any]:
-    """Export a compiled catalog's `publishable`-only tables, run fail-closed audit, and write `publication.v1.json`."""
+    """Export a compiled catalog's `publishable`-only tables, run fail-closed audit, and write `publication.v1.json` (plus optional `publication.v2.json`)."""
     verified = verify_compiled_catalog(
         catalog_dir,
         data_dir=data_dir,
@@ -4108,6 +4475,32 @@ def export_public_release(
     staged_manifest = manifest_path.with_name("publication.v1.json.tmp")
     staged_manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(staged_manifest, manifest_path)
+
+    if emit_v2 or shard_max_bytes is not None or emit_graph_artifacts:
+        _emit_publication_v2(
+            v1_manifest=manifest,
+            out_root=out_root,
+            release_dir=release_dir,
+            rel_prefix=rel_prefix,
+            clean_base=clean_base,
+            shard_max_bytes=shard_max_bytes,
+            emit_graph_artifacts=emit_graph_artifacts,
+            written_hashes=written_hashes,
+        )
+        # Re-audit release_dir fail-closed including all newly written v2 shards & graph artifacts.
+        if audit_export_dir is _AUDIT_EXPORT_DIR_IMPL:
+            _audit_export_dir_impl(
+                release_dir,
+                require_zstd_and_sort=True,
+                require_search_entities=True,
+                known_hashes=written_hashes,
+            )
+        else:
+            audit_export_dir(
+                release_dir,
+                require_zstd_and_sort=True,
+                require_search_entities=True,
+            )
     return manifest
 
 
@@ -4306,6 +4699,96 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
             expected_lock_sha256=manifest["lockSha256"],
         )
 
+    v2_manifest: dict[str, Any] | None = None
+    v2_path = root / "publication.v2.json"
+    if v2_path.is_file():
+        v2_manifest = json.loads(v2_path.read_bytes())
+        if v2_manifest.get("schemaVersion") != SCHEMA_VERSION_V2:
+            raise ValueError(f"Unsupported v2 schemaVersion {v2_manifest.get('schemaVersion')!r}")
+        if v2_manifest.get("releaseId") != manifest["releaseId"] or v2_manifest.get("lockSha256") != manifest["lockSha256"]:
+            raise ValueError("publication.v2.json releaseId/lockSha256 disagrees with publication.v1.json")
+        v2_tables = v2_manifest.get("tables") or {}
+        if set(v2_tables) != set(tables):
+            raise ValueError("publication.v2.json tables disagree with publication.v1.json")
+        for tname, tentry in v2_tables.items():
+            pkeys = set(tentry.get("partitionKeys") or ())
+            raw_parts = tentry.get("parts") or []
+            if not raw_parts:
+                raise ValueError(f"publication.v2.json table {tname!r} has empty parts[]")
+            seen_pv: set[tuple[tuple[str, str], ...]] = set()
+            sum_rows = sum_bytes = 0
+            for idx, part in enumerate(raw_parts):
+                pvals = {str(k): str(v) for k, v in (part.get("partitionValues") or {}).items()}
+                if set(pvals) != pkeys:
+                    raise ValueError(f"publication.v2.json {tname}.parts[{idx}] partitionValues mismatch")
+                pv_key = tuple(sorted(pvals.items()))
+                if pv_key in seen_pv:
+                    raise ValueError(f"publication.v2.json {tname} duplicate partitionValues {pvals!r}")
+                seen_pv.add(pv_key)
+                p_rel = _validate_manifest_rel_path(f"{tname}.parts[{idx}]", part.get("path"))
+                p_path = (root / p_rel).resolve()
+                p_path.relative_to(release_dir)
+                if not p_path.is_file():
+                    raise FileNotFoundError(f"publication.v2.json part missing: {p_rel}")
+                manifest_paths.add(p_path)
+                p_size = p_path.stat().st_size
+                if p_size != part["bytes"]:
+                    raise ValueError(f"publication.v2.json {tname}.parts[{idx}] size {p_size} != {part['bytes']}")
+                p_dig = verified_hashes.get(p_path) or _sha256_file(p_path)
+                if p_dig != part["sha256"]:
+                    raise ValueError(f"publication.v2.json {tname}.parts[{idx}] sha256 mismatch")
+                verified_hashes[p_path] = p_dig
+                p_rows = pq.ParquetFile(p_path).metadata.num_rows
+                if p_rows != part["rows"]:
+                    raise ValueError(f"publication.v2.json {tname}.parts[{idx}] rows {p_rows} != {part['rows']}")
+                sum_rows += p_rows
+                sum_bytes += p_size
+            if sum_rows != tentry["rows"] or sum_bytes != tentry["bytes"]:
+                raise ValueError(f"publication.v2.json {tname} part totals disagree with table rows/bytes")
+        v2_se = v2_manifest.get("searchEntities")
+        if isinstance(v2_se, Mapping):
+            sum_se_rows = sum_se_bytes = 0
+            for idx, part in enumerate(v2_se.get("parts") or ()):
+                p_rel = _validate_manifest_rel_path(f"searchEntities.parts[{idx}]", part.get("path"))
+                p_path = (root / p_rel).resolve()
+                p_path.relative_to(release_dir)
+                if not p_path.is_file():
+                    raise FileNotFoundError(f"publication.v2.json search part missing: {p_rel}")
+                manifest_paths.add(p_path)
+                p_size = p_path.stat().st_size
+                p_dig = verified_hashes.get(p_path) or _sha256_file(p_path)
+                if p_size != part["bytes"] or p_dig != part["sha256"]:
+                    raise ValueError(f"publication.v2.json searchEntities.parts[{idx}] digest/size mismatch")
+                verified_hashes[p_path] = p_dig
+                p_rows = pq.ParquetFile(p_path).metadata.num_rows
+                if p_rows != part["rows"]:
+                    raise ValueError(f"publication.v2.json searchEntities.parts[{idx}] rows mismatch")
+                sum_se_rows += p_rows
+                sum_se_bytes += p_size
+            if sum_se_rows != v2_se["rows"] or sum_se_bytes != v2_se["bytes"]:
+                raise ValueError("publication.v2.json searchEntities part totals disagree")
+        v2_ga = v2_manifest.get("graphArtifacts")
+        if isinstance(v2_ga, Mapping):
+            if v2_ga.get("audience") != "publishable":
+                raise PrivacyAuditError("publication.v2.json graphArtifacts audience != 'publishable'")
+            for gkey in ("topology", "nodes"):
+                gitem = v2_ga.get(gkey)
+                if not isinstance(gitem, Mapping):
+                    raise ValueError(f"publication.v2.json graphArtifacts.{gkey} missing")
+                g_rel = _validate_manifest_rel_path(f"graphArtifacts.{gkey}", gitem.get("path"))
+                g_path = (root / g_rel).resolve()
+                g_path.relative_to(release_dir)
+                if not g_path.is_file():
+                    raise FileNotFoundError(f"publication.v2.json graph artifact missing: {g_rel}")
+                manifest_paths.add(g_path)
+                g_size = g_path.stat().st_size
+                g_dig = verified_hashes.get(g_path) or _sha256_file(g_path)
+                if g_size != gitem["bytes"] or g_dig != gitem["sha256"]:
+                    raise ValueError(f"publication.v2.json graphArtifacts.{gkey} digest/size mismatch")
+                verified_hashes[g_path] = g_dig
+                if pq.ParquetFile(g_path).metadata.num_rows != gitem["rows"]:
+                    raise ValueError(f"publication.v2.json graphArtifacts.{gkey} row count mismatch")
+
     extra_files = sorted(p.resolve() for p in release_dir.rglob("*.parquet") if p.resolve() not in manifest_paths)
     if extra_files:
         raise PrivacyAuditError(
@@ -4327,7 +4810,12 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
             require_zstd_and_sort=True,
             require_search_entities=need_search_audit,
         )
-    return {"manifest": manifest, "audit": audit_report, "publicationSha256": sha256(manifest_bytes).hexdigest()}
+    return {
+        "manifest": manifest,
+        **({"manifestV2": v2_manifest} if v2_manifest is not None else {}),
+        "audit": audit_report,
+        "publicationSha256": sha256(manifest_bytes).hexdigest(),
+    }
 
 
 def make_r2_client(
@@ -4758,6 +5246,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     exp.add_argument("--base-url", default=os.environ.get("SPICYENTITIES_PUBLIC_URL") or DEFAULT_BASE_URL)
     exp.add_argument("--expected-lock-sha256", help="Optional expected catalog.lock.json SHA-256 pin")
     exp.add_argument("--search-input-uri", help="Optional explicit input.parquet URI for search_entities/dataset.json")
+    exp.add_argument("--emit-v2", action="store_true", help="Also emit multi-part publication.v2.json")
+    exp.add_argument("--shard-max-bytes", type=int, default=None, help="Max compressed shard size in bytes for v2 composite sharding")
+    exp.add_argument("--emit-graph-artifacts", action="store_true", help="Also emit CSR graph_topology.parquet and graph_nodes.parquet in publication.v2.json")
 
     aud = sub.add_parser("audit", help="Run fail-closed privacy & statutory audit on an export directory")
     aud.add_argument("--export-dir", type=Path, required=True, help="Export directory or release subdirectory")
@@ -4786,6 +5277,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             base_url=args.base_url,
             expected_lock_sha256=args.expected_lock_sha256,
             search_input_uri=args.search_input_uri,
+            emit_v2=args.emit_v2,
+            shard_max_bytes=args.shard_max_bytes,
+            emit_graph_artifacts=args.emit_graph_artifacts,
         )
         print(json.dumps(manifest, indent=2, sort_keys=True))
         return 0

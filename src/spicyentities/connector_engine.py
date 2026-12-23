@@ -241,7 +241,7 @@ def _statutory_locator_target_sql(col: str) -> str:
     return (
         f"replace(regexp_replace(regexp_replace(regexp_replace(lower(TRIM(COALESCE({col}, ''))), "
         r"'(?s)(@.*|#.*|\?.*)$', ''), "
-        r"'^[a-z][a-z0-9+.-]*:(?://[^/]*/)?', ''), "
+        r"'^[a-z][a-z0-9_+.-]*:(?://[^/]*/)?', ''), "
         r"'^.*/', ''), '-', '_')"
     )
 

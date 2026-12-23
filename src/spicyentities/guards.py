@@ -693,10 +693,10 @@ SELECT COUNT(*) AS violations FROM (
         f"SELECT COUNT(*) AS violations FROM entity_identifiers WHERE CASE source_system {branches} ELSE FALSE END",
     ))
 
-    # (3) entity_kind agrees with the populated id column and the id prefix.
+    # (3) entity_kind agrees with the populated id column and the id prefix (Tier-1 + Tier-2 ref_ prefixes).
     rules.append(_rule(
         "guard:entity-kind-id-column",
-        "Person identifiers fill person_id only and organization identifiers org_id only; every entity_id carries its kind's prefix.",
+        "Person identifiers fill person_id only and organization identifiers org_id only; every entity_id carries its kind's prefix (person:/ref_person: or org:/ref_org:).",
         """
 SELECT
   (SELECT COUNT(*) FROM entity_identifiers
@@ -705,8 +705,8 @@ SELECT
   + (SELECT COUNT(*) FROM (
 """ + _ENTITY_REFS + """
      ) AS ids
-     WHERE NOT ((entity_kind = 'person' AND starts_with(entity_id, 'person:'))
-             OR (entity_kind = 'organization' AND starts_with(entity_id, 'org:'))))
+     WHERE NOT ((entity_kind = 'person' AND (starts_with(entity_id, 'person:') OR starts_with(entity_id, 'ref_person:')))
+             OR (entity_kind = 'organization' AND (starts_with(entity_id, 'org:') OR starts_with(entity_id, 'ref_org:')))))
   AS violations
 """,
     ))

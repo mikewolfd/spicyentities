@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import gc
+import importlib
 import json
 import os
 import shutil
@@ -668,6 +669,11 @@ def write_catalog_declarations(root: Path | str = DATAMAP_ROOT) -> Path:
         Path(layer) / recipe["sql"]: (DATAMAP_ROOT / layer / recipe["sql"]).read_bytes()
         for layer, spec in layers_spec.items() for recipe in spec["recipes"]
     })
+    catalog_meta_root = DATAMAP_ROOT / "catalog_meta"
+    if catalog_meta_root.is_dir():
+        for meta_path in sorted(catalog_meta_root.rglob("*")):
+            if meta_path.is_file():
+                outputs[meta_path.relative_to(DATAMAP_ROOT)] = meta_path.read_bytes()
 
     def plan_json(path: Path, payload: Any) -> None:
         outputs[path] = _json_bytes(payload)
@@ -1202,6 +1208,54 @@ def _seed_recipes(
     return recipes, catalog_recipes
 
 
+def _load_connector_specs(connectors: Sequence[Any] | None) -> list[Any]:
+    """Resolve ``ConnectorSpec`` instances or ``module[:attr]`` import strings."""
+    from spicyentities.connector_spec import ConnectorSpec
+
+    if not connectors:
+        return []
+    specs: list[Any] = []
+    for item in connectors:
+        if isinstance(item, ConnectorSpec):
+            specs.append(item)
+            continue
+        if isinstance(item, str):
+            raw = item.strip()
+            if not raw:
+                continue
+            mod_name, sep, attr_name = raw.partition(":")
+            mod = importlib.import_module(mod_name)
+            if sep:
+                if not attr_name:
+                    raise ValueError(f"Empty connector attribute in spec: {item!r}")
+                target = getattr(mod, attr_name)
+                if callable(target) and not isinstance(target, ConnectorSpec):
+                    target = target()
+                candidates = [target] if isinstance(target, ConnectorSpec) else list(target)
+            elif hasattr(mod, "CONNECTORS"):
+                candidates = list(mod.CONNECTORS)
+            elif hasattr(mod, "CONNECTOR"):
+                candidates = [mod.CONNECTOR]
+            elif hasattr(mod, "get_connectors") and callable(mod.get_connectors):
+                candidates = list(mod.get_connectors())
+            elif hasattr(mod, "build_connector") and callable(mod.build_connector):
+                candidates = [mod.build_connector()]
+            else:
+                raise ValueError(
+                    f"Connector module {mod_name!r} defines none of CONNECTORS, CONNECTOR, "
+                    "get_connectors(), or build_connector()"
+                )
+            for candidate in candidates:
+                if not isinstance(candidate, ConnectorSpec):
+                    raise TypeError(
+                        f"Connector {item!r} yielded {type(candidate).__name__}, expected ConnectorSpec"
+                    )
+                specs.append(candidate)
+            continue
+        raise TypeError(f"Expected ConnectorSpec or module[:attr] string, got {type(item).__name__}")
+    return specs
+
+
 def build_seed_release(
     output_dir: Path | str,
     *,
@@ -1217,12 +1271,22 @@ def build_seed_release(
     history_sha256: str | None = None,
     fixture_only: bool = False,
     max_spine_churn_pct: float | None = None,
+    base_snapshot: Path | str | None = None,
+    connectors: Sequence[Any] | None = None,
+    include_enclave_sources: bool = False,
+    ledger_path: Path | str | None = None,
 ) -> SeedReleaseResult:
     """Build and validate an illustrative release before selecting its generation.
 
     Judgement history is checked against the accepted release this build
     replaces. When no accepted release carries judgements, the build refuses
     unless `first_release` bootstraps the history, which the release records.
+
+    When ``base_snapshot`` is supplied, delegates L0/L1/L2/L3 assembly to
+    ``spicyentities.base_snapshot.load_base_snapshot()`` and
+    ``spicyentities.connector_engine.run_connectors()`` (preserving the
+    snapshot's pinned ``prior/`` comparands) before running the DocSpec L4
+    materialization batches and DDK catalog assembly.
 
     The result pins the catalog and data directories to this generation.
     The separate selectors follow the latest successful build. The data
@@ -1231,6 +1295,15 @@ def build_seed_release(
     """
     import pyarrow as pa
 
+    if connectors and base_snapshot is None:
+        raise ValueError("--connectors requires --base-snapshot")
+    if base_snapshot is not None and (
+        fixture_only or retain_history_lock is not None or history_manifest is not None or history_sha256 is not None
+    ):
+        raise ValueError(
+            "--base-snapshot cannot be combined with --fixture-only, --retain-history-lock, "
+            "--history-manifest, or --history-sha256"
+        )
     if retain_history_lock is not None and (
         previous_output is None or first_release or fixture_only or history_manifest is not None or history_sha256 is not None
     ):
@@ -1254,6 +1327,7 @@ def build_seed_release(
     if backend is None:
         raise ValueError("Supply a SeedCatalogBackend to build the illustrative release")
 
+    connector_specs = _load_connector_specs(connectors) if base_snapshot is not None else []
     _resolve_without_symlinks(generations)
     _check_replacement(catalog_dir, backing_dir, selector, overwrite=overwrite)
     docspec_bin = resolve_docspec_binary(docspec)
@@ -1285,21 +1359,50 @@ def build_seed_release(
             if not _check_replacement(previous, previous.with_name(previous.name + "-data"),
                                       history_selector, overwrite=True):
                 raise ValueError("No accepted release at previous output")
-        prior = _accepted_history(history_selector, backend, replacing=replacing or previous_output is not None,
-                                  first_release=first_release, history_manifest=history_manifest,
-                                  retain_history_lock=retain_history_lock)
+        if base_snapshot is not None and not (replacing or previous_output is not None):
+            # Base snapshots carry their own pinned prior/ comparands.
+            prior = _PriorRelease(None, None, None)
+        else:
+            prior = _accepted_history(
+                history_selector,
+                backend,
+                replacing=replacing or previous_output is not None,
+                first_release=first_release,
+                history_manifest=history_manifest,
+                retain_history_lock=retain_history_lock,
+            )
         generation = generations / uuid4().hex
         generation.mkdir(parents=True)
         catalog, backing = generation / "catalog", generation / "data"
         try:
-            materialized = _materialize_seed(
-                backing, schemas_by_alias, recipes, backend, docspec_bin, prior=prior, fixture_only=fixture_only,
-                history_manifest=history_manifest, history_sha256=history_sha256,
-            )
+            snapshot_fixture_only = False
+            if base_snapshot is not None:
+                materialized, snapshot_fixture_only = _materialize_from_base_snapshot(
+                    backing,
+                    Path(base_snapshot),
+                    connector_specs,
+                    schemas_by_alias,
+                    recipes,
+                    backend,
+                    docspec_bin,
+                    include_enclave_sources=include_enclave_sources,
+                    ledger_path=ledger_path,
+                )
+            else:
+                materialized = _materialize_seed(
+                    backing, schemas_by_alias, recipes, backend, docspec_bin, prior=prior, fixture_only=fixture_only,
+                    history_manifest=history_manifest, history_sha256=history_sha256,
+                )
+            effective_fixture_only = fixture_only or snapshot_fixture_only
             spine_churn = (
                 check_spine_churn(prior.data_dir, backing, max_churn_pct=max_spine_churn_pct)
                 if prior.data_dir is not None
-                else {"ok": True, "passed": True, "status": "skipped", "reason": "first_release"}
+                else {
+                    "ok": True,
+                    "passed": True,
+                    "status": "skipped",
+                    "reason": "base_snapshot" if base_snapshot is not None else "first_release",
+                }
             )
             staged_project = backing / "project"
             shutil.copytree(proj_root, staged_project, symlinks=False)
@@ -1339,14 +1442,15 @@ def build_seed_release(
             result = _finish_seed_release(
                 catalog, backing, staged_proj_file, backend, docspec_bin,
                 catalog_recipes, release_id, bindings, row_counts,
-                docspec_limits=FIXTURE_DOCSPEC_LIMITS if fixture_only else DEFAULT_DOCSPEC_LIMITS,
+                docspec_limits=FIXTURE_DOCSPEC_LIMITS if effective_fixture_only else DEFAULT_DOCSPEC_LIMITS,
             )
             _write_json(
                 backing / "release-summary.json",
                 {
                     "catalogId": CATALOG_URN,
                     "illustrative": True,
-                    **({"fixtureOnly": True} if fixture_only else {}),
+                    **({"fixtureOnly": True} if effective_fixture_only else {}),
+                    **({"baseSnapshot": True} if base_snapshot is not None else {}),
                     "catalogDir": str(catalog_dir),
                     "dataDir": str(backing_dir),
                     "generationCatalogDir": str(catalog),
@@ -1395,7 +1499,7 @@ def _check_seed_quality_counters(
             else:
                 value = row.get(rule_id if column is None else column)
             expected = rule.get("mustBe", 0)
-            if type(value) is not int or value != expected:
+            if not isinstance(value, int) or isinstance(value, bool) or value != expected:
                 failures.append(f"Quality counter {rule_id} for {alias} failed. Expected {expected}, got {value!r}")
     if failures:
         raise ValueError("; ".join(failures))
@@ -1510,6 +1614,569 @@ def _clear_bundle_bytes_cache() -> None:
                 with lock:
                     slots.clear()
         cache.clear()
+
+
+def _execute_docspec_batches(
+    backing_dir: Path,
+    tables_dir: Path,
+    evidence_dir: Path,
+    schemas_by_alias: Mapping[str, tuple[dict[str, Any], Any]],
+    recipes: Mapping[str, _SeedRecipe],
+    parquet_paths: dict[str, Path],
+    input_digests: dict[str, str],
+    prior_path: Path,
+    prior_queue: Path,
+    backend: SeedCatalogBackend,
+    docspec_bin: str,
+    *,
+    fixture_only: bool,
+    parameters: Mapping[str, str] = SEED_PARAMETERS,
+) -> tuple[tuple[tuple[str, dict[str, _SeedRecipe]], ...], list[tuple[Path, datetime, datetime, list[str], list[str]]]]:
+    """Run the 3 sequential DocSpec L2/L4 materialization batches and verify every ODCS quality counter."""
+    from spicyentities.history.runner import digest as stream_digest
+
+    projections = {"answers/projected-relationships"}
+    crosswalks = {"answers/person-crosswalk", "answers/organization-crosswalk"}
+    batches: tuple[tuple[str, dict[str, _SeedRecipe]], ...] = (
+        ("seed-materialize", {a: r for a, r in recipes.items() if a not in projections and a not in crosswalks}),
+        ("seed-projections", {a: r for a, r in recipes.items() if a in projections}),
+        ("seed-crosswalks", {a: r for a, r in recipes.items() if a in crosswalks}),
+    )
+    batch_dirs = {
+        "seed-materialize": ("scratch", "job"),
+        "seed-projections": ("projection-scratch", "projection-job"),
+        "seed-crosswalks": ("crosswalk-scratch", "crosswalk-job"),
+    }
+    runs: list[tuple[Path, datetime, datetime, list[str], list[str]]] = []
+    for job_name, batch in batches:
+        first = job_name == "seed-materialize"
+        job_inputs_map: dict[str, dict[str, str]] = {}
+        job_steps: list[dict[str, Any]] = []
+        job_outputs: list[dict[str, Any]] = []
+        job_queries: list[dict[str, Any]] = []
+        rules_by_alias: dict[str, Sequence[Mapping[str, Any]]] = {}
+        input_aliases: set[str] = set()
+
+        for ds_alias, recipe in batch.items():
+            step_name = ds_alias.rsplit("/", 1)[1].replace("-", "_")
+            for sql_table_name, input_alias in recipe.inputs.items():
+                input_aliases.add(input_alias)
+                job_inputs_map[sql_table_name] = {
+                    "kind": "parquet",
+                    "name": sql_table_name,
+                    "path": str(parquet_paths[input_alias]),
+                }
+            out_pq = tables_dir / f"{ds_alias}.parquet"
+            out_pq.parent.mkdir(parents=True, exist_ok=True)
+            eff_odcs, _ = schemas_by_alias[ds_alias]
+            if fixture_only and ds_alias == "answers/witness-appearance-decisions":
+                eff_odcs = {
+                    **eff_odcs,
+                    "quality": witness_guards(
+                        FIXTURE_WITNESS_EXPECTED["events"],
+                        FIXTURE_WITNESS_EXPECTED["quarantined"],
+                    ),
+                }
+            counters = backend.compile_quality_counters(eff_odcs, step_name)
+            job_queries.extend(counters["queries"])
+            rules_by_alias[ds_alias] = counters["rules"]
+            job_steps.append({
+                "name": step_name,
+                "sql": recipe.sql,
+                "materialize": False,
+                **({"parameters": {name: parameters[name] for name in recipe.parameters}}
+                   if recipe.parameters else {}),
+            })
+            sort_fields = (*recipe.order_by, "_seed_row_number")
+            job_outputs.append(
+                {
+                    "name": step_name,
+                    "path": str(out_pq),
+                    "sql": f"SELECT *, ROW_NUMBER() OVER () AS _seed_row_number FROM {step_name}",
+                    "settings": {
+                        "profile": "whole",
+                        "row_group_rows": 1 << 16,
+                        "order_by": [{"field": col, "direction": "asc", "nulls": "nulls_last"} for col in sort_fields],
+                        "columns": [p["name"] for p in eff_odcs["properties"]],
+                        "dictionary_columns": [],
+                        "delta_columns": [],
+                        "key_column": None,
+                        "created_by": "spicyentities",
+                        "footer_limit": 1 << 20,
+                    },
+                }
+            )
+            parquet_paths[ds_alias] = out_pq
+
+        if first:
+            job_inputs_map["prior_entity_judgements"] = {
+                "kind": "parquet",
+                "name": "prior_entity_judgements",
+                "path": str(prior_path),
+            }
+            job_inputs_map["prior_review_queue"] = {
+                "kind": "parquet",
+                "name": "prior_review_queue",
+                "path": str(prior_queue),
+            }
+
+        scratch_name, evidence_name = batch_dirs[job_name]
+        scratch = backing_dir / scratch_name
+        scratch.mkdir()
+        job_spec = {
+            "id": f"urn:spicyentities:job:{job_name}",
+            "scratch": str(scratch),
+            "inputs": [job_inputs_map[k] for k in sorted(job_inputs_map)],
+            "steps": job_steps,
+            "outputs": job_outputs,
+            "queries": job_queries,
+        }
+        spec_path = backing_dir / f"{job_name}.job.json"
+        _write_json(spec_path, job_spec)
+
+        bound_input_digests = {item["path"]: input_digests[item["path"]] for item in job_spec["inputs"]}
+        run_started = datetime.now(UTC)
+        exec_res = backend.execute_job(
+            docspec_bin,
+            FIXTURE_DOCSPEC_LIMITS if fixture_only else SEED_JOB_LIMITS,
+            evidence_dir=evidence_dir / evidence_name,
+            timeout=SEED_JOB_TIMEOUT,
+            job_spec=job_spec,
+            input_digests=bound_input_digests,
+            spec_path=spec_path,
+        )
+        run_ended = datetime.now(UTC)
+        if exec_res.get("status") != "succeeded":
+            raise RuntimeError(f"DocSpec seed materialization failed: {exec_res}")
+        _check_seed_quality_counters(rules_by_alias, exec_res)
+        for alias in batch:
+            path = parquet_paths[alias]
+            input_digests[str(path)] = stream_digest(path)
+        runs.append((spec_path, run_started, run_ended, sorted(input_aliases), sorted(batch)))
+    return batches, runs
+
+
+def _materialize_from_base_snapshot(
+    backing_dir: Path,
+    base_snapshot_dir: Path,
+    connectors: Sequence[Any],
+    schemas_by_alias: Mapping[str, tuple[dict[str, Any], Any]],
+    recipes: Mapping[str, _SeedRecipe],
+    backend: SeedCatalogBackend,
+    docspec_bin: str,
+    *,
+    include_enclave_sources: bool = False,
+    ledger_path: Path | str | None = None,
+) -> tuple[_MaterializedSeed, bool]:
+    """Assemble L0/L1/L2/L3 from a frozen base snapshot + declarative connectors, then materialize L4 via DocSpec."""
+    import duckdb
+    import pyarrow.parquet as pq
+
+    from spicyentities.base_snapshot import load_base_snapshot
+    from spicyentities.connector_engine import EngineOptions, run_connectors
+    from spicyentities.history.runner import digest as stream_digest
+
+    base = load_base_snapshot(base_snapshot_dir)
+    base_seed_manifest = json.loads(base.seed_manifest.read_bytes())
+    is_fixture_snapshot = bool(base_seed_manifest.get("fixtureOnly"))
+    as_of_str = base.manifest.as_of[:10]
+    as_of_date = date.fromisoformat(as_of_str)
+    parameters = {
+        "as_of": as_of_str,
+        "event_cutoff_date": as_of_str,
+        "capture_date": as_of_str,
+    }
+
+    if ledger_path is not None:
+        ledger_arg: Any = Path(ledger_path)
+    elif is_fixture_snapshot:
+        ledger_arg = load_fixture_ledger()
+    else:
+        ledger_arg = load_ledger()
+
+    backing_dir.mkdir(parents=True)
+    evidence_dir = backing_dir / "evidence"
+    evidence_dir.mkdir(parents=True)
+
+    engine_dir = backing_dir / "engine"
+    engine_res = run_connectors(
+        base,
+        connectors,
+        output_dir=engine_dir,
+        ledger=ledger_arg,
+        options=EngineOptions(
+            as_of=as_of_date,
+            include_enclave_sources=include_enclave_sources,
+            run_precision_gate=not is_fixture_snapshot,
+        ),
+    )
+
+    tables_dir = backing_dir / "tables"
+    prior_dir = backing_dir / "prior"
+    os.replace(engine_res.tables_dir, tables_dir)
+    os.replace(engine_dir / "prior", prior_dir)
+    l1_holder_path = backing_dir / "provenance/l1_holder_index.parquet"
+    l1_holder_path.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(engine_res.l1_holder_index_path, l1_holder_path)
+    shutil.rmtree(engine_dir, ignore_errors=True)
+
+    parquet_paths: dict[str, Path] = {}
+    input_digests: dict[str, str] = {}
+    row_counts: dict[str, int] = {}
+    for alias in sorted(base.tables):
+        pq_path = tables_dir / f"{alias}.parquet"
+        parquet_paths[alias] = pq_path
+        input_digests[str(pq_path)] = stream_digest(pq_path)
+        row_counts[alias] = pq.read_metadata(pq_path).num_rows
+
+    prior_path = prior_dir / "entity-judgements.parquet"
+    prior_queue = prior_dir / "review-queue.parquet"
+    input_digests[str(prior_path)] = stream_digest(prior_path)
+    input_digests[str(prior_queue)] = stream_digest(prior_queue)
+
+    batches, runs = _execute_docspec_batches(
+        backing_dir,
+        tables_dir,
+        evidence_dir,
+        schemas_by_alias,
+        recipes,
+        parquet_paths,
+        input_digests,
+        prior_path,
+        prior_queue,
+        backend,
+        docspec_bin,
+        fixture_only=is_fixture_snapshot,
+        parameters=parameters,
+    )
+
+    for ds_alias in recipes:
+        row_counts[ds_alias] = pq.read_metadata(parquet_paths[ds_alias]).num_rows
+
+    table_digests = {
+        alias: input_digests.get(str(path)) or stream_digest(path)
+        for alias, path in sorted(parquet_paths.items())
+    }
+    bindings = {
+        alias: f"{PROJECT_URN}:version:{alias.replace('/', ':')}:{digest[:16]}"
+        for alias, digest in table_digests.items()
+    }
+    members = sorted(bindings.values())
+    membership = {
+        "seedRevision": SEED_VERSION,
+        "membershipSha256": sha256(_json_bytes(members)).hexdigest(),
+    }
+    release_id = f"{SEED_RELEASE_ID}:{membership['membershipSha256'][:12]}"
+
+    # Compute matchCoverage from merged linked/entity-matches + source_specs.
+    con = duckdb.connect(":memory:")
+    try:
+        match_systems = {
+            row[0]
+            for row in con.execute(
+                "SELECT DISTINCT source_system FROM read_parquet(?)",
+                [str(parquet_paths["linked/entity-matches"])],
+            ).fetchall()
+            if row[0] is not None
+        }
+    finally:
+        con.close()
+    source_systems = {
+        spec["system"]
+        for spec in engine_res.source_specs
+        if isinstance(spec.get("system"), str)
+    } | {"regulations_gov_comment", "regulations_gov_agency"}
+    match_coverage = {
+        system: "illustrative" if system in match_systems else "uncovered"
+        for system in sorted(source_systems | match_systems)
+    }
+    manifest_scope = (
+        base_seed_manifest.get("scope")
+        or (
+            "Compact synthetic fixture release (fixture_only=True). Not for production publication."
+            if is_fixture_snapshot
+            else "Incremental release built from frozen base snapshot and declarative connectors."
+        )
+    )
+    manifest_path = backing_dir / "seed-manifest.json"
+    _write_json(
+        manifest_path,
+        {
+            "releaseId": release_id,
+            "illustrative": True,
+            **({"fixtureOnly": True} if is_fixture_snapshot else {}),
+            "baseSnapshot": {
+                "sourceReleaseId": base.manifest.source_release_id,
+                "lockSha256": base.manifest.lock_sha256,
+                "asOf": base.manifest.as_of,
+                "connectors": list(engine_res.connector_summaries),
+            },
+            "scope": manifest_scope,
+            "matchCoverage": match_coverage,
+            "sources": [dict(spec) for spec in engine_res.source_specs],
+            "datasets": sorted(parquet_paths),
+            "priorJudgements": {
+                "path": prior_path.relative_to(backing_dir).as_posix(),
+                "sha256": input_digests[str(prior_path)],
+                "firstRelease": False,
+                "acceptedLockSha256": base.manifest.prior_judgements.accepted_lock_sha256,
+                "acceptedVersion": base.manifest.prior_judgements.accepted_version,
+            },
+            "priorReviewQueue": {
+                "path": prior_queue.relative_to(backing_dir).as_posix(),
+                "sha256": input_digests[str(prior_queue)],
+            },
+            "rowCounts": dict(sorted(row_counts.items())),
+        },
+    )
+    owner_record = {
+        "uri": manifest_path.as_uri(),
+        "sha256": sha256(manifest_path.read_bytes()).hexdigest(),
+    }
+
+    # Preserve base catalog's exact DDK source occurrences and append any newly added connector source specs.
+    base_catalog = json.loads((base.catalog_dir / "catalog.ddk.json").read_bytes())
+    source_occurrences: list[dict[str, Any]] = []
+    source_ids_by_sha: dict[str, str] = {}
+    for src in base_catalog.get("sources", ()):
+        occ = dict(src)
+        occ["record"] = owner_record
+        source_occurrences.append(occ)
+        sha_val = occ.get("content", {}).get("value", {}).get("sha256")
+        if isinstance(sha_val, str):
+            source_ids_by_sha[sha_val] = occ["id"]
+
+    new_source_ids: set[str] = set()
+    for spec in engine_res.source_specs:
+        digest = spec["sha256"]
+        if digest in source_ids_by_sha:
+            continue
+        raw_path = Path(str(spec["path"]))
+        loc_uri = raw_path.as_uri() if raw_path.is_absolute() else (backing_dir / raw_path).as_uri()
+        occ_id = f"{PROJECT_URN}:source:{spec['system']}:{digest[:16]}"
+        occ = {
+            "id": occ_id,
+            "reference": {
+                "scheme": f"{PROJECT_URN}:seed-input",
+                "authority": SEED_AUTHORITY,
+                "value": {
+                    "system": spec["system"],
+                    "provenance": spec["provenance"],
+                    **({"observedAt": spec["observedAt"]} if "observedAt" in spec else {}),
+                    **({"registryView": spec["registryView"]} if "registryView" in spec else {}),
+                },
+            },
+            "content": {
+                "scheme": "urn:ddk:version:local-file-sha256",
+                "authority": "urn:ddk:local-file",
+                "value": {"location": loc_uri, "sha256": digest},
+            },
+            **(
+                {"outcome": "retained", "scope": spec.get("scope", f"Connector input for {spec['system']}.")}
+                if "observedAt" in spec
+                else {"outcome": "unknown", "scope": f"Illustrative input for {spec['system']}."}
+            ),
+            "record": owner_record,
+        }
+        source_occurrences.append(occ)
+        source_ids_by_sha[digest] = occ_id
+        new_source_ids.add(occ_id)
+
+    alias_sources: dict[str, set[str]] = {alias: set() for alias in parquet_paths}
+    for ver in base_catalog.get("versions", ()):
+        ds_alias = ver.get("dataset")
+        if ds_alias in alias_sources:
+            alias_sources[ds_alias] |= set(ver.get("sources", ()))
+
+    if new_source_ids:
+        con = duckdb.connect(":memory:")
+        try:
+            for alias, col in (
+                ("original/originals", "sha256"),
+                ("original/acquisitions", "sha256"),
+                ("source/bundle-identifier-claims", "source_sha256"),
+                ("source/relationship-mentions", "source_sha256"),
+            ):
+                for (sha_val,) in con.execute(
+                    f"SELECT DISTINCT {col} FROM read_parquet(?) WHERE {col} IS NOT NULL",
+                    [str(parquet_paths[alias])],
+                ).fetchall():
+                    if sha_val in source_ids_by_sha:
+                        alias_sources[alias].add(source_ids_by_sha[sha_val])
+
+            holder_shas_for_ids = {
+                row[0]
+                for row in con.execute(
+                    """
+                    SELECT DISTINCT h.source_sha256
+                    FROM read_parquet(?) AS ei
+                    JOIN read_parquet(?) AS h
+                      ON h.source_system = ei.source_system
+                     AND h.source_identifier = ei.source_identifier
+                    """,
+                    [str(parquet_paths["linked/entity-identifiers"]), str(l1_holder_path)],
+                ).fetchall()
+                if row[0] in source_ids_by_sha
+            }
+            for alias in (
+                "linked/entity-identifiers",
+                "linked/people",
+                "linked/organizations",
+                "linked/entity-labels",
+                "linked/entity-matches",
+                "linked/entity-judgements",
+                "linked/entity-relationships",
+                "linked/review-queue",
+            ):
+                alias_sources[alias] |= {source_ids_by_sha[s] for s in holder_shas_for_ids if source_ids_by_sha[s] in new_source_ids}
+        finally:
+            con.close()
+
+    for _, batch in batches:
+        for alias, recipe in batch.items():
+            alias_sources[alias] = set().union(*(alias_sources[path] for path in recipe.inputs.values()))
+
+    versions: list[dict[str, Any]] = []
+    representations: list[dict[str, Any]] = []
+    representation_ids: dict[str, str] = {}
+    for alias, pq_sha in table_digests.items():
+        pq_path = parquet_paths[alias]
+        pq_size = pq_path.stat().st_size
+        pq_rows = row_counts[alias]
+        ver_id = bindings[alias]
+        rep_id = f"{PROJECT_URN}:representation:{alias.replace('/', ':')}:{pq_sha[:16]}"
+        representation_ids[alias] = rep_id
+        versions.append(
+            {
+                "id": ver_id,
+                "dataset": alias,
+                "reference": {
+                    "scheme": "urn:ddk:version:local-file-sha256",
+                    "authority": "urn:ddk:local-file",
+                    "value": {"location": pq_path.as_uri(), "sha256": pq_sha},
+                },
+                "retention": "present",
+                "scope": f"Illustrative Parquet version for {alias}.",
+                "record": owner_record,
+                "sources": sorted(alias_sources[alias]),
+            }
+        )
+        representations.append(
+            {
+                "id": rep_id,
+                "version": ver_id,
+                "kind": "file",
+                "availability": "available",
+                "location": pq_path.as_uri(),
+                "mediaType": "application/vnd.apache.parquet",
+                "byteSize": pq_size,
+                "rowCount": pq_rows,
+                "record": owner_record,
+            }
+        )
+
+    run_records = []
+    for spec_path, run_started, run_ended, inputs, outputs in runs:
+        started_at = run_started.isoformat().replace("+00:00", "Z")
+        ended_at = run_ended.isoformat().replace("+00:00", "Z")
+        run_reference = {"requestSha256": sha256(spec_path.read_bytes()).hexdigest(), "startedAt": started_at}
+        run_digest = sha256(_json_bytes(run_reference)).hexdigest()
+        run_records.append({
+            "id": f"{PROJECT_URN}:run:{run_digest}",
+            "reference": {
+                "scheme": f"{PROJECT_URN}:seed-run",
+                "authority": SEED_AUTHORITY,
+                "value": run_reference,
+            },
+            "inputs": [bindings[alias] for alias in inputs],
+            "inputCoverage": {
+                "status": "partial",
+                "scope": "Derived entity tables materialized from frozen base snapshot and connectors.",
+            },
+            "outputs": [bindings[alias] for alias in outputs],
+            "outcome": "succeeded",
+            "observedAt": ended_at,
+            "startedAt": started_at,
+            "endedAt": ended_at,
+            "record": owner_record,
+        })
+
+    _write_json(
+        backing_dir / "metadata.json",
+        {
+            "illustrative": True,
+            "sources": source_occurrences,
+            "versions": versions,
+            "representations": representations,
+            "runs": run_records,
+            "releases": [
+                {
+                    "id": release_id,
+                    "reference": {
+                        "scheme": f"{PROJECT_URN}:release",
+                        "authority": SEED_AUTHORITY,
+                        "value": membership,
+                    },
+                    "members": members,
+                    "membership": "partial",
+                    "record": owner_record,
+                }
+            ],
+            "selections": [
+                {
+                    "authority": SEED_AUTHORITY,
+                    "purpose": "illustrative",
+                    "release": release_id,
+                    "observedAt": SEED_OBSERVED_AT,
+                    "record": owner_record,
+                }
+            ],
+        },
+    )
+
+    # Compact bounded sample slices for discovery._derive_workflow_defaults (keeps peak RAM small).
+    discovery_slices: dict[str, list[dict[str, Any]]] = {}
+    slice_specs: tuple[tuple[str, list[str], int], ...] = (
+        ("linked/people", ["person_id", "canonical_name", "audience"], 256),
+        ("linked/organizations", ["org_id", "canonical_name", "audience"], 256),
+        ("linked/entity-identifiers", ["entity_kind", "source_system", "source_identifier", "person_id", "org_id"], 512),
+        ("linked/entity-lifecycle-events", ["entity_id"], 128),
+        ("linked/entity-redirects", ["current_id", "superseded_id"], 128),
+        ("linked/organization-history", ["org_id"], 128),
+        (
+            "linked/review-queue",
+            ["disposition", "entity_kind", "left_source_system", "left_source_identifier", "right_source_system", "right_source_identifier"],
+            128,
+        ),
+        ("original/acquisitions", ["sha256"], 32),
+        (
+            "answers/witness-appearance-decisions",
+            ["witness_key", "witness_key_current", "lda_lobbyist_id", "audience"],
+            256,
+        ),
+    )
+    for alias, cols, limit in slice_specs:
+        pf = pq.ParquetFile(parquet_paths[alias])
+        rows: list[dict[str, Any]] = []
+        for batch_rb in pf.iter_batches(batch_size=limit, columns=cols):
+            rows.extend(batch_rb.to_pylist())
+            if len(rows) >= limit:
+                rows = rows[:limit]
+                break
+        discovery_slices[alias] = rows
+
+    return (
+        _MaterializedSeed(
+            release_id=release_id,
+            bindings=bindings,
+            representation_ids=representation_ids,
+            row_counts=row_counts,
+            owner_record=owner_record,
+            manifest_scope=manifest_scope,
+            rows_by_alias=discovery_slices,
+        ),
+        is_fixture_snapshot,
+    )
 
 
 def _materialize_seed(
@@ -1850,118 +2517,20 @@ def _materialize_seed(
     # Parameterized DocSpec views are re-evaluated at each reference. Materialize
     # base answers (including relationship-episodes) first, pin those bytes for
     # projected-relationships, then pin projected-relationships for the crosswalks.
-    projections = {"answers/projected-relationships"}
-    crosswalks = {"answers/person-crosswalk", "answers/organization-crosswalk"}
-    batches = (
-        ("seed-materialize", {a: r for a, r in recipes.items() if a not in projections and a not in crosswalks}),
-        ("seed-projections", {a: r for a, r in recipes.items() if a in projections}),
-        ("seed-crosswalks", {a: r for a, r in recipes.items() if a in crosswalks}),
+    batches, runs = _execute_docspec_batches(
+        backing_dir,
+        tables_dir,
+        evidence_dir,
+        schemas_by_alias,
+        recipes,
+        parquet_paths,
+        input_digests,
+        prior_path,
+        prior_queue,
+        backend,
+        docspec_bin,
+        fixture_only=fixture_only,
     )
-    batch_dirs = {
-        "seed-materialize": ("scratch", "job"),
-        "seed-projections": ("projection-scratch", "projection-job"),
-        "seed-crosswalks": ("crosswalk-scratch", "crosswalk-job"),
-    }
-    runs = []
-    for job_name, batch in batches:
-        first = job_name == "seed-materialize"
-        job_inputs_map: dict[str, dict[str, str]] = {}
-        job_steps: list[dict[str, Any]] = []
-        job_outputs: list[dict[str, Any]] = []
-        job_queries: list[dict[str, Any]] = []
-        rules_by_alias: dict[str, Sequence[Mapping[str, Any]]] = {}
-        input_aliases: set[str] = set()
-
-        for ds_alias, recipe in batch.items():
-            step_name = ds_alias.rsplit("/", 1)[1].replace("-", "_")
-            for sql_table_name, input_alias in recipe.inputs.items():
-                input_aliases.add(input_alias)
-                job_inputs_map[sql_table_name] = {
-                    "kind": "parquet",
-                    "name": sql_table_name,
-                    "path": str(parquet_paths[input_alias]),
-                }
-            out_pq = tables_dir / f"{ds_alias}.parquet"
-            out_pq.parent.mkdir(parents=True, exist_ok=True)
-            eff_odcs, _ = schemas_by_alias[ds_alias]
-            if fixture_only and ds_alias == "answers/witness-appearance-decisions":
-                eff_odcs = {
-                    **eff_odcs,
-                    "quality": witness_guards(
-                        FIXTURE_WITNESS_EXPECTED["events"],
-                        FIXTURE_WITNESS_EXPECTED["quarantined"],
-                    ),
-                }
-            counters = backend.compile_quality_counters(eff_odcs, step_name)
-            job_queries.extend(counters["queries"])
-            rules_by_alias[ds_alias] = counters["rules"]
-            job_steps.append({"name": step_name, "sql": recipe.sql, "materialize": False,
-                              **({"parameters": {name: SEED_PARAMETERS[name] for name in recipe.parameters}}
-                                 if recipe.parameters else {})})
-            # DocSpec requires unique export ordering keys. Keep the primary-key
-            # order and break ties with a column omitted from the Parquet output,
-            # so the ODCS counters can inspect duplicate keys.
-            sort_fields = (*recipe.order_by, "_seed_row_number")
-            job_outputs.append(
-                {
-                    "name": step_name,
-                    "path": str(out_pq),
-                    "sql": f"SELECT *, ROW_NUMBER() OVER () AS _seed_row_number FROM {step_name}",
-                    "settings": {
-                        "profile": "whole",
-                        # 64Ki-row groups: at 8Ki the ~0.9M-row organization answers wrote ~110 row
-                        # groups, whose footer exceeded DocSpec's metadata allowance (ss-kssi P4).
-                        "row_group_rows": 1 << 16,
-                        "order_by": [{"field": col, "direction": "asc", "nulls": "nulls_last"} for col in sort_fields],
-                        "columns": [p["name"] for p in eff_odcs["properties"]],
-                        "dictionary_columns": [],
-                        "delta_columns": [],
-                        "key_column": None,
-                        "created_by": "spicyentities",
-                        "footer_limit": 1 << 20,
-                    },
-                }
-            )
-            parquet_paths[ds_alias] = out_pq
-
-        if first:
-            job_inputs_map["prior_entity_judgements"] = {"kind": "parquet", "name": "prior_entity_judgements",
-                                                         "path": str(prior_path)}
-            job_inputs_map["prior_review_queue"] = {"kind": "parquet", "name": "prior_review_queue", "path": str(prior_queue)}
-
-        scratch_name, evidence_name = batch_dirs[job_name]
-        scratch = backing_dir / scratch_name
-        scratch.mkdir()
-        job_spec = {
-            "id": f"urn:spicyentities:job:{job_name}",
-            "scratch": str(scratch),
-            "inputs": [job_inputs_map[k] for k in sorted(job_inputs_map)],
-            "steps": job_steps,
-            "outputs": job_outputs,
-            "queries": job_queries,
-        }
-        spec_path = backing_dir / f"{job_name}.job.json"
-        _write_json(spec_path, job_spec)
-
-        bound_input_digests = {item["path"]: input_digests[item["path"]] for item in job_spec["inputs"]}
-        run_started = datetime.now(UTC)
-        exec_res = backend.execute_job(
-            docspec_bin,
-            FIXTURE_DOCSPEC_LIMITS if fixture_only else SEED_JOB_LIMITS,
-            evidence_dir=evidence_dir / evidence_name,
-            timeout=SEED_JOB_TIMEOUT,
-            job_spec=job_spec,
-            input_digests=bound_input_digests,
-            spec_path=spec_path,
-        )
-        run_ended = datetime.now(UTC)
-        if exec_res.get("status") != "succeeded":
-            raise RuntimeError(f"DocSpec seed materialization failed: {exec_res}")
-        _check_seed_quality_counters(rules_by_alias, exec_res)
-        for alias in batch:
-            path = parquet_paths[alias]
-            input_digests[str(path)] = stream_digest(path)
-        runs.append((spec_path, run_started, run_ended, sorted(input_aliases), sorted(batch)))
     if not fixture_only:
         # ss-scgs / ss-i77f: check every active merge-bearing person stratum in the built release against est-v3 + pinned
         # post-estimate audit evidence; runs after DocSpec SQL guards so structural failcases report their named guard.
@@ -2324,6 +2893,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="Build a compact synthetic fixture catalog with zero dependency on external Phase 2 artifacts or ledger shards")
     parser.add_argument("--max-spine-churn-pct", type=float, default=None,
                         help="Override maximum allowed caused spine churn ratio in [0.0, 1.0] (default 0.02 or SPICYENTITIES_MAX_SPINE_CHURN_PCT)")
+    parser.add_argument("--base-snapshot", type=Path, default=None,
+                        help="Build incrementally from a frozen base snapshot directory via base_snapshot.load_base_snapshot()")
+    parser.add_argument("--connectors", type=str, default=None,
+                        help="Comma-separated connector module[:attr] specs to run against --base-snapshot via connector_engine.run_connectors()")
+    parser.add_argument("--include-enclave-sources", action="store_true",
+                        help="Allow enclave_only connectors when running with --base-snapshot")
+    parser.add_argument("--ledger", type=Path, default=None,
+                        help="Optional explicit ledger/ directory or entity-ids.jsonl path for --base-snapshot builds")
     args = parser.parse_args(argv)
 
     if args.write_declarations:
@@ -2333,6 +2910,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.output is not None:
         from spicyentities.ddk_backend import DdkSeedCatalogBackend
 
+        connector_list = (
+            [c.strip() for c in args.connectors.split(",") if c.strip()]
+            if args.connectors is not None
+            else None
+        )
         res = build_seed_release(
             args.output,
             backend=DdkSeedCatalogBackend(),
@@ -2346,6 +2928,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             history_sha256=args.history_sha256,
             fixture_only=args.fixture_only,
             max_spine_churn_pct=args.max_spine_churn_pct,
+            base_snapshot=args.base_snapshot,
+            connectors=connector_list,
+            include_enclave_sources=args.include_enclave_sources,
+            ledger_path=args.ledger,
         )
         print(
             json.dumps(

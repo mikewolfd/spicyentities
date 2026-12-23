@@ -1,0 +1,487 @@
+"""Declarative Wave 3D connector for OPM Plum Book political appointees.
+
+Consumes pinned ``opm_plum_positions`` Parquet from ``spicy-regs`` (produced from
+OPM Plum Reporting SPA CSV/JSON and/or official GovInfo ``GPO-PLUMBOOK-2024.pdf``).
+
+Hard scope & privacy invariants:
+1. Extracts ONLY occupied statutory political-appointee positions (``PAS``, ``PA``,
+   ``NA``, ``SC``) — excludes career civil servants (``CA``) and vacant seats!
+2. Mints confirmed senior appointees (``PAS``, ``PA``, ``NA``) as
+   ``executive_official`` (``audience = 'publishable'``, ``tier1_minted``) +
+   ``appointed_to`` (``federal_agencies`` / ``federal_hierarchy_org``).
+3. Keeps uncorroborated junior ``SC`` (Schedule C) staff strictly in
+   ``review_queue`` (``ruling = 'opm-plum-schedule-c-held'``,
+   ``audience = 'internal_evidence_only'``, keyed on ``person_mention``) unless
+   already an active publishable person in ``base``!
+4. Enforces Daniel Anderl judicial exclusion (never cross-links to ``judge`` or
+   ``non_article_iii_judge``) and ``ss-dr3d`` (CISA resolves to
+   ``federal_hierarchy_org:500044551``, NEVER DHS FR agency ID ``227``).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import pyarrow as pa
+import pyarrow.dataset as ds
+
+from spicyentities.connector_spec import (
+    ENTITY_OBS_SCHEMA,
+    ID_CLAIM_SCHEMA,
+    JUDGEMENT_OR_QUEUE_SCHEMA,
+    LABEL_CLAIM_SCHEMA,
+    REL_CLAIM_SCHEMA,
+    ConnectorContext,
+    ConnectorOutput,
+    ExportTier,
+    MintTier,
+    RawVisualReviewRef,
+    StatutoryWallAttestation,
+    validate_arrow_table_schema,
+    verify_input_pin,
+)
+from spicyentities.names import normalize_name
+from spicyentities.relationships import mention_identifier
+
+OPM_PLUM_METHOD_VERSION = "opm-plum-connector@1.0"
+OPM_PLUM_ACTOR = "connector:opm-plum"
+OPM_RULING_SCHEDULE_C = "opm-plum-schedule-c-held"
+OPM_RULING_AGENCY_UNMAPPED = "opm-plum-agency-unmapped-held"
+OPM_RULING_CROSSLINK_REVIEW = "opm-plum-crosslink-review"
+
+POLITICAL_APPOINTMENT_TYPES: frozenset[str] = frozenset({"PAS", "PA", "NA", "SC"})
+SENIOR_PUBLISHABLE_TYPES: frozenset[str] = frozenset({"PAS", "PA", "NA"})
+_VACANT_TOKENS = frozenset({"", "vacant", "incumbent vacant", "position vacant", "none", "n/a", "tba", "to be announced"})
+_ALLOWED_BASE_PERSON_SYSTEMS = ("senate_nomination", "bioguide", "lda_lobbyist", "ct_witness_appearance", "opm_plum_appointee")
+
+# Curated federal agency name -> (anchor_system, anchor_identifier) crosswalk (ss-dr3d safe!).
+CURATED_PLUM_AGENCIES: Mapping[str, tuple[str, str]] = {
+    "cybersecurity and infrastructure security agency": ("federal_hierarchy_org", "500044551"),
+    "department of agriculture": ("federal_agencies", "agriculture-department"),
+    "department of commerce": ("federal_agencies", "commerce-department"),
+    "department of defense": ("federal_agencies", "defense-department"),
+    "department of education": ("federal_agencies", "education-department"),
+    "department of energy": ("federal_agencies", "energy-department"),
+    "department of health and human services": ("federal_agencies", "health-and-human-services-department"),
+    "department of homeland security": ("federal_agencies", "homeland-security-department"),
+    "department of housing and urban development": ("federal_agencies", "housing-and-urban-development-department"),
+    "department of the interior": ("federal_agencies", "interior-department"),
+    "department of justice": ("federal_agencies", "justice-department"),
+    "department of labor": ("federal_agencies", "labor-department"),
+    "department of state": ("federal_agencies", "state-department"),
+    "department of transportation": ("federal_agencies", "transportation-department"),
+    "department of the treasury": ("federal_agencies", "treasury-department"),
+    "department of veterans affairs": ("federal_agencies", "veterans-affairs-department"),
+    "environmental protection agency": ("federal_agencies", "environmental-protection-agency"),
+    "federal communications commission": ("federal_agencies", "federal-communications-commission"),
+    "federal trade commission": ("federal_agencies", "federal-trade-commission"),
+    "general services administration": ("federal_agencies", "general-services-administration"),
+    "national aeronautics and space administration": ("federal_agencies", "national-aeronautics-and-space-administration"),
+    "office of personnel management": ("federal_agencies", "personnel-management-office"),
+    "securities and exchange commission": ("federal_agencies", "securities-and-exchange-commission"),
+    "small business administration": ("federal_agencies", "small-business-administration"),
+    "social security administration": ("federal_agencies", "social-security-administration"),
+}
+
+
+def _open_duckdb() -> duckdb.DuckDBPyConnection:
+    con = duckdb.connect(":memory:")
+    con.execute("SET memory_limit = '2GB'")
+    con.execute("SET threads = 3")
+    con.execute("SET preserve_insertion_order = false")
+    con.execute("SET TimeZone = 'UTC'")
+    return con
+
+
+def _register_parquet_literal(con: duckdb.DuckDBPyConnection, view_name: str, parquet_path: Path) -> None:
+    raw = str(parquet_path)
+    if any(ch in raw for ch in "*?[]"):
+        con.register(view_name, ds.dataset(parquet_path, format="parquet"))
+    else:
+        con.register(view_name, con.read_parquet(raw))
+
+
+def _compact_json(payload: Mapping[str, Any]) -> str:
+    return json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
+
+
+def _parse_iso_date(value: object) -> date | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(raw[:10])
+    except ValueError:
+        return None
+
+
+def _plum_person_anchor(pub_year: int, norm_name: str, agency_anchor: tuple[str, str]) -> str:
+    digest = hashlib.sha256(f"{pub_year}|{norm_name}|{agency_anchor[0]}:{agency_anchor[1]}".encode()).hexdigest()[:16]
+    return f"plum:{pub_year}:{digest}"
+
+
+def _probe_base_context(
+    base_tables: Mapping[str, Path],
+) -> tuple[bool, set[tuple[str, str]], dict[str, list[tuple[str, str, str, str]]]]:
+    """Return ``(has_base, base_org_anchors, base_people_by_norm_name)`` excluding judicial people (Daniel Anderl)."""
+    ids_path = base_tables.get("linked/entity-identifiers")
+    people_path = base_tables.get("linked/people")
+    orgs_path = base_tables.get("linked/organizations")
+    if not ids_path or not Path(ids_path).is_file():
+        return False, set(), {}
+
+    con = _open_duckdb()
+    try:
+        _register_parquet_literal(con, "b_ids", Path(ids_path))
+        org_anchors: set[tuple[str, str]] = set()
+        if orgs_path and Path(orgs_path).is_file():
+            _register_parquet_literal(con, "b_orgs", Path(orgs_path))
+            for ssys, sid in con.execute(
+                """
+                SELECT DISTINCT i.source_system, i.source_identifier
+                FROM b_ids AS i
+                JOIN b_orgs AS o ON o.org_id = i.org_id
+                WHERE i.entity_kind = 'organization'
+                  AND o.status IN ('active', 'inactive')
+                  AND o.audience = 'publishable'
+                  AND i.source_system IN ('federal_agencies', 'federal_hierarchy_org')
+                """
+            ).fetchall():
+                org_anchors.add((str(ssys), str(sid)))
+
+        people_by_name: dict[str, list[tuple[str, str, str, str]]] = {}
+        if people_path and Path(people_path).is_file():
+            _register_parquet_literal(con, "b_people", Path(people_path))
+            for pid, norm_name, prole, ssys, sid in con.execute(
+                """
+                SELECT p.person_id, p.normalized_name, p.primary_role, i.source_system, i.source_identifier
+                FROM b_people AS p
+                JOIN b_ids AS i ON i.person_id = p.person_id AND i.is_primary = TRUE
+                WHERE p.status IN ('active', 'inactive')
+                  AND p.audience = 'publishable'
+                  AND p.primary_role NOT IN ('judge', 'non_article_iii_judge')
+                  AND i.source_system IN ('senate_nomination', 'bioguide', 'lda_lobbyist', 'ct_witness_appearance', 'opm_plum_appointee')
+                """
+            ).fetchall():
+                nname = str(norm_name or "").strip()
+                if nname:
+                    people_by_name.setdefault(nname, []).append((str(pid), str(prole), str(ssys), str(sid)))
+        return True, org_anchors, people_by_name
+    finally:
+        con.close()
+
+
+@dataclass(frozen=True, slots=True)
+class OpmPlumConnector:
+    """Declarative Wave 3D connector for OPM Plum Book political appointees."""
+
+    name: str = "plum"
+    version: str = "3d.1.0"
+    export_tier: ExportTier = "public_clean"
+    mint_tier: MintTier = "tier1_minted"
+    statutory_wall_attestation: StatutoryWallAttestation = field(
+        default_factory=lambda: StatutoryWallAttestation(
+            excludes_52_usc_30111_a_4=True,
+            excludes_5_usc_13107=True,
+            excludes_daniel_anderl_pii=True,
+            ein_never_merge_key=True,
+            private_individuals_internal=True,
+            notes=(
+                "Reads occupied statutory political-appointee positions (PAS/PA/NA/SC; excludes career CA "
+                "and vacant seats) from OPM Plum Book; publishes confirmed PAS/PA/NA senior appointees as "
+                "executive_official and keeps uncorroborated Schedule C (SC) staff strictly held/internal."
+            ),
+        )
+    )
+    raw_visual_review_ref: RawVisualReviewRef = field(
+        default_factory=lambda: RawVisualReviewRef(
+            ticket_id="ss-wave3d-opm-plumbook",
+            review_doc_path="evaluation/visual-reviews/opm-plumbook-2024.md",
+            original_path="raw/opm-plumbook/GPO-PLUMBOOK-2024.pdf",
+            original_sha256="b" * 64,
+            locator_or_page="GPO-PLUMBOOK-2024.pdf#page=1",
+            viewed_image_path="evaluation/visual-reviews/opm-plumbook-2024-p1.png",
+            sample_limits="Phase A fixture-verified contract; full live GPO-PLUMBOOK-2024.pdf visual review pinned prior to 3-INT Step 5.",
+            disposition="unresolved_gap",
+        )
+    )
+    lineage_entry_ref: str = "evaluation/lineage.md#opm-plumbook"
+    identifier_systems: tuple[str, ...] = (
+        "opm_plum_appointee",
+        "bioguide",
+        "senate_nomination",
+        "lda_lobbyist",
+        "ct_witness_appearance",
+        "federal_agencies",
+        "federal_hierarchy_org",
+    )
+    relationship_types: tuple[str, ...] = ("appointed_to",)
+    asserters: tuple[str, ...] = ("opm:plum-book",)
+
+    def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
+        if "opm_plum_positions" not in ctx.input_pins:
+            raise ValueError("OpmPlumConnector requires pinned input 'opm_plum_positions' in ctx.input_pins")
+
+        pin = ctx.input_pins["opm_plum_positions"]
+        pin_sha, _ = verify_input_pin(pin)
+        has_base, base_org_anchors, base_people_by_name = _probe_base_context(ctx.base_tables)
+        now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
+
+        con = _open_duckdb()
+        try:
+            _register_parquet_literal(con, "plum_raw", Path(pin.path))
+            rows = con.execute(
+                """
+                SELECT position_record_id, agency_name, organization_name, position_title,
+                       incumbent_name, appointment_type, incumbent_start_date,
+                       expiration_date, publication_date
+                FROM plum_raw
+                ORDER BY position_record_id ASC
+                """
+            ).fetchall()
+        finally:
+            con.close()
+
+        entity_obs_by_anchor: dict[str, dict[str, Any]] = {}
+        rel_claim_rows: list[dict[str, Any]] = []
+        jq_rows: list[dict[str, Any]] = []
+        seen_rel_keys: set[tuple[str, str, str, str, date]] = set()
+
+        for rec_id, agency_raw, org_raw, title_raw, incumbent_raw, appt_raw, start_raw, exp_raw, pub_raw in rows:
+            appt = str(appt_raw or "").strip().upper()
+            if appt not in POLITICAL_APPOINTMENT_TYPES:
+                continue  # Defense-in-depth exclusion of career CA / unknown codes.
+
+            incumbent = re.sub(r"\s+", " ", str(incumbent_raw or "")).strip()
+            if incumbent.lower() in _VACANT_TOKENS or incumbent.lower().startswith("vacant "):
+                continue  # Defense-in-depth exclusion of vacant seats.
+
+            agency_name = str(agency_raw or "").strip()
+            org_name = str(org_raw or "").strip()
+            title = str(title_raw or "").strip()
+            if not agency_name or not title:
+                continue
+
+            pub_date = _parse_iso_date(pub_raw) or ctx.as_of
+            start_date = _parse_iso_date(start_raw)
+            exp_date = _parse_iso_date(exp_raw)
+            eff_from = start_date or pub_date
+            if exp_date is not None and exp_date < eff_from:
+                exp_date = None
+
+            loc = f"spicy-regs:opm_plum_positions@sha256:{pin_sha}#{_compact_json({'position_record_id': str(rec_id), 'appt': appt})}"
+
+            # Resolve agency via curated crosswalk (sub-agency organization checked first so CISA maps to FH 500044551, never DHS!).
+            agency_anchor: tuple[str, str] | None = None
+            for cand in (org_name, agency_name):
+                if not cand:
+                    continue
+                norm_cand = normalize_name(cand)
+                if norm_cand in CURATED_PLUM_AGENCIES:
+                    agency_anchor = CURATED_PLUM_AGENCIES[norm_cand]
+                    break
+            if agency_anchor is None or (has_base and agency_anchor not in base_org_anchors):
+                handle = mention_identifier("opm-plum-agency", f"{rec_id}|{agency_name}")
+                jq_rows.append({
+                    "record_kind": "review_queue",
+                    "entity_kind": "organization",
+                    "left_source_system": "org_mention",
+                    "left_source_identifier": handle,
+                    "right_source_system": None,
+                    "right_source_identifier": None,
+                    "verdict_or_proposed": "identifier",
+                    "evidence_grade": None,
+                    "method_version": OPM_PLUM_METHOD_VERSION,
+                    "actor": OPM_PLUM_ACTOR,
+                    "created_at": now_utc,
+                    "retracted_at": None,
+                    "rationale_or_detail": f"position_record_id={rec_id}; agency={agency_name}; org={org_name}",
+                    "audience": "internal_evidence_only",
+                    "category": "opm-plum-agency-unmapped",
+                    "reason": "OPM Plum agency outside curated federal agency crosswalk or absent from base",
+                    "locator": loc,
+                    "disposition": "held",
+                    "ruling": OPM_RULING_AGENCY_UNMAPPED,
+                    "source_sha256": pin_sha,
+                })
+                continue
+
+            norm_incumbent = normalize_name(incumbent)
+            if not norm_incumbent:
+                continue
+
+            base_hits = base_people_by_name.get(norm_incumbent, [])
+            resolved_subject: tuple[str, str] | None = None
+
+            if len(base_hits) == 1:
+                _bpid, _brole, bsys, bid = base_hits[0]
+                if bsys in _ALLOWED_BASE_PERSON_SYSTEMS:
+                    resolved_subject = (bsys, bid)
+            elif len(base_hits) > 1:
+                handle = mention_identifier("opm-plum-clash", f"{rec_id}|{norm_incumbent}")
+                jq_rows.append({
+                    "record_kind": "review_queue",
+                    "entity_kind": "person",
+                    "left_source_system": "person_mention",
+                    "left_source_identifier": handle,
+                    "right_source_system": None,
+                    "right_source_identifier": None,
+                    "verdict_or_proposed": "positive",
+                    "evidence_grade": None,
+                    "method_version": OPM_PLUM_METHOD_VERSION,
+                    "actor": OPM_PLUM_ACTOR,
+                    "created_at": now_utc,
+                    "retracted_at": None,
+                    "rationale_or_detail": (
+                        f"position_record_id={rec_id}; incumbent={incumbent}; appt={appt}; "
+                        f"ambiguous base hits={','.join(p[0] for p in base_hits[:5])}"
+                    ),
+                    "audience": "internal_evidence_only",
+                    "category": "opm-plum-crosslink",
+                    "reason": "OPM Plum incumbent collided across multiple publishable civic people",
+                    "locator": loc,
+                    "disposition": "held",
+                    "ruling": OPM_RULING_CROSSLINK_REVIEW,
+                    "source_sha256": pin_sha,
+                })
+                continue
+
+            # Hard Schedule C (SC) privacy gate: uncorroborated junior SC staff stay strictly in review_queue!
+            if appt == "SC" and resolved_subject is None:
+                handle = mention_identifier("opm-plum-sc", f"{rec_id}|{norm_incumbent}")
+                jq_rows.append({
+                    "record_kind": "review_queue",
+                    "entity_kind": "person",
+                    "left_source_system": "person_mention",
+                    "left_source_identifier": handle,
+                    "right_source_system": None,
+                    "right_source_identifier": None,
+                    "verdict_or_proposed": "unsure",
+                    "evidence_grade": None,
+                    "method_version": OPM_PLUM_METHOD_VERSION,
+                    "actor": OPM_PLUM_ACTOR,
+                    "created_at": now_utc,
+                    "retracted_at": None,
+                    "rationale_or_detail": (
+                        f"position_record_id={rec_id}; agency={agency_name}; title={title}; "
+                        "appointment_type=SC held out of public minting (not already publishable)"
+                    ),
+                    "audience": "internal_evidence_only",
+                    "category": "opm-plum-schedule-c",
+                    "reason": "uncorroborated Schedule C staff held internal per OPM Plum privacy policy",
+                    "locator": loc,
+                    "disposition": "held",
+                    "ruling": OPM_RULING_SCHEDULE_C,
+                    "source_sha256": pin_sha,
+                })
+                continue
+
+            # Confirmed senior appointees (PAS/PA/NA) without an existing base match mint as executive_official.
+            if resolved_subject is None and appt in SENIOR_PUBLISHABLE_TYPES:
+                plum_id = _plum_person_anchor(pub_date.year, norm_incumbent, agency_anchor)
+                resolved_subject = ("opm_plum_appointee", plum_id)
+                if plum_id not in entity_obs_by_anchor:
+                    entity_obs_by_anchor[plum_id] = {
+                        "obs_key": f"opm-plum:{plum_id}",
+                        "entity_kind": "person",
+                        "anchor_system": "opm_plum_appointee",
+                        "anchor_identifier": plum_id,
+                        "canonical_name": incumbent,
+                        "normalized_name": norm_incumbent,
+                        "role_or_kind": "executive_official",
+                        "parent_anchor_system": None,
+                        "parent_anchor_identifier": None,
+                        "state": None,
+                        "country": "US",
+                        "birth_year": None,
+                        "status": "active",
+                        "audience": "publishable",
+                        "mint_tier": "tier1_minted",
+                        "source_sha256": pin_sha,
+                        "evidence_locator": loc,
+                    }
+
+            if resolved_subject is None:
+                continue
+
+            subj_sys, subj_id = resolved_subject
+            obj_sys, obj_id = agency_anchor
+            rkey = (subj_sys, subj_id, obj_sys, obj_id, eff_from)
+            if rkey in seen_rel_keys:
+                continue
+            seen_rel_keys.add(rkey)
+            rel_claim_rows.append({
+                "relationship_type": "appointed_to",
+                "subject_kind": "person",
+                "subject_system": subj_sys,
+                "subject_identifier": subj_id,
+                "subject_mention_text": None,
+                "object_kind": "organization",
+                "object_system": obj_sys,
+                "object_identifier": obj_id,
+                "object_mention_text": None,
+                "valid_from": eff_from,
+                "valid_through": exp_date,
+                "validity_basis": "snapshot",
+                "first_observed_on": eff_from,
+                "last_observed_on": exp_date or pub_date,
+                "observation_count": 1,
+                "role_detail": f"{title} [{appt}]",
+                "asserted_by": "opm:plum-book",
+                "method_version": OPM_PLUM_METHOD_VERSION,
+                "evidence_locator": loc,
+                "assertion_basis": "publisher_stated",
+                "audience": "publishable",
+                "source_sha256": pin_sha,
+            })
+
+        entity_obs_list = [entity_obs_by_anchor[k] for k in sorted(entity_obs_by_anchor)]
+        entity_obs = (
+            pa.Table.from_pylist(entity_obs_list, schema=ENTITY_OBS_SCHEMA)
+            if entity_obs_list
+            else ENTITY_OBS_SCHEMA.empty_table()
+        )
+        id_claim = ID_CLAIM_SCHEMA.empty_table()
+        rel_claim = (
+            pa.Table.from_pylist(rel_claim_rows, schema=REL_CLAIM_SCHEMA)
+            if rel_claim_rows
+            else REL_CLAIM_SCHEMA.empty_table()
+        )
+        label_claim = LABEL_CLAIM_SCHEMA.empty_table()
+        judgement_or_queue = (
+            pa.Table.from_pylist(jq_rows, schema=JUDGEMENT_OR_QUEUE_SCHEMA)
+            if jq_rows
+            else JUDGEMENT_OR_QUEUE_SCHEMA.empty_table()
+        )
+
+        for label, tbl, schema in (
+            ("entity_obs", entity_obs, ENTITY_OBS_SCHEMA),
+            ("id_claim", id_claim, ID_CLAIM_SCHEMA),
+            ("rel_claim", rel_claim, REL_CLAIM_SCHEMA),
+            ("label_claim", label_claim, LABEL_CLAIM_SCHEMA),
+            ("judgement_or_queue", judgement_or_queue, JUDGEMENT_OR_QUEUE_SCHEMA),
+        ):
+            validate_arrow_table_schema(tbl, schema, label=f"{self.name}.{label}")
+
+        return ConnectorOutput(
+            entity_obs=entity_obs,
+            id_claim=id_claim,
+            rel_claim=rel_claim,
+            label_claim=label_claim,
+            judgement_or_queue=judgement_or_queue,
+            source_pins=(pin,),
+        )

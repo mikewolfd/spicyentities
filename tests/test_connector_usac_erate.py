@@ -1,0 +1,273 @@
+"""Unit & engine validation tests for Wave 3D USAC E-Rate connector (connectors/usac_erate.py)."""
+
+from __future__ import annotations
+
+import json
+from datetime import date
+from hashlib import sha256
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from spicyentities import connector_engine
+from spicyentities.connector_spec import (
+    ConnectorContext,
+    ConnectorInputPin,
+    ConnectorSpec,
+)
+from spicyentities.connectors.usac_erate import UsacErateConnector
+from tests.test_connector_cisa_gov import (
+    _assert_no_open_held_collision,
+    _patch_stream_3d_registries,
+)
+
+AS_OF = date(2026, 12, 23)
+
+
+def _write_pin(path: Path, table: pa.Table, system: str, *, source_url: str | None = None) -> ConnectorInputPin:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(table, path)
+    return ConnectorInputPin(
+        system=system,
+        provenance="catalog",
+        path=path,
+        sha256=sha256(path.read_bytes()).hexdigest(),
+        observed_at="2026-12-23T12:00:00Z",
+        scope=f"test:{system}",
+        source_url=source_url,
+    )
+
+
+def _write_base_orgs(base_dir: Path) -> dict[str, Path]:
+    base_dir.mkdir(parents=True, exist_ok=True)
+    orgs_p = base_dir / "organizations.parquet"
+    ids_p = base_dir / "entity-identifiers.parquet"
+    pq.write_table(
+        pa.Table.from_pylist([
+            {
+                "org_id": "org:sam0000000000001",
+                "canonical_name": "Regional Fiber Networks LLC",
+                "org_kind": "sam_entity",
+                "parent_org_id": None,
+                "state": "CO",
+                "country": "US",
+                "status": "active",
+                "audience": "publishable",
+            },
+            {
+                "org_id": "org:ambig00000000001",
+                "canonical_name": "Shared School District",
+                "org_kind": "ipeds_institution",
+                "parent_org_id": None,
+                "state": "TX",
+                "country": "US",
+                "status": "active",
+                "audience": "publishable",
+            },
+            {
+                "org_id": "org:ambig00000000002",
+                "canonical_name": "Shared School District",
+                "org_kind": "sam_entity",
+                "parent_org_id": None,
+                "state": "TX",
+                "country": "US",
+                "status": "active",
+                "audience": "publishable",
+            },
+        ]),
+        orgs_p,
+    )
+    pq.write_table(
+        pa.Table.from_pylist([
+            {
+                "entity_kind": "organization",
+                "source_system": "sam",
+                "source_identifier": "YLQMY5SGNE55",
+                "person_id": None,
+                "org_id": "org:sam0000000000001",
+                "is_primary": True,
+                "valid_from": None,
+                "valid_through": None,
+                "audience": "publishable",
+            },
+            {
+                "entity_kind": "organization",
+                "source_system": "ipeds_unitid",
+                "source_identifier": "123456",
+                "person_id": None,
+                "org_id": "org:ambig00000000001",
+                "is_primary": True,
+                "valid_from": None,
+                "valid_through": None,
+                "audience": "publishable",
+            },
+            {
+                "entity_kind": "organization",
+                "source_system": "sam",
+                "source_identifier": "XPZTY4KVJL51",
+                "person_id": None,
+                "org_id": "org:ambig00000000002",
+                "is_primary": True,
+                "valid_from": None,
+                "valid_through": None,
+                "audience": "publishable",
+            },
+        ]),
+        ids_p,
+    )
+    return {"linked/organizations": orgs_p, "linked/entity-identifiers": ids_p}
+
+
+def test_usac_erate_leading_zero_text_frn_corroboration_and_duckdb_validator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_stream_3d_registries(monkeypatch)
+    conn = UsacErateConnector()
+    assert isinstance(conn, ConnectorSpec)
+
+    data_dir = tmp_path / "usac[erate]?v1"
+    prov_pin = _write_pin(
+        data_dir / "usac_erate_service_providers.parquet",
+        pa.Table.from_pylist([
+            {
+                "spin": "143001197",
+                "service_provider_name": "Regional Fiber Networks LLC",
+                "dba_name": None,
+                "fcc_frn": "0001234567",
+                "frn_status": "exact_10_digit",
+                "city": "Denver",
+                "state": "CO",
+                "zip5": "80202",
+                "status_raw": "Active",
+                "source_locator_json": "{}",
+            },
+            {
+                "spin": "143009999",
+                "service_provider_name": "Unlinked Telecom Carrier Inc",
+                "dba_name": "Unlinked Fiber",
+                "fcc_frn": "987654",  # zero-padded to 0000987654 with raw_frn preserved in locator!
+                "frn_status": "zero_padded",
+                "city": "Austin",
+                "state": "TX",
+                "zip5": "78701",
+                "status_raw": "Active",
+                "source_locator_json": "{}",
+            },
+            {
+                "spin": "143000000",
+                "service_provider_name": "Zero Sentinel Provider",
+                "dba_name": None,
+                "fcc_frn": "0000000000",  # rejected!
+                "frn_status": "all_zero_rejected",
+                "city": "Miami",
+                "state": "FL",
+                "zip5": "33101",
+                "status_raw": "Active",
+                "source_locator_json": "{}",
+            },
+        ]),
+        "fcc_frn",
+        source_url="https://opendata.usac.org/resource/x5px-esft.json",
+    )
+    ben_pin = _write_pin(
+        data_dir / "usac_erate_billed_entities.parquet",
+        pa.Table.from_pylist([
+            {
+                "ben": "120001",
+                "billed_entity_name": "Shared School District",
+                "entity_type": "School District",
+                "fcc_frn": "0018432109",
+                "frn_status": "exact_10_digit",
+                "city": "Austin",
+                "state": "TX",
+                "zip5": "78701",
+                "status_raw": "Active",
+                "source_locator_json": "{}",
+            }
+        ]),
+        "fcc_frn",
+        source_url="https://opendata.usac.org/resource/7i5i-83qf.json",
+    )
+
+    out = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=_write_base_orgs(tmp_path / "base"),
+            scratch_dir=tmp_path / "scratch",
+            input_pins={
+                "usac_erate_service_providers": prov_pin,
+                "usac_erate_billed_entities": ben_pin,
+            },
+        )
+    )
+
+    # Corroborated SAM match attaches fcc_frn 0001234567 onto SAM UEI YLQMY5SGNE55 + positive judgement!
+    claims = out.id_claim.to_pylist()
+    assert len(claims) == 1
+    assert claims[0]["anchor_system"] == "sam"
+    assert claims[0]["anchor_identifier"] == "YLQMY5SGNE55"
+    assert claims[0]["source_identifier"] == "0001234567"
+
+    # Unlinked telecom (zero-padded 0000987654) & ambiguous school district (0018432109) anchor in Tier-2 ref_org!
+    obs_by_frn = {r["anchor_identifier"]: r for r in out.entity_obs.to_pylist()}
+    assert set(obs_by_frn) == {"0000987654", "0018432109"}
+    assert obs_by_frn["0000987654"]["role_or_kind"] == "telecom_provider"
+    assert obs_by_frn["0000987654"]["mint_tier"] == "tier2_ref"
+    loc_meta = json.loads(obs_by_frn["0000987654"]["evidence_locator"].split("#", 1)[1])
+    assert loc_meta["raw_frn"] == "987654"
+    assert obs_by_frn["0018432109"]["role_or_kind"] == "school_or_library"
+
+    # DBA label emitted cleanly.
+    assert [r["label"] for r in out.label_claim.to_pylist()] == ["Unlinked Fiber"]
+
+    # Zero-sentinel 0000000000 held in review_queue, ambiguous SAM/IPEDS candidate held in review_queue,
+    # corroborated SAM match has positive judgement!
+    jq = out.judgement_or_queue.to_pylist()
+    assert len([r for r in jq if r["record_kind"] == "judgement"]) == 1
+    assert {r["ruling"] for r in jq if r["record_kind"] == "review_queue"} == {
+        "usac-frn-invalid-held",
+        "usac-frn-corroboration-review",
+    }
+
+    connector_engine._validate_connector_output_duckdb(
+        conn,
+        out,
+        allowed_source_shas=frozenset(p.sha256 for p in out.source_pins),
+        allow_tier2_mint=True,
+    )
+    _assert_no_open_held_collision(out)
+
+
+def test_usac_erate_refuses_int64_frn_column_and_fcc_cores_url(tmp_path: Path) -> None:
+    int_pin = _write_pin(
+        tmp_path / "int_frn.parquet",
+        pa.table({
+            "spin": pa.array(["1"], type=pa.string()),
+            "service_provider_name": pa.array(["Bad Int Carrier"], type=pa.string()),
+            "dba_name": pa.array([None], type=pa.string()),
+            "fcc_frn": pa.array([1234567], type=pa.int64()),
+            "frn_status": pa.array(["bad"], type=pa.string()),
+            "city": pa.array(["DC"], type=pa.string()),
+            "state": pa.array(["DC"], type=pa.string()),
+            "zip5": pa.array(["20001"], type=pa.string()),
+            "source_locator_json": pa.array(["{}"], type=pa.string()),
+        }),
+        "fcc_frn",
+    )
+    with pytest.raises(ValueError, match="guard:fcc-frn-ten-digit-text"):
+        UsacErateConnector().extract(
+            ConnectorContext(as_of=AS_OF, base_tables={}, scratch_dir=tmp_path, input_pins={"usac_erate_service_providers": int_pin})
+        )
+
+    cores_pin = _write_pin(
+        tmp_path / "cores.parquet",
+        pa.Table.from_pylist([{"spin": "1", "service_provider_name": "X", "fcc_frn": "0001234567"}]),
+        "fcc_frn",
+        source_url="https://apps.fcc.gov/cores/userLogin.do",
+    )
+    with pytest.raises(ValueError, match="FCC CORES"):
+        UsacErateConnector().extract(
+            ConnectorContext(as_of=AS_OF, base_tables={}, scratch_dir=tmp_path, input_pins={"usac_erate_service_providers": cores_pin})
+        )

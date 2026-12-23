@@ -1,0 +1,293 @@
+{
+  "stream": "3D",
+  "schema_version": "spicyentities.connector_fragment.v1",
+  "description": "Wave 3D declarative integration manifest for CISA .gov (ss-dr3d safe), OpenStates CC0 50-state legislatures, USAC E-Rate 10-digit TEXT FRNs, EPA TRI parent-facility links, and OPM Plum Book political appointees.",
+  "connectors": [
+    {
+      "name": "cisa_gov",
+      "module": "spicyentities.connectors.cisa_gov",
+      "class": "CisaGovConnector",
+      "export_tier": "public_clean",
+      "mint_tier": "tier2_ref"
+    },
+    {
+      "name": "openstates",
+      "module": "spicyentities.connectors.openstates",
+      "class": "OpenStatesConnector",
+      "export_tier": "public_clean",
+      "mint_tier": "tier1_minted"
+    },
+    {
+      "name": "usac_erate",
+      "module": "spicyentities.connectors.usac_erate",
+      "class": "UsacErateConnector",
+      "export_tier": "public_clean",
+      "mint_tier": "tier2_ref"
+    },
+    {
+      "name": "epa_tri",
+      "module": "spicyentities.connectors.epa_tri",
+      "class": "EpaTriConnector",
+      "export_tier": "public_clean",
+      "mint_tier": "tier2_ref"
+    },
+    {
+      "name": "plum",
+      "module": "spicyentities.connectors.plum",
+      "class": "OpmPlumConnector",
+      "export_tier": "public_clean",
+      "mint_tier": "tier1_minted"
+    }
+  ],
+  "refspec": {
+    "expected_definition_names_add": [
+      "dotgov-domain",
+      "ocd-person-id",
+      "ocd-organization-id",
+      "fcc-frn",
+      "epa-frs-id",
+      "epa-tri-facility-id"
+    ],
+    "definitions": {
+      "dotgov-domain": {
+        "system": "dotgov_domain",
+        "entity_kind": "organization",
+        "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\\.gov$",
+        "multiplicity": "multiple",
+        "non_merge_key": true,
+        "concept_urn": "urn:ddk:gov-infra:concept:dotgov-domain",
+        "fixture": "tests/spicyentities/fixtures/dotgov-domains-sample.json"
+      },
+      "ocd-person-id": {
+        "system": "ocd_person",
+        "entity_kind": "person",
+        "pattern": "^ocd-person/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+        "multiplicity": "once_per_entity",
+        "non_merge_key": false,
+        "concept_urn": "urn:ddk:legislative:concept:ocd-person-id",
+        "fixture": "tests/spicyentities/fixtures/ocd-person-ids-sample.json"
+      },
+      "ocd-organization-id": {
+        "system": "ocd_organization",
+        "entity_kind": "organization",
+        "pattern": "^ocd-organization/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+        "multiplicity": "once_per_entity",
+        "non_merge_key": false,
+        "concept_urn": "urn:ddk:legislative:concept:ocd-organization-id",
+        "fixture": "tests/spicyentities/fixtures/ocd-organization-ids-sample.json"
+      },
+      "fcc-frn": {
+        "system": "fcc_frn",
+        "entity_kind": "organization",
+        "pattern": "^[0-9]{10}$",
+        "multiplicity": "once_per_entity",
+        "non_merge_key": false,
+        "concept_urn": "urn:ddk:telecom:concept:fcc-frn",
+        "fixture": "tests/spicyentities/fixtures/fcc-frns-sample.json"
+      },
+      "epa-frs-id": {
+        "system": "epa_frs",
+        "entity_kind": "organization",
+        "pattern": "^1100[0-9]{8}$",
+        "multiplicity": "multiple",
+        "non_merge_key": true,
+        "concept_urn": "urn:ddk:environment:concept:epa-frs-id",
+        "fixture": "tests/spicyentities/fixtures/epa-frs-ids-sample.json"
+      },
+      "epa-tri-facility-id": {
+        "system": "epa_tri_facility",
+        "entity_kind": "organization",
+        "pattern": "^[0-9]{5}[A-Z0-9]{10}$",
+        "multiplicity": "multiple",
+        "non_merge_key": true,
+        "concept_urn": "urn:ddk:environment:concept:epa-tri-facility-id",
+        "fixture": "tests/spicyentities/fixtures/epa-tri-facility-ids-sample.json"
+      }
+    }
+  },
+  "guards": {
+    "person_primary_roles_add": [
+      "state_legislator"
+    ],
+    "person_systems_add": [
+      "ocd_person",
+      "opm_plum_appointee"
+    ],
+    "non_merge_key_systems_add": [
+      "dotgov_domain",
+      "epa_frs",
+      "epa_tri_facility"
+    ],
+    "system_definitions": {
+      "dotgov_domain": "dotgov-domain",
+      "ocd_person": "ocd-person-id",
+      "ocd_organization": "ocd-organization-id",
+      "fcc_frn": "fcc-frn",
+      "epa_frs": "epa-frs-id",
+      "epa_tri_facility": "epa-tri-facility-id",
+      "cisa_dotgov_org": null,
+      "epa_tri_org": null,
+      "opm_plum_appointee": null
+    },
+    "local_grammars": {
+      "cisa_dotgov_org": "^dotgov:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\\.gov$",
+      "epa_tri_org": "^tri-fac:[0-9]{5}[A-Z0-9]{10}$",
+      "opm_plum_appointee": "^plum:[0-9]{4}:[0-9a-f]{16}$"
+    },
+    "local_system_kinds": {
+      "cisa_dotgov_org": "organization",
+      "epa_tri_org": "organization",
+      "opm_plum_appointee": "person"
+    },
+    "relationship_types": {
+      "state_legislator_in": [
+        ["ocd_person"],
+        ["ocd_organization"]
+      ],
+      "state_chamber_of": [
+        ["ocd_organization"],
+        ["ocd_organization"]
+      ],
+      "committee_member": [
+        ["bioguide", "ocd_person"],
+        ["org_mention", "house_committee", "ocd_organization"]
+      ],
+      "epa_tri_parent_of": [
+        ["epa_tri_org"],
+        ["sam", "sec"]
+      ],
+      "appointed_to": [
+        [
+          "bioguide",
+          "fjc",
+          "courtlistener_person",
+          "senate_nomination",
+          "lda_lobbyist",
+          "ct_witness_appearance",
+          "opm_plum_appointee"
+        ],
+        [
+          "federal_agencies",
+          "federal_hierarchy_org",
+          "courtlistener_court",
+          "org_mention"
+        ]
+      ]
+    },
+    "relationship_asserters": {
+      "openstates:people": "openstates_roles",
+      "openstates:committees": "openstates_organizations",
+      "epa:tri-basic": "epa_tri_facilities",
+      "opm:plum-book": "opm_plum_positions"
+    },
+    "locator_namespaces": {},
+    "relationship_audience_rules": {
+      "state_legislator_in": "PUBLIC_FEDERAL_RECORDS",
+      "state_chamber_of": "PUBLIC_FEDERAL_RECORDS",
+      "committee_member": "PUBLIC_FEDERAL_RECORDS",
+      "epa_tri_parent_of": "PUBLIC_FEDERAL_RECORDS",
+      "appointed_to": "PUBLIC_FEDERAL_RECORDS"
+    },
+    "sql_guards": [
+      {
+        "name": "guard:cisa-no-dhs-fr-227",
+        "description": "CISA (org:fed4a8fb97e99821) MUST NEVER receive DHS Federal Register agency ID 227 or homeland-security-department (ss-dr3d).",
+        "query": "SELECT COUNT(*) AS violations FROM entity_identifiers WHERE org_id = 'org:fed4a8fb97e99821' AND source_system IN ('federal_register_agency', 'federal_agencies') AND source_identifier IN ('227', 'homeland-security-department')"
+      },
+      {
+        "name": "guard:fcc-frn-ten-digit-text",
+        "description": "Every fcc_frn identifier must be a 10-digit leading-zero-preserving TEXT string excluding the all-zero sentinel 0000000000.",
+        "query": "SELECT COUNT(*) AS violations FROM entity_identifiers WHERE source_system = 'fcc_frn' AND (NOT regexp_full_match(source_identifier, '^[0-9]{10}$') OR source_identifier = '0000000000')"
+      },
+      {
+        "name": "guard:epa-tri-no-tier1-factories",
+        "description": "EPA TRI facilities must never be minted as Tier-1 organizations; they remain Tier-2 ref_org records.",
+        "query": "SELECT COUNT(*) AS violations FROM organizations WHERE org_kind = 'epa_tri_facility' AND org_id NOT LIKE 'ref_org:%'"
+      },
+      {
+        "name": "guard:opm-plum-no-uncorroborated-sc-publish",
+        "description": "Uncorroborated Schedule C (SC) appointees must never be published as newly minted opm_plum_appointee entities.",
+        "query": "SELECT COUNT(*) AS violations FROM entity_relationships WHERE asserted_by = 'opm:plum-book' AND subject_system = 'opm_plum_appointee' AND role_detail LIKE '%[SC]%' AND audience = 'publishable'"
+      }
+    ]
+  },
+  "rulings": {
+    "cisa-federal-unmapped-held": {
+      "section": 0,
+      "disposition": "held",
+      "text": "Federal .gov domain agency/organization name is outside the curated federal agency crosswalk: held without fuzzy agency guessing"
+    },
+    "openstates-external-id-review": {
+      "section": 0,
+      "disposition": "held",
+      "text": "OpenStates legislator external ID (bioguide/wikidata/votesmart/ballotpedia) lacks unique corroborated base match or collided: held for review without bare name merge"
+    },
+    "usac-frn-corroboration-review": {
+      "section": 0,
+      "disposition": "held",
+      "text": "USAC E-Rate FCC FRN candidate link to SAM/SEC/IPEDS lacks unique non-name corroboration or collided: held for precision_gate review"
+    },
+    "usac-frn-invalid-held": {
+      "section": 0,
+      "disposition": "held",
+      "text": "USAC E-Rate row carries an all-zero (0000000000) or non-numeric FRN: rejected from fcc_frn emission and held for audit"
+    },
+    "epa-tri-parent-uncorroborated-held": {
+      "section": 0,
+      "disposition": "held",
+      "text": "EPA TRI facility standardized parent company lacks corroborated SAM/SEC spine match (state/DUNS corroboration required): held without bare fuzzy parent merge"
+    },
+    "opm-plum-schedule-c-held": {
+      "section": 0,
+      "disposition": "held",
+      "text": "OPM Plum Book Schedule C (SC) junior appointee is not already an active publishable entity: kept strictly internal/held out of public minting"
+    },
+    "opm-plum-agency-unmapped-held": {
+      "section": 0,
+      "disposition": "held",
+      "text": "OPM Plum Book agency name is outside the curated federal agency crosswalk: held without fuzzy agency guessing"
+    },
+    "opm-plum-crosslink-review": {
+      "section": 0,
+      "disposition": "held",
+      "text": "OPM Plum Book incumbent name collided across multiple publishable civic people or lacked corroboration: held without auto-merging"
+    }
+  },
+  "lineage_entries": [
+    {
+      "anchor": "cisa-dotgov",
+      "pair": "dotgov_domain <-> federal_hierarchy_org / federal_agencies",
+      "asserting_source": "CISA GetGov cisagov/dotgov-data current-full.csv (security_contact_email stripped)",
+      "copies_from": "Independent CISA .gov registry (independent of GSA SAM Federal Hierarchy and Regulations.gov)",
+      "reading": "cisa.gov attaches strictly to org:fed4a8fb97e99821 (federal_hierarchy_org:500044551 / regulations_gov_agency:CISA) and NEVER DHS FR agency ID 227; dotgov_domain is NON_MERGE_KEY_SYSTEMS."
+    },
+    {
+      "anchor": "openstates-people",
+      "pair": "ocd_person <-> bioguide / wikidata / votesmart",
+      "asserting_source": "OpenStates github.com/openstates/people CC0-1.0 YAML repository",
+      "copies_from": "Scraped state legislative portals; external wikidata/ballotpedia IDs may sync with those sources and are not independent dual corroboration",
+      "reading": "CC0-1.0 50-state legislative authority replacing LegiScan; personal phone/email/residential addresses stripped; external IDs cross-link only via corroborated judgements or review_queue."
+    },
+    {
+      "anchor": "usac-erate",
+      "pair": "fcc_frn <-> sam / sec / ipeds_unitid",
+      "asserting_source": "USAC Open Data Socrata E-Rate service providers & billed entities (opendata.usac.org)",
+      "copies_from": "Applicant/provider-reported FCC FRNs; independent of IPEDS HD and GSA SAM",
+      "reading": "10-digit leading-zero-preserving TEXT FRNs bypassing FCC CORES 403 cleanly; unlinked providers/schools anchor in Tier-2 ref_org."
+    },
+    {
+      "anchor": "epa-tri",
+      "pair": "epa_tri_org (epa_tri_facility / epa_frs) -> sam / sec parent",
+      "asserting_source": "EPA TRI Basic Data Files annual CSV/ZIP releases (forbidding broken 500 mv_tri_basic_download)",
+      "copies_from": "Facility self-reported parent companies; independent of SEC EDGAR and GSA SAM",
+      "reading": "Chemical poundage stays strictly in spicy-regs; factories never mint as Tier-1 organizations; parent links require standardized parent name + state/DUNS corroboration."
+    },
+    {
+      "anchor": "opm-plumbook",
+      "pair": "opm_plum_appointee <-> senate_nomination / bioguide / federal_agencies",
+      "asserting_source": "OPM Plum Reporting SPA CSV/JSON cross-checked with GovInfo GPO-PLUMBOOK-2024.pdf",
+      "copies_from": "Executive-branch compilation; PAS rows overlap Senate nominations and count as one appointment stream, not two",
+      "reading": "Excludes career CA and vacant seats; PAS/PA/NA senior appointees publish as executive_official; uncorroborated Schedule C (SC) staff stay held/internal."
+    }
+  ]
+}

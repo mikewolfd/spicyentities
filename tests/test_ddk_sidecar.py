@@ -2177,9 +2177,10 @@ def test_iceberg_v2_avro_schemas_and_name_mapping_guards(tmp_path: Path) -> None
         ds.verify_local_bundle(out_dir)
     man_disk.write_bytes(orig_man_disk)
 
-    # 4. Fail closed if metadata.json omits schema.name-mapping.default
+    # 4. Fail closed if metadata.json omits schema.name-mapping.default (audit_sidecar_bundle + verify_local_bundle)
     meta_disk = out_dir / "iceberg" / "person_crosswalk" / "metadata" / f"{rel_prefix}.metadata.json"
-    bad_meta_doc = json.loads(meta_disk.read_bytes())
+    orig_meta_disk = meta_disk.read_bytes()
+    bad_meta_doc = json.loads(orig_meta_disk)
     bad_meta_doc.pop("properties", None)
     bad_meta_bytes = (json.dumps(bad_meta_doc, sort_keys=True) + "\n").encode("utf-8")
     bad_snaps = tuple(
@@ -2196,6 +2197,559 @@ def test_iceberg_v2_avro_schemas_and_name_mapping_guards(tmp_path: Path) -> None
     )
     with pytest.raises(ds.SidecarError, match="schema\\.name-mapping\\.default"):
         ds.audit_sidecar_bundle(dc_replace(sidecar, bundle=dc_replace(sidecar.bundle, iceberg_snapshots=bad_snaps)))
+
+    # Re-pin metadata_sha256 in current.json so verify_local_bundle specifically trips _validate_iceberg_name_mapping
+    ptr_disk = out_dir / "current.json"
+    orig_ptr_disk = ptr_disk.read_bytes()
+    bad_ptr_doc = json.loads(orig_ptr_disk)
+    for snap in bad_ptr_doc["iceberg_snapshots"]:
+        if snap["table_name"] == "person_crosswalk":
+            snap["metadata_sha256"] = hashlib.sha256(bad_meta_bytes).hexdigest()
+    meta_disk.write_bytes(bad_meta_bytes)
+    ptr_disk.write_bytes(json.dumps(bad_ptr_doc, sort_keys=True).encode("utf-8"))
+    with pytest.raises(ds.SidecarError, match="schema\\.name-mapping\\.default"):
+        ds.verify_local_bundle(out_dir)
+    meta_disk.write_bytes(orig_meta_disk)
+    ptr_disk.write_bytes(orig_ptr_disk)
+
+    # 5. Fail closed on reversed nullable unions and missing default:null on split_offsets (132) & r508 fields
+    reversed_split_schema = deepcopy(pcw_man_ocf["schema"])
+    for f in reversed_split_schema["fields"][-1]["type"]["fields"]:
+        if f.get("field-id") == 132:
+            f["type"] = [f["type"][1], "null"]
+    assert any("element-id 133" in v for v in ds._validate_iceberg_manifest_avro_schema(reversed_split_schema, table_name="person_crosswalk"))
+
+    no_default_split_schema = deepcopy(pcw_man_ocf["schema"])
+    for f in no_default_split_schema["fields"][-1]["type"]["fields"]:
+        if f.get("field-id") == 132:
+            del f["default"]
+    assert any("default null" in v for v in ds._validate_iceberg_manifest_avro_schema(no_default_split_schema, table_name="person_crosswalk"))
+
+    for nullable_r508 in ("contains_nan", "lower_bound", "upper_bound"):
+        bad_r508_default = deepcopy(pcw_ml_ocf["schema"])
+        part_field = next(f for f in bad_r508_default["fields"] if f.get("field-id") == 507)
+        for sf in part_field["type"][1]["items"]["fields"]:
+            if sf["name"] == nullable_r508:
+                del sf["default"]
+        assert any(
+            nullable_r508 in v and "default null" in v
+            for v in ds._validate_iceberg_manifest_list_avro_schema(bad_r508_default, table_name="person_crosswalk")
+        )
+        bad_r508_union = deepcopy(pcw_ml_ocf["schema"])
+        part_field_u = next(f for f in bad_r508_union["fields"] if f.get("field-id") == 507)
+        for sf in part_field_u["type"][1]["items"]["fields"]:
+            if sf["name"] == nullable_r508:
+                sf["type"] = [sf["type"][1], "null"]
+        assert any(
+            nullable_r508 in v and "invalid type" in v
+            for v in ds._validate_iceberg_manifest_list_avro_schema(bad_r508_union, table_name="person_crosswalk")
+        )
+
+    # 6. Fail closed on partitions=None (instead of []) and tampered manifest_path in manifest_list
+    null_part_rec = pcw_ml_ocf["blocks"][0][:-2] + ds._avro_encode_union(0)
+    null_part_ml_bytes = ds._avro_encode_ocf(
+        pcw_ml_ocf["schema"],
+        [null_part_rec],
+        extra_meta={k: v for k, v in pcw_ml_ocf["metadata"].items() if not k.startswith("avro.")},
+    )
+    null_part_arts = tuple(
+        dc_replace(a, data=null_part_ml_bytes, sha256=hashlib.sha256(null_part_ml_bytes).hexdigest())
+        if (a.table_name == "person_crosswalk" and a.kind == "manifest_list")
+        else a
+        for a in sidecar.iceberg_avro_artifacts
+    )
+    with pytest.raises(ds.SidecarError, match="partition_spec_id=0 and partitions=\\[\\]"):
+        ds.audit_sidecar_bundle(dc_replace(sidecar, iceberg_avro_artifacts=null_part_arts))
+    ml_disk.write_bytes(null_part_ml_bytes)
+    with pytest.raises(ds.SidecarError, match="partition_spec_id=0 and partitions=\\[\\]"):
+        ds.verify_local_bundle(out_dir)
+
+    wrong_path_rec = b"".join(
+        [
+            ds._avro_encode_string("https://evil.example/manifest.avro"),
+            ds._avro_encode_long(len(pcw_man_art.data)),
+            ds._avro_encode_long(0),
+            ds._avro_encode_long(0),
+            ds._avro_encode_long(1),
+            ds._avro_encode_long(1),
+            ds._avro_encode_long(1),
+            ds._avro_encode_long(1),
+            ds._avro_encode_long(0),
+            ds._avro_encode_long(0),
+            ds._avro_encode_long(1),
+            ds._avro_encode_long(0),
+            ds._avro_encode_long(0),
+            ds._avro_encode_union(1, ds._avro_encode_array(())),
+        ]
+    )
+    wrong_path_ml = ds._avro_encode_ocf(
+        pcw_ml_ocf["schema"],
+        [wrong_path_rec],
+        extra_meta={k: v for k, v in pcw_ml_ocf["metadata"].items() if not k.startswith("avro.")},
+    )
+    ml_disk.write_bytes(wrong_path_ml)
+    with pytest.raises(ds.SidecarError, match="manifest_path"):
+        ds.verify_local_bundle(out_dir)
+    ml_disk.write_bytes(orig_ml_disk)
+
+
+def test_decode_iceberg_manifest_list_edge_cases() -> None:
+    """ss-olop: Avro wire decoding edge cases for decode_iceberg_manifest_list() and _avro_read_long()."""
+    _, sample_ml = ds.build_iceberg_v2_manifest_and_list(
+        iceberg_schema={"type": "struct", "schema-id": 0, "fields": [{"id": 1, "name": "a", "required": True, "type": "string"}]},
+        snapshot_id=77,
+        data_file_url="https://data.spicygov.ai/spicyentities/releases/test/a.parquet",
+        file_size_in_bytes=128,
+        record_count=3,
+        manifest_url="https://data.spicygov.ai/ddk-catalogs/spicyentities/releases/abc/iceberg/a/metadata/manifest.avro",
+    )
+    ml_schema = ds.inspect_avro_ocf_header(sample_ml)["schema"]
+    base_prefix = b"".join(
+        [
+            ds._avro_encode_string("https://data.spicygov.ai/ddk-catalogs/spicyentities/releases/abc/manifest.avro"),
+            ds._avro_encode_long(256),
+            ds._avro_encode_long(1),
+            ds._avro_encode_long(0),
+            ds._avro_encode_long(1),
+            ds._avro_encode_long(1),
+            ds._avro_encode_long(77),
+            ds._avro_encode_long(1),
+            ds._avro_encode_long(0),
+            ds._avro_encode_long(0),
+            ds._avro_encode_long(3),
+            ds._avro_encode_long(0),
+            ds._avro_encode_long(0),
+        ]
+    )
+    # 1. partitions = None (union branch 0)
+    ocf_null = ds._avro_encode_ocf(ml_schema, [base_prefix + ds._avro_encode_union(0)])
+    decoded_null = ds.decode_iceberg_manifest_list(ocf_null)
+    assert len(decoded_null) == 1
+    assert decoded_null[0]["partitions"] is None
+
+    # 2. Non-empty r508 partition summaries (both positive block count and negative block count with byte-size)
+    item1 = b"".join(
+        [
+            b"\x01",  # contains_null = True
+            ds._avro_encode_union(1, b"\x00"),  # contains_nan = False
+            ds._avro_encode_union(1, ds._avro_encode_bytes(b"\x01\x02")),
+            ds._avro_encode_union(1, ds._avro_encode_bytes(b"\x09\x0a")),
+        ]
+    )
+    item2 = b"".join(
+        [
+            b"\x00",  # contains_null = False
+            ds._avro_encode_union(0),  # contains_nan = None
+            ds._avro_encode_union(0),  # lower_bound = None
+            ds._avro_encode_union(0),  # upper_bound = None
+        ]
+    )
+    expected_parts = [
+        {"contains_null": True, "contains_nan": False, "lower_bound": b"\x01\x02", "upper_bound": b"\x09\x0a"},
+        {"contains_null": False, "contains_nan": None, "lower_bound": None, "upper_bound": None},
+    ]
+    ocf_pos = ds._avro_encode_ocf(
+        ml_schema, [base_prefix + ds._avro_encode_union(1, ds._avro_encode_array([item1, item2]))]
+    )
+    assert ds.decode_iceberg_manifest_list(ocf_pos)[0]["partitions"] == expected_parts
+
+    # Negative array block count with exact block byte size
+    items_blob = item1 + item2
+    neg_array_valid = ds._avro_encode_long(-2) + ds._avro_encode_long(len(items_blob)) + items_blob + b"\x00"
+    ocf_neg_ok = ds._avro_encode_ocf(ml_schema, [base_prefix + ds._avro_encode_union(1, neg_array_valid)])
+    assert ds.decode_iceberg_manifest_list(ocf_neg_ok)[0]["partitions"] == expected_parts
+
+    # Negative array block count with mismatched byte size or negative byte size fails closed
+    neg_array_bad_sz = ds._avro_encode_long(-2) + ds._avro_encode_long(len(items_blob) - 1) + items_blob + b"\x00"
+    with pytest.raises(ds.SidecarError, match="Avro array block consumed"):
+        ds.decode_iceberg_manifest_list(
+            ds._avro_encode_ocf(ml_schema, [base_prefix + ds._avro_encode_union(1, neg_array_bad_sz)])
+        )
+    neg_array_neg_sz = ds._avro_encode_long(-2) + ds._avro_encode_long(-5) + items_blob + b"\x00"
+    with pytest.raises(ds.SidecarError, match="Malformed Avro array block byte size"):
+        ds.decode_iceberg_manifest_list(
+            ds._avro_encode_ocf(ml_schema, [base_prefix + ds._avro_encode_union(1, neg_array_neg_sz)])
+        )
+
+    # 3. Invalid inner union branches (u_nan, u_lo, u_hi)
+    for label, bad_item in (
+        ("contains_nan", b"\x00" + ds._avro_encode_union(2)),
+        ("lower_bound", b"\x00" + ds._avro_encode_union(0) + ds._avro_encode_union(2)),
+        ("upper_bound", b"\x00" + ds._avro_encode_union(0) + ds._avro_encode_union(0) + ds._avro_encode_union(2)),
+    ):
+        bad_ocf = ds._avro_encode_ocf(
+            ml_schema, [base_prefix + ds._avro_encode_union(1, ds._avro_encode_array([bad_item]))]
+        )
+        with pytest.raises(ds.SidecarError, match=f"Invalid Avro union branch 2 for partitions\\.r508\\.{label}"):
+            ds.decode_iceberg_manifest_list(bad_ocf)
+
+    # 4. Invalid boolean wire bytes (not 0 or 1)
+    bad_bool_null = b"\x02" + ds._avro_encode_union(0) + ds._avro_encode_union(0) + ds._avro_encode_union(0)
+    with pytest.raises(ds.SidecarError, match="Invalid Avro boolean byte 2 for partitions\\.r508\\.contains_null"):
+        ds.decode_iceberg_manifest_list(
+            ds._avro_encode_ocf(ml_schema, [base_prefix + ds._avro_encode_union(1, ds._avro_encode_array([bad_bool_null]))])
+        )
+    bad_bool_nan = b"\x00" + ds._avro_encode_union(1, b"\x02") + ds._avro_encode_union(0) + ds._avro_encode_union(0)
+    with pytest.raises(ds.SidecarError, match="Invalid Avro boolean byte 2 for partitions\\.r508\\.contains_nan"):
+        ds.decode_iceberg_manifest_list(
+            ds._avro_encode_ocf(ml_schema, [base_prefix + ds._avro_encode_union(1, ds._avro_encode_array([bad_bool_nan]))])
+        )
+
+    # 5. Truncated varint & overflowing varint raise SidecarError (never IndexError)
+    with pytest.raises(ds.SidecarError, match="Truncated Avro varint"):
+        ds._avro_read_long(memoryview(b"\x80"), 0)
+    with pytest.raises(ds.SidecarError, match="Truncated Avro varint"):
+        ds._avro_read_long(memoryview(b""), 0)
+    with pytest.raises(ds.SidecarError, match="Avro varint overflow"):
+        ds._avro_read_long(memoryview(b"\x80" * 10 + b"\x00"), 0)
+    with pytest.raises(ds.SidecarError, match="Avro varint overflow"):
+        ds._avro_read_long(memoryview(b"\x80" * 9 + b"\x02"), 0)
+
+    # 6. OCF record_count mismatch fails closed
+    valid_rec = base_prefix + ds._avro_encode_union(0)
+    schema_bytes = ds.json_dumps(ml_schema, sort_keys=True).encode("utf-8")
+    meta = {"avro.codec": b"null", "avro.schema": schema_bytes}
+    sync = hashlib.sha256(schema_bytes + valid_rec).digest()[:16]
+    # Header claims 2 records in block, but block payload holds only 1 record
+    bad_count_ocf = (
+        b"Obj\x01"
+        + ds._avro_encode_map(meta)
+        + sync
+        + ds._avro_encode_long(2)
+        + ds._avro_encode_long(len(valid_rec))
+        + valid_rec
+        + sync
+    )
+    with pytest.raises(ds.SidecarError, match="OCF header declared 2"):
+        ds.decode_iceberg_manifest_list(bad_count_ocf)
+
+
+def test_iceberg_name_mapping_build_and_validate_edge_cases() -> None:
+    """ss-olop: strict _build_iceberg_name_mapping() and _validate_iceberg_name_mapping() edge cases."""
+    complex_schema = {
+        "type": "struct",
+        "schema-id": 0,
+        "fields": [
+            {"id": 1, "name": "id", "required": True, "type": "string"},
+            {
+                "id": 2,
+                "name": "meta",
+                "required": False,
+                "type": {
+                    "type": "struct",
+                    "fields": [{"id": 3, "name": "source", "required": False, "type": "string"}],
+                },
+            },
+            {
+                "id": 4,
+                "name": "attrs",
+                "required": False,
+                "type": {"type": "map", "key-id": 5, "key": "string", "value-id": 6, "value": "long"},
+            },
+            {
+                "id": 7,
+                "name": "items",
+                "required": False,
+                "type": {
+                    "type": "list",
+                    "element-id": 8,
+                    "element-required": False,
+                    "element": {
+                        "type": "struct",
+                        "fields": [{"id": 9, "name": "code", "required": True, "type": "string"}],
+                    },
+                },
+            },
+        ],
+    }
+    nm = ds._build_iceberg_name_mapping(complex_schema)
+    assert nm == [
+        {"field-id": 1, "names": ["id"]},
+        {"field-id": 2, "names": ["meta"], "fields": [{"field-id": 3, "names": ["source"]}]},
+        {
+            "field-id": 4,
+            "names": ["attrs"],
+            "fields": [
+                {"field-id": 5, "names": ["key"]},
+                {"field-id": 6, "names": ["value"]},
+            ],
+        },
+        {
+            "field-id": 7,
+            "names": ["items"],
+            "fields": [
+                {
+                    "field-id": 8,
+                    "names": ["element"],
+                    "fields": [{"field-id": 9, "names": ["code"]}],
+                }
+            ],
+        },
+    ]
+    ok_meta = {"properties": {"schema.name-mapping.default": json.dumps(nm, sort_keys=True)}}
+    assert ds._validate_iceberg_name_mapping(ok_meta, complex_schema, table_name="t") == []
+
+    # Duplicate IDs (top-level and nested) fail closed
+    dup_top = {
+        "type": "struct",
+        "fields": [
+            {"id": 1, "name": "a", "type": "string"},
+            {"id": 1, "name": "b", "type": "string"},
+        ],
+    }
+    with pytest.raises(ds.SidecarError, match="Duplicate Iceberg field ID 1"):
+        ds._build_iceberg_name_mapping(dup_top)
+
+    dup_nested = {
+        "type": "struct",
+        "fields": [
+            {"id": 1, "name": "a", "type": {"type": "list", "element-id": 1, "element": "string"}},
+        ],
+    }
+    with pytest.raises(ds.SidecarError, match="Duplicate Iceberg field ID 1"):
+        ds._build_iceberg_name_mapping(dup_nested)
+
+    # Missing nested IDs, bool ID, non-positive ID, missing name, unknown complex type all fail closed
+    for bad_schema, pattern in (
+        ({"type": "struct", "fields": [{"id": True, "name": "a", "type": "string"}]}, "Invalid Iceberg field ID"),
+        ({"type": "struct", "fields": [{"id": 0, "name": "a", "type": "string"}]}, "Invalid Iceberg field ID"),
+        ({"type": "struct", "fields": [{"id": 1, "name": "", "type": "string"}]}, "Invalid Iceberg field name"),
+        ({"type": "struct", "fields": [{"id": 1, "name": "a", "type": {"type": "list", "element": "string"}}]}, "element-id"),
+        ({"type": "struct", "fields": [{"id": 1, "name": "a", "type": {"type": "map", "key-id": 2, "key": "string", "value": "long"}}]}, "value-id"),
+        ({"type": "struct", "fields": [{"id": 1, "name": "a", "type": {"type": "struct", "fields": [{"name": "x", "type": "string"}]}}]}, "Invalid Iceberg field ID"),
+        ({"type": "struct", "fields": [{"id": 1, "name": "a", "type": {"type": "struct", "fields": [{"id": 2, "type": "string"}]}}]}, "Invalid Iceberg field name"),
+        ({"type": "struct", "fields": [{"id": 1, "name": "a", "type": {"type": "decimal_custom"}}]}, "Unsupported Iceberg complex type"),
+    ):
+        with pytest.raises(ds.SidecarError, match=pattern):
+            ds._build_iceberg_name_mapping(bad_schema)
+
+    # JSON `true` as field-id (Python True == 1) must be rejected by _validate_iceberg_name_mapping
+    simple_schema = {"type": "struct", "fields": [{"id": 1, "name": "id", "type": "string"}]}
+    bool_meta = {"properties": {"schema.name-mapping.default": '[{"field-id": true, "names": ["id"]}]'}}
+    violations = ds._validate_iceberg_name_mapping(bool_meta, simple_schema, table_name="t")
+    assert any("boolean" in v for v in violations)
+
+
+@mock_aws
+def test_verify_live_sidecar_iceberg_fail_closed_guards(tmp_path: Path) -> None:
+    """ss-olop: verify_live_sidecar() fails closed on missing name mapping, bad split_offsets, or corrupt/missing manifest."""
+    bucket = "spicy-regs"
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket=bucket)
+    server, loopback = _start_s3_http_server(s3, bucket)
+    base_url = "https://public.example.test"
+    try:
+        export_dir, _ = _build_realistic_12_table_export(
+            tmp_path,
+            public_base_url=base_url,
+            r2_bucket=bucket,
+        )
+        pp.publish_export_to_r2(export_dir, client=s3, bucket=bucket, prefix="spicyentities")
+        local = ds.AnonymousPublicFetcher(loopback, allow_insecure_http=True)
+
+        class TestFetcher(ds.AnonymousPublicFetcher):
+            def fetch_url(self, url, *, byte_range=None):
+                assert url.startswith(base_url + "/")
+                return local.fetch_url(loopback + url[len(base_url) :], byte_range=byte_range)
+
+            def head_url(self, url):
+                assert url.startswith(base_url + "/")
+                return local.head_url(loopback + url[len(base_url) :])
+
+        fetcher = TestFetcher(base_url)
+        storage = ds.SidecarStorageAdapter(s3, bucket=bucket)
+        receipt = ds.publish_sidecar(
+            storage=storage,
+            publication_url=f"{base_url}/spicyentities/publication.v1.json",
+            public_base_url=base_url,
+            bucket=bucket,
+            fetcher=fetcher,
+        )
+        rid = receipt["release_id"]
+        rel16 = rid[:16]
+        live_ok = ds.verify_live_sidecar(public_base_url=base_url, bucket=bucket, fetcher=fetcher, expected_release_id=rid)
+        assert live_ok["verified_manifests"] == 12
+        assert live_ok["verified_manifest_lists"] == 12
+
+        ptr_key = "ddk-catalogs/spicyentities/current.json"
+        ptr_raw = s3.get_object(Bucket=bucket, Key=ptr_key)["Body"].read()
+        ptr_init = json.loads(ptr_raw)
+        rm_key = ptr_init["release_manifest"]["remote_key"]
+        rm_raw = s3.get_object(Bucket=bucket, Key=rm_key)["Body"].read()
+        rm_init = json.loads(rm_raw)
+        lock_key = next(a["remote_key"] for a in rm_init["catalog_artifacts"] if a["name"] == "catalog.lock.json")
+        people_snap = next(s for s in rm_init["iceberg_snapshots"] if s["table_name"] == "people")
+        meta_key = people_snap["remote_key"]
+        ml_key = people_snap["manifest_list"].removeprefix(base_url + "/")
+        man_key = f"ddk-catalogs/spicyentities/releases/{rid}/iceberg/people/metadata/manifest-{rel16}.avro"
+
+        orig_objs = {k: s3.get_object(Bucket=bucket, Key=k)["Body"].read() for k in (man_key, ml_key, meta_key, lock_key, rm_key, ptr_key)}
+
+        def _restore() -> None:
+            for k, body in orig_objs.items():
+                s3.put_object(Bucket=bucket, Key=k, Body=body)
+
+        # 1. Missing split_offsets element-id 133 in live manifest-*.avro (with matching manifest_length in snap-*.avro)
+        man_ocf = ds.inspect_avro_ocf_header(orig_objs[man_key])
+        bad_man_schema = deepcopy(man_ocf["schema"])
+        for f in bad_man_schema["fields"][-1]["type"]["fields"]:
+            if f.get("field-id") == 132:
+                del f["type"][1]["element-id"]
+        bad_man_bytes = ds._avro_encode_ocf(
+            bad_man_schema,
+            man_ocf["blocks"],
+            extra_meta={k: v for k, v in man_ocf["metadata"].items() if not k.startswith("avro.")},
+        )
+        ml_ocf = ds.inspect_avro_ocf_header(orig_objs[ml_key])
+        ml_entry = ds.decode_iceberg_manifest_list(orig_objs[ml_key])[0]
+        updated_ml_rec = b"".join(
+            [
+                ds._avro_encode_string(ml_entry["manifest_path"]),
+                ds._avro_encode_long(len(bad_man_bytes)),
+                ds._avro_encode_long(0),
+                ds._avro_encode_long(0),
+                ds._avro_encode_long(1),
+                ds._avro_encode_long(1),
+                ds._avro_encode_long(ml_entry["added_snapshot_id"]),
+                ds._avro_encode_long(1),
+                ds._avro_encode_long(0),
+                ds._avro_encode_long(0),
+                ds._avro_encode_long(ml_entry["added_rows_count"]),
+                ds._avro_encode_long(0),
+                ds._avro_encode_long(0),
+                ds._avro_encode_union(1, ds._avro_encode_array(())),
+            ]
+        )
+        updated_ml_bytes = ds._avro_encode_ocf(
+            ml_ocf["schema"],
+            [updated_ml_rec],
+            extra_meta={k: v for k, v in ml_ocf["metadata"].items() if not k.startswith("avro.")},
+        )
+        s3.put_object(Bucket=bucket, Key=man_key, Body=bad_man_bytes)
+        s3.put_object(Bucket=bucket, Key=ml_key, Body=updated_ml_bytes)
+        with pytest.raises(ds.SidecarError, match="element-id 133"):
+            ds.verify_live_sidecar(public_base_url=base_url, bucket=bucket, fetcher=fetcher, expected_release_id=rid)
+        _restore()
+
+        # 2. Corrupt live manifest-*.avro (length mismatch vs manifest_list)
+        s3.put_object(Bucket=bucket, Key=man_key, Body=b"corrupt")
+        with pytest.raises(ds.SidecarError, match="manifest_length"):
+            ds.verify_live_sidecar(public_base_url=base_url, bucket=bucket, fetcher=fetcher, expected_release_id=rid)
+        _restore()
+
+        # 3. Missing live manifest-*.avro (HTTP 404)
+        s3.delete_object(Bucket=bucket, Key=man_key)
+        with pytest.raises(CatalogError, match="HTTP 404"):
+            ds.verify_live_sidecar(public_base_url=base_url, bucket=bucket, fetcher=fetcher, expected_release_id=rid)
+        _restore()
+
+        # 4. Live manifest_list with partitions=None fails closed
+        null_ml_rec = ml_ocf["blocks"][0][:-2] + ds._avro_encode_union(0)
+        null_ml_bytes = ds._avro_encode_ocf(
+            ml_ocf["schema"],
+            [null_ml_rec],
+            extra_meta={k: v for k, v in ml_ocf["metadata"].items() if not k.startswith("avro.")},
+        )
+        s3.put_object(Bucket=bucket, Key=ml_key, Body=null_ml_bytes)
+        with pytest.raises(ds.SidecarError, match="partition_spec_id=0 and partitions=\\[\\]"):
+            ds.verify_live_sidecar(public_base_url=base_url, bucket=bucket, fetcher=fetcher, expected_release_id=rid)
+        _restore()
+
+        # 5. Live metadata.json missing schema.name-mapping.default (re-pinned so readback passes and name-mapping guard fires)
+        cat_key = next(a["remote_key"] for a in rm_init["catalog_artifacts"] if a["name"] == "catalog.ddk.json")
+        orig_cat = s3.get_object(Bucket=bucket, Key=cat_key)["Body"].read()
+
+        bad_meta = json.loads(orig_objs[meta_key])
+        bad_meta.pop("properties", None)
+        bad_meta_bytes = (ds.json_dumps(bad_meta, sort_keys=True) + "\n").encode("utf-8")
+        bad_meta_sha = hashlib.sha256(bad_meta_bytes).hexdigest()
+        bad_meta_b3 = dp.blake3(bad_meta_bytes).hexdigest()
+
+        cat_doc = json.loads(orig_cat)
+        for rep in cat_doc.get("representations", ()):
+            ice = rep.get("icebergSnapshot")
+            if isinstance(ice, dict) and ice.get("metadataLocation") == people_snap["metadata_location"]:
+                ice["metadataSha256"] = bad_meta_sha
+        bad_cat_bytes = (ds.json_dumps(cat_doc) + "\n").encode("utf-8")
+        bad_cat_sha = hashlib.sha256(bad_cat_bytes).hexdigest()
+        bad_cat_b3 = dp.blake3(bad_cat_bytes).hexdigest()
+
+        lock_doc = json.loads(orig_objs[lock_key])
+        for entry in lock_doc.get("icebergSnapshots", ()):
+            if entry.get("tableName") == "people":
+                entry["metadataSha256"] = bad_meta_sha
+        for out_entry in lock_doc.get("extensions", {}).get("urn:ddk:catalog:output-set", ()):
+            if out_entry.get("path") == "catalog.ddk.json":
+                out_entry["sha256"] = bad_cat_sha
+                if "blake3" in out_entry:
+                    out_entry["blake3"] = bad_cat_b3
+        if isinstance(lock_doc.get("catalog"), dict) and "sha256" in lock_doc["catalog"]:
+            lock_doc["catalog"]["sha256"] = bad_cat_sha
+        bad_lock_bytes = (ds.json_dumps(lock_doc) + "\n").encode("utf-8")
+        bad_lock_sha = hashlib.sha256(bad_lock_bytes).hexdigest()
+        bad_lock_b3 = dp.blake3(bad_lock_bytes).hexdigest()
+
+        rm_doc = json.loads(orig_objs[rm_key])
+        for snap in rm_doc["iceberg_snapshots"]:
+            if snap["table_name"] == "people":
+                snap["metadata_sha256"] = bad_meta_sha
+                if "metadata_blake3" in snap:
+                    snap["metadata_blake3"] = bad_meta_b3
+        for art in rm_doc["catalog_artifacts"]:
+            if art.get("remote_key") == meta_key:
+                art["sha256"] = bad_meta_sha
+                art["size"] = len(bad_meta_bytes)
+                if "blake3" in art:
+                    art["blake3"] = bad_meta_b3
+            elif art.get("remote_key") == cat_key:
+                art["sha256"] = bad_cat_sha
+                art["size"] = len(bad_cat_bytes)
+                if "blake3" in art:
+                    art["blake3"] = bad_cat_b3
+            elif art.get("remote_key") == lock_key:
+                art["sha256"] = bad_lock_sha
+                art["size"] = len(bad_lock_bytes)
+                if "blake3" in art:
+                    art["blake3"] = bad_lock_b3
+        if "lock_sha256" in rm_doc:
+            rm_doc["lock_sha256"] = bad_lock_sha
+        if "catalog_sha256" in rm_doc:
+            rm_doc["catalog_sha256"] = bad_cat_sha
+        if isinstance(rm_doc.get("catalog"), dict):
+            if "lock_sha256" in rm_doc["catalog"]:
+                rm_doc["catalog"]["lock_sha256"] = bad_lock_sha
+            if "catalog_sha256" in rm_doc["catalog"]:
+                rm_doc["catalog"]["catalog_sha256"] = bad_cat_sha
+        bad_rm_bytes = (ds.json_dumps(rm_doc) + "\n").encode("utf-8")
+        bad_rm_sha = hashlib.sha256(bad_rm_bytes).hexdigest()
+        bad_rm_b3 = dp.blake3(bad_rm_bytes).hexdigest()
+
+        ptr_doc = json.loads(orig_objs[ptr_key])
+        if "lock_sha256" in ptr_doc:
+            ptr_doc["lock_sha256"] = bad_lock_sha
+        if "catalog_sha256" in ptr_doc:
+            ptr_doc["catalog_sha256"] = bad_cat_sha
+        ptr_doc["release_manifest"]["sha256"] = bad_rm_sha
+        ptr_doc["release_manifest"]["size"] = len(bad_rm_bytes)
+        if "blake3" in ptr_doc["release_manifest"]:
+            ptr_doc["release_manifest"]["blake3"] = bad_rm_b3
+        for snap in ptr_doc.get("iceberg_snapshots") or ():
+            if snap["table_name"] == "people":
+                snap["metadata_sha256"] = bad_meta_sha
+                if "metadata_blake3" in snap:
+                    snap["metadata_blake3"] = bad_meta_b3
+        bad_ptr_bytes = (ds.json_dumps(ptr_doc) + "\n").encode("utf-8")
+
+        s3.put_object(Bucket=bucket, Key=meta_key, Body=bad_meta_bytes)
+        s3.put_object(Bucket=bucket, Key=cat_key, Body=bad_cat_bytes)
+        s3.put_object(Bucket=bucket, Key=lock_key, Body=bad_lock_bytes)
+        s3.put_object(Bucket=bucket, Key=rm_key, Body=bad_rm_bytes)
+        s3.put_object(Bucket=bucket, Key=ptr_key, Body=bad_ptr_bytes)
+        with pytest.raises(ds.SidecarError, match="schema\\.name-mapping\\.default"):
+            ds.verify_live_sidecar(public_base_url=base_url, bucket=bucket, fetcher=fetcher, expected_release_id=rid)
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def _connect_duckdb_with_iceberg(*, require_httpfs: bool = False) -> duckdb.DuckDBPyConnection:
@@ -2291,12 +2845,15 @@ def test_v68_sidecar_duckdb_iceberg_scan_and_metadata_all_16_tables(tmp_path: Pa
 @mock_aws
 def test_v68_sidecar_duckdb_iceberg_scan_untouched_http_bundle_all_16_tables(tmp_path: Path) -> None:
     """ss-olop: DuckDB iceberg_scan() and iceberg_metadata() read untouched publish_sidecar() HTTP artifacts across all 16 tables."""
-    con = _connect_duckdb_with_iceberg(require_httpfs=True)
-    bucket = "spicy-regs"
-    s3 = boto3.client("s3", region_name="us-east-1")
-    s3.create_bucket(Bucket=bucket)
-    server, loopback = _start_s3_http_server(s3, bucket)
+    con: duckdb.DuckDBPyConnection | None = None
+    server: ThreadingHTTPServer | None = None
     try:
+        con = _connect_duckdb_with_iceberg(require_httpfs=True)
+        bucket = "spicy-regs"
+        s3 = boto3.client("s3", region_name="us-east-1")
+        s3.create_bucket(Bucket=bucket)
+        server, loopback = _start_s3_http_server(s3, bucket)
+
         export_dir, manifest = _build_realistic_v68_16_table_export(
             tmp_path / "http-live",
             public_base_url=loopback,
@@ -2337,10 +2894,20 @@ def test_v68_sidecar_duckdb_iceberg_scan_untouched_http_bundle_all_16_tables(tmp
         for snap in pointer["iceberg_snapshots"]:
             tname = snap["table_name"]
             meta_url = snap["metadata_location"]
+            meta_bytes, _ = fetcher.fetch_url(meta_url)
+            meta_doc = json.loads(meta_bytes)
+            cols = [f["name"] for f in meta_doc["schemas"][0]["fields"]]
+            quoted_cols = ", ".join(f'"{c}"' for c in cols)
+            local_pq = export_dir / manifest["tables"][tname]["path"]
+
             md_rows = con.execute("SELECT * FROM iceberg_metadata(?)", [meta_url]).fetchall()
             assert len(md_rows) == 1
             cnt = con.execute("SELECT count(*) FROM iceberg_scan(?)", [meta_url]).fetchone()[0]
             assert cnt == manifest["tables"][tname]["rows"]
+
+            ice_hash = con.execute(f"SELECT bit_xor(hash({quoted_cols})) FROM iceberg_scan(?)", [meta_url]).fetchone()[0]
+            pq_hash = con.execute(f"SELECT bit_xor(hash({quoted_cols})) FROM read_parquet(?)", [str(local_pq)]).fetchone()[0]
+            assert ice_hash == pq_hash, f"HTTP iceberg_scan column value mismatch on {tname}"
 
             if tname == "person_crosswalk":
                 pcw_row = con.execute(
@@ -2358,5 +2925,8 @@ def test_v68_sidecar_duckdb_iceberg_scan_untouched_http_bundle_all_16_tables(tmp
                     ("org:0000000000000002", None),
                 ]
     finally:
-        con.close()
-        server.shutdown()
+        if con is not None:
+            con.close()
+        if server is not None:
+            server.shutdown()
+            server.server_close()

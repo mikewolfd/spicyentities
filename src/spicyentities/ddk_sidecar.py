@@ -4871,17 +4871,53 @@ def load_public_odcs_contracts(
         ("person_crosswalk", "icpsr_ids"): 68,
         ("organization_crosswalk", "regulations_gov_agency_codes"): 68,
     }
+    # Retired historical columns spliced back strictly for immutable historical revisions
+    # that shipped them on disk (seed-v54..seed-v68). Each release emits an independent
+    # standalone Iceberg metadata.json with schema.name-mapping.default (not a shared
+    # multi-snapshot evolution chain), so the sequential field-ID shift on
+    # projected_relationships (last-column-id 23 -> 22 on seed-v69+) is valid.
+    retired: tuple[tuple[str, int, int, str, Mapping[str, Any]], ...] = (
+        (
+            "projected_relationships",
+            54,
+            68,
+            "date_precision",
+            {
+                "name": "episode_evidence",
+                "logicalType": "string",
+                "physicalType": "VARCHAR",
+                "description": (
+                    "Publishable episodes separated by ASCII 30. Fields separated by ASCII 31 "
+                    "are valid_from, valid_through (blank if open), date_precision, "
+                    "validity_basis, asserted_by and evidence_locator."
+                ),
+            },
+        ),
+    )
     ordered_names = [*(spec.name for spec in pp.publication_tables(release_id)), *PUBLIC_L1_SOURCE_META.keys()]
     for table_name in ordered_names:
         if table_name not in raw_schemas:
             raise SidecarError(f"Public table {table_name!r} missing from {datamap_dir} ODCS contracts")
         meta = ALL_PUBLIC_CATALOG_META[table_name]
         raw_schema = raw_schemas[table_name]
-        converted_props = [
-            _convert_property_for_public_odcs(prop, definitions, table_name=table_name)
+        raw_props: list[Mapping[str, Any]] = [
+            prop
             for prop in (raw_schema.get("properties") or ())
             if isinstance(prop, Mapping)
             and (revision is None or introduced.get((table_name, prop["name"]), 0) <= revision)
+        ]
+        if revision is not None:
+            for ret_table, first_rev, last_rev, after_col, ret_prop in retired:
+                if ret_table == table_name and first_rev <= revision <= last_rev:
+                    if not any(p.get("name") == ret_prop["name"] for p in raw_props):
+                        insert_at = next(
+                            (idx + 1 for idx, p in enumerate(raw_props) if p.get("name") == after_col),
+                            len(raw_props),
+                        )
+                        raw_props.insert(insert_at, ret_prop)
+        converted_props = [
+            _convert_property_for_public_odcs(prop, definitions, table_name=table_name)
+            for prop in raw_props
         ]
         tags = [
             "ddk-domain:spicyentities",

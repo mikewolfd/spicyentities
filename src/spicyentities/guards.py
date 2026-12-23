@@ -2068,25 +2068,30 @@ WHERE asserted_by IS NULL OR source_sha256 IS NULL OR evidence_locator IS NULL O
     ))
     rules.append(_rule(
         "guard:relationship-dates",
-        "Episodes have ordered dates and observations. Hearing placeholders cannot establish a year or current status. Normalized episodes carry dated locators.",
-        """
+        "Episodes have ordered dates and observations. Hearing placeholders cannot establish a year or current status. Normalized episodes carry valid ordinals, bases, precisions, and dated locators matching projected episode counts.",
+        f"""
 SELECT
   (SELECT COUNT(*) FROM entity_relationships
    WHERE valid_from IS NULL OR valid_from > valid_through OR first_observed_on > last_observed_on
       OR observation_count IS NULL OR observation_count < 1)
   + (SELECT COUNT(*) FROM relationship_episodes
-     WHERE valid_from IS NULL OR valid_from > valid_through
+     WHERE episode_ordinal IS NULL OR episode_ordinal < 1
+        OR valid_from IS NULL OR valid_from > valid_through
         OR evidence_locator IS NULL OR TRIM(evidence_locator) = ''
         OR asserted_by IS NULL OR TRIM(asserted_by) = ''
         OR date_precision IS NULL
-        OR date_precision NOT IN ('exact_day', 'month', 'congress', 'year', 'mixed', 'unknown')
-        OR date_basis IS NULL)
-  + (SELECT COUNT(*) FROM ${object}
+        OR date_precision NOT IN ({_in(EPISODE_DATE_PRECISIONS)})
+        OR date_basis IS NULL OR TRIM(date_basis) = ''
+        OR date_basis NOT IN ({_in(VALIDITY_BASES)})
+        OR (relationship_type = 'testified_representing' AND date_precision = 'year'))
+  + (SELECT COUNT(*) FROM ${{object}}
      WHERE valid_from IS NULL OR valid_from > valid_through OR date_precision IS NULL
-        OR date_precision NOT IN ('exact_day', 'month', 'congress', 'year', 'mixed', 'unknown')
+        OR date_precision NOT IN ({_in(EPISODE_DATE_PRECISIONS)})
         OR episode_count IS NULL OR episode_count < 1
         OR (relationship_type = 'testified_representing'
-            AND (date_precision = 'year' OR (date_precision = 'unknown' AND is_current)))) AS violations
+            AND (date_precision = 'year' OR (date_precision = 'unknown' AND is_current))))
+  + CASE WHEN COALESCE((SELECT SUM(episode_count) FROM ${{object}}), 0)
+              <> (SELECT COUNT(*) FROM relationship_episodes) THEN 1 ELSE 0 END AS violations
 """,
     ))
     rules.append(_rule(

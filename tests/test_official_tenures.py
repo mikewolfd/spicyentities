@@ -111,6 +111,25 @@ def test_interval_queries_do_not_bridge_gaps_and_reopen_exact_episodes():
         assert con.execute(guard).fetchone() == (0,)
         con.execute("UPDATE relationship_episodes SET evidence_locator = '' WHERE audience='publishable' AND episode_ordinal = 1")
         assert con.execute(guard).fetchone() == (1,)
+        con.execute("UPDATE relationship_episodes SET evidence_locator = 'congress-legislators:membership@sha256:a#2025-01-03' WHERE audience='publishable' AND episode_ordinal = 1")
+        assert con.execute(guard).fetchone() == (0,)
+        # Bad ordinal, out-of-domain/blank date_basis, and global episode_count parity must all trigger guard:relationship-dates.
+        con.execute("UPDATE relationship_episodes SET episode_ordinal = 0 WHERE audience='publishable' AND episode_ordinal = 1")
+        assert con.execute(guard).fetchone() == (1,)
+        con.execute("UPDATE relationship_episodes SET episode_ordinal = 1 WHERE audience='publishable' AND episode_ordinal = 0")
+        con.execute("UPDATE relationship_episodes SET date_basis = 'bogus' WHERE audience='publishable' AND episode_ordinal = 1")
+        assert con.execute(guard).fetchone() == (1,)
+        con.execute("UPDATE relationship_episodes SET date_basis = '   ' WHERE audience='publishable' AND episode_ordinal = 1")
+        assert con.execute(guard).fetchone() == (1,)
+        con.execute("UPDATE relationship_episodes SET date_basis = 'observed_span' WHERE audience='publishable' AND episode_ordinal = 1")
+        assert con.execute(guard).fetchone() == (0,)
+        con.execute("UPDATE projected_relationships SET episode_count = 99 WHERE audience='publishable'")
+        assert con.execute(guard).fetchone() == (1,)
+        con.execute("UPDATE projected_relationships SET episode_count = 2 WHERE audience='publishable'")
+        # A mixed-precision hearing key must still refuse any 'year' episode inside relationship_episodes.
+        con.execute("UPDATE projected_relationships SET relationship_type = 'testified_representing', date_precision = 'mixed' WHERE audience='publishable'")
+        con.execute("UPDATE relationship_episodes SET relationship_type = 'testified_representing', date_precision = 'year' WHERE audience='publishable' AND episode_ordinal = 1")
+        assert con.execute(guard).fetchone() == (1,)
 
 
 @pytest.mark.parametrize("mutation", [
@@ -174,25 +193,50 @@ def test_legacy_hearing_year_proxies_cannot_establish_interval_overlap():
 
 
 @pytest.mark.parametrize("mutation", [
-    "financial_disclosures", "individual_contributions", "foreign_asserter"
+    "financial_disclosures",
+    "individual_contributions",
+    "forbidden_asserter",
+    "unlisted_asserter",
+    "episode_count_mismatch",
 ])
 def test_export_audit_rechecks_each_normalized_episode(mutation):
-    from spicyentities.publish_public import _relationship_statutory_violations
+    from spicyentities.publish_public import (
+        _relationship_episode_parity_violations,
+        _relationship_statutory_violations,
+    )
     with duckdb.connect() as con:
         _project(con)
+        pr_rows = con.execute("FROM projected_relationships WHERE audience='publishable'").to_arrow_table().to_pylist()
         rows = con.execute(
             """SELECT e.* FROM relationship_episodes e
                JOIN projected_relationships r ON r.relationship_key = e.relationship_key
                WHERE e.audience='publishable' AND r.audience='publishable'
                ORDER BY e.episode_ordinal"""
         ).to_arrow_table().to_pylist()
-    assert len(rows) == 2
-    assert not _relationship_statutory_violations(pa.Table.from_pylist(rows), "clean")
-    if mutation == "foreign_asserter":
+    assert len(pr_rows) == 1 and len(rows) == 2
+    pr_clean = pa.Table.from_pylist(pr_rows)
+    ep_clean = pa.Table.from_pylist(rows)
+    assert not _relationship_statutory_violations(ep_clean, "clean")
+    assert not _relationship_episode_parity_violations(pr_clean, ep_clean)
+    if mutation == "forbidden_asserter":
         rows[1]["asserted_by"] = "fec:individual"
+        ep_bad = pa.Table.from_pylist(rows)
+        assert _relationship_statutory_violations(ep_bad, "bad")
+        assert _relationship_episode_parity_violations(pr_clean, ep_bad)
+    elif mutation == "unlisted_asserter":
+        # Valid non-forbidden asserter that is NOT listed on the parent projected_relationships row.
+        rows[1]["asserted_by"] = "fjc:service"
+        ep_bad = pa.Table.from_pylist(rows)
+        assert not _relationship_statutory_violations(ep_bad, "statutory-only")
+        parity_errors = _relationship_episode_parity_violations(pr_clean, ep_bad)
+        assert any("unlisted episode asserter" in err for err in parity_errors)
+    elif mutation == "episode_count_mismatch":
+        pr_rows[0]["episode_count"] = 1
+        parity_errors = _relationship_episode_parity_violations(pa.Table.from_pylist(pr_rows), ep_clean)
+        assert any("episode_count disagrees" in err for err in parity_errors)
     else:
         rows[1]["evidence_locator"] = rows[1]["evidence_locator"].replace("membership@", mutation + "@")
-    assert _relationship_statutory_violations(pa.Table.from_pylist(rows), "bad")
+        assert _relationship_statutory_violations(pa.Table.from_pylist(rows), "bad")
 
 
 def test_congress_level_assignment_requires_whole_term_query():

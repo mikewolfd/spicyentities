@@ -2374,6 +2374,147 @@ def _relationship_statutory_violations(table: pa.Table, label: str) -> list[str]
     return violations
 
 
+def _relationship_episode_parity_violations(pr_tbl: pa.Table, ep_tbl: pa.Table) -> list[str]:
+    """Verify cross-table key, (relationship_key, asserted_by), and episode_count parity."""
+    violations: list[str] = []
+    if "relationship_key" not in pr_tbl.column_names:
+        return [
+            "projected_relationships.parquet missing required 'relationship_key' column for episode FK check"
+        ]
+    if "relationship_key" not in ep_tbl.column_names:
+        return violations
+
+    pr_keys_raw = _as_string_col(pr_tbl["relationship_key"])
+    ep_keys_raw = _as_string_col(ep_tbl["relationship_key"])
+    if pr_keys_raw.null_count > 0:
+        violations.append("projected_relationships.parquet contains NULL relationship_key values")
+    if ep_keys_raw.null_count > 0:
+        violations.append("relationship_episodes.parquet contains NULL relationship_key values")
+    pr_keys_arr = pc.unique(pc.drop_null(pr_keys_raw))
+    ep_keys_arr = pc.unique(pc.drop_null(ep_keys_raw))
+    if len(ep_keys_arr) > 0:
+        orphan_ep_mask = pc.invert(pc.is_in(ep_keys_arr, value_set=pr_keys_arr))
+        if pc.any(orphan_ep_mask).as_py():
+            orphan_keys = sorted(ep_keys_arr.filter(orphan_ep_mask).to_pylist())
+            violations.append(
+                f"relationship_episodes.parquet references relationship_key(s) absent from "
+                f"projected_relationships.parquet: {orphan_keys[:5]}"
+            )
+    if len(pr_keys_arr) > 0:
+        missing_ep_mask = pc.invert(pc.is_in(pr_keys_arr, value_set=ep_keys_arr))
+        if pc.any(missing_ep_mask).as_py():
+            missing_keys = sorted(pr_keys_arr.filter(missing_ep_mask).to_pylist())
+            violations.append(
+                f"projected_relationships.parquet has relationship_key(s) with no matching row in "
+                f"relationship_episodes.parquet: {missing_keys[:5]}"
+            )
+
+    # Cross-table (relationship_key, asserted_by) parity: every episode asserter must appear
+    # in its parent projected_relationships.asserted_by semicolon-delimited set (and vice versa).
+    if "asserted_by" in pr_tbl.column_names and "asserted_by" in ep_tbl.column_names:
+        ep_ab_trim = pc.utf8_trim_whitespace(_as_string_col(ep_tbl["asserted_by"]))
+        if ep_tbl.num_rows > 0:
+            bad_ep_ab = pc.or_kleene(pc.is_null(ep_ab_trim), pc.equal(ep_ab_trim, ""))
+            if pc.any(bad_ep_ab).as_py():
+                violations.append("relationship_episodes.parquet contains NULL or blank asserted_by values")
+
+        pr_ab_raw = _as_string_col(pr_tbl["asserted_by"])
+        if pr_tbl.num_rows > 0:
+            pr_ab_trim = pc.utf8_trim_whitespace(pr_ab_raw)
+            bad_pr_ab = pc.or_kleene(pc.is_null(pr_ab_trim), pc.equal(pr_ab_trim, ""))
+            if pc.any(bad_pr_ab).as_py():
+                violations.append("projected_relationships.parquet contains NULL or blank asserted_by values")
+
+        if pr_tbl.num_rows > 0 or ep_tbl.num_rows > 0:
+            ab_list = pc.split_pattern(pr_ab_raw, ";")
+            flat_ab = pc.utf8_trim_whitespace(pc.list_flatten(ab_list))
+            parent_idx = pc.list_parent_indices(ab_list)
+            parent_keys = pc.take(pr_keys_raw, parent_idx)
+            valid_parent_pair = pc.and_kleene(
+                pc.is_valid(parent_keys),
+                pc.and_kleene(pc.is_valid(flat_ab), pc.not_equal(flat_ab, "")),
+            )
+            allowed_pairs = pc.unique(
+                pc.binary_join_element_wise(
+                    parent_keys.filter(valid_parent_pair),
+                    flat_ab.filter(valid_parent_pair),
+                    "\x1f",
+                )
+            )
+            valid_ep_pair = pc.and_kleene(
+                pc.is_valid(ep_keys_raw),
+                pc.and_kleene(pc.is_valid(ep_ab_trim), pc.not_equal(ep_ab_trim, "")),
+            )
+            ep_pairs = pc.unique(
+                pc.binary_join_element_wise(
+                    ep_keys_raw.filter(valid_ep_pair),
+                    ep_ab_trim.filter(valid_ep_pair),
+                    "\x1f",
+                )
+            )
+            if len(ep_pairs) > 0:
+                unlisted_mask = pc.invert(pc.is_in(ep_pairs, value_set=allowed_pairs))
+                if pc.any(unlisted_mask).as_py():
+                    samples = [
+                        tuple(item.split("\x1f", 1))
+                        for item in sorted(ep_pairs.filter(unlisted_mask).to_pylist())[:5]
+                    ]
+                    violations.append(
+                        f"relationship_episodes.parquet has unlisted episode asserter(s) absent from "
+                        f"projected_relationships.asserted_by: {samples}"
+                    )
+            if len(allowed_pairs) > 0:
+                missing_asserter_mask = pc.invert(pc.is_in(allowed_pairs, value_set=ep_pairs))
+                if pc.any(missing_asserter_mask).as_py():
+                    samples = [
+                        tuple(item.split("\x1f", 1))
+                        for item in sorted(allowed_pairs.filter(missing_asserter_mask).to_pylist())[:5]
+                    ]
+                    violations.append(
+                        f"projected_relationships.parquet lists asserted_by value(s) absent from "
+                        f"relationship_episodes.parquet: {samples}"
+                    )
+
+    # Per-key episode_count parity between projected_relationships and relationship_episodes.
+    if "episode_count" in pr_tbl.column_names and pr_tbl.num_rows > 0:
+        pr_ec = pr_tbl["episode_count"]
+        bad_ec = pc.or_kleene(pc.is_null(pr_ec), pc.less(pr_ec, 1))
+        if pc.any(bad_ec).as_py():
+            violations.append("projected_relationships.parquet contains NULL or < 1 episode_count values")
+        valid_pr_mask = pc.and_kleene(pc.is_valid(pr_keys_raw), pc.is_valid(pr_ec))
+        pr_counts_tbl = pa.table(
+            {
+                "relationship_key": pr_keys_raw.filter(valid_pr_mask),
+                "episode_count": pr_ec.filter(valid_pr_mask).cast(pa.int64()),
+            }
+        )
+        ep_valid_keys = ep_keys_raw.filter(pc.is_valid(ep_keys_raw))
+        if len(ep_valid_keys) > 0:
+            ep_counts_tbl = (
+                pa.table({"relationship_key": ep_valid_keys})
+                .group_by("relationship_key")
+                .aggregate([("relationship_key", "count")])
+            )
+            joined = pr_counts_tbl.join(ep_counts_tbl, keys="relationship_key", join_type="left outer")
+            actual_col = joined["relationship_key_count"]
+            mismatch = pc.or_kleene(pc.is_null(actual_col), pc.not_equal(joined["episode_count"], actual_col))
+            if pc.any(mismatch).as_py():
+                bad_rows = joined.filter(mismatch).slice(0, 5).to_pylist()
+                details = [
+                    f"{r['relationship_key']} (expected={r['episode_count']}, actual={r['relationship_key_count'] or 0})"
+                    for r in bad_rows
+                ]
+                violations.append(
+                    f"projected_relationships.episode_count disagrees with relationship_episodes.parquet: {details}"
+                )
+        elif pr_counts_tbl.num_rows > 0:
+            violations.append(
+                "projected_relationships.episode_count disagrees with empty relationship_episodes.parquet"
+            )
+
+    return violations
+
+
 def _build_duckdb_examples(
     base_url: str,
     prefix: str,
@@ -3271,35 +3412,7 @@ def _run_audit_export_dir(
     if "relationship_episodes" in tables and "projected_relationships" in tables:
         ep_tbl = tables["relationship_episodes"]
         pr_tbl = tables["projected_relationships"]
-        if "relationship_key" not in pr_tbl.column_names:
-            violations.append(
-                "projected_relationships.parquet missing required 'relationship_key' column for episode FK check"
-            )
-        elif "relationship_key" in ep_tbl.column_names:
-            pr_keys_raw = _as_string_col(pr_tbl["relationship_key"])
-            ep_keys_raw = _as_string_col(ep_tbl["relationship_key"])
-            if pr_keys_raw.null_count > 0:
-                violations.append("projected_relationships.parquet contains NULL relationship_key values")
-            if ep_keys_raw.null_count > 0:
-                violations.append("relationship_episodes.parquet contains NULL relationship_key values")
-            pr_keys_arr = pc.unique(pc.drop_null(pr_keys_raw))
-            ep_keys_arr = pc.unique(pc.drop_null(ep_keys_raw))
-            if len(ep_keys_arr) > 0:
-                orphan_ep_mask = pc.invert(pc.is_in(ep_keys_arr, value_set=pr_keys_arr))
-                if pc.any(orphan_ep_mask).as_py():
-                    orphan_keys = sorted(ep_keys_arr.filter(orphan_ep_mask).to_pylist())
-                    violations.append(
-                        f"relationship_episodes.parquet references relationship_key(s) absent from "
-                        f"projected_relationships.parquet: {orphan_keys[:5]}"
-                    )
-            if len(pr_keys_arr) > 0:
-                missing_ep_mask = pc.invert(pc.is_in(pr_keys_arr, value_set=ep_keys_arr))
-                if pc.any(missing_ep_mask).as_py():
-                    missing_keys = sorted(pr_keys_arr.filter(missing_ep_mask).to_pylist())
-                    violations.append(
-                        f"projected_relationships.parquet has relationship_key(s) with no matching row in "
-                        f"relationship_episodes.parquet: {missing_keys[:5]}"
-                    )
+        violations.extend(_relationship_episode_parity_violations(pr_tbl, ep_tbl))
 
     if "witness_appearance_decisions" in tables:
         wd = tables["witness_appearance_decisions"]

@@ -1648,32 +1648,48 @@ def _build_realistic_v68_16_table_export(
             "audience": pa.array(["publishable", "internal_evidence_only"], type=pa.string()),
         }
     )
-    projected_relationships = pa.table(
-        {
-            "relationship_key": pa.array(["bioguide:S000148|committee_member|regulations_gov_agency:EPA"], type=pa.string()),
-            "as_of": pa.array([as_of_day], type=pa.date32()),
-            "relationship_type": pa.array(["committee_member"], type=pa.string()),
-            "subject_kind": pa.array(["person"], type=pa.string()),
-            "subject_system": pa.array(["bioguide"], type=pa.string()),
-            "subject_identifier": pa.array(["S000148"], type=pa.string()),
-            "subject_entity_id": pa.array(["person:0000000000000001"], type=pa.string()),
-            "object_kind": pa.array(["organization"], type=pa.string()),
-            "object_system": pa.array(["regulations_gov_agency"], type=pa.string()),
-            "object_identifier": pa.array(["EPA"], type=pa.string()),
-            "object_entity_id": pa.array(["org:0000000000000001"], type=pa.string()),
-            "role_detail": pa.array(["Member"], type=pa.string()),
-            "valid_from": pa.array([date(2025, 1, 3)], type=pa.date32()),
-            "valid_through": pa.array([None], type=pa.date32()),
-            "is_current": pa.array([True], type=pa.bool_()),
-            "assumed_open": pa.array([False], type=pa.bool_()),
-            "asserted_by": pa.array(["congress:committee-assignments"], type=pa.string()),
-            "episode_count": pa.array([1], type=pa.int64()),
-            "date_precision": pa.array(["exact_day"], type=pa.string()),
-            "conflict": pa.array([False], type=pa.bool_()),
-            "audience": pa.array(["publishable"], type=pa.string()),
-            "observation_span_mismatch": pa.array([False], type=pa.bool_()),
-        }
-    )
+    rev = pp.seed_revision(release_id)
+    pr_cols: dict[str, pa.Array] = {
+        "relationship_key": pa.array(["bioguide:S000148|committee_member|regulations_gov_agency:EPA"], type=pa.string()),
+        "as_of": pa.array([as_of_day], type=pa.date32()),
+        "relationship_type": pa.array(["committee_member"], type=pa.string()),
+        "subject_kind": pa.array(["person"], type=pa.string()),
+        "subject_system": pa.array(["bioguide"], type=pa.string()),
+        "subject_identifier": pa.array(["S000148"], type=pa.string()),
+        "subject_entity_id": pa.array(["person:0000000000000001"], type=pa.string()),
+        "object_kind": pa.array(["organization"], type=pa.string()),
+        "object_system": pa.array(["regulations_gov_agency"], type=pa.string()),
+        "object_identifier": pa.array(["EPA"], type=pa.string()),
+        "object_entity_id": pa.array(["org:0000000000000001"], type=pa.string()),
+        "role_detail": pa.array(["Member"], type=pa.string()),
+        "valid_from": pa.array([date(2025, 1, 3)], type=pa.date32()),
+        "valid_through": pa.array([None], type=pa.date32()),
+        "is_current": pa.array([True], type=pa.bool_()),
+        "assumed_open": pa.array([False], type=pa.bool_()),
+        "asserted_by": pa.array(["congress:committee-assignments"], type=pa.string()),
+        "episode_count": pa.array([1], type=pa.int64()),
+        "date_precision": pa.array(["exact_day"], type=pa.string()),
+    }
+    if rev is not None and 54 <= rev <= 68:
+        pr_cols["episode_evidence"] = pa.array(
+            [
+                "\x1f".join(
+                    [
+                        "2025-01-03",
+                        "",
+                        "exact_day",
+                        "publisher_stated",
+                        "congress:committee-assignments",
+                        "congress_committee_members:cmte#1",
+                    ]
+                )
+            ],
+            type=pa.string(),
+        )
+    pr_cols["conflict"] = pa.array([False], type=pa.bool_())
+    pr_cols["audience"] = pa.array(["publishable"], type=pa.string())
+    pr_cols["observation_span_mismatch"] = pa.array([False], type=pa.bool_())
+    projected_relationships = pa.table(pr_cols)
     relationship_episodes = pa.table(
         {
             "relationship_key": pa.array(["bioguide:S000148|committee_member|regulations_gov_agency:EPA"], type=pa.string()),
@@ -1856,10 +1872,10 @@ def test_v68_sidecar_arrays_iceberg_leaf_field_ids_and_relationship_episodes(tmp
 
     pr_meta, pr_df = _inspect_table_iceberg("projected_relationships")
     pr_field_ids = {f["name"]: f["id"] for f in pr_meta["schemas"][0]["fields"]}
-    assert "episode_evidence" not in pr_field_ids
-    assert pr_meta["last-column-id"] == 22
-    assert pr_field_ids["observation_span_mismatch"] == 22
-    assert set(pr_df["column_sizes"]) == set(range(1, 23))
+    assert pr_field_ids["episode_evidence"] == 20
+    assert pr_meta["last-column-id"] == 23
+    assert pr_field_ids["observation_span_mismatch"] == 23
+    assert set(pr_df["column_sizes"]) == set(range(1, 24))
 
     ei_meta, ei_df = _inspect_table_iceberg("entity_identifiers")
     assert ei_meta["last-column-id"] == 9
@@ -1876,6 +1892,49 @@ def test_v68_sidecar_arrays_iceberg_leaf_field_ids_and_relationship_episodes(tmp
     assert ver["tables"] == 16
     assert ver["catalog_datasets"] == 29
     assert ver["iceberg_avro_checked"] == 32
+
+
+def test_v69_sidecar_retires_episode_evidence_while_preserving_v54_to_v68_historical_parity(tmp_path: Path) -> None:
+    """Immutable seed-v54..seed-v68 retain historical episode_evidence parity; seed-v69+ retires it (22 cols)."""
+    # 1. Revision-scoped ODCS contract column check across historical and retired revisions
+    c53 = [p["name"] for p in ds.load_public_odcs_contracts(release_id="urn:spicyentities:release:seed-v53:abcdef123456")["projected_relationships"]["schema"][0]["properties"]]
+    c54 = [p["name"] for p in ds.load_public_odcs_contracts(release_id="urn:spicyentities:release:seed-v54:abcdef123456")["projected_relationships"]["schema"][0]["properties"]]
+    c68 = [p["name"] for p in ds.load_public_odcs_contracts(release_id="urn:spicyentities:release:seed-v68:abcdef123456")["projected_relationships"]["schema"][0]["properties"]]
+    c69 = [p["name"] for p in ds.load_public_odcs_contracts(release_id="urn:spicyentities:release:seed-v69:abcdef123456")["projected_relationships"]["schema"][0]["properties"]]
+    c_unversioned = [p["name"] for p in ds.load_public_odcs_contracts(release_id="")["projected_relationships"]["schema"][0]["properties"]]
+
+    assert len(c53) == 20 and "date_precision" not in c53 and "episode_evidence" not in c53
+    assert len(c54) == 22 and c54[c54.index("date_precision") + 1] == "episode_evidence"
+    assert len(c68) == 23 and c68[c68.index("date_precision") + 1] == "episode_evidence" and c68[-1] == "observation_span_mismatch"
+    assert len(c69) == 22 and "episode_evidence" not in c69 and c69[-1] == "observation_span_mismatch"
+    assert c_unversioned == c69
+
+    # 2. Full seed-v69 16-table sidecar build passes strict schema parity with 22 cols (last-column-id == 22)
+    export_dir, manifest = _build_realistic_v68_16_table_export(
+        tmp_path / "v69",
+        release_id="urn:spicyentities:release:seed-v69:abcdef123456",
+    )
+    pub = ds.validate_publication_manifest(manifest, public_dir=export_dir)
+    out_dir = tmp_path / "sidecar-v69"
+    sidecar = ds.build_sidecar_bundle(
+        pub,
+        output_dir=out_dir / "catalog",
+        bundle_dir=out_dir,
+        bucket="spicy-regs",
+        verify_schema_parity=True,
+    )
+    pointer = json.loads((out_dir / "current.json").read_bytes())
+    rel_prefix = pointer["release_id"][:16]
+    pr_meta = json.loads((out_dir / "iceberg" / "projected_relationships" / "metadata" / f"{rel_prefix}.metadata.json").read_bytes())
+    pr_man = (out_dir / "iceberg" / "projected_relationships" / "metadata" / f"manifest-{rel_prefix}.avro").read_bytes()
+    pr_df = ds.decode_iceberg_manifest_data_files(pr_man)[0]
+    pr_field_ids = {f["name"]: f["id"] for f in pr_meta["schemas"][0]["fields"]}
+    assert "episode_evidence" not in pr_field_ids
+    assert pr_meta["last-column-id"] == 22
+    assert pr_field_ids["observation_span_mismatch"] == 22
+    assert set(pr_df["column_sizes"]) == set(range(1, 23))
+    assert ds.verify_local_bundle(out_dir)["verified"] is True
+    assert ds.audit_sidecar_bundle(sidecar)["passed"] is True
 
 
 def test_v68_sidecar_fails_closed_on_container_list_field_id_and_bad_coverage_ledger(tmp_path: Path) -> None:
@@ -2033,13 +2092,14 @@ def test_v68_sidecar_fails_closed_on_container_list_field_id_and_bad_coverage_le
 
 @pytest.mark.ddk_integration("DDK_DOCSPEC_BINARY")
 def test_v68_sidecar_real_docspec_recipe_gate(tmp_path: Path) -> None:
-    """Real DocSpec integration: verify both seed-v30 and seed-v68 sidecar bundles pass DocSpec SQL recipe gate."""
+    """Real DocSpec integration: verify seed-v30, historical seed-v68, and seed-v69 sidecar bundles pass DocSpec SQL recipe gate."""
     docspec_bin = Path(os.environ["DDK_DOCSPEC_BINARY"])
-    for label, builder, expected_tables in (
-        ("v30", _build_realistic_12_table_export, 12),
-        ("v68", _build_realistic_v68_16_table_export, 16),
+    for label, builder, kwargs, expected_tables in (
+        ("v30", _build_realistic_12_table_export, {}, 12),
+        ("v68", _build_realistic_v68_16_table_export, {}, 16),
+        ("v69", _build_realistic_v68_16_table_export, {"release_id": "urn:spicyentities:release:seed-v69:abcdef123456"}, 16),
     ):
-        export_dir, manifest = builder(tmp_path / label)
+        export_dir, manifest = builder(tmp_path / label, **kwargs)
         pub = ds.validate_publication_manifest(manifest, public_dir=export_dir)
         out_dir = tmp_path / f"sidecar-{label}"
         sidecar = ds.build_sidecar_bundle(

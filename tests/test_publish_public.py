@@ -3415,6 +3415,30 @@ def test_v68_relationship_episodes_audit_and_selective_dictionary_encoding(tmp_p
         _mutate_episodes(null_key_rows)
         with pytest.raises(pp.PrivacyAuditError, match="NULL relationship_key"):
             pp.audit_export_dir(rel_dir)
+
+        # Unlisted non-forbidden episode asserter absent from parent projected_relationships.asserted_by
+        unlisted_ab_rows = [dict(r) for r in base_rows]
+        unlisted_ab_rows[0]["asserted_by"] = "fjc:service"
+        _mutate_episodes(unlisted_ab_rows)
+        with pytest.raises(pp.PrivacyAuditError, match="unlisted episode asserter"):
+            pp.audit_export_dir(rel_dir)
+
+        # Per-key episode_count mismatch between projected_relationships and relationship_episodes
+        pr_path = rel_dir / "projected_relationships.parquet"
+        pr_orig_bytes = pr_path.read_bytes()
+        try:
+            ep_path.write_bytes(ep_orig_bytes)
+            pr_rows_mut = pq.read_table(pr_path).to_pylist()
+            pr_rows_mut[0]["episode_count"] = int(pr_rows_mut[0]["episode_count"]) + 5
+            pp._write_optimized_parquet(
+                pa.Table.from_pylist(pr_rows_mut, schema=pq.read_table(pr_path).schema),
+                pr_path,
+                pp.PUBLIC_TABLE_MAP["projected_relationships"].sort_keys,
+            )
+            with pytest.raises(pp.PrivacyAuditError, match="episode_count disagrees"):
+                pp.audit_export_dir(rel_dir)
+        finally:
+            pr_path.write_bytes(pr_orig_bytes)
     finally:
         ep_path.write_bytes(ep_orig_bytes)
 

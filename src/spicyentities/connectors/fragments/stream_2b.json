@@ -1,0 +1,243 @@
+{
+  "schemaVersion": "spicyentities.stream_fragment.v1",
+  "stream": "2B",
+  "worktree": "wt-2b-sec-irs-boards",
+  "branch": "feat/2b-sec-irs-boards",
+  "description": "Declarative Wave 2B additions for serialized 2-INT integration: SEC Section 16 (15 U.S.C. § 78p) officers & directors, bounded IRS Form 990 Part VII governance, and IRS Section 527 Form 8871 governance.",
+  "connectors": [
+    {
+      "name": "sec_s16",
+      "module": "spicyentities.connectors.sec_s16",
+      "class": "SecSection16Connector",
+      "export_tier": "public_clean",
+      "mint_tier": "tier1_minted"
+    },
+    {
+      "name": "irs990_part7",
+      "module": "spicyentities.connectors.irs990_part7",
+      "class": "Irs990Part7Connector",
+      "export_tier": "public_clean",
+      "mint_tier": "tier1_minted"
+    },
+    {
+      "name": "irs527_gov",
+      "module": "spicyentities.connectors.irs527_gov",
+      "class": "Irs527GovernanceConnector",
+      "export_tier": "public_clean",
+      "mint_tier": "tier1_minted"
+    }
+  ],
+  "rulings_py": {
+    "audience_rulings_add": {
+      "SEC_SECTION16_OFFICERS_DIRECTORS": {
+        "id": "owner-sec-section16-officers-directors@2026-12-23",
+        "description": "Under 15 U.S.C. § 78p (Section 16(a)), natural-person officers and directors of SEC-registered public issuers publish canonical display name (stripped of /ST/ suffix), sec_person CIK, and official director_of / officer_of role metadata when backed by >= 1 non-self, valid-period edge against a publishable SEC issuer. Natural-person ten_percent_owner_of edges, sec_reporting_trust/family vehicles, held sec-owner-kind items, and insider_other_role_of / former_insider_role_of remain strictly internal_evidence_only; zero residential addresses, SSNs, holdings, or trade values publish."
+      }
+    },
+    "rulings_add": {
+      "sec-s16-civic-crosslink-review": {
+        "section": 0,
+        "disposition": "held",
+        "text": "SEC Section 16 officer/director <-> publishable civic person candidate cross-link lacks Rule (i)/(ii) corroboration or collided across multiple publishable people/CIKs: held for blind audit to >= 0.99 Wilson LB"
+      },
+      "sec-s16-existing-merge-2int": {
+        "section": 0,
+        "disposition": "held",
+        "text": "Corroborated SEC Section 16 officer/director <-> publishable civic person cross-link touches an existing base seed-v68 sec_person entity: queued for serialized 2-INT redirect merge + positive judgement"
+      },
+      "irs990-part7-namesake-ambiguous": {
+        "section": 0,
+        "disposition": "held",
+        "text": "IRS Form 990 Part VII officer/director/trustee name matched multiple compatible publishable civic people: held without auto-linking distinct entities"
+      },
+      "irs527-director-namesake-ambiguous": {
+        "section": 0,
+        "disposition": "held",
+        "text": "IRS Section 527 Form 8871 director/officer name matched multiple compatible publishable civic people: held without auto-linking distinct entities"
+      }
+    },
+    "category_rulings_add": {
+      "sec-s16-civic-crosslink-review": "sec-s16-civic-crosslink-review",
+      "sec-s16-existing-merge-2int": "sec-s16-existing-merge-2int",
+      "irs990-part7-namesake-ambiguous": "irs990-part7-namesake-ambiguous",
+      "irs527-director-namesake-ambiguous": "irs527-director-namesake-ambiguous"
+    }
+  },
+  "guards_py": {
+    "contribution_table_patterns_add": [
+      "irs527_contribution%",
+      "irs527_form8872%",
+      "irs527_expenditure%",
+      "%8872%"
+    ],
+    "relationship_types_add": {
+      "nonprofit_officer_or_director_of": {
+        "subjects": [
+          "bioguide",
+          "lda_lobbyist",
+          "ct_witness_appearance",
+          "fec_candidate",
+          "senate_nomination",
+          "sec_person"
+        ],
+        "objects": [
+          "sam",
+          "sec",
+          "ipeds_unitid",
+          "ipeds_system",
+          "fdic_cert",
+          "ror",
+          "fec_committee",
+          "federal_agencies"
+        ],
+        "note": "Daniel Anderl Act: judicial systems (fjc, courtlistener_person, scdb_justice) strictly excluded."
+      },
+      "political_org_director_of": {
+        "subjects": [
+          "bioguide",
+          "lda_lobbyist",
+          "ct_witness_appearance",
+          "fec_candidate",
+          "senate_nomination",
+          "sec_person"
+        ],
+        "objects": [
+          "fec_committee",
+          "sam",
+          "sec",
+          "ipeds_unitid",
+          "ipeds_system",
+          "fdic_cert",
+          "ror",
+          "federal_agencies"
+        ],
+        "note": "Daniel Anderl Act: judicial systems (fjc, courtlistener_person, scdb_justice) strictly excluded."
+      }
+    },
+    "relationship_types_extend": {
+      "affiliated_organization": {
+        "subjects_add": [
+          "fec_committee",
+          "sam",
+          "sec",
+          "ipeds_unitid",
+          "ipeds_system",
+          "fdic_cert",
+          "ror",
+          "federal_agencies"
+        ],
+        "objects_add": [
+          "fec_committee",
+          "sam",
+          "sec",
+          "ipeds_unitid",
+          "ipeds_system",
+          "fdic_cert",
+          "ror",
+          "federal_agencies"
+        ]
+      },
+      "connected_organization": {
+        "subjects_add": [
+          "sam",
+          "sec",
+          "ipeds_unitid",
+          "ipeds_system",
+          "fdic_cert",
+          "ror",
+          "federal_agencies"
+        ],
+        "objects_add": [
+          "fec_committee",
+          "sam",
+          "sec",
+          "ipeds_unitid",
+          "ipeds_system",
+          "fdic_cert",
+          "ror",
+          "federal_agencies"
+        ]
+      }
+    },
+    "relationship_asserters_add": {
+      "irs990:part7-officers": "irs990_officers",
+      "irs527:directors": "irs527_directors",
+      "irs527:related-entities": "irs527_related_entities"
+    },
+    "relationship_audience_rules_add": {
+      "nonprofit_officer_or_director_of": "PUBLIC_FEDERAL_RECORDS",
+      "political_org_director_of": "PUBLIC_FEDERAL_RECORDS"
+    },
+    "sql_guards_add": [
+      {
+        "name": "guard:sec-section16-private-10pct-internal",
+        "target": "answers/projected-relationships",
+        "description": "Natural-person sec_person ten_percent_owner_of edges and sec_reporting_trust/family-vehicle edges MUST remain internal_evidence_only even if the same person is a publishable officer/director elsewhere or the trust redirected.",
+        "mustBe": 0,
+        "query": "SELECT COUNT(*) AS violations FROM entity_relationships AS e LEFT JOIN entity_identifiers AS si ON si.entity_kind = 'organization' AND si.source_system = e.subject_system AND si.source_identifier = e.subject_identifier LEFT JOIN entity_redirects AS sr ON sr.superseded_id = si.org_id LEFT JOIN organizations AS so ON so.org_id = COALESCE(sr.current_id, si.org_id) WHERE e.audience <> 'internal_evidence_only' AND ((e.relationship_type = 'ten_percent_owner_of' AND e.subject_system = 'sec_person') OR COALESCE(so.org_kind, '') = 'sec_reporting_trust')"
+      },
+      {
+        "name": "guard:no-uncorroborated-990-person-mint",
+        "target": "answers/entity-resolution",
+        "description": "IRS Form 990 Part VII and IRS Section 527 connectors NEVER mint new natural-person entities or primary person claims.",
+        "mustBe": 0,
+        "query": "SELECT COUNT(*) AS violations FROM bundle_identifier_claims WHERE entity_kind = 'person' AND (lower(claim_source) LIKE 'irs990%' OR lower(claim_source) LIKE 'irs527%')"
+      },
+      {
+        "name": "guard:no-judicial-private-boards",
+        "target": "answers/projected-relationships",
+        "description": "Daniel Anderl Judicial Security Act: judicial people (fjc, courtlistener_person, scdb_justice) cannot appear as subjects on nonprofit_officer_or_director_of or political_org_director_of edges.",
+        "mustBe": 0,
+        "query": "SELECT COUNT(*) AS violations FROM entity_relationships WHERE relationship_type IN ('nonprofit_officer_or_director_of', 'political_org_director_of') AND subject_system IN ('fjc', 'courtlistener_person', 'scdb_justice')"
+      }
+    ]
+  },
+  "existing_base_promotion_2int": {
+    "description": "Seed-v68 already holds 58,496 sec_person rows and RL4 standing edges as internal_evidence_only. During serialized 2-INT integration: (1) promote existing active non-quarantined sec_person entities holding >= 1 non-self director_of or officer_of edge against a publishable SEC issuer under SEC_SECTION16_OFFICERS_DIRECTORS, and promote their director_of/officer_of edges to publishable while preserving all sec_person ten_percent_owner_of, sec_reporting_trust, insider_other_role_of, and former_insider_role_of rows strictly as internal_evidence_only; (2) apply queued sec-s16-existing-merge-2int cross-links via redirect + positive judgement so existing seed-v68 sec_person entities merge cleanly into their corroborated publishable civic spine profiles.",
+    "ruling_id": "owner-sec-section16-officers-directors@2026-12-23",
+    "existing_merge_queue_category": "sec-s16-existing-merge-2int"
+  },
+  "lineage_md": [
+    {
+      "anchor": "sec-section16-officers-directors",
+      "pair": "sec_person (SEC Form 3/4/5) vs Bioguide / Senate LDA / CT Witnesses",
+      "asserting_source": "SEC EDGAR DERA Form 3/4/5 (SUBMISSION + REPORTINGOWNER)",
+      "copies_from": "Independent federal publisher",
+      "evidence": "SEC Form 3/4/5 insider filings are filed directly with SEC EDGAR under 15 U.S.C. § 78p, independent of congressional bioguide directories, Senate LDA lobbying disclosures, and congressional hearing witness records.",
+      "reading": "Independent issuer for revolving-door corroboration; natural-person 10% owners and family trusts remain strictly internal_evidence_only."
+    },
+    {
+      "anchor": "irs-form990-part7",
+      "pair": "IRS Form 990 Part VII vs IRS EO BMF / SAM / SEC / CT / LDA",
+      "asserting_source": "IRS TEOS Form 990 XML Part VII Section A (irs990_officers + irs990_filings)",
+      "copies_from": "Same IRS agency stream as IRS EO BMF; independent of SAM/SEC/CT/LDA",
+      "evidence": "Form 990 returns and IRS EO BMF share the same IRS EIN registry stream (so EIN agreement with BMF is not independent corroboration); cross-links to publishable civic people from Bioguide, LDA, CT witnesses, FEC candidates, or SEC Section 16 come from independent federal publishers.",
+      "reading": "Same-agency with EO BMF (require unique EIN + normalized org name agreement, never bare EIN merge); independent of non-IRS civic person registries."
+    },
+    {
+      "anchor": "irs-527-governance",
+      "pair": "IRS Section 527 (Form 8871 directors & related entities) vs FEC / SAM / SEC / CT / LDA",
+      "asserting_source": "IRS PolOrgsFullData Form 8871 (irs527_form8871, irs527_directors, irs527_related_entities)",
+      "copies_from": "Independent statutory filing stream (26 U.S.C. § 527 vs FECA)",
+      "evidence": "IRS Form 8871 political-organization notices are filed with the IRS separately from FEC Form 1 committee registrations; shared EINs across political committees and connected sponsors are common and never justify merging.",
+      "reading": "Independent of FEC/LDA/Bioguide/CT; irs527_contributions, irs527_form8872, and irs527_expenditures are strictly excluded under 52 U.S.C. 30111(a)(4)."
+    }
+  ],
+  "visual_reviews_required": [
+    {
+      "connector": "sec_s16",
+      "status": "complete",
+      "reference": "ACQ-RL4/VISUAL-REVIEW.md"
+    },
+    {
+      "connector": "irs990_part7",
+      "status": "required_before_2int_cutover",
+      "review_doc_path": "evaluation/visual-reviews/irs990-part7-visual-review.md"
+    },
+    {
+      "connector": "irs527_gov",
+      "status": "required_before_2int_cutover",
+      "review_doc_path": "evaluation/visual-reviews/irs527-gov-visual-review.md"
+    }
+  ]
+}

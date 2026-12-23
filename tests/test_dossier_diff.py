@@ -1072,9 +1072,19 @@ def _export_v2_release(
 class _LoopbackFileServer:
     """Loopback ThreadingHTTPServer supporting HEAD, Range GET (206), User-Agent logging, and optional 302."""
 
-    def __init__(self, root_dir: Path, *, redirect_paths: set[str] | None = None) -> None:
+    def __init__(
+        self,
+        root_dir: Path,
+        *,
+        redirect_paths: Mapping[str, str] | set[str] | None = None,
+    ) -> None:
         self.root_dir = root_dir.resolve()
-        self.redirect_paths = redirect_paths or set()
+        if isinstance(redirect_paths, Mapping):
+            self.redirect_map: dict[str, str] = dict(redirect_paths)
+        elif redirect_paths:
+            self.redirect_map = {p: "/elsewhere" for p in redirect_paths}
+        else:
+            self.redirect_map = {}
         self.requests: list[dict[str, Any]] = []
         self._lock = threading.Lock()
         server_ref = self
@@ -1090,9 +1100,9 @@ class _LoopbackFileServer:
                     server_ref.requests.append(
                         {"method": self.command, "path": self.path, "user_agent": ua, "range": rng}
                     )
-                if self.path in server_ref.redirect_paths:
+                if self.path in server_ref.redirect_map:
                     self.send_response(302)
-                    self.send_header("Location", "/elsewhere")
+                    self.send_header("Location", server_ref.redirect_map[self.path])
                     self.end_headers()
                     return
                 rel = self.path.lstrip("/")
@@ -1251,6 +1261,19 @@ def _export_iceberg_sidecar(
             }
         )
 
+    rm_rel = f"ddk-catalogs/spicyentities/releases/{release_hex}/catalog/release.manifest.json"
+    rm_path = root / rm_rel
+    rm_path.parent.mkdir(parents=True, exist_ok=True)
+    rm_doc = {
+        "schema_version": "ddk-remote-pointer-v1",
+        "dataset": "spicyentities",
+        "release_id": release_hex,
+        "logical_tables": [{"table_name": s["table_name"]} for s in snaps],
+        "iceberg_snapshots": snaps,
+    }
+    rm_bytes = json.dumps(rm_doc, indent=2, sort_keys=True).encode("utf-8")
+    rm_path.write_bytes(rm_bytes)
+
     ptr_path = root / "ddk-catalogs" / "spicyentities" / "current.json"
     ptr_path.parent.mkdir(parents=True, exist_ok=True)
     ptr_doc = {
@@ -1259,6 +1282,11 @@ def _export_iceberg_sidecar(
         "release_id": release_hex,
         "lock_sha256": v1_manifest["lockSha256"],
         "published_at": v1_manifest["publishedAt"],
+        "release_manifest": {
+            "remote_key": rm_rel,
+            "sha256": sha256(rm_bytes).hexdigest(),
+            "size": len(rm_bytes),
+        },
         "iceberg_snapshots": snaps,
     }
     ptr_path.write_text(json.dumps(ptr_doc, indent=2, sort_keys=True), encoding="utf-8")
@@ -1959,7 +1987,652 @@ def test_zero_hardcoded_private_paths() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6. Read-only live seed-v68 latency smoke (< 50 ms warm!)
+# 6. Blind-review P0 / P1 / P2 regression tests (all 10 findings)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_1_iceberg_ssrf_local_disk_cross_origin_and_release_manifest(tmp_path: Path) -> None:
+    clear_source_cache()
+    dataset = _build_fixture_dataset(inject_private_leaks=False)
+    srv_a_root = tmp_path / "srv_a"
+    srv_b_root = tmp_path / "srv_b"
+    srv_a_root.mkdir()
+    srv_b_root.mkdir()
+    secret_file = srv_b_root / "secret.parquet"
+    pq.write_table(pa.table({"x": [1]}), secret_file)
+
+    with _LoopbackFileServer(srv_a_root) as srv_a, _LoopbackFileServer(srv_b_root) as srv_b:
+        _export_v1_release(srv_a_root, dataset, base_url=srv_a.base_url, prefix="releases/ice-p0")
+        ptr_path = _export_iceberg_sidecar(srv_a_root, srv_a_root, srv_a.base_url)
+        base_ptr = json.loads(ptr_path.read_text(encoding="utf-8"))
+
+        # 1a. Tampered release_manifest SHA-256 fails closed!
+        bad_rm_sha = json.loads(json.dumps(base_ptr))
+        bad_rm_sha["release_manifest"]["sha256"] = "0" * 64
+        (srv_a_root / "bad_rm_sha.json").write_text(json.dumps(bad_rm_sha), encoding="utf-8")
+        with pytest.raises(DossierSourceError, match="release_manifest SHA-256 mismatch"):
+            dossier(
+                "org:acme",
+                source=DossierSource(
+                    iceberg_pointer_url=f"{srv_a.base_url}/bad_rm_sha.json",
+                    allow_insecure_http=True,
+                ),
+            )
+
+        # 1b. Cross-origin release_manifest URL fails closed and never contacts srv_b!
+        bad_rm_orig = json.loads(json.dumps(base_ptr))
+        bad_rm_orig["release_manifest"]["url"] = f"{srv_b.base_url}/secret.parquet"
+        (srv_a_root / "bad_rm_orig.json").write_text(json.dumps(bad_rm_orig), encoding="utf-8")
+        with pytest.raises(DossierSourceError, match="cross-origin"):
+            dossier(
+                "org:acme",
+                source=DossierSource(
+                    iceberg_pointer_url=f"{srv_a.base_url}/bad_rm_orig.json",
+                    allow_insecure_http=True,
+                ),
+            )
+        assert srv_b.requests == []
+
+        # 1c. Helper to rewrite entity_resolution's Avro manifest data_file.file_path + re-pin metadata_sha256
+        def _build_malicious_iceberg_pointer(name: str, malicious_data_file_path: str) -> str:
+            rel_hex = base_ptr["release_id"]
+            short_id = rel_hex[:16]
+            er_pq = srv_a_root / "releases" / "ice-p0" / "entity_resolution.parquet"
+            ice_schema = _arrow_schema_to_iceberg_schema(pq.ParquetFile(er_pq).schema_arrow)
+            man_rel = f"evil/{name}/manifest.avro"
+            ml_rel = f"evil/{name}/snap.avro"
+            meta_rel = f"evil/{name}/meta.json"
+            (srv_a_root / "evil" / name).mkdir(parents=True, exist_ok=True)
+            man_bytes, ml_bytes = ddk_sidecar.build_iceberg_v2_manifest_and_list(
+                iceberg_schema=ice_schema,
+                snapshot_id=777,
+                data_file_url=malicious_data_file_path,
+                file_size_in_bytes=123,
+                record_count=1,
+                manifest_url=f"{srv_a.base_url}/{man_rel}",
+            )
+            (srv_a_root / man_rel).write_bytes(man_bytes)
+            (srv_a_root / ml_rel).write_bytes(ml_bytes)
+            orig_meta_path = (
+                srv_a_root
+                / "ddk-catalogs"
+                / "spicyentities"
+                / "releases"
+                / rel_hex
+                / "iceberg"
+                / "entity_resolution"
+                / "metadata"
+                / f"{short_id}.metadata.json"
+            )
+            meta_doc = json.loads(orig_meta_path.read_text(encoding="utf-8"))
+            meta_doc["current-snapshot-id"] = 777
+            meta_doc["snapshots"][0]["snapshot-id"] = 777
+            meta_doc["snapshots"][0]["manifest-list"] = f"{srv_a.base_url}/{ml_rel}"
+            meta_bytes = json.dumps(meta_doc, sort_keys=True).encode("utf-8")
+            (srv_a_root / meta_rel).write_bytes(meta_bytes)
+
+            ptr = json.loads(json.dumps(base_ptr))
+            for snap in ptr["iceberg_snapshots"]:
+                if snap["table_name"] == "entity_resolution":
+                    snap["metadata_location"] = f"{srv_a.base_url}/{meta_rel}"
+                    snap["metadata_sha256"] = sha256(meta_bytes).hexdigest()
+                    snap["manifest_list"] = f"{srv_a.base_url}/{ml_rel}"
+            ptr_file = srv_a_root / f"evil_{name}_current.json"
+            ptr_file.write_text(json.dumps(ptr), encoding="utf-8")
+            return f"{srv_a.base_url}/evil_{name}_current.json"
+
+        # Local-disk path in Iceberg data_file MUST fail closed!
+        local_disk_ptr = _build_malicious_iceberg_pointer("local_disk", str(secret_file))
+        with pytest.raises(DossierSourceError, match="Unsupported URL scheme"):
+            dossier(
+                "org:acme",
+                source=DossierSource(iceberg_pointer_url=local_disk_ptr, allow_insecure_http=True),
+            )
+
+        # file:// URI in Iceberg data_file MUST fail closed!
+        file_uri_ptr = _build_malicious_iceberg_pointer("file_uri", secret_file.as_uri())
+        with pytest.raises(DossierSourceError, match="Unsupported URL scheme"):
+            dossier(
+                "org:acme",
+                source=DossierSource(iceberg_pointer_url=file_uri_ptr, allow_insecure_http=True),
+            )
+
+        # Cross-origin URL in Iceberg data_file MUST fail closed and NEVER touch srv_b!
+        cross_origin_ptr = _build_malicious_iceberg_pointer("cross_orig", f"{srv_b.base_url}/secret.parquet")
+        with pytest.raises(DossierSourceError, match="cross-origin"):
+            dossier(
+                "org:acme",
+                source=DossierSource(iceberg_pointer_url=cross_origin_ptr, allow_insecure_http=True),
+            )
+        assert srv_b.requests == []
+
+        # Also verify pure-remote DuckDB handle blocks LocalFileSystem directly!
+        handle = dossier_mod._open_source(
+            DossierSource(
+                iceberg_pointer_url=f"{srv_a.base_url}/ddk-catalogs/spicyentities/current.json",
+                allow_insecure_http=True,
+            )
+        )
+        with pytest.raises(Exception, match="LocalFileSystem"):
+            handle.con.execute(f"SELECT * FROM read_parquet('{secret_file}')").fetchall()
+
+
+def test_p0_2_remote_parquet_302_redirect_blocked_fail_closed(tmp_path: Path) -> None:
+    clear_source_cache()
+    dataset = _build_fixture_dataset(inject_private_leaks=False)
+    srv_a_root = tmp_path / "redir_a"
+    srv_b_root = tmp_path / "redir_b"
+    srv_a_root.mkdir()
+    srv_b_root.mkdir()
+    (srv_b_root / "stolen.parquet").write_bytes(b"PAR1")
+
+    with _LoopbackFileServer(srv_b_root) as srv_b:
+        redirect_target = f"{srv_b.base_url}/stolen.parquet"
+        redirect_map = {"/releases/redir-v2/organizations.parquet": redirect_target}
+        with _LoopbackFileServer(srv_a_root, redirect_paths=redirect_map) as srv_a:
+            _export_v2_release(
+                srv_a_root,
+                dataset,
+                base_url=srv_a.base_url,
+                prefix="releases/redir-v2",
+            )
+            pub_url = f"{srv_a.base_url}/publication.v2.json"
+            with pytest.raises(DossierSourceError, match="redirect"):
+                dossier(
+                    "org:acme",
+                    source=DossierSource(publication_url=pub_url, allow_insecure_http=True),
+                )
+            # Crucially, DuckDB httpfs NEVER followed the 302 to srv_b!
+            assert srv_b.requests == []
+
+        # Also verify Iceberg pointer data_file 302 redirect is blocked fail-closed!
+        clear_source_cache()
+        ice_a_root = tmp_path / "redir_ice_a"
+        ice_a_root.mkdir()
+        ice_redirect_map = {"/releases/redir-ice/organizations.parquet": redirect_target}
+        with _LoopbackFileServer(ice_a_root, redirect_paths=ice_redirect_map) as srv_ice:
+            _export_v1_release(
+                ice_a_root,
+                dataset,
+                base_url=srv_ice.base_url,
+                prefix="releases/redir-ice",
+            )
+            _export_iceberg_sidecar(ice_a_root, ice_a_root, srv_ice.base_url)
+            with pytest.raises(DossierSourceError, match="redirect"):
+                dossier(
+                    "org:acme",
+                    source=DossierSource(
+                        iceberg_pointer_url=f"{srv_ice.base_url}/ddk-catalogs/spicyentities/current.json",
+                        allow_insecure_http=True,
+                    ),
+                )
+            assert srv_b.requests == []
+
+
+def test_p0_3_all_five_fail_open_privacy_bypasses_closed(tmp_path: Path) -> None:
+    clear_source_cache()
+    dataset = _build_fixture_dataset(inject_private_leaks=True)
+
+    # Set organizations.parent_org_id on org:acme to internal org:secret_internal!
+    for org in dataset["organizations"]:
+        if org["org_id"] == "org:acme":
+            org["parent_org_id"] = "org:secret_internal"
+
+    # Add a ghost internal redirect whose superseded_id is NOT even present in entity_resolution!
+    dataset["entity_redirects"].append(
+        {
+            "superseded_id": "org:ghost_internal_not_in_res",
+            "entity_kind": "organization",
+            "current_id": "org:acme",
+            "reason": "merged",
+            "since": date(2025, 1, 1),
+        }
+    )
+
+    # Add government_units with a publishable unit pointing to an internal parent_gov_unit_id!
+    gov_schema = pa.schema(
+        [
+            ("gov_unit_id", pa.string()),
+            ("unit_kind", pa.string()),
+            ("canonical_name", pa.string()),
+            ("parent_gov_unit_id", pa.string()),
+            ("valid_from", pa.date32()),
+            ("valid_through", pa.date32()),
+            ("audience", pa.string()),
+        ]
+    )
+    gov_rows = [
+        {
+            "gov_unit_id": "gov_unit:pub_court",
+            "unit_kind": "state_court",
+            "canonical_name": "Public Court",
+            "parent_gov_unit_id": "gov_unit:secret_parent",
+            "valid_from": date(2000, 1, 1),
+            "valid_through": None,
+            "audience": "publishable",
+        },
+        {
+            "gov_unit_id": "gov_unit:secret_parent",
+            "unit_kind": "state_court",
+            "canonical_name": "Secret Internal Unit",
+            "parent_gov_unit_id": None,
+            "valid_from": date(2000, 1, 1),
+            "valid_through": None,
+            "audience": "internal_evidence_only",
+        },
+    ]
+    dataset["entity_resolution"].extend(
+        [
+            {
+                "entity_id": "gov_unit:pub_court",
+                "entity_kind": "gov_unit",
+                "status": "active",
+                "resolution_status": "current",
+                "current_entity_id": "gov_unit:pub_court",
+                "successor_entity_ids": None,
+                "current_successor_entity_ids": "gov_unit:pub_court",
+                "audience": "publishable",
+                "as_of": date(2026, 12, 1),
+            },
+            {
+                "entity_id": "gov_unit:secret_parent",
+                "entity_kind": "gov_unit",
+                "status": "active",
+                "resolution_status": "current",
+                "current_entity_id": "gov_unit:secret_parent",
+                "successor_entity_ids": None,
+                "current_successor_entity_ids": "gov_unit:secret_parent",
+                "audience": "internal_evidence_only",
+                "as_of": date(2026, 12, 1),
+            },
+        ]
+    )
+
+    v1_dir = _export_v1_release(tmp_path / "p03_full", dataset)
+    # Attach government_units table to v1 manifest
+    gov_rel = "releases/test-v1/government_units.parquet"
+    gov_stats = _write_parquet_file(v1_dir / gov_rel, gov_rows, gov_schema)
+    mpath = v1_dir / "publication.v1.json"
+    mdoc = json.loads(mpath.read_text(encoding="utf-8"))
+    mdoc["tables"]["government_units"] = {
+        "audience": "publishable",
+        "path": gov_rel,
+        "url": f"https://data.spicygov.ai/spicyentities/{gov_rel}",
+        **gov_stats,
+    }
+    mpath.write_text(json.dumps(mdoc, indent=2, sort_keys=True), encoding="utf-8")
+
+    src = DossierSource(public_dir=v1_dir)
+
+    # Bypass 3a: organizations.parent_org_id pointing to internal org MUST be nulled!
+    d_acme = dossier("org:acme", source=src)
+    assert d_acme["entity"]["parent_org_id"] is None
+    # Bypass 2a: ghost redirect NOT in publishable entity_resolution MUST NOT appear in redirected_from!
+    assert "org:ghost_internal_not_in_res" not in d_acme["resolution"]["redirected_from"]
+    assert "org:secret_internal" not in d_acme["resolution"]["redirected_from"]
+    assert d_acme["resolution"]["redirected_from"] == ["org:acme_old"]
+    # Bypass 2b: querying ghost internal redirect directly MUST return found=False!
+    d_ghost = dossier("org:ghost_internal_not_in_res", source=src)
+    assert d_ghost["found"] is False
+
+    # Bypass 3b: government_units.parent_gov_unit_id pointing to internal gov_unit MUST be nulled!
+    d_gov = dossier("gov_unit:pub_court", source=src)
+    assert d_gov["found"] is True
+    assert d_gov["entity"]["parent_gov_unit_id"] is None
+
+    # Bypass 1 & 4: Manifest omitting entity_resolution MUST STILL fail closed on lifecycle_events & redirects!
+    no_res_dir = _export_v1_release(tmp_path / "p03_no_res", dataset, lock_sha256="c" * 64)
+    no_res_mpath = no_res_dir / "publication.v1.json"
+    no_res_doc = json.loads(no_res_mpath.read_text(encoding="utf-8"))
+    del no_res_doc["tables"]["entity_resolution"]
+    no_res_mpath.write_text(json.dumps(no_res_doc), encoding="utf-8")
+
+    d_no_res = dossier("org:acme", source=DossierSource(public_dir=no_res_dir))
+    assert d_no_res["found"] is True
+    assert d_no_res["entity"]["parent_org_id"] is None
+    assert "org:secret_internal" not in json.dumps(d_no_res)
+    assert "org:ghost_internal_not_in_res" not in json.dumps(d_no_res)
+    for evt in d_no_res["lifecycle_events"]:
+        assert evt["related_entity_id"] != "org:secret_internal"
+
+    clean_prev_dir = _export_v1_release(
+        tmp_path / "p03_clean_prev",
+        _build_fixture_dataset(inject_private_leaks=False),
+        lock_sha256="d" * 64,
+    )
+    diff_no_res = power_diff(DossierSource(public_dir=clean_prev_dir), DossierSource(public_dir=no_res_dir))
+    assert "org:secret_internal" not in json.dumps(diff_no_res)
+    assert "org:ghost_internal_not_in_res" not in json.dumps(diff_no_res)
+
+    # Bypass 5: power_diff when ALL entity tables (people/organizations/government_units) are omitted
+    # MUST fail closed (0 edges emitted instead of skipping endpoint semi-joins)!
+    no_ent_dir = _export_v1_release(tmp_path / "p03_no_ent", dataset, lock_sha256="e" * 64)
+    no_ent_mpath = no_ent_dir / "publication.v1.json"
+    no_ent_doc = json.loads(no_ent_mpath.read_text(encoding="utf-8"))
+    del no_ent_doc["tables"]["people"]
+    del no_ent_doc["tables"]["organizations"]
+    no_ent_mpath.write_text(json.dumps(no_ent_doc), encoding="utf-8")
+    diff_no_ent = power_diff(DossierSource(public_dir=clean_prev_dir), DossierSource(public_dir=no_ent_dir))
+    assert diff_no_ent["edges_added"] == []
+    assert "person:secret_private" not in json.dumps(diff_no_ent)
+
+
+def test_p1_4_glob_metachars_and_mixed_mode_power_diff_isolation(tmp_path: Path) -> None:
+    clear_source_cache()
+    dataset = _build_fixture_dataset(inject_private_leaks=False)
+
+    # 4a. Manifest rel_path containing glob metacharacters MUST be rejected fail-closed!
+    bad_glob_dir = _export_v1_release(tmp_path / "glob_bad", dataset)
+    mpath = bad_glob_dir / "publication.v1.json"
+    doc = json.loads(mpath.read_text(encoding="utf-8"))
+    doc["tables"]["people"]["path"] = "releases/test-v1/people*.parquet"
+    mpath.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(DossierSourceError, match="Glob metacharacters"):
+        dossier("person:alice", source=DossierSource(public_dir=bad_glob_dir))
+
+    # 4b. Local public_dir whose directory path contains glob metacharacters [1]*? works cleanly!
+    weird_root = tmp_path / "dir[1]*?bracket"
+    _export_v2_release(weird_root, dataset)
+    d_weird = dossier("org:acme", source=DossierSource(public_dir=weird_root))
+    assert d_weird["found"] is True
+    assert d_weird["entity"]["canonical_name"] == "Acme Defense Corp"
+    diff_weird = power_diff(DossierSource(public_dir=weird_root), DossierSource(public_dir=weird_root))
+    assert all(v == 0 for v in diff_weird["summary"].values())
+
+    # 4c. Mixed-mode power_diff (local prev vs HTTP-Range curr, and reverse) stays strictly isolated!
+    curr_data = _build_fixture_dataset(inject_private_leaks=False)
+    curr_data["organizations"].append(
+        {
+            "org_id": "org:mixed_new",
+            "canonical_name": "Mixed Mode Corp",
+            "org_kind": "corporation",
+            "parent_org_id": None,
+            "state": "NY",
+            "country": "US",
+            "status": "active",
+            "audience": "publishable",
+        }
+    )
+    curr_data["entity_resolution"].append(
+        {
+            "entity_id": "org:mixed_new",
+            "entity_kind": "organization",
+            "status": "active",
+            "resolution_status": "current",
+            "current_entity_id": "org:mixed_new",
+            "successor_entity_ids": None,
+            "current_successor_entity_ids": "org:mixed_new",
+            "audience": "publishable",
+            "as_of": date(2026, 12, 20),
+        }
+    )
+    local_prev = _export_v1_release(tmp_path / "mix_prev", dataset, lock_sha256="1" * 64)
+    srv_root = tmp_path / "mix_remote_curr"
+    srv_root.mkdir()
+    with _LoopbackFileServer(srv_root) as srv:
+        _export_v2_release(srv_root, curr_data, base_url=srv.base_url, lock_sha256="2" * 64)
+        remote_curr_src = DossierSource(
+            publication_url=f"{srv.base_url}/publication.v2.json",
+            allow_insecure_http=True,
+        )
+        local_prev_src = DossierSource(public_dir=local_prev)
+        mixed = power_diff(local_prev_src, remote_curr_src)
+        local_ref = power_diff(local_prev_src, DossierSource(public_dir=srv_root))
+        assert mixed == local_ref
+        assert [e["entity_id"] for e in mixed["entities_added"]] == ["org:mixed_new"]
+
+
+def test_p1_5_depth1_parents_mixed_date_and_none_valid_from(tmp_path: Path) -> None:
+    clear_source_cache()
+    dataset = _build_fixture_dataset(inject_private_leaks=False)
+    # Add a second depth-1 ultimate_parent edge with valid_from=None alongside an existing date!
+    edge_none_vf = _make_rel_row(
+        rkey="rk:up:acme->fund10:none_vf",
+        rtype="ultimate_parent",
+        skind="organization",
+        sid="org:acme",
+        okind="organization",
+        oid="org:fund10",
+        valid_from=None,  # type: ignore[arg-type]
+    )
+    edge_none_vf["valid_from"] = None
+    dataset["projected_relationships"].append(edge_none_vf)
+    v1_dir = _export_v1_release(tmp_path / "p15_none_vf", dataset)
+
+    d = dossier("org:acme", source=DossierSource(public_dir=v1_dir))
+    parent_ids = {p["entity_id"] for p in d["ownership_tree"]["parents"] if p["depth"] == 1}
+    assert {"org:parent1", "org:fund10"}.issubset(parent_ids)
+
+
+def test_p1_6_power_diff_ended_and_reopened_when_newly_conflicted(tmp_path: Path) -> None:
+    clear_source_cache()
+    prev_data = _build_fixture_dataset(inject_private_leaks=False)
+    curr_data = _build_fixture_dataset(inject_private_leaks=False)
+
+    for rel in curr_data["projected_relationships"]:
+        # Ended AND newly conflicted simultaneously
+        if rel["relationship_key"] == "rk:dir:alice->acme":
+            rel["is_current"] = False
+            rel["valid_through"] = date(2026, 12, 10)
+            rel["conflict"] = True
+        # Reopened AND newly conflicted simultaneously
+        elif rel["relationship_key"] == "rk:dir:bob->acme:hist":
+            rel["is_current"] = True
+            rel["valid_through"] = None
+            rel["conflict"] = True
+
+    prev_dir = _export_v1_release(tmp_path / "p16_prev", prev_data, lock_sha256="a" * 64)
+    curr_dir = _export_v1_release(tmp_path / "p16_curr", curr_data, lock_sha256="b" * 64)
+    diff = power_diff(DossierSource(public_dir=prev_dir), DossierSource(public_dir=curr_dir))
+
+    ended_map = {e["relationship_key"]: e for e in diff["edges_ended"]}
+    reopened_map = {e["relationship_key"]: e for e in diff["edges_reopened"]}
+    conf_keys = {e["relationship_key"] for e in diff["edges_newly_conflicted"]}
+
+    assert "rk:dir:alice->acme" in ended_map
+    assert ended_map["rk:dir:alice->acme"]["conflict"] is True
+    assert "rk:dir:bob->acme:hist" in reopened_map
+    assert reopened_map["rk:dir:bob->acme:hist"]["conflict"] is True
+    assert {"rk:dir:alice->acme", "rk:dir:bob->acme:hist"}.issubset(conf_keys)
+
+    md = render_power_diff_markdown(diff)
+    assert "conflict=true" in md
+
+
+def test_p1_7_power_diff_buckets_not_starved_by_limit_per_category(tmp_path: Path) -> None:
+    clear_source_cache()
+    prev_data = _build_fixture_dataset(inject_private_leaks=False)
+    curr_data = _build_fixture_dataset(inject_private_leaks=False)
+
+    # Add 3 director_of edges (alphabetically first!) + 1 lobbies_for + 1 sanctioned_by + 1 ultimate_parent
+    added_edges = [
+        _make_rel_row(
+            rkey=f"rk:dir:new_{i}",
+            rtype="director_of",
+            skind="person",
+            sid="person:alice",
+            okind="organization",
+            oid="org:sub1",
+        )
+        for i in range(3)
+    ] + [
+        _make_rel_row(
+            rkey="rk:lob:new_bucket",
+            rtype="lobbies_for",
+            skind="organization",
+            sid="org:lobby_firm",
+            okind="organization",
+            oid="org:sub1",
+        ),
+        _make_rel_row(
+            rkey="rk:sanc:new_bucket",
+            rtype="sanctioned_by",
+            skind="organization",
+            sid="org:sub1",
+            okind="organization",
+            oid="org:ofac",
+        ),
+        _make_rel_row(
+            rkey="rk:up:new_bucket",
+            rtype="ultimate_parent",
+            skind="organization",
+            sid="org:fund10",
+            okind="organization",
+            oid="org:parent1",
+        ),
+    ]
+    for e in added_edges:
+        curr_data["projected_relationships"].append(e)
+        curr_data["relationship_episodes"].append(_make_episode_row(e, f"loc:{e['relationship_key']}"))
+
+    prev_dir = _export_v1_release(tmp_path / "p17_prev", prev_data, lock_sha256="a" * 64)
+    curr_dir = _export_v1_release(tmp_path / "p17_curr", curr_data, lock_sha256="b" * 64)
+    diff = power_diff(
+        DossierSource(public_dir=prev_dir),
+        DossierSource(public_dir=curr_dir),
+        limit_per_category=2,
+    )
+
+    assert len(diff["edges_added"]) == 2
+    assert diff["summary"]["edges_added"] == 6
+    # None of the later-alphabet buckets are starved, AND all carry enriched names + locators!
+    assert [e["relationship_key"] for e in diff["buckets"]["lobbying"]] == ["rk:lob:new_bucket"]
+    assert diff["buckets"]["lobbying"][0]["object"]["canonical_name"] == "Acme Sub LLC"
+    assert diff["buckets"]["lobbying"][0]["locators"] == ["loc:rk:lob:new_bucket"]
+    assert [e["relationship_key"] for e in diff["buckets"]["sanctions_exclusions"]] == ["rk:sanc:new_bucket"]
+    assert [e["relationship_key"] for e in diff["buckets"]["ownership"]] == ["rk:up:new_bucket"]
+    assert diff["buckets"]["ownership"][0]["locators"] == ["loc:rk:up:new_bucket"]
+
+
+def test_p2_8_diff_id_distinguishes_none_from_empty_list(tmp_path: Path) -> None:
+    clear_source_cache()
+    dataset = _build_fixture_dataset(inject_private_leaks=False)
+    v1_dir = _export_v1_release(tmp_path / "p28", dataset)
+    src = DossierSource(public_dir=v1_dir)
+
+    d_none = power_diff(src, src, entity_ids=None)
+    d_empty = power_diff(src, src, entity_ids=[])
+    d_rt_empty = power_diff(src, src, relationship_types=[])
+
+    assert d_none["diff_id"] != d_empty["diff_id"]
+    assert d_none["diff_id"] != d_rt_empty["diff_id"]
+    assert d_empty["diff_id"] != d_rt_empty["diff_id"]
+
+
+def test_p2_9_forbidden_sidecar_table_names_rejected(tmp_path: Path) -> None:
+    clear_source_cache()
+    dataset = _build_fixture_dataset(inject_private_leaks=False)
+    for bad_name in (
+        "entity_relationships",
+        "entity-relationships",
+        "identifier_attributes",
+        "acquisitions",
+        "originals",
+        "normalized_entity_names",
+        "normalized-entity-names",
+    ):
+        dpath = _export_v1_release(tmp_path / f"p29_{bad_name}", dataset)
+        mpath = dpath / "publication.v1.json"
+        doc = json.loads(mpath.read_text(encoding="utf-8"))
+        doc["tables"][bad_name] = doc["tables"]["people"]
+        mpath.write_text(json.dumps(doc), encoding="utf-8")
+        with pytest.raises(PrivacyViolationError, match="forbidden internal table"):
+            dossier("org:acme", source=DossierSource(public_dir=dpath))
+
+
+def test_p2_10_v2_partition_keys_conflict_parent_and_cap_after_privacy(tmp_path: Path) -> None:
+    clear_source_cache()
+    dataset = _build_fixture_dataset(inject_private_leaks=False)
+
+    # 10a. v2 part missing a declared partitionKey MUST fail closed!
+    v2_bad = _export_v2_release(tmp_path / "p210_v2_keys", dataset)
+    mpath = v2_bad / "publication.v2.json"
+    doc = json.loads(mpath.read_text(encoding="utf-8"))
+    del doc["tables"]["projected_relationships"]["parts"][0]["partitionValues"]["shard_bucket"]
+    mpath.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(DossierSourceError, match="partitionValues keys"):
+        dossier("org:acme", source=DossierSource(public_dir=v2_bad))
+
+    # 10b. Parallel conflicted edge org:acme -> org:parent1 MUST flag conflict=True AND stop grandparent traversal!
+    dataset_conf = _build_fixture_dataset(inject_private_leaks=False)
+    conf_edge = _make_rel_row(
+        rkey="rk:up:acme->parent1:conflict",
+        rtype="ultimate_parent",
+        skind="organization",
+        sid="org:acme",
+        okind="organization",
+        oid="org:parent1",
+        conflict=True,
+    )
+    dataset_conf["projected_relationships"].append(conf_edge)
+    dataset_conf["relationship_episodes"].append(_make_episode_row(conf_edge, "loc:conflict:parent1"))
+    v1_conf = _export_v1_release(tmp_path / "p210_conf_parent", dataset_conf)
+    d_conf = dossier("org:acme", source=DossierSource(public_dir=v1_conf))
+    p_map = {p["entity_id"]: p for p in d_conf["ownership_tree"]["parents"]}
+    assert p_map["org:parent1"]["conflict"] is True
+    assert "loc:conflict:parent1" in p_map["org:parent1"]["locators"]
+    assert "org:grandparent" not in p_map
+
+    # 10c. Non-publishable counterparties MUST be filtered BEFORE max_relationships_per_type cap!
+    dataset_cap = _build_fixture_dataset(inject_private_leaks=False)
+    # Remove existing director_of edges for org:acme, add 2 malformed internal counterparties sorting
+    # BEFORE person:z_public!
+    dataset_cap["projected_relationships"] = [
+        r for r in dataset_cap["projected_relationships"] if r["relationship_type"] != "director_of"
+    ]
+    for idx in range(2):
+        pid = f"person:00_internal_{idx}"
+        dataset_cap["people"].append(
+            {
+                "person_id": pid,
+                "canonical_name": f"Internal {idx}",
+                "normalized_name": f"internal {idx}",
+                "birth_year": 1980,
+                "primary_role": "sec_insider",
+                "status": "active",
+                "audience": "internal_evidence_only",
+            }
+        )
+        dataset_cap["projected_relationships"].append(
+            _make_rel_row(
+                rkey=f"rk:dir:int_{idx}",
+                rtype="director_of",
+                skind="person",
+                sid=pid,
+                okind="organization",
+                oid="org:acme",
+                audience="publishable",
+            )
+        )
+    dataset_cap["people"].append(
+        {
+            "person_id": "person:zz_public",
+            "canonical_name": "Zed Public",
+            "normalized_name": "zed public",
+            "birth_year": 1970,
+            "primary_role": "legislator",
+            "status": "active",
+            "audience": "publishable",
+        }
+    )
+    dataset_cap["projected_relationships"].append(
+        _make_rel_row(
+            rkey="rk:dir:zz_pub",
+            rtype="director_of",
+            skind="person",
+            sid="person:zz_public",
+            okind="organization",
+            oid="org:acme",
+            audience="publishable",
+        )
+    )
+    v1_cap = _export_v1_release(tmp_path / "p210_cap", dataset_cap)
+    d_cap = dossier("org:acme", source=DossierSource(public_dir=v1_cap), max_relationships_per_type=1)
+    assert [r["counterparty"]["entity_id"] for r in d_cap["leadership_and_roles"]] == ["person:zz_public"]
+
+
+# ---------------------------------------------------------------------------
+# 7. Read-only live seed-v68 latency smoke (< 50 ms warm!)
 # ---------------------------------------------------------------------------
 
 

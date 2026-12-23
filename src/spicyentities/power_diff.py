@@ -5,9 +5,20 @@ local ``publication.v1/v2`` Parquet exports, remote HTTPS Range ``publication.v1
 or remote Iceberg pointers (``iceberg_scan``), producing a deterministic
 ``spicyentities.power_diff.v1`` structured diff and optional Markdown digest.
 
+Security & isolation invariants:
+- Pure-local diffs run on a hardened DuckDB connection (``allowed_paths`` +
+  ``enable_external_access=false`` + ``lock_configuration=true``).
+- Pure-remote diffs run on a hardened remote DuckDB connection
+  (``disabled_filesystems='LocalFileSystem'`` + ``allow_persistent_secrets=false`` +
+  ``lock_configuration=true``) with no-redirect URL preflight.
+- Mixed-mode diffs (one side local, one side remote) NEVER open a shared unconstrained DuckDB
+  connection: each side reads strictly on its own isolated hardened connection into Arrow tables,
+  and the set diff runs on a third locked in-memory DuckDB connection
+  (``enable_external_access=false`` + ``lock_configuration=true``).
+
 Privacy invariant (fail-closed): every queried table on both releases enforces
-``audience = 'publishable'``. Private individuals and ``internal_evidence_only`` entities,
-redirects, edges, and episode locators are excluded fail-closed and never appear in diffs.
+``audience = 'publishable'`` via positive allowlists. Private individuals and
+``internal_evidence_only`` entities, redirects, edges, and episode locators never appear in diffs.
 """
 
 from __future__ import annotations
@@ -22,10 +33,13 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
+import pyarrow as pa
 
 from .dossier import (
     DEFAULT_USER_AGENT,
     DossierSource,
+    _make_hardened_local_connection,
+    _make_hardened_remote_connection,
     _open_source,
     _parse_split_ids,
     _SourceHandle,
@@ -35,6 +49,31 @@ from .dossier import (
 )
 
 SCHEMA_VERSION = "spicyentities.power_diff.v1"
+
+_EMPTY_ENTITIES_SCHEMA = pa.schema(
+    [
+        ("entity_id", pa.string()),
+        ("entity_kind", pa.string()),
+        ("canonical_name", pa.string()),
+        ("role_or_kind", pa.string()),
+    ]
+)
+_EMPTY_EDGES_SCHEMA = pa.schema(
+    [
+        ("relationship_key", pa.string()),
+        ("relationship_type", pa.string()),
+        ("subject_kind", pa.string()),
+        ("subject_entity_id", pa.string()),
+        ("object_kind", pa.string()),
+        ("object_entity_id", pa.string()),
+        ("valid_from", pa.date32()),
+        ("valid_through", pa.date32()),
+        ("is_current", pa.bool_()),
+        ("assumed_open", pa.bool_()),
+        ("conflict", pa.bool_()),
+        ("asserted_by", pa.string()),
+    ]
+)
 
 MCP_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "get_power_diff": {
@@ -78,30 +117,19 @@ MCP_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
 }
 
 
-def _open_diff_connection(prev: _SourceHandle, curr: _SourceHandle) -> duckdb.DuckDBPyConnection:
-    """Open a DuckDB connection hardened for the exact read modes of prev and curr."""
+def _open_same_domain_connection(prev: _SourceHandle, curr: _SourceHandle) -> duckdb.DuckDBPyConnection:
+    """Open a locked DuckDB connection when prev and curr share the same security domain."""
     if prev.read_mode == "local_parquet" and curr.read_mode == "local_parquet":
         allowed = sorted(set(prev.local_allowed_paths()) | set(curr.local_allowed_paths()))
-        con = duckdb.connect(":memory:", config={"threads": 4})
-        allowed_sql = "[" + ", ".join(_sql_lit(p) for p in allowed) + "]"
-        con.execute(f"SET allowed_paths = {allowed_sql}")
-        con.execute("SET enable_external_access = false")
-        con.execute("SET lock_configuration = true")
-        return con
-
+        return _make_hardened_local_connection(allowed)
     ua = curr.source.user_agent.strip() or prev.source.user_agent.strip() or DEFAULT_USER_AGENT
-    con = duckdb.connect(
-        ":memory:",
-        config={
-            "threads": 4,
-            "custom_user_agent": ua,
-        },
-    )
-    con.execute("LOAD httpfs")
-    con.execute("SET http_keep_alive = true")
-    con.execute("SET enable_http_metadata_cache = true")
-    if prev.read_mode == "iceberg_scan" or curr.read_mode == "iceberg_scan":
-        con.execute("LOAD iceberg")
+    return _make_hardened_remote_connection(ua)
+
+
+def _open_memory_only_connection() -> duckdb.DuckDBPyConnection:
+    con = duckdb.connect(":memory:", config={"threads": 4})
+    con.execute("SET enable_external_access = false")
+    con.execute("SET lock_configuration = true")
     return con
 
 
@@ -109,7 +137,7 @@ def _release_as_of(con: duckdb.DuckDBPyConnection, handle: _SourceHandle) -> str
     for tbl in ("entity_resolution", "projected_relationships"):
         if not handle.has_table(tbl):
             continue
-        expr = handle.table_expr(tbl)
+        expr = handle.table_expr(tbl, con=con)
         if expr is None:
             continue
         cols = handle.table_columns(tbl, con=con)
@@ -127,13 +155,12 @@ def _all_publishable_entities_sql(
     handle: _SourceHandle,
     *,
     entity_filter_sql: str,
-) -> tuple[str, list[Any]] | None:
+) -> str | None:
     """Build a UNION ALL query yielding (entity_id, entity_kind, canonical_name, role_or_kind)."""
     branches: list[str] = []
-    params: list[Any] = []
 
     if handle.has_table("people"):
-        expr = handle.table_expr("people")
+        expr = handle.table_expr("people", con=con)
         if expr is not None:
             aud = handle.audience_predicate("people", con=con)
             where = f"{aud}"
@@ -146,7 +173,7 @@ def _all_publishable_entities_sql(
             )
 
     if handle.has_table("organizations"):
-        expr = handle.table_expr("organizations")
+        expr = handle.table_expr("organizations", con=con)
         if expr is not None:
             aud = handle.audience_predicate("organizations", con=con)
             where = f"{aud}"
@@ -159,7 +186,7 @@ def _all_publishable_entities_sql(
             )
 
     if handle.has_table("government_units"):
-        expr = handle.table_expr("government_units")
+        expr = handle.table_expr("government_units", con=con)
         if expr is not None:
             aud = handle.audience_predicate("government_units", con=con)
             where = f"{aud}"
@@ -173,45 +200,30 @@ def _all_publishable_entities_sql(
 
     if not branches:
         return None
-    return " UNION ALL ".join(branches), params
+    return " UNION ALL ".join(branches)
 
 
-def _diff_entities_added(
-    con: duckdb.DuckDBPyConnection,
-    prev: _SourceHandle,
-    curr: _SourceHandle,
-    *,
-    entity_ids: list[str] | None,
+def _diff_entities_added_sql(
+    diff_con: duckdb.DuckDBPyConnection,
+    prev_rel_sql: str | None,
+    curr_rel_sql: str | None,
 ) -> list[dict[str, Any]]:
-    filter_sql = ""
-    if entity_ids is not None:
-        if not entity_ids:
-            return []
-        lits = ", ".join(_sql_lit(eid) for eid in entity_ids)
-        filter_sql = f"IN ({lits})"
-
-    curr_q = _all_publishable_entities_sql(con, curr, entity_filter_sql=filter_sql)
-    if curr_q is None:
+    if curr_rel_sql is None:
         return []
-    curr_sql, _ = curr_q
-
-    prev_q = _all_publishable_entities_sql(con, prev, entity_filter_sql=filter_sql)
-    if prev_q is None:
-        rows = con.execute(
+    if prev_rel_sql is None:
+        rows = diff_con.execute(
             f"SELECT entity_id, entity_kind, canonical_name, role_or_kind "
-            f"FROM ({curr_sql}) c ORDER BY entity_kind ASC, entity_id ASC"
+            f"FROM ({curr_rel_sql}) c ORDER BY entity_kind ASC, entity_id ASC"
         ).fetchall()
     else:
-        prev_sql, _ = prev_q
-        rows = con.execute(
-            f"WITH prev_ent AS (SELECT DISTINCT entity_id FROM ({prev_sql})), "
-            f"     curr_ent AS ({curr_sql}) "
+        rows = diff_con.execute(
+            f"WITH prev_ent AS (SELECT DISTINCT entity_id FROM ({prev_rel_sql})), "
+            f"     curr_ent AS ({curr_rel_sql}) "
             f"SELECT c.entity_id, c.entity_kind, c.canonical_name, c.role_or_kind "
             f"FROM curr_ent c "
             f"ANTI JOIN prev_ent p ON p.entity_id = c.entity_id "
             f"ORDER BY c.entity_kind ASC, c.entity_id ASC"
         ).fetchall()
-
     return [
         {
             "entity_id": str(r[0]),
@@ -227,34 +239,36 @@ def _load_publishable_redirects(
     con: duckdb.DuckDBPyConnection,
     handle: _SourceHandle,
 ) -> dict[str, tuple[str, str | None, str | None]]:
-    """Return mapping superseded_id -> (current_id, reason, since_iso) for publishable entities only."""
+    """Return superseded_id -> (current_id, reason, since_iso) strictly via positive allowlist."""
     redirects: dict[str, tuple[str, str | None, str | None]] = {}
 
-    pub_res_sql: str | None = None
+    pub_id_sql: str | None = None
     if handle.has_table("entity_resolution"):
-        res_expr = handle.table_expr("entity_resolution")
+        res_expr = handle.table_expr("entity_resolution", con=con)
         if res_expr is not None:
             res_aud = handle.audience_predicate("entity_resolution", con=con)
-            pub_res_sql = f"SELECT entity_id FROM {res_expr} WHERE {res_aud}"
+            pub_id_sql = f"SELECT DISTINCT entity_id FROM {res_expr} WHERE {res_aud}"
+    else:
+        ent_sql = _all_publishable_entities_sql(con, handle, entity_filter_sql="")
+        if ent_sql is not None:
+            pub_id_sql = f"SELECT DISTINCT entity_id FROM ({ent_sql})"
+
+    # Fail closed: if neither entity_resolution nor publishable entity tables exist, emit zero redirects!
+    if pub_id_sql is None:
+        return {}
 
     if handle.has_table("entity_redirects"):
-        redir_expr = handle.table_expr("entity_redirects")
+        redir_expr = handle.table_expr("entity_redirects", con=con)
         if redir_expr is not None:
             redir_aud = handle.audience_predicate("entity_redirects", alias="r", con=con)
-            if pub_res_sql is not None:
-                rows = con.execute(
-                    f"WITH pub_ids AS ({pub_res_sql}) "
-                    f"SELECT r.superseded_id, r.current_id, r.reason, r.since "
-                    f"FROM {redir_expr} r "
-                    f"JOIN pub_ids ps ON ps.entity_id = r.superseded_id "
-                    f"JOIN pub_ids pc ON pc.entity_id = r.current_id "
-                    f"WHERE {redir_aud}"
-                ).fetchall()
-            else:
-                rows = con.execute(
-                    f"SELECT r.superseded_id, r.current_id, r.reason, r.since "
-                    f"FROM {redir_expr} r WHERE {redir_aud}"
-                ).fetchall()
+            rows = con.execute(
+                f"WITH pub_ids AS ({pub_id_sql}) "
+                f"SELECT r.superseded_id, r.current_id, r.reason, r.since "
+                f"FROM {redir_expr} r "
+                f"JOIN pub_ids ps ON ps.entity_id = r.superseded_id "
+                f"JOIN pub_ids pc ON pc.entity_id = r.current_id "
+                f"WHERE {redir_aud}"
+            ).fetchall()
             for sup_id, cur_id, reason, since in rows:
                 if sup_id and cur_id:
                     redirects[str(sup_id)] = (
@@ -263,13 +277,12 @@ def _load_publishable_redirects(
                         _to_iso_date(since),
                     )
 
-    # Also inspect entity_resolution for redirected rows not listed in entity_redirects.
     if handle.has_table("entity_resolution"):
-        res_expr = handle.table_expr("entity_resolution")
+        res_expr = handle.table_expr("entity_resolution", con=con)
         if res_expr is not None:
             res_aud = handle.audience_predicate("entity_resolution", alias="e", con=con)
             rows = con.execute(
-                f"WITH pub_ids AS (SELECT entity_id FROM {res_expr} WHERE {handle.audience_predicate('entity_resolution', con=con)}) "
+                f"WITH pub_ids AS ({pub_id_sql}) "
                 f"SELECT e.entity_id, e.current_entity_id, e.status "
                 f"FROM {res_expr} e "
                 f"JOIN pub_ids pc ON pc.entity_id = e.current_entity_id "
@@ -291,14 +304,15 @@ def _load_publishable_redirects(
 
 
 def _diff_entities_redirected(
-    con: duckdb.DuckDBPyConnection,
+    prev_con: duckdb.DuckDBPyConnection,
+    curr_con: duckdb.DuckDBPyConnection,
     prev: _SourceHandle,
     curr: _SourceHandle,
     *,
     entity_ids_set: set[str] | None,
 ) -> list[dict[str, Any]]:
-    prev_redirs = _load_publishable_redirects(con, prev)
-    curr_redirs = _load_publishable_redirects(con, curr)
+    prev_redirs = _load_publishable_redirects(prev_con, prev)
+    curr_redirs = _load_publishable_redirects(curr_con, curr)
 
     added_or_changed: list[dict[str, Any]] = []
     for sup_id in sorted(curr_redirs):
@@ -326,7 +340,7 @@ def _load_publishable_splits(
     """Return mapping entity_id -> (entity_kind, sorted_publishable_successors)."""
     if not handle.has_table("entity_resolution"):
         return {}
-    res_expr = handle.table_expr("entity_resolution")
+    res_expr = handle.table_expr("entity_resolution", con=con)
     if res_expr is None:
         return {}
     aud = handle.audience_predicate("entity_resolution", con=con)
@@ -361,14 +375,15 @@ def _load_publishable_splits(
 
 
 def _diff_entities_split(
-    con: duckdb.DuckDBPyConnection,
+    prev_con: duckdb.DuckDBPyConnection,
+    curr_con: duckdb.DuckDBPyConnection,
     prev: _SourceHandle,
     curr: _SourceHandle,
     *,
     entity_ids_set: set[str] | None,
 ) -> list[dict[str, Any]]:
-    prev_splits = _load_publishable_splits(con, prev)
-    curr_splits = _load_publishable_splits(con, curr)
+    prev_splits = _load_publishable_splits(prev_con, prev)
+    curr_splits = _load_publishable_splits(curr_con, curr)
 
     results: list[dict[str, Any]] = []
     for eid in sorted(curr_splits):
@@ -396,7 +411,7 @@ def _publishable_edge_query(
     entity_ids: list[str] | None,
     relationship_types: list[str] | None,
 ) -> str | None:
-    """Build SQL selecting publishable edges whose endpoints are ALSO publishable."""
+    """Build SQL selecting publishable edges whose BOTH endpoints are verified publishable (fail-closed)."""
     if not handle.has_table("projected_relationships"):
         return None
     pfilter = (
@@ -404,10 +419,15 @@ def _publishable_edge_query(
         if relationship_types
         else None
     )
-    pr_expr = handle.table_expr("projected_relationships", partition_filter=pfilter)
+    pr_expr = handle.table_expr("projected_relationships", partition_filter=pfilter, con=con)
     if pr_expr is None:
         return None
     pr_aud = handle.audience_predicate("projected_relationships", alias="r", con=con)
+
+    # Strict fail-closed positive allowlist: NEVER emit edges when entity tables are absent!
+    ent_sql = _all_publishable_entities_sql(con, handle, entity_filter_sql="")
+    if ent_sql is None:
+        return None
 
     clauses = [pr_aud]
     if not include_assumed_open:
@@ -424,27 +444,6 @@ def _publishable_edge_query(
         clauses.append(f"(r.subject_entity_id IN ({e_lits}) OR r.object_entity_id IN ({e_lits}))")
 
     where_sql = " AND ".join(clauses)
-
-    # Defense-in-depth: semi-join BOTH endpoints against publishable entity tables so a malformed
-    # projected_relationships row referencing an internal_evidence_only entity can NEVER leak!
-    ent_q = _all_publishable_entities_sql(con, handle, entity_filter_sql="")
-    if ent_q is not None:
-        ent_sql, _ = ent_q
-        return (
-            f"SELECT r.relationship_key, r.relationship_type, "
-            f"       r.subject_kind, r.subject_entity_id, "
-            f"       r.object_kind, r.object_entity_id, "
-            f"       r.valid_from, r.valid_through, "
-            f"       coalesce(r.is_current, false) AS is_current, "
-            f"       coalesce(r.assumed_open, false) AS assumed_open, "
-            f"       coalesce(r.conflict, false) AS conflict, "
-            f"       r.asserted_by "
-            f"FROM {pr_expr} r "
-            f"SEMI JOIN (SELECT DISTINCT entity_id FROM ({ent_sql})) ps ON ps.entity_id = r.subject_entity_id "
-            f"SEMI JOIN (SELECT DISTINCT entity_id FROM ({ent_sql})) po ON po.entity_id = r.object_entity_id "
-            f"WHERE {where_sql}"
-        )
-
     return (
         f"SELECT r.relationship_key, r.relationship_type, "
         f"       r.subject_kind, r.subject_entity_id, "
@@ -454,12 +453,16 @@ def _publishable_edge_query(
         f"       coalesce(r.assumed_open, false) AS assumed_open, "
         f"       coalesce(r.conflict, false) AS conflict, "
         f"       r.asserted_by "
-        f"FROM {pr_expr} r WHERE {where_sql}"
+        f"FROM {pr_expr} r "
+        f"SEMI JOIN (SELECT DISTINCT entity_id FROM ({ent_sql})) ps ON ps.entity_id = r.subject_entity_id "
+        f"SEMI JOIN (SELECT DISTINCT entity_id FROM ({ent_sql})) po ON po.entity_id = r.object_entity_id "
+        f"WHERE {where_sql}"
     )
 
 
 def _fetch_entity_names_for_diff(
-    con: duckdb.DuckDBPyConnection,
+    prev_con: duckdb.DuckDBPyConnection,
+    curr_con: duckdb.DuckDBPyConnection,
     curr: _SourceHandle,
     prev: _SourceHandle,
     entity_ids_by_kind: Mapping[str, set[str]],
@@ -467,10 +470,10 @@ def _fetch_entity_names_for_diff(
     """Resolve publishable entity summaries preferring curr and falling back to prev."""
     resolved: dict[str, dict[str, Any]] = {}
 
-    def _fill(handle: _SourceHandle, remaining: Mapping[str, set[str]]) -> None:
+    def _fill(con: duckdb.DuckDBPyConnection, handle: _SourceHandle, remaining: Mapping[str, set[str]]) -> None:
         org_ids = sorted(remaining.get("organization", set()))
         if org_ids and handle.has_table("organizations"):
-            expr = handle.table_expr("organizations")
+            expr = handle.table_expr("organizations", con=con)
             if expr is not None:
                 aud = handle.audience_predicate("organizations", con=con)
                 ph = ", ".join(["?"] * len(org_ids))
@@ -487,7 +490,7 @@ def _fetch_entity_names_for_diff(
 
         person_ids = sorted(remaining.get("person", set()))
         if person_ids and handle.has_table("people"):
-            expr = handle.table_expr("people")
+            expr = handle.table_expr("people", con=con)
             if expr is not None:
                 aud = handle.audience_predicate("people", con=con)
                 ph = ", ".join(["?"] * len(person_ids))
@@ -504,7 +507,7 @@ def _fetch_entity_names_for_diff(
 
         gov_ids = sorted(remaining.get("gov_unit", set()))
         if gov_ids and handle.has_table("government_units"):
-            expr = handle.table_expr("government_units")
+            expr = handle.table_expr("government_units", con=con)
             if expr is not None:
                 aud = handle.audience_predicate("government_units", con=con)
                 ph = ", ".join(["?"] * len(gov_ids))
@@ -519,14 +522,14 @@ def _fetch_entity_names_for_diff(
                         "role_or_kind": ukind,
                     }
 
-    _fill(curr, entity_ids_by_kind)
+    _fill(curr_con, curr, entity_ids_by_kind)
     missing: dict[str, set[str]] = defaultdict(set)
     for kind, ids in entity_ids_by_kind.items():
         for eid in ids:
             if eid not in resolved:
                 missing[kind].add(eid)
     if missing:
-        _fill(prev, missing)
+        _fill(prev_con, prev, missing)
     return resolved
 
 
@@ -545,7 +548,7 @@ def _fetch_diff_episode_locators(
         if relationship_types
         else None
     )
-    expr = handle.table_expr("relationship_episodes", partition_filter=pfilter)
+    expr = handle.table_expr("relationship_episodes", partition_filter=pfilter, con=con)
     if expr is None:
         return {}
     aud = handle.audience_predicate("relationship_episodes", con=con)
@@ -564,6 +567,396 @@ def _fetch_diff_episode_locators(
     return out
 
 
+def _execute_power_diff_queries(
+    *,
+    prev_con: duckdb.DuckDBPyConnection,
+    curr_con: duckdb.DuckDBPyConnection,
+    diff_con: duckdb.DuckDBPyConnection,
+    prev_handle: _SourceHandle,
+    curr_handle: _SourceHandle,
+    mixed_mode: bool,
+    include_assumed_open: bool,
+    norm_entity_ids: list[str] | None,
+    norm_rel_types: list[str] | None,
+    entity_ids_set: set[str] | None,
+    limit_per_category: int,
+    diff_id: str,
+) -> dict[str, Any]:
+    prev_as_of = _release_as_of(prev_con, prev_handle)
+    curr_as_of = _release_as_of(curr_con, curr_handle)
+
+    filter_sql = ""
+    if norm_entity_ids is not None:
+        if not norm_entity_ids:
+            entities_added_all: list[dict[str, Any]] = []
+        else:
+            lits = ", ".join(_sql_lit(eid) for eid in norm_entity_ids)
+            filter_sql = f"IN ({lits})"
+            entities_added_all = []
+    else:
+        entities_added_all = []
+
+    if norm_entity_ids is None or norm_entity_ids:
+        prev_ent_sql = _all_publishable_entities_sql(prev_con, prev_handle, entity_filter_sql=filter_sql)
+        curr_ent_sql = _all_publishable_entities_sql(curr_con, curr_handle, entity_filter_sql=filter_sql)
+        if mixed_mode:
+            prev_ent_tbl = (
+                prev_con.execute(prev_ent_sql).to_arrow_table()
+                if prev_ent_sql is not None
+                else pa.Table.from_pylist([], schema=_EMPTY_ENTITIES_SCHEMA)
+            )
+            curr_ent_tbl = (
+                curr_con.execute(curr_ent_sql).to_arrow_table()
+                if curr_ent_sql is not None
+                else pa.Table.from_pylist([], schema=_EMPTY_ENTITIES_SCHEMA)
+            )
+            diff_con.register("__prev_entities", prev_ent_tbl)
+            diff_con.register("__curr_entities", curr_ent_tbl)
+            entities_added_all = _diff_entities_added_sql(
+                diff_con,
+                "SELECT * FROM __prev_entities",
+                "SELECT * FROM __curr_entities",
+            )
+        else:
+            entities_added_all = _diff_entities_added_sql(diff_con, prev_ent_sql, curr_ent_sql)
+
+    entities_redirected_all = _diff_entities_redirected(
+        prev_con, curr_con, prev_handle, curr_handle, entity_ids_set=entity_ids_set
+    )
+    entities_split_all = _diff_entities_split(
+        prev_con, curr_con, prev_handle, curr_handle, entity_ids_set=entity_ids_set
+    )
+
+    prev_edge_sql = _publishable_edge_query(
+        prev_con,
+        prev_handle,
+        include_assumed_open=include_assumed_open,
+        entity_ids=norm_entity_ids,
+        relationship_types=norm_rel_types,
+    )
+    curr_edge_sql = _publishable_edge_query(
+        curr_con,
+        curr_handle,
+        include_assumed_open=include_assumed_open,
+        entity_ids=norm_entity_ids,
+        relationship_types=norm_rel_types,
+    )
+
+    raw_added: list[dict[str, Any]] = []
+    raw_ended: list[dict[str, Any]] = []
+    raw_reopened: list[dict[str, Any]] = []
+    raw_conflicted: list[dict[str, Any]] = []
+
+    if prev_edge_sql is not None or curr_edge_sql is not None:
+        if mixed_mode:
+            prev_e_tbl = (
+                prev_con.execute(prev_edge_sql).to_arrow_table()
+                if prev_edge_sql is not None
+                else pa.Table.from_pylist([], schema=_EMPTY_EDGES_SCHEMA)
+            )
+            curr_e_tbl = (
+                curr_con.execute(curr_edge_sql).to_arrow_table()
+                if curr_edge_sql is not None
+                else pa.Table.from_pylist([], schema=_EMPTY_EDGES_SCHEMA)
+            )
+            diff_con.register("__prev_edges", prev_e_tbl)
+            diff_con.register("__curr_edges", curr_e_tbl)
+            p_sql = "SELECT * FROM __prev_edges"
+            c_sql = "SELECT * FROM __curr_edges"
+        else:
+            empty_edges = (
+                "SELECT NULL::VARCHAR AS relationship_key, NULL::VARCHAR AS relationship_type, "
+                "NULL::VARCHAR AS subject_kind, NULL::VARCHAR AS subject_entity_id, "
+                "NULL::VARCHAR AS object_kind, NULL::VARCHAR AS object_entity_id, "
+                "NULL::DATE AS valid_from, NULL::DATE AS valid_through, "
+                "FALSE AS is_current, FALSE AS assumed_open, FALSE AS conflict, "
+                "NULL::VARCHAR AS asserted_by WHERE FALSE"
+            )
+            p_sql = prev_edge_sql or empty_edges
+            c_sql = curr_edge_sql or empty_edges
+
+        diff_rows = diff_con.execute(
+            f"WITH prev_e AS ({p_sql}), curr_e AS ({c_sql}) "
+            f"SELECT "
+            f"  coalesce(c.relationship_key, p.relationship_key) AS rkey, "
+            f"  coalesce(c.relationship_type, p.relationship_type) AS rtype, "
+            f"  coalesce(c.subject_kind, p.subject_kind) AS skind, "
+            f"  coalesce(c.subject_entity_id, p.subject_entity_id) AS sid, "
+            f"  coalesce(c.object_kind, p.object_kind) AS okind, "
+            f"  coalesce(c.object_entity_id, p.object_entity_id) AS oid, "
+            f"  p.relationship_key IS NOT NULL AS in_prev, "
+            f"  c.relationship_key IS NOT NULL AS in_curr, "
+            f"  p.valid_from AS p_vf, p.valid_through AS p_vt, "
+            f"  coalesce(p.is_current, false) AS p_cur, "
+            f"  coalesce(p.conflict, false) AS p_conf, "
+            f"  p.asserted_by AS p_ab, "
+            f"  c.valid_from AS c_vf, c.valid_through AS c_vt, "
+            f"  coalesce(c.is_current, false) AS c_cur, "
+            f"  coalesce(c.assumed_open, false) AS c_aopen, "
+            f"  coalesce(c.conflict, false) AS c_conf, "
+            f"  c.asserted_by AS c_ab "
+            f"FROM prev_e p "
+            f"FULL OUTER JOIN curr_e c ON c.relationship_key = p.relationship_key "
+            f"WHERE (p.relationship_key IS NULL) "
+            f"   OR (c.relationship_key IS NULL AND coalesce(p.is_current, false)) "
+            f"   OR (coalesce(p.is_current, false) <> coalesce(c.is_current, false)) "
+            f"   OR (coalesce(c.conflict, false) AND NOT coalesce(p.conflict, false)) "
+            f"ORDER BY rtype ASC, rkey ASC"
+        ).fetchall()
+
+        for row in diff_rows:
+            (
+                rkey,
+                rtype,
+                skind,
+                sid,
+                okind,
+                oid,
+                in_prev,
+                in_curr,
+                _p_vf,
+                p_vt,
+                p_cur,
+                p_conf,
+                p_ab,
+                c_vf,
+                c_vt,
+                c_cur,
+                c_aopen,
+                c_conf,
+                c_ab,
+            ) = row
+            base_meta = {
+                "relationship_key": str(rkey),
+                "relationship_type": str(rtype),
+                "_subject_kind": str(skind),
+                "_subject_id": str(sid),
+                "_object_kind": str(okind),
+                "_object_id": str(oid),
+            }
+            if not in_prev and in_curr:
+                raw_added.append(
+                    {
+                        **base_meta,
+                        "valid_from": _to_iso_date(c_vf),
+                        "valid_through": _to_iso_date(c_vt),
+                        "is_current": bool(c_cur),
+                        "assumed_open": bool(c_aopen),
+                        "conflict": bool(c_conf),
+                        "asserted_by": str(c_ab) if c_ab is not None else None,
+                    }
+                )
+                if c_conf:
+                    raw_conflicted.append(
+                        {
+                            **base_meta,
+                            "valid_from": _to_iso_date(c_vf),
+                            "valid_through": _to_iso_date(c_vt),
+                            "asserted_by": str(c_ab) if c_ab is not None else None,
+                        }
+                    )
+            elif in_prev and not in_curr:
+                if p_cur:
+                    raw_ended.append(
+                        {
+                            **base_meta,
+                            "prev_valid_through": _to_iso_date(p_vt),
+                            "curr_valid_through": None,
+                            "conflict": False,
+                            "asserted_by": str(p_ab) if p_ab is not None else None,
+                        }
+                    )
+            else:
+                if c_conf and not p_conf:
+                    raw_conflicted.append(
+                        {
+                            **base_meta,
+                            "valid_from": _to_iso_date(c_vf),
+                            "valid_through": _to_iso_date(c_vt),
+                            "asserted_by": str(c_ab) if c_ab is not None else None,
+                        }
+                    )
+                if p_cur and not c_cur:
+                    raw_ended.append(
+                        {
+                            **base_meta,
+                            "prev_valid_through": _to_iso_date(p_vt),
+                            "curr_valid_through": _to_iso_date(c_vt),
+                            "conflict": bool(c_conf),
+                            "asserted_by": str(c_ab or p_ab) if (c_ab or p_ab) is not None else None,
+                        }
+                    )
+                elif not p_cur and c_cur:
+                    raw_reopened.append(
+                        {
+                            **base_meta,
+                            "prev_valid_through": _to_iso_date(p_vt),
+                            "curr_valid_through": _to_iso_date(c_vt),
+                            "valid_from": _to_iso_date(c_vf),
+                            "assumed_open": bool(c_aopen),
+                            "conflict": bool(c_conf),
+                            "asserted_by": str(c_ab) if c_ab is not None else None,
+                        }
+                    )
+
+    raw_added.sort(key=lambda r: (r["relationship_type"], r["relationship_key"]))
+    raw_ended.sort(key=lambda r: (r["relationship_type"], r["relationship_key"]))
+    raw_reopened.sort(key=lambda r: (r["relationship_type"], r["relationship_key"]))
+    raw_conflicted.sort(key=lambda r: (r["relationship_type"], r["relationship_key"]))
+
+    # Build full per-bucket lists BEFORE top-level slicing so alphabetically earlier predicates
+    # NEVER starve ownership / lobbying / sanctions_exclusions buckets!
+    raw_buckets: dict[str, list[tuple[str, dict[str, Any]]]] = {
+        "ownership": [],
+        "leadership": [],
+        "lobbying": [],
+        "sanctions_exclusions": [],
+    }
+    for change_kind, rlist in (
+        ("added", raw_added),
+        ("ended", raw_ended),
+        ("reopened", raw_reopened),
+        ("newly_conflicted", raw_conflicted),
+    ):
+        for item in rlist:
+            bname = classify_power_diff_bucket(item["relationship_type"])
+            if bname is not None:
+                raw_buckets[bname].append((change_kind, item))
+
+    bucket_totals = {bname: len(entries) for bname, entries in raw_buckets.items()}
+    kept_bucket_raw: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    for bname, entries in raw_buckets.items():
+        entries.sort(key=lambda pair: (pair[0], pair[1]["relationship_type"], pair[1]["relationship_key"]))
+        kept_bucket_raw[bname] = entries[:limit_per_category]
+
+    kept_added = raw_added[:limit_per_category]
+    kept_ended = raw_ended[:limit_per_category]
+    kept_reopened = raw_reopened[:limit_per_category]
+    kept_conflicted = raw_conflicted[:limit_per_category]
+
+    # Collect endpoints and keys from BOTH top-level slices AND per-bucket slices!
+    needed_entities: dict[str, set[str]] = defaultdict(set)
+    curr_rkeys: set[str] = set()
+    prev_rkeys: set[str] = set()
+    touched_rtypes: set[str] = set()
+
+    def _register_for_enrichment(item: dict[str, Any], *, is_ended: bool) -> None:
+        needed_entities[item["_subject_kind"]].add(item["_subject_id"])
+        needed_entities[item["_object_kind"]].add(item["_object_id"])
+        touched_rtypes.add(item["relationship_type"])
+        curr_rkeys.add(item["relationship_key"])
+        if is_ended:
+            prev_rkeys.add(item["relationship_key"])
+
+    for item in kept_added:
+        _register_for_enrichment(item, is_ended=False)
+    for item in kept_ended:
+        _register_for_enrichment(item, is_ended=True)
+    for item in kept_reopened:
+        _register_for_enrichment(item, is_ended=False)
+    for item in kept_conflicted:
+        _register_for_enrichment(item, is_ended=False)
+    for entries in kept_bucket_raw.values():
+        for ckind, item in entries:
+            _register_for_enrichment(item, is_ended=(ckind == "ended"))
+
+    entity_map = _fetch_entity_names_for_diff(prev_con, curr_con, curr_handle, prev_handle, needed_entities)
+    curr_locs = _fetch_diff_episode_locators(
+        curr_con,
+        curr_handle,
+        curr_rkeys,
+        relationship_types=touched_rtypes if touched_rtypes else None,
+    )
+    prev_locs = _fetch_diff_episode_locators(
+        prev_con,
+        prev_handle,
+        prev_rkeys,
+        relationship_types=touched_rtypes if touched_rtypes else None,
+    )
+
+    all_locators: set[str] = set()
+
+    def _enrich_edge(item: dict[str, Any], *, include_prev_locs: bool = False) -> dict[str, Any] | None:
+        subj = entity_map.get(item["_subject_id"])
+        obj = entity_map.get(item["_object_id"])
+        # Fail-closed defense in depth: never emit an edge with unverified/non-publishable endpoint!
+        if subj is None or obj is None:
+            return None
+        rkey = item["relationship_key"]
+        loc_set = set(curr_locs.get(rkey, ()))
+        if include_prev_locs:
+            loc_set.update(prev_locs.get(rkey, ()))
+        locs = sorted(loc_set)
+        all_locators.update(locs)
+        clean = {k: v for k, v in item.items() if not k.startswith("_")}
+        clean["subject"] = dict(subj)
+        clean["object"] = dict(obj)
+        clean["locators"] = locs
+        return clean
+
+    edges_added = [e for r in kept_added if (e := _enrich_edge(r)) is not None]
+    edges_ended = [e for r in kept_ended if (e := _enrich_edge(r, include_prev_locs=True)) is not None]
+    edges_reopened = [e for r in kept_reopened if (e := _enrich_edge(r)) is not None]
+    edges_newly_conflicted = [e for r in kept_conflicted if (e := _enrich_edge(r)) is not None]
+
+    buckets: dict[str, list[dict[str, Any]]] = {
+        "ownership": [],
+        "leadership": [],
+        "lobbying": [],
+        "sanctions_exclusions": [],
+    }
+    for bname, entries in kept_bucket_raw.items():
+        for ckind, item in entries:
+            enriched = _enrich_edge(item, include_prev_locs=(ckind == "ended"))
+            if enriched is not None:
+                buckets[bname].append({"change_kind": ckind, **enriched})
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "diff_id": diff_id,
+        "rollup_granularity": "release",
+        "prev_release": {
+            "release_id": prev_handle.release_id,
+            "lock_sha256": prev_handle.lock_sha256,
+            "published_at": prev_handle.published_at,
+            "as_of": prev_as_of,
+        },
+        "curr_release": {
+            "release_id": curr_handle.release_id,
+            "lock_sha256": curr_handle.lock_sha256,
+            "published_at": curr_handle.published_at,
+            "as_of": curr_as_of,
+        },
+        "summary": {
+            "entities_added": len(entities_added_all),
+            "entities_redirected": len(entities_redirected_all),
+            "entities_split": len(entities_split_all),
+            "edges_added": len(raw_added),
+            "edges_ended": len(raw_ended),
+            "edges_reopened": len(raw_reopened),
+            "edges_newly_conflicted": len(raw_conflicted),
+            "leadership_changes": bucket_totals["leadership"],
+            "ownership_changes": bucket_totals["ownership"],
+            "lobbying_changes": bucket_totals["lobbying"],
+            "sanctions_exclusions_changes": bucket_totals["sanctions_exclusions"],
+        },
+        "entities_added": entities_added_all[:limit_per_category],
+        "entities_redirected": entities_redirected_all[:limit_per_category],
+        "entities_split": entities_split_all[:limit_per_category],
+        "edges_added": edges_added,
+        "edges_ended": edges_ended,
+        "edges_reopened": edges_reopened,
+        "edges_newly_conflicted": edges_newly_conflicted,
+        "buckets": buckets,
+        "locators": sorted(all_locators),
+        "privacy": {
+            "audience": "publishable",
+            "contains_private_individuals": False,
+            "statutory_notice": curr_handle.statutory_notice,
+        },
+    }
+
+
 def power_diff(
     prev_source: DossierSource,
     curr_source: DossierSource,
@@ -577,7 +970,11 @@ def power_diff(
     if limit_per_category < 1:
         raise ValueError("limit_per_category must be >= 1")
 
-    norm_entity_ids = sorted({str(e).strip() for e in entity_ids if str(e).strip()}) if entity_ids is not None else None
+    norm_entity_ids = (
+        sorted({str(e).strip() for e in entity_ids if str(e).strip()})
+        if entity_ids is not None
+        else None
+    )
     norm_rel_types = (
         sorted({str(r).strip() for r in relationship_types if str(r).strip()})
         if relationship_types is not None
@@ -588,6 +985,7 @@ def power_diff(
     prev_handle = _open_source(prev_source)
     curr_handle = _open_source(curr_source)
 
+    # Preserve None vs [] distinctly in diff_id hash input!
     diff_key_payload = json.dumps(
         {
             "prev_lock": prev_handle.lock_sha256,
@@ -595,342 +993,60 @@ def power_diff(
             "prev_release": prev_handle.release_id,
             "curr_release": curr_handle.release_id,
             "include_assumed_open": bool(include_assumed_open),
-            "entity_ids": norm_entity_ids or [],
-            "relationship_types": norm_rel_types or [],
+            "entity_ids": norm_entity_ids,
+            "relationship_types": norm_rel_types,
         },
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
     diff_id = sha256(diff_key_payload).hexdigest()[:16]
 
-    con = _open_diff_connection(prev_handle, curr_handle)
+    prev_is_local = prev_handle.read_mode == "local_parquet"
+    curr_is_local = curr_handle.read_mode == "local_parquet"
+    mixed_mode = prev_is_local != curr_is_local
+
+    if mixed_mode:
+        # Strict trust-domain isolation: local side reads on hardened local connection,
+        # remote side reads on hardened remote connection (disabled_filesystems='LocalFileSystem'),
+        # and diff joins run on a third memory-only locked connection!
+        diff_con = _open_memory_only_connection()
+        try:
+            with prev_handle.lock, curr_handle.lock:
+                return _execute_power_diff_queries(
+                    prev_con=prev_handle.con,
+                    curr_con=curr_handle.con,
+                    diff_con=diff_con,
+                    prev_handle=prev_handle,
+                    curr_handle=curr_handle,
+                    mixed_mode=True,
+                    include_assumed_open=include_assumed_open,
+                    norm_entity_ids=norm_entity_ids,
+                    norm_rel_types=norm_rel_types,
+                    entity_ids_set=entity_ids_set,
+                    limit_per_category=limit_per_category,
+                    diff_id=diff_id,
+                )
+        finally:
+            diff_con.close()
+
+    shared_con = _open_same_domain_connection(prev_handle, curr_handle)
     try:
-        prev_as_of = _release_as_of(con, prev_handle)
-        curr_as_of = _release_as_of(con, curr_handle)
-
-        entities_added_all = _diff_entities_added(
-            con, prev_handle, curr_handle, entity_ids=norm_entity_ids
-        )
-        entities_redirected_all = _diff_entities_redirected(
-            con, prev_handle, curr_handle, entity_ids_set=entity_ids_set
-        )
-        entities_split_all = _diff_entities_split(
-            con, prev_handle, curr_handle, entity_ids_set=entity_ids_set
-        )
-
-        # Edge diffing via DuckDB FULL OUTER JOIN on relationship_key.
-        prev_edge_sql = _publishable_edge_query(
-            con,
-            prev_handle,
+        return _execute_power_diff_queries(
+            prev_con=shared_con,
+            curr_con=shared_con,
+            diff_con=shared_con,
+            prev_handle=prev_handle,
+            curr_handle=curr_handle,
+            mixed_mode=False,
             include_assumed_open=include_assumed_open,
-            entity_ids=norm_entity_ids,
-            relationship_types=norm_rel_types,
+            norm_entity_ids=norm_entity_ids,
+            norm_rel_types=norm_rel_types,
+            entity_ids_set=entity_ids_set,
+            limit_per_category=limit_per_category,
+            diff_id=diff_id,
         )
-        curr_edge_sql = _publishable_edge_query(
-            con,
-            curr_handle,
-            include_assumed_open=include_assumed_open,
-            entity_ids=norm_entity_ids,
-            relationship_types=norm_rel_types,
-        )
-
-        raw_added: list[dict[str, Any]] = []
-        raw_ended: list[dict[str, Any]] = []
-        raw_reopened: list[dict[str, Any]] = []
-        raw_conflicted: list[dict[str, Any]] = []
-
-        if prev_edge_sql is not None or curr_edge_sql is not None:
-            empty_edges = (
-                "SELECT NULL::VARCHAR AS relationship_key, NULL::VARCHAR AS relationship_type, "
-                "NULL::VARCHAR AS subject_kind, NULL::VARCHAR AS subject_entity_id, "
-                "NULL::VARCHAR AS object_kind, NULL::VARCHAR AS object_entity_id, "
-                "NULL::DATE AS valid_from, NULL::DATE AS valid_through, "
-                "FALSE AS is_current, FALSE AS assumed_open, FALSE AS conflict, "
-                "NULL::VARCHAR AS asserted_by WHERE FALSE"
-            )
-            p_sql = prev_edge_sql or empty_edges
-            c_sql = curr_edge_sql or empty_edges
-
-            diff_rows = con.execute(
-                f"WITH prev_e AS ({p_sql}), curr_e AS ({c_sql}) "
-                f"SELECT "
-                f"  coalesce(c.relationship_key, p.relationship_key) AS rkey, "
-                f"  coalesce(c.relationship_type, p.relationship_type) AS rtype, "
-                f"  coalesce(c.subject_kind, p.subject_kind) AS skind, "
-                f"  coalesce(c.subject_entity_id, p.subject_entity_id) AS sid, "
-                f"  coalesce(c.object_kind, p.object_kind) AS okind, "
-                f"  coalesce(c.object_entity_id, p.object_entity_id) AS oid, "
-                f"  p.relationship_key IS NOT NULL AS in_prev, "
-                f"  c.relationship_key IS NOT NULL AS in_curr, "
-                f"  p.valid_from AS p_vf, p.valid_through AS p_vt, "
-                f"  coalesce(p.is_current, false) AS p_cur, "
-                f"  coalesce(p.conflict, false) AS p_conf, "
-                f"  p.asserted_by AS p_ab, "
-                f"  c.valid_from AS c_vf, c.valid_through AS c_vt, "
-                f"  coalesce(c.is_current, false) AS c_cur, "
-                f"  coalesce(c.assumed_open, false) AS c_aopen, "
-                f"  coalesce(c.conflict, false) AS c_conf, "
-                f"  c.asserted_by AS c_ab "
-                f"FROM prev_e p "
-                f"FULL OUTER JOIN curr_e c ON c.relationship_key = p.relationship_key "
-                f"WHERE (p.relationship_key IS NULL) "
-                f"   OR (c.relationship_key IS NULL AND coalesce(p.is_current, false)) "
-                f"   OR (coalesce(p.is_current, false) <> coalesce(c.is_current, false)) "
-                f"   OR (coalesce(c.conflict, false) AND NOT coalesce(p.conflict, false)) "
-                f"ORDER BY rtype ASC, rkey ASC"
-            ).fetchall()
-
-            for row in diff_rows:
-                (
-                    rkey,
-                    rtype,
-                    skind,
-                    sid,
-                    okind,
-                    oid,
-                    in_prev,
-                    in_curr,
-                    _p_vf,
-                    p_vt,
-                    p_cur,
-                    p_conf,
-                    p_ab,
-                    c_vf,
-                    c_vt,
-                    c_cur,
-                    c_aopen,
-                    c_conf,
-                    c_ab,
-                ) = row
-                base_meta = {
-                    "relationship_key": str(rkey),
-                    "relationship_type": str(rtype),
-                    "_subject_kind": str(skind),
-                    "_subject_id": str(sid),
-                    "_object_kind": str(okind),
-                    "_object_id": str(oid),
-                }
-                if not in_prev and in_curr:
-                    raw_added.append(
-                        {
-                            **base_meta,
-                            "valid_from": _to_iso_date(c_vf),
-                            "valid_through": _to_iso_date(c_vt),
-                            "is_current": bool(c_cur),
-                            "assumed_open": bool(c_aopen),
-                            "conflict": bool(c_conf),
-                            "asserted_by": str(c_ab) if c_ab is not None else None,
-                        }
-                    )
-                    if c_conf:
-                        raw_conflicted.append(
-                            {
-                                **base_meta,
-                                "valid_from": _to_iso_date(c_vf),
-                                "valid_through": _to_iso_date(c_vt),
-                                "asserted_by": str(c_ab) if c_ab is not None else None,
-                            }
-                        )
-                elif in_prev and not in_curr:
-                    if p_cur:
-                        raw_ended.append(
-                            {
-                                **base_meta,
-                                "prev_valid_through": _to_iso_date(p_vt),
-                                "curr_valid_through": None,
-                                "asserted_by": str(p_ab) if p_ab is not None else None,
-                            }
-                        )
-                else:
-                    # Present in both prev and curr.
-                    if c_conf and not p_conf:
-                        raw_conflicted.append(
-                            {
-                                **base_meta,
-                                "valid_from": _to_iso_date(c_vf),
-                                "valid_through": _to_iso_date(c_vt),
-                                "asserted_by": str(c_ab) if c_ab is not None else None,
-                            }
-                        )
-                    if p_cur and not c_cur and not c_conf:
-                        raw_ended.append(
-                            {
-                                **base_meta,
-                                "prev_valid_through": _to_iso_date(p_vt),
-                                "curr_valid_through": _to_iso_date(c_vt),
-                                "asserted_by": str(c_ab or p_ab) if (c_ab or p_ab) is not None else None,
-                            }
-                        )
-                    elif not p_cur and c_cur and not c_conf:
-                        raw_reopened.append(
-                            {
-                                **base_meta,
-                                "prev_valid_through": _to_iso_date(p_vt),
-                                "curr_valid_through": _to_iso_date(c_vt),
-                                "valid_from": _to_iso_date(c_vf),
-                                "assumed_open": bool(c_aopen),
-                                "asserted_by": str(c_ab) if c_ab is not None else None,
-                            }
-                        )
-
-        # Deterministic sort BEFORE truncation.
-        raw_added.sort(key=lambda r: (r["relationship_type"], r["relationship_key"]))
-        raw_ended.sort(key=lambda r: (r["relationship_type"], r["relationship_key"]))
-        raw_reopened.sort(key=lambda r: (r["relationship_type"], r["relationship_key"]))
-        raw_conflicted.sort(key=lambda r: (r["relationship_type"], r["relationship_key"]))
-
-        # Compute full bucket totals BEFORE truncation.
-        bucket_counts: dict[str, int] = {
-            "ownership": 0,
-            "leadership": 0,
-            "lobbying": 0,
-            "sanctions_exclusions": 0,
-        }
-        all_change_entries: list[tuple[str, dict[str, Any]]] = [
-            *[("added", r) for r in raw_added],
-            *[("ended", r) for r in raw_ended],
-            *[("reopened", r) for r in raw_reopened],
-            *[("newly_conflicted", r) for r in raw_conflicted],
-        ]
-        for _, item in all_change_entries:
-            bname = classify_power_diff_bucket(item["relationship_type"])
-            if bname is not None:
-                bucket_counts[bname] += 1
-
-        # Slice top-level lists to limit_per_category before resolving names/locators.
-        kept_added = raw_added[:limit_per_category]
-        kept_ended = raw_ended[:limit_per_category]
-        kept_reopened = raw_reopened[:limit_per_category]
-        kept_conflicted = raw_conflicted[:limit_per_category]
-
-        # Collect endpoints and keys needed for enrichment.
-        needed_entities: dict[str, set[str]] = defaultdict(set)
-        curr_rkeys: set[str] = set()
-        prev_rkeys: set[str] = set()
-        touched_rtypes: set[str] = set()
-
-        for item in (*kept_added, *kept_ended, *kept_reopened, *kept_conflicted):
-            needed_entities[item["_subject_kind"]].add(item["_subject_id"])
-            needed_entities[item["_object_kind"]].add(item["_object_id"])
-            touched_rtypes.add(item["relationship_type"])
-            curr_rkeys.add(item["relationship_key"])
-        for item in kept_ended:
-            prev_rkeys.add(item["relationship_key"])
-
-        entity_map = _fetch_entity_names_for_diff(con, curr_handle, prev_handle, needed_entities)
-        curr_locs = _fetch_diff_episode_locators(
-            con,
-            curr_handle,
-            curr_rkeys,
-            relationship_types=touched_rtypes if touched_rtypes else None,
-        )
-        prev_locs = _fetch_diff_episode_locators(
-            con,
-            prev_handle,
-            prev_rkeys,
-            relationship_types=touched_rtypes if touched_rtypes else None,
-        )
-
-        def _endpoint_obj(kind: str, eid: str) -> dict[str, Any]:
-            found = entity_map.get(eid)
-            if found is not None:
-                return dict(found)
-            return {
-                "entity_id": eid,
-                "entity_kind": kind,
-                "canonical_name": None,
-                "role_or_kind": None,
-            }
-
-        all_locators: set[str] = set()
-
-        def _enrich_edge(item: dict[str, Any], *, include_prev_locs: bool = False) -> dict[str, Any]:
-            rkey = item["relationship_key"]
-            loc_set = set(curr_locs.get(rkey, ()))
-            if include_prev_locs:
-                loc_set.update(prev_locs.get(rkey, ()))
-            locs = sorted(loc_set)
-            all_locators.update(locs)
-            clean = {k: v for k, v in item.items() if not k.startswith("_")}
-            clean["subject"] = _endpoint_obj(item["_subject_kind"], item["_subject_id"])
-            clean["object"] = _endpoint_obj(item["_object_kind"], item["_object_id"])
-            clean["locators"] = locs
-            return clean
-
-        edges_added = [_enrich_edge(r) for r in kept_added]
-        edges_ended = [_enrich_edge(r, include_prev_locs=True) for r in kept_ended]
-        edges_reopened = [_enrich_edge(r) for r in kept_reopened]
-        edges_newly_conflicted = [_enrich_edge(r) for r in kept_conflicted]
-
-        buckets: dict[str, list[dict[str, Any]]] = {
-            "ownership": [],
-            "leadership": [],
-            "lobbying": [],
-            "sanctions_exclusions": [],
-        }
-        for change_kind, enriched_list in (
-            ("added", edges_added),
-            ("ended", edges_ended),
-            ("reopened", edges_reopened),
-            ("newly_conflicted", edges_newly_conflicted),
-        ):
-            for edge in enriched_list:
-                bname = classify_power_diff_bucket(edge["relationship_type"])
-                if bname is not None:
-                    buckets[bname].append({"change_kind": change_kind, **edge})
-
-        for bname in buckets:
-            buckets[bname].sort(
-                key=lambda r: (r["change_kind"], r["relationship_type"], r["relationship_key"])
-            )
-            buckets[bname] = buckets[bname][:limit_per_category]
-
-        return {
-            "schema_version": SCHEMA_VERSION,
-            "diff_id": diff_id,
-            "rollup_granularity": "release",
-            "prev_release": {
-                "release_id": prev_handle.release_id,
-                "lock_sha256": prev_handle.lock_sha256,
-                "published_at": prev_handle.published_at,
-                "as_of": prev_as_of,
-            },
-            "curr_release": {
-                "release_id": curr_handle.release_id,
-                "lock_sha256": curr_handle.lock_sha256,
-                "published_at": curr_handle.published_at,
-                "as_of": curr_as_of,
-            },
-            "summary": {
-                "entities_added": len(entities_added_all),
-                "entities_redirected": len(entities_redirected_all),
-                "entities_split": len(entities_split_all),
-                "edges_added": len(raw_added),
-                "edges_ended": len(raw_ended),
-                "edges_reopened": len(raw_reopened),
-                "edges_newly_conflicted": len(raw_conflicted),
-                "leadership_changes": bucket_counts["leadership"],
-                "ownership_changes": bucket_counts["ownership"],
-                "lobbying_changes": bucket_counts["lobbying"],
-                "sanctions_exclusions_changes": bucket_counts["sanctions_exclusions"],
-            },
-            "entities_added": entities_added_all[:limit_per_category],
-            "entities_redirected": entities_redirected_all[:limit_per_category],
-            "entities_split": entities_split_all[:limit_per_category],
-            "edges_added": edges_added,
-            "edges_ended": edges_ended,
-            "edges_reopened": edges_reopened,
-            "edges_newly_conflicted": edges_newly_conflicted,
-            "buckets": buckets,
-            "locators": sorted(all_locators),
-            "privacy": {
-                "audience": "publishable",
-                "contains_private_individuals": False,
-                "statutory_notice": curr_handle.statutory_notice,
-            },
-        }
     finally:
-        con.close()
+        shared_con.close()
 
 
 def _fmt_entity(obj: Mapping[str, Any] | None) -> str:
@@ -1039,6 +1155,7 @@ def render_power_diff_markdown(diff: Mapping[str, Any]) -> str:
         lambda it: (
             f"prev_valid_through=`{it.get('prev_valid_through') or 'open'}`, "
             f"curr_valid_through=`{it.get('curr_valid_through') or 'removed'}`"
+            + (", conflict=true" if it.get("conflict") else "")
         ),
     )
     _add_edge_section(
@@ -1047,6 +1164,7 @@ def render_power_diff_markdown(diff: Mapping[str, Any]) -> str:
         lambda it: (
             f"prev_valid_through=`{it.get('prev_valid_through') or 'n/a'}`, "
             f"curr_valid_through=`{it.get('curr_valid_through') or 'open'}`"
+            + (", conflict=true" if it.get("conflict") else "")
         ),
     )
     _add_edge_section(

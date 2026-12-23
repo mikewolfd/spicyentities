@@ -3,15 +3,20 @@
 Supports three fail-closed read modes via :class:`DossierSource`:
 - ``local_parquet``: local ``publication.v1.json`` or sharded ``publication.v2.json`` (``parts[]``)
   read through a hardened DuckDB ``:memory:`` connection with exact ``allowed_paths`` and
-  ``enable_external_access=false``.
+  ``enable_external_access=false`` (binding literal PyArrow datasets when a local directory path
+  contains glob metacharacters).
 - ``http_range``: remote HTTPS ``publication.v1.json`` / ``publication.v2.json`` read via DuckDB
-  ``httpfs`` HTTP Range requests with partition-pruned ``parts[]`` and explicit ``User-Agent``.
-- ``iceberg_scan``: remote HTTPS ``ddk-catalogs/spicyentities/current.json`` pointer read via
-  DuckDB ``iceberg_scan(...)`` after fail-closed ``metadata_sha256`` verification.
+  ``httpfs`` HTTP Range requests with partition-pruned ``parts[]``, explicit ``User-Agent``,
+  no-redirect preflight verification, and ``disabled_filesystems='LocalFileSystem'``.
+- ``iceberg_scan``: remote HTTPS ``ddk-catalogs/spicyentities/current.json`` pointer validated
+  end-to-end in Python (optional ``release_manifest`` SHA-256 + same-origin, table
+  ``metadata.json`` SHA-256, Avro OCF ``manifest-list`` + ``manifest`` decoding, active
+  same-origin Parquet ``data_file`` extraction, and no-redirect preflight) then read via locked
+  ``httpfs`` with ``disabled_filesystems='LocalFileSystem'``.
 
-Privacy invariant (fail-closed): every queried table enforces ``audience = 'publishable'``.
-Private individuals and ``internal_evidence_only`` rows are never surfaced, even on malformed
-inputs. Default relationship queries enforce ``strict_links`` semantics
+Privacy invariant (fail-closed): every queried table enforces ``audience = 'publishable'`` via
+positive allowlists. Private individuals and ``internal_evidence_only`` rows are never surfaced,
+even on malformed inputs. Default relationship queries enforce ``strict_links`` semantics
 (``include_assumed_open=False``) and always surface explicit ``conflict`` flags.
 """
 
@@ -20,11 +25,13 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import struct
 import sys
 import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from collections import OrderedDict, defaultdict
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -34,6 +41,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import duckdb
+import pyarrow.dataset as pa_ds
 
 SCHEMA_VERSION = "spicyentities.dossier.v1"
 SUPPORTED_PUBLICATION_SCHEMAS = frozenset(
@@ -51,7 +59,7 @@ DEFAULT_STATUTORY_NOTICE = (
     "(5 U.S.C. 13107) are excluded and enforced fail-closed."
 )
 
-# Mirror publish_public.FORBIDDEN_INTERNAL_TABLES fail-closed without cross-stream coupling.
+# Synced with publish_public.FORBIDDEN_INTERNAL_TABLES and ddk_sidecar.FORBIDDEN_SIDECAR_NAMES.
 _FORBIDDEN_INTERNAL_TABLES = frozenset(
     {
         "identity_review_events",
@@ -72,6 +80,14 @@ _FORBIDDEN_INTERNAL_TABLES = frozenset(
         "ct-meetings",
         "witness_public_mint_admissions",
         "witness-public-mint-admissions",
+        "entity_relationships",
+        "entity-relationships",
+        "identifier_attributes",
+        "identifier-attributes",
+        "acquisitions",
+        "originals",
+        "normalized_entity_names",
+        "normalized-entity-names",
     }
 )
 _FORBIDDEN_TABLE_PREFIXES = ("quarantine",)
@@ -96,6 +112,7 @@ _AUDIENCE_REQUIRED_TABLES = frozenset(
 )
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_GLOB_CHARS = frozenset({"*", "?", "[", "]"})
 _MAX_MANIFEST_BYTES = 32 * 1024 * 1024
 _DEFAULT_HTTP_TIMEOUT = 30.0
 _SOURCE_CACHE_MAX = 16
@@ -256,6 +273,7 @@ class _ResolvedTable:
     partition_keys: tuple[str, ...] = ()
     iceberg_metadata_url: str | None = None
     iceberg_metadata_sha256: str | None = None
+    iceberg_manifest_list_url: str | None = None
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -272,9 +290,15 @@ def _sql_lit(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def _has_glob_metachars(text: str) -> bool:
+    return any(ch in _GLOB_CHARS for ch in text)
+
+
 def _is_forbidden_table_name(name: str) -> bool:
     low = name.strip().lower()
     if low in _FORBIDDEN_INTERNAL_TABLES:
+        return True
+    if low.replace("-", "_") in _FORBIDDEN_INTERNAL_TABLES or low.replace("_", "-") in _FORBIDDEN_INTERNAL_TABLES:
         return True
     return any(low.startswith(prefix) for prefix in _FORBIDDEN_TABLE_PREFIXES)
 
@@ -285,6 +309,8 @@ def _safe_rel_path(raw: Any, *, label: str) -> str:
     clean = raw.strip()
     if clean.startswith("/") or "\\" in clean or "\x00" in clean:
         raise DossierSourceError(f"Unsafe relative path for {label}: {clean!r}")
+    if _has_glob_metachars(clean):
+        raise DossierSourceError(f"Glob metacharacters are forbidden in {label}: {clean!r}")
     parts = clean.split("/")
     if any(part in {"", ".", ".."} for part in parts):
         raise DossierSourceError(f"Path traversal or empty segment in {label}: {clean!r}")
@@ -314,6 +340,10 @@ def _validate_url(url: Any, *, allow_insecure_http: bool, label: str = "url") ->
         raise DossierSourceError(f"Credentials are forbidden in {label}: {clean!r}")
     if parsed.fragment:
         raise DossierSourceError(f"Fragments are forbidden in {label}: {clean!r}")
+    if parsed.query:
+        raise DossierSourceError(f"Query strings are forbidden in {label}: {clean!r}")
+    if _has_glob_metachars(parsed.path):
+        raise DossierSourceError(f"Glob metacharacters are forbidden in {label}: {clean!r}")
     return clean
 
 
@@ -325,6 +355,18 @@ def _url_origin(url: str) -> tuple[str, str, int]:
     return (scheme, host, port)
 
 
+def _url_origin_base(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    return f"{parsed.scheme.lower()}://{parsed.netloc}"
+
+
+def _build_no_redirect_opener(*, allow_insecure_http: bool) -> urllib.request.OpenerDirector:
+    handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
+    if allow_insecure_http:
+        handlers.insert(0, urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(*handlers)
+
+
 def _http_get_bytes(
     url: str,
     *,
@@ -333,16 +375,13 @@ def _http_get_bytes(
     timeout: float = _DEFAULT_HTTP_TIMEOUT,
 ) -> bytes:
     clean_url = _validate_url(url, allow_insecure_http=allow_insecure_http, label="url")
-    handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
-    if allow_insecure_http:
-        handlers.insert(0, urllib.request.ProxyHandler({}))
-    opener = urllib.request.build_opener(*handlers)
+    opener = _build_no_redirect_opener(allow_insecure_http=allow_insecure_http)
     req = urllib.request.Request(
         clean_url,
         method="GET",
         headers={
             "User-Agent": user_agent.strip(),
-            "Accept": "application/json",
+            "Accept": "*/*",
             "Cache-Control": "no-cache",
             "Accept-Encoding": "identity",
         },
@@ -364,6 +403,271 @@ def _http_get_bytes(
         raise DossierSourceError(f"HTTP {exc.code} fetching {clean_url}") from exc
     except urllib.error.URLError as exc:
         raise DossierSourceError(f"Network error fetching {clean_url}: {exc.reason}") from exc
+
+
+def _preflight_remote_parquet_url(
+    url: str,
+    *,
+    user_agent: str,
+    allow_insecure_http: bool,
+    timeout: float = _DEFAULT_HTTP_TIMEOUT,
+) -> None:
+    """Fail-closed 1-byte Range preflight refusing any HTTP 3xx redirect before DuckDB httpfs reads."""
+    clean_url = _validate_url(url, allow_insecure_http=allow_insecure_http, label="parquet_url")
+    opener = _build_no_redirect_opener(allow_insecure_http=allow_insecure_http)
+    req = urllib.request.Request(
+        clean_url,
+        method="GET",
+        headers={
+            "User-Agent": user_agent.strip(),
+            "Range": "bytes=0-0",
+            "Cache-Control": "no-cache",
+            "Accept-Encoding": "identity",
+        },
+    )
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            if status in {301, 302, 303, 307, 308}:
+                raise DossierSourceError(f"Refusing HTTP {status} redirect for {clean_url}")
+            if status not in {200, 206}:
+                raise DossierSourceError(f"Unexpected HTTP {status} preflighting {clean_url}")
+            # Read at most 1 byte so we never download the full Parquet body during preflight.
+            _ = resp.read(1)
+    except urllib.error.HTTPError as exc:
+        if exc.code in {301, 302, 303, 307, 308}:
+            raise DossierSourceError(f"Refusing HTTP {exc.code} redirect for {clean_url}") from exc
+        raise DossierSourceError(f"HTTP {exc.code} preflighting {clean_url}") from exc
+    except urllib.error.URLError as exc:
+        raise DossierSourceError(f"Network error preflighting {clean_url}: {exc.reason}") from exc
+
+
+# ---------------------------------------------------------------------------
+# Self-contained schema-driven Avro OCF decoder (Iceberg v2 manifest-list & manifest)
+# ---------------------------------------------------------------------------
+
+
+def _avro_read_long(buf: memoryview, pos: int) -> tuple[int, int]:
+    shift = 0
+    raw = 0
+    end = len(buf)
+    while True:
+        if pos >= end:
+            raise DossierSourceError("Truncated Avro varint")
+        byte = buf[pos]
+        pos += 1
+        raw |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            break
+        shift += 7
+        if shift > 70:
+            raise DossierSourceError("Overflow decoding Avro varint")
+    val = (raw >> 1) ^ -(raw & 1)
+    return val, pos
+
+
+def _avro_read_bytes(buf: memoryview, pos: int) -> tuple[bytes, int]:
+    length, pos = _avro_read_long(buf, pos)
+    if length < 0 or pos + length > len(buf):
+        raise DossierSourceError(f"Invalid Avro bytes length: {length}")
+    return bytes(buf[pos : pos + length]), pos + length
+
+
+def _avro_read_string(buf: memoryview, pos: int) -> tuple[str, int]:
+    raw, pos = _avro_read_bytes(buf, pos)
+    try:
+        return raw.decode("utf-8"), pos
+    except UnicodeDecodeError as exc:
+        raise DossierSourceError(f"Invalid UTF-8 in Avro string: {exc}") from exc
+
+
+def _avro_collect_named_types(schema: Any, named: dict[str, Any]) -> None:
+    if isinstance(schema, list):
+        for branch in schema:
+            _avro_collect_named_types(branch, named)
+        return
+    if not isinstance(schema, Mapping):
+        return
+    stype = schema.get("type")
+    if stype in {"record", "enum", "fixed"}:
+        name = schema.get("name")
+        if isinstance(name, str) and name:
+            named[name] = schema
+            ns = schema.get("namespace")
+            if isinstance(ns, str) and ns and "." not in name:
+                named[f"{ns}.{name}"] = schema
+    if stype == "record":
+        for field in schema.get("fields") or ():
+            if isinstance(field, Mapping):
+                _avro_collect_named_types(field.get("type"), named)
+    elif stype == "array":
+        _avro_collect_named_types(schema.get("items"), named)
+    elif stype == "map":
+        _avro_collect_named_types(schema.get("values"), named)
+
+
+def _avro_decode_value(
+    buf: memoryview,
+    pos: int,
+    schema: Any,
+    named: Mapping[str, Any],
+) -> tuple[Any, int]:
+    if isinstance(schema, list):
+        idx, pos = _avro_read_long(buf, pos)
+        if idx < 0 or idx >= len(schema):
+            raise DossierSourceError(f"Invalid Avro union branch index: {idx}")
+        return _avro_decode_value(buf, pos, schema[idx], named)
+
+    if isinstance(schema, str):
+        if schema == "null":
+            return None, pos
+        if schema == "boolean":
+            if pos >= len(buf):
+                raise DossierSourceError("Truncated Avro boolean")
+            return bool(buf[pos]), pos + 1
+        if schema in {"int", "long"}:
+            return _avro_read_long(buf, pos)
+        if schema == "float":
+            if pos + 4 > len(buf):
+                raise DossierSourceError("Truncated Avro float")
+            return struct.unpack_from("<f", buf, pos)[0], pos + 4
+        if schema == "double":
+            if pos + 8 > len(buf):
+                raise DossierSourceError("Truncated Avro double")
+            return struct.unpack_from("<d", buf, pos)[0], pos + 8
+        if schema == "bytes":
+            return _avro_read_bytes(buf, pos)
+        if schema == "string":
+            return _avro_read_string(buf, pos)
+        if schema in named:
+            return _avro_decode_value(buf, pos, named[schema], named)
+        raise DossierSourceError(f"Unsupported Avro type reference: {schema!r}")
+
+    if isinstance(schema, Mapping):
+        stype = schema.get("type")
+        if stype == "record":
+            rec: dict[str, Any] = {}
+            for field in schema.get("fields") or ():
+                fname = str(field["name"])
+                val, pos = _avro_decode_value(buf, pos, field["type"], named)
+                rec[fname] = val
+            return rec, pos
+        if stype == "enum":
+            idx, pos = _avro_read_long(buf, pos)
+            symbols = schema.get("symbols") or ()
+            if idx < 0 or idx >= len(symbols):
+                raise DossierSourceError(f"Invalid Avro enum index: {idx}")
+            return symbols[idx], pos
+        if stype == "fixed":
+            size = int(schema["size"])
+            if size < 0 or pos + size > len(buf):
+                raise DossierSourceError(f"Truncated Avro fixed({size})")
+            return bytes(buf[pos : pos + size]), pos + size
+        if stype == "array":
+            items_schema = schema["items"]
+            out: list[Any] = []
+            while True:
+                count, pos = _avro_read_long(buf, pos)
+                if count == 0:
+                    break
+                if count < 0:
+                    count = -count
+                    _block_bytes, pos = _avro_read_long(buf, pos)
+                for _ in range(count):
+                    item, pos = _avro_decode_value(buf, pos, items_schema, named)
+                    out.append(item)
+            return out, pos
+        if stype == "map":
+            val_schema = schema["values"]
+            out_map: dict[str, Any] = {}
+            while True:
+                count, pos = _avro_read_long(buf, pos)
+                if count == 0:
+                    break
+                if count < 0:
+                    count = -count
+                    _block_bytes, pos = _avro_read_long(buf, pos)
+                for _ in range(count):
+                    key, pos = _avro_read_string(buf, pos)
+                    val, pos = _avro_decode_value(buf, pos, val_schema, named)
+                    out_map[key] = val
+            return out_map, pos
+        return _avro_decode_value(buf, pos, stype, named)
+
+    raise DossierSourceError(f"Malformed Avro schema node: {schema!r}")
+
+
+def _decode_avro_ocf_records(data: bytes) -> list[dict[str, Any]]:
+    """Decode all top-level records from an Apache Avro Object Container File (null or deflate codec)."""
+    if len(data) < 20 or data[:4] != b"Obj\x01":
+        raise DossierSourceError("Invalid Avro OCF magic header")
+    buf = memoryview(data)
+    pos = 4
+    meta: dict[str, bytes] = {}
+    while True:
+        count, pos = _avro_read_long(buf, pos)
+        if count == 0:
+            break
+        if count < 0:
+            count = -count
+            _block_bytes, pos = _avro_read_long(buf, pos)
+        for _ in range(count):
+            key, pos = _avro_read_string(buf, pos)
+            val, pos = _avro_read_bytes(buf, pos)
+            meta[key] = val
+
+    if pos + 16 > len(buf):
+        raise DossierSourceError("Truncated Avro OCF sync marker")
+    sync = bytes(buf[pos : pos + 16])
+    pos += 16
+
+    raw_schema = meta.get("avro.schema")
+    if not raw_schema:
+        raise DossierSourceError("Avro OCF missing avro.schema metadata")
+    try:
+        schema = json.loads(raw_schema.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise DossierSourceError(f"Invalid Avro OCF avro.schema JSON: {exc}") from exc
+
+    codec = meta.get("avro.codec", b"null").decode("utf-8", errors="replace")
+    if codec not in {"null", "deflate"}:
+        raise DossierSourceError(f"Unsupported Avro OCF codec: {codec!r}")
+
+    named_types: dict[str, Any] = {}
+    _avro_collect_named_types(schema, named_types)
+
+    records: list[dict[str, Any]] = []
+    while pos < len(buf):
+        obj_count, pos = _avro_read_long(buf, pos)
+        block_len, pos = _avro_read_long(buf, pos)
+        if obj_count < 0 or block_len < 0 or pos + block_len + 16 > len(buf):
+            raise DossierSourceError("Truncated or malformed Avro OCF data block")
+        raw_block = bytes(buf[pos : pos + block_len])
+        pos += block_len
+        block_sync = bytes(buf[pos : pos + 16])
+        pos += 16
+        if block_sync != sync:
+            raise DossierSourceError("Avro OCF block sync marker mismatch")
+
+        if codec == "deflate":
+            try:
+                block_bytes = zlib.decompress(raw_block, -zlib.MAX_WBITS)
+            except zlib.error as exc:
+                raise DossierSourceError(f"Avro OCF deflate decompression failed: {exc}") from exc
+        else:
+            block_bytes = raw_block
+
+        bview = memoryview(block_bytes)
+        bpos = 0
+        for _ in range(obj_count):
+            rec, bpos = _avro_decode_value(bview, bpos, schema, named_types)
+            if not isinstance(rec, dict):
+                raise DossierSourceError("Expected Avro record at top level")
+            records.append(rec)
+        if bpos != len(bview):
+            raise DossierSourceError("Trailing unread bytes in Avro OCF data block")
+
+    return records
 
 
 def _locate_local_manifest(public_dir: Path) -> tuple[Path, Path]:
@@ -464,6 +768,7 @@ def _parse_publication_manifest(
             )
 
         partition_keys = tuple(str(k) for k in (entry.get("partitionKeys") or ()))
+        expected_pkey_set = set(partition_keys)
         raw_parts = entry.get("parts")
         parts: list[_TablePartSpec] = []
 
@@ -479,10 +784,17 @@ def _parse_publication_manifest(
             for idx, part in enumerate(raw_parts):
                 if not isinstance(part, Mapping):
                     raise DossierSourceError(f"Table {tname!r} parts[{idx}] must be an object")
-                raw_pvals = part.get("partitionValues") or {}
+                raw_pvals = part.get("partitionValues")
+                if raw_pvals is None:
+                    raw_pvals = {}
                 if not isinstance(raw_pvals, Mapping):
                     raise DossierSourceError(f"Table {tname!r} parts[{idx}].partitionValues must be an object")
                 pvals = {str(k): str(v) for k, v in raw_pvals.items()}
+                if set(pvals.keys()) != expected_pkey_set:
+                    raise DossierSourceError(
+                        f"Table {tname!r} parts[{idx}].partitionValues keys {sorted(pvals.keys())} "
+                        f"!= declared partitionKeys {sorted(expected_pkey_set)}"
+                    )
                 if partition_keys:
                     pv_key = tuple(sorted(pvals.items()))
                     if pv_key in seen_part_keys:
@@ -605,6 +917,7 @@ def _parse_iceberg_pointer(
     pointer: Any,
     *,
     pointer_url: str,
+    user_agent: str,
     allow_insecure_http: bool,
 ) -> tuple[str, str, str, str, dict[str, _ResolvedTable]]:
     if not isinstance(pointer, Mapping):
@@ -616,8 +929,64 @@ def _parse_iceberg_pointer(
     release_id = str(pointer.get("release_id") or pointer.get("releaseId") or "").strip()
     if not release_id:
         raise DossierSourceError("Iceberg pointer missing release_id")
+
+    expected_origin = _url_origin(pointer_url)
+    origin_base = _url_origin_base(pointer_url)
+
     rm = pointer.get("release_manifest")
-    rm_sha = str(rm.get("sha256") or "").strip() if isinstance(rm, Mapping) else ""
+    rm_sha = ""
+    if rm is not None:
+        if not isinstance(rm, Mapping):
+            raise DossierSourceError("Iceberg pointer release_manifest must be an object")
+        rm_sha_raw = rm.get("sha256")
+        if not isinstance(rm_sha_raw, str) or not _HEX64_RE.fullmatch(rm_sha_raw):
+            raise DossierSourceError(f"Iceberg pointer release_manifest invalid sha256: {rm_sha_raw!r}")
+        rm_sha = rm_sha_raw
+        rm_url_raw = rm.get("url") or rm.get("location")
+        if rm_url_raw is not None:
+            rm_url = _validate_url(
+                rm_url_raw,
+                allow_insecure_http=allow_insecure_http,
+                label="release_manifest.url",
+            )
+            if _url_origin(rm_url) != expected_origin:
+                raise DossierSourceError(
+                    f"Fail-closed cross-origin refusal for release_manifest: {rm_url!r}"
+                )
+        else:
+            rm_key = _safe_rel_path(rm.get("remote_key"), label="release_manifest.remote_key")
+            rm_url = _validate_url(
+                f"{origin_base}/{rm_key}",
+                allow_insecure_http=allow_insecure_http,
+                label="release_manifest.remote_key",
+            )
+        rm_bytes = _http_get_bytes(
+            rm_url,
+            user_agent=user_agent,
+            allow_insecure_http=allow_insecure_http,
+        )
+        actual_rm_sha = sha256(rm_bytes).hexdigest()
+        if actual_rm_sha != rm_sha:
+            raise DossierSourceError(
+                f"Fail-closed release_manifest SHA-256 mismatch: got {actual_rm_sha}, expected {rm_sha}"
+            )
+        try:
+            rm_doc = json.loads(rm_bytes)
+        except ValueError as exc:
+            raise DossierSourceError(f"Invalid release_manifest JSON from {rm_url}: {exc}") from exc
+        if not isinstance(rm_doc, Mapping):
+            raise DossierSourceError("release_manifest JSON must be an object")
+        rm_rel = str(rm_doc.get("release_id") or "").strip()
+        if rm_rel and rm_rel != release_id:
+            raise DossierSourceError(
+                f"release_manifest release_id {rm_rel!r} disagrees with pointer release_id {release_id!r}"
+            )
+        for lt in rm_doc.get("logical_tables") or ():
+            if isinstance(lt, Mapping) and _is_forbidden_table_name(str(lt.get("table_name") or "")):
+                raise PrivacyViolationError(
+                    f"Fail-closed privacy refusal: forbidden table {lt.get('table_name')!r} in release_manifest"
+                )
+
     lock_sha256 = str(
         pointer.get("lock_sha256") or pointer.get("lockSha256") or rm_sha or release_id
     ).strip()
@@ -645,7 +1014,6 @@ def _parse_iceberg_pointer(
     if not snap_items:
         raise DossierSourceError("Iceberg pointer contains zero iceberg_snapshots")
 
-    expected_origin = _url_origin(pointer_url)
     resolved_tables: dict[str, _ResolvedTable] = {}
     for tname, entry in snap_items:
         if _is_forbidden_table_name(tname):
@@ -666,14 +1034,57 @@ def _parse_iceberg_pointer(
             raise DossierSourceError(
                 f"Iceberg snapshot {tname!r} missing valid 64-hex metadata_sha256: {meta_sha!r}"
             )
+        pinned_ml: str | None = None
+        if entry.get("manifest_list") is not None:
+            pinned_ml = _validate_url(
+                entry.get("manifest_list"),
+                allow_insecure_http=allow_insecure_http,
+                label=f"{tname}.manifest_list",
+            )
+            if _url_origin(pinned_ml) != expected_origin:
+                raise DossierSourceError(
+                    f"Fail-closed cross-origin refusal for Iceberg {tname!r} manifest_list: {pinned_ml!r}"
+                )
         resolved_tables[tname] = _ResolvedTable(
             name=tname,
             mode="iceberg_scan",
             iceberg_metadata_url=meta_url,
             iceberg_metadata_sha256=meta_sha,
+            iceberg_manifest_list_url=pinned_ml,
         )
 
     return release_id, lock_sha256, published_at, statutory_notice, resolved_tables
+
+
+def _make_hardened_local_connection(allowed_files: Sequence[str]) -> duckdb.DuckDBPyConnection:
+    """Create a locked DuckDB :memory: connection with external access disabled."""
+    con = duckdb.connect(":memory:", config={"threads": 4})
+    safe_allowed = sorted({p for p in allowed_files if not _has_glob_metachars(p)})
+    if safe_allowed:
+        allowed_sql = "[" + ", ".join(_sql_lit(p) for p in safe_allowed) + "]"
+        con.execute(f"SET allowed_paths = {allowed_sql}")
+    con.execute("SET enable_external_access = false")
+    con.execute("SET lock_configuration = true")
+    return con
+
+
+def _make_hardened_remote_connection(user_agent: str) -> duckdb.DuckDBPyConnection:
+    """Create a locked DuckDB :memory: connection for pure-remote httpfs reads (zero local disk)."""
+    con = duckdb.connect(
+        ":memory:",
+        config={
+            "threads": 4,
+            "custom_user_agent": user_agent.strip(),
+            "allow_persistent_secrets": False,
+        },
+    )
+    con.execute("LOAD httpfs")
+    con.execute("SET http_keep_alive = true")
+    con.execute("SET enable_http_metadata_cache = true")
+    con.execute("SET allow_asterisks_in_http_paths = false")
+    con.execute("SET disabled_filesystems = 'LocalFileSystem'")
+    con.execute("SET lock_configuration = true")
+    return con
 
 
 class _SourceHandle:
@@ -689,6 +1100,7 @@ class _SourceHandle:
         published_at: str,
         statutory_notice: str,
         tables: dict[str, _ResolvedTable],
+        expected_origin: tuple[str, str, int] | None = None,
     ) -> None:
         self.source = source
         self.read_mode = read_mode
@@ -697,36 +1109,19 @@ class _SourceHandle:
         self.published_at = published_at
         self.statutory_notice = statutory_notice
         self.tables = tables
+        self.expected_origin = expected_origin
         self.lock = threading.RLock()
         self._columns_cache: dict[str, frozenset[str]] = {}
-        self._verified_iceberg_tables: set[str] = set()
+        self._verified_iceberg_parts: dict[str, tuple[_TablePartSpec, ...]] = {}
+        self._preflighted_urls: set[str] = set()
+        self._registered_views: dict[tuple[int, tuple[str, ...]], str] = {}
+        self._view_counter = 0
         self.con = self._build_connection()
 
     def _build_connection(self) -> duckdb.DuckDBPyConnection:
         if self.read_mode == "local_parquet":
-            allowed_files = sorted(
-                {part.location for tbl in self.tables.values() for part in tbl.parts}
-            )
-            con = duckdb.connect(":memory:", config={"threads": 4})
-            allowed_sql = "[" + ", ".join(_sql_lit(p) for p in allowed_files) + "]"
-            con.execute(f"SET allowed_paths = {allowed_sql}")
-            con.execute("SET enable_external_access = false")
-            con.execute("SET lock_configuration = true")
-            return con
-
-        con = duckdb.connect(
-            ":memory:",
-            config={
-                "threads": 4,
-                "custom_user_agent": self.source.user_agent.strip(),
-            },
-        )
-        con.execute("LOAD httpfs")
-        con.execute("SET http_keep_alive = true")
-        con.execute("SET enable_http_metadata_cache = true")
-        if self.read_mode == "iceberg_scan":
-            con.execute("LOAD iceberg")
-        return con
+            return _make_hardened_local_connection(self.local_allowed_paths())
+        return _make_hardened_remote_connection(self.source.user_agent)
 
     def close(self) -> None:
         with self.lock:
@@ -743,11 +1138,31 @@ class _SourceHandle:
     def has_table(self, table_name: str) -> bool:
         return table_name in self.tables
 
-    def ensure_iceberg_verified(self, table_name: str) -> None:
-        tbl = self.tables[table_name]
-        if tbl.mode != "iceberg_scan" or table_name in self._verified_iceberg_tables:
+    def _ensure_remote_url_preflighted(self, url: str) -> None:
+        if url in self._preflighted_urls:
             return
+        _preflight_remote_parquet_url(
+            url,
+            user_agent=self.source.user_agent,
+            allow_insecure_http=self.source.allow_insecure_http,
+        )
+        self._preflighted_urls.add(url)
+
+    def ensure_iceberg_verified(self, table_name: str) -> tuple[_TablePartSpec, ...]:
+        """Verify Iceberg metadata JSON -> Avro manifest-list -> Avro manifests -> remote Parquet URLs.
+
+        Eliminates TOCTOU and arbitrary local-disk/cross-origin SSRF completely by decoding the
+        exact SHA-256-verified metadata bytes and validating every manifest and data_file URL
+        against HTTPS + same-origin + no-redirect rules before DuckDB ever executes a query.
+        """
+        cached = self._verified_iceberg_parts.get(table_name)
+        if cached is not None:
+            return cached
+
+        tbl = self.tables[table_name]
         assert tbl.iceberg_metadata_url is not None and tbl.iceberg_metadata_sha256 is not None
+        expected_origin = self.expected_origin or _url_origin(tbl.iceberg_metadata_url)
+
         meta_bytes = _http_get_bytes(
             tbl.iceberg_metadata_url,
             user_agent=self.source.user_agent,
@@ -759,25 +1174,169 @@ class _SourceHandle:
                 f"Fail-closed Iceberg metadata SHA-256 mismatch for {table_name!r}: "
                 f"got {actual}, expected {tbl.iceberg_metadata_sha256}"
             )
-        self._verified_iceberg_tables.add(table_name)
+        try:
+            meta_doc = json.loads(meta_bytes)
+        except ValueError as exc:
+            raise DossierSourceError(f"Invalid Iceberg metadata JSON for {table_name!r}: {exc}") from exc
+        if not isinstance(meta_doc, Mapping):
+            raise DossierSourceError(f"Iceberg metadata for {table_name!r} must be a JSON object")
+
+        curr_snap_id = meta_doc.get("current-snapshot-id")
+        snapshots = meta_doc.get("snapshots")
+        if curr_snap_id is None or not isinstance(snapshots, Sequence):
+            raise DossierSourceError(f"Iceberg metadata for {table_name!r} missing current snapshot")
+        curr_snap = next(
+            (s for s in snapshots if isinstance(s, Mapping) and s.get("snapshot-id") == curr_snap_id),
+            None,
+        )
+        if curr_snap is None:
+            raise DossierSourceError(
+                f"Iceberg metadata for {table_name!r} current-snapshot-id {curr_snap_id!r} not in snapshots[]"
+            )
+
+        ml_url = _validate_url(
+            curr_snap.get("manifest-list"),
+            allow_insecure_http=self.source.allow_insecure_http,
+            label=f"{table_name}.manifest-list",
+        )
+        if _url_origin(ml_url) != expected_origin:
+            raise DossierSourceError(
+                f"Fail-closed cross-origin refusal for Iceberg {table_name!r} manifest-list: {ml_url!r}"
+            )
+        if tbl.iceberg_manifest_list_url is not None and ml_url != tbl.iceberg_manifest_list_url:
+            raise DossierSourceError(
+                f"Iceberg {table_name!r} metadata manifest-list {ml_url!r} disagrees with pointer "
+                f"{tbl.iceberg_manifest_list_url!r}"
+            )
+
+        ml_bytes = _http_get_bytes(
+            ml_url,
+            user_agent=self.source.user_agent,
+            allow_insecure_http=self.source.allow_insecure_http,
+        )
+        ml_records = _decode_avro_ocf_records(ml_bytes)
+        if not ml_records:
+            raise DossierSourceError(f"Iceberg manifest-list for {table_name!r} contains zero manifests")
+
+        verified_parts: list[_TablePartSpec] = []
+        seen_urls: set[str] = set()
+        for m_idx, m_rec in enumerate(ml_records):
+            content_kind = m_rec.get("content", 0)
+            if content_kind not in {0, None}:
+                raise DossierSourceError(
+                    f"Unsupported Iceberg delete manifest (content={content_kind!r}) in {table_name!r}"
+                )
+            man_url = _validate_url(
+                m_rec.get("manifest_path"),
+                allow_insecure_http=self.source.allow_insecure_http,
+                label=f"{table_name}.manifest[{m_idx}]",
+            )
+            if _url_origin(man_url) != expected_origin:
+                raise DossierSourceError(
+                    f"Fail-closed cross-origin refusal for Iceberg {table_name!r} manifest: {man_url!r}"
+                )
+            man_bytes = _http_get_bytes(
+                man_url,
+                user_agent=self.source.user_agent,
+                allow_insecure_http=self.source.allow_insecure_http,
+            )
+            expected_len = m_rec.get("manifest_length")
+            if isinstance(expected_len, int) and expected_len >= 0 and len(man_bytes) != expected_len:
+                raise DossierSourceError(
+                    f"Iceberg manifest length mismatch for {table_name!r}: "
+                    f"got {len(man_bytes)}, expected {expected_len}"
+                )
+            man_records = _decode_avro_ocf_records(man_bytes)
+            for e_idx, entry in enumerate(man_records):
+                # Iceberg status: 0 = EXISTING, 1 = ADDED, 2 = DELETED
+                if entry.get("status") == 2:
+                    continue
+                df = entry.get("data_file")
+                if not isinstance(df, Mapping):
+                    raise DossierSourceError(
+                        f"Iceberg manifest entry {table_name!r}[{e_idx}] missing data_file"
+                    )
+                if df.get("content", 0) not in {0, None}:
+                    raise DossierSourceError(
+                        f"Unsupported Iceberg delete data_file (content={df.get('content')!r}) in {table_name!r}"
+                    )
+                file_format = str(df.get("file_format") or "PARQUET").upper()
+                if file_format != "PARQUET":
+                    raise DossierSourceError(
+                        f"Unsupported Iceberg file_format {file_format!r} in {table_name!r}"
+                    )
+                data_url = _validate_url(
+                    df.get("file_path"),
+                    allow_insecure_http=self.source.allow_insecure_http,
+                    label=f"{table_name}.data_file[{e_idx}]",
+                )
+                if _url_origin(data_url) != expected_origin:
+                    raise DossierSourceError(
+                        f"Fail-closed cross-origin refusal for Iceberg {table_name!r} data_file: {data_url!r}"
+                    )
+                if not data_url.lower().endswith(".parquet"):
+                    raise DossierSourceError(
+                        f"Iceberg {table_name!r} data_file must target a .parquet file: {data_url!r}"
+                    )
+                if data_url in seen_urls:
+                    continue
+                seen_urls.add(data_url)
+                raw_part = df.get("partition")
+                pvals: dict[str, str] = {}
+                if isinstance(raw_part, Mapping):
+                    for pk, pv in raw_part.items():
+                        if pv is not None:
+                            pvals[str(pk)] = str(pv)
+                verified_parts.append(
+                    _TablePartSpec(
+                        location=data_url,
+                        partition_values=pvals,
+                        size=df.get("file_size_in_bytes")
+                        if isinstance(df.get("file_size_in_bytes"), int)
+                        else None,
+                        rows=df.get("record_count") if isinstance(df.get("record_count"), int) else None,
+                    )
+                )
+
+        if not verified_parts:
+            raise DossierSourceError(f"Iceberg snapshot for {table_name!r} has zero active Parquet data files")
+
+        parts_tuple = tuple(verified_parts)
+        self._verified_iceberg_parts[table_name] = parts_tuple
+        return parts_tuple
+
+    def _register_literal_parquet_view(
+        self,
+        con: duckdb.DuckDBPyConnection,
+        paths: Sequence[str],
+    ) -> str:
+        """Bind local Parquet files containing glob chars (*?[]) via literal PyArrow dataset."""
+        key = (id(con), tuple(paths))
+        existing = self._registered_views.get(key)
+        if existing is not None:
+            return existing
+        self._view_counter += 1
+        view_name = f"__se_ds_{self._view_counter}"
+        dataset = pa_ds.dataset(list(paths), format="parquet")
+        con.register(view_name, dataset)
+        self._registered_views[key] = view_name
+        return view_name
 
     def table_expr(
         self,
         table_name: str,
         *,
         partition_filter: Mapping[str, str | Collection[str]] | None = None,
+        con: duckdb.DuckDBPyConnection | None = None,
     ) -> str | None:
         """Build a DuckDB table expression with Python-side ``parts[]`` partition pruning."""
         tbl = self.tables.get(table_name)
         if tbl is None:
             return None
-        if tbl.mode == "iceberg_scan":
-            self.ensure_iceberg_verified(table_name)
-            assert tbl.iceberg_metadata_url is not None
-            return f"iceberg_scan({_sql_lit(tbl.iceberg_metadata_url)})"
 
+        parts = self.ensure_iceberg_verified(table_name) if tbl.mode == "iceberg_scan" else tbl.parts
         matched: list[str] = []
-        for part in tbl.parts:
+        for part in parts:
             if partition_filter and part.partition_values:
                 keep = True
                 for key, wanted in partition_filter.items():
@@ -793,6 +1352,16 @@ class _SourceHandle:
 
         if not matched:
             return None
+
+        if tbl.mode == "local_parquet":
+            if any(_has_glob_metachars(loc) for loc in matched):
+                return self._register_literal_parquet_view(con or self.con, matched)
+            paths_sql = "[" + ", ".join(_sql_lit(loc) for loc in matched) + "]"
+            return f"read_parquet({paths_sql}, hive_partitioning=false)"
+
+        # Remote http_range or verified iceberg_scan: pre-flight every URL against 3xx redirects!
+        for loc in matched:
+            self._ensure_remote_url_preflighted(loc)
         urls_sql = "[" + ", ".join(_sql_lit(loc) for loc in matched) + "]"
         return f"read_parquet({urls_sql}, hive_partitioning=false)"
 
@@ -805,10 +1374,10 @@ class _SourceHandle:
         cached = self._columns_cache.get(table_name)
         if cached is not None:
             return cached
-        expr = self.table_expr(table_name)
+        active_con = con or self.con
+        expr = self.table_expr(table_name, con=active_con)
         if expr is None:
             return frozenset()
-        active_con = con or self.con
         rows = active_con.execute(f"DESCRIBE SELECT * FROM {expr} LIMIT 0").fetchall()
         cols = frozenset(str(row[0]) for row in rows)
         if table_name in _AUDIENCE_REQUIRED_TABLES and "audience" not in cols:
@@ -937,6 +1506,7 @@ def _open_source(source: DossierSource) -> _SourceHandle:
             published_at=pub_at,
             statutory_notice=notice,
             tables=tables,
+            expected_origin=_url_origin(clean_url),
         )
     else:
         pointer_bytes = _http_get_bytes(
@@ -951,6 +1521,7 @@ def _open_source(source: DossierSource) -> _SourceHandle:
         rel_id, lock_sha, pub_at, notice, tables = _parse_iceberg_pointer(
             raw_pointer,
             pointer_url=clean_url,
+            user_agent=source.user_agent,
             allow_insecure_http=source.allow_insecure_http,
         )
         handle = _SourceHandle(
@@ -961,6 +1532,7 @@ def _open_source(source: DossierSource) -> _SourceHandle:
             published_at=pub_at,
             statutory_notice=notice,
             tables=tables,
+            expected_origin=_url_origin(clean_url),
         )
 
     evicted: _SourceHandle | None = None
@@ -1228,37 +1800,43 @@ def _fetch_episode_locators(
 
 
 def _filter_publishable_ids(handle: _SourceHandle, candidate_ids: Sequence[str]) -> set[str]:
-    """Return subset of candidate_ids that are verified audience='publishable' in entity_resolution."""
+    """Fail-closed positive allowlist check: keep ONLY IDs verified audience='publishable'."""
     unique = sorted({cid for cid in candidate_ids if cid})
-    if not unique or not handle.has_table("entity_resolution"):
-        return set(unique)
-    expr = handle.table_expr("entity_resolution")
-    if expr is None:
+    if not unique:
         return set()
-    aud = handle.audience_predicate("entity_resolution")
+
+    if handle.has_table("entity_resolution"):
+        expr = handle.table_expr("entity_resolution")
+        if expr is None:
+            return set()
+        aud = handle.audience_predicate("entity_resolution")
+        ph = ", ".join(["?"] * len(unique))
+        rows = handle.con.execute(
+            f"SELECT entity_id FROM {expr} WHERE entity_id IN ({ph}) AND {aud}",
+            unique,
+        ).fetchall()
+        return {str(r[0]) for r in rows}
+
+    # Positive allowlist fallback across publishable entity tables when entity_resolution is absent.
+    verified: set[str] = set()
     ph = ", ".join(["?"] * len(unique))
-    rows = handle.con.execute(
-        f"SELECT entity_id FROM {expr} WHERE entity_id IN ({ph}) AND {aud}",
-        unique,
-    ).fetchall()
-    return {str(r[0]) for r in rows}
-
-
-def _has_non_publishable_resolution_row(handle: _SourceHandle, entity_id: str) -> bool:
-    """Detect whether an entity exists with non-publishable audience (without returning its fields)."""
-    if not handle.has_table("entity_resolution"):
-        return False
-    expr = handle.table_expr("entity_resolution")
-    if expr is None:
-        return False
-    cols = handle.table_columns("entity_resolution")
-    if "audience" not in cols:
-        raise PrivacyViolationError("Required 'audience' column missing in entity_resolution")
-    row = handle.con.execute(
-        f"SELECT 1 FROM {expr} WHERE entity_id = ? AND (audience IS NULL OR audience <> 'publishable') LIMIT 1",
-        [entity_id],
-    ).fetchone()
-    return row is not None
+    for tbl_name, id_col in (
+        ("organizations", "org_id"),
+        ("people", "person_id"),
+        ("government_units", "gov_unit_id"),
+    ):
+        if not handle.has_table(tbl_name):
+            continue
+        expr = handle.table_expr(tbl_name)
+        if expr is None:
+            continue
+        aud = handle.audience_predicate(tbl_name)
+        rows = handle.con.execute(
+            f"SELECT {id_col} FROM {expr} WHERE {id_col} IN ({ph}) AND {aud}",
+            unique,
+        ).fetchall()
+        verified.update(str(r[0]) for r in rows)
+    return verified
 
 
 def _load_entity_record(
@@ -1281,11 +1859,14 @@ def _load_entity_record(
         ).fetchone()
         if row is None:
             return None
+        parent_org_id = str(row[3]) if row[3] is not None and str(row[3]).strip() else None
+        if parent_org_id is not None and parent_org_id not in _filter_publishable_ids(handle, [parent_org_id]):
+            parent_org_id = None
         return {
             "entity_id": str(row[0]),
             "canonical_name": row[1],
             "org_kind": row[2],
-            "parent_org_id": row[3],
+            "parent_org_id": parent_org_id,
             "state": row[4],
             "country": row[5],
             "status": row[6],
@@ -1333,11 +1914,14 @@ def _load_entity_record(
         ).fetchone()
         if row is None:
             return None
+        parent_gov_id = str(row[3]) if row[3] is not None and str(row[3]).strip() else None
+        if parent_gov_id is not None and parent_gov_id not in _filter_publishable_ids(handle, [parent_gov_id]):
+            parent_gov_id = None
         return {
             "entity_id": str(row[0]),
             "canonical_name": row[1],
             "unit_kind": row[2],
-            "parent_gov_unit_id": row[3],
+            "parent_gov_unit_id": parent_gov_id,
             "valid_from": _to_iso_date(row[4]),
             "valid_through": _to_iso_date(row[5]),
             "status": "active",
@@ -1632,28 +2216,26 @@ def _walk_ownership_tree(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[str], dict[str, set[str]]]:
     """Cycle-safe BFS up the ownership parent chain plus direct subsidiaries.
 
-    Returns ``(parents, subsidiaries, ownership_rkeys, needed_entity_ids_by_kind)``.
+    Groups parallel edges to the same parent at each hop so if ANY edge to a parent is
+    conflicted, ``conflict=True`` is preserved and traversal stops at that parent.
     """
     parents: list[dict[str, Any]] = []
     subsidiaries: list[dict[str, Any]] = []
     rkeys: set[str] = set()
     needed_ids: dict[str, set[str]] = defaultdict(set)
 
-    # Extract direct (depth=1) parent candidates and subsidiaries from already-fetched direct rows.
     visited: set[str] = {root_entity_id}
     depth1_parents: list[dict[str, Any]] = []
+    raw_subsidiaries: list[dict[str, Any]] = []
 
     for row in direct_ownership_rows:
         rtype = row["relationship_type"]
-        if row["direction"] == "outgoing" and rtype in CHILD_TO_PARENT_PREDICATES:
+        if (row["direction"] == "outgoing" and rtype in CHILD_TO_PARENT_PREDICATES) or (
+            row["direction"] == "incoming" and rtype in PARENT_TO_CHILD_PREDICATES
+        ):
             target_id = row["counterparty_id"]
             if target_id == root_entity_id:
                 continue  # Self-parent cycle skipped cleanly.
-            depth1_parents.append(row)
-        elif row["direction"] == "incoming" and rtype in PARENT_TO_CHILD_PREDICATES:
-            target_id = row["counterparty_id"]
-            if target_id == root_entity_id:
-                continue
             depth1_parents.append(row)
         elif (row["direction"] == "incoming" and rtype in CHILD_TO_PARENT_PREDICATES) or (
             row["direction"] == "outgoing" and rtype in PARENT_TO_CHILD_PREDICATES
@@ -1661,7 +2243,7 @@ def _walk_ownership_tree(
             child_id = row["counterparty_id"]
             if child_id == root_entity_id:
                 continue
-            subsidiaries.append(
+            raw_subsidiaries.append(
                 {
                     "depth": 1,
                     "entity_id": child_id,
@@ -1673,71 +2255,110 @@ def _walk_ownership_tree(
                     "is_current": row["effective_is_current"],
                     "assumed_open": row["assumed_open"],
                     "conflict": row["conflict"],
-                    "_relationship_key": row["relationship_key"],
+                    "_relationship_keys": [row["relationship_key"]],
                     "locators": [],
                 }
             )
-            rkeys.add(row["relationship_key"])
-            needed_ids[row["counterparty_kind"]].add(child_id)
 
-    subsidiaries.sort(
-        key=lambda r: (
-            not r["is_current"],
-            r["conflict"],
-            r["entity_id"],
-            r["relationship_type"],
-            r["valid_from"] or "",
-            r["_relationship_key"],
+    # Filter subsidiaries against publishable IDs BEFORE applying max_relationships_per_type cap!
+    if raw_subsidiaries:
+        pub_sub_ids = _filter_publishable_ids(handle, [s["entity_id"] for s in raw_subsidiaries])
+        subsidiaries = [s for s in raw_subsidiaries if s["entity_id"] in pub_sub_ids]
+        subsidiaries.sort(
+            key=lambda r: (
+                not r["is_current"],
+                r["conflict"],
+                r["entity_id"],
+                r["relationship_type"],
+                r["valid_from"] or "",
+                r["_relationship_keys"][0],
+            )
         )
-    )
-    subsidiaries = subsidiaries[:max_relationships_per_type]
+        subsidiaries = subsidiaries[:max_relationships_per_type]
+        for sub in subsidiaries:
+            rkeys.update(sub["_relationship_keys"])
+            needed_ids[sub["_entity_kind"]].add(sub["entity_id"])
 
     if max_ownership_depth <= 0:
         return parents, subsidiaries, rkeys, needed_ids
 
-    # Seed depth=1 parents and BFS up to max_ownership_depth.
-    next_frontier: list[str] = []
-    depth1_parents.sort(
-        key=lambda r: (
-            not r["effective_is_current"],
-            r["conflict"],
-            r["counterparty_id"],
-            r["relationship_type"],
-            r["valid_from"] or "",
-            r["relationship_key"],
+    def _emit_hop_parents(
+        *,
+        depth: int,
+        candidates: Sequence[dict[str, Any]],
+        id_field: str,
+        kind_field: str,
+    ) -> list[str]:
+        if not candidates:
+            return []
+        pub_ids = _filter_publishable_ids(
+            handle,
+            [c[id_field] for c in candidates if c[id_field] not in visited],
         )
+        grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for cand in candidates:
+            pid = cand[id_field]
+            if pid in visited or pid not in pub_ids:
+                continue
+            grouped[pid].append(cand)
+
+        ordered_groups: list[tuple[tuple[Any, ...], str, dict[str, Any], bool, list[str]]] = []
+        for pid, grp in grouped.items():
+            grp.sort(
+                key=lambda r: (
+                    not r["effective_is_current"],
+                    not r["conflict"],  # Prefer conflicted representative if any edge is conflicted!
+                    r["relationship_type"],
+                    _to_iso_date(r["valid_from"]) or "",
+                    r["relationship_key"],
+                )
+            )
+            rep = grp[0]
+            any_conflict = any(r["conflict"] for r in grp)
+            grp_keys = sorted({r["relationship_key"] for r in grp})
+            sort_k = (
+                not rep["effective_is_current"],
+                any_conflict,
+                pid,
+                rep["relationship_type"],
+                _to_iso_date(rep["valid_from"]) or "",
+                grp_keys[0],
+            )
+            ordered_groups.append((sort_k, pid, rep, any_conflict, grp_keys))
+
+        ordered_groups.sort(key=lambda item: item[0])
+        frontier_out: list[str] = []
+        for _, pid, rep, any_conflict, grp_keys in ordered_groups:
+            visited.add(pid)
+            parents.append(
+                {
+                    "depth": depth,
+                    "entity_id": pid,
+                    "_entity_kind": rep[kind_field],
+                    "canonical_name": None,
+                    "relationship_type": rep["relationship_type"],
+                    "valid_from": _to_iso_date(rep["valid_from"]),
+                    "valid_through": _to_iso_date(rep["valid_through"]),
+                    "is_current": rep["effective_is_current"],
+                    "assumed_open": rep["assumed_open"],
+                    "conflict": any_conflict,
+                    "_relationship_keys": grp_keys,
+                    "locators": [],
+                }
+            )
+            rkeys.update(grp_keys)
+            needed_ids[rep[kind_field]].add(pid)
+            # Never traverse transitive grandparents through a conflicted parent!
+            if not any_conflict:
+                frontier_out.append(pid)
+        return frontier_out
+
+    next_frontier = _emit_hop_parents(
+        depth=1,
+        candidates=depth1_parents,
+        id_field="counterparty_id",
+        kind_field="counterparty_kind",
     )
-    depth1_pub_ids = (
-        _filter_publishable_ids(handle, [r["counterparty_id"] for r in depth1_parents])
-        if depth1_parents
-        else set()
-    )
-    for row in depth1_parents:
-        pid = row["counterparty_id"]
-        if pid in visited or pid not in depth1_pub_ids:
-            continue
-        visited.add(pid)
-        parents.append(
-            {
-                "depth": 1,
-                "entity_id": pid,
-                "_entity_kind": row["counterparty_kind"],
-                "canonical_name": None,
-                "relationship_type": row["relationship_type"],
-                "valid_from": _to_iso_date(row["valid_from"]),
-                "valid_through": _to_iso_date(row["valid_through"]),
-                "is_current": row["effective_is_current"],
-                "assumed_open": row["assumed_open"],
-                "conflict": row["conflict"],
-                "_relationship_key": row["relationship_key"],
-                "locators": [],
-            }
-        )
-        rkeys.add(row["relationship_key"])
-        needed_ids[row["counterparty_kind"]].add(pid)
-        # Never walk transitive grandparents through a conflicted edge.
-        if not row["conflict"]:
-            next_frontier.append(pid)
 
     if not next_frontier or max_ownership_depth <= 1 or not handle.has_table("projected_relationships"):
         return parents, subsidiaries, rkeys, needed_ids
@@ -1758,7 +2379,6 @@ def _walk_ownership_tree(
         if not next_frontier:
             break
         frontier = sorted(set(next_frontier))
-        next_frontier = []
         f_ph = ", ".join(["?"] * len(frontier))
         raw_edges = handle.con.execute(
             f"SELECT relationship_key, relationship_type, object_kind, object_entity_id, "
@@ -1808,45 +2428,12 @@ def _walk_ownership_tree(
                 }
             )
 
-        hop_candidates.sort(
-            key=lambda r: (
-                not r["effective_is_current"],
-                r["conflict"],
-                r["parent_id"],
-                r["relationship_type"],
-                _to_iso_date(r["valid_from"]) or "",
-                r["relationship_key"],
-            )
+        next_frontier = _emit_hop_parents(
+            depth=depth,
+            candidates=hop_candidates,
+            id_field="parent_id",
+            kind_field="parent_kind",
         )
-        hop_pub_ids = _filter_publishable_ids(
-            handle,
-            [c["parent_id"] for c in hop_candidates if c["parent_id"] not in visited],
-        )
-        for cand in hop_candidates:
-            pid = cand["parent_id"]
-            if pid in visited or pid not in hop_pub_ids:
-                continue  # Strictly cycle-safe and publishable-only!
-            visited.add(pid)
-            parents.append(
-                {
-                    "depth": depth,
-                    "entity_id": pid,
-                    "_entity_kind": cand["parent_kind"],
-                    "canonical_name": None,
-                    "relationship_type": cand["relationship_type"],
-                    "valid_from": _to_iso_date(cand["valid_from"]),
-                    "valid_through": _to_iso_date(cand["valid_through"]),
-                    "is_current": cand["effective_is_current"],
-                    "assumed_open": cand["assumed_open"],
-                    "conflict": cand["conflict"],
-                    "_relationship_key": cand["relationship_key"],
-                    "locators": [],
-                }
-            )
-            rkeys.add(cand["relationship_key"])
-            needed_ids[cand["parent_kind"]].add(pid)
-            if not cand["conflict"]:
-                next_frontier.append(pid)
 
     return parents, subsidiaries, rkeys, needed_ids
 
@@ -1877,8 +2464,9 @@ def dossier(
         con = handle.con
         release_as_of: date | None = None
         res_row: tuple[Any, ...] | None = None
+        has_resolution_table = handle.has_table("entity_resolution")
 
-        if handle.has_table("entity_resolution"):
+        if has_resolution_table:
             res_expr = handle.table_expr("entity_resolution")
             if res_expr is not None:
                 aud = handle.audience_predicate("entity_resolution")
@@ -1903,7 +2491,6 @@ def dossier(
             raw_succ = res_row[6] if res_row[6] is not None else res_row[5]
 
             if resolution_status == "redirected" and curr_eid and curr_eid != requested_id:
-                # 1-hop redirect resolution: verify target is publishable!
                 target_ok = curr_eid in _filter_publishable_ids(handle, [curr_eid])
                 if not target_ok:
                     return _empty_dossier(
@@ -1921,32 +2508,35 @@ def dossier(
                     split_successors = sorted(s for s in cand_succ if s in pub_succ)
             else:
                 resolved_id = curr_eid or requested_id
-        else:
-            # Fail-closed privacy guard: if requested_id exists as non-publishable in entity_resolution,
-            # NEVER disclose its redirect or existence.
-            if _has_non_publishable_resolution_row(handle, requested_id):
-                return _empty_dossier(
-                    requested_entity_id=requested_id,
-                    handle=handle,
-                    as_of_iso=_to_iso_date(explicit_as_of_date) or (handle.published_at[:10] or None),
-                )
-            # Fallback 1-hop lookup via entity_redirects when entity_resolution omits superseded_id.
-            if handle.has_table("entity_redirects"):
+        elif not has_resolution_table:
+            # Fallback direct lookup strictly against publishable entity tables when
+            # entity_resolution is omitted from a minimal manifest.
+            for kind_cand in ("organization", "person", "gov_unit"):
+                if _load_entity_record(handle, requested_id, kind_cand) is not None:
+                    entity_kind = kind_cand
+                    resolved_id = requested_id
+                    resolution_status = "current"
+                    break
+            # Optional 1-hop redirect lookup ONLY if BOTH superseded_id and current_id are
+            # positively verified publishable (and entity_redirects.audience='publishable' if present).
+            if resolved_id is None and handle.has_table("entity_redirects"):
                 redir_expr = handle.table_expr("entity_redirects")
                 if redir_expr is not None:
-                    redir_aud = handle.audience_predicate("entity_redirects")
-                    rrow = con.execute(
-                        f"SELECT entity_kind, current_id FROM {redir_expr} "
-                        f"WHERE superseded_id = ? AND {redir_aud} LIMIT 1",
-                        [requested_id],
-                    ).fetchone()
-                    if rrow is not None and rrow[1]:
-                        target_id = str(rrow[1])
-                        if target_id in _filter_publishable_ids(handle, [target_id]):
-                            entity_kind = str(rrow[0])
-                            resolved_id = target_id
-                            resolution_status = "redirected"
-                            redirected_from_seed.add(requested_id)
+                    redir_cols = handle.table_columns("entity_redirects")
+                    if "audience" in redir_cols:
+                        rrow = con.execute(
+                            f"SELECT entity_kind, current_id FROM {redir_expr} "
+                            f"WHERE superseded_id = ? AND audience = 'publishable' LIMIT 1",
+                            [requested_id],
+                        ).fetchone()
+                        if rrow is not None and rrow[1]:
+                            target_id = str(rrow[1])
+                            pub_pair = _filter_publishable_ids(handle, [requested_id, target_id])
+                            if requested_id in pub_pair and target_id in pub_pair:
+                                entity_kind = str(rrow[0])
+                                resolved_id = target_id
+                                resolution_status = "redirected"
+                                redirected_from_seed.add(requested_id)
 
         if resolved_id is None or entity_kind is None:
             fallback_as_of = _to_iso_date(explicit_as_of_date or release_as_of) or (
@@ -1960,7 +2550,6 @@ def dossier(
 
         entity_record = _load_entity_record(handle, resolved_id, entity_kind)
         if entity_record is None:
-            # Fail closed if the target entity does not exist as audience='publishable' in its entity table.
             fallback_as_of = _to_iso_date(explicit_as_of_date or release_as_of) or (
                 handle.published_at[:10] if handle.published_at else None
             )
@@ -1970,7 +2559,7 @@ def dossier(
                 as_of_iso=fallback_as_of,
             )
 
-        # Gather all publishable superseded IDs redirecting into resolved_id.
+        # Positive allowlist: gather ONLY superseded IDs verified audience='publishable'!
         redirected_from = set(redirected_from_seed)
         if handle.has_table("entity_redirects"):
             redir_expr = handle.table_expr("entity_redirects")
@@ -1983,20 +2572,8 @@ def dossier(
                 ).fetchall()
                 raw_preds = [str(r[0]) for r in rrows if r[0]]
                 if raw_preds:
-                    # Exclude any superseded_id that is explicitly non-publishable in entity_resolution.
-                    if handle.has_table("entity_resolution"):
-                        res_expr = handle.table_expr("entity_resolution")
-                        if res_expr is not None:
-                            ph = ", ".join(["?"] * len(raw_preds))
-                            bad_rows = con.execute(
-                                f"SELECT entity_id FROM {res_expr} "
-                                f"WHERE entity_id IN ({ph}) AND (audience IS NULL OR audience <> 'publishable')",
-                                raw_preds,
-                            ).fetchall()
-                            bad_set = {str(r[0]) for r in bad_rows}
-                            redirected_from.update(p for p in raw_preds if p not in bad_set)
-                    else:
-                        redirected_from.update(raw_preds)
+                    pub_preds = _filter_publishable_ids(handle, raw_preds)
+                    redirected_from.update(p for p in raw_preds if p in pub_preds)
 
         effective_as_of_date = explicit_as_of_date or release_as_of
         crosswalk = _load_crosswalk(handle, resolved_id, entity_kind)
@@ -2108,7 +2685,7 @@ def dossier(
                         direct_rels.append(rec)
 
         # Build cycle-safe ownership tree.
-        parents, subsidiaries, ownership_rkeys, needed_entities = _walk_ownership_tree(
+        parents, subsidiaries, _ownership_rkeys, needed_entities = _walk_ownership_tree(
             handle,
             root_entity_id=resolved_id,
             direct_ownership_rows=direct_ownership_rows,
@@ -2120,8 +2697,14 @@ def dossier(
             max_relationships_per_type=max_relationships_per_type,
         )
 
-        # Deterministic sorting & per-type capping on non-ownership relationships.
-        direct_rels.sort(
+        # Resolve publishable entity summaries for ALL candidate counterparties BEFORE applying
+        # max_relationships_per_type so non-publishable counterparties never consume cap slots!
+        for rec in direct_rels:
+            needed_entities[rec["counterparty_kind"]].add(rec["counterparty_id"])
+        pub_summaries = _fetch_publishable_entity_summary_map(handle, needed_entities)
+
+        direct_rels_pub = [rec for rec in direct_rels if rec["counterparty_id"] in pub_summaries]
+        direct_rels_pub.sort(
             key=lambda r: (
                 not r["effective_is_current"],
                 r["conflict"],
@@ -2133,46 +2716,34 @@ def dossier(
             )
         )
         per_type_counts: dict[str, int] = defaultdict(int)
-        kept_rels: list[dict[str, Any]] = []
-        for rec in direct_rels:
+        safe_rels: list[dict[str, Any]] = []
+        for rec in direct_rels_pub:
             rt = rec["relationship_type"]
             if per_type_counts[rt] >= max_relationships_per_type:
                 continue
             per_type_counts[rt] += 1
-            kept_rels.append(rec)
-            needed_entities[rec["counterparty_kind"]].add(rec["counterparty_id"])
+            safe_rels.append(rec)
             rel_types_touched.add(rt)
-
-        # Resolve counterparties & ownership nodes strictly from audience='publishable' entity tables!
-        # Defense in depth: drop any edge whose counterparty is NOT publishable!
-        pub_summaries = _fetch_publishable_entity_summary_map(handle, needed_entities)
 
         all_rkeys: set[str] = set()
         safe_parents: list[dict[str, Any]] = []
         for item in parents:
-            summary = pub_summaries.get(item["entity_id"])
-            if summary is None:
-                continue  # Never leak edges pointing to non-publishable entities!
-            all_rkeys.add(item["_relationship_key"])
+            if item["entity_id"] not in pub_summaries:
+                continue
+            all_rkeys.update(item["_relationship_keys"])
             rel_types_touched.add(item["relationship_type"])
             safe_parents.append(item)
 
         safe_subsidiaries: list[dict[str, Any]] = []
         for item in subsidiaries:
-            summary = pub_summaries.get(item["entity_id"])
-            if summary is None:
+            if item["entity_id"] not in pub_summaries:
                 continue
-            all_rkeys.add(item["_relationship_key"])
+            all_rkeys.update(item["_relationship_keys"])
             rel_types_touched.add(item["relationship_type"])
             safe_subsidiaries.append(item)
 
-        safe_rels: list[dict[str, Any]] = []
-        for rec in kept_rels:
-            summary = pub_summaries.get(rec["counterparty_id"])
-            if summary is None:
-                continue  # Drop edges whose counterparty is missing or internal_evidence_only!
+        for rec in safe_rels:
             all_rkeys.add(rec["relationship_key"])
-            safe_rels.append(rec)
 
         locators_by_rkey = _fetch_episode_locators(
             handle,
@@ -2183,8 +2754,9 @@ def dossier(
 
         final_parents: list[dict[str, Any]] = []
         for item in safe_parents:
-            rk = item["_relationship_key"]
-            locs = locators_by_rkey.get(rk, [])
+            locs = sorted(
+                {loc for rk in item["_relationship_keys"] for loc in locators_by_rkey.get(rk, ())}
+            )
             all_locators.update(locs)
             final_parents.append(
                 {
@@ -2203,8 +2775,9 @@ def dossier(
 
         final_subsidiaries: list[dict[str, Any]] = []
         for item in safe_subsidiaries:
-            rk = item["_relationship_key"]
-            locs = locators_by_rkey.get(rk, [])
+            locs = sorted(
+                {loc for rk in item["_relationship_keys"] for loc in locators_by_rkey.get(rk, ())}
+            )
             all_locators.update(locs)
             final_subsidiaries.append(
                 {

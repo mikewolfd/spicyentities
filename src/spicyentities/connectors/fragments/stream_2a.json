@@ -1,0 +1,174 @@
+{
+  "schema_version": "wave2.integration_fragment.v1",
+  "stream": "2A",
+  "owner_worktrees": {
+    "spicyentities": "feat/2a-lda-anchors",
+    "refspec": "feat/2a-congress-anchors"
+  },
+  "connectors": [
+    {
+      "name": "congress-anchors",
+      "module": "spicyentities.connectors.congress_anchors",
+      "class": "CongressAnchorsConnector",
+      "order": 10
+    },
+    {
+      "name": "lda-lobbying",
+      "module": "spicyentities.connectors.lda",
+      "class": "LdaLobbyingConnector",
+      "order": 20
+    }
+  ],
+  "refspec": {
+    "new_definitions": [
+      "congressional-institution-id"
+    ],
+    "definition_fixtures": [
+      "tests/spicyentities/fixtures/congressional-institution-ids-sample.json"
+    ],
+    "keys_py_additions": [
+      {
+        "constant": "CONCEPT_CONGRESSIONAL_INSTITUTION_ID",
+        "value": "urn:ddk:legislative:concept:congressional-institution-id"
+      },
+      {
+        "constant": "CONGRESSIONAL_INSTITUTION_ID_PATTERN",
+        "value": "^(?:us-congress|us-senate|us-house-of-representatives)$"
+      },
+      {
+        "class": "CongressionalInstitutionIdKey",
+        "definition": "congressional-institution-id",
+        "uri_prefix": "urn:ref:congressional-institution:"
+      }
+    ],
+    "lda_registrant_id_update": {
+      "definition": "lda-registrant-id",
+      "multiplicity": "multiple",
+      "usageNote": "House-era IDs collide upstream (37155 -> 21596/289911, 39431 -> 320452/84217, 39636 -> 324332/39440, 40030 -> 400305429/400306433). Remains multiplicity='multiple'; under the Ratified ADJUDICATION D8 Amendment (2026-12-23), only admitted non-colliding Senate-era corporate registrants passing the 5-condition admission filter may anchor a corporate organization, excluding all colliding House-era IDs and solo-lobbyist individuals."
+    }
+  },
+  "guards_py": {
+    "SYSTEM_DEFINITIONS_additions": {
+      "congressional_institution": "congressional-institution-id"
+    },
+    "RECOVERY_OVERRIDES_additions": {
+      "lda_registrant": "Ratified ADJUDICATION D8 Amendment (2026-12-23): one corporate organization per admitted non-colliding Senate-era corporate registrant passing the 5-condition fail-closed filter; excludes the 4 colliding House-era IDs (8 registrant IDs) and solo-lobbyist individuals while keeping lda_registrant multiplicity='multiple'"
+    },
+    "RELATIONSHIP_TYPES_extensions": {
+      "former_official_of": {
+        "object_systems_add": [
+          "congressional_institution"
+        ]
+      },
+      "testified_representing": {
+        "object_systems_add": [
+          "congressional_institution"
+        ]
+      }
+    },
+    "constants": {
+      "EXCLUDED_HOUSE_COLLISION_IDS": [
+        "37155",
+        "39431",
+        "39636",
+        "40030"
+      ],
+      "EXCLUDED_LDA_REGISTRANT_IDS": [
+        "21596",
+        "289911",
+        "320452",
+        "84217",
+        "324332",
+        "39440",
+        "400305429",
+        "400306433"
+      ],
+      "EXCLUDED_CONGRESS_CATCHALL_MENTIONS": {
+        "lda-covered-office:51bd0c34fab2999c": "United States House Committee",
+        "lda-covered-office:8148af07d183d05c": "United States Senate Committee",
+        "lda-covered-office:4d30c6073cfbff13": "United States Congressional Committee",
+        "lda-covered-office:67ed3cdbe0b8005f": "United States Executive Branch",
+        "lda-covered-office:e593ebddb2dcfdbb": "United States Federal Judiciary"
+      }
+    },
+    "sql_guards": [
+      {
+        "name": "guard:congress-catchall-excluded",
+        "description": "None of the five generic Congressional/branch catch-all LDA covered-office mentions may ever receive an unretracted positive judgement or resolve to any entity (including FEC PAC C00084749).",
+        "target": "answers/projected-relationships",
+        "mustBe": 0,
+        "query": "SELECT COUNT(*) AS violations FROM entity_judgements WHERE retracted_at IS NULL AND judgement = 'positive' AND ((left_source_system = 'org_mention' AND left_source_identifier IN ('lda-covered-office:51bd0c34fab2999c', 'lda-covered-office:8148af07d183d05c', 'lda-covered-office:4d30c6073cfbff13', 'lda-covered-office:67ed3cdbe0b8005f', 'lda-covered-office:e593ebddb2dcfdbb')) OR (right_source_system = 'org_mention' AND right_source_identifier IN ('lda-covered-office:51bd0c34fab2999c', 'lda-covered-office:8148af07d183d05c', 'lda-covered-office:4d30c6073cfbff13', 'lda-covered-office:67ed3cdbe0b8005f', 'lda-covered-office:e593ebddb2dcfdbb')))"
+      },
+      {
+        "name": "guard:lda-house-collision-excluded",
+        "description": "None of the eight colliding House-era lda_registrant IDs (ss-cx8b) may ever anchor or be indexed as a current organization identifier.",
+        "target": "answers/entity-resolution",
+        "mustBe": 0,
+        "query": "SELECT COUNT(*) AS violations FROM entity_identifiers WHERE entity_kind = 'organization' AND source_system = 'lda_registrant' AND source_identifier IN ('21596', '289911', '320452', '84217', '324332', '39440', '400305429', '400306433')"
+      }
+    ]
+  },
+  "rulings_py": {
+    "RULINGS_additions": {
+      "e3-s4-future-typo-clamped": {
+        "section": 4,
+        "disposition": "closed",
+        "text": "Upstream LDA termination_date exceeds as_of + 1 year (typo, e.g. 3014-06-30): clamped to GREATEST(valid_from, COALESCE(last_observed_on, valid_from)) with raw date preserved in evidence_locator"
+      },
+      "lda-registrant-solo-person-held": {
+        "section": 0,
+        "disposition": "held",
+        "text": "Ratified ADJUDICATION D8 Amendment (2026-12-23): LDA registrant matches an own lobbyist or natural-person heuristic or lacks positive corporate/institutional evidence; held out of organization minting"
+      },
+      "lda-registrant-house-collision-held": {
+        "section": 0,
+        "disposition": "held",
+        "text": "Ratified ADJUDICATION D8 Amendment (2026-12-23): LDA registrant shares a colliding House-era registrant_id (ss-cx8b); permanently excluded from anchoring"
+      },
+      "congress-catchall-excluded": {
+        "section": 0,
+        "disposition": "closed",
+        "text": "Generic Congressional/branch catch-all LDA covered-office mention permanently excluded from entity minting and mention resolution (blocks FEC PAC C00084749 collision)"
+      }
+    },
+    "CATEGORY_RULINGS_additions": {
+      "lda-termination-future-typo": "e3-s4-future-typo-clamped",
+      "lda-registrant-solo-person-held": "lda-registrant-solo-person-held",
+      "lda-registrant-house-collision-held": "lda-registrant-house-collision-held",
+      "congress-catchall-excluded": "congress-catchall-excluded"
+    }
+  },
+  "lobbying_profiles_py": {
+    "can_anchor_contract": {
+      "lda_client": "ALWAYS False",
+      "lda_registrant_default": "False unless scoped_corporate_anchor=True and passing all 5 Ratified D8 Amendment admission conditions",
+      "regression_tests": [
+        "All 8 EXCLUDED_LDA_REGISTRANT_IDS and all 4 EXCLUDED_HOUSE_COLLISION_IDS return can_anchor_lda_registrant(...) == False",
+        "Solo-lobbyist individual registrants return can_anchor_lda_registrant(...) == False"
+      ]
+    }
+  },
+  "adjudication_d8_amendment": {
+    "doc_path": "docs/ADJUDICATION-D8-AMENDMENT.md",
+    "ratified_on": "2026-12-23",
+    "summary": "Amends ADJUDICATION D8 to permit scoped Tier-1 anchoring of non-colliding Senate-era corporate lda_registrant records passing all 5 admission conditions (non-colliding static+dynamic House ID check, valid grammar & non-blank legal name, exclusion of solo-lobbyist individuals, positive corporate/institutional evidence, and preference for attaching to an existing spine org:). Keeps lda_registrant and lda_client multiplicity='multiple', keeps can_anchor('lda_client')=False, emits E2 lda-self-filer@1 judgements for matching self-filers, restricts lda_client->org: links to non-LDA external corroboration (forbidding name/state/address/network/connected_component/ein standalone merges), emits deterministic 1:1 Tier-2 ref_org for clean non-self-filer non-individual clients with zero cross-client merges, and clamps the 7 upstream future termination_date typos while retaining raw dates in evidence_locator."
+  },
+  "lineage_md_entries": [
+    {
+      "anchor": "senate-lda-wave2a",
+      "pair": "lda_registrant / lda_client vs SAM / SEC / IRS BMF",
+      "asserting_source": "Senate Office of Public Records LDA filings (spicy-regs lobbying-filings)",
+      "copies_from": "Independent federal statutory issuer (2 U.S.C. 1601 et seq.); LDA client_self_select is same-publisher E2, never independent cross-client evidence",
+      "evidence": "P4/VISUAL-REVIEW.md + RL0/raw/spicyregs-parquet-20261204/receipts.jsonl; 4 colliding House-era IDs confirmed directly against lda.gov/api/v1/registrants",
+      "reading": "Independent from SAM.gov, SEC EDGAR, and IRS EO BMF; never merge distinct lda_client IDs on shared LDA text, state, address, network, or EIN."
+    },
+    {
+      "anchor": "congressional-institution-anchors-wave2a",
+      "pair": "congressional_institution (us-congress, us-senate, us-house-of-representatives) vs LDA covered_position",
+      "asserting_source": "Congress.gov / Senate.gov / LCNAF (n79006865, n79022861) + LDA-LOBBYISTS former_official_mentions.parquet",
+      "copies_from": "Independent constitutional authorities (LCNAF/Congress.gov) vs Senate LDA covered-position disclosures",
+      "evidence": "LDA-LOBBYISTS/RECEIPTS.json (former_official_mentions.parquet sha256:7d6880e3910a43e2537603c58037bb9568bd956e7a1436dcf7e9b010fd77448b)",
+      "reading": "Unlocks +4,493 former_official_of edges (2,756 Senate + 1,737 Congress) plus 1 SCOTUS edge; permanently excludes all 5 generic catch-all buckets (1,398 edges), including the C00084749 PAC collision."
+    }
+  ]
+}

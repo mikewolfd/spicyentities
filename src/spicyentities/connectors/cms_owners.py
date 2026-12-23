@@ -17,20 +17,26 @@ Hard privacy, identity, and merge-safety invariants enforced fail-closed:
    ``label_claim``, or ``rel_claim``.
 3. **Strict ``cms_medicare_provider`` ``entity_type = 'O'`` Filter:**
    Individual clinicians (``entity_type = 'I'``) are excluded unconditionally.
-4. **Hard ``cms_ccn`` Non-Merge Key + CHOW Date Bounding (``guard:no-ccn-merge``):**
+4. **Hard ``cms_ccn`` Non-Merge Key + Chronological CHOW Tenure Solving (``guard:no-ccn-merge``):**
    ``cms_ccn`` NEVER anchors ``entity_obs``, NEVER carries ``is_primary = True``, and
-   NEVER emits a positive merge judgement. On every CHOW where ``seller_pac_id <> buyer_pac_id``,
-   the seller's ``cms_ccn`` ``id_claim`` is bounded to ``valid_through = effective_date - 1 day``,
-   the buyer's ``cms_ccn`` ``id_claim`` is bounded to ``valid_from = effective_date``, and a
-   directed ``cms_chow_successor_of`` edge (``buyer_pac_id -> seller_pac_id``) is emitted.
-5. **Multi-PAC NPI Disambiguation (``cms-npi-multi-pac-held``) & Zero ``open_held_keys`` Collisions:**
-   An NPI uniquely linked to one PAC ID and corroborated by ``cms_medicare_provider``
-   (normalized name + state) attaches as an ``id_claim`` (``source_system = 'npi'``).
-   Multi-PAC NPIs (such as SNF CHOWs reusing one NPI across buyer and seller) or name/state
+   NEVER emits a positive merge judgement. Chronological CHOW events (including chain
+   ``A -> B -> C``, same-day double CHOW, and boomerang ``A -> B -> A`` transfers) compute
+   exact operator CCN tenures; at most ONE ``cms_ccn`` ``id_claim`` is emitted per CCN
+   strictly for the unique current active holder (preventing Stage 4A multi-target
+   collisions), while complete seller-to-buyer CCN history and date bounds ride on
+   directed ``cms_chow_successor_of`` edges (``buyer_pac_id -> seller_pac_id``).
+5. **Multi-PAC & Multi-NPI Disambiguation (``cms-npi-multi-pac-held``) & Zero ``open_held_keys`` Collisions:**
+   An NPI uniquely linked 1:1 to one PAC ID (and corroborated by ``cms_medicare_provider``
+   when present) attaches as an ``id_claim`` (``source_system = 'npi'``). Multi-PAC NPIs,
+   multi-NPI hospital subparts (``MULTIPLE NPI FLAG = 'Y'``), base-org NPI conflicts, and
    corroboration mismatches route to ``review_queue`` keyed strictly on
    ``left_source_system = 'npi'`` (with ``right_source_system = NULL``) and omitted from
    ``entity_obs`` / ``id_claim`` / ``label_claim`` so ``connector_engine.py``'s
    ``open_held_keys`` view NEVER blocks facility minting or Stage 4E label resolution.
+6. **Base Redirect & Pre-Held Queue Hygiene:**
+   Resolves ``linked/entity-identifiers`` through 1-hop ``linked/entity-redirects`` and
+   honors existing open ``disposition = 'held'`` rows from ``linked/review-queue`` so
+   no pre-held anchor ever receives ``entity_obs``, ``label_claim``, or ``id_claim``.
 """
 
 from __future__ import annotations
@@ -74,6 +80,7 @@ CMS_ASSERTER_CHOW = "cms:pecos-chow"
 CMS_ASSERTER_MA_PARENTS = "cms:ma-plan-parents"
 
 CMS_RULING_NPI_MULTI_PAC = "cms-npi-multi-pac-held"
+CMS_RULING_CCN_MULTI_HOLDER = "cms-ccn-multi-holder-held"
 
 _PAC_DIGITS_RE = re.compile(r"^[0-9]{1,10}$")
 _CCN_RE = re.compile(r"^[0-9A-Z]{6}$")
@@ -100,6 +107,89 @@ CMS_OWNERS_VISUAL_REVIEW_REF = RawVisualReviewRef(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class CcnTenure:
+    """Chronological CCN holding interval for one operator PAC ID."""
+
+    pac_id: str
+    valid_from: date | None
+    valid_through: date | None
+    is_active: bool
+
+
+def _compute_ccn_tenures(
+    chow_events: list[tuple[date, str | None, str | None]],
+    enrolled_pacs: set[str],
+) -> tuple[dict[str, CcnTenure], list[CcnTenure]]:
+    """Compute exact per-operator CCN tenures and current active holders from ordered CHOW events.
+
+    Each entry in ``chow_events`` is ``(effective_date, seller_pac_or_none, buyer_pac_or_none)``
+    for one specific CCN. Handles simple transfers (``A -> B``), multi-hop chains
+    (``A -> B -> C``), same-day double CHOWs (clamping ``valid_through = valid_from``), and
+    boomerang re-acquisitions (``A -> B`` on ``d1`` then ``B -> A`` on ``d2`` so ``A`` is active
+    with ``(d2, None)`` rather than corrupted to an expired interval).
+    """
+    ordered = sorted(
+        chow_events,
+        key=lambda ev: (ev[0], ev[1] or "", ev[2] or ""),
+    )
+    buys_by_pac: dict[str, list[date]] = {}
+    sells_by_pac: dict[str, list[date]] = {}
+    for eff_date, seller_pac, buyer_pac in ordered:
+        if seller_pac is not None:
+            sells_by_pac.setdefault(seller_pac, []).append(eff_date)
+        if buyer_pac is not None:
+            buys_by_pac.setdefault(buyer_pac, []).append(eff_date)
+
+    all_pacs = sorted(set(enrolled_pacs) | set(buys_by_pac) | set(sells_by_pac))
+    tenures: dict[str, CcnTenure] = {}
+    active: list[CcnTenure] = []
+
+    for pac_id in all_pacs:
+        buys = buys_by_pac.get(pac_id, [])
+        sells = sells_by_pac.get(pac_id, [])
+        latest_buy = buys[-1] if buys else None
+        latest_sell = sells[-1] if sells else None
+
+        if latest_buy is None and latest_sell is None:
+            # Enrolled with no CHOW events on this CCN.
+            tenure = CcnTenure(
+                pac_id=pac_id, valid_from=None, valid_through=None, is_active=True
+            )
+        elif latest_buy is not None and (
+            latest_sell is None or latest_buy > latest_sell
+        ):
+            # Bought and never sold afterward (includes boomerang A -> B -> A!).
+            tenure = CcnTenure(
+                pac_id=pac_id, valid_from=latest_buy, valid_through=None, is_active=True
+            )
+        elif latest_buy is None and latest_sell is not None:
+            # Original holder sold this CCN.
+            tenure = CcnTenure(
+                pac_id=pac_id,
+                valid_from=None,
+                valid_through=latest_sell - timedelta(days=1),
+                is_active=False,
+            )
+        else:
+            # Both bought and subsequently (or same-day) sold: latest_sell >= latest_buy.
+            assert latest_buy is not None and latest_sell is not None
+            sell_end = latest_sell - timedelta(days=1)
+            if latest_sell == latest_buy:
+                sell_end = latest_buy
+            tenure = CcnTenure(
+                pac_id=pac_id,
+                valid_from=latest_buy,
+                valid_through=sell_end,
+                is_active=False,
+            )
+        tenures[pac_id] = tenure
+        if tenure.is_active:
+            active.append(tenure)
+
+    return tenures, active
+
+
 def _connect_duckdb(scratch_dir: Path | None = None) -> duckdb.DuckDBPyConnection:
     con = duckdb.connect(":memory:")
     con.execute("SET memory_limit = '2GB'")
@@ -113,7 +203,9 @@ def _connect_duckdb(scratch_dir: Path | None = None) -> duckdb.DuckDBPyConnectio
     return con
 
 
-def _register_parquet_glob_safe(con: duckdb.DuckDBPyConnection, view_name: str, path: Path) -> None:
+def _register_parquet_glob_safe(
+    con: duckdb.DuckDBPyConnection, view_name: str, path: Path
+) -> None:
     raw = str(path)
     if any(ch in raw for ch in "*?[]"):
         con.register(view_name, ds.dataset(path, format="parquet"))
@@ -186,7 +278,9 @@ def _parse_date(raw: object) -> date | None:
 
 
 def _json_compact(payload: dict[str, Any]) -> str:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
 
 
 def _table_from_rows(rows: list[dict[str, Any]], schema: pa.Schema) -> pa.Table:
@@ -274,11 +368,13 @@ class CmsOwnersConnector:
                 "Consumes CMS PECOS ownership/CHOW/MA plan tables and live cms_medicare_provider "
                 "restricted strictly to entity_type='O'. Omits TYPE-OWNER='I' individual owners and "
                 "entity_type='I' clinicians completely, enforces cms_ccn as a hard NON_MERGE_KEY_SYSTEMS "
-                "date-bounded attribute, and holds multi-PAC NPIs cleanly without colliding with open_held_keys."
+                "CHOW-bounded attribute, and holds multi-PAC/multi-NPI conflicts strictly on npi/cms_ccn."
             ),
         )
     )
-    raw_visual_review_ref: RawVisualReviewRef = field(default_factory=lambda: CMS_OWNERS_VISUAL_REVIEW_REF)
+    raw_visual_review_ref: RawVisualReviewRef = field(
+        default_factory=lambda: CMS_OWNERS_VISUAL_REVIEW_REF
+    )
     lineage_entry_ref: str = "evaluation/lineage.md#cms-pecos-ownership"
     identifier_systems: tuple[str, ...] = (
         "cms_pac_id",
@@ -302,11 +398,16 @@ class CmsOwnersConnector:
 
     def _resolve_pins(self, ctx: ConnectorContext) -> dict[str, ConnectorInputPin]:
         candidates = {
-            "cms_provider_enrollments": self.enrollments_pin or ctx.input_pins.get("cms_provider_enrollments"),
-            "cms_provider_owners": self.owners_pin or ctx.input_pins.get("cms_provider_owners"),
-            "cms_provider_chows": self.chows_pin or ctx.input_pins.get("cms_provider_chows"),
-            "cms_ma_plan_parents": self.ma_parents_pin or ctx.input_pins.get("cms_ma_plan_parents"),
-            "cms_medicare_provider": self.medicare_provider_pin or ctx.input_pins.get("cms_medicare_provider"),
+            "cms_provider_enrollments": self.enrollments_pin
+            or ctx.input_pins.get("cms_provider_enrollments"),
+            "cms_provider_owners": self.owners_pin
+            or ctx.input_pins.get("cms_provider_owners"),
+            "cms_provider_chows": self.chows_pin
+            or ctx.input_pins.get("cms_provider_chows"),
+            "cms_ma_plan_parents": self.ma_parents_pin
+            or ctx.input_pins.get("cms_ma_plan_parents"),
+            "cms_medicare_provider": self.medicare_provider_pin
+            or ctx.input_pins.get("cms_medicare_provider"),
         }
         resolved = {k: v for k, v in candidates.items() if v is not None}
         if not resolved:
@@ -327,14 +428,19 @@ class CmsOwnersConnector:
             verified_shas[key] = actual_sha
             ordered_pins.append(pin)
 
-        created_at = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
+        created_at = datetime(
+            ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC
+        )
 
-        # Load read-only base identifier lookups via DuckDB (glob-safe, 2GB / 3 threads).
+        # Load redirect-resolved base identifiers & open held review_queue keys via DuckDB.
         base_pac_ids: dict[str, str] = {}
         base_org_npis: dict[str, str] = {}
+        base_org_to_npis: dict[str, set[str]] = {}
+        base_ccns: dict[str, str] = {}
         base_person_npis: set[str] = set()
         base_sec_ids: set[str] = set()
         base_sam_ids: set[str] = set()
+        base_held_org_keys: set[tuple[str, str]] = set()
 
         enr_rows: list[dict[str, Any]] = []
         owner_rows: list[dict[str, Any]] = []
@@ -345,28 +451,86 @@ class CmsOwnersConnector:
         con = _connect_duckdb(ctx.scratch_dir / "duckdb-tmp")
         try:
             ids_path = ctx.base_tables.get("linked/entity-identifiers")
+            redirects_path = ctx.base_tables.get("linked/entity-redirects")
+            review_q_path = ctx.base_tables.get("linked/review-queue")
+
             if ids_path is not None and ids_path.exists():
                 _register_parquet_glob_safe(con, "base_ids", ids_path)
-                for kind, sys_name, ident, org_id in con.execute(
+                if redirects_path is not None and redirects_path.exists():
+                    _register_parquet_glob_safe(con, "base_redirects", redirects_path)
+                else:
+                    con.execute(
+                        "CREATE TEMP VIEW base_redirects AS "
+                        "SELECT NULL::VARCHAR AS superseded_id, NULL::VARCHAR AS current_id WHERE FALSE"
+                    )
+                for kind, sys_name, ident, cur_org_id in con.execute(
                     """
-                    SELECT entity_kind, source_system, source_identifier, org_id
-                    FROM base_ids
-                    WHERE source_system IN ('cms_pac_id', 'npi', 'nppes', 'sec', 'sam')
+                    SELECT
+                        i.entity_kind,
+                        i.source_system,
+                        i.source_identifier,
+                        COALESCE(r.current_id, i.org_id) AS cur_org_id
+                    FROM base_ids AS i
+                    LEFT JOIN base_redirects AS r ON r.superseded_id = i.org_id
+                    WHERE i.source_system IN ('cms_pac_id', 'cms_ccn', 'npi', 'nppes', 'sec', 'sam')
+                    ORDER BY i.entity_kind, i.source_system, i.source_identifier
                     """
                 ).fetchall():
-                    if kind == "organization" and sys_name == "cms_pac_id" and org_id is not None:
-                        base_pac_ids[str(ident)] = str(org_id)
-                    elif kind == "organization" and sys_name == "npi" and org_id is not None:
-                        base_org_npis[str(ident)] = str(org_id)
+                    ident_s = str(ident)
+                    if (
+                        kind == "organization"
+                        and sys_name == "cms_pac_id"
+                        and cur_org_id is not None
+                    ):
+                        base_pac_ids[ident_s] = str(cur_org_id)
+                    elif (
+                        kind == "organization"
+                        and sys_name == "cms_ccn"
+                        and cur_org_id is not None
+                    ):
+                        base_ccns[ident_s] = str(cur_org_id)
+                    elif (
+                        kind == "organization"
+                        and sys_name == "npi"
+                        and cur_org_id is not None
+                    ):
+                        cur_org_s = str(cur_org_id)
+                        base_org_npis[ident_s] = cur_org_s
+                        base_org_to_npis.setdefault(cur_org_s, set()).add(ident_s)
                     elif kind == "person" and sys_name == "nppes":
-                        base_person_npis.add(str(ident))
+                        base_person_npis.add(ident_s)
                     elif kind == "organization" and sys_name == "sec":
-                        base_sec_ids.add(str(ident))
+                        base_sec_ids.add(ident_s)
                     elif kind == "organization" and sys_name == "sam":
-                        base_sam_ids.add(str(ident))
+                        base_sam_ids.add(ident_s)
+
+            if review_q_path is not None and review_q_path.exists():
+                _register_parquet_glob_safe(con, "base_review_queue", review_q_path)
+                for sys_name, ident in con.execute(
+                    """
+                    SELECT DISTINCT source_system, source_identifier
+                    FROM (
+                        SELECT left_source_system AS source_system, left_source_identifier AS source_identifier
+                        FROM base_review_queue
+                        WHERE disposition = 'held' AND entity_kind = 'organization'
+                        UNION ALL
+                        SELECT right_source_system AS source_system, right_source_identifier AS source_identifier
+                        FROM base_review_queue
+                        WHERE disposition = 'held'
+                          AND entity_kind = 'organization'
+                          AND right_source_system IS NOT NULL
+                          AND right_source_identifier IS NOT NULL
+                    )
+                    ORDER BY source_system, source_identifier
+                    """
+                ).fetchall():
+                    if sys_name is not None and ident is not None:
+                        base_held_org_keys.add((str(sys_name), str(ident)))
 
             if "cms_provider_enrollments" in pins:
-                _register_parquet_glob_safe(con, "raw_enr", pins["cms_provider_enrollments"].path)
+                _register_parquet_glob_safe(
+                    con, "raw_enr", pins["cms_provider_enrollments"].path
+                )
                 enr_rows = (
                     con.execute("SELECT * FROM raw_enr ORDER BY pac_id, enrollment_id")
                     .to_arrow_table()
@@ -374,7 +538,9 @@ class CmsOwnersConnector:
                 )
 
             if "cms_provider_owners" in pins:
-                _register_parquet_glob_safe(con, "raw_owners", pins["cms_provider_owners"].path)
+                _register_parquet_glob_safe(
+                    con, "raw_owners", pins["cms_provider_owners"].path
+                )
                 # HARD PRIVACY WALL: filter strictly to organization owners ('O') in SQL BEFORE reading into Python!
                 owner_rows = (
                     con.execute(
@@ -390,7 +556,9 @@ class CmsOwnersConnector:
                 )
 
             if "cms_provider_chows" in pins:
-                _register_parquet_glob_safe(con, "raw_chows", pins["cms_provider_chows"].path)
+                _register_parquet_glob_safe(
+                    con, "raw_chows", pins["cms_provider_chows"].path
+                )
                 chow_rows = (
                     con.execute(
                         "SELECT * FROM raw_chows ORDER BY effective_date, seller_pac_id, buyer_pac_id, chow_id"
@@ -400,15 +568,21 @@ class CmsOwnersConnector:
                 )
 
             if "cms_ma_plan_parents" in pins:
-                _register_parquet_glob_safe(con, "raw_ma", pins["cms_ma_plan_parents"].path)
+                _register_parquet_glob_safe(
+                    con, "raw_ma", pins["cms_ma_plan_parents"].path
+                )
                 ma_rows = (
-                    con.execute("SELECT * FROM raw_ma ORDER BY plan_year, contract_id, legal_entity_name")
+                    con.execute(
+                        "SELECT * FROM raw_ma ORDER BY plan_year, contract_id, legal_entity_name"
+                    )
                     .to_arrow_table()
                     .to_pylist()
                 )
 
             if "cms_medicare_provider" in pins:
-                _register_parquet_glob_safe(con, "raw_med", pins["cms_medicare_provider"].path)
+                _register_parquet_glob_safe(
+                    con, "raw_med", pins["cms_medicare_provider"].path
+                )
                 # HARD PRIVACY WALL: filter live cms_medicare_provider strictly to entity_type = 'O'
                 # (exclude ALL entity_type = 'I' individual clinicians!).
                 med_org_rows = (
@@ -433,6 +607,9 @@ class CmsOwnersConnector:
         finally:
             con.close()
 
+        def _pac_is_held(pac_id: str) -> bool:
+            return ("cms_pac_id", pac_id) in base_held_org_keys
+
         # ------------------------------------------------------------------
         # 1. Index Medicare Provider entity_type='O' orgs by valid 10-digit NPI
         # ------------------------------------------------------------------
@@ -451,7 +628,14 @@ class CmsOwnersConnector:
                     "city": _norm_text(row.get("city")) or None,
                     "zip5": _norm_text(row.get("zip5")) or None,
                     "specialty": _norm_text(row.get("specialty")) or None,
-                    "country": "US" if (row.get("country") in ("", "US") or _norm_state(row.get("state"))) else row.get("country"),
+                    "country": (
+                        "US"
+                        if (
+                            row.get("country") in ("", "US")
+                            or _norm_state(row.get("state"))
+                        )
+                        else row.get("country")
+                    ),
                 }
 
         # ------------------------------------------------------------------
@@ -460,7 +644,12 @@ class CmsOwnersConnector:
         tier1_pac_info: dict[str, dict[str, Any]] = {}
         pac_dbas: dict[str, set[tuple[str, str]]] = {}  # pac_id -> {(dba_name, sha)}
         npi_to_pacs: dict[str, set[str]] = {}
-        pac_ccn_sources: dict[tuple[str, str], dict[str, Any]] = {}  # (pac_id, ccn) -> metadata
+        pac_to_npis: dict[str, set[str]] = {}
+        enrolled_pacs_by_ccn: dict[str, set[str]] = {}
+        ccn_chow_events: dict[str, list[tuple[date, str | None, str | None]]] = {}
+        pac_ccn_locator: dict[
+            tuple[str, str], tuple[str, str]
+        ] = {}  # (pac_id, ccn) -> (sha, evidence_locator)
 
         enr_sha = verified_shas.get("cms_provider_enrollments", "")
         chow_sha = verified_shas.get("cms_provider_chows", "")
@@ -471,7 +660,7 @@ class CmsOwnersConnector:
         for row in enr_rows:
             pac_id = _norm_pac_id(row.get("pac_id"))
             legal_name = _norm_text(row.get("legal_name"))
-            if not pac_id or not legal_name:
+            if not pac_id or not legal_name or _pac_is_held(pac_id):
                 continue
             dba_name = _norm_text(row.get("dba_name"))
             state = _norm_state(row.get("state"))
@@ -499,33 +688,38 @@ class CmsOwnersConnector:
                         )
                     ),
                 }
-            if dba_name and dba_name.casefold() != tier1_pac_info[pac_id]["canonical_name"].casefold():
+            if (
+                dba_name
+                and dba_name.casefold()
+                != tier1_pac_info[pac_id]["canonical_name"].casefold()
+            ):
                 tier1_pac_info[pac_id]["dba_names"].add(dba_name)
                 pac_dbas.setdefault(pac_id, set()).add((dba_name, enr_sha))
 
             if npi and npi not in base_person_npis:
                 npi_to_pacs.setdefault(npi, set()).add(pac_id)
+                pac_to_npis.setdefault(pac_id, set()).add(npi)
             if ccn:
-                pac_ccn_sources.setdefault(
+                enrolled_pacs_by_ccn.setdefault(ccn, set()).add(pac_id)
+                pac_ccn_locator.setdefault(
                     (pac_id, ccn),
-                    {
-                        "valid_from": None,
-                        "valid_through": None,
-                        "source_sha256": enr_sha,
-                        "evidence_locator": (
-                            f"spicy-regs:cms_provider_enrollments@sha256:{enr_sha}#"
-                            + _json_compact({"ccn": ccn, "enrollment_id": enrollment_id, "pac_id": pac_id})
+                    (
+                        enr_sha,
+                        f"spicy-regs:cms_provider_enrollments@sha256:{enr_sha}#"
+                        + _json_compact(
+                            {
+                                "ccn": ccn,
+                                "enrollment_id": enrollment_id,
+                                "pac_id": pac_id,
+                            }
                         ),
-                    },
+                    ),
                 )
 
         # Process CHOW buyer/seller transitions:
-        # - NEVER merge seller & buyer on shared CCN!
-        # - Bound seller cms_ccn valid_through = effective_date - 1 day
-        # - Bound buyer cms_ccn valid_from = effective_date
-        # - Emit cms_chow_successor_of (buyer_pac_id -> seller_pac_id)
-        chow_seller_end: dict[tuple[str, str], date] = {}
-        chow_buyer_start: dict[tuple[str, str], date] = {}
+        # - Guard every CHOW party so only resolvable (tier1_pac_info | base_pac_ids), non-held PACs emit!
+        # - Track chronological CHOW events per CCN for active-holder resolution (Findings 1 & 4).
+        # - Emit cms_chow_successor_of (buyer_pac_id -> seller_pac_id) carrying full seller/buyer CCN date history!
         chow_rel_rows: list[dict[str, Any]] = []
         seen_chow_keys: set[tuple[str, str, date]] = set()
 
@@ -547,8 +741,13 @@ class CmsOwnersConnector:
             provider_type = _norm_text(row.get("provider_type")) or "facility"
             rel_date = _parse_date(row.get("release_date")) or eff_date
 
-            # Ensure both buyer & seller PAC IDs exist in tier1_pac_info so CHOW endpoints resolve!
-            if seller_pac not in tier1_pac_info and seller_name:
+            # Mint unblocked CHOW operators when absent from enrollments & base_pac_ids.
+            if (
+                seller_pac not in tier1_pac_info
+                and seller_pac not in base_pac_ids
+                and seller_name
+                and not _pac_is_held(seller_pac)
+            ):
                 tier1_pac_info[seller_pac] = {
                     "pac_id": seller_pac,
                     "canonical_name": seller_name,
@@ -558,10 +757,17 @@ class CmsOwnersConnector:
                     "source_sha256": chow_sha,
                     "evidence_locator": (
                         f"spicy-regs:cms_provider_chows@sha256:{chow_sha}#"
-                        + _json_compact({"chow_id": chow_id, "pac_id": seller_pac, "role": "seller"})
+                        + _json_compact(
+                            {"chow_id": chow_id, "pac_id": seller_pac, "role": "seller"}
+                        )
                     ),
                 }
-            if buyer_pac not in tier1_pac_info and buyer_name:
+            if (
+                buyer_pac not in tier1_pac_info
+                and buyer_pac not in base_pac_ids
+                and buyer_name
+                and not _pac_is_held(buyer_pac)
+            ):
                 tier1_pac_info[buyer_pac] = {
                     "pac_id": buyer_pac,
                     "canonical_name": buyer_name,
@@ -571,75 +777,83 @@ class CmsOwnersConnector:
                     "source_sha256": chow_sha,
                     "evidence_locator": (
                         f"spicy-regs:cms_provider_chows@sha256:{chow_sha}#"
-                        + _json_compact({"chow_id": chow_id, "pac_id": buyer_pac, "role": "buyer"})
+                        + _json_compact(
+                            {"chow_id": chow_id, "pac_id": buyer_pac, "role": "buyer"}
+                        )
                     ),
                 }
 
-            # Track NPI-to-PAC links from CHOW too (catches buyer/seller shared-NPI CHOWs!).
-            if seller_npi and seller_npi not in base_person_npis:
+            seller_resolved = (
+                seller_pac in tier1_pac_info or seller_pac in base_pac_ids
+            ) and not _pac_is_held(seller_pac)
+            buyer_resolved = (
+                buyer_pac in tier1_pac_info or buyer_pac in base_pac_ids
+            ) and not _pac_is_held(buyer_pac)
+
+            # Track NPI-to-PAC links only for resolved unblocked PACs (Finding 3).
+            if seller_resolved and seller_npi and seller_npi not in base_person_npis:
                 npi_to_pacs.setdefault(seller_npi, set()).add(seller_pac)
-            if buyer_npi and buyer_npi not in base_person_npis:
+                pac_to_npis.setdefault(seller_pac, set()).add(seller_npi)
+            if buyer_resolved and buyer_npi and buyer_npi not in base_person_npis:
                 npi_to_pacs.setdefault(buyer_npi, set()).add(buyer_pac)
+                pac_to_npis.setdefault(buyer_pac, set()).add(buyer_npi)
 
             if seller_pac == buyer_pac:
                 # Same legal operator re-enrollment; never emit a self-loop edge.
                 continue
 
-            # Bound seller & buyer CCN intervals when seller_pac <> buyer_pac!
-            seller_end = eff_date - timedelta(days=1)
-            if seller_ccn:
-                prev_end = chow_seller_end.get((seller_pac, seller_ccn))
-                if prev_end is None or seller_end < prev_end:
-                    chow_seller_end[(seller_pac, seller_ccn)] = seller_end
-                pac_ccn_sources.setdefault(
-                    (seller_pac, seller_ccn),
-                    {
-                        "valid_from": None,
-                        "valid_through": None,
-                        "source_sha256": chow_sha,
-                        "evidence_locator": (
-                            f"spicy-regs:cms_provider_chows@sha256:{chow_sha}#"
-                            + _json_compact(
-                                {
-                                    "ccn": seller_ccn,
-                                    "chow_id": chow_id,
-                                    "effective_date": eff_date.isoformat(),
-                                    "role": "seller",
-                                    "seller_pac_id": seller_pac,
-                                }
-                            )
-                        ),
-                    },
+            # Record chronological CHOW events per CCN (supports same CCN & merger CCN changes).
+            if seller_ccn and buyer_ccn and seller_ccn == buyer_ccn:
+                ccn_chow_events.setdefault(seller_ccn, []).append(
+                    (
+                        eff_date,
+                        seller_pac if seller_resolved else None,
+                        buyer_pac if buyer_resolved else None,
+                    )
                 )
-            if buyer_ccn:
-                prev_start = chow_buyer_start.get((buyer_pac, buyer_ccn))
-                if prev_start is None or eff_date < prev_start:
-                    chow_buyer_start[(buyer_pac, buyer_ccn)] = eff_date
-                pac_ccn_sources.setdefault(
-                    (buyer_pac, buyer_ccn),
-                    {
-                        "valid_from": None,
-                        "valid_through": None,
-                        "source_sha256": chow_sha,
-                        "evidence_locator": (
-                            f"spicy-regs:cms_provider_chows@sha256:{chow_sha}#"
-                            + _json_compact(
-                                {
-                                    "buyer_pac_id": buyer_pac,
-                                    "ccn": buyer_ccn,
-                                    "chow_id": chow_id,
-                                    "effective_date": eff_date.isoformat(),
-                                    "role": "buyer",
-                                }
-                            )
-                        ),
-                    },
+            else:
+                if seller_ccn and seller_resolved:
+                    ccn_chow_events.setdefault(seller_ccn, []).append(
+                        (eff_date, seller_pac, None)
+                    )
+                if buyer_ccn and buyer_resolved:
+                    ccn_chow_events.setdefault(buyer_ccn, []).append(
+                        (eff_date, None, buyer_pac)
+                    )
+
+            if buyer_ccn and buyer_resolved:
+                pac_ccn_locator[(buyer_pac, buyer_ccn)] = (
+                    chow_sha,
+                    f"spicy-regs:cms_provider_chows@sha256:{chow_sha}#"
+                    + _json_compact(
+                        {
+                            "buyer_pac_id": buyer_pac,
+                            "ccn": buyer_ccn,
+                            "chow_id": chow_id,
+                            "effective_date": eff_date.isoformat(),
+                            "role": "buyer",
+                        }
+                    ),
                 )
+
+            if not (seller_resolved and buyer_resolved):
+                continue
 
             chow_edge_key = (buyer_pac, seller_pac, eff_date)
             if chow_edge_key in seen_chow_keys:
                 continue
             seen_chow_keys.add(chow_edge_key)
+
+            seller_end_iso = (eff_date - timedelta(days=1)).isoformat()
+            buyer_start_iso = eff_date.isoformat()
+            role_parts = [f"chow_type={chow_type}", f"provider_type={provider_type}"]
+            if primary_ccn:
+                role_parts.append(f"ccn={primary_ccn}")
+            if seller_ccn:
+                role_parts.append(f"seller_ccn_valid_through={seller_end_iso}")
+            if buyer_ccn:
+                role_parts.append(f"buyer_ccn_valid_from={buyer_start_iso}")
+
             chow_rel_rows.append(
                 {
                     "relationship_type": "cms_chow_successor_of",
@@ -657,19 +871,26 @@ class CmsOwnersConnector:
                     "first_observed_on": min(eff_date, rel_date),
                     "last_observed_on": max(eff_date, rel_date),
                     "observation_count": 1,
-                    "role_detail": f"chow_type={chow_type};provider_type={provider_type}"
-                    + (f";ccn={primary_ccn}" if primary_ccn else ""),
+                    "role_detail": ";".join(role_parts),
                     "asserted_by": CMS_ASSERTER_CHOW,
                     "method_version": CMS_OWNERS_METHOD_VERSION,
                     "evidence_locator": (
                         f"spicy-regs:cms_provider_chows@sha256:{chow_sha}#"
                         + _json_compact(
                             {
+                                "buyer_ccn": buyer_ccn,
+                                "buyer_ccn_valid_from": buyer_start_iso
+                                if buyer_ccn
+                                else None,
                                 "buyer_pac_id": buyer_pac,
                                 "ccn": primary_ccn,
                                 "chow_id": chow_id,
                                 "chow_type": chow_type,
-                                "effective_date": eff_date.isoformat(),
+                                "effective_date": buyer_start_iso,
+                                "seller_ccn": seller_ccn,
+                                "seller_ccn_valid_through": seller_end_iso
+                                if seller_ccn
+                                else None,
                                 "seller_pac_id": seller_pac,
                             }
                         )
@@ -698,11 +919,14 @@ class CmsOwnersConnector:
             if enrollee_pac == owner_pac:
                 # Self-ownership row (observed in live CMS CHOW owners); never emit self-loop.
                 continue
+            if _pac_is_held(enrollee_pac) or _pac_is_held(owner_pac):
+                continue
 
-            # Ensure enrollee exists in tier1 or base; if absent from enrollments table, register Tier-1
-            # only if we have a name, else skip unresolvable orphan edge.
+            # Ensure enrollee exists in tier1 or base; supports CHOW-Owner historical enrollees via enrollee_org_name!
             if enrollee_pac not in tier1_pac_info and enrollee_pac not in base_pac_ids:
-                fallback_name = _norm_text(row.get("enrollee_name"))
+                fallback_name = _norm_text(row.get("enrollee_org_name")) or _norm_text(
+                    row.get("enrollee_name")
+                )
                 if not fallback_name:
                     continue
                 tier1_pac_info[enrollee_pac] = {
@@ -735,16 +959,21 @@ class CmsOwnersConnector:
                             + _json_compact(
                                 {
                                     "owner_pac_id": owner_pac,
-                                    "ownership_record_id": _norm_text(row.get("ownership_record_id")),
+                                    "ownership_record_id": _norm_text(
+                                        row.get("ownership_record_id")
+                                    ),
                                     "type_owner": "O",
                                 }
                             )
                         ),
                     }
-                else:
-                    # Upgrade generic healthcare_organization tag if another row marks PE/REIT/holding.
-                    if tier2_owner_info[owner_pac]["role_or_kind"] == "healthcare_organization":
-                        tier2_owner_info[owner_pac]["role_or_kind"] = _classify_owner_org_kind(row)
+                elif (
+                    tier2_owner_info[owner_pac]["role_or_kind"]
+                    == "healthcare_organization"
+                ):
+                    tier2_owner_info[owner_pac]["role_or_kind"] = (
+                        _classify_owner_org_kind(row)
+                    )
 
             pred = _classify_owner_predicate(
                 _norm_text(row.get("owner_role_code")),
@@ -763,8 +992,12 @@ class CmsOwnersConnector:
             if edge_key in owner_rel_by_key:
                 existing = owner_rel_by_key[edge_key]
                 existing["observation_count"] += 1
-                existing["first_observed_on"] = min(existing["first_observed_on"], valid_from, rel_date)
-                existing["last_observed_on"] = max(existing["last_observed_on"], valid_from, rel_date)
+                existing["first_observed_on"] = min(
+                    existing["first_observed_on"], valid_from, rel_date
+                )
+                existing["last_observed_on"] = max(
+                    existing["last_observed_on"], valid_from, rel_date
+                )
                 continue
 
             owner_rel_by_key[edge_key] = {
@@ -793,7 +1026,9 @@ class CmsOwnersConnector:
                             "enrollee_pac_id": enrollee_pac,
                             "enrollment_id": _norm_text(row.get("enrollment_id")),
                             "owner_pac_id": owner_pac,
-                            "ownership_record_id": _norm_text(row.get("ownership_record_id")),
+                            "ownership_record_id": _norm_text(
+                                row.get("ownership_record_id")
+                            ),
                             "type_owner": "O",
                         }
                     )
@@ -806,7 +1041,7 @@ class CmsOwnersConnector:
         owner_rel_rows = list(owner_rel_by_key.values())
 
         # ------------------------------------------------------------------
-        # 4. Multi-PAC NPI disambiguation & Medicare Provider org NPI enrichment
+        # 4. Multi-PAC & Multi-NPI Disambiguation + Medicare Provider Org NPI Enrichment
         #    (Key review_queue holds STRICTLY on left_source_system='npi', right=NULL
         #     so open_held_keys NEVER collides with cms_pac_id entity_obs/label_claim!)
         # ------------------------------------------------------------------
@@ -815,136 +1050,163 @@ class CmsOwnersConnector:
         held_npis: set[str] = set()
         attached_npis: set[str] = set()
 
+        def _hold_npi(
+            npi: str, *, reason: str, detail: str, locator: str, pin_sha: str
+        ) -> None:
+            held_npis.add(npi)
+            if ("npi", npi) in base_held_org_keys:
+                return
+            queue_rows.append(
+                {
+                    "record_kind": "review_queue",
+                    "entity_kind": "organization",
+                    "left_source_system": "npi",
+                    "left_source_identifier": npi,
+                    "right_source_system": None,
+                    "right_source_identifier": None,
+                    "verdict_or_proposed": "hold",
+                    "evidence_grade": None,
+                    "method_version": CMS_OWNERS_METHOD_VERSION,
+                    "actor": CMS_OWNERS_ACTOR,
+                    "created_at": created_at,
+                    "retracted_at": None,
+                    "rationale_or_detail": detail,
+                    "audience": "internal_evidence_only",
+                    "category": "cms-npi-multi-pac",
+                    "reason": reason,
+                    "locator": locator,
+                    "disposition": "held",
+                    "ruling": CMS_RULING_NPI_MULTI_PAC,
+                    "source_sha256": pin_sha,
+                }
+            )
+
         for npi, pacs in sorted(npi_to_pacs.items()):
             sorted_pacs = sorted(pacs)
             pin_sha_for_npi = enr_sha or chow_sha or med_sha
-            if len(sorted_pacs) > 1:
+
+            if ("npi", npi) in base_held_org_keys:
                 held_npis.add(npi)
-                queue_rows.append(
-                    {
-                        "record_kind": "review_queue",
-                        "entity_kind": "organization",
-                        "left_source_system": "npi",
-                        "left_source_identifier": npi,
-                        "right_source_system": None,
-                        "right_source_identifier": None,
-                        "verdict_or_proposed": "hold",
-                        "evidence_grade": None,
-                        "method_version": CMS_OWNERS_METHOD_VERSION,
-                        "actor": CMS_OWNERS_ACTOR,
-                        "created_at": created_at,
-                        "retracted_at": None,
-                        "rationale_or_detail": (
-                            f"NPI {npi} appears across {len(sorted_pacs)} distinct CMS PAC IDs "
-                            f"({', '.join(sorted_pacs)}); held without auto-attaching or merging"
-                        ),
-                        "audience": "internal_evidence_only",
-                        "category": "cms-npi-multi-pac",
-                        "reason": "Single NPI maps to multiple distinct CMS PAC IDs (e.g. CHOW transfer)",
-                        "locator": (
-                            f"spicy-regs:cms_provider_enrollments@sha256:{pin_sha_for_npi}#"
-                            + _json_compact({"npi": npi, "pac_ids": sorted_pacs})
-                        ),
-                        "disposition": "held",
-                        "ruling": CMS_RULING_NPI_MULTI_PAC,
-                        "source_sha256": pin_sha_for_npi,
-                    }
+                continue
+
+            # Guard A: Single NPI spans multiple distinct PAC IDs (e.g. CHOW shared NPI).
+            if len(sorted_pacs) > 1:
+                _hold_npi(
+                    npi,
+                    reason="Single NPI maps to multiple distinct CMS PAC IDs (e.g. CHOW transfer)",
+                    detail=(
+                        f"NPI {npi} appears across {len(sorted_pacs)} distinct CMS PAC IDs "
+                        f"({', '.join(sorted_pacs)}); held without auto-attaching or merging"
+                    ),
+                    locator=(
+                        f"spicy-regs:cms_provider_enrollments@sha256:{pin_sha_for_npi}#"
+                        + _json_compact({"npi": npi, "pac_ids": sorted_pacs})
+                    ),
+                    pin_sha=pin_sha_for_npi,
                 )
                 continue
 
             pac_id = sorted_pacs[0]
-            if npi in base_org_npis:
-                if base_org_npis[npi] == base_pac_ids.get(pac_id):
-                    # Already linked to the exact same base org; no duplicate claim or hold needed.
-                    attached_npis.add(npi)
-                    continue
-                # Already owned by a distinct base org; hold on npi without auto-merge.
-                held_npis.add(npi)
-                queue_rows.append(
-                    {
-                        "record_kind": "review_queue",
-                        "entity_kind": "organization",
-                        "left_source_system": "npi",
-                        "left_source_identifier": npi,
-                        "right_source_system": None,
-                        "right_source_identifier": None,
-                        "verdict_or_proposed": "hold",
-                        "evidence_grade": None,
-                        "method_version": CMS_OWNERS_METHOD_VERSION,
-                        "actor": CMS_OWNERS_ACTOR,
-                        "created_at": created_at,
-                        "retracted_at": None,
-                        "rationale_or_detail": (
-                            f"NPI {npi} is already indexed on base org {base_org_npis[npi]}; "
-                            f"held against PECOS PAC ID {pac_id} without auto-merge"
-                        ),
-                        "audience": "internal_evidence_only",
-                        "category": "cms-npi-multi-pac",
-                        "reason": "NPI already indexed on an existing base organization",
-                        "locator": (
-                            f"spicy-regs:cms_provider_enrollments@sha256:{pin_sha_for_npi}#"
-                            + _json_compact({"base_org_id": base_org_npis[npi], "npi": npi, "pac_id": pac_id})
-                        ),
-                        "disposition": "held",
-                        "ruling": CMS_RULING_NPI_MULTI_PAC,
-                        "source_sha256": pin_sha_for_npi,
-                    }
+            # Guard B (Finding 2): Multi-NPI PAC (e.g. hospital with MULTIPLE NPI FLAG='Y' subparts)
+            # or base org already holding a different once_per_entity NPI!
+            pac_npis = sorted(pac_to_npis.get(pac_id, set()))
+            existing_base_org = base_pac_ids.get(pac_id)
+            existing_base_org_npis = (
+                base_org_to_npis.get(existing_base_org, set())
+                if existing_base_org
+                else set()
+            )
+            if len(pac_npis) > 1 or bool(existing_base_org_npis - {npi}):
+                all_competing_npis = sorted(set(pac_npis) | existing_base_org_npis)
+                _hold_npi(
+                    npi,
+                    reason="CMS PAC ID maps to multiple distinct NPIs (multi-NPI hospital subparts violate once_per_entity)",
+                    detail=(
+                        f"PAC ID {pac_id} is associated with {len(all_competing_npis)} distinct NPIs "
+                        f"({', '.join(all_competing_npis)}); holding subpart NPI {npi} without colliding on once_per_entity"
+                    ),
+                    locator=(
+                        f"spicy-regs:cms_provider_enrollments@sha256:{pin_sha_for_npi}#"
+                        + _json_compact(
+                            {
+                                "npi": npi,
+                                "pac_id": pac_id,
+                                "pac_npis": all_competing_npis,
+                            }
+                        )
+                    ),
+                    pin_sha=pin_sha_for_npi,
                 )
                 continue
 
+            # Guard C: NPI already owned in base catalog (redirect-resolved).
+            if npi in base_org_npis:
+                if (
+                    existing_base_org is not None
+                    and base_org_npis[npi] == existing_base_org
+                ):
+                    attached_npis.add(npi)
+                    continue
+                _hold_npi(
+                    npi,
+                    reason="NPI already indexed on a distinct base organization",
+                    detail=(
+                        f"NPI {npi} is already indexed on base org {base_org_npis[npi]}; "
+                        f"held against PECOS PAC ID {pac_id} without auto-merge"
+                    ),
+                    locator=(
+                        f"spicy-regs:cms_provider_enrollments@sha256:{pin_sha_for_npi}#"
+                        + _json_compact(
+                            {
+                                "base_org_id": base_org_npis[npi],
+                                "npi": npi,
+                                "pac_id": pac_id,
+                            }
+                        )
+                    ),
+                    pin_sha=pin_sha_for_npi,
+                )
+                continue
+
+            # Guard D: Corroboration check against cms_medicare_provider entity_type='O'.
             pac_meta = tier1_pac_info.get(pac_id)
             med_meta = med_by_npi.get(npi)
             if med_meta is not None and pac_meta is not None:
-                # Corroborate normalized name (legal or DBA) + state agreement before attaching!
                 pac_name_keys = {_bridge_name_key(pac_meta["canonical_name"])}
                 for dba in pac_meta["dba_names"]:
                     pac_name_keys.add(_bridge_name_key(dba))
                 pac_name_keys.discard("")
-                name_ok = bool(med_meta["name_key"] and med_meta["name_key"] in pac_name_keys)
+                name_ok = bool(
+                    med_meta["name_key"] and med_meta["name_key"] in pac_name_keys
+                )
                 state_ok = (
                     pac_meta["state"] is None
                     or med_meta["state"] is None
                     or pac_meta["state"] == med_meta["state"]
                 )
                 if not (name_ok and state_ok):
-                    held_npis.add(npi)
-                    queue_rows.append(
-                        {
-                            "record_kind": "review_queue",
-                            "entity_kind": "organization",
-                            "left_source_system": "npi",
-                            "left_source_identifier": npi,
-                            "right_source_system": None,
-                            "right_source_identifier": None,
-                            "verdict_or_proposed": "hold",
-                            "evidence_grade": None,
-                            "method_version": CMS_OWNERS_METHOD_VERSION,
-                            "actor": CMS_OWNERS_ACTOR,
-                            "created_at": created_at,
-                            "retracted_at": None,
-                            "rationale_or_detail": (
-                                f"NPI {npi} name/state mismatch between cms_medicare_provider "
-                                f"({med_meta['org_name']}/{med_meta['state']}) and PECOS PAC {pac_id} "
-                                f"({pac_meta['canonical_name']}/{pac_meta['state']})"
-                            ),
-                            "audience": "internal_evidence_only",
-                            "category": "cms-npi-multi-pac",
-                            "reason": "CMS Medicare Provider org NPI disagrees with PECOS enrollment name or state",
-                            "locator": (
-                                f"spicy-regs:cms_medicare_provider@sha256:{med_sha}#"
-                                + _json_compact({"npi": npi, "pac_id": pac_id})
-                            ),
-                            "disposition": "held",
-                            "ruling": CMS_RULING_NPI_MULTI_PAC,
-                            "source_sha256": med_sha,
-                        }
+                    _hold_npi(
+                        npi,
+                        reason="CMS Medicare Provider org NPI disagrees with PECOS enrollment name or state",
+                        detail=(
+                            f"NPI {npi} name/state mismatch between cms_medicare_provider "
+                            f"({med_meta['org_name']}/{med_meta['state']}) and PECOS PAC {pac_id} "
+                            f"({pac_meta['canonical_name']}/{pac_meta['state']})"
+                        ),
+                        locator=(
+                            f"spicy-regs:cms_medicare_provider@sha256:{med_sha}#"
+                            + _json_compact({"npi": npi, "pac_id": pac_id})
+                        ),
+                        pin_sha=med_sha,
                     )
                     continue
                 grade = "E1"
                 npi_claim_sha = med_sha or pin_sha_for_npi
                 npi_locator = (
                     f"spicy-regs:cms_medicare_provider@sha256:{npi_claim_sha}#"
-                    + _json_compact({"corroborated_pac_id": pac_id, "entity_type": "O", "npi": npi})
+                    + _json_compact(
+                        {"corroborated_pac_id": pac_id, "entity_type": "O", "npi": npi}
+                    )
                 )
             else:
                 grade = "E2"
@@ -974,29 +1236,122 @@ class CmsOwnersConnector:
             )
 
         # ------------------------------------------------------------------
-        # 5. Emit dated cms_ccn non-merge secondary id_claims (CHOW date-bounded!)
+        # 5. Chronological CCN Tenure Resolution -> At Most ONE Active Holder id_claim per CCN
+        #    (Findings 1 & 4: ZERO multi-target Stage 4A collisions; full history on cms_chow_successor_of!)
         # ------------------------------------------------------------------
-        for (pac_id, ccn), meta in sorted(pac_ccn_sources.items()):
-            v_from = chow_buyer_start.get((pac_id, ccn), meta["valid_from"])
-            v_through = chow_seller_end.get((pac_id, ccn), meta["valid_through"])
-            if v_from is not None and v_through is not None and v_from > v_through:
-                # Same-day double CHOW clamp so valid_from <= valid_through never fails!
-                v_through = v_from
+        all_ccns = sorted(set(enrolled_pacs_by_ccn) | set(ccn_chow_events))
+        for ccn in all_ccns:
+            if ("cms_ccn", ccn) in base_held_org_keys:
+                continue
+            _, active_holders = _compute_ccn_tenures(
+                ccn_chow_events.get(ccn, []),
+                enrolled_pacs_by_ccn.get(ccn, set()),
+            )
+            pin_sha_for_ccn = enr_sha or chow_sha
+            if not active_holders:
+                # Retired / merged-away CCN with no active holder.
+                continue
+            if len(active_holders) > 1:
+                competing_pacs = sorted(t.pac_id for t in active_holders)
+                queue_rows.append(
+                    {
+                        "record_kind": "review_queue",
+                        "entity_kind": "organization",
+                        "left_source_system": "cms_ccn",
+                        "left_source_identifier": ccn,
+                        "right_source_system": None,
+                        "right_source_identifier": None,
+                        "verdict_or_proposed": "hold",
+                        "evidence_grade": None,
+                        "method_version": CMS_OWNERS_METHOD_VERSION,
+                        "actor": CMS_OWNERS_ACTOR,
+                        "created_at": created_at,
+                        "retracted_at": None,
+                        "rationale_or_detail": (
+                            f"CMS CCN {ccn} has {len(competing_pacs)} simultaneous active un-CHOWed holders "
+                            f"({', '.join(competing_pacs)}); held strictly on cms_ccn without merging"
+                        ),
+                        "audience": "internal_evidence_only",
+                        "category": "cms-ccn-multi-holder",
+                        "reason": "CMS CCN claimed simultaneously by multiple active PAC IDs without a CHOW supersession",
+                        "locator": (
+                            f"spicy-regs:cms_provider_enrollments@sha256:{pin_sha_for_ccn}#"
+                            + _json_compact({"ccn": ccn, "pac_ids": competing_pacs})
+                        ),
+                        "disposition": "held",
+                        "ruling": CMS_RULING_CCN_MULTI_HOLDER,
+                        "source_sha256": pin_sha_for_ccn,
+                    }
+                )
+                continue
+
+            holder = active_holders[0]
+            holder_base_org = base_pac_ids.get(holder.pac_id)
+            existing_ccn_owner = base_ccns.get(ccn)
+            if existing_ccn_owner is not None:
+                if (
+                    holder_base_org is not None
+                    and existing_ccn_owner == holder_base_org
+                ):
+                    # Already owned by the exact same base org; skip duplicate id_claim.
+                    continue
+                queue_rows.append(
+                    {
+                        "record_kind": "review_queue",
+                        "entity_kind": "organization",
+                        "left_source_system": "cms_ccn",
+                        "left_source_identifier": ccn,
+                        "right_source_system": None,
+                        "right_source_identifier": None,
+                        "verdict_or_proposed": "hold",
+                        "evidence_grade": None,
+                        "method_version": CMS_OWNERS_METHOD_VERSION,
+                        "actor": CMS_OWNERS_ACTOR,
+                        "created_at": created_at,
+                        "retracted_at": None,
+                        "rationale_or_detail": (
+                            f"CMS CCN {ccn} is already indexed on base org {existing_ccn_owner}; "
+                            f"held against active PECOS PAC {holder.pac_id} without auto-merge"
+                        ),
+                        "audience": "internal_evidence_only",
+                        "category": "cms-ccn-multi-holder",
+                        "reason": "CMS CCN already indexed on a distinct base organization",
+                        "locator": (
+                            f"spicy-regs:cms_provider_enrollments@sha256:{pin_sha_for_ccn}#"
+                            + _json_compact(
+                                {
+                                    "base_org_id": existing_ccn_owner,
+                                    "ccn": ccn,
+                                    "pac_id": holder.pac_id,
+                                }
+                            )
+                        ),
+                        "disposition": "held",
+                        "ruling": CMS_RULING_CCN_MULTI_HOLDER,
+                        "source_sha256": pin_sha_for_ccn,
+                    }
+                )
+                continue
+
+            loc_pair = pac_ccn_locator.get((holder.pac_id, ccn))
+            if loc_pair is None:
+                continue
+            ccn_sha, ccn_loc = loc_pair
             id_claim_rows.append(
                 {
                     "entity_kind": "organization",
                     "anchor_system": "cms_pac_id",
-                    "anchor_identifier": pac_id,
+                    "anchor_identifier": holder.pac_id,
                     "source_system": "cms_ccn",
                     "source_identifier": ccn,
                     "is_primary": False,
-                    "valid_from": v_from,
-                    "valid_through": v_through,
+                    "valid_from": holder.valid_from,
+                    "valid_through": holder.valid_through,
                     "audience": "publishable",
                     "evidence_grade": "E1",
                     "method_version": CMS_OWNERS_METHOD_VERSION,
-                    "source_sha256": meta["source_sha256"],
-                    "evidence_locator": meta["evidence_locator"],
+                    "source_sha256": ccn_sha,
+                    "evidence_locator": ccn_loc,
                 }
             )
 
@@ -1007,10 +1362,12 @@ class CmsOwnersConnector:
         label_rows: list[dict[str, Any]] = []
 
         for pac_id in sorted(tier1_pac_info):
-            if pac_id in base_pac_ids:
+            if pac_id in base_pac_ids or _pac_is_held(pac_id):
                 continue
             info = tier1_pac_info[pac_id]
-            norm_name = normalize_name(info["canonical_name"]) or info["canonical_name"].lower()
+            norm_name = (
+                normalize_name(info["canonical_name"]) or info["canonical_name"].lower()
+            )
             obs_rows.append(
                 {
                     "obs_key": f"cms-pac-t1:{pac_id}",
@@ -1049,7 +1406,12 @@ class CmsOwnersConnector:
 
         # Standalone cms_medicare_provider entity_type='O' org NPIs not linked to a PECOS PAC ID or held!
         for npi in sorted(med_by_npi):
-            if npi in attached_npis or npi in held_npis or npi in base_org_npis:
+            if (
+                npi in attached_npis
+                or npi in held_npis
+                or npi in base_org_npis
+                or ("npi", npi) in base_held_org_keys
+            ):
                 continue
             med = med_by_npi[npi]
             norm_name = normalize_name(med["org_name"]) or med["org_name"].lower()
@@ -1086,8 +1448,12 @@ class CmsOwnersConnector:
 
         # Tier-2 corporate owner shells (non-enrollee PE/REIT/holding/LLC owners, type_owner='O' ONLY)
         for pac_id in sorted(tier2_owner_info):
+            if pac_id in base_pac_ids or _pac_is_held(pac_id):
+                continue
             info = tier2_owner_info[pac_id]
-            norm_name = normalize_name(info["canonical_name"]) or info["canonical_name"].lower()
+            norm_name = (
+                normalize_name(info["canonical_name"]) or info["canonical_name"].lower()
+            )
             obs_rows.append(
                 {
                     "obs_key": f"cms-pac-t2:{pac_id}",
@@ -1139,7 +1505,11 @@ class CmsOwnersConnector:
 
             # Optional explicit external anchors if pre-corroborated (NEVER bare name merges!).
             subj_pac = _norm_pac_id(row.get("legal_entity_pac_id"))
-            if subj_pac and (subj_pac in tier1_pac_info or subj_pac in base_pac_ids):
+            if (
+                subj_pac
+                and not _pac_is_held(subj_pac)
+                and (subj_pac in tier1_pac_info or subj_pac in base_pac_ids)
+            ):
                 subj_sys, subj_id, subj_mention = "cms_pac_id", subj_pac, None
             else:
                 subj_sys = "org_mention"
@@ -1198,8 +1568,12 @@ class CmsOwnersConnector:
                         f"spicy-regs:cms_ma_plan_parents@sha256:{ma_sha}#"
                         + _json_compact({"contract_id": cid, "plan_year": plan_year})
                     ),
-                    "assertion_basis": "publisher_stated" if both_indexed else "publisher_stated_name_endpoint",
-                    "audience": "publishable" if both_indexed else "internal_evidence_only",
+                    "assertion_basis": "publisher_stated"
+                    if both_indexed
+                    else "publisher_stated_name_endpoint",
+                    "audience": "publishable"
+                    if both_indexed
+                    else "internal_evidence_only",
                     "source_sha256": ma_sha,
                 }
             )
@@ -1223,8 +1597,21 @@ class CmsOwnersConnector:
                 r["source_identifier"],
             )
         )
-        label_rows.sort(key=lambda r: (r["anchor_system"], r["anchor_identifier"], r["label_kind"], r["label"]))
-        queue_rows.sort(key=lambda r: (r["left_source_system"], r["left_source_identifier"], r["locator"]))
+        label_rows.sort(
+            key=lambda r: (
+                r["anchor_system"],
+                r["anchor_identifier"],
+                r["label_kind"],
+                r["label"],
+            )
+        )
+        queue_rows.sort(
+            key=lambda r: (
+                r["left_source_system"],
+                r["left_source_identifier"],
+                r["locator"],
+            )
+        )
 
         out = ConnectorOutput(
             entity_obs=_table_from_rows(obs_rows, ENTITY_OBS_SCHEMA),
@@ -1234,11 +1621,21 @@ class CmsOwnersConnector:
             judgement_or_queue=_table_from_rows(queue_rows, JUDGEMENT_OR_QUEUE_SCHEMA),
             source_pins=tuple(ordered_pins),
         )
-        validate_arrow_table_schema(out.entity_obs, ENTITY_OBS_SCHEMA, label="cms_owners.entity_obs")
-        validate_arrow_table_schema(out.id_claim, ID_CLAIM_SCHEMA, label="cms_owners.id_claim")
-        validate_arrow_table_schema(out.rel_claim, REL_CLAIM_SCHEMA, label="cms_owners.rel_claim")
-        validate_arrow_table_schema(out.label_claim, LABEL_CLAIM_SCHEMA, label="cms_owners.label_claim")
-        validate_arrow_table_schema(out.judgement_or_queue, JUDGEMENT_OR_QUEUE_SCHEMA, label="cms_owners.jq")
+        validate_arrow_table_schema(
+            out.entity_obs, ENTITY_OBS_SCHEMA, label="cms_owners.entity_obs"
+        )
+        validate_arrow_table_schema(
+            out.id_claim, ID_CLAIM_SCHEMA, label="cms_owners.id_claim"
+        )
+        validate_arrow_table_schema(
+            out.rel_claim, REL_CLAIM_SCHEMA, label="cms_owners.rel_claim"
+        )
+        validate_arrow_table_schema(
+            out.label_claim, LABEL_CLAIM_SCHEMA, label="cms_owners.label_claim"
+        )
+        validate_arrow_table_schema(
+            out.judgement_or_queue, JUDGEMENT_OR_QUEUE_SCHEMA, label="cms_owners.jq"
+        )
         return out
 
 
@@ -1249,6 +1646,9 @@ __all__ = [
     "CMS_OWNERS_ACTOR",
     "CMS_OWNERS_METHOD_VERSION",
     "CMS_OWNERS_VISUAL_REVIEW_REF",
+    "CMS_RULING_CCN_MULTI_HOLDER",
     "CMS_RULING_NPI_MULTI_PAC",
+    "CcnTenure",
     "CmsOwnersConnector",
+    "_compute_ccn_tenures",
 ]

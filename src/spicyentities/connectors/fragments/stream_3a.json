@@ -97,18 +97,27 @@
     "sql_guards": [
       {
         "name": "guard:cms-pac-id-10-digits",
+        "target": "entity_resolution",
         "description": "Every indexed cms_pac_id is a 10-digit zero-padded numeric string and never the all-zero placeholder 0000000000.",
         "query": "SELECT COUNT(*) AS violations FROM entity_identifiers WHERE source_system = 'cms_pac_id' AND (NOT regexp_like(source_identifier, '^[0-9]{10}$') OR source_identifier = '0000000000')"
       },
       {
+        "name": "guard:cms-pac-id-10-digits-relationships",
+        "target": "projected_relationships",
+        "description": "Every cms_pac_id endpoint on entity_relationships is a 10-digit zero-padded numeric string and never 0000000000.",
+        "query": "SELECT COUNT(*) AS violations FROM entity_relationships WHERE (subject_system = 'cms_pac_id' AND (NOT regexp_like(subject_identifier, '^[0-9]{10}$') OR subject_identifier = '0000000000')) OR (object_system = 'cms_pac_id' AND (NOT regexp_like(object_identifier, '^[0-9]{10}$') OR object_identifier = '0000000000'))"
+      },
+      {
         "name": "guard:no-ccn-merge",
+        "target": "entity_resolution",
         "description": "cms_ccn identifies a facility certification slot, never a legal operator: zero unretracted positive merge judgements and zero primary anchors on cms_ccn.",
         "query": "SELECT (SELECT COUNT(*) FROM entity_judgements WHERE retracted_at IS NULL AND judgement = 'positive' AND (left_source_system = 'cms_ccn' OR right_source_system = 'cms_ccn')) + (SELECT COUNT(*) FROM entity_identifiers WHERE source_system = 'cms_ccn' AND is_primary) AS violations"
       },
       {
         "name": "guard:cms-individual-owners-internal",
-        "description": "CMS individual owners (TYPE - OWNER = 'I') are never minted as publishable people or organizations and never appear on publishable PECOS ownership edges.",
-        "query": "SELECT (SELECT COUNT(*) FROM entity_identifiers WHERE source_system = 'cms_pac_id' AND entity_kind <> 'organization') + (SELECT COUNT(*) FROM entity_relationships WHERE asserted_by = 'cms:pecos-ownership' AND audience = 'publishable' AND (subject_kind <> 'organization' OR object_kind <> 'organization' OR lower(evidence_locator) LIKE '%\"type_owner\":\"i\"%')) AS violations"
+        "target": "projected_relationships",
+        "description": "CMS individual owners (TYPE - OWNER = 'I') and clinicians are never minted on cms_pac_id/npi and never appear on non-internal CMS edges in entity_relationships or projected_relationships (${object}), including after 1-hop entity_redirects.",
+        "query": "SELECT (SELECT COUNT(*) FROM entity_identifiers WHERE source_system IN ('cms_pac_id', 'npi') AND entity_kind <> 'organization') + (SELECT COUNT(*) FROM entity_relationships AS e LEFT JOIN entity_identifiers AS si ON si.source_system = e.subject_system AND si.source_identifier = e.subject_identifier LEFT JOIN entity_redirects AS sr ON sr.superseded_id = COALESCE(si.person_id, si.org_id) LEFT JOIN entity_identifiers AS oi ON oi.source_system = e.object_system AND oi.source_identifier = e.object_identifier LEFT JOIN entity_redirects AS orr ON orr.superseded_id = COALESCE(oi.person_id, oi.org_id) WHERE (e.asserted_by IN ('cms:pecos-ownership', 'cms:pecos-chow', 'cms:ma-plan-parents') OR e.relationship_type LIKE 'cms_%') AND COALESCE(e.audience, '') <> 'internal_evidence_only' AND (e.subject_kind <> 'organization' OR e.object_kind <> 'organization' OR regexp_like(lower(COALESCE(e.evidence_locator, '')), '\"type_owner\"\\s*:\\s*\"i\"|individual_owner_withheld') OR COALESCE(sr.current_id, COALESCE(si.person_id, si.org_id, '')) LIKE 'person:%' OR COALESCE(sr.current_id, COALESCE(si.person_id, si.org_id, '')) LIKE 'ref_person:%' OR COALESCE(orr.current_id, COALESCE(oi.person_id, oi.org_id, '')) LIKE 'person:%' OR COALESCE(orr.current_id, COALESCE(oi.person_id, oi.org_id, '')) LIKE 'ref_person:%')) + (SELECT COUNT(*) FROM ${object} AS p WHERE (p.asserted_by IN ('cms:pecos-ownership', 'cms:pecos-chow', 'cms:ma-plan-parents') OR p.relationship_type LIKE 'cms_%') AND COALESCE(p.audience, '') <> 'internal_evidence_only' AND (COALESCE(p.subject_entity_id, '') LIKE 'person:%' OR COALESCE(p.subject_entity_id, '') LIKE 'ref_person:%' OR COALESCE(p.object_entity_id, '') LIKE 'person:%' OR COALESCE(p.object_entity_id, '') LIKE 'ref_person:%')) AS violations"
       }
     ]
   },
@@ -116,7 +125,12 @@
     "cms-npi-multi-pac-held": {
       "section": 0,
       "disposition": "held",
-      "text": "CMS organization NPI maps to multiple distinct PECOS PAC IDs (e.g. shared across CHOW buyer and seller), already belongs to an existing base organization, or disagrees with PECOS enrollment name/state: held strictly on npi without auto-attaching or merging"
+      "text": "CMS organization NPI maps to multiple distinct PECOS PAC IDs (e.g. CHOW transfer), belongs to a multi-NPI PAC (MULTIPLE NPI FLAG = 'Y' hospital subparts violating once_per_entity), already belongs to a distinct base organization, or disagrees with PECOS enrollment name/state: held strictly on npi without auto-attaching or merging"
+    },
+    "cms-ccn-multi-holder-held": {
+      "section": 0,
+      "disposition": "held",
+      "text": "CMS Certification Number (CCN) is claimed simultaneously by multiple active un-CHOWed PECOS PAC IDs or already indexed on a distinct base organization: held strictly on cms_ccn without auto-attaching or merging"
     }
   },
   "lineage_entries": [

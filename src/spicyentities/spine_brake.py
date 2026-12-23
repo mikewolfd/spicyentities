@@ -25,6 +25,7 @@ import pyarrow as pa
 DEFAULT_MAX_SPINE_CHURN_PCT: float = 0.02
 SPINE_CHURN_ENV_VAR: str = "SPICYENTITIES_MAX_SPINE_CHURN_PCT"
 SPINE_CHURN_GUARD_NAME: str = "guard:spine-churn-brake"
+TIER2_PROMOTION_REASON: str = "tier2_promotion"
 
 _SAMPLE_LIMIT = 10
 
@@ -343,6 +344,66 @@ unexplained_wiped_split_entities AS (
         AND ev.related_entity_id IS NOT NULL
     )
 ),
+tier2_promotion_candidates AS (
+  SELECT
+    rd.superseded_id AS entity_id,
+    rd.entity_kind,
+    rd.current_id AS target_id
+  FROM current_entity_redirects AS rd
+  WHERE rd.reason = 'tier2_promotion'
+    AND rd.superseded_id IS NOT NULL
+    AND rd.current_id IS NOT NULL
+    AND rd.superseded_id <> rd.current_id
+    AND (
+      (
+        rd.entity_kind = 'organization'
+        AND regexp_full_match(rd.superseded_id, '^ref_org:[0-9a-f]{16}$')
+        AND regexp_full_match(rd.current_id, '^org:[0-9a-f]{16}$')
+      ) OR (
+        rd.entity_kind = 'person'
+        AND regexp_full_match(rd.superseded_id, '^ref_person:[0-9a-f]{16}$')
+        AND regexp_full_match(rd.current_id, '^person:[0-9a-f]{16}$')
+      )
+    )
+),
+tier2_promotion_unique AS (
+  SELECT
+    c.entity_id,
+    c.entity_kind,
+    c.target_id
+  FROM tier2_promotion_candidates AS c
+  WHERE NOT EXISTS (
+    SELECT 1
+    FROM current_entity_redirects AS rd
+    WHERE rd.superseded_id = c.entity_id
+      AND (
+        rd.current_id IS DISTINCT FROM c.target_id
+        OR rd.reason IS DISTINCT FROM 'tier2_promotion'
+        OR rd.entity_kind IS DISTINCT FROM c.entity_kind
+      )
+  )
+),
+verified_tier2_promotions AS (
+  SELECT DISTINCT
+    u.entity_id,
+    u.entity_kind,
+    u.target_id
+  FROM tier2_promotion_unique AS u
+  JOIN prior_spine AS p
+    ON p.entity_id = u.entity_id
+   AND p.entity_kind = u.entity_kind
+  JOIN current_spine AS t
+    ON t.entity_id = u.target_id
+   AND t.entity_kind = u.entity_kind
+  WHERE t.in_member_table
+    AND t.in_resolution_table
+    AND t.status IN ('active', 'inactive')
+    AND t.current_entity_id = t.entity_id
+    AND (
+      p.current_entity_id = p.entity_id
+      OR p.current_entity_id = u.target_id
+    )
+),
 classified AS (
   SELECT
     p.entity_id,
@@ -360,8 +421,31 @@ classified AS (
       THEN
         CASE
           WHEN EXISTS (
+            SELECT 1 FROM verified_tier2_promotions AS vp
+            WHERE vp.entity_id = p.entity_id
+          ) AND (
+            c.entity_id IS NULL
+            OR (
+              c.in_resolution_table
+              AND COALESCE(c.status, '') <> 'split'
+              AND c.successor_entity_ids IS NULL
+              AND c.current_successor_entity_ids IS NULL
+              AND EXISTS (
+                SELECT 1 FROM verified_tier2_promotions AS vp
+                WHERE vp.entity_id = p.entity_id
+                  AND vp.target_id = c.current_entity_id
+              )
+            )
+          )
+          THEN 'accounted_promotion'
+          WHEN EXISTS (
             SELECT 1 FROM current_entity_redirects AS rd
             WHERE rd.superseded_id = p.entity_id
+              AND rd.reason IN ('merged', 'duplicate', 'rekinded')
+          ) AND NOT EXISTS (
+            SELECT 1 FROM current_entity_redirects AS rd_bad
+            WHERE rd_bad.superseded_id = p.entity_id
+              AND (rd_bad.reason IS NULL OR rd_bad.reason NOT IN ('merged', 'duplicate', 'rekinded'))
           ) OR EXISTS (
             SELECT 1 FROM current_entity_lifecycle_events AS ev
             WHERE ev.entity_id = p.entity_id
@@ -381,12 +465,22 @@ classified AS (
       )
       THEN
         CASE
+          WHEN COALESCE(c.status, '') <> 'split'
+            AND c.successor_entity_ids IS NULL
+            AND c.current_successor_entity_ids IS NULL
+            AND EXISTS (
+              SELECT 1 FROM verified_tier2_promotions AS vp
+              WHERE vp.entity_id = p.entity_id
+                AND vp.target_id = c.current_entity_id
+            )
+          THEN 'accounted_promotion'
           WHEN c.current_entity_id <> p.entity_id
             AND EXISTS (
               SELECT 1 FROM current_entity_redirects AS rd
               WHERE rd.superseded_id = p.entity_id
                 AND rd.current_id = c.current_entity_id
                 AND rd.superseded_id <> rd.current_id
+                AND rd.reason IN ('merged', 'duplicate', 'rekinded')
             ) AND (
               EXISTS (
                 SELECT 1 FROM current_entity_lifecycle_events AS ev
@@ -443,6 +537,28 @@ classified AS (
     END AS churn_category
   FROM prior_spine AS p
   LEFT JOIN current_spine AS c ON c.entity_id = p.entity_id
+),
+promoted_removed AS (
+  SELECT cl.entity_id AS prior_id, vp.target_id
+  FROM classified AS cl
+  JOIN verified_tier2_promotions AS vp ON vp.entity_id = cl.entity_id
+  LEFT JOIN current_spine AS c ON c.entity_id = cl.entity_id
+  WHERE cl.churn_category = 'accounted_promotion'
+    AND c.entity_id IS NULL
+),
+promoted_collapsed AS (
+  SELECT COALESCE(SUM(
+    CASE
+      WHEN EXISTS (SELECT 1 FROM prior_spine AS ps WHERE ps.entity_id = grp.target_id)
+      THEN grp.cnt
+      ELSE grp.cnt - 1
+    END
+  ), 0) AS n
+  FROM (
+    SELECT target_id, COUNT(*) AS cnt
+    FROM promoted_removed
+    GROUP BY target_id
+  ) AS grp
 )
 """
 
@@ -456,7 +572,8 @@ def spine_churn_guard_sql(max_churn_pct: float = DEFAULT_MAX_SPINE_CHURN_PCT) ->
     """Return a zero-counter SQL guard (`guard:spine-churn-brake`) over prior/current spine views.
 
     Returns 0 when unexplained churn is zero AND caused churn and net spine shrinkage stay within
-    `max_churn_pct`; returns > 0 otherwise.
+    `max_churn_pct`; returns > 0 otherwise. Verified Tier-2 promotions (`accounted_promotion`) are
+    exempt from unexplained and caused churn counts.
     """
     threshold = resolve_max_spine_churn_pct(max_churn_pct)
     return (
@@ -466,6 +583,7 @@ def spine_churn_guard_sql(max_churn_pct: float = DEFAULT_MAX_SPINE_CHURN_PCT) ->
   SELECT
     (SELECT COUNT(*) FROM prior_spine) AS prior_n,
     (SELECT COUNT(*) FROM current_spine) AS current_n,
+    (SELECT n FROM promoted_collapsed) AS promoted_collapsed_n,
     COUNT(*) FILTER (WHERE churn_category IN ('unexplained_vanished', 'unexplained_merged', 'unexplained_split')) AS unexplained_n,
     COUNT(*) FILTER (WHERE churn_category IN ('caused_vanished', 'caused_merged', 'caused_split')) AS caused_n
   FROM classified
@@ -478,9 +596,10 @@ SELECT
       ELSE 0
     END
   + CASE
-      WHEN prior_n > 0 AND current_n < prior_n
-       AND (CAST(prior_n - current_n AS DOUBLE) / CAST(prior_n AS DOUBLE)) > CAST({threshold!r} AS DOUBLE)
-      THEN prior_n - current_n
+      WHEN prior_n > 0
+       AND (prior_n - current_n - promoted_collapsed_n) > 0
+       AND (CAST(prior_n - current_n - promoted_collapsed_n AS DOUBLE) / CAST(prior_n AS DOUBLE)) > CAST({threshold!r} AS DOUBLE)
+      THEN prior_n - current_n - promoted_collapsed_n
       ELSE 0
     END
   AS violations
@@ -556,12 +675,14 @@ SELECT
   (SELECT COUNT(*) FROM prior_spine) AS prior_spine_count,
   (SELECT COUNT(*) FROM current_spine) AS current_spine_count,
   (SELECT COUNT(*) FROM current_spine AS c LEFT JOIN prior_spine AS p ON p.entity_id = c.entity_id WHERE p.entity_id IS NULL) AS added_count,
+  (SELECT n FROM promoted_collapsed) AS promoted_collapsed_count,
   COUNT(*) FILTER (WHERE churn_category = 'unexplained_vanished') AS unexplained_vanished,
   COUNT(*) FILTER (WHERE churn_category = 'unexplained_merged') AS unexplained_merged,
   COUNT(*) FILTER (WHERE churn_category = 'unexplained_split') AS unexplained_split,
   COUNT(*) FILTER (WHERE churn_category = 'caused_vanished') AS caused_vanished,
   COUNT(*) FILTER (WHERE churn_category = 'caused_merged') AS caused_merged,
-  COUNT(*) FILTER (WHERE churn_category = 'caused_split') AS caused_split
+  COUNT(*) FILTER (WHERE churn_category = 'caused_split') AS caused_split,
+  COUNT(*) FILTER (WHERE churn_category = 'accounted_promotion') AS accounted_promotions
 FROM classified
 """
         )
@@ -571,12 +692,14 @@ FROM classified
             prior_count,
             current_count,
             added_count,
+            promoted_collapsed_count,
             unexplained_vanished,
             unexplained_merged,
             unexplained_split,
             caused_vanished,
             caused_merged,
             caused_split,
+            accounted_promotions,
         ) = (int(v) for v in row)
 
         samples_sql = (
@@ -603,6 +726,7 @@ ORDER BY churn_category, entity_id
             "caused_vanished": [],
             "caused_merged": [],
             "caused_split": [],
+            "accounted_promotion": [],
         }
         for category, entity_id in con.execute(samples_sql).fetchall():
             if category in samples:
@@ -613,7 +737,7 @@ ORDER BY churn_category, entity_id
     unexplained_total = unexplained_vanished + unexplained_merged + unexplained_split
     caused_total = caused_vanished + caused_merged + caused_split
     total_churn = unexplained_total + caused_total
-    shrinkage_count = max(0, prior_count - current_count)
+    shrinkage_count = max(0, prior_count - current_count - promoted_collapsed_count)
 
     def _ratio(n: int) -> float:
         return (n / prior_count) if prior_count > 0 else 0.0
@@ -622,6 +746,7 @@ ORDER BY churn_category, entity_id
     caused_pct = _ratio(caused_total)
     total_churn_pct = _ratio(total_churn)
     shrinkage_pct = _ratio(shrinkage_count)
+    accounted_promotion_pct = _ratio(accounted_promotions)
 
     reasons: list[str] = []
     if unexplained_total > 0:
@@ -672,6 +797,8 @@ ORDER BY churn_category, entity_id
         "causedSplitCount": caused_split,
         "causedChurnCount": caused_total,
         "causedChurnPct": caused_pct,
+        "accountedPromotionCount": accounted_promotions,
+        "accountedPromotionPct": accounted_promotion_pct,
         "totalChurnCount": total_churn,
         "totalChurnPct": total_churn_pct,
         "samples": {
@@ -681,6 +808,7 @@ ORDER BY churn_category, entity_id
             "causedVanished": samples["caused_vanished"],
             "causedMerged": samples["caused_merged"],
             "causedSplit": samples["caused_split"],
+            "accountedPromotions": samples["accounted_promotion"],
         },
         "reasons": reasons,
     }

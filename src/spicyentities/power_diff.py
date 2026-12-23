@@ -24,6 +24,7 @@ Privacy invariant (fail-closed): every queried table on both releases enforces
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sys
 from collections import defaultdict
@@ -957,6 +958,19 @@ def _execute_power_diff_queries(
     }
 
 
+@contextlib.contextmanager
+def _acquire_handles_in_order(
+    first: _SourceHandle,
+    second: _SourceHandle,
+) -> Any:
+    """Acquire handle locks in deterministic id() order, deduplicating identical handles."""
+    handles = [first] if first is second else sorted((first, second), key=id)
+    with contextlib.ExitStack() as stack:
+        for h in handles:
+            stack.enter_context(h.lock)
+        yield
+
+
 def power_diff(
     prev_source: DossierSource,
     curr_source: DossierSource,
@@ -1011,7 +1025,7 @@ def power_diff(
         # and diff joins run on a third memory-only locked connection!
         diff_con = _open_memory_only_connection()
         try:
-            with prev_handle.lock, curr_handle.lock:
+            with _acquire_handles_in_order(prev_handle, curr_handle):
                 return _execute_power_diff_queries(
                     prev_con=prev_handle.con,
                     curr_con=curr_handle.con,
@@ -1031,20 +1045,21 @@ def power_diff(
 
     shared_con = _open_same_domain_connection(prev_handle, curr_handle)
     try:
-        return _execute_power_diff_queries(
-            prev_con=shared_con,
-            curr_con=shared_con,
-            diff_con=shared_con,
-            prev_handle=prev_handle,
-            curr_handle=curr_handle,
-            mixed_mode=False,
-            include_assumed_open=include_assumed_open,
-            norm_entity_ids=norm_entity_ids,
-            norm_rel_types=norm_rel_types,
-            entity_ids_set=entity_ids_set,
-            limit_per_category=limit_per_category,
-            diff_id=diff_id,
-        )
+        with _acquire_handles_in_order(prev_handle, curr_handle):
+            return _execute_power_diff_queries(
+                prev_con=shared_con,
+                curr_con=shared_con,
+                diff_con=shared_con,
+                prev_handle=prev_handle,
+                curr_handle=curr_handle,
+                mixed_mode=False,
+                include_assumed_open=include_assumed_open,
+                norm_entity_ids=norm_entity_ids,
+                norm_rel_types=norm_rel_types,
+                entity_ids_set=entity_ids_set,
+                limit_per_category=limit_per_category,
+                diff_id=diff_id,
+            )
     finally:
         shared_con.close()
 

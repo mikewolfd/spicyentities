@@ -7,6 +7,7 @@ import os
 import re
 import threading
 import time
+import zlib
 from collections.abc import Mapping
 from datetime import date
 from hashlib import sha256
@@ -2330,16 +2331,8 @@ def test_p1_4_glob_metachars_and_mixed_mode_power_diff_isolation(tmp_path: Path)
     with pytest.raises(DossierSourceError, match="Glob metacharacters"):
         dossier("person:alice", source=DossierSource(public_dir=bad_glob_dir))
 
-    # 4b. Local public_dir whose directory path contains glob metacharacters [1]*? works cleanly!
-    weird_root = tmp_path / "dir[1]*?bracket"
-    _export_v2_release(weird_root, dataset)
-    d_weird = dossier("org:acme", source=DossierSource(public_dir=weird_root))
-    assert d_weird["found"] is True
-    assert d_weird["entity"]["canonical_name"] == "Acme Defense Corp"
-    diff_weird = power_diff(DossierSource(public_dir=weird_root), DossierSource(public_dir=weird_root))
-    assert all(v == 0 for v in diff_weird["summary"].values())
-
-    # 4c. Mixed-mode power_diff (local prev vs HTTP-Range curr, and reverse) stays strictly isolated!
+    # 4b. Local public_dir whose directory path contains glob metacharacters [1]*? works cleanly
+    #     for BOTH dossier() AND two distinct releases diffed across repeated power_diff() calls!
     curr_data = _build_fixture_dataset(inject_private_leaks=False)
     curr_data["organizations"].append(
         {
@@ -2366,6 +2359,23 @@ def test_p1_4_glob_metachars_and_mixed_mode_power_diff_isolation(tmp_path: Path)
             "as_of": date(2026, 12, 20),
         }
     )
+    weird_prev = tmp_path / "dir[1]*?bracket" / "prev"
+    weird_curr = tmp_path / "dir[1]*?bracket" / "curr"
+    _export_v2_release(weird_prev, dataset, lock_sha256="1" * 64)
+    _export_v2_release(weird_curr, curr_data, lock_sha256="2" * 64)
+    d_weird = dossier("org:acme", source=DossierSource(public_dir=weird_prev))
+    assert d_weird["found"] is True
+    assert d_weird["entity"]["canonical_name"] == "Acme Defense Corp"
+
+    # Repeated power_diff() calls across two distinct glob-char dirs on fresh shared_con instances
+    # MUST NOT collide on view names or crash on stale id(con) caching!
+    diff_weird_1 = power_diff(DossierSource(public_dir=weird_prev), DossierSource(public_dir=weird_curr))
+    diff_weird_2 = power_diff(DossierSource(public_dir=weird_prev), DossierSource(public_dir=weird_curr))
+    assert diff_weird_1 == diff_weird_2
+    assert [e["entity_id"] for e in diff_weird_1["entities_added"]] == ["org:mixed_new"]
+    assert diff_weird_1["summary"]["entities_added"] == 1
+
+    # 4c. Mixed-mode power_diff (local prev vs HTTP-Range curr, and reverse) stays strictly isolated!
     local_prev = _export_v1_release(tmp_path / "mix_prev", dataset, lock_sha256="1" * 64)
     srv_root = tmp_path / "mix_remote_curr"
     srv_root.mkdir()
@@ -2629,6 +2639,90 @@ def test_p2_10_v2_partition_keys_conflict_parent_and_cap_after_privacy(tmp_path:
     v1_cap = _export_v1_release(tmp_path / "p210_cap", dataset_cap)
     d_cap = dossier("org:acme", source=DossierSource(public_dir=v1_cap), max_relationships_per_type=1)
     assert [r["counterparty"]["entity_id"] for r in d_cap["leadership_and_roles"]] == ["person:zz_public"]
+
+
+def test_p2_avro_deflate_bomb_and_head_preflight_405_or_302(tmp_path: Path) -> None:
+    # 1. Avro deflate decompression bomb exceeding _MAX_MANIFEST_BYTES MUST fail closed!
+    def _encode_zigzag(n: int) -> bytes:
+        u = (n << 1) ^ (n >> 63)
+        out = bytearray()
+        while u & ~0x7F:
+            out.append((u & 0x7F) | 0x80)
+            u >>= 7
+        out.append(u)
+        return bytes(out)
+
+    def _encode_bytes(b: bytes) -> bytes:
+        return _encode_zigzag(len(b)) + b
+
+    schema_bytes = json.dumps({"type": "record", "name": "R", "fields": []}).encode("utf-8")
+    sync = b"0123456789abcdef"
+    comp = zlib.compressobj(level=9, wbits=-zlib.MAX_WBITS)
+    bomb_payload = comp.compress(b"\x00" * (dossier_mod._MAX_MANIFEST_BYTES + 4096)) + comp.flush()
+    ocf = (
+        b"Obj\x01"
+        + _encode_zigzag(2)
+        + _encode_bytes(b"avro.schema")
+        + _encode_bytes(schema_bytes)
+        + _encode_bytes(b"avro.codec")
+        + _encode_bytes(b"deflate")
+        + _encode_zigzag(0)
+        + sync
+        + _encode_zigzag(1)
+        + _encode_zigzag(len(bomb_payload))
+        + bomb_payload
+        + sync
+    )
+    with pytest.raises(DossierSourceError, match="exceeded"):
+        dossier_mod._decode_avro_ocf_records(ocf)
+
+    # 2. _preflight_remote_parquet_url: tolerates 405 on HEAD when GET Range returns 206,
+    #    and refuses 302 on HEAD even when GET would return 206!
+    sample_bytes = b"PAR1sample"
+
+    class _SpecialHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_HEAD(self) -> None:
+            if self.path == "/head_405.parquet":
+                self.send_response(405)
+                self.end_headers()
+            elif self.path == "/head_302.parquet":
+                self.send_response(302)
+                self.send_header("Location", "http://evil.example/x.parquet")
+                self.end_headers()
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_GET(self) -> None:
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes 0-0/{len(sample_bytes)}")
+            self.send_header("Content-Length", "1")
+            self.end_headers()
+            self.wfile.write(sample_bytes[:1])
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _SpecialHandler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        dossier_mod._preflight_remote_parquet_url(
+            f"http://127.0.0.1:{port}/head_405.parquet",
+            user_agent="test-ua/1.0",
+            allow_insecure_http=True,
+        )
+        with pytest.raises(DossierSourceError, match="redirect on HEAD"):
+            dossier_mod._preflight_remote_parquet_url(
+                f"http://127.0.0.1:{port}/head_302.parquet",
+                user_agent="test-ua/1.0",
+                allow_insecure_http=True,
+            )
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        t.join(timeout=5.0)
 
 
 # ---------------------------------------------------------------------------

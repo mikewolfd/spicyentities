@@ -412,21 +412,43 @@ def _preflight_remote_parquet_url(
     allow_insecure_http: bool,
     timeout: float = _DEFAULT_HTTP_TIMEOUT,
 ) -> None:
-    """Fail-closed 1-byte Range preflight refusing any HTTP 3xx redirect before DuckDB httpfs reads."""
+    """Fail-closed no-redirect HEAD + 1-byte Range GET preflight before DuckDB httpfs reads."""
     clean_url = _validate_url(url, allow_insecure_http=allow_insecure_http, label="parquet_url")
     opener = _build_no_redirect_opener(allow_insecure_http=allow_insecure_http)
-    req = urllib.request.Request(
+    base_headers = {
+        "User-Agent": user_agent.strip(),
+        "Cache-Control": "no-cache",
+        "Accept-Encoding": "identity",
+    }
+
+    # 1. No-redirect HEAD check (tolerating 405/501 if a static origin disallows HEAD,
+    #    while strictly refusing any 3xx redirect).
+    head_req = urllib.request.Request(clean_url, method="HEAD", headers=base_headers)
+    try:
+        with opener.open(head_req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            if status in {301, 302, 303, 307, 308}:
+                raise DossierSourceError(f"Refusing HTTP {status} redirect on HEAD for {clean_url}")
+            if status not in {200, 206}:
+                raise DossierSourceError(f"Unexpected HTTP {status} on HEAD preflight for {clean_url}")
+    except urllib.error.HTTPError as exc:
+        if exc.code in {301, 302, 303, 307, 308}:
+            raise DossierSourceError(
+                f"Refusing HTTP {exc.code} redirect on HEAD for {clean_url}"
+            ) from exc
+        if exc.code not in {405, 501}:
+            raise DossierSourceError(f"HTTP {exc.code} on HEAD preflight for {clean_url}") from exc
+    except urllib.error.URLError as exc:
+        raise DossierSourceError(f"Network error on HEAD preflight for {clean_url}: {exc.reason}") from exc
+
+    # 2. No-redirect 1-byte Range GET check.
+    get_req = urllib.request.Request(
         clean_url,
         method="GET",
-        headers={
-            "User-Agent": user_agent.strip(),
-            "Range": "bytes=0-0",
-            "Cache-Control": "no-cache",
-            "Accept-Encoding": "identity",
-        },
+        headers={**base_headers, "Range": "bytes=0-0"},
     )
     try:
-        with opener.open(req, timeout=timeout) as resp:
+        with opener.open(get_req, timeout=timeout) as resp:
             status = getattr(resp, "status", 200)
             if status in {301, 302, 303, 307, 308}:
                 raise DossierSourceError(f"Refusing HTTP {status} redirect for {clean_url}")
@@ -651,7 +673,19 @@ def _decode_avro_ocf_records(data: bytes) -> list[dict[str, Any]]:
 
         if codec == "deflate":
             try:
-                block_bytes = zlib.decompress(raw_block, -zlib.MAX_WBITS)
+                decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+                block_bytes = decomp.decompress(raw_block, _MAX_MANIFEST_BYTES + 1)
+                if len(block_bytes) > _MAX_MANIFEST_BYTES or decomp.unconsumed_tail:
+                    raise DossierSourceError(
+                        f"Avro OCF deflate block exceeded {_MAX_MANIFEST_BYTES} bytes limit"
+                    )
+                rem = _MAX_MANIFEST_BYTES + 1 - len(block_bytes)
+                tail = decomp.flush(rem)
+                if len(block_bytes) + len(tail) > _MAX_MANIFEST_BYTES or decomp.unconsumed_tail:
+                    raise DossierSourceError(
+                        f"Avro OCF deflate block exceeded {_MAX_MANIFEST_BYTES} bytes limit"
+                    )
+                block_bytes += tail
             except zlib.error as exc:
                 raise DossierSourceError(f"Avro OCF deflate decompression failed: {exc}") from exc
         else:
@@ -1114,8 +1148,7 @@ class _SourceHandle:
         self._columns_cache: dict[str, frozenset[str]] = {}
         self._verified_iceberg_parts: dict[str, tuple[_TablePartSpec, ...]] = {}
         self._preflighted_urls: set[str] = set()
-        self._registered_views: dict[tuple[int, tuple[str, ...]], str] = {}
-        self._view_counter = 0
+        self._registered_views: dict[tuple[str, ...], str] = {}
         self.con = self._build_connection()
 
     def _build_connection(self) -> duckdb.DuckDBPyConnection:
@@ -1310,16 +1343,28 @@ class _SourceHandle:
         con: duckdb.DuckDBPyConnection,
         paths: Sequence[str],
     ) -> str:
-        """Bind local Parquet files containing glob chars (*?[]) via literal PyArrow dataset."""
-        key = (id(con), tuple(paths))
-        existing = self._registered_views.get(key)
-        if existing is not None:
-            return existing
-        self._view_counter += 1
-        view_name = f"__se_ds_{self._view_counter}"
-        dataset = pa_ds.dataset(list(paths), format="parquet")
+        """Bind local Parquet files containing glob chars (*?[]) via literal PyArrow dataset.
+
+        Uses a deterministic path-list hash for the view name so distinct handles sharing a
+        connection never collide, and caches registered views strictly on ``self.con`` (never
+        by ``id(con)`` on external/ephemeral connections).
+        """
+        path_tuple = tuple(paths)
+        view_name = (
+            "__se_ds_"
+            + sha256(json.dumps(list(path_tuple)).encode("utf-8")).hexdigest()[:16]
+        )
+        if con is self.con:
+            existing = self._registered_views.get(path_tuple)
+            if existing is not None:
+                return existing
+            dataset = pa_ds.dataset(list(path_tuple), format="parquet")
+            con.register(view_name, dataset)
+            self._registered_views[path_tuple] = view_name
+            return view_name
+
+        dataset = pa_ds.dataset(list(path_tuple), format="parquet")
         con.register(view_name, dataset)
-        self._registered_views[key] = view_name
         return view_name
 
     def table_expr(

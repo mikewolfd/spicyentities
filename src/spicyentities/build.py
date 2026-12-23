@@ -560,7 +560,7 @@ SEED_JOB_TIMEOUT = 600
 # The runtime the sibling catalogs (spicygov, spicycongress) also fall back to.
 DOCSPEC_FALLBACK = (
     REPO_ROOT.parent / "artifacts/docspec-runtime/darwin-arm64"
-    / "b3a5d49dc951f4cb2826df10f5bd5eeff5c3f7526f553858ffcd6be09ed09a47/docspec"
+    / "a634c76826ec7b0feaabc0ee8f98cf03c0e3a41634450c996312b8b8dc32ac95/docspec"
 )
 
 

@@ -110,8 +110,8 @@ _BOILERPLATE_PREFIX_RE = re.compile(
     r"|see\s+note\b"
     r"|note\s+[0-9]+\b"
     r"|footnote\s+[0-9]+\b"
-    r"|none\s*$"
-    r"|n/a\s*$"
+    r"|none(?:\s*$|\s*[\(\[\-\:\;\,\.])"
+    r"|n/a(?:\s*$|\s*[\(\[\-\:\;\,\.])"
     r"|not\s+applicable\b"
     r"|total\s*$"
     r"|percentage\s+of\s+(?:voting|ownership)\b"
@@ -127,28 +127,158 @@ _WS_RE = re.compile(r"\s+")
 
 _PURE_LEGAL_SUFFIX_TOKENS: frozenset[str] = frozenset(
     {
-        "llc", "l", "lc", "inc", "incorporated", "corp", "corporation", "ltd", "limited",
-        "lp", "llp", "lllp", "plc", "co", "company", "sa", "nv", "bv", "ag", "gmbh",
-        "sarl", "sas", "srl", "pty", "pte", "spa", "ab", "as", "oy", "kk", "pc", "pa",
-        "na", "fsb", "the", "of", "and", "in", "a", "de", "cv",
+        "llc",
+        "l",
+        "lc",
+        "inc",
+        "incorporated",
+        "corp",
+        "corporation",
+        "ltd",
+        "limited",
+        "lp",
+        "llp",
+        "lllp",
+        "plc",
+        "co",
+        "company",
+        "sa",
+        "nv",
+        "bv",
+        "ag",
+        "gmbh",
+        "sarl",
+        "sas",
+        "srl",
+        "pty",
+        "pte",
+        "spa",
+        "ab",
+        "as",
+        "oy",
+        "kk",
+        "pc",
+        "pa",
+        "na",
+        "fsb",
+        "the",
+        "of",
+        "and",
+        "in",
+        "a",
+        "de",
+        "cv",
     }
 )
 _PURE_JURISDICTION_TOKENS: frozenset[str] = frozenset(
     {
-        "alabama", "alaska", "arizona", "arkansas", "california", "colorado", "connecticut",
-        "delaware", "florida", "georgia", "hawaii", "idaho", "illinois", "indiana", "iowa",
-        "kansas", "kentucky", "louisiana", "maine", "maryland", "massachusetts", "michigan",
-        "minnesota", "mississippi", "missouri", "montana", "nebraska", "nevada", "hampshire",
-        "jersey", "mexico", "york", "north", "south", "new", "west", "carolina", "dakota",
-        "ohio", "oklahoma", "oregon", "pennsylvania", "rhode", "island", "tennessee", "texas",
-        "utah", "vermont", "virginia", "washington", "wisconsin", "wyoming", "district",
-        "columbia", "puerto", "rico", "usa", "us", "uk", "united", "states", "kingdom",
-        "america", "bermuda", "cayman", "islands", "british", "virgin", "luxembourg", "ireland",
-        "netherlands", "singapore", "hong", "kong", "canada", "ontario", "quebec", "alberta",
-        "england", "wales", "scotland", "germany", "france", "switzerland", "japan", "china",
-        "australia", "india", "brazil", "guernsey", "barbados", "bahamas", "panama",
-        "mauritius", "cyprus", "malta", "belgium", "spain", "italy", "sweden", "norway",
-        "denmark", "finland", "poland", "austria", "korea", "taiwan",
+        "alabama",
+        "alaska",
+        "arizona",
+        "arkansas",
+        "california",
+        "colorado",
+        "connecticut",
+        "delaware",
+        "florida",
+        "georgia",
+        "hawaii",
+        "idaho",
+        "illinois",
+        "indiana",
+        "iowa",
+        "kansas",
+        "kentucky",
+        "louisiana",
+        "maine",
+        "maryland",
+        "massachusetts",
+        "michigan",
+        "minnesota",
+        "mississippi",
+        "missouri",
+        "montana",
+        "nebraska",
+        "nevada",
+        "hampshire",
+        "jersey",
+        "mexico",
+        "york",
+        "north",
+        "south",
+        "new",
+        "west",
+        "carolina",
+        "dakota",
+        "ohio",
+        "oklahoma",
+        "oregon",
+        "pennsylvania",
+        "rhode",
+        "island",
+        "tennessee",
+        "texas",
+        "utah",
+        "vermont",
+        "virginia",
+        "washington",
+        "wisconsin",
+        "wyoming",
+        "district",
+        "columbia",
+        "puerto",
+        "rico",
+        "usa",
+        "us",
+        "uk",
+        "united",
+        "states",
+        "kingdom",
+        "america",
+        "bermuda",
+        "cayman",
+        "islands",
+        "british",
+        "virgin",
+        "luxembourg",
+        "ireland",
+        "netherlands",
+        "singapore",
+        "hong",
+        "kong",
+        "canada",
+        "ontario",
+        "quebec",
+        "alberta",
+        "england",
+        "wales",
+        "scotland",
+        "germany",
+        "france",
+        "switzerland",
+        "japan",
+        "china",
+        "australia",
+        "india",
+        "brazil",
+        "guernsey",
+        "barbados",
+        "bahamas",
+        "panama",
+        "mauritius",
+        "cyprus",
+        "malta",
+        "belgium",
+        "spain",
+        "italy",
+        "sweden",
+        "norway",
+        "denmark",
+        "finland",
+        "poland",
+        "austria",
+        "korea",
+        "taiwan",
     }
 )
 
@@ -168,7 +298,9 @@ def is_forbidden_eia_ferc_column(name: str) -> bool:
     return bool(_FORBIDDEN_COL_RE.search(name.strip()))
 
 
-def filter_allowed_ex21_columns(columns: Iterable[str]) -> tuple[dict[str, str], list[str]]:
+def filter_allowed_ex21_columns(
+    columns: Iterable[str],
+) -> tuple[dict[str, str], list[str]]:
     """Return ``(canonical_to_source_col, quarantined_columns)`` enforcing strict allowlist."""
     allowed = set(ALLOWED_EX21_COLUMNS)
     selected: dict[str, str] = {}
@@ -226,6 +358,7 @@ def _parse_date(raw: object) -> date | None:
 def _parse_fraction(raw: object) -> float | None:
     if raw is None or isinstance(raw, bool):
         return None
+    pct = False
     if isinstance(raw, (int, float)):
         val = float(raw)
     else:
@@ -243,7 +376,7 @@ def _parse_fraction(raw: object) -> float | None:
             val /= 100.0
     if not math.isfinite(val) or val <= 0.0:
         return None
-    if val > 1.0 and val <= 100.0:
+    if not pct and 1.0 < val <= 100.0:
         val /= 100.0
     if val > 1.0:
         return None
@@ -286,9 +419,13 @@ def classify_ex21_subsidiary_name(raw_name: object) -> tuple[bool, str | None]:
     return True, None
 
 
-def make_parent_scoped_sub_key(parent_cik: str, norm_sub_name: str, norm_jurisdiction: str) -> str:
+def make_parent_scoped_sub_key(
+    parent_cik: str, norm_sub_name: str, norm_jurisdiction: str
+) -> str:
     """Deterministic parent-CIK-scoped key ``pudl-ex21-sub:<sha16>`` preventing cross-parent collisions."""
-    digest = sha256(f"{parent_cik}|{norm_sub_name}|{norm_jurisdiction}".encode()).hexdigest()[:16]
+    digest = sha256(
+        f"{parent_cik}|{norm_sub_name}|{norm_jurisdiction}".encode()
+    ).hexdigest()[:16]
     return f"pudl-ex21-sub:{digest}"
 
 
@@ -301,7 +438,9 @@ def _open_duckdb() -> duckdb.DuckDBPyConnection:
     return con
 
 
-def _register_parquet_literal(con: duckdb.DuckDBPyConnection, view_name: str, parquet_path: Path) -> None:
+def _register_parquet_literal(
+    con: duckdb.DuckDBPyConnection, view_name: str, parquet_path: Path
+) -> None:
     raw = str(parquet_path)
     if any(ch in raw for ch in "*?[]"):
         con.register(view_name, ds.dataset(parquet_path, format="parquet"))
@@ -309,8 +448,10 @@ def _register_parquet_literal(con: duckdb.DuckDBPyConnection, view_name: str, pa
         con.register(view_name, con.read_parquet(raw))
 
 
-def _load_base_sec_ciks(base_tables: Mapping[str, Path]) -> set[str] | None:
-    """Return active publishable base SEC CIKs, or None when base_tables lacks identifiers."""
+def _load_base_sec_ciks(
+    base_tables: Mapping[str, Path], *, as_of: date
+) -> set[str] | None:
+    """Return active, publishable, in-period base SEC CIKs, or None when base_tables lacks identifiers."""
     ids_path = base_tables.get("linked/entity-identifiers")
     if ids_path is None or not Path(ids_path).is_file():
         return None
@@ -327,9 +468,13 @@ def _load_base_sec_ciks(base_tables: Mapping[str, Path]) -> set[str] | None:
                 JOIN base_orgs AS o ON o.org_id = i.org_id
                 WHERE i.entity_kind = 'organization'
                   AND i.source_system = 'sec'
+                  AND i.audience = 'publishable'
+                  AND (i.valid_from IS NULL OR i.valid_from <= ?)
+                  AND (i.valid_through IS NULL OR i.valid_through >= ?)
                   AND o.status = 'active'
                   AND o.audience = 'publishable'
-                """
+                """,
+                [as_of, as_of],
             ).fetchall()
         else:
             rows = con.execute(
@@ -339,7 +484,10 @@ def _load_base_sec_ciks(base_tables: Mapping[str, Path]) -> set[str] | None:
                 WHERE entity_kind = 'organization'
                   AND source_system = 'sec'
                   AND audience = 'publishable'
-                """
+                  AND (valid_from IS NULL OR valid_from <= ?)
+                  AND (valid_through IS NULL OR valid_through >= ?)
+                """,
+                [as_of, as_of],
             ).fetchall()
     finally:
         con.close()
@@ -353,10 +501,14 @@ def _iter_allowlisted_rows(path: Path) -> tuple[Iterable[dict[str, Any]], list[s
 
     if path.suffix.lower() == ".parquet":
         pf = pq.ParquetFile(path)
-        canonical_to_source, quarantined = filter_allowed_ex21_columns(pf.schema_arrow.names)
+        canonical_to_source, quarantined = filter_allowed_ex21_columns(
+            pf.schema_arrow.names
+        )
         missing = sorted(required - set(canonical_to_source))
         if missing:
-            raise ValueError(f"PUDL Ex-21 Parquet {path.name} missing required column(s): {missing}")
+            raise ValueError(
+                f"PUDL Ex-21 Parquet {path.name} missing required column(s): {missing}"
+            )
         projected = list(canonical_to_source.values())
         assert not any(is_forbidden_eia_ferc_column(c) for c in projected)
 
@@ -364,7 +516,9 @@ def _iter_allowlisted_rows(path: Path) -> tuple[Iterable[dict[str, Any]], list[s
             for batch in pf.iter_batches(batch_size=16_384, columns=projected):
                 cols = batch.to_pydict()
                 for idx in range(batch.num_rows):
-                    yield {can: cols[src][idx] for can, src in canonical_to_source.items()}
+                    yield {
+                        can: cols[src][idx] for can, src in canonical_to_source.items()
+                    }
 
         return _gen_pq(), quarantined
 
@@ -372,10 +526,14 @@ def _iter_allowlisted_rows(path: Path) -> tuple[Iterable[dict[str, Any]], list[s
         reader = csv.DictReader(handle)
         if not reader.fieldnames:
             raise ValueError(f"PUDL Ex-21 CSV {path.name} has empty header")
-        canonical_to_source, quarantined = filter_allowed_ex21_columns(reader.fieldnames)
+        canonical_to_source, quarantined = filter_allowed_ex21_columns(
+            reader.fieldnames
+        )
         missing = sorted(required - set(canonical_to_source))
         if missing:
-            raise ValueError(f"PUDL Ex-21 CSV {path.name} missing required column(s): {missing}")
+            raise ValueError(
+                f"PUDL Ex-21 CSV {path.name} missing required column(s): {missing}"
+            )
 
     def _gen_csv() -> Iterable[dict[str, Any]]:
         with path.open("r", encoding="utf-8-sig", newline="") as handle:
@@ -386,7 +544,9 @@ def _iter_allowlisted_rows(path: Path) -> tuple[Iterable[dict[str, Any]], list[s
     return _gen_csv(), quarantined
 
 
-def _collapse_gaps_and_islands(observations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _collapse_gaps_and_islands(
+    observations: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
     """Collapse multi-year filings with gap <= 1 calendar year into contiguous bounded episodes."""
     by_year: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for obs in observations:
@@ -408,11 +568,17 @@ def _collapse_gaps_and_islands(observations: list[dict[str, Any]]) -> list[dict[
         max_dt = max(dates)
         # Prefer latest stated non-null fraction_owned within the island.
         frac = None
-        for obs in sorted(span_obs, key=lambda r: (r["report_date"], r["filename_sec10k"] or ""), reverse=True):
+        for obs in sorted(
+            span_obs,
+            key=lambda r: (r["report_date"], r["filename_sec10k"] or ""),
+            reverse=True,
+        ):
             if obs["fraction_owned"] is not None:
                 frac = obs["fraction_owned"]
                 break
-        filings = sorted({obs["filename_sec10k"] for obs in span_obs if obs["filename_sec10k"]})
+        filings = sorted(
+            {obs["filename_sec10k"] for obs in span_obs if obs["filename_sec10k"]}
+        )
         episodes.append(
             {
                 "valid_from": date(yr_span[0], 1, 1),
@@ -479,11 +645,13 @@ class PudlEx21Connector:
     def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
         """Extract gaps-and-islands Exhibit 21 subsidiary episodes with EIA quarantine & garbage filtering."""
         if "pudl_ex21" not in ctx.input_pins:
-            raise ValueError("PudlEx21Connector requires pinned input 'pudl_ex21' in ctx.input_pins")
+            raise ValueError(
+                "PudlEx21Connector requires pinned input 'pudl_ex21' in ctx.input_pins"
+            )
 
         pin = ctx.input_pins["pudl_ex21"]
         pin_sha, _ = verify_input_pin(pin)
-        base_sec_ciks = _load_base_sec_ciks(ctx.base_tables)
+        base_sec_ciks = _load_base_sec_ciks(ctx.base_tables, as_of=ctx.as_of)
 
         row_iter, quarantined_cols = _iter_allowlisted_rows(Path(pin.path))
         rejection_counts: Counter[str] = Counter()
@@ -491,7 +659,9 @@ class PudlEx21Connector:
         clean_rows = 0
 
         # Group observations by (parent_cik, child_system, child_id)
-        grouped_obs: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+        grouped_obs: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(
+            list
+        )
         # Track canonical display name & jurisdiction for Tier-2 ref_org / org_mention endpoints
         sub_meta: dict[str, dict[str, Any]] = {}
 
@@ -528,11 +698,14 @@ class PudlEx21Connector:
             filename_sec10k = _clean_text(raw.get("filename_sec10k")) or None
             sub_cik = normalize_sec_cik(raw.get("subsidiary_cik"))
 
+            # P1-8: Reject self-CIK rows fail-closed (never fall through to mint fake Tier-2 child ref_org!).
+            if sub_cik is not None and sub_cik == parent_cik:
+                rejection_counts["self_cik_link"] += 1
+                continue
+
             # Case A: verified non-self subsidiary_cik resolving to active base SEC org (or standalone).
-            case_a_ok = (
-                sub_cik is not None
-                and sub_cik != parent_cik
-                and (base_sec_ciks is None or sub_cik in base_sec_ciks)
+            case_a_ok = sub_cik is not None and (
+                base_sec_ciks is None or sub_cik in base_sec_ciks
             )
             if case_a_ok and sub_cik is not None:
                 child_system = "sec"
@@ -592,12 +765,22 @@ class PudlEx21Connector:
         rel_rows: list[dict[str, Any]] = []
         emitted_tier2_keys: set[str] = set()
 
-        for (parent_cik, child_system, child_id), obs_list in sorted(grouped_obs.items()):
+        for (parent_cik, child_system, child_id), obs_list in sorted(
+            grouped_obs.items()
+        ):
             assertion_basis = obs_list[0]["assertion_basis"]
-            mention_text = obs_list[-1]["mention_text"] if child_system == "org_mention" else None
+            # P2-2: deterministic canonical_name from latest report_date (not arbitrary input row order).
+            mention_text = (
+                sub_meta[child_id]["canonical_name"]
+                if child_system == "org_mention"
+                else None
+            )
             episodes = _collapse_gaps_and_islands(obs_list)
 
-            if child_system == PUDL_EX21_SUB_SYSTEM and child_id not in emitted_tier2_keys:
+            if (
+                child_system == PUDL_EX21_SUB_SYSTEM
+                and child_id not in emitted_tier2_keys
+            ):
                 emitted_tier2_keys.add(child_id)
                 meta = sub_meta[child_id]
                 obs_loc = (
@@ -651,7 +834,11 @@ class PudlEx21Connector:
                 if jur_val:
                     role_payload["jurisdiction"] = jur_val
                 role_detail = _compact_json(role_payload) if role_payload else None
-                rel_audience = "internal_evidence_only" if child_system == "org_mention" else "publishable"
+                rel_audience = (
+                    "internal_evidence_only"
+                    if child_system == "org_mention"
+                    else "publishable"
+                )
 
                 rel_rows.append(
                     {
@@ -681,7 +868,14 @@ class PudlEx21Connector:
                 )
 
         entity_obs_rows.sort(key=lambda r: r["obs_key"])
-        label_rows.sort(key=lambda r: (r["anchor_identifier"], r["label_kind"], r["label"], r["tenure"]))
+        label_rows.sort(
+            key=lambda r: (
+                r["anchor_identifier"],
+                r["label_kind"],
+                r["label"],
+                r["tenure"],
+            )
+        )
         rel_rows.sort(
             key=lambda r: (
                 r["subject_system"],
@@ -699,12 +893,22 @@ class PudlEx21Connector:
             judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
             source_pins=(pin,),
         )
-        validate_arrow_table_schema(out.entity_obs, ENTITY_OBS_SCHEMA, label="pudl_ex21.entity_obs")
-        validate_arrow_table_schema(out.id_claim, ID_CLAIM_SCHEMA, label="pudl_ex21.id_claim")
-        validate_arrow_table_schema(out.rel_claim, REL_CLAIM_SCHEMA, label="pudl_ex21.rel_claim")
-        validate_arrow_table_schema(out.label_claim, LABEL_CLAIM_SCHEMA, label="pudl_ex21.label_claim")
         validate_arrow_table_schema(
-            out.judgement_or_queue, JUDGEMENT_OR_QUEUE_SCHEMA, label="pudl_ex21.judgement_or_queue"
+            out.entity_obs, ENTITY_OBS_SCHEMA, label="pudl_ex21.entity_obs"
+        )
+        validate_arrow_table_schema(
+            out.id_claim, ID_CLAIM_SCHEMA, label="pudl_ex21.id_claim"
+        )
+        validate_arrow_table_schema(
+            out.rel_claim, REL_CLAIM_SCHEMA, label="pudl_ex21.rel_claim"
+        )
+        validate_arrow_table_schema(
+            out.label_claim, LABEL_CLAIM_SCHEMA, label="pudl_ex21.label_claim"
+        )
+        validate_arrow_table_schema(
+            out.judgement_or_queue,
+            JUDGEMENT_OR_QUEUE_SCHEMA,
+            label="pudl_ex21.judgement_or_queue",
         )
         return out
 

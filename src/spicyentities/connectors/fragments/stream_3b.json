@@ -40,7 +40,7 @@
       "gleif-ra-entity-id": {
         "system": "gleif_ra_entity",
         "entity_kind": "organization",
-        "pattern": "^RA[0-9]{6}\\|[A-Z]{2}(?:-[A-Z0-9]{1,3})?\\|[^\\s\\|]{1,64}$",
+        "pattern": "^RA[0-9]{6}\\|[A-Z]{2}(?:-[A-Z0-9]{1,3})?\\|[^ \\t\\n\\r\\f\\v\\|]{1,64}$",
         "multiplicity": "multiple",
         "concept_urn": "urn:ddk:corporate:concept:gleif-ra-entity-id",
         "fixture": "tests/spicyentities/fixtures/gleif-ra-entity-ids-sample.json"
@@ -107,23 +107,31 @@
     "sql_guards": [
       {
         "name": "guard:gleif-ra-namespaced",
-        "description": "Every gleif_ra_entity identifier must carry mandatory composite '<ra_code>|<jurisdiction>|<native_id>' format (killing Kill #6 bare numeric CO/IL/DE/SEC vs FDIC RA000744 collisions).",
-        "query": "SELECT COUNT(*) AS violations FROM entity_identifiers WHERE source_system = 'gleif_ra_entity' AND NOT regexp_like(source_identifier, '^RA[0-9]{6}\\|[A-Z]{2}(?:-[A-Z0-9]{1,3})?\\|[^\\s\\|]{1,64}$')"
+        "target": "answers/entity-resolution",
+        "mustBe": 0,
+        "description": "Every gleif_ra_entity identifier must be non-null, match mandatory composite '<ra_code>|<jurisdiction>|<native_id>' format, and exclude sentinel codes RA888888 and RA999999.",
+        "query": "SELECT COUNT(*) AS violations FROM entity_identifiers WHERE source_system = 'gleif_ra_entity' AND (source_identifier IS NULL OR NOT regexp_like(source_identifier, '^RA[0-9]{6}\\|[A-Z]{2}(?:-[A-Z0-9]{1,3})?\\|[^ \\t\\n\\r\\f\\v\\|]{1,64}$') OR starts_with(source_identifier, 'RA888888|') OR starts_with(source_identifier, 'RA999999|'))"
       },
       {
         "name": "guard:gleif-no-repex-edges",
-        "description": "Reporting exceptions (repex) are strictly audit-only and must never emit corporate parent edges.",
-        "query": "SELECT COUNT(*) AS violations FROM entity_relationships WHERE lower(evidence_locator) LIKE '%repex%' OR lower(asserted_by) LIKE '%repex%'"
+        "target": "answers/projected-relationships",
+        "mustBe": 0,
+        "description": "Reporting exceptions (repex) are strictly audit-only and must never emit corporate parent edges in entity_relationships or projected_relationships.",
+        "query": "SELECT (SELECT COUNT(*) FROM entity_relationships WHERE lower(COALESCE(evidence_locator, '')) LIKE '%repex%' OR lower(COALESCE(asserted_by, '')) LIKE '%repex%') + (SELECT COUNT(*) FROM ${object} WHERE lower(COALESCE(asserted_by, '')) LIKE '%repex%') AS violations"
       },
       {
         "name": "guard:pudl-no-eia-bleed",
-        "description": "Catalyst PUDL SEC Exhibit 21 must never import quarantined EIA/FERC fuzzy utility linkages (e.g., meta group inc <-> Cubico USA).",
-        "query": "SELECT COUNT(*) AS violations FROM entity_relationships WHERE asserted_by = 'sec:pudl-exhibit21' AND (lower(evidence_locator) LIKE '%company_id_eia%' OR lower(evidence_locator) LIKE '%utility_id_eia%' OR lower(evidence_locator) LIKE '%plant_id_eia%' OR lower(COALESCE(role_detail, '')) LIKE '%eia%' OR lower(COALESCE(role_detail, '')) LIKE '%cubico%')"
+        "target": "answers/projected-relationships",
+        "mustBe": 0,
+        "description": "Catalyst PUDL SEC Exhibit 21 must never import quarantined EIA/FERC fuzzy utility linkages or link meta group inc with Cubico USA across entity_relationships or projected_relationships (without false-positiving on legitimate names like Seia).",
+        "query": "SELECT (SELECT COUNT(*) FROM entity_relationships AS e LEFT JOIN entity_identifiers AS si ON si.entity_kind = 'organization' AND si.source_system = e.subject_system AND si.source_identifier = e.subject_identifier LEFT JOIN organizations AS so ON so.org_id = si.org_id LEFT JOIN relationship_mentions AS sm ON sm.mention_system = e.subject_system AND sm.mention_identifier = e.subject_identifier LEFT JOIN entity_identifiers AS oi ON oi.entity_kind = 'organization' AND oi.source_system = e.object_system AND oi.source_identifier = e.object_identifier LEFT JOIN organizations AS oo ON oo.org_id = oi.org_id LEFT JOIN relationship_mentions AS om ON om.mention_system = e.object_system AND om.mention_identifier = e.object_identifier WHERE e.asserted_by = 'sec:pudl-exhibit21' AND (lower(COALESCE(e.subject_system, '')) LIKE '%eia%' OR lower(COALESCE(e.subject_system, '')) LIKE '%ferc%' OR lower(COALESCE(e.object_system, '')) LIKE '%eia%' OR lower(COALESCE(e.object_system, '')) LIKE '%ferc%' OR lower(COALESCE(e.evidence_locator, '')) LIKE '%_eia%' OR lower(COALESCE(e.evidence_locator, '')) LIKE '%eia_%' OR lower(COALESCE(e.evidence_locator, '')) LIKE '%_ferc%' OR lower(COALESCE(e.evidence_locator, '')) LIKE '%ferc_%' OR (lower(COALESCE(so.canonical_name, sm.mention_text, '')) LIKE '%meta group%' AND lower(COALESCE(oo.canonical_name, om.mention_text, '')) LIKE '%cubico usa%') OR (lower(COALESCE(so.canonical_name, sm.mention_text, '')) LIKE '%cubico usa%' AND lower(COALESCE(oo.canonical_name, om.mention_text, '')) LIKE '%meta group%'))) + (SELECT COUNT(*) FROM ${object} AS p LEFT JOIN organizations AS so ON so.org_id = p.subject_entity_id LEFT JOIN relationship_mentions AS sm ON sm.mention_system = p.subject_system AND sm.mention_identifier = p.subject_identifier LEFT JOIN organizations AS oo ON oo.org_id = p.object_entity_id LEFT JOIN relationship_mentions AS om ON om.mention_system = p.object_system AND om.mention_identifier = p.object_identifier WHERE lower(COALESCE(p.asserted_by, '')) LIKE '%sec:pudl-exhibit21%' AND (lower(COALESCE(p.subject_system, '')) LIKE '%eia%' OR lower(COALESCE(p.subject_system, '')) LIKE '%ferc%' OR lower(COALESCE(p.object_system, '')) LIKE '%eia%' OR lower(COALESCE(p.object_system, '')) LIKE '%ferc%' OR (lower(COALESCE(so.canonical_name, sm.mention_text, '')) LIKE '%meta group%' AND lower(COALESCE(oo.canonical_name, om.mention_text, '')) LIKE '%cubico usa%') OR (lower(COALESCE(so.canonical_name, sm.mention_text, '')) LIKE '%cubico usa%' AND lower(COALESCE(oo.canonical_name, om.mention_text, '')) LIKE '%meta group%'))) AS violations"
       },
       {
         "name": "guard:alpha-icon-derived-isolated",
-        "description": "Derived alpha-ICON ultimate_controller rows must live strictly in derived_ultimate_controllers.parquet and never enter entity_relationships or projected_relationships.",
-        "query": "SELECT COUNT(*) AS violations FROM entity_relationships WHERE assertion_basis = 'derived' OR lower(method_version) LIKE 'alpha-icon%'"
+        "target": "answers/projected-relationships",
+        "mustBe": 0,
+        "description": "Derived alpha-ICON ultimate_controller rows and derived ownership assertions must live strictly in derived_ultimate_controllers.parquet and never enter entity_relationships or projected_relationships (preserving existing non-ownership derived civic edges).",
+        "query": "SELECT (SELECT COUNT(*) FROM entity_relationships WHERE relationship_type = 'ultimate_controller' OR lower(COALESCE(method_version, '')) LIKE 'alpha-icon%' OR lower(COALESCE(asserted_by, '')) LIKE '%alpha-icon%' OR lower(COALESCE(evidence_locator, '')) LIKE '%alpha_icon%' OR lower(COALESCE(evidence_locator, '')) LIKE '%ultimate_controllers%' OR (assertion_basis = 'derived' AND relationship_type IN ('ultimate_parent', 'gleif_direct_parent', 'gleif_ultimate_parent', 'pudl_ex21_subsidiary_of', 'cms_direct_owner_of', 'sec_adv_direct_owner_of', 'controlled_by_exempt_org'))) + (SELECT COUNT(*) FROM ${object} WHERE relationship_type = 'ultimate_controller' OR lower(COALESCE(asserted_by, '')) LIKE '%alpha-icon%') AS violations"
       }
     ]
   },

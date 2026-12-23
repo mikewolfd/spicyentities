@@ -124,11 +124,73 @@ RULING_PARENT_CYCLE_HELD = "gleif-parent-cycle-held"
 LEI_RE = re.compile(r"^[A-Z0-9]{18}[0-9]{2}$")
 RA_CODE_RE = re.compile(r"^RA[0-9]{6}$")
 JURISDICTION_RE = re.compile(r"^[A-Z]{2}(?:-[A-Z0-9]{1,3})?$")
-GLEIF_RA_ENTITY_RE = re.compile(r"^RA[0-9]{6}\|[A-Z]{2}(?:-[A-Z0-9]{1,3})?\|[^\s\|]{1,64}$")
+GLEIF_RA_ENTITY_RE = re.compile(
+    r"^RA[0-9]{6}\|[A-Z]{2}(?:-[A-Z0-9]{1,3})?\|[^ \t\n\r\f\v\|]{1,64}$"
+)
 FDIC_CERT_RE = re.compile(r"^[1-9][0-9]{0,5}$")
 ISO_BIC_RE = re.compile(r"^[A-Z]{4}[A-Z]{2}[A-Z0-9]{2}(?:[A-Z0-9]{3})?$")
 ISO_MIC_RE = re.compile(r"^[A-Z0-9]{4}$")
 FUND_REGISTRY_ID_RE = re.compile(r"^(?:S[0-9]{9}|805-[0-9]{10})$")
+_US_STATE_AND_TERRITORY_CODES: frozenset[str] = frozenset(
+    {
+        "AL",
+        "AK",
+        "AZ",
+        "AR",
+        "CA",
+        "CO",
+        "CT",
+        "DE",
+        "FL",
+        "GA",
+        "HI",
+        "ID",
+        "IL",
+        "IN",
+        "IA",
+        "KS",
+        "KY",
+        "LA",
+        "ME",
+        "MD",
+        "MA",
+        "MI",
+        "MN",
+        "MS",
+        "MO",
+        "MT",
+        "NE",
+        "NV",
+        "NH",
+        "NJ",
+        "NM",
+        "NY",
+        "NC",
+        "ND",
+        "OH",
+        "OK",
+        "OR",
+        "PA",
+        "RI",
+        "SC",
+        "SD",
+        "TN",
+        "TX",
+        "UT",
+        "VT",
+        "VA",
+        "WA",
+        "WV",
+        "WI",
+        "WY",
+        "DC",
+        "PR",
+        "VI",
+        "GU",
+        "AS",
+        "MP",
+    }
+)
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _WS_RE = re.compile(r"\s+")
 
@@ -182,11 +244,12 @@ def _parse_iso_date(raw: object) -> date | None:
 
 
 def _extract_state_2(region_or_jur: object) -> str | None:
+    """Extract a 2-letter US state/territory code strictly from ``US-<ST>`` (never bare ISO countries)."""
     text = _clean_text(region_or_jur).upper()
-    if text.startswith("US-") and len(text) == 5 and text[3:].isalpha():
-        return text[3:]
-    if len(text) == 2 and text.isalpha():
-        return text
+    if text.startswith("US-") and len(text) == 5:
+        code = text[3:]
+        if code in _US_STATE_AND_TERRITORY_CODES:
+            return code
     return None
 
 
@@ -199,7 +262,9 @@ def _open_duckdb() -> duckdb.DuckDBPyConnection:
     return con
 
 
-def _register_parquet_literal(con: duckdb.DuckDBPyConnection, view_name: str, parquet_path: Path) -> None:
+def _register_parquet_literal(
+    con: duckdb.DuckDBPyConnection, view_name: str, parquet_path: Path
+) -> None:
     raw = str(parquet_path)
     if any(ch in raw for ch in "*?[]"):
         con.register(view_name, ds.dataset(parquet_path, format="parquet"))
@@ -209,12 +274,14 @@ def _register_parquet_literal(con: duckdb.DuckDBPyConnection, view_name: str, pa
 
 def _load_base_state(
     base_tables: Mapping[str, Path],
+    *,
+    as_of: date,
 ) -> tuple[
     dict[str, str],
     dict[str, dict[str, Any]],
     set[tuple[str, str]],
 ]:
-    """Load active base LEIs, active base FDIC certs (for RA000744 check), and existing parent edges."""
+    """Load active, publishable, in-period base LEIs, FDIC certs, and existing parent edges."""
     active_leis: dict[str, str] = {}
     base_fdic_by_cert: dict[str, dict[str, Any]] = {}
     base_parent_edges: set[tuple[str, str]] = set()
@@ -238,9 +305,13 @@ def _load_base_state(
                 JOIN base_orgs AS o ON o.org_id = i.org_id
                 WHERE i.entity_kind = 'organization'
                   AND i.source_system = 'lei'
+                  AND i.audience = 'publishable'
+                  AND (i.valid_from IS NULL OR i.valid_from <= ?)
+                  AND (i.valid_through IS NULL OR i.valid_through >= ?)
                   AND o.status = 'active'
                   AND o.audience = 'publishable'
-                """
+                """,
+                [as_of, as_of],
             ).fetchall():
                 if lei and LEI_RE.fullmatch(lei):
                     active_leis[lei] = str(org_id)
@@ -252,8 +323,12 @@ def _load_base_state(
                 JOIN base_orgs AS o ON o.org_id = i.org_id
                 WHERE i.entity_kind = 'organization'
                   AND i.source_system = 'fdic_cert'
+                  AND i.audience = 'publishable'
+                  AND (i.valid_from IS NULL OR i.valid_from <= ?)
+                  AND (i.valid_through IS NULL OR i.valid_through >= ?)
                   AND o.audience = 'publishable'
-                """
+                """,
+                [as_of, as_of],
             ).fetchall():
                 if cert and FDIC_CERT_RE.fullmatch(cert):
                     base_fdic_by_cert[cert] = {
@@ -270,7 +345,10 @@ def _load_base_state(
                 WHERE entity_kind = 'organization'
                   AND source_system = 'lei'
                   AND audience = 'publishable'
-                """
+                  AND (valid_from IS NULL OR valid_from <= ?)
+                  AND (valid_through IS NULL OR valid_through >= ?)
+                """,
+                [as_of, as_of],
             ).fetchall():
                 if lei and LEI_RE.fullmatch(lei):
                     active_leis[lei] = str(org_id or "")
@@ -314,15 +392,53 @@ def _iter_parquet_or_csv_dicts(path: Path) -> Iterable[dict[str, Any]]:
                 and info.filename.lower().endswith(".csv")
             ]
             if len(csv_members) != 1:
-                raise ValueError(f"Expected 1 CSV member in {path.name}, found {len(csv_members)}")
+                raise ValueError(
+                    f"Expected 1 CSV member in {path.name}, found {len(csv_members)}"
+                )
             with zf.open(csv_members[0], "r") as raw:
-                reader = csv.DictReader(io.TextIOWrapper(raw, encoding="utf-8-sig", newline=""))
+                reader = csv.DictReader(
+                    io.TextIOWrapper(raw, encoding="utf-8-sig", newline="")
+                )
                 yield from reader
         return
 
     with path.open("r", encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
         yield from reader
+
+
+def _iter_lei2_matching_needed(
+    path: Path, needed_leis: set[str]
+) -> Iterable[dict[str, Any]]:
+    """Stream ONLY LEI2 rows whose LEI is in ``needed_leis`` (avoiding 3.5M dict materialization)."""
+    if not needed_leis:
+        return
+    path = Path(path)
+    if path.suffix.lower() == ".parquet":
+        pf = pq.ParquetFile(path)
+        schema_names = set(pf.schema_arrow.names)
+        lei_col_name = (
+            "lei"
+            if "lei" in schema_names
+            else ("LEI" if "LEI" in schema_names else None)
+        )
+        if lei_col_name is None:
+            return
+        for batch in pf.iter_batches(batch_size=32_768):
+            col_vals = batch.column(lei_col_name).to_pylist()
+            hits = [
+                idx
+                for idx, val in enumerate(col_vals)
+                if val is not None and str(val).strip().upper() in needed_leis
+            ]
+            if hits:
+                yield from batch.take(hits).to_pylist()
+        return
+
+    for raw in _iter_parquet_or_csv_dicts(path):
+        raw_lei = raw.get("lei") if "lei" in raw else raw.get("LEI")
+        if raw_lei is not None and str(raw_lei).strip().upper() in needed_leis:
+            yield raw
 
 
 def _normalize_rr_row(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -332,19 +448,36 @@ def _normalize_rr_row(raw: Mapping[str, Any]) -> dict[str, Any]:
             "child_lei": _clean_text(raw.get("child_lei")).upper(),
             "child_node_type": _clean_text(raw.get("child_node_type") or "LEI").upper(),
             "parent_lei": _clean_text(raw.get("parent_lei")).upper(),
-            "parent_node_type": _clean_text(raw.get("parent_node_type") or "LEI").upper(),
+            "parent_node_type": _clean_text(
+                raw.get("parent_node_type") or "LEI"
+            ).upper(),
             "relationship_type": _clean_text(raw.get("relationship_type")).upper(),
             "relationship_status": _clean_text(raw.get("relationship_status")).upper(),
             "registration_status": _clean_text(raw.get("registration_status")).upper(),
             "validation_sources": _clean_text(raw.get("validation_sources")).upper(),
-            "validation_documents": _clean_text(raw.get("validation_documents")).upper(),
-            "validation_reference": _clean_text(raw.get("validation_reference")) or None,
-            "relationship_period_start": _clean_text(raw.get("relationship_period_start")) or None,
-            "relationship_period_end": _clean_text(raw.get("relationship_period_end")) or None,
-            "accounting_period_start": _clean_text(raw.get("accounting_period_start")) or None,
-            "accounting_period_end": _clean_text(raw.get("accounting_period_end")) or None,
-            "document_filing_period_start": _clean_text(raw.get("document_filing_period_start")) or None,
-            "document_filing_period_end": _clean_text(raw.get("document_filing_period_end")) or None,
+            "validation_documents": _clean_text(
+                raw.get("validation_documents")
+            ).upper(),
+            "validation_reference": _clean_text(raw.get("validation_reference"))
+            or None,
+            "relationship_period_start": _clean_text(
+                raw.get("relationship_period_start")
+            )
+            or None,
+            "relationship_period_end": _clean_text(raw.get("relationship_period_end"))
+            or None,
+            "accounting_period_start": _clean_text(raw.get("accounting_period_start"))
+            or None,
+            "accounting_period_end": _clean_text(raw.get("accounting_period_end"))
+            or None,
+            "document_filing_period_start": _clean_text(
+                raw.get("document_filing_period_start")
+            )
+            or None,
+            "document_filing_period_end": _clean_text(
+                raw.get("document_filing_period_end")
+            )
+            or None,
             "last_update_date": _clean_text(raw.get("last_update_date")) or None,
         }
 
@@ -365,15 +498,30 @@ def _normalize_rr_row(raw: Mapping[str, Any]) -> dict[str, Any]:
     file_s, file_e = periods["DOCUMENT_FILING_PERIOD"]
     return {
         "child_lei": _clean_text(raw.get("Relationship.StartNode.NodeID")).upper(),
-        "child_node_type": _clean_text(raw.get("Relationship.StartNode.NodeIDType") or "LEI").upper(),
+        "child_node_type": _clean_text(
+            raw.get("Relationship.StartNode.NodeIDType") or "LEI"
+        ).upper(),
         "parent_lei": _clean_text(raw.get("Relationship.EndNode.NodeID")).upper(),
-        "parent_node_type": _clean_text(raw.get("Relationship.EndNode.NodeIDType") or "LEI").upper(),
-        "relationship_type": _clean_text(raw.get("Relationship.RelationshipType")).upper(),
-        "relationship_status": _clean_text(raw.get("Relationship.RelationshipStatus")).upper(),
-        "registration_status": _clean_text(raw.get("Registration.RegistrationStatus")).upper(),
-        "validation_sources": _clean_text(raw.get("Registration.ValidationSources")).upper(),
-        "validation_documents": _clean_text(raw.get("Registration.ValidationDocuments")).upper(),
-        "validation_reference": _clean_text(raw.get("Registration.ValidationReference")) or None,
+        "parent_node_type": _clean_text(
+            raw.get("Relationship.EndNode.NodeIDType") or "LEI"
+        ).upper(),
+        "relationship_type": _clean_text(
+            raw.get("Relationship.RelationshipType")
+        ).upper(),
+        "relationship_status": _clean_text(
+            raw.get("Relationship.RelationshipStatus")
+        ).upper(),
+        "registration_status": _clean_text(
+            raw.get("Registration.RegistrationStatus")
+        ).upper(),
+        "validation_sources": _clean_text(
+            raw.get("Registration.ValidationSources")
+        ).upper(),
+        "validation_documents": _clean_text(
+            raw.get("Registration.ValidationDocuments")
+        ).upper(),
+        "validation_reference": _clean_text(raw.get("Registration.ValidationReference"))
+        or None,
         "relationship_period_start": rel_s,
         "relationship_period_end": rel_e,
         "accounting_period_start": acct_s,
@@ -391,7 +539,9 @@ def _normalize_lei2_row(raw: Mapping[str, Any]) -> dict[str, Any]:
         ra_code = _clean_text(raw.get("registration_authority_id")).upper() or None
         ra_id = _clean_text(raw.get("registration_authority_entity_id")) or None
         jur = _clean_text(raw.get("legal_jurisdiction")).upper() or None
-        composite = _clean_text(raw.get("gleif_ra_entity")) or format_gleif_ra_entity(ra_code, jur, ra_id)
+        composite = _clean_text(raw.get("gleif_ra_entity")) or format_gleif_ra_entity(
+            ra_code, jur, ra_id
+        )
         if composite and not GLEIF_RA_ENTITY_RE.fullmatch(composite):
             composite = None
         return {
@@ -410,18 +560,32 @@ def _normalize_lei2_row(raw: Mapping[str, Any]) -> dict[str, Any]:
         }
 
     lei = _clean_text(raw.get("LEI")).upper()
-    ra_code = _clean_text(raw.get("Entity.RegistrationAuthority.RegistrationAuthorityID")).upper() or None
-    ra_id = _clean_text(raw.get("Entity.RegistrationAuthority.RegistrationAuthorityEntityID")) or None
+    ra_code = (
+        _clean_text(
+            raw.get("Entity.RegistrationAuthority.RegistrationAuthorityID")
+        ).upper()
+        or None
+    )
+    ra_id = (
+        _clean_text(
+            raw.get("Entity.RegistrationAuthority.RegistrationAuthorityEntityID")
+        )
+        or None
+    )
     jur = _clean_text(raw.get("Entity.LegalJurisdiction")).upper() or None
     return {
         "lei": lei,
         "legal_name": _clean_text(raw.get("Entity.LegalName")),
         "legal_jurisdiction": jur,
-        "hq_country": _clean_text(raw.get("Entity.HeadquartersAddress.Country")).upper() or None,
-        "hq_region": _clean_text(raw.get("Entity.HeadquartersAddress.Region")).upper() or None,
+        "hq_country": _clean_text(raw.get("Entity.HeadquartersAddress.Country")).upper()
+        or None,
+        "hq_region": _clean_text(raw.get("Entity.HeadquartersAddress.Region")).upper()
+        or None,
         "entity_category": _clean_text(raw.get("Entity.EntityCategory")).upper(),
         "entity_status": _clean_text(raw.get("Entity.EntityStatus")).upper(),
-        "registration_status": _clean_text(raw.get("Registration.RegistrationStatus")).upper(),
+        "registration_status": _clean_text(
+            raw.get("Registration.RegistrationStatus")
+        ).upper(),
         "registration_authority_id": ra_code,
         "registration_authority_entity_id": ra_id,
         "gleif_ra_entity": format_gleif_ra_entity(ra_code, jur, ra_id),
@@ -440,12 +604,16 @@ def _load_fdic_reference(pin: ConnectorInputPin | None) -> dict[str, dict[str, A
         if not FDIC_CERT_RE.fullmatch(cert):
             continue
         name = _clean_text(row.get("bank_name") or row.get("name") or row.get("NAME"))
-        state = _clean_text(row.get("state") or row.get("hq_state") or row.get("STALP")).upper()
+        state = _clean_text(
+            row.get("state") or row.get("hq_state") or row.get("STALP")
+        ).upper()
         raw_active = row.get("active")
         if isinstance(raw_active, bool):
             active = raw_active
         else:
-            active_str = _clean_text(raw_active if raw_active is not None else row.get("ACTIVE")).upper()
+            active_str = _clean_text(
+                raw_active if raw_active is not None else row.get("ACTIVE")
+            ).upper()
             active = active_str in {"1", "TRUE", "Y", "YES", "ACTIVE"}
         out[cert] = {
             "norm_name": normalize_name(name),
@@ -499,14 +667,25 @@ class GleifRrConnector:
         )
     )
     lineage_entry_ref: str = "evaluation/lineage.md#gleif-goldencopy-rr"
-    identifier_systems: tuple[str, ...] = ("lei", "gleif_ra_entity", "bic", "mic", "fdic_cert")
-    relationship_types: tuple[str, ...] = ("gleif_direct_parent", "gleif_ultimate_parent")
+    identifier_systems: tuple[str, ...] = (
+        "lei",
+        "gleif_ra_entity",
+        "bic",
+        "mic",
+        "fdic_cert",
+    )
+    relationship_types: tuple[str, ...] = (
+        "gleif_direct_parent",
+        "gleif_ultimate_parent",
+    )
     asserters: tuple[str, ...] = ("gleif:rr-cdf",)
 
     def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
         """Extract GLEIF L2 direct/ultimate consolidation edges, Tier-2 LEIs, and crosswalk claims."""
         if "gleif_rr" not in ctx.input_pins:
-            raise ValueError("GleifRrConnector requires pinned input 'gleif_rr' in ctx.input_pins")
+            raise ValueError(
+                "GleifRrConnector requires pinned input 'gleif_rr' in ctx.input_pins"
+            )
 
         rr_pin = ctx.input_pins["gleif_rr"]
         rr_sha, _ = verify_input_pin(rr_pin)
@@ -532,7 +711,9 @@ class GleifRrConnector:
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
         snap_date = _parse_iso_date(rr_pin.observed_at) or ctx.as_of
 
-        base_active_leis, base_fdic_by_cert, base_parent_edges = _load_base_state(ctx.base_tables)
+        base_active_leis, base_fdic_by_cert, base_parent_edges = _load_base_state(
+            ctx.base_tables, as_of=ctx.as_of
+        )
         fdic_ref_by_cert = _load_fdic_reference(fdic_ref_pin)
         if fdic_ref_pin is not None:
             used_pins.append(fdic_ref_pin)
@@ -568,7 +749,7 @@ class GleifRrConnector:
         held_status_leis: set[str] = set()
 
         if lei2_pin is not None:
-            for raw_l1 in _iter_parquet_or_csv_dicts(Path(lei2_pin.path)):
+            for raw_l1 in _iter_lei2_matching_needed(Path(lei2_pin.path), needed_leis):
                 rec = _normalize_lei2_row(raw_l1)
                 lei = rec["lei"]
                 if not LEI_RE.fullmatch(lei):
@@ -578,20 +759,24 @@ class GleifRrConnector:
                     or lei in fund_child_leis
                     or bool(
                         rec["registration_authority_entity_id"]
-                        and FUND_REGISTRY_ID_RE.fullmatch(rec["registration_authority_entity_id"])
+                        and FUND_REGISTRY_ID_RE.fullmatch(
+                            rec["registration_authority_entity_id"]
+                        )
                     )
                 )
                 rec["is_fund"] = is_fund
                 rec["is_live"] = (
-                    rec["entity_status"] == "ACTIVE" and rec["registration_status"] == "ISSUED"
+                    rec["entity_status"] == "ACTIVE"
+                    and rec["registration_status"] == "ISSUED"
                 )
                 rec["is_lapsed"] = rec["registration_status"] == "LAPSED"
-                rec["is_held_status"] = rec["registration_status"] in HELD_REGISTRATION_STATUSES
+                rec["is_held_status"] = (
+                    rec["registration_status"] in HELD_REGISTRATION_STATUSES
+                )
 
-                # Hold RETIRED/MERGED/DUPLICATE/ANNULLED/TRANSFERRED entities cleanly in review_queue
-                # without emitting entity_obs/id_claim/label_claim (and keyed on org_mention so zero
-                # open_held_keys collision!).
-                if rec["is_held_status"] and (lei in needed_leis or not needed_leis):
+                # Hold RETIRED/MERGED/DUPLICATE/ANNULLED/TRANSFERRED entities strictly within needed_leis
+                # without loading 3.5M unrelated global LEI2 rows into RAM (P1-1).
+                if rec["is_held_status"] and lei in needed_leis:
                     held_status_leis.add(lei)
                     hold_loc = (
                         f"gleif:gleif_lei_entities@sha256:{lei2_sha}"
@@ -602,7 +787,9 @@ class GleifRrConnector:
                             "record_kind": "review_queue",
                             "entity_kind": "organization",
                             "left_source_system": "org_mention",
-                            "left_source_identifier": _mention_hold_id("gleif-status", lei, rec["registration_status"]),
+                            "left_source_identifier": _mention_hold_id(
+                                "gleif-status", lei, rec["registration_status"]
+                            ),
                             "right_source_system": None,
                             "right_source_identifier": None,
                             "verdict_or_proposed": "held",
@@ -624,7 +811,7 @@ class GleifRrConnector:
                             "source_sha256": lei2_sha,
                         }
                     )
-                if lei in needed_leis or rec["gleif_ra_entity"] is not None:
+                if lei in needed_leis:
                     l1_by_lei[lei] = rec
 
         def _is_endpoint_fund(lei: str) -> bool:
@@ -645,9 +832,11 @@ class GleifRrConnector:
             return bool(meta and meta["is_lapsed"])
 
         # Step 2: Classify consolidation rows under Conditions 1-3 BEFORE cycle check.
-        # Build joint directed parent graph over all non-fund candidate pairs (including base parent edges).
+        # P1-3: Only active, in-period, corroborated publishable edges (+ base publishable parent edges)
+        # enter the publishable Tarjan SCC cycle graph so dead/historical/uncorroborated edges never
+        # poison valid current consolidations!
         candidate_edges: list[dict[str, Any]] = []
-        cycle_graph_pairs: list[tuple[str, str]] = list(base_parent_edges)
+        publishable_cycle_pairs: list[tuple[str, str]] = list(base_parent_edges)
 
         for row in consolidation_rows:
             child = row["child_lei"]
@@ -675,7 +864,9 @@ class GleifRrConnector:
             if valid_through is not None and valid_through < valid_from:
                 continue
 
-            in_period = valid_from <= snap_date and (valid_through is None or valid_through >= snap_date)
+            in_period = valid_from <= snap_date and (
+                valid_through is None or valid_through >= snap_date
+            )
             both_live = _is_endpoint_live(child) and _is_endpoint_live(parent)
             either_lapsed = _is_endpoint_lapsed(child) or _is_endpoint_lapsed(parent)
 
@@ -685,9 +876,18 @@ class GleifRrConnector:
                     d
                     for lei in (child, parent)
                     if _is_endpoint_lapsed(lei)
-                    and (d := _parse_iso_date((l1_by_lei.get(lei) or {}).get("last_update_date"))) is not None
+                    and (
+                        d := _parse_iso_date(
+                            (l1_by_lei.get(lei) or {}).get("last_update_date")
+                        )
+                    )
+                    is not None
                 ]
-                bounded_end = min(lapsed_dates) if lapsed_dates else (snap_date - timedelta(days=1))
+                bounded_end = (
+                    min(lapsed_dates)
+                    if lapsed_dates
+                    else (snap_date - timedelta(days=1))
+                )
                 valid_through = max(valid_from, bounded_end)
 
             corroborated_accounts = (
@@ -702,20 +902,31 @@ class GleifRrConnector:
 
             # Separate RELATIONSHIP_PERIOD from ACCOUNTING_PERIOD & DOCUMENT_FILING_PERIOD in evidence_locator JSON!
             ev_payload = {
-                "accounting_period": [row["accounting_period_start"], row["accounting_period_end"]],
+                "accounting_period": [
+                    row["accounting_period_start"],
+                    row["accounting_period_end"],
+                ],
                 "child_lei": child,
-                "document_filing_period": [row["document_filing_period_start"], row["document_filing_period_end"]],
+                "document_filing_period": [
+                    row["document_filing_period_start"],
+                    row["document_filing_period_end"],
+                ],
                 "kind": row["relationship_type"],
                 "parent_lei": parent,
                 "period_type": "RELATIONSHIP_PERIOD",
                 "registration_status": row["registration_status"],
-                "relationship_period": [row["relationship_period_start"], row["relationship_period_end"]],
+                "relationship_period": [
+                    row["relationship_period_start"],
+                    row["relationship_period_end"],
+                ],
                 "relationship_status": row["relationship_status"],
                 "validation_documents": row["validation_documents"] or None,
                 "validation_ref": row["validation_reference"],
                 "validation_sources": row["validation_sources"] or None,
             }
-            ev_locator = f"gleif:gleif_relationships@sha256:{rr_sha}#{_compact_json(ev_payload)}"
+            ev_locator = (
+                f"gleif:gleif_relationships@sha256:{rr_sha}#{_compact_json(ev_payload)}"
+            )
 
             # Self-loops are always quarantined as cycles.
             if child == parent:
@@ -724,7 +935,9 @@ class GleifRrConnector:
                         "record_kind": "review_queue",
                         "entity_kind": "organization",
                         "left_source_system": "org_mention",
-                        "left_source_identifier": _mention_hold_id("gleif-cycle", child, parent, predicate),
+                        "left_source_identifier": _mention_hold_id(
+                            "gleif-cycle", child, parent, predicate
+                        ),
                         "right_source_system": None,
                         "right_source_identifier": None,
                         "verdict_or_proposed": "held",
@@ -763,11 +976,12 @@ class GleifRrConnector:
                     "ev_locator": ev_locator,
                 }
             )
-            cycle_graph_pairs.append((child, parent))
+            if corroborated_accounts:
+                publishable_cycle_pairs.append((child, parent))
 
-        # Step 3: Iterative Tarjan SCC across all candidate parent pairs jointly.
+        # Step 3: Iterative Tarjan SCC across publishable corroborated parent pairs + base parent edges ONLY.
         # Reject intra-SCC edges (scc[child] == scc[parent]) while PRESERVING acyclic inter-SCC bridges!
-        scc_map = tarjan_scc_cycle_map(cycle_graph_pairs)
+        scc_map = tarjan_scc_cycle_map(publishable_cycle_pairs)
 
         rel_rows: list[dict[str, Any]] = []
         admitted_tier2_leis: set[str] = set()
@@ -783,13 +997,19 @@ class GleifRrConnector:
             ev_locator = edge["ev_locator"]
 
             child_scc = scc_map.get(child)
-            if child_scc is not None and child_scc == scc_map.get(parent):
+            if (
+                edge["corroborated_accounts"]
+                and child_scc is not None
+                and child_scc == scc_map.get(parent)
+            ):
                 queue_rows.append(
                     {
                         "record_kind": "review_queue",
                         "entity_kind": "organization",
                         "left_source_system": "org_mention",
-                        "left_source_identifier": _mention_hold_id("gleif-cycle", child, parent, predicate),
+                        "left_source_identifier": _mention_hold_id(
+                            "gleif-cycle", child, parent, predicate
+                        ),
                         "right_source_system": None,
                         "right_source_identifier": None,
                         "verdict_or_proposed": "held",
@@ -846,13 +1066,19 @@ class GleifRrConnector:
             else:
                 # Scope uncorroborated holds to edges touching at least one resolved/scoped LEI when
                 # resolved_leis is populated (prevents flooding review_queue with unrelated global pairs).
-                if not resolved_leis or child in resolved_leis or parent in resolved_leis:
+                if (
+                    not resolved_leis
+                    or child in resolved_leis
+                    or parent in resolved_leis
+                ):
                     queue_rows.append(
                         {
                             "record_kind": "review_queue",
                             "entity_kind": "organization",
                             "left_source_system": "org_mention",
-                            "left_source_identifier": _mention_hold_id("gleif-uncorrob", child, parent, predicate),
+                            "left_source_identifier": _mention_hold_id(
+                                "gleif-uncorrob", child, parent, predicate
+                            ),
                             "right_source_system": None,
                             "right_source_identifier": None,
                             "verdict_or_proposed": "held",
@@ -931,6 +1157,15 @@ class GleifRrConnector:
             if not cname or not norm:
                 continue
             obs_loc = f"gleif:gleif_lei_entities@sha256:{lei2_sha}#{_compact_json({'lei': lei, 'tier': 'tier2_ref'})}"
+            obs_country = meta.get("hq_country")
+            obs_state = (
+                (
+                    _extract_state_2(meta.get("hq_region"))
+                    or _extract_state_2(meta.get("legal_jurisdiction"))
+                )
+                if obs_country == "US"
+                else None
+            )
             entity_obs_rows.append(
                 {
                     "obs_key": f"gleif:lei:{lei}",
@@ -942,8 +1177,8 @@ class GleifRrConnector:
                     "role_or_kind": "gleif_legal_entity",
                     "parent_anchor_system": None,
                     "parent_anchor_identifier": None,
-                    "state": _extract_state_2(meta.get("hq_region") or meta.get("legal_jurisdiction")),
-                    "country": meta.get("hq_country"),
+                    "state": obs_state,
+                    "country": obs_country,
                     "birth_year": None,
                     "status": "active",
                     "audience": "publishable",
@@ -970,6 +1205,8 @@ class GleifRrConnector:
         eligible_lei_anchors: set[str] = set(base_active_leis) | admitted_tier2_leis
 
         # Step 5: Emit composite gleif_ra_entity (Kill #6) + strictly guarded RA000744 FDIC crosswalk.
+        # P2-3: collect RA000744 FDIC candidates first and enforce COUNT(DISTINCT lei) == 1 per fdic_cert!
+        fdic_candidates_by_cert: dict[str, list[tuple[str, str]]] = {}
         if lei2_pin is not None:
             for lei in sorted(eligible_lei_anchors):
                 meta = l1_by_lei.get(lei)
@@ -977,11 +1214,16 @@ class GleifRrConnector:
                     continue
                 is_lapsed = meta["is_lapsed"]
                 claim_valid_through = (
-                    (_parse_iso_date(meta.get("last_update_date")) or (snap_date - timedelta(days=1)))
+                    (
+                        _parse_iso_date(meta.get("last_update_date"))
+                        or (snap_date - timedelta(days=1))
+                    )
                     if is_lapsed
                     else None
                 )
-                claim_audience = "internal_evidence_only" if is_lapsed else "publishable"
+                claim_audience = (
+                    "internal_evidence_only" if is_lapsed else "publishable"
+                )
 
                 composite_ra = meta.get("gleif_ra_entity")
                 if composite_ra and GLEIF_RA_ENTITY_RE.fullmatch(composite_ra):
@@ -1018,14 +1260,20 @@ class GleifRrConnector:
                     and meta["is_live"]
                     and FDIC_CERT_RE.fullmatch(native_id)
                 ):
-                    hq_state = _extract_state_2(meta.get("hq_region") or meta.get("legal_jurisdiction")) or ""
-                    lei_norm = normalize_name(meta["legal_name"])
-                    ref_entry = fdic_ref_by_cert.get(native_id) or base_fdic_by_cert.get(native_id)
-                    existing_base_fdic = base_fdic_by_cert.get(native_id)
-                    same_base_owner = (
-                        existing_base_fdic is None
-                        or existing_base_fdic["org_id"] == base_active_leis.get(lei)
+                    hq_state = (
+                        _extract_state_2(
+                            meta.get("hq_region") or meta.get("legal_jurisdiction")
+                        )
+                        or ""
                     )
+                    lei_norm = normalize_name(meta["legal_name"])
+                    ref_entry = fdic_ref_by_cert.get(
+                        native_id
+                    ) or base_fdic_by_cert.get(native_id)
+                    existing_base_fdic = base_fdic_by_cert.get(native_id)
+                    same_base_owner = existing_base_fdic is None or existing_base_fdic[
+                        "org_id"
+                    ] == base_active_leis.get(lei)
                     if (
                         ref_entry is not None
                         and ref_entry["active"]
@@ -1035,29 +1283,39 @@ class GleifRrConnector:
                         and hq_state == ref_entry["state"]
                         and same_base_owner
                     ):
-                        ck_fdic = (lei, "fdic_cert", native_id)
-                        if ck_fdic not in seen_id_claims:
-                            seen_id_claims.add(ck_fdic)
-                            id_claim_rows.append(
-                                {
-                                    "entity_kind": "organization",
-                                    "anchor_system": "lei",
-                                    "anchor_identifier": lei,
-                                    "source_system": "fdic_cert",
-                                    "source_identifier": native_id,
-                                    "is_primary": False,
-                                    "valid_from": None,
-                                    "valid_through": None,
-                                    "audience": "publishable",
-                                    "evidence_grade": "E3",
-                                    "method_version": GLEIF_RR_METHOD_VERSION,
-                                    "source_sha256": lei2_sha,
-                                    "evidence_locator": (
-                                        f"gleif:gleif_lei_entities@sha256:{lei2_sha}"
-                                        f"#{_compact_json({'fdic_cert': native_id, 'hq_state': hq_state, 'lei': lei, 'ra_code': FDIC_GLEIF_RA_CODE})}"
-                                    ),
-                                }
-                            )
+                        fdic_candidates_by_cert.setdefault(native_id, []).append(
+                            (lei, hq_state)
+                        )
+
+            for native_id, lei_states in sorted(fdic_candidates_by_cert.items()):
+                # P2-3: guard COUNT(DISTINCT lei) == 1 per fdic_cert across eligible_lei_anchors!
+                unique_leis = {lei for lei, _ in lei_states}
+                if len(unique_leis) != 1:
+                    continue
+                lei, hq_state = lei_states[0]
+                ck_fdic = (lei, "fdic_cert", native_id)
+                if ck_fdic not in seen_id_claims:
+                    seen_id_claims.add(ck_fdic)
+                    id_claim_rows.append(
+                        {
+                            "entity_kind": "organization",
+                            "anchor_system": "lei",
+                            "anchor_identifier": lei,
+                            "source_system": "fdic_cert",
+                            "source_identifier": native_id,
+                            "is_primary": False,
+                            "valid_from": None,
+                            "valid_through": None,
+                            "audience": "publishable",
+                            "evidence_grade": "E3",
+                            "method_version": GLEIF_RR_METHOD_VERSION,
+                            "source_sha256": lei2_sha,
+                            "evidence_locator": (
+                                f"gleif:gleif_lei_entities@sha256:{lei2_sha}"
+                                f"#{_compact_json({'fdic_cert': native_id, 'hq_state': hq_state, 'lei': lei, 'ra_code': FDIC_GLEIF_RA_CODE})}"
+                            ),
+                        }
+                    )
 
         # Step 6: Official BIC & MIC crosswalks -> secondary id_claims on eligible LEIs.
         if bic_pin is not None:
@@ -1127,14 +1385,22 @@ class GleifRrConnector:
                 )
 
         # OpenCorporates crosswalk strictly respects export_tier (ODbL): NEVER emit under public_clean!
-        if oc_pin is not None and ctx.include_enclave_sources and self.export_tier == "enclave_only":
+        if (
+            oc_pin is not None
+            and ctx.include_enclave_sources
+            and self.export_tier == "enclave_only"
+        ):
             verify_input_pin(oc_pin)
             used_pins.append(oc_pin)
 
         # Deterministic sort across all five output tables.
         entity_obs_rows.sort(key=lambda r: r["obs_key"])
         id_claim_rows.sort(
-            key=lambda r: (r["anchor_identifier"], r["source_system"], r["source_identifier"])
+            key=lambda r: (
+                r["anchor_identifier"],
+                r["source_system"],
+                r["source_identifier"],
+            )
         )
         rel_rows.sort(
             key=lambda r: (
@@ -1144,8 +1410,17 @@ class GleifRrConnector:
                 r["valid_from"],
             )
         )
-        label_rows.sort(key=lambda r: (r["anchor_identifier"], r["label_kind"], r["label"], r["tenure"]))
-        queue_rows.sort(key=lambda r: (r["category"], r["left_source_identifier"], r["locator"]))
+        label_rows.sort(
+            key=lambda r: (
+                r["anchor_identifier"],
+                r["label_kind"],
+                r["label"],
+                r["tenure"],
+            )
+        )
+        queue_rows.sort(
+            key=lambda r: (r["category"], r["left_source_identifier"], r["locator"])
+        )
 
         out = ConnectorOutput(
             entity_obs=_table_from_rows(entity_obs_rows, ENTITY_OBS_SCHEMA),
@@ -1155,11 +1430,23 @@ class GleifRrConnector:
             judgement_or_queue=_table_from_rows(queue_rows, JUDGEMENT_OR_QUEUE_SCHEMA),
             source_pins=tuple(used_pins),
         )
-        validate_arrow_table_schema(out.entity_obs, ENTITY_OBS_SCHEMA, label="gleif_rr.entity_obs")
-        validate_arrow_table_schema(out.id_claim, ID_CLAIM_SCHEMA, label="gleif_rr.id_claim")
-        validate_arrow_table_schema(out.rel_claim, REL_CLAIM_SCHEMA, label="gleif_rr.rel_claim")
-        validate_arrow_table_schema(out.label_claim, LABEL_CLAIM_SCHEMA, label="gleif_rr.label_claim")
-        validate_arrow_table_schema(out.judgement_or_queue, JUDGEMENT_OR_QUEUE_SCHEMA, label="gleif_rr.judgement_or_queue")
+        validate_arrow_table_schema(
+            out.entity_obs, ENTITY_OBS_SCHEMA, label="gleif_rr.entity_obs"
+        )
+        validate_arrow_table_schema(
+            out.id_claim, ID_CLAIM_SCHEMA, label="gleif_rr.id_claim"
+        )
+        validate_arrow_table_schema(
+            out.rel_claim, REL_CLAIM_SCHEMA, label="gleif_rr.rel_claim"
+        )
+        validate_arrow_table_schema(
+            out.label_claim, LABEL_CLAIM_SCHEMA, label="gleif_rr.label_claim"
+        )
+        validate_arrow_table_schema(
+            out.judgement_or_queue,
+            JUDGEMENT_OR_QUEUE_SCHEMA,
+            label="gleif_rr.judgement_or_queue",
+        )
         return out
 
 

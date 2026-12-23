@@ -216,12 +216,17 @@ def _parse_local_publication_v2(manifest: Mapping[str, Any], *, public_dir: Path
         raw_pkeys = entry.get("partitionKeys", [])
         if not isinstance(raw_pkeys, list) or not all(isinstance(k, str) for k in raw_pkeys):
             raise ValueError(f"{name}: partitionKeys must be a list of strings")
+        if len(set(raw_pkeys)) != len(raw_pkeys):
+            raise ValueError(f"{name}: duplicate key in partitionKeys {raw_pkeys!r}")
         partition_keys = tuple(raw_pkeys)
+        expected_pkey_set = set(partition_keys)
 
         raw_parts = entry.get("parts")
         if not isinstance(raw_parts, list) or not raw_parts:
             raise ValueError(f"{name}: publication.v2 table must declare non-empty parts[]")
 
+        seen_part_ids: set[str] = set()
+        seen_paths: set[str] = set()
         seen_pvals: set[tuple[tuple[str, str], ...]] = set()
         parts: list[_GraphTablePartPin] = []
         for idx, part in enumerate(raw_parts):
@@ -230,6 +235,9 @@ def _parse_local_publication_v2(manifest: Mapping[str, Any], *, public_dir: Path
             part_id = part.get("partId")
             if not isinstance(part_id, str) or not part_id.strip():
                 raise ValueError(f"{name}.parts[{idx}]: missing partId")
+            if part_id in seen_part_ids:
+                raise ValueError(f"{name}: duplicate partId {part_id!r} across parts[]")
+            seen_part_ids.add(part_id)
             p_sha = part.get("sha256")
             if not isinstance(p_sha, str) or not _HEX64_RE.fullmatch(p_sha):
                 raise ValueError(f"{name}.parts[{idx}]: invalid sha256 {p_sha!r}")
@@ -244,12 +252,19 @@ def _parse_local_publication_v2(manifest: Mapping[str, Any], *, public_dir: Path
             if not isinstance(raw_pvals, Mapping):
                 raise ValueError(f"{name}.parts[{idx}]: partitionValues must be a JSON object")
             pvals = {str(k): str(v) for k, v in raw_pvals.items()}
+            if partition_keys and set(pvals.keys()) != expected_pkey_set:
+                raise ValueError(
+                    f"{name}.parts[{idx}]: partitionValues keys {sorted(pvals)} != partitionKeys {sorted(expected_pkey_set)}"
+                )
             pval_key = tuple(sorted(pvals.items()))
             if pval_key in seen_pvals:
                 raise ValueError(f"{name}: duplicate partitionValues {pvals!r} across parts[]")
             seen_pvals.add(pval_key)
 
             rel_path = _safe_v2_rel_path(part.get("path"), label=f"{name}.parts[{idx}].path")
+            if rel_path in seen_paths:
+                raise ValueError(f"{name}: duplicate path {rel_path!r} across parts[]")
+            seen_paths.add(rel_path)
             cand = (resolved_public_dir / rel_path).resolve()
             if not cand.is_relative_to(resolved_public_dir):
                 raise ValueError(f"{name}.parts[{idx}]: local path escapes public_dir: {rel_path!r}")
@@ -342,8 +357,13 @@ def _load_public_release(public_dir: Path) -> _LoadedPublicRelease:
     """Load `publication.v2.json` locally when present; else fall back to `publication.v1.json`."""
     pdir = Path(public_dir).resolve(strict=True)
     v2_path = pdir / "publication.v2.json"
-    if v2_path.is_file():
-        raw = json.loads(v2_path.read_text(encoding="utf-8"))
+    if v2_path.is_symlink() or v2_path.is_file():
+        resolved_v2 = v2_path.resolve()
+        if not resolved_v2.is_relative_to(pdir):
+            raise ValueError(f"publication.v2.json escapes public_dir: {v2_path!r}")
+        if not resolved_v2.is_file():
+            raise FileNotFoundError(f"Missing publication.v2.json target: {v2_path}")
+        raw = json.loads(resolved_v2.read_text(encoding="utf-8"))
         return _parse_local_publication_v2(raw, public_dir=pdir)
     v1_pub = ddk_sidecar.load_publication_manifest(public_dir=pdir, verify_local_export=False)
     return _wrap_v1_publication(v1_pub)
@@ -943,11 +963,26 @@ def _graph_signature(con: duckdb.DuckDBPyConnection) -> tuple[int, ...]:
     row = con.execute(
         """
         SELECT
-            (SELECT count(*)::BIGINT FROM graph_nodes),
-            (SELECT count(*)::BIGINT FROM graph_topology),
-            (SELECT coalesce(sum(flags::BIGINT), 0)::BIGINT FROM graph_topology),
-            (SELECT coalesce(sum(strict_degree::BIGINT), 0)::BIGINT FROM graph_nodes),
-            (SELECT coalesce(sum(link_degree::BIGINT), 0)::BIGINT FROM graph_nodes)
+            n.n_cnt, n.n_xor, n.n_hsum,
+            t.e_cnt, t.e_xor, t.e_hsum
+        FROM (
+            SELECT
+                count(*)::BIGINT AS n_cnt,
+                coalesce(bit_xor(hash(node_idx, strict_degree, link_degree)), 0)::UBIGINT AS n_xor,
+                coalesce(
+                    sum((hash(node_idx, strict_degree, link_degree) & 2147483647::UBIGINT)::HUGEINT), 0
+                )::HUGEINT AS n_hsum
+            FROM graph_nodes
+        ) n,
+        (
+            SELECT
+                count(*)::BIGINT AS e_cnt,
+                coalesce(bit_xor(hash(edge_idx, src_idx, dst_idx, flags)), 0)::UBIGINT AS e_xor,
+                coalesce(
+                    sum((hash(edge_idx, src_idx, dst_idx, flags) & 2147483647::UBIGINT)::HUGEINT), 0
+                )::HUGEINT AS e_hsum
+            FROM graph_topology
+        ) t
     """
     ).fetchone()
     return tuple(int(v) for v in row)
@@ -1011,7 +1046,7 @@ def load_csr_index(con: duckdb.DuckDBPyConnection) -> CsrGraphIndex:
         adj_table=adj_table,
         off_table=off_table,
         num_nodes=sig[0],
-        num_edges=sig[1],
+        num_edges=sig[3],
         signature=sig,
     )
     _CSR_INDEX_CACHE[con] = index
@@ -1567,14 +1602,23 @@ def _run_shortest_path_cli(args: argparse.Namespace) -> None:
                     args.max_paths,
                 ],
             ).fetchall()
+            unique_nodes = sorted({int(n) for r in rows for n in r[3]})
+            node_to_entity: dict[int, str] = {}
+            if unique_nodes:
+                id_rows = con.execute(
+                    "SELECT node_idx, entity_id FROM graph_nodes WHERE node_idx IN (SELECT unnest(?)::INT)",
+                    [unique_nodes],
+                ).fetchall()
+                node_to_entity = {int(nidx): str(eid) for nidx, eid in id_rows}
             paths = [
                 {
                     "tier": int(r[0]),
                     "hops": int(r[1]),
                     "path_weight": float(r[2]),
-                    "node_indices": list(r[3]),
-                    "edge_indices": list(r[4]),
-                    "edge_dirs": list(r[5]),
+                    "node_indices": [int(n) for n in r[3]],
+                    "edge_indices": [int(e) for e in r[4]],
+                    "edge_dirs": [int(d) for d in r[5]],
+                    "entity_ids": [node_to_entity[int(n)] for n in r[3]],
                 }
                 for r in rows
             ]

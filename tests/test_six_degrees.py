@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 from datetime import date
+import json
 import math
+from pathlib import Path
 import random
 import time
 
 import duckdb
 import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
 
 from spicyentities import entity_graph as eg
 
@@ -382,3 +386,88 @@ def test_asymmetric_hub_fanout_speed_and_cache_invalidation() -> None:
         # Verify cache invalidation when graph_topology mutates on the same connection
         con.execute("UPDATE graph_topology SET flags = 21 WHERE src_idx = 2 AND dst_idx = 3")
         assert eg.find_shortest_paths(con, src_id, dst_id, max_hops=6) == []
+
+
+def test_csr_cache_invalidates_on_same_cardinality_replacement_and_flag_swap() -> None:
+    """P1 regression: row-content fingerprints must detect same-(|V|,|E|,sums) table swaps."""
+    # (a) Chain 0-1-2-3-4 (plus isolated 5): |V|=6, |E|=4, sum(flags)=388, sum(strict_deg)=8, sum(link_deg)=8
+    chain_edges = [(0, 1, 0, STRICT), (1, 2, 0, STRICT), (2, 3, 0, STRICT), (3, 4, 0, STRICT)]
+    # Disconnected pairs 0-1-2 and 3-4-5: IDENTICAL |V|=6, |E|=4, sum(flags)=388, sum(strict_deg)=8, sum(link_deg)=8!
+    disconn_edges = [(0, 1, 0, STRICT), (1, 2, 0, STRICT), (3, 4, 0, STRICT), (4, 5, 0, STRICT)]
+
+    with _build_csr_con(6, chain_edges) as con:
+        src = f"org:{0:016x}"
+        dst = f"org:{4:016x}"
+        p_chain = eg.find_shortest_paths(con, src, dst)
+        assert len(p_chain) == 1 and p_chain[0]["node_indices"] == [0, 1, 2, 3, 4]
+
+        # Replace graph_nodes & graph_topology in place on the SAME DuckDB connection!
+        with _build_csr_con(6, disconn_edges) as tmp_con:
+            n_tbl = tmp_con.execute("SELECT * FROM graph_nodes").to_arrow_table()
+            t_tbl = tmp_con.execute("SELECT * FROM graph_topology").to_arrow_table()
+        con.register("_n_new", n_tbl)
+        con.register("_t_new", t_tbl)
+        con.execute("CREATE OR REPLACE TABLE graph_nodes AS SELECT * FROM _n_new")
+        con.execute("CREATE OR REPLACE TABLE graph_topology AS SELECT * FROM _t_new")
+        con.unregister("_n_new")
+        con.unregister("_t_new")
+
+        # Must NOT return stale cached path from the chain graph!
+        assert eg.find_shortest_paths(con, src, dst) == []
+        assert _run_both(con, 0, 4) == []
+        assert _run_both(con, 3, 5)[0]["node_indices"] == [3, 4, 5]
+
+    # (b) Sum-preserving flag swap (STRICT <-> ASSUMED) on same-(|V|, |E|, flag-sum) graph!
+    # Initially 0-1 is STRICT (97) and 2-3 is ASSUMED (35); sum(flags)=132, sum(strict_deg)=2, sum(link_deg)=4.
+    swap_edges = [(0, 1, 0, STRICT), (2, 3, 0, ASSUMED)]
+    with _build_csr_con(4, swap_edges) as con:
+        assert len(eg.find_shortest_paths(con, f"org:{0:016x}", f"org:{1:016x}")) == 1
+        assert eg.find_shortest_paths(con, f"org:{2:016x}", f"org:{3:016x}") == []
+
+        # Swap STRICT <-> ASSUMED across the two edges and update node strict_degrees identically
+        con.execute(
+            """
+            UPDATE graph_topology
+            SET flags = CASE WHEN src_idx = 0 THEN ?::UTINYINT ELSE ?::UTINYINT END
+        """,
+            [ASSUMED, STRICT],
+        )
+        con.execute(
+            """
+            UPDATE graph_nodes
+            SET strict_degree = CASE WHEN node_idx IN (0, 1) THEN 0 ELSE 1 END
+        """
+        )
+
+        # Must detect the swap despite identical counts and identical column sums!
+        assert eg.find_shortest_paths(con, f"org:{0:016x}", f"org:{1:016x}") == []
+        assert len(eg.find_shortest_paths(con, f"org:{2:016x}", f"org:{3:016x}")) == 1
+        assert _run_both(con, 0, 1) == []
+        assert _run_both(con, 2, 3)[0]["node_indices"] == [2, 3]
+
+
+def test_cli_shortest_path_sql_and_python_emit_identical_json_schema(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """P2-2 regression: CLI `--use-sql` must emit `entity_ids` matching default Python BiBFS JSON."""
+    edges = [(0, 1, 0, STRICT), (1, 2, 0, STRICT), (2, 3, 0, STRICT)]
+    with _build_csr_con(4, edges) as con:
+        nodes_tbl = con.execute("SELECT * FROM graph_nodes").to_arrow_table()
+        topo_tbl = con.execute("SELECT * FROM graph_topology").to_arrow_table()
+    csr_dir = tmp_path / "csr"
+    csr_dir.mkdir()
+    pq.write_table(nodes_tbl, csr_dir / "graph_nodes.parquet")
+    pq.write_table(topo_tbl, csr_dir / "graph_topology.parquet")
+
+    src = f"org:{0:016x}"
+    dst = f"org:{3:016x}"
+    eg.main(["shortest-path", "--csr-dir", str(csr_dir), "--src", src, "--dst", dst])
+    py_payload = json.loads(capsys.readouterr().out)
+    eg.main(["shortest-path", "--csr-dir", str(csr_dir), "--src", src, "--dst", dst, "--use-sql"])
+    sql_payload = json.loads(capsys.readouterr().out)
+
+    assert py_payload.keys() == sql_payload.keys()
+    assert len(py_payload["paths"]) == len(sql_payload["paths"]) == 1
+    assert py_payload["paths"][0].keys() == sql_payload["paths"][0].keys()
+    assert py_payload["paths"][0] == sql_payload["paths"][0]
+    assert sql_payload["paths"][0]["entity_ids"] == [f"org:{i:016x}" for i in range(4)]

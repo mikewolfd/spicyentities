@@ -622,6 +622,42 @@ def test_publication_v2_fail_closed_validation(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="non-publishable row"):
         graph.export_csr_parquet(v2_root, tmp_path / "out_internal")
 
+    # 8. Symlinked publication.v2.json escaping public_dir
+    v2_root, m = fresh_v2("symlink_manifest")
+    external_manifest = tmp_path / "external_publication.v2.json"
+    external_manifest.write_text(json.dumps(m))
+    (v2_root / "publication.v2.json").unlink()
+    (v2_root / "publication.v2.json").symlink_to(external_manifest)
+    with pytest.raises(ValueError, match="escapes public_dir"):
+        graph.export_csr_parquet(v2_root, tmp_path / "out_symlink")
+
+    # 9. Duplicate partId across parts[]
+    v2_root, m = fresh_v2("dup_part_id")
+    m["tables"]["projected_relationships"]["parts"][1]["partId"] = (
+        m["tables"]["projected_relationships"]["parts"][0]["partId"]
+    )
+    (v2_root / "publication.v2.json").write_text(json.dumps(m))
+    with pytest.raises(ValueError, match="duplicate partId"):
+        graph.export_csr_parquet(v2_root, tmp_path / "out_dup_pid")
+
+    # 10. Duplicate path across parts[]
+    v2_root, m = fresh_v2("dup_path")
+    m["tables"]["projected_relationships"]["parts"][1]["path"] = (
+        m["tables"]["projected_relationships"]["parts"][0]["path"]
+    )
+    (v2_root / "publication.v2.json").write_text(json.dumps(m))
+    with pytest.raises(ValueError, match="duplicate path"):
+        graph.export_csr_parquet(v2_root, tmp_path / "out_dup_path")
+
+    # 11. partitionValues keys mismatching declared partitionKeys
+    v2_root, m = fresh_v2("bad_pkey_match")
+    m["tables"]["projected_relationships"]["parts"][0]["partitionValues"] = {
+        "relationship_type": "ultimate_parent"
+    }
+    (v2_root / "publication.v2.json").write_text(json.dumps(m))
+    with pytest.raises(ValueError, match="partitionValues keys"):
+        graph.export_csr_parquet(v2_root, tmp_path / "out_bad_pkey")
+
 
 def test_cli_legacy_and_subcommands(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     _, v2_root, _ = _build_v2_multipart_export(tmp_path)

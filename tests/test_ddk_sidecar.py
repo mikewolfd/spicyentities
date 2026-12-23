@@ -2071,3 +2071,292 @@ def test_v68_sidecar_real_docspec_recipe_gate(tmp_path: Path) -> None:
         ver = ds.verify_local_bundle(out_dir)
         assert ver["verified"] is True
         assert ver["tables"] == expected_tables
+
+
+def test_iceberg_v2_avro_schemas_and_name_mapping_guards(tmp_path: Path) -> None:
+    """ss-olop: verify Iceberg v2 partitions (507/508), split_offsets (132/133), and name-mapping guards fail closed."""
+    export_dir, manifest = _build_realistic_v68_16_table_export(tmp_path)
+    pub = ds.validate_publication_manifest(manifest, public_dir=export_dir)
+    out_dir = tmp_path / "sidecar-guards"
+    sidecar = ds.build_sidecar_bundle(
+        pub,
+        output_dir=out_dir / "catalog",
+        bundle_dir=out_dir,
+        bucket="spicy-regs",
+        verify_schema_parity=True,
+    )
+    pointer = json.loads((out_dir / "current.json").read_bytes())
+    rel_prefix = pointer["release_id"][:16]
+
+    # 1. Verify every table's manifest_list, manifest, and metadata.json carry the required Iceberg v2 constructs
+    for snap in pointer["iceberg_snapshots"]:
+        tname = snap["table_name"]
+        meta_path = out_dir / "iceberg" / tname / "metadata" / f"{rel_prefix}.metadata.json"
+        man_path = out_dir / "iceberg" / tname / "metadata" / f"manifest-{rel_prefix}.avro"
+        ml_path = out_dir / "iceberg" / tname / "metadata" / f"snap-{rel_prefix}.avro"
+
+        meta_doc = json.loads(meta_path.read_bytes())
+        raw_nm = meta_doc["properties"]["schema.name-mapping.default"]
+        parsed_nm = json.loads(raw_nm)
+        assert parsed_nm == ds._build_iceberg_name_mapping(meta_doc["schemas"][0])
+
+        ml_ocf = ds.inspect_avro_ocf_header(ml_path.read_bytes())
+        ml_fields = {f["name"]: f for f in ml_ocf["schema"]["fields"]}
+        assert ml_fields["partitions"]["field-id"] == 507
+        assert ml_fields["partitions"]["default"] is None
+        part_arr = [b for b in ml_fields["partitions"]["type"] if b != "null"][0]
+        assert part_arr["type"] == "array"
+        assert part_arr["element-id"] == 508
+        r508_fields = {f["name"]: f["field-id"] for f in part_arr["items"]["fields"]}
+        assert r508_fields == {"contains_null": 509, "contains_nan": 518, "lower_bound": 510, "upper_bound": 511}
+
+        ml_entries = ds.decode_iceberg_manifest_list(ml_path.read_bytes())
+        assert len(ml_entries) == 1
+        assert ml_entries[0]["partitions"] == []
+        assert ml_entries[0]["manifest_length"] == man_path.stat().st_size
+
+        man_ocf = ds.inspect_avro_ocf_header(man_path.read_bytes())
+        df_fields = {f["name"]: f for f in man_ocf["schema"]["fields"][-1]["type"]["fields"]}
+        assert df_fields["split_offsets"]["field-id"] == 132
+        split_arr = [b for b in df_fields["split_offsets"]["type"] if b != "null"][0]
+        assert split_arr["element-id"] == 133
+
+    # 2. Fail closed if manifest_list omits partitions (field-id 507)
+    pcw_ml_art = next(a for a in sidecar.iceberg_avro_artifacts if a.table_name == "person_crosswalk" and a.kind == "manifest_list")
+    pcw_ml_ocf = ds.inspect_avro_ocf_header(pcw_ml_art.data)
+    ml_schema_no_507 = deepcopy(pcw_ml_ocf["schema"])
+    ml_schema_no_507["fields"] = [f for f in ml_schema_no_507["fields"] if f.get("field-id") != 507]
+    # Trim the 2-byte partitions empty-array suffix from the single manifest_list record block
+    ml_rec_no_507 = pcw_ml_ocf["blocks"][0][:-2]
+    bad_ml_bytes = ds._avro_encode_ocf(
+        ml_schema_no_507,
+        [ml_rec_no_507],
+        extra_meta={k: v for k, v in pcw_ml_ocf["metadata"].items() if not k.startswith("avro.")},
+    )
+    bad_ml_arts = tuple(
+        dc_replace(a, data=bad_ml_bytes, sha256=hashlib.sha256(bad_ml_bytes).hexdigest())
+        if (a.table_name == "person_crosswalk" and a.kind == "manifest_list")
+        else a
+        for a in sidecar.iceberg_avro_artifacts
+    )
+    with pytest.raises(ds.SidecarError, match="missing optional partitions field \\(field-id 507\\)"):
+        ds.audit_sidecar_bundle(dc_replace(sidecar, iceberg_avro_artifacts=bad_ml_arts))
+
+    ml_disk = out_dir / "iceberg" / "person_crosswalk" / "metadata" / f"snap-{rel_prefix}.avro"
+    orig_ml_disk = ml_disk.read_bytes()
+    ml_disk.write_bytes(bad_ml_bytes)
+    with pytest.raises(ds.SidecarError, match="missing optional partitions field \\(field-id 507\\)"):
+        ds.verify_local_bundle(out_dir)
+    ml_disk.write_bytes(orig_ml_disk)
+
+    # 3. Fail closed if manifest omits split_offsets element-id 133
+    pcw_man_art = next(a for a in sidecar.iceberg_avro_artifacts if a.table_name == "person_crosswalk" and a.kind == "manifest")
+    pcw_man_ocf = ds.inspect_avro_ocf_header(pcw_man_art.data)
+    man_schema_no_133 = deepcopy(pcw_man_ocf["schema"])
+    for f in man_schema_no_133["fields"][-1]["type"]["fields"]:
+        if f.get("field-id") == 132:
+            del f["type"][1]["element-id"]
+    bad_man_bytes = ds._avro_encode_ocf(
+        man_schema_no_133,
+        pcw_man_ocf["blocks"],
+        extra_meta={k: v for k, v in pcw_man_ocf["metadata"].items() if not k.startswith("avro.")},
+    )
+    bad_man_arts = tuple(
+        dc_replace(a, data=bad_man_bytes, sha256=hashlib.sha256(bad_man_bytes).hexdigest())
+        if (a.table_name == "person_crosswalk" and a.kind == "manifest")
+        else a
+        for a in sidecar.iceberg_avro_artifacts
+    )
+    with pytest.raises(ds.SidecarError, match="element-id 133"):
+        ds.audit_sidecar_bundle(dc_replace(sidecar, iceberg_avro_artifacts=bad_man_arts))
+
+    man_disk = out_dir / "iceberg" / "person_crosswalk" / "metadata" / f"manifest-{rel_prefix}.avro"
+    orig_man_disk = man_disk.read_bytes()
+    man_disk.write_bytes(bad_man_bytes)
+    with pytest.raises(ds.SidecarError, match="element-id 133"):
+        ds.verify_local_bundle(out_dir)
+    man_disk.write_bytes(orig_man_disk)
+
+    # 4. Fail closed if metadata.json omits schema.name-mapping.default
+    meta_disk = out_dir / "iceberg" / "person_crosswalk" / "metadata" / f"{rel_prefix}.metadata.json"
+    bad_meta_doc = json.loads(meta_disk.read_bytes())
+    bad_meta_doc.pop("properties", None)
+    bad_meta_bytes = (json.dumps(bad_meta_doc, sort_keys=True) + "\n").encode("utf-8")
+    bad_snaps = tuple(
+        dp.IcebergTableSnapshotSpec.from_metadata(
+            bad_meta_bytes,
+            metadata_location=s.metadata_location,
+            table_name=s.table_name,
+            include_bytes=True,
+            remote_rel_key=s.remote_rel_key,
+        )
+        if s.table_name == "person_crosswalk"
+        else s
+        for s in sidecar.bundle.iceberg_snapshots
+    )
+    with pytest.raises(ds.SidecarError, match="schema\\.name-mapping\\.default"):
+        ds.audit_sidecar_bundle(dc_replace(sidecar, bundle=dc_replace(sidecar.bundle, iceberg_snapshots=bad_snaps)))
+
+
+def _connect_duckdb_with_iceberg(*, require_httpfs: bool = False) -> duckdb.DuckDBPyConnection:
+    """Open an in-memory DuckDB connection with the local iceberg extension loaded, or skip if offline/unavailable."""
+    con = duckdb.connect()
+    try:
+        con.execute("LOAD iceberg;")
+        if require_httpfs:
+            con.execute("LOAD httpfs;")
+    except duckdb.Error as exc:
+        con.close()
+        pytest.skip(f"DuckDB iceberg/httpfs extension unavailable offline: {exc}")
+    return con
+
+
+def test_v68_sidecar_duckdb_iceberg_scan_and_metadata_all_16_tables(tmp_path: Path) -> None:
+    """ss-olop: DuckDB iceberg_scan() and iceberg_metadata() succeed with exact rows & list values on all 16 v68 tables."""
+    con = _connect_duckdb_with_iceberg(require_httpfs=False)
+    try:
+        export_dir, manifest = _build_realistic_v68_16_table_export(tmp_path / "local-file")
+        pub = ds.validate_publication_manifest(manifest, public_dir=export_dir)
+        out_dir = tmp_path / "local-file" / "sidecar"
+        sidecar = ds.build_sidecar_bundle(
+            pub,
+            output_dir=out_dir / "catalog",
+            bundle_dir=out_dir,
+            bucket="spicy-regs",
+            verify_schema_parity=True,
+        )
+        pointer = json.loads((out_dir / "current.json").read_bytes())
+        rel_prefix = pointer["release_id"][:16]
+        assert len(pointer["iceberg_snapshots"]) == 16
+
+        # 1. Pure local file:// verification (requires only LOAD iceberg, no httpfs)
+        file_mirror = tmp_path / "file-mirror"
+        for snap in pointer["iceberg_snapshots"]:
+            tname = snap["table_name"]
+            ptbl = pub.tables[tname]
+            assert ptbl.local_path is not None
+            meta_doc = json.loads(
+                (out_dir / "iceberg" / tname / "metadata" / f"{rel_prefix}.metadata.json").read_bytes()
+            )
+            tdir = file_mirror / tname / "metadata"
+            tdir.mkdir(parents=True, exist_ok=True)
+            man_path = tdir / f"manifest-{rel_prefix}.avro"
+            ml_path = tdir / f"snap-{rel_prefix}.avro"
+            meta_path = tdir / f"{rel_prefix}.metadata.json"
+
+            man_bytes, ml_bytes = ds.build_iceberg_v2_manifest_and_list(
+                iceberg_schema=meta_doc["schemas"][0],
+                snapshot_id=meta_doc["current-snapshot-id"],
+                data_file_url=ptbl.local_path.as_uri(),
+                file_size_in_bytes=ptbl.size,
+                record_count=ptbl.rows,
+                manifest_url=man_path.as_uri(),
+                footer_stats=sidecar.footer_stats_by_table.get(tname),
+            )
+            man_path.write_bytes(man_bytes)
+            ml_path.write_bytes(ml_bytes)
+            meta_doc["location"] = (file_mirror / tname).as_uri()
+            meta_doc["snapshots"][0]["manifest-list"] = ml_path.as_uri()
+            meta_path.write_text(json.dumps(meta_doc, sort_keys=True) + "\n", encoding="utf-8")
+
+            md_rows = con.execute("SELECT * FROM iceberg_metadata(?)", [meta_path.as_uri()]).fetchall()
+            assert len(md_rows) == 1
+            scan_count = con.execute("SELECT count(*) FROM iceberg_scan(?)", [meta_path.as_uri()]).fetchone()[0]
+            assert scan_count == ptbl.rows
+
+            cols = [f["name"] for f in meta_doc["schemas"][0]["fields"]]
+            quoted_cols = ", ".join(f'"{c}"' for c in cols)
+            ice_hash = con.execute(f"SELECT bit_xor(hash({quoted_cols})) FROM iceberg_scan(?)", [meta_path.as_uri()]).fetchone()[0]
+            pq_hash = con.execute(f"SELECT bit_xor(hash({quoted_cols})) FROM read_parquet(?)", [str(ptbl.local_path)]).fetchone()[0]
+            assert ice_hash == pq_hash, f"Column value mismatch on {tname}"
+
+            if tname == "person_crosswalk":
+                pcw_lists = con.execute(
+                    "SELECT fec_candidate_ids, icpsr_ids FROM iceberg_scan(?)", [meta_path.as_uri()]
+                ).fetchall()
+                assert pcw_lists == [(["H0NY16010", "S8NY00082"], ["14858"])]
+            elif tname == "organization_crosswalk":
+                ocw_lists = con.execute(
+                    "SELECT org_id, regulations_gov_agency_codes FROM iceberg_scan(?) ORDER BY org_id",
+                    [meta_path.as_uri()],
+                ).fetchall()
+                assert ocw_lists == [
+                    ("org:0000000000000001", ["EPA", "EPA-HQ"]),
+                    ("org:0000000000000002", None),
+                ]
+    finally:
+        con.close()
+
+
+@mock_aws
+def test_v68_sidecar_duckdb_iceberg_scan_untouched_http_bundle_all_16_tables(tmp_path: Path) -> None:
+    """ss-olop: DuckDB iceberg_scan() and iceberg_metadata() read untouched publish_sidecar() HTTP artifacts across all 16 tables."""
+    con = _connect_duckdb_with_iceberg(require_httpfs=True)
+    bucket = "spicy-regs"
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket=bucket)
+    server, loopback = _start_s3_http_server(s3, bucket)
+    try:
+        export_dir, manifest = _build_realistic_v68_16_table_export(
+            tmp_path / "http-live",
+            public_base_url=loopback,
+            r2_bucket=bucket,
+        )
+        # Stage exported public Parquet tables + publication.v1.json directly into loopback moto S3
+        for entry in manifest["tables"].values():
+            rel_path = entry["path"]
+            s3.put_object(
+                Bucket=bucket,
+                Key=f"spicyentities/{rel_path}",
+                Body=(export_dir / rel_path).read_bytes(),
+                ContentType="application/vnd.apache.parquet",
+            )
+        s3.put_object(
+            Bucket=bucket,
+            Key="spicyentities/publication.v1.json",
+            Body=(export_dir / "publication.v1.json").read_bytes(),
+            ContentType="application/json",
+        )
+        fetcher = ds.AnonymousPublicFetcher(loopback, allow_insecure_http=True)
+        storage = ds.SidecarStorageAdapter(s3, bucket=bucket)
+        receipt = ds.publish_sidecar(
+            storage=storage,
+            publication_url=f"{loopback}/spicyentities/publication.v1.json",
+            public_base_url=loopback,
+            bucket=bucket,
+            fetcher=fetcher,
+            allow_insecure_http=True,
+        )
+        assert receipt["tables"] == 16
+        assert receipt["iceberg_snapshots"] == 16
+
+        ptr_bytes, _ = fetcher.fetch_url(f"{loopback}/ddk-catalogs/spicyentities/current.json")
+        pointer = json.loads(ptr_bytes)
+        assert len(pointer["iceberg_snapshots"]) == 16
+
+        for snap in pointer["iceberg_snapshots"]:
+            tname = snap["table_name"]
+            meta_url = snap["metadata_location"]
+            md_rows = con.execute("SELECT * FROM iceberg_metadata(?)", [meta_url]).fetchall()
+            assert len(md_rows) == 1
+            cnt = con.execute("SELECT count(*) FROM iceberg_scan(?)", [meta_url]).fetchone()[0]
+            assert cnt == manifest["tables"][tname]["rows"]
+
+            if tname == "person_crosswalk":
+                pcw_row = con.execute(
+                    "SELECT person_id, fec_candidate_ids, has_multiple_fec_candidates, icpsr_ids FROM iceberg_scan(?)",
+                    [meta_url],
+                ).fetchall()
+                assert pcw_row == [("person:0000000000000001", ["H0NY16010", "S8NY00082"], True, ["14858"])]
+            elif tname == "organization_crosswalk":
+                ocw_rows = con.execute(
+                    "SELECT org_id, regulations_gov_agency_codes FROM iceberg_scan(?) ORDER BY org_id",
+                    [meta_url],
+                ).fetchall()
+                assert ocw_rows == [
+                    ("org:0000000000000001", ["EPA", "EPA-HQ"]),
+                    ("org:0000000000000002", None),
+                ]
+    finally:
+        con.close()
+        server.shutdown()

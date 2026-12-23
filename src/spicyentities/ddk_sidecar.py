@@ -63,6 +63,7 @@ SIDECAR_PREFIX = "ddk-catalogs/spicyentities"
 SIDECAR_POINTER_KEY = f"{SIDECAR_PREFIX}/current.json"
 SIDECAR_RELEASES_PREFIX = f"{SIDECAR_PREFIX}/releases"
 SIDECAR_USER_AGENT = "spicyentities-ddk-sidecar/1.0"
+ICEBERG_METADATA_FORMAT_REVISION = "v2-partitions-507-split-133-name-mapping"
 MAX_PARQUET_FOOTER_BYTES = 128 << 20
 
 DEFAULT_PUBLIC_BASE_URL = "https://data.spicygov.ai"
@@ -3722,6 +3723,187 @@ def _read_parquet_footer_stats(
     )
 
 
+def _build_iceberg_name_mapping(iceberg_schema: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Build an Apache Iceberg v2 Name Mapping (``schema.name-mapping.default``) from a table schema.
+
+    Zero-copy public Parquet files do not embed Parquet ``field_id`` metadata; Iceberg engines
+    (including DuckDB ``iceberg_scan()``) require ``schema.name-mapping.default`` in table
+    properties to resolve un-ID'd Parquet columns and list elements to their Iceberg field IDs.
+    """
+
+    def _entry_for_type(field_id: int, names: list[str], ftype: Any) -> dict[str, Any]:
+        entry: dict[str, Any] = {"field-id": int(field_id), "names": names}
+        if isinstance(ftype, Mapping):
+            tname = ftype.get("type")
+            if tname == "struct":
+                sub_fields = [
+                    _entry_for_type(int(sub["id"]), [str(sub["name"])], sub.get("type"))
+                    for sub in (ftype.get("fields") or ())
+                    if isinstance(sub, Mapping) and isinstance(sub.get("id"), int) and "name" in sub
+                ]
+                if sub_fields:
+                    entry["fields"] = sub_fields
+            elif tname == "list" and isinstance(ftype.get("element-id"), int):
+                entry["fields"] = [_entry_for_type(int(ftype["element-id"]), ["element"], ftype.get("element"))]
+            elif tname == "map":
+                map_children: list[dict[str, Any]] = []
+                if isinstance(ftype.get("key-id"), int):
+                    map_children.append(_entry_for_type(int(ftype["key-id"]), ["key"], ftype.get("key")))
+                if isinstance(ftype.get("value-id"), int):
+                    map_children.append(_entry_for_type(int(ftype["value-id"]), ["value"], ftype.get("value")))
+                if map_children:
+                    entry["fields"] = map_children
+        return entry
+
+    return [
+        _entry_for_type(int(field["id"]), [str(field["name"])], field.get("type"))
+        for field in (iceberg_schema.get("fields") or ())
+        if isinstance(field, Mapping) and isinstance(field.get("id"), int) and "name" in field
+    ]
+
+
+def _unwrap_nullable_avro_type(avro_type: Any) -> tuple[bool, Any]:
+    """Return ``(is_nullable_union, non_null_branch)`` for an Avro field type."""
+    if isinstance(avro_type, list):
+        has_null = "null" in avro_type
+        non_null = [branch for branch in avro_type if branch != "null"]
+        if len(non_null) == 1:
+            return has_null, non_null[0]
+        return has_null, None
+    return False, avro_type
+
+
+def _validate_iceberg_manifest_avro_schema(avro_schema: Any, *, table_name: str) -> list[str]:
+    """Validate Iceberg v2 ``manifest_entry`` Avro schema requirements needed by Iceberg engines."""
+    violations: list[str] = []
+    if not isinstance(avro_schema, Mapping) or avro_schema.get("type") != "record":
+        return [f"Iceberg Avro manifest for {table_name!r} has invalid top-level Avro record schema"]
+    top_fields = {
+        str(f.get("name")): f
+        for f in (avro_schema.get("fields") or ())
+        if isinstance(f, Mapping) and f.get("name")
+    }
+    data_file_field = top_fields.get("data_file")
+    if not isinstance(data_file_field, Mapping) or data_file_field.get("field-id") != 2:
+        return [f"Iceberg Avro manifest for {table_name!r} is missing data_file (field-id 2)"]
+    _, df_type = _unwrap_nullable_avro_type(data_file_field.get("type"))
+    if not isinstance(df_type, Mapping) or df_type.get("type") != "record":
+        return [f"Iceberg Avro manifest for {table_name!r} data_file must be an Avro record"]
+    df_fields = {
+        str(f.get("name")): f
+        for f in (df_type.get("fields") or ())
+        if isinstance(f, Mapping) and f.get("name")
+    }
+    split_field = df_fields.get("split_offsets")
+    if not isinstance(split_field, Mapping) or split_field.get("field-id") != 132:
+        violations.append(
+            f"Iceberg Avro manifest for {table_name!r} is missing data_file.split_offsets (field-id 132)"
+        )
+    else:
+        is_nullable, split_arr = _unwrap_nullable_avro_type(split_field.get("type"))
+        if (
+            not is_nullable
+            or not isinstance(split_arr, Mapping)
+            or split_arr.get("type") != "array"
+            or split_arr.get("element-id") != 133
+            or split_arr.get("items") != "long"
+        ):
+            violations.append(
+                f"Iceberg Avro manifest for {table_name!r} data_file.split_offsets (132) "
+                "must declare nullable array<long> with element-id 133"
+            )
+    return violations
+
+
+def _validate_iceberg_manifest_list_avro_schema(avro_schema: Any, *, table_name: str) -> list[str]:
+    """Validate Iceberg v2 ``manifest_file`` Avro schema including optional ``partitions`` (507/508)."""
+    violations: list[str] = []
+    if not isinstance(avro_schema, Mapping) or avro_schema.get("type") != "record":
+        return [f"Iceberg Avro manifest_list for {table_name!r} has invalid top-level Avro record schema"]
+    fields = {
+        str(f.get("name")): f
+        for f in (avro_schema.get("fields") or ())
+        if isinstance(f, Mapping) and f.get("name")
+    }
+    partitions_field = fields.get("partitions")
+    if not isinstance(partitions_field, Mapping) or partitions_field.get("field-id") != 507:
+        return [
+            f"Iceberg Avro manifest_list for {table_name!r} is missing optional partitions field (field-id 507)"
+        ]
+    if "default" not in partitions_field or partitions_field.get("default") is not None:
+        violations.append(
+            f"Iceberg Avro manifest_list for {table_name!r} partitions (field-id 507) must have default null"
+        )
+    is_nullable, part_arr = _unwrap_nullable_avro_type(partitions_field.get("type"))
+    if (
+        not is_nullable
+        or not isinstance(part_arr, Mapping)
+        or part_arr.get("type") != "array"
+        or part_arr.get("element-id") != 508
+    ):
+        violations.append(
+            f"Iceberg Avro manifest_list for {table_name!r} partitions (field-id 507) "
+            "must declare nullable array with element-id 508"
+        )
+        return violations
+    items_rec = part_arr.get("items")
+    if not isinstance(items_rec, Mapping) or items_rec.get("type") != "record":
+        violations.append(
+            f"Iceberg Avro manifest_list for {table_name!r} partitions element-id 508 must be a field_summary record"
+        )
+        return violations
+    summary_fields = {
+        str(f.get("name")): f
+        for f in (items_rec.get("fields") or ())
+        if isinstance(f, Mapping) and f.get("name")
+    }
+    expected_summary_specs = (
+        ("contains_null", 509, False, "boolean"),
+        ("contains_nan", 518, True, "boolean"),
+        ("lower_bound", 510, True, "bytes"),
+        ("upper_bound", 511, True, "bytes"),
+    )
+    for fname, fid, expect_nullable, expect_prim in expected_summary_specs:
+        fspec = summary_fields.get(fname)
+        if not isinstance(fspec, Mapping) or fspec.get("field-id") != fid:
+            violations.append(
+                f"Iceberg Avro manifest_list for {table_name!r} partitions.r508 missing {fname} (field-id {fid})"
+            )
+            continue
+        f_nullable, f_inner = _unwrap_nullable_avro_type(fspec.get("type"))
+        if f_nullable != expect_nullable or f_inner != expect_prim:
+            violations.append(
+                f"Iceberg Avro manifest_list for {table_name!r} partitions.r508.{fname} (field-id {fid}) "
+                f"has invalid type {fspec.get('type')!r}"
+            )
+    return violations
+
+
+def _validate_iceberg_name_mapping(
+    meta_doc: Mapping[str, Any],
+    expected_schema: Mapping[str, Any],
+    *,
+    table_name: str,
+) -> list[str]:
+    """Validate ``properties['schema.name-mapping.default']`` in Iceberg v2 ``metadata.json``."""
+    props = meta_doc.get("properties")
+    if not isinstance(props, Mapping):
+        return [f"Iceberg table metadata.json for {table_name!r} is missing properties['schema.name-mapping.default']"]
+    raw_mapping = props.get("schema.name-mapping.default")
+    if not isinstance(raw_mapping, str) or not raw_mapping.strip():
+        return [f"Iceberg table metadata.json for {table_name!r} is missing properties['schema.name-mapping.default']"]
+    try:
+        parsed_mapping = json.loads(raw_mapping)
+    except ValueError as exc:
+        return [f"Iceberg table metadata.json for {table_name!r} has invalid schema.name-mapping.default JSON: {exc}"]
+    expected_mapping = _build_iceberg_name_mapping(expected_schema)
+    if parsed_mapping != expected_mapping:
+        return [
+            f"Iceberg table metadata.json for {table_name!r} schema.name-mapping.default disagrees with schemas[0]"
+        ]
+    return []
+
+
 def build_iceberg_v2_manifest_and_list(
     *,
     iceberg_schema: Mapping[str, Any],
@@ -3776,7 +3958,7 @@ def build_iceberg_v2_manifest_and_list(
                         },
                         {
                             "name": "split_offsets",
-                            "type": ["null", {"type": "array", "items": "long"}],
+                            "type": ["null", {"type": "array", "element-id": 133, "items": "long"}],
                             "default": None,
                             "field-id": 132,
                         },
@@ -3840,6 +4022,28 @@ def build_iceberg_v2_manifest_and_list(
             {"name": "added_rows_count", "type": "long", "field-id": 512},
             {"name": "existing_rows_count", "type": "long", "field-id": 513},
             {"name": "deleted_rows_count", "type": "long", "field-id": 514},
+            {
+                "name": "partitions",
+                "type": [
+                    "null",
+                    {
+                        "type": "array",
+                        "element-id": 508,
+                        "items": {
+                            "type": "record",
+                            "name": "r508",
+                            "fields": [
+                                {"name": "contains_null", "type": "boolean", "field-id": 509},
+                                {"name": "contains_nan", "type": ["null", "boolean"], "default": None, "field-id": 518},
+                                {"name": "lower_bound", "type": ["null", "bytes"], "default": None, "field-id": 510},
+                                {"name": "upper_bound", "type": ["null", "bytes"], "default": None, "field-id": 511},
+                            ],
+                        },
+                    },
+                ],
+                "default": None,
+                "field-id": 507,
+            },
         ],
     }
     manifest_list_record = b"".join(
@@ -3857,6 +4061,7 @@ def build_iceberg_v2_manifest_and_list(
             _avro_encode_long(record_count),  # added_rows_count
             _avro_encode_long(0),  # existing_rows_count
             _avro_encode_long(0),  # deleted_rows_count
+            _avro_encode_union(1, _avro_encode_array(())),  # partitions = [] for unpartitioned spec-id 0
         ]
     )
     manifest_list_bytes = _avro_encode_ocf(
@@ -3869,6 +4074,96 @@ def build_iceberg_v2_manifest_and_list(
         },
     )
     return manifest_bytes, manifest_list_bytes
+
+
+def decode_iceberg_manifest_list(manifest_list_bytes: bytes) -> list[dict[str, Any]]:
+    """Decode ``manifest_file`` entries (including optional ``partitions`` summaries) from an Avro manifest list."""
+    parsed = inspect_avro_ocf_header(manifest_list_bytes)
+    field_names = {
+        str(f.get("name"))
+        for f in (parsed["schema"].get("fields") or ())
+        if isinstance(f, Mapping) and f.get("name")
+    }
+    has_partitions = "partitions" in field_names
+    out: list[dict[str, Any]] = []
+    for block in parsed["blocks"]:
+        view = memoryview(block)
+        pos = 0
+        while pos < len(view):
+            mp_bytes, pos = _avro_read_bytes(view, pos)
+            mlen, pos = _avro_read_long(view, pos)
+            pspec_id, pos = _avro_read_long(view, pos)
+            content, pos = _avro_read_long(view, pos)
+            seq_num, pos = _avro_read_long(view, pos)
+            min_seq_num, pos = _avro_read_long(view, pos)
+            added_snap_id, pos = _avro_read_long(view, pos)
+            added_files, pos = _avro_read_long(view, pos)
+            existing_files, pos = _avro_read_long(view, pos)
+            deleted_files, pos = _avro_read_long(view, pos)
+            added_rows, pos = _avro_read_long(view, pos)
+            existing_rows, pos = _avro_read_long(view, pos)
+            deleted_rows, pos = _avro_read_long(view, pos)
+            partitions: list[dict[str, Any]] | None = None
+            if has_partitions:
+                u, pos = _avro_read_long(view, pos)
+                if u == 1:
+                    partitions = []
+                    while True:
+                        cnt, pos = _avro_read_long(view, pos)
+                        if cnt == 0:
+                            break
+                        if cnt < 0:
+                            cnt = -cnt
+                            _, pos = _avro_read_long(view, pos)
+                        for _i in range(cnt):
+                            if pos >= len(view):
+                                raise SidecarError("Truncated Avro partitions.r508 record")
+                            contains_null = bool(view[pos])
+                            pos += 1
+                            u_nan, pos = _avro_read_long(view, pos)
+                            contains_nan: bool | None = None
+                            if u_nan == 1:
+                                if pos >= len(view):
+                                    raise SidecarError("Truncated Avro partitions.r508.contains_nan")
+                                contains_nan = bool(view[pos])
+                                pos += 1
+                            u_lo, pos = _avro_read_long(view, pos)
+                            lower_bound: bytes | None = None
+                            if u_lo == 1:
+                                lower_bound, pos = _avro_read_bytes(view, pos)
+                            u_hi, pos = _avro_read_long(view, pos)
+                            upper_bound: bytes | None = None
+                            if u_hi == 1:
+                                upper_bound, pos = _avro_read_bytes(view, pos)
+                            partitions.append(
+                                {
+                                    "contains_null": contains_null,
+                                    "contains_nan": contains_nan,
+                                    "lower_bound": lower_bound,
+                                    "upper_bound": upper_bound,
+                                }
+                            )
+                elif u != 0:
+                    raise SidecarError(f"Invalid Avro union branch {u} for manifest_list.partitions")
+            out.append(
+                {
+                    "manifest_path": mp_bytes.decode("utf-8"),
+                    "manifest_length": mlen,
+                    "partition_spec_id": pspec_id,
+                    "content": content,
+                    "sequence_number": seq_num,
+                    "min_sequence_number": min_seq_num,
+                    "added_snapshot_id": added_snap_id,
+                    "added_files_count": added_files,
+                    "existing_files_count": existing_files,
+                    "deleted_files_count": deleted_files,
+                    "added_rows_count": added_rows,
+                    "existing_rows_count": existing_rows,
+                    "deleted_rows_count": deleted_rows,
+                    "partitions": partitions,
+                }
+            )
+    return out
 
 
 def decode_iceberg_manifest_data_files(manifest_bytes: bytes) -> list[dict[str, Any]]:
@@ -5166,12 +5461,15 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
             if not rkey.startswith(required_sidecar_prefix):
                 violations.append(f"Iceberg snapshot remote_key {rkey!r} outside {required_sidecar_prefix!r}")
 
-    # 4. Inspect EVERY Iceberg v2 Avro manifest data_file URL and leaf field-ID stats alignment
+    # 4. Inspect EVERY Iceberg v2 metadata.json name mapping and Avro manifest/manifest-list artifact
     iceberg_meta_by_table: dict[str, dict[str, Any]] = {}
     for snap in sidecar.bundle.iceberg_snapshots:
         if snap.metadata_bytes is not None:
             iceberg_meta_by_table[snap.table_name] = json.loads(snap.metadata_bytes)
 
+    manifest_art_by_table: dict[str, IcebergAvroArtifact] = {
+        art.table_name: art for art in sidecar.iceberg_avro_artifacts if art.kind == "manifest"
+    }
     avro_tables_seen: dict[str, set[str]] = {}
     for art in sidecar.iceberg_avro_artifacts:
         if not art.remote_key.startswith(required_sidecar_prefix):
@@ -5182,7 +5480,32 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
             violations.append(f"Forbidden table in Avro artifact: {art.table_name!r}")
         avro_tables_seen.setdefault(art.table_name, set()).add(art.kind)
         ocf_info = inspect_avro_ocf_header(art.data)
-        if art.kind == "manifest":
+        if art.kind == "manifest_list":
+            violations.extend(
+                _validate_iceberg_manifest_list_avro_schema(ocf_info["schema"], table_name=art.table_name)
+            )
+            ml_entries = decode_iceberg_manifest_list(art.data)
+            if len(ml_entries) != 1:
+                violations.append(
+                    f"Iceberg manifest_list for {art.table_name!r} has {len(ml_entries)} manifest entries, expected 1"
+                )
+            else:
+                expected_man = manifest_art_by_table.get(art.table_name)
+                if expected_man is not None:
+                    if ml_entries[0]["manifest_path"] != expected_man.url:
+                        violations.append(
+                            f"Iceberg manifest_list for {art.table_name!r} manifest_path "
+                            f"{ml_entries[0]['manifest_path']!r} != {expected_man.url!r}"
+                        )
+                    if ml_entries[0]["manifest_length"] != len(expected_man.data):
+                        violations.append(
+                            f"Iceberg manifest_list for {art.table_name!r} manifest_length "
+                            f"{ml_entries[0]['manifest_length']} != {len(expected_man.data)}"
+                        )
+        elif art.kind == "manifest":
+            violations.extend(
+                _validate_iceberg_manifest_avro_schema(ocf_info["schema"], table_name=art.table_name)
+            )
             meta_doc = iceberg_meta_by_table.get(art.table_name)
             meta_schemas = meta_doc.get("schemas") if isinstance(meta_doc, Mapping) else None
             expected_iceberg_schema: Mapping[str, Any] | None = None
@@ -5198,6 +5521,10 @@ def audit_sidecar_bundle(sidecar: SidecarBundle) -> dict[str, Any]:
                     violations.append(
                         f"Iceberg table metadata.json schema for {art.table_name!r} has no primitive leaf field IDs"
                     )
+                assert meta_doc is not None
+                violations.extend(
+                    _validate_iceberg_name_mapping(meta_doc, expected_iceberg_schema, table_name=art.table_name)
+                )
             manifest_schema_raw = ocf_info["metadata"].get("schema")
             if not isinstance(manifest_schema_raw, str) or not manifest_schema_raw.strip():
                 violations.append(
@@ -5582,6 +5909,7 @@ def build_sidecar_bundle(
         "audience": DEFAULT_AUDIENCE,
         "source_release_id": publication.release_id,
         "source_lock_sha256": publication.lock_sha256,
+        "iceberg_format_revision": ICEBERG_METADATA_FORMAT_REVISION,
         "sidecar_prefix": clean_prefix,
         "public_base_url": clean_base,
         "bucket": bucket,
@@ -5687,11 +6015,25 @@ def build_sidecar_bundle(
             include_bytes=True,
             default_integer="long",
         )
+        assert snap.metadata_bytes is not None
+        iceberg_meta_doc = json.loads(snap.metadata_bytes)
+        iceberg_props = dict(iceberg_meta_doc.get("properties") or {})
+        iceberg_props["schema.name-mapping.default"] = json_dumps(
+            _build_iceberg_name_mapping(iceberg_meta_doc["schemas"][0]),
+            sort_keys=True,
+        )
+        iceberg_meta_doc["properties"] = iceberg_props
+        meta_bytes_with_mapping = (json_dumps(iceberg_meta_doc, sort_keys=True) + "\n").encode("utf-8")
+        snap = dp.IcebergTableSnapshotSpec.from_metadata(
+            meta_bytes_with_mapping,
+            metadata_location=meta_loc,
+            table_name=tname,
+            include_bytes=True,
+            remote_rel_key=rel_meta_key,
+        )
         iceberg_specs.append(snap)
         iceberg_by_table[tname] = snap
 
-        assert snap.metadata_bytes is not None
-        iceberg_meta_doc = json.loads(snap.metadata_bytes)
         manifest_bytes, manifest_list_bytes = build_iceberg_v2_manifest_and_list(
             iceberg_schema=iceberg_meta_doc["schemas"][0],
             snapshot_id=snapshot_id,
@@ -6463,11 +6805,24 @@ def verify_local_bundle(bundle_dir: Path | str, *, public_base_url: str = DEFAUL
         valid_leaf_ids = set(_iceberg_schema_leaf_field_ids(expected_iceberg_schema))
         if not valid_leaf_ids:
             raise SidecarError(f"Iceberg table metadata.json for {tname!r} has no primitive leaf field IDs")
+        nm_violations = _validate_iceberg_name_mapping(meta_doc, expected_iceberg_schema, table_name=tname)
+        if nm_violations:
+            raise SidecarError(nm_violations[0])
         rel_list = f"iceberg/{tname}/metadata/snap-{pointer_doc['release_id'][:16]}.avro"
         rel_man = f"iceberg/{tname}/metadata/manifest-{pointer_doc['release_id'][:16]}.avro"
-        inspect_avro_ocf_header((root / rel_list).read_bytes())
+        ml_bytes = (root / rel_list).read_bytes()
+        ml_ocf = inspect_avro_ocf_header(ml_bytes)
+        ml_schema_violations = _validate_iceberg_manifest_list_avro_schema(ml_ocf["schema"], table_name=tname)
+        if ml_schema_violations:
+            raise SidecarError(ml_schema_violations[0])
+        ml_entries = decode_iceberg_manifest_list(ml_bytes)
+        if len(ml_entries) != 1:
+            raise SidecarError(f"Iceberg Avro manifest_list for {tname!r} has {len(ml_entries)} entries, expected 1")
         man_bytes = (root / rel_man).read_bytes()
         man_ocf = inspect_avro_ocf_header(man_bytes)
+        man_schema_violations = _validate_iceberg_manifest_avro_schema(man_ocf["schema"], table_name=tname)
+        if man_schema_violations:
+            raise SidecarError(man_schema_violations[0])
         man_schema_raw = man_ocf["metadata"].get("schema")
         if not isinstance(man_schema_raw, str) or not man_schema_raw.strip():
             raise SidecarError(f"Iceberg Avro manifest for {tname!r} is missing required OCF 'schema' metadata")
@@ -6488,6 +6843,11 @@ def verify_local_bundle(bundle_dir: Path | str, *, public_base_url: str = DEFAUL
                     raise SidecarError(
                         f"Iceberg Avro manifest {metric_name} for {tname!r} contains non-leaf field ID(s): {bad_fids}"
                     )
+        if ml_entries[0]["manifest_length"] != len(man_bytes):
+            raise SidecarError(
+                f"Iceberg Avro manifest_list for {tname!r} manifest_length "
+                f"{ml_entries[0]['manifest_length']} != manifest-{pointer_doc['release_id'][:16]}.avro ({len(man_bytes)} bytes)"
+            )
         avro_checked += 2
 
     return {
@@ -6575,7 +6935,13 @@ def verify_live_sidecar(
             raise SidecarError(f"Live Iceberg snapshot contains forbidden table {tname!r}")
         ml_url = str(snap.get("manifest_list") or "")
         ml_bytes, _ = active_fetcher.fetch_url(ml_url)
-        inspect_avro_ocf_header(ml_bytes)
+        ml_ocf = inspect_avro_ocf_header(ml_bytes)
+        ml_schema_violations = _validate_iceberg_manifest_list_avro_schema(ml_ocf["schema"], table_name=tname)
+        if ml_schema_violations:
+            raise SidecarError(ml_schema_violations[0])
+        ml_entries = decode_iceberg_manifest_list(ml_bytes)
+        if len(ml_entries) != 1:
+            raise SidecarError(f"Live Iceberg manifest_list for {tname!r} has {len(ml_entries)} entries, expected 1")
         manifest_lists_verified += 1
     for lt in manifest_doc.get("logical_tables") or ():
         for m in lt.get("members") or ():

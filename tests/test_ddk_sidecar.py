@@ -3180,3 +3180,140 @@ def test_v2_multipart_sharded_sidecar_csr_and_duckdb_iceberg_scan(tmp_path: Path
         if server is not None:
             server.shutdown()
             server.server_close()
+
+
+def test_v2_fail_closed_audits_manifest_validation_and_bucket_cap(tmp_path: Path) -> None:
+    """P1-3, P1-5, P2-7 regressions: tampered CSR nodes, v2 search shards, duplicate v2 table shards, bad v2 manifests, and >100 shard cap all fail closed."""
+    from copy import deepcopy
+    from hashlib import sha256
+    import shutil
+
+    base_url = "https://data.spicygov.ai"
+    export_dir, _ = _build_realistic_v68_16_table_export(
+        tmp_path / "clean-v2",
+        public_base_url=base_url,
+        emit_v2=True,
+        shard_max_bytes=1024,
+        emit_graph_artifacts=True,
+        multi_part_relationships=True,
+    )
+    verified = pp.verify_export_dir(export_dir)
+    v2_clean = verified["manifestV2"]
+    rel_dir = export_dir / v2_clean["prefix"]
+
+    # --- P1-3a: Tampered graph_nodes.parquet containing a private/internal entity ID fails audit_export_dir() ---
+    bad_graph_dir = tmp_path / "bad-graph"
+    shutil.copytree(rel_dir, bad_graph_dir)
+    gn_path = bad_graph_dir / "graph_nodes.parquet"
+    gn_tbl = pq.read_table(gn_path)
+    gn_rows = gn_tbl.to_pylist()
+    gn_rows[0]["entity_id"] = "person:deadbeefdeadbeef"
+    pq.write_table(pa.Table.from_pylist(gn_rows, schema=gn_tbl.schema), gn_path, compression="zstd")
+    with pytest.raises(pp.PrivacyAuditError, match="graph_nodes.parquet.entity_id"):
+        pp.audit_export_dir(bad_graph_dir, require_search_entities=True)
+
+    # --- P1-3b: Tampered v2 search shard containing a non-publishable entity_id fails audit_export_dir() ---
+    bad_se_dir = tmp_path / "bad-v2-search"
+    shutil.copytree(rel_dir, bad_se_dir)
+    se_shard = next((bad_se_dir / "search_entities").glob("source_id=people/shard_bucket=00/part-*.parquet"))
+    se_tbl = pq.read_table(se_shard)
+    se_rows = se_tbl.to_pylist()
+    se_rows[0]["entity_id"] = "person:deadbeefdeadbeef"
+    se_rows[0]["member_key"] = "person:deadbeefdeadbeef"
+    se_rows[0]["identifiers"] = ["person:deadbeefdeadbeef"]
+    se_shard.unlink()
+    tmp_se = se_shard.parent / "part-tmp.parquet"
+    pq.write_table(pa.Table.from_pylist(se_rows, schema=se_tbl.schema), tmp_se, compression="zstd")
+    new_sha12 = sha256(tmp_se.read_bytes()).hexdigest()[:12]
+    tmp_se.rename(se_shard.parent / f"part-{new_sha12}.parquet")
+    with pytest.raises(pp.PrivacyAuditError, match="non-publishable person_id"):
+        pp.audit_export_dir(bad_se_dir, require_search_entities=True)
+
+    # --- P1-3c: Duplicate (dom_val, shard_bucket) inside v2_table_shards fails audit_export_dir() ---
+    dup_tbl_dir = tmp_path / "dup-v2-table"
+    shutil.copytree(rel_dir, dup_tbl_dir)
+    pr_shard = next((dup_tbl_dir / "projected_relationships").glob("relationship_type=committee_member/shard_bucket=00/part-*.parquet"))
+    pr_tbl = pq.read_table(pr_shard)
+    extra_tmp = pr_shard.parent / "extra.parquet"
+    pq.write_table(pr_tbl.slice(0, 0), extra_tmp, compression="zstd")
+    extra_sha12 = sha256(extra_tmp.read_bytes()).hexdigest()[:12]
+    extra_tmp.rename(pr_shard.parent / f"part-{extra_sha12}.parquet")
+    with pytest.raises(pp.PrivacyAuditError, match="duplicate"):
+        pp.audit_export_dir(dup_tbl_dir, require_search_entities=True)
+
+    # --- P1-5 (ddk_sidecar.validate_publication_manifest): strict v2 path/url, sha256, searchEntities, graphArtifacts ---
+    m = deepcopy(v2_clean)
+    m["tables"]["people"]["parts"][0].pop("path")
+    with pytest.raises(ds.SidecarError, match="path"):
+        ds.validate_publication_manifest(m, public_base_url=base_url)
+
+    m = deepcopy(v2_clean)
+    m["tables"]["people"]["parts"][0]["path"] = f"{v2_clean['prefix']}/organizations.parquet"
+    with pytest.raises(ds.SidecarError, match="path|end with"):
+        ds.validate_publication_manifest(m, public_base_url=base_url)
+
+    m = deepcopy(v2_clean)
+    m["tables"]["people"]["sha256"] = "0" * 64
+    with pytest.raises(ds.SidecarError, match="top-level sha256"):
+        ds.validate_publication_manifest(m, public_base_url=base_url)
+
+    m = deepcopy(v2_clean)
+    m["searchEntities"]["parts"][0]["partitionValues"] = "not-a-mapping"
+    with pytest.raises(ds.SidecarError, match="partitionValues must be a JSON object"):
+        ds.validate_publication_manifest(m, public_base_url=base_url)
+
+    m = deepcopy(v2_clean)
+    m["searchEntities"]["parts"][0]["partitionValues"] = {"source_id": "people"}
+    with pytest.raises(ds.SidecarError, match="partitionValues keys"):
+        ds.validate_publication_manifest(m, public_base_url=base_url)
+
+    m = deepcopy(v2_clean)
+    m["searchEntities"]["parts"][1]["partId"] = m["searchEntities"]["parts"][0]["partId"]
+    with pytest.raises(ds.SidecarError, match="duplicate partId"):
+        ds.validate_publication_manifest(m, public_base_url=base_url)
+
+    m = deepcopy(v2_clean)
+    m["graphArtifacts"]["nodes"].pop("url")
+    with pytest.raises(ds.SidecarError, match="graphArtifacts.nodes"):
+        ds.validate_publication_manifest(m, public_base_url=base_url)
+
+    # --- P1-5 (publish_public.verify_export_dir): v2 audience, empty parts, misaligned URL ---
+    bad_ver_dir = tmp_path / "bad-verify-v2"
+    shutil.copytree(export_dir, bad_ver_dir)
+    v2_file = bad_ver_dir / "publication.v2.json"
+
+    m = deepcopy(v2_clean)
+    m["searchEntities"]["audience"] = "internal_evidence_only"
+    v2_file.write_text(json.dumps(m), encoding="utf-8")
+    with pytest.raises(pp.PrivacyAuditError, match="searchEntities audience"):
+        pp.verify_export_dir(bad_ver_dir)
+
+    m = deepcopy(v2_clean)
+    m["searchEntities"]["parts"] = []
+    v2_file.write_text(json.dumps(m), encoding="utf-8")
+    with pytest.raises(ValueError, match="non-empty parts"):
+        pp.verify_export_dir(bad_ver_dir)
+
+    m = deepcopy(v2_clean)
+    m["tables"]["people"]["parts"][0]["url"] = f"{base_url}/spicyentities/wrong/people.parquet"
+    v2_file.write_text(json.dumps(m), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"\.url"):
+        pp.verify_export_dir(bad_ver_dir)
+
+    # --- P2-7: >100 shards in a single partition fails closed before emitting 3-digit bucket "100" ---
+    many_rows = pa.table({
+        "org_kind": pa.array(["company"] * 105, type=pa.string()),
+        "org_id": pa.array([f"org:{i:016x}" for i in range(105)], type=pa.string()),
+    })
+    with pytest.raises(ValueError, match="max 100"):
+        pp._write_sharded_public_table(
+            many_rows,
+            table_name="organizations",
+            domain_col="org_kind",
+            sort_keys=("org_id",),
+            release_dir=tmp_path / "shard-cap",
+            rel_prefix="releases/cap",
+            clean_base=f"{base_url}/spicyentities",
+            max_shard_bytes=1,
+            written_hashes={},
+        )

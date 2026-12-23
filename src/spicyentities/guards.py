@@ -693,20 +693,24 @@ SELECT COUNT(*) AS violations FROM (
         f"SELECT COUNT(*) AS violations FROM entity_identifiers WHERE CASE source_system {branches} ELSE FALSE END",
     ))
 
-    # (3) entity_kind agrees with the populated id column and the id prefix (Tier-1 + Tier-2 ref_ prefixes).
+    # (3) entity_kind agrees with the populated id column and exact 16-hex Tier-1 / Tier-2 id grammar.
     rules.append(_rule(
         "guard:entity-kind-id-column",
-        "Person identifiers fill person_id only and organization identifiers org_id only; every entity_id carries its kind's prefix (person:/ref_person: or org:/ref_org:).",
+        "Person identifiers fill person_id only and organization identifiers org_id only; every entity_id matches ^(person|ref_person):[0-9a-f]{16}$ or ^(org|ref_org):[0-9a-f]{16}$.",
         """
 SELECT
   (SELECT COUNT(*) FROM entity_identifiers
-   WHERE (entity_kind = 'person' AND (person_id IS NULL OR org_id IS NOT NULL))
-      OR (entity_kind = 'organization' AND (org_id IS NULL OR person_id IS NOT NULL)))
+   WHERE NOT ((entity_kind = 'person' AND org_id IS NULL AND person_id IS NOT NULL AND regexp_like(person_id, '^(person|ref_person):[0-9a-f]{16}$'))
+           OR (entity_kind = 'organization' AND person_id IS NULL AND org_id IS NOT NULL AND regexp_like(org_id, '^(org|ref_org):[0-9a-f]{16}$'))))
+  + (SELECT COUNT(*) FROM people
+     WHERE person_id IS NULL OR NOT regexp_like(person_id, '^(person|ref_person):[0-9a-f]{16}$'))
+  + (SELECT COUNT(*) FROM organizations
+     WHERE org_id IS NULL OR NOT regexp_like(org_id, '^(org|ref_org):[0-9a-f]{16}$'))
   + (SELECT COUNT(*) FROM (
 """ + _ENTITY_REFS + """
      ) AS ids
-     WHERE NOT ((entity_kind = 'person' AND (starts_with(entity_id, 'person:') OR starts_with(entity_id, 'ref_person:')))
-             OR (entity_kind = 'organization' AND (starts_with(entity_id, 'org:') OR starts_with(entity_id, 'ref_org:')))))
+     WHERE NOT ((entity_kind = 'person' AND regexp_like(entity_id, '^(person|ref_person):[0-9a-f]{16}$'))
+             OR (entity_kind = 'organization' AND regexp_like(entity_id, '^(org|ref_org):[0-9a-f]{16}$'))))
   AS violations
 """,
     ))

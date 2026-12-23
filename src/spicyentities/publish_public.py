@@ -2762,10 +2762,12 @@ def _audit_search_entities_parquet(
     redirects_rows: int | None = None,
     require_zstd_and_sort: bool,
     known_sha256: str | None = None,
+    expected_source_id: str | None = None,
+    label_override: str | None = None,
 ) -> tuple[int, list[str]]:
     """Fail-closed privacy, schema, key-uniqueness, and Parquet optimization audit for `search_entities/part-*.parquet`."""
     violations: list[str] = []
-    label = f"{SEARCH_ENTITIES_DIR}/{path.name}"
+    label = label_override or f"{SEARCH_ENTITIES_DIR}/{path.name}"
 
     m = _SEARCH_PART_FILENAME_RE.fullmatch(path.name)
     if m is None:
@@ -2821,6 +2823,10 @@ def _audit_search_entities_parquet(
             bad_sids = sorted(distinct_sids - SEARCH_ENTITIES_SOURCES)
             if bad_sids:
                 violations.append(f"{label}: unexpected source_id value(s): {bad_sids}")
+            if expected_source_id is not None and distinct_sids != {expected_source_id}:
+                violations.append(
+                    f"{label}: contains source_id value(s) {sorted(distinct_sids)} != expected {expected_source_id!r}"
+                )
 
         if mk.null_count > 0:
             violations.append(f"{label}: contains NULL member_key values")
@@ -2853,7 +2859,7 @@ def _audit_search_entities_parquet(
 
             org_mask = pc.equal(sid, "organizations")
             org_count = int(pc.sum(org_mask).as_py() or 0)
-            if org_count != orgs_rows:
+            if expected_source_id is None and org_count != orgs_rows:
                 violations.append(
                     f"{label}: organizations row count {org_count} != publishable organizations.parquet {orgs_rows}"
                 )
@@ -2877,7 +2883,7 @@ def _audit_search_entities_parquet(
 
             ppl_mask = pc.equal(sid, "people")
             ppl_count = int(pc.sum(ppl_mask).as_py() or 0)
-            if ppl_count != people_rows:
+            if expected_source_id is None and ppl_count != people_rows:
                 violations.append(
                     f"{label}: people row count {ppl_count} != publishable people.parquet {people_rows}"
                 )
@@ -2901,7 +2907,7 @@ def _audit_search_entities_parquet(
 
             lbl_mask = pc.equal(sid, "entity_labels")
             lbl_count = int(pc.sum(lbl_mask).as_py() or 0)
-            if labels_rows is not None and lbl_count > labels_rows:
+            if expected_source_id is None and labels_rows is not None and lbl_count > labels_rows:
                 violations.append(
                     f"{label}: entity_labels row count {lbl_count} exceeds publishable entity_labels.parquet {labels_rows}"
                 )
@@ -2933,7 +2939,7 @@ def _audit_search_entities_parquet(
 
             id_mask = pc.equal(sid, "entity_identifiers")
             id_count = int(pc.sum(id_mask).as_py() or 0)
-            if identifiers_rows is not None and id_count > identifiers_rows:
+            if expected_source_id is None and identifiers_rows is not None and id_count > identifiers_rows:
                 violations.append(
                     f"{label}: entity_identifiers row count {id_count} exceeds publishable entity_identifiers.parquet {identifiers_rows}"
                 )
@@ -2957,7 +2963,7 @@ def _audit_search_entities_parquet(
 
             rd_mask = pc.equal(sid, "entity_redirects")
             rd_count = int(pc.sum(rd_mask).as_py() or 0)
-            if redirects_rows is not None and rd_count != redirects_rows:
+            if expected_source_id is None and redirects_rows is not None and rd_count != redirects_rows:
                 violations.append(
                     f"{label}: entity_redirects row count {rd_count} != publishable entity_redirects.parquet {redirects_rows}"
                 )
@@ -3023,14 +3029,15 @@ def _audit_search_entities_parquet(
         if row_bytes is not None and pc.any(pc.greater(row_bytes, SEARCH_MAX_ROW_TEXT_BYTES)).as_py():
             violations.append(f"{label}: row text size exceeds {SEARCH_MAX_ROW_TEXT_BYTES} bytes")
     else:
-        if orgs_rows > 0:
-            violations.append(
-                f"{label}: empty search_entities pack missing {orgs_rows} publishable organization row(s)"
-            )
-        if people_rows > 0:
-            violations.append(
-                f"{label}: empty search_entities pack missing {people_rows} publishable people row(s)"
-            )
+        if expected_source_id is None:
+            if orgs_rows > 0:
+                violations.append(
+                    f"{label}: empty search_entities pack missing {orgs_rows} publishable organization row(s)"
+                )
+            if people_rows > 0:
+                violations.append(
+                    f"{label}: empty search_entities pack missing {people_rows} publishable people row(s)"
+                )
 
     if require_zstd_and_sort:
         violations.extend(
@@ -3389,35 +3396,31 @@ def _run_audit_export_dir(
     # Check projected_relationships, relationship_episodes (rev >= 68), AND entity_relationships (if planted)
     rel_count = 0
     valid_end_kinds_arr = pa.array(EPISODE_END_KINDS, type=pa.string())
-    for rel_name in ("projected_relationships", "relationship_episodes", "entity_relationships"):
-        if rel_name not in tables:
-            continue
-        rt = tables[rel_name]
-        if rel_name == "projected_relationships":
-            rel_count = rt.num_rows
+
+    def _audit_rel_rows(rel_name: str, rt: pa.Table, file_label: str) -> None:
         if rel_name == "relationship_episodes":
             missing_ep_cols = sorted(RELATIONSHIP_EPISODES_REQUIRED_COLUMNS - set(rt.column_names))
             if missing_ep_cols:
-                violations.append(f"relationship_episodes.parquet missing required column(s): {missing_ep_cols}")
+                violations.append(f"{file_label} missing required column(s): {missing_ep_cols}")
             if "end_kind" in rt.column_names and rt.num_rows > 0:
                 ek_col = _as_string_col(rt["end_kind"])
                 bad_ek = pc.or_kleene(pc.is_null(ek_col), pc.invert(pc.is_in(ek_col, value_set=valid_end_kinds_arr)))
                 if pc.any(bad_ek).as_py():
                     bad_vals = sorted({str(v) for v in pc.unique(rt.filter(bad_ek)["end_kind"]).to_pylist()})
-                    violations.append(f"relationship_episodes.parquet contains invalid end_kind value(s): {bad_vals}")
+                    violations.append(f"{file_label} contains invalid end_kind value(s): {bad_vals}")
         if {"subject_system", "subject_identifier"} <= set(rt.column_names) and pc.any(
             _held_witness(rt["subject_system"], rt["subject_identifier"])
         ).as_py():
-            violations.append("Revised witness appearance in public relationships")
+            violations.append(f"{file_label}: Revised witness appearance in public relationships")
         if {"object_system", "object_identifier"} <= set(rt.column_names) and pc.any(
             _held_witness(rt["object_system"], rt["object_identifier"])
         ).as_py():
-            violations.append("Revised witness appearance in public relationships")
+            violations.append(f"{file_label}: Revised witness appearance in public relationships")
         if {"subject_identifier", "relationship_type"} <= set(rt.column_names) and pc.any(
             pc.and_kleene(pc.equal(rt["relationship_type"], "testified_representing"),
                           pc.is_in(rt["subject_identifier"], value_set=pa.array(REPRESENTATION_HOLDS)))
         ).as_py():
-            violations.append("Unsupported hearing representation in public relationships")
+            violations.append(f"{file_label}: Unsupported hearing representation in public relationships")
         if (
             rt.num_rows > 0
             and {"object_system", "object_identifier", "relationship_type"} <= set(rt.column_names)
@@ -3437,9 +3440,9 @@ def _run_audit_export_dir(
                 ),
             )
             if pc.any(is_disputed_uei).as_py():
-                violations.append("Disputed hearing target UEI in public relationships")
-        check_id_col(rel_name, rt, "subject_entity_id", pub_entities_arr, allow_null=False)
-        check_id_col(rel_name, rt, "object_entity_id", pub_entities_arr, allow_null=False)
+                violations.append(f"{file_label}: Disputed hearing target UEI in public relationships")
+        check_id_col(file_label.removesuffix(".parquet"), rt, "subject_entity_id", pub_entities_arr, allow_null=False)
+        check_id_col(file_label.removesuffix(".parquet"), rt, "object_entity_id", pub_entities_arr, allow_null=False)
         if (
             rt.num_rows > 0
             and "subject_entity_id" not in rt.column_names
@@ -3457,9 +3460,17 @@ def _run_audit_export_dir(
                 sk = (rt["subject_system"][idx].as_py(), rt["subject_identifier"][idx].as_py())
                 ok = (rt["object_system"][idx].as_py(), rt["object_identifier"][idx].as_py())
                 violations.append(
-                    f"{rel_name}.parquet references non-publishable/unresolved endpoint(s): {sk} -> {ok}"
+                    f"{file_label} references non-publishable/unresolved endpoint(s): {sk} -> {ok}"
                 )
-        violations.extend(_relationship_statutory_violations(rt, f"{rel_name}.parquet"))
+        violations.extend(_relationship_statutory_violations(rt, file_label))
+
+    for rel_name in ("projected_relationships", "relationship_episodes", "entity_relationships"):
+        if rel_name not in tables:
+            continue
+        rt = tables[rel_name]
+        if rel_name == "projected_relationships":
+            rel_count = rt.num_rows
+        _audit_rel_rows(rel_name, rt, f"{rel_name}.parquet")
 
     ep_tbl: pa.Table | None = None
     pr_tbl: pa.Table | None = None
@@ -3545,44 +3556,87 @@ def _run_audit_export_dir(
     # Release ALL public Arrow tables and local references before reading the large search_entities
     # Parquet table so peak audit RAM stays bounded.
     orgs_rows = orgs_tbl.num_rows
-    # Audit any v2 composite-sharded table parts & search shards present in release_dir.
+    # Audit any v2 composite-sharded table parts present in release_dir.
     for tname, shard_items in sorted(v2_table_shards.items()):
         total_shard_rows = 0
         spec_for_shard = PUBLIC_TABLE_MAP.get(tname)
-        for dom_col, dom_val, _bucket, spath in shard_items:
+        seen_shard_keys: set[tuple[str, str]] = set()
+        expected_schema = tables[tname].schema.remove_metadata() if tname in tables else None
+        if expected_schema is None:
+            violations.append(f"v2 shards present for {tname!r} without matching unsharded {tname}.parquet")
+        for dom_col, dom_val, bucket, spath in shard_items:
+            rel_s = spath.relative_to(root).as_posix()
+            skey = (dom_val, bucket)
+            if skey in seen_shard_keys:
+                violations.append(f"v2 shard duplicate ({dom_col}={dom_val!r}, shard_bucket={bucket!r}) in {tname!r}: {rel_s}")
+            seen_shard_keys.add(skey)
             sm = _SEARCH_PART_FILENAME_RE.fullmatch(spath.name)
             s_sha = (known_hashes.get(spath.resolve()) if known_hashes is not None else None) or _sha256_file(spath)
             if sm is None or sm.group(1) != s_sha[:12]:
-                violations.append(f"v2 shard {spath.relative_to(root).as_posix()} filename hash disagrees with SHA-256")
+                violations.append(f"v2 shard {rel_s} filename hash disagrees with SHA-256")
             stbl = pq.read_table(spath)
             total_shard_rows += stbl.num_rows
+            if expected_schema is not None and stbl.schema.remove_metadata() != expected_schema:
+                violations.append(f"v2 shard {rel_s} schema disagrees with {tname}.parquet")
             if "audience" in stbl.column_names and stbl.num_rows > 0:
                 bad_aud = stbl.filter(pc.or_kleene(pc.is_null(stbl["audience"]), pc.not_equal(stbl["audience"], "publishable")))
                 if bad_aud.num_rows > 0:
-                    violations.append(f"v2 shard {spath.relative_to(root).as_posix()} contains non-publishable rows")
+                    violations.append(f"v2 shard {rel_s} contains non-publishable rows")
             if dom_col not in stbl.column_names:
-                violations.append(f"v2 shard {spath.relative_to(root).as_posix()} dropped physical partition column {dom_col!r}")
+                violations.append(f"v2 shard {rel_s} dropped physical partition column {dom_col!r}")
             elif stbl.num_rows > 0:
                 bad_dom = stbl.filter(pc.or_kleene(pc.is_null(stbl[dom_col]), pc.not_equal(stbl[dom_col], dom_val)))
                 if bad_dom.num_rows > 0:
-                    violations.append(f"v2 shard {spath.relative_to(root).as_posix()} contains values outside {dom_col}={dom_val!r}")
+                    violations.append(f"v2 shard {rel_s} contains values outside {dom_col}={dom_val!r}")
+            if tname in {"projected_relationships", "relationship_episodes"}:
+                _audit_rel_rows(tname, stbl, rel_s)
+            elif tname in {"organization_crosswalk", "organizations"}:
+                check_id_col(rel_s.removesuffix(".parquet"), stbl, "org_id", pub_orgs_arr, allow_null=False)
+                if "parent_org_id" in stbl.column_names:
+                    check_id_col(rel_s.removesuffix(".parquet"), stbl, "parent_org_id", pub_orgs_arr, allow_null=True)
+            elif tname == "entity_identifiers":
+                if {"source_system", "source_identifier"} <= set(stbl.column_names) and pc.any(
+                    _held_witness(stbl["source_system"], stbl["source_identifier"])
+                ).as_py():
+                    violations.append(f"v2 shard {rel_s}: Revised witness appearance in public identifiers")
+                check_id_col(rel_s.removesuffix(".parquet"), stbl, "person_id", pub_people_arr, allow_null=True)
+                check_id_col(rel_s.removesuffix(".parquet"), stbl, "org_id", pub_orgs_arr, allow_null=True)
+                check_id_col(rel_s.removesuffix(".parquet"), stbl, "entity_id", pub_entities_arr, allow_null=False)
+            elif tname == "entity_labels":
+                check_id_col(rel_s.removesuffix(".parquet"), stbl, "entity_id", pub_entities_arr, allow_null=False)
             if require_zstd_and_sort and spec_for_shard is not None:
-                violations.extend(
-                    _check_sorted_and_stats(spath, stbl, spec_for_shard.sort_keys, spath.relative_to(root).as_posix())
-                )
+                violations.extend(_check_sorted_and_stats(spath, stbl, spec_for_shard.sort_keys, rel_s))
         if tname in tables and total_shard_rows != tables[tname].num_rows:
             violations.append(f"v2 shards for {tname!r} row count {total_shard_rows} != unsharded table rows {tables[tname].num_rows}")
 
-    for src_val, _bucket, spath in v2_search_shards:
-        sm = _SEARCH_PART_FILENAME_RE.fullmatch(spath.name)
-        s_sha = (known_hashes.get(spath.resolve()) if known_hashes is not None else None) or _sha256_file(spath)
-        if sm is None or sm.group(1) != s_sha[:12]:
-            violations.append(f"v2 search shard {spath.relative_to(root).as_posix()} filename hash disagrees with SHA-256")
-        stbl = pq.read_table(spath, columns=["source_id"])
-        if stbl.num_rows > 0:
-            bad_src = stbl.filter(pc.or_kleene(pc.is_null(stbl["source_id"]), pc.not_equal(stbl["source_id"], src_val)))
-            if bad_src.num_rows > 0:
-                violations.append(f"v2 search shard {spath.relative_to(root).as_posix()} contains source_id != {src_val!r}")
+    # Audit CSR graph artifacts (strict schema + publishable entity containment; zero private/internal nodes).
+    if graph_artifact_files:
+        from spicyentities.entity_graph import GRAPH_NODES_SCHEMA, GRAPH_TOPOLOGY_SCHEMA
+
+        missing_ga = sorted(set(GRAPH_ARTIFACT_FILENAMES) - set(graph_artifact_files))
+        if missing_ga:
+            violations.append(f"Incomplete CSR graph artifacts (missing {missing_ga})")
+        gn_num_rows: int | None = None
+        if "graph_nodes.parquet" in graph_artifact_files:
+            gn_tbl = pq.read_table(graph_artifact_files["graph_nodes.parquet"])
+            if gn_tbl.schema.remove_metadata() != GRAPH_NODES_SCHEMA:
+                violations.append("graph_nodes.parquet schema disagrees with entity_graph.GRAPH_NODES_SCHEMA")
+            else:
+                gn_num_rows = gn_tbl.num_rows
+                check_id_col("graph_nodes", gn_tbl, "entity_id", pub_entities_arr, allow_null=False)
+        if "graph_topology.parquet" in graph_artifact_files:
+            gt_tbl = pq.read_table(graph_artifact_files["graph_topology.parquet"])
+            if gt_tbl.schema.remove_metadata() != GRAPH_TOPOLOGY_SCHEMA:
+                violations.append("graph_topology.parquet schema disagrees with entity_graph.GRAPH_TOPOLOGY_SCHEMA")
+            elif gn_num_rows is not None and gt_tbl.num_rows > 0:
+                for idx_col in ("src_idx", "dst_idx"):
+                    arr = gt_tbl[idx_col]
+                    bad_idx = pc.or_kleene(
+                        pc.is_null(arr),
+                        pc.or_kleene(pc.less(arr, 0), pc.greater_equal(arr, gn_num_rows)),
+                    )
+                    if pc.any(bad_idx).as_py():
+                        violations.append(f"graph_topology.parquet.{idx_col} out of range [0, {gn_num_rows - 1}]")
 
     people_rows = people_tbl.num_rows
     labels_rows = tables["entity_labels"].num_rows if "entity_labels" in tables else None
@@ -3633,6 +3687,60 @@ def _run_audit_export_dir(
             known_sha256=search_known_sha,
         )
         violations.extend(se_violations)
+
+    if v2_search_shards:
+        seen_se_keys: set[tuple[str, str]] = set()
+        v2_se_total_rows = 0
+        v2_se_rows_by_src: dict[str, int] = {}
+        for src_val, bucket, spath in v2_search_shards:
+            rel_s = spath.relative_to(root).as_posix()
+            skey = (src_val, bucket)
+            if skey in seen_se_keys:
+                violations.append(f"v2 search shard duplicate (source_id={src_val!r}, shard_bucket={bucket!r}): {rel_s}")
+            seen_se_keys.add(skey)
+            s_known_sha = known_hashes.get(spath.resolve()) if known_hashes is not None else None
+            s_rows, s_violations = _audit_search_entities_parquet(
+                spath,
+                pub_orgs_arr=pub_orgs_arr,
+                pub_people_arr=pub_people_arr,
+                pub_entities_arr=pub_entities_arr,
+                orgs_rows=orgs_rows,
+                people_rows=people_rows,
+                labels_rows=labels_rows,
+                identifiers_rows=identifiers_rows,
+                redirects_rows=redirects_rows,
+                require_zstd_and_sort=require_zstd_and_sort,
+                known_sha256=s_known_sha,
+                expected_source_id=src_val,
+                label_override=rel_s,
+            )
+            violations.extend(s_violations)
+            v2_se_total_rows += s_rows
+            v2_se_rows_by_src[src_val] = v2_se_rows_by_src.get(src_val, 0) + s_rows
+        if search_parquet_path is not None and v2_se_total_rows != search_entities_rows:
+            violations.append(
+                f"v2 search_entities shards total rows {v2_se_total_rows} != unsharded search_entities rows {search_entities_rows}"
+            )
+        if v2_se_rows_by_src.get("organizations", 0) != orgs_rows:
+            violations.append(
+                f"v2 search_entities organizations rows {v2_se_rows_by_src.get('organizations', 0)} != publishable organizations.parquet {orgs_rows}"
+            )
+        if v2_se_rows_by_src.get("people", 0) != people_rows:
+            violations.append(
+                f"v2 search_entities people rows {v2_se_rows_by_src.get('people', 0)} != publishable people.parquet {people_rows}"
+            )
+        if redirects_rows is not None and v2_se_rows_by_src.get("entity_redirects", 0) != redirects_rows:
+            violations.append(
+                f"v2 search_entities entity_redirects rows {v2_se_rows_by_src.get('entity_redirects', 0)} != publishable entity_redirects.parquet {redirects_rows}"
+            )
+        if labels_rows is not None and v2_se_rows_by_src.get("entity_labels", 0) > labels_rows:
+            violations.append(
+                f"v2 search_entities entity_labels rows {v2_se_rows_by_src.get('entity_labels', 0)} exceeds publishable entity_labels.parquet {labels_rows}"
+            )
+        if identifiers_rows is not None and v2_se_rows_by_src.get("entity_identifiers", 0) > identifiers_rows:
+            violations.append(
+                f"v2 search_entities entity_identifiers rows {v2_se_rows_by_src.get('entity_identifiers', 0)} exceeds publishable entity_identifiers.parquet {identifiers_rows}"
+            )
 
     if violations:
         raise PrivacyAuditError("Privacy audit failed:\n- " + "\n- ".join(violations))
@@ -3758,6 +3866,11 @@ def _write_sharded_public_table(
             if actual_keys and sub.num_rows > 1:
                 sub = sub.sort_by([(k, "ascending") for k in actual_keys])
             slices = _write_slice_bounded(sub, stage_dir)
+            if len(slices) > 100:
+                raise ValueError(
+                    f"Partition {table_name}.{domain_col}={dom_val!r} split into {len(slices)} shards "
+                    "(max 100 for 2-digit shard_bucket '00'..'99'); increase shard_max_bytes"
+                )
             for b_idx, (tmp_path, written) in enumerate(slices):
                 bucket = f"{b_idx:02d}"
                 pkey = (dom_val, bucket)
@@ -4707,18 +4820,37 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
             raise ValueError(f"Unsupported v2 schemaVersion {v2_manifest.get('schemaVersion')!r}")
         if v2_manifest.get("releaseId") != manifest["releaseId"] or v2_manifest.get("lockSha256") != manifest["lockSha256"]:
             raise ValueError("publication.v2.json releaseId/lockSha256 disagrees with publication.v1.json")
+        v1_base = str(manifest.get("baseUrl") or "").rstrip("/")
+        v2_base = str(v2_manifest.get("baseUrl") or "").rstrip("/")
+        if not v2_base or v2_base != v1_base:
+            raise ValueError(f"publication.v2.json baseUrl {v2_base!r} disagrees with publication.v1.json {v1_base!r}")
         v2_tables = v2_manifest.get("tables") or {}
         if set(v2_tables) != set(tables):
             raise ValueError("publication.v2.json tables disagree with publication.v1.json")
         for tname, tentry in v2_tables.items():
-            pkeys = set(tentry.get("partitionKeys") or ())
+            if not isinstance(tentry, Mapping) or tentry.get("audience") != "publishable":
+                raise PrivacyAuditError(f"publication.v2.json table {tname!r} audience != 'publishable'")
+            raw_pkeys = tentry.get("partitionKeys", [])
+            if not isinstance(raw_pkeys, list) or not all(isinstance(k, str) and k.strip() for k in raw_pkeys) or len(set(raw_pkeys)) != len(raw_pkeys):
+                raise ValueError(f"publication.v2.json table {tname!r} has invalid partitionKeys")
+            pkeys = set(raw_pkeys)
             raw_parts = tentry.get("parts") or []
-            if not raw_parts:
+            if not isinstance(raw_parts, list) or not raw_parts:
                 raise ValueError(f"publication.v2.json table {tname!r} has empty parts[]")
             seen_pv: set[tuple[tuple[str, str], ...]] = set()
+            seen_pid: set[str] = set()
             sum_rows = sum_bytes = 0
             for idx, part in enumerate(raw_parts):
-                pvals = {str(k): str(v) for k, v in (part.get("partitionValues") or {}).items()}
+                if not isinstance(part, Mapping):
+                    raise ValueError(f"publication.v2.json {tname}.parts[{idx}] must be an object")
+                pid = part.get("partId")
+                if not isinstance(pid, str) or not pid.strip() or pid in seen_pid:
+                    raise ValueError(f"publication.v2.json {tname}.parts[{idx}] missing or duplicate partId")
+                seen_pid.add(pid)
+                raw_pv = part.get("partitionValues", {})
+                if not isinstance(raw_pv, Mapping):
+                    raise ValueError(f"publication.v2.json {tname}.parts[{idx}].partitionValues must be an object")
+                pvals = {str(k): str(v) for k, v in raw_pv.items()}
                 if set(pvals) != pkeys:
                     raise ValueError(f"publication.v2.json {tname}.parts[{idx}] partitionValues mismatch")
                 pv_key = tuple(sorted(pvals.items()))
@@ -4726,6 +4858,9 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
                     raise ValueError(f"publication.v2.json {tname} duplicate partitionValues {pvals!r}")
                 seen_pv.add(pv_key)
                 p_rel = _validate_manifest_rel_path(f"{tname}.parts[{idx}]", part.get("path"))
+                expected_url = f"{v2_base}/{p_rel}"
+                if part.get("url") != expected_url:
+                    raise ValueError(f"publication.v2.json {tname}.parts[{idx}].url {part.get('url')!r} != {expected_url!r}")
                 p_path = (root / p_rel).resolve()
                 p_path.relative_to(release_dir)
                 if not p_path.is_file():
@@ -4745,11 +4880,47 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
                 sum_bytes += p_size
             if sum_rows != tentry["rows"] or sum_bytes != tentry["bytes"]:
                 raise ValueError(f"publication.v2.json {tname} part totals disagree with table rows/bytes")
+            if tentry["rows"] != tables[tname]["rows"]:
+                raise ValueError(
+                    f"publication.v2.json {tname} rows {tentry['rows']} != publication.v1.json rows {tables[tname]['rows']}"
+                )
         v2_se = v2_manifest.get("searchEntities")
-        if isinstance(v2_se, Mapping):
+        if v2_se is not None:
+            if not isinstance(v2_se, Mapping) or v2_se.get("audience") != "publishable":
+                raise PrivacyAuditError("publication.v2.json searchEntities audience != 'publishable'")
+            raw_se_pkeys = v2_se.get("partitionKeys", [])
+            if not isinstance(raw_se_pkeys, list) or not all(isinstance(k, str) and k.strip() for k in raw_se_pkeys) or len(set(raw_se_pkeys)) != len(raw_se_pkeys):
+                raise ValueError("publication.v2.json searchEntities has invalid partitionKeys")
+            se_pkeys = set(raw_se_pkeys)
+            raw_se_parts = v2_se.get("parts")
+            if not isinstance(raw_se_parts, list) or not raw_se_parts:
+                raise ValueError("publication.v2.json searchEntities must declare non-empty parts[]")
+            seen_se_pv: set[tuple[tuple[str, str], ...]] = set()
+            seen_se_pid: set[str] = set()
             sum_se_rows = sum_se_bytes = 0
-            for idx, part in enumerate(v2_se.get("parts") or ()):
+            for idx, part in enumerate(raw_se_parts):
+                if not isinstance(part, Mapping):
+                    raise ValueError(f"publication.v2.json searchEntities.parts[{idx}] must be an object")
+                spid = part.get("partId")
+                if not isinstance(spid, str) or not spid.strip() or spid in seen_se_pid:
+                    raise ValueError(f"publication.v2.json searchEntities.parts[{idx}] missing or duplicate partId")
+                seen_se_pid.add(spid)
+                raw_spv = part.get("partitionValues", {})
+                if not isinstance(raw_spv, Mapping):
+                    raise ValueError(f"publication.v2.json searchEntities.parts[{idx}].partitionValues must be an object")
+                spvals = {str(k): str(v) for k, v in raw_spv.items()}
+                if set(spvals) != se_pkeys:
+                    raise ValueError(f"publication.v2.json searchEntities.parts[{idx}] partitionValues mismatch")
+                spv_key = tuple(sorted(spvals.items()))
+                if spv_key in seen_se_pv:
+                    raise ValueError(f"publication.v2.json searchEntities duplicate partitionValues {spvals!r}")
+                seen_se_pv.add(spv_key)
                 p_rel = _validate_manifest_rel_path(f"searchEntities.parts[{idx}]", part.get("path"))
+                expected_url = f"{v2_base}/{p_rel}"
+                if part.get("url") != expected_url:
+                    raise ValueError(
+                        f"publication.v2.json searchEntities.parts[{idx}].url {part.get('url')!r} != {expected_url!r}"
+                    )
                 p_path = (root / p_rel).resolve()
                 p_path.relative_to(release_dir)
                 if not p_path.is_file():
@@ -4767,6 +4938,10 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
                 sum_se_bytes += p_size
             if sum_se_rows != v2_se["rows"] or sum_se_bytes != v2_se["bytes"]:
                 raise ValueError("publication.v2.json searchEntities part totals disagree")
+            if search_entry is not None and v2_se["rows"] != search_entry["rows"]:
+                raise ValueError(
+                    f"publication.v2.json searchEntities rows {v2_se['rows']} != publication.v1.json rows {search_entry['rows']}"
+                )
         v2_ga = v2_manifest.get("graphArtifacts")
         if isinstance(v2_ga, Mapping):
             if v2_ga.get("audience") != "publishable":
@@ -4776,6 +4951,11 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
                 if not isinstance(gitem, Mapping):
                     raise ValueError(f"publication.v2.json graphArtifacts.{gkey} missing")
                 g_rel = _validate_manifest_rel_path(f"graphArtifacts.{gkey}", gitem.get("path"))
+                expected_gurl = f"{v2_base}/{g_rel}"
+                if gitem.get("url") != expected_gurl:
+                    raise ValueError(
+                        f"publication.v2.json graphArtifacts.{gkey}.url {gitem.get('url')!r} != {expected_gurl!r}"
+                    )
                 g_path = (root / g_rel).resolve()
                 g_path.relative_to(release_dir)
                 if not g_path.is_file():

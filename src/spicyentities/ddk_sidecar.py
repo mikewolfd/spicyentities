@@ -545,7 +545,10 @@ class ValidatedPublication:
 def _validate_release_url(
     raw_url: Any, *, clean_origin: str, req_prefix: str, label: str, allow_insecure_http: bool, allow_equals: bool = False, suffix: str | None = None
 ) -> tuple[str, str]:
-    clean_url = _validate_http_url(str(raw_url or "").strip(), allow_insecure_http=allow_insecure_http, allow_path=True)
+    try:
+        clean_url = _validate_http_url(str(raw_url or "").strip(), allow_insecure_http=allow_insecure_http, allow_path=True)
+    except ValueError as exc:
+        raise SidecarError(f"Fail-closed URL refusal: {label}.url: {exc}") from exc
     if not clean_url.startswith(req_prefix):
         raise SidecarError(f"Fail-closed URL refusal: {label}.url {clean_url!r} must start with {req_prefix!r}")
     if suffix is not None and not clean_url.endswith(suffix):
@@ -581,9 +584,11 @@ def _validate_file_pin(
         raise SidecarError(f"{label} has invalid byte size: {size!r}")
     if require_rows and (not _is_non_bool_int(entry.get("rows")) or entry["rows"] < 0):
         raise SidecarError(f"{label} has invalid row count: {entry.get('rows')!r}")
-    _validate_rel_path(entry.get("path"), label=f"{label}.path", allow_equals=False, suffix=suffix)
+    rel = _validate_rel_path(entry.get("path"), label=f"{label}.path", allow_equals=False, suffix=suffix)
     if require_url or "url" in entry:
-        _validate_release_url(entry.get("url"), clean_origin=clean_origin, req_prefix=req_prefix, label=label, allow_insecure_http=allow_insecure_http, allow_equals=False, suffix=suffix)
+        _, rkey = _validate_release_url(entry.get("url"), clean_origin=clean_origin, req_prefix=req_prefix, label=label, allow_insecure_http=allow_insecure_http, allow_equals=False, suffix=suffix)
+        if rkey != f"spicyentities/{rel}":
+            raise SidecarError(f"{label}.path {rel!r} disagrees with {label}.url remote_key {rkey!r}")
 
 
 def validate_publication_manifest(
@@ -695,8 +700,10 @@ def validate_publication_manifest(
             if p_rkey in seen_rkeys:
                 raise SidecarError(f"Table {name!r} has duplicate remote_key {p_rkey!r}")
             seen_rkeys.add(p_rkey)
-            if is_v2 and "path" in part:
-                _validate_rel_path(part.get("path"), label=f"{name}.parts[{idx}].path", allow_equals=True, suffix=suffix)
+            if is_v2:
+                p_rel = _validate_rel_path(part.get("path"), label=f"{name}.parts[{idx}].path", allow_equals=True, suffix=suffix)
+                if p_rkey != f"spicyentities/{p_rel}":
+                    raise SidecarError(f"Table {name!r}.parts[{idx}].path {p_rel!r} disagrees with url remote_key {p_rkey!r}")
             local_path: Path | None = None
             if resolved_dir is not None and isinstance(part.get("path"), str) and part["path"].strip():
                 cand = (resolved_dir / _safe_rel_path(part["path"], label=f"{name}.path", allow_equals=allow_eq)).resolve()
@@ -711,6 +718,8 @@ def validate_publication_manifest(
         top_sha = entry.get("sha256")
         if top_sha is not None and (not isinstance(top_sha, str) or not _HEX64_RE.fullmatch(top_sha)):
             raise SidecarError(f"Table {name!r} has invalid sha256: {top_sha!r}")
+        if len(parts) == 1 and top_sha is not None and top_sha != parts[0].sha256:
+            raise SidecarError(f"Table {name!r} top-level sha256 {top_sha!r} disagrees with part sha256 {parts[0].sha256!r}")
         t_sha = top_sha or (parts[0].sha256 if len(parts) == 1 else sha256("\n".join(f"{p.part_id}:{p.sha256}:{p.size}:{p.rows}" for p in parts).encode("utf-8")).hexdigest())
         validated_tables[name] = ValidatedPublicTable(
             table_name=name, meta=PUBLIC_TABLE_META[name], remote_key=parts[0].remote_key, url=parts[0].url,
@@ -729,21 +738,41 @@ def validate_publication_manifest(
         if is_v2 and isinstance(se.get("parts"), list):
             if not se["parts"]:
                 raise SidecarError("searchEntities.parts must be non-empty")
+            raw_se_pkeys = se.get("partitionKeys", [])
+            if not isinstance(raw_se_pkeys, list) or not all(isinstance(k, str) and k.strip() for k in raw_se_pkeys) or len(set(raw_se_pkeys)) != len(raw_se_pkeys):
+                raise SidecarError(f"searchEntities has invalid partitionKeys: {raw_se_pkeys!r}")
+            expected_se_pkeys = set(raw_se_pkeys)
+            seen_se_ids: set[str] = set()
             seen_se_pv: set[tuple[tuple[str, str], ...]] = set()
+            seen_se_rkeys: set[str] = set()
             s_rows = s_bytes = 0
             for idx, part in enumerate(se["parts"]):
                 if not isinstance(part, Mapping) or not isinstance(part.get("sha256"), str) or not _HEX64_RE.fullmatch(part["sha256"]):
                     raise SidecarError(f"searchEntities.parts[{idx}] has invalid sha256")
+                spid = part.get("partId")
+                if not isinstance(spid, str) or not spid.strip() or spid in seen_se_ids:
+                    raise SidecarError(f"searchEntities.parts[{idx}] has missing or duplicate partId: {spid!r}")
+                seen_se_ids.add(spid)
                 if not _is_non_bool_int(part.get("bytes")) or part["bytes"] <= 0 or not _is_non_bool_int(part.get("rows")) or part["rows"] < 0:
                     raise SidecarError(f"searchEntities.parts[{idx}] has invalid bytes/rows")
-                pv = tuple(sorted((str(k), str(v)) for k, v in (part.get("partitionValues") or {}).items()))
+                raw_se_pv = part.get("partitionValues", {})
+                if not isinstance(raw_se_pv, Mapping):
+                    raise SidecarError(f"searchEntities.parts[{idx}].partitionValues must be a JSON object")
+                se_pvals = {str(k): str(v) for k, v in raw_se_pv.items()}
+                if set(se_pvals) != expected_se_pkeys:
+                    raise SidecarError(f"searchEntities.parts[{idx}].partitionValues keys {sorted(se_pvals)} != {sorted(expected_se_pkeys)}")
+                pv = tuple(sorted(se_pvals.items()))
                 if pv in seen_se_pv:
-                    raise SidecarError(f"searchEntities has duplicate partitionValues {dict(pv)!r}")
+                    raise SidecarError(f"searchEntities has duplicate partitionValues {se_pvals!r}")
                 seen_se_pv.add(pv)
                 sfx = f"/part-{part['sha256'][:12]}.parquet"
-                _validate_release_url(part.get("url"), clean_origin=clean_origin, req_prefix=req_prefix, label=f"searchEntities.parts[{idx}]", allow_insecure_http=allow_insecure_http, allow_equals=True, suffix=sfx)
-                if "path" in part:
-                    _validate_rel_path(part.get("path"), label=f"searchEntities.parts[{idx}].path", allow_equals=True, suffix=sfx)
+                _, se_rkey = _validate_release_url(part.get("url"), clean_origin=clean_origin, req_prefix=req_prefix, label=f"searchEntities.parts[{idx}]", allow_insecure_http=allow_insecure_http, allow_equals=True, suffix=sfx)
+                if se_rkey in seen_se_rkeys:
+                    raise SidecarError(f"searchEntities has duplicate remote_key {se_rkey!r}")
+                seen_se_rkeys.add(se_rkey)
+                se_rel = _validate_rel_path(part.get("path"), label=f"searchEntities.parts[{idx}].path", allow_equals=True, suffix=sfx)
+                if se_rkey != f"spicyentities/{se_rel}":
+                    raise SidecarError(f"searchEntities.parts[{idx}].path {se_rel!r} disagrees with url remote_key {se_rkey!r}")
                 s_rows += part["rows"]
                 s_bytes += part["bytes"]
             if s_rows != se["rows"] or s_bytes != se["bytes"]:
@@ -753,9 +782,11 @@ def validate_publication_manifest(
             if not isinstance(se_sha, str) or not _HEX64_RE.fullmatch(se_sha):
                 raise SidecarError(f"searchEntities has invalid sha256: {se_sha!r}")
             sfx = f"/{pp.SEARCH_ENTITIES_DIR}/part-{se_sha[:12]}.parquet"
-            _validate_release_url(se.get("url"), clean_origin=clean_origin, req_prefix=req_prefix, label="searchEntities", allow_insecure_http=allow_insecure_http, allow_equals=False, suffix=sfx)
+            _, se_rkey = _validate_release_url(se.get("url"), clean_origin=clean_origin, req_prefix=req_prefix, label="searchEntities", allow_insecure_http=allow_insecure_http, allow_equals=False, suffix=sfx)
             if "path" in se:
-                _validate_rel_path(se.get("path"), label="searchEntities.path", allow_equals=False, suffix=sfx)
+                se_rel = _validate_rel_path(se.get("path"), label="searchEntities.path", allow_equals=False, suffix=sfx)
+                if se_rkey != f"spicyentities/{se_rel}":
+                    raise SidecarError(f"searchEntities.path {se_rel!r} disagrees with url remote_key {se_rkey!r}")
         if (raw_sources := se.get("sources")) is not None:
             if not isinstance(raw_sources, list) or not raw_sources or not all(isinstance(s, str) for s in raw_sources):
                 raise SidecarError("searchEntities.sources must be a non-empty list of source IDs")
@@ -779,7 +810,7 @@ def validate_publication_manifest(
         if not isinstance(ga, Mapping) or ga.get("audience") != "publishable":
             raise SidecarError("Fail-closed privacy refusal: graphArtifacts must be a publishable JSON object")
         for gkey, gfile in (("topology", "graph_topology.parquet"), ("nodes", "graph_nodes.parquet")):
-            _validate_file_pin(ga.get(gkey), label=f"graphArtifacts.{gkey}", suffix=f"/{gfile}", clean_origin=clean_origin, req_prefix=req_prefix, allow_insecure_http=allow_insecure_http, require_rows=True)
+            _validate_file_pin(ga.get(gkey), label=f"graphArtifacts.{gkey}", suffix=f"/{gfile}", clean_origin=clean_origin, req_prefix=req_prefix, allow_insecure_http=allow_insecure_http, require_rows=True, require_url=True)
 
     return ValidatedPublication(
         release_id=release_id.strip(), lock_sha256=lock_sha256, published_at=eff_published_at,

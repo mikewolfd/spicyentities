@@ -324,12 +324,17 @@ def test_guard_entity_kind_id_column_accepts_tier2_ref_prefixes() -> None:
     rule, = (r for r in entity_resolution_guards() if r["name"] == "guard:entity-kind-id-column")
     con = duckdb.connect(":memory:")
     try:
+        con.execute("CREATE MACRO regexp_like(s, p) AS regexp_matches(s, p)")
+        con.execute("CREATE TABLE people (person_id VARCHAR)")
+        con.execute("CREATE TABLE organizations (org_id VARCHAR)")
         con.execute("CREATE TABLE entity_identifiers (entity_kind VARCHAR, person_id VARCHAR, org_id VARCHAR)")
         con.execute("CREATE TABLE entity_labels (entity_kind VARCHAR, entity_id VARCHAR)")
         con.execute("CREATE TABLE entity_lifecycle_events (entity_kind VARCHAR, event_kind VARCHAR, entity_id VARCHAR, related_entity_id VARCHAR)")
         con.execute("CREATE TABLE entity_redirects (entity_kind VARCHAR, reason VARCHAR, superseded_id VARCHAR, current_id VARCHAR)")
 
-        # Valid Tier-1 + Tier-2 prefixes produce 0 violations.
+        # Valid 16-hex Tier-1 + Tier-2 prefixes produce 0 violations.
+        con.execute("INSERT INTO people VALUES ('person:0123456789abcdef'), ('ref_person:0123456789abcdef')")
+        con.execute("INSERT INTO organizations VALUES ('org:0123456789abcdef'), ('ref_org:0123456789abcdef')")
         con.execute(
             "INSERT INTO entity_identifiers VALUES "
             "('person', 'person:0123456789abcdef', NULL), "
@@ -350,11 +355,35 @@ def test_guard_entity_kind_id_column_accepts_tier2_ref_prefixes() -> None:
         )
         assert con.execute(rule["query"]).fetchone()[0] == 0
 
-        # Cross-kind or unknown prefix fails closed.
-        con.execute("INSERT INTO entity_labels VALUES ('person', 'ref_org:0123456789abcdef'), ('organization', 'bad:1234')")
+        # Non-16-hex, uppercase/non-hex, cross-kind entity_identifiers, and bad spine IDs ALL fail closed.
+        con.execute("INSERT INTO entity_labels VALUES ('organization', 'ref_org:short'), ('person', 'ref_person:NOTHEX0000000000')")
         assert con.execute(rule["query"]).fetchone()[0] == 2
+
+        con.execute("INSERT INTO entity_identifiers VALUES ('person', 'ref_org:0123456789abcdef', NULL)")
+        assert con.execute(rule["query"]).fetchone()[0] == 3
+
+        con.execute("INSERT INTO people VALUES ('person:short')")
+        con.execute("INSERT INTO organizations VALUES ('org:NOTHEX0000000000')")
+        assert con.execute(rule["query"]).fetchone()[0] == 5
     finally:
         con.close()
+
+
+def test_write_catalog_declarations_refuses_catalog_meta_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+    from spicyentities.paths import DATAMAP_ROOT
+
+    fake_datamap = tmp_path / "fake_datamap"
+    shutil.copytree(DATAMAP_ROOT, fake_datamap)
+    outside = tmp_path / "secret.json"
+    outside.write_text('{"leak": true}\n', encoding="utf-8")
+    (fake_datamap / "catalog_meta" / "escape.json").symlink_to(outside)
+
+    monkeypatch.setattr(seed_build, "DATAMAP_ROOT", fake_datamap)
+    with pytest.raises(ValueError, match="symlink"):
+        write_catalog_declarations(tmp_path / "emitted")
 
 
 def test_build_seed_release_base_snapshot_and_connectors(
@@ -410,7 +439,7 @@ def test_build_seed_release_base_snapshot_and_connectors(
             connectors=["spicyentities.connector_engine"],
         )
 
-    # Build a fixture release, freeze as a base snapshot, and rebuild via --base-snapshot.
+    # Build a fixture release, freeze as a base snapshot with custom as_of, and rebuild via --base-snapshot.
     base_res = build_seed_release(
         tmp_path / "base-cat",
         backend=_OfflineDdk(),
@@ -426,7 +455,20 @@ def test_build_seed_release_base_snapshot_and_connectors(
         output_dir=snap_dir,
         expected_lock_sha256=base_res.lock_sha256,
         ledger_path=ledger_tail,
+        as_of="2026-12-19",
     )
+
+    # --base-snapshot combined with --previous-output refuses fail-closed (prevents split comparands).
+    with pytest.raises(ValueError, match="--previous-output"):
+        build_seed_release(
+            tmp_path / "split-cat",
+            backend=_OfflineDdk(),
+            docspec=fake_docspec,
+            project_path=project,
+            base_snapshot=snap_dir,
+            previous_output=base_res.catalog_selector,
+        )
+
     incr_res = build_seed_release(
         tmp_path / "incr-cat",
         backend=_OfflineDdk(),
@@ -441,3 +483,5 @@ def test_build_seed_release_base_snapshot_and_connectors(
     assert summary["baseSnapshot"] is True
     manifest = json.loads((incr_res.data_dir / "seed-manifest.json").read_bytes())
     assert manifest["baseSnapshot"]["lockSha256"] == base_res.lock_sha256
+    meta_doc = json.loads((incr_res.data_dir / "metadata.json").read_bytes())
+    assert meta_doc["selections"][0]["observedAt"] == "2026-12-19T00:00:00Z"

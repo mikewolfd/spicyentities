@@ -670,10 +670,27 @@ def write_catalog_declarations(root: Path | str = DATAMAP_ROOT) -> Path:
         for layer, spec in layers_spec.items() for recipe in spec["recipes"]
     })
     catalog_meta_root = DATAMAP_ROOT / "catalog_meta"
+    if catalog_meta_root.is_symlink():
+        raise ValueError(f"Refusing symlink catalog_meta root: {catalog_meta_root}")
     if catalog_meta_root.is_dir():
-        for meta_path in sorted(catalog_meta_root.rglob("*")):
-            if meta_path.is_file():
-                outputs[meta_path.relative_to(DATAMAP_ROOT)] = meta_path.read_bytes()
+        resolved_meta_root = catalog_meta_root.resolve(strict=True)
+        for dirpath, dirnames, filenames in os.walk(catalog_meta_root, followlinks=False):
+            dirnames.sort()
+            filenames.sort()
+            cur_dir = Path(dirpath)
+            for dname in dirnames:
+                dpath = cur_dir / dname
+                if dpath.is_symlink():
+                    raise ValueError(f"Refusing symlink directory inside catalog_meta: {dpath}")
+            for fname in filenames:
+                fpath = cur_dir / fname
+                if fpath.is_symlink():
+                    raise ValueError(f"Refusing symlink file inside catalog_meta: {fpath}")
+                if not fpath.is_file():
+                    raise ValueError(f"Refusing non-regular file inside catalog_meta: {fpath}")
+                if not fpath.resolve(strict=True).is_relative_to(resolved_meta_root):
+                    raise ValueError(f"catalog_meta file escapes root: {fpath}")
+                outputs[fpath.relative_to(DATAMAP_ROOT)] = fpath.read_bytes()
 
     def plan_json(path: Path, payload: Any) -> None:
         outputs[path] = _json_bytes(payload)
@@ -1097,6 +1114,7 @@ class _MaterializedSeed:
     owner_record: dict[str, str]
     manifest_scope: str
     rows_by_alias: Mapping[str, Any]
+    reviewed_on: str = SEED_OBSERVED_AT[:10]
 
 
 def _dataset_declarations(inventory: Any) -> dict[str, _DatasetDeclaration]:
@@ -1298,11 +1316,15 @@ def build_seed_release(
     if connectors and base_snapshot is None:
         raise ValueError("--connectors requires --base-snapshot")
     if base_snapshot is not None and (
-        fixture_only or retain_history_lock is not None or history_manifest is not None or history_sha256 is not None
+        fixture_only
+        or previous_output is not None
+        or retain_history_lock is not None
+        or history_manifest is not None
+        or history_sha256 is not None
     ):
         raise ValueError(
-            "--base-snapshot cannot be combined with --fixture-only, --retain-history-lock, "
-            "--history-manifest, or --history-sha256"
+            "--base-snapshot cannot be combined with --fixture-only, --previous-output, "
+            "--retain-history-lock, --history-manifest, or --history-sha256"
         )
     if retain_history_lock is not None and (
         previous_output is None or first_release or fixture_only or history_manifest is not None or history_sha256 is not None
@@ -1359,8 +1381,8 @@ def build_seed_release(
             if not _check_replacement(previous, previous.with_name(previous.name + "-data"),
                                       history_selector, overwrite=True):
                 raise ValueError("No accepted release at previous output")
-        if base_snapshot is not None and not (replacing or previous_output is not None):
-            # Base snapshots carry their own pinned prior/ comparands.
+        if base_snapshot is not None:
+            # Base snapshots carry their own pinned prior/ comparands; never split comparands with another release.
             prior = _PriorRelease(None, None, None)
         else:
             prior = _accepted_history(
@@ -1387,6 +1409,7 @@ def build_seed_release(
                     docspec_bin,
                     include_enclave_sources=include_enclave_sources,
                     ledger_path=ledger_path,
+                    first_release=first_release,
                 )
             else:
                 materialized = _materialize_seed(
@@ -1425,7 +1448,7 @@ def build_seed_release(
             root_extensions[DISCOVERY_EXTENSION] = build_discovery(
                 discovery_metas,
                 owner_record=materialized.owner_record,
-                reviewed_on=SEED_OBSERVED_AT[:10],
+                reviewed_on=materialized.reviewed_on,
                 rows_by_alias=materialized.rows_by_alias,
                 inclusion_scope=materialized.manifest_scope,
             )
@@ -1767,6 +1790,7 @@ def _materialize_from_base_snapshot(
     *,
     include_enclave_sources: bool = False,
     ledger_path: Path | str | None = None,
+    first_release: bool = False,
 ) -> tuple[_MaterializedSeed, bool]:
     """Assemble L0/L1/L2/L3 from a frozen base snapshot + declarative connectors, then materialize L4 via DocSpec."""
     import duckdb
@@ -1781,6 +1805,13 @@ def _materialize_from_base_snapshot(
     is_fixture_snapshot = bool(base_seed_manifest.get("fixtureOnly"))
     as_of_str = base.manifest.as_of[:10]
     as_of_date = date.fromisoformat(as_of_str)
+    selection_observed_at = (
+        f"{as_of_str}T00:00:00Z" if len(base.manifest.as_of) == 10 else base.manifest.as_of
+    )
+    base_prior_first = bool((base_seed_manifest.get("priorJudgements") or {}).get("firstRelease", False))
+    prior_first_release = bool(first_release) or (
+        base_prior_first and not base.manifest.prior_judgements.accepted_lock_sha256
+    )
     parameters = {
         "as_of": as_of_str,
         "event_cutoff_date": as_of_str,
@@ -1918,7 +1949,7 @@ def _materialize_from_base_snapshot(
             "priorJudgements": {
                 "path": prior_path.relative_to(backing_dir).as_posix(),
                 "sha256": input_digests[str(prior_path)],
-                "firstRelease": False,
+                "firstRelease": prior_first_release,
                 "acceptedLockSha256": base.manifest.prior_judgements.accepted_lock_sha256,
                 "acceptedVersion": base.manifest.prior_judgements.accepted_version,
             },
@@ -2127,7 +2158,7 @@ def _materialize_from_base_snapshot(
                     "authority": SEED_AUTHORITY,
                     "purpose": "illustrative",
                     "release": release_id,
-                    "observedAt": SEED_OBSERVED_AT,
+                    "observedAt": selection_observed_at,
                     "record": owner_record,
                 }
             ],
@@ -2174,6 +2205,7 @@ def _materialize_from_base_snapshot(
             owner_record=owner_record,
             manifest_scope=manifest_scope,
             rows_by_alias=discovery_slices,
+            reviewed_on=as_of_str,
         ),
         is_fixture_snapshot,
     )

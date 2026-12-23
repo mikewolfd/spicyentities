@@ -361,13 +361,13 @@ class SamExclConnector:
                 f"#{_compact_json(loc_payload)}"
             )
 
-            # Guard against inverted dates
+            # Guard against inverted dates (keyed strictly on the bad exclusion record, NEVER poisoning parent SAM UEI!)
             if term_d is not None and term_d < valid_from:
                 queue_rows.append({
                     "record_kind": "review_queue",
                     "entity_kind": "organization",
-                    "left_source_system": anchor_sys,
-                    "left_source_identifier": anchor_id,
+                    "left_source_system": "sam_exclusion_id",
+                    "left_source_identifier": excl_id,
                     "right_source_system": None,
                     "right_source_identifier": None,
                     "verdict_or_proposed": "held",

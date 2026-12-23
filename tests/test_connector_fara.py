@@ -252,14 +252,24 @@ def test_fara_connector_quirks_privacy_and_glob_safe_paths(tmp_path: Path) -> No
             "source_record_id": "reg-7811",
         },
         {
-            # P1-3: Corporate registrant with inverted termination_date < registration_date -> held in queue,
-            # reg_locator built AFTER normalization, and valid_through >= valid_from clamped!
+            # P1-3 + Round-2 P1-1: Corporate registrant with inverted termination_date < registration_date ->
+            # held in review_queue AND skipped from entity_obs/id_claim/label_claim so open_held_keys never blocks Stage 4E!
             "registration_number": "7812",
             "registrant_name": "Inverted Corp LLC",
             "registration_date": date(2024, 6, 1),
             "termination_date": date(2021, 1, 1),
             "registration_status": "terminated",
             "source_record_id": "reg-7812",
+        },
+        {
+            # P1-3: Terminated registrant with NULL termination_date and an older filing date ->
+            # effective_valid_through clamps to max(reg_d, max_filing) so valid_from <= valid_through always holds!
+            "registration_number": "7813",
+            "registrant_name": "Terminated Clamp LLC",
+            "registration_date": date(2024, 6, 1),
+            "termination_date": None,
+            "registration_status": "terminated",
+            "source_record_id": "reg-7813",
         },
     ])
     fp_table = pa.Table.from_pylist([
@@ -464,8 +474,8 @@ def test_fara_connector_quirks_privacy_and_glob_safe_paths(tmp_path: Path) -> No
             "stamped_date": date(2022, 11, 30),
         },
         {
-            # Filing predates registrant 7812's reg_date -> valid_through must clamp to max(reg_d, max_filing)!
-            "registration_number": "7812",
+            # Filing predates registrant 7813's reg_date -> valid_through must clamp to max(reg_d, max_filing)!
+            "registration_number": "7813",
             "principal_name": "Old Filing",
             "stamped_date": date(2023, 1, 15),
         },
@@ -494,18 +504,16 @@ def test_fara_connector_quirks_privacy_and_glob_safe_paths(tmp_path: Path) -> No
     validate_arrow_table_schema(out.label_claim, LABEL_CLAIM_SCHEMA, label="label_claim")
     validate_arrow_table_schema(out.judgement_or_queue, JUDGEMENT_OR_QUEUE_SCHEMA, label="judgement_or_queue")
 
-    # Corporate registrants 0042 & 7812 minted; leading zero preserved; cp1252 cleaned; solo individuals excluded!
+    # Corporate registrants 0042 & 7813 minted; inverted registrant 7812 & solo individuals 7810/7811 held (NOT in entity_obs)!
     obs_rows = {r["anchor_identifier"]: r for r in out.entity_obs.to_pylist()}
-    assert set(obs_rows) == {"0042", "7812"}
+    assert set(obs_rows) == {"0042", "7813"}
     assert obs_rows["0042"]["canonical_name"] == "O’Connor Strategies LLC"
     assert obs_rows["0042"]["mint_tier"] == "tier1_minted"
-    # P1-3: inverted registrant 7812 clamped to valid_from <= valid_through & recorded in locator
+    # P1-3: terminated registrant 7813 with older filing clamped to valid_from <= valid_through
     id_by_reg = {r["anchor_identifier"]: r for r in out.id_claim.to_pylist()}
-    assert id_by_reg["7812"]["valid_from"] == date(2024, 6, 1)
-    assert id_by_reg["7812"]["valid_through"] == date(2024, 6, 1)
-    inv_reg_loc = json.loads(obs_rows["7812"]["evidence_locator"].split("#", 1)[1])
-    assert inv_reg_loc["inverted_termination_held"] is True
-    assert inv_reg_loc["raw_termination_date"] == "2021-01-01"
+    assert set(id_by_reg) == {"0042", "7813"}
+    assert id_by_reg["7813"]["valid_from"] == date(2024, 6, 1)
+    assert id_by_reg["7813"]["valid_through"] == date(2024, 6, 1)
 
     # Solo individual registrants 7810 & 7811 + inverted registrant/principal/short-form dates held in review_queue
     q_rows = out.judgement_or_queue.to_pylist()
@@ -513,6 +521,20 @@ def test_fara_connector_quirks_privacy_and_glob_safe_paths(tmp_path: Path) -> No
     assert {r["left_source_identifier"] for r in solo_holds} == {"7810", "7811"}
     inv_holds = [r for r in q_rows if r["ruling"] == FARA_RULING_INVERTED_DATES]
     assert len(inv_holds) == 3  # registrant 7812 + principal fp-4 + short-form sf-1c
+
+    # Round-2 P1-1: ZERO overlap between new entity_obs/label_claim anchors and disposition='held' open_held_keys!
+    held_keys = set()
+    for q in q_rows:
+        if q["record_kind"] == "review_queue" and q["disposition"] == "held":
+            held_keys.add((q["entity_kind"], q["left_source_system"], q["left_source_identifier"]))
+            if q["right_source_system"] and q["right_source_identifier"]:
+                held_keys.add((q["entity_kind"], q["right_source_system"], q["right_source_identifier"]))
+    assert ("organization", "fara_reg", "0042") not in held_keys
+    assert ("organization", "fara_reg", "7812") in held_keys
+    for obs in obs_rows.values():
+        assert (obs["entity_kind"], obs["anchor_system"], obs["anchor_identifier"]) not in held_keys
+    for lbl in out.label_claim.to_pylist():
+        assert (lbl["entity_kind"], lbl["anchor_system"], lbl["anchor_identifier"]) not in held_keys
 
     # Verify principal edges & blank termination_date guards
     rels = out.rel_claim.to_pylist()

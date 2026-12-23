@@ -226,16 +226,17 @@ def test_sam_excl_strict_individual_filter_uei_linking_and_indefinite_dates(tmp_
             "record_status_raw": "Active",
         },
         {
-            # Inverted dates -> held in review_queue
+            # Inverted dates sharing valid non-base UEI NEWUEI123456 -> held strictly on sam_exclusion_id,
+            # NEVER poisoning NEWUEI123456 in open_held_keys!
             "native_id": "22222222-2222-4222-8222-222222222222",
             "classification_raw": "Firm",
-            "name_raw": "INVERTED DATES INC",
+            "name_raw": "MULTI EXCL CORP",
             "prefix_raw": "",
             "first_name_raw": "",
             "middle_name_raw": "",
             "last_name_raw": "",
             "suffix_raw": "",
-            "uei": "",
+            "uei": "NEWUEI123456",
             "cage_code": "",
             "npi": "",
             "exclusion_program_raw": "Procurement",
@@ -322,11 +323,14 @@ def test_sam_excl_strict_individual_filter_uei_linking_and_indefinite_dates(tmp_
     # P2-7: last_observed_on is snapshot_date (2026-11-25), NEVER future termination date (2028-05-01)!
     assert unmapped_rel["last_observed_on"] == date(2026, 11, 25)
 
-    # Inverted dates held in review_queue
+    # Inverted dates held in review_queue keyed strictly on sam_exclusion_id (NEVER poisoning parent SAM UEI!)
     q_rows = out.judgement_or_queue.to_pylist()
     assert len(q_rows) == 1
     assert q_rows[0]["ruling"] == SAM_EXCL_RULING_INVERTED_DATES
     assert q_rows[0]["disposition"] == "held"
+    assert q_rows[0]["left_source_system"] == "sam_exclusion_id"
+    assert q_rows[0]["left_source_identifier"] == "22222222-2222-4222-8222-222222222222"
+    assert q_rows[0]["right_source_system"] is None
 
 
 def test_sam_excl_refuses_missing_pin(tmp_path: Path) -> None:

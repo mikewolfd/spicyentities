@@ -464,6 +464,7 @@ class FaraConnector:
                         "ruling": FARA_RULING_INVERTED_DATES,
                         "source_sha256": reg_pin.sha256,
                     })
+                    continue
 
                 admitted_regs[reg_clean] = (name_clean, reg_d, effective_valid_through)
                 entity_obs_rows.append({
@@ -544,22 +545,25 @@ class FaraConnector:
                 if term_d is not None and term_d < valid_from:
                     inv_loc = (
                         f"spicy-regs:fara_foreign_principals@sha256:{fp_pin.sha256}"
-                        f"#{_compact_json({'composite_key': composite_key, 'raw_reg_date': str(valid_from), 'raw_term_date': str(term_d)})}"
+                        f"#{_compact_json({'registration_number': reg_clean, 'composite_key': composite_key, 'raw_reg_date': str(valid_from), 'raw_term_date': str(term_d)})}"
                     )
                     queue_rows.append({
                         "record_kind": "review_queue",
                         "entity_kind": "organization",
-                        "left_source_system": "fara_reg",
-                        "left_source_identifier": reg_clean,
-                        "right_source_system": "org_mention",
-                        "right_source_identifier": obj_mention_id,
+                        "left_source_system": "org_mention",
+                        "left_source_identifier": obj_mention_id,
+                        "right_source_system": None,
+                        "right_source_identifier": None,
                         "verdict_or_proposed": "held",
                         "evidence_grade": None,
                         "method_version": FARA_METHOD_VERSION,
                         "actor": "connector:fara",
                         "created_at": now_utc,
                         "retracted_at": None,
-                        "rationale_or_detail": f"Inverted FARA principal dates ({valid_from} > {term_d}) for {p_clean}",
+                        "rationale_or_detail": (
+                            f"Inverted FARA principal dates ({valid_from} > {term_d}) "
+                            f"for reg={reg_clean} principal={p_clean}"
+                        ),
                         "audience": "internal_evidence_only",
                         "category": "fara-inverted-dates",
                         "reason": "termination_date precedes registration_date",

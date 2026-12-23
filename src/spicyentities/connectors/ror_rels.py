@@ -416,9 +416,9 @@ class RorRelsConnector:
             if base_ror_ids is None or (pred_id in base_ror_ids and succ_id in base_ror_ids):
                 scoped_successor_edges[(pred_id, succ_id)] = flags
 
-        # Tarjan SCC cycle guard on ror_parent_of (only edges inside the SAME cyclic SCC are quarantined;
-        # acyclic inter-SCC bridges between two distinct cycles are preserved!).
-        scc_map = tarjan_scc_cycle_map(list(scoped_parent_edges.keys()))
+        # Tarjan SCC cycle guard over the FULL ROR parent graph so base<->non-base cycles
+        # cannot lose their back-edge during scoping (acyclic inter-SCC bridges still survive!).
+        scc_map = tarjan_scc_cycle_map(list(parent_edges.keys()))
         rel_rows: list[dict[str, Any]] = []
         queue_rows: list[dict[str, Any]] = []
         admitted_tier2_parents: set[str] = set()
@@ -457,6 +457,10 @@ class RorRelsConnector:
                 continue
 
             if parent_id in tier2_parent_ids:
+                if parent_id in scc_map:
+                    # Tier-2 parent participates in a quarantined cycle (present in open_held_keys):
+                    # never emit entity_obs/label_claim or an edge targeting a held unminted Tier-2 anchor.
+                    continue
                 admitted_tier2_parents.add(parent_id)
 
             rel_rows.append({

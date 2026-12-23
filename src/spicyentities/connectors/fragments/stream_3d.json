@@ -118,6 +118,9 @@
       "epa_frs",
       "epa_tri_facility"
     ],
+    "recovery_overrides": {
+      "opm_plum_appointee": "one confirmed senior political appointee (PAS/PA/NA) per deterministic OPM Plum Book anchor (Wave 3D)"
+    },
     "system_definitions": {
       "dotgov_domain": "dotgov-domain",
       "ocd_person": "ocd-person-id",
@@ -176,7 +179,8 @@
     },
     "relationship_asserters": {
       "openstates:people": "openstates_roles",
-      "openstates:committees": "openstates_organizations",
+      "openstates:committees": "openstates_roles",
+      "openstates:organizations": "openstates_organizations",
       "epa:tri-basic": "epa_tri_facilities",
       "opm:plum-book": "opm_plum_positions"
     },
@@ -191,23 +195,35 @@
     "sql_guards": [
       {
         "name": "guard:cisa-no-dhs-fr-227",
-        "description": "CISA (org:fed4a8fb97e99821) MUST NEVER receive DHS Federal Register agency ID 227 or homeland-security-department (ss-dr3d).",
-        "query": "SELECT COUNT(*) AS violations FROM entity_identifiers WHERE org_id = 'org:fed4a8fb97e99821' AND source_system IN ('federal_register_agency', 'federal_agencies') AND source_identifier IN ('227', 'homeland-security-department')"
+        "target": "answers/entity-resolution",
+        "type": "sql",
+        "mustBe": 0,
+        "description": "CISA (org:fed4a8fb97e99821) MUST NEVER receive DHS Federal Register agency ID 227 or homeland-security-department (raw or via redirect), cisa.gov / *.cisa.gov MUST resolve only to org:fed4a8fb97e99821, and no unretracted positive judgement may merge CISA with DHS FR 227 / homeland-security-department (ss-dr3d).",
+        "query": "SELECT (SELECT COUNT(*) FROM entity_identifiers AS i LEFT JOIN entity_redirects AS r ON r.superseded_id = i.org_id WHERE (i.org_id = 'org:fed4a8fb97e99821' OR COALESCE(r.current_id, i.org_id) = 'org:fed4a8fb97e99821') AND i.source_system IN ('federal_register_agency', 'federal_agencies') AND i.source_identifier IN ('227', 'homeland-security-department')) + (SELECT COUNT(*) FROM entity_identifiers AS i LEFT JOIN entity_redirects AS r ON r.superseded_id = i.org_id WHERE i.source_system = 'dotgov_domain' AND (i.source_identifier = 'cisa.gov' OR i.source_identifier LIKE '%.cisa.gov') AND COALESCE(r.current_id, i.org_id, '') <> 'org:fed4a8fb97e99821') + (SELECT COUNT(*) FROM entity_judgements AS j WHERE j.retracted_at IS NULL AND j.judgement = 'positive' AND ((((j.left_source_system = 'federal_hierarchy_org' AND j.left_source_identifier = '500044551') OR (j.left_source_system = 'regulations_gov_agency' AND j.left_source_identifier = 'CISA')) AND ((j.right_source_system = 'federal_register_agency' AND j.right_source_identifier = '227') OR (j.right_source_system = 'federal_agencies' AND j.right_source_identifier = 'homeland-security-department'))) OR (((j.right_source_system = 'federal_hierarchy_org' AND j.right_source_identifier = '500044551') OR (j.right_source_system = 'regulations_gov_agency' AND j.right_source_identifier = 'CISA')) AND ((j.left_source_system = 'federal_register_agency' AND j.left_source_identifier = '227') OR (j.left_source_system = 'federal_agencies' AND j.left_source_identifier = 'homeland-security-department'))))) AS violations"
       },
       {
         "name": "guard:fcc-frn-ten-digit-text",
-        "description": "Every fcc_frn identifier must be a 10-digit leading-zero-preserving TEXT string excluding the all-zero sentinel 0000000000.",
-        "query": "SELECT COUNT(*) AS violations FROM entity_identifiers WHERE source_system = 'fcc_frn' AND (NOT regexp_full_match(source_identifier, '^[0-9]{10}$') OR source_identifier = '0000000000')"
+        "target": "answers/entity-resolution",
+        "type": "sql",
+        "mustBe": 0,
+        "description": "Every fcc_frn identifier must be a 10-digit leading-zero-preserving TEXT string excluding the all-zero sentinel 0000000000 (DataFusion regexp_like dialect).",
+        "query": "SELECT COUNT(*) AS violations FROM entity_identifiers WHERE source_system = 'fcc_frn' AND (NOT regexp_like(COALESCE(source_identifier, ''), '^[0-9]{10}$') OR source_identifier = '0000000000')"
       },
       {
         "name": "guard:epa-tri-no-tier1-factories",
-        "description": "EPA TRI facilities must never be minted as Tier-1 organizations; they remain Tier-2 ref_org records.",
-        "query": "SELECT COUNT(*) AS violations FROM organizations WHERE org_kind = 'epa_tri_facility' AND org_id NOT LIKE 'ref_org:%'"
+        "target": "answers/entity-resolution",
+        "type": "sql",
+        "mustBe": 0,
+        "description": "EPA TRI facilities (organizations and epa_tri_org identifiers) must never be minted as Tier-1 organizations; they remain Tier-2 ref_org records.",
+        "query": "SELECT (SELECT COUNT(*) FROM organizations WHERE org_kind = 'epa_tri_facility' AND COALESCE(org_id, '') NOT LIKE 'ref_org:%') + (SELECT COUNT(*) FROM entity_identifiers WHERE source_system = 'epa_tri_org' AND COALESCE(org_id, '') NOT LIKE 'ref_org:%') AS violations"
       },
       {
         "name": "guard:opm-plum-no-uncorroborated-sc-publish",
-        "description": "Uncorroborated Schedule C (SC) appointees must never be published as newly minted opm_plum_appointee entities.",
-        "query": "SELECT COUNT(*) AS violations FROM entity_relationships WHERE asserted_by = 'opm:plum-book' AND subject_system = 'opm_plum_appointee' AND role_detail LIKE '%[SC]%' AND audience = 'publishable'"
+        "target": "answers/projected-relationships",
+        "type": "sql",
+        "mustBe": 0,
+        "description": "Uncorroborated Schedule C (SC) appointees must never be published in entity_relationships or projected_relationships as newly minted opm_plum_appointee entities.",
+        "query": "SELECT (SELECT COUNT(*) FROM entity_relationships WHERE asserted_by = 'opm:plum-book' AND subject_system = 'opm_plum_appointee' AND role_detail LIKE '%[SC]%' AND COALESCE(audience, '') <> 'internal_evidence_only') + (SELECT COUNT(*) FROM ${object} WHERE asserted_by = 'opm:plum-book' AND subject_system = 'opm_plum_appointee' AND role_detail LIKE '%[SC]%' AND COALESCE(audience, '') <> 'internal_evidence_only') AS violations"
       }
     ]
   },
@@ -225,22 +241,22 @@
     "usac-frn-corroboration-review": {
       "section": 0,
       "disposition": "held",
-      "text": "USAC E-Rate FCC FRN candidate link to SAM/SEC/IPEDS lacks unique non-name corroboration or collided: held for precision_gate review"
+      "text": "USAC E-Rate FCC FRN candidate link to SAM/SEC/IPEDS lacks verified address/source corroboration or collided: held for precision_gate review"
     },
     "usac-frn-invalid-held": {
       "section": 0,
       "disposition": "held",
-      "text": "USAC E-Rate row carries an all-zero (0000000000) or non-numeric FRN: rejected from fcc_frn emission and held for audit"
+      "text": "USAC E-Rate row carries an all-zero (0000000000), integer-coerced, or non-numeric FRN: rejected from fcc_frn emission and held for audit"
     },
     "epa-tri-parent-uncorroborated-held": {
       "section": 0,
       "disposition": "held",
-      "text": "EPA TRI facility standardized parent company lacks corroborated SAM/SEC spine match (state/DUNS corroboration required): held without bare fuzzy parent merge"
+      "text": "EPA TRI facility standardized parent company lacks corroborated SAM/SEC spine match (state or verified DUNS crosswalk required): held without bare fuzzy parent merge"
     },
     "opm-plum-schedule-c-held": {
       "section": 0,
       "disposition": "held",
-      "text": "OPM Plum Book Schedule C (SC) junior appointee is not already an active publishable entity: kept strictly internal/held out of public minting"
+      "text": "OPM Plum Book Schedule C (SC) junior appointee lacks agency-corroborated proof tying to an already-publishable official: kept strictly internal/held out of public minting"
     },
     "opm-plum-agency-unmapped-held": {
       "section": 0,
@@ -250,8 +266,18 @@
     "opm-plum-crosslink-review": {
       "section": 0,
       "disposition": "held",
-      "text": "OPM Plum Book incumbent name collided across multiple publishable civic people or lacked corroboration: held without auto-merging"
+      "text": "OPM Plum Book incumbent name matched an uncorroborated or multi-target publishable civic person: held for precision_gate >= 0.99 review without bare-name merge"
     }
+  },
+  "category_rulings": {
+    "cisa-federal-unmapped": "cisa-federal-unmapped-held",
+    "openstates-external-id": "openstates-external-id-review",
+    "usac-frn-corroboration": "usac-frn-corroboration-review",
+    "usac-frn-invalid": "usac-frn-invalid-held",
+    "epa-tri-parent-uncorroborated": "epa-tri-parent-uncorroborated-held",
+    "opm-plum-schedule-c": "opm-plum-schedule-c-held",
+    "opm-plum-agency-unmapped": "opm-plum-agency-unmapped-held",
+    "opm-plum-crosslink": "opm-plum-crosslink-review"
   },
   "lineage_entries": [
     {
@@ -280,14 +306,14 @@
       "pair": "epa_tri_org (epa_tri_facility / epa_frs) -> sam / sec parent",
       "asserting_source": "EPA TRI Basic Data Files annual CSV/ZIP releases (forbidding broken 500 mv_tri_basic_download)",
       "copies_from": "Facility self-reported parent companies; independent of SEC EDGAR and GSA SAM",
-      "reading": "Chemical poundage stays strictly in spicy-regs; factories never mint as Tier-1 organizations; parent links require standardized parent name + state/DUNS corroboration."
+      "reading": "Chemical poundage stays strictly in spicy-regs; factories never mint as Tier-1 organizations; parent links require standardized parent name + state or verified DUNS crosswalk corroboration."
     },
     {
       "anchor": "opm-plumbook",
       "pair": "opm_plum_appointee <-> senate_nomination / bioguide / federal_agencies",
       "asserting_source": "OPM Plum Reporting SPA CSV/JSON cross-checked with GovInfo GPO-PLUMBOOK-2024.pdf",
       "copies_from": "Executive-branch compilation; PAS rows overlap Senate nominations and count as one appointment stream, not two",
-      "reading": "Excludes career CA and vacant seats; PAS/PA/NA senior appointees publish as executive_official; uncorroborated Schedule C (SC) staff stay held/internal."
+      "reading": "Excludes career CA and vacant seats; PAS/PA/NA senior appointees publish as executive_official; uncorroborated Schedule C (SC) staff stay held/internal; zero bare-name merges."
     }
   ]
 }

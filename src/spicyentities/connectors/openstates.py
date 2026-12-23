@@ -53,9 +53,24 @@ OPENSTATES_METHOD_VERSION = "openstates-connector@1.0"
 OPENSTATES_ACTOR = "connector:openstates"
 OPENSTATES_RULING_EXTERNAL_ID = "openstates-external-id-review"
 
-OCD_PERSON_RE = re.compile(r"^ocd-person/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-OCD_ORG_RE = re.compile(r"^ocd-organization/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-_FORBIDDEN_PII_COLUMNS = frozenset({"email", "phone", "voice", "fax", "offices", "home_address", "residential_address", "birth_date"})
+OCD_PERSON_RE = re.compile(
+    r"^ocd-person/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
+OCD_ORG_RE = re.compile(
+    r"^ocd-organization/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
+_FORBIDDEN_PII_COLUMNS = frozenset(
+    {
+        "email",
+        "phone",
+        "voice",
+        "fax",
+        "offices",
+        "home_address",
+        "residential_address",
+        "birth_date",
+    }
+)
 _EXTERNAL_ID_SYSTEMS = ("bioguide", "wikidata", "votesmart", "ballotpedia")
 
 
@@ -68,7 +83,9 @@ def _open_duckdb() -> duckdb.DuckDBPyConnection:
     return con
 
 
-def _register_parquet_literal(con: duckdb.DuckDBPyConnection, view_name: str, parquet_path: Path) -> None:
+def _register_parquet_literal(
+    con: duckdb.DuckDBPyConnection, view_name: str, parquet_path: Path
+) -> None:
     raw = str(parquet_path)
     if any(ch in raw for ch in "*?[]"):
         con.register(view_name, ds.dataset(parquet_path, format="parquet"))
@@ -148,29 +165,56 @@ def _tarjan_cycle_nodes(edges: list[tuple[str, str]]) -> set[str]:
 def _probe_base_external_people(
     base_tables: Mapping[str, Path],
 ) -> dict[tuple[str, str], tuple[str, str, str, str, str]]:
-    """Map ``(external_system, external_id) -> (person_id, normalized_name, primary_role, primary_sys, primary_id)``
-    for active publishable non-judicial base people."""
+    """Map ``(external_system, external_id) -> (resolved_person_id, normalized_name, primary_role, primary_sys, primary_id)``
+    for redirect-resolved active publishable non-judicial base people (full Daniel Anderl multi-ID exclusion)."""
     people_path = base_tables.get("linked/people")
     ids_path = base_tables.get("linked/entity-identifiers")
-    if not people_path or not ids_path or not Path(people_path).is_file() or not Path(ids_path).is_file():
+    redir_path = base_tables.get("linked/entity-redirects")
+    if (
+        not people_path
+        or not ids_path
+        or not Path(people_path).is_file()
+        or not Path(ids_path).is_file()
+    ):
         return {}
     con = _open_duckdb()
     try:
         _register_parquet_literal(con, "b_people", Path(people_path))
         _register_parquet_literal(con, "b_ids", Path(ids_path))
+        if redir_path and Path(redir_path).is_file():
+            _register_parquet_literal(con, "b_redir", Path(redir_path))
+            redir_join = "LEFT JOIN b_redir AS r ON r.superseded_id = i.person_id"
+            resolved_pid = "COALESCE(r.current_id, i.person_id)"
+        else:
+            redir_join = ""
+            resolved_pid = "i.person_id"
         rows = con.execute(
-            """
-            SELECT i.source_system, i.source_identifier, p.person_id, p.normalized_name,
+            f"""
+            WITH resolved_ids AS (
+                SELECT i.source_system, i.source_identifier, i.is_primary,
+                       {resolved_pid} AS resolved_person_id
+                FROM b_ids AS i
+                {redir_join}
+                WHERE i.entity_kind = 'person'
+                  AND i.person_id IS NOT NULL
+            ),
+            judicial_people AS (
+                SELECT person_id FROM b_people
+                WHERE primary_role IN ('judge', 'non_article_iii_judge')
+                UNION
+                SELECT resolved_person_id AS person_id FROM resolved_ids
+                WHERE source_system IN ('fjc', 'courtlistener_person', 'scdb_justice')
+            )
+            SELECT ri.source_system, ri.source_identifier, p.person_id, p.normalized_name,
                    p.primary_role, prim.source_system AS prim_sys, prim.source_identifier AS prim_id
-            FROM b_ids AS i
-            JOIN b_people AS p ON p.person_id = i.person_id
-            JOIN b_ids AS prim
-              ON prim.person_id = p.person_id AND prim.entity_kind = 'person' AND prim.is_primary = TRUE
-            WHERE i.entity_kind = 'person'
-              AND p.status IN ('active', 'inactive')
+            FROM resolved_ids AS ri
+            JOIN b_people AS p ON p.person_id = ri.resolved_person_id
+            JOIN resolved_ids AS prim
+              ON prim.resolved_person_id = p.person_id AND prim.is_primary = TRUE
+            WHERE p.status IN ('active', 'inactive')
               AND p.audience = 'publishable'
-              AND p.primary_role NOT IN ('judge', 'non_article_iii_judge')
-              AND i.source_system IN ('bioguide', 'wikidata', 'votesmart', 'ballotpedia')
+              AND p.person_id NOT IN (SELECT person_id FROM judicial_people)
+              AND ri.source_system IN ('bioguide', 'wikidata', 'votesmart', 'ballotpedia')
             """
         ).fetchall()
         result: dict[tuple[str, str], tuple[str, str, str, str, str]] = {}
@@ -246,12 +290,19 @@ class OpenStatesConnector:
     asserters: tuple[str, ...] = (
         "openstates:people",
         "openstates:committees",
+        "openstates:organizations",
     )
 
     def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
-        for required_pin in ("openstates_people", "openstates_organizations", "openstates_roles"):
+        for required_pin in (
+            "openstates_people",
+            "openstates_organizations",
+            "openstates_roles",
+        ):
             if required_pin not in ctx.input_pins:
-                raise ValueError(f"OpenStatesConnector requires pinned input {required_pin!r} in ctx.input_pins")
+                raise ValueError(
+                    f"OpenStatesConnector requires pinned input {required_pin!r} in ctx.input_pins"
+                )
 
         people_pin = ctx.input_pins["openstates_people"]
         orgs_pin = ctx.input_pins["openstates_organizations"]
@@ -269,15 +320,25 @@ class OpenStatesConnector:
             _register_parquet_literal(con, "os_orgs", Path(orgs_pin.path))
             _register_parquet_literal(con, "os_roles", Path(roles_pin.path))
 
-            p_cols = {str(r[0]).lower() for r in con.execute("DESCRIBE os_people").fetchall()}
+            p_cols = {
+                str(r[0]).lower() for r in con.execute("DESCRIBE os_people").fetchall()
+            }
             leaked_pii = p_cols & _FORBIDDEN_PII_COLUMNS
             if leaked_pii:
-                raise ValueError(f"OpenStatesConnector refuses personal PII column(s): {sorted(leaked_pii)}")
+                raise ValueError(
+                    f"OpenStatesConnector refuses personal PII column(s): {sorted(leaked_pii)}"
+                )
 
+            role_bucket_expr = (
+                "role_bucket"
+                if "role_bucket" in p_cols
+                else "'legislature'::VARCHAR AS role_bucket"
+            )
             people_rows = con.execute(
-                """
+                f"""
                 SELECT ocd_person_id, name, birth_year, primary_party,
-                       other_names_json, external_ids_json, state_code, record_status
+                       other_names_json, external_ids_json, state_code, record_status,
+                       {role_bucket_expr}
                 FROM os_people
                 ORDER BY ocd_person_id ASC
                 """
@@ -321,7 +382,9 @@ class OpenStatesConnector:
             parent = str(parent_raw or "").strip() or None
             if parent and not OCD_ORG_RE.fullmatch(parent):
                 parent = None
-            org_records_clean.append((oid, name, str(cls_raw or "committee").lower(), st_raw, parent))
+            org_records_clean.append(
+                (oid, name, str(cls_raw or "committee").lower(), st_raw, parent)
+            )
 
         for oid, _name, _cls, _st, parent in org_records_clean:
             if parent and parent in valid_org_ids:
@@ -330,72 +393,99 @@ class OpenStatesConnector:
 
         # 1. Organizations (legislatures, chambers, committees) + state_chamber_of hierarchy edges.
         for oid, name, cls_val, st_raw, parent in org_records_clean:
-            role_kind = "state_legislative_committee" if cls_val == "committee" else "state_legislative_body"
-            valid_parent = parent if (parent and parent in valid_org_ids and oid not in cycle_orgs and parent not in cycle_orgs) else None
-            st_val = str(st_raw).upper() if (st_raw and re.fullmatch(r"[A-Za-z]{2}", str(st_raw))) else None
+            role_kind = (
+                "state_legislative_committee"
+                if cls_val == "committee"
+                else "state_legislative_body"
+            )
+            valid_parent = (
+                parent
+                if (
+                    parent
+                    and parent in valid_org_ids
+                    and oid not in cycle_orgs
+                    and parent not in cycle_orgs
+                )
+                else None
+            )
+            st_val = (
+                str(st_raw).upper()
+                if (st_raw and re.fullmatch(r"[A-Za-z]{2}", str(st_raw)))
+                else None
+            )
             loc = f"spicy-regs:openstates_organizations@sha256:{orgs_sha}#{_compact_json({'ocd_organization_id': oid})}"
-            entity_obs_rows.append({
-                "obs_key": f"openstates-org:{oid}",
-                "entity_kind": "organization",
-                "anchor_system": "ocd_organization",
-                "anchor_identifier": oid,
-                "canonical_name": name,
-                "normalized_name": normalize_name(name) or name.lower(),
-                "role_or_kind": role_kind,
-                "parent_anchor_system": "ocd_organization" if valid_parent else None,
-                "parent_anchor_identifier": valid_parent,
-                "state": st_val,
-                "country": "US",
-                "birth_year": None,
-                "status": "active",
-                "audience": "publishable",
-                "mint_tier": "tier1_minted",
-                "source_sha256": orgs_sha,
-                "evidence_locator": loc,
-            })
-            if valid_parent:
-                rel_claim_rows.append({
-                    "relationship_type": "state_chamber_of",
-                    "subject_kind": "organization",
-                    "subject_system": "ocd_organization",
-                    "subject_identifier": oid,
-                    "subject_mention_text": None,
-                    "object_kind": "organization",
-                    "object_system": "ocd_organization",
-                    "object_identifier": valid_parent,
-                    "object_mention_text": None,
-                    "valid_from": ctx.as_of,
-                    "valid_through": None,
-                    "validity_basis": "snapshot",
-                    "first_observed_on": ctx.as_of,
-                    "last_observed_on": ctx.as_of,
-                    "observation_count": 1,
-                    "role_detail": cls_val,
-                    "asserted_by": "openstates:committees",
-                    "method_version": OPENSTATES_METHOD_VERSION,
-                    "evidence_locator": loc,
-                    "assertion_basis": "publisher_stated",
+            entity_obs_rows.append(
+                {
+                    "obs_key": f"openstates-org:{oid}",
+                    "entity_kind": "organization",
+                    "anchor_system": "ocd_organization",
+                    "anchor_identifier": oid,
+                    "canonical_name": name,
+                    "normalized_name": normalize_name(name) or name.lower(),
+                    "role_or_kind": role_kind,
+                    "parent_anchor_system": "ocd_organization"
+                    if valid_parent
+                    else None,
+                    "parent_anchor_identifier": valid_parent,
+                    "state": st_val,
+                    "country": "US",
+                    "birth_year": None,
+                    "status": "active",
                     "audience": "publishable",
+                    "mint_tier": "tier1_minted",
                     "source_sha256": orgs_sha,
-                })
+                    "evidence_locator": loc,
+                }
+            )
+            if valid_parent:
+                rel_claim_rows.append(
+                    {
+                        "relationship_type": "state_chamber_of",
+                        "subject_kind": "organization",
+                        "subject_system": "ocd_organization",
+                        "subject_identifier": oid,
+                        "subject_mention_text": None,
+                        "object_kind": "organization",
+                        "object_system": "ocd_organization",
+                        "object_identifier": valid_parent,
+                        "object_mention_text": None,
+                        "valid_from": ctx.as_of,
+                        "valid_through": None,
+                        "validity_basis": "snapshot",
+                        "first_observed_on": ctx.as_of,
+                        "last_observed_on": ctx.as_of,
+                        "observation_count": 1,
+                        "role_detail": cls_val,
+                        "asserted_by": "openstates:organizations",
+                        "method_version": OPENSTATES_METHOD_VERSION,
+                        "evidence_locator": loc,
+                        "assertion_basis": "publisher_stated",
+                        "audience": "publishable",
+                        "source_sha256": orgs_sha,
+                    }
+                )
 
-        # 2. People (state legislators) + other_names labels + external IDs via judgement_or_queue.
-        valid_person_ids: set[str] = set()
-        for pid_raw, name_raw, birth_year_raw, _party, other_json, ext_json, st_raw, rec_status in people_rows:
+        # 2. People (state legislators & state executives) + other_names labels + external IDs via judgement_or_queue.
+        # Pre-pass: detect multiple distinct ocd_person rows claiming the same base_pid in one snapshot!
+        parsed_people: list[dict[str, Any]] = []
+        base_pid_claimants: dict[str, set[str]] = {}
+        for (
+            pid_raw,
+            name_raw,
+            birth_year_raw,
+            _party,
+            other_json,
+            ext_json,
+            st_raw,
+            rec_status,
+            role_bucket_raw,
+        ) in people_rows:
             pid = str(pid_raw or "").strip()
             name = str(name_raw or "").strip()
             if not OCD_PERSON_RE.fullmatch(pid) or not name:
                 continue
-            valid_person_ids.add(pid)
-            st_val = str(st_raw).upper() if (st_raw and re.fullmatch(r"[A-Za-z]{2}", str(st_raw))) else None
-            status = "inactive" if str(rec_status or "").lower() == "retired" else "active"
-            byear = int(birth_year_raw) if birth_year_raw is not None else None
-            loc = f"spicy-regs:openstates_people@sha256:{people_sha}#{_compact_json({'ocd_person_id': pid})}"
-
-            # Inspect external IDs (bioguide / wikidata / votesmart / ballotpedia) first so unambiguous
-            # corroborated matches attach ocd_person onto the existing base person (avoiding duplicate minting!).
             ext_map = json.loads(ext_json or "{}")
-            compatible_hits: list[tuple[str, str, str, str, str, str]] = []  # (scheme, val, base_pid, base_norm, prim_sys, prim_id)
+            compatible_hits: list[tuple[str, str, str, str, str, str]] = []
             unmatched_ext: list[tuple[str, str]] = []
             for scheme in _EXTERNAL_ID_SYSTEMS:
                 for ext_val in ext_map.get(scheme, ()):
@@ -404,77 +494,152 @@ class OpenStatesConnector:
                         continue
                     base_hit = base_ext_people.get((scheme, val))
                     if base_hit is not None and _surname_compatible(name, base_hit[1]):
-                        compatible_hits.append((scheme, val, base_hit[0], base_hit[1], base_hit[3], base_hit[4]))
+                        compatible_hits.append(
+                            (
+                                scheme,
+                                val,
+                                base_hit[0],
+                                base_hit[1],
+                                base_hit[3],
+                                base_hit[4],
+                            )
+                        )
                     else:
                         unmatched_ext.append((scheme, val))
-
             distinct_base_pids = {h[2] for h in compatible_hits}
             if len(distinct_base_pids) == 1:
-                # Single unambiguous corroborated base legislator! Attach ocd_person via id_claim + positive judgement(s).
+                base_pid_claimants.setdefault(
+                    next(iter(distinct_base_pids)), set()
+                ).add(pid)
+            parsed_people.append(
+                {
+                    "pid": pid,
+                    "name": name,
+                    "birth_year": int(birth_year_raw)
+                    if birth_year_raw is not None
+                    else None,
+                    "other_json": other_json,
+                    "st_raw": st_raw,
+                    "rec_status": rec_status,
+                    "role_bucket": str(role_bucket_raw or "legislature")
+                    .strip()
+                    .lower(),
+                    "compatible_hits": compatible_hits,
+                    "unmatched_ext": unmatched_ext,
+                    "distinct_base_pids": distinct_base_pids,
+                }
+            )
+
+        colliding_base_pids = {
+            bpid for bpid, claimers in base_pid_claimants.items() if len(claimers) > 1
+        }
+
+        valid_person_ids: set[str] = set()
+        for pinfo in parsed_people:
+            pid = pinfo["pid"]
+            name = pinfo["name"]
+            valid_person_ids.add(pid)
+            st_raw = pinfo["st_raw"]
+            st_val = (
+                str(st_raw).upper()
+                if (st_raw and re.fullmatch(r"[A-Za-z]{2}", str(st_raw)))
+                else None
+            )
+            status = (
+                "inactive"
+                if str(pinfo["rec_status"] or "").lower() == "retired"
+                else "active"
+            )
+            byear = pinfo["birth_year"]
+            role_or_kind = (
+                "executive_official"
+                if pinfo["role_bucket"] == "executive"
+                else "state_legislator"
+            )
+            loc = f"spicy-regs:openstates_people@sha256:{people_sha}#{_compact_json({'ocd_person_id': pid})}"
+
+            compatible_hits = pinfo["compatible_hits"]
+            unmatched_ext = list(pinfo["unmatched_ext"])
+            distinct_base_pids = pinfo["distinct_base_pids"]
+            unique_target_pid = (
+                next(iter(distinct_base_pids)) if len(distinct_base_pids) == 1 else None
+            )
+
+            if (
+                unique_target_pid is not None
+                and unique_target_pid not in colliding_base_pids
+            ):
+                # Single unambiguous corroborated base legislator (no intra-snapshot collision)!
                 _sc0, _v0, _bpid0, _bnorm0, prim_sys, prim_id = compatible_hits[0]
                 label_anchor_sys, label_anchor_id = prim_sys, prim_id
-                id_claim_rows.append({
-                    "entity_kind": "person",
-                    "anchor_system": prim_sys,
-                    "anchor_identifier": prim_id,
-                    "source_system": "ocd_person",
-                    "source_identifier": pid,
-                    "is_primary": False,
-                    "valid_from": None,
-                    "valid_through": None,
-                    "audience": "publishable",
-                    "evidence_grade": "E3",
-                    "method_version": OPENSTATES_METHOD_VERSION,
-                    "source_sha256": people_sha,
-                    "evidence_locator": loc,
-                })
-                for scheme, val, _bpid, base_norm_name, _ps, _pi in compatible_hits:
-                    ext_loc = f"spicy-regs:openstates_people@sha256:{people_sha}#{_compact_json({'ocd_person_id': pid, 'scheme': scheme, 'id': val})}"
-                    jq_rows.append({
-                        "record_kind": "judgement",
+                id_claim_rows.append(
+                    {
                         "entity_kind": "person",
-                        "left_source_system": "ocd_person",
-                        "left_source_identifier": pid,
-                        "right_source_system": scheme,
-                        "right_source_identifier": val,
-                        "verdict_or_proposed": "positive",
+                        "anchor_system": prim_sys,
+                        "anchor_identifier": prim_id,
+                        "source_system": "ocd_person",
+                        "source_identifier": pid,
+                        "is_primary": False,
+                        "valid_from": None,
+                        "valid_through": None,
+                        "audience": "publishable",
                         "evidence_grade": "E3",
                         "method_version": OPENSTATES_METHOD_VERSION,
-                        "actor": OPENSTATES_ACTOR,
-                        "created_at": now_utc,
-                        "retracted_at": None,
-                        "rationale_or_detail": f"OpenStates explicit {scheme}={val} corroborated by compatible name ({name!r} ~ {base_norm_name!r})",
-                        "audience": "publishable",
-                        "category": None,
-                        "reason": None,
-                        "locator": ext_loc,
-                        "disposition": None,
-                        "ruling": None,
                         "source_sha256": people_sha,
-                    })
+                        "evidence_locator": loc,
+                    }
+                )
+                for scheme, val, _bpid, base_norm_name, _ps, _pi in compatible_hits:
+                    ext_loc = f"spicy-regs:openstates_people@sha256:{people_sha}#{_compact_json({'ocd_person_id': pid, 'scheme': scheme, 'id': val})}"
+                    jq_rows.append(
+                        {
+                            "record_kind": "judgement",
+                            "entity_kind": "person",
+                            "left_source_system": "ocd_person",
+                            "left_source_identifier": pid,
+                            "right_source_system": scheme,
+                            "right_source_identifier": val,
+                            "verdict_or_proposed": "positive",
+                            "evidence_grade": "E3",
+                            "method_version": OPENSTATES_METHOD_VERSION,
+                            "actor": OPENSTATES_ACTOR,
+                            "created_at": now_utc,
+                            "retracted_at": None,
+                            "rationale_or_detail": f"OpenStates explicit {scheme}={val} corroborated by compatible name ({name!r} ~ {base_norm_name!r})",
+                            "audience": "publishable",
+                            "category": None,
+                            "reason": None,
+                            "locator": ext_loc,
+                            "disposition": None,
+                            "ruling": None,
+                            "source_sha256": people_sha,
+                        }
+                    )
             else:
-                # Mint fresh Tier-1 state_legislator anchored on ocd_person.
+                # Mint fresh Tier-1 state_legislator (or executive_official for executive/ bucket) anchored on ocd_person.
                 label_anchor_sys, label_anchor_id = "ocd_person", pid
-                entity_obs_rows.append({
-                    "obs_key": f"openstates-person:{pid}",
-                    "entity_kind": "person",
-                    "anchor_system": "ocd_person",
-                    "anchor_identifier": pid,
-                    "canonical_name": name,
-                    "normalized_name": normalize_name(name) or name.lower(),
-                    "role_or_kind": "state_legislator",
-                    "parent_anchor_system": None,
-                    "parent_anchor_identifier": None,
-                    "state": st_val,
-                    "country": "US",
-                    "birth_year": byear,
-                    "status": status,
-                    "audience": "publishable",
-                    "mint_tier": "tier1_minted",
-                    "source_sha256": people_sha,
-                    "evidence_locator": loc,
-                })
-                # Conflicting multi-person external IDs also route to review_queue without poisoning ocd_person.
+                entity_obs_rows.append(
+                    {
+                        "obs_key": f"openstates-person:{pid}",
+                        "entity_kind": "person",
+                        "anchor_system": "ocd_person",
+                        "anchor_identifier": pid,
+                        "canonical_name": name,
+                        "normalized_name": normalize_name(name) or name.lower(),
+                        "role_or_kind": role_or_kind,
+                        "parent_anchor_system": None,
+                        "parent_anchor_identifier": None,
+                        "state": st_val,
+                        "country": "US",
+                        "birth_year": byear,
+                        "status": status,
+                        "audience": "publishable",
+                        "mint_tier": "tier1_minted",
+                        "source_sha256": people_sha,
+                        "evidence_locator": loc,
+                    }
+                )
+                # Conflicting multi-person or duplicate-snapshot-claimant external IDs route to review_queue without poisoning ocd_person.
                 for scheme, val, _bpid, _bnorm, _ps, _pi in compatible_hits:
                     unmatched_ext.append((scheme, val))
 
@@ -482,51 +647,66 @@ class OpenStatesConnector:
             for scheme, val in unmatched_ext:
                 ext_loc = f"spicy-regs:openstates_people@sha256:{people_sha}#{_compact_json({'ocd_person_id': pid, 'scheme': scheme, 'id': val})}"
                 handle = mention_identifier("openstates-extid", f"{pid}|{scheme}|{val}")
-                jq_rows.append({
-                    "record_kind": "review_queue",
-                    "entity_kind": "person",
-                    "left_source_system": "person_mention",
-                    "left_source_identifier": handle,
-                    "right_source_system": None,
-                    "right_source_identifier": None,
-                    "verdict_or_proposed": "positive",
-                    "evidence_grade": None,
-                    "method_version": OPENSTATES_METHOD_VERSION,
-                    "actor": OPENSTATES_ACTOR,
-                    "created_at": now_utc,
-                    "retracted_at": None,
-                    "rationale_or_detail": f"ocd_person={pid}; candidate_{scheme}={val}; openstates_name={name}",
-                    "audience": "internal_evidence_only",
-                    "category": "openstates-external-id",
-                    "reason": "OpenStates external ID awaiting corroborated base match / precision_gate",
-                    "locator": ext_loc,
-                    "disposition": "held",
-                    "ruling": OPENSTATES_RULING_EXTERNAL_ID,
-                    "source_sha256": people_sha,
-                })
+                jq_rows.append(
+                    {
+                        "record_kind": "review_queue",
+                        "entity_kind": "person",
+                        "left_source_system": "person_mention",
+                        "left_source_identifier": handle,
+                        "right_source_system": None,
+                        "right_source_identifier": None,
+                        "verdict_or_proposed": "positive",
+                        "evidence_grade": None,
+                        "method_version": OPENSTATES_METHOD_VERSION,
+                        "actor": OPENSTATES_ACTOR,
+                        "created_at": now_utc,
+                        "retracted_at": None,
+                        "rationale_or_detail": f"ocd_person={pid}; candidate_{scheme}={val}; openstates_name={name}",
+                        "audience": "internal_evidence_only",
+                        "category": "openstates-external-id",
+                        "reason": "OpenStates external ID awaiting corroborated base match / precision_gate",
+                        "locator": ext_loc,
+                        "disposition": "held",
+                        "ruling": OPENSTATES_RULING_EXTERNAL_ID,
+                        "source_sha256": people_sha,
+                    }
+                )
 
             # other_names -> label_claim
             seen_labels: set[str] = {name}
-            for alias in json.loads(other_json or "[]"):
+            for alias in json.loads(pinfo["other_json"] or "[]"):
                 alias_clean = str(alias or "").strip()
                 if not alias_clean or alias_clean in seen_labels:
                     continue
                 seen_labels.add(alias_clean)
-                label_claim_rows.append({
-                    "entity_kind": "person",
-                    "anchor_system": label_anchor_sys,
-                    "anchor_identifier": label_anchor_id,
-                    "label_kind": "alias",
-                    "label": alias_clean,
-                    "tenure": 0,
-                    "valid_from": None,
-                    "valid_through": None,
-                    "source_sha256": people_sha,
-                })
+                label_claim_rows.append(
+                    {
+                        "entity_kind": "person",
+                        "anchor_system": label_anchor_sys,
+                        "anchor_identifier": label_anchor_id,
+                        "label_kind": "alias",
+                        "label": alias_clean,
+                        "tenure": 0,
+                        "valid_from": None,
+                        "valid_through": None,
+                        "source_sha256": people_sha,
+                    }
+                )
 
-        # 3. Roles -> state_legislator_in and committee_member edges.
+        # 3. Roles -> state_legislator_in (openstates:people) and committee_member (openstates:committees).
         seen_rel_keys: set[tuple[str, str, str, date]] = set()
-        for rid, pid_raw, rkind, _rtype, oid_raw, district, party, rtitle, sdate_raw, edate_raw in role_rows:
+        for (
+            rid,
+            pid_raw,
+            rkind,
+            _rtype,
+            oid_raw,
+            district,
+            party,
+            rtitle,
+            sdate_raw,
+            edate_raw,
+        ) in role_rows:
             pid = str(pid_raw or "").strip()
             oid = str(oid_raw or "").strip()
             if pid not in valid_person_ids or oid not in valid_org_ids:
@@ -535,47 +715,55 @@ class OpenStatesConnector:
             end_d = _parse_iso_date(edate_raw)
             if start_d and end_d and start_d > end_d:
                 continue
-            eff_from = start_d or ctx.as_of
+            # Monotonic date invariants: handle retired (None, past_end) and incoming (future_start, None) safely!
+            eff_from = start_d or end_d or ctx.as_of
             vbasis = "stated" if start_d is not None else "snapshot"
+            last_obs = end_d if end_d is not None else max(eff_from, ctx.as_of)
 
             if rkind == "committee_member":
                 rel_type = "committee_member"
+                asserter = "openstates:committees"
                 detail = str(rtitle or "member").strip()
             else:
                 rel_type = "state_legislator_in"
+                asserter = "openstates:people"
                 dist_part = str(district or "").strip()
                 party_part = str(party or "").strip()
-                detail = f"{dist_part}:{party_part}" if (dist_part or party_part) else None
+                detail = (
+                    f"{dist_part}:{party_part}" if (dist_part or party_part) else None
+                )
 
             rkey = (rel_type, pid, oid, eff_from)
             if rkey in seen_rel_keys:
                 continue
             seen_rel_keys.add(rkey)
             loc = f"spicy-regs:openstates_roles@sha256:{roles_sha}#{_compact_json({'role_record_id': str(rid)})}"
-            rel_claim_rows.append({
-                "relationship_type": rel_type,
-                "subject_kind": "person",
-                "subject_system": "ocd_person",
-                "subject_identifier": pid,
-                "subject_mention_text": None,
-                "object_kind": "organization",
-                "object_system": "ocd_organization",
-                "object_identifier": oid,
-                "object_mention_text": None,
-                "valid_from": eff_from,
-                "valid_through": end_d,
-                "validity_basis": vbasis,
-                "first_observed_on": eff_from,
-                "last_observed_on": end_d or ctx.as_of,
-                "observation_count": 1,
-                "role_detail": detail,
-                "asserted_by": "openstates:people",
-                "method_version": OPENSTATES_METHOD_VERSION,
-                "evidence_locator": loc,
-                "assertion_basis": "publisher_stated",
-                "audience": "publishable",
-                "source_sha256": roles_sha,
-            })
+            rel_claim_rows.append(
+                {
+                    "relationship_type": rel_type,
+                    "subject_kind": "person",
+                    "subject_system": "ocd_person",
+                    "subject_identifier": pid,
+                    "subject_mention_text": None,
+                    "object_kind": "organization",
+                    "object_system": "ocd_organization",
+                    "object_identifier": oid,
+                    "object_mention_text": None,
+                    "valid_from": eff_from,
+                    "valid_through": end_d,
+                    "validity_basis": vbasis,
+                    "first_observed_on": eff_from,
+                    "last_observed_on": last_obs,
+                    "observation_count": 1,
+                    "role_detail": detail,
+                    "asserted_by": asserter,
+                    "method_version": OPENSTATES_METHOD_VERSION,
+                    "evidence_locator": loc,
+                    "assertion_basis": "publisher_stated",
+                    "audience": "publishable",
+                    "source_sha256": roles_sha,
+                }
+            )
 
         entity_obs = (
             pa.Table.from_pylist(entity_obs_rows, schema=ENTITY_OBS_SCHEMA)

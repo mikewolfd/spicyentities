@@ -54,10 +54,12 @@ CISA_GOV_RULING_FEDERAL_UNMAPPED = "cisa-federal-unmapped-held"
 CISA_CANONICAL_ORG_ID = "org:fed4a8fb97e99821"
 CISA_FH_ANCHOR: tuple[str, str] = ("federal_hierarchy_org", "500044551")
 CISA_REGS_GOV_ANCHOR: tuple[str, str] = ("regulations_gov_agency", "CISA")
-FORBIDDEN_CISA_DHS_ANCHORS: frozenset[tuple[str, str]] = frozenset({
-    ("federal_register_agency", "227"),
-    ("federal_agencies", "homeland-security-department"),
-})
+FORBIDDEN_CISA_DHS_ANCHORS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("federal_register_agency", "227"),
+        ("federal_agencies", "homeland-security-department"),
+    }
+)
 
 DOTGOV_DOMAIN_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.gov$"
@@ -67,9 +69,16 @@ _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 # Curated federal agency/organization name -> canonical existing anchor (NO fuzzy merges!).
 CURATED_FEDERAL_ANCHORS: Mapping[str, tuple[str, str]] = {
     "cybersecurity and infrastructure security agency": CISA_FH_ANCHOR,
+    "cybersecurity infrastructure security agency": CISA_FH_ANCHOR,
     "cisa": CISA_FH_ANCHOR,
-    "department of homeland security": ("federal_agencies", "homeland-security-department"),
-    "environmental protection agency": ("federal_agencies", "environmental-protection-agency"),
+    "department of homeland security": (
+        "federal_agencies",
+        "homeland-security-department",
+    ),
+    "environmental protection agency": (
+        "federal_agencies",
+        "environmental-protection-agency",
+    ),
     "department of energy": ("federal_agencies", "energy-department"),
     "department of justice": ("federal_agencies", "justice-department"),
     "department of defense": ("federal_agencies", "defense-department"),
@@ -80,40 +89,84 @@ CURATED_FEDERAL_ANCHORS: Mapping[str, tuple[str, str]] = {
     "department of transportation": ("federal_agencies", "transportation-department"),
     "department of the interior": ("federal_agencies", "interior-department"),
     "department of agriculture": ("federal_agencies", "agriculture-department"),
-    "department of health and human services": ("federal_agencies", "health-and-human-services-department"),
-    "department of housing and urban development": ("federal_agencies", "housing-and-urban-development-department"),
-    "department of veterans affairs": ("federal_agencies", "veterans-affairs-department"),
+    "department of health and human services": (
+        "federal_agencies",
+        "health-and-human-services-department",
+    ),
+    "department of housing and urban development": (
+        "federal_agencies",
+        "housing-and-urban-development-department",
+    ),
+    "department of veterans affairs": (
+        "federal_agencies",
+        "veterans-affairs-department",
+    ),
     "department of education": ("federal_agencies", "education-department"),
-    "general services administration": ("federal_agencies", "general-services-administration"),
-    "office of personnel management": ("federal_agencies", "personnel-management-office"),
-    "federal communications commission": ("federal_agencies", "federal-communications-commission"),
+    "general services administration": (
+        "federal_agencies",
+        "general-services-administration",
+    ),
+    "office of personnel management": (
+        "federal_agencies",
+        "personnel-management-office",
+    ),
+    "federal communications commission": (
+        "federal_agencies",
+        "federal-communications-commission",
+    ),
     "federal trade commission": ("federal_agencies", "federal-trade-commission"),
-    "securities and exchange commission": ("federal_agencies", "securities-and-exchange-commission"),
-    "social security administration": ("federal_agencies", "social-security-administration"),
-    "small business administration": ("federal_agencies", "small-business-administration"),
+    "securities and exchange commission": (
+        "federal_agencies",
+        "securities-and-exchange-commission",
+    ),
+    "social security administration": (
+        "federal_agencies",
+        "social-security-administration",
+    ),
+    "small business administration": (
+        "federal_agencies",
+        "small-business-administration",
+    ),
     "internal revenue service": ("federal_agencies", "internal-revenue-service"),
-    "federal emergency management agency": ("federal_agencies", "federal-emergency-management-agency"),
-    "food and drug administration": ("federal_agencies", "food-and-drug-administration"),
-    "national aeronautics and space administration": ("federal_agencies", "national-aeronautics-and-space-administration"),
+    "federal emergency management agency": (
+        "federal_agencies",
+        "federal-emergency-management-agency",
+    ),
+    "food and drug administration": (
+        "federal_agencies",
+        "food-and-drug-administration",
+    ),
+    "national aeronautics and space administration": (
+        "federal_agencies",
+        "national-aeronautics-and-space-administration",
+    ),
     "united states senate": ("congressional_institution", "us-senate"),
     "u s senate": ("congressional_institution", "us-senate"),
-    "united states house of representatives": ("congressional_institution", "us-house-of-representatives"),
-    "u s house of representatives": ("congressional_institution", "us-house-of-representatives"),
+    "united states house of representatives": (
+        "congressional_institution",
+        "us-house-of-representatives",
+    ),
+    "u s house of representatives": (
+        "congressional_institution",
+        "us-house-of-representatives",
+    ),
     "united states congress": ("congressional_institution", "us-congress"),
     "supreme court of the united states": ("courtlistener_court", "scotus"),
 }
 
-STATE_LOCAL_TRIBAL_GROUPS: frozenset[str] = frozenset({
-    "state",
-    "territory",
-    "county",
-    "city",
-    "tribal",
-    "independent_intrastate",
-    "interstate",
-    "school_district",
-    "special_district",
-})
+STATE_LOCAL_TRIBAL_GROUPS: frozenset[str] = frozenset(
+    {
+        "state",
+        "territory",
+        "county",
+        "city",
+        "tribal",
+        "independent_intrastate",
+        "interstate",
+        "school_district",
+        "special_district",
+    }
+)
 
 
 def _open_duckdb() -> duckdb.DuckDBPyConnection:
@@ -125,7 +178,9 @@ def _open_duckdb() -> duckdb.DuckDBPyConnection:
     return con
 
 
-def _register_parquet_literal(con: duckdb.DuckDBPyConnection, view_name: str, parquet_path: Path) -> None:
+def _register_parquet_literal(
+    con: duckdb.DuckDBPyConnection, view_name: str, parquet_path: Path
+) -> None:
     raw = str(parquet_path)
     if any(ch in raw for ch in "*?[]"):
         con.register(view_name, ds.dataset(parquet_path, format="parquet"))
@@ -142,30 +197,41 @@ def _is_cisa_domain(domain: str, agency: str, org_name: str) -> bool:
         return True
     norm_org = normalize_name(org_name) if org_name else ""
     norm_ag = normalize_name(agency) if agency else ""
-    return (
-        norm_org in {"cybersecurity and infrastructure security agency", "cisa"}
-        or norm_ag in {"cybersecurity and infrastructure security agency", "cisa"}
-    )
+    cisa_names = {
+        "cybersecurity and infrastructure security agency",
+        "cybersecurity infrastructure security agency",
+        "cisa",
+    }
+    return norm_org in cisa_names or norm_ag in cisa_names
 
 
 def _probe_base_org_anchors(
     base_tables: Mapping[str, Path],
 ) -> tuple[bool, set[tuple[str, str]], dict[tuple[str, str], str]]:
-    """Probe existing active publishable organization anchors from ``base_tables``."""
+    """Probe existing redirect-resolved active publishable organization anchors from ``base_tables``."""
     ids_path = base_tables.get("linked/entity-identifiers")
     orgs_path = base_tables.get("linked/organizations")
+    redir_path = base_tables.get("linked/entity-redirects")
     if not ids_path or not Path(ids_path).is_file():
         return False, set(), {}
     con = _open_duckdb()
     try:
         _register_parquet_literal(con, "b_ids", Path(ids_path))
+        if redir_path and Path(redir_path).is_file():
+            _register_parquet_literal(con, "b_redir", Path(redir_path))
+            redir_join = "LEFT JOIN b_redir AS r ON r.superseded_id = i.org_id"
+            resolved_org = "COALESCE(r.current_id, i.org_id)"
+        else:
+            redir_join = ""
+            resolved_org = "i.org_id"
         if orgs_path and Path(orgs_path).is_file():
             _register_parquet_literal(con, "b_orgs", Path(orgs_path))
             rows = con.execute(
-                """
-                SELECT DISTINCT i.source_system, i.source_identifier, i.org_id
+                f"""
+                SELECT DISTINCT i.source_system, i.source_identifier, {resolved_org} AS resolved_org_id
                 FROM b_ids AS i
-                JOIN b_orgs AS o ON o.org_id = i.org_id
+                {redir_join}
+                JOIN b_orgs AS o ON o.org_id = {resolved_org}
                 WHERE i.entity_kind = 'organization'
                   AND o.status IN ('active', 'inactive')
                   AND o.audience = 'publishable'
@@ -177,18 +243,21 @@ def _probe_base_org_anchors(
             ).fetchall()
         else:
             rows = con.execute(
-                """
-                SELECT DISTINCT source_system, source_identifier, org_id
-                FROM b_ids
-                WHERE entity_kind = 'organization'
-                  AND source_system IN (
+                f"""
+                SELECT DISTINCT i.source_system, i.source_identifier, {resolved_org} AS resolved_org_id
+                FROM b_ids AS i
+                {redir_join}
+                WHERE i.entity_kind = 'organization'
+                  AND i.source_system IN (
                       'federal_hierarchy_org', 'regulations_gov_agency', 'federal_agencies',
                       'congressional_institution', 'courtlistener_court', 'cisa_dotgov_org'
                   )
                 """
             ).fetchall()
         anchors = {(str(s), str(i)) for s, i, _ in rows}
-        anchor_to_org = {(str(s), str(i)): str(oid) for s, i, oid in rows if oid is not None}
+        anchor_to_org = {
+            (str(s), str(i)): str(oid) for s, i, oid in rows if oid is not None
+        }
         return True, anchors, anchor_to_org
     finally:
         con.close()
@@ -205,7 +274,8 @@ def assert_cisa_no_dhs_fr_227(
         src_pair = (row["source_system"], row["source_identifier"])
         anc_pair = (row["anchor_system"], row["anchor_identifier"])
         if row["source_system"] == "dotgov_domain" and (
-            row["source_identifier"] == "cisa.gov" or row["source_identifier"].endswith(".cisa.gov")
+            row["source_identifier"] == "cisa.gov"
+            or row["source_identifier"].endswith(".cisa.gov")
         ):
             if anc_pair in FORBIDDEN_CISA_DHS_ANCHORS:
                 raise ValueError(
@@ -215,12 +285,19 @@ def assert_cisa_no_dhs_fr_227(
                 raise ValueError(
                     f"guard:cisa-no-dhs-fr-227 violated: {row['source_identifier']} must target CISA anchor, got {anc_pair}"
                 )
-            if anchor_to_org and anc_pair in anchor_to_org and anchor_to_org[anc_pair] != CISA_CANONICAL_ORG_ID:
+            if (
+                anchor_to_org
+                and anc_pair in anchor_to_org
+                and anchor_to_org[anc_pair] != CISA_CANONICAL_ORG_ID
+            ):
                 raise ValueError(
                     f"guard:cisa-no-dhs-fr-227 violated: CISA anchor {anc_pair} resolved to "
                     f"{anchor_to_org[anc_pair]!r} instead of {CISA_CANONICAL_ORG_ID!r}"
                 )
-        if anc_pair in {CISA_FH_ANCHOR, CISA_REGS_GOV_ANCHOR} and src_pair in FORBIDDEN_CISA_DHS_ANCHORS:
+        if (
+            anc_pair in {CISA_FH_ANCHOR, CISA_REGS_GOV_ANCHOR}
+            and src_pair in FORBIDDEN_CISA_DHS_ANCHORS
+        ):
             raise ValueError(
                 f"guard:cisa-no-dhs-fr-227 violated: attempted to attach DHS identifier {src_pair} to CISA"
             )
@@ -234,7 +311,9 @@ def assert_cisa_no_dhs_fr_227(
             (row["left_source_system"], row["left_source_identifier"]),
             (row["right_source_system"], row["right_source_identifier"]),
         }
-        if (sides & {CISA_FH_ANCHOR, CISA_REGS_GOV_ANCHOR}) and (sides & FORBIDDEN_CISA_DHS_ANCHORS):
+        if (sides & {CISA_FH_ANCHOR, CISA_REGS_GOV_ANCHOR}) and (
+            sides & FORBIDDEN_CISA_DHS_ANCHORS
+        ):
             raise ValueError(
                 f"guard:cisa-no-dhs-fr-227 violated: positive judgement merges CISA with DHS identifier: {sides}"
             )
@@ -289,7 +368,9 @@ class CisaGovConnector:
 
     def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
         if "cisa_dotgov_domains" not in ctx.input_pins:
-            raise ValueError("CisaGovConnector requires pinned input 'cisa_dotgov_domains' in ctx.input_pins")
+            raise ValueError(
+                "CisaGovConnector requires pinned input 'cisa_dotgov_domains' in ctx.input_pins"
+            )
 
         pin = ctx.input_pins["cisa_dotgov_domains"]
         pin_sha, _ = verify_input_pin(pin)
@@ -299,9 +380,13 @@ class CisaGovConnector:
         con = _open_duckdb()
         try:
             _register_parquet_literal(con, "dotgov_raw", Path(pin.path))
-            cols = {str(r[0]).lower() for r in con.execute("DESCRIBE dotgov_raw").fetchall()}
+            cols = {
+                str(r[0]).lower() for r in con.execute("DESCRIBE dotgov_raw").fetchall()
+            }
             if "security_contact_email" in cols:
-                raise ValueError("CisaGovConnector refuses input Parquet containing security_contact_email PII column")
+                raise ValueError(
+                    "CisaGovConnector refuses input Parquet containing security_contact_email PII column"
+                )
             rows = con.execute(
                 """
                 SELECT domain_name, domain_type_raw, domain_type_group, agency,
@@ -325,7 +410,17 @@ class CisaGovConnector:
         else:
             cisa_anchor = CISA_FH_ANCHOR
 
-        for domain_raw, dtype_raw, dtype_group, agency_raw, org_raw, city_raw, state_raw, _obs_at, _loc_json in rows:
+        for (
+            domain_raw,
+            dtype_raw,
+            dtype_group,
+            agency_raw,
+            org_raw,
+            city_raw,
+            state_raw,
+            _obs_at,
+            _loc_json,
+        ) in rows:
             domain = str(domain_raw or "").strip().lower()
             if not DOTGOV_DOMAIN_RE.fullmatch(domain):
                 continue
@@ -338,27 +433,31 @@ class CisaGovConnector:
             # Defense-in-depth PII check on display fields.
             for field_val in (agency, org_name):
                 if field_val and _EMAIL_RE.search(field_val):
-                    raise ValueError(f"CisaGovConnector detected leaked email PII on domain {domain!r}")
+                    raise ValueError(
+                        f"CisaGovConnector detected leaked email PII on domain {domain!r}"
+                    )
 
             locator = f"spicy-regs:cisa_dotgov_domains@sha256:{pin_sha}#{_compact_json({'domain': domain, 'type': dtype_group})}"
 
             if _is_cisa_domain(domain, agency, org_name):
                 # Hard ss-dr3d invariant: CISA attaches ONLY to CISA's own canonical anchor, NEVER DHS FR 227!
-                id_claim_rows.append({
-                    "entity_kind": "organization",
-                    "anchor_system": cisa_anchor[0],
-                    "anchor_identifier": cisa_anchor[1],
-                    "source_system": "dotgov_domain",
-                    "source_identifier": domain,
-                    "is_primary": False,
-                    "valid_from": None,
-                    "valid_through": None,
-                    "audience": "publishable",
-                    "evidence_grade": "E2",
-                    "method_version": CISA_GOV_METHOD_VERSION,
-                    "source_sha256": pin_sha,
-                    "evidence_locator": locator,
-                })
+                id_claim_rows.append(
+                    {
+                        "entity_kind": "organization",
+                        "anchor_system": cisa_anchor[0],
+                        "anchor_identifier": cisa_anchor[1],
+                        "source_system": "dotgov_domain",
+                        "source_identifier": domain,
+                        "is_primary": False,
+                        "valid_from": None,
+                        "valid_through": None,
+                        "audience": "publishable",
+                        "evidence_grade": "E2",
+                        "method_version": CISA_GOV_METHOD_VERSION,
+                        "source_sha256": pin_sha,
+                        "evidence_locator": locator,
+                    }
+                )
                 continue
 
             if str(dtype_group or "").startswith("federal_"):
@@ -371,86 +470,94 @@ class CisaGovConnector:
                         target = CURATED_FEDERAL_ANCHORS[norm_cand]
                         break
                 if target is not None and (not has_base or target in base_anchors):
-                    id_claim_rows.append({
-                        "entity_kind": "organization",
-                        "anchor_system": target[0],
-                        "anchor_identifier": target[1],
-                        "source_system": "dotgov_domain",
-                        "source_identifier": domain,
-                        "is_primary": False,
-                        "valid_from": None,
-                        "valid_through": None,
-                        "audience": "publishable",
-                        "evidence_grade": "E2",
-                        "method_version": CISA_GOV_METHOD_VERSION,
-                        "source_sha256": pin_sha,
-                        "evidence_locator": locator,
-                    })
+                    id_claim_rows.append(
+                        {
+                            "entity_kind": "organization",
+                            "anchor_system": target[0],
+                            "anchor_identifier": target[1],
+                            "source_system": "dotgov_domain",
+                            "source_identifier": domain,
+                            "is_primary": False,
+                            "valid_from": None,
+                            "valid_through": None,
+                            "audience": "publishable",
+                            "evidence_grade": "E2",
+                            "method_version": CISA_GOV_METHOD_VERSION,
+                            "source_sha256": pin_sha,
+                            "evidence_locator": locator,
+                        }
+                    )
                 else:
                     # Unmapped federal domain -> review_queue keyed on org_mention handle (zero open_held_keys collision!).
                     handle = mention_identifier("cisa-dotgov-federal", domain)
-                    queue_rows.append({
-                        "record_kind": "review_queue",
-                        "entity_kind": "organization",
-                        "left_source_system": "org_mention",
-                        "left_source_identifier": handle,
-                        "right_source_system": None,
-                        "right_source_identifier": None,
-                        "verdict_or_proposed": "identifier",
-                        "evidence_grade": None,
-                        "method_version": CISA_GOV_METHOD_VERSION,
-                        "actor": CISA_GOV_ACTOR,
-                        "created_at": now_utc,
-                        "retracted_at": None,
-                        "rationale_or_detail": f"domain={domain}; agency={agency}; org={org_name}; type={dtype_raw}",
-                        "audience": "internal_evidence_only",
-                        "category": "cisa-federal-unmapped",
-                        "reason": "federal .gov domain outside curated federal agency crosswalk",
-                        "locator": locator,
-                        "disposition": "held",
-                        "ruling": CISA_GOV_RULING_FEDERAL_UNMAPPED,
-                        "source_sha256": pin_sha,
-                    })
+                    queue_rows.append(
+                        {
+                            "record_kind": "review_queue",
+                            "entity_kind": "organization",
+                            "left_source_system": "org_mention",
+                            "left_source_identifier": handle,
+                            "right_source_system": None,
+                            "right_source_identifier": None,
+                            "verdict_or_proposed": "identifier",
+                            "evidence_grade": None,
+                            "method_version": CISA_GOV_METHOD_VERSION,
+                            "actor": CISA_GOV_ACTOR,
+                            "created_at": now_utc,
+                            "retracted_at": None,
+                            "rationale_or_detail": f"domain={domain}; agency={agency}; org={org_name}; type={dtype_raw}",
+                            "audience": "internal_evidence_only",
+                            "category": "cisa-federal-unmapped",
+                            "reason": "federal .gov domain outside curated federal agency crosswalk",
+                            "locator": locator,
+                            "disposition": "held",
+                            "ruling": CISA_GOV_RULING_FEDERAL_UNMAPPED,
+                            "source_sha256": pin_sha,
+                        }
+                    )
                 continue
 
             if str(dtype_group or "") in STATE_LOCAL_TRIBAL_GROUPS:
                 anchor_id = f"dotgov:{domain}"
                 display_name = org_name or agency or domain
                 norm_display = normalize_name(display_name) or domain
-                entity_obs_rows.append({
-                    "obs_key": f"cisa-dotgov:{domain}",
-                    "entity_kind": "organization",
-                    "anchor_system": "cisa_dotgov_org",
-                    "anchor_identifier": anchor_id,
-                    "canonical_name": display_name,
-                    "normalized_name": norm_display,
-                    "role_or_kind": "state_or_local_government",
-                    "parent_anchor_system": None,
-                    "parent_anchor_identifier": None,
-                    "state": state,
-                    "country": "US",
-                    "birth_year": None,
-                    "status": "active",
-                    "audience": "publishable",
-                    "mint_tier": "tier2_ref",
-                    "source_sha256": pin_sha,
-                    "evidence_locator": locator,
-                })
-                id_claim_rows.append({
-                    "entity_kind": "organization",
-                    "anchor_system": "cisa_dotgov_org",
-                    "anchor_identifier": anchor_id,
-                    "source_system": "dotgov_domain",
-                    "source_identifier": domain,
-                    "is_primary": False,
-                    "valid_from": None,
-                    "valid_through": None,
-                    "audience": "publishable",
-                    "evidence_grade": "E1",
-                    "method_version": CISA_GOV_METHOD_VERSION,
-                    "source_sha256": pin_sha,
-                    "evidence_locator": locator,
-                })
+                entity_obs_rows.append(
+                    {
+                        "obs_key": f"cisa-dotgov:{domain}",
+                        "entity_kind": "organization",
+                        "anchor_system": "cisa_dotgov_org",
+                        "anchor_identifier": anchor_id,
+                        "canonical_name": display_name,
+                        "normalized_name": norm_display,
+                        "role_or_kind": "state_or_local_government",
+                        "parent_anchor_system": None,
+                        "parent_anchor_identifier": None,
+                        "state": state,
+                        "country": "US",
+                        "birth_year": None,
+                        "status": "active",
+                        "audience": "publishable",
+                        "mint_tier": "tier2_ref",
+                        "source_sha256": pin_sha,
+                        "evidence_locator": locator,
+                    }
+                )
+                id_claim_rows.append(
+                    {
+                        "entity_kind": "organization",
+                        "anchor_system": "cisa_dotgov_org",
+                        "anchor_identifier": anchor_id,
+                        "source_system": "dotgov_domain",
+                        "source_identifier": domain,
+                        "is_primary": False,
+                        "valid_from": None,
+                        "valid_through": None,
+                        "audience": "publishable",
+                        "evidence_grade": "E1",
+                        "method_version": CISA_GOV_METHOD_VERSION,
+                        "source_sha256": pin_sha,
+                        "evidence_locator": locator,
+                    }
+                )
 
         entity_obs = (
             pa.Table.from_pylist(entity_obs_rows, schema=ENTITY_OBS_SCHEMA)
@@ -471,7 +578,9 @@ class CisaGovConnector:
         )
 
         # Fail-closed ss-dr3d verification before returning output.
-        assert_cisa_no_dhs_fr_227(id_claim, judgement_or_queue, anchor_to_org=anchor_to_org)
+        assert_cisa_no_dhs_fr_227(
+            id_claim, judgement_or_queue, anchor_to_org=anchor_to_org
+        )
 
         for label, tbl, schema in (
             ("entity_obs", entity_obs, ENTITY_OBS_SCHEMA),

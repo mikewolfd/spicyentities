@@ -47,17 +47,40 @@ class _OfflineDdkBackend(DdkSeedCatalogBackend):
     def compile_quality_counters(self, schema: Any, table_name: str) -> dict[str, Any]:
         return {"queries": [], "rules": []}
 
-    def execute_job(self, docspec_bin, limits, *, evidence_dir, timeout, job_spec, input_digests, spec_path):
+    def execute_job(
+        self,
+        docspec_bin,
+        limits,
+        *,
+        evidence_dir,
+        timeout,
+        job_spec,
+        input_digests,
+        spec_path,
+    ):
         for out in job_spec["outputs"]:
             cols = out["settings"]["columns"]
             out_path = Path(out["path"])
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            pq.write_table(pa.table({c: pa.array([], type=pa.string()) for c in cols}), out_path)
+            pq.write_table(
+                pa.table({c: pa.array([], type=pa.string()) for c in cols}), out_path
+            )
         return {"status": "succeeded", "queries": []}
 
     def build_catalog(
-        self, project_path, *, metadata, metadata_adapter, required_groups, exports, output,
-        current_selection, permitted_roots, docspec, docspec_limits, docspec_evidence_dir,
+        self,
+        project_path,
+        *,
+        metadata,
+        metadata_adapter,
+        required_groups,
+        exports,
+        output,
+        current_selection,
+        permitted_roots,
+        docspec,
+        docspec_limits,
+        docspec_evidence_dir,
     ):
         return ddk_build_catalog(
             project_path,
@@ -89,107 +112,194 @@ def _write_base_plum_tables(base_dir: Path) -> dict[str, Path]:
     orgs_p = base_dir / "organizations.parquet"
     people_p = base_dir / "people.parquet"
     ids_p = base_dir / "entity-identifiers.parquet"
+    rels_p = base_dir / "entity-relationships.parquet"
     pq.write_table(
-        pa.Table.from_pylist([
-            {
-                "org_id": "org:doe0000000000001",
-                "canonical_name": "Department of Energy",
-                "org_kind": "federal_agency",
-                "parent_org_id": None,
-                "state": "DC",
-                "country": "US",
-                "status": "active",
-                "audience": "publishable",
-            },
-            {
-                "org_id": "org:fed4a8fb97e99821",
-                "canonical_name": "Cybersecurity and Infrastructure Security Agency",
-                "org_kind": "federal_agency",
-                "parent_org_id": None,
-                "state": "VA",
-                "country": "US",
-                "status": "active",
-                "audience": "publishable",
-            },
-        ]),
+        pa.Table.from_pylist(
+            [
+                {
+                    "org_id": "org:doe0000000000001",
+                    "canonical_name": "Department of Energy",
+                    "org_kind": "federal_agency",
+                    "parent_org_id": None,
+                    "state": "DC",
+                    "country": "US",
+                    "status": "active",
+                    "audience": "publishable",
+                },
+                {
+                    "org_id": "org:fed4a8fb97e99821",
+                    "canonical_name": "Cybersecurity and Infrastructure Security Agency",
+                    "org_kind": "federal_agency",
+                    "parent_org_id": None,
+                    "state": "VA",
+                    "country": "US",
+                    "status": "active",
+                    "audience": "publishable",
+                },
+            ]
+        ),
         orgs_p,
     )
     pq.write_table(
-        pa.Table.from_pylist([
-            {
-                "person_id": "person:pubsc00000000001",
-                "canonical_name": "Known Former Legislator",
-                "normalized_name": "known former legislator",
-                "birth_year": 1970,
-                "primary_role": "legislator",
-                "status": "active",
-                "audience": "publishable",
-            },
-            {
-                "person_id": "person:judge00000000001",
-                "canonical_name": "Morgan Judicial",
-                "normalized_name": "morgan judicial",
-                "birth_year": 1962,
-                "primary_role": "judge",
-                "status": "active",
-                "audience": "publishable",
-            },
-        ]),
+        pa.Table.from_pylist(
+            [
+                {
+                    "person_id": "person:pubsc00000000001",
+                    "canonical_name": "Known Former Official",
+                    "normalized_name": "known former official",
+                    "birth_year": 1970,
+                    "primary_role": "legislator",
+                    "status": "active",
+                    "audience": "publishable",
+                },
+                # Finding 2 reproducer: unrelated LDA lobbyist "John Smith" with ZERO DOE relationship!
+                {
+                    "person_id": "person:smith00000000001",
+                    "canonical_name": "John Smith",
+                    "normalized_name": "john smith",
+                    "birth_year": 1975,
+                    "primary_role": "lobbyist",
+                    "status": "active",
+                    "audience": "publishable",
+                },
+                {
+                    "person_id": "person:judge00000000001",
+                    "canonical_name": "Morgan Judicial",
+                    "normalized_name": "morgan judicial",
+                    "birth_year": 1962,
+                    "primary_role": "judge",
+                    "status": "active",
+                    "audience": "publishable",
+                },
+                # Finding 3 reproducer: legislator primary_role co-holding secondary fjc ID AND DOE link -> STILL excluded!
+                {
+                    "person_id": "person:multijudge000001",
+                    "canonical_name": "Casey Dualjudge",
+                    "normalized_name": "casey dualjudge",
+                    "birth_year": 1961,
+                    "primary_role": "legislator",
+                    "status": "active",
+                    "audience": "publishable",
+                },
+            ]
+        ),
         people_p,
     )
     pq.write_table(
-        pa.Table.from_pylist([
-            {
-                "entity_kind": "organization",
-                "source_system": "federal_agencies",
-                "source_identifier": "energy-department",
-                "person_id": None,
-                "org_id": "org:doe0000000000001",
-                "is_primary": True,
-                "valid_from": None,
-                "valid_through": None,
-                "audience": "publishable",
-            },
-            {
-                "entity_kind": "organization",
-                "source_system": "federal_hierarchy_org",
-                "source_identifier": "500044551",
-                "person_id": None,
-                "org_id": "org:fed4a8fb97e99821",
-                "is_primary": True,
-                "valid_from": None,
-                "valid_through": None,
-                "audience": "publishable",
-            },
-            {
-                "entity_kind": "person",
-                "source_system": "bioguide",
-                "source_identifier": "K000999",
-                "person_id": "person:pubsc00000000001",
-                "org_id": None,
-                "is_primary": True,
-                "valid_from": None,
-                "valid_through": None,
-                "audience": "publishable",
-            },
-            {
-                "entity_kind": "person",
-                "source_system": "fjc",
-                "source_identifier": "1234567",
-                "person_id": "person:judge00000000001",
-                "org_id": None,
-                "is_primary": True,
-                "valid_from": None,
-                "valid_through": None,
-                "audience": "publishable",
-            },
-        ]),
+        pa.Table.from_pylist(
+            [
+                {
+                    "entity_kind": "organization",
+                    "source_system": "federal_agencies",
+                    "source_identifier": "energy-department",
+                    "person_id": None,
+                    "org_id": "org:doe0000000000001",
+                    "is_primary": True,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "audience": "publishable",
+                },
+                {
+                    "entity_kind": "organization",
+                    "source_system": "federal_hierarchy_org",
+                    "source_identifier": "500044551",
+                    "person_id": None,
+                    "org_id": "org:fed4a8fb97e99821",
+                    "is_primary": True,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "audience": "publishable",
+                },
+                {
+                    "entity_kind": "person",
+                    "source_system": "bioguide",
+                    "source_identifier": "K000999",
+                    "person_id": "person:pubsc00000000001",
+                    "org_id": None,
+                    "is_primary": True,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "audience": "publishable",
+                },
+                {
+                    "entity_kind": "person",
+                    "source_system": "lda_lobbyist",
+                    "source_identifier": "15922",
+                    "person_id": "person:smith00000000001",
+                    "org_id": None,
+                    "is_primary": True,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "audience": "publishable",
+                },
+                {
+                    "entity_kind": "person",
+                    "source_system": "fjc",
+                    "source_identifier": "1234567",
+                    "person_id": "person:judge00000000001",
+                    "org_id": None,
+                    "is_primary": True,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "audience": "publishable",
+                },
+                {
+                    "entity_kind": "person",
+                    "source_system": "bioguide",
+                    "source_identifier": "C000555",
+                    "person_id": "person:multijudge000001",
+                    "org_id": None,
+                    "is_primary": True,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "audience": "publishable",
+                },
+                {
+                    "entity_kind": "person",
+                    "source_system": "fjc",
+                    "source_identifier": "7654321",
+                    "person_id": "person:multijudge000001",
+                    "org_id": None,
+                    "is_primary": False,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "audience": "publishable",
+                },
+            ]
+        ),
         ids_p,
+    )
+    # Agency corroboration table: Known Former Official & Casey Dualjudge have DOE links; John Smith does NOT!
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "relationship_type": "former_official_of",
+                    "subject_kind": "person",
+                    "subject_system": "bioguide",
+                    "subject_identifier": "K000999",
+                    "object_kind": "organization",
+                    "object_system": "federal_agencies",
+                    "object_identifier": "energy-department",
+                },
+                {
+                    "relationship_type": "former_official_of",
+                    "subject_kind": "person",
+                    "subject_system": "bioguide",
+                    "subject_identifier": "C000555",
+                    "object_kind": "organization",
+                    "object_system": "federal_agencies",
+                    "object_identifier": "energy-department",
+                },
+            ]
+        ),
+        rels_p,
     )
     return {
         "linked/organizations": orgs_p,
         "linked/people": people_p,
         "linked/entity-identifiers": ids_p,
+        "linked/entity-relationships": rels_p,
     }
 
 
@@ -203,106 +313,129 @@ def test_plum_connector_senior_publishable_sc_held_and_career_vacant_excluded(
     data_dir = tmp_path / "plum[2024]?data"
     plum_pin = _write_pin(
         data_dir / "opm_plum_positions.parquet",
-        pa.Table.from_pylist([
-            {
-                "position_record_id": "plum-1",
-                "agency_name": "Department of Energy",
-                "organization_name": "Office of the Secretary",
-                "position_title": "Secretary of Energy",
-                "incumbent_name": "Jennifer Granholm",
-                "appointment_type": "PAS",
-                "is_senior_publishable": True,
-                "incumbent_start_date": "2021-02-25",
-                "expiration_date": None,
-                "publication_date": "2024-12-01",
-                "source_format": "opm_spa_csv",
-                "source_locator_json": "{}",
-            },
-            {
-                "position_record_id": "plum-2",
-                "agency_name": "Department of Homeland Security",
-                "organization_name": "Cybersecurity and Infrastructure Security Agency",
-                "position_title": "Director",
-                "incumbent_name": "Jen Easterly",
-                "appointment_type": "PAS",
-                "is_senior_publishable": True,
-                "incumbent_start_date": "2021-07-13",
-                "expiration_date": None,
-                "publication_date": "2024-12-01",
-                "source_format": "govinfo_pdf",
-                "source_locator_json": "{}",
-            },
-            {
-                "position_record_id": "plum-3",
-                "agency_name": "Department of Energy",
-                "organization_name": "Public Affairs",
-                "position_title": "Special Assistant",
-                "incumbent_name": "Uncorroborated Junior Staffer",
-                "appointment_type": "SC",
-                "is_senior_publishable": False,
-                "incumbent_start_date": "2024-01-10",
-                "expiration_date": None,
-                "publication_date": "2024-12-01",
-                "source_format": "opm_spa_csv",
-                "source_locator_json": "{}",
-            },
-            {
-                "position_record_id": "plum-4",
-                "agency_name": "Department of Energy",
-                "organization_name": "Congressional Affairs",
-                "position_title": "Senior Advisor",
-                "incumbent_name": "Known Former Legislator",
-                "appointment_type": "SC",  # already publishable in base -> links onto existing bioguide!
-                "is_senior_publishable": False,
-                "incumbent_start_date": "2023-06-01",
-                "expiration_date": None,
-                "publication_date": "2024-12-01",
-                "source_format": "opm_spa_csv",
-                "source_locator_json": "{}",
-            },
-            {
-                "position_record_id": "plum-5",
-                "agency_name": "Department of Energy",
-                "organization_name": "Science",
-                "position_title": "Career Director",
-                "incumbent_name": "Pat Career",
-                "appointment_type": "CA",  # excluded!
-                "is_senior_publishable": False,
-                "incumbent_start_date": "2018-01-01",
-                "expiration_date": None,
-                "publication_date": "2024-12-01",
-                "source_format": "opm_spa_csv",
-                "source_locator_json": "{}",
-            },
-            {
-                "position_record_id": "plum-6",
-                "agency_name": "Department of Energy",
-                "organization_name": "General Counsel",
-                "position_title": "General Counsel",
-                "incumbent_name": "Vacant",  # excluded!
-                "appointment_type": "PAS",
-                "is_senior_publishable": True,
-                "incumbent_start_date": None,
-                "expiration_date": None,
-                "publication_date": "2024-12-01",
-                "source_format": "opm_spa_csv",
-                "source_locator_json": "{}",
-            },
-            {
-                "position_record_id": "plum-7",
-                "agency_name": "Department of Energy",
-                "organization_name": "Policy",
-                "position_title": "Deputy Assistant Secretary",
-                "incumbent_name": "Morgan Judicial",  # shares name with base judge -> must NOT cross-link to FJC judge!
-                "appointment_type": "NA",
-                "is_senior_publishable": True,
-                "incumbent_start_date": "2024-02-01",
-                "expiration_date": None,
-                "publication_date": "2024-12-01",
-                "source_format": "opm_spa_csv",
-                "source_locator_json": "{}",
-            },
-        ]),
+        pa.Table.from_pylist(
+            [
+                {
+                    "position_record_id": "plum-1",
+                    "agency_name": "Department of Energy",
+                    "organization_name": "Office of the Secretary",
+                    "position_title": "Secretary of Energy",
+                    "incumbent_name": "Jennifer Granholm",
+                    "appointment_type": "PAS",
+                    "is_senior_publishable": True,
+                    "incumbent_start_date": "2021-02-25",
+                    "expiration_date": None,
+                    "publication_date": "2024-12-01",
+                    "source_format": "opm_spa_csv",
+                    "source_locator_json": "{}",
+                },
+                {
+                    "position_record_id": "plum-2",
+                    "agency_name": "Department of Homeland Security",
+                    "organization_name": "Cybersecurity & Infrastructure Security Agency",
+                    "position_title": "Director",
+                    "incumbent_name": "Jen Easterly",
+                    "appointment_type": "PAS",
+                    "is_senior_publishable": True,
+                    "incumbent_start_date": "2025-02-03",  # Finding 4: start_date > pub_date (2024-12-01), exp=None!
+                    "expiration_date": None,
+                    "publication_date": "2024-12-01",
+                    "source_format": "govinfo_pdf",
+                    "source_locator_json": "{}",
+                },
+                # Finding 2 reproducer: DOE Schedule C "John Smith" shares bare name with unrelated lda_lobbyist "John Smith"!
+                # MUST stay strictly held in review_queue (opm-plum-schedule-c-held), NEVER auto-linked onto lda_lobbyist:15922!
+                {
+                    "position_record_id": "plum-3",
+                    "agency_name": "Department of Energy",
+                    "organization_name": "Public Affairs",
+                    "position_title": "Special Assistant",
+                    "incumbent_name": "John Smith",
+                    "appointment_type": "SC",
+                    "is_senior_publishable": False,
+                    "incumbent_start_date": "2024-01-10",
+                    "expiration_date": None,
+                    "publication_date": "2024-12-01",
+                    "source_format": "opm_spa_csv",
+                    "source_locator_json": "{}",
+                },
+                # Agency-corroborated SC official (has verified DOE former_official_of edge in base!) -> links cleanly onto bioguide K000999!
+                {
+                    "position_record_id": "plum-4",
+                    "agency_name": "Department of Energy",
+                    "organization_name": "Congressional Affairs",
+                    "position_title": "Senior Advisor",
+                    "incumbent_name": "Known Former Official",
+                    "appointment_type": "SC",
+                    "is_senior_publishable": False,
+                    "incumbent_start_date": "2023-06-01",
+                    "expiration_date": None,
+                    "publication_date": "2024-12-01",
+                    "source_format": "opm_spa_csv",
+                    "source_locator_json": "{}",
+                },
+                {
+                    "position_record_id": "plum-5",
+                    "agency_name": "Department of Energy",
+                    "organization_name": "Science",
+                    "position_title": "Career Director",
+                    "incumbent_name": "Pat Career",
+                    "appointment_type": "CA",  # excluded!
+                    "is_senior_publishable": False,
+                    "incumbent_start_date": "2018-01-01",
+                    "expiration_date": None,
+                    "publication_date": "2024-12-01",
+                    "source_format": "opm_spa_csv",
+                    "source_locator_json": "{}",
+                },
+                {
+                    "position_record_id": "plum-6",
+                    "agency_name": "Department of Energy",
+                    "organization_name": "General Counsel",
+                    "position_title": "General Counsel",
+                    "incumbent_name": "Vacant",  # excluded!
+                    "appointment_type": "PAS",
+                    "is_senior_publishable": True,
+                    "incumbent_start_date": None,
+                    "expiration_date": None,
+                    "publication_date": "2024-12-01",
+                    "source_format": "opm_spa_csv",
+                    "source_locator_json": "{}",
+                },
+                # Finding 3 reproducer: shares name + DOE relationship with multi-ID judge (primary_role='legislator' + secondary fjc ID)!
+                # Must NOT cross-link to bioguide C000555; mints cleanly as distinct opm_plum_appointee!
+                {
+                    "position_record_id": "plum-7",
+                    "agency_name": "Department of Energy",
+                    "organization_name": "Policy",
+                    "position_title": "Deputy Assistant Secretary",
+                    "incumbent_name": "Casey Dualjudge",
+                    "appointment_type": "NA",
+                    "is_senior_publishable": True,
+                    "incumbent_start_date": "2024-02-01",
+                    "expiration_date": None,
+                    "publication_date": "2024-12-01",
+                    "source_format": "opm_spa_csv",
+                    "source_locator_json": "{}",
+                },
+                # Finding 2 (senior PAS bare-name guard): senior PAS "John Smith" shares bare name with unrelated
+                # lda_lobbyist:15922 -> MUST NOT bare-name merge! Queues opm-plum-crosslink-review AND mints on opm_plum_appointee!
+                {
+                    "position_record_id": "plum-8",
+                    "agency_name": "Department of Energy",
+                    "organization_name": "Under Secretary",
+                    "position_title": "Assistant Secretary for Electricity",
+                    "incumbent_name": "John Smith",
+                    "appointment_type": "PAS",
+                    "is_senior_publishable": True,
+                    "incumbent_start_date": "2024-05-01",
+                    "expiration_date": None,
+                    "publication_date": "2024-12-01",
+                    "source_format": "opm_spa_csv",
+                    "source_locator_json": "{}",
+                },
+            ]
+        ),
         "opm_plum_appointee",
     )
 
@@ -315,29 +448,61 @@ def test_plum_connector_senior_publishable_sc_held_and_career_vacant_excluded(
         )
     )
 
-    # Minted senior appointees: Granholm (PAS), Easterly (PAS), Morgan Judicial (NA, distinct from FJC judge!).
-    # Uncorroborated SC staffer is NEVER minted; Known Former Legislator reuses existing bioguide!
+    # Minted senior appointees: Granholm (PAS), Easterly (PAS), Casey Dualjudge (NA, NEVER linked to multi-ID judge C000555!),
+    # and senior PAS "John Smith" (minted on opm_plum_appointee, NEVER bare-name merged onto lda_lobbyist:15922!).
+    # Uncorroborated SC "John Smith" is NEVER minted and NEVER bare-name merged onto lda_lobbyist:15922!
+    # Agency-corroborated SC "Known Former Official" reuses existing bioguide K000999!
     obs_names = {r["canonical_name"] for r in out.entity_obs.to_pylist()}
-    assert obs_names == {"Jennifer Granholm", "Jen Easterly", "Morgan Judicial"}
-    assert all(r["role_or_kind"] == "executive_official" for r in out.entity_obs.to_pylist())
+    assert obs_names == {
+        "Jennifer Granholm",
+        "Jen Easterly",
+        "Casey Dualjudge",
+        "John Smith",
+    }
+    assert all(
+        r["role_or_kind"] == "executive_official" for r in out.entity_obs.to_pylist()
+    )
 
     # Verify appointed_to edges: CISA resolves strictly to federal_hierarchy_org:500044551, NOT DHS!
     rels = out.rel_claim.to_pylist()
-    assert len(rels) == 4
+    assert len(rels) == 5
     cisa_rel = next(r for r in rels if r["role_detail"] == "Director [PAS]")
     assert cisa_rel["object_system"] == "federal_hierarchy_org"
     assert cisa_rel["object_identifier"] == "500044551"
+    # Finding 4 check: incumbent_start_date (2025-02-03) > publication_date (2024-12-01) -> monotonic observed dates!
+    assert cisa_rel["first_observed_on"] == date(2025, 2, 3)
+    assert cisa_rel["last_observed_on"] == date(2025, 2, 3)
     sc_base_rel = next(r for r in rels if r["role_detail"] == "Senior Advisor [SC]")
     assert sc_base_rel["subject_system"] == "bioguide"
     assert sc_base_rel["subject_identifier"] == "K000999"
-    # Verify NO edge targets FJC judge!
-    assert all(r["subject_system"] != "fjc" for r in rels)
+    pas_smith_rel = next(
+        r
+        for r in rels
+        if r["role_detail"] == "Assistant Secretary for Electricity [PAS]"
+    )
+    assert pas_smith_rel["subject_system"] == "opm_plum_appointee"
+    # Verify NO edge targets lda_lobbyist:15922 (bare-name John Smith SC/PAS) OR multi-ID judge C000555 / FJC!
+    assert all(r["subject_system"] not in {"fjc", "lda_lobbyist"} for r in rels)
+    assert all(r["subject_identifier"] != "C000555" for r in rels)
 
-    # Uncorroborated SC staffer strictly held in review_queue (opm-plum-schedule-c-held, internal_evidence_only)!
+    # Review queue contains BOTH uncorroborated SC "John Smith" (opm-plum-schedule-c-held)
+    # AND senior PAS "John Smith" candidate cross-link (opm-plum-crosslink-review)!
     q_rows = out.judgement_or_queue.to_pylist()
-    assert len(q_rows) == 1
-    assert q_rows[0]["ruling"] == "opm-plum-schedule-c-held"
-    assert q_rows[0]["audience"] == "internal_evidence_only"
+    assert len(q_rows) == 2
+    by_ruling = {r["ruling"]: r for r in q_rows}
+    assert set(by_ruling) == {
+        "opm-plum-schedule-c-held",
+        "opm-plum-crosslink-review",
+    }
+    assert by_ruling["opm-plum-schedule-c-held"]["audience"] == "internal_evidence_only"
+    assert (
+        "person:smith00000000001"
+        in by_ruling["opm-plum-schedule-c-held"]["rationale_or_detail"]
+    )
+    assert (
+        "person:smith00000000001"
+        in by_ruling["opm-plum-crosslink-review"]["rationale_or_detail"]
+    )
 
     connector_engine._validate_connector_output_duckdb(
         conn,
@@ -382,7 +547,9 @@ def test_all_5_stream_3d_connectors_full_stage1_to_4_run_connectors_and_sql_guar
     try:
         con.register("orgs", con.read_parquet(str(base.tables["linked/organizations"])))
         con.register("people", con.read_parquet(str(base.tables["linked/people"])))
-        con.register("ids", con.read_parquet(str(base.tables["linked/entity-identifiers"])))
+        con.register(
+            "ids", con.read_parquet(str(base.tables["linked/entity-identifiers"]))
+        )
         sam_row = con.execute(
             """
             SELECT o.canonical_name, COALESCE(o.state, 'VA'), i.source_identifier
@@ -416,46 +583,61 @@ def test_all_5_stream_3d_connectors_full_stage1_to_4_run_connectors_and_sql_guar
         con.close()
     assert sam_row is not None
     assert bioguide_row is not None
-    sam_name, sam_state, _sam_uei = sam_row
+    sam_name, sam_state, sam_uei = sam_row
     bioguide_name, bioguide_id = bioguide_row
     # Pick a real agency from base present in CURATED_PLUM_AGENCIES so PAS senior appointee mints & links E2E!
-    slug_to_curated_name = {slug: ag_name.title() for ag_name, (sys_n, slug) in CURATED_PLUM_AGENCIES.items() if sys_n == "federal_agencies"}
-    matched_agency = next(((slug_to_curated_name[r[1]], r[1]) for r in agency_rows if r[1] in slug_to_curated_name), None)
-    assert matched_agency is not None, "Expected at least one curated federal agency in fixture catalog"
+    slug_to_curated_name = {
+        slug: ag_name.title()
+        for ag_name, (sys_n, slug) in CURATED_PLUM_AGENCIES.items()
+        if sys_n == "federal_agencies"
+    }
+    matched_agency = next(
+        (
+            (slug_to_curated_name[r[1]], r[1])
+            for r in agency_rows
+            if r[1] in slug_to_curated_name
+        ),
+        None,
+    )
+    assert matched_agency is not None, (
+        "Expected at least one curated federal agency in fixture catalog"
+    )
     plum_agency_name, plum_agency_slug = matched_agency
 
     # 2. Build realistic pinned inputs for ALL 5 Wave 3D connectors.
     pins_dir = tmp_path / "pins"
     cisa_pin = _write_pin(
         pins_dir / "cisa_dotgov_domains.parquet",
-        pa.Table.from_pylist([
-            {
-                "domain_name": "agency-test.gov",
-                "domain_status": "exact",
-                "domain_type_raw": "Federal - Executive",
-                "domain_type_group": "federal_executive",
-                "agency": plum_agency_name,
-                "organization_name": plum_agency_name,
-                "city": "Washington",
-                "state": "DC",
-                "has_security_contact_email": True,
-                "observed_at": "2026-12-23T12:00:00Z",
-                "source_locator_json": "{}",
-            },
-            {
-                "domain_name": "austintexas.gov",
-                "domain_status": "exact",
-                "domain_type_raw": "City",
-                "domain_type_group": "city",
-                "agency": "Non-Federal Agency",
-                "organization_name": "City of Austin",
-                "city": "Austin",
-                "state": "TX",
-                "has_security_contact_email": True,
-                "observed_at": "2026-12-23T12:00:00Z",
-                "source_locator_json": "{}",
-            },
-        ]),
+        pa.Table.from_pylist(
+            [
+                {
+                    "domain_name": "agency-test.gov",
+                    "domain_status": "exact",
+                    "domain_type_raw": "Federal - Executive",
+                    "domain_type_group": "federal_executive",
+                    "agency": plum_agency_name,
+                    "organization_name": plum_agency_name,
+                    "city": "Washington",
+                    "state": "DC",
+                    "has_security_contact_email": True,
+                    "observed_at": "2026-12-23T12:00:00Z",
+                    "source_locator_json": "{}",
+                },
+                {
+                    "domain_name": "austintexas.gov",
+                    "domain_status": "exact",
+                    "domain_type_raw": "City",
+                    "domain_type_group": "city",
+                    "agency": "Non-Federal Agency",
+                    "organization_name": "City of Austin",
+                    "city": "Austin",
+                    "state": "TX",
+                    "has_security_contact_email": True,
+                    "observed_at": "2026-12-23T12:00:00Z",
+                    "source_locator_json": "{}",
+                },
+            ]
+        ),
         "dotgov_domain",
     )
 
@@ -466,179 +648,205 @@ def test_all_5_stream_3d_connectors_full_stage1_to_4_run_connectors_and_sql_guar
     os_oid_comm = "ocd-organization/01234567-89ab-4cde-8f01-23456789abcd"
     os_people_pin = _write_pin(
         pins_dir / "openstates_people.parquet",
-        pa.Table.from_pylist([
-            {
-                "ocd_person_id": os_pid,
-                "name": "Elena Statehouse",
-                "given_name": "Elena",
-                "family_name": "Statehouse",
-                "birth_year": 1978,
-                "primary_party": "Democratic",
-                "other_names_json": json.dumps(["E. Statehouse"]),
-                "external_ids_json": json.dumps({}),
-                "state_code": "TX",
-                "record_status": "active",
-                "source_locator_json": "{}",
-            },
-            {
-                "ocd_person_id": os_pid_cross,
-                "name": bioguide_name,
-                "given_name": None,
-                "family_name": None,
-                "birth_year": None,
-                "primary_party": "Independent",
-                "other_names_json": json.dumps([f"{bioguide_name} (Statehouse)"]),
-                "external_ids_json": json.dumps({"bioguide": [bioguide_id]}),
-                "state_code": "TX",
-                "record_status": "retired",
-                "source_locator_json": "{}",
-            },
-        ]),
+        pa.Table.from_pylist(
+            [
+                {
+                    "ocd_person_id": os_pid,
+                    "name": "Elena Statehouse",
+                    "given_name": "Elena",
+                    "family_name": "Statehouse",
+                    "birth_year": 1978,
+                    "primary_party": "Democratic",
+                    "other_names_json": json.dumps(["E. Statehouse"]),
+                    "external_ids_json": json.dumps({}),
+                    "state_code": "TX",
+                    "record_status": "active",
+                    "source_locator_json": "{}",
+                },
+                {
+                    "ocd_person_id": os_pid_cross,
+                    "name": bioguide_name,
+                    "given_name": None,
+                    "family_name": None,
+                    "birth_year": None,
+                    "primary_party": "Independent",
+                    "other_names_json": json.dumps([f"{bioguide_name} (Statehouse)"]),
+                    "external_ids_json": json.dumps({"bioguide": [bioguide_id]}),
+                    "state_code": "TX",
+                    "record_status": "retired",
+                    "source_locator_json": "{}",
+                },
+            ]
+        ),
         "ocd_person",
     )
     os_orgs_pin = _write_pin(
         pins_dir / "openstates_organizations.parquet",
-        pa.Table.from_pylist([
-            {
-                "ocd_organization_id": os_oid_leg,
-                "name": "Texas Legislature",
-                "classification": "legislature",
-                "chamber": None,
-                "jurisdiction": "ocd-jurisdiction/country:us/state:tx/government",
-                "state_code": "TX",
-                "parent_organization_id": None,
-                "source_locator_json": "{}",
-            },
-            {
-                "ocd_organization_id": os_oid_house,
-                "name": "Texas House of Representatives",
-                "classification": "lower",
-                "chamber": "lower",
-                "jurisdiction": "ocd-jurisdiction/country:us/state:tx/government",
-                "state_code": "TX",
-                "parent_organization_id": os_oid_leg,
-                "source_locator_json": "{}",
-            },
-            {
-                "ocd_organization_id": os_oid_comm,
-                "name": "House Judiciary Committee",
-                "classification": "committee",
-                "chamber": "lower",
-                "jurisdiction": "ocd-jurisdiction/country:us/state:tx/government",
-                "state_code": "TX",
-                "parent_organization_id": os_oid_house,
-                "source_locator_json": "{}",
-            },
-        ]),
+        pa.Table.from_pylist(
+            [
+                {
+                    "ocd_organization_id": os_oid_leg,
+                    "name": "Texas Legislature",
+                    "classification": "legislature",
+                    "chamber": None,
+                    "jurisdiction": "ocd-jurisdiction/country:us/state:tx/government",
+                    "state_code": "TX",
+                    "parent_organization_id": None,
+                    "source_locator_json": "{}",
+                },
+                {
+                    "ocd_organization_id": os_oid_house,
+                    "name": "Texas House of Representatives",
+                    "classification": "lower",
+                    "chamber": "lower",
+                    "jurisdiction": "ocd-jurisdiction/country:us/state:tx/government",
+                    "state_code": "TX",
+                    "parent_organization_id": os_oid_leg,
+                    "source_locator_json": "{}",
+                },
+                {
+                    "ocd_organization_id": os_oid_comm,
+                    "name": "House Judiciary Committee",
+                    "classification": "committee",
+                    "chamber": "lower",
+                    "jurisdiction": "ocd-jurisdiction/country:us/state:tx/government",
+                    "state_code": "TX",
+                    "parent_organization_id": os_oid_house,
+                    "source_locator_json": "{}",
+                },
+            ]
+        ),
         "ocd_organization",
     )
     os_roles_pin = _write_pin(
         pins_dir / "openstates_roles.parquet",
-        pa.Table.from_pylist([
-            {
-                "role_record_id": "r-e2e-1",
-                "ocd_person_id": os_pid,
-                "role_kind": "legislator_role",
-                "role_type": "lower",
-                "ocd_organization_id": os_oid_house,
-                "jurisdiction": "ocd-jurisdiction/country:us/state:tx/government",
-                "state_code": "TX",
-                "district": "12",
-                "party": "Democratic",
-                "role_title": "lower",
-                "start_date": "2023-01-10",
-                "end_date": None,
-                "source_locator_json": "{}",
-            },
-            {
-                "role_record_id": "r-e2e-2",
-                "ocd_person_id": os_pid_cross,
-                "role_kind": "committee_member",
-                "role_type": "committee",
-                "ocd_organization_id": os_oid_comm,
-                "jurisdiction": "ocd-jurisdiction/country:us/state:tx/government",
-                "state_code": "TX",
-                "district": None,
-                "party": None,
-                "role_title": "chair",
-                "start_date": "2021-01-10",
-                "end_date": "2022-12-31",
-                "source_locator_json": "{}",
-            },
-        ]),
+        pa.Table.from_pylist(
+            [
+                {
+                    "role_record_id": "r-e2e-1",
+                    "ocd_person_id": os_pid,
+                    "role_kind": "legislator_role",
+                    "role_type": "lower",
+                    "ocd_organization_id": os_oid_house,
+                    "jurisdiction": "ocd-jurisdiction/country:us/state:tx/government",
+                    "state_code": "TX",
+                    "district": "12",
+                    "party": "Democratic",
+                    "role_title": "lower",
+                    "start_date": "2023-01-10",
+                    "end_date": None,
+                    "source_locator_json": "{}",
+                },
+                {
+                    "role_record_id": "r-e2e-2",
+                    "ocd_person_id": os_pid_cross,
+                    "role_kind": "committee_member",
+                    "role_type": "committee",
+                    "ocd_organization_id": os_oid_comm,
+                    "jurisdiction": "ocd-jurisdiction/country:us/state:tx/government",
+                    "state_code": "TX",
+                    "district": None,
+                    "party": None,
+                    "role_title": "chair",
+                    "start_date": "2021-01-10",
+                    "end_date": "2022-12-31",
+                    "source_locator_json": "{}",
+                },
+            ]
+        ),
         "ocd_person",
     )
 
     usac_pin = _write_pin(
         pins_dir / "usac_erate_service_providers.parquet",
-        pa.Table.from_pylist([
-            {
-                "spin": "143009001",
-                "service_provider_name": "Civic Broadband Telecom LLC",
-                "dba_name": "CivicNet",
-                "fcc_frn": "0001234567",
-                "frn_status": "exact_10_digit",
-                "city": "Denver",
-                "state": "CO",
-                "zip5": "80202",
-                "status_raw": "Active",
-                "source_locator_json": "{}",
-            },
-            {
-                "spin": "143009002",
-                "service_provider_name": sam_name,
-                "dba_name": None,
-                "fcc_frn": "0007654321",
-                "frn_status": "exact_10_digit",
-                "city": "Arlington",
-                "state": sam_state or "VA",
-                "zip5": "22201",
-                "status_raw": "Active",
-                "source_locator_json": "{}",
-            },
-            {
-                "spin": "143009003",
-                "service_provider_name": "Bad Zero Carrier",
-                "dba_name": None,
-                "fcc_frn": "0000000000",
-                "frn_status": "all_zero_rejected",
-                "city": "Austin",
-                "state": "TX",
-                "zip5": "78701",
-                "status_raw": "Active",
-                "source_locator_json": "{}",
-            },
-        ]),
+        pa.Table.from_pylist(
+            [
+                {
+                    "spin": "143009001",
+                    "service_provider_name": "Civic Broadband Telecom LLC",
+                    "dba_name": "CivicNet",
+                    "fcc_frn": "0001234567",
+                    "frn_status": "exact_10_digit",
+                    "city": "Denver",
+                    "state": "CO",
+                    "zip5": "80202",
+                    "status_raw": "Active",
+                    "source_locator_json": "{}",
+                },
+                {
+                    "spin": "143009002",
+                    "service_provider_name": sam_name,
+                    "dba_name": None,
+                    "fcc_frn": "0007654321",
+                    "frn_status": "exact_10_digit",
+                    "city": "Arlington",
+                    "state": sam_state or "VA",
+                    "zip5": "22201",
+                    "status_raw": "Active",
+                    "source_locator_json": "{}",
+                },
+                {
+                    "spin": "143009003",
+                    "service_provider_name": "Bad Zero Carrier",
+                    "dba_name": None,
+                    "fcc_frn": "0000000000",
+                    "frn_status": "all_zero_rejected",
+                    "city": "Austin",
+                    "state": "TX",
+                    "zip5": "78701",
+                    "status_raw": "Active",
+                    "source_locator_json": "{}",
+                },
+            ]
+        ),
         "fcc_frn",
     )
 
     tri_pin = _write_pin(
         pins_dir / "epa_tri_facilities.parquet",
-        pa.Table.from_pylist([
-            {
-                "facility_year_id": "2024:77536DXNLL2401S",
-                "reporting_year": 2024,
-                "tri_facility_id": "77536DXNLL2401S",
-                "frs_id": "110000350174",
-                "frs_status": "valid",
-                "facility_name": "DEER PARK FACILITY",
-                "city": "DEER PARK",
-                "county": "HARRIS",
-                "state": sam_state or "VA",
-                "zip5": "77536",
-                "naics_primary": "325199",
-                "industry_sector": "Chemicals",
-                "parent_company_name": sam_name,
-                "standardized_parent_company_name": sam_name,
-                "parent_company_db_num": "001316561",
-                "source_locator_json": "{}",
-            }
-        ]),
+        pa.Table.from_pylist(
+            [
+                {
+                    "facility_year_id": "2024:77536DXNLL2401S",
+                    "reporting_year": 2024,
+                    "tri_facility_id": "77536DXNLL2401S",
+                    "frs_id": "110000350174",
+                    "frs_status": "valid",
+                    "facility_name": "DEER PARK FACILITY",
+                    "city": "DEER PARK",
+                    "county": "HARRIS",
+                    "state": sam_state or "VA",
+                    "zip5": "77536",
+                    "naics_primary": "325199",
+                    "industry_sector": "Chemicals",
+                    "parent_company_name": sam_name,
+                    "standardized_parent_company_name": sam_name,
+                    "parent_company_db_num": "001316561",
+                    "source_locator_json": "{}",
+                }
+            ]
+        ),
         "epa_tri_facility",
     )
 
+    tri_duns_pin = _write_pin(
+        pins_dir / "sam_duns_crosswalk.parquet",
+        pa.Table.from_pylist(
+            [
+                {
+                    "source_system": "sam",
+                    "source_identifier": sam_uei,
+                    "duns": "001316561",
+                }
+            ]
+        ),
+        "sam",
+    )
+
     # Test BOTH a confirmed PAS senior appointee (minted + appointed_to) AND an uncorroborated SC staffer (held)!
-    plum_pas_anchor = _plum_person_anchor(2024, "elena cabinet", ("federal_agencies", plum_agency_slug))
+    plum_pas_anchor = _plum_person_anchor(
+        2024, "elena cabinet", ("federal_agencies", plum_agency_slug)
+    )
     plum_rows = [
         {
             "position_record_id": "plum-e2e-pas",
@@ -669,7 +877,11 @@ def test_all_5_stream_3d_connectors_full_stage1_to_4_run_connectors_and_sql_guar
             "source_locator_json": "{}",
         },
     ]
-    plum_pin = _write_pin(pins_dir / "opm_plum_positions.parquet", pa.Table.from_pylist(plum_rows), "opm_plum_appointee")
+    plum_pin = _write_pin(
+        pins_dir / "opm_plum_positions.parquet",
+        pa.Table.from_pylist(plum_rows),
+        "opm_plum_appointee",
+    )
 
     # 3. Issue Tier-1 anchors into a temporary copy of the ledger (mirrors Phase B ledger issue-seed!).
     work_ledger = copy_ledger(tmp_path / "work-ledger", path=ledger_tail)
@@ -708,22 +920,54 @@ def test_all_5_stream_3d_connectors_full_stage1_to_4_run_connectors_and_sql_guar
                 "openstates_roles": os_roles_pin,
             },
             "usac_erate": {"usac_erate_service_providers": usac_pin},
-            "epa_tri": {"epa_tri_facilities": tri_pin},
+            "epa_tri": {
+                "epa_tri_facilities": tri_pin,
+                "sam_duns_crosswalk": tri_duns_pin,
+            },
             "plum": {"opm_plum_positions": plum_pin},
         },
     )
     assert len(result.connector_summaries) == 5
 
-    # 5. Execute ALL 4 Stream 3D SQL guards declared in stream_3d.json against merged output tables!
+    # 5. Execute ALL 4 hardened DataFusion SQL guards declared in stream_3d.json against merged output tables!
     con = duckdb.connect(":memory:")
     try:
-        con.register("organizations", con.read_parquet(str(result.tables_dir / "linked/organizations.parquet")))
-        con.register("entity_identifiers", con.read_parquet(str(result.tables_dir / "linked/entity-identifiers.parquet")))
-        con.register("entity_relationships", con.read_parquet(str(result.tables_dir / "linked/entity-relationships.parquet")))
+        con.execute("CREATE MACRO regexp_like(s, p) AS regexp_matches(s, p)")
+        con.register(
+            "organizations",
+            con.read_parquet(str(result.tables_dir / "linked/organizations.parquet")),
+        )
+        con.register(
+            "entity_identifiers",
+            con.read_parquet(
+                str(result.tables_dir / "linked/entity-identifiers.parquet")
+            ),
+        )
+        con.register(
+            "entity_redirects",
+            con.read_parquet(
+                str(result.tables_dir / "linked/entity-redirects.parquet")
+            ),
+        )
+        con.register(
+            "entity_judgements",
+            con.read_parquet(
+                str(result.tables_dir / "linked/entity-judgements.parquet")
+            ),
+        )
+        con.register(
+            "entity_relationships",
+            con.read_parquet(
+                str(result.tables_dir / "linked/entity-relationships.parquet")
+            ),
+        )
 
         for sql_guard in frag["guards"]["sql_guards"]:
-            violations = int(con.execute(sql_guard["query"]).fetchone()[0])
-            assert violations == 0, f"{sql_guard['name']} failed with {violations} violation(s)"
+            query = sql_guard["query"].replace("${object}", "entity_relationships")
+            violations = int(con.execute(query).fetchone()[0])
+            assert violations == 0, (
+                f"{sql_guard['name']} failed with {violations} violation(s)"
+            )
 
         # Verify Tier-2 ref_orgs (CISA city, USAC FRN, EPA TRI facility) and Tier-1 OpenStates legislator landed!
         ref_kinds = {
@@ -732,12 +976,25 @@ def test_all_5_stream_3d_connectors_full_stage1_to_4_run_connectors_and_sql_guar
                 "SELECT DISTINCT org_kind FROM organizations WHERE org_id LIKE 'ref_org:%'"
             ).fetchall()
         }
-        assert {"state_or_local_government", "telecom_provider", "epa_tri_facility"} <= ref_kinds
+        assert {
+            "state_or_local_government",
+            "telecom_provider",
+            "epa_tri_facility",
+        } <= ref_kinds
 
         rel_types_landed = {
-            r[0] for r in con.execute("SELECT DISTINCT relationship_type FROM entity_relationships").fetchall()
+            r[0]
+            for r in con.execute(
+                "SELECT DISTINCT relationship_type FROM entity_relationships"
+            ).fetchall()
         }
-        assert {"state_legislator_in", "state_chamber_of", "committee_member", "epa_tri_parent_of", "appointed_to"} <= rel_types_landed
+        assert {
+            "state_legislator_in",
+            "state_chamber_of",
+            "committee_member",
+            "epa_tri_parent_of",
+            "appointed_to",
+        } <= rel_types_landed
 
         # Verify corroborated ocd_person attached to existing bioguide legislator & dotgov_domain attached to federal agency!
         attached_ocd = con.execute(
@@ -748,7 +1005,11 @@ def test_all_5_stream_3d_connectors_full_stage1_to_4_run_connectors_and_sql_guar
             "SELECT person_id FROM entity_identifiers WHERE source_system = 'bioguide' AND source_identifier = ?",
             [bioguide_id],
         ).fetchone()
-        assert attached_ocd is not None and bioguide_pid is not None and attached_ocd[0] == bioguide_pid[0]
+        assert (
+            attached_ocd is not None
+            and bioguide_pid is not None
+            and attached_ocd[0] == bioguide_pid[0]
+        )
 
         attached_dotgov = con.execute(
             "SELECT COUNT(*) FROM entity_identifiers WHERE source_system = 'dotgov_domain' AND source_identifier IN ('agency-test.gov', 'austintexas.gov')"

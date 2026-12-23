@@ -59,36 +59,97 @@ OPM_RULING_CROSSLINK_REVIEW = "opm-plum-crosslink-review"
 
 POLITICAL_APPOINTMENT_TYPES: frozenset[str] = frozenset({"PAS", "PA", "NA", "SC"})
 SENIOR_PUBLISHABLE_TYPES: frozenset[str] = frozenset({"PAS", "PA", "NA"})
-_VACANT_TOKENS = frozenset({"", "vacant", "incumbent vacant", "position vacant", "none", "n/a", "tba", "to be announced"})
-_ALLOWED_BASE_PERSON_SYSTEMS = ("senate_nomination", "bioguide", "lda_lobbyist", "ct_witness_appearance", "opm_plum_appointee")
+_VACANT_TOKENS = frozenset(
+    {
+        "",
+        "vacant",
+        "incumbent vacant",
+        "position vacant",
+        "none",
+        "n/a",
+        "tba",
+        "to be announced",
+    }
+)
+_ALLOWED_BASE_PERSON_SYSTEMS = (
+    "senate_nomination",
+    "bioguide",
+    "lda_lobbyist",
+    "ct_witness_appearance",
+    "opm_plum_appointee",
+)
 
 # Curated federal agency name -> (anchor_system, anchor_identifier) crosswalk (ss-dr3d safe!).
 CURATED_PLUM_AGENCIES: Mapping[str, tuple[str, str]] = {
-    "cybersecurity and infrastructure security agency": ("federal_hierarchy_org", "500044551"),
+    "cybersecurity and infrastructure security agency": (
+        "federal_hierarchy_org",
+        "500044551",
+    ),
+    "cybersecurity infrastructure security agency": (
+        "federal_hierarchy_org",
+        "500044551",
+    ),
+    "cisa": ("federal_hierarchy_org", "500044551"),
     "department of agriculture": ("federal_agencies", "agriculture-department"),
     "department of commerce": ("federal_agencies", "commerce-department"),
     "department of defense": ("federal_agencies", "defense-department"),
     "department of education": ("federal_agencies", "education-department"),
     "department of energy": ("federal_agencies", "energy-department"),
-    "department of health and human services": ("federal_agencies", "health-and-human-services-department"),
-    "department of homeland security": ("federal_agencies", "homeland-security-department"),
-    "department of housing and urban development": ("federal_agencies", "housing-and-urban-development-department"),
+    "department of health and human services": (
+        "federal_agencies",
+        "health-and-human-services-department",
+    ),
+    "department of homeland security": (
+        "federal_agencies",
+        "homeland-security-department",
+    ),
+    "department of housing and urban development": (
+        "federal_agencies",
+        "housing-and-urban-development-department",
+    ),
     "department of the interior": ("federal_agencies", "interior-department"),
     "department of justice": ("federal_agencies", "justice-department"),
     "department of labor": ("federal_agencies", "labor-department"),
     "department of state": ("federal_agencies", "state-department"),
     "department of transportation": ("federal_agencies", "transportation-department"),
     "department of the treasury": ("federal_agencies", "treasury-department"),
-    "department of veterans affairs": ("federal_agencies", "veterans-affairs-department"),
-    "environmental protection agency": ("federal_agencies", "environmental-protection-agency"),
-    "federal communications commission": ("federal_agencies", "federal-communications-commission"),
+    "department of veterans affairs": (
+        "federal_agencies",
+        "veterans-affairs-department",
+    ),
+    "environmental protection agency": (
+        "federal_agencies",
+        "environmental-protection-agency",
+    ),
+    "federal communications commission": (
+        "federal_agencies",
+        "federal-communications-commission",
+    ),
     "federal trade commission": ("federal_agencies", "federal-trade-commission"),
-    "general services administration": ("federal_agencies", "general-services-administration"),
-    "national aeronautics and space administration": ("federal_agencies", "national-aeronautics-and-space-administration"),
-    "office of personnel management": ("federal_agencies", "personnel-management-office"),
-    "securities and exchange commission": ("federal_agencies", "securities-and-exchange-commission"),
-    "small business administration": ("federal_agencies", "small-business-administration"),
-    "social security administration": ("federal_agencies", "social-security-administration"),
+    "general services administration": (
+        "federal_agencies",
+        "general-services-administration",
+    ),
+    "national aeronautics and space administration": (
+        "federal_agencies",
+        "national-aeronautics-and-space-administration",
+    ),
+    "office of personnel management": (
+        "federal_agencies",
+        "personnel-management-office",
+    ),
+    "securities and exchange commission": (
+        "federal_agencies",
+        "securities-and-exchange-commission",
+    ),
+    "small business administration": (
+        "federal_agencies",
+        "small-business-administration",
+    ),
+    "social security administration": (
+        "federal_agencies",
+        "social-security-administration",
+    ),
 }
 
 
@@ -101,7 +162,9 @@ def _open_duckdb() -> duckdb.DuckDBPyConnection:
     return con
 
 
-def _register_parquet_literal(con: duckdb.DuckDBPyConnection, view_name: str, parquet_path: Path) -> None:
+def _register_parquet_literal(
+    con: duckdb.DuckDBPyConnection, view_name: str, parquet_path: Path
+) -> None:
     raw = str(parquet_path)
     if any(ch in raw for ch in "*?[]"):
         con.register(view_name, ds.dataset(parquet_path, format="parquet"))
@@ -129,58 +192,150 @@ def _parse_iso_date(value: object) -> date | None:
         return None
 
 
-def _plum_person_anchor(pub_year: int, norm_name: str, agency_anchor: tuple[str, str]) -> str:
-    digest = hashlib.sha256(f"{pub_year}|{norm_name}|{agency_anchor[0]}:{agency_anchor[1]}".encode()).hexdigest()[:16]
+def _plum_person_anchor(
+    pub_year: int, norm_name: str, agency_anchor: tuple[str, str]
+) -> str:
+    digest = hashlib.sha256(
+        f"{pub_year}|{norm_name}|{agency_anchor[0]}:{agency_anchor[1]}".encode()
+    ).hexdigest()[:16]
     return f"plum:{pub_year}:{digest}"
 
 
 def _probe_base_context(
     base_tables: Mapping[str, Path],
-) -> tuple[bool, set[tuple[str, str]], dict[str, list[tuple[str, str, str, str]]]]:
-    """Return ``(has_base, base_org_anchors, base_people_by_norm_name)`` excluding judicial people (Daniel Anderl)."""
+) -> tuple[
+    bool,
+    set[tuple[str, str]],
+    dict[tuple[str, str], str],
+    dict[str, list[tuple[str, str, str, str]]],
+    dict[str, set[str]],
+]:
+    """Return ``(has_base, base_org_anchors, anchor_to_org, base_people_by_norm_name, person_corroborated_org_ids)``.
+
+    Redirect-aware and enforces full Daniel Anderl multi-ID judicial exclusion (excludes any person whose
+    ``primary_role`` is judicial OR who holds ANY ``fjc`` / ``courtlistener_person`` / ``scdb_justice`` identifier).
+    """
     ids_path = base_tables.get("linked/entity-identifiers")
     people_path = base_tables.get("linked/people")
     orgs_path = base_tables.get("linked/organizations")
+    redir_path = base_tables.get("linked/entity-redirects")
+    rels_path = base_tables.get("linked/entity-relationships")
     if not ids_path or not Path(ids_path).is_file():
-        return False, set(), {}
+        return False, set(), {}, {}, {}
 
     con = _open_duckdb()
     try:
         _register_parquet_literal(con, "b_ids", Path(ids_path))
+        has_redir = bool(redir_path and Path(redir_path).is_file())
+        if has_redir:
+            _register_parquet_literal(con, "b_redir", Path(redir_path))
+            org_redir_join = "LEFT JOIN b_redir AS r ON r.superseded_id = i.org_id"
+            resolved_org = "COALESCE(r.current_id, i.org_id)"
+            person_redir_join = (
+                "LEFT JOIN b_redir AS r ON r.superseded_id = i.person_id"
+            )
+            resolved_person = "COALESCE(r.current_id, i.person_id)"
+        else:
+            org_redir_join = ""
+            resolved_org = "i.org_id"
+            person_redir_join = ""
+            resolved_person = "i.person_id"
+
         org_anchors: set[tuple[str, str]] = set()
+        anchor_to_org: dict[tuple[str, str], str] = {}
         if orgs_path and Path(orgs_path).is_file():
             _register_parquet_literal(con, "b_orgs", Path(orgs_path))
-            for ssys, sid in con.execute(
-                """
-                SELECT DISTINCT i.source_system, i.source_identifier
+            for ssys, sid, roid in con.execute(
+                f"""
+                SELECT DISTINCT i.source_system, i.source_identifier, {resolved_org} AS resolved_org_id
                 FROM b_ids AS i
-                JOIN b_orgs AS o ON o.org_id = i.org_id
+                {org_redir_join}
+                JOIN b_orgs AS o ON o.org_id = {resolved_org}
                 WHERE i.entity_kind = 'organization'
                   AND o.status IN ('active', 'inactive')
                   AND o.audience = 'publishable'
                   AND i.source_system IN ('federal_agencies', 'federal_hierarchy_org')
                 """
             ).fetchall():
-                org_anchors.add((str(ssys), str(sid)))
+                key = (str(ssys), str(sid))
+                org_anchors.add(key)
+                anchor_to_org[key] = str(roid)
 
         people_by_name: dict[str, list[tuple[str, str, str, str]]] = {}
+        person_corroborated_orgs: dict[str, set[str]] = {}
         if people_path and Path(people_path).is_file():
             _register_parquet_literal(con, "b_people", Path(people_path))
             for pid, norm_name, prole, ssys, sid in con.execute(
-                """
-                SELECT p.person_id, p.normalized_name, p.primary_role, i.source_system, i.source_identifier
+                f"""
+                WITH resolved_ids AS (
+                    SELECT i.source_system, i.source_identifier, i.is_primary,
+                           {resolved_person} AS resolved_person_id
+                    FROM b_ids AS i
+                    {person_redir_join}
+                    WHERE i.entity_kind = 'person' AND i.person_id IS NOT NULL
+                ),
+                judicial_people AS (
+                    SELECT person_id FROM b_people
+                    WHERE primary_role IN ('judge', 'non_article_iii_judge')
+                    UNION
+                    SELECT resolved_person_id AS person_id FROM resolved_ids
+                    WHERE source_system IN ('fjc', 'courtlistener_person', 'scdb_justice')
+                )
+                SELECT p.person_id, p.normalized_name, p.primary_role, ri.source_system, ri.source_identifier
                 FROM b_people AS p
-                JOIN b_ids AS i ON i.person_id = p.person_id AND i.is_primary = TRUE
+                JOIN resolved_ids AS ri ON ri.resolved_person_id = p.person_id AND ri.is_primary = TRUE
                 WHERE p.status IN ('active', 'inactive')
                   AND p.audience = 'publishable'
-                  AND p.primary_role NOT IN ('judge', 'non_article_iii_judge')
-                  AND i.source_system IN ('senate_nomination', 'bioguide', 'lda_lobbyist', 'ct_witness_appearance', 'opm_plum_appointee')
+                  AND p.person_id NOT IN (SELECT person_id FROM judicial_people)
+                  AND ri.source_system IN ('senate_nomination', 'bioguide', 'lda_lobbyist', 'ct_witness_appearance', 'opm_plum_appointee')
                 """
             ).fetchall():
                 nname = str(norm_name or "").strip()
                 if nname:
-                    people_by_name.setdefault(nname, []).append((str(pid), str(prole), str(ssys), str(sid)))
-        return True, org_anchors, people_by_name
+                    people_by_name.setdefault(nname, []).append(
+                        (str(pid), str(prole), str(ssys), str(sid))
+                    )
+
+            # Collect agency corroboration evidence from existing base relationships (appointed_to / former_official_of / testified_representing).
+            if rels_path and Path(rels_path).is_file():
+                _register_parquet_literal(con, "b_rels", Path(rels_path))
+                for rpid, roid, osys, oid_val in con.execute(
+                    f"""
+                    WITH resolved_person_ids AS (
+                        SELECT i.source_system, i.source_identifier, {resolved_person} AS resolved_person_id
+                        FROM b_ids AS i
+                        {person_redir_join}
+                        WHERE i.entity_kind = 'person' AND i.person_id IS NOT NULL
+                    ),
+                    resolved_org_ids AS (
+                        SELECT i.source_system, i.source_identifier, {resolved_org} AS resolved_org_id
+                        FROM b_ids AS i
+                        {org_redir_join}
+                        WHERE i.entity_kind = 'organization' AND i.org_id IS NOT NULL
+                    )
+                    SELECT DISTINCT rp.resolved_person_id, ro.resolved_org_id, rel.object_system, rel.object_identifier
+                    FROM b_rels AS rel
+                    JOIN resolved_person_ids AS rp
+                      ON rp.source_system = rel.subject_system AND rp.source_identifier = rel.subject_identifier
+                    LEFT JOIN resolved_org_ids AS ro
+                      ON ro.source_system = rel.object_system AND ro.source_identifier = rel.object_identifier
+                    WHERE rel.subject_kind = 'person'
+                      AND rel.object_kind = 'organization'
+                      AND rel.relationship_type IN ('appointed_to', 'former_official_of', 'testified_representing')
+                    """
+                ).fetchall():
+                    bucket = person_corroborated_orgs.setdefault(str(rpid), set())
+                    if roid is not None:
+                        bucket.add(str(roid))
+                    bucket.add(f"{osys}:{oid_val}")
+
+        return (
+            True,
+            org_anchors,
+            anchor_to_org,
+            people_by_name,
+            person_corroborated_orgs,
+        )
     finally:
         con.close()
 
@@ -234,11 +389,19 @@ class OpmPlumConnector:
 
     def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
         if "opm_plum_positions" not in ctx.input_pins:
-            raise ValueError("OpmPlumConnector requires pinned input 'opm_plum_positions' in ctx.input_pins")
+            raise ValueError(
+                "OpmPlumConnector requires pinned input 'opm_plum_positions' in ctx.input_pins"
+            )
 
         pin = ctx.input_pins["opm_plum_positions"]
         pin_sha, _ = verify_input_pin(pin)
-        has_base, base_org_anchors, base_people_by_name = _probe_base_context(ctx.base_tables)
+        (
+            has_base,
+            base_org_anchors,
+            anchor_to_org,
+            base_people_by_name,
+            person_corroborated_orgs,
+        ) = _probe_base_context(ctx.base_tables)
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
 
         con = _open_duckdb()
@@ -261,13 +424,25 @@ class OpmPlumConnector:
         jq_rows: list[dict[str, Any]] = []
         seen_rel_keys: set[tuple[str, str, str, str, date]] = set()
 
-        for rec_id, agency_raw, org_raw, title_raw, incumbent_raw, appt_raw, start_raw, exp_raw, pub_raw in rows:
+        for (
+            rec_id,
+            agency_raw,
+            org_raw,
+            title_raw,
+            incumbent_raw,
+            appt_raw,
+            start_raw,
+            exp_raw,
+            pub_raw,
+        ) in rows:
             appt = str(appt_raw or "").strip().upper()
             if appt not in POLITICAL_APPOINTMENT_TYPES:
                 continue  # Defense-in-depth exclusion of career CA / unknown codes.
 
             incumbent = re.sub(r"\s+", " ", str(incumbent_raw or "")).strip()
-            if incumbent.lower() in _VACANT_TOKENS or incumbent.lower().startswith("vacant "):
+            if incumbent.lower() in _VACANT_TOKENS or incumbent.lower().startswith(
+                "vacant "
+            ):
                 continue  # Defense-in-depth exclusion of vacant seats.
 
             agency_name = str(agency_raw or "").strip()
@@ -294,30 +469,36 @@ class OpmPlumConnector:
                 if norm_cand in CURATED_PLUM_AGENCIES:
                     agency_anchor = CURATED_PLUM_AGENCIES[norm_cand]
                     break
-            if agency_anchor is None or (has_base and agency_anchor not in base_org_anchors):
-                handle = mention_identifier("opm-plum-agency", f"{rec_id}|{agency_name}")
-                jq_rows.append({
-                    "record_kind": "review_queue",
-                    "entity_kind": "organization",
-                    "left_source_system": "org_mention",
-                    "left_source_identifier": handle,
-                    "right_source_system": None,
-                    "right_source_identifier": None,
-                    "verdict_or_proposed": "identifier",
-                    "evidence_grade": None,
-                    "method_version": OPM_PLUM_METHOD_VERSION,
-                    "actor": OPM_PLUM_ACTOR,
-                    "created_at": now_utc,
-                    "retracted_at": None,
-                    "rationale_or_detail": f"position_record_id={rec_id}; agency={agency_name}; org={org_name}",
-                    "audience": "internal_evidence_only",
-                    "category": "opm-plum-agency-unmapped",
-                    "reason": "OPM Plum agency outside curated federal agency crosswalk or absent from base",
-                    "locator": loc,
-                    "disposition": "held",
-                    "ruling": OPM_RULING_AGENCY_UNMAPPED,
-                    "source_sha256": pin_sha,
-                })
+            if agency_anchor is None or (
+                has_base and agency_anchor not in base_org_anchors
+            ):
+                handle = mention_identifier(
+                    "opm-plum-agency", f"{rec_id}|{agency_name}"
+                )
+                jq_rows.append(
+                    {
+                        "record_kind": "review_queue",
+                        "entity_kind": "organization",
+                        "left_source_system": "org_mention",
+                        "left_source_identifier": handle,
+                        "right_source_system": None,
+                        "right_source_identifier": None,
+                        "verdict_or_proposed": "identifier",
+                        "evidence_grade": None,
+                        "method_version": OPM_PLUM_METHOD_VERSION,
+                        "actor": OPM_PLUM_ACTOR,
+                        "created_at": now_utc,
+                        "retracted_at": None,
+                        "rationale_or_detail": f"position_record_id={rec_id}; agency={agency_name}; org={org_name}",
+                        "audience": "internal_evidence_only",
+                        "category": "opm-plum-agency-unmapped",
+                        "reason": "OPM Plum agency outside curated federal agency crosswalk or absent from base",
+                        "locator": loc,
+                        "disposition": "held",
+                        "ruling": OPM_RULING_AGENCY_UNMAPPED,
+                        "source_sha256": pin_sha,
+                    }
+                )
                 continue
 
             norm_incumbent = normalize_name(incumbent)
@@ -325,74 +506,103 @@ class OpmPlumConnector:
                 continue
 
             base_hits = base_people_by_name.get(norm_incumbent, [])
+            agency_org_id = anchor_to_org.get(agency_anchor)
+            agency_key_tokens = {f"{agency_anchor[0]}:{agency_anchor[1]}"}
+            if agency_org_id:
+                agency_key_tokens.add(agency_org_id)
+
+            # NEVER bare-name merge! Require explicit agency corroboration tying the base person to this agency!
+            corroborated_hits = [
+                hit
+                for hit in base_hits
+                if hit[2] in _ALLOWED_BASE_PERSON_SYSTEMS
+                and bool(
+                    person_corroborated_orgs.get(hit[0], set()) & agency_key_tokens
+                )
+            ]
+
             resolved_subject: tuple[str, str] | None = None
-
-            if len(base_hits) == 1:
-                _bpid, _brole, bsys, bid = base_hits[0]
-                if bsys in _ALLOWED_BASE_PERSON_SYSTEMS:
-                    resolved_subject = (bsys, bid)
-            elif len(base_hits) > 1:
-                handle = mention_identifier("opm-plum-clash", f"{rec_id}|{norm_incumbent}")
-                jq_rows.append({
-                    "record_kind": "review_queue",
-                    "entity_kind": "person",
-                    "left_source_system": "person_mention",
-                    "left_source_identifier": handle,
-                    "right_source_system": None,
-                    "right_source_identifier": None,
-                    "verdict_or_proposed": "positive",
-                    "evidence_grade": None,
-                    "method_version": OPM_PLUM_METHOD_VERSION,
-                    "actor": OPM_PLUM_ACTOR,
-                    "created_at": now_utc,
-                    "retracted_at": None,
-                    "rationale_or_detail": (
-                        f"position_record_id={rec_id}; incumbent={incumbent}; appt={appt}; "
-                        f"ambiguous base hits={','.join(p[0] for p in base_hits[:5])}"
-                    ),
-                    "audience": "internal_evidence_only",
-                    "category": "opm-plum-crosslink",
-                    "reason": "OPM Plum incumbent collided across multiple publishable civic people",
-                    "locator": loc,
-                    "disposition": "held",
-                    "ruling": OPM_RULING_CROSSLINK_REVIEW,
-                    "source_sha256": pin_sha,
-                })
-                continue
-
-            # Hard Schedule C (SC) privacy gate: uncorroborated junior SC staff stay strictly in review_queue!
-            if appt == "SC" and resolved_subject is None:
+            if len(corroborated_hits) == 1 and len(base_hits) == 1:
+                _bpid, _brole, bsys, bid = corroborated_hits[0]
+                resolved_subject = (bsys, bid)
+            elif appt == "SC":
+                # Hard Schedule C privacy gate: ANY SC staffer lacking unambiguous agency-corroborated proof
+                # tying them to an already-publishable official stays strictly in review_queue (internal)!
                 handle = mention_identifier("opm-plum-sc", f"{rec_id}|{norm_incumbent}")
-                jq_rows.append({
-                    "record_kind": "review_queue",
-                    "entity_kind": "person",
-                    "left_source_system": "person_mention",
-                    "left_source_identifier": handle,
-                    "right_source_system": None,
-                    "right_source_identifier": None,
-                    "verdict_or_proposed": "unsure",
-                    "evidence_grade": None,
-                    "method_version": OPM_PLUM_METHOD_VERSION,
-                    "actor": OPM_PLUM_ACTOR,
-                    "created_at": now_utc,
-                    "retracted_at": None,
-                    "rationale_or_detail": (
-                        f"position_record_id={rec_id}; agency={agency_name}; title={title}; "
-                        "appointment_type=SC held out of public minting (not already publishable)"
-                    ),
-                    "audience": "internal_evidence_only",
-                    "category": "opm-plum-schedule-c",
-                    "reason": "uncorroborated Schedule C staff held internal per OPM Plum privacy policy",
-                    "locator": loc,
-                    "disposition": "held",
-                    "ruling": OPM_RULING_SCHEDULE_C,
-                    "source_sha256": pin_sha,
-                })
+                cand_note = (
+                    f"; uncorroborated_name_hits={','.join(h[0] for h in base_hits[:5])}"
+                    if base_hits
+                    else ""
+                )
+                jq_rows.append(
+                    {
+                        "record_kind": "review_queue",
+                        "entity_kind": "person",
+                        "left_source_system": "person_mention",
+                        "left_source_identifier": handle,
+                        "right_source_system": None,
+                        "right_source_identifier": None,
+                        "verdict_or_proposed": "unsure",
+                        "evidence_grade": None,
+                        "method_version": OPM_PLUM_METHOD_VERSION,
+                        "actor": OPM_PLUM_ACTOR,
+                        "created_at": now_utc,
+                        "retracted_at": None,
+                        "rationale_or_detail": (
+                            f"position_record_id={rec_id}; agency={agency_name}; title={title}; "
+                            f"appointment_type=SC held out of public minting (lacks agency-corroborated publishable match){cand_note}"
+                        ),
+                        "audience": "internal_evidence_only",
+                        "category": "opm-plum-schedule-c",
+                        "reason": "uncorroborated Schedule C staff held internal per OPM Plum privacy policy",
+                        "locator": loc,
+                        "disposition": "held",
+                        "ruling": OPM_RULING_SCHEDULE_C,
+                        "source_sha256": pin_sha,
+                    }
+                )
                 continue
+            elif base_hits:
+                # Senior PAS/PA/NA matching bare name without agency corroboration (or multi-target collision):
+                # NEVER auto-merge on bare name! Queue candidate cross-link via person_mention handle for precision_gate,
+                # and mint cleanly under deterministic opm_plum_appointee anchor!
+                handle = mention_identifier(
+                    "opm-plum-clash", f"{rec_id}|{norm_incumbent}"
+                )
+                jq_rows.append(
+                    {
+                        "record_kind": "review_queue",
+                        "entity_kind": "person",
+                        "left_source_system": "person_mention",
+                        "left_source_identifier": handle,
+                        "right_source_system": None,
+                        "right_source_identifier": None,
+                        "verdict_or_proposed": "positive",
+                        "evidence_grade": None,
+                        "method_version": OPM_PLUM_METHOD_VERSION,
+                        "actor": OPM_PLUM_ACTOR,
+                        "created_at": now_utc,
+                        "retracted_at": None,
+                        "rationale_or_detail": (
+                            f"position_record_id={rec_id}; incumbent={incumbent}; appt={appt}; "
+                            f"agency={agency_anchor[0]}:{agency_anchor[1]}; "
+                            f"uncorroborated_or_ambiguous_base_hits={','.join(p[0] for p in base_hits[:5])}"
+                        ),
+                        "audience": "internal_evidence_only",
+                        "category": "opm-plum-crosslink",
+                        "reason": "OPM Plum incumbent name lacks agency corroboration or collided; held for precision_gate",
+                        "locator": loc,
+                        "disposition": "held",
+                        "ruling": OPM_RULING_CROSSLINK_REVIEW,
+                        "source_sha256": pin_sha,
+                    }
+                )
 
-            # Confirmed senior appointees (PAS/PA/NA) without an existing base match mint as executive_official.
+            # Confirmed senior appointees (PAS/PA/NA) without an unambiguously corroborated base match mint as executive_official.
             if resolved_subject is None and appt in SENIOR_PUBLISHABLE_TYPES:
-                plum_id = _plum_person_anchor(pub_date.year, norm_incumbent, agency_anchor)
+                plum_id = _plum_person_anchor(
+                    pub_date.year, norm_incumbent, agency_anchor
+                )
                 resolved_subject = ("opm_plum_appointee", plum_id)
                 if plum_id not in entity_obs_by_anchor:
                     entity_obs_by_anchor[plum_id] = {
@@ -424,32 +634,38 @@ class OpmPlumConnector:
             if rkey in seen_rel_keys:
                 continue
             seen_rel_keys.add(rkey)
-            rel_claim_rows.append({
-                "relationship_type": "appointed_to",
-                "subject_kind": "person",
-                "subject_system": subj_sys,
-                "subject_identifier": subj_id,
-                "subject_mention_text": None,
-                "object_kind": "organization",
-                "object_system": obj_sys,
-                "object_identifier": obj_id,
-                "object_mention_text": None,
-                "valid_from": eff_from,
-                "valid_through": exp_date,
-                "validity_basis": "snapshot",
-                "first_observed_on": eff_from,
-                "last_observed_on": exp_date or pub_date,
-                "observation_count": 1,
-                "role_detail": f"{title} [{appt}]",
-                "asserted_by": "opm:plum-book",
-                "method_version": OPM_PLUM_METHOD_VERSION,
-                "evidence_locator": loc,
-                "assertion_basis": "publisher_stated",
-                "audience": "publishable",
-                "source_sha256": pin_sha,
-            })
+            # Monotonic date invariant: handle incumbent_start_date > publication_date safely!
+            last_obs = exp_date if exp_date is not None else max(eff_from, pub_date)
+            rel_claim_rows.append(
+                {
+                    "relationship_type": "appointed_to",
+                    "subject_kind": "person",
+                    "subject_system": subj_sys,
+                    "subject_identifier": subj_id,
+                    "subject_mention_text": None,
+                    "object_kind": "organization",
+                    "object_system": obj_sys,
+                    "object_identifier": obj_id,
+                    "object_mention_text": None,
+                    "valid_from": eff_from,
+                    "valid_through": exp_date,
+                    "validity_basis": "snapshot",
+                    "first_observed_on": eff_from,
+                    "last_observed_on": last_obs,
+                    "observation_count": 1,
+                    "role_detail": f"{title} [{appt}]",
+                    "asserted_by": "opm:plum-book",
+                    "method_version": OPM_PLUM_METHOD_VERSION,
+                    "evidence_locator": loc,
+                    "assertion_basis": "publisher_stated",
+                    "audience": "publishable",
+                    "source_sha256": pin_sha,
+                }
+            )
 
-        entity_obs_list = [entity_obs_by_anchor[k] for k in sorted(entity_obs_by_anchor)]
+        entity_obs_list = [
+            entity_obs_by_anchor[k] for k in sorted(entity_obs_by_anchor)
+        ]
         entity_obs = (
             pa.Table.from_pylist(entity_obs_list, schema=ENTITY_OBS_SCHEMA)
             if entity_obs_list

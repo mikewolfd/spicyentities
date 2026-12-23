@@ -62,26 +62,48 @@ def _patch_stream_3d_registries(monkeypatch: pytest.MonkeyPatch) -> dict[str, An
     new_local_grammars = {**guards.LOCAL_GRAMMARS, **g["local_grammars"]}
     new_sys_kinds = {
         **guards.SYSTEM_KINDS,
-        **{spec["system"]: spec["entity_kind"] for spec in frag["refspec"]["definitions"].values()},
+        **{
+            spec["system"]: spec["entity_kind"]
+            for spec in frag["refspec"]["definitions"].values()
+        },
         **g["local_system_kinds"],
     }
-    new_non_merge = tuple(dict.fromkeys((*guards.NON_MERGE_KEY_SYSTEMS, *g["non_merge_key_systems_add"])))
-    new_roles = tuple(dict.fromkeys((*guards.PERSON_PRIMARY_ROLES, *g["person_primary_roles_add"])))
+    new_non_merge = tuple(
+        dict.fromkeys((*guards.NON_MERGE_KEY_SYSTEMS, *g["non_merge_key_systems_add"]))
+    )
+    new_roles = tuple(
+        dict.fromkeys((*guards.PERSON_PRIMARY_ROLES, *g["person_primary_roles_add"]))
+    )
     new_rel_types = {
         **guards.RELATIONSHIP_TYPES,
-        **{rt: (tuple(pair[0]), tuple(pair[1])) for rt, pair in g["relationship_types"].items()},
+        **{
+            rt: (tuple(pair[0]), tuple(pair[1]))
+            for rt, pair in g["relationship_types"].items()
+        },
     }
     new_asserters = {**guards.RELATIONSHIP_ASSERTERS, **g["relationship_asserters"]}
-    new_aud_rules = {**guards.RELATIONSHIP_AUDIENCE_RULES, **{k: "PUBLIC_FEDERAL_RECORDS" for k in g["relationship_audience_rules"]}}
+    new_aud_rules = {
+        **guards.RELATIONSHIP_AUDIENCE_RULES,
+        **{k: "PUBLIC_FEDERAL_RECORDS" for k in g["relationship_audience_rules"]},
+    }
     new_rulings = {
         **connector_engine.RULINGS,
-        **{rid: Ruling(int(r["section"]), str(r["disposition"]), str(r["text"])) for rid, r in frag["rulings"].items()},
+        **{
+            rid: Ruling(int(r["section"]), str(r["disposition"]), str(r["text"]))
+            for rid, r in frag["rulings"].items()
+        },
     }
     new_patterns = {
-        **{spec["system"]: spec["pattern"] for spec in frag["refspec"]["definitions"].values()},
+        **{
+            spec["system"]: spec["pattern"]
+            for spec in frag["refspec"]["definitions"].values()
+        },
         **g["local_grammars"],
     }
-    new_mults = {spec["system"]: spec["multiplicity"] for spec in frag["refspec"]["definitions"].values()}
+    new_mults = {
+        spec["system"]: spec["multiplicity"]
+        for spec in frag["refspec"]["definitions"].values()
+    }
     orig_pattern = guards.system_pattern
     orig_mult = guards.system_multiplicity
 
@@ -98,7 +120,9 @@ def _patch_stream_3d_registries(monkeypatch: pytest.MonkeyPatch) -> dict[str, An
         return orig_mult(sys_name)
 
     def _patched_once() -> tuple[str, ...]:
-        return tuple(sorted(s for s in new_sys_defs if _patched_mult(s) == "once_per_entity"))
+        return tuple(
+            sorted(s for s in new_sys_defs if _patched_mult(s) == "once_per_entity")
+        )
 
     for mod in (guards, connector_engine, connector_spec):
         if hasattr(mod, "SYSTEM_DEFINITIONS"):
@@ -166,98 +190,102 @@ def _write_base_cisa_and_agencies(base_dir: Path) -> dict[str, Path]:
     orgs_p = base_dir / "organizations.parquet"
     ids_p = base_dir / "entity-identifiers.parquet"
     pq.write_table(
-        pa.Table.from_pylist([
-            {
-                "org_id": CISA_CANONICAL_ORG_ID,
-                "canonical_name": "Cybersecurity and Infrastructure Security Agency",
-                "org_kind": "federal_agency",
-                "parent_org_id": "org:dhs0000000000001",
-                "state": "VA",
-                "country": "US",
-                "status": "active",
-                "audience": "publishable",
-            },
-            {
-                "org_id": "org:dhs0000000000001",
-                "canonical_name": "Department of Homeland Security",
-                "org_kind": "federal_agency",
-                "parent_org_id": None,
-                "state": "DC",
-                "country": "US",
-                "status": "active",
-                "audience": "publishable",
-            },
-            {
-                "org_id": "org:epa0000000000001",
-                "canonical_name": "Environmental Protection Agency",
-                "org_kind": "federal_agency",
-                "parent_org_id": None,
-                "state": "DC",
-                "country": "US",
-                "status": "active",
-                "audience": "publishable",
-            },
-        ]),
+        pa.Table.from_pylist(
+            [
+                {
+                    "org_id": CISA_CANONICAL_ORG_ID,
+                    "canonical_name": "Cybersecurity and Infrastructure Security Agency",
+                    "org_kind": "federal_agency",
+                    "parent_org_id": "org:dhs0000000000001",
+                    "state": "VA",
+                    "country": "US",
+                    "status": "active",
+                    "audience": "publishable",
+                },
+                {
+                    "org_id": "org:dhs0000000000001",
+                    "canonical_name": "Department of Homeland Security",
+                    "org_kind": "federal_agency",
+                    "parent_org_id": None,
+                    "state": "DC",
+                    "country": "US",
+                    "status": "active",
+                    "audience": "publishable",
+                },
+                {
+                    "org_id": "org:epa0000000000001",
+                    "canonical_name": "Environmental Protection Agency",
+                    "org_kind": "federal_agency",
+                    "parent_org_id": None,
+                    "state": "DC",
+                    "country": "US",
+                    "status": "active",
+                    "audience": "publishable",
+                },
+            ]
+        ),
         orgs_p,
     )
     pq.write_table(
-        pa.Table.from_pylist([
-            {
-                "entity_kind": "organization",
-                "source_system": "federal_hierarchy_org",
-                "source_identifier": "500044551",
-                "person_id": None,
-                "org_id": CISA_CANONICAL_ORG_ID,
-                "is_primary": True,
-                "valid_from": None,
-                "valid_through": None,
-                "audience": "publishable",
-            },
-            {
-                "entity_kind": "organization",
-                "source_system": "regulations_gov_agency",
-                "source_identifier": "CISA",
-                "person_id": None,
-                "org_id": CISA_CANONICAL_ORG_ID,
-                "is_primary": False,
-                "valid_from": None,
-                "valid_through": None,
-                "audience": "publishable",
-            },
-            {
-                "entity_kind": "organization",
-                "source_system": "federal_agencies",
-                "source_identifier": "homeland-security-department",
-                "person_id": None,
-                "org_id": "org:dhs0000000000001",
-                "is_primary": True,
-                "valid_from": None,
-                "valid_through": None,
-                "audience": "publishable",
-            },
-            {
-                "entity_kind": "organization",
-                "source_system": "federal_register_agency",
-                "source_identifier": "227",
-                "person_id": None,
-                "org_id": "org:dhs0000000000001",
-                "is_primary": False,
-                "valid_from": None,
-                "valid_through": None,
-                "audience": "publishable",
-            },
-            {
-                "entity_kind": "organization",
-                "source_system": "federal_agencies",
-                "source_identifier": "environmental-protection-agency",
-                "person_id": None,
-                "org_id": "org:epa0000000000001",
-                "is_primary": True,
-                "valid_from": None,
-                "valid_through": None,
-                "audience": "publishable",
-            },
-        ]),
+        pa.Table.from_pylist(
+            [
+                {
+                    "entity_kind": "organization",
+                    "source_system": "federal_hierarchy_org",
+                    "source_identifier": "500044551",
+                    "person_id": None,
+                    "org_id": CISA_CANONICAL_ORG_ID,
+                    "is_primary": True,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "audience": "publishable",
+                },
+                {
+                    "entity_kind": "organization",
+                    "source_system": "regulations_gov_agency",
+                    "source_identifier": "CISA",
+                    "person_id": None,
+                    "org_id": CISA_CANONICAL_ORG_ID,
+                    "is_primary": False,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "audience": "publishable",
+                },
+                {
+                    "entity_kind": "organization",
+                    "source_system": "federal_agencies",
+                    "source_identifier": "homeland-security-department",
+                    "person_id": None,
+                    "org_id": "org:dhs0000000000001",
+                    "is_primary": True,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "audience": "publishable",
+                },
+                {
+                    "entity_kind": "organization",
+                    "source_system": "federal_register_agency",
+                    "source_identifier": "227",
+                    "person_id": None,
+                    "org_id": "org:dhs0000000000001",
+                    "is_primary": False,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "audience": "publishable",
+                },
+                {
+                    "entity_kind": "organization",
+                    "source_system": "federal_agencies",
+                    "source_identifier": "environmental-protection-agency",
+                    "person_id": None,
+                    "org_id": "org:epa0000000000001",
+                    "is_primary": True,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "audience": "publishable",
+                },
+            ]
+        ),
         ids_p,
     )
     return {"linked/organizations": orgs_p, "linked/entity-identifiers": ids_p}
@@ -273,60 +301,62 @@ def test_cisa_gov_ss_dr3d_guard_state_local_tier2_and_duckdb_validator(
     data_dir = tmp_path / "cisa[2026]?slice"
     pin = _write_pin(
         data_dir / "cisa_dotgov_domains.parquet",
-        pa.Table.from_pylist([
-            {
-                "domain_name": "cisa.gov",
-                "domain_status": "exact",
-                "domain_type_raw": "Federal - Executive",
-                "domain_type_group": "federal_executive",
-                "agency": "Department of Homeland Security",
-                "organization_name": "Cybersecurity and Infrastructure Security Agency",
-                "city": "Arlington",
-                "state": "VA",
-                "has_security_contact_email": True,
-                "observed_at": "2026-12-23T12:00:00Z",
-                "source_locator_json": "{}",
-            },
-            {
-                "domain_name": "dhs.gov",
-                "domain_status": "exact",
-                "domain_type_raw": "Federal - Executive",
-                "domain_type_group": "federal_executive",
-                "agency": "Department of Homeland Security",
-                "organization_name": "Department of Homeland Security",
-                "city": "Washington",
-                "state": "DC",
-                "has_security_contact_email": True,
-                "observed_at": "2026-12-23T12:00:00Z",
-                "source_locator_json": "{}",
-            },
-            {
-                "domain_name": "mysteryfederalboard.gov",
-                "domain_status": "exact",
-                "domain_type_raw": "Federal - Executive",
-                "domain_type_group": "federal_executive",
-                "agency": "Unmapped Commission",
-                "organization_name": "Unmapped Commission",
-                "city": "Washington",
-                "state": "DC",
-                "has_security_contact_email": False,
-                "observed_at": "2026-12-23T12:00:00Z",
-                "source_locator_json": "{}",
-            },
-            {
-                "domain_name": "austintexas.gov",
-                "domain_status": "exact",
-                "domain_type_raw": "City",
-                "domain_type_group": "city",
-                "agency": "Non-Federal Agency",
-                "organization_name": "City of Austin",
-                "city": "Austin",
-                "state": "TX",
-                "has_security_contact_email": True,
-                "observed_at": "2026-12-23T12:00:00Z",
-                "source_locator_json": "{}",
-            },
-        ]),
+        pa.Table.from_pylist(
+            [
+                {
+                    "domain_name": "cisa.gov",
+                    "domain_status": "exact",
+                    "domain_type_raw": "Federal - Executive",
+                    "domain_type_group": "federal_executive",
+                    "agency": "Department of Homeland Security",
+                    "organization_name": "Cybersecurity & Infrastructure Security Agency",
+                    "city": "Arlington",
+                    "state": "VA",
+                    "has_security_contact_email": True,
+                    "observed_at": "2026-12-23T12:00:00Z",
+                    "source_locator_json": "{}",
+                },
+                {
+                    "domain_name": "dhs.gov",
+                    "domain_status": "exact",
+                    "domain_type_raw": "Federal - Executive",
+                    "domain_type_group": "federal_executive",
+                    "agency": "Department of Homeland Security",
+                    "organization_name": "Department of Homeland Security",
+                    "city": "Washington",
+                    "state": "DC",
+                    "has_security_contact_email": True,
+                    "observed_at": "2026-12-23T12:00:00Z",
+                    "source_locator_json": "{}",
+                },
+                {
+                    "domain_name": "mysteryfederalboard.gov",
+                    "domain_status": "exact",
+                    "domain_type_raw": "Federal - Executive",
+                    "domain_type_group": "federal_executive",
+                    "agency": "Unmapped Commission",
+                    "organization_name": "Unmapped Commission",
+                    "city": "Washington",
+                    "state": "DC",
+                    "has_security_contact_email": False,
+                    "observed_at": "2026-12-23T12:00:00Z",
+                    "source_locator_json": "{}",
+                },
+                {
+                    "domain_name": "austintexas.gov",
+                    "domain_status": "exact",
+                    "domain_type_raw": "City",
+                    "domain_type_group": "city",
+                    "agency": "Non-Federal Agency",
+                    "organization_name": "City of Austin",
+                    "city": "Austin",
+                    "state": "TX",
+                    "has_security_contact_email": True,
+                    "observed_at": "2026-12-23T12:00:00Z",
+                    "source_locator_json": "{}",
+                },
+            ]
+        ),
         "dotgov_domain",
     )
 
@@ -345,7 +375,10 @@ def test_cisa_gov_ss_dr3d_guard_state_local_tier2_and_duckdb_validator(
     assert claims_by_domain["cisa.gov"]["is_primary"] is False
     # DHS domain still cleanly resolves to DHS without contaminating CISA!
     assert claims_by_domain["dhs.gov"]["anchor_system"] == "federal_agencies"
-    assert claims_by_domain["dhs.gov"]["anchor_identifier"] == "homeland-security-department"
+    assert (
+        claims_by_domain["dhs.gov"]["anchor_identifier"]
+        == "homeland-security-department"
+    )
 
     # 2. State/local domain emits as Tier-2 ref_org (state_or_local_government) anchored on cisa_dotgov_org!
     obs = out.entity_obs.to_pylist()
@@ -417,29 +450,153 @@ def test_cisa_ss_dr3d_self_guard_blocks_dhs_227_attachment() -> None:
         schema=ID_CLAIM_SCHEMA,
     )
     with pytest.raises(ValueError, match="guard:cisa-no-dhs-fr-227"):
-        assert_cisa_no_dhs_fr_227(bad_domain_target, JUDGEMENT_OR_QUEUE_SCHEMA.empty_table())
+        assert_cisa_no_dhs_fr_227(
+            bad_domain_target, JUDGEMENT_OR_QUEUE_SCHEMA.empty_table()
+        )
 
 
 def test_cisa_gov_refuses_security_contact_email_column(tmp_path: Path) -> None:
     pin = _write_pin(
         tmp_path / "bad.parquet",
-        pa.Table.from_pylist([
-            {
-                "domain_name": "cisa.gov",
-                "domain_type_raw": "Federal - Executive",
-                "domain_type_group": "federal_executive",
-                "agency": "DHS",
-                "organization_name": "CISA",
-                "city": "Arlington",
-                "state": "VA",
-                "security_contact_email": "leak@cisa.dhs.gov",
-                "observed_at": "2026-12-23T12:00:00Z",
-                "source_locator_json": "{}",
-            }
-        ]),
+        pa.Table.from_pylist(
+            [
+                {
+                    "domain_name": "cisa.gov",
+                    "domain_type_raw": "Federal - Executive",
+                    "domain_type_group": "federal_executive",
+                    "agency": "DHS",
+                    "organization_name": "CISA",
+                    "city": "Arlington",
+                    "state": "VA",
+                    "security_contact_email": "leak@cisa.dhs.gov",
+                    "observed_at": "2026-12-23T12:00:00Z",
+                    "source_locator_json": "{}",
+                }
+            ]
+        ),
         "dotgov_domain",
     )
     with pytest.raises(ValueError, match="security_contact_email"):
         CisaGovConnector().extract(
-            ConnectorContext(as_of=AS_OF, base_tables={}, scratch_dir=tmp_path, input_pins={"cisa_dotgov_domains": pin})
+            ConnectorContext(
+                as_of=AS_OF,
+                base_tables={},
+                scratch_dir=tmp_path,
+                input_pins={"cisa_dotgov_domains": pin},
+            )
         )
+
+
+def test_stream_3d_json_sql_guards_datafusion_dialect_targets_and_fail_closed_triggers() -> (
+    None
+):
+    """Findings 1, 5, 7: verify DataFusion regexp_like, targets, mustBe=0, category_rulings, recovery_overrides, and fail-closed SQL triggers."""
+    frag_path = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "spicyentities"
+        / "connectors"
+        / "fragments"
+        / "stream_3d.json"
+    )
+    frag = json.loads(frag_path.read_text(encoding="utf-8"))
+
+    # Finding 7: category_rulings & recovery_overrides completeness
+    expected_categories = {
+        "cisa-federal-unmapped",
+        "openstates-external-id",
+        "usac-frn-corroboration",
+        "usac-frn-invalid",
+        "epa-tri-parent-uncorroborated",
+        "opm-plum-schedule-c",
+        "opm-plum-agency-unmapped",
+        "opm-plum-crosslink",
+    }
+    assert set(frag["category_rulings"]) == expected_categories
+    for ruling_id in frag["category_rulings"].values():
+        assert ruling_id in frag["rulings"]
+    assert "opm_plum_appointee" in frag["guards"]["recovery_overrides"]
+
+    # Finding 1: DataFusion dialect (NO regexp_full_match!), explicit target & mustBe=0 on every SQL guard
+    guards_by_name = {g["name"]: g for g in frag["guards"]["sql_guards"]}
+    assert set(guards_by_name) == {
+        "guard:cisa-no-dhs-fr-227",
+        "guard:fcc-frn-ten-digit-text",
+        "guard:epa-tri-no-tier1-factories",
+        "guard:opm-plum-no-uncorroborated-sc-publish",
+    }
+    for name, rule in guards_by_name.items():
+        assert rule["type"] == "sql"
+        assert rule["mustBe"] == 0
+        assert "regexp_full_match" not in rule["query"], (
+            f"{name} still uses DuckDB-only regexp_full_match"
+        )
+        assert rule["target"] in {
+            "answers/entity-resolution",
+            "answers/projected-relationships",
+        }
+    assert "regexp_like(" in guards_by_name["guard:fcc-frn-ten-digit-text"]["query"]
+    assert (
+        guards_by_name["guard:opm-plum-no-uncorroborated-sc-publish"]["target"]
+        == "answers/projected-relationships"
+    )
+
+    # Finding 5: prove ALL hardened SQL guards catch injected bypass rows fail-closed!
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE MACRO regexp_like(s, p) AS regexp_matches(s, p)")
+        # (a) cisa-no-dhs-fr-227 catches: redirected DHS 227 -> CISA, cisa.gov on wrong org, AND positive judgement pairing CISA+DHS!
+        con.execute(
+            """
+            CREATE TABLE entity_identifiers (entity_kind VARCHAR, source_system VARCHAR, source_identifier VARCHAR, org_id VARCHAR);
+            CREATE TABLE entity_redirects (superseded_id VARCHAR, current_id VARCHAR);
+            CREATE TABLE entity_judgements (
+                left_source_system VARCHAR, left_source_identifier VARCHAR,
+                right_source_system VARCHAR, right_source_identifier VARCHAR,
+                judgement VARCHAR, retracted_at TIMESTAMP
+            );
+            INSERT INTO entity_redirects VALUES ('org:old-dhs-alias', 'org:fed4a8fb97e99821');
+            INSERT INTO entity_identifiers VALUES
+                ('organization', 'federal_register_agency', '227', 'org:old-dhs-alias'),
+                ('organization', 'dotgov_domain', 'cisa.gov', 'org:wrong-org'),
+                ('organization', 'fcc_frn', '0000000000', 'ref_org:1'),
+                ('organization', 'epa_tri_org', 'tri-fac:77536DXNLL2401S', 'org:tier1-leak');
+            INSERT INTO entity_judgements VALUES
+                ('federal_hierarchy_org', '500044551', 'federal_register_agency', '227', 'positive', NULL);
+            CREATE TABLE organizations (org_id VARCHAR, org_kind VARCHAR);
+            INSERT INTO organizations VALUES ('org:tier1-leak', 'epa_tri_facility');
+            CREATE TABLE entity_relationships (asserted_by VARCHAR, subject_system VARCHAR, role_detail VARCHAR, audience VARCHAR);
+            CREATE TABLE projected_relationships (asserted_by VARCHAR, subject_system VARCHAR, role_detail VARCHAR, audience VARCHAR);
+            INSERT INTO projected_relationships VALUES ('opm:plum-book', 'opm_plum_appointee', 'Staffer [SC]', 'publishable');
+            """
+        )
+        assert (
+            int(
+                con.execute(
+                    guards_by_name["guard:cisa-no-dhs-fr-227"]["query"]
+                ).fetchone()[0]
+            )
+            == 3
+        )
+        assert (
+            int(
+                con.execute(
+                    guards_by_name["guard:fcc-frn-ten-digit-text"]["query"]
+                ).fetchone()[0]
+            )
+            == 1
+        )
+        assert (
+            int(
+                con.execute(
+                    guards_by_name["guard:epa-tri-no-tier1-factories"]["query"]
+                ).fetchone()[0]
+            )
+            == 2
+        )
+        sc_sql = guards_by_name["guard:opm-plum-no-uncorroborated-sc-publish"][
+            "query"
+        ].replace("${object}", "projected_relationships")
+        assert int(con.execute(sc_sql).fetchone()[0]) == 1
+    finally:
+        con.close()

@@ -1,8 +1,8 @@
 -- Standing relationships projected to current entities at $as_of: one row per relationship key
 -- summarized from answers/relationship-episodes.
--- Retains legacy episode_evidence (ASCII 30 / ASCII 31) for one release so guard:relationship-dates
--- and downstream consumers transition cleanly, carries observation_span_mismatch across multi-asserter
--- keys, and preserves audience-isolated functional-predicate conflict detection.
+-- Per-episode intervals and evidence locators live in answers/relationship-episodes; this projection
+-- carries observation_span_mismatch across multi-asserter keys and preserves audience-isolated
+-- functional-predicate conflict detection.
 WITH per_asserter AS (
   SELECT
     relationship_key,
@@ -28,12 +28,6 @@ WITH per_asserter AS (
     COUNT(*) AS episodes,
     CASE WHEN MAX(date_precision) IS NULL THEN CAST(NULL AS VARCHAR)
          WHEN MIN(date_precision) = MAX(date_precision) THEN MAX(date_precision) ELSE 'mixed' END AS date_precision,
-    -- Source locators use JSON or native keys. Record and unit separators
-    -- cannot occur unescaped in a locator (guard:relationship-evidence).
-    array_to_string(array_sort(array_agg(CASE WHEN audience = 'publishable' THEN
-      CAST(valid_from AS VARCHAR) || chr(31) || COALESCE(CAST(valid_through AS VARCHAR), '') || chr(31)
-      || date_precision || chr(31) || date_basis || chr(31) || asserted_by || chr(31) || evidence_locator
-    END)), chr(30)) AS episode_evidence,
     MAX(role_detail) AS role_detail,
     MIN(CASE WHEN audience = 'publishable' THEN 1 ELSE 0 END) AS is_pub
   FROM relationship_episodes
@@ -71,7 +65,6 @@ per_key AS (
     SUM(episodes) AS episode_count,
     CASE WHEN MAX(date_precision) IS NULL THEN CAST(NULL AS VARCHAR)
          WHEN MIN(date_precision) = MAX(date_precision) THEN MAX(date_precision) ELSE 'mixed' END AS date_precision,
-    CASE WHEN MIN(is_pub) = 1 THEN array_to_string(array_sort(array_agg(episode_evidence)), chr(30)) END AS episode_evidence,
     MIN(is_pub) AS is_pub,
     COUNT(*) > 1 AND (MIN(span_from) <> MAX(span_from) OR MIN(span_through) <> MAX(span_through)) AS observation_span_mismatch
   FROM per_asserter
@@ -166,7 +159,6 @@ SELECT
   k.asserted_by,
   k.episode_count,
   k.date_precision,
-  k.episode_evidence,
   CASE
     WHEN k.is_pub = 1 THEN COALESCE(ct.pub_conflict, 0) = 1
     ELSE ct.relationship_key IS NOT NULL

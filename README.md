@@ -163,11 +163,12 @@ For compressed sparse row (CSR) access, read `csr_nodes` by `node_index` and `cs
 
 ### Check whether two official roles overlap
 
-Open the public Parquets from a single release that includes `episode_evidence`. Use the [DuckDB interval query](sql/official_tenures.sql) to compare separate episodes. The earliest and latest dates on one relationship can span a gap between terms.
+Open the public Parquets from a single release that includes `relationship_episodes`. Use the [DuckDB interval query](sql/official_tenures.sql) to compare separate episodes. The earliest and latest dates on one relationship can span a gap between terms.
 
 ```sql
 CREATE TEMP VIEW people AS FROM read_parquet('<RELEASE_ROOT>/people.parquet');
 CREATE TEMP VIEW organizations AS FROM read_parquet('<RELEASE_ROOT>/organizations.parquet');
+CREATE TEMP VIEW relationship_episodes AS FROM read_parquet('<RELEASE_ROOT>/relationship_episodes.parquet');
 CREATE TEMP VIEW projected_relationships AS FROM read_parquet('<RELEASE_ROOT>/projected_relationships.parquet');
 .read sql/official_tenures.sql
 

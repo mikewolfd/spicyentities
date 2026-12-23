@@ -1669,21 +1669,6 @@ def _build_realistic_v68_16_table_export(
             "asserted_by": pa.array(["congress:committee-assignments"], type=pa.string()),
             "episode_count": pa.array([1], type=pa.int64()),
             "date_precision": pa.array(["exact_day"], type=pa.string()),
-            "episode_evidence": pa.array(
-                [
-                    "\x1f".join(
-                        [
-                            "2025-01-03",
-                            "",
-                            "exact_day",
-                            "publisher_stated",
-                            "congress:committee-assignments",
-                            "congress_committee_members:cmte#1",
-                        ]
-                    )
-                ],
-                type=pa.string(),
-            ),
             "conflict": pa.array([False], type=pa.bool_()),
             "audience": pa.array(["publishable"], type=pa.string()),
             "observation_span_mismatch": pa.array([False], type=pa.bool_()),
@@ -1870,9 +1855,11 @@ def test_v68_sidecar_arrays_iceberg_leaf_field_ids_and_relationship_episodes(tmp
     assert 20 not in ocw_df["column_sizes"]
 
     pr_meta, pr_df = _inspect_table_iceberg("projected_relationships")
-    assert pr_meta["last-column-id"] == 23
-    assert {f["name"]: f["id"] for f in pr_meta["schemas"][0]["fields"]}["observation_span_mismatch"] == 23
-    assert set(pr_df["column_sizes"]) == set(range(1, 24))
+    pr_field_ids = {f["name"]: f["id"] for f in pr_meta["schemas"][0]["fields"]}
+    assert "episode_evidence" not in pr_field_ids
+    assert pr_meta["last-column-id"] == 22
+    assert pr_field_ids["observation_span_mismatch"] == 22
+    assert set(pr_df["column_sizes"]) == set(range(1, 23))
 
     ei_meta, ei_df = _inspect_table_iceberg("entity_identifiers")
     assert ei_meta["last-column-id"] == 9

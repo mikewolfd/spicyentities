@@ -2577,12 +2577,6 @@ def _build_synthetic_v68_catalog(
         }
     )
 
-    ep_evidence_pub2 = "\x1f".join(
-        ["2020-01-01", "", "year", "publisher_stated", "sec:exhibit21", "sec_filings:ex21#1"]
-    )
-    ep_evidence_priv1 = "\x1f".join(
-        ["2024-01-01", "", "exact_day", "publisher_stated", "internal:hr", "internal_hr:row-1"]
-    )
     pr_rows: list[dict[str, Any]] = [
         {
             "relationship_key": "rk:pub-2",
@@ -2604,7 +2598,6 @@ def _build_synthetic_v68_catalog(
             "asserted_by": "sec:exhibit21",
             "episode_count": 1,
             "date_precision": "year",
-            "episode_evidence": ep_evidence_pub2,
             "conflict": False,
             "audience": "publishable",
             "observation_span_mismatch": False,
@@ -2629,7 +2622,6 @@ def _build_synthetic_v68_catalog(
             "asserted_by": "internal:hr",
             "episode_count": 1,
             "date_precision": "exact_day",
-            "episode_evidence": ep_evidence_priv1,
             "conflict": False,
             "audience": "internal_evidence_only",
             "observation_span_mismatch": False,
@@ -2664,19 +2656,6 @@ def _build_synthetic_v68_catalog(
     ]
     # Deliberately unsorted order to verify exporter sorts by (relationship_key, asserted_by, episode_ordinal)
     if episode_row_count <= 2:
-        ep_evidence_pub1 = "\x1e".join(
-            "\x1f".join(
-                [
-                    f"202{ordinal % 4}-01-03",
-                    f"202{(ordinal % 4) + 1}-01-03" if ordinal % 2 == 1 else "",
-                    "exact_day",
-                    "publisher_stated",
-                    "congress:committees",
-                    f"congress_committee_members:row-{ordinal:04d}",
-                ]
-            )
-            for ordinal in range(1, episode_row_count + 1)
-        )
         pr_rows.append(
             {
                 "relationship_key": "rk:pub-1",
@@ -2698,7 +2677,6 @@ def _build_synthetic_v68_catalog(
                 "asserted_by": "congress:committees",
                 "episode_count": episode_row_count,
                 "date_precision": "exact_day",
-                "episode_evidence": ep_evidence_pub1,
                 "conflict": False,
                 "audience": "publishable",
                 "observation_span_mismatch": False,
@@ -2734,16 +2712,6 @@ def _build_synthetic_v68_catalog(
     else:
         for ordinal in range(episode_row_count, 0, -1):
             rk = f"rk:pub-ep-{ordinal:03d}"
-            ev = "\x1f".join(
-                [
-                    f"202{ordinal % 4}-01-03",
-                    f"202{(ordinal % 4) + 1}-01-03" if ordinal % 2 == 1 else "",
-                    "exact_day",
-                    "publisher_stated",
-                    "congress:committees",
-                    f"congress_committee_members:row-{ordinal:04d}",
-                ]
-            )
             pr_rows.append(
                 {
                     "relationship_key": rk,
@@ -2765,7 +2733,6 @@ def _build_synthetic_v68_catalog(
                     "asserted_by": "congress:committees",
                     "episode_count": 1,
                     "date_precision": "exact_day",
-                    "episode_evidence": ev,
                     "conflict": False,
                     "audience": "publishable",
                     "observation_span_mismatch": False,
@@ -2801,16 +2768,6 @@ def _build_synthetic_v68_catalog(
     if include_mixed_audience_key:
         # Mixed-audience relationship_key: projected_relationships is internal_evidence_only because one episode
         # is internal, while another episode on the same key is publishable (must NOT leak as an orphan!).
-        mixed_ev = "\x1e".join(
-            [
-                "\x1f".join(
-                    ["2021-01-03", "2022-01-03", "exact_day", "publisher_stated", "congress:committees", "congress_committee_members:mixed-1"]
-                ),
-                "\x1f".join(
-                    ["2023-01-03", "", "exact_day", "publisher_stated", "congress:committees", "congress_committee_members:mixed-2"]
-                ),
-            ]
-        )
         pr_rows.append(
             {
                 "relationship_key": "rk:mixed-1",
@@ -2832,7 +2789,6 @@ def _build_synthetic_v68_catalog(
                 "asserted_by": "congress:committees",
                 "episode_count": 2,
                 "date_precision": "exact_day",
-                "episode_evidence": mixed_ev,
                 "conflict": False,
                 "audience": "internal_evidence_only",
                 "observation_span_mismatch": False,
@@ -2912,7 +2868,6 @@ def _build_synthetic_v68_catalog(
             pa.field("asserted_by", pa.string()),
             pa.field("episode_count", pa.int64()),
             pa.field("date_precision", pa.string()),
-            pa.field("episode_evidence", pa.string()),
             pa.field("conflict", pa.bool_()),
             pa.field("audience", pa.string()),
             pa.field("observation_span_mismatch", pa.bool_()),
@@ -3064,6 +3019,7 @@ def test_v68_readonly_export_filters_entity_identifiers_audience_without_post_do
         "person:0000000000000002": 2,
     }
     ep = pq.read_table(rel_dir / "relationship_episodes.parquet")
+    assert "episode_evidence" not in pq.read_table(rel_dir / "projected_relationships.parquet").column_names
     assert ep.num_rows == 3
     assert list(zip(ep["relationship_key"].to_pylist(), ep["episode_ordinal"].to_pylist(), strict=True)) == [
         ("rk:pub-1", 1),
@@ -3633,7 +3589,7 @@ def test_selective_dictionary_page_index_and_byte_cap_on_public_tables(tmp_path:
     wide_tbl = pa.table(
         {
             "relationship_key": [f"rk:{i:06d}" for i in range(wide_n)],
-            "episode_evidence": [f"ep-{i}-" + ("x" * 10_000) for i in range(wide_n)],
+            "evidence_locator": [f"ep-{i}-" + ("x" * 10_000) for i in range(wide_n)],
             "audience": ["publishable"] * wide_n,
         }
     )
@@ -3652,26 +3608,16 @@ def test_selective_dictionary_page_index_and_byte_cap_on_public_tables(tmp_path:
         assert rg.total_byte_size <= byte_cap
     assert pp._check_sorted_and_stats(wide_dest, pq.read_table(wide_dest), ("relationship_key",), "wide_rels.parquet") == []
 
-    # 4b. Full audit_export_dir passes when projected_relationships.episode_evidence & search_entities.body > 4096 bytes
+    # 4b. Full audit_export_dir passes when projected_relationships.role_detail & search_entities.body > 4096 bytes
     _, wide_rel_dir = _fresh_release_dir(tmp_path / "wide_audit")
     pr_path = wide_rel_dir / "projected_relationships.parquet"
     pr_tbl = pq.read_table(pr_path)
-    long_locator = "seed:ct-witnesses#" + ("z" * 4_500)
-    asserted_vals = pr_tbl["asserted_by"].to_pylist()
-    ep_vals = [
-        f"2026-01-01\x1f2026-01-02\x1fexact\x1fdirect\x1f{ab}\x1f{long_locator if idx == 0 else 'seed:ct-witnesses#1'}"
-        for idx, ab in enumerate(asserted_vals)
-    ]
-    pr_with_ep = pr_tbl.append_column("episode_evidence", pa.array(ep_vals, type=pa.string()))
-    if "episode_count" in pr_with_ep.column_names:
-        ec_idx = pr_with_ep.schema.get_field_index("episode_count")
-        pr_with_ep = pr_with_ep.set_column(
-            ec_idx, pr_with_ep.schema.field(ec_idx), pa.array([1] * pr_tbl.num_rows, type=pr_with_ep.schema.field(ec_idx).type)
-        )
-    else:
-        pr_with_ep = pr_with_ep.append_column("episode_count", pa.array([1] * pr_tbl.num_rows, type=pa.int64()))
+    long_role = "zzz-long-role-" + ("z" * 4_500)
+    rd_idx = pr_tbl.schema.get_field_index("role_detail")
+    rd_vals = [long_role if idx == 0 else val for idx, val in enumerate(pr_tbl["role_detail"].to_pylist())]
+    pr_wide_tbl = pr_tbl.set_column(rd_idx, pr_tbl.schema.field(rd_idx), pa.array(rd_vals, type=pa.string()))
     pp._write_optimized_parquet(
-        pr_with_ep,
+        pr_wide_tbl,
         pr_path,
         pp.PUBLIC_TABLE_MAP["projected_relationships"].sort_keys,
     )
@@ -3686,8 +3632,8 @@ def test_selective_dictionary_page_index_and_byte_cap_on_public_tables(tmp_path:
     se_orig.unlink()
     se_new["path"].rename(wide_rel_dir / pp.SEARCH_ENTITIES_DIR / se_new["filename"])
     pr_wide_pf = pq.ParquetFile(pr_path)
-    ep_wide_cm = pr_wide_pf.metadata.row_group(0).column(pr_wide_pf.schema_arrow.names.index("episode_evidence"))
-    assert ep_wide_cm.has_offset_index is True and ep_wide_cm.has_column_index is False
+    rd_wide_cm = pr_wide_pf.metadata.row_group(0).column(pr_wide_pf.schema_arrow.names.index("role_detail"))
+    assert rd_wide_cm.has_offset_index is True and rd_wide_cm.has_column_index is False
     se_wide_pf = pq.ParquetFile(wide_rel_dir / pp.SEARCH_ENTITIES_DIR / se_new["filename"])
     body_idx = se_wide_pf.schema_arrow.names.index("body")
     body_cm = se_wide_pf.metadata.row_group(0).column(body_idx)

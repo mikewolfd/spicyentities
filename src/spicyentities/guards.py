@@ -2068,22 +2068,25 @@ WHERE asserted_by IS NULL OR source_sha256 IS NULL OR evidence_locator IS NULL O
     ))
     rules.append(_rule(
         "guard:relationship-dates",
-        "Episodes have ordered dates and observations. Hearing placeholders cannot establish a year or current status. Public relationships carry one dated locator per episode.",
+        "Episodes have ordered dates and observations. Hearing placeholders cannot establish a year or current status. Normalized episodes carry dated locators.",
         """
 SELECT
   (SELECT COUNT(*) FROM entity_relationships
    WHERE valid_from IS NULL OR valid_from > valid_through OR first_observed_on > last_observed_on
       OR observation_count IS NULL OR observation_count < 1)
+  + (SELECT COUNT(*) FROM relationship_episodes
+     WHERE valid_from IS NULL OR valid_from > valid_through
+        OR evidence_locator IS NULL OR TRIM(evidence_locator) = ''
+        OR asserted_by IS NULL OR TRIM(asserted_by) = ''
+        OR date_precision IS NULL
+        OR date_precision NOT IN ('exact_day', 'month', 'congress', 'year', 'mixed', 'unknown')
+        OR date_basis IS NULL)
   + (SELECT COUNT(*) FROM ${object}
      WHERE valid_from IS NULL OR valid_from > valid_through OR date_precision IS NULL
         OR date_precision NOT IN ('exact_day', 'month', 'congress', 'year', 'mixed', 'unknown')
+        OR episode_count IS NULL OR episode_count < 1
         OR (relationship_type = 'testified_representing'
-            AND (date_precision = 'year' OR (date_precision = 'unknown' AND is_current)))
-        OR (audience = 'publishable' AND (
-            episode_evidence IS NULL OR episode_evidence = ''
-            OR length(episode_evidence) - length(replace(episode_evidence, chr(30), '')) + 1 <> episode_count
-            OR length(episode_evidence) - length(replace(episode_evidence, chr(31), '')) <> 5 * episode_count))
-        OR (audience <> 'publishable' AND episode_evidence IS NOT NULL)) AS violations
+            AND (date_precision = 'year' OR (date_precision = 'unknown' AND is_current)))) AS violations
 """,
     ))
     rules.append(_rule(

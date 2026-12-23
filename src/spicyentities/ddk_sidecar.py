@@ -4864,7 +4864,6 @@ def load_public_odcs_contracts(
     introduced = {
         ("person_crosswalk", "icpsr_id"): 52,
         ("projected_relationships", "date_precision"): 54,
-        ("projected_relationships", "episode_evidence"): 54,
         ("entity_identifiers", "audience"): 68,
         ("projected_relationships", "observation_span_mismatch"): 68,
         ("person_crosswalk", "fec_candidate_ids"): 68,

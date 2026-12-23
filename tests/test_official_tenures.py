@@ -91,11 +91,13 @@ def _project_rows(con, rows, as_of):
     con.execute((REPO_ROOT / "sql/official_tenures.sql").read_text())
 
 
-def test_interval_queries_do_not_bridge_gaps_and_reopen_exact_episode_evidence():
+def test_interval_queries_do_not_bridge_gaps_and_reopen_exact_episodes():
     with duckdb.connect() as con:
         _project(con)
-        assert con.execute("""SELECT episode_count, is_current, episode_evidence FROM projected_relationships
-                              WHERE audience='internal_evidence_only'""").fetchone() == (2, False, None)
+        pr_cols = [d[0] for d in con.execute("SELECT * FROM projected_relationships LIMIT 0").description]
+        assert "episode_evidence" not in pr_cols
+        assert con.execute("""SELECT episode_count, is_current FROM projected_relationships
+                              WHERE audience='internal_evidence_only'""").fetchone() == (2, False)
         assert con.execute("FROM official_tenures(DATE '2025-03-01', DATE '2025-03-01')").fetchall() == []
         hits = con.execute("""SELECT valid_from, valid_through, date_precision, evidence_locator
                               FROM official_tenures(DATE '2025-02-02',DATE '2025-04-01') ORDER BY valid_from""").fetchall()
@@ -107,7 +109,7 @@ def test_interval_queries_do_not_bridge_gaps_and_reopen_exact_episode_evidence()
         guard = next(r["query"] for r in relationship_guards() if r["name"] == "guard:relationship-dates")
         guard = guard.replace("${object}", "projected_relationships")
         assert con.execute(guard).fetchone() == (0,)
-        con.execute("UPDATE projected_relationships SET episode_evidence = 'no locator' WHERE audience='publishable'")
+        con.execute("UPDATE relationship_episodes SET evidence_locator = '' WHERE audience='publishable' AND episode_ordinal = 1")
         assert con.execute(guard).fetchone() == (1,)
 
 
@@ -140,13 +142,12 @@ def test_only_exact_hearing_dates_support_current_on_the_recorded_day(day, preci
                  valid_through=DAY(day), validity="observed_span")
     with duckdb.connect() as con:
         _project_rows(con, [edge | {"audience": "publishable"}], day)
-        assert con.execute("""SELECT date_precision, is_current, assumed_open,
-                                split_part(episode_evidence, chr(31), 1),
-                                split_part(episode_evidence, chr(31), 3),
-                                split_part(episode_evidence, chr(31), 6)
-                              FROM projected_relationships""").fetchall() == [
-            (precision, current, False, day, precision, "seed:witnesses#listing")
-        ]
+        assert con.execute(
+            "SELECT date_precision, is_current, assumed_open FROM projected_relationships"
+        ).fetchall() == [(precision, current, False)]
+        assert con.execute(
+            "SELECT valid_from, date_precision, evidence_locator FROM relationship_episodes"
+        ).fetchall() == [(DAY(day), precision, "seed:witnesses#listing")]
         hit = con.execute("FROM official_tenures(?::DATE, ?::DATE)", [day, day]).fetchone()
         assert bool(hit) == current
         guard = next(r["query"] for r in relationship_guards() if r["name"] == "guard:relationship-dates")
@@ -173,24 +174,25 @@ def test_legacy_hearing_year_proxies_cannot_establish_interval_overlap():
 
 
 @pytest.mark.parametrize("mutation", [
-    "financial_disclosures", "individual_contributions", "malformed", "foreign_asserter"
+    "financial_disclosures", "individual_contributions", "foreign_asserter"
 ])
-def test_export_audit_rechecks_each_embedded_episode(mutation):
+def test_export_audit_rechecks_each_normalized_episode(mutation):
     from spicyentities.publish_public import _relationship_statutory_violations
     with duckdb.connect() as con:
         _project(con)
-        row = con.execute("FROM projected_relationships WHERE audience='publishable'").to_arrow_table().to_pylist()[0]
-    assert not _relationship_statutory_violations(pa.Table.from_pylist([row]), "clean")
-    episodes = row["episode_evidence"].split("\x1e")
-    fields = episodes[1].split("\x1f")
+        rows = con.execute(
+            """SELECT e.* FROM relationship_episodes e
+               JOIN projected_relationships r ON r.relationship_key = e.relationship_key
+               WHERE e.audience='publishable' AND r.audience='publishable'
+               ORDER BY e.episode_ordinal"""
+        ).to_arrow_table().to_pylist()
+    assert len(rows) == 2
+    assert not _relationship_statutory_violations(pa.Table.from_pylist(rows), "clean")
     if mutation == "foreign_asserter":
-        fields[4] = "fec:individual"
-    elif mutation == "malformed":
-        fields.pop()
+        rows[1]["asserted_by"] = "fec:individual"
     else:
-        fields[-1] = fields[-1].replace("membership@", mutation + "@")
-    row["episode_evidence"] = episodes[0] + "\x1e" + "\x1f".join(fields)
-    assert _relationship_statutory_violations(pa.Table.from_pylist([row]), "bad")
+        rows[1]["evidence_locator"] = rows[1]["evidence_locator"].replace("membership@", mutation + "@")
+    assert _relationship_statutory_violations(pa.Table.from_pylist(rows), "bad")
 
 
 def test_congress_level_assignment_requires_whole_term_query():

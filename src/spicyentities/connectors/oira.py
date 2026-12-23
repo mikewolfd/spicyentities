@@ -63,7 +63,8 @@ DROPPED_MEETING_STATUSES: frozenset[str] = frozenset({
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _WS_RE = re.compile(r"\s+")
-_NO_VALUE_SET = frozenset(NO_VALUE_NAMES)
+# Include 'personal' caught on raw reginfo.gov XML (<REQUESTOR>Personal</REQUESTOR>, H1 ROW[3]).
+_NO_VALUE_SET = frozenset(NO_VALUE_NAMES) | frozenset({"personal"})
 
 # Verified against spicyentities.agencies.load_agency_view() (RefSpec Agency Registry View 1.9).
 CURATED_OIRA_AGENCY_SLUGS: Mapping[str, str] = {
@@ -296,13 +297,16 @@ class OiraConnector:
     raw_visual_review_ref: RawVisualReviewRef = field(
         default_factory=lambda: RawVisualReviewRef(
             ticket_id="ss-wave2c-oira",
-            review_doc_path="evaluation/visual-reviews/oira-visual-review.md",
-            original_path="generations/oira-meetings/f81b363f09f6f93b38edf256d89075872abd63b9a1dd5fcc7aa5dea16c22f9eb/oira_meetings.parquet",
-            original_sha256="ed719ba146f95c185b7f34ebf9a2cca76ff25b921a7f3f45c85c9786ac30b3f1",
-            locator_or_page="oira_meetings.parquet#meeting_id=758923,786373",
-            viewed_image_path="evaluation/visual-reviews/oira-sample.png",
-            sample_limits="Live schema/status/agency audit across 1,197 rows (1,149 Completed, 45 No Show, 2 Scheduled, 1 Other; 64 agency codes); full visual sign-off tracked for 2-INT Step 4.",
-            disposition="unresolved_gap",
+            review_doc_path="artifacts/spicyentities-wave2-visual-reviews-20261223/VISUAL-REVIEW.md",
+            original_path="work/oira-visual-review-20261125/raw/EO_12866_Meeting_Data_First_Half_2024.xml",
+            original_sha256="be901147dd22ab5dde70f9cc992032e196d1946b0b44f16d065ce27be04d4536",
+            locator_or_page="EO_12866_Meeting_Data_First_Half_2024.xml#ROW[26,28,3,632];Second_Half_2024.xml#ROW[0,50]",
+            viewed_image_path="artifacts/spicyentities-wave2-visual-reviews-20261223/images/06_oira_meetings.png",
+            sample_limits=(
+                "Visually inspected First/Second Half 2024 OIRA XML & AGY_AGENCY_LIST.xml (1,197 rows): "
+                "excluded 'Personal' placeholder requestor, kept REQUESTOR_NAME PII unread, verified H1 MEETING_ID & TYPE_CD."
+            ),
+            disposition="corrected",
         )
     )
     lineage_entry_ref: str = "evaluation/lineage.md#omb-oira-meetings"

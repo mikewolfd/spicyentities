@@ -288,6 +288,11 @@ SYSTEM_DEFINITIONS: Mapping[str, str | None] = {
     "courtlistener_person": "courtlistener-person-id",
     "scdb_justice": "scdb-justice-id",
     "senate_nomination": "senate-nomination-id",
+    # Wave 2 institutional, foreign-agent, sanctions, and exclusion registries (RefSpec 2-INT):
+    "congressional_institution": "congressional-institution-id",
+    "fara_reg": "fara-reg-id",
+    "ofac_uid": "ofac-uid",
+    "sam_exclusion_id": "sam-exclusion-id",
 }
 # Grammars for registered systems with no RefSpec definition; the landing,
 # the relationship extraction and guard:relationship-endpoint-registered read them with the definitions'.
@@ -422,11 +427,33 @@ def once_per_entity_systems() -> tuple[str, ...]:
 # component later gains a lower one, it recovers its issued ID through the lobbyist ID it was issued for (the ledger
 # recovers only through issued anchors, so ct_witness_appearance counts once an entity is anchored on a witness_key).
 # Two candidate IDs for one claim (two minted witnesses ruled one person) still refuse (ledger.resolve).
+# Ratified ADJUDICATION D8 Amendment (2026-12-23, ss-cx8b): exact 4 colliding House-era IDs
+# (= 8 lda_registrant IDs) permanently excluded from corporate anchoring or organization indexing.
+EXCLUDED_HOUSE_COLLISION_IDS: tuple[str, ...] = ("37155", "39431", "39636", "40030")
+EXCLUDED_LDA_REGISTRANT_IDS: tuple[str, ...] = (
+    "21596", "289911", "320452", "84217", "324332", "39440", "400305429", "400306433",
+)
+# Generic Congressional/branch catch-all LDA covered-office mentions permanently excluded from entity
+# minting and mention resolution (also blocks FEC PAC C00084749 collision).
+EXCLUDED_CONGRESS_CATCHALL_MENTIONS: Mapping[str, str] = {
+    "lda-covered-office:51bd0c34fab2999c": "United States House Committee",
+    "lda-covered-office:8148af07d183d05c": "United States Senate Committee",
+    "lda-covered-office:4d30c6073cfbff13": "United States Congressional Committee",
+    "lda-covered-office:67ed3cdbe0b8005f": "United States Executive Branch",
+    "lda-covered-office:e593ebddb2dcfdbb": "United States Federal Judiciary",
+}
+
 RECOVERY_OVERRIDES: Mapping[str, str] = {
     "lda_lobbyist": "owner ruling 5, 2026-12-06 (ss-37fx): one person per Senate-issued lobbyist ID",
     "ct_witness_appearance": "owner ruling 5, 2026-12-06 (ss-37fx): one person per CT hearing appearance",
     "senate_nomination": "one person per single-named Senate presidential nomination (ss-uwj0)",
     "fec_candidate": "one person per clean FEC federal candidate registration ID (ss-si6u); re-issued mixed-person IDs are held out",
+    "lda_registrant": (
+        "Ratified ADJUDICATION D8 Amendment (2026-12-23): one corporate organization per admitted "
+        "non-colliding Senate-era corporate registrant passing the 5-condition fail-closed filter; "
+        "excludes the 4 colliding House-era IDs (8 registrant IDs) and solo-lobbyist individuals "
+        "while keeping lda_registrant multiplicity='multiple'"
+    ),
 }
 
 
@@ -1217,6 +1244,44 @@ SELECT
   AS violations
 """,
     ))
+    # Wave 2 entity-resolution guards (2A, 2B, 2C)
+    rules.append(_rule(
+        "guard:lda-house-collision-excluded",
+        "None of the eight colliding House-era lda_registrant IDs (ss-cx8b) may ever anchor or be indexed as a current organization identifier.",
+        f"""
+SELECT COUNT(*) AS violations FROM entity_identifiers
+WHERE entity_kind = 'organization'
+  AND source_system = 'lda_registrant'
+  AND source_identifier IN ({_in(EXCLUDED_LDA_REGISTRANT_IDS)})
+""",
+    ))
+    rules.append(_rule(
+        "guard:no-uncorroborated-990-person-mint",
+        "IRS Form 990 Part VII and IRS Section 527 connectors NEVER mint new natural-person entities or primary person claims.",
+        """
+SELECT COUNT(*) AS violations FROM bundle_identifier_claims
+WHERE entity_kind = 'person'
+  AND (lower(claim_source) LIKE 'irs990%' OR lower(claim_source) LIKE 'irs527%')
+""",
+    ))
+    rules.append(_rule(
+        "guard:ofac-no-individual-public-export",
+        "OFAC UIDs key only non-individual organizations, vessels, and aircraft in public exports.",
+        """
+SELECT COUNT(*) AS violations FROM entity_identifiers
+WHERE source_system = 'ofac_uid' AND entity_kind <> 'organization'
+""",
+    ))
+    rules.append(_rule(
+        "guard:ror-d6-successor-not-merge",
+        "ROR successor links remain directed temporal relationship edges and never auto-merge distinct ROR entities.",
+        """
+SELECT COUNT(*) AS violations FROM entity_judgements
+WHERE retracted_at IS NULL AND judgement = 'positive'
+  AND method_version LIKE 'ror-rels%'
+  AND left_source_system = 'ror' AND right_source_system = 'ror'
+""",
+    ))
     from . import government
     rules.extend(government.guards(_rule))
     return rules
@@ -1701,6 +1766,26 @@ SELECT
 # with an `fjc` subject (Daniel Anderl Act: judges get official-position edges only, added with the
 # courts lane), and no type carries a disclosed asset or outside position (5 U.S.C. 13107).
 _CAND, _CMTE = ("fec_candidate",), ("fec_committee",)
+_PUB_BOARD_PEOPLE = (
+    "bioguide", "lda_lobbyist", "ct_witness_appearance", "fec_candidate", "senate_nomination", "sec_person",
+)
+_PUB_ORG_ANCHORS = (
+    "sam", "sec", "ipeds_unitid", "ipeds_system", "fdic_cert", "ror", "fec_committee", "federal_agencies",
+)
+_HEARING_ORGS = (
+    "federal_agencies",
+    "house_committee",
+    "courtlistener_court",
+    "congressional_institution",
+    "sam",
+    "sec",
+    "ipeds_unitid",
+    "ipeds_system",
+    "fdic_cert",
+    "ror",
+    "fec_committee",
+)
+_SCHEDULE_R_ORGS = ("sam", "sec", "ipeds_unitid", "ipeds_system", "ror", "fec_committee")
 RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     # FEC-declared candidate/committee links (cn CAND_PCC; cm CMTE_DSGN; ccl), candidate -> committee.
     "principal_campaign_committee": (_CAND, _CMTE),  # CAND_PCC; designation P
@@ -1708,12 +1793,18 @@ RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "joint_fundraising_participant": (_CAND, _CMTE),  # designation J
     "leadership_pac_sponsor": (_CAND, _CMTE),  # designation D; FEC leadership-PAC sponsor lists
     "linked_candidate_committee": (_CAND, _CMTE),  # U, B, blank: stated without authorization
-    "connected_organization": (_CMTE, ("org_mention",)),  # CONNECTED_ORG_NM, a name only
+    "connected_organization": (
+        ("fec_committee", "sam", "sec", "ipeds_unitid", "ipeds_system", "fdic_cert", "ror", "federal_agencies"),
+        ("org_mention", "fec_committee", "sam", "sec", "ipeds_unitid", "ipeds_system", "fdic_cert", "ror", "federal_agencies"),
+    ),
     # LDA representation and employment.
     "lobbies_for": (("lda_registrant",), ("lda_client",)),
     "lobbyist_at": (("lda_lobbyist",), ("lda_registrant",)),
     "lobbied_for": (("lda_lobbyist",), ("lda_client",)),
-    "affiliated_organization": (("lda_client",), ("org_mention",)),
+    "affiliated_organization": (
+        ("lda_client", "fec_committee", "sam", "sec", "ipeds_unitid", "ipeds_system", "fdic_cert", "ror", "federal_agencies"),
+        ("org_mention", "fec_committee", "sam", "sec", "ipeds_unitid", "ipeds_system", "fdic_cert", "ror", "federal_agencies"),
+    ),
     "foreign_entity_interest": (("lda_client",), ("org_mention",)),
     # Congressional committee seats; the committee side is a mention until committee entities land.
     "committee_member": (("bioguide",), ("org_mention", "house_committee")),
@@ -1736,27 +1827,39 @@ RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         ("bioguide", "fjc", "courtlistener_person", "senate_nomination"),
         ("federal_agencies", "courtlistener_court", "org_mention"),
     ),
-    # Wave 3B (ss-uwj0): Senate LDA covered-position revolving-door disclosures (registered lobbyist -> federal office).
+    # Wave 3B (ss-uwj0) + Wave 2A: Senate LDA covered-position revolving-door disclosures (registered lobbyist -> federal office).
     "former_official_of": (
         ("bioguide", "lda_lobbyist"),
-        ("federal_agencies", "house_committee", "org_mention"),
+        ("federal_agencies", "house_committee", "congressional_institution", "org_mention"),
     ),
-    # Wave 7 (seed-v40): Congressional hearing witness -> canonical organization represented at the hearing.
-    "testified_representing": (
-        ("ct_witness_appearance",),
-        (
-            "federal_agencies",
-            "house_committee",
-            "courtlistener_court",
-            "sam",
-            "sec",
-            "ipeds_unitid",
-            "ipeds_system",
-            "fdic_cert",
-            "ror",
-            "fec_committee",
-        ),
+    # Wave 7 (seed-v40) + Wave 2A: Congressional hearing witness -> canonical organization represented at the hearing.
+    "testified_representing": (("ct_witness_appearance",), _HEARING_ORGS),
+    # Wave 2B: IRS Form 990 Part VII & IRS Section 527 governance (Daniel Anderl Act: judicial systems excluded).
+    "nonprofit_officer_or_director_of": (_PUB_BOARD_PEOPLE, _PUB_ORG_ANCHORS),
+    "political_org_director_of": (
+        _PUB_BOARD_PEOPLE,
+        ("fec_committee", "sam", "sec", "ipeds_unitid", "ipeds_system", "fdic_cert", "ror", "federal_agencies"),
     ),
+    # Wave 2C: DOJ FARA, OFAC SDN, SAM Exclusions, OMB OIRA, FEC Deep, GSA IOLP, and ROR relationships.
+    "fara_represents_principal": (("fara_reg",), ("org_mention",)),
+    "fara_agent_at": (
+        ("bioguide", "lda_lobbyist", "ct_witness_appearance", "senate_nomination", "fec_candidate"),
+        ("fara_reg",),
+    ),
+    "ofac_related_to": (("ofac_uid",), ("ofac_uid",)),
+    "excluded_by_agency": (("sam", "sam_exclusion_id"), ("federal_agencies", "org_mention")),
+    "oira_meeting_with": (("org_mention",), ("federal_agencies",)),
+    "affiliated_committee": (_CMTE, ("org_mention",)),
+    "leases_facility_from": (("federal_agencies",), ("org_mention",)),
+    "ror_parent_of": (("ror",), ("ror",)),
+    "ror_successor_of": (("ror",), ("ror",)),
+    # Wave 2D: CT witness disclosures (3-predicate separation) & IRS Form 990 Schedule R related/controlled orgs.
+    "listed_affiliation_at_hearing": (("ct_witness_appearance",), (*_HEARING_ORGS, "org_mention")),
+    "employed_by": (("ct_witness_appearance",), _HEARING_ORGS),
+    "fiduciary_of": (("ct_witness_appearance",), _HEARING_ORGS),
+    "affiliated_exempt_org": (_SCHEDULE_R_ORGS, (*_SCHEDULE_R_ORGS, "org_mention")),
+    "controlled_by_exempt_org": ((*_SCHEDULE_R_ORGS, "org_mention"), _SCHEDULE_R_ORGS),
+    "related_taxable_org": (_SCHEDULE_R_ORGS, (*_SCHEDULE_R_ORGS, "org_mention")),
 }
 # Owner audience-rule records (ss-abet): relationship_type -> the owner decision that lets edges of that
 # type be publishable when both endpoints resolve to publishable entities at as_of (guard:relationship-audience).
@@ -1791,6 +1894,26 @@ RELATIONSHIP_AUDIENCE_RULES: Mapping[str, str] = {
     "former_official_of": PUBLIC_FEDERAL_RECORDS,
     # Wave 7 (seed-v40): Congressional hearing witness -> represented canonical organization
     "testified_representing": PUBLIC_FEDERAL_RECORDS,
+    # Wave 2B: IRS 990 Part VII & IRS 527 governance (already-publishable civic people only; judicial excluded)
+    "nonprofit_officer_or_director_of": PUBLIC_FEDERAL_RECORDS,
+    "political_org_director_of": PUBLIC_FEDERAL_RECORDS,
+    # Wave 2C: DOJ FARA, OFAC SDN, SAM Exclusions, OMB OIRA, FEC Deep, GSA IOLP, ROR relationships
+    "fara_represents_principal": PUBLIC_FEDERAL_RECORDS,
+    "fara_agent_at": PUBLIC_FEDERAL_RECORDS,
+    "ofac_related_to": PUBLIC_FEDERAL_RECORDS,
+    "excluded_by_agency": PUBLIC_FEDERAL_RECORDS,
+    "oira_meeting_with": PUBLIC_FEDERAL_RECORDS,
+    "affiliated_committee": PUBLIC_FEDERAL_RECORDS,
+    "leases_facility_from": PUBLIC_FEDERAL_RECORDS,
+    "ror_parent_of": PUBLIC_FEDERAL_RECORDS,
+    "ror_successor_of": PUBLIC_FEDERAL_RECORDS,
+    # Wave 2D: CT witness disclosures & IRS Form 990 Schedule R related/controlled organizations
+    "listed_affiliation_at_hearing": PUBLIC_FEDERAL_RECORDS,
+    "employed_by": PUBLIC_FEDERAL_RECORDS,
+    "fiduciary_of": PUBLIC_FEDERAL_RECORDS,
+    "affiliated_exempt_org": PUBLIC_FEDERAL_RECORDS,
+    "controlled_by_exempt_org": PUBLIC_FEDERAL_RECORDS,
+    "related_taxable_org": PUBLIC_FEDERAL_RECORDS,
 }
 VALIDITY_BASES = ("stated", "observed_span", "cycle", "congress", "filing_period", "tax_year", "snapshot")
 EPISODE_END_KINDS = ("exact", "open_as_of", "unknown", "point_event", "assumed_open_rule")
@@ -1820,6 +1943,22 @@ RELATIONSHIP_ASSERTERS: Mapping[str, str | None] = {
     "usaspending:prime-transaction-parent": "prime_transaction",
     # Wave 7 (seed-v40): Congressional-Tech active witness appearances (public hearing record).
     "congressional-tech:witness-appearances": "witnesses",
+    # Wave 2B: IRS Form 990 Part VII & IRS Section 527 governance
+    "irs990:part7-officers": "irs990_officers",
+    "irs527:directors": "irs527_directors",
+    "irs527:related-entities": "irs527_related_entities",
+    # Wave 2C: DOJ FARA, OFAC SDN, SAM Exclusions, OMB OIRA, FEC Deep, GSA IOLP, ROR relationships
+    "doj:fara-principals": "fara_foreign_principals",
+    "doj:fara-short-forms": "fara_short_forms",
+    "treasury:ofac-sdn": "ofac_entity_observations",
+    "sam:exclusions": "sam_exclusion_observations",
+    "omb:oira-meetings": "oira_meetings",
+    "fec:registration-statements": "fec_registration_statements",
+    "gsa:iolp-leases": "gsa_iolp_leases",
+    "ror:relationships": "ror_relationships",
+    # Wave 2D: CT witness disclosures (witness_career_claims avoids %disclosure% statutory wall) & IRS 990 Schedule R
+    "congressional-tech:witness-career-claims": "witness_career_claims",
+    "irs990:schedule-r": "irs990_schedule_r",
     "seed:constructed": None,  # the constructed fixtures; locator `seed:<dataset>#<key>`
 }
 # Owner rule E5 (R12): asserters whose standing roles carry no stated end, and the years past the last-seen filing
@@ -1836,6 +1975,8 @@ LOCATOR_NAMESPACES: Mapping[str, str] = {
     "usaspending:recipient-profile": "usaspending",
     "usaspending:prime-transaction-parent": "usaspending",
     "congressional-tech:witness-appearances": "congressional-tech",
+    "congressional-tech:witness-career-claims": "congressional-tech",
+    "ror:relationships": "ror",
 }
 DEFAULT_LOCATOR_NAMESPACE = "spicy-regs"
 
@@ -1860,6 +2001,7 @@ CONTRIBUTION_TABLE_PATTERNS = (
     "fec_receipts%", "fec_contribution%", "fec_individual%", "fec_intercommittee_transactions%",
     "fec_inaugural_donations%", "fec_independent_expenditure%", "itcont%", "indiv%", "org_committee_links%",
     "comments%", "dime%",
+    "irs527_contribution%", "irs527_form8872%", "irs527_expenditure%", "%8872%",
 )
 DISCLOSURE_TABLE_PATTERNS = (
     "%financial_disclosure%", "%ptr%", "oge%", "house_disclosure%", "senate_disclosure%",
@@ -1963,7 +2105,8 @@ WITNESS_REVISION_HOLDS = (
 def disputed_hearing_target(alias: str) -> str:
     """Use the same predicate in the audience assignment and both release checks."""
     return (
-        f"({alias}.relationship_type = 'testified_representing' AND ("
+        f"({alias}.relationship_type IN ('testified_representing', 'listed_affiliation_at_hearing', "
+        f"'employed_by', 'fiduciary_of') AND ("
         f"({alias}.object_system = 'sam' AND {alias}.object_identifier IN ({_in(DISPUTED_HEARING_UEIS)})) "
         f"OR ({alias}.subject_system = 'ct_witness_appearance' "
         f"AND {alias}.subject_identifier IN ({_in(WITNESS_REVISION_HOLDS + REPRESENTATION_HOLDS)}))))"
@@ -2276,6 +2419,55 @@ SELECT
      WHERE subject_entity_id = object_entity_id
        AND NOT (relationship_type = 'lobbies_for' AND COALESCE(role_detail, '') = 'in_house'))
   AS violations
+""",
+    ))
+    # Wave 2 relationship guards (2A, 2B, 2C)
+    catchalls = _in(tuple(sorted(EXCLUDED_CONGRESS_CATCHALL_MENTIONS)))
+    rules.append(_rule(
+        "guard:congress-catchall-excluded",
+        "None of the five generic Congressional/branch catch-all LDA covered-office mentions may ever receive an unretracted positive judgement or resolve to any entity (including FEC PAC C00084749).",
+        f"""
+SELECT COUNT(*) AS violations FROM entity_judgements
+WHERE retracted_at IS NULL AND judgement = 'positive'
+  AND ((left_source_system = 'org_mention' AND left_source_identifier IN ({catchalls}))
+    OR (right_source_system = 'org_mention' AND right_source_identifier IN ({catchalls})))
+""",
+    ))
+    rules.append(_rule(
+        "guard:sec-section16-private-10pct-internal",
+        "Natural-person sec_person ten_percent_owner_of edges and sec_reporting_trust/family-vehicle edges MUST remain internal_evidence_only even if the same person is a publishable officer/director elsewhere or the trust redirected.",
+        """
+SELECT COUNT(*) AS violations
+FROM entity_relationships AS e
+LEFT JOIN entity_identifiers AS si
+  ON si.entity_kind = 'organization'
+ AND si.source_system = e.subject_system
+ AND si.source_identifier = e.subject_identifier
+LEFT JOIN entity_redirects AS sr
+  ON sr.superseded_id = si.org_id
+LEFT JOIN organizations AS so
+  ON so.org_id = COALESCE(sr.current_id, si.org_id)
+WHERE COALESCE(e.audience, '') <> 'internal_evidence_only'
+  AND ((e.relationship_type = 'ten_percent_owner_of' AND e.subject_system = 'sec_person')
+    OR COALESCE(so.org_kind, '') = 'sec_reporting_trust')
+""",
+    ))
+    rules.append(_rule(
+        "guard:no-judicial-private-boards",
+        "Daniel Anderl Judicial Security Act: judicial people (fjc, courtlistener_person, scdb_justice) cannot appear as subjects on nonprofit_officer_or_director_of or political_org_director_of edges.",
+        """
+SELECT COUNT(*) AS violations FROM entity_relationships
+WHERE relationship_type IN ('nonprofit_officer_or_director_of', 'political_org_director_of')
+  AND subject_system IN ('fjc', 'courtlistener_person', 'scdb_justice')
+""",
+    ))
+    rules.append(_rule(
+        "guard:sam-exclusions-no-individuals",
+        "No SAM exclusion edge or identifier may publish a natural-person Individual debarment.",
+        """
+SELECT COUNT(*) AS violations FROM entity_relationships
+WHERE relationship_type = 'excluded_by_agency'
+  AND (subject_kind <> 'organization' OR subject_system NOT IN ('sam', 'sam_exclusion_id'))
 """,
     ))
     return rules

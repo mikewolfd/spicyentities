@@ -44,9 +44,9 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import re
 from collections.abc import Mapping, Sequence
 from datetime import date
-from hashlib import sha256
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -56,13 +56,16 @@ from spicyentities.guards import (
     CONTRIBUTION_TABLE_PATTERNS,
     CURRENT_STATUSES,
     DISCLOSURE_TABLE_PATTERNS,
+    EXCLUDED_HOUSE_COLLISION_IDS,
+    EXCLUDED_LDA_REGISTRANT_IDS,
     FEC_FILER_KINDS,
     SELF_FILER_EVIDENCE_GRADE,
     once_per_entity_systems,
     system_multiplicity,
+    system_pattern,
     validate_lobbying_link_grade,
 )
-from spicyentities.names import NAME_RULE, normalized_sql
+from spicyentities.names import NAME_RULE, normalize_name, normalized_sql
 
 RULE = "lda-profile-reconcile@1"
 SELF_FILER_METHOD = "lda-self-filer@1"
@@ -118,9 +121,108 @@ ALLOWED_LDA_TABLES: Mapping[str, str] = {
 }
 
 
-def can_anchor(system: str) -> bool:
-    """Only a once_per_entity scheme can key an organization; the LDA profile schemes are `multiple`."""
+def can_anchor(system: str, *, scoped_corporate_anchor: bool = False) -> bool:
+    """Only a once_per_entity scheme can key an organization unconditionally.
+
+    Under the Ratified ADJUDICATION D8 Amendment (2026-12-23):
+    - ``lda_client`` stays ``multiplicity='multiple'`` and ALWAYS returns ``False`` under normal config.
+    - ``lda_registrant`` stays ``multiplicity='multiple'`` and returns ``False`` for raw unscoped calls;
+      pass ``scoped_corporate_anchor=True`` (and enforce ``can_anchor_lda_registrant(...)``) for
+      admitted non-colliding Senate-era corporate registrants only.
+    """
+    if system == "lda_registrant" and scoped_corporate_anchor:
+        return True
     return system_multiplicity(system) == "once_per_entity"
+
+
+def can_anchor_lda_registrant(
+    registrant_id: str | None,
+    *,
+    name: str | None,
+    house_registrant_id: str | None = None,
+    house_collision_count: int = 1,
+    is_named_as_own_lobbyist: bool = False,
+    distinct_lobbyist_count: int = 0,
+    corroborated_external_match: bool = False,
+) -> bool:
+    """Ratified ADJUDICATION D8 Amendment (2026-12-23) 5-condition fail-closed gate for Senate-era
+    corporate ``lda_registrant`` anchoring.
+
+    Returns ``True`` iff all admission conditions pass:
+      (a) non-colliding static + dynamic House-era ID check (excludes all 8 ``EXCLUDED_LDA_REGISTRANT_IDS``
+          and all 4 ``EXCLUDED_HOUSE_COLLISION_IDS`` from ``ss-cx8b``);
+      (b) non-blank legal name and valid ``lda-registrant-id`` RefSpec grammar;
+      (c) not a solo-lobbyist individual (neither named as own lobbyist nor natural-person heuristic);
+      (d) positive corporate/institutional evidence (corporate suffix OR ``>= 2`` distinct lobbyists OR
+          non-LDA external corroboration).
+    """
+    from spicyentities.connectors.lda import (
+        CORPORATE_SUFFIX_REGEX,
+        LDA_REGISTRANT_ID_PATTERN,
+        NATURAL_PERSON_COMMA_EXCLUSION_REGEX,
+        NATURAL_PERSON_HONORIFIC_EXCLUSION_REGEX,
+        NATURAL_PERSON_HONORIFIC_REGEX,
+        NATURAL_PERSON_LAST_FIRST_REGEX,
+        NATURAL_PERSON_STRICT_PREFIX_REGEX,
+        NATURAL_PERSON_TRAILING_ESQ_REGEX,
+        NATURAL_PERSON_US_STATE_TAIL_REGEX,
+        STRICT_LEGAL_ENTITY_REGEX,
+    )
+
+    if not isinstance(registrant_id, str):
+        return False
+    rid = registrant_id.strip()
+    if not rid or rid != registrant_id:
+        return False
+    pattern = system_pattern("lda_registrant") or LDA_REGISTRANT_ID_PATTERN
+    if not re.fullmatch(pattern, rid):
+        return False
+    if rid in EXCLUDED_LDA_REGISTRANT_IDS:
+        return False
+    if house_collision_count > 1:
+        return False
+    if house_registrant_id is not None:
+        hid = str(house_registrant_id).strip()
+        if hid and hid in EXCLUDED_HOUSE_COLLISION_IDS:
+            return False
+    if not isinstance(name, str) or not name.strip():
+        return False
+    clean_name = name.strip()
+    norm_name = normalize_name(clean_name)
+    if not norm_name:
+        return False
+    if is_named_as_own_lobbyist:
+        return False
+
+    bare_norm = normalize_name(re.sub(r"\([^)]*\)", " ", clean_name))
+    has_corp_suffix = bool(re.search(CORPORATE_SUFFIX_REGEX, norm_name))
+    has_bare_corp_suffix = bool(re.search(CORPORATE_SUFFIX_REGEX, bare_norm))
+    has_strict_legal = bool(re.search(STRICT_LEGAL_ENTITY_REGEX, bare_norm))
+
+    is_natural_person = (
+        (
+            (
+                bool(re.search(NATURAL_PERSON_STRICT_PREFIX_REGEX, clean_name))
+                or bool(re.search(NATURAL_PERSON_TRAILING_ESQ_REGEX, clean_name))
+            )
+            and not has_strict_legal
+        )
+        or (
+            bool(re.search(NATURAL_PERSON_HONORIFIC_REGEX, clean_name))
+            and not has_bare_corp_suffix
+            and not bool(re.search(NATURAL_PERSON_HONORIFIC_EXCLUSION_REGEX, clean_name))
+        )
+        or (
+            not has_corp_suffix
+            and bool(re.search(NATURAL_PERSON_LAST_FIRST_REGEX, clean_name))
+            and not bool(re.search(NATURAL_PERSON_COMMA_EXCLUSION_REGEX, clean_name))
+            and not bool(re.search(NATURAL_PERSON_US_STATE_TAIL_REGEX.replace("(?i)", ""), clean_name, re.IGNORECASE))
+        )
+    )
+    if is_natural_person:
+        return False
+
+    return bool(has_corp_suffix or distinct_lobbyist_count >= 2 or corroborated_external_match)
 
 
 def loose_sql(expr: str) -> str:

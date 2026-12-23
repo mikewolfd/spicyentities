@@ -195,3 +195,58 @@ def test_oira_refuses_tampered_pin(tmp_path: Path) -> None:
         OiraConnector().extract(
             ConnectorContext(as_of=AS_OF, base_tables={}, scratch_dir=tmp_path, input_pins={"oira_meetings": bad_pin})
         )
+
+
+def test_oira_excludes_personal_placeholder_requestor(tmp_path: Path) -> None:
+    """Wave 2-VR catch: raw reginfo.gov XML carries literal 'Personal' in <REQUESTOR>."""
+    tbl = pa.Table.from_pylist([
+        {
+            "meeting_id": "101",
+            "rin": "0910-AI80",
+            "agency_code": "FDA",
+            "agency_name": "FDA",
+            "title": "T1",
+            "rule_stage": "Final",
+            "meeting_date": "2024-03-10",
+            "meeting_status": "Completed",
+            "requestor_organization": "Personal",
+            "requestor_name": "Private Citizen",
+            "url": "",
+        },
+        {
+            "meeting_id": "102",
+            "rin": "0910-AI80",
+            "agency_code": "FDA",
+            "agency_name": "FDA",
+            "title": "T2",
+            "rule_stage": "Final",
+            "meeting_date": "2024-03-11",
+            "meeting_status": "Completed",
+            "requestor_organization": "  PERSONAL  ",
+            "requestor_name": "Private Citizen 2",
+            "url": "",
+        },
+        {
+            "meeting_id": "103",
+            "rin": "0910-AI80",
+            "agency_code": "FDA",
+            "agency_name": "FDA",
+            "title": "T3",
+            "rule_stage": "Final",
+            "meeting_date": "2024-03-12",
+            "meeting_status": "Completed",
+            "requestor_organization": "Real Trade Association",
+            "requestor_name": "Org Rep",
+            "url": "",
+        },
+    ])
+    pin = _write_pin(tmp_path / "oira_personal.parquet", tbl)
+    out = OiraConnector().extract(
+        ConnectorContext(as_of=AS_OF, base_tables={}, scratch_dir=tmp_path, input_pins={"oira_meetings": pin})
+    )
+    assert out.rel_claim.num_rows == 1
+    assert out.rel_claim.to_pylist()[0]["subject_mention_text"] == "Real Trade Association"
+    assert out.judgement_or_queue.num_rows == 1
+    serialized = json.dumps([out.rel_claim.to_pylist(), out.judgement_or_queue.to_pylist()], default=str)
+    assert "Personal" not in serialized
+    assert "PERSONAL" not in serialized

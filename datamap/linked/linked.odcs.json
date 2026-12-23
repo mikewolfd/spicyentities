@@ -289,7 +289,7 @@
           "name": "relationship_type",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "One of principal_campaign_committee, authorized_committee, joint_fundraising_participant, leadership_pac_sponsor, linked_candidate_committee, connected_organization, lobbies_for, lobbyist_at, lobbied_for, affiliated_organization, foreign_entity_interest, committee_member, judge_of, appointed_by, director_of, officer_of, ten_percent_owner_of, insider_other_role_of, former_insider_role_of, ultimate_parent, appointed_to, former_official_of, testified_representing; each type fixes its subject and object systems.",
+          "description": "One of principal_campaign_committee, authorized_committee, joint_fundraising_participant, leadership_pac_sponsor, linked_candidate_committee, connected_organization, lobbies_for, lobbyist_at, lobbied_for, affiliated_organization, foreign_entity_interest, committee_member, judge_of, appointed_by, director_of, officer_of, ten_percent_owner_of, insider_other_role_of, former_insider_role_of, ultimate_parent, appointed_to, former_official_of, testified_representing, nonprofit_officer_or_director_of, political_org_director_of, fara_represents_principal, fara_agent_at, ofac_related_to, excluded_by_agency, oira_meeting_with, affiliated_committee, leases_facility_from, ror_parent_of, ror_successor_of, listed_affiliation_at_hearing, employed_by, fiduciary_of, affiliated_exempt_org, controlled_by_exempt_org, related_taxable_org; each type fixes its subject and object systems.",
           "required": true
         },
         {
@@ -383,7 +383,7 @@
           "name": "asserted_by",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Publisher record family asserting the edge, one of fec:candidate-master, fec:committee-master, fec:ccl-linkage, fec:leadership-pac, lda:filing, lda:filing-lobbyists, lda:covered-position, lda:affiliated-organizations, lda:foreign-entities, congress:committee-assignments, congress-legislators:membership, fjc:service, congress:nominations, sec:forms345, usaspending:recipient-profile, usaspending:prime-transaction-parent, congressional-tech:witness-appearances, seed:constructed.",
+          "description": "Publisher record family asserting the edge, one of fec:candidate-master, fec:committee-master, fec:ccl-linkage, fec:leadership-pac, lda:filing, lda:filing-lobbyists, lda:covered-position, lda:affiliated-organizations, lda:foreign-entities, congress:committee-assignments, congress-legislators:membership, fjc:service, congress:nominations, sec:forms345, usaspending:recipient-profile, usaspending:prime-transaction-parent, congressional-tech:witness-appearances, irs990:part7-officers, irs527:directors, irs527:related-entities, doj:fara-principals, doj:fara-short-forms, treasury:ofac-sdn, sam:exclusions, omb:oira-meetings, fec:registration-statements, gsa:iolp-leases, ror:relationships, congressional-tech:witness-career-claims, irs990:schedule-r, seed:constructed.",
           "required": true
         },
         {
@@ -400,7 +400,7 @@
           "name": "evidence_locator",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "<namespace>:<table>@sha256:<file digest>#<native key JSON>, the namespace being the asserter's publisher: congress-legislators for congress-legislators:membership; congressional-tech for congressional-tech:witness-appearances; fjc for fjc:service; sec-dera for sec:forms345; usaspending for usaspending:prime-transaction-parent, usaspending:recipient-profile; spicy-regs for every other asserter. seed:constructed edges carry seed:<dataset>#<key>.",
+          "description": "<namespace>:<table>@sha256:<file digest>#<native key JSON>, the namespace being the asserter's publisher: congress-legislators for congress-legislators:membership; congressional-tech for congressional-tech:witness-appearances, congressional-tech:witness-career-claims; fjc for fjc:service; ror for ror:relationships; sec-dera for sec:forms345; usaspending for usaspending:prime-transaction-parent, usaspending:recipient-profile; spicy-regs for every other asserter. seed:constructed edges carry seed:<dataset>#<key>.",
           "required": true
         },
         {
@@ -450,7 +450,7 @@
           "name": "source_system",
           "logicalType": "string",
           "physicalType": "VARCHAR",
-          "description": "Identifier system, one of bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies, federal_register_agency, bioguide_previous, ballotpedia, bonica_rid, cspan, google_entity_id, govtrack, house_history, icpsr, lis, maplight, opensecrets, pictorial, thomas, votesmart, wikidata, wikipedia, fdic_cert, ipeds_system, ipeds_unitid, ipeds_unitid_previous, lei, opeid, ror, sec_series, wikidata_org, lda_lobbyist, federal_hierarchy_org, fpds_agency, ecfr_agency, opm_subelement, lcnaf, house_committee, thomas_committee, courtlistener_court, pacer_pcl_court, fjc_court_label, sec_person, ct_witness_appearance, courtlistener_person, scdb_justice, senate_nomination.",
+          "description": "Identifier system, one of bioguide, fjc, fec_candidate, nppes, sam, sec, ein, fec_committee, lda_registrant, lda_client, regulations_gov_agency, federal_agencies, federal_register_agency, bioguide_previous, ballotpedia, bonica_rid, cspan, google_entity_id, govtrack, house_history, icpsr, lis, maplight, opensecrets, pictorial, thomas, votesmart, wikidata, wikipedia, fdic_cert, ipeds_system, ipeds_unitid, ipeds_unitid_previous, lei, opeid, ror, sec_series, wikidata_org, lda_lobbyist, federal_hierarchy_org, fpds_agency, ecfr_agency, opm_subelement, lcnaf, house_committee, thomas_committee, courtlistener_court, pacer_pcl_court, fjc_court_label, sec_person, ct_witness_appearance, courtlistener_person, scdb_justice, senate_nomination, congressional_institution, fara_reg, ofac_uid, sam_exclusion_id.",
           "required": true,
           "primaryKey": true,
           "primaryKeyPosition": 2

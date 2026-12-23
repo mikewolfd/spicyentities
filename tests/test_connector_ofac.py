@@ -285,3 +285,75 @@ def test_ofac_refuses_tampered_pin(tmp_path: Path) -> None:
         OfacConnector().extract(
             ConnectorContext(as_of=AS_OF, base_tables={}, scratch_dir=tmp_path, input_pins={"ofac_entity_observations": bad_pin})
         )
+
+
+def test_ofac_extracts_legal_entity_number_lei_label(tmp_path: Path) -> None:
+    """Wave 2-VR P1 catch: SDN_ENHANCED.XML labels all 186 real LEIs as 'Legal Entity Number'."""
+    xml_doc = [
+        {
+            "name": f"{NS}identityDocuments",
+            "attributes": [],
+            "content": [
+                {
+                    "name": f"{NS}identityDocument",
+                    "attributes": [["id", "200"]],
+                    "content": [
+                        {"name": f"{NS}type", "attributes": [], "content": ["Legal Entity Number"]},
+                        {"name": f"{NS}documentNumber", "attributes": [], "content": ["5493001KJTIIGC8Y1R12"]},
+                        {"name": f"{NS}isValid", "attributes": [], "content": ["true"]},
+                    ],
+                },
+                {
+                    "name": f"{NS}identityDocument",
+                    "attributes": [["id", "201"]],
+                    "content": [
+                        {"name": f"{NS}type", "attributes": [], "content": ["Passport"]},
+                        {"name": f"{NS}documentNumber", "attributes": [], "content": ["P99999999"]},
+                        {"name": f"{NS}isValid", "attributes": [], "content": ["true"]},
+                    ],
+                },
+            ],
+        }
+    ]
+    flat_doc = [
+        {"type": "Legal Entity Number", "value": "529900T8BM49AURSDO55"},
+        {"type": "National ID No.", "value": "SECRET-NAT-ID"},
+    ]
+    tbl = pa.Table.from_pylist([
+        {
+            "entity_id": "17013",
+            "entity_type_raw": "Entity",
+            "primary_names_json": '["SANCTIONED BANK PJSC"]',
+            "names_json": "[]",
+            "identifiers_json": json.dumps(xml_doc),
+            "relationships_json": "[]",
+            "source_locator_json": '{"member_name": "SDN_ENHANCED.XML", "observed_at": "2026-12-23"}',
+            "source_record_id": "ofac-17013",
+        },
+        {
+            "entity_id": "7116",
+            "entity_type_raw": "Entity",
+            "primary_names_json": '["FLAT LEI CORP"]',
+            "names_json": "[]",
+            "identifiers_json": json.dumps(flat_doc),
+            "relationships_json": "[]",
+            "source_locator_json": '{"member_name": "SDN_ENHANCED.XML", "observed_at": "2026-12-23"}',
+            "source_record_id": "ofac-7116",
+        },
+    ])
+    pin = _write_pin(tmp_path / "ofac_len.parquet", tbl)
+    out = OfacConnector().extract(
+        ConnectorContext(as_of=AS_OF, base_tables={}, scratch_dir=tmp_path, input_pins={"ofac_entity_observations": pin})
+    )
+    lei_claims = {
+        (r["anchor_identifier"], r["source_identifier"])
+        for r in out.id_claim.to_pylist()
+        if r["source_system"] == "lei"
+    }
+    assert lei_claims == {
+        ("17013", "5493001KJTIIGC8Y1R12"),
+        ("7116", "529900T8BM49AURSDO55"),
+    }
+    serialized = json.dumps(out.id_claim.to_pylist(), default=str)
+    assert "P99999999" not in serialized
+    assert "SECRET-NAT-ID" not in serialized

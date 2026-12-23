@@ -258,13 +258,16 @@ class FaraConnector:
     raw_visual_review_ref: RawVisualReviewRef = field(
         default_factory=lambda: RawVisualReviewRef(
             ticket_id="ss-wave2c-fara",
-            review_doc_path="evaluation/visual-reviews/fara-visual-review.md",
-            original_path="generations/fara/5f4e62b9e0585667c67c30fb2718fc14e4716e7becd96209daf73fb7a39e9304/fara_registrants.parquet",
-            original_sha256="faeaf67968a29db3f52581af18538d472afe2072167524513499691dccbfc726",
-            locator_or_page="fara_registrants.parquet#registration_number=7812,7810;fara_foreign_principals.parquet",
-            viewed_image_path="evaluation/visual-reviews/fara-sample.png",
-            sample_limits="Live schema/quirk audit across 7,117 registrants, 17,822 principals, 44,835 short forms; full visual sign-off tracked for 2-INT Step 4.",
-            disposition="unresolved_gap",
+            review_doc_path="artifacts/spicyentities-wave2-visual-reviews-20261223/VISUAL-REVIEW.md",
+            original_path="corpora/spicyregs/raw/objects/sha256/0c/0c650be59a4be4427e7befa7e5413b923d90662aee55ed9db6c852e7495f9255",
+            original_sha256="0c650be59a4be4427e7befa7e5413b923d90662aee55ed9db6c852e7495f9255",
+            locator_or_page="FARA_All_Registrants.csv#L1,L2,L100;FARA_All_ForeignPrincipals.csv#L1,L2,L7,L668,L1053",
+            viewed_image_path="artifacts/spicyentities-wave2-visual-reviews-20261223/images/03_doj_fara.png",
+            sample_limits=(
+                "Visually inspected DOJ FARA Registrants CSV, ForeignPrincipals CSV/XML, and RegistrantDocs CSV "
+                "(14 quote-shifted CSV rows with non-numeric registration_number excluded by ^[0-9]{1,6}$; cp1252 0x92 normalized; short-form PII excluded)."
+            ),
+            disposition="corrected",
         )
     )
     lineage_entry_ref: str = "evaluation/lineage.md#doj-fara"
@@ -311,7 +314,7 @@ class FaraConnector:
                 ).fetchall():
                     reg_clean = clean_fara_text(r_num)
                     st_d = _parse_date(stamped)
-                    if not reg_clean or st_d is None:
+                    if not reg_clean or not FARA_REG_ID_RE.fullmatch(reg_clean) or st_d is None:
                         continue
                     prev_r = max_filing_by_reg.get(reg_clean)
                     if prev_r is None or st_d > prev_r:
@@ -336,6 +339,8 @@ class FaraConnector:
                 ).fetchall()
                 for r_num, first_n, last_n, *_ in sf_rows:
                     reg_clean = clean_fara_text(r_num)
+                    if not FARA_REG_ID_RE.fullmatch(reg_clean):
+                        continue
                     full_clean = clean_fara_text(f"{clean_fara_text(first_n)} {clean_fara_text(last_n)}")
                     norm_full = normalize_name(full_clean)
                     toks = frozenset(t for t in norm_full.split() if len(t) > 1)
@@ -525,7 +530,7 @@ class FaraConnector:
             fp_agg: dict[tuple[str, str, date], dict[str, Any]] = {}
             for r_num, nat_pid, p_name, country, p_reg_d, p_term_d, rel_status, src_rec_id in fp_rows:
                 reg_clean = clean_fara_text(r_num)
-                if reg_clean not in admitted_regs:
+                if not FARA_REG_ID_RE.fullmatch(reg_clean) or reg_clean not in admitted_regs:
                     continue
                 p_clean = clean_fara_text(p_name)
                 p_norm = normalize_name(p_clean)
@@ -664,7 +669,7 @@ class FaraConnector:
                     sf_agg: dict[tuple[str, str, str, date], dict[str, Any]] = {}
                     for r_num, first_n, last_n, sf_date, t_date, sf_status, src_rec_id in sf_rows:
                         reg_clean = clean_fara_text(r_num)
-                        if reg_clean not in admitted_regs:
+                        if not FARA_REG_ID_RE.fullmatch(reg_clean) or reg_clean not in admitted_regs:
                             continue
                         first_clean = clean_fara_text(first_n)
                         last_clean = clean_fara_text(last_n)

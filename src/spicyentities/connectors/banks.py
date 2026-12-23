@@ -69,14 +69,15 @@ BANK_ACTOR = "connector:banks-fdic-lei-sam@1.0.0"
 
 _DEFAULT_VISUAL_REVIEW = RawVisualReviewRef(
     ticket_id="ss-4gai",
-    review_doc_path="evaluation/visual-reviews/banks-fdic-lei-sam.md",
-    original_path="raw/banks/bank-pairs.parquet",
-    original_sha256="bf98c374ec6f24b2ee7e726de890947d97052a6d4543a474ecefad7970a99a25",
-    locator_or_page="bank-pairs.parquet#street_check=same_street",
-    viewed_image_path="evaluation/visual-reviews/banks-hq-street-sample.png",
+    review_doc_path="artifacts/spicyentities-wave2-visual-reviews-20261223/VISUAL-REVIEW.md",
+    original_path="artifacts/spicyentities-phase2-20261204/acquisitions/P4/raw/gleif-RA000744-fdic-20261204/receipts.jsonl",
+    original_sha256="f7cd2c139bdf25fa196e0126c11718aa7ab380a4dade6d04be43480d0ba86eaa",
+    locator_or_page="gleif-RA000744-fdic-20261204/page-0001,0006,0013.json;SAM raw sha256:1583590c...#L23881776",
+    viewed_image_path="artifacts/spicyentities-wave2-visual-reviews-20261223/images/09_banks_hq_gleif_sam.png",
     sample_limits=(
-        "Bounded visual review of FDIC/GLEIF RA000744 headquarters street evidence vs SAM.gov "
-        "physical addresses across 911 bank pairs (19 narrow exact-HQ verified; 892 held)."
+        "Visually inspected original GLEIF RA000744 JSON pages + SAM raw extract (SHA-256 "
+        "1583590cf3c005afc2038635320bf0183591ef15569efd895fdd5af35d2de74e); strict ^[1-9][0-9]{0,5}$ "
+        "rejects '3161-11'/'S000006348'. Sub-gap: FDIC BankFind CSV & FFIEC NIC bulk dump remain unresolved_gap (HTTP 403 per ss-8itd)."
     ),
     disposition="valid",
 )

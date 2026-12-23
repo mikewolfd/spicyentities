@@ -463,12 +463,15 @@ def _default_irs990_attestation() -> StatutoryWallAttestation:
 def _default_irs990_visual_ref() -> RawVisualReviewRef:
     return RawVisualReviewRef(
         ticket_id="ss-irs990-part7-wave2b",
-        review_doc_path="evaluation/visual-reviews/irs990-part7-visual-review.md",
-        original_path="corpora/spicyregs/raw/irs-form990/2023_TEOS_XML_01A.zip",
+        review_doc_path="artifacts/spicyentities-wave2-visual-reviews-20261223/VISUAL-REVIEW.md",
+        original_path="corpora/spicyregs/raw/objects/sha256/7c/7c23a1be7eca07a7d1c00088369df03fa308fef6f3ba54fae762cc71bed78452",
         original_sha256=IRS990_RETAINED_CANARY_ARCHIVE_SHA256,
-        locator_or_page="IRS990/Form990PartVIISectionAGrp (Part VII Section A XML nodes)",
-        viewed_image_path="evaluation/visual-reviews/irs990-part7-sample.png",
-        sample_limits="Bounded visual review across Form 990 Part VII Section A XML filings.",
+        locator_or_page="2023_TEOS_XML_01A/202300109349300225_public.xml#Form990PartVIISectionAGrp (5 sampled filings)",
+        viewed_image_path="artifacts/spicyentities-wave2-visual-reviews-20261223/images/01_irs990_part7.png",
+        sample_limits=(
+            "Visually inspected 5 Form 990 Part VII XML filings across 89,324 rows in 2023_TEOS_XML_01A.zip "
+            "(515 BusinessName/InstitutionalTrustee rows excluded from person links; 31 blank TitleTxt; FormerOfcrDirectorTrusteeInd verified)."
+        ),
         disposition="valid",
     )
 

@@ -1463,7 +1463,8 @@ def test_lda_p1_2_direct_negative_does_not_poison_corroborated_client(
             ORDER BY o.org_id LIMIT 1
             """
         ).fetchone()
-        # Find a secondary identifier (or reuse target_uei) for testing cli_decisions secondary negative check
+        # Find a secondary identifier on target_org_id (injecting one deterministically if absent)
+        # so the secondary-negative sub-test always executes.
         sec_id_row = db.execute(
             """
             SELECT source_system, source_identifier
@@ -1471,6 +1472,28 @@ def test_lda_p1_2_direct_negative_does_not_poison_corroborated_client(
             """,
             [target_org_id],
         ).fetchone()
+
+    base_ids_tbl = pq.read_table(base.tables["linked/entity-identifiers"])
+    patched_ids_path = base.tables["linked/entity-identifiers"]
+    if sec_id_row is None:
+        sec_id_row = ("sec", "0009999991")
+        injected_sec_row = {
+            "entity_kind": "organization",
+            "source_system": sec_id_row[0],
+            "source_identifier": sec_id_row[1],
+            "person_id": None,
+            "org_id": target_org_id,
+            "is_primary": False,
+            "valid_from": None,
+            "valid_through": None,
+            "audience": "publishable",
+        }
+        patched_ids_path = tmp_path / "augmented-identifiers.parquet"
+        pq.write_table(
+            pa.concat_tables([base_ids_tbl, pa.Table.from_pylist([injected_sec_row], schema=base_ids_tbl.schema)]),
+            patched_ids_path,
+        )
+    assert sec_id_row is not None
 
     base_jdgs_tbl = pq.read_table(base.tables["linked/entity-judgements"])
     neg_rows = [
@@ -1489,10 +1512,8 @@ def test_lda_p1_2_direct_negative_does_not_poison_corroborated_client(
             "retracted_at": None,
             "rationale": "Direct negative between registrant 700555 and client 900555.",
             "audience": "internal_evidence_only",
-        }
-    ]
-    if sec_id_row is not None:
-        neg_rows.append({
+        },
+        {
             "judgement_id": "jdg-feedface00000002",
             "entity_kind": "organization",
             "left_source_system": "lda_client",
@@ -1507,13 +1528,18 @@ def test_lda_p1_2_direct_negative_does_not_poison_corroborated_client(
             "retracted_at": None,
             "rationale": "Negative against secondary identifier of spine org.",
             "audience": "internal_evidence_only",
-        })
+        },
+    ]
     augmented_jdgs_path = tmp_path / "augmented-judgements.parquet"
     pq.write_table(
         pa.concat_tables([base_jdgs_tbl, pa.Table.from_pylist(neg_rows, schema=base_jdgs_tbl.schema)]),
         augmented_jdgs_path,
     )
-    patched_tables = {**base.tables, "linked/entity-judgements": augmented_jdgs_path}
+    patched_tables = {
+        **base.tables,
+        "linked/entity-identifiers": patched_ids_path,
+        "linked/entity-judgements": augmented_jdgs_path,
+    }
     patched_base = type(base)(
         snapshot_dir=base.snapshot_dir,
         manifest=base.manifest,
@@ -1596,62 +1622,62 @@ def test_lda_p1_2_direct_negative_does_not_poison_corroborated_client(
 
     # Also verify cli_decisions.has_self_negative blocks self-filer when negative targets a SECONDARY
     # identifier of the registrant's spine org (not only primary anchor).
-    if sec_id_row is not None:
-        sec_reg = pa.Table.from_pylist([
-            {"registrant_id": "700556", "house_registrant_id": None, "name": "SECONDARY NEG GUARD LLC", "state": "DC", "country": "US"},
-        ])
-        sec_cli = pa.Table.from_pylist([
-            {"client_id": "900556", "registrant_id": "700556", "name": "SECONDARY NEG GUARD LLC", "client_self_select": True, "client_government_entity": False, "state": "DC", "country": "US"},
-        ])
-        sec_edges = _edges_table([
-            _edge_row(
-                relationship_type="lobbies_for",
-                subject_kind="organization",
-                subject_system="lda_registrant",
-                subject_identifier="700556",
-                object_kind="organization",
-                object_system="lda_client",
-                object_identifier="900556",
-                valid_from=date(2023, 1, 1),
-                valid_through=date(2025, 12, 31),
-            ),
-        ])
-        sec_ext = pa.Table.from_pylist([
-            {
-                "source_system": "lda_registrant",
-                "source_identifier": "700556",
-                "target_anchor_system": "sam",
-                "target_anchor_identifier": target_uei,
-                "corroboration_basis": "uei_registry",
-                "evidence_grade": "E3",
-                "method_version": "lda-external-corrob@v1",
-                "evidence_locator": f"spicy-regs:lobbying_registrants@sha256:{FILING_SHA}#ext-700556",
-            },
-        ])
-        sec_pins = {
-            "lobbying_registrants": _write_parquet_pin(tmp_path / "sec_pins", "reg.parquet", sec_reg, system="lda_registrant"),
-            "lobbying_clients": _write_parquet_pin(tmp_path / "sec_pins", "cli.parquet", sec_cli, system="lda_client"),
-            "rl_edges": _write_parquet_pin(tmp_path / "sec_pins", "edges.parquet", sec_edges, system="lda_edges"),
-            "external_corroborations": _write_parquet_pin(tmp_path / "sec_pins", "ext.parquet", sec_ext, system="lda_ext"),
-        }
-        sec_out = LdaLobbyingConnector().extract(
-            ConnectorContext(
-                as_of=AS_OF,
-                base_tables=patched_tables,
-                scratch_dir=tmp_path / "scratch_sec_neg",
-                allow_tier2_mint=True,
-                input_pins=sec_pins,
-            )
+    assert sec_id_row is not None
+    sec_reg = pa.Table.from_pylist([
+        {"registrant_id": "700556", "house_registrant_id": None, "name": "SECONDARY NEG GUARD LLC", "state": "DC", "country": "US"},
+    ])
+    sec_cli = pa.Table.from_pylist([
+        {"client_id": "900556", "registrant_id": "700556", "name": "SECONDARY NEG GUARD LLC", "client_self_select": True, "client_government_entity": False, "state": "DC", "country": "US"},
+    ])
+    sec_edges = _edges_table([
+        _edge_row(
+            relationship_type="lobbies_for",
+            subject_kind="organization",
+            subject_system="lda_registrant",
+            subject_identifier="700556",
+            object_kind="organization",
+            object_system="lda_client",
+            object_identifier="900556",
+            valid_from=date(2023, 1, 1),
+            valid_through=date(2025, 12, 31),
+        ),
+    ])
+    sec_ext = pa.Table.from_pylist([
+        {
+            "source_system": "lda_registrant",
+            "source_identifier": "700556",
+            "target_anchor_system": "sam",
+            "target_anchor_identifier": target_uei,
+            "corroboration_basis": "uei_registry",
+            "evidence_grade": "E3",
+            "method_version": "lda-external-corrob@v1",
+            "evidence_locator": f"spicy-regs:lobbying_registrants@sha256:{FILING_SHA}#ext-700556",
+        },
+    ])
+    sec_pins = {
+        "lobbying_registrants": _write_parquet_pin(tmp_path / "sec_pins", "reg.parquet", sec_reg, system="lda_registrant"),
+        "lobbying_clients": _write_parquet_pin(tmp_path / "sec_pins", "cli.parquet", sec_cli, system="lda_client"),
+        "rl_edges": _write_parquet_pin(tmp_path / "sec_pins", "edges.parquet", sec_edges, system="lda_edges"),
+        "external_corroborations": _write_parquet_pin(tmp_path / "sec_pins", "ext.parquet", sec_ext, system="lda_ext"),
+    }
+    sec_out = LdaLobbyingConnector().extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=patched_tables,
+            scratch_dir=tmp_path / "scratch_sec_neg",
+            allow_tier2_mint=True,
+            input_pins=sec_pins,
         )
-        # Self-filer E2 judgement & id_claim for 900556 MUST be blocked by the negative against target_org's secondary ID!
-        assert not any(
-            r["source_system"] == "lda_client" and r["source_identifier"] == "900556"
-            for r in sec_out.id_claim.to_pylist()
-        )
-        assert not any(
-            r["record_kind"] == "judgement" and r["left_source_identifier"] == "900556"
-            for r in sec_out.judgement_or_queue.to_pylist()
-        )
+    )
+    # Self-filer E2 judgement & id_claim for 900556 MUST be blocked by the negative against target_org's secondary ID!
+    assert not any(
+        r["source_system"] == "lda_client" and r["source_identifier"] == "900556"
+        for r in sec_out.id_claim.to_pylist()
+    )
+    assert not any(
+        r["record_kind"] == "judgement" and r["left_source_identifier"] == "900556"
+        for r in sec_out.judgement_or_queue.to_pylist()
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -48,6 +48,7 @@ from spicyentities.rulings import (
     AUDIENCE_RULINGS,
     PUBLIC_FEDERAL_CANDIDATES,
     PUBLIC_FEDERAL_RECORDS,
+    SEC_SECTION16_OFFICERS_DIRECTORS,
     WITNESS_PUBLICATION_V3,
 )
 
@@ -263,6 +264,7 @@ def test_audience_policy_constants_and_discovery_classification() -> None:
 
     assert PUBLIC_FEDERAL_RECORDS in AUDIENCE_RULINGS
     assert PUBLIC_FEDERAL_CANDIDATES in AUDIENCE_RULINGS
+    assert SEC_SECTION16_OFFICERS_DIRECTORS in AUDIENCE_RULINGS
     assert WITNESS_PUBLICATION_V3 in AUDIENCE_RULINGS
     assert {"witness_public_mint_admissions", "witness-public-mint-admissions"} <= publish_public.FORBIDDEN_INTERNAL_TABLES
     assert {"witness_public_mint_admissions", "witness-public-mint-admissions"} <= ddk_sidecar.FORBIDDEN_SIDECAR_NAMES
@@ -290,6 +292,26 @@ def test_audience_policy_constants_and_discovery_classification() -> None:
         "appointed_to",
         "former_official_of",
         "testified_representing",
+        # Wave 2B
+        "nonprofit_officer_or_director_of",
+        "political_org_director_of",
+        # Wave 2C
+        "fara_represents_principal",
+        "fara_agent_at",
+        "ofac_related_to",
+        "excluded_by_agency",
+        "oira_meeting_with",
+        "affiliated_committee",
+        "leases_facility_from",
+        "ror_parent_of",
+        "ror_successor_of",
+        # Wave 2D
+        "listed_affiliation_at_hearing",
+        "employed_by",
+        "fiduciary_of",
+        "affiliated_exempt_org",
+        "controlled_by_exempt_org",
+        "related_taxable_org",
     }
     assert set(RELATIONSHIP_AUDIENCE_RULES) == expected_types
     assert set(RELATIONSHIP_AUDIENCE_RULES) <= set(RELATIONSHIP_TYPES)

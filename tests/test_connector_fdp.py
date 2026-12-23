@@ -229,8 +229,14 @@ def test_fdp_suny_missing_uei_aliases_and_strict_foundation_isolation(tmp_path: 
     held_by_uei = {q["left_source_identifier"]: q for q in queues}
     assert "MWFNDN222222" in held_by_uei
     assert held_by_uei["MWFNDN222222"]["category"] == "fdp-foundation-blocked"
+    assert held_by_uei["MWFNDN222222"]["right_source_system"] is None
+    assert held_by_uei["MWFNDN222222"]["right_source_identifier"] is None
+    assert "ipeds_unitid:145637" in (held_by_uei["MWFNDN222222"]["rationale_or_detail"] or "")
     assert "RFSUNY999999" in held_by_uei
     assert held_by_uei["RFSUNY999999"]["category"] == "fdp-foundation-blocked"
+    assert held_by_uei["RFSUNY999999"]["right_source_system"] is None
+    assert held_by_uei["RFSUNY999999"]["right_source_identifier"] is None
+    assert "ipeds_system:136020" in (held_by_uei["RFSUNY999999"]["rationale_or_detail"] or "")
     assert "PLNCLL999999" in held_by_uei
     assert held_by_uei["PLNCLL999999"]["category"] == "fdp-uncorroborated-name-held"
     assert "MWFOUND22222" in held_by_uei

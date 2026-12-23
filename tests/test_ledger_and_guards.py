@@ -131,15 +131,15 @@ def test_once_per_entity_systems_follow_the_refspec_multiplicity() -> None:
         MULTIPLICITY_OVERRIDES, "once_per_entity")
     assert dict(MULTIPLICITY_OVERRIDES) == {"opeid": "multiple", "regulations_gov_agency": "multiple"}
     assert once_per_entity_systems() == (
-        "bioguide", "bonica_rid", "courtlistener_court", "courtlistener_person", "cspan", "fdic_cert",
-        "fec_committee", "fjc", "google_entity_id", "govtrack", "ipeds_unitid", "lei", "lis", "maplight", "nppes",
-        "opensecrets", "pacer_pcl_court", "pictorial", "ror", "sam", "scdb_justice", "sec", "sec_person", "thomas",
-        "thomas_committee", "votesmart", "wikidata", "wikidata_org",
+        "bioguide", "bonica_rid", "congressional_institution", "courtlistener_court", "courtlistener_person",
+        "cspan", "fara_reg", "fdic_cert", "fec_committee", "fjc", "google_entity_id", "govtrack", "ipeds_unitid",
+        "lei", "lis", "maplight", "nppes", "ofac_uid", "opensecrets", "pacer_pcl_court", "pictorial", "ror", "sam",
+        "scdb_justice", "sec", "sec_person", "thomas", "thomas_committee", "votesmart", "wikidata", "wikidata_org",
     )
     # lda_registrant is multiple since RefSpec 10b0cf84 (ss-cx8b: upstream collisions); page titles,
-    # re-issued bioguides, ICPSR codes, fund series, LDA lobbyists, and Senate nominations never merge.
+    # re-issued bioguides, ICPSR codes, fund series, LDA lobbyists, SAM exclusions, and Senate nominations never merge.
     multiple = ("ballotpedia", "bioguide_previous", "ein", "fec_candidate", "house_history", "icpsr", "lda_client",
-                "lda_lobbyist", "lda_registrant", "sec_series", "senate_nomination", "wikipedia")
+                "lda_lobbyist", "lda_registrant", "sam_exclusion_id", "sec_series", "senate_nomination", "wikipedia")
     assert {system: definition_multiplicity(SYSTEM_DEFINITIONS[system]) for system in multiple} == dict.fromkeys(
         multiple, "multiple")
     assert NON_MERGE_KEY_SYSTEMS == ("ein",)
@@ -163,14 +163,15 @@ def test_a_witness_whose_component_gains_a_lower_lobbyist_id_keeps_its_issued_id
     from spicyentities.guards import RECOVERY_OVERRIDES, system_multiplicity
 
     assert set(RECOVERY_OVERRIDES) == {
-        "lda_lobbyist", "ct_witness_appearance", "senate_nomination", "fec_candidate"
+        "lda_lobbyist", "ct_witness_appearance", "senate_nomination", "fec_candidate", "lda_registrant"
     } <= set(anchor_recovery_systems())
-    # None becomes once_per_entity: all four stay RefSpec `multiple`.
+    # None becomes once_per_entity: all five stay RefSpec `multiple`.
     assert {s: system_multiplicity(s) for s in RECOVERY_OVERRIDES} == {
         "lda_lobbyist": "multiple",
         "ct_witness_appearance": "multiple",
         "senate_nomination": "multiple",
         "fec_candidate": "multiple",
+        "lda_registrant": "multiple",
     }
     assert not set(RECOVERY_OVERRIDES) & set(once_per_entity_systems())
     require_ledger_shards()

@@ -1568,3 +1568,99 @@ def test_run_wires_pinned_proposals_discrepancy_holds_and_statutory_wall(
     }])
     with pytest.raises(ValueError, match="omitted from in_scope"):
         lp.reconcile_proposals(con_unscoped, as_of=AS_OF)
+
+
+def test_d8_amendment_scoped_corporate_lda_registrant_admission_and_exclusions() -> None:
+    """Ratified 2026-12-23 ADJUDICATION D8 Amendment regression tests."""
+    from spicyentities import landing_registrants
+    from spicyentities.guards import EXCLUDED_HOUSE_COLLISION_IDS, EXCLUDED_LDA_REGISTRANT_IDS
+
+    # Raw unscoped can_anchor contract stays fail-closed for both lda_client and lda_registrant.
+    assert lp.can_anchor("lda_client") is False
+    assert lp.can_anchor("lda_client", scoped_corporate_anchor=True) is False
+    assert lp.can_anchor("lda_registrant") is False
+    assert lp.can_anchor("lda_registrant", scoped_corporate_anchor=True) is True
+    assert lp.can_anchor("sam") is True
+    assert landing_registrants.can_anchor_lda_registrant is lp.can_anchor_lda_registrant
+
+    # All 8 colliding House-era lda_registrant IDs (ss-cx8b) MUST return False.
+    assert len(EXCLUDED_LDA_REGISTRANT_IDS) == 8
+    for reg_id in EXCLUDED_LDA_REGISTRANT_IDS:
+        assert (
+            lp.can_anchor_lda_registrant(
+                reg_id,
+                name="ACME GOVERNMENT RELATIONS LLC",
+                distinct_lobbyist_count=5,
+                corroborated_external_match=True,
+            )
+            is False
+        ), reg_id
+
+    # All 4 colliding House-era IDs + dynamic house_collision_count > 1 MUST return False.
+    assert len(EXCLUDED_HOUSE_COLLISION_IDS) == 4
+    for house_id in EXCLUDED_HOUSE_COLLISION_IDS:
+        assert (
+            lp.can_anchor_lda_registrant(
+                "401105821",
+                name="ACME GOVERNMENT RELATIONS LLC",
+                house_registrant_id=house_id,
+                distinct_lobbyist_count=5,
+            )
+            is False
+        ), house_id
+    assert (
+        lp.can_anchor_lda_registrant(
+            "401105821",
+            name="ACME GOVERNMENT RELATIONS LLC",
+            house_registrant_id="99999",
+            house_collision_count=2,
+        )
+        is False
+    )
+
+    # Solo-lobbyist individuals (named as own lobbyist OR natural-person heuristics) MUST return False.
+    assert (
+        lp.can_anchor_lda_registrant(
+            "401105821",
+            name="JANE DOE STRATEGIES LLC",
+            is_named_as_own_lobbyist=True,
+            distinct_lobbyist_count=1,
+        )
+        is False
+    )
+    for solo_name in ("MR. JOHN SMITH", "DOE, JANE", "JANE Q. PUBLIC, ESQ.", "HON. ROBERT JONES", "   "):
+        assert (
+            lp.can_anchor_lda_registrant("401105821", name=solo_name, distinct_lobbyist_count=1)
+            is False
+        ), solo_name
+
+    # Uncorroborated single-lobbyist name without corporate suffix MUST return False.
+    assert lp.can_anchor_lda_registrant("401105821", name="PAT JORDAN", distinct_lobbyist_count=1) is False
+
+    # Clean non-colliding Senate-era corporate registrant passes.
+    assert (
+        lp.can_anchor_lda_registrant(
+            "401105821",
+            name="CAPITOL POLICY PARTNERS LLC",
+            house_registrant_id="51234",
+            house_collision_count=1,
+            distinct_lobbyist_count=1,
+        )
+        is True
+    )
+    assert (
+        lp.can_anchor_lda_registrant(
+            "401105822",
+            name="CAPITOL POLICY TEAM",
+            distinct_lobbyist_count=2,
+        )
+        is True
+    )
+    assert (
+        lp.can_anchor_lda_registrant(
+            "401105823",
+            name="CAPITOL POLICY TEAM",
+            corroborated_external_match=True,
+        )
+        is True
+    )

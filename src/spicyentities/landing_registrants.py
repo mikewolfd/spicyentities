@@ -10,9 +10,13 @@ that stay identifier-only. The rule is the landing's own (ADJUDICATION C/D):
 - An entity needs a once_per_entity anchor (a UEI or an FEC committee ID) that
   fits its RefSpec grammar, a non-blank name, and no other owner in the spine
   (a fixture or an earlier landing). A blank-named record is queued, not guessed.
-- LDA registrant and client IDs are `multiple` schemes with no anchor of their
-  own: their records stay identifier-only claims until grouping evidence
-  arrives (D8), never minted one entity per ID.
+- LDA registrant and client IDs are `multiple` schemes: P4 bulk landing keeps
+  both in `IDENTIFIER_ONLY` (`BULK_SYSTEMS`) without unscoped minting. Under the
+  Ratified ADJUDICATION D8 Amendment (2026-12-23, `docs/ADJUDICATION-D8-AMENDMENT.md`),
+  scoped non-colliding Senate-era corporate `lda_registrant` admission is gated by
+  `can_anchor_lda_registrant(...)` and executed through `LdaLobbyingConnector`,
+  while `lda_client`, the 8 colliding House-era registrant IDs (`ss-cx8b`), and
+  solo-lobbyist individuals remain excluded from organization anchoring.
 - IRS 527 EINs land as a source attribute table (D7); EIN never keys an entity.
 """
 
@@ -27,8 +31,16 @@ from typing import Any
 import pyarrow as pa
 
 from spicyentities.bundles import Pins, Slots
-from spicyentities.guards import FEC_NONCOMMITTEE_FILER
+from spicyentities.guards import (
+    EXCLUDED_HOUSE_COLLISION_IDS as EXCLUDED_HOUSE_COLLISION_IDS,
+    EXCLUDED_LDA_REGISTRANT_IDS as EXCLUDED_LDA_REGISTRANT_IDS,
+    FEC_NONCOMMITTEE_FILER,
+)
 from spicyentities.landing import _sha16
+from spicyentities.lobbying_profiles import (
+    can_anchor as can_anchor,
+    can_anchor_lda_registrant as can_anchor_lda_registrant,
+)
 
 SOURCE = "p4-identifiers"
 EIN_SOURCE = "p4-ein-irs527"

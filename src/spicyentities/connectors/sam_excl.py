@@ -229,13 +229,16 @@ class SamExclConnector:
     raw_visual_review_ref: RawVisualReviewRef = field(
         default_factory=lambda: RawVisualReviewRef(
             ticket_id="ss-wave2c-sam-excl",
-            review_doc_path="evaluation/visual-reviews/sam-exclusions-visual-review.md",
-            original_path="generations/sam-exclusions/ff5e3e33412a69b49d13abf9df58f304552d08c6d34a7a11fbccb46ea4a18810/sam_exclusion_observations.parquet",
-            original_sha256="12ef0b9f21e9636fc9a2b06a7d7026c98ea86ccb03da8ab30e6694679c77c9ce",
-            locator_or_page="sam_exclusion_observations.parquet#native_id=46f774dc-79c1-4a03-b480-21a39b3069c8",
-            viewed_image_path="evaluation/visual-reviews/sam-exclusions-sample.png",
-            sample_limits="Live schema/filter audit across 169,188 observations (133,936 Individual excluded; 35,252 Firm/Special Entity/Vessel); full visual sign-off tracked for 2-INT Step 4.",
-            disposition="unresolved_gap",
+            review_doc_path="artifacts/spicyentities-wave2-visual-reviews-20261223/VISUAL-REVIEW.md",
+            original_path="corpora/spicyregs/raw/objects/sha256/12/1236ac288a8c0490072bf37cd6b452a8be815d76f5763c0e192831c9abae1822",
+            original_sha256="1236ac288a8c0490072bf37cd6b452a8be815d76f5763c0e192831c9abae1822",
+            locator_or_page="SAM_Exclusions_Public_Extract_V2_26316.CSV#L1,L2,L133938,L133974,L134114,L136037,L138955",
+            viewed_image_path="artifacts/spicyentities-wave2-visual-reviews-20261223/images/05_sam_exclusions.png",
+            sample_limits=(
+                "Visually inspected SAM_Exclusions_Public_Extract_V2_26316.CSV (169,188 rows: 133,936 Individual PII excluded; "
+                "malformed UEI '00000' at L138955 rejected; 'Indefinite' termination dates and spelling drift verified)."
+            ),
+            disposition="valid",
         )
     )
     lineage_entry_ref: str = "evaluation/lineage.md#sam-exclusions"

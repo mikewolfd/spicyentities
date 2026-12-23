@@ -481,13 +481,16 @@ def _default_irs527_attestation() -> StatutoryWallAttestation:
 def _default_irs527_visual_ref() -> RawVisualReviewRef:
     return RawVisualReviewRef(
         ticket_id="ss-irs527-gov-wave2b",
-        review_doc_path="evaluation/visual-reviews/irs527-gov-visual-review.md",
-        original_path="corpora/spicyregs/raw/irs-527/PolOrgsFullData.zip",
-        original_sha256=IRS527_DIRECTORS_LIVE_SHA256,
-        locator_or_page="FullDataFile.txt Record Types 1 (Form 8871), D (Directors), R (Related Entities)",
-        viewed_image_path="evaluation/visual-reviews/irs527-gov-sample.png",
-        sample_limits="Bounded visual review across Form 8871 Type 1, D, and R records (zero Type 2/A/B records).",
-        disposition="valid",
+        review_doc_path="artifacts/spicyentities-wave2-visual-reviews-20261223/VISUAL-REVIEW.md",
+        original_path="corpora/spicyregs/raw/objects/sha256/62/628a4b3d6fb3360b61c00cf0cead0c0c0c6b50a0517c7c8b8472305246ee943d",
+        original_sha256="628a4b3d6fb3360b61c00cf0cead0c0c0c6b50a0517c7c8b8472305246ee943d",
+        locator_or_page="FullDataFile.txt#L1,L2,L3,L4,L8,L16647,L30445,L157279,L307198 (Types 1, D, R)",
+        viewed_image_path="artifacts/spicyentities-wave2-visual-reviews-20261223/images/02_irs527_gov.png",
+        sample_limits=(
+            "Visually inspected PolOrgsFullData.zip FullDataFile.txt Types 1, D, R (148 upstream isql-truncated lines "
+            "quarantined by ss-gmq1; 5 empty bypass indicators; Type 1/D street/email PII strictly excluded; zero Type 2/A/B reads)."
+        ),
+        disposition="corrected",
     )
 
 

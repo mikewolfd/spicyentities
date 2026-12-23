@@ -231,13 +231,16 @@ class FecDeepConnector:
     raw_visual_review_ref: RawVisualReviewRef = field(
         default_factory=lambda: RawVisualReviewRef(
             ticket_id="ss-wave2c-fec-deep",
-            review_doc_path="evaluation/visual-reviews/fec-deep-visual-review.md",
-            original_path="generations/fec-query/a5d5bd3c4bcdbe047e6d0a7fe23e215b5e6d127b69017ba236a80fc676c5842f/fec_registration_statements.parquet",
-            original_sha256="5fb052f747a364a1c07e598d3a4eada35484cd983e5d4996fc3e86e71426efbb",
-            locator_or_page="fec_registration_statements.parquet#committee_id=C00894600;fec_lobbyist_registrations.parquet",
-            viewed_image_path="evaluation/visual-reviews/fec-deep-sample.png",
-            sample_limits="Live schema/status audit across 14,013 lobbyist registrations and 21,447 registration statements; full visual sign-off tracked for 2-INT Step 4.",
-            disposition="unresolved_gap",
+            review_doc_path="artifacts/spicyentities-wave2-visual-reviews-20261223/VISUAL-REVIEW.md",
+            original_path="corpora/spicyregs/raw/objects/sha256/06/06fdcf57b448b3ef6d907e4136a67c91a88becbb7c0fad65f116d3af883c9b17",
+            original_sha256="06fdcf57b448b3ef6d907e4136a67c91a88becbb7c0fad65f116d3af883c9b17",
+            locator_or_page="lobbyist.csv#L1,L2,L9;Form1Filer_2026.csv#L1,L2,L19,L138,L220",
+            viewed_image_path="artifacts/spicyentities-wave2-visual-reviews-20261223/images/07_fec_lobbyist_statements.png",
+            sample_limits=(
+                "Visually inspected raw lobbyist.csv & Form1Filer_2026.csv (companion Form1_2026 SHA-256 0eaa8049...): "
+                "zero contribution/receipt columns confirmed under 52 U.S.C. 30111(a)(4); Form 1 treasurer/email/street PII excluded."
+            ),
+            disposition="valid",
         )
     )
     lineage_entry_ref: str = "evaluation/lineage.md#fec-deep-registrations"

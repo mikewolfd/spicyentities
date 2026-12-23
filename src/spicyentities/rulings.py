@@ -50,6 +50,12 @@ RULINGS: Mapping[str, Ruling] = {
     "e3-s4-keep-stated-date": Ruling(4, "closed", "late or trailing report: the stated termination date stands"),
     "e3-s4-gap-held": Ruling(4, "held", "termination report more than a year after the stated date: likely a typo, read individually"),
     "e3-s4-no-episode-held": Ruling(4, "held", "termination precedes the first period: no episode, read individually"),
+    "e3-s4-future-typo-clamped": Ruling(
+        4,
+        "closed",
+        "Upstream LDA termination_date exceeds as_of + 1 year (typo, e.g. 3014-06-30): clamped to "
+        "GREATEST(valid_from, COALESCE(last_observed_on, valid_from)) with raw date preserved in evidence_locator",
+    ),
     # 5 SEC 'other' insider roles
     "e3-s5-other-role-landed": Ruling(5, "closed", "self-describing 'other' role landed verbatim as insider_other_role_of"),
     "e3-s5-former-role-landed": Ruling(5, "closed", "former or ceased role landed end-dated at last-seen (not assumed open)"),
@@ -180,6 +186,141 @@ RULINGS: Mapping[str, Ruling] = {
         "Wave 6 witness-full-consolidation candidate matched multiple incompatible post-consolidation active people "
         "or lacked corroboration: held without merging distinct entities",
     ),
+    # Wave 2A: Ratified ADJUDICATION D8 Amendment (2026-12-23) & Congressional institutional anchors
+    "lda-registrant-solo-person-held": Ruling(
+        0,
+        "held",
+        "Ratified ADJUDICATION D8 Amendment (2026-12-23): LDA registrant matches an own lobbyist or natural-person "
+        "heuristic or lacks positive corporate/institutional evidence; held out of organization minting",
+    ),
+    "lda-registrant-house-collision-held": Ruling(
+        0,
+        "held",
+        "Ratified ADJUDICATION D8 Amendment (2026-12-23): LDA registrant shares a colliding House-era registrant_id "
+        "(ss-cx8b); permanently excluded from anchoring",
+    ),
+    "congress-catchall-excluded": Ruling(
+        0,
+        "closed",
+        "Generic Congressional/branch catch-all LDA covered-office mention permanently excluded from entity minting "
+        "and mention resolution (blocks FEC PAC C00084749 collision)",
+    ),
+    # Wave 2B: SEC Section 16 revolving-door cross-links, IRS 990 Part VII, and IRS 527 governance
+    "sec-s16-civic-crosslink-review": Ruling(
+        0,
+        "held",
+        "SEC Section 16 officer/director <-> publishable civic person candidate cross-link lacks Rule (i)/(ii) "
+        "corroboration or collided across multiple publishable people/CIKs: held for blind audit to >= 0.99 Wilson LB",
+    ),
+    "sec-s16-existing-merge-2int": Ruling(
+        0,
+        "held",
+        "Corroborated SEC Section 16 officer/director <-> publishable civic person cross-link touches an existing "
+        "base seed-v68 sec_person entity: queued for serialized 2-INT redirect merge + positive judgement",
+    ),
+    "irs990-part7-namesake-ambiguous": Ruling(
+        0,
+        "held",
+        "IRS Form 990 Part VII officer/director/trustee name matched multiple compatible publishable civic people: "
+        "held without auto-linking distinct entities",
+    ),
+    "irs527-director-namesake-ambiguous": Ruling(
+        0,
+        "held",
+        "IRS Section 527 Form 8871 director/officer name matched multiple compatible publishable civic people: "
+        "held without auto-linking distinct entities",
+    ),
+    # Wave 2C: DOJ FARA, OFAC SDN, SAM Exclusions, OMB OIRA, FEC Deep, GSA IOLP, and ROR relationships
+    "fara-solo-individual-held": Ruling(
+        0,
+        "held",
+        "DOJ FARA registrant appears to be a solo natural person (short-form self-match or personal-name form): "
+        "held out of corporate organization minting",
+    ),
+    "fara-inverted-dates-held": Ruling(
+        0,
+        "held",
+        "DOJ FARA foreign-principal or short-form record has termination_date earlier than registration_date: "
+        "held without emitting inverted interval",
+    ),
+    "sam-excl-inverted-dates-held": Ruling(
+        0,
+        "held",
+        "SAM exclusion record carries termination_date earlier than active_date: held without emitting inverted interval",
+    ),
+    "oira-unmapped-agency-held": Ruling(
+        0,
+        "held",
+        "OMB OIRA meeting row carries an agency_code outside the curated federal_agencies crosswalk: "
+        "held without fuzzy agency guessing",
+    ),
+    "oira-requestor-uncorroborated-held": Ruling(
+        0,
+        "held",
+        "OMB OIRA requestor_organization text lacks external non-name corroboration: "
+        "kept as org_mention without name-only merge",
+    ),
+    "gsa-iolp-inverted-dates-held": Ruling(
+        0,
+        "held",
+        "GSA IOLP lease record carries lease_expiration_date earlier than lease_effective_date: "
+        "held without emitting inverted interval",
+    ),
+    "gsa-iolp-lessor-uncorroborated-held": Ruling(
+        0,
+        "held",
+        "GSA IOLP facility/lessor string lacks corroborated organization anchor: "
+        "kept as org_mention without name-only merge or building-as-org minting",
+    ),
+    "ror-parent-cycle-held": Ruling(
+        0,
+        "held",
+        "ROR parent/child relationship participates in a directed strongly connected component cycle "
+        "(Tarjan SCC >= 2): quarantined from ror_parent_of",
+    ),
+    # Wave 2D: FAC, Banks, USAspending raw parents, CT disclosures, FDP, historical EINs, and Schedule R canary
+    "fac-multi-id-held": Ruling(
+        0,
+        "held",
+        "FAC single-audit multi-UEI/multi-EIN companion row, self-audit, EIN conflict, or uncorroborated bare-EIN "
+        "split held without Cartesian join or EIN-only merge",
+    ),
+    "bank-sam-abbrev-review": Ruling(
+        0,
+        "held",
+        "FDIC/LEI vs SAM bank pair with street abbreviation, missing physical address, branch address, lapsed LEI, "
+        "or non-RA000744 authority held for source review",
+    ),
+    "ct-disclosure-unverified-held": Ruling(
+        0,
+        "held",
+        "Congressional Tech witness disclosure claim with unverified passage, missing role_exact employment dates, "
+        "hearing hold, or unaudited org-matcher proposal held",
+    ),
+    "usaspending-cycle-held": Ruling(
+        0,
+        "held",
+        "Multi-asserter USAspending ultimate_parent edge participating in a directed Tarjan SCC cycle quarantined "
+        "from public parent links",
+    ),
+    "fdp-foundation-held": Ruling(
+        0,
+        "held",
+        "FDP Clearinghouse university candidate blocked by separate-foundation isolation, invalid UEI, ambiguity, "
+        "or missing non-name corroboration",
+    ),
+    "historical-ein-conflict-held": Ruling(
+        0,
+        "held",
+        "Historical EIN candidate rejected due to shared-EIN conflict, non-empty crosswalk, missing tax-period "
+        "bounds, non-primary locator, or uncorroborated name",
+    ),
+    "schedule-r-ein-hygiene-held": Ruling(
+        0,
+        "held",
+        "IRS Form 990 Schedule R anomalous EIN (same_as_filer, all_zero, all_nines) stripped from EIN resolution "
+        "and recorded for audit without merging",
+    ),
     # 15 unnormalizable mentions
     "e3-s15-no-information": Ruling(15, "closed", "placeholder name with no information: no mention, no edge"),
 }
@@ -192,6 +333,7 @@ WITNESS_PUBLICATION_V3 = "owner-witness-publication@2026-12-08-v3"
 PUBLIC_FEDERAL_RECORDS = "owner-public-federal-records@2026-12-07"
 FEDERAL_JUDICIAL_RECORDS = "owner-federal-judicial-records@2026-12-08"
 PUBLIC_FEDERAL_CANDIDATES = "owner-public-federal-candidates@2026-12-08"
+SEC_SECTION16_OFFICERS_DIRECTORS = "owner-sec-section16-officers-directors@2026-12-23"
 AUDIENCE_RULINGS: Mapping[str, str] = {
     # Owner ruling 4 (2026-12-06): "don't keep it internal only, it still offers user value". The ratified witness links
     # publish: the E5 positives, the people minted for them, their identifiers and labels (which carry their person's
@@ -242,6 +384,17 @@ AUDIENCE_RULINGS: Mapping[str, str] = {
         "public FEC federal candidate registrations publish scrubbed official candidate identity fields only under a "
         "hard 11-column PII allowlist; residential addresses, embedded PII tokens, contributor edges "
         "(52 U.S.C. 30111(a)(4)), financial disclosures (5 U.S.C. 13107), and held/reissued/junk candidates are excluded"
+    ),
+    # Wave 2B (2026-12-23): Under 15 U.S.C. § 78p (Section 16(a)), officers and directors of SEC-registered public
+    # issuers publish statutory corporate office/directorship metadata only; natural-person 10% owners and family
+    # trusts stay strictly internal_evidence_only.
+    SEC_SECTION16_OFFICERS_DIRECTORS: (
+        "Under 15 U.S.C. § 78p (Section 16(a)), natural-person officers and directors of SEC-registered public issuers "
+        "publish canonical display name (stripped of /ST/ suffix), sec_person CIK, and official director_of / officer_of "
+        "role metadata when backed by >= 1 non-self, valid-period edge against a publishable SEC issuer. Natural-person "
+        "ten_percent_owner_of edges, sec_reporting_trust/family vehicles, held sec-owner-kind items, and "
+        "insider_other_role_of / former_insider_role_of remain strictly internal_evidence_only; zero residential "
+        "addresses, SSNs, holdings, or trade values publish."
     ),
 }
 
@@ -372,6 +525,55 @@ CATEGORY_RULINGS: Mapping[str, str] = {
     "witness-all-public-mint-ambiguous-target": "witness-all-public-mint-ambiguous-target",
     "witness-cleanup-recovery-held": "witness-cleanup-recovery-held",
     "witness-full-consolidation-held": "witness-full-consolidation-held",
+    # Wave 2A
+    "lda-termination-future-typo": "e3-s4-future-typo-clamped",
+    "lda-registrant-solo-person-held": "lda-registrant-solo-person-held",
+    "lda-registrant-house-collision-held": "lda-registrant-house-collision-held",
+    "congress-catchall-excluded": "congress-catchall-excluded",
+    # Wave 2B
+    "sec-s16-civic-crosslink-review": "sec-s16-civic-crosslink-review",
+    "sec-s16-existing-merge-2int": "sec-s16-existing-merge-2int",
+    "irs990-part7-namesake-ambiguous": "irs990-part7-namesake-ambiguous",
+    "irs527-director-namesake-ambiguous": "irs527-director-namesake-ambiguous",
+    # Wave 2C (both connector-emitted categories and fragment ruling stems)
+    "fara-solo-individual-registrant": "fara-solo-individual-held",
+    "fara-solo-individual-held": "fara-solo-individual-held",
+    "fara-inverted-dates": "fara-inverted-dates-held",
+    "fara-inverted-dates-held": "fara-inverted-dates-held",
+    "sam-excl-inverted-dates": "sam-excl-inverted-dates-held",
+    "sam-excl-inverted-dates-held": "sam-excl-inverted-dates-held",
+    "oira-unmapped-agency-code": "oira-unmapped-agency-held",
+    "oira-unmapped-agency-held": "oira-unmapped-agency-held",
+    "oira-requestor-uncorroborated": "oira-requestor-uncorroborated-held",
+    "oira-requestor-uncorroborated-held": "oira-requestor-uncorroborated-held",
+    "gsa-iolp-inverted-lease-dates": "gsa-iolp-inverted-dates-held",
+    "gsa-iolp-inverted-dates-held": "gsa-iolp-inverted-dates-held",
+    "gsa-iolp-uncorroborated-lessor": "gsa-iolp-lessor-uncorroborated-held",
+    "gsa-iolp-lessor-uncorroborated-held": "gsa-iolp-lessor-uncorroborated-held",
+    "ror-parent-cycle-quarantined": "ror-parent-cycle-held",
+    "ror-parent-cycle-held": "ror-parent-cycle-held",
+    # Wave 2D
+    "fac-multi-id-held": "fac-multi-id-held",
+    "fac-self-audit-held": "fac-multi-id-held",
+    "fac-ein-conflict-held": "fac-multi-id-held",
+    "fac-review-held": "fac-multi-id-held",
+    "fac-split-bare-ein-held": "fac-multi-id-held",
+    "bank-sam-abbrev-review": "bank-sam-abbrev-review",
+    "ct-disclosure-hearing-hold": "ct-disclosure-unverified-held",
+    "ct-disclosure-dated-employment-gap": "ct-disclosure-unverified-held",
+    "ct-disclosure-invalid-dates": "ct-disclosure-unverified-held",
+    "ct-disclosure-passage-unverified": "ct-disclosure-unverified-held",
+    "ct-disclosure-matcher-proposal": "ct-disclosure-unverified-held",
+    "ct-disclosure-unverified-held": "ct-disclosure-unverified-held",
+    "usaspending-parent-cycle": "usaspending-cycle-held",
+    "fdp-foundation-blocked": "fdp-foundation-held",
+    "fdp-conflicting-uei-held": "fdp-foundation-held",
+    "fdp-invalid-uei-held": "fdp-foundation-held",
+    "fdp-ambiguous-target-held": "fdp-foundation-held",
+    "fdp-uncorroborated-name-held": "fdp-foundation-held",
+    "historical-ein-conflict": "historical-ein-conflict-held",
+    "schedule-r-ein-hygiene": "schedule-r-ein-hygiene-held",
+    "schedule-r-unsupported-anchor": "schedule-r-ein-hygiene-held",
 }
 
 

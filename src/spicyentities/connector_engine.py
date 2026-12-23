@@ -28,7 +28,7 @@ import json
 import os
 import shutil
 import tempfile
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -178,6 +178,8 @@ class EngineOptions:
     include_enclave_sources: bool = False
     allow_tier2_mint: bool = True
     run_precision_gate: bool = True
+    input_pins: Mapping[str, ConnectorInputPin] | None = None
+    connector_input_pins: Mapping[str, Mapping[str, ConnectorInputPin]] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.as_of, date) or isinstance(self.as_of, datetime):
@@ -189,6 +191,15 @@ class EngineOptions:
                 raise ConnectorEngineError(
                     f"EngineOptions.{flag_name} must be a bool, got {type(getattr(self, flag_name)).__name__}"
                 )
+        if self.input_pins is not None and not isinstance(self.input_pins, Mapping):
+            raise ConnectorEngineError(
+                f"EngineOptions.input_pins must be a Mapping or None, got {type(self.input_pins).__name__}"
+            )
+        if self.connector_input_pins is not None and not isinstance(self.connector_input_pins, Mapping):
+            raise ConnectorEngineError(
+                "EngineOptions.connector_input_pins must be a Mapping or None, "
+                f"got {type(self.connector_input_pins).__name__}"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -858,6 +869,31 @@ def _commit_stage_dir(stage_dir: Path, output_dir: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _resolve_connector_input_pins(
+    connector_name: str,
+    *,
+    global_pins: Mapping[str, ConnectorInputPin],
+    per_connector_pins: Mapping[str, Mapping[str, ConnectorInputPin]],
+) -> dict[str, ConnectorInputPin]:
+    """Resolve input pins for one connector.
+
+    Per-connector scoped pins isolate strict allowlist connectors (such as ``fec_deep``) from
+    unrelated global pins; connectors without a scoped entry inherit ``global_pins``.
+    """
+    selected = per_connector_pins.get(connector_name, global_pins)
+    resolved: dict[str, ConnectorInputPin] = {}
+    for key, pin in selected.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ConnectorEngineError(f"Connector {connector_name!r}: invalid input_pins key {key!r}")
+        if not isinstance(pin, ConnectorInputPin):
+            raise ConnectorEngineError(
+                f"Connector {connector_name!r}: input_pins[{key!r}] must be ConnectorInputPin, "
+                f"got {type(pin).__name__}"
+            )
+        resolved[key] = pin
+    return resolved
+
+
 def run_connectors(
     base: VerifiedBaseSnapshot,
     connectors: Sequence[ConnectorSpec],
@@ -865,6 +901,8 @@ def run_connectors(
     output_dir: Path,
     ledger: Ledger | LedgerIndex | Path,
     options: EngineOptions,
+    input_pins: Mapping[str, ConnectorInputPin] | None = None,
+    connector_input_pins: Mapping[str, Mapping[str, ConnectorInputPin]] | None = None,
 ) -> EngineBuildResult:
     """Execute declarative connectors fail-closed against ``base`` using DuckDB/Arrow.
 
@@ -935,11 +973,44 @@ def run_connectors(
     seen_pin_shas: set[str] = set(base_source_shas)
     connector_summaries: list[dict[str, Any]] = []
 
+    merged_global_pins: dict[str, ConnectorInputPin] = {}
+    if options.input_pins:
+        merged_global_pins.update(options.input_pins)
+    if input_pins is not None:
+        if not isinstance(input_pins, Mapping):
+            raise ConnectorEngineError(f"input_pins must be a Mapping or None, got {type(input_pins).__name__}")
+        merged_global_pins.update(input_pins)
+
+    merged_per_connector_pins: dict[str, dict[str, ConnectorInputPin]] = {}
+    if options.connector_input_pins:
+        for cname, cmap in options.connector_input_pins.items():
+            if not isinstance(cmap, Mapping):
+                raise ConnectorEngineError(
+                    f"options.connector_input_pins[{cname!r}] must be a Mapping, got {type(cmap).__name__}"
+                )
+            merged_per_connector_pins[cname] = dict(cmap)
+    if connector_input_pins is not None:
+        if not isinstance(connector_input_pins, Mapping):
+            raise ConnectorEngineError(
+                f"connector_input_pins must be a Mapping or None, got {type(connector_input_pins).__name__}"
+            )
+        for cname, cmap in connector_input_pins.items():
+            if not isinstance(cmap, Mapping):
+                raise ConnectorEngineError(
+                    f"connector_input_pins[{cname!r}] must be a Mapping, got {type(cmap).__name__}"
+                )
+            merged_per_connector_pins.setdefault(cname, {}).update(cmap)
+
     with tempfile.TemporaryDirectory(prefix="spicyentities-connectors-") as run_scratch:
         run_scratch_path = Path(run_scratch)
         for connector in connectors:
             conn_scratch = run_scratch_path / connector.name
             conn_scratch.mkdir(parents=True, exist_ok=True)
+            resolved_pins = _resolve_connector_input_pins(
+                connector.name,
+                global_pins=merged_global_pins,
+                per_connector_pins=merged_per_connector_pins,
+            )
             ctx = ConnectorContext(
                 as_of=options.as_of,
                 base_tables=base.tables,
@@ -948,6 +1019,7 @@ def run_connectors(
                 allow_tier2_mint=options.allow_tier2_mint,
                 base_release_id=base.manifest.source_release_id,
                 base_lock_sha256=base.manifest.lock_sha256,
+                input_pins=resolved_pins,
             )
             output = connector.extract(ctx)
             if not isinstance(output, ConnectorOutput):
@@ -970,7 +1042,7 @@ def run_connectors(
                         "cannot be pinned as identifier provenance"
                     )
                 conn_pin_shas.add(actual_sha)
-                observed_dt = datetime.fromisoformat(pin.observed_at.replace("Z", "+00:00")).astimezone(UTC)
+                observed_dt = datetime.fromisoformat(pin.observed_at).astimezone(UTC)
                 if actual_sha not in seen_pin_shas:
                     seen_pin_shas.add(actual_sha)
                     pin_path = Path(pin.path)
@@ -2588,6 +2660,7 @@ def run_connectors(
                     WHEN k._export_tier = 'enclave_only' THEN 'internal_evidence_only'
                     WHEN k.audience <> 'publishable' THEN 'internal_evidence_only'
                     WHEN k.relationship_type NOT IN ({pub_rel_types_in}) THEN 'internal_evidence_only'
+                    WHEN k.relationship_type = 'ten_percent_owner_of' AND k.subject_system = 'sec_person' THEN 'internal_evidence_only'
                     WHEN {disputed_hearing_target('k')} THEN 'internal_evidence_only'
                     WHEN ps.source_identifier IS NOT NULL AND po.source_identifier IS NOT NULL THEN 'publishable'
                     ELSE 'internal_evidence_only'
@@ -2918,7 +2991,7 @@ def run_connectors(
     finally:
         con.close()
 
-    merged_source_specs = tuple([*(dict(s) for s in base.manifest.source_specs), *new_source_specs])
+    merged_source_specs = (*(dict(s) for s in base.manifest.source_specs), *new_source_specs)
     return EngineBuildResult(
         tables_dir=output_dir / "tables",
         source_specs=merged_source_specs,

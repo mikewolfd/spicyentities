@@ -608,3 +608,84 @@ def test_fara_refuses_tampered_input_pin(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         FaraConnector().extract(ctx)
+
+
+def test_fara_skips_quote_shifted_non_numeric_registration_numbers(tmp_path: Path) -> None:
+    """Wave 2-VR catch: raw ForeignPrincipals.csv has 14 quote-shifted rows with country names in registration_number."""
+    reg_pin = _write_pin(
+        tmp_path / "fara_registrants.parquet",
+        pa.Table.from_pylist([
+            {
+                "registration_number": "0042",
+                "registrant_name": "Valid Strategies LLC",
+                "registration_date": date(2020, 1, 1),
+                "termination_date": None,
+                "registration_status": "no_termination_reported",
+                "source_record_id": "reg-1",
+            },
+            {
+                "registration_number": "SAUDI ARABIA",
+                "registrant_name": "Quote Shifted Org LLC",
+                "registration_date": date(2020, 1, 1),
+                "termination_date": None,
+                "registration_status": "no_termination_reported",
+                "source_record_id": "reg-shifted",
+            },
+            {
+                "registration_number": "MEXICO",
+                "registrant_name": "Another Shifted Org LLC",
+                "registration_date": date(2020, 1, 1),
+                "termination_date": None,
+                "registration_status": "no_termination_reported",
+                "source_record_id": "reg-shifted-2",
+            },
+        ]),
+        "fara_reg",
+    )
+    fp_pin = _write_pin(
+        tmp_path / "fara_foreign_principals.parquet",
+        pa.Table.from_pylist([
+            {
+                "registration_number": "0042",
+                "native_principal_id": None,
+                "principal_name": "Valid Foreign Ministry",
+                "country": "FRANCE",
+                "registration_date": date(2021, 1, 1),
+                "termination_date": None,
+                "relationship_status": "no_termination_reported",
+                "source_record_id": "fp-valid",
+            },
+            {
+                "registration_number": "SAUDI ARABIA",
+                "native_principal_id": None,
+                "principal_name": "Shifted Principal One",
+                "country": "01/01/2021",
+                "registration_date": date(2021, 1, 1),
+                "termination_date": None,
+                "relationship_status": "no_termination_reported",
+                "source_record_id": "fp-shifted-1",
+            },
+            {
+                "registration_number": "MEXICO",
+                "native_principal_id": None,
+                "principal_name": "Shifted Principal Two",
+                "country": "01/01/2021",
+                "registration_date": date(2021, 1, 1),
+                "termination_date": None,
+                "relationship_status": "no_termination_reported",
+                "source_record_id": "fp-shifted-2",
+            },
+        ]),
+        "fara_reg",
+    )
+    out = FaraConnector().extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables={},
+            scratch_dir=tmp_path / "scratch",
+            input_pins={"fara_registrants": reg_pin, "fara_foreign_principals": fp_pin},
+        )
+    )
+    assert [r["anchor_identifier"] for r in out.entity_obs.to_pylist()] == ["0042"]
+    assert [r["subject_identifier"] for r in out.rel_claim.to_pylist()] == ["0042"]
+    assert [r["object_mention_text"] for r in out.rel_claim.to_pylist()] == ["Valid Foreign Ministry"]

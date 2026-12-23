@@ -534,13 +534,14 @@ class FdpClearinghouseConnector:
 
             if foundation_blocked and not corroborated_targets:
                 blocked_target = foundation_blocked[0]
+                blocked_campus_ref = f"{blocked_target['anchor_system']}:{blocked_target['anchor_identifier']}"
                 jq_rows.append({
                     "record_kind": "review_queue",
                     "entity_kind": "organization",
                     "left_source_system": "sam",
                     "left_source_identifier": uei,
-                    "right_source_system": blocked_target["anchor_system"],
-                    "right_source_identifier": blocked_target["anchor_identifier"],
+                    "right_source_system": None,
+                    "right_source_identifier": None,
                     "verdict_or_proposed": "hold",
                     "evidence_grade": None,
                     "method_version": FDP_METHOD_VERSION,
@@ -550,12 +551,12 @@ class FdpClearinghouseConnector:
                     "rationale_or_detail": (
                         f"Foundation isolation guard blocked FDP {legal_name or common_name!r} "
                         f"(is_foundation={fdp_is_foundation}) vs catalog {blocked_target['canonical_name']!r} "
-                        f"(is_foundation={blocked_target['is_foundation']})"
+                        f"[{blocked_campus_ref}] (is_foundation={blocked_target['is_foundation']})"
                     ),
                     "audience": "internal_evidence_only",
                     "category": "fdp-foundation-blocked",
                     "reason": "Campus UEIs and grants must never propagate to separate university foundations",
-                    "locator": locator,
+                    "locator": f"{locator}&blocked_target={blocked_campus_ref}",
                     "disposition": "held",
                     "ruling": FDP_QUEUE_RULING,
                     "source_sha256": actual_sha,
@@ -597,13 +598,14 @@ class FdpClearinghouseConnector:
                 target_org, target_corroborators = corroborated_targets[0]
                 # Double-check foundation isolation against any SAM holder too.
                 if sam_holder is not None and sam_holder["is_foundation"] != target_org["is_foundation"]:
+                    blocked_campus_ref = f"{target_org['anchor_system']}:{target_org['anchor_identifier']}"
                     jq_rows.append({
                         "record_kind": "review_queue",
                         "entity_kind": "organization",
                         "left_source_system": "sam",
                         "left_source_identifier": uei,
-                        "right_source_system": target_org["anchor_system"],
-                        "right_source_identifier": target_org["anchor_identifier"],
+                        "right_source_system": None,
+                        "right_source_identifier": None,
                         "verdict_or_proposed": "hold",
                         "evidence_grade": None,
                         "method_version": FDP_METHOD_VERSION,
@@ -612,12 +614,12 @@ class FdpClearinghouseConnector:
                         "retracted_at": None,
                         "rationale_or_detail": (
                             f"SAM holder {sam_holder['canonical_name']!r} (foundation={sam_holder['is_foundation']}) "
-                            f"conflicts with campus target {target_org['canonical_name']!r}"
+                            f"conflicts with campus target {target_org['canonical_name']!r} [{blocked_campus_ref}]"
                         ),
                         "audience": "internal_evidence_only",
                         "category": "fdp-foundation-blocked",
                         "reason": "SAM UEI belongs to a separate university foundation; campus merge forbidden",
-                        "locator": locator,
+                        "locator": f"{locator}&blocked_target={blocked_campus_ref}",
                         "disposition": "held",
                         "ruling": FDP_QUEUE_RULING,
                         "source_sha256": actual_sha,

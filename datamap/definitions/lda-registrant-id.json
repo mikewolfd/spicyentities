@@ -27,7 +27,7 @@
     {
       "vendor": "refspec",
       "property": "usageNote",
-      "value": "House-era IDs collide upstream (e.g. 37155 names two registrants); identify together with the registration context."
+      "value": "House-era IDs collide upstream (37155 -> 21596/289911, 39431 -> 320452/84217, 39636 -> 324332/39440, 40030 -> 400305429/400306433). Remains multiplicity='multiple'; under the Ratified ADJUDICATION D8 Amendment (2026-12-23), only admitted non-colliding Senate-era corporate registrants passing the 5-condition admission filter may anchor a corporate organization, excluding all colliding House-era IDs and solo-lobbyist individuals."
     }
   ],
   "authoritativeDefinitions": [

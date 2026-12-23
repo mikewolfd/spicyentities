@@ -244,13 +244,16 @@ class GsaIolpConnector:
     raw_visual_review_ref: RawVisualReviewRef = field(
         default_factory=lambda: RawVisualReviewRef(
             ticket_id="ss-wave2c-gsa-iolp",
-            review_doc_path="evaluation/visual-reviews/gsa-iolp-visual-review.md",
-            original_path="generations/gsa-iolp/7aa9c9073a16bd0429a84db73cf0946f971b1b4e6def1d4344f69d570f437c1c/gsa_iolp_leases.parquet",
-            original_sha256="b27826f390dfa986daf170d6f9b2ccdd2090dfb485c10e28ee65c73ba235de54",
-            locator_or_page="gsa_iolp_leases.parquet#lease_number=LCT00286,LCT04500",
-            viewed_image_path="evaluation/visual-reviews/gsa-iolp-sample.png",
-            sample_limits="Live schema/date/agency audit across 7,075 leases and 7,733 properties; full visual sign-off tracked for 2-INT Step 4.",
-            disposition="unresolved_gap",
+            review_doc_path="artifacts/spicyentities-wave2-visual-reviews-20261223/VISUAL-REVIEW.md",
+            original_path="corpora/spicyregs/raw/objects/sha256/1e/1e735434fa9b684f2edf189edf604785886bef7034967347dab2c84893b2c36d",
+            original_sha256="1e735434fa9b684f2edf189edf604785886bef7034967347dab2c84893b2c36d",
+            locator_or_page="2026-11-6-iolp-leases.xlsx#Sheet1!Row2-4;2026-11-6-iolp-buildings.xlsx#Sheet1!Row2-4",
+            viewed_image_path="artifacts/spicyentities-wave2-visual-reviews-20261223/images/08_gsa_iolp.png",
+            sample_limits=(
+                "Visually inspected retained XLSX originals (leases + companion buildings SHA-256 b4218dd3...): "
+                "confirmed zero lessor/UEI/tenant columns, M/D/YYYY date parsing (0 true inversions), and physical building non-minting."
+            ),
+            disposition="valid",
         )
     )
     lineage_entry_ref: str = "evaluation/lineage.md#gsa-iolp"

@@ -219,6 +219,17 @@ def extract_ofac_names(primary_names_json: object, names_json: object) -> tuple[
     return canonical, aliases
 
 
+_OFAC_LEI_TYPE_NAMES: frozenset[str] = frozenset({
+    "LEI",
+    "LEGAL ENTITY IDENTIFIER",
+    "LEGAL ENTITY NUMBER",
+})
+
+
+def _is_ofac_lei_type(id_type: str) -> bool:
+    return "LEI" in id_type or id_type in _OFAC_LEI_TYPE_NAMES
+
+
 def extract_ofac_institutional_leis(identifiers_json: object) -> list[str]:
     """Extract ONLY validated institutional LEIs from identifiers_json (zero personal ID PII)."""
     parsed = _safe_json_loads(identifiers_json)
@@ -233,7 +244,7 @@ def extract_ofac_institutional_leis(identifiers_json: object) -> list[str]:
         is_valid = _child_text(doc, "isValid").lower()
         if is_valid == "false":
             continue
-        if "LEI" in id_type or id_type == "LEGAL ENTITY IDENTIFIER":
+        if _is_ofac_lei_type(id_type):
             candidate = re.sub(r"[^A-Z0-9]", "", doc_num)
             if LEI_RE.fullmatch(candidate):
                 leis.add(candidate)
@@ -244,7 +255,7 @@ def extract_ofac_institutional_leis(identifiers_json: object) -> list[str]:
                 continue
             id_type = _clean_text(item.get("type") or item.get("id_type")).upper()
             doc_num = _clean_text(item.get("value") or item.get("documentNumber") or item.get("id_number")).upper()
-            if "LEI" in id_type or id_type == "LEGAL ENTITY IDENTIFIER":
+            if _is_ofac_lei_type(id_type):
                 candidate = re.sub(r"[^A-Z0-9]", "", doc_num)
                 if LEI_RE.fullmatch(candidate):
                     leis.add(candidate)
@@ -389,13 +400,16 @@ class OfacConnector:
     raw_visual_review_ref: RawVisualReviewRef = field(
         default_factory=lambda: RawVisualReviewRef(
             ticket_id="ss-wave2c-ofac",
-            review_doc_path="evaluation/visual-reviews/ofac-visual-review.md",
-            original_path="generations/ofac-sanctions/913afbe2206b2bcf1f89acecaa062a7bc0959f994cd7197d444db78ea1dfb05d/ofac_entity_observations.parquet",
-            original_sha256="fd2637dc35989f04959adc832419a6c3d42ff0ae494cbd8bf8a7c34cba586a9e",
-            locator_or_page="SDN_ENHANCED.XML#/*[1]/*[4]/*[117] (entity_id=4632,6824,4243)",
-            viewed_image_path="evaluation/visual-reviews/ofac-sample.png",
-            sample_limits="Live schema/AST audit across 20,121 observations (10,501 Entity, 1,556 Vessel, 343 Aircraft, 7,721 excluded Individual); full visual sign-off tracked for 2-INT Step 4.",
-            disposition="unresolved_gap",
+            review_doc_path="artifacts/spicyentities-wave2-visual-reviews-20261223/VISUAL-REVIEW.md",
+            original_path="corpora/spicyregs/raw/objects/sha256/09/09f9294dabe271155abbaa2ef66da31705706e823a5b918687ba8d28b63ec41d",
+            original_sha256="09f9294dabe271155abbaa2ef66da31705706e823a5b918687ba8d28b63ec41d",
+            locator_or_page="SDN_ENHANCED.XML#entity[@id=17013,7116,4632,4243,2676]",
+            viewed_image_path="artifacts/spicyentities-wave2-visual-reviews-20261223/images/04_ofac_sdn.png",
+            sample_limits=(
+                "Visually inspected raw SDN_ENHANCED.XML (member SHA-256 b74d8027...): fixed P1 "
+                "'Legal Entity Number' LEI label (186 LEIs); 7,541 Individual PII records excluded."
+            ),
+            disposition="corrected",
         )
     )
     lineage_entry_ref: str = "evaluation/lineage.md#treasury-ofac-sdn"

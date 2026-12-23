@@ -71,6 +71,7 @@ from spicyentities.relationships import (
     RL4_ISSUERS,
     RL4_METHOD,
     WEAK_ORG_MARKERS,
+    mention_identifier,
 )
 from spicyentities.rulings import S8_CONFIRMED_PERSONS, S8_REKINDED
 from spicyentities.sec_owner_kind import (
@@ -94,6 +95,8 @@ SEC_SECTION16_OFFICERS_DIRECTORS = "owner-sec-section16-officers-directors@2026-
 SEC_S16_CROSSLINK_METHOD = "sec-s16-civic-crosslink@v1"
 SEC_S16_CROSSLINK_CATEGORY = "sec-s16-civic-crosslink-review"
 SEC_S16_CROSSLINK_RULING = "sec-s16-civic-crosslink-review"
+SEC_S16_EXISTING_MERGE_CATEGORY = "sec-s16-existing-merge-2int"
+SEC_S16_EXISTING_MERGE_RULING = "sec-s16-existing-merge-2int"
 SEC_S16_BIO_PIN_KEY = "sec-s16-bio-corroboration"
 
 OwnerTier = Literal["entity", "trust", "person", "unknown"]
@@ -173,8 +176,14 @@ _HONORIFIC_TOKENS: frozenset[str] = frozenset({
     "esq",
     "md",
     "phd",
+    "ph",
     "jd",
     "cpa",
+    "cfa",
+    "mba",
+    "rn",
+    "do",
+    "dds",
 })
 _SUFFIX_TOKENS: frozenset[str] = frozenset({"jr", "sr", "ii", "iii", "iv", "v", "vi"})
 _SURNAME_PARTICLES: frozenset[str] = frozenset({
@@ -307,7 +316,9 @@ def _is_comma_trailing_affix(raw_name: str) -> bool:
     if "," not in raw_name:
         return False
     after_toks = normalize_name(raw_name.split(",", 1)[1]).split()
-    return bool(after_toks) and all(t in _SUFFIX_TOKENS or t in _HONORIFIC_TOKENS for t in after_toks)
+    return bool(after_toks) and all(
+        t in _SUFFIX_TOKENS or t in _HONORIFIC_TOKENS or t in ("d", "m", "j") for t in after_toks
+    )
 
 
 def parse_person_name_western(raw_name: str) -> ParsedPersonName | None:
@@ -448,12 +459,13 @@ def classify_sec_s16_owner(
     *,
     known_issuer_ciks: AbstractSet[str],
     known_sec_org_ciks: AbstractSet[str],
+    known_trust_org_ciks: AbstractSet[str] = frozenset(),
 ) -> SecS16OwnerDecision:
     """Classify an SEC reporting owner into the 4 fail-closed tiers ``entity|trust|person|unknown``.
 
     Reuses ``spicyentities.sec_owner_kind`` (``has_trust_or_family_marker``,
-    ``rl4_owner_org_classification``, ``classify_sec_owner``) plus ``rulings.S8_REKINDED``
-    and ``relationships.ORG_TOKENS`` / ``WEAK_ORG_MARKERS``.
+    ``rl4_owner_org_classification``, ``classify_sec_owner``) plus ``rulings.S8_REKINDED``,
+    ``rulings.S8_CONFIRMED_PERSONS``, and ``relationships.ORG_TOKENS`` / ``WEAK_ORG_MARKERS``.
     """
     cik = (owner_cik or "").strip()
     cleaned_names = tuple(sorted({(n or "").strip() for n in owner_names if (n or "").strip()}))
@@ -473,9 +485,10 @@ def classify_sec_s16_owner(
             reason="invalid_cik_or_blank_name",
         )
 
-    # Tier 1 (STRICT FAIL-CLOSED PRECEDENCE): Trust / GRAT / Estate / Family private vehicle.
-    # Evaluated FIRST across all names so no trust/family vehicle can ever be promoted to publishable.
-    if any(has_trust_or_family_marker(n) for n in cleaned_names):
+    # Tier 1 (STRICT FAIL-CLOSED PRECEDENCE): Known base sec_reporting_trust OR Trust / GRAT /
+    # Estate / Family private vehicle. Evaluated FIRST before ORG_TOKENS / classify_sec_owner so
+    # base trusts without literal "Trust"/"Family" words (e.g. "Private Holding Co") NEVER leak!
+    if cik in known_trust_org_ciks or any(has_trust_or_family_marker(n) for n in cleaned_names):
         return SecS16OwnerDecision(
             owner_cik=cik,
             tier="trust",
@@ -485,7 +498,27 @@ def classify_sec_s16_owner(
             source_system="sec",
             org_kind=KIND_TRUST,
             base_audience=INTERNAL,
-            reason="trust_grat_estate_or_family_vehicle",
+            reason=(
+                "known_base_trust_org"
+                if cik in known_trust_org_ciks
+                else "trust_grat_estate_or_family_vehicle"
+            ),
+        )
+
+    # P1-3: Owner-confirmed natural persons (rulings.S8_CONFIRMED_PERSONS) classify directly as
+    # tier="person" right after Tier 1 trust checks instead of falling into sec_owner_kind held/unknown.
+    if cik in S8_CONFIRMED_PERSONS:
+        clean_name, raw_alias = strip_sec_state_suffix(canonical_raw)
+        return SecS16OwnerDecision(
+            owner_cik=cik,
+            tier="person",
+            canonical_name=clean_name,
+            raw_alias=raw_alias,
+            entity_kind="person",
+            source_system="sec_person",
+            org_kind=None,
+            base_audience=INTERNAL,
+            reason="confirmed_natural_person_s8",
         )
 
     # Known owner-rekinded institutional organizations or strong ORG_TOKENS (already trust-checked above).
@@ -509,7 +542,6 @@ def classify_sec_s16_owner(
     needs_owner_kind_triage = (
         is_known_org
         or len(cleaned_names) > 1
-        or cik in S8_CONFIRMED_PERSONS
         or any(_WEAK_ORG_MARKERS_RE.search(n) for n in cleaned_names)
     )
     if needs_owner_kind_triage:
@@ -616,9 +648,13 @@ def _clean_role_detail(role_details: Sequence[str] | None) -> str | None:
 class _BaseCivicState:
     publishable_issuer_ciks: set[str]
     known_sec_org_ciks: set[str]
+    known_trust_org_ciks: set[str]
+    known_nonpub_sec_org_ciks: set[str]
     issuer_cik_to_org_id: dict[str, str]
     quarantined_sec_person_ciks: set[str]
     existing_sec_person_ciks: set[str]
+    sec_person_cik_to_person_id: dict[str, str]
+    person_ids_with_sec_person: set[str]
     existing_sec_org_ciks: set[str]
     # All active publishable spine people (for collision detection across ALL roles)
     all_pub_people_by_fl: dict[tuple[str, str], dict[str, list[ParsedPersonName]]]
@@ -685,12 +721,13 @@ def _load_base_civic_state(ctx: ConnectorContext) -> _BaseCivicState:
 
         as_of_iso = ctx.as_of.isoformat()
 
-        # 1. SEC issuer & org CIKs in base (redirect-aware).
+        # 1. SEC issuer & org CIKs in base (redirect-aware, preserving org_kind & audience walls!).
         sec_org_rows = con.execute(
             """
             SELECT
                 i.source_identifier AS cik,
                 COALESCE(r.current_id, i.org_id) AS org_id,
+                o.org_kind,
                 o.status,
                 o.audience AS org_audience,
                 i.audience AS id_audience,
@@ -706,21 +743,30 @@ def _load_base_civic_state(ctx: ConnectorContext) -> _BaseCivicState:
 
         publishable_issuer_ciks: set[str] = set()
         known_sec_org_ciks: set[str] = set()
+        known_trust_org_ciks: set[str] = set()
+        known_nonpub_sec_org_ciks: set[str] = set()
         issuer_cik_to_org_id: dict[str, str] = {}
         existing_sec_org_ciks: set[str] = set()
-        for cik, org_id, status, org_aud, id_aud, is_curr_id in sec_org_rows:
+        for cik, org_id, org_kind, status, org_aud, id_aud, is_curr_id in sec_org_rows:
             existing_sec_org_ciks.add(cik)
+            if org_kind == KIND_TRUST:
+                known_trust_org_ciks.add(cik)
+                known_nonpub_sec_org_ciks.add(cik)
+                continue
             if status in ("active", "inactive"):
-                known_sec_org_ciks.add(cik)
                 issuer_cik_to_org_id[cik] = org_id
                 if org_aud == PUBLISHABLE and id_aud == PUBLISHABLE and is_curr_id:
+                    known_sec_org_ciks.add(cik)
                     publishable_issuer_ciks.add(cik)
+                else:
+                    known_nonpub_sec_org_ciks.add(cik)
 
         # 2. Existing sec_person CIKs and quarantined/retired sec_person CIKs.
         sec_person_rows = con.execute(
             """
             SELECT
                 i.source_identifier AS cik,
+                COALESCE(r.current_id, i.person_id) AS person_id,
                 p.status,
                 (i.valid_from IS NULL OR i.valid_from <= CAST(? AS DATE))
                   AND (i.valid_through IS NULL OR i.valid_through >= CAST(? AS DATE)) AS is_current_id
@@ -732,9 +778,15 @@ def _load_base_civic_state(ctx: ConnectorContext) -> _BaseCivicState:
             [as_of_iso, as_of_iso],
         ).fetchall()
         existing_sec_person_ciks: set[str] = set()
+        sec_person_cik_to_person_id: dict[str, str] = {}
+        person_ids_with_sec_person: set[str] = set()
         quarantined_sec_person_ciks: set[str] = set()
-        for cik, status, is_curr_id in sec_person_rows:
+        for cik, pid, status, is_curr_id in sec_person_rows:
             existing_sec_person_ciks.add(cik)
+            if pid:
+                sec_person_cik_to_person_id[cik] = pid
+                if is_curr_id:
+                    person_ids_with_sec_person.add(pid)
             if status not in ("active", "inactive") or not is_curr_id:
                 quarantined_sec_person_ciks.add(cik)
 
@@ -915,9 +967,13 @@ def _load_base_civic_state(ctx: ConnectorContext) -> _BaseCivicState:
         return _BaseCivicState(
             publishable_issuer_ciks=publishable_issuer_ciks,
             known_sec_org_ciks=known_sec_org_ciks,
+            known_trust_org_ciks=known_trust_org_ciks,
+            known_nonpub_sec_org_ciks=known_nonpub_sec_org_ciks,
             issuer_cik_to_org_id=issuer_cik_to_org_id,
             quarantined_sec_person_ciks=quarantined_sec_person_ciks,
             existing_sec_person_ciks=existing_sec_person_ciks,
+            sec_person_cik_to_person_id=sec_person_cik_to_person_id,
+            person_ids_with_sec_person=person_ids_with_sec_person,
             existing_sec_org_ciks=existing_sec_org_ciks,
             all_pub_people_by_fl=all_pub_people_by_fl,
             surname_freq=surname_freq,
@@ -1000,25 +1056,27 @@ class SecSection16Connector:
     edges_pin_key: str = RL4_EDGES
     issuers_pin_key: str = RL4_ISSUERS
     bio_corroboration_pin_key: str = SEC_S16_BIO_PIN_KEY
+    input_pins: Mapping[str, ConnectorInputPin] = field(default_factory=dict)
 
     def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
-        if self.edges_pin_key not in ctx.input_pins:
+        effective_pins: dict[str, ConnectorInputPin] = {**self.input_pins, **ctx.input_pins}
+        if self.edges_pin_key not in effective_pins:
             raise ConnectorEngineError(
                 f"Connector {self.name!r} requires input pin {self.edges_pin_key!r} in ctx.input_pins"
             )
 
-        edges_pin = ctx.input_pins[self.edges_pin_key]
+        edges_pin = effective_pins[self.edges_pin_key]
         _enforce_input_pin_statutory_wall(edges_pin, connector_name=self.name)
         edges_sha, _ = verify_input_pin(edges_pin)
         used_pins: list[ConnectorInputPin] = [edges_pin]
 
-        issuers_pin = ctx.input_pins.get(self.issuers_pin_key)
+        issuers_pin = effective_pins.get(self.issuers_pin_key)
         if issuers_pin is not None:
             _enforce_input_pin_statutory_wall(issuers_pin, connector_name=self.name)
             verify_input_pin(issuers_pin)
             used_pins.append(issuers_pin)
 
-        bio_pin = ctx.input_pins.get(self.bio_corroboration_pin_key)
+        bio_pin = effective_pins.get(self.bio_corroboration_pin_key)
         bio_sha: str | None = None
         if bio_pin is not None:
             _enforce_input_pin_statutory_wall(bio_pin, connector_name=self.name)
@@ -1045,7 +1103,12 @@ class SecSection16Connector:
             if issuers_pin is not None:
                 _register_parquet_safe(con, "rl4_issuers", issuers_pin.path)
                 for (icik,) in con.execute("SELECT DISTINCT source_identifier FROM rl4_issuers").fetchall():
-                    if icik and _CIK_RE.fullmatch(icik):
+                    if (
+                        icik
+                        and _CIK_RE.fullmatch(icik)
+                        and icik not in base_state.known_trust_org_ciks
+                        and icik not in base_state.known_nonpub_sec_org_ciks
+                    ):
                         known_issuer_ciks.add(icik)
 
             # Aggregate owner names and role types per reporting owner CIK (excluding self-edges).
@@ -1115,6 +1178,7 @@ class SecSection16Connector:
                 rel_types or (),
                 known_issuer_ciks=known_issuer_ciks,
                 known_sec_org_ciks=base_state.known_sec_org_ciks,
+                known_trust_org_ciks=base_state.known_trust_org_ciks,
             )
 
         # Step 2: Determine which tier="person" (`sec_person`) owners hold >= 1 qualifying
@@ -1211,7 +1275,22 @@ class SecSection16Connector:
                 ),
             })
 
-        # Step 3: Emit entity_obs and label_claim.
+        # Step 3: Corroborated revolving-door cross-link (`sec_person` <-> publishable civic spine people).
+        # Computed BEFORE emitting entity_obs so new Rule (i)/(ii) cross-linked sec_person CIKs attach
+        # directly onto the matched civic spine entity via id_claim (avoiding a separate entity_obs and
+        # ensuring guard:positive-judgement-applied sees both sides on the SAME entity_id!).
+        id_claim_rows, jq_rows, attached_sec_person_ciks = self._build_civic_crosslinks(
+            ctx=ctx,
+            decisions=decisions,
+            qualifying_pub_ciks=qualifying_pub_officers_directors,
+            sec_person_issuer_org_ids=sec_person_issuer_org_ids,
+            base_state=base_state,
+            bio_corroborations=bio_corroborations,
+            edges_sha=edges_sha,
+            bio_sha=bio_sha,
+        )
+
+        # Step 4: Emit entity_obs and label_claim.
         entity_obs_rows: list[dict[str, Any]] = []
         label_claim_rows: list[dict[str, Any]] = []
 
@@ -1229,6 +1308,9 @@ class SecSection16Connector:
                 # HARD PRIVACY WALL: trusts, GRATs, estates, and family vehicles ALWAYS stay internal.
                 audience = INTERNAL
                 role_or_kind = KIND_TRUST
+            elif cik in base_state.known_nonpub_sec_org_ciks:
+                audience = INTERNAL
+                role_or_kind = KIND_CORP
             else:
                 audience = PUBLISHABLE
                 role_or_kind = KIND_CORP
@@ -1237,30 +1319,33 @@ class SecSection16Connector:
             if not norm_name:
                 continue
 
-            ruling_tag = (
-                f";audience_ruling={SEC_SECTION16_OFFICERS_DIRECTORS}"
-                if dec.tier == "person" and audience == PUBLISHABLE
-                else ""
-            )
-            entity_obs_rows.append({
-                "obs_key": f"sec_s16:{dec.source_system}:{cik}",
-                "entity_kind": dec.entity_kind,
-                "anchor_system": dec.source_system,
-                "anchor_identifier": cik,
-                "canonical_name": dec.canonical_name,
-                "normalized_name": norm_name,
-                "role_or_kind": role_or_kind,
-                "parent_anchor_system": None,
-                "parent_anchor_identifier": None,
-                "state": None,
-                "country": None,
-                "birth_year": None,
-                "status": "active",
-                "audience": audience,
-                "mint_tier": "tier1_minted",
-                "source_sha256": edges_sha,
-                "evidence_locator": f"rl4_standing_role_edges.parquet#owner_cik={cik}{ruling_tag}",
-            })
+            # P0-2: Skip standalone entity_obs when this new sec_person CIK is attached onto an
+            # existing publishable civic spine entity via id_claim (both sides share one entity_id!).
+            if not (dec.tier == "person" and cik in attached_sec_person_ciks):
+                ruling_tag = (
+                    f";audience_ruling={SEC_SECTION16_OFFICERS_DIRECTORS}"
+                    if dec.tier == "person" and audience == PUBLISHABLE
+                    else ""
+                )
+                entity_obs_rows.append({
+                    "obs_key": f"sec_s16:{dec.source_system}:{cik}",
+                    "entity_kind": dec.entity_kind,
+                    "anchor_system": dec.source_system,
+                    "anchor_identifier": cik,
+                    "canonical_name": dec.canonical_name,
+                    "normalized_name": norm_name,
+                    "role_or_kind": role_or_kind,
+                    "parent_anchor_system": None,
+                    "parent_anchor_identifier": None,
+                    "state": None,
+                    "country": None,
+                    "birth_year": None,
+                    "status": "active",
+                    "audience": audience,
+                    "mint_tier": "tier1_minted",
+                    "source_sha256": edges_sha,
+                    "evidence_locator": f"rl4_standing_role_edges.parquet#owner_cik={cik}{ruling_tag}",
+                })
 
             if dec.tier == "person" and dec.raw_alias and dec.raw_alias != dec.canonical_name:
                 label_claim_rows.append({
@@ -1275,21 +1360,22 @@ class SecSection16Connector:
                     "source_sha256": edges_sha,
                 })
 
-        # Step 4: Emit rel_claim with fail-closed audience wall.
+        # Step 5: Emit rel_claim with fail-closed audience wall.
         rel_claim_rows: list[dict[str, Any]] = []
-        trust_ciks = {cik for cik, d in decisions.items() if d.tier == "trust"}
+        trust_ciks = {cik for cik, d in decisions.items() if d.tier == "trust"} | base_state.known_trust_org_ciks
         for edge in valid_edges:
             dec = edge["decision"]
             owner_cik = edge["owner_cik"]
             rel_type = edge["relationship_type"]
             issuer_is_pub = edge["issuer_is_pub"]
+            owner_is_nonpub_org = owner_cik in base_state.known_nonpub_sec_org_ciks or owner_cik in trust_ciks
 
             if rel_type in ("insider_other_role_of", "former_insider_role_of"):
                 edge_audience = INTERNAL
             elif rel_type == "ten_percent_owner_of":
                 # HARD PRIVACY WALL: natural-person sec_person AND trust/family-vehicle 10% owners
                 # ALWAYS stay internal_evidence_only, EVEN IF the same person is an officer/director elsewhere!
-                if dec.tier == "entity" and dec.source_system == "sec" and issuer_is_pub:
+                if dec.tier == "entity" and dec.source_system == "sec" and not owner_is_nonpub_org and issuer_is_pub:
                     edge_audience = PUBLISHABLE
                 else:
                     edge_audience = INTERNAL
@@ -1300,7 +1386,7 @@ class SecSection16Connector:
                         if (owner_cik in qualifying_pub_officers_directors and issuer_is_pub)
                         else INTERNAL
                     )
-                elif dec.tier == "entity":
+                elif dec.tier == "entity" and not owner_is_nonpub_org:
                     edge_audience = PUBLISHABLE if issuer_is_pub else INTERNAL
                 else:
                     edge_audience = INTERNAL
@@ -1332,25 +1418,17 @@ class SecSection16Connector:
                 "source_sha256": edges_sha,
             })
 
-        # Step 5: Corroborated revolving-door cross-link (`sec_person` <-> publishable civic spine people).
-        jq_rows = self._build_civic_crosslinks(
-            ctx=ctx,
-            decisions=decisions,
-            qualifying_pub_ciks=qualifying_pub_officers_directors,
-            sec_person_issuer_org_ids=sec_person_issuer_org_ids,
-            base_state=base_state,
-            bio_corroborations=bio_corroborations,
-            edges_sha=edges_sha,
-            bio_sha=bio_sha,
-        )
-
         # Materialize strictly typed Arrow tables.
         entity_obs_tbl = (
             pa.Table.from_pylist(entity_obs_rows, schema=ENTITY_OBS_SCHEMA)
             if entity_obs_rows
             else ENTITY_OBS_SCHEMA.empty_table()
         )
-        id_claim_tbl = ID_CLAIM_SCHEMA.empty_table()
+        id_claim_tbl = (
+            pa.Table.from_pylist(id_claim_rows, schema=ID_CLAIM_SCHEMA)
+            if id_claim_rows
+            else ID_CLAIM_SCHEMA.empty_table()
+        )
         rel_claim_tbl = (
             pa.Table.from_pylist(rel_claim_rows, schema=REL_CLAIM_SCHEMA)
             if rel_claim_rows
@@ -1402,7 +1480,7 @@ class SecSection16Connector:
         bio_corroborations: Mapping[tuple[str, str, str], str],
         edges_sha: str,
         bio_sha: str | None,
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[str]]:
         created_at = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
         actor = f"connector:{self.name}@{self.version}"
 
@@ -1449,23 +1527,29 @@ class SecSection16Connector:
                 for pid in compat_civic:
                     pid_to_ciks[pid].add(cik)
 
-        rows: list[dict[str, Any]] = []
+        id_claim_rows: list[dict[str, Any]] = []
+        jq_rows: list[dict[str, Any]] = []
+        attached_sec_person_ciks: set[str] = set()
+
         for cik in sorted(cik_candidates):
             compat_civic = cik_candidates[cik]
             all_hits = cik_all_pub_hits[cik]
+            # P0-3: Key held cross-link review_queue items on a person_mention handle so
+            # sec_person:cik stays free to mint as its own standalone publishable officer/director!
+            crosslink_handle = mention_identifier("sec-s16-crosslink", cik)
 
             # Multi-target tie across publishable spine people (Wave 1B Addendum #2: NEVER break ties!).
+            # P1-2: Leave right_source_system/right_source_identifier NULL so innocent civic anchors
+            # are never poisoned into connector_engine open_held_keys!
             if len(all_hits) > 1:
                 sorted_pids = sorted(all_hits)
-                first_civic_pid = sorted(compat_civic)[0]
-                target_info = base_state.civic_people[first_civic_pid]
-                rows.append({
+                jq_rows.append({
                     "record_kind": "review_queue",
                     "entity_kind": "person",
-                    "left_source_system": "sec_person",
-                    "left_source_identifier": cik,
-                    "right_source_system": target_info["anchor_system"],
-                    "right_source_identifier": target_info["anchor_identifier"],
+                    "left_source_system": "person_mention",
+                    "left_source_identifier": crosslink_handle,
+                    "right_source_system": None,
+                    "right_source_identifier": None,
                     "verdict_or_proposed": "positive",
                     "evidence_grade": None,
                     "method_version": SEC_S16_CROSSLINK_METHOD,
@@ -1473,7 +1557,7 @@ class SecSection16Connector:
                     "created_at": created_at,
                     "retracted_at": None,
                     "rationale_or_detail": (
-                        f"ambiguous multi-target namesake collision across {len(sorted_pids)} "
+                        f"sec_person={cik}; ambiguous multi-target namesake collision across {len(sorted_pids)} "
                         f"publishable spine people: {','.join(sorted_pids[:5])}"
                     ),
                     "audience": INTERNAL,
@@ -1492,14 +1576,15 @@ class SecSection16Connector:
             tid = target_info["anchor_identifier"]
 
             # Reverse multi-source collision: >= 2 SEC CIKs match the same spine person -> hold!
+            # P0-3 + P1-2: person_mention handle + right=None so neither sec_person nor civic anchor is poisoned.
             if len(pid_to_ciks[pid]) > 1:
-                rows.append({
+                jq_rows.append({
                     "record_kind": "review_queue",
                     "entity_kind": "person",
-                    "left_source_system": "sec_person",
-                    "left_source_identifier": cik,
-                    "right_source_system": tsys,
-                    "right_source_identifier": tid,
+                    "left_source_system": "person_mention",
+                    "left_source_identifier": crosslink_handle,
+                    "right_source_system": None,
+                    "right_source_identifier": None,
                     "verdict_or_proposed": "positive",
                     "evidence_grade": None,
                     "method_version": SEC_S16_CROSSLINK_METHOD,
@@ -1507,7 +1592,8 @@ class SecSection16Connector:
                     "created_at": created_at,
                     "retracted_at": None,
                     "rationale_or_detail": (
-                        f"ambiguous multi-CIK collision onto {pid} ({len(pid_to_ciks[pid])} sec_person CIKs)"
+                        f"sec_person={cik}; ambiguous multi-CIK collision onto {pid} ({tsys}:{tid}; "
+                        f"{len(pid_to_ciks[pid])} sec_person CIKs)"
                     ),
                     "audience": INTERNAL,
                     "category": SEC_S16_CROSSLINK_CATEGORY,
@@ -1517,6 +1603,10 @@ class SecSection16Connector:
                     "ruling": SEC_S16_CROSSLINK_RULING,
                     "source_sha256": edges_sha,
                 })
+                continue
+
+            # Already attached to the exact same entity in base -> nothing to emit.
+            if base_state.sec_person_cik_to_person_id.get(cik) == pid:
                 continue
 
             # Respect active negative judgements and open holds in base.
@@ -1550,8 +1640,62 @@ class SecSection16Connector:
                     )
                 if rule_ii_ok:
                     basis_parts.append(f"rule_ii:{bio_source}")
+                basis_text = "; ".join(basis_parts)
                 pin_sha = bio_sha if (rule_ii_ok and not rule_i_ok and bio_sha is not None) else edges_sha
-                rows.append({
+                crosslink_loc = (
+                    f"sec-dera:insider_transactions_form345@sha256:{edges_sha}#crosslink:{cik}:{tsys}:{tid}"
+                )
+
+                # P0-2: Existing base sec_person entity already minted in seed-v68 (or target already holds
+                # another once_per_entity sec_person CIK) cannot be merged in-place without a 2-INT redirect!
+                # Queue cleanly for 2-INT merge/promotion instead of emitting an unapplied cross-entity positive.
+                if cik in base_state.existing_sec_person_ciks or pid in base_state.person_ids_with_sec_person:
+                    jq_rows.append({
+                        "record_kind": "review_queue",
+                        "entity_kind": "person",
+                        "left_source_system": "person_mention",
+                        "left_source_identifier": crosslink_handle,
+                        "right_source_system": None,
+                        "right_source_identifier": None,
+                        "verdict_or_proposed": "positive",
+                        "evidence_grade": "E4",
+                        "method_version": SEC_S16_CROSSLINK_METHOD,
+                        "actor": actor,
+                        "created_at": created_at,
+                        "retracted_at": None,
+                        "rationale_or_detail": (
+                            f"sec_person={cik}; existing_base_merge_target={tsys}:{tid} ({pid}); {basis_text}"
+                        ),
+                        "audience": INTERNAL,
+                        "category": SEC_S16_EXISTING_MERGE_CATEGORY,
+                        "reason": "corroborated cross-link touches existing base sec_person; requires 2-INT redirect merge",
+                        "locator": f"sec-dera:insider_transactions_form345@sha256:{edges_sha}#crosslink-existing:{cik}:{tsys}:{tid}",
+                        "disposition": "held",
+                        "ruling": SEC_S16_EXISTING_MERGE_RULING,
+                        "source_sha256": pin_sha,
+                    })
+                    continue
+
+                # P0-2: New sec_person CIK -> attach via id_claim directly onto the matched civic anchor
+                # (and omit standalone entity_obs) so both sides share ONE entity_id and pass
+                # guard:positive-judgement-applied cleanly inside connector_engine!
+                attached_sec_person_ciks.add(cik)
+                id_claim_rows.append({
+                    "entity_kind": "person",
+                    "anchor_system": tsys,
+                    "anchor_identifier": tid,
+                    "source_system": "sec_person",
+                    "source_identifier": cik,
+                    "is_primary": False,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "audience": PUBLISHABLE,
+                    "evidence_grade": "E4",
+                    "method_version": SEC_S16_CROSSLINK_METHOD,
+                    "source_sha256": pin_sha,
+                    "evidence_locator": crosslink_loc,
+                })
+                jq_rows.append({
                     "record_kind": "judgement",
                     "entity_kind": "person",
                     "left_source_system": "sec_person",
@@ -1564,24 +1708,26 @@ class SecSection16Connector:
                     "actor": actor,
                     "created_at": created_at,
                     "retracted_at": None,
-                    "rationale_or_detail": "; ".join(basis_parts),
+                    "rationale_or_detail": basis_text,
                     "audience": PUBLISHABLE,
                     "category": None,
                     "reason": None,
-                    "locator": f"sec-dera:insider_transactions_form345@sha256:{edges_sha}#crosslink:{cik}:{tsys}:{tid}",
+                    "locator": crosslink_loc,
                     "disposition": None,
                     "ruling": None,
                     "source_sha256": pin_sha,
                 })
             else:
                 # Zero uncorroborated name-only merges: 1:1 exact-name hits route to held review_queue!
-                rows.append({
+                # P0-3: Keyed on person_mention handle with right=None so sec_person:cik mints cleanly
+                # as its own publishable officer/director AND (tsys, tid) is never poisoned in open_held_keys.
+                jq_rows.append({
                     "record_kind": "review_queue",
                     "entity_kind": "person",
-                    "left_source_system": "sec_person",
-                    "left_source_identifier": cik,
-                    "right_source_system": tsys,
-                    "right_source_identifier": tid,
+                    "left_source_system": "person_mention",
+                    "left_source_identifier": crosslink_handle,
+                    "right_source_system": None,
+                    "right_source_identifier": None,
                     "verdict_or_proposed": "positive",
                     "evidence_grade": None,
                     "method_version": SEC_S16_CROSSLINK_METHOD,
@@ -1589,6 +1735,7 @@ class SecSection16Connector:
                     "created_at": created_at,
                     "retracted_at": None,
                     "rationale_or_detail": (
+                        f"sec_person={cik}; candidate_target={tsys}:{tid} ({pid}); "
                         f"1:1 compatible name match without Rule (i)/(ii) corroboration "
                         f"(exact_middle={exact_full_middle}, exact_suffix={exact_suffix}, "
                         f"surname_freq={surname_n}, shared_orgs={len(shared_orgs)})"
@@ -1602,7 +1749,7 @@ class SecSection16Connector:
                     "source_sha256": edges_sha,
                 })
 
-        return rows
+        return id_claim_rows, jq_rows, attached_sec_person_ciks
 
     @staticmethod
     def _assert_section16_privacy_invariants(
@@ -1645,6 +1792,8 @@ __all__ = [
     "SEC_S16_CROSSLINK_CATEGORY",
     "SEC_S16_CROSSLINK_METHOD",
     "SEC_S16_CROSSLINK_RULING",
+    "SEC_S16_EXISTING_MERGE_CATEGORY",
+    "SEC_S16_EXISTING_MERGE_RULING",
     "SEC_SECTION16_OFFICERS_DIRECTORS",
     "OwnerTier",
     "ParsedPersonName",

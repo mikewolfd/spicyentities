@@ -1,18 +1,29 @@
-"""Unit tests for Wave 2B IRS Section 527 governance connector (`connectors/irs527_gov.py`)."""
+"""Unit and Stage 4 connector_engine integration tests for Wave 2B IRS Section 527 (`connectors/irs527_gov.py`)."""
 
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import date
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
+import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from ddk.catalog import build_catalog as ddk_build_catalog
 
-from spicyentities.connector_engine import StatutoryWallViolationError
+from spicyentities import connector_engine, connector_spec, guards, rulings
+from spicyentities.base_snapshot import freeze_base_snapshot, load_base_snapshot
+from spicyentities.build import build_seed_release, write_catalog_declarations
+from spicyentities.connector_engine import (
+    EngineOptions,
+    StatutoryWallViolationError,
+    _validate_connector_output_duckdb,
+    run_connectors,
+)
 from spicyentities.connector_spec import (
     CONNECTOR_SCHEMAS,
     ConnectorContext,
@@ -30,11 +41,113 @@ from spicyentities.connectors.irs527_gov import (
     IRS527_RELATED_ASSERTER,
     Irs527GovernanceConnector,
     clean_irs527_text,
+    parse_527_person_name,
     parse_safe_irs527_date,
 )
+from spicyentities.ddk_backend import DdkSeedCatalogBackend
+from spicyentities.fixtures import write_fixture_ledger
 from spicyentities.names import normalize_name
+from spicyentities.rulings import PUBLIC_FEDERAL_RECORDS, Ruling
 
 AS_OF = date(2026, 12, 23)
+
+
+class _OfflineDdkBackend(DdkSeedCatalogBackend):
+    def compile_quality_counters(self, schema: Any, table_name: str) -> dict[str, Any]:
+        return {"queries": [], "rules": []}
+
+    def execute_job(
+        self,
+        docspec_bin: str,
+        limits: Any,
+        *,
+        evidence_dir: Path,
+        timeout: int,
+        job_spec: Any,
+        input_digests: Any,
+        spec_path: Path,
+    ) -> dict[str, Any]:
+        for out in job_spec["outputs"]:
+            cols = out["settings"]["columns"]
+            out_path = Path(out["path"])
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            pq.write_table(pa.table({c: pa.array([], type=pa.string()) for c in cols}), out_path)
+        return {"status": "succeeded", "queries": []}
+
+    def build_catalog(
+        self,
+        project_path: Path,
+        *,
+        metadata: Path,
+        metadata_adapter: str,
+        required_groups: tuple[str, ...],
+        exports: tuple[str, ...],
+        output: Path,
+        current_selection: tuple[str, str],
+        permitted_roots: tuple[Path, ...],
+        docspec: str,
+        docspec_limits: Any,
+        docspec_evidence_dir: Path,
+    ) -> Any:
+        return ddk_build_catalog(
+            project_path,
+            metadata=metadata,
+            metadata_adapter=metadata_adapter,
+            required_groups=(),
+            exports=exports,
+            output=output,
+            current_selection=current_selection,
+            permitted_roots=permitted_roots,
+        )
+
+
+def _load_stream_2b_fragment() -> dict[str, Any]:
+    frag_path = (
+        Path(__file__).resolve().parents[1]
+        / "src/spicyentities/connectors/fragments/stream_2b.json"
+    )
+    return json.loads(frag_path.read_text(encoding="utf-8"))
+
+
+def _apply_stream_2b_registry_patch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Apply stream_2b.json's declarative guards + rulings additions for pre-2-INT engine tests."""
+    frag = _load_stream_2b_fragment()
+    patched_rel_types = dict(guards.RELATIONSHIP_TYPES)
+    for rtype, spec in frag["guards_py"]["relationship_types_add"].items():
+        patched_rel_types[rtype] = (tuple(spec["subjects"]), tuple(spec["objects"]))
+    for rtype, ext in frag["guards_py"]["relationship_types_extend"].items():
+        orig_s, orig_o = patched_rel_types[rtype]
+        patched_rel_types[rtype] = (
+            tuple(dict.fromkeys((*orig_s, *ext.get("subjects_add", ())))),
+            tuple(dict.fromkeys((*orig_o, *ext.get("objects_add", ())))),
+        )
+    patched_asserters = {
+        **guards.RELATIONSHIP_ASSERTERS,
+        **frag["guards_py"]["relationship_asserters_add"],
+    }
+    patched_aud = {
+        **guards.RELATIONSHIP_AUDIENCE_RULES,
+        **{
+            k: PUBLIC_FEDERAL_RECORDS
+            for k in frag["guards_py"]["relationship_audience_rules_add"]
+        },
+    }
+    patched_contrib = tuple(
+        dict.fromkeys((*guards.CONTRIBUTION_TABLE_PATTERNS, *frag["guards_py"]["contribution_table_patterns_add"]))
+    )
+    patched_rulings = dict(rulings.RULINGS)
+    for rid, spec in frag["rulings_py"]["rulings_add"].items():
+        patched_rulings[rid] = Ruling(spec["section"], spec["disposition"], spec["text"])
+
+    for mod in (guards, connector_spec, connector_engine):
+        monkeypatch.setattr(mod, "RELATIONSHIP_TYPES", patched_rel_types)
+        monkeypatch.setattr(mod, "RELATIONSHIP_ASSERTERS", patched_asserters)
+    monkeypatch.setattr(guards, "RELATIONSHIP_AUDIENCE_RULES", patched_aud)
+    monkeypatch.setattr(connector_engine, "RELATIONSHIP_AUDIENCE_RULES", patched_aud)
+    monkeypatch.setattr(guards, "CONTRIBUTION_TABLE_PATTERNS", patched_contrib)
+    monkeypatch.setattr(connector_engine, "CONTRIBUTION_TABLE_PATTERNS", patched_contrib)
+    monkeypatch.setattr(rulings, "RULINGS", patched_rulings)
+    monkeypatch.setattr(connector_engine, "RULINGS", patched_rulings)
 
 
 def _pin_parquet(tmp_dir: Path, rel_path: str, table: pa.Table, *, system: str) -> ConnectorInputPin:
@@ -198,7 +311,7 @@ def _directors_table(rows: list[dict[str, Any]]) -> pa.Table:
                 "ein": r["ein"],
                 "entity_name": r["entity_name"],
                 "entity_title": r.get("title", "Director"),
-                "entity_address_1": r.get("addr", "999 Private Home Ave"),  # MUST NEVER be emitted!
+                "entity_address_1": r.get("addr", "999 Private Home Ave"),
                 "observed_at": r.get("observed_at", "2026-11-25T00:00:00Z"),
             }
             for r in rows
@@ -274,24 +387,27 @@ def test_irs527_spec_placeholders_and_stream_2b_manifest() -> None:
     conn = Irs527GovernanceConnector()
     assert isinstance(conn, ConnectorSpec)
 
-    # Literal placeholder hygiene checks!
-    for bad in ("same", "SAME", "Same as above", "same as mailing", "no@email", "no@email.com", "NONE", "N/A", "See Attached", "not applicable", "test@example.org", "  "):
+    for bad in (
+        "same", "SAME", "Same as above", "same as mailing", "no@email",
+        "no@email.com", "NONE", "N/A", "See Attached", "not applicable",
+        "test@example.org", "  ",
+    ):
         assert clean_irs527_text(bad) is None, f"Placeholder {bad!r} must strip to None"
     assert clean_irs527_text("  Executive   Director ") == "Executive Director"
 
-    # Safe date hygiene checks!
+    # P2: Trailing credentials (MBA, CFA, DO, Esq.) parsed cleanly!
+    for raw in ("Jordan Alexander Reid, MBA", "Jordan Alexander Reid, CFA", "Jordan Alexander Reid, DO"):
+        p = parse_527_person_name(raw)
+        assert p is not None and (p.first, p.middle, p.last) == ("jordan", "alexander", "reid")
+
     for bad_date in (None, "", "00000000", "0000-00-00", "9999-12-31", "1900-01-01", "same", "2099-01-01"):
         assert parse_safe_irs527_date(bad_date, max_valid_date=date(2027, 12, 31)) is None
     assert parse_safe_irs527_date("20240115", max_valid_date=date(2027, 12, 31)) == date(2024, 1, 15)
     assert parse_safe_irs527_date("2025-06-30T12:00:00Z", max_valid_date=date(2027, 12, 31)) == date(2025, 6, 30)
 
-    frag_path = (
-        Path(__file__).resolve().parents[1]
-        / "src/spicyentities/connectors/fragments/stream_2b.json"
-    )
-    frag = json.loads(frag_path.read_text(encoding="utf-8"))
+    frag = _load_stream_2b_fragment()
     contrib_pats = set(frag["guards_py"]["contribution_table_patterns_add"])
-    assert {"irs527_contribution%", "irs527_form8872%"} <= contrib_pats
+    assert {"irs527_contribution%", "irs527_form8872%", "%8872%"} <= contrib_pats
     assert IRS527_DIRECTOR_REL_TYPE in frag["guards_py"]["relationship_types_add"]
     assert frag["guards_py"]["relationship_asserters_add"][IRS527_DIRECTORS_ASSERTER] == "irs527_directors"
     assert frag["guards_py"]["relationship_asserters_add"][IRS527_RELATED_ASSERTER] == "irs527_related_entities"
@@ -350,46 +466,38 @@ def test_irs527_hard_statutory_wall_refuses_smuggled_contributor_columns(tmp_pat
         Irs527GovernanceConnector().extract(ctx)
 
 
-def test_irs527_directors_related_entities_and_placeholder_hygiene(tmp_path: Path) -> None:
+def test_irs527_directors_related_entities_and_placeholder_hygiene(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _apply_stream_2b_registry_patch(monkeypatch)
     base_tables = _write_base_tables(tmp_path / "base")
 
     form8871 = _form8871_table([
         {"form_id": "F100", "ein": "451234567", "org_name": "Civic Action 527 Fund", "est_date": date(2022, 3, 1), "mat_date": None, "bypass": "0"},
         {"form_id": "F101", "ein": "451234567", "org_name": "Civic Action 527 Fund", "est_date": date(2022, 3, 1), "mat_date": date(2024, 5, 10), "bypass": "0"},
-        {"form_id": "F102", "ein": "451234567", "org_name": "Civic Action 527 Fund", "est_date": date(2023, 1, 1), "bypass": "1"},  # related_entity_bypass=1!
+        {"form_id": "F102", "ein": "451234567", "org_name": "Civic Action 527 Fund", "est_date": date(2023, 1, 1), "bypass": "1"},
     ])
     directors = _directors_table([
-        # 1. Corroborated publishable legislator across 2 Form 8871 filings (trailing ", Esq." & title "same" stripped on F101!) -> 1 collapsed episode!
         {"form_id": "F100", "dir_id": "1", "org_name": "Civic Action 527 Fund", "ein": "451234567", "entity_name": "Jordan Alexander Reid, Esq.", "title": "Chair"},
         {"form_id": "F101", "dir_id": "2", "org_name": "Civic Action 527 Fund", "ein": "451234567", "entity_name": "Reid, Jordan Alexander", "title": "same"},
-        # Blank/placeholder date row with no valid form8871 date -> skipped safely!
         {"form_id": "F999", "dir_id": "10", "org_name": "Civic Action 527 Fund", "ein": "451234567", "entity_name": "Jordan Alexander Reid", "title": "Chair", "observed_at": "00000000"},
-        # 2. Literal placeholder names ("same", "no@email") -> skipped!
         {"form_id": "F100", "dir_id": "3", "org_name": "Civic Action 527 Fund", "ein": "451234567", "entity_name": "same", "title": "Treasurer"},
         {"form_id": "F100", "dir_id": "4", "org_name": "Civic Action 527 Fund", "ein": "451234567", "entity_name": "no@email", "title": "Secretary"},
-        # 3. Private unvetted individual -> ZERO mint, ZERO edge!
         {"form_id": "F100", "dir_id": "5", "org_name": "Civic Action 527 Fund", "ein": "451234567", "entity_name": "Unvetted Private Person", "title": "Director"},
-        # 4. Daniel Anderl FJC judge -> STRICTLY EXCLUDED!
         {"form_id": "F100", "dir_id": "6", "org_name": "Civic Action 527 Fund", "ein": "451234567", "entity_name": "Walter Henry Stone", "title": "Director"},
-        # 5. Ambiguous multi-person namesake -> HELD in review_queue!
         {"form_id": "F100", "dir_id": "7", "org_name": "Civic Action 527 Fund", "ein": "451234567", "entity_name": "Taylor M Grant", "title": "Director"},
-        # 6. Bare-EIN wrong org name & shared EIN -> REJECTED!
         {"form_id": "F200", "dir_id": "8", "org_name": "Mismatched Org Name", "ein": "451234567", "entity_name": "Jordan Alexander Reid", "title": "Chair"},
         {"form_id": "F201", "dir_id": "9", "org_name": "Shared 527 Alpha", "ein": "888888888", "entity_name": "Jordan Alexander Reid", "title": "Chair"},
     ])
     related = _related_table([
-        # 1. Corroborated spine org with "Connected Organization" -> connected_organization (publishable)!
         {"form_id": "F100", "ent_id": "R1", "org_name": "Civic Action 527 Fund", "ein": "451234567", "entity_name": "National Civic Alliance Inc", "rel": "Connected Organization"},
         {"form_id": "F101", "ent_id": "R2", "org_name": "Civic Action 527 Fund", "ein": "451234567", "entity_name": "National Civic Alliance Inc", "rel": "Connected Organization"},
-        # 2. Corroborated spine org with "Affiliated" -> affiliated_organization (publishable)!
         {"form_id": "F100", "ent_id": "R3", "org_name": "Civic Action 527 Fund", "ein": "451234567", "entity_name": "State Policy Network Corp", "rel": "Affiliated"},
-        # 3. Uncorroborated related org -> org_mention with internal_evidence_only!
         {"form_id": "F100", "ent_id": "R4", "org_name": "Civic Action 527 Fund", "ein": "451234567", "entity_name": "Unregistered Grassroots Coalition", "rel": "Related"},
-        # 4. Placeholders ("same", "NONE", "SEE ATTACHED") & self-reference -> skipped!
         {"form_id": "F100", "ent_id": "R5", "org_name": "Civic Action 527 Fund", "ein": "451234567", "entity_name": "same", "rel": "Affiliated"},
         {"form_id": "F100", "ent_id": "R6", "org_name": "Civic Action 527 Fund", "ein": "451234567", "entity_name": "SEE ATTACHED", "rel": "Affiliated"},
         {"form_id": "F100", "ent_id": "R7", "org_name": "Civic Action 527 Fund", "ein": "451234567", "entity_name": "Civic Action 527 Fund", "rel": "Affiliated"},
-        # 5. Bypassed filing F102 (`related_entity_bypass = 1`) -> skipped!
         {"form_id": "F102", "ent_id": "R8", "org_name": "Civic Action 527 Fund", "ein": "451234567", "entity_name": "Bypassed Should Not Appear Org", "rel": "Affiliated"},
     ])
 
@@ -407,20 +515,26 @@ def test_irs527_directors_related_entities_and_placeholder_hygiene(tmp_path: Pat
             "irs527-form8871": f8871_pin,
         },
     )
-    out = Irs527GovernanceConnector().extract(ctx)
+    conn = Irs527GovernanceConnector()
+    out = conn.extract(ctx)
 
-    # Validate exact Arrow schemas on ALL 5 output tables.
     for attr, schema in CONNECTOR_SCHEMAS.items():
         validate_arrow_table_schema(getattr(out, attr), schema, label=f"irs527_gov.{attr}")
 
-    # ZERO person or org mints!
+    # Full DuckDB contract & statutory Layer 1/2 check!
+    _validate_connector_output_duckdb(
+        conn,
+        out,
+        allowed_source_shas=frozenset({dir_pin.sha256, rel_pin.sha256, f8871_pin.sha256}),
+        allow_tier2_mint=True,
+    )
+
     assert out.entity_obs.num_rows == 0
     assert out.id_claim.num_rows == 0
     assert out.label_claim.num_rows == 0
 
     rels = out.rel_claim.to_pylist()
     assert len(rels) == 4
-    # No residential street address leaked anywhere!
     assert all("999 Private Home Ave" not in str(r) for r in rels)
 
     dir_edges = [r for r in rels if r["relationship_type"] == IRS527_DIRECTOR_REL_TYPE]
@@ -431,7 +545,7 @@ def test_irs527_directors_related_entities_and_placeholder_hygiene(tmp_path: Pat
     assert d0["object_system"] == "fec_committee"
     assert d0["object_identifier"] == "C00527001"
     assert d0["observation_count"] == 2
-    assert d0["role_detail"] == "Chair"  # Literal "same" stripped!
+    assert d0["role_detail"] == "Chair"
     assert d0["valid_from"] == date(2022, 3, 1)
     assert d0["audience"] == "publishable"
 
@@ -452,10 +566,13 @@ def test_irs527_directors_related_entities_and_placeholder_hygiene(tmp_path: Pat
     assert affil_by_sys["org_mention"]["object_mention_text"] == "Unregistered Grassroots Coalition"
     assert affil_by_sys["org_mention"]["audience"] == "internal_evidence_only"
 
-    # Ambiguous namesake held in review_queue!
+    # P1-2: Ambiguous namesake MUST have right_source_system=None, right_source_identifier=None!
     jq = out.judgement_or_queue.to_pylist()
     assert len(jq) == 1
     assert jq[0]["record_kind"] == "review_queue"
+    assert jq[0]["left_source_system"] == "person_mention"
+    assert jq[0]["right_source_system"] is None
+    assert jq[0]["right_source_identifier"] is None
     assert jq[0]["category"] == IRS527_NAMESAKE_CATEGORY
     assert jq[0]["ruling"] == IRS527_NAMESAKE_RULING
     assert jq[0]["disposition"] == "held"
@@ -475,3 +592,122 @@ def test_irs527_glob_metacharacters_in_parquet_paths(tmp_path: Path) -> None:
     )
     out = Irs527GovernanceConnector().extract(ctx)
     assert out.rel_claim.num_rows == 1
+
+
+def test_irs527_full_stage4_connector_engine_integration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end Stage 1-4 connector_engine.run_connectors() verification for Irs527GovernanceConnector."""
+    _apply_stream_2b_registry_patch(monkeypatch)
+    root = tmp_path.resolve()
+    project = write_catalog_declarations(root / "datamap")
+    ledger_tail = write_fixture_ledger(root / "ledger")
+    fake_docspec = root / "mock-docspec"
+    fake_docspec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_docspec.chmod(0o700)
+    res = build_seed_release(
+        root / "catalog",
+        backend=_OfflineDdkBackend(),
+        docspec=fake_docspec,
+        project_path=project,
+        first_release=True,
+        fixture_only=True,
+    )
+    snap_dir = root / "base-snapshot"
+    manifest = freeze_base_snapshot(
+        catalog_dir=res.catalog_dir,
+        data_dir=res.data_dir,
+        output_dir=snap_dir,
+        ledger_path=ledger_tail,
+    )
+    base = load_base_snapshot(snap_dir, expected_lock_sha256=manifest.lock_sha256)
+
+    # Attach unique EIN `777123456` onto publishable fixture PAC `org:88ae4247cabeeacf`
+    # ("JERRY CARL FOR CONGRESS", `fec_committee:C00697789`).
+    orig_ids = pq.read_table(base.tables["linked/entity-identifiers"])
+    extra_id = pa.Table.from_pylist(
+        [{
+            "entity_kind": "organization",
+            "source_system": "ein",
+            "source_identifier": "777123456",
+            "person_id": None,
+            "org_id": "org:88ae4247cabeeacf",
+            "is_primary": False,
+            "valid_from": None,
+            "valid_through": None,
+            "audience": "publishable",
+        }],
+        schema=orig_ids.schema,
+    )
+    enriched_ids_path = root / "enriched_entity_identifiers.parquet"
+    pq.write_table(pa.concat_tables([orig_ids, extra_id]), enriched_ids_path)
+    test_base = replace(base, tables={**base.tables, "linked/entity-identifiers": enriched_ids_path})
+
+    directors = _directors_table([
+        {
+            "form_id": "F8871-1",
+            "dir_id": "D1",
+            "org_name": "JERRY CARL FOR CONGRESS",
+            "ein": "777123456",
+            "entity_name": "Jordan Fixture Witness",
+            "title": "Treasurer",
+        }
+    ])
+    related = _related_table([
+        {
+            "form_id": "F8871-1",
+            "ent_id": "R1",
+            "org_name": "JERRY CARL FOR CONGRESS",
+            "ein": "777123456",
+            "entity_name": "Example Public Holdings Inc.",
+            "rel": "Connected Organization",
+        },
+        {
+            "form_id": "F8871-1",
+            "ent_id": "R2",
+            "org_name": "JERRY CARL FOR CONGRESS",
+            "ein": "777123456",
+            "entity_name": "Unlisted Local Political Club",
+            "rel": "Affiliated",
+        },
+    ])
+    d_pin = _pin_parquet(root / "pins", "irs527_directors.parquet", directors, system="irs527_directors")
+    r_pin = _pin_parquet(root / "pins", "irs527_related_entities.parquet", related, system="irs527_related_entities")
+
+    conn = Irs527GovernanceConnector(
+        input_pins={"irs527-directors": d_pin, "irs527-related-entities": r_pin}
+    )
+    build_res = run_connectors(
+        test_base,
+        [conn],
+        output_dir=root / "engine-out",
+        ledger=ledger_tail,
+        options=EngineOptions(as_of=AS_OF, run_precision_gate=False),
+    )
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.register("rel", con.read_parquet(str(build_res.tables_dir / "linked/entity-relationships.parquet")))
+        con.register("m", con.read_parquet(str(build_res.tables_dir / "source/relationship-mentions.parquet")))
+
+        rows = sorted(
+            con.execute(
+                "SELECT relationship_type, subject_system, subject_identifier, object_system, "
+                "object_identifier, audience FROM rel WHERE asserted_by IN (?, ?)",
+                [IRS527_DIRECTORS_ASSERTER, IRS527_RELATED_ASSERTER],
+            ).fetchall()
+        )
+        assert len(rows) == 3
+        assert ("political_org_director_of", "lda_lobbyist", "99000001", "fec_committee", "C00697789", "publishable") in rows
+        assert ("connected_organization", "fec_committee", "C00697789", "sec", "0000999901", "publishable") in rows
+        affil = [r for r in rows if r[0] == "affiliated_organization"]
+        assert len(affil) == 1 and affil[0][3] == "org_mention" and affil[0][5] == "internal_evidence_only"
+
+        # Uncorroborated org_mention recorded cleanly in source/relationship-mentions!
+        m_rows = con.execute(
+            "SELECT mention_text FROM m WHERE mention_family = 'irs527-related-org'"
+        ).fetchall()
+        assert m_rows == [("Unlisted Local Political Club",)]
+    finally:
+        con.close()

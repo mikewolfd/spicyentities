@@ -40,6 +40,11 @@
         "disposition": "held",
         "text": "SEC Section 16 officer/director <-> publishable civic person candidate cross-link lacks Rule (i)/(ii) corroboration or collided across multiple publishable people/CIKs: held for blind audit to >= 0.99 Wilson LB"
       },
+      "sec-s16-existing-merge-2int": {
+        "section": 0,
+        "disposition": "held",
+        "text": "Corroborated SEC Section 16 officer/director <-> publishable civic person cross-link touches an existing base seed-v68 sec_person entity: queued for serialized 2-INT redirect merge + positive judgement"
+      },
       "irs990-part7-namesake-ambiguous": {
         "section": 0,
         "disposition": "held",
@@ -53,6 +58,7 @@
     },
     "category_rulings_add": {
       "sec-s16-civic-crosslink-review": "sec-s16-civic-crosslink-review",
+      "sec-s16-existing-merge-2int": "sec-s16-existing-merge-2int",
       "irs990-part7-namesake-ambiguous": "irs990-part7-namesake-ambiguous",
       "irs527-director-namesake-ambiguous": "irs527-director-namesake-ambiguous"
     }
@@ -61,7 +67,8 @@
     "contribution_table_patterns_add": [
       "irs527_contribution%",
       "irs527_form8872%",
-      "irs527_expenditure%"
+      "irs527_expenditure%",
+      "%8872%"
     ],
     "relationship_types_add": {
       "nonprofit_officer_or_director_of": {
@@ -165,9 +172,9 @@
       {
         "name": "guard:sec-section16-private-10pct-internal",
         "target": "answers/projected-relationships",
-        "description": "Natural-person sec_person ten_percent_owner_of edges and sec_reporting_trust/family-vehicle edges MUST remain internal_evidence_only even if the same person is a publishable officer/director elsewhere.",
+        "description": "Natural-person sec_person ten_percent_owner_of edges and sec_reporting_trust/family-vehicle edges MUST remain internal_evidence_only even if the same person is a publishable officer/director elsewhere or the trust redirected.",
         "mustBe": 0,
-        "query": "SELECT COUNT(*) AS violations FROM entity_relationships AS e LEFT JOIN entity_identifiers AS si ON si.entity_kind = 'organization' AND si.source_system = e.subject_system AND si.source_identifier = e.subject_identifier LEFT JOIN organizations AS so ON so.org_id = si.org_id WHERE e.audience <> 'internal_evidence_only' AND ((e.relationship_type = 'ten_percent_owner_of' AND e.subject_system = 'sec_person') OR COALESCE(so.org_kind, '') = 'sec_reporting_trust')"
+        "query": "SELECT COUNT(*) AS violations FROM entity_relationships AS e LEFT JOIN entity_identifiers AS si ON si.entity_kind = 'organization' AND si.source_system = e.subject_system AND si.source_identifier = e.subject_identifier LEFT JOIN entity_redirects AS sr ON sr.superseded_id = si.org_id LEFT JOIN organizations AS so ON so.org_id = COALESCE(sr.current_id, si.org_id) WHERE e.audience <> 'internal_evidence_only' AND ((e.relationship_type = 'ten_percent_owner_of' AND e.subject_system = 'sec_person') OR COALESCE(so.org_kind, '') = 'sec_reporting_trust')"
       },
       {
         "name": "guard:no-uncorroborated-990-person-mint",
@@ -186,8 +193,9 @@
     ]
   },
   "existing_base_promotion_2int": {
-    "description": "Seed-v68 already holds 58,496 sec_person rows and RL4 standing edges as internal_evidence_only. During serialized 2-INT integration, promote existing active non-quarantined sec_person entities holding >= 1 non-self director_of or officer_of edge against a publishable SEC issuer under SEC_SECTION16_OFFICERS_DIRECTORS, and promote their director_of/officer_of edges to publishable while preserving all sec_person ten_percent_owner_of, sec_reporting_trust, insider_other_role_of, and former_insider_role_of rows strictly as internal_evidence_only.",
-    "ruling_id": "owner-sec-section16-officers-directors@2026-12-23"
+    "description": "Seed-v68 already holds 58,496 sec_person rows and RL4 standing edges as internal_evidence_only. During serialized 2-INT integration: (1) promote existing active non-quarantined sec_person entities holding >= 1 non-self director_of or officer_of edge against a publishable SEC issuer under SEC_SECTION16_OFFICERS_DIRECTORS, and promote their director_of/officer_of edges to publishable while preserving all sec_person ten_percent_owner_of, sec_reporting_trust, insider_other_role_of, and former_insider_role_of rows strictly as internal_evidence_only; (2) apply queued sec-s16-existing-merge-2int cross-links via redirect + positive judgement so existing seed-v68 sec_person entities merge cleanly into their corroborated publishable civic spine profiles.",
+    "ruling_id": "owner-sec-section16-officers-directors@2026-12-23",
+    "existing_merge_queue_category": "sec-s16-existing-merge-2int"
   },
   "lineage_md": [
     {

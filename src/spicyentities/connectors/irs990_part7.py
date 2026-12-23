@@ -36,7 +36,7 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -151,7 +151,10 @@ _HONORIFIC_TOKENS: frozenset[str] = frozenset({
     "ph",
     "jd",
     "cpa",
+    "cfa",
+    "mba",
     "rn",
+    "do",
     "dds",
 })
 _SUFFIX_TOKENS: frozenset[str] = frozenset({"jr", "sr", "ii", "iii", "iv", "v", "vi"})
@@ -384,21 +387,57 @@ def _names_compatible(
     return True, False, False, exact_suffix
 
 
-def _verify_input_pin_or_dir(pin: ConnectorInputPin) -> str:
-    """Verify pin metadata and digest (for single file pins, delegates to ``verify_input_pin``)."""
-    path = Path(pin.path)
-    if path.is_file():
+def _collect_concrete_file_pins(
+    input_pins: dict[str, ConnectorInputPin] | Any,
+    *,
+    prefix: str,
+    connector_name: str,
+) -> list[tuple[ConnectorInputPin, str]]:
+    """Collect and digest-verify concrete Parquet file pins matching ``prefix`` or ``prefix:*``.
+
+    P0-4: NEVER accepts unverified directory pins; every returned ``ConnectorInputPin`` is a
+    concrete regular file verified via ``verify_input_pin()`` so ``connector_engine`` receives
+    only real digest-verified file pins in ``output.source_pins``.
+    """
+    matched_keys = sorted(
+        k
+        for k in input_pins
+        if k == prefix or k.startswith(f"{prefix}:") or k.startswith(f"{prefix}/")
+    )
+    if not matched_keys:
+        raise ConnectorEngineError(
+            f"Connector {connector_name!r} requires concrete Parquet file input pin(s) matching "
+            f"{prefix!r} (or {prefix + ':*'!r}) in ctx.input_pins"
+        )
+    verified: list[tuple[ConnectorInputPin, str]] = []
+    for key in matched_keys:
+        pin = input_pins[key]
+        _enforce_input_pin_statutory_wall(pin, connector_name=connector_name)
         actual_sha, _ = verify_input_pin(pin)
-        return actual_sha
-    # Partitioned directory pin: validate metadata fields and ensure Parquet files exist.
-    if not path.is_dir():
-        raise ConnectorEngineError(f"ConnectorInputPin({pin.system!r}): path missing: {path}")
-    parquet_files = sorted(path.rglob("*.parquet"))
-    if not parquet_files:
-        raise ConnectorEngineError(f"ConnectorInputPin({pin.system!r}): directory contains no parquet files: {path}")
-    if not re.fullmatch(r"^[0-9a-f]{64}$", pin.sha256):
-        raise ConnectorEngineError(f"ConnectorInputPin({pin.system!r}): invalid sha256 {pin.sha256!r}")
-    return pin.sha256
+        verified.append((pin, actual_sha))
+    return verified
+
+
+def _register_verified_parquet_union(
+    con: duckdb.DuckDBPyConnection,
+    view_name: str,
+    verified_pins: Sequence[tuple[ConnectorInputPin, str]],
+    *,
+    tag_sha_col: str | None = None,
+) -> None:
+    """Register one or more verified concrete Parquet files as a single DuckDB view."""
+    if len(verified_pins) == 1 and tag_sha_col is None:
+        _register_parquet_safe(con, view_name, verified_pins[0][0].path)
+        return
+    selects: list[str] = []
+    for idx, (pin, sha) in enumerate(verified_pins):
+        sub_view = f"__{view_name}_part_{idx}"
+        _register_parquet_safe(con, sub_view, pin.path)
+        if tag_sha_col is not None:
+            selects.append(f"SELECT *, '{sha}' AS {tag_sha_col} FROM {sub_view}")
+        else:
+            selects.append(f"SELECT * FROM {sub_view}")
+    con.execute(f"CREATE TEMP VIEW {view_name} AS " + " UNION ALL BY NAME ".join(selects))
 
 
 # ---------------------------------------------------------------------------
@@ -473,20 +512,21 @@ class Irs990Part7Connector:
     officers_pin_key: str = "irs990-officers"
     filings_pin_key: str = "irs990-filings"
     max_episodes: int = MAX_IRS990_PART7_EPISODES
+    input_pins: Mapping[str, ConnectorInputPin] = field(default_factory=dict)
 
     def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
-        for req_key in (self.officers_pin_key, self.filings_pin_key):
-            if req_key not in ctx.input_pins:
-                raise ConnectorEngineError(
-                    f"Connector {self.name!r} requires input pin {req_key!r} in ctx.input_pins"
-                )
-
-        officers_pin = ctx.input_pins[self.officers_pin_key]
-        filings_pin = ctx.input_pins[self.filings_pin_key]
-        for pin in (officers_pin, filings_pin):
+        effective_pins: dict[str, ConnectorInputPin] = {**self.input_pins, **ctx.input_pins}
+        # Enforce statutory wall over ALL supplied pins first, then verify concrete file pins (P0-4).
+        for pin in effective_pins.values():
             _enforce_input_pin_statutory_wall(pin, connector_name=self.name)
-        officers_sha = _verify_input_pin_or_dir(officers_pin)
-        _verify_input_pin_or_dir(filings_pin)
+
+        verified_officers = _collect_concrete_file_pins(
+            effective_pins, prefix=self.officers_pin_key, connector_name=self.name
+        )
+        verified_filings = _collect_concrete_file_pins(
+            effective_pins, prefix=self.filings_pin_key, connector_name=self.name
+        )
+        all_source_pins = tuple([*(p for p, _ in verified_officers), *(p for p, _ in verified_filings)])
 
         for alias in ("linked/organizations", "linked/people", "linked/entity-identifiers"):
             if alias not in ctx.base_tables:
@@ -741,7 +781,7 @@ class Irs990Part7Connector:
                     rel_claim=REL_CLAIM_SCHEMA.empty_table(),
                     label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
                     judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
-                    source_pins=(officers_pin, filings_pin),
+                    source_pins=all_source_pins,
                 )
 
             con.register(
@@ -752,9 +792,11 @@ class Irs990Part7Connector:
                 }),
             )
 
-            # Register Form 990 Parquet tables (glob-safe, projection-only — NEVER reading compensation_*!).
-            _register_parquet_safe(con, "raw_officers", officers_pin.path)
-            _register_parquet_safe(con, "raw_filings", filings_pin.path)
+            # Register concrete verified Form 990 Parquet files (glob-safe, projection-only — NEVER reading compensation_*!).
+            _register_verified_parquet_union(
+                con, "raw_officers", verified_officers, tag_sha_col="_source_sha256"
+            )
+            _register_verified_parquet_union(con, "raw_filings", verified_filings)
 
             filings_cols = {str(r[0]).lower() for r in con.execute("DESCRIBE raw_filings").fetchall()}
             return_type_filter = (
@@ -768,6 +810,11 @@ class Irs990Part7Connector:
             ordinal_expr = "COALESCE(CAST(r.entry_ordinal AS BIGINT), 1)" if "entry_ordinal" in officers_cols else "CAST(1 AS BIGINT)"
             bname_expr = "NULLIF(TRIM(COALESCE(r.business_name, '')), '') IS NULL" if "business_name" in officers_cols else "TRUE"
 
+            # P1-4: Dynamic upper tax year bound (`ctx.as_of.year + 1`) + hyphenated EIN normalization.
+            max_tax_year = ctx.as_of.year + 1
+            r_ein_norm = "regexp_replace(COALESCE(CAST(r.ein AS VARCHAR), ''), '[^0-9]', '', 'g')"
+            f_ein_norm = "regexp_replace(COALESCE(CAST(f.ein AS VARCHAR), ''), '[^0-9]', '', 'g')"
+
             sql_affix_tokens = sorted(_HONORIFIC_TOKENS | _SUFFIX_TOKENS)
             affix_in_sql = ", ".join(f"'{t}'" for t in sql_affix_tokens)
             post_comma_affix_in_sql = ", ".join(
@@ -780,11 +827,12 @@ class Irs990Part7Connector:
                 WITH org_matched AS (
                     SELECT
                         r.filing_id,
-                        r.ein,
+                        {r_ein_norm} AS ein_clean,
                         {xpath_expr} AS source_xpath,
                         TRIM(r.person_name) AS person_name,
                         TRIM(COALESCE(r.title, '')) AS title,
                         {ordinal_expr} AS entry_ordinal,
+                        r._source_sha256 AS source_sha256,
                         o.org_id,
                         o.anchor_system AS object_system,
                         o.anchor_identifier AS object_identifier,
@@ -797,9 +845,9 @@ class Irs990Part7Connector:
                         TRY_CAST(f.tax_period_end AS DATE) AS period_end_raw
                     FROM raw_officers AS r
                     JOIN raw_filings AS f
-                      ON f.filing_id = r.filing_id AND f.ein = r.ein
+                      ON f.filing_id = r.filing_id AND {f_ein_norm} = {r_ein_norm}
                     JOIN pub_ein_orgs AS o
-                      ON o.ein = r.ein
+                      ON o.ein = {r_ein_norm}
                      AND (
                          list_contains(o.norm_labels, {normalized_sql('f.organization_name')})
                          OR list_contains(o.reg_labels, {registered_sql(normalized_sql('f.organization_name'))})
@@ -824,7 +872,7 @@ class Irs990Part7Connector:
                             t -> t <> '' AND t NOT IN ({affix_in_sql})
                         ) AS full_core
                     FROM org_matched AS m
-                    WHERE m.tax_year_int BETWEEN 1995 AND 2026
+                    WHERE m.tax_year_int BETWEEN 1995 AND {max_tax_year}
                 ),
                 keyed AS (
                     SELECT
@@ -847,11 +895,12 @@ class Irs990Part7Connector:
                 )
                 SELECT
                     k.filing_id,
-                    k.ein,
+                    k.ein_clean,
                     k.source_xpath,
                     k.person_name,
                     k.title,
                     k.entry_ordinal,
+                    k.source_sha256,
                     k.org_id,
                     k.object_system,
                     k.object_identifier,
@@ -863,7 +912,7 @@ class Irs990Part7Connector:
                 SEMI JOIN eligible_fl_tokens AS fl
                   ON fl.tok_first = k.cand_first
                  AND fl.tok_last_final = k.cand_last_final
-                ORDER BY k.ein, k.filing_id, k.entry_ordinal
+                ORDER BY k.ein_clean, k.filing_id, k.entry_ordinal
                 """
             ).fetchall()
 
@@ -880,6 +929,7 @@ class Irs990Part7Connector:
                 person_name,
                 title,
                 entry_ordinal,
+                row_sha256,
                 org_id,
                 object_system,
                 object_identifier,
@@ -888,6 +938,8 @@ class Irs990Part7Connector:
                 period_begin_raw,
                 period_end_raw,
             ) in pre_filtered_rows:
+                if not _EIN_RE.fullmatch(ein or ""):
+                    continue
                 parsed = parse_part7_person_name(person_name)
                 if parsed is None:
                     continue
@@ -922,19 +974,20 @@ class Irs990Part7Connector:
                     continue
 
                 # Ambiguous multi-person namesake collision -> NEVER auto-link; route to held review_queue!
+                # P1-2: Leave right_source_system/right_source_identifier NULL so innocent publishable
+                # civic anchors are never poisoned into open_held_keys!
                 if len(compat_all_pids) > 1:
                     norm_pn = normalize_name(person_name)
                     qkey = (ein, norm_pn)
                     if qkey not in ambiguous_queue_seen:
                         sorted_pids = sorted(compat_all_pids)
-                        first_elig = eligible_people[compat_eligible[0][0]]
                         ambiguous_queue_seen[qkey] = {
                             "record_kind": "review_queue",
                             "entity_kind": "person",
                             "left_source_system": "person_mention",
                             "left_source_identifier": mention_identifier("irs990-officer", norm_pn),
-                            "right_source_system": first_elig["anchor_system"],
-                            "right_source_identifier": first_elig["anchor_identifier"],
+                            "right_source_system": None,
+                            "right_source_identifier": None,
                             "verdict_or_proposed": "positive",
                             "evidence_grade": None,
                             "method_version": IRS990_PART7_METHOD,
@@ -950,7 +1003,7 @@ class Irs990Part7Connector:
                             "category": IRS990_PART7_NAMESAKE_CATEGORY,
                             "reason": "ambiguous multi-person namesake in Form 990 Part VII held",
                             "locator": (
-                                f"spicy-regs:irs990_officers@sha256:{officers_sha}#"
+                                f"spicy-regs:irs990_officers@sha256:{row_sha256}#"
                                 + json.dumps(
                                     {"ein": ein, "filing_id": filing_id, "source_xpath": source_xpath},
                                     separators=(",", ":"),
@@ -959,7 +1012,7 @@ class Irs990Part7Connector:
                             ),
                             "disposition": "held",
                             "ruling": IRS990_PART7_NAMESAKE_RULING,
-                            "source_sha256": officers_sha,
+                            "source_sha256": row_sha256,
                         }
                     continue
 
@@ -1013,10 +1066,11 @@ class Irs990Part7Connector:
                     "filing_id": filing_id,
                     "source_xpath": source_xpath,
                     "entry_ordinal": int(entry_ordinal),
+                    "source_sha256": row_sha256,
                 })
 
             # ------------------------------------------------------------------
-            # SQL Gaps-and-Islands Collapse over Contiguous Tax Years
+            # SQL Gaps-and-Islands Collapse over Contiguous Tax Years (P1-1)
             # ------------------------------------------------------------------
             if corroborated_matches:
                 matches_schema = pa.schema([
@@ -1032,6 +1086,7 @@ class Irs990Part7Connector:
                     pa.field("filing_id", pa.string(), nullable=False),
                     pa.field("source_xpath", pa.string(), nullable=False),
                     pa.field("entry_ordinal", pa.int64(), nullable=False),
+                    pa.field("source_sha256", pa.string(), nullable=False),
                 ])
                 con.register("matched_part7", pa.Table.from_pylist(corroborated_matches, schema=matches_schema))
                 collapsed = con.execute(
@@ -1042,16 +1097,16 @@ class Irs990Part7Connector:
                             subject_identifier,
                             object_system,
                             object_identifier,
-                            ein,
                             tax_year,
                             MIN(period_start) AS y_start,
                             MAX(period_end) AS y_end,
                             COUNT(*) AS obs_n,
-                            arg_max(role_detail, filing_id) AS rep_role,
-                            arg_max(filing_id, filing_id) AS rep_filing_id,
-                            arg_max(source_xpath, filing_id) AS rep_xpath
+                            arg_max(ein, struct_pack(f := filing_id, o := entry_ordinal)) AS rep_ein,
+                            arg_max(filing_id, struct_pack(f := filing_id, o := entry_ordinal)) AS rep_filing_id,
+                            arg_max(source_xpath, struct_pack(f := filing_id, o := entry_ordinal)) AS rep_xpath,
+                            arg_max(source_sha256, struct_pack(f := filing_id, o := entry_ordinal)) AS rep_sha256
                         FROM matched_part7
-                        GROUP BY 1, 2, 3, 4, 5, 6
+                        GROUP BY 1, 2, 3, 4, 5
                     ),
                     islands AS (
                         SELECT
@@ -1061,24 +1116,50 @@ class Irs990Part7Connector:
                                 ORDER BY tax_year
                             ) AS grp
                         FROM yr
+                    ),
+                    island_roles AS (
+                        SELECT
+                            i.subject_system,
+                            i.subject_identifier,
+                            i.object_system,
+                            i.object_identifier,
+                            i.grp,
+                            string_agg(DISTINCT m.role_detail, ' | ' ORDER BY m.role_detail) AS role_detail
+                        FROM islands AS i
+                        JOIN matched_part7 AS m
+                          ON m.subject_system = i.subject_system
+                         AND m.subject_identifier = i.subject_identifier
+                         AND m.object_system = i.object_system
+                         AND m.object_identifier = i.object_identifier
+                         AND m.tax_year = i.tax_year
+                        GROUP BY 1, 2, 3, 4, 5
                     )
                     SELECT
-                        subject_system,
-                        subject_identifier,
-                        object_system,
-                        object_identifier,
-                        MIN(ein) AS ein,
-                        MIN(y_start) AS valid_from,
-                        MAX(y_end) AS valid_through,
-                        CAST(SUM(obs_n) AS BIGINT) AS observation_count,
-                        string_agg(DISTINCT rep_role, ' | ' ORDER BY rep_role) AS role_detail,
-                        arg_max(rep_filing_id, tax_year) AS rep_filing_id,
-                        arg_max(rep_xpath, tax_year) AS rep_xpath,
-                        MIN(tax_year) AS min_year,
-                        MAX(tax_year) AS max_year
-                    FROM islands
-                    GROUP BY subject_system, subject_identifier, object_system, object_identifier, grp
-                    ORDER BY subject_system, subject_identifier, object_system, object_identifier, valid_from
+                        i.subject_system,
+                        i.subject_identifier,
+                        i.object_system,
+                        i.object_identifier,
+                        arg_max(i.rep_ein, struct_pack(y := i.tax_year, f := i.rep_filing_id)) AS ein,
+                        MIN(i.y_start) AS valid_from,
+                        MAX(i.y_end) AS valid_through,
+                        CAST(SUM(i.obs_n) AS BIGINT) AS observation_count,
+                        r.role_detail,
+                        arg_max(i.rep_filing_id, struct_pack(y := i.tax_year, f := i.rep_filing_id)) AS rep_filing_id,
+                        arg_max(i.rep_xpath, struct_pack(y := i.tax_year, f := i.rep_filing_id)) AS rep_xpath,
+                        arg_max(i.rep_sha256, struct_pack(y := i.tax_year, f := i.rep_filing_id)) AS rep_sha256,
+                        MIN(i.tax_year) AS min_year,
+                        MAX(i.tax_year) AS max_year
+                    FROM islands AS i
+                    JOIN island_roles AS r
+                      ON r.subject_system = i.subject_system
+                     AND r.subject_identifier = i.subject_identifier
+                     AND r.object_system = i.object_system
+                     AND r.object_identifier = i.object_identifier
+                     AND r.grp = i.grp
+                    GROUP BY
+                        i.subject_system, i.subject_identifier,
+                        i.object_system, i.object_identifier, i.grp, r.role_detail
+                    ORDER BY i.subject_system, i.subject_identifier, i.object_system, i.object_identifier, valid_from
                     """
                 ).fetchall()
             else:
@@ -1106,6 +1187,7 @@ class Irs990Part7Connector:
             role_detail,
             rep_filing_id,
             rep_xpath,
+            rep_sha256,
             min_year,
             max_year,
         ) in collapsed:
@@ -1136,12 +1218,12 @@ class Irs990Part7Connector:
                 "asserted_by": IRS990_PART7_ASSERTER,
                 "method_version": IRS990_PART7_METHOD,
                 "evidence_locator": (
-                    f"spicy-regs:irs990_officers@sha256:{officers_sha}#"
+                    f"spicy-regs:irs990_officers@sha256:{rep_sha256}#"
                     + json.dumps(loc_payload, separators=(",", ":"), sort_keys=True)
                 ),
                 "assertion_basis": "publisher_stated",
                 "audience": "publishable",
-                "source_sha256": officers_sha,
+                "source_sha256": rep_sha256,
             })
 
         jq_rows = [ambiguous_queue_seen[k] for k in sorted(ambiguous_queue_seen)]
@@ -1185,7 +1267,7 @@ class Irs990Part7Connector:
             rel_claim=rel_claim_tbl,
             label_claim=label_claim_tbl,
             judgement_or_queue=jq_tbl,
-            source_pins=(officers_pin, filings_pin),
+            source_pins=all_source_pins,
         )
 
 

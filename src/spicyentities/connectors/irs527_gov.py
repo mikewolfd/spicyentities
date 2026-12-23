@@ -30,7 +30,7 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -171,6 +171,11 @@ _HONORIFIC_TOKENS: frozenset[str] = frozenset({
     "ph",
     "jd",
     "cpa",
+    "cfa",
+    "mba",
+    "rn",
+    "do",
+    "dds",
 })
 _SUFFIX_TOKENS: frozenset[str] = frozenset({"jr", "sr", "ii", "iii", "iv", "v", "vi"})
 _SURNAME_PARTICLES: frozenset[str] = frozenset({
@@ -375,7 +380,7 @@ def _is_comma_trailing_affix(raw_name: str) -> bool:
         return False
     after_toks = normalize_name(raw_name.split(",", 1)[1]).split()
     return bool(after_toks) and all(
-        t in _SUFFIX_TOKENS or t in _HONORIFIC_TOKENS or t == "d" for t in after_toks
+        t in _SUFFIX_TOKENS or t in _HONORIFIC_TOKENS or t in ("d", "m", "j") for t in after_toks
     )
 
 
@@ -532,14 +537,16 @@ class Irs527GovernanceConnector:
     directors_pin_key: str = "irs527-directors"
     related_pin_key: str = "irs527-related-entities"
     form8871_pin_key: str = "irs527-form8871"
+    input_pins: Mapping[str, ConnectorInputPin] = field(default_factory=dict)
 
     def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
+        effective_pins: dict[str, ConnectorInputPin] = {**self.input_pins, **ctx.input_pins}
         # 1. HARD STATUTORY WALL FIRST — refuse ANY contribution / Form 8872 / expenditure pin immediately!
-        enforce_irs527_statutory_wall(ctx.input_pins, connector_name=self.name)
+        enforce_irs527_statutory_wall(effective_pins, connector_name=self.name)
 
-        directors_pin = ctx.input_pins.get(self.directors_pin_key)
-        related_pin = ctx.input_pins.get(self.related_pin_key)
-        form8871_pin = ctx.input_pins.get(self.form8871_pin_key)
+        directors_pin = effective_pins.get(self.directors_pin_key)
+        related_pin = effective_pins.get(self.related_pin_key)
+        form8871_pin = effective_pins.get(self.form8871_pin_key)
 
         if directors_pin is None and related_pin is None:
             raise ConnectorEngineError(
@@ -866,14 +873,15 @@ class Irs527GovernanceConnector:
                         qkey = (ein_clean, norm_pn)
                         if qkey not in ambiguous_dir_queue:
                             sorted_pids = sorted(compat_all_pids)
-                            first_elig = eligible_people[compat_eligible[0][0]]
+                            # P1-2: Leave right_source_system/right_source_identifier NULL so innocent
+                            # publishable civic anchors are never poisoned into open_held_keys!
                             ambiguous_dir_queue[qkey] = {
                                 "record_kind": "review_queue",
                                 "entity_kind": "person",
                                 "left_source_system": "person_mention",
                                 "left_source_identifier": mention_identifier("irs527-director", norm_pn),
-                                "right_source_system": first_elig["anchor_system"],
-                                "right_source_identifier": first_elig["anchor_identifier"],
+                                "right_source_system": None,
+                                "right_source_identifier": None,
                                 "verdict_or_proposed": "positive",
                                 "evidence_grade": None,
                                 "method_version": IRS527_METHOD,

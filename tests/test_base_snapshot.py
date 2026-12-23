@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from datetime import date
+from hashlib import sha256
 import json
 import shutil
 from pathlib import Path
 from typing import Any
 
+import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -18,6 +21,7 @@ from spicyentities.base_snapshot import (
     L1_HOLDER_INDEX_SCHEMA,
     MANIFEST_FILENAME,
     BaseSnapshotError,
+    _build_l1_holder_index,
     expected_base_table_aliases,
     freeze_base_snapshot,
     load_base_snapshot,
@@ -158,7 +162,7 @@ def test_freeze_and_load_base_snapshot_roundtrip(
     assert verified.l1_holder_index.is_file()
 
 
-def test_l1_holder_index_excludes_irs_roster_alias(
+def test_l1_holder_index_excludes_irs_roster_bulk_and_covers_all_identifiers(
     built_fixture_release: dict[str, Any],
     tmp_path: Path,
 ) -> None:
@@ -177,16 +181,25 @@ def test_l1_holder_index_excludes_irs_roster_alias(
     assert holder_tbl.num_rows > 0
 
     systems = set(holder_tbl["source_system"].to_pylist())
-    assert {"bioguide", "sam", "sec", "federal_agencies"} <= systems
+    assert {"bioguide", "sam", "sec", "federal_agencies", "ein"} <= systems
 
-    # The fixture's source/irs-exempt-organizations-ref holds constructed EIN 999999902
-    # with its own irs_eo source_sha256; excluding irs_roster.ALIAS guarantees neither that
-    # roster-only EIN nor its source_sha256 enters l1_holder_index.parquet.
-    irs_tbl = pq.read_table(verified.tables[irs_roster.ALIAS])
-    irs_shas = set(irs_tbl["source_sha256"].to_pylist())
-    holder_shas = set(holder_tbl["source_sha256"].to_pylist())
-    assert irs_shas
-    assert irs_shas.isdisjoint(holder_shas)
+    # P1-1: 100% of linked/entity-identifiers (including constructed fixture ein:999999902
+    # with snapshot_date IS NULL) are covered in l1_holder_index.parquet.
+    con = duckdb.connect(":memory:")
+    try:
+        uncovered = con.execute(
+            """
+            SELECT COUNT(*)
+            FROM read_parquet(?) AS ei
+            LEFT JOIN (SELECT DISTINCT source_system, source_identifier FROM read_parquet(?)) AS h
+              ON h.source_system = ei.source_system AND h.source_identifier = ei.source_identifier
+            WHERE h.source_identifier IS NULL
+            """,
+            [str(verified.tables["linked/entity-identifiers"]), str(verified.l1_holder_index)],
+        ).fetchone()[0]
+        assert uncovered == 0
+    finally:
+        con.close()
 
     ein_holders = {
         ident
@@ -197,9 +210,134 @@ def test_l1_holder_index_excludes_irs_roster_alias(
         )
         if sys_name == "ein"
     }
-    # sec-issuers-ref EIN 999999901 is present from sec-issuers-ref, while roster-only 999999902 is excluded.
-    assert "999999901" in ein_holders
-    assert "999999902" not in ein_holders
+    assert {"999999901", "999999902"} <= ein_holders
+
+    # P1-1: Synthetic bulk IRS EO BMF rows (snapshot_date IS NOT NULL OR irs-eo-bmf source_sha256)
+    # MUST be strictly excluded from l1_holder_index.parquet!
+    irs_orig = pq.read_table(verified.tables[irs_roster.ALIAS])
+    bulk_sha = "b" * 64
+    bulk_row = {
+        "ein": "123456789",
+        "organization_name": "SYNTHETIC BULK ROSTER NONPROFIT",
+        "subsection_code": "03",
+        "ruling_year": 2020,
+        "city": "WASHINGTON",
+        "state": "DC",
+        "zip_code": "20001",
+        "ntee_code": "A01",
+        "exempt_status": "01",
+        "group_exemption_number": None,
+        "affiliation_code": "3",
+        "snapshot_date": date(2026, 11, 1),
+        "source_locator": "https://example.org/eo1.csv#L2",
+        "source_sha256": bulk_sha,
+    }
+    null_date_bulk_row = {
+        **bulk_row,
+        "ein": "987654321",
+        "snapshot_date": None,
+    }
+    mixed_irs = pa.concat_tables(
+        [irs_orig, pa.Table.from_pylist([bulk_row, null_date_bulk_row], schema=irs_orig.schema)]
+    )
+    mixed_irs_path = tmp_path / "mixed_irs.parquet"
+    pq.write_table(mixed_irs, mixed_irs_path)
+
+    table_paths = dict(verified.tables)
+    table_paths[irs_roster.ALIAS] = mixed_irs_path
+    out_holder = tmp_path / "mixed_holder.parquet"
+    _build_l1_holder_index(
+        table_paths,
+        out_holder,
+        valid_source_shas=None,
+        irs_roster_source_shas=frozenset({bulk_sha}),
+    )
+    mixed_holder = pq.read_table(out_holder)
+    mixed_shas = set(mixed_holder["source_sha256"].to_pylist())
+    mixed_eins = {
+        ident
+        for sys_name, ident in zip(
+            mixed_holder["source_system"].to_pylist(),
+            mixed_holder["source_identifier"].to_pylist(),
+            strict=True,
+        )
+        if sys_name == "ein"
+    }
+    assert bulk_sha not in mixed_shas
+    assert "123456789" not in mixed_eins
+    assert "987654321" not in mixed_eins
+    assert {"999999901", "999999902"} <= mixed_eins
+
+
+def test_load_base_snapshot_co_tamper_parquet_and_manifest_fails_closed(
+    built_fixture_release: dict[str, Any],
+    tmp_path: Path,
+) -> None:
+    """P0-2: Co-tampering BOTH a Parquet file AND base_snapshot.manifest.json MUST fail against catalog.lock.json."""
+    clean_snap = tmp_path / "clean-snap-p02"
+    manifest = freeze_base_snapshot(
+        catalog_dir=built_fixture_release["catalog_dir"],
+        data_dir=built_fixture_release["data_dir"],
+        output_dir=clean_snap,
+        ledger_path=built_fixture_release["ledger_tail"],
+    )
+
+    def _clone(name: str) -> Path:
+        dst = tmp_path / name
+        shutil.copytree(clean_snap, dst)
+        return dst
+
+    # 1. Co-tamper tables/linked/people.parquet + manifest tables["linked/people"] entry under pinned lock!
+    ct_table = _clone("cotamper-people")
+    people_p = ct_table / "tables/linked/people.parquet"
+    pq.write_table(pq.read_schema(people_p).empty_table(), people_p)
+    new_bytes = people_p.read_bytes()
+    m_path = ct_table / MANIFEST_FILENAME
+    doc = json.loads(m_path.read_bytes())
+    doc["tables"]["linked/people"]["sha256"] = sha256(new_bytes).hexdigest()
+    doc["tables"]["linked/people"]["bytes"] = len(new_bytes)
+    doc["tables"]["linked/people"]["rows"] = 0
+    m_path.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(BaseSnapshotError, match="differs from catalog lock pin"):
+        load_base_snapshot(ct_table, expected_lock_sha256=manifest.lock_sha256)
+
+    # 2. Co-tamper prior/entity-judgements.parquet + manifest priorJudgements entry!
+    ct_pj = _clone("cotamper-prior-judgements")
+    pj_p = ct_pj / "prior/entity-judgements.parquet"
+    pq.write_table(pq.read_schema(pj_p).empty_table(), pj_p)
+    pj_bytes = pj_p.read_bytes()
+    m_path = ct_pj / MANIFEST_FILENAME
+    doc = json.loads(m_path.read_bytes())
+    doc["priorJudgements"]["sha256"] = sha256(pj_bytes).hexdigest()
+    doc["priorJudgements"]["bytes"] = len(pj_bytes)
+    doc["priorJudgements"]["rows"] = 0
+    m_path.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(BaseSnapshotError, match="priorJudgements file pin disagrees"):
+        load_base_snapshot(ct_pj, expected_lock_sha256=manifest.lock_sha256)
+
+    # 3. Co-tamper prior/review-queue.parquet + manifest priorReviewQueue entry!
+    ct_rq = _clone("cotamper-prior-queue")
+    rq_p = ct_rq / "prior/review-queue.parquet"
+    pq.write_table(pq.read_schema(rq_p).empty_table(), rq_p)
+    rq_bytes = rq_p.read_bytes()
+    m_path = ct_rq / MANIFEST_FILENAME
+    doc = json.loads(m_path.read_bytes())
+    doc["priorReviewQueue"]["sha256"] = sha256(rq_bytes).hexdigest()
+    doc["priorReviewQueue"]["bytes"] = len(rq_bytes)
+    doc["priorReviewQueue"]["rows"] = 0
+    m_path.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(BaseSnapshotError, match="priorReviewQueue file pin disagrees"):
+        load_base_snapshot(ct_rq, expected_lock_sha256=manifest.lock_sha256)
+
+    # 4. P2-1: Non-bool overwrite refused!
+    with pytest.raises(BaseSnapshotError, match="overwrite must be bool"):
+        freeze_base_snapshot(
+            catalog_dir=built_fixture_release["catalog_dir"],
+            data_dir=built_fixture_release["data_dir"],
+            output_dir=tmp_path / "nonbool-ow",
+            ledger_path=built_fixture_release["ledger_tail"],
+            overwrite="yes",  # type: ignore[arg-type]
+        )
 
 
 def test_load_base_snapshot_tamper_detection_fail_closed(

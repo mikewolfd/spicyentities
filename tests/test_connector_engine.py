@@ -724,7 +724,45 @@ def test_dummy_valid_connector_end_to_end_and_guards(
             "FROM judgements WHERE judgement_id = ?",
             [expected_jid],
         ).fetchone()
-        assert j_row == (expected_jid, "org_mention", "sam", "publishable")
+        # P0-1: Mention judgements MUST stay internal_evidence_only to satisfy guard:judgement-audience-within-participants.
+        assert j_row == (expected_jid, "org_mention", "sam", "internal_evidence_only")
+
+        # P0-1: Direct SQL assertion mirroring guards.py guard:judgement-audience-within-participants verbatim!
+        con.register("people", con.read_parquet(str(res.tables_dir / "linked/people.parquet")))
+        judgement_aud_violations = con.execute(
+            """
+            WITH side AS (
+                SELECT judgement_id, entity_kind, judgement,
+                       left_source_system AS source_system, left_source_identifier AS source_identifier
+                FROM judgements WHERE audience = 'publishable' AND retracted_at IS NULL
+                UNION ALL
+                SELECT judgement_id, entity_kind, judgement, right_source_system, right_source_identifier
+                FROM judgements WHERE audience = 'publishable' AND retracted_at IS NULL
+            ),
+            aud AS (
+                SELECT person_id AS entity_id, audience FROM people
+                UNION ALL
+                SELECT org_id AS entity_id, audience FROM orgs
+            )
+            SELECT COUNT(DISTINCT side.judgement_id)
+            FROM side
+            LEFT JOIN ids AS i
+              ON i.entity_kind = side.entity_kind
+             AND i.source_system = side.source_system
+             AND i.source_identifier = side.source_identifier
+            LEFT JOIN aud ON aud.entity_id = COALESCE(i.person_id, i.org_id)
+            WHERE aud.audience IS NULL OR aud.audience <> 'publishable'
+               OR side.judgement IS NULL OR side.judgement <> 'positive'
+            """
+        ).fetchone()[0]
+        assert judgement_aud_violations == 0
+
+        # Confirm connected_organization edge STILL resolved mention endpoint to publishable (if fec_cmte is publishable).
+        conn_rel_aud = con.execute(
+            "SELECT audience FROM rels WHERE relationship_type = 'connected_organization' AND object_identifier = ?",
+            [m_id],
+        ).fetchone()[0]
+        assert conn_rel_aud == ("publishable" if fec_cmte[1] == "publishable" else "internal_evidence_only")
 
         # Label landed cleanly alongside auto-emitted canonical labels.
         assert con.execute(
@@ -1936,6 +1974,718 @@ def test_tampered_input_pin_and_unpinned_source_sha_refused(
             base,
             (_CustomConnector(output_fn=_extract_unpinned),),
             output_dir=tmp_path / "fail-unpinned",
+            ledger=ledger,
+            options=EngineOptions(as_of=AS_OF),
+        )
+
+
+# ---------------------------------------------------------------------------
+# 7. Blind-Review Regression Tests (P1-2, P1-3a/b/c, P1-4, P2-1, P2-2)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_2_enclave_label_claim_on_publishable_entity_refused(
+    frozen_fixture_env: dict[str, Any],
+    tmp_path: Path,
+) -> None:
+    """P1-2: enclave_only label_claim targeting a publishable entity MUST raise StatutoryWallViolationError."""
+    base = frozen_fixture_env["base"]
+    ledger = load_ledger(frozen_fixture_env["ledger_tail"])
+    pub_org = frozen_fixture_env["pub_orgs"][0]
+    internal_org = frozen_fixture_env["internal_orgs"][0]
+    pin = _make_pin(tmp_path / "pins", "enclave-lbl.json", b'{"enclave_lbl": true}\n', system="sam")
+
+    def _extract_pub_leak(_ctx: ConnectorContext) -> ConnectorOutput:
+        lbl = pa.Table.from_pylist(
+            [
+                {
+                    "entity_kind": "organization",
+                    "anchor_system": pub_org[2],
+                    "anchor_identifier": pub_org[3],
+                    "label_kind": "alias",
+                    "label": "Enclave Confidential Alias",
+                    "tenure": 0,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "source_sha256": pin.sha256,
+                }
+            ],
+            schema=LABEL_CLAIM_SCHEMA,
+        )
+        return ConnectorOutput(
+            entity_obs=ENTITY_OBS_SCHEMA.empty_table(),
+            id_claim=ID_CLAIM_SCHEMA.empty_table(),
+            rel_claim=REL_CLAIM_SCHEMA.empty_table(),
+            label_claim=lbl,
+            judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+            source_pins=(pin,),
+        )
+
+    with pytest.raises(StatutoryWallViolationError, match="enclave_only label_claim"):
+        run_connectors(
+            base,
+            (_CustomConnector(output_fn=_extract_pub_leak, name="enclave-lbl-pub", export_tier="enclave_only"),),
+            output_dir=tmp_path / "fail-enclave-lbl",
+            ledger=ledger,
+            options=EngineOptions(as_of=AS_OF, include_enclave_sources=True),
+        )
+
+    # Positive control: enclave_only label_claim on an internal_evidence_only entity succeeds cleanly.
+    def _extract_internal_ok(_ctx: ConnectorContext) -> ConnectorOutput:
+        lbl = pa.Table.from_pylist(
+            [
+                {
+                    "entity_kind": "organization",
+                    "anchor_system": internal_org[2],
+                    "anchor_identifier": internal_org[3],
+                    "label_kind": "alias",
+                    "label": "Internal Only Alias",
+                    "tenure": 0,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "source_sha256": pin.sha256,
+                }
+            ],
+            schema=LABEL_CLAIM_SCHEMA,
+        )
+        return ConnectorOutput(
+            entity_obs=ENTITY_OBS_SCHEMA.empty_table(),
+            id_claim=ID_CLAIM_SCHEMA.empty_table(),
+            rel_claim=REL_CLAIM_SCHEMA.empty_table(),
+            label_claim=lbl,
+            judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+            source_pins=(pin,),
+        )
+
+    res = run_connectors(
+        base,
+        (_CustomConnector(output_fn=_extract_internal_ok, name="enclave-lbl-int", export_tier="enclave_only"),),
+        output_dir=tmp_path / "ok-enclave-lbl",
+        ledger=ledger,
+        options=EngineOptions(as_of=AS_OF, include_enclave_sources=True),
+    )
+    con = duckdb.connect(":memory:")
+    try:
+        cnt = con.execute(
+            "SELECT COUNT(*) FROM read_parquet(?) WHERE entity_id = ? AND label = 'Internal Only Alias'",
+            [str(res.tables_dir / "linked/entity-labels.parquet"), internal_org[0]],
+        ).fetchone()[0]
+        assert cnt == 1
+    finally:
+        con.close()
+
+
+def test_p1_3a_same_batch_id_claims_matching_negative_judgement_both_quarantine(
+    frozen_fixture_env: dict[str, Any],
+    tmp_path: Path,
+) -> None:
+    """P1-3(a): Two same-batch id_claims targeting the same entity with a negative judgement between them MUST both hold."""
+    base = frozen_fixture_env["base"]
+    ledger = load_ledger(frozen_fixture_env["ledger_tail"])
+    target_a = frozen_fixture_env["pub_orgs"][0]
+    pin = _make_pin(tmp_path / "pins", "p13a.json", b'{"p13a": true}\n', system="lei")
+    lei_val = "54930099999999999991"
+    ror_val = "https://ror.org/09abcde12"
+
+    def _extract(_ctx: ConnectorContext) -> ConnectorOutput:
+        claims = pa.Table.from_pylist(
+            [
+                {
+                    "entity_kind": "organization",
+                    "anchor_system": target_a[2],
+                    "anchor_identifier": target_a[3],
+                    "source_system": "lei",
+                    "source_identifier": lei_val,
+                    "is_primary": False,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "audience": "publishable",
+                    "evidence_grade": "E1",
+                    "method_version": "p13a@v1",
+                    "source_sha256": pin.sha256,
+                    "evidence_locator": f"spicy-regs:p13a@sha256:{pin.sha256}#c1",
+                },
+                {
+                    "entity_kind": "organization",
+                    "anchor_system": target_a[2],
+                    "anchor_identifier": target_a[3],
+                    "source_system": "ror",
+                    "source_identifier": ror_val,
+                    "is_primary": False,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "audience": "publishable",
+                    "evidence_grade": "E1",
+                    "method_version": "p13a@v1",
+                    "source_sha256": pin.sha256,
+                    "evidence_locator": f"spicy-regs:p13a@sha256:{pin.sha256}#c2",
+                },
+            ],
+            schema=ID_CLAIM_SCHEMA,
+        )
+        jq = pa.Table.from_pylist(
+            [
+                {
+                    "record_kind": "judgement",
+                    "entity_kind": "organization",
+                    "left_source_system": "lei",
+                    "left_source_identifier": lei_val,
+                    "right_source_system": "ror",
+                    "right_source_identifier": ror_val,
+                    "verdict_or_proposed": "negative",
+                    "evidence_grade": "E4",
+                    "method_version": "p13a@v1",
+                    "actor": "owner:adjudication",
+                    "created_at": datetime(2026, 11, 22, 0, 0, tzinfo=UTC),
+                    "retracted_at": None,
+                    "rationale_or_detail": "Verified distinct orgs.",
+                    "audience": "internal_evidence_only",
+                    "category": None,
+                    "reason": None,
+                    "locator": f"spicy-regs:p13a@sha256:{pin.sha256}#neg",
+                    "disposition": None,
+                    "ruling": None,
+                    "source_sha256": pin.sha256,
+                }
+            ],
+            schema=JUDGEMENT_OR_QUEUE_SCHEMA,
+        )
+        return ConnectorOutput(
+            entity_obs=ENTITY_OBS_SCHEMA.empty_table(),
+            id_claim=claims,
+            rel_claim=REL_CLAIM_SCHEMA.empty_table(),
+            label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+            judgement_or_queue=jq,
+            source_pins=(pin,),
+        )
+
+    res = run_connectors(
+        base,
+        (_CustomConnector(output_fn=_extract, name="p13a-neg-batch"),),
+        output_dir=tmp_path / "p13a-out",
+        ledger=ledger,
+        options=EngineOptions(as_of=AS_OF),
+    )
+
+    con = duckdb.connect(":memory:")
+    try:
+        ids_p = str(res.tables_dir / "linked/entity-identifiers.parquet")
+        queue_p = str(res.tables_dir / "linked/review-queue.parquet")
+        # Neither c1 nor c2 may land on target_a!
+        assert con.execute(
+            "SELECT COUNT(*) FROM read_parquet(?) WHERE source_identifier IN (?, ?)",
+            [ids_p, lei_val, ror_val],
+        ).fetchone()[0] == 0
+        for key_val in (lei_val, ror_val):
+            held = con.execute(
+                "SELECT COUNT(*) FROM read_parquet(?) "
+                "WHERE left_source_identifier = ? AND disposition = 'held' AND reason LIKE '%negative%'",
+                [queue_p, key_val],
+            ).fetchone()[0]
+            assert held >= 1
+    finally:
+        con.close()
+
+
+def test_p1_3b_entity_obs_vs_id_claim_and_open_hold_quarantine(
+    frozen_fixture_env: dict[str, Any],
+    tmp_path: Path,
+) -> None:
+    """P1-3(b): New entity_obs contested by id_claim OR blocked by open_held_keys MUST quarantine to review_queue."""
+    base = frozen_fixture_env["base"]
+    ledger = load_ledger(frozen_fixture_env["ledger_tail"])
+    target_a = frozen_fixture_env["pub_orgs"][0]
+    pin = _make_pin(tmp_path / "pins", "p13b.json", b'{"p13b": true}\n', system="sam")
+    contested_uei = "C1O2N3T4E5S6"
+    held_uei = "H1E2L3D4U5E6"
+
+    def _extract(_ctx: ConnectorContext) -> ConnectorOutput:
+        obs = pa.Table.from_pylist(
+            [
+                {
+                    "obs_key": "obs-contested",
+                    "entity_kind": "organization",
+                    "anchor_system": "sam",
+                    "anchor_identifier": contested_uei,
+                    "canonical_name": "Contested New Org",
+                    "normalized_name": "contested new org",
+                    "role_or_kind": "sam_registrant",
+                    "parent_anchor_system": None,
+                    "parent_anchor_identifier": None,
+                    "state": "VA",
+                    "country": "US",
+                    "birth_year": None,
+                    "status": "active",
+                    "audience": "publishable",
+                    "mint_tier": "tier2_ref",
+                    "source_sha256": pin.sha256,
+                    "evidence_locator": f"usaspending:recipient_profile@sha256:{pin.sha256}#c",
+                },
+                {
+                    "obs_key": "obs-held",
+                    "entity_kind": "organization",
+                    "anchor_system": "sam",
+                    "anchor_identifier": held_uei,
+                    "canonical_name": "Held New Org",
+                    "normalized_name": "held new org",
+                    "role_or_kind": "sam_registrant",
+                    "parent_anchor_system": None,
+                    "parent_anchor_identifier": None,
+                    "state": "VA",
+                    "country": "US",
+                    "birth_year": None,
+                    "status": "active",
+                    "audience": "publishable",
+                    "mint_tier": "tier2_ref",
+                    "source_sha256": pin.sha256,
+                    "evidence_locator": f"usaspending:recipient_profile@sha256:{pin.sha256}#h",
+                },
+            ],
+            schema=ENTITY_OBS_SCHEMA,
+        )
+        # Competing id_claim claims contested_uei belongs to existing target_a instead of new entity_obs!
+        claims = pa.Table.from_pylist(
+            [
+                {
+                    "entity_kind": "organization",
+                    "anchor_system": target_a[2],
+                    "anchor_identifier": target_a[3],
+                    "source_system": "sam",
+                    "source_identifier": contested_uei,
+                    "is_primary": False,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "audience": "publishable",
+                    "evidence_grade": "E1",
+                    "method_version": "p13b@v1",
+                    "source_sha256": pin.sha256,
+                    "evidence_locator": f"usaspending:recipient_profile@sha256:{pin.sha256}#claim-c",
+                }
+            ],
+            schema=ID_CLAIM_SCHEMA,
+        )
+        # Open hold blocks held_uei from minting via entity_obs.
+        jq = pa.Table.from_pylist(
+            [
+                {
+                    "record_kind": "review_queue",
+                    "entity_kind": "organization",
+                    "left_source_system": "sam",
+                    "left_source_identifier": held_uei,
+                    "right_source_system": None,
+                    "right_source_identifier": None,
+                    "verdict_or_proposed": "identifier",
+                    "evidence_grade": None,
+                    "method_version": "p13b@v1",
+                    "actor": "connector:p13b",
+                    "created_at": datetime(2026, 11, 22, 0, 0, tzinfo=UTC),
+                    "retracted_at": None,
+                    "rationale_or_detail": "Held SAM UEI",
+                    "audience": "internal_evidence_only",
+                    "category": "identifier-conflict",
+                    "reason": "existing open hold",
+                    "locator": f"usaspending:recipient_profile@sha256:{pin.sha256}#q-h",
+                    "disposition": "held",
+                    "ruling": "e3-s13-held",
+                    "source_sha256": pin.sha256,
+                }
+            ],
+            schema=JUDGEMENT_OR_QUEUE_SCHEMA,
+        )
+        return ConnectorOutput(
+            entity_obs=obs,
+            id_claim=claims,
+            rel_claim=REL_CLAIM_SCHEMA.empty_table(),
+            label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+            judgement_or_queue=jq,
+            source_pins=(pin,),
+        )
+
+    res = run_connectors(
+        base,
+        (_CustomConnector(output_fn=_extract, name="p13b-obs-conflict", mint_tier="tier2_ref"),),
+        output_dir=tmp_path / "p13b-out",
+        ledger=ledger,
+        options=EngineOptions(as_of=AS_OF),
+    )
+
+    con = duckdb.connect(":memory:")
+    try:
+        orgs_p = str(res.tables_dir / "linked/organizations.parquet")
+        ids_p = str(res.tables_dir / "linked/entity-identifiers.parquet")
+        queue_p = str(res.tables_dir / "linked/review-queue.parquet")
+        # Neither contested_uei nor held_uei may be minted or assigned!
+        assert con.execute(
+            "SELECT COUNT(*) FROM read_parquet(?) WHERE org_id IN (?, ?)",
+            [
+                orgs_p,
+                mint_reference_id("organization", "sam", contested_uei),
+                mint_reference_id("organization", "sam", held_uei),
+            ],
+        ).fetchone()[0] == 0
+        assert con.execute(
+            "SELECT COUNT(*) FROM read_parquet(?) WHERE source_system = 'sam' AND source_identifier IN (?, ?)",
+            [ids_p, contested_uei, held_uei],
+        ).fetchone()[0] == 0
+        # Both the contested entity_obs AND competing id_claim are held in review_queue (not silently dropped)!
+        contested_q = con.execute(
+            "SELECT disposition, reason FROM read_parquet(?) "
+            "WHERE left_source_system = 'sam' AND left_source_identifier = ? AND disposition = 'held'",
+            [queue_p, contested_uei],
+        ).fetchall()
+        assert len(contested_q) == 2
+        assert any("contested" in r[1] for r in contested_q)
+        assert any("multi-target" in r[1] for r in contested_q)
+    finally:
+        con.close()
+
+
+def test_p1_3c_retracted_positive_unindexed_or_double_mention_quarantined(
+    frozen_fixture_env: dict[str, Any],
+    tmp_path: Path,
+) -> None:
+    """P1-3(c): Retracted positive judgements still enforce endpoint existence and non-double-mention."""
+    base = frozen_fixture_env["base"]
+    ledger = load_ledger(frozen_fixture_env["ledger_tail"])
+    target_a = frozen_fixture_env["pub_orgs"][0]
+    pin = _make_pin(tmp_path / "pins", "p13c.json", b'{"p13c": true}\n', system="sam")
+    m1 = mention_identifier("fec-connected-org", "mention alpha")
+    m2 = mention_identifier("fec-connected-org", "mention beta")
+
+    def _extract(_ctx: ConnectorContext) -> ConnectorOutput:
+        jq = pa.Table.from_pylist(
+            [
+                # Retracted positive referencing an unindexed SAM UEI -> MUST quarantine!
+                {
+                    "record_kind": "judgement",
+                    "entity_kind": "organization",
+                    "left_source_system": target_a[2],
+                    "left_source_identifier": target_a[3],
+                    "right_source_system": "sam",
+                    "right_source_identifier": "UN00INDEX001",
+                    "verdict_or_proposed": "positive",
+                    "evidence_grade": "E3",
+                    "method_version": "p13c@v1",
+                    "actor": "connector:p13c",
+                    "created_at": datetime(2026, 11, 20, 0, 0, tzinfo=UTC),
+                    "retracted_at": datetime(2026, 11, 21, 0, 0, tzinfo=UTC),
+                    "rationale_or_detail": "Retracted unindexed positive.",
+                    "audience": "internal_evidence_only",
+                    "category": None,
+                    "reason": None,
+                    "locator": f"spicy-regs:p13c@sha256:{pin.sha256}#r1",
+                    "disposition": None,
+                    "ruling": None,
+                    "source_sha256": pin.sha256,
+                },
+                # Retracted positive with TWO mention sides -> MUST quarantine!
+                {
+                    "record_kind": "judgement",
+                    "entity_kind": "organization",
+                    "left_source_system": "org_mention",
+                    "left_source_identifier": m1,
+                    "right_source_system": "org_mention",
+                    "right_source_identifier": m2,
+                    "verdict_or_proposed": "positive",
+                    "evidence_grade": "E3",
+                    "method_version": "p13c@v1",
+                    "actor": "connector:p13c",
+                    "created_at": datetime(2026, 11, 20, 0, 0, tzinfo=UTC),
+                    "retracted_at": datetime(2026, 11, 21, 0, 0, tzinfo=UTC),
+                    "rationale_or_detail": "Retracted double-mention positive.",
+                    "audience": "internal_evidence_only",
+                    "category": None,
+                    "reason": None,
+                    "locator": f"spicy-regs:p13c@sha256:{pin.sha256}#r2",
+                    "disposition": None,
+                    "ruling": None,
+                    "source_sha256": pin.sha256,
+                },
+            ],
+            schema=JUDGEMENT_OR_QUEUE_SCHEMA,
+        )
+        return ConnectorOutput(
+            entity_obs=ENTITY_OBS_SCHEMA.empty_table(),
+            id_claim=ID_CLAIM_SCHEMA.empty_table(),
+            rel_claim=REL_CLAIM_SCHEMA.empty_table(),
+            label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+            judgement_or_queue=jq,
+            source_pins=(pin,),
+        )
+
+    res = run_connectors(
+        base,
+        (_CustomConnector(output_fn=_extract, name="p13c-retracted"),),
+        output_dir=tmp_path / "p13c-out",
+        ledger=ledger,
+        options=EngineOptions(as_of=AS_OF),
+    )
+
+    con = duckdb.connect(":memory:")
+    try:
+        jdg_p = str(res.tables_dir / "linked/entity-judgements.parquet")
+        q_p = str(res.tables_dir / "linked/review-queue.parquet")
+        assert con.execute(
+            "SELECT COUNT(*) FROM read_parquet(?) WHERE actor = 'connector:p13c'",
+            [jdg_p],
+        ).fetchone()[0] == 0
+        held = con.execute(
+            "SELECT COUNT(*) FROM read_parquet(?) WHERE method_version = 'p13c@v1' AND disposition = 'held'",
+            [q_p],
+        ).fetchone()[0]
+        assert held == 2
+    finally:
+        con.close()
+
+
+def test_p1_4_noncurrent_status_and_blank_role_or_kind_refused(
+    frozen_fixture_env: dict[str, Any],
+    tmp_path: Path,
+) -> None:
+    """P1-4: entity_obs.status must be in CURRENT_STATUSES and role_or_kind must be non-blank."""
+    base = frozen_fixture_env["base"]
+    ledger = load_ledger(frozen_fixture_env["ledger_tail"])
+    pin = _make_pin(tmp_path / "pins", "p14.json", b'{"p14": true}\n', system="sam")
+
+    def _obs(status: str, role_or_kind: str) -> ConnectorOutput:
+        return ConnectorOutput(
+            entity_obs=pa.Table.from_pylist(
+                [
+                    {
+                        "obs_key": "obs-p14",
+                        "entity_kind": "organization",
+                        "anchor_system": "sam",
+                        "anchor_identifier": "P14S1T2A3T4U",
+                        "canonical_name": "P14 Org",
+                        "normalized_name": "p14 org",
+                        "role_or_kind": role_or_kind,
+                        "parent_anchor_system": None,
+                        "parent_anchor_identifier": None,
+                        "state": "VA",
+                        "country": "US",
+                        "birth_year": None,
+                        "status": status,
+                        "audience": "publishable",
+                        "mint_tier": "tier2_ref",
+                        "source_sha256": pin.sha256,
+                        "evidence_locator": f"usaspending:recipient_profile@sha256:{pin.sha256}#1",
+                    }
+                ],
+                schema=ENTITY_OBS_SCHEMA,
+            ),
+            id_claim=ID_CLAIM_SCHEMA.empty_table(),
+            rel_claim=REL_CLAIM_SCHEMA.empty_table(),
+            label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+            judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+            source_pins=(pin,),
+        )
+
+    for bad_status in ("merged", "split", "withdrawn", "duplicate"):
+        with pytest.raises(ConnectorEngineError, match="non-current status"):
+            run_connectors(
+                base,
+                (_CustomConnector(output_fn=lambda _ctx, st=bad_status: _obs(st, "sam_registrant"), mint_tier="tier2_ref"),),
+                output_dir=tmp_path / f"fail-st-{bad_status}",
+                ledger=ledger,
+                options=EngineOptions(as_of=AS_OF),
+            )
+
+    with pytest.raises(ConnectorEngineError, match="role_or_kind"):
+        run_connectors(
+            base,
+            (_CustomConnector(output_fn=lambda _ctx: _obs("active", "   "), mint_tier="tier2_ref"),),
+            output_dir=tmp_path / "fail-blank-role",
+            ledger=ledger,
+            options=EngineOptions(as_of=AS_OF),
+        )
+
+
+def test_p2_1_and_p2_2_hardening_options_locators_dedup_mentions_and_rulings(
+    frozen_fixture_env: dict[str, Any],
+    tmp_path: Path,
+) -> None:
+    """P2-1 & P2-2: bool/date strictness, scheme-stripped locators, deduped mention edge_count, and rulings validation."""
+    base = frozen_fixture_env["base"]
+    ledger = load_ledger(frozen_fixture_env["ledger_tail"])
+    target_a = frozen_fixture_env["pub_orgs"][0]
+    fec_cmte = frozen_fixture_env["fec_cmtes"][0]
+    pin = _make_pin(tmp_path / "pins", "p22.json", b'{"p22": true}\n', system="sam")
+
+    # P2-1: Reject datetime passed as as_of and non-bool boolean flags.
+    with pytest.raises(ConnectorEngineError, match="datetime.date"):
+        EngineOptions(as_of=datetime(2026, 11, 22, 0, 0, tzinfo=UTC))  # type: ignore[arg-type]
+    with pytest.raises(ConnectorEngineError, match="must be a bool"):
+        EngineOptions(as_of=AS_OF, include_enclave_sources="true")  # type: ignore[arg-type]
+    with pytest.raises(ConnectorEngineError, match="must be a bool"):
+        EngineOptions(as_of=AS_OF, allow_tier2_mint=1)  # type: ignore[arg-type]
+    with pytest.raises(ConnectorEngineError, match="must be a bool"):
+        EngineOptions(as_of=AS_OF, run_precision_gate=0)  # type: ignore[arg-type]
+
+    # P2-2(a): file:fec_receipts.parquet#1 cannot bypass statutory wall on id_claim!
+    def _extract_file_bypass(_ctx: ConnectorContext) -> ConnectorOutput:
+        return ConnectorOutput(
+            entity_obs=ENTITY_OBS_SCHEMA.empty_table(),
+            id_claim=pa.Table.from_pylist(
+                [
+                    {
+                        "entity_kind": "organization",
+                        "anchor_system": target_a[2],
+                        "anchor_identifier": target_a[3],
+                        "source_system": "lei",
+                        "source_identifier": "54930011223344556677",
+                        "is_primary": False,
+                        "valid_from": None,
+                        "valid_through": None,
+                        "audience": "publishable",
+                        "evidence_grade": "E2",
+                        "method_version": "p22@v1",
+                        "source_sha256": pin.sha256,
+                        "evidence_locator": "file:fec_receipts.parquet#1",
+                    }
+                ],
+                schema=ID_CLAIM_SCHEMA,
+            ),
+            rel_claim=REL_CLAIM_SCHEMA.empty_table(),
+            label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+            judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+            source_pins=(pin,),
+        )
+
+    with pytest.raises(StatutoryWallViolationError, match="52 U.S.C. 30111"):
+        run_connectors(
+            base,
+            (_CustomConnector(output_fn=_extract_file_bypass),),
+            output_dir=tmp_path / "fail-file-bypass",
+            ledger=ledger,
+            options=EngineOptions(as_of=AS_OF),
+        )
+
+    # P2-2(b): Unregistered review_queue ruling or mismatched disposition -> refused!
+    def _extract_bad_ruling(ruling: str, disposition: str, proposed: str = "identifier") -> ConnectorOutput:
+        return ConnectorOutput(
+            entity_obs=ENTITY_OBS_SCHEMA.empty_table(),
+            id_claim=ID_CLAIM_SCHEMA.empty_table(),
+            rel_claim=REL_CLAIM_SCHEMA.empty_table(),
+            label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+            judgement_or_queue=pa.Table.from_pylist(
+                [
+                    {
+                        "record_kind": "review_queue",
+                        "entity_kind": "organization",
+                        "left_source_system": "sam",
+                        "left_source_identifier": "Q1W2E3R4T5Y6",
+                        "right_source_system": None,
+                        "right_source_identifier": None,
+                        "verdict_or_proposed": proposed,
+                        "evidence_grade": None,
+                        "method_version": "p22@v1",
+                        "actor": "connector:p22",
+                        "created_at": datetime(2026, 11, 22, 0, 0, tzinfo=UTC),
+                        "retracted_at": None,
+                        "rationale_or_detail": "detail",
+                        "audience": "internal_evidence_only",
+                        "category": "identifier-conflict",
+                        "reason": "test reason",
+                        "locator": f"usaspending:recipient_profile@sha256:{pin.sha256}#1",
+                        "disposition": disposition,
+                        "ruling": ruling,
+                        "source_sha256": pin.sha256,
+                    }
+                ],
+                schema=JUDGEMENT_OR_QUEUE_SCHEMA,
+            ),
+            source_pins=(pin,),
+        )
+
+    with pytest.raises(ConnectorEngineError, match="unregistered ruling"):
+        run_connectors(
+            base,
+            (_CustomConnector(output_fn=lambda _ctx: _extract_bad_ruling("not-a-real-ruling", "held")),),
+            output_dir=tmp_path / "fail-unreg-ruling",
+            ledger=ledger,
+            options=EngineOptions(as_of=AS_OF),
+        )
+    with pytest.raises(ConnectorEngineError, match="ruling/disposition mismatch"):
+        run_connectors(
+            base,
+            (_CustomConnector(output_fn=lambda _ctx: _extract_bad_ruling("e3-s13-held", "closed")),),
+            output_dir=tmp_path / "fail-disp-mismatch",
+            ledger=ledger,
+            options=EngineOptions(as_of=AS_OF),
+        )
+    with pytest.raises(ConnectorEngineError, match="missing required fields"):
+        run_connectors(
+            base,
+            (_CustomConnector(output_fn=lambda _ctx: _extract_bad_ruling("e3-s13-held", "held", proposed="   ")),),
+            output_dir=tmp_path / "fail-blank-prop",
+            ledger=ledger,
+            options=EngineOptions(as_of=AS_OF),
+        )
+
+    # P2-2(c): Duplicate rel_claim rows for the same (relationship_key, asserted_by, valid_from)
+    # MUST NOT double-count source/relationship-mentions.edge_count!
+    dup_mention_text = "DEDUPED MENTION ORG"
+    dup_mention_id = mention_identifier("fec-connected-org", normalize_name(dup_mention_text))
+
+    def _extract_dup_rel(_ctx: ConnectorContext) -> ConnectorOutput:
+        row = {
+            "relationship_type": "connected_organization",
+            "subject_kind": "organization",
+            "subject_system": "fec_committee",
+            "subject_identifier": fec_cmte[2],
+            "subject_mention_text": None,
+            "object_kind": "organization",
+            "object_system": "org_mention",
+            "object_identifier": dup_mention_id,
+            "object_mention_text": dup_mention_text,
+            "valid_from": date(2025, 1, 1),
+            "valid_through": None,
+            "validity_basis": "cycle",
+            "first_observed_on": None,
+            "last_observed_on": None,
+            "observation_count": 1,
+            "role_detail": None,
+            "asserted_by": "fec:committee-master",
+            "method_version": "p22@v1",
+            "evidence_locator": f"spicy-regs:fec_committee_history@sha256:{pin.sha256}#dup1",
+            "assertion_basis": "publisher_stated_name_endpoint",
+            "audience": "internal_evidence_only",
+            "source_sha256": pin.sha256,
+        }
+        row2 = {**row, "evidence_locator": f"spicy-regs:fec_committee_history@sha256:{pin.sha256}#dup2"}
+        return ConnectorOutput(
+            entity_obs=ENTITY_OBS_SCHEMA.empty_table(),
+            id_claim=ID_CLAIM_SCHEMA.empty_table(),
+            rel_claim=pa.Table.from_pylist([row, row2], schema=REL_CLAIM_SCHEMA),
+            label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+            judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+            source_pins=(pin,),
+        )
+
+    res = run_connectors(
+        base,
+        (_CustomConnector(output_fn=_extract_dup_rel, name="p22-dedup-mentions"),),
+        output_dir=tmp_path / "ok-dedup-mentions",
+        ledger=ledger,
+        options=EngineOptions(as_of=AS_OF),
+    )
+    con = duckdb.connect(":memory:")
+    try:
+        edge_cnt = con.execute(
+            "SELECT edge_count FROM read_parquet(?) WHERE mention_identifier = ?",
+            [str(res.tables_dir / "source/relationship-mentions.parquet"), dup_mention_id],
+        ).fetchone()[0]
+        assert edge_cnt == 1, f"Expected deduplicated edge_count=1, got {edge_cnt}"
+    finally:
+        con.close()
+
+    # P2-2(d): Pinning an IRS EO BMF bulk roster system is refused!
+    irs_pin = _make_pin(tmp_path / "pins", "irs-bulk.parquet", b"not-allowed\n", system="irs-eo-bmf")
+    with pytest.raises(StatutoryWallViolationError, match="IRS EO BMF bulk roster"):
+        run_connectors(
+            base,
+            (_CustomConnector(output_fn=lambda _ctx: empty_connector_output((irs_pin,))),),
+            output_dir=tmp_path / "fail-irs-pin",
             ledger=ledger,
             options=EngineOptions(as_of=AS_OF),
         )

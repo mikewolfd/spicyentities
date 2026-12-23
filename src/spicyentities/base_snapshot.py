@@ -269,6 +269,59 @@ def _copy_and_pin_parquet(src: Path, dst: Path) -> PinnedFileEntry:
     return PinnedFileEntry(path="", sha256=hasher.hexdigest(), bytes=total, rows=int(num_rows))
 
 
+def _index_catalog_pins(
+    catalog_doc: Mapping[str, Any],
+    *,
+    label: str,
+) -> tuple[dict[str, Mapping[str, Any]], dict[str, Mapping[str, Any]]]:
+    """Index lock-verified ``versions`` (by dataset alias) and ``representations`` (by version id)."""
+    versions_by_alias: dict[str, Mapping[str, Any]] = {}
+    for ver in catalog_doc.get("versions", ()):
+        if not isinstance(ver, Mapping):
+            continue
+        ds_alias = ver.get("dataset")
+        if isinstance(ds_alias, str):
+            if ds_alias in versions_by_alias:
+                raise BaseSnapshotError(f"{label} pins multiple versions for dataset {ds_alias!r}")
+            versions_by_alias[ds_alias] = ver
+    reps_by_version: dict[str, Mapping[str, Any]] = {
+        rep["version"]: rep
+        for rep in catalog_doc.get("representations", ())
+        if isinstance(rep, Mapping) and isinstance(rep.get("version"), str)
+    }
+    return versions_by_alias, reps_by_version
+
+
+def _verify_entry_against_catalog_pins(
+    alias: str,
+    entry: PinnedFileEntry,
+    *,
+    versions_by_alias: Mapping[str, Mapping[str, Any]],
+    reps_by_version: Mapping[str, Mapping[str, Any]],
+    catalog_label: str,
+) -> Mapping[str, Any]:
+    """Verify a Parquet table pin against lock-verified ``catalog.ddk.json`` versions & representations."""
+    ver = versions_by_alias.get(alias)
+    if ver is None:
+        raise BaseSnapshotError(f"{catalog_label} does not pin version for required table {alias!r}")
+    pinned_sha = ver.get("reference", {}).get("value", {}).get("sha256")
+    if pinned_sha != entry.sha256:
+        raise BaseSnapshotError(
+            f"Table {alias!r} SHA-256 ({entry.sha256}) differs from catalog lock pin ({pinned_sha})"
+        )
+    rep = reps_by_version.get(ver["id"])
+    if rep is not None:
+        if rep.get("byteSize") is not None and int(rep["byteSize"]) != entry.bytes:
+            raise BaseSnapshotError(
+                f"Table {alias!r} byte size ({entry.bytes}) differs from catalog pin ({rep['byteSize']})"
+            )
+        if rep.get("rowCount") is not None and int(rep["rowCount"]) != entry.rows:
+            raise BaseSnapshotError(
+                f"Table {alias!r} row count ({entry.rows}) differs from catalog pin ({rep['rowCount']})"
+            )
+    return ver
+
+
 def _build_l1_holder_index(
     table_paths: Mapping[str, Path],
     output_path: Path,
@@ -276,7 +329,12 @@ def _build_l1_holder_index(
     valid_source_shas: frozenset[str] | None = None,
     irs_roster_source_shas: frozenset[str] = frozenset(),
 ) -> L1HolderIndexEntry:
-    """Build ``provenance/l1_holder_index.parquet`` via DuckDB across non-IRS-roster ``source/*`` tables."""
+    """Build ``provenance/l1_holder_index.parquet`` via DuckDB across L1 ``source/*`` tables.
+
+    Strictly excludes bulk IRS EO BMF roster rows from ``source/irs-exempt-organizations-ref``
+    (keeping only non-bulk constructed rows with ``snapshot_date IS NULL`` and non-IRS-roster
+    ``source_sha256``), mirroring ``build.py:1790-1820, 2116-2141``.
+    """
     readers: dict[tuple[str, str], list[str]] = defaultdict(list)
     for system, sources_of_system in sorted(SYSTEM_SOURCES.items()):
         for target, col_name, _ in sources_of_system:
@@ -285,15 +343,16 @@ def _build_l1_holder_index(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     con = duckdb.connect(":memory:", config={"threads": 2})
     try:
+        con.register(
+            "forbidden_irs_shas",
+            pa.table({"sha256": pa.array(sorted(irs_roster_source_shas), type=pa.string())}),
+        )
         selects: list[str] = []
         registered_views: dict[str, str] = {}
         view_counter = 0
 
         for (target, col_name), systems in sorted(readers.items()):
             alias = f"source/{target}"
-            # CRITICAL (ss-c56x): IRS EO BMF roster rows are reference-only and NEVER feed identifier provenance.
-            if alias in EXCLUDED_HOLDER_ALIASES:
-                continue
             src_path = table_paths.get(alias)
             if src_path is None:
                 raise BaseSnapshotError(f"Missing L1 table {alias!r} needed to build l1_holder_index")
@@ -304,6 +363,22 @@ def _build_l1_holder_index(
                 registered_views[alias] = view_name
             view_name = registered_views[alias]
             col_ident = '"' + col_name.replace('"', '""') + '"'
+            if alias in EXCLUDED_HOLDER_ALIASES:
+                # CRITICAL (ss-c56x): exclude ALL bulk IRS EO BMF roster rows (snapshot_date IS NOT NULL
+                # or IRS-roster source_sha256); retain only constructed non-roster example rows so
+                # linked/entity-identifiers achieves 100% L1 provenance coverage without leaking bulk rows.
+                for system in sorted(set(systems)):
+                    selects.append(
+                        f"SELECT {_sql_quote(system)} AS source_system, "
+                        f"CAST({col_ident} AS VARCHAR) AS source_identifier, "
+                        f"CAST(source_sha256 AS VARCHAR) AS source_sha256 "
+                        f"FROM {view_name} "
+                        f"WHERE {col_ident} IS NOT NULL "
+                        f"AND source_sha256 IS NOT NULL "
+                        f"AND snapshot_date IS NULL "
+                        f"AND source_sha256 NOT IN (SELECT sha256 FROM forbidden_irs_shas)"
+                    )
+                continue
             discriminator = DISCRIMINATED_SOURCES.get(target)
             if discriminator is not None:
                 disc_ident = '"' + discriminator.replace('"', '""') + '"'
@@ -332,12 +407,14 @@ def _build_l1_holder_index(
             table = L1_HOLDER_INDEX_SCHEMA.empty_table()
         else:
             union_sql = "\nUNION\n".join(selects)
-            where_clauses: list[str] = []
+            where_clauses: list[str] = [
+                "u.source_sha256 NOT IN (SELECT sha256 FROM forbidden_irs_shas)"
+            ]
             if valid_source_shas:
                 valid_tbl = pa.table({"sha256": pa.array(sorted(valid_source_shas), type=pa.string())})
                 con.register("valid_source_shas", valid_tbl)
                 where_clauses.append("u.source_sha256 IN (SELECT sha256 FROM valid_source_shas)")
-            where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+            where_sql = f"WHERE {' AND '.join(where_clauses)}"
             raw_table = con.execute(
                 f"""
                 SELECT DISTINCT
@@ -353,16 +430,37 @@ def _build_l1_holder_index(
 
         if irs_roster_source_shas and table.num_rows > 0:
             con.register("holder_out", table)
-            con.register(
-                "forbidden_irs_shas",
-                pa.table({"sha256": pa.array(sorted(irs_roster_source_shas), type=pa.string())}),
-            )
             bad = con.execute(
                 "SELECT COUNT(*) FROM holder_out WHERE source_sha256 IN (SELECT sha256 FROM forbidden_irs_shas)"
             ).fetchone()[0]
             if bad:
                 raise BaseSnapshotError(
                     f"IRS EO BMF source digest leaked into l1_holder_index ({bad} row(s))"
+                )
+
+        # Assert 100% L1 provenance coverage of linked/entity-identifiers (mirroring build.py:2135-2138).
+        ids_path = table_paths.get("linked/entity-identifiers")
+        if ids_path is not None:
+            _register_parquet_literal(con, "linked_ids", ids_path)
+            con.register("holder_check", table)
+            uncovered = con.execute(
+                """
+                SELECT ei.source_system, ei.source_identifier
+                FROM linked_ids AS ei
+                LEFT JOIN (
+                    SELECT DISTINCT source_system, source_identifier FROM holder_check
+                ) AS h
+                  ON h.source_system = ei.source_system
+                 AND h.source_identifier = ei.source_identifier
+                WHERE h.source_identifier IS NULL
+                ORDER BY ei.source_system, ei.source_identifier
+                LIMIT 5
+                """
+            ).fetchall()
+            if uncovered:
+                sample = ", ".join(f"{s}:{i}" for s, i in uncovered)
+                raise BaseSnapshotError(
+                    f"l1_holder_index does not cover all linked/entity-identifiers (e.g. {sample})"
                 )
     finally:
         con.close()
@@ -418,6 +516,8 @@ def freeze_base_snapshot(
     ``provenance/l1_holder_index.parquet`` via DuckDB excluding ``irs_roster.ALIAS``, and writes
     ``base_snapshot.manifest.json`` atomically.
     """
+    if not isinstance(overwrite, bool):
+        raise BaseSnapshotError(f"freeze_base_snapshot: overwrite must be bool, got {type(overwrite).__name__}")
     catalog_dir = Path(catalog_dir)
     data_dir = Path(data_dir)
     output_dir = Path(output_dir)
@@ -447,18 +547,7 @@ def freeze_base_snapshot(
     catalog_doc = artifacts.catalog
 
     # Index pinned versions & representations from catalog.ddk.json.
-    versions_by_alias: dict[str, Mapping[str, Any]] = {}
-    for ver in catalog_doc.get("versions", ()):
-        ds_alias = ver.get("dataset")
-        if isinstance(ds_alias, str):
-            if ds_alias in versions_by_alias:
-                raise BaseSnapshotError(f"Catalog pins multiple versions for dataset {ds_alias!r}")
-            versions_by_alias[ds_alias] = ver
-    reps_by_version: dict[str, Mapping[str, Any]] = {
-        rep["version"]: rep
-        for rep in catalog_doc.get("representations", ())
-        if isinstance(rep, Mapping) and isinstance(rep.get("version"), str)
-    }
+    versions_by_alias, reps_by_version = _index_catalog_pins(catalog_doc, label=f"Catalog {catalog_dir}")
 
     # 2. Read and validate data_dir/seed-manifest.json.
     seed_manifest_src = data_dir / "seed-manifest.json"
@@ -526,33 +615,21 @@ def freeze_base_snapshot(
             rel_table_path = f"tables/{alias}.parquet"
             dst_pq = stage_dir / rel_table_path
             copied = _copy_and_pin_parquet(src_pq, dst_pq)
-
-            # Cross-check against DDK catalog.ddk.json version/representation pins!
-            ver = versions_by_alias.get(alias)
-            if ver is None:
-                raise BaseSnapshotError(f"Catalog {catalog_dir} does not pin version for required table {alias!r}")
-            pinned_sha = ver.get("reference", {}).get("value", {}).get("sha256")
-            if pinned_sha != copied.sha256:
-                raise BaseSnapshotError(
-                    f"Table {alias!r} SHA-256 ({copied.sha256}) differs from catalog lock pin ({pinned_sha})"
-                )
-            rep = reps_by_version.get(ver["id"])
-            if rep is not None:
-                if rep.get("byteSize") is not None and int(rep["byteSize"]) != copied.bytes:
-                    raise BaseSnapshotError(
-                        f"Table {alias!r} byte size ({copied.bytes}) differs from catalog pin ({rep['byteSize']})"
-                    )
-                if rep.get("rowCount") is not None and int(rep["rowCount"]) != copied.rows:
-                    raise BaseSnapshotError(
-                        f"Table {alias!r} row count ({copied.rows}) differs from catalog pin ({rep['rowCount']})"
-                    )
-
-            pinned_tables[alias] = PinnedFileEntry(
+            entry = PinnedFileEntry(
                 path=rel_table_path,
                 sha256=copied.sha256,
                 bytes=copied.bytes,
                 rows=copied.rows,
             )
+            # Cross-check against DDK catalog.ddk.json version/representation pins!
+            _verify_entry_against_catalog_pins(
+                alias,
+                entry,
+                versions_by_alias=versions_by_alias,
+                reps_by_version=reps_by_version,
+                catalog_label=f"Catalog {catalog_dir}",
+            )
+            pinned_tables[alias] = entry
             staged_table_paths[alias] = dst_pq
 
         # 4c. Copy accepted release's linked/entity-judgements & linked/review-queue into prior/
@@ -770,8 +847,12 @@ def load_base_snapshot(
         raise BaseSnapshotError(
             f"Snapshot catalog.ddk.json SHA-256 ({actual_catalog_sha}) differs from manifest ({catalog_sha256})"
         )
+    versions_by_alias, reps_by_version = _index_catalog_pins(
+        artifacts.catalog,
+        label=f"Snapshot catalog {catalog_dir}",
+    )
 
-    # Verify all 38 required L0/L1/L2/L3 tables.
+    # Verify all 38 required L0/L1/L2/L3 tables against BOTH manifest AND lock-verified catalog pins (P0-2).
     raw_tables = doc.get("tables")
     if not isinstance(raw_tables, Mapping):
         raise BaseSnapshotError("Manifest missing 'tables' mapping")
@@ -788,9 +869,16 @@ def load_base_snapshot(
     for alias in sorted(expected_aliases):
         entry = _parse_pinned_file_entry(raw_tables[alias], label=f"tables[{alias}]")
         verified_table_paths[alias] = _verify_pinned_parquet(snapshot_root, entry, label=f"tables[{alias}]")
+        _verify_entry_against_catalog_pins(
+            alias,
+            entry,
+            versions_by_alias=versions_by_alias,
+            reps_by_version=reps_by_version,
+            catalog_label=f"Snapshot catalog {catalog_dir}",
+        )
         pinned_tables[alias] = entry
 
-    # Verify prior/entity-judgements.parquet and prior/review-queue.parquet.
+    # Verify prior/entity-judgements.parquet and prior/review-queue.parquet against lock-verified tables (P0-2).
     raw_pj = doc.get("priorJudgements")
     if not isinstance(raw_pj, Mapping):
         raise BaseSnapshotError("Manifest missing priorJudgements")
@@ -799,6 +887,21 @@ def load_base_snapshot(
     acc_ver = raw_pj.get("acceptedVersion")
     if not is_hex64(acc_lock) or not isinstance(acc_ver, str) or not acc_ver.strip():
         raise BaseSnapshotError("Manifest priorJudgements missing valid acceptedLockSha256 or acceptedVersion")
+    expected_jdg_pin = pinned_tables["linked/entity-judgements"]
+    expected_jdg_ver = versions_by_alias["linked/entity-judgements"]["id"]
+    if acc_lock != lock_sha256 or acc_ver != expected_jdg_ver:
+        raise BaseSnapshotError(
+            f"priorJudgements lock/version ({acc_lock}, {acc_ver!r}) disagrees with catalog lock "
+            f"({lock_sha256}, {expected_jdg_ver!r})"
+        )
+    if (
+        pj_base.sha256 != expected_jdg_pin.sha256
+        or pj_base.bytes != expected_jdg_pin.bytes
+        or pj_base.rows != expected_jdg_pin.rows
+    ):
+        raise BaseSnapshotError(
+            "priorJudgements file pin disagrees with lock-verified linked/entity-judgements"
+        )
     prior_judgements_entry = PriorJudgementsEntry(
         path=pj_base.path,
         sha256=pj_base.sha256,
@@ -810,6 +913,15 @@ def load_base_snapshot(
     prior_judgements_path = _verify_pinned_parquet(snapshot_root, pj_base, label="priorJudgements")
 
     prior_queue_entry = _parse_pinned_file_entry(doc.get("priorReviewQueue"), label="priorReviewQueue")
+    expected_rq_pin = pinned_tables["linked/review-queue"]
+    if (
+        prior_queue_entry.sha256 != expected_rq_pin.sha256
+        or prior_queue_entry.bytes != expected_rq_pin.bytes
+        or prior_queue_entry.rows != expected_rq_pin.rows
+    ):
+        raise BaseSnapshotError(
+            "priorReviewQueue file pin disagrees with lock-verified linked/review-queue"
+        )
     prior_queue_path = _verify_pinned_parquet(snapshot_root, prior_queue_entry, label="priorReviewQueue")
 
     # Verify provenance/l1_holder_index.parquet and irs_roster.ALIAS exclusion.

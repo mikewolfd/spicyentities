@@ -40,6 +40,7 @@ import pyarrow as pa
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
+from spicyentities import irs_roster
 from spicyentities.base_snapshot import (
     L1_HOLDER_INDEX_SCHEMA,
     VerifiedBaseSnapshot,
@@ -60,6 +61,7 @@ from spicyentities.guards import (
     ASSERTION_BASES,
     AUDIENCES,
     CONTRIBUTION_TABLE_PATTERNS,
+    CURRENT_STATUSES,
     DEFAULT_LOCATOR_NAMESPACE,
     DIRECT_ANCHOR_EVIDENCE_GRADE,
     DIRECT_ANCHOR_METHOD_VERSION,
@@ -81,7 +83,6 @@ from spicyentities.guards import (
     RELATIONSHIP_AUDIENCE_RULES,
     RELATIONSHIP_TYPES,
     SEED_LOCATOR_PATTERN,
-    STATUSES,
     SYSTEM_DEFINITIONS,
     SYSTEM_KINDS,
     VALIDITY_BASES,
@@ -98,6 +99,7 @@ from spicyentities.ledger import (
     mint_reference_id,
 )
 from spicyentities.names import NAME_RULE, normalized_sql
+from spicyentities.rulings import RULINGS
 
 # Statutorily forbidden predicate/asserter patterns mirroring guards.py & publish_public.py.
 _FORBIDDEN_ASSERTER_PATTERNS: tuple[str, ...] = (
@@ -177,6 +179,17 @@ class EngineOptions:
     allow_tier2_mint: bool = True
     run_precision_gate: bool = True
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.as_of, date) or isinstance(self.as_of, datetime):
+            raise ConnectorEngineError(
+                f"EngineOptions.as_of must be a datetime.date (not datetime), got {type(self.as_of).__name__}"
+            )
+        for flag_name in ("include_enclave_sources", "allow_tier2_mint", "run_precision_gate"):
+            if not isinstance(getattr(self, flag_name), bool):
+                raise ConnectorEngineError(
+                    f"EngineOptions.{flag_name} must be a bool, got {type(getattr(self, flag_name)).__name__}"
+                )
+
 
 @dataclass(frozen=True, slots=True)
 class EngineBuildResult:
@@ -219,6 +232,17 @@ def _locator_table_sql(col: str) -> str:
         f"replace(regexp_replace(regexp_replace(lower(COALESCE({col}, '')), "
         r"'(?s)^seed:([a-z0-9_-]+)(#.*)?$', '\1'), "
         r"'(?s)^[a-z][a-z-]*:([a-z0-9_-]+)(@.*|#.*)?$', '\1'), '-', '_')"
+    )
+
+
+def _statutory_locator_target_sql(col: str) -> str:
+    """Strip any ``scheme:``, path prefix, ``@digest``, or ``#fragment`` so filenames like
+    ``file:fec_receipts.parquet#1`` or ``https://host/house_disclosure.csv#2`` cannot bypass statutory LIKE checks."""
+    return (
+        f"replace(regexp_replace(regexp_replace(regexp_replace(lower(TRIM(COALESCE({col}, ''))), "
+        r"'(?s)(@.*|#.*|\?.*)$', ''), "
+        r"'^[a-z][a-z0-9+.-]*:(?://[^/]*/)?', ''), "
+        r"'^.*/', ''), '-', '_')"
     )
 
 
@@ -397,13 +421,18 @@ def _validate_connector_output_duckdb(
             ("c_jq", "locator"),
         ):
             loc_tbl = _locator_table_sql(loc_col)
+            loc_stripped = _statutory_locator_target_sql(loc_col)
             _fail_if(
-                f"SELECT COUNT(*) FROM {tbl_name} WHERE {_like_any(loc_tbl, CONTRIBUTION_TABLE_PATTERNS)}",
+                f"SELECT COUNT(*) FROM {tbl_name} "
+                f"WHERE {_like_any(loc_tbl, CONTRIBUTION_TABLE_PATTERNS)} "
+                f"   OR {_like_any(loc_stripped, CONTRIBUTION_TABLE_PATTERNS)}",
                 f"52 U.S.C. 30111(a)(4) statutory wall violation: contribution table in {tbl_name}.{loc_col}",
                 statutory=True,
             )
             _fail_if(
-                f"SELECT COUNT(*) FROM {tbl_name} WHERE {_like_any(loc_tbl, DISCLOSURE_TABLE_PATTERNS)}",
+                f"SELECT COUNT(*) FROM {tbl_name} "
+                f"WHERE {_like_any(loc_tbl, DISCLOSURE_TABLE_PATTERNS)} "
+                f"   OR {_like_any(loc_stripped, DISCLOSURE_TABLE_PATTERNS)}",
                 f"5 U.S.C. 13107 statutory wall violation: financial disclosure table in {tbl_name}.{loc_col}",
                 statutory=True,
             )
@@ -476,8 +505,8 @@ def _validate_connector_output_duckdb(
         if output.entity_obs.num_rows > 0:
             _fail_if(
                 "SELECT COUNT(*) FROM c_obs WHERE TRIM(obs_key) = '' OR TRIM(canonical_name) = '' "
-                "OR TRIM(normalized_name) = '' OR TRIM(evidence_locator) = ''",
-                "entity_obs has blank obs_key, canonical_name, normalized_name, or evidence_locator",
+                "OR TRIM(normalized_name) = '' OR TRIM(role_or_kind) = '' OR TRIM(evidence_locator) = ''",
+                "entity_obs has blank obs_key, canonical_name, normalized_name, role_or_kind, or evidence_locator",
             )
             _fail_if(
                 "SELECT COUNT(*) FROM (SELECT obs_key FROM c_obs GROUP BY obs_key HAVING COUNT(*) > 1)",
@@ -485,10 +514,10 @@ def _validate_connector_output_duckdb(
             )
             _fail_if(
                 f"SELECT COUNT(*) FROM c_obs WHERE entity_kind NOT IN ({_sql_in(ENTITY_KINDS)}) "
-                f"OR status NOT IN ({_sql_in(STATUSES)}) "
+                f"OR status NOT IN ({_sql_in(CURRENT_STATUSES)}) "
                 f"OR audience NOT IN ({_sql_in(AUDIENCES)}) "
                 f"OR mint_tier NOT IN ({_sql_in(tuple(sorted(ENTITY_OBS_MINT_TIERS)))})",
-                "entity_obs contains invalid entity_kind, status, audience, or mint_tier",
+                "entity_obs contains invalid entity_kind, non-current status, audience, or mint_tier",
             )
             if connector.mint_tier == "tier1_minted":
                 _fail_if(
@@ -753,16 +782,28 @@ def _validate_connector_output_duckdb(
                 f"  OR {_build_grammar_violation_sql('right_source_system', 'right_source_identifier', include_mentions=True)})",
                 "judgement identifier violates RefSpec/local/mention grammar",
             )
-            # Review-queue-specific checks.
+            # Review-queue-specific checks (P2-2: validate verdict_or_proposed non-blank + rulings.RULINGS parity).
+            con.register(
+                "valid_rulings",
+                pa.table({
+                    "ruling": pa.array(list(RULINGS.keys()), type=pa.string()),
+                    "expected_disposition": pa.array([r.disposition for r in RULINGS.values()], type=pa.string()),
+                }),
+            )
             _fail_if(
-                f"SELECT COUNT(*) FROM c_jq WHERE record_kind = 'review_queue' AND ("
-                f"  NULLIF(TRIM(COALESCE(category, '')), '') IS NULL "
-                f"  OR NULLIF(TRIM(COALESCE(reason, '')), '') IS NULL "
-                f"  OR disposition NOT IN ('held', 'closed') "
-                f"  OR NULLIF(TRIM(COALESCE(ruling, '')), '') IS NULL "
-                f"  OR (evidence_grade IS NOT NULL AND evidence_grade NOT IN ({_sql_in(EVIDENCE_GRADES)})) "
-                f"  OR ((right_source_system IS NULL) <> (right_source_identifier IS NULL)))",
-                "review_queue row missing required category/reason/disposition/ruling or malformed right side",
+                f"SELECT COUNT(*) FROM c_jq AS q "
+                f"LEFT JOIN valid_rulings AS vr ON vr.ruling = q.ruling "
+                f"WHERE q.record_kind = 'review_queue' AND ("
+                f"  NULLIF(TRIM(COALESCE(q.verdict_or_proposed, '')), '') IS NULL "
+                f"  OR NULLIF(TRIM(COALESCE(q.category, '')), '') IS NULL "
+                f"  OR NULLIF(TRIM(COALESCE(q.reason, '')), '') IS NULL "
+                f"  OR q.disposition NOT IN ('held', 'closed') "
+                f"  OR NULLIF(TRIM(COALESCE(q.ruling, '')), '') IS NULL "
+                f"  OR vr.ruling IS NULL "
+                f"  OR vr.expected_disposition <> q.disposition "
+                f"  OR (q.evidence_grade IS NOT NULL AND q.evidence_grade NOT IN ({_sql_in(EVIDENCE_GRADES)})) "
+                f"  OR ((q.right_source_system IS NULL) <> (q.right_source_identifier IS NULL)))",
+                "review_queue row missing required fields, unregistered ruling, or ruling/disposition mismatch",
             )
     finally:
         con.close()
@@ -837,8 +878,10 @@ def run_connectors(
         raise ConnectorEngineError(f"Expected VerifiedBaseSnapshot, got {type(base).__name__}")
     if not isinstance(options, EngineOptions):
         raise ConnectorEngineError(f"Expected EngineOptions, got {type(options).__name__}")
-    if not isinstance(options.as_of, date):
-        raise ConnectorEngineError(f"EngineOptions.as_of must be a datetime.date, got {options.as_of!r}")
+    if not isinstance(options.as_of, date) or isinstance(options.as_of, datetime):
+        raise ConnectorEngineError(
+            f"EngineOptions.as_of must be a datetime.date (not datetime), got {options.as_of!r}"
+        )
 
     # Fast-path zero-connector parity: byte-copy L0/L1/L2/L3 + prior/* untouched.
     if not connectors:
@@ -865,7 +908,21 @@ def run_connectors(
     # ------------------------------------------------------------------
     # Stage 2: Extract + Pin Verification + Schema & Statutory Layer 1/2
     # ------------------------------------------------------------------
-    base_source_shas = frozenset(spec["sha256"] for spec in base.manifest.source_specs if is_hex64(spec.get("sha256")))
+    # P2-2: exclude bulk IRS EO BMF roster digests so connectors can never cite them as provenance.
+    irs_roster_base_shas = frozenset(
+        spec["sha256"]
+        for spec in base.manifest.source_specs
+        if is_hex64(spec.get("sha256"))
+        and (
+            spec.get("system") in (irs_roster.ORGANIZATIONS, irs_roster.REGION_FILES)
+            or spec.get("provenance") == irs_roster.PROVENANCE
+        )
+    )
+    base_source_shas = frozenset(
+        spec["sha256"]
+        for spec in base.manifest.source_specs
+        if is_hex64(spec.get("sha256")) and spec["sha256"] not in irs_roster_base_shas
+    )
     obs_parts: list[pa.Table] = []
     id_parts: list[pa.Table] = []
     rel_parts: list[pa.Table] = []
@@ -907,6 +964,11 @@ def run_connectors(
                         f"Connector {connector.name!r}: invalid source_pins entry {pin!r}"
                     )
                 actual_sha, byte_size = verify_input_pin(pin)
+                if pin.system in (irs_roster.ORGANIZATIONS, irs_roster.REGION_FILES) or actual_sha in irs_roster_base_shas:
+                    raise StatutoryWallViolationError(
+                        f"Connector {connector.name!r}: IRS EO BMF bulk roster source ({pin.system!r}) "
+                        "cannot be pinned as identifier provenance"
+                    )
                 conn_pin_shas.add(actual_sha)
                 observed_dt = datetime.fromisoformat(pin.observed_at.replace("Z", "+00:00")).astimezone(UTC)
                 if actual_sha not in seen_pin_shas:
@@ -1067,228 +1129,8 @@ def run_connectors(
             """
         )
 
-        # Check conflicting duplicate entity_obs rows across connectors for the same anchor.
-        obs_conflict = con.execute(
-            """
-            SELECT COUNT(*) FROM (
-                SELECT entity_kind, anchor_system, anchor_identifier
-                FROM conn_obs
-                GROUP BY entity_kind, anchor_system, anchor_identifier
-                HAVING COUNT(DISTINCT mint_tier) > 1
-                    OR COUNT(DISTINCT canonical_name) > 1
-                    OR COUNT(DISTINCT role_or_kind) > 1
-            )
-            """
-        ).fetchone()[0]
-        if obs_conflict:
-            raise ConnectorEngineError(
-                f"Conflicting entity_obs definitions across connectors for {obs_conflict} anchor(s)"
-            )
-
-        # Deduplicate distinct entity_obs anchors and identify NEW anchors absent from base.
-        con.execute(
-            """
-            CREATE TEMP TABLE dedup_obs AS
-            SELECT
-                entity_kind,
-                anchor_system,
-                anchor_identifier,
-                canonical_name,
-                normalized_name,
-                role_or_kind,
-                parent_anchor_system,
-                parent_anchor_identifier,
-                state,
-                country,
-                birth_year,
-                status,
-                CASE WHEN _export_tier = 'enclave_only' THEN 'internal_evidence_only' ELSE audience END AS audience,
-                mint_tier,
-                source_sha256,
-                evidence_locator,
-                _connector_name,
-                _connector_version,
-                _export_tier
-            FROM conn_obs
-            QUALIFY ROW_NUMBER() OVER (
-                PARTITION BY entity_kind, anchor_system, anchor_identifier
-                ORDER BY obs_key ASC, _connector_name ASC
-            ) = 1
-            """
-        )
-
-        # Separate new anchors into Tier-1 (lookup in read-only ledger) vs Tier-2 (deterministic mint_reference_id).
-        new_tier1_rows = con.execute(
-            """
-            SELECT o.entity_kind, o.anchor_system, o.anchor_identifier
-            FROM dedup_obs AS o
-            LEFT JOIN base_anchor_res AS b
-              ON b.entity_kind = o.entity_kind
-             AND b.source_system = o.anchor_system
-             AND b.source_identifier = o.anchor_identifier
-            WHERE b.entity_id IS NULL AND o.mint_tier = 'tier1_minted'
-            ORDER BY o.entity_kind, o.anchor_system, o.anchor_identifier
-            """
-        ).fetchall()
-        new_tier1_anchors: list[Anchor] = [(k, s, i) for k, s, i in new_tier1_rows]
-        resolved_tier1 = _lookup_tier1_anchors(ledger, new_tier1_anchors)
-        missing_tier1 = [a for a in new_tier1_anchors if a not in resolved_tier1]
-        if missing_tier1:
-            raise UnissuedAnchorError(missing_tier1)
-
-        new_tier2_rows = con.execute(
-            """
-            SELECT o.entity_kind, o.anchor_system, o.anchor_identifier
-            FROM dedup_obs AS o
-            LEFT JOIN base_anchor_res AS b
-              ON b.entity_kind = o.entity_kind
-             AND b.source_system = o.anchor_system
-             AND b.source_identifier = o.anchor_identifier
-            WHERE b.entity_id IS NULL AND o.mint_tier = 'tier2_ref'
-            ORDER BY o.entity_kind, o.anchor_system, o.anchor_identifier
-            """
-        ).fetchall()
-        resolved_tier2: dict[Anchor, str] = {
-            (k, s, i): mint_reference_id(k, s, i)
-            for k, s, i in new_tier2_rows
-        }
-
-        newly_minted_items = [*resolved_tier1.items(), *resolved_tier2.items()]
-        con.register(
-            "newly_minted_anchors",
-            pa.table({
-                "entity_kind": pa.array([a[0] for a, _ in newly_minted_items], type=pa.string()),
-                "source_system": pa.array([a[1] for a, _ in newly_minted_items], type=pa.string()),
-                "source_identifier": pa.array([a[2] for a, _ in newly_minted_items], type=pa.string()),
-                "entity_id": pa.array([eid for _, eid in newly_minted_items], type=pa.string()),
-            }),
-        )
-
-        # Unified anchor -> entity_id table across base + newly resolved entity_obs.
-        con.execute(
-            """
-            CREATE TEMP VIEW all_anchor_res AS
-            SELECT entity_kind, source_system, source_identifier, entity_id FROM base_anchor_res
-            UNION ALL
-            SELECT entity_kind, source_system, source_identifier, entity_id FROM newly_minted_anchors
-            """
-        )
-
-        # Resolve new entity_obs rows (only anchors NOT already in base_anchor_res become new spine entities).
-        con.execute(
-            """
-            CREATE TEMP TABLE new_entities AS
-            SELECT
-                m.entity_id,
-                o.entity_kind,
-                o.anchor_system,
-                o.anchor_identifier,
-                o.canonical_name,
-                o.normalized_name,
-                o.role_or_kind,
-                o.parent_anchor_system,
-                o.parent_anchor_identifier,
-                p.entity_id AS parent_org_id,
-                o.state,
-                o.country,
-                o.birth_year,
-                o.status,
-                o.audience,
-                o.mint_tier,
-                o.source_sha256,
-                o.evidence_locator,
-                o._connector_name,
-                o._connector_version
-            FROM dedup_obs AS o
-            JOIN newly_minted_anchors AS m
-              ON m.entity_kind = o.entity_kind
-             AND m.source_system = o.anchor_system
-             AND m.source_identifier = o.anchor_identifier
-            LEFT JOIN all_anchor_res AS p
-              ON p.entity_kind = 'organization'
-             AND p.source_system = o.parent_anchor_system
-             AND p.source_identifier = o.parent_anchor_identifier
-            """
-        )
-
-        # Validate parent_anchor resolution and acyclicity.
-        bad_parents = con.execute(
-            "SELECT COUNT(*) FROM new_entities WHERE parent_anchor_system IS NOT NULL AND parent_org_id IS NULL"
-        ).fetchone()[0]
-        if bad_parents:
-            raise ConnectorEngineError(
-                f"{bad_parents} new organization entity_obs row(s) reference an unresolved parent_anchor"
-            )
-
-        # Combined entity spine view (people + organizations, base + new).
-        con.execute(
-            """
-            CREATE TEMP TABLE merged_people AS
-            SELECT person_id, canonical_name, normalized_name, birth_year, primary_role, status, audience
-            FROM base_people
-            UNION ALL
-            SELECT
-                entity_id AS person_id,
-                canonical_name,
-                normalized_name,
-                birth_year,
-                role_or_kind AS primary_role,
-                status,
-                audience
-            FROM new_entities
-            WHERE entity_kind = 'person'
-              AND entity_id NOT IN (SELECT person_id FROM base_people)
-            """
-        )
-        con.execute(
-            """
-            CREATE TEMP TABLE merged_orgs AS
-            SELECT org_id, canonical_name, org_kind, parent_org_id, state, country, status, audience
-            FROM base_orgs
-            UNION ALL
-            SELECT
-                entity_id AS org_id,
-                canonical_name,
-                role_or_kind AS org_kind,
-                parent_org_id,
-                state,
-                country,
-                status,
-                audience
-            FROM new_entities
-            WHERE entity_kind = 'organization'
-              AND entity_id NOT IN (SELECT org_id FROM base_orgs)
-            """
-        )
-
-        # Check parent hierarchy acyclicity on merged_orgs.
-        parent_cycles = con.execute(
-            """
-            WITH RECURSIVE up(org_id, ancestor, depth) AS (
-                SELECT org_id, parent_org_id, 1 FROM merged_orgs WHERE parent_org_id IS NOT NULL
-                UNION ALL
-                SELECT up.org_id, o.parent_org_id, up.depth + 1
-                FROM up
-                JOIN merged_orgs AS o ON o.org_id = up.ancestor
-                WHERE o.parent_org_id IS NOT NULL AND up.depth < 64
-            )
-            SELECT COUNT(DISTINCT org_id) FROM up WHERE org_id = ancestor OR depth >= 64
-            """
-        ).fetchone()[0]
-        if parent_cycles:
-            raise ConnectorEngineError(f"Organization parent_org_id cycle detected ({parent_cycles} org(s))")
-
-        con.execute(
-            """
-            CREATE TEMP VIEW merged_spine AS
-            SELECT 'person' AS entity_kind, person_id AS entity_id, status, audience, canonical_name FROM merged_people
-            UNION ALL
-            SELECT 'organization' AS entity_kind, org_id AS entity_id, status, audience, canonical_name FROM merged_orgs
-            """
-        )
-
-        # Normalize connector review_queue rows and connector judgements first so Addendum #2 checks see ALL
-        # open holds and ALL unretracted negative judgements (both base AND incoming connector batch).
+        # Normalize connector review_queue rows and connector judgements BEFORE entity minting & claim resolution
+        # so open holds and active negatives protect both new entity_obs anchors and id_claim assignments (P1-3).
         con.execute(
             """
             CREATE TEMP TABLE conn_queue_norm AS
@@ -1440,10 +1282,292 @@ def run_connectors(
             """
         )
 
+        # Check conflicting duplicate entity_obs rows across connectors for the same anchor.
+        obs_conflict = con.execute(
+            """
+            SELECT COUNT(*) FROM (
+                SELECT entity_kind, anchor_system, anchor_identifier
+                FROM conn_obs
+                GROUP BY entity_kind, anchor_system, anchor_identifier
+                HAVING COUNT(DISTINCT mint_tier) > 1
+                    OR COUNT(DISTINCT canonical_name) > 1
+                    OR COUNT(DISTINCT role_or_kind) > 1
+            )
+            """
+        ).fetchone()[0]
+        if obs_conflict:
+            raise ConnectorEngineError(
+                f"Conflicting entity_obs definitions across connectors for {obs_conflict} anchor(s)"
+            )
+
+        # Deduplicate distinct entity_obs anchors and identify NEW anchors absent from base.
+        con.execute(
+            """
+            CREATE TEMP TABLE dedup_obs AS
+            SELECT
+                entity_kind,
+                anchor_system,
+                anchor_identifier,
+                canonical_name,
+                normalized_name,
+                role_or_kind,
+                parent_anchor_system,
+                parent_anchor_identifier,
+                state,
+                country,
+                birth_year,
+                status,
+                CASE WHEN _export_tier = 'enclave_only' THEN 'internal_evidence_only' ELSE audience END AS audience,
+                mint_tier,
+                source_sha256,
+                evidence_locator,
+                _connector_name,
+                _connector_version,
+                _export_tier
+            FROM conn_obs
+            QUALIFY ROW_NUMBER() OVER (
+                PARTITION BY entity_kind, anchor_system, anchor_identifier
+                ORDER BY obs_key ASC, _connector_name ASC
+            ) = 1
+            """
+        )
+
+        # P1-3(b): Quarantine new entity_obs anchors present in open_held_keys OR contested by a competing id_claim.
+        con.execute(
+            """
+            CREATE TEMP TABLE obs_blocked_new AS
+            SELECT
+                o.*,
+                CASE
+                    WHEN oh.source_identifier IS NOT NULL
+                        THEN 'open held review_queue row blocks minting new entity_obs anchor'
+                    WHEN EXISTS (
+                        SELECT 1 FROM conn_id AS c
+                        WHERE c.entity_kind = o.entity_kind
+                          AND c.source_system = o.anchor_system
+                          AND c.source_identifier = o.anchor_identifier
+                          AND (c.anchor_system <> o.anchor_system OR c.anchor_identifier <> o.anchor_identifier)
+                    )
+                        THEN 'entity_obs anchor contested by competing id_claim targeting another anchor'
+                    ELSE NULL
+                END AS block_reason
+            FROM dedup_obs AS o
+            LEFT JOIN base_anchor_res AS b
+              ON b.entity_kind = o.entity_kind
+             AND b.source_system = o.anchor_system
+             AND b.source_identifier = o.anchor_identifier
+            LEFT JOIN open_held_keys AS oh
+              ON oh.entity_kind = o.entity_kind
+             AND oh.source_system = o.anchor_system
+             AND oh.source_identifier = o.anchor_identifier
+            WHERE b.entity_id IS NULL
+            """
+        )
+
+        con.execute(
+            f"""
+            CREATE TEMP TABLE quarantined_obs_queue AS
+            SELECT
+                'rq-' || substr(sha256(concat_ws('|',
+                    {_sql_quote(_CONFLICT_CATEGORY)},
+                    o.entity_kind,
+                    o.anchor_system,
+                    o.anchor_identifier,
+                    'None',
+                    'None',
+                    o._connector_name || '@' || o._connector_version,
+                    o.evidence_locator
+                )), 1, 16) AS queue_id,
+                {_sql_quote(_CONFLICT_CATEGORY)} AS category,
+                o.block_reason AS reason,
+                o.entity_kind,
+                o.anchor_system AS left_source_system,
+                o.anchor_identifier AS left_source_identifier,
+                CAST(NULL AS VARCHAR) AS right_source_system,
+                CAST(NULL AS VARCHAR) AS right_source_identifier,
+                'identifier' AS proposed,
+                CAST(NULL AS VARCHAR) AS evidence_grade,
+                o._connector_name || '@' || o._connector_version AS method_version,
+                o.evidence_locator AS locator,
+                'entity_obs=' || o.canonical_name || '; mint_tier=' || o.mint_tier AS detail,
+                o.source_sha256,
+                'held' AS disposition,
+                {_sql_quote(_CONFLICT_RULING)} AS ruling
+            FROM obs_blocked_new AS o
+            WHERE o.block_reason IS NOT NULL
+            QUALIFY ROW_NUMBER() OVER (PARTITION BY queue_id ORDER BY o.evidence_locator ASC) = 1
+            """
+        )
+
+        # Separate unblocked new anchors into Tier-1 (lookup in read-only ledger) vs Tier-2 (mint_reference_id).
+        new_tier1_rows = con.execute(
+            """
+            SELECT entity_kind, anchor_system, anchor_identifier
+            FROM obs_blocked_new
+            WHERE block_reason IS NULL AND mint_tier = 'tier1_minted'
+            ORDER BY entity_kind, anchor_system, anchor_identifier
+            """
+        ).fetchall()
+        new_tier1_anchors: list[Anchor] = [(k, s, i) for k, s, i in new_tier1_rows]
+        resolved_tier1 = _lookup_tier1_anchors(ledger, new_tier1_anchors)
+        missing_tier1 = [a for a in new_tier1_anchors if a not in resolved_tier1]
+        if missing_tier1:
+            raise UnissuedAnchorError(missing_tier1)
+
+        new_tier2_rows = con.execute(
+            """
+            SELECT entity_kind, anchor_system, anchor_identifier
+            FROM obs_blocked_new
+            WHERE block_reason IS NULL AND mint_tier = 'tier2_ref'
+            ORDER BY entity_kind, anchor_system, anchor_identifier
+            """
+        ).fetchall()
+        resolved_tier2: dict[Anchor, str] = {
+            (k, s, i): mint_reference_id(k, s, i)
+            for k, s, i in new_tier2_rows
+        }
+
+        newly_minted_items = [*resolved_tier1.items(), *resolved_tier2.items()]
+        con.register(
+            "newly_minted_anchors",
+            pa.table({
+                "entity_kind": pa.array([a[0] for a, _ in newly_minted_items], type=pa.string()),
+                "source_system": pa.array([a[1] for a, _ in newly_minted_items], type=pa.string()),
+                "source_identifier": pa.array([a[2] for a, _ in newly_minted_items], type=pa.string()),
+                "entity_id": pa.array([eid for _, eid in newly_minted_items], type=pa.string()),
+            }),
+        )
+
+        # Unified anchor -> entity_id table across base + newly resolved entity_obs.
+        con.execute(
+            """
+            CREATE TEMP VIEW all_anchor_res AS
+            SELECT entity_kind, source_system, source_identifier, entity_id FROM base_anchor_res
+            UNION ALL
+            SELECT entity_kind, source_system, source_identifier, entity_id FROM newly_minted_anchors
+            """
+        )
+
+        # Resolve unblocked new entity_obs rows (only anchors NOT already in base_anchor_res become new spine entities).
+        con.execute(
+            """
+            CREATE TEMP TABLE new_entities AS
+            SELECT
+                m.entity_id,
+                o.entity_kind,
+                o.anchor_system,
+                o.anchor_identifier,
+                o.canonical_name,
+                o.normalized_name,
+                o.role_or_kind,
+                o.parent_anchor_system,
+                o.parent_anchor_identifier,
+                p.entity_id AS parent_org_id,
+                o.state,
+                o.country,
+                o.birth_year,
+                o.status,
+                o.audience,
+                o.mint_tier,
+                o.source_sha256,
+                o.evidence_locator,
+                o._connector_name,
+                o._connector_version
+            FROM obs_blocked_new AS o
+            JOIN newly_minted_anchors AS m
+              ON m.entity_kind = o.entity_kind
+             AND m.source_system = o.anchor_system
+             AND m.source_identifier = o.anchor_identifier
+            LEFT JOIN all_anchor_res AS p
+              ON p.entity_kind = 'organization'
+             AND p.source_system = o.parent_anchor_system
+             AND p.source_identifier = o.parent_anchor_identifier
+            WHERE o.block_reason IS NULL
+            """
+        )
+
+        # Validate parent_anchor resolution and acyclicity.
+        bad_parents = con.execute(
+            "SELECT COUNT(*) FROM new_entities WHERE parent_anchor_system IS NOT NULL AND parent_org_id IS NULL"
+        ).fetchone()[0]
+        if bad_parents:
+            raise ConnectorEngineError(
+                f"{bad_parents} new organization entity_obs row(s) reference an unresolved parent_anchor"
+            )
+
+        # Combined entity spine view (people + organizations, base + new).
+        con.execute(
+            """
+            CREATE TEMP TABLE merged_people AS
+            SELECT person_id, canonical_name, normalized_name, birth_year, primary_role, status, audience
+            FROM base_people
+            UNION ALL
+            SELECT
+                entity_id AS person_id,
+                canonical_name,
+                normalized_name,
+                birth_year,
+                role_or_kind AS primary_role,
+                status,
+                audience
+            FROM new_entities
+            WHERE entity_kind = 'person'
+              AND entity_id NOT IN (SELECT person_id FROM base_people)
+            """
+        )
+        con.execute(
+            """
+            CREATE TEMP TABLE merged_orgs AS
+            SELECT org_id, canonical_name, org_kind, parent_org_id, state, country, status, audience
+            FROM base_orgs
+            UNION ALL
+            SELECT
+                entity_id AS org_id,
+                canonical_name,
+                role_or_kind AS org_kind,
+                parent_org_id,
+                state,
+                country,
+                status,
+                audience
+            FROM new_entities
+            WHERE entity_kind = 'organization'
+              AND entity_id NOT IN (SELECT org_id FROM base_orgs)
+            """
+        )
+
+        # Check parent hierarchy acyclicity on merged_orgs.
+        parent_cycles = con.execute(
+            """
+            WITH RECURSIVE up(org_id, ancestor, depth) AS (
+                SELECT org_id, parent_org_id, 1 FROM merged_orgs WHERE parent_org_id IS NOT NULL
+                UNION ALL
+                SELECT up.org_id, o.parent_org_id, up.depth + 1
+                FROM up
+                JOIN merged_orgs AS o ON o.org_id = up.ancestor
+                WHERE o.parent_org_id IS NOT NULL AND up.depth < 64
+            )
+            SELECT COUNT(DISTINCT org_id) FROM up WHERE org_id = ancestor OR depth >= 64
+            """
+        ).fetchone()[0]
+        if parent_cycles:
+            raise ConnectorEngineError(f"Organization parent_org_id cycle detected ({parent_cycles} org(s))")
+
+        con.execute(
+            """
+            CREATE TEMP VIEW merged_spine AS
+            SELECT 'person' AS entity_kind, person_id AS entity_id, status, audience, canonical_name FROM merged_people
+            UNION ALL
+            SELECT 'organization' AS entity_kind, org_id AS entity_id, status, audience, canonical_name FROM merged_orgs
+            """
+        )
+
         # ------------------------------------------------------------------
         # Stage 4A: Addendum #2 — Identifier Claim Resolution & Fail-Closed
         # Quarantine (NO grade-based multi-target tie-breaking!)
         # ------------------------------------------------------------------
+        # P1-3(b): join all_anchor_res (not base_anchor_res) so both existing base owners AND
+        # newly minted entity_obs anchors participate in multi-target conflict detection.
         con.execute(
             f"""
             CREATE TEMP TABLE id_claim_candidates AS
@@ -1464,13 +1588,13 @@ def run_connectors(
                 c.evidence_locator,
                 c._connector_name,
                 a.entity_id AS target_id,
-                b.entity_id AS base_owner_id
+                b.entity_id AS existing_owner_id
             FROM conn_id AS c
             LEFT JOIN all_anchor_res AS a
               ON a.entity_kind = c.entity_kind
              AND a.source_system = c.anchor_system
              AND a.source_identifier = c.anchor_identifier
-            LEFT JOIN base_anchor_res AS b
+            LEFT JOIN all_anchor_res AS b
               ON b.entity_kind = c.entity_kind
              AND b.source_system = c.source_system
              AND b.source_identifier = c.source_identifier
@@ -1487,10 +1611,19 @@ def run_connectors(
                 FROM id_claim_candidates
                 WHERE target_id IS NOT NULL
                 UNION
-                -- Existing base owner of key K (if any) participates in multi-target conflict detection!
-                SELECT entity_kind, source_system, source_identifier, base_owner_id AS target_id
+                -- Existing owner (base OR newly minted entity_obs) of key K participates in conflict detection!
+                SELECT entity_kind, source_system, source_identifier, existing_owner_id AS target_id
                 FROM id_claim_candidates
-                WHERE base_owner_id IS NOT NULL
+                WHERE existing_owner_id IS NOT NULL
+                UNION
+                -- Contested new entity_obs anchor also counts as a competing target for K (P1-3b)!
+                SELECT
+                    entity_kind,
+                    anchor_system AS source_system,
+                    anchor_identifier AS source_identifier,
+                    'obs_contested:' || entity_kind || ':' || anchor_system || ':' || anchor_identifier AS target_id
+                FROM obs_blocked_new
+                WHERE block_reason IS NOT NULL
             ),
             target_counts AS (
                 SELECT
@@ -1516,7 +1649,8 @@ def run_connectors(
                 FROM id_claim_candidates AS c
                 GROUP BY c.entity_kind, c.source_system, c.source_identifier
             ),
-            -- Detect unretracted negative judgements between K and ANY identifier of any candidate target_id.
+            -- P1-3(a): Detect unretracted negative judgements between K and ANY identifier of any candidate
+            -- target_id (in all_anchor_res OR another same-batch id_claim_candidates row targeting the same entity!).
             neg_hits AS (
                 SELECT DISTINCT
                     c.entity_kind,
@@ -1532,6 +1666,23 @@ def run_connectors(
                  AND opp.source_system = n.opp_system
                  AND opp.source_identifier = n.opp_identifier
                 WHERE c.target_id IS NOT NULL AND opp.entity_id = c.target_id
+                UNION
+                SELECT DISTINCT
+                    c1.entity_kind,
+                    c1.source_system,
+                    c1.source_identifier
+                FROM id_claim_candidates AS c1
+                JOIN id_claim_candidates AS c2
+                  ON c2.entity_kind = c1.entity_kind
+                 AND c2.target_id = c1.target_id
+                 AND (c2.source_system <> c1.source_system OR c2.source_identifier <> c1.source_identifier)
+                JOIN active_negatives AS n
+                  ON n.entity_kind = c1.entity_kind
+                 AND n.src_system = c1.source_system
+                 AND n.src_identifier = c1.source_identifier
+                 AND n.opp_system = c2.source_system
+                 AND n.opp_identifier = c2.source_identifier
+                WHERE c1.target_id IS NOT NULL
             ),
             -- Only keys passing the 4 primary Addendum #2 checks compete for a target's once_per_entity slot
             -- (quarantined multi-target / unresolved / held / negative claims must never poison a valid claim!).
@@ -1691,7 +1842,7 @@ def run_connectors(
                 c.method_version,
                 c.source_sha256,
                 c.evidence_locator,
-                c.base_owner_id
+                c.existing_owner_id
             FROM id_claim_candidates AS c
             JOIN id_claim_key_status AS ks
               ON ks.entity_kind = c.entity_kind
@@ -1796,7 +1947,7 @@ def run_connectors(
                 END AS audience
             FROM admitted_id_claims AS a
             JOIN merged_spine AS s ON s.entity_kind = a.entity_kind AND s.entity_id = a.entity_id
-            WHERE a.base_owner_id IS NULL
+            WHERE a.existing_owner_id IS NULL
               AND NOT EXISTS (
                   SELECT 1 FROM new_entity_primary_ids AS np
                   WHERE np.entity_kind = a.entity_kind
@@ -2007,16 +2158,27 @@ def run_connectors(
                         )
                     )
                         THEN 'quarantine:multi-target or unresolved mention positive judgement conflict'
-                    -- Both mention sides invalid for positive.
-                    WHEN jr.retracted_at IS NULL AND jr.judgement = 'positive' AND jr.l_is_mention AND jr.r_is_mention
-                        THEN 'quarantine:both sides of positive judgement are mention systems'
-                    -- Non-mention positive: both sides must resolve to the SAME entity (guard:positive-judgement-applied).
+                    -- P1-3(c): Unconditional endpoint-existence and non-double-mention constraints (guard:identity-targets-resolve)
+                    -- apply REGARDLESS of retracted_at for positive, unsure, and negative judgements!
+                    WHEN jr.l_is_mention AND jr.r_is_mention
+                        THEN 'quarantine:both sides of judgement are mention systems'
+                    WHEN jr.judgement = 'positive' AND NOT jr.l_is_mention AND NOT jr.r_is_mention
+                         AND (jr.left_entity_id IS NULL OR jr.right_entity_id IS NULL)
+                        THEN 'quarantine:positive judgement references unindexed side'
+                    WHEN jr.judgement = 'positive' AND (jr.l_is_mention <> jr.r_is_mention)
+                         AND (CASE WHEN jr.l_is_mention THEN jr.right_entity_id ELSE jr.left_entity_id END) IS NULL
+                        THEN 'quarantine:mention positive judgement has unindexed target side'
+                    -- Active non-mention positive: both sides must resolve to the SAME entity (guard:positive-judgement-applied).
                     WHEN jr.retracted_at IS NULL AND jr.judgement = 'positive' AND NOT jr.l_is_mention AND NOT jr.r_is_mention
-                         AND (jr.left_entity_id IS NULL OR jr.right_entity_id IS NULL OR jr.left_entity_id <> jr.right_entity_id)
-                        THEN 'quarantine:non-mention positive judgement endpoints unresolved or belong to distinct entities'
-                    -- Unsure requires both sides indexed.
-                    WHEN jr.judgement = 'unsure' AND (jr.left_entity_id IS NULL OR jr.right_entity_id IS NULL)
+                         AND jr.left_entity_id <> jr.right_entity_id
+                        THEN 'quarantine:non-mention positive judgement endpoints belong to distinct entities'
+                    -- Unsure requires both sides indexed (or one mention side opposite one indexed side).
+                    WHEN jr.judgement = 'unsure' AND NOT jr.l_is_mention AND NOT jr.r_is_mention
+                         AND (jr.left_entity_id IS NULL OR jr.right_entity_id IS NULL)
                         THEN 'quarantine:unsure judgement references unindexed side'
+                    WHEN jr.judgement = 'unsure' AND (jr.l_is_mention <> jr.r_is_mention)
+                         AND (CASE WHEN jr.l_is_mention THEN jr.right_entity_id ELSE jr.left_entity_id END) IS NULL
+                        THEN 'quarantine:mention unsure judgement has unindexed target side'
                     -- Negative requires at least one side indexed (guard:identity-targets-resolve) and cannot contradict
                     -- two sides already assigned to the same entity (guard:merge-across-negative-judgement).
                     WHEN jr.judgement = 'negative' AND jr.left_entity_id IS NULL AND jr.right_entity_id IS NULL
@@ -2031,7 +2193,8 @@ def run_connectors(
             """
         )
 
-        # Admitted judgements with least-public audience narrowing (guard:judgement-audience-within-participants).
+        # Admitted judgements with least-public audience narrowing (P0-1: guard:judgement-audience-within-participants
+        # forbids publishable mention judgements because mention keys are never in entity_identifiers).
         con.execute(
             """
             CREATE TEMP TABLE admitted_judgements AS
@@ -2053,8 +2216,10 @@ def run_connectors(
                     WHEN j.requested_audience = 'publishable'
                      AND j.retracted_at IS NULL
                      AND j.judgement = 'positive'
-                     AND (j.l_is_mention OR sl.audience = 'publishable')
-                     AND (j.r_is_mention OR sr.audience = 'publishable')
+                     AND NOT j.l_is_mention
+                     AND NOT j.r_is_mention
+                     AND sl.audience = 'publishable'
+                     AND sr.audience = 'publishable'
                     THEN 'publishable'
                     ELSE 'internal_evidence_only'
                 END AS audience
@@ -2138,9 +2303,11 @@ def run_connectors(
                 UNION ALL
                 SELECT *, 1 AS _prio FROM conn_queue_norm
                 UNION ALL
-                SELECT *, 2 AS _prio FROM quarantined_id_claim_queue
+                SELECT *, 2 AS _prio FROM quarantined_obs_queue
                 UNION ALL
-                SELECT *, 3 AS _prio FROM quarantined_judgement_queue
+                SELECT *, 3 AS _prio FROM quarantined_id_claim_queue
+                UNION ALL
+                SELECT *, 4 AS _prio FROM quarantined_judgement_queue
             )
             SELECT
                 queue_id, category, reason, entity_kind, left_source_system, left_source_identifier,
@@ -2191,7 +2358,7 @@ def run_connectors(
                 a.method_version
             FROM admitted_id_claims AS a
             JOIN merged_spine AS s ON s.entity_kind = a.entity_kind AND s.entity_id = a.entity_id
-            WHERE a.base_owner_id IS NULL
+            WHERE a.existing_owner_id IS NULL
               AND s.status IN ('active', 'inactive')
               AND (a.valid_from IS NULL OR a.valid_from <= {as_of_sql})
               AND (a.valid_through IS NULL OR a.valid_through >= {as_of_sql})
@@ -2228,17 +2395,22 @@ def run_connectors(
             CREATE TEMP TABLE resolved_label_claims AS
             SELECT
                 ar.entity_id,
+                s.audience AS entity_audience,
                 l.label_kind,
                 l.label,
                 l.tenure,
                 l.entity_kind,
                 l.valid_from,
-                l.valid_through
+                l.valid_through,
+                l._export_tier
             FROM conn_lbl AS l
             LEFT JOIN merged_anchor_res AS ar
               ON ar.entity_kind = l.entity_kind
              AND ar.source_system = l.anchor_system
              AND ar.source_identifier = l.anchor_identifier
+            LEFT JOIN merged_spine AS s
+              ON s.entity_kind = ar.entity_kind
+             AND s.entity_id = ar.entity_id
             """
         )
         unresolved_labels = con.execute(
@@ -2247,6 +2419,18 @@ def run_connectors(
         if unresolved_labels:
             raise ConnectorEngineError(
                 f"{unresolved_labels} label_claim row(s) reference an unresolved anchor"
+            )
+        # P1-2: linked/entity-labels carries no audience column; an enclave_only label targeting a
+        # publishable entity would leak enclave text directly into public entity_labels!
+        enclave_pub_labels = con.execute(
+            """
+            SELECT COUNT(*) FROM resolved_label_claims
+            WHERE _export_tier = 'enclave_only' AND entity_audience = 'publishable'
+            """
+        ).fetchone()[0]
+        if enclave_pub_labels:
+            raise StatutoryWallViolationError(
+                f"enclave_only label_claim cannot target publishable entity ({enclave_pub_labels} row(s))"
             )
 
         con.execute(
@@ -2408,7 +2592,9 @@ def run_connectors(
                     WHEN ps.source_identifier IS NOT NULL AND po.source_identifier IS NOT NULL THEN 'publishable'
                     ELSE 'internal_evidence_only'
                 END AS audience,
-                k.source_sha256
+                k.source_sha256,
+                k.subject_mention_text,
+                k.object_mention_text
             FROM keyed AS k
             LEFT JOIN pub_rel_endpoints AS ps
               ON ps.source_system = k.subject_system AND ps.source_identifier = k.subject_identifier
@@ -2421,14 +2607,23 @@ def run_connectors(
             """
         )
 
+        # P2-2: Deduplicate against base_relationships BEFORE aggregating mention edge_count!
+        con.execute(
+            """
+            CREATE TEMP TABLE net_new_relationships AS
+            SELECT nr.*
+            FROM new_relationships AS nr
+            LEFT JOIN base_relationships AS br
+              ON br.relationship_key = nr.relationship_key
+             AND br.asserted_by = nr.asserted_by
+             AND br.valid_from = nr.valid_from
+            WHERE br.relationship_id IS NULL
+            """
+        )
+
         con.execute(
             """
             CREATE TEMP TABLE merged_relationships AS
-            WITH combined AS (
-                SELECT *, 0 AS _prio FROM base_relationships
-                UNION ALL
-                SELECT *, 1 AS _prio FROM new_relationships
-            )
             SELECT
                 relationship_id, relationship_key, relationship_type,
                 subject_kind, subject_system, subject_identifier,
@@ -2437,15 +2632,21 @@ def run_connectors(
                 first_observed_on, last_observed_on, observation_count,
                 role_detail, asserted_by, method_version, evidence_locator,
                 assertion_basis, audience, source_sha256
-            FROM combined
-            QUALIFY ROW_NUMBER() OVER (
-                PARTITION BY relationship_key, asserted_by, valid_from
-                ORDER BY _prio ASC
-            ) = 1
+            FROM base_relationships
+            UNION ALL
+            SELECT
+                relationship_id, relationship_key, relationship_type,
+                subject_kind, subject_system, subject_identifier,
+                object_kind, object_system, object_identifier,
+                valid_from, valid_through, validity_basis,
+                first_observed_on, last_observed_on, observation_count,
+                role_detail, asserted_by, method_version, evidence_locator,
+                assertion_basis, audience, source_sha256
+            FROM net_new_relationships
             """
         )
 
-        # Extract mention endpoints from rel_claim -> merge into source/relationship-mentions.
+        # Extract mention endpoints strictly from deduplicated net_new_relationships -> merge into source/relationship-mentions.
         con.execute(
             f"""
             CREATE TEMP TABLE new_mentions AS
@@ -2456,7 +2657,7 @@ def run_connectors(
                     subject_mention_text AS mention_text,
                     evidence_locator AS locator,
                     source_sha256
-                FROM conn_rel
+                FROM net_new_relationships
                 WHERE subject_system IN ({mentions_in})
                 UNION ALL
                 SELECT
@@ -2465,7 +2666,7 @@ def run_connectors(
                     object_mention_text AS mention_text,
                     evidence_locator AS locator,
                     source_sha256
-                FROM conn_rel
+                FROM net_new_relationships
                 WHERE object_system IN ({mentions_in})
             )
             SELECT

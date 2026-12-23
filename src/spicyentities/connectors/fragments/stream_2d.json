@@ -1,0 +1,317 @@
+{
+  "schema_version": "wave2-connector-fragment@1",
+  "stream": "2D",
+  "ticket": "ss-4gai",
+  "branch": "feat/2d-bridges-canary",
+  "connectors": [
+    {
+      "module": "spicyentities.connectors.fac",
+      "class_name": "FacSingleAuditConnector",
+      "name": "fac-single-audits",
+      "version": "1.0.0",
+      "export_tier": "public_clean",
+      "mint_tier": "tier1_minted"
+    },
+    {
+      "module": "spicyentities.connectors.banks",
+      "class_name": "BankSamBridgeConnector",
+      "name": "banks-fdic-lei-sam",
+      "version": "1.0.0",
+      "export_tier": "public_clean",
+      "mint_tier": "tier1_minted"
+    },
+    {
+      "module": "spicyentities.connectors.usaspending_raw",
+      "class_name": "UsaspendingRawConnector",
+      "name": "usaspending-raw-parents",
+      "version": "1.0.0",
+      "export_tier": "public_clean",
+      "mint_tier": "tier2_ref"
+    },
+    {
+      "module": "spicyentities.connectors.ct_disclosures",
+      "class_name": "CtWitnessDisclosuresConnector",
+      "name": "ct-witness-disclosures",
+      "version": "1.0.0",
+      "export_tier": "public_clean",
+      "mint_tier": "tier1_minted"
+    },
+    {
+      "module": "spicyentities.connectors.fdp",
+      "class_name": "FdpClearinghouseConnector",
+      "name": "fdp-clearinghouse",
+      "version": "1.0.0",
+      "export_tier": "public_clean",
+      "mint_tier": "tier1_minted"
+    },
+    {
+      "module": "spicyentities.connectors.historical_eins",
+      "class_name": "HistoricalEinsConnector",
+      "name": "historical-eins",
+      "version": "1.0.0",
+      "export_tier": "public_clean",
+      "mint_tier": "tier1_minted"
+    },
+    {
+      "module": "spicyentities.connectors.schedule_r_canary",
+      "class_name": "ScheduleRCanaryConnector",
+      "name": "irs990-schedule-r-canary",
+      "version": "1.0.0",
+      "export_tier": "public_clean",
+      "mint_tier": "tier1_minted"
+    }
+  ],
+  "guards_py": {
+    "SYSTEM_DEFINITIONS": {},
+    "RELATIONSHIP_TYPES": {
+      "listed_affiliation_at_hearing": [
+        ["ct_witness_appearance"],
+        [
+          "federal_agencies",
+          "house_committee",
+          "courtlistener_court",
+          "sam",
+          "sec",
+          "ipeds_unitid",
+          "ipeds_system",
+          "fdic_cert",
+          "ror",
+          "fec_committee",
+          "org_mention"
+        ]
+      ],
+      "employed_by": [
+        ["ct_witness_appearance"],
+        [
+          "federal_agencies",
+          "house_committee",
+          "courtlistener_court",
+          "sam",
+          "sec",
+          "ipeds_unitid",
+          "ipeds_system",
+          "fdic_cert",
+          "ror",
+          "fec_committee"
+        ]
+      ],
+      "fiduciary_of": [
+        ["ct_witness_appearance"],
+        [
+          "federal_agencies",
+          "house_committee",
+          "courtlistener_court",
+          "sam",
+          "sec",
+          "ipeds_unitid",
+          "ipeds_system",
+          "fdic_cert",
+          "ror",
+          "fec_committee"
+        ]
+      ],
+      "affiliated_exempt_org": [
+        ["sam", "sec", "ipeds_unitid", "ipeds_system", "ror", "fec_committee"],
+        ["sam", "sec", "ipeds_unitid", "ipeds_system", "ror", "fec_committee", "org_mention"]
+      ],
+      "controlled_by_exempt_org": [
+        ["sam", "sec", "ipeds_unitid", "ipeds_system", "ror", "fec_committee", "org_mention"],
+        ["sam", "sec", "ipeds_unitid", "ipeds_system", "ror", "fec_committee"]
+      ],
+      "related_taxable_org": [
+        ["sam", "sec", "ipeds_unitid", "ipeds_system", "ror", "fec_committee"],
+        ["sam", "sec", "ipeds_unitid", "ipeds_system", "ror", "fec_committee", "org_mention"]
+      ]
+    },
+    "RELATIONSHIP_ASSERTERS": {
+      "congressional-tech:witness-career-claims": "witness_career_claims",
+      "irs990:schedule-r": "irs990_schedule_r"
+    },
+    "LOCATOR_NAMESPACES": {
+      "congressional-tech:witness-career-claims": "congressional-tech"
+    },
+    "notes": {
+      "ct_asserter_naming": "Uses congressional-tech:witness-career-claims (matching witness_career_claims.parquet) rather than *disclosure* so connector_engine's 5 U.S.C. 13107 %disclosure% statutory wall stays untouched and fail-closed.",
+      "schedule_r_locator_namespace": "Uses default spicy-regs namespace (spicy-regs:irs990_schedule_r@sha256:...#...) because guards._LOCATOR_TABLE requires alpha-hyphen-only namespaces (^[a-z][a-z-]*:)."
+    },
+    "RELATIONSHIP_AUDIENCE_RULES": {
+      "listed_affiliation_at_hearing": "PUBLIC_FEDERAL_RECORDS",
+      "employed_by": "PUBLIC_FEDERAL_RECORDS",
+      "fiduciary_of": "PUBLIC_FEDERAL_RECORDS",
+      "affiliated_exempt_org": "PUBLIC_FEDERAL_RECORDS",
+      "controlled_by_exempt_org": "PUBLIC_FEDERAL_RECORDS",
+      "related_taxable_org": "PUBLIC_FEDERAL_RECORDS"
+    }
+  },
+  "rulings_py": {
+    "RULINGS": {
+      "fac-multi-id-held": {
+        "section": 0,
+        "disposition": "held",
+        "text": "FAC single-audit multi-UEI/multi-EIN companion row, self-audit, EIN conflict, or uncorroborated bare-EIN split held without Cartesian join or EIN-only merge"
+      },
+      "bank-sam-abbrev-review": {
+        "section": 0,
+        "disposition": "held",
+        "text": "FDIC/LEI vs SAM bank pair with street abbreviation, missing physical address, branch address, lapsed LEI, or non-RA000744 authority held for source review"
+      },
+      "ct-disclosure-unverified-held": {
+        "section": 0,
+        "disposition": "held",
+        "text": "Congressional Tech witness disclosure claim with unverified passage, missing role_exact employment dates, hearing hold, or unaudited org-matcher proposal held"
+      },
+      "usaspending-cycle-held": {
+        "section": 0,
+        "disposition": "held",
+        "text": "Multi-asserter USAspending ultimate_parent edge participating in a directed Tarjan SCC cycle quarantined from public parent links"
+      },
+      "fdp-foundation-held": {
+        "section": 0,
+        "disposition": "held",
+        "text": "FDP Clearinghouse university candidate blocked by separate-foundation isolation, invalid UEI, ambiguity, or missing non-name corroboration"
+      },
+      "historical-ein-conflict-held": {
+        "section": 0,
+        "disposition": "held",
+        "text": "Historical EIN candidate rejected due to shared-EIN conflict, non-empty crosswalk, missing tax-period bounds, non-primary locator, or uncorroborated name"
+      },
+      "schedule-r-ein-hygiene-held": {
+        "section": 0,
+        "disposition": "held",
+        "text": "IRS Form 990 Schedule R anomalous EIN (same_as_filer, all_zero, all_nines) stripped from EIN resolution and recorded for audit without merging"
+      }
+    },
+    "CATEGORY_RULINGS": {
+      "fac-multi-id-held": "fac-multi-id-held",
+      "fac-self-audit-held": "fac-multi-id-held",
+      "fac-ein-conflict-held": "fac-multi-id-held",
+      "fac-review-held": "fac-multi-id-held",
+      "fac-split-bare-ein-held": "fac-multi-id-held",
+      "bank-sam-abbrev-review": "bank-sam-abbrev-review",
+      "ct-disclosure-hearing-hold": "ct-disclosure-unverified-held",
+      "ct-disclosure-dated-employment-gap": "ct-disclosure-unverified-held",
+      "ct-disclosure-invalid-dates": "ct-disclosure-unverified-held",
+      "ct-disclosure-passage-unverified": "ct-disclosure-unverified-held",
+      "ct-disclosure-matcher-proposal": "ct-disclosure-unverified-held",
+      "ct-disclosure-unverified-held": "ct-disclosure-unverified-held",
+      "usaspending-parent-cycle": "usaspending-cycle-held",
+      "fdp-foundation-blocked": "fdp-foundation-held",
+      "fdp-conflicting-uei-held": "fdp-foundation-held",
+      "fdp-invalid-uei-held": "fdp-foundation-held",
+      "fdp-ambiguous-target-held": "fdp-foundation-held",
+      "fdp-uncorroborated-name-held": "fdp-foundation-held",
+      "historical-ein-conflict": "historical-ein-conflict-held",
+      "schedule-r-ein-hygiene": "schedule-r-ein-hygiene-held",
+      "schedule-r-unsupported-anchor": "schedule-r-ein-hygiene-held"
+    }
+  },
+  "evaluation_lineage_md": [
+    {
+      "anchor": "fac-2025-single-audits",
+      "pair": "FAC 2025 Single Audits vs SAM/IPEDS",
+      "asserting_source": "Federal Audit Clearinghouse general.csv",
+      "copies_from": "Auditee-reported UEI (SAM) + EIN; independent of IPEDS HD",
+      "reading": "Independent of IPEDS HD; shares SAM UEI namespace. Attach EIN strictly as non-primary attribute; reconcile IPEDS vs SAM only on corroborated UEI + name + state + EIN."
+    },
+    {
+      "anchor": "banks-fdic-lei-sam",
+      "pair": "FDIC/GLEIF RA000744 vs SAM.gov",
+      "asserting_source": "GLEIF Golden Copy (RA000744 FDIC validation) & SAM.gov physical registrations",
+      "copies_from": "Independent federal/global issuers (two SAM views count as one source)",
+      "reading": "Independent issuers once restricted to GLEIF RA000744 (blocking CO/IL state RA confusion) and verified exact headquarters street."
+    },
+    {
+      "anchor": "usaspending-raw-parents",
+      "pair": "USAspending prime transactions & recipient profiles vs SAM.gov",
+      "asserting_source": "USAspending bulk prime transactions & recipient-profile API",
+      "copies_from": "Both USAspending feeds share SAM UEIs; CorpFam derivatives are circular and excluded",
+      "reading": "Raw action_date triples recover exact observed dates lost by min/max spans; never treat CorpFam USASpending derivatives as independent validation."
+    },
+    {
+      "anchor": "ct-witness-disclosures",
+      "pair": "Congressional Tech witness disclosures vs hearing listings",
+      "asserting_source": "Truth-in-testimony & witness biographical disclosures (byte-slice verified)",
+      "copies_from": "Independent of SAM/SEC/IRS registries; hearing listing affiliation != employment",
+      "reading": "Enforce strict separation of listed_affiliation_at_hearing, testified_representing, employed_by, and fiduciary_of; honor hearing_representation_holds.json."
+    },
+    {
+      "anchor": "fdp-clearinghouse",
+      "pair": "FDP Expanded Clearinghouse vs IPEDS/SAM/ROR",
+      "asserting_source": "University-maintained FDP Clearinghouse profiles",
+      "copies_from": "Self-reported university UEI + legal/common names; verify against IPEDS/SAM/ROR",
+      "reading": "Requires non-name corroboration (domain/OPEID/IPEDS/ROR) and strict campus vs separate research foundation isolation."
+    },
+    {
+      "anchor": "historical-eins",
+      "pair": "Historical IRS Form 990 / SEC / SAM EINs vs crosswalk-empty orgs",
+      "asserting_source": "Primary IRS Form 990 / SEC / SAM filings (excluding bulk EO BMF roster)",
+      "copies_from": "Same-agency IRS stream for 990 vs BMF; independent across SEC/SAM/IPEDS",
+      "reading": "Date-bounded non-merge id_claim attributes only; never merge orgs on EIN."
+    },
+    {
+      "anchor": "irs-form990-schedule-r-canary",
+      "pair": "IRS Form 990 Schedule R (2023_TEOS_XML_01A 1-archive canary) vs IRS EO BMF",
+      "asserting_source": "IRS Form 990 Schedule R Parts II-IV (2023_TEOS_XML_01A.zip)",
+      "copies_from": "Same IRS agency filing stream as EO BMF; independent of SAM/SEC/CT/LDA",
+      "reading": "1-archive local canary proving Parts II-IV related/controlled org links with EIN hygiene (strip absent/same_as_filer/all_zero/all_nines) and true tax_year bounds."
+    }
+  ],
+  "raw_visual_review_refs": [
+    {
+      "connector": "fac-single-audits",
+      "ticket_id": "ss-4gai",
+      "review_doc_path": "evaluation/visual-reviews/fac-2025-single-audits.md",
+      "original_path": "raw/fac/2025/general.csv",
+      "disposition": "unresolved_gap"
+    },
+    {
+      "connector": "banks-fdic-lei-sam",
+      "ticket_id": "ss-4gai",
+      "review_doc_path": "evaluation/visual-reviews/banks-fdic-lei-sam.md",
+      "original_path": "raw/banks/bank-pairs.parquet",
+      "original_sha256": "bf98c374ec6f24b2ee7e726de890947d97052a6d4543a474ecefad7970a99a25",
+      "disposition": "valid"
+    },
+    {
+      "connector": "usaspending-raw-parents",
+      "ticket_id": "ss-s80d",
+      "review_doc_path": "evaluation/visual-reviews/usaspending-rl5-raw-parents.md",
+      "original_path": "raw/usaspending/ACQ-RL5/All_PrimeTransactions.zip",
+      "original_sha256": "f2525b597438f2c23be6260697e947782a6fba4d98de855d90bf70b48cfe1fc8",
+      "disposition": "valid"
+    },
+    {
+      "connector": "ct-witness-disclosures",
+      "ticket_id": "ss-4gai",
+      "review_doc_path": "evaluation/visual-reviews/ct-witness-disclosures.md",
+      "original_path": "WIT-S1/raw/ct-release-679a3112/witnesses.parquet",
+      "original_sha256": "aa93f0907b020a3e043dfa4826859d48f5b62a8b4010d5dad3224c88fd0fd784",
+      "disposition": "valid"
+    },
+    {
+      "connector": "fdp-clearinghouse",
+      "ticket_id": "ss-4gai",
+      "review_doc_path": "evaluation/visual-reviews/fdp-clearinghouse-ueis.md",
+      "original_path": "raw/fdp/fdp_clearinghouse_organizations.parquet",
+      "disposition": "unresolved_gap"
+    },
+    {
+      "connector": "historical-eins",
+      "ticket_id": "ss-4gai",
+      "review_doc_path": "evaluation/visual-reviews/historical-eins.md",
+      "original_path": "raw/historical-eins/historical_ein_reconciliation.parquet",
+      "disposition": "unresolved_gap"
+    },
+    {
+      "connector": "irs990-schedule-r-canary",
+      "ticket_id": "ss-ff6a",
+      "review_doc_path": "evaluation/visual-reviews/irs990-schedule-r-2023-canary.md",
+      "source_review_artifact": "artifacts/spicyentities-schedule-r-20261220/VISUAL-REVIEW.md",
+      "original_path": "raw/irs-form990/2023/2023_TEOS_XML_01A.zip",
+      "original_sha256": "7c23a1be7eca07a7d1c00088369df03fa308fef6f3ba54fae762cc71bed78452",
+      "locator_or_page": "2023_TEOS_XML_01A/202300109349300065_public.xml#index_record=249673",
+      "viewed_image_path": "artifacts/spicyentities-schedule-r-20261220/IdRelatedTaxExemptOrgGrp.png",
+      "disposition": "valid"
+    }
+  ]
+}

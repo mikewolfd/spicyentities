@@ -237,10 +237,12 @@ def test_congress_anchors_extract_with_house_scotus_and_pac_guard(tmp_path: Path
     # House NEVER duplicated in entity_obs
     assert HOUSE_ANCHOR_ID not in obs
 
-    # 2. Secondary id_claims: LCNAF for Congress/Senate + House secondary ID attached onto federal_agencies
+    # 2. Secondary id_claims: LCNAF for Congress/Senate + House secondary ID attached onto federal_agencies (all E4)
+    id_claims_list = out.id_claim.to_pylist()
+    assert all(r["evidence_grade"] == "E4" for r in id_claims_list)
     id_claims = {
         (r["anchor_system"], r["anchor_identifier"], r["source_system"], r["source_identifier"])
-        for r in out.id_claim.to_pylist()
+        for r in id_claims_list
     }
     assert ("congressional_institution", CONGRESS_ANCHOR_ID, "lcnaf", LCNAF_US_CONGRESS) in id_claims
     assert ("congressional_institution", SENATE_ANCHOR_ID, "lcnaf", LCNAF_US_SENATE) in id_claims
@@ -338,35 +340,36 @@ def test_assert_no_catchall_congress_links_refuses_every_violation() -> None:
     with pytest.raises(ValueError, match="guard:congress-catchall-excluded"):
         assert_no_catchall_congress_links(bad_obs, empty_id, empty_rel, empty_jq)
 
-    # 2. Positive judgement on ANY of the 5 excluded catch-all mentions MUST raise
-    for excluded_mention in EXCLUDED_CONGRESS_CATCHALL_MENTIONS:
-        bad_jq = pa.Table.from_pylist(
-            [{
-                "record_kind": "judgement",
-                "entity_kind": "organization",
-                "left_source_system": "congressional_institution",
-                "left_source_identifier": "us-congress",
-                "right_source_system": "org_mention",
-                "right_source_identifier": excluded_mention,
-                "verdict_or_proposed": "positive",
-                "evidence_grade": "E4",
-                "method_version": "congress-anchors@v1",
-                "actor": "test",
-                "created_at": now,
-                "retracted_at": None,
-                "rationale_or_detail": "bad",
-                "audience": "internal_evidence_only",
-                "category": None,
-                "reason": None,
-                "locator": f"spicy-regs:former_official_mentions@sha256:{sha}#bad",
-                "disposition": None,
-                "ruling": None,
-                "source_sha256": sha,
-            }],
-            schema=JUDGEMENT_OR_QUEUE_SCHEMA,
-        )
-        with pytest.raises(ValueError, match="guard:congress-catchall-excluded"):
-            assert_no_catchall_congress_links(empty_obs, empty_id, empty_rel, bad_jq)
+    # 2. Non-negative ('positive' OR 'unsure') judgement on ANY of the 5 excluded catch-all mentions MUST raise
+    for verdict in ("positive", "unsure"):
+        for excluded_mention in EXCLUDED_CONGRESS_CATCHALL_MENTIONS:
+            bad_jq = pa.Table.from_pylist(
+                [{
+                    "record_kind": "judgement",
+                    "entity_kind": "organization",
+                    "left_source_system": "congressional_institution",
+                    "left_source_identifier": "us-congress",
+                    "right_source_system": "org_mention",
+                    "right_source_identifier": excluded_mention,
+                    "verdict_or_proposed": verdict,
+                    "evidence_grade": "E4",
+                    "method_version": "congress-anchors@v1",
+                    "actor": "test",
+                    "created_at": now,
+                    "retracted_at": None,
+                    "rationale_or_detail": "bad",
+                    "audience": "internal_evidence_only",
+                    "category": None,
+                    "reason": None,
+                    "locator": f"spicy-regs:former_official_mentions@sha256:{sha}#bad",
+                    "disposition": None,
+                    "ruling": None,
+                    "source_sha256": sha,
+                }],
+                schema=JUDGEMENT_OR_QUEUE_SCHEMA,
+            )
+            with pytest.raises(ValueError, match="guard:congress-catchall-excluded"):
+                assert_no_catchall_congress_links(empty_obs, empty_id, empty_rel, bad_jq)
 
     # 3. Non-negative judgement linking Congressional Committee bucket to FEC PAC C00084749 MUST raise
     bad_pac_jq = pa.Table.from_pylist(

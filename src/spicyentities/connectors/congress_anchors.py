@@ -50,6 +50,12 @@ from spicyentities.names import normalize_name
 CONGRESS_ANCHORS_METHOD_VERSION = "congress-anchors@v1"
 CONGRESS_ANCHORS_ACTOR = "connector:congress-anchors"
 CONGRESSIONAL_INSTITUTION_PATTERN = re.compile(r"^(?:us-congress|us-senate|us-house-of-representatives)$")
+DUCKDB_LIMITS_SQL = (
+    "SET memory_limit = '2GB'; "
+    "SET threads = 3; "
+    "SET preserve_insertion_order = false; "
+    "SET TimeZone = 'UTC';"
+)
 
 # Canonical mention keys verified in LDA-LOBBYISTS/out/former_official_mentions.parquet.
 SENATE_MENTION_ID = "lda-covered-office:b96bb61f9d0aa9ae"
@@ -150,9 +156,9 @@ def _probe_base_identifiers(
     ids_path = base_tables.get("linked/entity-identifiers")
     if ids_path is None or not Path(ids_path).is_file():
         return False, set()
-    con = duckdb.connect(":memory:", config={"threads": 2})
+    con = duckdb.connect(":memory:", config={"threads": 3})
     try:
-        con.execute("SET memory_limit = '2GB'; SET threads = 3; SET preserve_insertion_order = false; SET TimeZone = 'UTC';")
+        con.execute(DUCKDB_LIMITS_SQL)
         _register_parquet_safe(con, "base_ids", Path(ids_path))
         con.register(
             "wanted",
@@ -178,9 +184,9 @@ def _probe_base_identifiers(
 
 def _read_former_official_mentions(path: Path) -> dict[str, dict[str, Any]]:
     """Read ``former_official_mentions.parquet`` glob-safely via DuckDB and key by ``mention_identifier``."""
-    con = duckdb.connect(":memory:", config={"threads": 2})
+    con = duckdb.connect(":memory:", config={"threads": 3})
     try:
-        con.execute("SET memory_limit = '2GB'; SET threads = 3; SET preserve_insertion_order = false; SET TimeZone = 'UTC';")
+        con.execute(DUCKDB_LIMITS_SQL)
         _register_parquet_safe(con, "fom", path)
         cols = {row[0] for row in con.execute("DESCRIBE fom").fetchall()}
         required = {"mention_system", "mention_identifier", "mention_text"}
@@ -263,15 +269,7 @@ def assert_no_catchall_congress_links(
             continue
         left_pair = (row["left_source_system"], row["left_source_identifier"])
         right_pair = (row["right_source_system"], row["right_source_identifier"])
-        touches_excluded = any(
-            sys_name == "org_mention" and ident in excluded_ids
-            for sys_name, ident in (left_pair, right_pair)
-        )
-        if touches_excluded and row["verdict_or_proposed"] == "positive":
-            raise ValueError(
-                f"guard:congress-catchall-excluded violated: positive judgement touches excluded mention: {row}"
-            )
-        # Specifically refuse any positive or unsure link between the Congressional Committee bucket and PAC C00084749.
+        # Specifically refuse any non-negative link between the Congressional Committee bucket and PAC C00084749.
         touches_pac_collision = (
             ("org_mention", CATCHALL_PAC_COLLISION_MENTION_ID) in (left_pair, right_pair)
             and ("fec_committee", CATCHALL_PAC_COLLISION_COMMITTEE_ID) in (left_pair, right_pair)
@@ -280,6 +278,14 @@ def assert_no_catchall_congress_links(
             raise ValueError(
                 "guard:congress-catchall-excluded violated: non-negative judgement links "
                 f"{CATCHALL_PAC_COLLISION_MENTION_ID} with fec_committee:{CATCHALL_PAC_COLLISION_COMMITTEE_ID}"
+            )
+        touches_excluded = any(
+            sys_name == "org_mention" and ident in excluded_ids
+            for sys_name, ident in (left_pair, right_pair)
+        )
+        if touches_excluded and row["verdict_or_proposed"] != "negative":
+            raise ValueError(
+                f"guard:congress-catchall-excluded violated: non-negative judgement touches excluded mention: {row}"
             )
 
 
@@ -403,7 +409,7 @@ class CongressAnchorsConnector:
                 "valid_from": None,
                 "valid_through": None,
                 "audience": "publishable",
-                "evidence_grade": "E1",
+                "evidence_grade": "E4",
                 "method_version": CONGRESS_ANCHORS_METHOD_VERSION,
                 "source_sha256": actual_sha,
                 "evidence_locator": (
@@ -425,7 +431,7 @@ class CongressAnchorsConnector:
                 "valid_from": None,
                 "valid_through": None,
                 "audience": "publishable",
-                "evidence_grade": "E1",
+                "evidence_grade": "E4",
                 "method_version": CONGRESS_ANCHORS_METHOD_VERSION,
                 "source_sha256": actual_sha,
                 "evidence_locator": (
@@ -450,7 +456,7 @@ class CongressAnchorsConnector:
                 "valid_from": None,
                 "valid_through": None,
                 "audience": "publishable",
-                "evidence_grade": "E1",
+                "evidence_grade": "E4",
                 "method_version": CONGRESS_ANCHORS_METHOD_VERSION,
                 "source_sha256": actual_sha,
                 "evidence_locator": (

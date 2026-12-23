@@ -26,6 +26,22 @@
     "definition_fixtures": [
       "tests/spicyentities/fixtures/congressional-institution-ids-sample.json"
     ],
+    "definitions_py_additions": {
+      "file": "src/refspec/spicyentities/definitions.py",
+      "EXPECTED_DEFINITION_NAMES_add": [
+        "congressional-institution-id"
+      ],
+      "test_definitions_py_notes": {
+        "file": "tests/spicyentities/test_definitions.py",
+        "expected_definition_count_delta": "+1 (66 -> 67 standalone; combine with Wave 2C definitions in 2-INT)",
+        "once_per_entity_safe_add": [
+          "congressional-institution-id"
+        ],
+        "usage_note_noted_add": [
+          "congressional-institution-id"
+        ]
+      }
+    },
     "keys_py_additions": [
       {
         "constant": "CONCEPT_CONGRESSIONAL_INSTITUTION_ID",

@@ -445,6 +445,13 @@ def test_lda_connector_registration_and_fragment_manifest() -> None:
     assert "lda-registrant-solo-person-held" in doc["rulings_py"]["RULINGS_additions"]
     assert "lda-registrant-house-collision-held" in doc["rulings_py"]["RULINGS_additions"]
     assert "congressional_institution" in doc["guards_py"]["SYSTEM_DEFINITIONS_additions"]
+    # P2-3: RefSpec definitions.py and test_definitions.py additions declared for 2-INT
+    assert doc["refspec"]["definitions_py_additions"]["EXPECTED_DEFINITION_NAMES_add"] == [
+        "congressional-institution-id"
+    ]
+    assert "congressional-institution-id" in (
+        doc["refspec"]["definitions_py_additions"]["test_definitions_py_notes"]["once_per_entity_safe_add"]
+    )
 
 
 def test_lda_house_collisions_solo_persons_and_corporate_admission(tmp_path: Path) -> None:
@@ -894,6 +901,215 @@ def test_lda_future_date_typo_clamp_all_7_rl0_cases(tmp_path: Path) -> None:
     assert all(row["disposition"] == "closed" and row["ruling"] == RULING_FUTURE_TYPO for row in audit_rows)
 
 
+def test_lda_p1_1_solo_person_and_client_geo_honorific_regressions(tmp_path: Path) -> None:
+    """P1-1 regression: live P4/RL0 solo-person leaks held; real orgs/counties/international clients admitted."""
+    registrants = pa.Table.from_pylist([
+        # Solo persons that MUST be held (NOT minted as tier1_minted org:)
+        {"registrant_id": "401103360", "house_registrant_id": None, "name": "MR. EDOLPHUS TOWNS (ON BEHALF OF GRAY GLOBAL ADVISORS)", "state": "DC", "country": "US"},
+        {"registrant_id": "297897", "house_registrant_id": None, "name": "MR. BARRY STRUMPF CONSULTING", "state": "DC", "country": "US"},
+        {"registrant_id": "22928", "house_registrant_id": None, "name": "ZEL E. LIPSEN, ESQUIRE", "state": "DC", "country": "US"},
+        # True legal-entity firms & institutions that MUST be admitted as tier1_minted org:
+        {"registrant_id": "85311", "house_registrant_id": None, "name": "MR. DON B. MILLER, PC", "state": "CO", "country": "US"},
+        {"registrant_id": "400977795", "house_registrant_id": None, "name": "MR. RALPH E. BURNS, JR., PA", "state": "FL", "country": "US"},
+        {"registrant_id": "33077", "house_registrant_id": None, "name": "REPRESENTATIVE OF GERMAN INDUSTRY AND TRADE", "state": "DC", "country": "US"},
+        {"registrant_id": "61972", "house_registrant_id": None, "name": "LARSON-JACKSON, LAW FIRM OF", "state": "DC", "country": "US"},
+    ])
+    clients_spec = [
+        # Real companies / counties / international legal entities (client_government_entity=False) -> MUST be Tier-2!
+        ("101288", "GEN X ENERGY", True),
+        ("211774", "GEN DIGITAL", True),
+        ("140888", "HON INDUSTRIES", True),
+        ("180112", "REPRESENTATIVE OF GERMAN INDUSTRY AND TRADE", True),
+        ("126519", "DR JOHNSON LUMBER", True),
+        ("101800", "FLAGLER COUNTY, FL", True),
+        ("109402", "HARRIS COUNTY, TX", True),
+        ("122580", "LOUDOUN COUNTY, VIRGINIA", True),
+        ("125180", "MULTNOMAH COUNTY, OREGON", True),
+        ("114658", "NATIONAL GRID, USA", True),
+        ("110128", "EMAAR, USA", True),
+        ("120688", "ROMARK LABORATORIES, LC", True),
+        ("70642", "ANTHROPIC, PBC", True),
+        ("164178", "DR. ING. H.C.F. PORSCHE AG", True),
+        # True individual clients -> MUST NOT be minted as Tier-2 org!
+        ("106313", "MR RAY RUDDY", False),
+        ("199410", "DR. RACHEL EHRENFELD", False),
+        ("168672", "JOHN DOLKART, ESQ", False),
+        ("212610", "HEBERT, STEPHEN", False),
+    ]
+    clients = pa.Table.from_pylist([
+        {
+            "client_id": cid,
+            "registrant_id": "85311",
+            "name": name,
+            "client_self_select": False,
+            "client_government_entity": False,
+            "state": "DC",
+            "country": "US",
+        }
+        for cid, name, _ in clients_spec
+    ])
+    edge_rows = [
+        # Give 22928, 33077, and 61972 >= 2 lobbyists to prove 22928 is STILL held while 33077/61972 admit!
+        *[
+            _edge_row(
+                relationship_type="lobbyist_at",
+                subject_kind="person",
+                subject_system="lda_lobbyist",
+                subject_identifier=str(6000 + idx),
+                object_kind="organization",
+                object_system="lda_registrant",
+                object_identifier=rid,
+                valid_from=date(2020, 1, 1),
+                valid_through=date(2024, 12, 31),
+                asserted_by="lda:filing-lobbyists",
+            )
+            for rid in ("22928", "33077", "61972")
+            for idx in (1, 2)
+        ],
+        *[
+            _edge_row(
+                relationship_type="lobbies_for",
+                subject_kind="organization",
+                subject_system="lda_registrant",
+                subject_identifier="85311",
+                object_kind="organization",
+                object_system="lda_client",
+                object_identifier=cid,
+                valid_from=date(2022, 1, 1),
+                valid_through=date(2024, 12, 31),
+            )
+            for cid, _, _ in clients_spec
+        ],
+    ]
+    pins = {
+        "lobbying_registrants": _write_parquet_pin(tmp_path, "reg.parquet", registrants, system="lda_registrant"),
+        "lobbying_clients": _write_parquet_pin(tmp_path, "cli.parquet", clients, system="lda_client"),
+        "rl_edges": _write_parquet_pin(tmp_path, "edges.parquet", _edges_table(edge_rows), system="lda_edges"),
+    }
+    out = LdaLobbyingConnector().extract(
+        ConnectorContext(as_of=AS_OF, base_tables={}, scratch_dir=tmp_path / "scratch", input_pins=pins)
+    )
+    obs_anchors = {(r["anchor_system"], r["anchor_identifier"]) for r in out.entity_obs.to_pylist()}
+    solo_held = {
+        r["left_source_identifier"]
+        for r in out.judgement_or_queue.to_pylist()
+        if r["record_kind"] == "review_queue" and r["category"] == CATEGORY_SOLO_PERSON
+    }
+
+    # Solo-person registrants MUST be held and NEVER minted
+    for rid in ("401103360", "297897", "22928"):
+        assert ("lda_registrant", rid) not in obs_anchors, rid
+        assert rid in solo_held, rid
+    # Legitimate firms & institutions MUST be admitted as Tier-1
+    for rid in ("85311", "400977795", "33077", "61972"):
+        assert ("lda_registrant", rid) in obs_anchors, rid
+        assert rid not in solo_held, rid
+    # Client classification checks
+    for cid, _, expect_admitted in clients_spec:
+        if expect_admitted:
+            assert ("lda_client", cid) in obs_anchors, f"Expected client {cid} admitted as Tier-2"
+        else:
+            assert ("lda_client", cid) not in obs_anchors, f"Expected individual client {cid} excluded from Tier-2"
+
+
+def test_lda_p2_1_and_p2_2_future_clamp_and_non_json_locator_edge_cases(tmp_path: Path) -> None:
+    """P2-1 & P2-2 regressions: person entity_kind, future last_observed_on cap, non-object/no-hash locators."""
+    registrants = pa.Table.from_pylist([
+        {"registrant_id": "700100", "house_registrant_id": None, "name": "EDGE CASE CORP LLC", "state": "DC", "country": "US"},
+    ])
+    clients = pa.Table.from_pylist([
+        {"client_id": "900100", "registrant_id": "700100", "name": "EDGE CASE CLIENT INC", "client_self_select": False, "client_government_entity": False, "state": "DC", "country": "US"},
+        {"client_id": "900101", "registrant_id": "700100", "name": "EDGE CASE CLIENT TWO INC", "client_self_select": False, "client_government_entity": False, "state": "DC", "country": "US"},
+    ])
+    aff_mention = mention_identifier("lda-affiliated-org", normalize_name("NON JSON MENTION ORG"))
+    edge_rows = [
+        # (a) Person-subject edge with future valid_through AND corrupt future last_observed_on (3099-05-01)
+        _edge_row(
+            relationship_type="lobbyist_at",
+            subject_kind="person",
+            subject_system="lda_lobbyist",
+            subject_identifier="55501",
+            object_kind="organization",
+            object_system="lda_registrant",
+            object_identifier="700100",
+            valid_from=date(2020, 1, 1),
+            valid_through=date(3020, 6, 30),
+            first_observed_on=date(2020, 2, 1),
+            last_observed_on=date(3099, 5, 1),
+            asserted_by="lda:filing-lobbyists",
+            evidence_locator=f"spicy-regs:lobbying_activity_lobbyists@sha256:{LOBBYIST_SHA}#[\"not-an-object\"]",
+        ),
+        # (b) Typo edge whose locator lacks a '#' fragment completely
+        _edge_row(
+            relationship_type="lobbies_for",
+            subject_kind="organization",
+            subject_system="lda_registrant",
+            subject_identifier="700100",
+            object_kind="organization",
+            object_system="lda_client",
+            object_identifier="900100",
+            valid_from=date(2021, 1, 1),
+            valid_through=date(3015, 12, 31),
+            first_observed_on=date(2021, 3, 1),
+            last_observed_on=date(2022, 4, 15),
+            evidence_locator=f"spicy-regs:lobbying_filings@sha256:{FILING_SHA}",
+        ),
+        # (c) org_mention edge WITHOUT rl_mentions pin and non-JSON fragment -> must NOT crash json_extract_string!
+        _edge_row(
+            relationship_type="affiliated_organization",
+            subject_kind="organization",
+            subject_system="lda_client",
+            subject_identifier="900101",
+            object_kind="organization",
+            object_system="org_mention",
+            object_identifier=aff_mention,
+            valid_from=date(2022, 1, 1),
+            valid_through=date(2022, 3, 31),
+            asserted_by="lda:affiliated-organizations",
+            assertion_basis="publisher_stated_name_endpoint",
+            evidence_locator=f"spicy-regs:lobbying_affiliated_organizations@sha256:{AFFILIATED_SHA}#plain-non-json",
+        ),
+    ]
+    pins = {
+        "lobbying_registrants": _write_parquet_pin(tmp_path, "reg.parquet", registrants, system="lda_registrant"),
+        "lobbying_clients": _write_parquet_pin(tmp_path, "cli.parquet", clients, system="lda_client"),
+        "rl_edges": _write_parquet_pin(tmp_path, "edges.parquet", _edges_table(edge_rows), system="lda_edges"),
+    }
+    # Deliberately omit rl_mentions to exercise P2-2 fallback path!
+    out = LdaLobbyingConnector().extract(
+        ConnectorContext(as_of=AS_OF, base_tables={}, scratch_dir=tmp_path / "scratch", input_pins=pins)
+    )
+    validate_arrow_table_schema(out.rel_claim, REL_CLAIM_SCHEMA, label="p2.rel_claim")
+    validate_arrow_table_schema(out.judgement_or_queue, JUDGEMENT_OR_QUEUE_SCHEMA, label="p2.jq")
+
+    rel_by_type = {r["relationship_type"]: r for r in out.rel_claim.to_pylist()}
+    # Corrupt future last_observed_on ignored -> valid_through clamped cleanly to valid_from (2020-01-01 <= cutoff)!
+    lob_edge = rel_by_type["lobbyist_at"]
+    assert lob_edge["valid_through"] == date(2020, 1, 1)
+    lob_frag = json.loads(lob_edge["evidence_locator"].split("#", 1)[1])
+    assert lob_frag["raw_locator_fragment"] == '["not-an-object"]'
+    assert lob_frag["raw_termination_date"] == "3020-06-30"
+
+    # Locator without '#' does NOT copy entire locator into raw_locator_fragment
+    no_hash_edge = rel_by_type["lobbies_for"]
+    assert no_hash_edge["valid_through"] == date(2022, 4, 15)
+    no_hash_frag = json.loads(no_hash_edge["evidence_locator"].split("#", 1)[1])
+    assert "raw_locator_fragment" not in no_hash_frag
+    assert no_hash_frag["raw_termination_date"] == "3015-12-31"
+
+    # Non-JSON org_mention edge cleanly skipped instead of crashing
+    assert "affiliated_organization" not in rel_by_type
+
+    # Audit row preserves subject_kind ('person' for lobbyist_at, 'organization' for lobbies_for)
+    audits = {
+        r["left_source_system"]: r
+        for r in out.judgement_or_queue.to_pylist()
+        if r["record_kind"] == "review_queue" and r["category"] == CATEGORY_FUTURE_TYPO
+    }
+    assert audits["lda_lobbyist"]["entity_kind"] == "person"
+    assert audits["lda_registrant"]["entity_kind"] == "organization"
+
+
 # ---------------------------------------------------------------------------
 # Salvaged filing_evidence.py (1a8e727 / e5cba34) Invariant Tests
 # ---------------------------------------------------------------------------
@@ -1197,6 +1413,247 @@ def test_lda_connector_runs_through_connector_engine(
         ).fetchone() == ("E2", SELF_FILER_METHOD_VERSION)
 
 
+def test_lda_p1_2_direct_negative_does_not_poison_corroborated_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-2 regression: direct active negative (lda_registrant, lda_client) must NOT poison valid external client claim."""
+    from datetime import UTC, datetime
+
+    extended_rulings = {
+        **rulings.RULINGS,
+        RULING_FUTURE_TYPO: rulings.Ruling(4, "closed", "future typo clamped"),
+        RULING_SOLO_PERSON: rulings.Ruling(0, "held", "solo lobbyist held"),
+        RULING_HOUSE_COLLISION: rulings.Ruling(0, "held", "house collision held"),
+    }
+    monkeypatch.setattr(connector_engine, "RULINGS", extended_rulings)
+
+    project = write_catalog_declarations(tmp_path / "datamap")
+    ledger_tail = write_fixture_ledger(tmp_path / "ledger")
+    fake_docspec = tmp_path / "mock-docspec"
+    fake_docspec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_docspec.chmod(0o700)
+    res = build_seed_release(
+        tmp_path / "catalog",
+        backend=_OfflineDdkBackend(),
+        docspec=fake_docspec,
+        project_path=project,
+        first_release=True,
+        fixture_only=True,
+    )
+    snap_dir = tmp_path / "base-snapshot"
+    manifest = freeze_base_snapshot(
+        catalog_dir=res.catalog_dir,
+        data_dir=res.data_dir,
+        output_dir=snap_dir,
+        ledger_path=ledger_tail,
+    )
+    base = load_base_snapshot(snap_dir, expected_lock_sha256=manifest.lock_sha256)
+
+    # Pick an active publishable SAM org from base and inject a direct active negative judgement
+    # (lda_client:900555, lda_registrant:700555) into a patched base judgements file for extraction + engine test.
+    with duckdb.connect() as db:
+        db.register("orgs", db.read_parquet(str(base.tables["linked/organizations"])))
+        db.register("ids", db.read_parquet(str(base.tables["linked/entity-identifiers"])))
+        target_org_id, target_uei = db.execute(
+            """
+            SELECT o.org_id, i.source_identifier
+            FROM orgs o JOIN ids i ON i.org_id = o.org_id AND i.source_system = 'sam'
+            WHERE o.status = 'active' AND o.audience = 'publishable'
+            ORDER BY o.org_id LIMIT 1
+            """
+        ).fetchone()
+        # Find a secondary identifier (or reuse target_uei) for testing cli_decisions secondary negative check
+        sec_id_row = db.execute(
+            """
+            SELECT source_system, source_identifier
+            FROM ids WHERE org_id = ? AND source_system <> 'sam' LIMIT 1
+            """,
+            [target_org_id],
+        ).fetchone()
+
+    base_jdgs_tbl = pq.read_table(base.tables["linked/entity-judgements"])
+    neg_rows = [
+        {
+            "judgement_id": "jdg-feedface00000001",
+            "entity_kind": "organization",
+            "left_source_system": "lda_client",
+            "left_source_identifier": "900555",
+            "right_source_system": "lda_registrant",
+            "right_source_identifier": "700555",
+            "judgement": "negative",
+            "evidence_grade": "E4",
+            "method_version": "owner-adjudication@v1",
+            "actor": "owner:test",
+            "created_at": datetime(2026, 12, 1, 0, 0, tzinfo=UTC),
+            "retracted_at": None,
+            "rationale": "Direct negative between registrant 700555 and client 900555.",
+            "audience": "internal_evidence_only",
+        }
+    ]
+    if sec_id_row is not None:
+        neg_rows.append({
+            "judgement_id": "jdg-feedface00000002",
+            "entity_kind": "organization",
+            "left_source_system": "lda_client",
+            "left_source_identifier": "900556",
+            "right_source_system": sec_id_row[0],
+            "right_source_identifier": sec_id_row[1],
+            "judgement": "negative",
+            "evidence_grade": "E4",
+            "method_version": "owner-adjudication@v1",
+            "actor": "owner:test",
+            "created_at": datetime(2026, 12, 1, 0, 0, tzinfo=UTC),
+            "retracted_at": None,
+            "rationale": "Negative against secondary identifier of spine org.",
+            "audience": "internal_evidence_only",
+        })
+    augmented_jdgs_path = tmp_path / "augmented-judgements.parquet"
+    pq.write_table(
+        pa.concat_tables([base_jdgs_tbl, pa.Table.from_pylist(neg_rows, schema=base_jdgs_tbl.schema)]),
+        augmented_jdgs_path,
+    )
+    patched_tables = {**base.tables, "linked/entity-judgements": augmented_jdgs_path}
+    patched_base = type(base)(
+        snapshot_dir=base.snapshot_dir,
+        manifest=base.manifest,
+        catalog_dir=base.catalog_dir,
+        tables=patched_tables,
+        prior_judgements=base.prior_judgements,
+        prior_review_queue=base.prior_review_queue,
+        l1_holder_index=base.l1_holder_index,
+        seed_manifest=base.seed_manifest,
+    )
+
+    # Pre-issue Tier-1 anchor for 700555 (since it must NOT attach to target_uei via poisoned self-client bridge!)
+    issue([("organization", "lda_registrant", "700555")], path=ledger_tail)
+    ledger = load_ledger(ledger_tail)
+
+    registrants = pa.Table.from_pylist([
+        {"registrant_id": "700555", "house_registrant_id": None, "name": "NEGATIVE BRIDGE GUARD LLC", "state": "DC", "country": "US"},
+    ])
+    clients = pa.Table.from_pylist([
+        # Self-select matches 700555 by name AND externally corroborated to target_uei,
+        # while active direct negative exists between (lda_client:900555, lda_registrant:700555)!
+        {"client_id": "900555", "registrant_id": "700555", "name": "NEGATIVE BRIDGE GUARD LLC", "client_self_select": True, "client_government_entity": False, "state": "DC", "country": "US"},
+    ])
+    edges = _edges_table([
+        _edge_row(
+            relationship_type="lobbies_for",
+            subject_kind="organization",
+            subject_system="lda_registrant",
+            subject_identifier="700555",
+            object_kind="organization",
+            object_system="lda_client",
+            object_identifier="900555",
+            valid_from=date(2023, 1, 1),
+            valid_through=date(2025, 12, 31),
+        ),
+    ])
+    ext_corrob = pa.Table.from_pylist([
+        {
+            "source_system": "lda_client",
+            "source_identifier": "900555",
+            "target_anchor_system": "sam",
+            "target_anchor_identifier": target_uei,
+            "corroboration_basis": "uei_registry",
+            "evidence_grade": "E3",
+            "method_version": "lda-external-corrob@v1",
+            "evidence_locator": f"spicy-regs:lobbying_clients@sha256:{FILING_SHA}#ext-900555",
+        },
+    ])
+    pins = {
+        "lobbying_registrants": _write_parquet_pin(tmp_path / "pins", "reg.parquet", registrants, system="lda_registrant"),
+        "lobbying_clients": _write_parquet_pin(tmp_path / "pins", "cli.parquet", clients, system="lda_client"),
+        "rl_edges": _write_parquet_pin(tmp_path / "pins", "edges.parquet", edges, system="lda_edges"),
+        "external_corroborations": _write_parquet_pin(tmp_path / "pins", "ext.parquet", ext_corrob, system="lda_ext"),
+    }
+
+    build_out = run_connectors(
+        patched_base,
+        [LdaLobbyingConnector(input_pins=pins)],
+        output_dir=tmp_path / "engine_out_p1_2",
+        ledger=ledger,
+        options=EngineOptions(as_of=AS_OF, include_enclave_sources=False, allow_tier2_mint=True),
+    )
+
+    with duckdb.connect() as db:
+        db.register("ids", db.read_parquet(str(build_out.tables_dir / "linked/entity-identifiers.parquet")))
+        db.register("rq", db.read_parquet(str(build_out.tables_dir / "linked/review-queue.parquet")))
+        # Valid externally corroborated lda_client:900555 MUST land cleanly on target_org_id (NOT poisoned!)
+        assert db.execute(
+            "SELECT org_id FROM ids WHERE source_system = 'lda_client' AND source_identifier = '900555'"
+        ).fetchone() == (target_org_id,)
+        # Registrant 700555 MUST NOT land on target_org_id (stays separate Tier-1 org)
+        reg_org_id = db.execute(
+            "SELECT org_id FROM ids WHERE source_system = 'lda_registrant' AND source_identifier = '700555'"
+        ).fetchone()[0]
+        assert reg_org_id != target_org_id
+        # Zero identifier-conflict quarantine rows for lda_client:900555
+        assert db.execute(
+            "SELECT count(*) FROM rq WHERE category = 'identifier-conflict' AND left_source_identifier = '900555'"
+        ).fetchone() == (0,)
+
+    # Also verify cli_decisions.has_self_negative blocks self-filer when negative targets a SECONDARY
+    # identifier of the registrant's spine org (not only primary anchor).
+    if sec_id_row is not None:
+        sec_reg = pa.Table.from_pylist([
+            {"registrant_id": "700556", "house_registrant_id": None, "name": "SECONDARY NEG GUARD LLC", "state": "DC", "country": "US"},
+        ])
+        sec_cli = pa.Table.from_pylist([
+            {"client_id": "900556", "registrant_id": "700556", "name": "SECONDARY NEG GUARD LLC", "client_self_select": True, "client_government_entity": False, "state": "DC", "country": "US"},
+        ])
+        sec_edges = _edges_table([
+            _edge_row(
+                relationship_type="lobbies_for",
+                subject_kind="organization",
+                subject_system="lda_registrant",
+                subject_identifier="700556",
+                object_kind="organization",
+                object_system="lda_client",
+                object_identifier="900556",
+                valid_from=date(2023, 1, 1),
+                valid_through=date(2025, 12, 31),
+            ),
+        ])
+        sec_ext = pa.Table.from_pylist([
+            {
+                "source_system": "lda_registrant",
+                "source_identifier": "700556",
+                "target_anchor_system": "sam",
+                "target_anchor_identifier": target_uei,
+                "corroboration_basis": "uei_registry",
+                "evidence_grade": "E3",
+                "method_version": "lda-external-corrob@v1",
+                "evidence_locator": f"spicy-regs:lobbying_registrants@sha256:{FILING_SHA}#ext-700556",
+            },
+        ])
+        sec_pins = {
+            "lobbying_registrants": _write_parquet_pin(tmp_path / "sec_pins", "reg.parquet", sec_reg, system="lda_registrant"),
+            "lobbying_clients": _write_parquet_pin(tmp_path / "sec_pins", "cli.parquet", sec_cli, system="lda_client"),
+            "rl_edges": _write_parquet_pin(tmp_path / "sec_pins", "edges.parquet", sec_edges, system="lda_edges"),
+            "external_corroborations": _write_parquet_pin(tmp_path / "sec_pins", "ext.parquet", sec_ext, system="lda_ext"),
+        }
+        sec_out = LdaLobbyingConnector().extract(
+            ConnectorContext(
+                as_of=AS_OF,
+                base_tables=patched_tables,
+                scratch_dir=tmp_path / "scratch_sec_neg",
+                allow_tier2_mint=True,
+                input_pins=sec_pins,
+            )
+        )
+        # Self-filer E2 judgement & id_claim for 900556 MUST be blocked by the negative against target_org's secondary ID!
+        assert not any(
+            r["source_system"] == "lda_client" and r["source_identifier"] == "900556"
+            for r in sec_out.id_claim.to_pylist()
+        )
+        assert not any(
+            r["record_kind"] == "judgement" and r["left_source_identifier"] == "900556"
+            for r in sec_out.judgement_or_queue.to_pylist()
+        )
+
+
 # ---------------------------------------------------------------------------
 # Bounded Read-Only Smoke Test Against Local RL0 / P4 / LDA-LOBBYISTS Artifacts
 # ---------------------------------------------------------------------------
@@ -1309,3 +1766,17 @@ def test_lda_connector_local_rl0_smoke(tmp_path: Path) -> None:
         assert tier2_clis >= 100_000
         assert solo_held >= 1_500
         assert self_filers >= 4_000
+        # P1-1 live regressions verified on real P4/RL0:
+        # Solo persons held (NOT in entity_obs), legitimate PC/PA/institutional registrants admitted
+        assert db.execute(
+            "SELECT count(*) FROM obs WHERE anchor_system = 'lda_registrant' "
+            "AND anchor_identifier IN ('401103360', '297897', '22928')"
+        ).fetchone() == (0,)
+        assert db.execute(
+            "SELECT count(*) FROM obs WHERE anchor_system = 'lda_registrant' "
+            "AND anchor_identifier IN ('85311', '400977795', '33077', '61972')"
+        ).fetchone() == (4,)
+        assert db.execute(
+            "SELECT count(*) FROM obs WHERE anchor_system = 'lda_client' "
+            "AND anchor_identifier IN ('101288', '211774', '180112', '126519', '101800', '109402', '120688')"
+        ).fetchone() == (7,)

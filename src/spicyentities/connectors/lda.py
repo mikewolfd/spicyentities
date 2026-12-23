@@ -44,7 +44,6 @@ fail-closed identity, collision, solo-lobbyist, corroboration, and date-hygiene 
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -127,10 +126,26 @@ LDA_ASSERTERS: tuple[str, ...] = (
     "lda:foreign-entities",
 )
 
+# Strict legal-entity suffixes capable of turning a personal-prefixed or ", ESQ." name into a legal entity
+# (e.g. "MR. DON B. MILLER, PC", "MR. RALPH E. BURNS, JR., PA"). Generic business nouns such as "advisors"
+# or "consulting" do NOT override MR./MRS./MS./MISS or ", ESQ." solo-person detection.
+STRICT_LEGAL_ENTITY_TOKENS: tuple[str, ...] = (
+    "llc", "llp", "lp", "pllp", "plc", "pllc", "pc", "pa", "lpa", "lc", "pbc",
+    "inc", "incorporated", "corp", "corporation", "ltd", "limited",
+    "ag", "gmbh", "sarl", "sas", "srl", "sezc",
+)
+STRICT_LEGAL_ENTITY_REGEX = (
+    r"(?:^| )(?:"
+    + "|".join(STRICT_LEGAL_ENTITY_TOKENS)
+    + r"|l l c|l l p|p l l p|p l l c|p l c|p c|p a|l p a|l c|p b c|n a|s a|s l|b v|n v|a s)(?:$| )"
+)
+
 # Ratified positive corporate/institutional vocabulary (§1.1 condition d + standard legal expansions).
 CORPORATE_INSTITUTIONAL_TOKENS: tuple[str, ...] = (
-    "llc", "llp", "lp", "inc", "incorporated", "corp", "corporation", "pc", "pa", "pllc",
-    "plc", "ltd", "limited", "group", "partners", "partnership", "associates", "assoc",
+    "llc", "llp", "lp", "pllp", "plc", "pllc", "pc", "pa", "lpa", "lc", "pbc",
+    "inc", "incorporated", "corp", "corporation", "ltd", "limited",
+    "ag", "gmbh", "sarl", "sas", "srl", "sezc",
+    "group", "partners", "partnership", "associates", "assoc",
     "strategies", "advisors", "counsel", "consulting", "foundation", "association", "assn",
     "coalition", "council", "institute", "inst", "federation", "society", "union", "chamber",
     "alliance", "network", "committee", "board", "university", "college", "hospital", "system",
@@ -139,23 +154,67 @@ CORPORATE_INSTITUTIONAL_TOKENS: tuple[str, ...] = (
 CORPORATE_SUFFIX_REGEX = (
     r"(?:^| )(?:"
     + "|".join(CORPORATE_INSTITUTIONAL_TOKENS)
-    + r"|l l c|l l p|p c|p a|p l l c|n a)(?:$| )"
+    + r"|l l c|l l p|p l l p|p l l c|p l c|p c|p a|l p a|l c|p b c|n a|law firm|law offices?)(?:$| )"
 )
 
-# Natural-person heuristics (applied ONLY when NO corporate/institutional suffix is present).
-# Matches genuine "LAST, FIRST [M.] [JR/SR/II/III/ESQ]" with exactly one comma, 1-2 surname tokens,
-# 1-3 given-name tokens, excluding law partnerships (& / AND), inverted ", THE", and bank/corp forms.
+# Strict personal markers (MR./MRS./MS./MISS prefix or trailing ", ESQ." / ", ESQUIRE"):
+# overridden ONLY by STRICT_LEGAL_ENTITY_REGEX on the parenthetical-stripped name (never by
+# generic words like "advisors"/"consulting" or "(ON BEHALF OF ...)").
+NATURAL_PERSON_STRICT_PREFIX_REGEX = r"(?i)^(?:mr|mrs|ms|miss)\.?\s+"
+NATURAL_PERSON_TRAILING_ESQ_REGEX = r"(?i),\s*(?:esq\.?|esquire)\s*$"
+
+# Contextual title honorifics: require trailing period for short abbreviations (so "GEN X ENERGY",
+# "GEN DIGITAL", "HON INDUSTRIES", "DR JOHNSON LUMBER" are never misclassified) and exclude
+# "REPRESENTATIVE OF ..." plus corporate industry nouns.
+NATURAL_PERSON_HONORIFIC_REGEX = (
+    r"(?i)^(?:(?:dr|hon|sen|rep|amb|gen|col|capt|prof)\.\s+|"
+    r"(?:honorable|senator|ambassador|representative)\s+)"
+)
+NATURAL_PERSON_HONORIFIC_EXCLUSION_REGEX = (
+    r"(?i)(?:^representative\s+of\b|"
+    r"\b(?:industries|digital|energy|lumber|pepper|motors|electric|dynamics|mills|foods|pharma|"
+    r"pharmaceuticals|laboratories|labs|manufacturing|trade|industry|communications|media|"
+    r"technologies|technology|services|solutions|enterprises|holdings|ventures|capital|financial|"
+    r"insurance|resources|development|realty|properties|airlines|railroad|steel|chemical|chemicals|"
+    r"petroleum|oil|gas|power|mining|construction|engineering|electronics|semiconductor|software|"
+    r"networks|telecommunications|studios|records|publishing|press|news|broadcasting|bank|trust|"
+    r"fund|company|co\.?)\b)"
+)
+
+# Natural-person "LAST, FIRST [M.] [JR/SR]" heuristic (applied ONLY when NO corporate/institutional
+# suffix is present and excluding geographic/government/corporate tails and leading "THE ").
 NATURAL_PERSON_LAST_FIRST_REGEX = (
     r"^[A-Za-z][A-Za-z'.-]*(?:\s+[A-Za-z][A-Za-z'.-]*)?,"
     r"\s*[A-Za-z][A-Za-z'.-]*(?:\s+[A-Za-z][A-Za-z'.-]*){0,2}$"
 )
 NATURAL_PERSON_COMMA_EXCLUSION_REGEX = (
-    r"(?i)(?:&|\band\b|"
-    r",\s*(?:the|acb|fcb|fsb|n\.?a\.?|in\.?c\.?|p\.?c\.?|p\.?a\.?|l\.?l\.?c\.?|l\.?l\.?p\.?|p\.?l\.?c\.?|l\.?p\.?)\.?$|"
-    r"\b(?:n\.?a\.?|p\.?c\.?|p\.?a\.?|l\.?l\.?c\.?|l\.?l\.?p\.?|p\.?l\.?c\.?|l\.?p\.?|inc\.?|corp\.?|ltd\.?|intl\.?|s\.?a\.?|a\.?g\.?|n\.?v\.?|b\.?v\.?|gmbh)\b)"
+    r"(?i)(?:&|\band\b|^the\s+|"
+    r",\s*(?:the|etc|acb|fcb|fsb|n\.?a\.?|in\.?c\.?|p\.?c\.?|p\.?a\.?|l\.?l\.?c\.?|l\.?c\.?c\.?|l\.?l\.?p\.?|"
+    r"p\.?l\.?l\.?p\.?|p\.?l\.?c\.?|p\.?b\.?c\.?|l\.?p\.?a\.?|l\.?p\.?|l\.?c\.?|l\.?n\.?c\.?|l\.?l\.?l\.?|l\.?l\.?x\.?|"
+    r"a\.?\s*s\.?|s\.?\s*l\.?|s\.?l\.?u\.?|s\.?\s*a\.?|s\.?a\.?s\.?|s\.?r\.?l\.?|s\.?r\.?o\.?|s\.?p\.?c\.?|s\.?c\.?a\.?|"
+    r"s\.?e\.?|s\.?e\.?z\.?c\.?|gmbh|a\.?g\.?|b\.?v\.?|n\.?v\.?|"
+    r"usa|u\.s\.a\.|us|u\.s\.|uk|u\.k\.|canada|mexico|america|north\s+america|"
+    r"international|intl\.?|global|worldwide|americas|europe|asia|sociedad\b)\.?$|"
+    r"\b(?:n\.?a\.?|p\.?c\.?|p\.?a\.?|l\.?l\.?c\.?|l\.?c\.?c\.?|l\.?l\.?p\.?|p\.?l\.?l\.?p\.?|p\.?l\.?c\.?|p\.?b\.?c\.?|"
+    r"l\.?p\.?a\.?|l\.?p\.?|l\.?c\.?|inc\.?|corp\.?|ltd\.?|intl\.?|s\.?a\.?|a\.?g\.?|n\.?v\.?|b\.?v\.?|gmbh|sezc|sociedad|"
+    r"county|country|city|town|village|parish|borough|township|municipality|municipal|district|authority|commission|"
+    r"department|state|commonwealth|territory|port|airport|metro|metropolitan|transit|water|sewer|housing|redevelopment|"
+    r"law\s+firm|law\s+offices?|laboratories|laboratoris|labs|industries|technologies|technology|solutions|services|"
+    r"enterprises|enterprise|holdings|corporation|national|american|federal|united|global|international|grid|energy|"
+    r"power|communications|media|airlines|air|motors|electric|systems|publishing|contractor|telco|goodwill|chapter|"
+    r"pharmaceuticals|biosciences|therapeutics|diagnostics|medical|surgical|clinic|center|centre|church|ministries|"
+    r"school|academy|museum|library|symphony|opera|zoo|aquarium|club|league|conference|congress|guild|corps|bureau|"
+    r"agency|office|embassy|consulate|ministry|government|republic|kingdom|province|prefecture|region|tribe|nation|"
+    r"band|pueblo|rancheria|indian|native|defense)\b)"
 )
-NATURAL_PERSON_HONORIFIC_REGEX = (
-    r"(?i)^(?:mr|mrs|ms|miss|dr|hon|honorable|sen|senator|rep|representative|amb|ambassador|gen|col|capt|prof)\.?\s+"
+NATURAL_PERSON_US_STATE_TAIL_REGEX = (
+    r"(?i)(?:,\s*|\s+)(?:AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|"
+    r"NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|PR|VI|GU|AS|MP)\.?\s*$|"
+    r"(?i),\s*(?:alabama|alaska|arizona|arkansas|california|colorado|connecticut|delaware|florida|georgia|hawaii|idaho|"
+    r"illinois|indiana|iowa|kansas|kentucky|louisiana|maine|maryland|massachusetts|michigan|minnesota|mississippi|"
+    r"missouri|montana|nebraska|nevada|new\s+hampshire|new\s+jersey|new\s+mexico|new\s+york|north\s+carolina|"
+    r"north\s+dakota|ohio|oklahoma|oregon|pennsylvania|rhode\s+island|south\s+carolina|south\s+dakota|tennessee|texas|"
+    r"utah|vermont|virginia|washington|west\s+virginia|wisconsin|wyoming|puerto\s+rico)\.?\s*$"
 )
 
 # Method versions, actors, and review-queue categories/rulings.
@@ -186,7 +245,6 @@ FILING_EVIDENCE_TABLES: tuple[str, ...] = (
     "lobbying_affiliated_organizations",
     "lobbying_foreign_entities",
 )
-_SHA256_PREFIXED_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 # Non-LDA systems forbidden as external corroboration targets.
 _DISALLOWED_EXTERNAL_TARGET_SYSTEMS: frozenset[str] = frozenset({
@@ -204,6 +262,32 @@ def _sql_quote(value: str) -> str:
 
 def _sql_in(values: Any) -> str:
     return ", ".join(_sql_quote(str(v)) for v in values)
+
+
+def _natural_person_sql(name_col: str, norm_col: str) -> str:
+    """Return a DuckDB boolean SQL expression detecting natural-person registrant/client names."""
+    bare_norm = normalized_sql(f"regexp_replace(COALESCE({name_col}, ''), '\\([^)]*\\)', ' ', 'g')")
+    return f"""(
+        {name_col} IS NOT NULL
+        AND (
+            (
+                (regexp_matches({name_col}, {_sql_quote(NATURAL_PERSON_STRICT_PREFIX_REGEX)})
+                 OR regexp_matches({name_col}, {_sql_quote(NATURAL_PERSON_TRAILING_ESQ_REGEX)}))
+                AND NOT regexp_matches({bare_norm}, {_sql_quote(STRICT_LEGAL_ENTITY_REGEX)})
+            )
+            OR (
+                regexp_matches({name_col}, {_sql_quote(NATURAL_PERSON_HONORIFIC_REGEX)})
+                AND NOT regexp_matches({bare_norm}, {_sql_quote(CORPORATE_SUFFIX_REGEX)})
+                AND NOT regexp_matches({name_col}, {_sql_quote(NATURAL_PERSON_HONORIFIC_EXCLUSION_REGEX)})
+            )
+            OR (
+                NOT regexp_matches({norm_col}, {_sql_quote(CORPORATE_SUFFIX_REGEX)})
+                AND regexp_matches({name_col}, {_sql_quote(NATURAL_PERSON_LAST_FIRST_REGEX)})
+                AND NOT regexp_matches({name_col}, {_sql_quote(NATURAL_PERSON_COMMA_EXCLUSION_REGEX)})
+                AND NOT regexp_matches({name_col}, {_sql_quote(NATURAL_PERSON_US_STATE_TAIL_REGEX)})
+            )
+        )
+    )"""
 
 
 def _register_parquet_safe(con: duckdb.DuckDBPyConnection, view_name: str, path: Path) -> None:
@@ -930,7 +1014,16 @@ class LdaLobbyingConnector:
             obj_mention_expr = (
                 "COALESCE(NULLIF(TRIM(CAST(e.object_mention_text AS VARCHAR)), ''), NULLIF(TRIM(m.mention_text), ''))"
                 if has_obj_mention
-                else "COALESCE(NULLIF(TRIM(m.mention_text), ''), NULLIF(TRIM(json_extract_string(substr(e.evidence_locator, strpos(e.evidence_locator, '#') + 1), '$.name')), ''))"
+                else (
+                    "COALESCE("
+                    "NULLIF(TRIM(m.mention_text), ''), "
+                    "CASE WHEN strpos(e.evidence_locator, '#') > 0 "
+                    "  AND json_valid(substr(e.evidence_locator, strpos(e.evidence_locator, '#') + 1)) "
+                    "  AND json_type(substr(e.evidence_locator, strpos(e.evidence_locator, '#') + 1)) = 'OBJECT' "
+                    "THEN NULLIF(TRIM(json_extract_string(substr(e.evidence_locator, strpos(e.evidence_locator, '#') + 1), '$.name')), '') "
+                    "ELSE NULL END"
+                    ")"
+                )
             )
             con.execute(f"""
             CREATE TEMP TABLE lda_edges_staged AS
@@ -1082,6 +1175,11 @@ class LdaLobbyingConnector:
                   AND COALESCE(ex.org_id, ec.target_org_id) IS NOT NULL
                   AND NOT EXISTS (
                       SELECT 1 FROM active_org_negatives AS n
+                      WHERE n.a_sys = 'lda_registrant' AND n.a_id = r.registrant_id
+                        AND n.b_sys = 'lda_client' AND n.b_id = TRIM(CAST(c.client_id AS VARCHAR))
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM active_org_negatives AS n
                       JOIN base_org_anchors AS opp
                         ON opp.source_system = n.b_sys AND opp.source_identifier = n.b_id
                       WHERE n.a_sys = 'lda_registrant' AND n.a_id = r.registrant_id
@@ -1120,15 +1218,7 @@ class LdaLobbyingConnector:
                     OR r.house_registrant_count > 1
                 ) AS is_house_collision,
                 regexp_matches(r.norm_name, {_sql_quote(CORPORATE_SUFFIX_REGEX)}) AS has_corp_suffix,
-                (
-                    r.name IS NOT NULL
-                    AND NOT regexp_matches(r.norm_name, {_sql_quote(CORPORATE_SUFFIX_REGEX)})
-                    AND (
-                        (regexp_matches(r.name, {_sql_quote(NATURAL_PERSON_LAST_FIRST_REGEX)})
-                         AND NOT regexp_matches(r.name, {_sql_quote(NATURAL_PERSON_COMMA_EXCLUSION_REGEX)}))
-                        OR regexp_matches(r.name, {_sql_quote(NATURAL_PERSON_HONORIFIC_REGEX)})
-                    )
-                ) AS is_natural_person_name,
+                {_natural_person_sql('r.name', 'r.norm_name')} AS is_natural_person_name,
                 ex.org_id AS existing_org_id,
                 ex.anchor_system AS existing_anchor_system,
                 ex.anchor_identifier AS existing_anchor_identifier,
@@ -1226,22 +1316,22 @@ class LdaLobbyingConnector:
                     (r.decision IN ('admitted_existing_spine', 'admitted_attach_spine', 'admitted_mint_tier1')) AS reg_admitted,
                     (vf.client_id IS NOT NULL) AS has_valid_filing,
                     (
-                        c.name IS NOT NULL
-                        AND NOT COALESCE(c.client_government_entity, FALSE)
-                        AND NOT regexp_matches(c.norm_name, {_sql_quote(CORPORATE_SUFFIX_REGEX)})
-                        AND (
-                            (regexp_matches(c.name, {_sql_quote(NATURAL_PERSON_LAST_FIRST_REGEX)})
-                             AND NOT regexp_matches(c.name, {_sql_quote(NATURAL_PERSON_COMMA_EXCLUSION_REGEX)}))
-                            OR regexp_matches(c.name, {_sql_quote(NATURAL_PERSON_HONORIFIC_REGEX)})
-                        )
+                        NOT COALESCE(c.client_government_entity, FALSE)
+                        AND {_natural_person_sql('c.name', 'c.norm_name')}
                     ) AS is_individual_client,
                     EXISTS (
                         SELECT 1 FROM active_org_negatives AS n
+                        LEFT JOIN base_org_anchors AS opp
+                          ON opp.source_system = n.b_sys AND opp.source_identifier = n.b_id
                         WHERE n.a_sys = 'lda_client' AND n.a_id = c.client_id
-                          AND ((n.b_sys = 'lda_registrant' AND n.b_id = c.registrant_id)
+                          AND (
+                            (n.b_sys = 'lda_registrant' AND n.b_id = c.registrant_id)
                             OR (r.resolved_anchor_system IS NOT NULL
                                 AND n.b_sys = r.resolved_anchor_system
-                                AND n.b_id = r.resolved_anchor_identifier))
+                                AND n.b_id = r.resolved_anchor_identifier)
+                            OR (COALESCE(r.existing_org_id, r.corrob_org_id) IS NOT NULL
+                                AND opp.org_id = COALESCE(r.existing_org_id, r.corrob_org_id))
+                          )
                     ) AS has_self_negative,
                     ex.org_id AS existing_org_id,
                     ex.anchor_system AS existing_anchor_system,
@@ -1472,7 +1562,19 @@ class LdaLobbyingConnector:
                 e.object_mention_text,
                 e.valid_from,
                 CASE
-                    WHEN e.is_future_typo THEN GREATEST(e.valid_from, COALESCE(e.last_observed_on, e.valid_from))
+                    WHEN e.is_future_typo THEN
+                        GREATEST(
+                            e.valid_from,
+                            COALESCE(
+                                CASE
+                                    WHEN e.last_observed_on IS NOT NULL
+                                     AND e.last_observed_on <= DATE {_sql_quote(cutoff_iso)}
+                                    THEN e.last_observed_on
+                                    ELSE NULL
+                                END,
+                                e.valid_from
+                            )
+                        )
                     ELSE e.raw_valid_through
                 END AS valid_through,
                 e.raw_valid_through,
@@ -1490,6 +1592,7 @@ class LdaLobbyingConnector:
                         CASE
                             WHEN strpos(e.raw_evidence_locator, '#') > 0
                              AND json_valid(substr(e.raw_evidence_locator, strpos(e.raw_evidence_locator, '#') + 1))
+                             AND json_type(substr(e.raw_evidence_locator, strpos(e.raw_evidence_locator, '#') + 1)) = 'OBJECT'
                             THEN json_merge_patch(
                                 substr(e.raw_evidence_locator, strpos(e.raw_evidence_locator, '#') + 1),
                                 json_object(
@@ -1497,8 +1600,13 @@ class LdaLobbyingConnector:
                                     'clamped_reason', {_sql_quote(FUTURE_CLAMP_REASON)}
                                 )::VARCHAR
                             )::VARCHAR
-                            ELSE json_object(
+                            WHEN strpos(e.raw_evidence_locator, '#') > 0
+                            THEN json_object(
                                 'raw_locator_fragment', substr(e.raw_evidence_locator, strpos(e.raw_evidence_locator, '#') + 1),
+                                'raw_termination_date', strftime(e.raw_valid_through, '%Y-%m-%d'),
+                                'clamped_reason', {_sql_quote(FUTURE_CLAMP_REASON)}
+                            )::VARCHAR
+                            ELSE json_object(
                                 'raw_termination_date', strftime(e.raw_valid_through, '%Y-%m-%d'),
                                 'clamped_reason', {_sql_quote(FUTURE_CLAMP_REASON)}
                             )::VARCHAR
@@ -1668,7 +1776,7 @@ class LdaLobbyingConnector:
             -- (4) Future-date termination typo clamps (audit trail, disposition='closed')
             SELECT
                 'review_queue' AS record_kind,
-                'organization' AS entity_kind,
+                subject_kind AS entity_kind,
                 subject_system AS left_source_system,
                 subject_identifier AS left_source_identifier,
                 object_system AS right_source_system,
@@ -1738,12 +1846,18 @@ __all__ = [
     "LDA_REGISTRANT_ID_PATTERN",
     "LDA_RELATIONSHIP_TYPES",
     "NATURAL_PERSON_COMMA_EXCLUSION_REGEX",
+    "NATURAL_PERSON_HONORIFIC_EXCLUSION_REGEX",
     "NATURAL_PERSON_HONORIFIC_REGEX",
     "NATURAL_PERSON_LAST_FIRST_REGEX",
+    "NATURAL_PERSON_STRICT_PREFIX_REGEX",
+    "NATURAL_PERSON_TRAILING_ESQ_REGEX",
+    "NATURAL_PERSON_US_STATE_TAIL_REGEX",
     "RULING_FUTURE_TYPO",
     "RULING_HOUSE_COLLISION",
     "RULING_SOLO_PERSON",
     "SELF_FILER_METHOD_VERSION",
+    "STRICT_LEGAL_ENTITY_REGEX",
+    "STRICT_LEGAL_ENTITY_TOKENS",
     "LdaLobbyingConnector",
     "check_filing_episode_pins",
     "future_typo_cutoff",

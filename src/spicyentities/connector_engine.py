@@ -1,0 +1,2938 @@
+"""Streaming DuckDB/Arrow connector execution engine for SpicyEntities.
+
+Runs one or more declarative ``ConnectorSpec`` implementations against a
+fail-closed ``VerifiedBaseSnapshot`` (e.g., frozen ``seed-v68``) and a
+read-only Tier-1 ``Ledger`` / ``LedgerIndex``, enforcing:
+
+1. Registration & attestation gates (export tier, all 5 statutory-wall flags,
+   visual review receipt SHA-256, lineage ref, registered vocabularies),
+2. Input pin digest verification, strict 5-table Arrow schema validation, and
+   vectorized DuckDB Layer 1/2 statutory-wall & Daniel Anderl judicial checks,
+3. Deterministic two-tier identity routing (existing base anchors -> read-only
+   Tier-1 ``Ledger`` / ``LedgerIndex`` lookup raising ``UnissuedAnchorError``
+   on missing anchors; Tier-2 ``tier2_ref`` via ``ledger.mint_reference_id()``),
+4. Fail-closed conflict quarantine with **NO grade-based multi-target
+   tie-breaking** (Wave 0T Addendum #2): REF-035 ``evidence_grade`` only orders
+   corroborating claims for the SAME target; multi-target ties, unresolved
+   anchors, open ``disposition='held'`` queue rows, or unretracted ``negative``
+   judgements targeting that entity refuse auto-assignment and route to
+   ``linked/review-queue`` (``disposition='held'``),
+5. DuckDB/Arrow merge into L0/L1/L2/L3 + ``provenance/l1_holder_index.parquet``
+   with verbatim preservation of ``prior/entity-judgements.parquet`` and
+   ``prior/review-queue.parquet`` and bit-identical zero-connector parity.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import tempfile
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import duckdb
+import pyarrow as pa
+import pyarrow.dataset as ds
+import pyarrow.parquet as pq
+
+from spicyentities import irs_roster
+from spicyentities.base_snapshot import (
+    L1_HOLDER_INDEX_SCHEMA,
+    VerifiedBaseSnapshot,
+)
+from spicyentities.connector_spec import (
+    CONNECTOR_SCHEMAS,
+    ENTITY_OBS_MINT_TIERS,
+    ConnectorContext,
+    ConnectorInputPin,
+    ConnectorOutput,
+    ConnectorSpec,
+    is_hex64,
+    validate_arrow_table_schema,
+    validate_connector_registration,
+    verify_input_pin,
+)
+from spicyentities.guards import (
+    ASSERTION_BASES,
+    AUDIENCES,
+    CONTRIBUTION_TABLE_PATTERNS,
+    CURRENT_STATUSES,
+    DEFAULT_LOCATOR_NAMESPACE,
+    DIRECT_ANCHOR_EVIDENCE_GRADE,
+    DIRECT_ANCHOR_METHOD_VERSION,
+    DISCLOSURE_TABLE_PATTERNS,
+    ENTITY_KINDS,
+    EVIDENCE_GRADE_CONFIDENCE,
+    EVIDENCE_GRADE_RANK,
+    EVIDENCE_GRADES,
+    IMMUTABLE_VERDICT_COLUMNS,
+    JUDGEMENTS,
+    LABEL_KINDS,
+    LOCATOR_NAMESPACES,
+    MENTION_IDENTIFIER_PATTERN,
+    MENTION_SYSTEMS,
+    METHOD_VERSION_PATTERN,
+    NON_MERGE_KEY_SYSTEMS,
+    PERSON_PRIMARY_ROLES,
+    RELATIONSHIP_ASSERTERS,
+    RELATIONSHIP_AUDIENCE_RULES,
+    RELATIONSHIP_TYPES,
+    SEED_LOCATOR_PATTERN,
+    SYSTEM_DEFINITIONS,
+    SYSTEM_KINDS,
+    VALIDITY_BASES,
+    WITNESS_REVISION_HOLDS,
+    disputed_hearing_target,
+    once_per_entity_systems,
+    system_pattern,
+)
+from spicyentities.ledger import (
+    Anchor,
+    Ledger,
+    LedgerIndex,
+    lookup_ledger_anchors,
+    mint_reference_id,
+)
+from spicyentities.names import NAME_RULE, normalized_sql
+from spicyentities.rulings import RULINGS
+
+# Statutorily forbidden predicate/asserter patterns mirroring guards.py & publish_public.py.
+_FORBIDDEN_ASSERTER_PATTERNS: tuple[str, ...] = (
+    "%contribut%",
+    "%receipt%",
+    "%itcont%",
+    "%indiv%",
+    "%donor%",
+    "%donation%",
+    "dime%",
+    "%financial_disclosure%",
+    "%disclosure%",
+    "oge%",
+)
+_FORBIDDEN_PREDICATE_PATTERNS: tuple[str, ...] = (
+    "%contribut%",
+    "%donor%",
+    "%donation%",
+    "%financial_disclosure%",
+    "%disclosure%",
+    "%receipt%",
+    "%itcont%",
+    "%small_donor%",
+    "%campaign_gift%",
+)
+
+# Daniel Anderl Judicial Security & Privacy Act: residential / personal PII indicators refused on judicial records.
+_JUDICIAL_ROLES: tuple[str, ...] = ("judge", "non_article_iii_judge")
+_JUDICIAL_SYSTEMS: tuple[str, ...] = ("fjc", "courtlistener_person", "scdb_justice")
+_JUDICIAL_PII_PATTERN = (
+    r"(?i)(\b(home\s+address|residential\s+address|residence|street\s+address|personal\s+pii|"
+    r"ssn|social\s+security|date\s+of\s+birth|dob\s*[:=]|apt\.?\s*[0-9]+|home_address|personal_phone)\b"
+    r"|[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})"
+)
+
+# Quarantined conflict queue defaults (registered in rulings.RULINGS with disposition='held').
+_CONFLICT_CATEGORY = "identifier-conflict"
+_CONFLICT_RULING = "e3-s13-held"
+
+
+class ConnectorEngineError(ValueError):
+    """Base error raised by ``connector_engine`` when a fail-closed gate rejects execution."""
+
+
+class ConnectorRegistrationError(ConnectorEngineError):
+    """Raised when a connector fails registration, export tier, visual-review, or vocabulary checks."""
+
+
+class StatutoryWallViolationError(ConnectorEngineError):
+    """Raised when a connector violates Layer 1/2 statutory walls, EIN rules, or Daniel Anderl protections."""
+
+
+class UnissuedAnchorError(ConnectorEngineError):
+    """Raised when Tier-1 entity anchors are absent from the read-only ledger.
+
+    ``run_connectors()`` never mutates the ledger. Issue the reported ``unissued_anchors``
+    in Phase B (``python -m spicyentities.ledger issue-seed``) and re-run.
+    """
+
+    def __init__(self, unissued_anchors: Sequence[Anchor], message: str | None = None) -> None:
+        self.unissued_anchors: tuple[Anchor, ...] = tuple(sorted(set(unissued_anchors)))
+        preview = ", ".join(f"{kind}:{sys_name}:{ident}" for kind, sys_name, ident in self.unissued_anchors[:20])
+        more = f" (+{len(self.unissued_anchors) - 20} more)" if len(self.unissued_anchors) > 20 else ""
+        super().__init__(
+            message
+            or f"Unissued Tier-1 anchor(s) ({len(self.unissued_anchors)}): {preview}{more}. "
+            "Ledger is strictly read-only inside run_connectors(); run Phase B `ledger issue-seed` first."
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class EngineOptions:
+    """Execution controls for ``run_connectors()``."""
+
+    as_of: date
+    include_enclave_sources: bool = False
+    allow_tier2_mint: bool = True
+    run_precision_gate: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.as_of, date) or isinstance(self.as_of, datetime):
+            raise ConnectorEngineError(
+                f"EngineOptions.as_of must be a datetime.date (not datetime), got {type(self.as_of).__name__}"
+            )
+        for flag_name in ("include_enclave_sources", "allow_tier2_mint", "run_precision_gate"):
+            if not isinstance(getattr(self, flag_name), bool):
+                raise ConnectorEngineError(
+                    f"EngineOptions.{flag_name} must be a bool, got {type(getattr(self, flag_name)).__name__}"
+                )
+
+
+@dataclass(frozen=True, slots=True)
+class EngineBuildResult:
+    """Materialized L0/L1/L2/L3 + prior/* outputs ready for DocSpec L4 materialization."""
+
+    tables_dir: Path
+    source_specs: tuple[dict[str, Any], ...]
+    connector_summaries: tuple[dict[str, Any], ...]
+    l1_holder_index_path: Path
+
+    @property
+    def prior_judgements_path(self) -> Path:
+        return self.tables_dir.parent / "prior/entity-judgements.parquet"
+
+    @property
+    def prior_review_queue_path(self) -> Path:
+        return self.tables_dir.parent / "prior/review-queue.parquet"
+
+
+# ---------------------------------------------------------------------------
+# Internal Helpers (DuckDB registration, SQL fragments, literal copying)
+# ---------------------------------------------------------------------------
+
+
+def _sql_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _sql_in(values: Sequence[str]) -> str:
+    return ", ".join(_sql_quote(v) for v in values)
+
+
+def _like_any(expr: str, patterns: Sequence[str]) -> str:
+    return "(" + " OR ".join(f"lower(COALESCE({expr}, '')) LIKE {_sql_quote(p.lower())}" for p in patterns) + ")"
+
+
+def _locator_table_sql(col: str) -> str:
+    """DuckDB SQL equivalent of ``guards._LOCATOR_TABLE`` (also extracts ``ns:table#key`` forms)."""
+    return (
+        f"replace(regexp_replace(regexp_replace(lower(COALESCE({col}, '')), "
+        r"'(?s)^seed:([a-z0-9_-]+)(#.*)?$', '\1'), "
+        r"'(?s)^[a-z][a-z-]*:([a-z0-9_-]+)(@.*|#.*)?$', '\1'), '-', '_')"
+    )
+
+
+def _statutory_locator_target_sql(col: str) -> str:
+    """Strip any ``scheme:``, path prefix, ``@digest``, or ``#fragment`` so filenames like
+    ``file:fec_receipts.parquet#1`` or ``https://host/house_disclosure.csv#2`` cannot bypass statutory LIKE checks."""
+    return (
+        f"replace(regexp_replace(regexp_replace(regexp_replace(lower(TRIM(COALESCE({col}, ''))), "
+        r"'(?s)(@.*|#.*|\?.*)$', ''), "
+        r"'^[a-z][a-z0-9+.-]*:(?://[^/]*/)?', ''), "
+        r"'^.*/', ''), '-', '_')"
+    )
+
+
+def _grade_rank_sql(expr: str) -> str:
+    whens = " ".join(f"WHEN {_sql_quote(g)} THEN {r}" for g, r in EVIDENCE_GRADE_RANK.items())
+    return f"CASE {expr} {whens} END"
+
+
+def _grade_conf_sql(expr: str) -> str:
+    whens = " ".join(f"WHEN {_sql_quote(g)} THEN CAST({c} AS DOUBLE)" for g, c in EVIDENCE_GRADE_CONFIDENCE.items())
+    return f"CASE {expr} {whens} END"
+
+
+def _created_at_iso_sql(col: str) -> str:
+    """Format a UTC TIMESTAMPTZ column identically to Python ``datetime.isoformat()``."""
+    return (
+        f"CASE WHEN CAST(extract('microsecond' FROM ({col} AT TIME ZONE 'UTC')) AS BIGINT) % 1000000 = 0 "
+        f"THEN strftime({col} AT TIME ZONE 'UTC', '%Y-%m-%dT%H:%M:%S+00:00') "
+        f"ELSE strftime({col} AT TIME ZONE 'UTC', '%Y-%m-%dT%H:%M:%S.%f+00:00') END"
+    )
+
+
+def _register_parquet(con: duckdb.DuckDBPyConnection, view_name: str, path: Path) -> None:
+    raw = str(path)
+    if any(ch in raw for ch in "*?[]"):
+        con.register(view_name, ds.dataset(path, format="parquet"))
+    else:
+        con.register(view_name, con.read_parquet(raw))
+
+
+def _copy_file_verbatim(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with src.open("rb") as reader, dst.open("wb") as writer:
+        while chunk := reader.read(1 << 20):
+            writer.write(chunk)
+        writer.flush()
+        os.fsync(writer.fileno())
+
+
+def _write_aligned_parquet(table: pa.Table, target_schema: pa.Schema, dst: Path) -> None:
+    """Align ``table`` to ``target_schema`` and write deterministically with ZSTD."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    aligned = table.select(target_schema.names).cast(target_schema)
+    pq.write_table(aligned, dst, compression="zstd", row_group_size=65_536)
+    with dst.open("rb") as handle:
+        os.fsync(handle.fileno())
+
+
+def _lookup_tier1_anchors(
+    ledger: Ledger | LedgerIndex | Path,
+    anchors: Iterable[Anchor],
+) -> dict[Anchor, str]:
+    """Read-only Tier-1 anchor lookup supporting ``Ledger``, ``LedgerIndex``, or a ledger ``Path``."""
+    unique = list(dict.fromkeys(anchors))
+    if not unique:
+        return {}
+    if isinstance(ledger, LedgerIndex):
+        return ledger.lookup(unique)
+    if isinstance(ledger, Ledger):
+        return {a: ledger.by_anchor[a] for a in unique if a in ledger.by_anchor}
+    if isinstance(ledger, Path):
+        return lookup_ledger_anchors(unique, path=ledger)
+    raise TypeError(f"Unsupported ledger type {type(ledger).__name__}; expected Ledger, LedgerIndex, or Path")
+
+
+def _media_type_for_path(path: Path) -> str:
+    return {
+        ".parquet": "application/vnd.apache.parquet",
+        ".jsonl": "application/jsonl",
+        ".json": "application/json",
+        ".csv": "text/csv",
+        ".tsv": "text/tab-separated-values",
+        ".md": "text/markdown",
+        ".txt": "text/plain",
+        ".xml": "application/xml",
+    }.get(path.suffix.lower(), "application/octet-stream")
+
+
+def _with_tag_columns(
+    table: pa.Table,
+    *,
+    connector_name: str,
+    connector_version: str,
+    export_tier: str,
+) -> pa.Table:
+    n = table.num_rows
+    return (
+        table
+        .append_column("_connector_name", pa.repeat(connector_name, n))
+        .append_column("_connector_version", pa.repeat(connector_version, n))
+        .append_column("_export_tier", pa.repeat(export_tier, n))
+    )
+
+
+def _concat_tagged_tables(tables: Sequence[pa.Table], base_schema: pa.Schema) -> pa.Table:
+    tagged_schema = pa.schema([
+        *list(base_schema),
+        pa.field("_connector_name", pa.string(), nullable=False),
+        pa.field("_connector_version", pa.string(), nullable=False),
+        pa.field("_export_tier", pa.string(), nullable=False),
+    ])
+    if not tables:
+        return tagged_schema.empty_table()
+    return pa.concat_tables([t.cast(tagged_schema) for t in tables], promote_options="none")
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: Vectorized DuckDB Contract & Statutory Wall Layer 1/2 Checks
+# ---------------------------------------------------------------------------
+
+
+def _build_grammar_violation_sql(system_col: str, id_col: str, *, include_mentions: bool) -> str:
+    clauses: list[str] = []
+    for sys_name in sorted(SYSTEM_DEFINITIONS):
+        pat = system_pattern(sys_name)
+        if pat:
+            clauses.append(
+                f"({system_col} = {_sql_quote(sys_name)} AND NOT regexp_full_match(COALESCE({id_col}, ''), {_sql_quote(pat)}))"
+            )
+    if include_mentions:
+        for sys_name in sorted(MENTION_SYSTEMS):
+            clauses.append(
+                f"({system_col} = {_sql_quote(sys_name)} AND NOT regexp_full_match(COALESCE({id_col}, ''), {_sql_quote(MENTION_IDENTIFIER_PATTERN)}))"
+            )
+    return " OR ".join(clauses) if clauses else "FALSE"
+
+
+def _validate_connector_output_duckdb(
+    connector: ConnectorSpec,
+    output: ConnectorOutput,
+    *,
+    allowed_source_shas: frozenset[str],
+    allow_tier2_mint: bool,
+) -> None:
+    """Run fail-closed Arrow schema, vocabulary, grammar, and Layer 1/2 statutory wall checks in DuckDB."""
+    cname = connector.name
+    for attr_name, expected_schema in CONNECTOR_SCHEMAS.items():
+        validate_arrow_table_schema(
+            getattr(output, attr_name),
+            expected_schema,
+            label=f"{cname}.{attr_name}",
+        )
+
+    con = duckdb.connect(":memory:", config={"threads": 2})
+    try:
+        con.execute("SET TimeZone = 'UTC'")
+        con.register("c_obs", output.entity_obs)
+        con.register("c_id", output.id_claim)
+        con.register("c_rel", output.rel_claim)
+        con.register("c_lbl", output.label_claim)
+        con.register("c_jq", output.judgement_or_queue)
+        con.register(
+            "allowed_shas",
+            pa.table({"sha256": pa.array(sorted(allowed_source_shas), type=pa.string())}),
+        )
+        con.register(
+            "sys_kinds",
+            pa.table({
+                "system": pa.array(list(SYSTEM_KINDS.keys()), type=pa.string()),
+                "kind": pa.array(list(SYSTEM_KINDS.values()), type=pa.string()),
+                "is_mention": pa.array([s in MENTION_SYSTEMS for s in SYSTEM_KINDS], type=pa.bool_()),
+            }),
+        )
+
+        def _fail_if(count_sql: str, message: str, *, statutory: bool = False) -> None:
+            cnt = int(con.execute(count_sql).fetchone()[0])
+            if cnt > 0:
+                exc_cls = StatutoryWallViolationError if statutory else ConnectorEngineError
+                raise exc_cls(f"Connector {cname!r}: {message} ({cnt} row(s))")
+
+        # --- Statutory Wall Layer 1/2 checks across ALL tables ---
+        for tbl_name, loc_col in (
+            ("c_obs", "evidence_locator"),
+            ("c_id", "evidence_locator"),
+            ("c_rel", "evidence_locator"),
+            ("c_jq", "locator"),
+        ):
+            loc_tbl = _locator_table_sql(loc_col)
+            loc_stripped = _statutory_locator_target_sql(loc_col)
+            _fail_if(
+                f"SELECT COUNT(*) FROM {tbl_name} "
+                f"WHERE {_like_any(loc_tbl, CONTRIBUTION_TABLE_PATTERNS)} "
+                f"   OR {_like_any(loc_stripped, CONTRIBUTION_TABLE_PATTERNS)}",
+                f"52 U.S.C. 30111(a)(4) statutory wall violation: contribution table in {tbl_name}.{loc_col}",
+                statutory=True,
+            )
+            _fail_if(
+                f"SELECT COUNT(*) FROM {tbl_name} "
+                f"WHERE {_like_any(loc_tbl, DISCLOSURE_TABLE_PATTERNS)} "
+                f"   OR {_like_any(loc_stripped, DISCLOSURE_TABLE_PATTERNS)}",
+                f"5 U.S.C. 13107 statutory wall violation: financial disclosure table in {tbl_name}.{loc_col}",
+                statutory=True,
+            )
+
+        # Relationship statutory checks (contribution/disclosure predicates, asserters, FEC+person_mention).
+        _fail_if(
+            f"SELECT COUNT(*) FROM c_rel WHERE {_like_any('relationship_type', _FORBIDDEN_PREDICATE_PATTERNS)}",
+            "statutory wall violation: forbidden relationship_type predicate",
+            statutory=True,
+        )
+        _fail_if(
+            f"SELECT COUNT(*) FROM c_rel WHERE {_like_any('asserted_by', _FORBIDDEN_ASSERTER_PATTERNS)}",
+            "statutory wall violation: forbidden asserted_by source",
+            statutory=True,
+        )
+        _fail_if(
+            "SELECT COUNT(*) FROM c_rel "
+            "WHERE lower(asserted_by) LIKE 'fec:%' "
+            "AND (subject_system = 'person_mention' OR object_system = 'person_mention')",
+            "52 U.S.C. 30111(a)(4) statutory wall violation: FEC edge with person_mention endpoint",
+            statutory=True,
+        )
+
+        # EIN never merge key / never primary anchor.
+        non_merge_in = _sql_in(NON_MERGE_KEY_SYSTEMS)
+        _fail_if(
+            f"SELECT COUNT(*) FROM c_obs WHERE anchor_system IN ({non_merge_in})",
+            f"EIN/non-merge-key system cannot be an entity_obs anchor_system ({NON_MERGE_KEY_SYSTEMS})",
+            statutory=True,
+        )
+        _fail_if(
+            f"SELECT COUNT(*) FROM c_id WHERE anchor_system IN ({non_merge_in}) "
+            f"OR (source_system IN ({non_merge_in}) AND is_primary)",
+            "EIN/non-merge-key system cannot be an id_claim anchor_system or primary identifier",
+            statutory=True,
+        )
+        _fail_if(
+            f"SELECT COUNT(*) FROM c_lbl WHERE anchor_system IN ({non_merge_in})",
+            "EIN/non-merge-key system cannot be a label_claim anchor_system",
+            statutory=True,
+        )
+        _fail_if(
+            f"SELECT COUNT(*) FROM c_jq "
+            f"WHERE record_kind = 'judgement' AND verdict_or_proposed = 'positive' AND retracted_at IS NULL "
+            f"AND (left_source_system IN ({non_merge_in}) OR right_source_system IN ({non_merge_in}))",
+            "EIN/non-merge-key system forbidden in positive merge judgements",
+            statutory=True,
+        )
+
+        # Daniel Anderl Judicial Security & Privacy Act checks on judicial entities/labels/edges.
+        jud_roles_in = _sql_in(_JUDICIAL_ROLES)
+        jud_sys_in = _sql_in(_JUDICIAL_SYSTEMS)
+        _fail_if(
+            f"SELECT COUNT(*) FROM c_obs "
+            f"WHERE (role_or_kind IN ({jud_roles_in}) OR anchor_system IN ({jud_sys_in})) "
+            f"AND (regexp_matches(canonical_name, {_sql_quote(_JUDICIAL_PII_PATTERN)}) "
+            f"     OR regexp_matches(evidence_locator, {_sql_quote(_JUDICIAL_PII_PATTERN)}))",
+            "Daniel Anderl Judicial Security Act violation: personal/residential PII marker on judicial entity_obs",
+            statutory=True,
+        )
+        _fail_if(
+            f"SELECT COUNT(*) FROM c_lbl "
+            f"WHERE anchor_system IN ({jud_sys_in}) "
+            f"AND regexp_matches(label, {_sql_quote(_JUDICIAL_PII_PATTERN)})",
+            "Daniel Anderl Judicial Security Act violation: personal/residential PII marker on judicial label_claim",
+            statutory=True,
+        )
+
+        # --- entity_obs contract checks ---
+        if output.entity_obs.num_rows > 0:
+            _fail_if(
+                "SELECT COUNT(*) FROM c_obs WHERE TRIM(obs_key) = '' OR TRIM(canonical_name) = '' "
+                "OR TRIM(normalized_name) = '' OR TRIM(role_or_kind) = '' OR TRIM(evidence_locator) = ''",
+                "entity_obs has blank obs_key, canonical_name, normalized_name, role_or_kind, or evidence_locator",
+            )
+            _fail_if(
+                "SELECT COUNT(*) FROM (SELECT obs_key FROM c_obs GROUP BY obs_key HAVING COUNT(*) > 1)",
+                "entity_obs contains duplicate obs_key values",
+            )
+            _fail_if(
+                f"SELECT COUNT(*) FROM c_obs WHERE entity_kind NOT IN ({_sql_in(ENTITY_KINDS)}) "
+                f"OR status NOT IN ({_sql_in(CURRENT_STATUSES)}) "
+                f"OR audience NOT IN ({_sql_in(AUDIENCES)}) "
+                f"OR mint_tier NOT IN ({_sql_in(tuple(sorted(ENTITY_OBS_MINT_TIERS)))})",
+                "entity_obs contains invalid entity_kind, non-current status, audience, or mint_tier",
+            )
+            if connector.mint_tier == "tier1_minted":
+                _fail_if(
+                    "SELECT COUNT(*) FROM c_obs WHERE mint_tier <> 'tier1_minted'",
+                    "connector declared mint_tier='tier1_minted' but emitted non-tier1 entity_obs",
+                )
+            elif connector.mint_tier == "tier2_ref":
+                _fail_if(
+                    "SELECT COUNT(*) FROM c_obs WHERE mint_tier <> 'tier2_ref'",
+                    "connector declared mint_tier='tier2_ref' but emitted non-tier2 entity_obs",
+                )
+            if not allow_tier2_mint:
+                _fail_if(
+                    "SELECT COUNT(*) FROM c_obs WHERE mint_tier = 'tier2_ref'",
+                    "tier2_ref entity_obs refused because EngineOptions.allow_tier2_mint=False",
+                )
+            _fail_if(
+                f"SELECT COUNT(*) FROM c_obs WHERE entity_kind = 'person' "
+                f"AND role_or_kind NOT IN ({_sql_in(PERSON_PRIMARY_ROLES)})",
+                "entity_obs person row has unregistered primary_role",
+            )
+            _fail_if(
+                "SELECT COUNT(*) FROM c_obs AS o "
+                "LEFT JOIN sys_kinds AS sk ON sk.system = o.anchor_system AND NOT sk.is_mention "
+                "WHERE sk.system IS NULL OR sk.kind <> o.entity_kind",
+                "entity_obs anchor_system unregistered, mention-only, or mismatched with entity_kind",
+            )
+            _fail_if(
+                f"SELECT COUNT(*) FROM c_obs WHERE {_build_grammar_violation_sql('anchor_system', 'anchor_identifier', include_mentions=False)}",
+                "entity_obs anchor_identifier violates RefSpec/local system grammar",
+            )
+            _fail_if(
+                "SELECT COUNT(*) FROM c_obs "
+                "WHERE (parent_anchor_system IS NULL) <> (parent_anchor_identifier IS NULL) "
+                "OR (parent_anchor_system IS NOT NULL AND entity_kind <> 'organization')",
+                "entity_obs parent_anchor columns must both be set/null and only on organizations",
+            )
+            _fail_if(
+                "SELECT COUNT(*) FROM c_obs AS o "
+                "LEFT JOIN sys_kinds AS sk ON sk.system = o.parent_anchor_system AND NOT sk.is_mention "
+                "WHERE o.parent_anchor_system IS NOT NULL AND (sk.system IS NULL OR sk.kind <> 'organization')",
+                "entity_obs parent_anchor_system unregistered or non-organization",
+            )
+            _fail_if(
+                "SELECT COUNT(*) FROM c_obs WHERE source_sha256 NOT IN (SELECT sha256 FROM allowed_shas)",
+                "entity_obs references unpinned source_sha256",
+            )
+
+        # --- id_claim contract checks ---
+        if output.id_claim.num_rows > 0:
+            _fail_if(
+                f"SELECT COUNT(*) FROM c_id WHERE entity_kind NOT IN ({_sql_in(ENTITY_KINDS)}) "
+                f"OR audience NOT IN ({_sql_in(AUDIENCES)}) "
+                f"OR evidence_grade NOT IN ({_sql_in(EVIDENCE_GRADES)})",
+                "id_claim contains invalid entity_kind, audience, or evidence_grade",
+            )
+            _fail_if(
+                f"SELECT COUNT(*) FROM c_id WHERE NOT regexp_full_match(method_version, {_sql_quote(METHOD_VERSION_PATTERN)})",
+                "id_claim method_version violates METHOD_VERSION_PATTERN",
+            )
+            _fail_if(
+                "SELECT COUNT(*) FROM c_id WHERE TRIM(evidence_locator) = '' "
+                "OR strpos(evidence_locator, chr(30)) > 0 OR strpos(evidence_locator, chr(31)) > 0",
+                "id_claim evidence_locator is blank or contains forbidden control separators",
+            )
+            _fail_if(
+                "SELECT COUNT(*) FROM c_id WHERE valid_from IS NOT NULL AND valid_through IS NOT NULL AND valid_from > valid_through",
+                "id_claim has valid_from > valid_through",
+            )
+            _fail_if(
+                "SELECT COUNT(*) FROM c_id AS c "
+                "LEFT JOIN sys_kinds AS sa ON sa.system = c.anchor_system AND NOT sa.is_mention "
+                "LEFT JOIN sys_kinds AS ss ON ss.system = c.source_system AND NOT ss.is_mention "
+                "WHERE sa.system IS NULL OR sa.kind <> c.entity_kind "
+                "OR ss.system IS NULL OR ss.kind <> c.entity_kind",
+                "id_claim anchor_system or source_system unregistered, mention-only, or mismatched with entity_kind",
+            )
+            _fail_if(
+                f"SELECT COUNT(*) FROM c_id WHERE {_build_grammar_violation_sql('anchor_system', 'anchor_identifier', include_mentions=False)} "
+                f"OR {_build_grammar_violation_sql('source_system', 'source_identifier', include_mentions=False)}",
+                "id_claim identifier violates RefSpec/local system grammar",
+            )
+            _fail_if(
+                "SELECT COUNT(*) FROM c_id WHERE source_sha256 NOT IN (SELECT sha256 FROM allowed_shas)",
+                "id_claim references unpinned source_sha256",
+            )
+
+        # --- rel_claim contract checks ---
+        if output.rel_claim.num_rows > 0:
+            declared_rels = connector.relationship_types
+            declared_asserters = connector.asserters
+            if not declared_rels:
+                raise ConnectorEngineError(
+                    f"Connector {cname!r} emitted rel_claim rows without declaring relationship_types"
+                )
+            if not declared_asserters:
+                raise ConnectorEngineError(
+                    f"Connector {cname!r} emitted rel_claim rows without declaring asserters"
+                )
+            _fail_if(
+                f"SELECT COUNT(*) FROM c_rel WHERE relationship_type NOT IN ({_sql_in(declared_rels)})",
+                "rel_claim emitted undeclared relationship_type",
+            )
+            _fail_if(
+                f"SELECT COUNT(*) FROM c_rel WHERE asserted_by NOT IN ({_sql_in(declared_asserters)})",
+                "rel_claim emitted undeclared asserted_by",
+            )
+            _fail_if(
+                f"SELECT COUNT(*) FROM c_rel WHERE validity_basis NOT IN ({_sql_in(VALIDITY_BASES)}) "
+                f"OR assertion_basis NOT IN ({_sql_in(ASSERTION_BASES)}) "
+                f"OR audience NOT IN ({_sql_in(AUDIENCES)}) "
+                f"OR subject_kind NOT IN ({_sql_in(ENTITY_KINDS)}) "
+                f"OR object_kind NOT IN ({_sql_in(ENTITY_KINDS)})",
+                "rel_claim contains invalid vocabulary value",
+            )
+            _fail_if(
+                f"SELECT COUNT(*) FROM c_rel WHERE NOT regexp_full_match(method_version, {_sql_quote(METHOD_VERSION_PATTERN)})",
+                "rel_claim method_version violates METHOD_VERSION_PATTERN",
+            )
+            _fail_if(
+                "SELECT COUNT(*) FROM c_rel "
+                "WHERE (valid_through IS NOT NULL AND valid_from > valid_through) "
+                "OR (first_observed_on IS NOT NULL AND last_observed_on IS NOT NULL AND first_observed_on > last_observed_on) "
+                "OR observation_count < 1",
+                "rel_claim has invalid date order or observation_count < 1",
+            )
+            _fail_if(
+                "SELECT COUNT(*) FROM c_rel WHERE subject_system = object_system AND subject_identifier = object_identifier",
+                "rel_claim contains endpoint self-loop",
+            )
+            _fail_if(
+                "SELECT COUNT(*) FROM c_rel AS r "
+                "LEFT JOIN sys_kinds AS s ON s.system = r.subject_system AND s.kind = r.subject_kind "
+                "LEFT JOIN sys_kinds AS o ON o.system = r.object_system AND o.kind = r.object_kind "
+                "WHERE s.system IS NULL OR o.system IS NULL",
+                "rel_claim endpoint system unregistered or mismatched with subject_kind/object_kind",
+            )
+            # Signature check (enforces Daniel Anderl official-judicial-only relationship wall too).
+            sig_rows = [
+                (rtype, subj, obj)
+                for rtype, (subjs, objs) in RELATIONSHIP_TYPES.items()
+                for subj in subjs
+                for obj in objs
+            ]
+            con.register(
+                "rel_sigs",
+                pa.table({
+                    "relationship_type": pa.array([r[0] for r in sig_rows], type=pa.string()),
+                    "subject_system": pa.array([r[1] for r in sig_rows], type=pa.string()),
+                    "object_system": pa.array([r[2] for r in sig_rows], type=pa.string()),
+                }),
+            )
+            _fail_if(
+                "SELECT COUNT(*) FROM c_rel AS r "
+                "LEFT JOIN rel_sigs AS s ON s.relationship_type = r.relationship_type "
+                "  AND s.subject_system = r.subject_system AND s.object_system = r.object_system "
+                "WHERE s.relationship_type IS NULL",
+                "rel_claim violates guards.RELATIONSHIP_TYPES signature (or judicial Daniel Anderl signature wall)",
+                statutory=True,
+            )
+            _fail_if(
+                f"SELECT COUNT(*) FROM c_rel WHERE {_build_grammar_violation_sql('subject_system', 'subject_identifier', include_mentions=True)} "
+                f"OR {_build_grammar_violation_sql('object_system', 'object_identifier', include_mentions=True)}",
+                "rel_claim endpoint identifier violates RefSpec/local/mention grammar",
+            )
+            mentions_in = _sql_in(tuple(sorted(MENTION_SYSTEMS)))
+            _fail_if(
+                f"SELECT COUNT(*) FROM c_rel "
+                f"WHERE (subject_system IN ({mentions_in}) AND NULLIF(TRIM(COALESCE(subject_mention_text, '')), '') IS NULL) "
+                f"   OR (subject_system NOT IN ({mentions_in}) AND subject_mention_text IS NOT NULL) "
+                f"   OR (object_system IN ({mentions_in}) AND NULLIF(TRIM(COALESCE(object_mention_text, '')), '') IS NULL) "
+                f"   OR (object_system NOT IN ({mentions_in}) AND object_mention_text IS NOT NULL)",
+                "rel_claim mention_text must be non-blank iff the endpoint uses a mention system",
+            )
+            # Evidence locator grammar matching guards:guard:relationship-evidence.
+            asserter_tables_case = " ".join(
+                f"WHEN {_sql_quote(a)} THEN {_sql_quote(tbl)}"
+                for a, tbl in sorted(RELATIONSHIP_ASSERTERS.items())
+                if tbl is not None
+            )
+            ns_case = " ".join(
+                f"WHEN {_sql_quote(a)} THEN {_sql_quote(ns)}"
+                for a, ns in sorted(LOCATOR_NAMESPACES.items())
+            )
+            loc_tbl = _locator_table_sql("evidence_locator")
+            _fail_if(
+                f"SELECT COUNT(*) FROM c_rel "
+                f"WHERE TRIM(evidence_locator) = '' "
+                f"   OR strpos(evidence_locator, chr(30)) > 0 OR strpos(evidence_locator, chr(31)) > 0 "
+                f"   OR (asserted_by = 'seed:constructed' AND NOT regexp_matches(evidence_locator, {_sql_quote(SEED_LOCATOR_PATTERN)})) "
+                f"   OR (asserted_by <> 'seed:constructed' AND ("
+                f"        NOT regexp_matches(evidence_locator, '^' || CASE asserted_by {ns_case} ELSE {_sql_quote(DEFAULT_LOCATOR_NAMESPACE)} END || ':[a-z0-9_]+@sha256:[0-9a-f]{{64}}#.+$') "
+                f"        OR {loc_tbl} <> CASE asserted_by {asserter_tables_case} END))",
+                "rel_claim evidence_locator violates asserter publisher namespace/table contract",
+            )
+            _fail_if(
+                "SELECT COUNT(*) FROM c_rel WHERE source_sha256 NOT IN (SELECT sha256 FROM allowed_shas)",
+                "rel_claim references unpinned source_sha256",
+            )
+
+        # --- label_claim contract checks ---
+        if output.label_claim.num_rows > 0:
+            _fail_if(
+                f"SELECT COUNT(*) FROM c_lbl WHERE entity_kind NOT IN ({_sql_in(ENTITY_KINDS)}) "
+                f"OR label_kind NOT IN ({_sql_in(LABEL_KINDS)}) "
+                f"OR TRIM(label) = '' OR tenure < 0 "
+                f"OR (valid_from IS NOT NULL AND valid_through IS NOT NULL AND valid_from > valid_through)",
+                "label_claim has invalid entity_kind, label_kind, blank label, negative tenure, or inverted dates",
+            )
+            _fail_if(
+                "SELECT COUNT(*) FROM c_lbl AS l "
+                "LEFT JOIN sys_kinds AS sk ON sk.system = l.anchor_system AND NOT sk.is_mention "
+                "WHERE sk.system IS NULL OR sk.kind <> l.entity_kind",
+                "label_claim anchor_system unregistered, mention-only, or mismatched with entity_kind",
+            )
+            _fail_if(
+                f"SELECT COUNT(*) FROM c_lbl WHERE {_build_grammar_violation_sql('anchor_system', 'anchor_identifier', include_mentions=False)}",
+                "label_claim anchor_identifier violates RefSpec/local grammar",
+            )
+            _fail_if(
+                "SELECT COUNT(*) FROM c_lbl WHERE source_sha256 NOT IN (SELECT sha256 FROM allowed_shas)",
+                "label_claim references unpinned source_sha256",
+            )
+
+        # --- judgement_or_queue contract checks ---
+        if output.judgement_or_queue.num_rows > 0:
+            _fail_if(
+                f"SELECT COUNT(*) FROM c_jq WHERE record_kind NOT IN ('judgement', 'review_queue') "
+                f"OR entity_kind NOT IN ({_sql_in(ENTITY_KINDS)}) "
+                f"OR audience NOT IN ({_sql_in(AUDIENCES)}) "
+                f"OR TRIM(actor) = '' OR TRIM(locator) = '' "
+                f"OR (retracted_at IS NOT NULL AND created_at > retracted_at)",
+                "judgement_or_queue has invalid record_kind, entity_kind, audience, blank actor/locator, or inverted timestamps",
+            )
+            _fail_if(
+                f"SELECT COUNT(*) FROM c_jq WHERE NOT regexp_full_match(method_version, {_sql_quote(METHOD_VERSION_PATTERN)})",
+                "judgement_or_queue method_version violates METHOD_VERSION_PATTERN",
+            )
+            _fail_if(
+                "SELECT COUNT(*) FROM c_jq WHERE source_sha256 NOT IN (SELECT sha256 FROM allowed_shas)",
+                "judgement_or_queue references unpinned source_sha256",
+            )
+            # Judgement-specific checks.
+            _fail_if(
+                f"SELECT COUNT(*) FROM c_jq WHERE record_kind = 'judgement' AND ("
+                f"  right_source_system IS NULL OR right_source_identifier IS NULL "
+                f"  OR verdict_or_proposed NOT IN ({_sql_in(JUDGEMENTS)}) "
+                f"  OR evidence_grade IS NULL OR evidence_grade NOT IN ({_sql_in(EVIDENCE_GRADES)}) "
+                f"  OR (left_source_system = right_source_system AND left_source_identifier = right_source_identifier))",
+                "judgement row missing right side, invalid verdict/evidence_grade, or self-pair",
+            )
+            _fail_if(
+                "SELECT COUNT(*) FROM c_jq AS j "
+                "LEFT JOIN sys_kinds AS sl ON sl.system = j.left_source_system AND sl.kind = j.entity_kind "
+                "LEFT JOIN sys_kinds AS sr ON sr.system = j.right_source_system AND sr.kind = j.entity_kind "
+                "WHERE j.record_kind = 'judgement' AND (sl.system IS NULL OR sr.system IS NULL)",
+                "judgement side system unregistered or mismatched with entity_kind",
+            )
+            _fail_if(
+                f"SELECT COUNT(*) FROM c_jq WHERE record_kind = 'judgement' AND ("
+                f"  {_build_grammar_violation_sql('left_source_system', 'left_source_identifier', include_mentions=True)} "
+                f"  OR {_build_grammar_violation_sql('right_source_system', 'right_source_identifier', include_mentions=True)})",
+                "judgement identifier violates RefSpec/local/mention grammar",
+            )
+            # Review-queue-specific checks (P2-2: validate verdict_or_proposed non-blank + rulings.RULINGS parity).
+            con.register(
+                "valid_rulings",
+                pa.table({
+                    "ruling": pa.array(list(RULINGS.keys()), type=pa.string()),
+                    "expected_disposition": pa.array([r.disposition for r in RULINGS.values()], type=pa.string()),
+                }),
+            )
+            _fail_if(
+                f"SELECT COUNT(*) FROM c_jq AS q "
+                f"LEFT JOIN valid_rulings AS vr ON vr.ruling = q.ruling "
+                f"WHERE q.record_kind = 'review_queue' AND ("
+                f"  NULLIF(TRIM(COALESCE(q.verdict_or_proposed, '')), '') IS NULL "
+                f"  OR NULLIF(TRIM(COALESCE(q.category, '')), '') IS NULL "
+                f"  OR NULLIF(TRIM(COALESCE(q.reason, '')), '') IS NULL "
+                f"  OR q.disposition NOT IN ('held', 'closed') "
+                f"  OR NULLIF(TRIM(COALESCE(q.ruling, '')), '') IS NULL "
+                f"  OR vr.ruling IS NULL "
+                f"  OR vr.expected_disposition <> q.disposition "
+                f"  OR (q.evidence_grade IS NOT NULL AND q.evidence_grade NOT IN ({_sql_in(EVIDENCE_GRADES)})) "
+                f"  OR ((q.right_source_system IS NULL) <> (q.right_source_identifier IS NULL)))",
+                "review_queue row missing required fields, unregistered ruling, or ruling/disposition mismatch",
+            )
+    finally:
+        con.close()
+
+
+# ---------------------------------------------------------------------------
+# Zero-Connector Fast Path
+# ---------------------------------------------------------------------------
+
+
+def _run_zero_connectors(
+    base: VerifiedBaseSnapshot,
+    *,
+    output_dir: Path,
+) -> EngineBuildResult:
+    """Copy frozen base snapshot L0/L1/L2/L3 + prior/* + l1_holder_index byte-for-byte."""
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = output_dir.parent / f".{output_dir.name}.{uuid4().hex[:10]}.tmp"
+    stage_dir.mkdir(parents=True)
+    try:
+        for alias, src_path in sorted(base.tables.items()):
+            _copy_file_verbatim(src_path, stage_dir / "tables" / f"{alias}.parquet")
+        _copy_file_verbatim(base.prior_judgements, stage_dir / "prior/entity-judgements.parquet")
+        _copy_file_verbatim(base.prior_review_queue, stage_dir / "prior/review-queue.parquet")
+        _copy_file_verbatim(base.l1_holder_index, stage_dir / "provenance/l1_holder_index.parquet")
+        _copy_file_verbatim(base.seed_manifest, stage_dir / "provenance/seed-manifest.json")
+        _commit_stage_dir(stage_dir, output_dir)
+    except BaseException:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
+
+    return EngineBuildResult(
+        tables_dir=output_dir / "tables",
+        source_specs=tuple(dict(spec) for spec in base.manifest.source_specs),
+        connector_summaries=(),
+        l1_holder_index_path=output_dir / "provenance/l1_holder_index.parquet",
+    )
+
+
+def _commit_stage_dir(stage_dir: Path, output_dir: Path) -> None:
+    if output_dir.exists():
+        if output_dir.is_symlink() or not output_dir.is_dir():
+            raise ConnectorEngineError(f"Output path exists and is not a directory: {output_dir}")
+        if any(output_dir.iterdir()):
+            raise FileExistsError(f"Output directory already exists and is non-empty: {output_dir}")
+        output_dir.rmdir()
+    os.replace(stage_dir, output_dir)
+
+
+# ---------------------------------------------------------------------------
+# Main Engine Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def run_connectors(
+    base: VerifiedBaseSnapshot,
+    connectors: Sequence[ConnectorSpec],
+    *,
+    output_dir: Path,
+    ledger: Ledger | LedgerIndex | Path,
+    options: EngineOptions,
+) -> EngineBuildResult:
+    """Execute declarative connectors fail-closed against ``base`` using DuckDB/Arrow.
+
+    - Never mutates ``ledger``; missing Tier-1 anchors raise ``UnissuedAnchorError``.
+    - Enforces registration, export-tier, statutory-wall, Daniel Anderl, visual-review,
+      and REF-035 no-grade-based multi-target tie-breaking gates fail-closed.
+    - Guarantees bit-identical zero-connector parity when ``connectors`` is empty.
+    """
+    output_dir = Path(output_dir)
+    if not isinstance(base, VerifiedBaseSnapshot):
+        raise ConnectorEngineError(f"Expected VerifiedBaseSnapshot, got {type(base).__name__}")
+    if not isinstance(options, EngineOptions):
+        raise ConnectorEngineError(f"Expected EngineOptions, got {type(options).__name__}")
+    if not isinstance(options.as_of, date) or isinstance(options.as_of, datetime):
+        raise ConnectorEngineError(
+            f"EngineOptions.as_of must be a datetime.date (not datetime), got {options.as_of!r}"
+        )
+
+    # Fast-path zero-connector parity: byte-copy L0/L1/L2/L3 + prior/* untouched.
+    if not connectors:
+        return _run_zero_connectors(base, output_dir=output_dir)
+
+    # ------------------------------------------------------------------
+    # Stage 1: Registration & Attestation Gate (fail-closed pre-extract)
+    # ------------------------------------------------------------------
+    seen_names: set[str] = set()
+    for connector in connectors:
+        violations = validate_connector_registration(
+            connector,
+            include_enclave_sources=options.include_enclave_sources,
+            allow_tier2_mint=options.allow_tier2_mint,
+        )
+        if violations:
+            if any("statutory_wall_attestation" in v for v in violations):
+                raise StatutoryWallViolationError("; ".join(violations))
+            raise ConnectorRegistrationError("; ".join(violations))
+        if connector.name in seen_names:
+            raise ConnectorRegistrationError(f"Duplicate connector name: {connector.name!r}")
+        seen_names.add(connector.name)
+
+    # ------------------------------------------------------------------
+    # Stage 2: Extract + Pin Verification + Schema & Statutory Layer 1/2
+    # ------------------------------------------------------------------
+    # P2-2: exclude bulk IRS EO BMF roster digests so connectors can never cite them as provenance.
+    irs_roster_base_shas = frozenset(
+        spec["sha256"]
+        for spec in base.manifest.source_specs
+        if is_hex64(spec.get("sha256"))
+        and (
+            spec.get("system") in (irs_roster.ORGANIZATIONS, irs_roster.REGION_FILES)
+            or spec.get("provenance") == irs_roster.PROVENANCE
+        )
+    )
+    base_source_shas = frozenset(
+        spec["sha256"]
+        for spec in base.manifest.source_specs
+        if is_hex64(spec.get("sha256")) and spec["sha256"] not in irs_roster_base_shas
+    )
+    obs_parts: list[pa.Table] = []
+    id_parts: list[pa.Table] = []
+    rel_parts: list[pa.Table] = []
+    lbl_parts: list[pa.Table] = []
+    jq_parts: list[pa.Table] = []
+
+    new_originals_rows: list[dict[str, Any]] = []
+    new_acquisitions_rows: list[dict[str, Any]] = []
+    new_source_specs: list[dict[str, Any]] = []
+    seen_pin_shas: set[str] = set(base_source_shas)
+    connector_summaries: list[dict[str, Any]] = []
+
+    with tempfile.TemporaryDirectory(prefix="spicyentities-connectors-") as run_scratch:
+        run_scratch_path = Path(run_scratch)
+        for connector in connectors:
+            conn_scratch = run_scratch_path / connector.name
+            conn_scratch.mkdir(parents=True, exist_ok=True)
+            ctx = ConnectorContext(
+                as_of=options.as_of,
+                base_tables=base.tables,
+                scratch_dir=conn_scratch,
+                include_enclave_sources=options.include_enclave_sources,
+                allow_tier2_mint=options.allow_tier2_mint,
+                base_release_id=base.manifest.source_release_id,
+                base_lock_sha256=base.manifest.lock_sha256,
+            )
+            output = connector.extract(ctx)
+            if not isinstance(output, ConnectorOutput):
+                raise ConnectorEngineError(
+                    f"Connector {connector.name!r}.extract() must return ConnectorOutput, "
+                    f"got {type(output).__name__}"
+                )
+
+            # Verify every declared input pin's bytes and SHA-256.
+            conn_pin_shas: set[str] = set()
+            for pin_idx, pin in enumerate(output.source_pins, start=1):
+                if not isinstance(pin, ConnectorInputPin):
+                    raise ConnectorEngineError(
+                        f"Connector {connector.name!r}: invalid source_pins entry {pin!r}"
+                    )
+                actual_sha, byte_size = verify_input_pin(pin)
+                if pin.system in (irs_roster.ORGANIZATIONS, irs_roster.REGION_FILES) or actual_sha in irs_roster_base_shas:
+                    raise StatutoryWallViolationError(
+                        f"Connector {connector.name!r}: IRS EO BMF bulk roster source ({pin.system!r}) "
+                        "cannot be pinned as identifier provenance"
+                    )
+                conn_pin_shas.add(actual_sha)
+                observed_dt = datetime.fromisoformat(pin.observed_at.replace("Z", "+00:00")).astimezone(UTC)
+                if actual_sha not in seen_pin_shas:
+                    seen_pin_shas.add(actual_sha)
+                    pin_path = Path(pin.path)
+                    storage_loc = f"sources/{connector.name}-{pin.system}-{actual_sha[:12]}{pin_path.suffix}"
+                    new_originals_rows.append({
+                        "sha256": actual_sha,
+                        "byte_size": byte_size,
+                        "media_type": _media_type_for_path(pin_path),
+                        "first_seen_at": observed_dt,
+                        "storage_locator": storage_loc,
+                    })
+                    new_acquisitions_rows.append({
+                        "acquisition_id": f"acq-conn-{connector.name}-{pin_idx:03d}-{actual_sha[:12]}",
+                        "sha256": actual_sha,
+                        "publisher_system": pin.system,
+                        "source_url": pin.source_url,
+                        "http_status": None,
+                        "provenance": pin.provenance,
+                        "publisher_date_text": None,
+                        "fetched_at": observed_dt if pin.source_url else None,
+                    })
+                    spec_entry: dict[str, Any] = {
+                        "system": pin.system,
+                        "provenance": pin.provenance,
+                        "path": storage_loc,
+                        "sha256": actual_sha,
+                        "observedAt": pin.observed_at,
+                        "scope": pin.scope,
+                    }
+                    if pin.source_url is not None:
+                        spec_entry["sourceUrl"] = pin.source_url
+                    new_source_specs.append(spec_entry)
+
+            # Run DuckDB contract & statutory Layer 1/2 gate on this connector's 5 Arrow tables.
+            _validate_connector_output_duckdb(
+                connector,
+                output,
+                allowed_source_shas=base_source_shas | conn_pin_shas,
+                allow_tier2_mint=options.allow_tier2_mint,
+            )
+
+            obs_parts.append(
+                _with_tag_columns(
+                    output.entity_obs,
+                    connector_name=connector.name,
+                    connector_version=connector.version,
+                    export_tier=connector.export_tier,
+                )
+            )
+            id_parts.append(
+                _with_tag_columns(
+                    output.id_claim,
+                    connector_name=connector.name,
+                    connector_version=connector.version,
+                    export_tier=connector.export_tier,
+                )
+            )
+            rel_parts.append(
+                _with_tag_columns(
+                    output.rel_claim,
+                    connector_name=connector.name,
+                    connector_version=connector.version,
+                    export_tier=connector.export_tier,
+                )
+            )
+            lbl_parts.append(
+                _with_tag_columns(
+                    output.label_claim,
+                    connector_name=connector.name,
+                    connector_version=connector.version,
+                    export_tier=connector.export_tier,
+                )
+            )
+            jq_parts.append(
+                _with_tag_columns(
+                    output.judgement_or_queue,
+                    connector_name=connector.name,
+                    connector_version=connector.version,
+                    export_tier=connector.export_tier,
+                )
+            )
+            connector_summaries.append({
+                "name": connector.name,
+                "version": connector.version,
+                "export_tier": connector.export_tier,
+                "mint_tier": connector.mint_tier,
+                "lineage_entry_ref": connector.lineage_entry_ref,
+                "raw_visual_review_ticket": connector.raw_visual_review_ref.ticket_id,
+                "source_pins": len(output.source_pins),
+                "entity_obs_rows": output.entity_obs.num_rows,
+                "id_claim_rows": output.id_claim.num_rows,
+                "rel_claim_rows": output.rel_claim.num_rows,
+                "label_claim_rows": output.label_claim.num_rows,
+                "judgement_or_queue_rows": output.judgement_or_queue.num_rows,
+            })
+
+    all_obs = _concat_tagged_tables(obs_parts, CONNECTOR_SCHEMAS["entity_obs"])
+    all_id = _concat_tagged_tables(id_parts, CONNECTOR_SCHEMAS["id_claim"])
+    all_rel = _concat_tagged_tables(rel_parts, CONNECTOR_SCHEMAS["rel_claim"])
+    all_lbl = _concat_tagged_tables(lbl_parts, CONNECTOR_SCHEMAS["label_claim"])
+    all_jq = _concat_tagged_tables(jq_parts, CONNECTOR_SCHEMAS["judgement_or_queue"])
+
+    # ------------------------------------------------------------------
+    # Stage 3 & 4: DuckDB Two-Tier Resolution, Addendum #2 Conflict
+    # Quarantine & Full L0/L1/L2/L3 Streaming Merge
+    # ------------------------------------------------------------------
+    as_of_sql = f"DATE {_sql_quote(options.as_of.isoformat())}"
+    once_systems = once_per_entity_systems()
+    once_in = _sql_in(once_systems) if once_systems else "''"
+    mentions_in = _sql_in(tuple(sorted(MENTION_SYSTEMS)))
+    witness_holds_in = _sql_in(WITNESS_REVISION_HOLDS) if WITNESS_REVISION_HOLDS else "''"
+    pub_rel_types_in = _sql_in(tuple(sorted(RELATIONSHIP_AUDIENCE_RULES))) if RELATIONSHIP_AUDIENCE_RULES else "''"
+
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = output_dir.parent / f".{output_dir.name}.{uuid4().hex[:10]}.tmp"
+    stage_dir.mkdir(parents=True)
+
+    con = duckdb.connect(":memory:", config={"threads": 4})
+    try:
+        con.execute("SET TimeZone = 'UTC'")
+
+        # Register base L0/L1/L2/L3 tables + l1_holder_index.
+        _register_parquet(con, "base_originals", base.tables["original/originals"])
+        _register_parquet(con, "base_acquisitions", base.tables["original/acquisitions"])
+        _register_parquet(con, "base_claims", base.tables["source/bundle-identifier-claims"])
+        _register_parquet(con, "base_mentions", base.tables["source/relationship-mentions"])
+        _register_parquet(con, "base_people", base.tables["linked/people"])
+        _register_parquet(con, "base_orgs", base.tables["linked/organizations"])
+        _register_parquet(con, "base_identifiers", base.tables["linked/entity-identifiers"])
+        _register_parquet(con, "base_matches", base.tables["linked/entity-matches"])
+        _register_parquet(con, "base_labels", base.tables["linked/entity-labels"])
+        _register_parquet(con, "base_relationships", base.tables["linked/entity-relationships"])
+        _register_parquet(con, "base_judgements", base.tables["linked/entity-judgements"])
+        _register_parquet(con, "base_redirects", base.tables["linked/entity-redirects"])
+        _register_parquet(con, "base_review_queue", base.tables["linked/review-queue"])
+        _register_parquet(con, "base_l1_holders", base.l1_holder_index)
+
+        # Register concatenated connector Arrow tables.
+        con.register("conn_obs", all_obs)
+        con.register("conn_id", all_id)
+        con.register("conn_rel", all_rel)
+        con.register("conn_lbl", all_lbl)
+        con.register("conn_jq", all_jq)
+
+        # Base anchor resolution (1-hop redirect aware).
+        con.execute(
+            """
+            CREATE TEMP VIEW base_anchor_res AS
+            SELECT
+                i.entity_kind,
+                i.source_system,
+                i.source_identifier,
+                COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id
+            FROM base_identifiers AS i
+            LEFT JOIN base_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)
+            """
+        )
+
+        # Normalize connector review_queue rows and connector judgements BEFORE entity minting & claim resolution
+        # so open holds and active negatives protect both new entity_obs anchors and id_claim assignments (P1-3).
+        con.execute(
+            """
+            CREATE TEMP TABLE conn_queue_norm AS
+            SELECT
+                'rq-' || substr(sha256(concat_ws('|',
+                    category,
+                    entity_kind,
+                    left_source_system,
+                    left_source_identifier,
+                    COALESCE(right_source_system, 'None'),
+                    COALESCE(right_source_identifier, 'None'),
+                    method_version,
+                    locator
+                )), 1, 16) AS queue_id,
+                category,
+                reason,
+                entity_kind,
+                left_source_system,
+                left_source_identifier,
+                right_source_system,
+                right_source_identifier,
+                verdict_or_proposed AS proposed,
+                evidence_grade,
+                method_version,
+                locator,
+                rationale_or_detail AS detail,
+                source_sha256,
+                disposition,
+                ruling
+            FROM conn_jq
+            WHERE record_kind = 'review_queue'
+            """
+        )
+
+        con.execute(
+            f"""
+            CREATE TEMP TABLE conn_judgements_norm AS
+            WITH ordered AS (
+                SELECT
+                    entity_kind,
+                    CASE WHEN (left_source_system < right_source_system)
+                           OR (left_source_system = right_source_system AND left_source_identifier < right_source_identifier)
+                         THEN left_source_system ELSE right_source_system END AS ls,
+                    CASE WHEN (left_source_system < right_source_system)
+                           OR (left_source_system = right_source_system AND left_source_identifier < right_source_identifier)
+                         THEN left_source_identifier ELSE right_source_identifier END AS li,
+                    CASE WHEN (left_source_system < right_source_system)
+                           OR (left_source_system = right_source_system AND left_source_identifier < right_source_identifier)
+                         THEN right_source_system ELSE left_source_system END AS rs,
+                    CASE WHEN (left_source_system < right_source_system)
+                           OR (left_source_system = right_source_system AND left_source_identifier < right_source_identifier)
+                         THEN right_source_identifier ELSE left_source_identifier END AS ri,
+                    verdict_or_proposed AS judgement,
+                    evidence_grade,
+                    method_version,
+                    actor,
+                    created_at,
+                    retracted_at,
+                    rationale_or_detail AS rationale,
+                    CASE WHEN _export_tier = 'enclave_only' THEN 'internal_evidence_only' ELSE audience END AS requested_audience,
+                    locator,
+                    source_sha256,
+                    _connector_name
+                FROM conn_jq
+                WHERE record_kind = 'judgement'
+            )
+            SELECT
+                'jdg-' || substr(sha256(
+                    entity_kind || '|' || ls || '|' || li || '|' || rs || '|' || ri || '|' || {_created_at_iso_sql('created_at')}
+                ), 1, 16) AS judgement_id,
+                entity_kind,
+                ls AS left_source_system,
+                li AS left_source_identifier,
+                rs AS right_source_system,
+                ri AS right_source_identifier,
+                judgement,
+                evidence_grade,
+                method_version,
+                actor,
+                created_at,
+                retracted_at,
+                rationale,
+                requested_audience,
+                locator,
+                source_sha256,
+                _connector_name
+            FROM ordered
+            """
+        )
+
+        # Enforce semantic verdict immutability on existing base judgements (guard:judgement-history-preserved).
+        verdict_same = " AND ".join(
+            f"(c.{col} IS NOT DISTINCT FROM p.{col})" for col in IMMUTABLE_VERDICT_COLUMNS
+        )
+        immut_violations = con.execute(
+            f"""
+            SELECT COUNT(*) FROM base_judgements AS p
+            JOIN conn_judgements_norm AS c ON c.judgement_id = p.judgement_id
+            WHERE NOT ({verdict_same})
+               OR {_grade_rank_sql('c.evidence_grade')} > {_grade_rank_sql('p.evidence_grade')}
+               OR NOT (p.retracted_at IS NULL OR (c.retracted_at IS NOT DISTINCT FROM p.retracted_at))
+            """
+        ).fetchone()[0]
+        if immut_violations:
+            raise ConnectorEngineError(
+                f"Connector judgement violates semantic verdict immutability on {immut_violations} existing judgement(s)"
+            )
+
+        # All open held review-queue keys (both base AND incoming connector review_queue rows).
+        con.execute(
+            """
+            CREATE TEMP VIEW open_held_keys AS
+            WITH open_q AS (
+                SELECT entity_kind, left_source_system, left_source_identifier, right_source_system, right_source_identifier
+                FROM base_review_queue WHERE disposition = 'held'
+                UNION ALL
+                SELECT entity_kind, left_source_system, left_source_identifier, right_source_system, right_source_identifier
+                FROM conn_queue_norm WHERE disposition = 'held'
+            )
+            SELECT DISTINCT entity_kind, left_source_system AS source_system, left_source_identifier AS source_identifier
+            FROM open_q
+            UNION
+            SELECT DISTINCT entity_kind, right_source_system AS source_system, right_source_identifier AS source_identifier
+            FROM open_q
+            WHERE right_source_system IS NOT NULL AND right_source_identifier IS NOT NULL
+            """
+        )
+
+        # All unretracted negative judgement pairs (symmetric) from base + incoming connectors.
+        con.execute(
+            """
+            CREATE TEMP VIEW active_negatives AS
+            WITH raw_neg AS (
+                SELECT entity_kind, left_source_system, left_source_identifier, right_source_system, right_source_identifier
+                FROM base_judgements WHERE retracted_at IS NULL AND judgement = 'negative'
+                UNION ALL
+                SELECT entity_kind, left_source_system, left_source_identifier, right_source_system, right_source_identifier
+                FROM conn_judgements_norm WHERE retracted_at IS NULL AND judgement = 'negative'
+            )
+            SELECT DISTINCT entity_kind,
+                   left_source_system AS src_system, left_source_identifier AS src_identifier,
+                   right_source_system AS opp_system, right_source_identifier AS opp_identifier
+            FROM raw_neg
+            UNION
+            SELECT DISTINCT entity_kind,
+                   right_source_system AS src_system, right_source_identifier AS src_identifier,
+                   left_source_system AS opp_system, left_source_identifier AS opp_identifier
+            FROM raw_neg
+            """
+        )
+
+        # Check conflicting duplicate entity_obs rows across connectors for the same anchor.
+        obs_conflict = con.execute(
+            """
+            SELECT COUNT(*) FROM (
+                SELECT entity_kind, anchor_system, anchor_identifier
+                FROM conn_obs
+                GROUP BY entity_kind, anchor_system, anchor_identifier
+                HAVING COUNT(DISTINCT mint_tier) > 1
+                    OR COUNT(DISTINCT canonical_name) > 1
+                    OR COUNT(DISTINCT role_or_kind) > 1
+            )
+            """
+        ).fetchone()[0]
+        if obs_conflict:
+            raise ConnectorEngineError(
+                f"Conflicting entity_obs definitions across connectors for {obs_conflict} anchor(s)"
+            )
+
+        # Deduplicate distinct entity_obs anchors and identify NEW anchors absent from base.
+        con.execute(
+            """
+            CREATE TEMP TABLE dedup_obs AS
+            SELECT
+                entity_kind,
+                anchor_system,
+                anchor_identifier,
+                canonical_name,
+                normalized_name,
+                role_or_kind,
+                parent_anchor_system,
+                parent_anchor_identifier,
+                state,
+                country,
+                birth_year,
+                status,
+                CASE WHEN _export_tier = 'enclave_only' THEN 'internal_evidence_only' ELSE audience END AS audience,
+                mint_tier,
+                source_sha256,
+                evidence_locator,
+                _connector_name,
+                _connector_version,
+                _export_tier
+            FROM conn_obs
+            QUALIFY ROW_NUMBER() OVER (
+                PARTITION BY entity_kind, anchor_system, anchor_identifier
+                ORDER BY obs_key ASC, _connector_name ASC
+            ) = 1
+            """
+        )
+
+        # P1-3(b): Quarantine new entity_obs anchors present in open_held_keys OR contested by a competing id_claim.
+        con.execute(
+            """
+            CREATE TEMP TABLE obs_blocked_new AS
+            SELECT
+                o.*,
+                CASE
+                    WHEN oh.source_identifier IS NOT NULL
+                        THEN 'open held review_queue row blocks minting new entity_obs anchor'
+                    WHEN EXISTS (
+                        SELECT 1 FROM conn_id AS c
+                        WHERE c.entity_kind = o.entity_kind
+                          AND c.source_system = o.anchor_system
+                          AND c.source_identifier = o.anchor_identifier
+                          AND (c.anchor_system <> o.anchor_system OR c.anchor_identifier <> o.anchor_identifier)
+                    )
+                        THEN 'entity_obs anchor contested by competing id_claim targeting another anchor'
+                    ELSE NULL
+                END AS block_reason
+            FROM dedup_obs AS o
+            LEFT JOIN base_anchor_res AS b
+              ON b.entity_kind = o.entity_kind
+             AND b.source_system = o.anchor_system
+             AND b.source_identifier = o.anchor_identifier
+            LEFT JOIN open_held_keys AS oh
+              ON oh.entity_kind = o.entity_kind
+             AND oh.source_system = o.anchor_system
+             AND oh.source_identifier = o.anchor_identifier
+            WHERE b.entity_id IS NULL
+            """
+        )
+
+        con.execute(
+            f"""
+            CREATE TEMP TABLE quarantined_obs_queue AS
+            SELECT
+                'rq-' || substr(sha256(concat_ws('|',
+                    {_sql_quote(_CONFLICT_CATEGORY)},
+                    o.entity_kind,
+                    o.anchor_system,
+                    o.anchor_identifier,
+                    'None',
+                    'None',
+                    o._connector_name || '@' || o._connector_version,
+                    o.evidence_locator
+                )), 1, 16) AS queue_id,
+                {_sql_quote(_CONFLICT_CATEGORY)} AS category,
+                o.block_reason AS reason,
+                o.entity_kind,
+                o.anchor_system AS left_source_system,
+                o.anchor_identifier AS left_source_identifier,
+                CAST(NULL AS VARCHAR) AS right_source_system,
+                CAST(NULL AS VARCHAR) AS right_source_identifier,
+                'identifier' AS proposed,
+                CAST(NULL AS VARCHAR) AS evidence_grade,
+                o._connector_name || '@' || o._connector_version AS method_version,
+                o.evidence_locator AS locator,
+                'entity_obs=' || o.canonical_name || '; mint_tier=' || o.mint_tier AS detail,
+                o.source_sha256,
+                'held' AS disposition,
+                {_sql_quote(_CONFLICT_RULING)} AS ruling
+            FROM obs_blocked_new AS o
+            WHERE o.block_reason IS NOT NULL
+            QUALIFY ROW_NUMBER() OVER (PARTITION BY queue_id ORDER BY o.evidence_locator ASC) = 1
+            """
+        )
+
+        # Separate unblocked new anchors into Tier-1 (lookup in read-only ledger) vs Tier-2 (mint_reference_id).
+        new_tier1_rows = con.execute(
+            """
+            SELECT entity_kind, anchor_system, anchor_identifier
+            FROM obs_blocked_new
+            WHERE block_reason IS NULL AND mint_tier = 'tier1_minted'
+            ORDER BY entity_kind, anchor_system, anchor_identifier
+            """
+        ).fetchall()
+        new_tier1_anchors: list[Anchor] = [(k, s, i) for k, s, i in new_tier1_rows]
+        resolved_tier1 = _lookup_tier1_anchors(ledger, new_tier1_anchors)
+        missing_tier1 = [a for a in new_tier1_anchors if a not in resolved_tier1]
+        if missing_tier1:
+            raise UnissuedAnchorError(missing_tier1)
+
+        new_tier2_rows = con.execute(
+            """
+            SELECT entity_kind, anchor_system, anchor_identifier
+            FROM obs_blocked_new
+            WHERE block_reason IS NULL AND mint_tier = 'tier2_ref'
+            ORDER BY entity_kind, anchor_system, anchor_identifier
+            """
+        ).fetchall()
+        resolved_tier2: dict[Anchor, str] = {
+            (k, s, i): mint_reference_id(k, s, i)
+            for k, s, i in new_tier2_rows
+        }
+
+        newly_minted_items = [*resolved_tier1.items(), *resolved_tier2.items()]
+        con.register(
+            "newly_minted_anchors",
+            pa.table({
+                "entity_kind": pa.array([a[0] for a, _ in newly_minted_items], type=pa.string()),
+                "source_system": pa.array([a[1] for a, _ in newly_minted_items], type=pa.string()),
+                "source_identifier": pa.array([a[2] for a, _ in newly_minted_items], type=pa.string()),
+                "entity_id": pa.array([eid for _, eid in newly_minted_items], type=pa.string()),
+            }),
+        )
+
+        # Unified anchor -> entity_id table across base + newly resolved entity_obs.
+        con.execute(
+            """
+            CREATE TEMP VIEW all_anchor_res AS
+            SELECT entity_kind, source_system, source_identifier, entity_id FROM base_anchor_res
+            UNION ALL
+            SELECT entity_kind, source_system, source_identifier, entity_id FROM newly_minted_anchors
+            """
+        )
+
+        # Resolve unblocked new entity_obs rows (only anchors NOT already in base_anchor_res become new spine entities).
+        con.execute(
+            """
+            CREATE TEMP TABLE new_entities AS
+            SELECT
+                m.entity_id,
+                o.entity_kind,
+                o.anchor_system,
+                o.anchor_identifier,
+                o.canonical_name,
+                o.normalized_name,
+                o.role_or_kind,
+                o.parent_anchor_system,
+                o.parent_anchor_identifier,
+                p.entity_id AS parent_org_id,
+                o.state,
+                o.country,
+                o.birth_year,
+                o.status,
+                o.audience,
+                o.mint_tier,
+                o.source_sha256,
+                o.evidence_locator,
+                o._connector_name,
+                o._connector_version
+            FROM obs_blocked_new AS o
+            JOIN newly_minted_anchors AS m
+              ON m.entity_kind = o.entity_kind
+             AND m.source_system = o.anchor_system
+             AND m.source_identifier = o.anchor_identifier
+            LEFT JOIN all_anchor_res AS p
+              ON p.entity_kind = 'organization'
+             AND p.source_system = o.parent_anchor_system
+             AND p.source_identifier = o.parent_anchor_identifier
+            WHERE o.block_reason IS NULL
+            """
+        )
+
+        # Validate parent_anchor resolution and acyclicity.
+        bad_parents = con.execute(
+            "SELECT COUNT(*) FROM new_entities WHERE parent_anchor_system IS NOT NULL AND parent_org_id IS NULL"
+        ).fetchone()[0]
+        if bad_parents:
+            raise ConnectorEngineError(
+                f"{bad_parents} new organization entity_obs row(s) reference an unresolved parent_anchor"
+            )
+
+        # Combined entity spine view (people + organizations, base + new).
+        con.execute(
+            """
+            CREATE TEMP TABLE merged_people AS
+            SELECT person_id, canonical_name, normalized_name, birth_year, primary_role, status, audience
+            FROM base_people
+            UNION ALL
+            SELECT
+                entity_id AS person_id,
+                canonical_name,
+                normalized_name,
+                birth_year,
+                role_or_kind AS primary_role,
+                status,
+                audience
+            FROM new_entities
+            WHERE entity_kind = 'person'
+              AND entity_id NOT IN (SELECT person_id FROM base_people)
+            """
+        )
+        con.execute(
+            """
+            CREATE TEMP TABLE merged_orgs AS
+            SELECT org_id, canonical_name, org_kind, parent_org_id, state, country, status, audience
+            FROM base_orgs
+            UNION ALL
+            SELECT
+                entity_id AS org_id,
+                canonical_name,
+                role_or_kind AS org_kind,
+                parent_org_id,
+                state,
+                country,
+                status,
+                audience
+            FROM new_entities
+            WHERE entity_kind = 'organization'
+              AND entity_id NOT IN (SELECT org_id FROM base_orgs)
+            """
+        )
+
+        # Check parent hierarchy acyclicity on merged_orgs.
+        parent_cycles = con.execute(
+            """
+            WITH RECURSIVE up(org_id, ancestor, depth) AS (
+                SELECT org_id, parent_org_id, 1 FROM merged_orgs WHERE parent_org_id IS NOT NULL
+                UNION ALL
+                SELECT up.org_id, o.parent_org_id, up.depth + 1
+                FROM up
+                JOIN merged_orgs AS o ON o.org_id = up.ancestor
+                WHERE o.parent_org_id IS NOT NULL AND up.depth < 64
+            )
+            SELECT COUNT(DISTINCT org_id) FROM up WHERE org_id = ancestor OR depth >= 64
+            """
+        ).fetchone()[0]
+        if parent_cycles:
+            raise ConnectorEngineError(f"Organization parent_org_id cycle detected ({parent_cycles} org(s))")
+
+        con.execute(
+            """
+            CREATE TEMP VIEW merged_spine AS
+            SELECT 'person' AS entity_kind, person_id AS entity_id, status, audience, canonical_name FROM merged_people
+            UNION ALL
+            SELECT 'organization' AS entity_kind, org_id AS entity_id, status, audience, canonical_name FROM merged_orgs
+            """
+        )
+
+        # ------------------------------------------------------------------
+        # Stage 4A: Addendum #2 — Identifier Claim Resolution & Fail-Closed
+        # Quarantine (NO grade-based multi-target tie-breaking!)
+        # ------------------------------------------------------------------
+        # P1-3(b): join all_anchor_res (not base_anchor_res) so both existing base owners AND
+        # newly minted entity_obs anchors participate in multi-target conflict detection.
+        con.execute(
+            f"""
+            CREATE TEMP TABLE id_claim_candidates AS
+            SELECT
+                c.entity_kind,
+                c.anchor_system,
+                c.anchor_identifier,
+                c.source_system,
+                c.source_identifier,
+                c.is_primary,
+                c.valid_from,
+                c.valid_through,
+                CASE WHEN c._export_tier = 'enclave_only' THEN 'internal_evidence_only' ELSE c.audience END AS requested_audience,
+                c.evidence_grade,
+                {_grade_rank_sql('c.evidence_grade')} AS grade_rank,
+                c.method_version,
+                c.source_sha256,
+                c.evidence_locator,
+                c._connector_name,
+                a.entity_id AS target_id,
+                b.entity_id AS existing_owner_id
+            FROM conn_id AS c
+            LEFT JOIN all_anchor_res AS a
+              ON a.entity_kind = c.entity_kind
+             AND a.source_system = c.anchor_system
+             AND a.source_identifier = c.anchor_identifier
+            LEFT JOIN all_anchor_res AS b
+              ON b.entity_kind = c.entity_kind
+             AND b.source_system = c.source_system
+             AND b.source_identifier = c.source_identifier
+            """
+        )
+
+        # Evaluate EVERY key K = (entity_kind, source_system, source_identifier) fail-closed!
+        con.execute(
+            f"""
+            CREATE TEMP TABLE id_claim_key_status AS
+            WITH key_targets AS (
+                -- All candidate target_ids from active connector claims for key K
+                SELECT entity_kind, source_system, source_identifier, target_id
+                FROM id_claim_candidates
+                WHERE target_id IS NOT NULL
+                UNION
+                -- Existing owner (base OR newly minted entity_obs) of key K participates in conflict detection!
+                SELECT entity_kind, source_system, source_identifier, existing_owner_id AS target_id
+                FROM id_claim_candidates
+                WHERE existing_owner_id IS NOT NULL
+                UNION
+                -- Contested new entity_obs anchor also counts as a competing target for K (P1-3b)!
+                SELECT
+                    entity_kind,
+                    anchor_system AS source_system,
+                    anchor_identifier AS source_identifier,
+                    'obs_contested:' || entity_kind || ':' || anchor_system || ':' || anchor_identifier AS target_id
+                FROM obs_blocked_new
+                WHERE block_reason IS NOT NULL
+            ),
+            target_counts AS (
+                SELECT
+                    c.entity_kind,
+                    c.source_system,
+                    c.source_identifier,
+                    COUNT(*) FILTER (WHERE c.target_id IS NULL) AS unresolved_count,
+                    (SELECT COUNT(DISTINCT kt.target_id)
+                     FROM key_targets AS kt
+                     WHERE kt.entity_kind = c.entity_kind
+                       AND kt.source_system = c.source_system
+                       AND kt.source_identifier = c.source_identifier) AS distinct_target_count,
+                    (SELECT MIN(kt.target_id)
+                     FROM key_targets AS kt
+                     WHERE kt.entity_kind = c.entity_kind
+                       AND kt.source_system = c.source_system
+                       AND kt.source_identifier = c.source_identifier) AS single_target_id,
+                    (SELECT string_agg(DISTINCT kt.target_id, ', ' ORDER BY kt.target_id)
+                     FROM key_targets AS kt
+                     WHERE kt.entity_kind = c.entity_kind
+                       AND kt.source_system = c.source_system
+                       AND kt.source_identifier = c.source_identifier) AS all_targets_csv
+                FROM id_claim_candidates AS c
+                GROUP BY c.entity_kind, c.source_system, c.source_identifier
+            ),
+            -- P1-3(a): Detect unretracted negative judgements between K and ANY identifier of any candidate
+            -- target_id (in all_anchor_res OR another same-batch id_claim_candidates row targeting the same entity!).
+            neg_hits AS (
+                SELECT DISTINCT
+                    c.entity_kind,
+                    c.source_system,
+                    c.source_identifier
+                FROM id_claim_candidates AS c
+                JOIN active_negatives AS n
+                  ON n.entity_kind = c.entity_kind
+                 AND n.src_system = c.source_system
+                 AND n.src_identifier = c.source_identifier
+                JOIN all_anchor_res AS opp
+                  ON opp.entity_kind = n.entity_kind
+                 AND opp.source_system = n.opp_system
+                 AND opp.source_identifier = n.opp_identifier
+                WHERE c.target_id IS NOT NULL AND opp.entity_id = c.target_id
+                UNION
+                SELECT DISTINCT
+                    c1.entity_kind,
+                    c1.source_system,
+                    c1.source_identifier
+                FROM id_claim_candidates AS c1
+                JOIN id_claim_candidates AS c2
+                  ON c2.entity_kind = c1.entity_kind
+                 AND c2.target_id = c1.target_id
+                 AND (c2.source_system <> c1.source_system OR c2.source_identifier <> c1.source_identifier)
+                JOIN active_negatives AS n
+                  ON n.entity_kind = c1.entity_kind
+                 AND n.src_system = c1.source_system
+                 AND n.src_identifier = c1.source_identifier
+                 AND n.opp_system = c2.source_system
+                 AND n.opp_identifier = c2.source_identifier
+                WHERE c1.target_id IS NOT NULL
+            ),
+            -- Only keys passing the 4 primary Addendum #2 checks compete for a target's once_per_entity slot
+            -- (quarantined multi-target / unresolved / held / negative claims must never poison a valid claim!).
+            prelim_eligible_keys AS (
+                SELECT
+                    tc.entity_kind,
+                    tc.source_system,
+                    tc.source_identifier,
+                    tc.single_target_id AS target_id
+                FROM target_counts AS tc
+                LEFT JOIN open_held_keys AS oh
+                  ON oh.entity_kind = tc.entity_kind
+                 AND oh.source_system = tc.source_system
+                 AND oh.source_identifier = tc.source_identifier
+                LEFT JOIN neg_hits AS nh
+                  ON nh.entity_kind = tc.entity_kind
+                 AND nh.source_system = tc.source_system
+                 AND nh.source_identifier = tc.source_identifier
+                WHERE tc.distinct_target_count = 1
+                  AND tc.unresolved_count = 0
+                  AND oh.source_identifier IS NULL
+                  AND nh.source_identifier IS NULL
+            ),
+            prelim_intervals AS (
+                SELECT
+                    p.entity_kind,
+                    p.source_system,
+                    p.source_identifier,
+                    p.target_id,
+                    MIN(COALESCE(c.valid_from, DATE '0001-01-01')) AS eff_from,
+                    MAX(COALESCE(c.valid_through, DATE '9999-12-31')) AS eff_through
+                FROM prelim_eligible_keys AS p
+                JOIN id_claim_candidates AS c
+                  ON c.entity_kind = p.entity_kind
+                 AND c.source_system = p.source_system
+                 AND c.source_identifier = p.source_identifier
+                WHERE p.source_system IN ({once_in})
+                GROUP BY p.entity_kind, p.source_system, p.source_identifier, p.target_id
+            ),
+            batch_once_multi AS (
+                SELECT DISTINCT a.entity_kind, a.source_system, a.source_identifier
+                FROM prelim_intervals AS a
+                JOIN prelim_intervals AS b
+                  ON b.entity_kind = a.entity_kind
+                 AND b.source_system = a.source_system
+                 AND b.target_id = a.target_id
+                 AND b.source_identifier <> a.source_identifier
+                WHERE a.eff_through >= b.eff_from
+                  AND b.eff_through >= a.eff_from
+            ),
+            once_hits AS (
+                SELECT DISTINCT c.entity_kind, c.source_system, c.source_identifier
+                FROM id_claim_candidates AS c
+                WHERE c.target_id IS NOT NULL
+                  AND c.source_system IN ({once_in})
+                  AND (
+                    EXISTS (
+                        SELECT 1 FROM base_identifiers AS bi
+                        LEFT JOIN base_redirects AS br ON br.superseded_id = COALESCE(bi.person_id, bi.org_id)
+                        WHERE bi.entity_kind = c.entity_kind
+                          AND bi.source_system = c.source_system
+                          AND COALESCE(br.current_id, COALESCE(bi.person_id, bi.org_id)) = c.target_id
+                          AND bi.source_identifier <> c.source_identifier
+                          AND COALESCE(bi.valid_through, DATE '9999-12-31') >= COALESCE(c.valid_from, DATE '0001-01-01')
+                          AND COALESCE(c.valid_through, DATE '9999-12-31') >= COALESCE(bi.valid_from, DATE '0001-01-01')
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM new_entities AS ne
+                        WHERE ne.entity_kind = c.entity_kind
+                          AND ne.entity_id = c.target_id
+                          AND ne.anchor_system = c.source_system
+                          AND ne.anchor_identifier <> c.source_identifier
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM batch_once_multi AS bm
+                        WHERE bm.entity_kind = c.entity_kind
+                          AND bm.source_system = c.source_system
+                          AND bm.source_identifier = c.source_identifier
+                    )
+                  )
+            ),
+            -- Non-current target entity check (guard:index-names-current-entities): current identifiers at as_of
+            -- cannot be attached to split/withdrawn/merged entities.
+            noncurrent_hits AS (
+                SELECT DISTINCT c.entity_kind, c.source_system, c.source_identifier
+                FROM id_claim_candidates AS c
+                JOIN merged_spine AS s ON s.entity_kind = c.entity_kind AND s.entity_id = c.target_id
+                WHERE c.target_id IS NOT NULL
+                  AND s.status NOT IN ('active', 'inactive')
+                  AND (c.valid_from IS NULL OR c.valid_from <= {as_of_sql})
+                  AND (c.valid_through IS NULL OR c.valid_through >= {as_of_sql})
+            )
+            SELECT
+                tc.entity_kind,
+                tc.source_system,
+                tc.source_identifier,
+                tc.unresolved_count,
+                tc.distinct_target_count,
+                tc.single_target_id,
+                tc.all_targets_csv,
+                (oh.source_identifier IS NOT NULL) AS has_open_hold,
+                (nh.source_identifier IS NOT NULL) AS has_negative,
+                (och.source_identifier IS NOT NULL) AS has_once_conflict,
+                CASE
+                    WHEN tc.distinct_target_count > 1
+                        THEN 'multi-target positive claim conflict (REF-035 evidence_grade never breaks ties across distinct targets)'
+                    WHEN tc.unresolved_count > 0
+                        THEN 'unresolved anchor present in positive claim set for key'
+                    WHEN oh.source_identifier IS NOT NULL
+                        THEN 'open held review_queue row blocks auto-assignment'
+                    WHEN nh.source_identifier IS NOT NULL
+                        THEN 'unretracted negative judgement targets candidate entity'
+                    WHEN och.source_identifier IS NOT NULL
+                        THEN 'once_per_entity conflict on target entity'
+                    WHEN nch.source_identifier IS NOT NULL
+                        THEN 'current identifier cannot be assigned to non-current entity'
+                    ELSE NULL
+                END AS quarantine_reason
+            FROM target_counts AS tc
+            LEFT JOIN open_held_keys AS oh
+              ON oh.entity_kind = tc.entity_kind
+             AND oh.source_system = tc.source_system
+             AND oh.source_identifier = tc.source_identifier
+            LEFT JOIN neg_hits AS nh
+              ON nh.entity_kind = tc.entity_kind
+             AND nh.source_system = tc.source_system
+             AND nh.source_identifier = tc.source_identifier
+            LEFT JOIN once_hits AS och
+              ON och.entity_kind = tc.entity_kind
+             AND och.source_system = tc.source_system
+             AND och.source_identifier = tc.source_identifier
+            LEFT JOIN noncurrent_hits AS nch
+              ON nch.entity_kind = tc.entity_kind
+             AND nch.source_system = tc.source_system
+             AND nch.source_identifier = tc.source_identifier
+            """
+        )
+
+        # Admitted id_claims: ONLY keys where quarantine_reason IS NULL (single unambiguous target,
+        # zero unresolved claims, zero open holds, zero unretracted negatives, zero once_per_entity conflicts).
+        # For corroborating claims targeting the SAME target_id, order by REF-035 grade_rank (E1..E5).
+        con.execute(
+            """
+            CREATE TEMP TABLE admitted_id_claims AS
+            SELECT
+                c.entity_kind,
+                c.source_system,
+                c.source_identifier,
+                c.target_id AS entity_id,
+                c.anchor_system,
+                c.anchor_identifier,
+                c.is_primary,
+                c.valid_from,
+                c.valid_through,
+                c.requested_audience,
+                c.evidence_grade,
+                c.method_version,
+                c.source_sha256,
+                c.evidence_locator,
+                c.existing_owner_id
+            FROM id_claim_candidates AS c
+            JOIN id_claim_key_status AS ks
+              ON ks.entity_kind = c.entity_kind
+             AND ks.source_system = c.source_system
+             AND ks.source_identifier = c.source_identifier
+            WHERE ks.quarantine_reason IS NULL
+            QUALIFY ROW_NUMBER() OVER (
+                PARTITION BY c.entity_kind, c.source_system, c.source_identifier
+                ORDER BY c.grade_rank ASC, c.is_primary DESC, c.method_version ASC, c.evidence_locator ASC
+            ) = 1
+            """
+        )
+
+        # Quarantined id_claims -> review_queue rows (disposition='held', ruling='e3-s13-held').
+        con.execute(
+            f"""
+            CREATE TEMP TABLE quarantined_id_claim_queue AS
+            SELECT
+                'rq-' || substr(sha256(concat_ws('|',
+                    {_sql_quote(_CONFLICT_CATEGORY)},
+                    c.entity_kind,
+                    c.source_system,
+                    c.source_identifier,
+                    c.anchor_system,
+                    c.anchor_identifier,
+                    c.method_version,
+                    c.evidence_locator
+                )), 1, 16) AS queue_id,
+                {_sql_quote(_CONFLICT_CATEGORY)} AS category,
+                ks.quarantine_reason AS reason,
+                c.entity_kind,
+                c.source_system AS left_source_system,
+                c.source_identifier AS left_source_identifier,
+                c.anchor_system AS right_source_system,
+                c.anchor_identifier AS right_source_identifier,
+                'identifier' AS proposed,
+                c.evidence_grade,
+                c.method_version,
+                c.evidence_locator AS locator,
+                'targets=[' || COALESCE(ks.all_targets_csv, '') || ']; unresolved='
+                    || CAST(ks.unresolved_count AS VARCHAR) AS detail,
+                c.source_sha256,
+                'held' AS disposition,
+                {_sql_quote(_CONFLICT_RULING)} AS ruling
+            FROM id_claim_candidates AS c
+            JOIN id_claim_key_status AS ks
+              ON ks.entity_kind = c.entity_kind
+             AND ks.source_system = c.source_system
+             AND ks.source_identifier = c.source_identifier
+            WHERE ks.quarantine_reason IS NOT NULL
+            QUALIFY ROW_NUMBER() OVER (PARTITION BY queue_id ORDER BY c.evidence_locator ASC) = 1
+            """
+        )
+
+        # ------------------------------------------------------------------
+        # Stage 4B: Build merged entity_identifiers (base + new_entities primary
+        # anchors + admitted_id_claims) with least-public audience narrowing.
+        # ------------------------------------------------------------------
+        con.execute(
+            f"""
+            CREATE TEMP TABLE new_entity_primary_ids AS
+            SELECT
+                ne.entity_kind,
+                ne.anchor_system AS source_system,
+                ne.anchor_identifier AS source_identifier,
+                CASE WHEN ne.entity_kind = 'person' THEN ne.entity_id ELSE NULL END AS person_id,
+                CASE WHEN ne.entity_kind = 'organization' THEN ne.entity_id ELSE NULL END AS org_id,
+                TRUE AS is_primary,
+                CAST(NULL AS DATE) AS valid_from,
+                CAST(NULL AS DATE) AS valid_through,
+                CASE
+                    WHEN ne.audience = 'publishable'
+                     AND NOT (ne.anchor_system = 'ct_witness_appearance'
+                              AND ne.anchor_identifier IN ({witness_holds_in}))
+                    THEN 'publishable'
+                    ELSE 'internal_evidence_only'
+                END AS audience
+            FROM new_entities AS ne
+            """
+        )
+
+        con.execute(
+            f"""
+            CREATE TEMP TABLE admitted_secondary_ids AS
+            SELECT
+                a.entity_kind,
+                a.source_system,
+                a.source_identifier,
+                CASE WHEN a.entity_kind = 'person' THEN a.entity_id ELSE NULL END AS person_id,
+                CASE WHEN a.entity_kind = 'organization' THEN a.entity_id ELSE NULL END AS org_id,
+                -- Existing entity already has a primary anchor; new entity primary anchor is handled above.
+                FALSE AS is_primary,
+                a.valid_from,
+                a.valid_through,
+                CASE
+                    WHEN a.requested_audience = 'publishable'
+                     AND s.audience = 'publishable'
+                     AND NOT (a.source_system = 'ct_witness_appearance'
+                              AND a.source_identifier IN ({witness_holds_in}))
+                    THEN 'publishable'
+                    ELSE 'internal_evidence_only'
+                END AS audience
+            FROM admitted_id_claims AS a
+            JOIN merged_spine AS s ON s.entity_kind = a.entity_kind AND s.entity_id = a.entity_id
+            WHERE a.existing_owner_id IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM new_entity_primary_ids AS np
+                  WHERE np.entity_kind = a.entity_kind
+                    AND np.source_system = a.source_system
+                    AND np.source_identifier = a.source_identifier
+              )
+            """
+        )
+
+        con.execute(
+            """
+            CREATE TEMP TABLE merged_identifiers AS
+            SELECT entity_kind, source_system, source_identifier, person_id, org_id, is_primary, valid_from, valid_through, audience
+            FROM base_identifiers
+            UNION ALL
+            SELECT entity_kind, source_system, source_identifier, person_id, org_id, is_primary, valid_from, valid_through, audience
+            FROM new_entity_primary_ids
+            UNION ALL
+            SELECT entity_kind, source_system, source_identifier, person_id, org_id, is_primary, valid_from, valid_through, audience
+            FROM admitted_secondary_ids
+            """
+        )
+
+        con.execute(
+            """
+            CREATE TEMP VIEW merged_anchor_res AS
+            SELECT
+                i.entity_kind,
+                i.source_system,
+                i.source_identifier,
+                COALESCE(r.current_id, COALESCE(i.person_id, i.org_id)) AS entity_id,
+                i.valid_from,
+                i.valid_through,
+                i.audience AS id_audience
+            FROM merged_identifiers AS i
+            LEFT JOIN base_redirects AS r ON r.superseded_id = COALESCE(i.person_id, i.org_id)
+            """
+        )
+
+        # ------------------------------------------------------------------
+        # Stage 4C: Judgement Admission & Quarantine (Addendum #2 on mention
+        # & cross-system positive judgements + immutability + one-per-pair)
+        # ------------------------------------------------------------------
+        con.execute(
+            f"""
+            CREATE TEMP TABLE conn_judgements_eval AS
+            WITH j_res AS (
+                SELECT
+                    j.*,
+                    (j.left_source_system IN ({mentions_in})) AS l_is_mention,
+                    (j.right_source_system IN ({mentions_in})) AS r_is_mention,
+                    l.entity_id AS left_entity_id,
+                    r.entity_id AS right_entity_id
+                FROM conn_judgements_norm AS j
+                LEFT JOIN merged_anchor_res AS l
+                  ON l.entity_kind = j.entity_kind
+                 AND l.source_system = j.left_source_system
+                 AND l.source_identifier = j.left_source_identifier
+                LEFT JOIN merged_anchor_res AS r
+                  ON r.entity_kind = j.entity_kind
+                 AND r.source_system = j.right_source_system
+                 AND r.source_identifier = j.right_source_identifier
+            ),
+            -- Existing active mention resolutions in base + incoming connector positives for multi-target check.
+            mention_targets AS (
+                SELECT
+                    bj.entity_kind,
+                    bj.left_source_system AS m_sys,
+                    bj.left_source_identifier AS m_id,
+                    ar.entity_id AS target_id
+                FROM base_judgements AS bj
+                JOIN merged_anchor_res AS ar
+                  ON ar.entity_kind = bj.entity_kind
+                 AND ar.source_system = bj.right_source_system
+                 AND ar.source_identifier = bj.right_source_identifier
+                WHERE bj.retracted_at IS NULL AND bj.judgement = 'positive'
+                  AND bj.left_source_system IN ({mentions_in})
+                UNION
+                SELECT
+                    bj.entity_kind,
+                    bj.right_source_system AS m_sys,
+                    bj.right_source_identifier AS m_id,
+                    ar.entity_id AS target_id
+                FROM base_judgements AS bj
+                JOIN merged_anchor_res AS ar
+                  ON ar.entity_kind = bj.entity_kind
+                 AND ar.source_system = bj.left_source_system
+                 AND ar.source_identifier = bj.left_source_identifier
+                WHERE bj.retracted_at IS NULL AND bj.judgement = 'positive'
+                  AND bj.right_source_system IN ({mentions_in})
+                UNION
+                SELECT
+                    jr.entity_kind,
+                    CASE WHEN jr.l_is_mention THEN jr.left_source_system ELSE jr.right_source_system END AS m_sys,
+                    CASE WHEN jr.l_is_mention THEN jr.left_source_identifier ELSE jr.right_source_identifier END AS m_id,
+                    CASE WHEN jr.l_is_mention THEN jr.right_entity_id ELSE jr.left_entity_id END AS target_id
+                FROM j_res AS jr
+                WHERE jr.retracted_at IS NULL AND jr.judgement = 'positive'
+                  AND (jr.l_is_mention <> jr.r_is_mention)
+            ),
+            mention_stats AS (
+                SELECT
+                    entity_kind,
+                    m_sys,
+                    m_id,
+                    COUNT(DISTINCT target_id) FILTER (WHERE target_id IS NOT NULL) AS distinct_targets,
+                    COUNT(*) FILTER (WHERE target_id IS NULL) AS unresolved_count
+                FROM mention_targets
+                GROUP BY entity_kind, m_sys, m_id
+            ),
+            -- Pairs already having an active unretracted judgement in base.
+            base_active_pairs AS (
+                SELECT entity_kind, left_source_system, left_source_identifier, right_source_system, right_source_identifier,
+                       judgement_id, judgement
+                FROM base_judgements
+                WHERE retracted_at IS NULL
+            ),
+            -- Pairs with conflicting active verdicts inside the incoming connector batch itself.
+            batch_conflicting_pairs AS (
+                SELECT entity_kind, left_source_system, left_source_identifier, right_source_system, right_source_identifier
+                FROM j_res
+                WHERE retracted_at IS NULL
+                GROUP BY entity_kind, left_source_system, left_source_identifier, right_source_system, right_source_identifier
+                HAVING COUNT(DISTINCT judgement) > 1
+            )
+            SELECT
+                jr.*,
+                {_grade_rank_sql('jr.evidence_grade')} AS grade_rank,
+                CASE
+                    -- Exact existing base judgement_id already verified immutable above -> skip duplicate insert.
+                    WHEN EXISTS (SELECT 1 FROM base_judgements AS bj WHERE bj.judgement_id = jr.judgement_id)
+                        THEN 'skip_existing'
+                    -- Conflicting active verdicts for the same pair in this batch.
+                    WHEN jr.retracted_at IS NULL AND EXISTS (
+                        SELECT 1 FROM batch_conflicting_pairs AS bcp
+                        WHERE bcp.entity_kind = jr.entity_kind
+                          AND bcp.left_source_system = jr.left_source_system
+                          AND bcp.left_source_identifier = jr.left_source_identifier
+                          AND bcp.right_source_system = jr.right_source_system
+                          AND bcp.right_source_identifier = jr.right_source_identifier
+                    )
+                        THEN 'quarantine:conflicting active judgements in batch for pair'
+                    -- Pair already has a different active judgement in base.
+                    WHEN jr.retracted_at IS NULL AND EXISTS (
+                        SELECT 1 FROM base_active_pairs AS bp
+                        WHERE bp.entity_kind = jr.entity_kind
+                          AND bp.left_source_system = jr.left_source_system
+                          AND bp.left_source_identifier = jr.left_source_identifier
+                          AND bp.right_source_system = jr.right_source_system
+                          AND bp.right_source_identifier = jr.right_source_identifier
+                    )
+                        THEN 'quarantine:active judgement already exists for pair'
+                    -- Active positive judgement checks (Addendum #2 fail-closed!).
+                    WHEN jr.retracted_at IS NULL AND jr.judgement = 'positive' AND (
+                        EXISTS (
+                            SELECT 1 FROM open_held_keys AS oh
+                            WHERE oh.entity_kind = jr.entity_kind
+                              AND ((oh.source_system = jr.left_source_system AND oh.source_identifier = jr.left_source_identifier)
+                                OR (oh.source_system = jr.right_source_system AND oh.source_identifier = jr.right_source_identifier))
+                        )
+                    )
+                        THEN 'quarantine:open held review_queue row blocks positive judgement'
+                    WHEN jr.retracted_at IS NULL AND jr.judgement = 'positive' AND (
+                        EXISTS (
+                            SELECT 1 FROM active_negatives AS n
+                            WHERE n.entity_kind = jr.entity_kind
+                              AND n.src_system = jr.left_source_system AND n.src_identifier = jr.left_source_identifier
+                              AND n.opp_system = jr.right_source_system AND n.opp_identifier = jr.right_source_identifier
+                        )
+                        OR (
+                            (jr.l_is_mention <> jr.r_is_mention)
+                            AND (CASE WHEN jr.l_is_mention THEN jr.right_entity_id ELSE jr.left_entity_id END) IS NOT NULL
+                            AND EXISTS (
+                                SELECT 1 FROM active_negatives AS n
+                                JOIN merged_anchor_res AS opp
+                                  ON opp.entity_kind = n.entity_kind
+                                 AND opp.source_system = n.opp_system
+                                 AND opp.source_identifier = n.opp_identifier
+                                WHERE n.entity_kind = jr.entity_kind
+                                  AND n.src_system = (CASE WHEN jr.l_is_mention THEN jr.left_source_system ELSE jr.right_source_system END)
+                                  AND n.src_identifier = (CASE WHEN jr.l_is_mention THEN jr.left_source_identifier ELSE jr.right_source_identifier END)
+                                  AND opp.entity_id = (CASE WHEN jr.l_is_mention THEN jr.right_entity_id ELSE jr.left_entity_id END)
+                            )
+                        )
+                        OR (
+                            NOT jr.l_is_mention AND NOT jr.r_is_mention
+                            AND jr.left_entity_id IS NOT NULL AND jr.right_entity_id IS NOT NULL
+                            AND EXISTS (
+                                SELECT 1 FROM active_negatives AS n
+                                JOIN merged_anchor_res AS nl
+                                  ON nl.entity_kind = n.entity_kind AND nl.source_system = n.src_system AND nl.source_identifier = n.src_identifier
+                                JOIN merged_anchor_res AS nr
+                                  ON nr.entity_kind = n.entity_kind AND nr.source_system = n.opp_system AND nr.source_identifier = n.opp_identifier
+                                WHERE n.entity_kind = jr.entity_kind
+                                  AND nl.entity_id = jr.left_entity_id AND nr.entity_id = jr.right_entity_id
+                            )
+                        )
+                    )
+                        THEN 'quarantine:unretracted negative judgement blocks positive judgement'
+                    -- Mention positive: must resolve cleanly to exactly 1 target, zero unresolved.
+                    WHEN jr.retracted_at IS NULL AND jr.judgement = 'positive' AND (jr.l_is_mention <> jr.r_is_mention) AND (
+                        EXISTS (
+                            SELECT 1 FROM mention_stats AS ms
+                            WHERE ms.entity_kind = jr.entity_kind
+                              AND ms.m_sys = CASE WHEN jr.l_is_mention THEN jr.left_source_system ELSE jr.right_source_system END
+                              AND ms.m_id = CASE WHEN jr.l_is_mention THEN jr.left_source_identifier ELSE jr.right_source_identifier END
+                              AND (ms.distinct_targets > 1 OR ms.unresolved_count > 0)
+                        )
+                    )
+                        THEN 'quarantine:multi-target or unresolved mention positive judgement conflict'
+                    -- P1-3(c): Unconditional endpoint-existence and non-double-mention constraints (guard:identity-targets-resolve)
+                    -- apply REGARDLESS of retracted_at for positive, unsure, and negative judgements!
+                    WHEN jr.l_is_mention AND jr.r_is_mention
+                        THEN 'quarantine:both sides of judgement are mention systems'
+                    WHEN jr.judgement = 'positive' AND NOT jr.l_is_mention AND NOT jr.r_is_mention
+                         AND (jr.left_entity_id IS NULL OR jr.right_entity_id IS NULL)
+                        THEN 'quarantine:positive judgement references unindexed side'
+                    WHEN jr.judgement = 'positive' AND (jr.l_is_mention <> jr.r_is_mention)
+                         AND (CASE WHEN jr.l_is_mention THEN jr.right_entity_id ELSE jr.left_entity_id END) IS NULL
+                        THEN 'quarantine:mention positive judgement has unindexed target side'
+                    -- Active non-mention positive: both sides must resolve to the SAME entity (guard:positive-judgement-applied).
+                    WHEN jr.retracted_at IS NULL AND jr.judgement = 'positive' AND NOT jr.l_is_mention AND NOT jr.r_is_mention
+                         AND jr.left_entity_id <> jr.right_entity_id
+                        THEN 'quarantine:non-mention positive judgement endpoints belong to distinct entities'
+                    -- Unsure requires both sides indexed (or one mention side opposite one indexed side).
+                    WHEN jr.judgement = 'unsure' AND NOT jr.l_is_mention AND NOT jr.r_is_mention
+                         AND (jr.left_entity_id IS NULL OR jr.right_entity_id IS NULL)
+                        THEN 'quarantine:unsure judgement references unindexed side'
+                    WHEN jr.judgement = 'unsure' AND (jr.l_is_mention <> jr.r_is_mention)
+                         AND (CASE WHEN jr.l_is_mention THEN jr.right_entity_id ELSE jr.left_entity_id END) IS NULL
+                        THEN 'quarantine:mention unsure judgement has unindexed target side'
+                    -- Negative requires at least one side indexed (guard:identity-targets-resolve) and cannot contradict
+                    -- two sides already assigned to the same entity (guard:merge-across-negative-judgement).
+                    WHEN jr.judgement = 'negative' AND jr.left_entity_id IS NULL AND jr.right_entity_id IS NULL
+                        THEN 'quarantine:negative judgement has neither side indexed'
+                    WHEN jr.retracted_at IS NULL AND jr.judgement = 'negative'
+                         AND jr.left_entity_id IS NOT NULL AND jr.right_entity_id IS NOT NULL
+                         AND jr.left_entity_id = jr.right_entity_id
+                        THEN 'quarantine:negative judgement contradicts existing same-entity assignment'
+                    ELSE 'admit'
+                END AS eval_status
+            FROM j_res AS jr
+            """
+        )
+
+        # Admitted judgements with least-public audience narrowing (P0-1: guard:judgement-audience-within-participants
+        # forbids publishable mention judgements because mention keys are never in entity_identifiers).
+        con.execute(
+            """
+            CREATE TEMP TABLE admitted_judgements AS
+            SELECT
+                j.judgement_id,
+                j.entity_kind,
+                j.left_source_system,
+                j.left_source_identifier,
+                j.right_source_system,
+                j.right_source_identifier,
+                j.judgement,
+                j.evidence_grade,
+                j.method_version,
+                j.actor,
+                j.created_at,
+                j.retracted_at,
+                j.rationale,
+                CASE
+                    WHEN j.requested_audience = 'publishable'
+                     AND j.retracted_at IS NULL
+                     AND j.judgement = 'positive'
+                     AND NOT j.l_is_mention
+                     AND NOT j.r_is_mention
+                     AND sl.audience = 'publishable'
+                     AND sr.audience = 'publishable'
+                    THEN 'publishable'
+                    ELSE 'internal_evidence_only'
+                END AS audience
+            FROM conn_judgements_eval AS j
+            LEFT JOIN merged_spine AS sl ON sl.entity_kind = j.entity_kind AND sl.entity_id = j.left_entity_id
+            LEFT JOIN merged_spine AS sr ON sr.entity_kind = j.entity_kind AND sr.entity_id = j.right_entity_id
+            WHERE j.eval_status = 'admit'
+            QUALIFY ROW_NUMBER() OVER (
+                PARTITION BY
+                    CASE
+                        WHEN j.retracted_at IS NULL
+                        THEN j.entity_kind || '|' || j.left_source_system || '|' || j.left_source_identifier
+                             || '|' || j.right_source_system || '|' || j.right_source_identifier
+                        ELSE j.judgement_id
+                    END
+                ORDER BY j.grade_rank ASC, j.created_at ASC, j.judgement_id ASC
+            ) = 1
+            """
+        )
+
+        # Prevent duplicate active pairs within the incoming batch itself (keep strongest if identical pair+verdict,
+        # or quarantine if conflicting verdicts within batch).
+        con.execute(
+            f"""
+            CREATE TEMP TABLE quarantined_judgement_queue AS
+            SELECT
+                'rq-' || substr(sha256(concat_ws('|',
+                    {_sql_quote(_CONFLICT_CATEGORY)},
+                    j.entity_kind,
+                    j.left_source_system,
+                    j.left_source_identifier,
+                    j.right_source_system,
+                    j.right_source_identifier,
+                    j.method_version,
+                    j.locator
+                )), 1, 16) AS queue_id,
+                {_sql_quote(_CONFLICT_CATEGORY)} AS category,
+                substr(j.eval_status, 12) AS reason,
+                j.entity_kind,
+                j.left_source_system,
+                j.left_source_identifier,
+                j.right_source_system,
+                j.right_source_identifier,
+                j.judgement AS proposed,
+                j.evidence_grade,
+                j.method_version,
+                j.locator,
+                COALESCE(j.rationale, j.eval_status) AS detail,
+                j.source_sha256,
+                'held' AS disposition,
+                {_sql_quote(_CONFLICT_RULING)} AS ruling
+            FROM conn_judgements_eval AS j
+            WHERE starts_with(j.eval_status, 'quarantine:')
+            QUALIFY ROW_NUMBER() OVER (PARTITION BY queue_id ORDER BY j.locator ASC) = 1
+            """
+        )
+
+        con.execute(
+            """
+            CREATE TEMP TABLE merged_judgements AS
+            SELECT
+                judgement_id, entity_kind, left_source_system, left_source_identifier,
+                right_source_system, right_source_identifier, judgement, evidence_grade,
+                method_version, actor, created_at, retracted_at, rationale, audience
+            FROM base_judgements
+            UNION ALL
+            SELECT
+                judgement_id, entity_kind, left_source_system, left_source_identifier,
+                right_source_system, right_source_identifier, judgement, evidence_grade,
+                method_version, actor, created_at, retracted_at, rationale, audience
+            FROM admitted_judgements
+            """
+        )
+
+        # Merge review_queue preserving ALL base rows verbatim + connector queue rows + quarantined rows.
+        con.execute(
+            """
+            CREATE TEMP TABLE merged_review_queue AS
+            WITH combined AS (
+                SELECT *, 0 AS _prio FROM base_review_queue
+                UNION ALL
+                SELECT *, 1 AS _prio FROM conn_queue_norm
+                UNION ALL
+                SELECT *, 2 AS _prio FROM quarantined_obs_queue
+                UNION ALL
+                SELECT *, 3 AS _prio FROM quarantined_id_claim_queue
+                UNION ALL
+                SELECT *, 4 AS _prio FROM quarantined_judgement_queue
+            )
+            SELECT
+                queue_id, category, reason, entity_kind, left_source_system, left_source_identifier,
+                right_source_system, right_source_identifier, proposed, evidence_grade,
+                method_version, locator, detail, source_sha256, disposition, ruling
+            FROM combined
+            QUALIFY ROW_NUMBER() OVER (PARTITION BY queue_id ORDER BY _prio ASC) = 1
+            """
+        )
+
+        # ------------------------------------------------------------------
+        # Stage 4D: Entity Matches (for newly admitted current identifiers
+        # & newly minted current entities; agrees with entity-identifiers)
+        # ------------------------------------------------------------------
+        con.execute(
+            f"""
+            CREATE TEMP TABLE new_matches AS
+            SELECT
+                'm-' || ne.anchor_system || '-' || substr(sha256(
+                    ne.entity_kind || '|' || ne.anchor_system || '|' || ne.anchor_identifier || '|' || ne.entity_id
+                ), 1, 16) AS match_id,
+                ne.entity_id,
+                ne.entity_kind,
+                ne.anchor_system AS source_system,
+                ne.anchor_identifier AS source_key,
+                'direct_anchor' AS match_method,
+                CAST(1.0 AS DOUBLE) AS confidence,
+                CAST(NULL AS VARCHAR) AS override_id,
+                CAST(NULL AS VARCHAR) AS judgement_id,
+                {_sql_quote(DIRECT_ANCHOR_EVIDENCE_GRADE)} AS evidence_grade,
+                {_sql_quote(DIRECT_ANCHOR_METHOD_VERSION)} AS method_version
+            FROM new_entities AS ne
+            WHERE ne.status IN ('active', 'inactive')
+            UNION ALL
+            SELECT
+                'm-' || a.source_system || '-' || substr(sha256(
+                    a.entity_kind || '|' || a.source_system || '|' || a.source_identifier || '|' || a.entity_id
+                ), 1, 16) AS match_id,
+                a.entity_id,
+                a.entity_kind,
+                a.source_system,
+                a.source_identifier AS source_key,
+                'connector_claim' AS match_method,
+                {_grade_conf_sql('a.evidence_grade')} AS confidence,
+                CAST(NULL AS VARCHAR) AS override_id,
+                CAST(NULL AS VARCHAR) AS judgement_id,
+                a.evidence_grade,
+                a.method_version
+            FROM admitted_id_claims AS a
+            JOIN merged_spine AS s ON s.entity_kind = a.entity_kind AND s.entity_id = a.entity_id
+            WHERE a.existing_owner_id IS NULL
+              AND s.status IN ('active', 'inactive')
+              AND (a.valid_from IS NULL OR a.valid_from <= {as_of_sql})
+              AND (a.valid_through IS NULL OR a.valid_through >= {as_of_sql})
+              AND NOT EXISTS (
+                  SELECT 1 FROM new_entities AS ne
+                  WHERE ne.entity_kind = a.entity_kind
+                    AND ne.anchor_system = a.source_system
+                    AND ne.anchor_identifier = a.source_identifier
+              )
+            """
+        )
+
+        con.execute(
+            """
+            CREATE TEMP TABLE merged_matches AS
+            WITH combined AS (
+                SELECT *, 0 AS _prio FROM base_matches
+                UNION ALL
+                SELECT *, 1 AS _prio FROM new_matches
+            )
+            SELECT
+                match_id, entity_id, entity_kind, source_system, source_key,
+                match_method, confidence, override_id, judgement_id, evidence_grade, method_version
+            FROM combined
+            QUALIFY ROW_NUMBER() OVER (PARTITION BY match_id ORDER BY _prio ASC) = 1
+            """
+        )
+
+        # ------------------------------------------------------------------
+        # Stage 4E: Entity Labels (base + new entity canonical + label_claim)
+        # ------------------------------------------------------------------
+        con.execute(
+            """
+            CREATE TEMP TABLE resolved_label_claims AS
+            SELECT
+                ar.entity_id,
+                s.audience AS entity_audience,
+                l.label_kind,
+                l.label,
+                l.tenure,
+                l.entity_kind,
+                l.valid_from,
+                l.valid_through,
+                l._export_tier
+            FROM conn_lbl AS l
+            LEFT JOIN merged_anchor_res AS ar
+              ON ar.entity_kind = l.entity_kind
+             AND ar.source_system = l.anchor_system
+             AND ar.source_identifier = l.anchor_identifier
+            LEFT JOIN merged_spine AS s
+              ON s.entity_kind = ar.entity_kind
+             AND s.entity_id = ar.entity_id
+            """
+        )
+        unresolved_labels = con.execute(
+            "SELECT COUNT(*) FROM resolved_label_claims WHERE entity_id IS NULL"
+        ).fetchone()[0]
+        if unresolved_labels:
+            raise ConnectorEngineError(
+                f"{unresolved_labels} label_claim row(s) reference an unresolved anchor"
+            )
+        # P1-2: linked/entity-labels carries no audience column; an enclave_only label targeting a
+        # publishable entity would leak enclave text directly into public entity_labels!
+        enclave_pub_labels = con.execute(
+            """
+            SELECT COUNT(*) FROM resolved_label_claims
+            WHERE _export_tier = 'enclave_only' AND entity_audience = 'publishable'
+            """
+        ).fetchone()[0]
+        if enclave_pub_labels:
+            raise StatutoryWallViolationError(
+                f"enclave_only label_claim cannot target publishable entity ({enclave_pub_labels} row(s))"
+            )
+
+        con.execute(
+            """
+            CREATE TEMP TABLE merged_labels AS
+            WITH combined AS (
+                SELECT entity_id, label_kind, label, tenure, entity_kind, valid_from, valid_through, 0 AS _prio
+                FROM base_labels
+                UNION ALL
+                SELECT
+                    entity_id,
+                    'canonical' AS label_kind,
+                    canonical_name AS label,
+                    CAST(0 AS BIGINT) AS tenure,
+                    entity_kind,
+                    CAST(NULL AS DATE) AS valid_from,
+                    CAST(NULL AS DATE) AS valid_through,
+                    1 AS _prio
+                FROM new_entities
+                UNION ALL
+                SELECT entity_id, label_kind, label, tenure, entity_kind, valid_from, valid_through, 2 AS _prio
+                FROM resolved_label_claims
+            )
+            SELECT entity_id, label_kind, label, tenure, entity_kind, valid_from, valid_through
+            FROM combined
+            QUALIFY ROW_NUMBER() OVER (
+                PARTITION BY entity_id, label_kind, label, tenure
+                ORDER BY _prio ASC
+            ) = 1
+            """
+        )
+
+        # Verify label tenures remain disjoint (guard:label-tenures-disjoint).
+        label_overlap = con.execute(
+            """
+            SELECT COUNT(*) FROM merged_labels AS a
+            JOIN merged_labels AS b
+              ON b.entity_id = a.entity_id
+             AND b.label_kind = a.label_kind
+             AND b.label = a.label
+             AND b.tenure > a.tenure
+            WHERE COALESCE(a.valid_through, DATE '9999-12-31') >= COALESCE(b.valid_from, DATE '0001-01-01')
+              AND COALESCE(b.valid_through, DATE '9999-12-31') >= COALESCE(a.valid_from, DATE '0001-01-01')
+            """
+        ).fetchone()[0]
+        if label_overlap:
+            raise ConnectorEngineError(f"label_claim introduces {label_overlap} overlapping label tenure(s)")
+
+        # Verify each entity still has exactly one current canonical label matching canonical_name.
+        bad_canonical_labels = con.execute(
+            f"""
+            SELECT COUNT(*) FROM merged_spine AS s
+            LEFT JOIN (
+                SELECT entity_kind, entity_id, MIN(label) AS label, COUNT(*) AS n
+                FROM merged_labels
+                WHERE label_kind = 'canonical'
+                  AND (valid_from IS NULL OR valid_from <= {as_of_sql})
+                  AND (valid_through IS NULL OR valid_through >= {as_of_sql})
+                GROUP BY entity_kind, entity_id
+            ) AS l ON l.entity_kind = s.entity_kind AND l.entity_id = s.entity_id
+            WHERE l.n IS NULL OR l.n <> 1 OR l.label <> s.canonical_name
+            """
+        ).fetchone()[0]
+        if bad_canonical_labels:
+            raise ConnectorEngineError(
+                f"label_claim violates canonical-label agreement on {bad_canonical_labels} entity(ies)"
+            )
+
+        # ------------------------------------------------------------------
+        # Stage 4F: Entity Relationships + Relationship Mentions (DuckDB key/ID
+        # derivation + least-public audience narrowing)
+        # ------------------------------------------------------------------
+        con.execute(
+            f"""
+            CREATE TEMP VIEW pub_rel_endpoints AS
+            WITH direct_pub AS (
+                SELECT i.source_system, i.source_identifier
+                FROM merged_anchor_res AS i
+                JOIN merged_spine AS s ON s.entity_kind = i.entity_kind AND s.entity_id = i.entity_id
+                WHERE (i.valid_from IS NULL OR i.valid_from <= {as_of_sql})
+                  AND (i.valid_through IS NULL OR i.valid_through >= {as_of_sql})
+                GROUP BY i.source_system, i.source_identifier
+                HAVING MIN(COALESCE(s.audience, '')) = 'publishable'
+                   AND MAX(COALESCE(s.audience, '')) = 'publishable'
+                   AND MIN(COALESCE(i.id_audience, '')) = 'publishable'
+                   AND MAX(COALESCE(i.id_audience, '')) = 'publishable'
+            ),
+            mention_j AS (
+                SELECT right_source_system AS source_system, right_source_identifier AS source_identifier,
+                       left_source_system AS other_system, left_source_identifier AS other_identifier
+                FROM merged_judgements
+                WHERE retracted_at IS NULL AND judgement = 'positive'
+                  AND right_source_system IN ({mentions_in})
+                UNION ALL
+                SELECT left_source_system, left_source_identifier, right_source_system, right_source_identifier
+                FROM merged_judgements
+                WHERE retracted_at IS NULL AND judgement = 'positive'
+                  AND left_source_system IN ({mentions_in})
+            ),
+            mention_pub AS (
+                SELECT m.source_system, m.source_identifier
+                FROM mention_j AS m
+                JOIN merged_anchor_res AS i
+                  ON i.source_system = m.other_system AND i.source_identifier = m.other_identifier
+                JOIN merged_spine AS s ON s.entity_kind = i.entity_kind AND s.entity_id = i.entity_id
+                WHERE (i.valid_from IS NULL OR i.valid_from <= {as_of_sql})
+                  AND (i.valid_through IS NULL OR i.valid_through >= {as_of_sql})
+                GROUP BY m.source_system, m.source_identifier
+                HAVING MIN(COALESCE(s.audience, '')) = 'publishable'
+                   AND MAX(COALESCE(s.audience, '')) = 'publishable'
+                   AND MIN(COALESCE(i.id_audience, '')) = 'publishable'
+                   AND MAX(COALESCE(i.id_audience, '')) = 'publishable'
+            )
+            SELECT source_system, source_identifier FROM direct_pub
+            UNION
+            SELECT source_system, source_identifier FROM mention_pub
+            """
+        )
+
+        con.execute(
+            f"""
+            CREATE TEMP TABLE new_relationships AS
+            WITH keyed AS (
+                SELECT
+                    (r.subject_system || ':' || replace(replace(r.subject_identifier, '%', '%25'), '|', '%7C')
+                     || '|' || r.relationship_type || '|'
+                     || r.object_system || ':' || replace(replace(r.object_identifier, '%', '%25'), '|', '%7C')) AS relationship_key,
+                    r.*
+                FROM conn_rel AS r
+            )
+            SELECT
+                'rel-' || substr(sha256(
+                    k.relationship_key || chr(31) || k.asserted_by || chr(31) || strftime(k.valid_from, '%Y-%m-%d')
+                ), 1, 16) AS relationship_id,
+                k.relationship_key,
+                k.relationship_type,
+                k.subject_kind,
+                k.subject_system,
+                k.subject_identifier,
+                k.object_kind,
+                k.object_system,
+                k.object_identifier,
+                k.valid_from,
+                k.valid_through,
+                k.validity_basis,
+                k.first_observed_on,
+                k.last_observed_on,
+                k.observation_count,
+                k.role_detail,
+                k.asserted_by,
+                k.method_version,
+                k.evidence_locator,
+                k.assertion_basis,
+                CASE
+                    WHEN k._export_tier = 'enclave_only' THEN 'internal_evidence_only'
+                    WHEN k.audience <> 'publishable' THEN 'internal_evidence_only'
+                    WHEN k.relationship_type NOT IN ({pub_rel_types_in}) THEN 'internal_evidence_only'
+                    WHEN {disputed_hearing_target('k')} THEN 'internal_evidence_only'
+                    WHEN ps.source_identifier IS NOT NULL AND po.source_identifier IS NOT NULL THEN 'publishable'
+                    ELSE 'internal_evidence_only'
+                END AS audience,
+                k.source_sha256,
+                k.subject_mention_text,
+                k.object_mention_text
+            FROM keyed AS k
+            LEFT JOIN pub_rel_endpoints AS ps
+              ON ps.source_system = k.subject_system AND ps.source_identifier = k.subject_identifier
+            LEFT JOIN pub_rel_endpoints AS po
+              ON po.source_system = k.object_system AND po.source_identifier = k.object_identifier
+            QUALIFY ROW_NUMBER() OVER (
+                PARTITION BY k.relationship_key, k.asserted_by, k.valid_from
+                ORDER BY k.evidence_locator ASC
+            ) = 1
+            """
+        )
+
+        # P2-2: Deduplicate against base_relationships BEFORE aggregating mention edge_count!
+        con.execute(
+            """
+            CREATE TEMP TABLE net_new_relationships AS
+            SELECT nr.*
+            FROM new_relationships AS nr
+            LEFT JOIN base_relationships AS br
+              ON br.relationship_key = nr.relationship_key
+             AND br.asserted_by = nr.asserted_by
+             AND br.valid_from = nr.valid_from
+            WHERE br.relationship_id IS NULL
+            """
+        )
+
+        con.execute(
+            """
+            CREATE TEMP TABLE merged_relationships AS
+            SELECT
+                relationship_id, relationship_key, relationship_type,
+                subject_kind, subject_system, subject_identifier,
+                object_kind, object_system, object_identifier,
+                valid_from, valid_through, validity_basis,
+                first_observed_on, last_observed_on, observation_count,
+                role_detail, asserted_by, method_version, evidence_locator,
+                assertion_basis, audience, source_sha256
+            FROM base_relationships
+            UNION ALL
+            SELECT
+                relationship_id, relationship_key, relationship_type,
+                subject_kind, subject_system, subject_identifier,
+                object_kind, object_system, object_identifier,
+                valid_from, valid_through, validity_basis,
+                first_observed_on, last_observed_on, observation_count,
+                role_detail, asserted_by, method_version, evidence_locator,
+                assertion_basis, audience, source_sha256
+            FROM net_new_relationships
+            """
+        )
+
+        # Extract mention endpoints strictly from deduplicated net_new_relationships -> merge into source/relationship-mentions.
+        con.execute(
+            f"""
+            CREATE TEMP TABLE new_mentions AS
+            WITH raw_m AS (
+                SELECT
+                    subject_system AS mention_system,
+                    subject_identifier AS mention_identifier,
+                    subject_mention_text AS mention_text,
+                    evidence_locator AS locator,
+                    source_sha256
+                FROM net_new_relationships
+                WHERE subject_system IN ({mentions_in})
+                UNION ALL
+                SELECT
+                    object_system AS mention_system,
+                    object_identifier AS mention_identifier,
+                    object_mention_text AS mention_text,
+                    evidence_locator AS locator,
+                    source_sha256
+                FROM net_new_relationships
+                WHERE object_system IN ({mentions_in})
+            )
+            SELECT
+                mention_system,
+                mention_identifier,
+                split_part(mention_identifier, ':', 1) AS mention_family,
+                MIN(mention_text) AS mention_text,
+                {normalized_sql('MIN(mention_text)')} AS normalized_text,
+                {_sql_quote(NAME_RULE)} AS rule_version,
+                CAST(COUNT(*) AS BIGINT) AS edge_count,
+                MIN(locator) AS locator,
+                MIN(source_sha256) AS source_sha256
+            FROM raw_m
+            GROUP BY mention_system, mention_identifier
+            """
+        )
+
+        con.execute(
+            """
+            CREATE TEMP TABLE merged_mentions AS
+            WITH combined AS (
+                SELECT *, 0 AS _prio FROM base_mentions
+                UNION ALL
+                SELECT *, 1 AS _prio FROM new_mentions
+            ),
+            summed AS (
+                SELECT
+                    mention_system,
+                    mention_identifier,
+                    SUM(edge_count) AS total_edge_count
+                FROM combined
+                GROUP BY mention_system, mention_identifier
+            )
+            SELECT
+                c.mention_system,
+                c.mention_identifier,
+                c.mention_family,
+                c.mention_text,
+                c.normalized_text,
+                c.rule_version,
+                CAST(s.total_edge_count AS BIGINT) AS edge_count,
+                c.locator,
+                c.source_sha256
+            FROM combined AS c
+            JOIN summed AS s
+              ON s.mention_system = c.mention_system
+             AND s.mention_identifier = c.mention_identifier
+            QUALIFY ROW_NUMBER() OVER (
+                PARTITION BY c.mention_system, c.mention_identifier
+                ORDER BY c._prio ASC
+            ) = 1
+            """
+        )
+
+        # ------------------------------------------------------------------
+        # Stage 4G: L0 (originals + acquisitions), L1 (bundle-identifier-claims)
+        # & provenance/l1_holder_index.parquet
+        # ------------------------------------------------------------------
+        orig_schema = pq.read_schema(base.tables["original/originals"])
+        acq_schema = pq.read_schema(base.tables["original/acquisitions"])
+        new_orig_tbl = (
+            pa.Table.from_pylist(new_originals_rows, schema=orig_schema)
+            if new_originals_rows
+            else orig_schema.empty_table()
+        )
+        new_acq_tbl = (
+            pa.Table.from_pylist(new_acquisitions_rows, schema=acq_schema)
+            if new_acquisitions_rows
+            else acq_schema.empty_table()
+        )
+        con.register("new_originals", new_orig_tbl)
+        con.register("new_acquisitions", new_acq_tbl)
+
+        con.execute(
+            """
+            CREATE TEMP TABLE merged_originals AS
+            WITH combined AS (
+                SELECT *, 0 AS _prio FROM base_originals
+                UNION ALL
+                SELECT *, 1 AS _prio FROM new_originals
+            )
+            SELECT sha256, byte_size, media_type, first_seen_at, storage_locator
+            FROM combined
+            QUALIFY ROW_NUMBER() OVER (PARTITION BY sha256 ORDER BY _prio ASC) = 1
+            """
+        )
+        con.execute(
+            """
+            CREATE TEMP TABLE merged_acquisitions AS
+            WITH combined AS (
+                SELECT *, 0 AS _prio FROM base_acquisitions
+                UNION ALL
+                SELECT *, 1 AS _prio FROM new_acquisitions
+            )
+            SELECT acquisition_id, sha256, publisher_system, source_url, http_status,
+                   provenance, publisher_date_text, fetched_at
+            FROM combined
+            QUALIFY ROW_NUMBER() OVER (PARTITION BY acquisition_id ORDER BY _prio ASC) = 1
+            """
+        )
+
+        # L1 bundle-identifier-claims for EVERY new entity anchor + EVERY connector id_claim.
+        con.execute(
+            """
+            CREATE TEMP TABLE new_l1_claims AS
+            SELECT
+                'clm-' || substr(sha256(concat_ws('|',
+                    ne._connector_name || '@' || ne._connector_version,
+                    ne.evidence_locator,
+                    ne.anchor_system,
+                    ne.anchor_identifier,
+                    ne.anchor_system,
+                    ne.anchor_identifier
+                )), 1, 16) AS claim_id,
+                ne.anchor_system AS source_system,
+                ne.anchor_identifier AS source_identifier,
+                ne.anchor_identifier AS raw_value,
+                ne.entity_kind,
+                ne.anchor_system AS holder_system,
+                ne.anchor_identifier AS holder_identifier,
+                ne._connector_name || '@' || ne._connector_version AS claim_source,
+                CAST(NULL AS VARCHAR) AS upstream_status,
+                CAST(NULL AS DATE) AS valid_from,
+                CAST(NULL AS DATE) AS valid_through,
+                ne.evidence_locator AS locator,
+                ne.source_sha256
+            FROM new_entities AS ne
+            UNION ALL
+            SELECT
+                'clm-' || substr(sha256(concat_ws('|',
+                    c.method_version,
+                    c.evidence_locator,
+                    c.source_system,
+                    c.source_identifier,
+                    c.anchor_system,
+                    c.anchor_identifier,
+                    COALESCE(CAST(c.valid_from AS VARCHAR), 'None')
+                )), 1, 16) AS claim_id,
+                c.source_system,
+                c.source_identifier,
+                c.source_identifier AS raw_value,
+                c.entity_kind,
+                c.anchor_system AS holder_system,
+                c.anchor_identifier AS holder_identifier,
+                c.method_version AS claim_source,
+                CAST(NULL AS VARCHAR) AS upstream_status,
+                c.valid_from,
+                c.valid_through,
+                c.evidence_locator AS locator,
+                c.source_sha256
+            FROM conn_id AS c
+            """
+        )
+
+        con.execute(
+            """
+            CREATE TEMP TABLE merged_claims AS
+            WITH combined AS (
+                SELECT *, 0 AS _prio FROM base_claims
+                UNION ALL
+                SELECT *, 1 AS _prio FROM new_l1_claims
+            )
+            SELECT
+                claim_id, source_system, source_identifier, raw_value, entity_kind,
+                holder_system, holder_identifier, claim_source, upstream_status,
+                valid_from, valid_through, locator, source_sha256
+            FROM combined
+            QUALIFY ROW_NUMBER() OVER (PARTITION BY claim_id ORDER BY _prio ASC) = 1
+            """
+        )
+
+        # Update provenance/l1_holder_index.parquet (strictly base_l1_holders UNION new_l1_claims;
+        # NEVER scans source/irs-exempt-organizations-ref!).
+        merged_l1_holders = con.execute(
+            """
+            SELECT DISTINCT source_system, source_identifier, source_sha256
+            FROM (
+                SELECT source_system, source_identifier, source_sha256 FROM base_l1_holders
+                UNION ALL
+                SELECT source_system, source_identifier, source_sha256 FROM new_l1_claims
+            )
+            ORDER BY source_system, source_identifier, source_sha256
+            """
+        ).to_arrow_table()
+
+        # Optional precision gate (production snapshots only, mirroring build.py:1964).
+        seed_manifest_doc = json.loads(base.seed_manifest.read_bytes())
+        is_fixture_snapshot = bool(seed_manifest_doc.get("fixtureOnly"))
+        if options.run_precision_gate and not is_fixture_snapshot:
+            from spicyentities.precision import precision_gate
+
+            person_pos_judgements = con.execute(
+                """
+                SELECT
+                    judgement_id, entity_kind, left_source_system, left_source_identifier,
+                    right_source_system, right_source_identifier, judgement, evidence_grade,
+                    method_version, actor, created_at, retracted_at, rationale, audience
+                FROM merged_judgements
+                WHERE entity_kind = 'person' AND retracted_at IS NULL AND judgement = 'positive'
+                """
+            ).to_arrow_table().to_pylist()
+            precision_gate(judgements=person_pos_judgements)
+
+        # ------------------------------------------------------------------
+        # Stage 4H: Materialize all 38 L0/L1/L2/L3 + prior/* + provenance/*
+        # ------------------------------------------------------------------
+        merged_sql_tables: dict[str, str] = {
+            "original/originals": "merged_originals",
+            "original/acquisitions": "merged_acquisitions",
+            "source/bundle-identifier-claims": "merged_claims",
+            "source/relationship-mentions": "merged_mentions",
+            "linked/people": "merged_people",
+            "linked/organizations": "merged_orgs",
+            "linked/entity-identifiers": "merged_identifiers",
+            "linked/entity-matches": "merged_matches",
+            "linked/entity-labels": "merged_labels",
+            "linked/entity-relationships": "merged_relationships",
+            "linked/entity-judgements": "merged_judgements",
+            "linked/review-queue": "merged_review_queue",
+        }
+
+        for alias, base_path in sorted(base.tables.items()):
+            dst_path = stage_dir / "tables" / f"{alias}.parquet"
+            sql_table = merged_sql_tables.get(alias)
+            if sql_table is None:
+                _copy_file_verbatim(base_path, dst_path)
+            else:
+                target_schema = pq.read_schema(base_path)
+                out_table = con.execute(f"SELECT * FROM {sql_table}").to_arrow_table()
+                _write_aligned_parquet(out_table, target_schema, dst_path)
+
+        # Copy prior comparands verbatim so guard:judgement-history-preserved and
+        # guard:settled-queue-rows-preserved compare against the frozen base snapshot!
+        _copy_file_verbatim(base.prior_judgements, stage_dir / "prior/entity-judgements.parquet")
+        _copy_file_verbatim(base.prior_review_queue, stage_dir / "prior/review-queue.parquet")
+
+        # Write updated l1_holder_index.parquet & seed-manifest.json.
+        _write_aligned_parquet(
+            merged_l1_holders,
+            L1_HOLDER_INDEX_SCHEMA,
+            stage_dir / "provenance/l1_holder_index.parquet",
+        )
+        _copy_file_verbatim(base.seed_manifest, stage_dir / "provenance/seed-manifest.json")
+
+        _commit_stage_dir(stage_dir, output_dir)
+    except BaseException:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
+    finally:
+        con.close()
+
+    merged_source_specs = tuple([*(dict(s) for s in base.manifest.source_specs), *new_source_specs])
+    return EngineBuildResult(
+        tables_dir=output_dir / "tables",
+        source_specs=merged_source_specs,
+        connector_summaries=tuple(connector_summaries),
+        l1_holder_index_path=output_dir / "provenance/l1_holder_index.parquet",
+    )
+
+
+__all__ = [
+    "ConnectorEngineError",
+    "ConnectorRegistrationError",
+    "EngineBuildResult",
+    "EngineOptions",
+    "StatutoryWallViolationError",
+    "UnissuedAnchorError",
+    "run_connectors",
+]

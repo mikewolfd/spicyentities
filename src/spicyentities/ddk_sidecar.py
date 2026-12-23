@@ -101,6 +101,14 @@ STATUTORY_BOUNDARIES_DISCLOSURE = (
     "prohibited and excluded."
 )
 
+# The same boundaries in plain words, for readers of each dataset's page.
+PUBLIC_BOUNDARIES = (
+    "Only publishable records are here. Private individuals, hearing witnesses whose identity "
+    "hasn't been approved, rejected or withdrawn matches, and records still being reviewed are left "
+    "out. Campaign contributions (52 U.S.C. 30111(a)(4)) and personal financial disclosures "
+    "(5 U.S.C. 13107) are never included."
+)
+
 # Forbidden internal / non-public dataset names and aliases that MUST NEVER appear in the sidecar.
 # Note: non-sensitive public government bulk registries in PUBLIC_L1_SOURCE_META may appear as
 # metadata-only L1 provenance datasets in catalog.ddk.json, but are STILL strictly refused in
@@ -136,9 +144,11 @@ class PublicTableMeta:
     origin: str
     title: str
     purpose: str
+    row_meaning: str
     usage: str
     limitations: str
     caution_summary: str
+    technical_notes: str
     publisher_name: str = "SpicyEntities civic entity catalog"
     hosted_parquet: bool = True
 
@@ -151,25 +161,31 @@ PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
         layer="linked",
         role="derived",
         origin="rule",
-        title="Publishable civic people",
+        title="People in public life",
         purpose=(
+            "Members of Congress, federal judges, nominees, federal candidates, registered lobbyists and "
+            "some hearing witnesses, each with one ID that stays the same across datasets. Private "
+            "individuals are left out."
+        ),
+        row_meaning="One person.",
+        usage="Use the person's ID to connect records. Two different people can share a name.",
+        limitations=(
+            "A person missing here may still hold or have held public office."
+            f" {PUBLIC_BOUNDARIES}"
+        ),
+        caution_summary="Private individuals are left out, and a missing person may simply not have been added.",
+        technical_notes=(
             "Canonical person spine for publishable public officials, legislators, Senate-nominated "
             "executive officials, Article III and non-Article-III federal judges, public FEC federal "
             "candidates, registered Senate LDA lobbyists, and owner-ratified, audited official, or "
             "corroborated public-official and repeat congressional hearing witnesses (hearing_witness, "
-            "owner-witness-publication@2026-12-08-v3) keyed by opaque issued person_id values."
+            "owner-witness-publication@2026-12-08-v3) keyed by opaque issued person_id values. Look up a "
+            "person by person_id (sorted ascending for fast HTTPS Parquet range pruning) or join from "
+            "entity-identifiers and person-crosswalk to resolve external registry IDs. Contains only "
+            "audience='publishable' people; private citizens, uncorroborated 1-hearing private witnesses,"
+            " unratified or quarantined witnesses, SEC reporting owners, commenters, and clinicians are "
+            "withheld."
         ),
-        usage=(
-            "Look up a person by person_id (sorted ascending for fast HTTPS Parquet range pruning) "
-            "or join from entity-identifiers and person-crosswalk to resolve external registry IDs."
-        ),
-        limitations=(
-            f"Contains only audience='publishable' people; private citizens, uncorroborated 1-hearing "
-            f"private witnesses, unratified or quarantined witnesses, SEC reporting owners, commenters, "
-            f"and clinicians are withheld. "
-            f"{STATUTORY_BOUNDARIES_DISCLOSURE}"
-        ),
-        caution_summary="Publishable public officials, federal candidates, registered lobbyists, and ratified/official/corroborated repeat witnesses only; uncorroborated private individuals are omitted.",
     ),
     "organizations": PublicTableMeta(
         table_name="organizations",
@@ -178,38 +194,110 @@ PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
         layer="linked",
         role="derived",
         origin="rule",
-        title="Publishable civic and federal organizations",
+        title="Organizations in public life",
         purpose=(
-            "Canonical organization spine covering federal agencies, congressional committees, "
-            "federal courts, SAM.gov registrants, SEC filers, FEC political committees, lobbying "
-            "firms, schools, and FDIC-insured institutions keyed by opaque org_id values."
+            "Federal agencies, congressional committees, courts, companies, nonprofits, political "
+            "committees and others, each with one ID that stays the same across datasets. A missing "
+            "organization may simply not have been added."
         ),
+        row_meaning="One organization.",
+        usage="Use the organization's ID to connect records. Different organizations can share a name.",
+        limitations=(
+            "Smaller offices that haven't been confirmed are also left out."
+            f" {PUBLIC_BOUNDARIES}"
+        ),
+        caution_summary="Built from saved copies of federal lists, so recent changes may not show yet.",
+        technical_notes=(
+            "Canonical organization spine covering federal agencies, congressional committees, federal "
+            "courts, SAM.gov registrants, SEC filers, FEC political committees, lobbying firms, schools, "
+            "and FDIC-insured institutions keyed by opaque org_id values. Filter by org_id, org_kind, "
+            "state, or parent_org_id, or join via entity-identifiers and organization-crosswalk to bridge"
+            " UEI, CIK, EIN, agency codes, and FEC committees. Contains only audience='publishable' "
+            "organizations; provisional sub-units, private internal evidence entries, and constructed "
+            "fixtures are excluded."
+        ),
+    ),
+    "government_units": PublicTableMeta(
+        table_name="government_units",
+        alias="government-units",
+        catalog_id="urn:spicyentities:dataset:government-units",
+        layer="linked",
+        role="derived",
+        origin="rule",
+        title="States, counties and other government areas",
+        purpose=(
+            "States, territories, counties and statistical areas, with the state or territory each "
+            "belongs to. A statistical area is drawn for counting people and may have no government."
+        ),
+        row_meaning="One place or area.",
         usage=(
-            "Filter by org_id, org_kind, state, or parent_org_id, or join via entity-identifiers "
-            "and organization-crosswalk to bridge UEI, CIK, EIN, agency codes, and FEC committees."
+            "Check the kind of area before you treat it as a government. Some areas exist only for "
+            "counting people."
         ),
         limitations=(
-            f"Contains only audience='publishable' organizations; provisional sub-units, private "
-            f"internal evidence entries, and constructed fixtures are excluded. "
-            f"{STATUTORY_BOUNDARIES_DISCLOSURE}"
+            "Covers only reviewed Census Bureau areas and confirmed state and territorial courts."
+            f" {PUBLIC_BOUNDARIES}"
         ),
-        caution_summary="Publishable organizations from pinned federal registry captures; not a live upstream query.",
+        caution_summary="A statistical area isn't a government.",
+        technical_notes=(
+            "Government units and statistical areas with state or territorial parents. Follow gov_unit_id"
+            " through the dated unit codes and entity resolution. Limited to reviewed Census geography "
+            "and verified state and territorial courts."
+        ),
     ),
-    **{
-        spec.name: PublicTableMeta(
-            table_name=spec.name, alias=spec.name.replace("_", "-"),
-            catalog_id=f"urn:spicyentities:dataset:{spec.name.replace('_', '-')}",
-            layer="linked", role="derived", origin="rule", title=spec.name.replace("_", " ").capitalize(),
-            purpose=purpose, usage="Follow gov_unit_id through the dated unit codes and entity resolution.",
-            limitations="Limited to reviewed Census geography and verified state and territorial courts.",
-            caution_summary="Statistical areas do not establish government authority. Preserve all split successors.",
-        )
-        for spec, purpose in zip(pp.GOVERNMENT_TABLES, (
-            "Government units and statistical areas with state or territorial parents.",
-            "Dated assignments of Census and CourtListener codes to permanent IDs.",
-            "Immediate boundary changes with effective dates and observation times.",
-        ), strict=True)
-    },
+    "government_unit_codes": PublicTableMeta(
+        table_name="government_unit_codes",
+        alias="government-unit-codes",
+        catalog_id="urn:spicyentities:dataset:government-unit-codes",
+        layer="linked",
+        role="derived",
+        origin="rule",
+        title="Codes for government areas over time",
+        purpose=(
+            "The Census Bureau and CourtListener codes for each state, county or court area, with the "
+            "dates each code applied."
+        ),
+        row_meaning="One code for one place over one period.",
+        usage=(
+            "Match the date as well as the code. A code can apply to a place for only part of its "
+            "history."
+        ),
+        limitations=(
+            "Covers only reviewed Census Bureau areas and confirmed state and territorial courts."
+            f" {PUBLIC_BOUNDARIES}"
+        ),
+        caution_summary="A code can apply for only some years.",
+        technical_notes=(
+            "Dated assignments of Census and CourtListener codes to permanent IDs. Follow gov_unit_id "
+            "through the dated unit codes and entity resolution. Limited to reviewed Census geography and"
+            " verified state and territorial courts."
+        ),
+    ),
+    "government_unit_events": PublicTableMeta(
+        table_name="government_unit_events",
+        alias="government-unit-events",
+        catalog_id="urn:spicyentities:dataset:government-unit-events",
+        layer="linked",
+        role="derived",
+        origin="rule",
+        title="Boundary changes to government areas",
+        purpose=(
+            "When government areas were created, split, merged or changed, with the date each change took"
+            " effect. One change can lead to several new areas."
+        ),
+        row_meaning="One change that links one place to another.",
+        usage="When one area became several, keep every new area. No single one replaces the old area.",
+        limitations=(
+            "Covers only reviewed Census Bureau areas and confirmed state and territorial courts."
+            f" {PUBLIC_BOUNDARIES}"
+        ),
+        caution_summary="One change can lead to several new areas.",
+        technical_notes=(
+            "Immediate boundary changes with effective dates and observation times. Follow gov_unit_id "
+            "through the dated unit codes and entity resolution. Limited to reviewed Census geography and"
+            " verified state and territorial courts."
+        ),
+    ),
     "entity_resolution": PublicTableMeta(
         table_name="entity_resolution",
         alias="entity-resolution",
@@ -217,20 +305,28 @@ PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
         layer="answers",
         role="application",
         origin="rule",
-        title="Entity ID resolution and succession map",
+        title="Current status of IDs",
         purpose=(
-            "Authoritative ID-to-current-entity lookup mapping every publishable issued entity_id "
-            "to its current answering entity, one-hop redirect target, or split successors."
+            "Shows whether an ID for a person or organization is current, replaced, split or withdrawn, "
+            "and which ID to use now. An ID that was split or withdrawn has no single replacement."
         ),
+        row_meaning="One ID.",
         usage=(
-            "Filter by entity_id (primary lookup key) or current_entity_id to check whether an "
-            "opaque ID is current, redirected, split, or withdrawn as of the release date."
+            "Check the status before you use an ID. An ID that was split or withdrawn has no single "
+            "current ID."
         ),
         limitations=(
-            f"Covers only publishable entity IDs; internal_evidence_only and rekinded internal IDs "
-            f"are excluded fail-closed. {STATUTORY_BOUNDARIES_DISCLOSURE}"
+            "IDs used only inside this project are left out."
+            f" {PUBLIC_BOUNDARIES}"
         ),
-        caution_summary="Check resolution_status before joining: split and withdrawn IDs have null current_entity_id.",
+        caution_summary="IDs that were split or withdrawn have no single replacement.",
+        technical_notes=(
+            "Authoritative ID-to-current-entity lookup mapping every publishable issued entity_id to its "
+            "current answering entity, one-hop redirect target, or split successors. Filter by entity_id "
+            "(primary lookup key) or current_entity_id to check whether an opaque ID is current, "
+            "redirected, split, or withdrawn as of the release date. Covers only publishable entity IDs; "
+            "internal_evidence_only and rekinded internal IDs are excluded fail-closed."
+        ),
     ),
     "person_crosswalk": PublicTableMeta(
         table_name="person_crosswalk",
@@ -239,24 +335,31 @@ PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
         layer="answers",
         role="application",
         origin="rule",
-        title="Person cross-registry identifier crosswalk",
+        title="ID numbers for people across sources",
         purpose=(
-            "Ready-to-join projection placing each publishable person's current Bioguide ID, "
-            "FJC judge NID, CourtListener person ID, SCDB justice ID, FEC candidate ID, and NPI "
-            "alongside their canonical person_id."
+            "Matches each person to the ID numbers that Congress, the courts and the Federal Election "
+            "Commission use for them. Shows one number for each source. A person can have more."
         ),
+        row_meaning="One person.",
         usage=(
-            "Filter by bioguide_id, fjc_nid, courtlistener_person_id, scdb_justice_id, "
-            "fec_candidate_id, primary_role, or person_id to map public officials across "
-            "legislative, federal judicial, and campaign-committee registries."
+            "Some people have several ID numbers from one source. For all of them, use All ID numbers for"
+            " people and organizations."
         ),
         limitations=(
-            f"Includes direct identifiers current at as_of for publishable people. Each column "
-            f"shows the first current ID in lexical order. For all Voteview ICPSR codes and FEC "
-            f"candidate IDs, use entity-identifiers. "
-            f"{STATUTORY_BOUNDARIES_DISCLOSURE}"
+            "Shows only numbers in use on the release date, and only one for each source."
+            f" {PUBLIC_BOUNDARIES}"
         ),
-        caution_summary="Projects one current identifier per system at as_of; inspect entity-identifiers for complete ID sets.",
+        caution_summary="Shows one ID number for each source, even when a person has more.",
+        technical_notes=(
+            "Ready-to-join projection placing each publishable person's current Bioguide ID, FJC judge "
+            "NID, CourtListener person ID, SCDB justice ID, FEC candidate ID, and NPI alongside their "
+            "canonical person_id. Filter by bioguide_id, fjc_nid, courtlistener_person_id, "
+            "scdb_justice_id, fec_candidate_id, primary_role, or person_id to map public officials across"
+            " legislative, federal judicial, and campaign-committee registries. Includes direct "
+            "identifiers current at as_of for publishable people. Each column shows the first current ID "
+            "in lexical order. For all Voteview ICPSR codes and FEC candidate IDs, use entity-"
+            "identifiers."
+        ),
     ),
     "organization_crosswalk": PublicTableMeta(
         table_name="organization_crosswalk",
@@ -265,22 +368,28 @@ PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
         layer="answers",
         role="application",
         origin="rule",
-        title="Organization cross-registry identifier crosswalk",
+        title="ID numbers for organizations across sources",
         purpose=(
-            "Ready-to-join projection placing each publishable organization's current SAM UEI, "
-            "SEC CIK, EIN, Regulations.gov agency_code, Federal Register agency_id, FEC committee "
-            "ID, and Senate LDA IDs alongside its canonical org_id."
+            "Matches each organization to the ID numbers other sources use, such as SAM.gov, the SEC, the"
+            " IRS and the Federal Election Commission. Shows one number for each source. Separate "
+            "organizations can share a tax number."
         ),
-        usage=(
-            "Filter by uei, sec_cik, fec_committee_id, agency_code, agency_id, ein, or org_kind "
-            "to bridge federal agencies, companies, nonprofits, and PACs across datasets."
-        ),
+        row_meaning="One organization.",
+        usage="Don't treat two organizations as the same because they share a tax number (EIN).",
         limitations=(
-            f"EIN is exposed strictly as a crosswalk attribute and is never used as an automated "
-            f"merge key because distinct entities can share an EIN. Covers publishable "
-            f"organizations only. {STATUTORY_BOUNDARIES_DISCLOSURE}"
+            "Shows only one number for each source."
+            f" {PUBLIC_BOUNDARIES}"
         ),
-        caution_summary="EIN is a crosswalk attribute only, never a merge key; inspect entity-identifiers for multi-valued systems.",
+        caution_summary="Separate organizations can share a tax number.",
+        technical_notes=(
+            "Ready-to-join projection placing each publishable organization's current SAM UEI, SEC CIK, "
+            "EIN, Regulations.gov agency_code, Federal Register agency_id, FEC committee ID, and Senate "
+            "LDA IDs alongside its canonical org_id. Filter by uei, sec_cik, fec_committee_id, "
+            "agency_code, agency_id, ein, or org_kind to bridge federal agencies, companies, nonprofits, "
+            "and PACs across datasets. EIN is exposed strictly as a crosswalk attribute and is never used"
+            " as an automated merge key because distinct entities can share an EIN. Covers publishable "
+            "organizations only."
+        ),
     ),
     "entity_identifiers": PublicTableMeta(
         table_name="entity_identifiers",
@@ -289,23 +398,30 @@ PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
         layer="linked",
         role="derived",
         origin="rule",
-        title="Cross-registry entity identifier index",
+        title="All ID numbers for people and organizations",
         purpose=(
-            "Single authoritative identity join surface mapping every publishable "
-            "(entity_kind, source_system, source_identifier) triple across 50+ federal and civic "
-            "identifier systems to its holding person_id or org_id."
+            "Every ID number recorded for each person and organization in this catalog, from more than 50"
+            " sources, including numbers no longer in use. Dates show when each applied."
         ),
+        row_meaning="One ID number from one source.",
         usage=(
-            "Filter by source_system and source_identifier (e.g. bioguide, sam, sec, "
-            "fec_committee, regulations_gov_agency, ct_witness_appearance) or by person_id/org_id "
-            "to retrieve all current and historical external identifiers."
+            "Check the dates. Some numbers are no longer in use, and a few were later given to someone "
+            "else."
         ),
         limitations=(
-            f"Contains only identifiers owned by publishable entities; internal or quarantined "
-            f"identifier claims are omitted. Retired identifiers carry valid_through end dates. "
-            f"{STATUTORY_BOUNDARIES_DISCLOSURE}"
+            "ID numbers whose owner isn't settled are left out."
+            f" {PUBLIC_BOUNDARIES}"
         ),
-        caution_summary="Includes historical identifiers with valid_through dates; check validity window for point-in-time joins.",
+        caution_summary="Includes old ID numbers, so check the dates each one applied.",
+        technical_notes=(
+            "Single authoritative identity join surface mapping every publishable (entity_kind, "
+            "source_system, source_identifier) triple across 50+ federal and civic identifier systems to "
+            "its holding person_id or org_id. Filter by source_system and source_identifier (e.g. "
+            "bioguide, sam, sec, fec_committee, regulations_gov_agency, ct_witness_appearance) or by "
+            "person_id/org_id to retrieve all current and historical external identifiers. Contains only "
+            "identifiers owned by publishable entities; internal or quarantined identifier claims are "
+            "omitted. Retired identifiers carry valid_through end dates."
+        ),
     ),
     "entity_labels": PublicTableMeta(
         table_name="entity_labels",
@@ -314,21 +430,26 @@ PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
         layer="linked",
         role="derived",
         origin="rule",
-        title="Canonical, former, DBA, and alias entity names",
+        title="Names of people and organizations",
         purpose=(
-            "Dated name history recording canonical, doing-business-as (dba), former, short, and "
-            "alias labels for every publishable person and organization across tenures."
+            "Current, former, short and trading names for each person and organization, with dates. "
+            "Different people and groups can share a name, so use the ID to connect records."
         ),
-        usage=(
-            "Filter by entity_id (sorted ascending) or label_kind to trace agency renames, "
-            "corporate DBA names, and historical aliases without confusing names for identity keys."
-        ),
+        row_meaning="One name for one person or organization.",
+        usage="Don't use a name to connect records. Different people and organizations can share one.",
         limitations=(
-            f"Covers publishable entities only. Names are non-unique descriptive labels, never "
-            f"join keys; always join through entity-identifiers or opaque entity IDs. "
-            f"{STATUTORY_BOUNDARIES_DISCLOSURE}"
+            "Other names may exist that no source here recorded."
+            f" {PUBLIC_BOUNDARIES}"
         ),
-        caution_summary="Names are descriptive labels only, never identity keys; same-name entities remain distinct.",
+        caution_summary="Names aren't unique, so connect records by ID.",
+        technical_notes=(
+            "Dated name history recording canonical, doing-business-as (dba), former, short, and alias "
+            "labels for every publishable person and organization across tenures. Filter by entity_id "
+            "(sorted ascending) or label_kind to trace agency renames, corporate DBA names, and "
+            "historical aliases without confusing names for identity keys. Covers publishable entities "
+            "only. Names are non-unique descriptive labels, never join keys; always join through entity-"
+            "identifiers or opaque entity IDs."
+        ),
     ),
     "entity_judgements": PublicTableMeta(
         table_name="entity_judgements",
@@ -337,26 +458,31 @@ PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
         layer="linked",
         role="evidence",
         origin="rule",
-        title="Publishable positive cross-registry match judgements",
+        title="Why two records were matched",
         purpose=(
-            "Append-only provenance ledger of current, unretracted positive identity judgements "
-            "linking pairs of publishable external identifiers with RefSpec E1–E5 evidence grades, "
-            "combining deterministic rule reconcilers, owner-ratified rules, and human adjudications "
-            "(distinguished by actor and method_version)."
+            "The evidence for treating two ID numbers as the same person or organization. Most matches "
+            "were made by rules and some by a reviewer. Rejected matches aren't included."
         ),
-        usage=(
-            "Filter by left_source_system/left_source_identifier, right_source_system/"
-            "right_source_identifier, evidence_grade, actor, or judgement_id to audit why two registry "
-            "identifiers were linked to the same entity."
-        ),
+        row_meaning="One match between two ID numbers.",
+        usage="Each row says whether a rule or a person made the match, and how strong the evidence is.",
         limitations=(
-            f"Public slice includes strictly current, unretracted positive judgements where both "
-            f"endpoints belong to publishable entities; most rows come from deterministic reconciler "
-            f"rules with owner-ratified rules and human adjudications recorded under actor='owner:*'. "
-            f"Negative, unsure, retracted, and quarantined review judgements stay internal_evidence_only. "
-            f"{STATUTORY_BOUNDARIES_DISCLOSURE}"
+            "Only accepted matches still in use are here. Rejected, uncertain and withdrawn matches are "
+            "left out."
+            f" {PUBLIC_BOUNDARIES}"
         ),
-        caution_summary="Contains only current positive judgements (rule reconcilers plus owner-ratified/adjudicated rows); negative and retracted rows are withheld.",
+        caution_summary="Shows accepted matches only, not ones that were rejected or withdrawn.",
+        technical_notes=(
+            "Append-only provenance ledger of current, unretracted positive identity judgements linking "
+            "pairs of publishable external identifiers with RefSpec E1–E5 evidence grades, combining "
+            "deterministic rule reconcilers, owner-ratified rules, and human adjudications (distinguished"
+            " by actor and method_version). Filter by left_source_system/left_source_identifier, "
+            "right_source_system/right_source_identifier, evidence_grade, actor, or judgement_id to audit"
+            " why two registry identifiers were linked to the same entity. Public slice includes strictly"
+            " current, unretracted positive judgements where both endpoints belong to publishable "
+            "entities; most rows come from deterministic reconciler rules with owner-ratified rules and "
+            "human adjudications recorded under actor='owner:*'. Negative, unsure, retracted, and "
+            "quarantined review judgements stay internal_evidence_only."
+        ),
     ),
     "entity_lifecycle_events": PublicTableMeta(
         table_name="entity_lifecycle_events",
@@ -365,20 +491,25 @@ PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
         layer="linked",
         role="derived",
         origin="rule",
-        title="Dated entity lifecycle and succession events",
+        title="Changes to people and organizations",
         purpose=(
-            "Dated history of renames, merges, splits, deactivations, reactivations, and "
-            "succession transitions affecting publishable entities with source citations."
+            "When organizations and other records were renamed, merged, split or closed, with the source "
+            "for each change."
         ),
-        usage=(
-            "Filter by entity_id, event_kind, or effective_on to understand why an agency or "
-            "organization changed names, merged, split, or redirected."
-        ),
+        row_meaning="One change to one person or organization.",
+        usage="To find the ID to use today, look in Current status of IDs.",
         limitations=(
-            f"Filtered strictly to events whose entity_id and optional related_entity_id belong "
-            f"to publishable entities. {STATUTORY_BOUNDARIES_DISCLOSURE}"
+            "A change is left out when it involves a person or organization that isn't published here."
+            f" {PUBLIC_BOUNDARIES}"
         ),
-        caution_summary="Reflects documented lifecycle transitions in the pinned release; use entity-resolution for resolved current IDs.",
+        caution_summary="Shows recorded changes only, so some may be missing.",
+        technical_notes=(
+            "Dated history of renames, merges, splits, deactivations, reactivations, and succession "
+            "transitions affecting publishable entities with source citations. Filter by entity_id, "
+            "event_kind, or effective_on to understand why an agency or organization changed names, "
+            "merged, split, or redirected. Filtered strictly to events whose entity_id and optional "
+            "related_entity_id belong to publishable entities."
+        ),
     ),
     "entity_redirects": PublicTableMeta(
         table_name="entity_redirects",
@@ -387,21 +518,26 @@ PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
         layer="linked",
         role="derived",
         origin="rule",
-        title="One-hop superseded entity ID redirects",
+        title="Replaced IDs and their replacements",
         purpose=(
-            "Permanent one-hop redirect map forwarding superseded publishable entity IDs "
-            "(merged, duplicate, or rekinded) to their current answering entity ID."
+            "Connects each old ID to the ID that replaced it. IDs that were split into several aren't "
+            "here. Look for those in Current status of IDs."
         ),
-        usage=(
-            "Look up superseded_id (sorted ascending) to forward older published entity references "
-            "to current_id in a single hop."
-        ),
+        row_meaning="One old ID.",
+        usage="Look up an old ID to find the one that replaced it.",
         limitations=(
-            f"Contains only redirects where both superseded_id and current_id are publishable. "
-            f"Split entities appear in entity-lifecycle-events and entity-resolution rather than "
-            f"single-target redirects. {STATUTORY_BOUNDARIES_DISCLOSURE}"
+            "IDs that were split into several are listed in Current status of IDs instead."
+            f" {PUBLIC_BOUNDARIES}"
         ),
-        caution_summary="Single-hop redirects only; for split entities with multiple successors consult entity-resolution.",
+        caution_summary="IDs that were split into several aren't here.",
+        technical_notes=(
+            "Permanent one-hop redirect map forwarding superseded publishable entity IDs (merged, "
+            "duplicate, or rekinded) to their current answering entity ID. Look up superseded_id (sorted "
+            "ascending) to forward older published entity references to current_id in a single hop. "
+            "Contains only redirects where both superseded_id and current_id are publishable. Split "
+            "entities appear in entity-lifecycle-events and entity-resolution rather than single-target "
+            "redirects."
+        ),
     ),
     "projected_relationships": PublicTableMeta(
         table_name="projected_relationships",
@@ -410,26 +546,36 @@ PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
         layer="answers",
         role="application",
         origin="rule",
-        title="Publishable standing civic and corporate relationships",
+        title="Connections between people and organizations",
         purpose=(
+            "Who holds which role and who is tied to whom, such as committee members, appointees, "
+            "lobbying clients and parent companies. Campaign contributions and personal finances are left"
+            " out."
+        ),
+        row_meaning="One connection between two people or organizations.",
+        usage=(
+            "Check the dates and whether the connection is current. Sources can disagree, and rows that "
+            "conflict are marked."
+        ),
+        limitations=(
+            "A connection is listed only when both sides are published here. No payments of any kind are "
+            "included."
+            f" {PUBLIC_BOUNDARIES}"
+        ),
+        caution_summary="Shows roles and ties only, never money.",
+        technical_notes=(
             "Standing role, membership, Senate-confirmed appointment, revolving-door covered-position, "
             "committee, lobbying representation, sponsorship, and corporate parent relationships "
             "projected onto current publishable entity IDs with validity intervals, asserters, and "
-            "conflict flags."
+            "conflict flags. Filter by subject_entity_id, object_entity_id, relationship_type, or "
+            "is_current to trace standing structural links such as committee memberships, Senate-"
+            "confirmed appointments (appointed_to), former official revolving-door links "
+            "(former_official_of), campaign committees, connected organizations, lobbying clients, and "
+            "SAM ultimate parents. Standing structural relationships only—zero money flows or transaction"
+            " records. Campaign contribution edges (52 U.S.C. 30111(a)(4)) and financial-disclosure edges"
+            " (5 U.S.C. 13107) are prohibited and absent. Both endpoints and every episode must be "
+            "publishable."
         ),
-        usage=(
-            "Filter by subject_entity_id, object_entity_id, relationship_type, or is_current to "
-            "trace standing structural links such as committee memberships, Senate-confirmed "
-            "appointments (appointed_to), former official revolving-door links (former_official_of), "
-            "campaign committees, connected organizations, lobbying clients, and SAM ultimate parents."
-        ),
-        limitations=(
-            f"Standing structural relationships only—zero money flows or transaction records. "
-            f"Campaign contribution edges (52 U.S.C. 30111(a)(4)) and financial-disclosure edges "
-            f"(5 U.S.C. 13107) are prohibited and absent. Both endpoints and every episode must "
-            f"be publishable. {STATUTORY_BOUNDARIES_DISCLOSURE}"
-        ),
-        caution_summary="Standing structural roles only; campaign contributions (52 U.S.C. 30111(a)(4)) and disclosures (5 U.S.C. 13107) are excluded.",
     ),
     "relationship_episodes": PublicTableMeta(
         table_name="relationship_episodes",
@@ -438,25 +584,30 @@ PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
         layer="answers",
         role="application",
         origin="rule",
-        title="Publishable standing relationship episodes",
+        title="Dates of connections between people and organizations",
         purpose=(
-            "Contiguous standing relationship episodes per (relationship_key, asserted_by, "
-            "episode_ordinal) projected onto current publishable entity IDs with explicit "
-            "end_kind classification, date_precision, date_basis, and evidence locators."
+            "When each role or connection began and ended. A gap means a break in the source's record. "
+            "Campaign contributions and personal finances are left out."
         ),
-        usage=(
-            "Filter by relationship_key, subject_entity_id, object_entity_id, relationship_type, "
-            "end_kind, or asserted_by to inspect individual non-bridged service, membership, "
-            "representation, and corporate-parent intervals."
-        ),
+        row_meaning="One unbroken period of one connection, according to one source.",
+        usage="Two sources can give different dates for the same connection, and each has its own rows.",
         limitations=(
-            f"Standing structural relationship episodes only—zero money flows or transaction "
-            f"records. Contiguous coalescing never bridges gaps or merges point events. "
-            f"Campaign contribution edges (52 U.S.C. 30111(a)(4)) and financial-disclosure edges "
-            f"(5 U.S.C. 13107) are prohibited and absent. Both endpoints and every episode must "
-            f"be publishable. {STATUTORY_BOUNDARIES_DISCLOSURE}"
+            "A connection is listed only when both sides are published here. No payments of any kind are "
+            "included."
+            f" {PUBLIC_BOUNDARIES}"
         ),
-        caution_summary="Contiguous publishable standing relationship episodes only; gaps are preserved and contributions (52 U.S.C. 30111(a)(4)) and disclosures (5 U.S.C. 13107) are excluded.",
+        caution_summary="A gap between dates is kept as a gap, not filled in.",
+        technical_notes=(
+            "Contiguous standing relationship episodes per (relationship_key, asserted_by, "
+            "episode_ordinal) projected onto current publishable entity IDs with explicit end_kind "
+            "classification, date_precision, date_basis, and evidence locators. Filter by "
+            "relationship_key, subject_entity_id, object_entity_id, relationship_type, end_kind, or "
+            "asserted_by to inspect individual non-bridged service, membership, representation, and "
+            "corporate-parent intervals. Standing structural relationship episodes only—zero money flows "
+            "or transaction records. Contiguous coalescing never bridges gaps or merges point events. "
+            "Campaign contribution edges (52 U.S.C. 30111(a)(4)) and financial-disclosure edges (5 U.S.C."
+            " 13107) are prohibited and absent. Both endpoints and every episode must be publishable."
+        ),
     ),
     "witness_appearance_decisions": PublicTableMeta(
         table_name="witness_appearance_decisions",
@@ -465,22 +616,29 @@ PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = {
         layer="answers",
         role="application",
         origin="rule",
-        title="Ratified congressional witness appearance decisions",
+        title="Hearing witnesses matched to registered lobbyists",
         purpose=(
-            "Owner-ratified linkage surface joining Congressional Tech hearing witness_key "
-            "appearances to Senate LDA lobbyist identifiers and hearing meeting metadata."
+            "Congressional hearing witnesses found to be the same person as a registered lobbyist. Each "
+            "match was approved by a reviewer. A witness missing here may still be a lobbyist."
         ),
+        row_meaning="One witness appearance matched to one lobbyist.",
         usage=(
-            "Filter by witness_key (16-hex Congressional Tech appearance key), lda_lobbyist_id, "
-            "chamber, or house_event_id. Join to entity-identifiers where "
-            "source_system = 'ct_witness_appearance'."
+            "Connect records by the witness appearance ID, not by the displayed person key, which can "
+            "change."
         ),
         limitations=(
-            f"Strictly contains accepted, owner-ratified publishable witness decisions with zero "
-            f"quarantined or unratified pairs. ct_person_key_display is display-only and must "
-            f"never be used as a join key. {STATUTORY_BOUNDARIES_DISCLOSURE}"
+            "Only approved matches are here. Uncertain ones are left out."
+            f" {PUBLIC_BOUNDARIES}"
         ),
-        caution_summary="Owner-ratified accepted witness links only; ct_person_key_display is for display only, never a join key.",
+        caution_summary="A witness missing here may still be a registered lobbyist.",
+        technical_notes=(
+            "Owner-ratified linkage surface joining Congressional Tech hearing witness_key appearances to"
+            " Senate LDA lobbyist identifiers and hearing meeting metadata. Filter by witness_key (16-hex"
+            " Congressional Tech appearance key), lda_lobbyist_id, chamber, or house_event_id. Join to "
+            "entity-identifiers where source_system = 'ct_witness_appearance'. Strictly contains "
+            "accepted, owner-ratified publishable witness decisions with zero quarantined or unratified "
+            "pairs. ct_person_key_display is display-only and must never be used as a join key."
+        ),
     ),
 }
 
@@ -499,17 +657,25 @@ PUBLIC_L1_SOURCE_META: Mapping[str, PublicTableMeta] = {
         layer="source",
         role="source_record",
         origin="third_party",
-        title="U.S. Congress Bioguide Member Directory",
+        title="Members of Congress from the official directory",
         purpose=(
-            "Upstream bulk directory of U.S. Senators and Representatives keyed by Bioguide ID, "
-            "supplying canonical legislator names, birth/death years, chamber, state, and party."
+            "The source list of senators and representatives used to build this catalog, with name, state"
+            " and party. Only the description is here. The rows are with the publisher."
         ),
-        usage=(
-            "Reference schema for the Bioguide legislator feed normalized into SpicyEntities people, "
-            "entity-identifiers, and entity-labels."
+        row_meaning="One member of Congress.",
+        usage="Only the description and columns are here. Get the rows from the publisher.",
+        limitations=(
+            "The rows aren't included in this catalog."
+            f" {PUBLIC_BOUNDARIES}"
         ),
-        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
-        caution_summary="Upstream public federal directory (schema & provenance only; not re-hosted as Parquet).",
+        caution_summary="This catalog describes the list but doesn't hold its rows.",
+        technical_notes=(
+            "Upstream bulk directory of U.S. Senators and Representatives keyed by Bioguide ID, supplying"
+            " canonical legislator names, birth/death years, chamber, state, and party. Reference schema "
+            "for the Bioguide legislator feed normalized into SpicyEntities people, entity-identifiers, "
+            "and entity-labels. Schema and provenance metadata only — rows are hosted by the upstream "
+            "federal publisher rather than re-hosted as Parquet in SpicyEntities."
+        ),
         publisher_name="Office of the Historian, U.S. House of Representatives / congress-legislators",
         hosted_parquet=False,
     ),
@@ -520,17 +686,25 @@ PUBLIC_L1_SOURCE_META: Mapping[str, PublicTableMeta] = {
         layer="source",
         role="source_record",
         origin="third_party",
-        title="Federal Judicial Center Biographical Directory",
+        title="Federal judges from the Federal Judicial Center",
         purpose=(
-            "Upstream bulk roster of Article III federal judges keyed by FJC NID, supplying "
-            "judicial names, birth/death years, commission dates, and primary CourtListener court IDs."
+            "The source list of federal judges with lifetime appointments used to build this catalog. "
+            "Only the description is here. The rows are with the publisher."
         ),
-        usage=(
-            "Reference schema for the FJC biographical feed normalized into SpicyEntities people, "
-            "entity-identifiers, and entity-labels."
+        row_meaning="One judge.",
+        usage="Only the description and columns are here. Get the rows from the publisher.",
+        limitations=(
+            "The rows aren't included in this catalog."
+            f" {PUBLIC_BOUNDARIES}"
         ),
-        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
-        caution_summary="Upstream public federal judicial roster (schema & provenance only; not re-hosted as Parquet).",
+        caution_summary="This catalog describes the list but doesn't hold its rows.",
+        technical_notes=(
+            "Upstream bulk roster of Article III federal judges keyed by FJC NID, supplying judicial "
+            "names, birth/death years, commission dates, and primary CourtListener court IDs. Reference "
+            "schema for the FJC biographical feed normalized into SpicyEntities people, entity-"
+            "identifiers, and entity-labels. Schema and provenance metadata only — rows are hosted by the"
+            " upstream federal publisher rather than re-hosted as Parquet in SpicyEntities."
+        ),
         publisher_name="Federal Judicial Center (FJC)",
         hosted_parquet=False,
     ),
@@ -541,18 +715,27 @@ PUBLIC_L1_SOURCE_META: Mapping[str, PublicTableMeta] = {
         layer="source",
         role="source_record",
         origin="rule",
-        title="Federal Register & RefSpec Agency Registry",
+        title="Federal agencies from official lists",
         purpose=(
-            "Canonical upstream roster of U.S. federal departments, independent agencies, and "
-            "sub-tier bureaus compiled from the Federal Register API, GSA Federal Hierarchy, "
-            "and Regulations.gov agency codes."
+            "The source list of federal departments and agencies used to build this catalog, combined "
+            "from the Federal Register and other official lists. Only the description is here. The rows "
+            "are with the publisher."
         ),
-        usage=(
-            "Reference schema for the RefSpec Agency Registry View feeding SpicyEntities "
-            "organizations, entity-identifiers, entity-labels, and entity-lifecycle-events."
+        row_meaning="One federal agency.",
+        usage="Only the description and columns are here. Get the rows from the publisher.",
+        limitations=(
+            "The rows aren't included in this catalog."
+            f" {PUBLIC_BOUNDARIES}"
         ),
-        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
-        caution_summary="Pinned RefSpec Agency Registry View (schema & provenance only; not re-hosted as Parquet).",
+        caution_summary="This catalog describes the list but doesn't hold its rows.",
+        technical_notes=(
+            "Canonical upstream roster of U.S. federal departments, independent agencies, and sub-tier "
+            "bureaus compiled from the Federal Register API, GSA Federal Hierarchy, and Regulations.gov "
+            "agency codes. Reference schema for the RefSpec Agency Registry View feeding SpicyEntities "
+            "organizations, entity-identifiers, entity-labels, and entity-lifecycle-events. Schema and "
+            "provenance metadata only — rows are hosted by the upstream federal publisher rather than re-"
+            "hosted as Parquet in SpicyEntities."
+        ),
         publisher_name="Office of the Federal Register & RefSpec Agency Registry View",
         hosted_parquet=False,
     ),
@@ -563,17 +746,25 @@ PUBLIC_L1_SOURCE_META: Mapping[str, PublicTableMeta] = {
         layer="source",
         role="source_record",
         origin="third_party",
-        title="USAspending Federal Agency Fiscal Codes",
+        title="Budget codes for federal agencies",
         purpose=(
-            "Upstream mapping of CGAC, OMB toptier, and subtier fiscal codes attached to "
-            "Federal Hierarchy agency records."
+            "The source list of the codes that budget and spending systems use for federal agencies. Only"
+            " the description is here. The rows are with the publisher."
         ),
-        usage=(
-            "Reference schema for federal agency budget/fiscal code bridges normalized into "
-            "SpicyEntities entity-identifiers."
+        row_meaning="One budget code for one agency.",
+        usage="Only the description and columns are here. Get the rows from the publisher.",
+        limitations=(
+            "The rows aren't included in this catalog."
+            f" {PUBLIC_BOUNDARIES}"
         ),
-        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
-        caution_summary="Upstream USAspending/OMB fiscal code bridge (schema & provenance only; not re-hosted as Parquet).",
+        caution_summary="This catalog describes the list but doesn't hold its rows.",
+        technical_notes=(
+            "Upstream mapping of CGAC, OMB toptier, and subtier fiscal codes attached to Federal "
+            "Hierarchy agency records. Reference schema for federal agency budget/fiscal code bridges "
+            "normalized into SpicyEntities entity-identifiers. Schema and provenance metadata only — rows"
+            " are hosted by the upstream federal publisher rather than re-hosted as Parquet in "
+            "SpicyEntities."
+        ),
         publisher_name="U.S. Treasury Bureau of the Fiscal Service (USAspending / OMB)",
         hosted_parquet=False,
     ),
@@ -584,18 +775,26 @@ PUBLIC_L1_SOURCE_META: Mapping[str, PublicTableMeta] = {
         layer="source",
         role="source_record",
         origin="third_party",
-        title="SAM.gov Public Entity Registrations",
+        title="Contractors and grant recipients from SAM.gov",
         purpose=(
-            "Upstream public federal contractor and grant recipient registrations keyed by "
-            "12-character Unique Entity Identifier (UEI), including legal names, CAGE codes, "
-            "and corporate parent links."
+            "The source list of organizations registered to receive federal contracts and grants. Only "
+            "the description is here. The rows are with the publisher."
         ),
-        usage=(
-            "Reference schema for the public SAM.gov extract normalized into SpicyEntities "
-            "organizations, entity-identifiers, entity-labels, and parent-company projected-relationships."
+        row_meaning="One registered organization.",
+        usage="Only the description and columns are here. Get the rows from the publisher.",
+        limitations=(
+            "The rows aren't included in this catalog."
+            f" {PUBLIC_BOUNDARIES}"
         ),
-        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
-        caution_summary="Upstream public SAM.gov bulk extract (schema & provenance only; not re-hosted as Parquet).",
+        caution_summary="This catalog describes the list but doesn't hold its rows.",
+        technical_notes=(
+            "Upstream public federal contractor and grant recipient registrations keyed by 12-character "
+            "Unique Entity Identifier (UEI), including legal names, CAGE codes, and corporate parent "
+            "links. Reference schema for the public SAM.gov extract normalized into SpicyEntities "
+            "organizations, entity-identifiers, entity-labels, and parent-company projected-"
+            "relationships. Schema and provenance metadata only — rows are hosted by the upstream federal"
+            " publisher rather than re-hosted as Parquet in SpicyEntities."
+        ),
         publisher_name="U.S. General Services Administration (SAM.gov)",
         hosted_parquet=False,
     ),
@@ -606,17 +805,25 @@ PUBLIC_L1_SOURCE_META: Mapping[str, PublicTableMeta] = {
         layer="source",
         role="source_record",
         origin="third_party",
-        title="SEC EDGAR Public Issuers & Filers",
+        title="Companies that file with the SEC",
         purpose=(
-            "Upstream bulk roster of SEC EDGAR corporate registrants and public issuers keyed by "
-            "10-digit zero-padded Central Index Key (CIK)."
+            "The source list of companies and others that file with the Securities and Exchange "
+            "Commission. Only the description is here. The rows are with the publisher."
         ),
-        usage=(
-            "Reference schema for public SEC EDGAR issuer metadata feeding SpicyEntities "
-            "organizations, entity-identifiers, entity-labels, and cross-registry entity-judgements."
+        row_meaning="One company or other filer.",
+        usage="Only the description and columns are here. Get the rows from the publisher.",
+        limitations=(
+            "The rows aren't included in this catalog."
+            f" {PUBLIC_BOUNDARIES}"
         ),
-        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
-        caution_summary="Upstream public SEC EDGAR issuer feed (schema & provenance only; not re-hosted as Parquet).",
+        caution_summary="This catalog describes the list but doesn't hold its rows.",
+        technical_notes=(
+            "Upstream bulk roster of SEC EDGAR corporate registrants and public issuers keyed by 10-digit"
+            " zero-padded Central Index Key (CIK). Reference schema for public SEC EDGAR issuer metadata "
+            "feeding SpicyEntities organizations, entity-identifiers, entity-labels, and cross-registry "
+            "entity-judgements. Schema and provenance metadata only — rows are hosted by the upstream "
+            "federal publisher rather than re-hosted as Parquet in SpicyEntities."
+        ),
         publisher_name="U.S. Securities and Exchange Commission (EDGAR)",
         hosted_parquet=False,
     ),
@@ -627,17 +834,25 @@ PUBLIC_L1_SOURCE_META: Mapping[str, PublicTableMeta] = {
         layer="source",
         role="source_record",
         origin="third_party",
-        title="IRS Exempt Organizations Business Master File",
+        title="Tax-exempt organizations from the IRS",
         purpose=(
+            "The source list of charities and other tax-exempt groups, with tax number, type and state. "
+            "Only the description is here. The rows are with the publisher."
+        ),
+        row_meaning="One tax-exempt organization.",
+        usage="Only the description and columns are here. Get the rows from the publisher.",
+        limitations=(
+            "The rows aren't included in this catalog."
+            f" {PUBLIC_BOUNDARIES}"
+        ),
+        caution_summary="This catalog describes the list but doesn't hold its rows.",
+        technical_notes=(
             "Upstream public tax-exempt nonprofit registry keyed by 9-digit Employer Identification "
-            "Number (EIN), including legal name, NTEE classification, and state."
+            "Number (EIN), including legal name, NTEE classification, and state. Reference schema for the"
+            " IRS EO BMF public extract feeding SpicyEntities organizations, entity-identifiers, entity-"
+            "labels, and corroborating entity-judgements. Schema and provenance metadata only — rows are "
+            "hosted by the upstream federal publisher rather than re-hosted as Parquet in SpicyEntities."
         ),
-        usage=(
-            "Reference schema for the IRS EO BMF public extract feeding SpicyEntities "
-            "organizations, entity-identifiers, entity-labels, and corroborating entity-judgements."
-        ),
-        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
-        caution_summary="Upstream IRS EO BMF public bulk file (schema & provenance only; not re-hosted as Parquet).",
         publisher_name="Internal Revenue Service (IRS EO BMF)",
         hosted_parquet=False,
     ),
@@ -648,17 +863,25 @@ PUBLIC_L1_SOURCE_META: Mapping[str, PublicTableMeta] = {
         layer="source",
         role="source_record",
         origin="third_party",
-        title="IRS Section 527 Political Organization EINs",
+        title="Tax numbers of political organizations",
         purpose=(
-            "Upstream corroborating EIN attributes from IRS Form 8871 political organization "
-            "notices used to support cross-registry entity matching (never as a standalone merge key)."
+            "The source list of tax numbers that political organizations (527 groups) gave the IRS. Used "
+            "only to support a match. Only the description is here. The rows are with the publisher."
         ),
-        usage=(
-            "Reference schema for IRS Form 8871 attributes feeding corroborating cross-registry "
-            "evidence in entity-judgements."
+        row_meaning="One political organization's tax number.",
+        usage="Only the description and columns are here. Get the rows from the publisher.",
+        limitations=(
+            "The rows aren't included in this catalog."
+            f" {PUBLIC_BOUNDARIES}"
         ),
-        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
-        caution_summary="Upstream IRS Form 8871 attribute feed (schema & provenance only; not re-hosted as Parquet).",
+        caution_summary="This catalog describes the list but doesn't hold its rows.",
+        technical_notes=(
+            "Upstream corroborating EIN attributes from IRS Form 8871 political organization notices used"
+            " to support cross-registry entity matching (never as a standalone merge key). Reference "
+            "schema for IRS Form 8871 attributes feeding corroborating cross-registry evidence in entity-"
+            "judgements. Schema and provenance metadata only — rows are hosted by the upstream federal "
+            "publisher rather than re-hosted as Parquet in SpicyEntities."
+        ),
         publisher_name="Internal Revenue Service (Form 8871)",
         hosted_parquet=False,
     ),
@@ -669,20 +892,27 @@ PUBLIC_L1_SOURCE_META: Mapping[str, PublicTableMeta] = {
         layer="source",
         role="source_record",
         origin="third_party",
-        title="CMS NPPES Organizational Provider Registry",
+        title="Health care organizations and their provider numbers",
         purpose=(
-            "Upstream CMS National Plan and Provider Enumeration System registry keyed by "
-            "10-digit NPI, used strictly for public organizational healthcare entities."
+            "The source list of health care organizations and their national provider numbers. Only the "
+            "description is here. The rows are with the publisher."
         ),
-        usage=(
-            "Reference schema for CMS NPPES organizational records feeding SpicyEntities "
-            "organizations, entity-identifiers, and cross-registry entity-judgements."
-        ),
+        row_meaning="One health care organization.",
+        usage="Only the description and columns are here. Get the rows from the publisher.",
         limitations=(
-            f"Individual private clinicians are excluded from public SpicyEntities exports. "
-            f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}"
+            "The rows aren't included in this catalog. Individual doctors and other clinicians are never "
+            "published here."
+            f" {PUBLIC_BOUNDARIES}"
         ),
-        caution_summary="Upstream CMS NPPES bulk registry (organizational entities only; schema & provenance only).",
+        caution_summary="This catalog describes the list but doesn't hold its rows.",
+        technical_notes=(
+            "Upstream CMS National Plan and Provider Enumeration System registry keyed by 10-digit NPI, "
+            "used strictly for public organizational healthcare entities. Reference schema for CMS NPPES "
+            "organizational records feeding SpicyEntities organizations, entity-identifiers, and cross-"
+            "registry entity-judgements. Individual private clinicians are excluded from public "
+            "SpicyEntities exports. Schema and provenance metadata only — rows are hosted by the upstream"
+            " federal publisher rather than re-hosted as Parquet in SpicyEntities."
+        ),
         publisher_name="Centers for Medicare & Medicaid Services (CMS NPPES)",
         hosted_parquet=False,
     ),
@@ -693,21 +923,27 @@ PUBLIC_L1_SOURCE_META: Mapping[str, PublicTableMeta] = {
         layer="source",
         role="source_record",
         origin="third_party",
-        title="FEC Federal Candidate Registrations",
+        title="Federal candidates from the Federal Election Commission",
         purpose=(
-            "Upstream bulk federal candidate master registry keyed by FEC candidate_id, "
-            "supplying candidate names, offices sought, parties, and principal campaign committees."
+            "The source list of candidates for president, Senate and House, with office, party and main "
+            "committee. Only the description is here. The rows are with the publisher."
         ),
-        usage=(
-            "Reference schema for FEC candidate master records normalized into SpicyEntities "
-            "people, entity-identifiers, and candidate-committee projected-relationships."
-        ),
+        row_meaning="One candidate.",
+        usage="Only the description and columns are here. Get the rows from the publisher.",
         limitations=(
-            f"Candidate registration roster only; campaign contribution records are strictly "
-            f"excluded under 52 U.S.C. 30111(a)(4). {_UPSTREAM_L1_NOT_REHOSTED}"
-            f"{STATUTORY_BOUNDARIES_DISCLOSURE}"
+            "The rows aren't included in this catalog. It lists candidates, not contributions."
+            f" {PUBLIC_BOUNDARIES}"
         ),
-        caution_summary="Upstream FEC candidate master roster only (no contribution records; schema & provenance only).",
+        caution_summary="This catalog describes the list but doesn't hold its rows.",
+        technical_notes=(
+            "Upstream bulk federal candidate master registry keyed by FEC candidate_id, supplying "
+            "candidate names, offices sought, parties, and principal campaign committees. Reference "
+            "schema for FEC candidate master records normalized into SpicyEntities people, entity-"
+            "identifiers, and candidate-committee projected-relationships. Candidate registration roster "
+            "only; campaign contribution records are strictly excluded under 52 U.S.C. 30111(a)(4). "
+            "Schema and provenance metadata only — rows are hosted by the upstream federal publisher "
+            "rather than re-hosted as Parquet in SpicyEntities."
+        ),
         publisher_name="Federal Election Commission (FEC)",
         hosted_parquet=False,
     ),
@@ -718,21 +954,27 @@ PUBLIC_L1_SOURCE_META: Mapping[str, PublicTableMeta] = {
         layer="source",
         role="source_record",
         origin="third_party",
-        title="FEC Registered Political Committees",
+        title="Political committees from the Federal Election Commission",
         purpose=(
-            "Upstream bulk registered political committee roster (campaign committees, PACs, "
-            "and party committees) keyed by FEC committee_id."
+            "The source list of campaign committees, PACs and party committees. Only the description is "
+            "here. The rows are with the publisher."
         ),
-        usage=(
-            "Reference schema for FEC committee master records normalized into SpicyEntities "
-            "organizations, entity-identifiers, entity-labels, and projected-relationships."
-        ),
+        row_meaning="One political committee.",
+        usage="Only the description and columns are here. Get the rows from the publisher.",
         limitations=(
-            f"Committee registration roster only; contribution receipts and donor records are "
-            f"strictly excluded under 52 U.S.C. 30111(a)(4). {_UPSTREAM_L1_NOT_REHOSTED}"
-            f"{STATUTORY_BOUNDARIES_DISCLOSURE}"
+            "The rows aren't included in this catalog. It lists committees, not contributions or donors."
+            f" {PUBLIC_BOUNDARIES}"
         ),
-        caution_summary="Upstream FEC committee master roster only (no contribution records; schema & provenance only).",
+        caution_summary="This catalog describes the list but doesn't hold its rows.",
+        technical_notes=(
+            "Upstream bulk registered political committee roster (campaign committees, PACs, and party "
+            "committees) keyed by FEC committee_id. Reference schema for FEC committee master records "
+            "normalized into SpicyEntities organizations, entity-identifiers, entity-labels, and "
+            "projected-relationships. Committee registration roster only; contribution receipts and donor"
+            " records are strictly excluded under 52 U.S.C. 30111(a)(4). Schema and provenance metadata "
+            "only — rows are hosted by the upstream federal publisher rather than re-hosted as Parquet in"
+            " SpicyEntities."
+        ),
         publisher_name="Federal Election Commission (FEC)",
         hosted_parquet=False,
     ),
@@ -743,17 +985,26 @@ PUBLIC_L1_SOURCE_META: Mapping[str, PublicTableMeta] = {
         layer="source",
         role="source_record",
         origin="third_party",
-        title="Senate LDA Lobbying Registrants",
+        title="Lobbying firms from Senate filings",
         purpose=(
-            "Upstream bulk registry of registered lobbying firms and self-filing organizations "
-            "from Senate Lobbying Disclosure Act filings keyed by registrant_id."
+            "The source list of firms and organizations registered to lobby. Only the description is "
+            "here. The rows are with the publisher."
         ),
-        usage=(
-            "Reference schema for Senate LDA registrant records normalized into SpicyEntities "
-            "organizations, entity-identifiers, entity-labels, and lobbying projected-relationships."
+        row_meaning="One firm or organization.",
+        usage="Only the description and columns are here. Get the rows from the publisher.",
+        limitations=(
+            "The rows aren't included in this catalog."
+            f" {PUBLIC_BOUNDARIES}"
         ),
-        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
-        caution_summary="Upstream Senate LDA registrant bulk feed (schema & provenance only; not re-hosted as Parquet).",
+        caution_summary="This catalog describes the list but doesn't hold its rows.",
+        technical_notes=(
+            "Upstream bulk registry of registered lobbying firms and self-filing organizations from "
+            "Senate Lobbying Disclosure Act filings keyed by registrant_id. Reference schema for Senate "
+            "LDA registrant records normalized into SpicyEntities organizations, entity-identifiers, "
+            "entity-labels, and lobbying projected-relationships. Schema and provenance metadata only — "
+            "rows are hosted by the upstream federal publisher rather than re-hosted as Parquet in "
+            "SpicyEntities."
+        ),
         publisher_name="U.S. Senate Office of Public Records (LDA)",
         hosted_parquet=False,
     ),
@@ -764,17 +1015,25 @@ PUBLIC_L1_SOURCE_META: Mapping[str, PublicTableMeta] = {
         layer="source",
         role="source_record",
         origin="third_party",
-        title="Senate LDA Lobbying Clients",
+        title="Lobbying clients from Senate filings",
         purpose=(
-            "Upstream bulk registry of organizations represented in Senate Lobbying Disclosure "
-            "Act filings keyed by client_id and linked to filing registrants."
+            "The source list of organizations that lobbyists work for. Only the description is here. The "
+            "rows are with the publisher."
         ),
-        usage=(
-            "Reference schema for Senate LDA client records normalized into SpicyEntities "
-            "organizations, entity-identifiers, entity-labels, and lobbying projected-relationships."
+        row_meaning="One client of one lobbying firm.",
+        usage="Only the description and columns are here. Get the rows from the publisher.",
+        limitations=(
+            "The rows aren't included in this catalog."
+            f" {PUBLIC_BOUNDARIES}"
         ),
-        limitations=f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
-        caution_summary="Upstream Senate LDA client bulk feed (schema & provenance only; not re-hosted as Parquet).",
+        caution_summary="This catalog describes the list but doesn't hold its rows.",
+        technical_notes=(
+            "Upstream bulk registry of organizations represented in Senate Lobbying Disclosure Act "
+            "filings keyed by client_id and linked to filing registrants. Reference schema for Senate LDA"
+            " client records normalized into SpicyEntities organizations, entity-identifiers, entity-"
+            "labels, and lobbying projected-relationships. Schema and provenance metadata only — rows are"
+            " hosted by the upstream federal publisher rather than re-hosted as Parquet in SpicyEntities."
+        ),
         publisher_name="U.S. Senate Office of Public Records (LDA)",
         hosted_parquet=False,
     ),
@@ -4897,10 +5156,15 @@ def load_public_odcs_contracts(
             "businessName": meta.title,
             "logicalType": "object",
             "physicalType": "table",
-            "dataGranularityDescription": str(
-                raw_schema.get("dataGranularityDescription") or meta.purpose
-            ),
+            "dataGranularityDescription": meta.row_meaning,
             "description": meta.purpose,
+            "customProperties": [
+                {
+                    "vendor": "spicyentities",
+                    "property": "technicalNotes",
+                    "value": f"{meta.technical_notes} {STATUTORY_BOUNDARIES_DISCLOSURE}",
+                }
+            ],
             "tags": tags,
             "properties": converted_props,
         }
@@ -5156,7 +5420,6 @@ def _build_public_discovery_extension(
             "cautions": [
                 {
                     "summary": meta.caution_summary,
-                    "details": meta.limitations,
                     "evidence": evidence,
                 }
             ],

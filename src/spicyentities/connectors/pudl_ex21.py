@@ -45,6 +45,7 @@ from typing import Any
 
 import duckdb
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
@@ -1334,6 +1335,31 @@ class PudlEx21Connector:
                 )
             finally:
                 con.close()
+
+        def _ensure_ascii_json_col(tbl: pa.Table, col_name: str, *, after_hash: bool = False) -> pa.Table:
+            """Guarantee bit-exact ensure_ascii=True parity with CSV _compact_json on any non-ASCII strings."""
+            if tbl.num_rows == 0 or col_name not in tbl.column_names:
+                return tbl
+            col = tbl[col_name]
+            non_ascii = pc.invert(pc.fill_null(pc.string_is_ascii(col), True))
+            if not pc.any(non_ascii).as_py():
+                return tbl
+            fixed: list[str | None] = []
+            for v in col.to_pylist():
+                if v is None or v.isascii():
+                    fixed.append(v)
+                elif after_hash and "#" in v:
+                    prefix, frag = v.split("#", 1)
+                    fixed.append(f"{prefix}#{_compact_json(json.loads(frag))}")
+                else:
+                    fixed.append(_compact_json(json.loads(v)))
+            idx = tbl.schema.get_field_index(col_name)
+            return tbl.set_column(idx, col_name, pa.array(fixed, type=pa.string()))
+
+        entity_obs_tbl = _ensure_ascii_json_col(entity_obs_tbl, "evidence_locator", after_hash=True)
+        id_claim_tbl = _ensure_ascii_json_col(id_claim_tbl, "evidence_locator", after_hash=True)
+        rel_tbl = _ensure_ascii_json_col(rel_tbl, "role_detail", after_hash=False)
+        rel_tbl = _ensure_ascii_json_col(rel_tbl, "evidence_locator", after_hash=True)
 
         out = ConnectorOutput(
             entity_obs=entity_obs_tbl,

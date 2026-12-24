@@ -747,3 +747,128 @@ def test_irs990_part7_full_stage4_connector_engine_integration(
         assert rows == [("lda_lobbyist", "99000001", "sec", "0000999901", 2, "tax_year", "publishable")]
     finally:
         con.close()
+
+
+def test_j0_2_irs990_part7_bmf_tier2_unlock_and_negative_controls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """J0-2: Unlock Part VII nonprofit_officer_or_director_of across IRS EO BMF nonprofits while
+    preserving ZERO person minting, Daniel Anderl judicial exclusion, and namesake/bare-EIN guards."""
+    _apply_stream_2b_registry_patch(monkeypatch)
+    ext_sys = {**guards.SYSTEM_DEFINITIONS, "irs_eo_bmf": None}
+    ext_kinds = {**guards.SYSTEM_KINDS, "irs_eo_bmf": "organization"}
+    ext_grammars = {**guards.LOCAL_GRAMMARS, "irs_eo_bmf": r"^[0-9]{9}$"}
+    ext_rels = dict(guards.RELATIONSHIP_TYPES)
+    subjs, objs = ext_rels[IRS990_PART7_REL_TYPE]
+    ext_rels[IRS990_PART7_REL_TYPE] = (subjs, (*objs, "irs_eo_bmf"))
+    for mod in (guards, connector_spec, connector_engine):
+        if hasattr(mod, "SYSTEM_DEFINITIONS"):
+            monkeypatch.setattr(mod, "SYSTEM_DEFINITIONS", ext_sys)
+        if hasattr(mod, "SYSTEM_KINDS"):
+            monkeypatch.setattr(mod, "SYSTEM_KINDS", ext_kinds)
+        if hasattr(mod, "LOCAL_GRAMMARS"):
+            monkeypatch.setattr(mod, "LOCAL_GRAMMARS", ext_grammars)
+        if hasattr(mod, "RELATIONSHIP_TYPES"):
+            monkeypatch.setattr(mod, "RELATIONSHIP_TYPES", ext_rels)
+
+    base_tables = _write_base_tables(tmp_path / "base")
+    bmf_path = tmp_path / "base/irs-exempt-organizations-ref.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "ein": "412345678",
+                    "organization_name": "EMPIRE PUBLIC ARTS FOUNDATION",
+                    "state": "NY",
+                },
+                {
+                    # Planted negative: synthetic fixture EIN -> MUST NOT mint or link!
+                    "ein": "999999902",
+                    "organization_name": "EXAMPLE MEDICAL ASSOCIATION",
+                    "state": "NY",
+                },
+                {
+                    # Planted negative: unused BMF org -> NEVER minted!
+                    "ein": "419999999",
+                    "organization_name": "UNUSED BMF CHARITY",
+                    "state": "CA",
+                },
+            ]
+        ),
+        bmf_path,
+    )
+    base_tables["source/irs-exempt-organizations-ref"] = bmf_path
+
+    filings, officers = _make_990_tables(
+        filings_rows=[
+            {"filing_id": "BMF-2023", "ein": "412345678", "org_name": "Empire Public Arts Foundation", "tax_year": 2023},
+            {"filing_id": "BMF-2024", "ein": "412345678", "org_name": "Empire Public Arts Foundation", "tax_year": 2024},
+            # Planted negative: bare EIN with completely wrong org name -> MUST reject!
+            {"filing_id": "BMF-WRONG", "ein": "412345678", "org_name": "Unrelated Bogus Shell LLC", "tax_year": 2024},
+            # Planted negative: synthetic fixture EIN -> MUST reject!
+            {"filing_id": "BMF-SYNTH", "ein": "999999902", "org_name": "Example Medical Association", "tax_year": 2024},
+        ],
+        officers_rows=[
+            # 1) Full-middle legislator corroborated across 2 contiguous years -> 1 episode!
+            {"filing_id": "BMF-2023", "ein": "412345678", "person_name": "Diana Michelle Mercer", "title": "Board Chair"},
+            {"filing_id": "BMF-2024", "ein": "412345678", "person_name": "Diana Michelle Mercer", "title": "Trustee"},
+            # 2) Middle-initial + BMF NY state tie lobbyist -> unlocked via BMF state!
+            {"filing_id": "BMF-2024", "ein": "412345678", "person_name": "Samuel R Ortiz", "title": "Treasurer"},
+            # 3) Planted negative: private local volunteer -> ZERO person mint, ZERO edge!
+            {"filing_id": "BMF-2024", "ein": "412345678", "person_name": "Private Local Volunteer", "title": "Secretary"},
+            # 4) Planted negative: Daniel Anderl judicial profiles -> STRICTLY EXCLUDED!
+            {"filing_id": "BMF-2024", "ein": "412345678", "person_name": "Thomas Edward Harlan", "title": "Director"},
+            {"filing_id": "BMF-2024", "ein": "412345678", "person_name": "Miriam Anne Caldwell", "title": "Director"},
+            # 5) Planted negative: bare first+last name without corroboration -> DROPPED!
+            {"filing_id": "BMF-2024", "ein": "412345678", "person_name": "Kevin Patel", "title": "Director"},
+            # 6) Planted negative: ambiguous namesake -> HELD in review_queue (right=None)!
+            {"filing_id": "BMF-2024", "ein": "412345678", "person_name": "John Q Public", "title": "Director"},
+            # 7) Planted negatives on wrong-name & synthetic-EIN filings -> REJECTED!
+            {"filing_id": "BMF-WRONG", "ein": "412345678", "person_name": "Diana Michelle Mercer", "title": "President"},
+            {"filing_id": "BMF-SYNTH", "ein": "999999902", "person_name": "Diana Michelle Mercer", "title": "President"},
+        ],
+    )
+    o_pin = _pin_parquet(tmp_path / "pins_bmf", "officers.parquet", officers, system="irs990_officers")
+    f_pin = _pin_parquet(tmp_path / "pins_bmf", "filings.parquet", filings, system="irs990_filings")
+
+    conn = Irs990Part7Connector()
+    assert "irs_eo_bmf" in conn.identifier_systems
+    out = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=base_tables,
+            scratch_dir=tmp_path / "scratch_bmf",
+            allow_tier2_mint=True,
+            input_pins={"irs990-officers": o_pin, "irs990-filings": f_pin},
+        )
+    )
+    _validate_connector_output_duckdb(
+        conn,
+        out,
+        allowed_source_shas=frozenset({o_pin.sha256, f_pin.sha256}),
+        allow_tier2_mint=True,
+    )
+
+    # ZERO person minting! ONLY the 1 participating BMF organization minted as Tier-2 irs_eo_bmf!
+    obs = out.entity_obs.to_pylist()
+    assert len(obs) == 1
+    assert obs[0]["entity_kind"] == "organization"
+    assert obs[0]["anchor_system"] == "irs_eo_bmf"
+    assert obs[0]["anchor_identifier"] == "412345678"
+    assert obs[0]["role_or_kind"] == "irs_exempt_organization"
+    assert obs[0]["mint_tier"] == "tier2_ref"
+    assert obs[0]["source_sha256"] == o_pin.sha256
+
+    claims = out.id_claim.to_pylist()
+    assert len(claims) == 1
+    assert claims[0]["source_system"] == "ein" and claims[0]["is_primary"] is False
+
+    rels = out.rel_claim.to_pylist()
+    assert {(r["subject_identifier"], r["object_system"], r["object_identifier"], r["observation_count"]) for r in rels} == {
+        ("M000201", "irs_eo_bmf", "412345678", 2),
+        ("800001", "irs_eo_bmf", "412345678", 1),
+    }
+    # Namesake held cleanly with right=None!
+    jq = out.judgement_or_queue.to_pylist()
+    assert len(jq) == 1 and jq[0]["right_source_system"] is None and "John Q Public" in jq[0]["rationale_or_detail"]

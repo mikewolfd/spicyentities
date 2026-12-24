@@ -582,3 +582,366 @@ def test_banks_fail_closed_on_minimal_parquet_missing_ra_branch_sam_street(tmp_p
     assert len(rows) == 2
     assert all(r["record_kind"] == "review_queue" and r["disposition"] == "held" for r in rows)
     assert "RA000744" in rows[0]["reason"]
+
+
+def test_j0_8_banks_gleif_ra000744_resolves_abbrev_and_blocks_kill6_branches_mismatches(
+    tmp_path: Path,
+) -> None:
+    """J0-8 / P0-3: Authoritative live GLEIF RA000744 pin stays opt-in for org_precision_gate()
+    safety by default, and when opted in resolves abbreviated & missing-street active ISSUED
+    US-state city+zip5-matching bank-SAM pairs while strictly blocking foreign AU-WA states,
+    LAPSED LEIs, different_street, repeated_certificate, Kill-List #6 state RAs, branches,
+    retired/inactive LEIs, state/name mismatches, expired SAMs, and minimal parquets."""
+    import json
+
+    from spicyentities.connectors.banks import BANK_GLEIF_RA_METHOD_VERSION
+
+    base_tables = _write_base_bank_tables(tmp_path / "base_j08")
+
+    pair_rows = [
+        # 1) Abbreviated street + live GLEIF RA000744 ISSUED -> POSITIVE when opted in!
+        {
+            "lei": "2549003IXQM06TTWQV75",
+            "cert": "16410",
+            "uei": "ZXUXNPZE5X26",
+            "bank_name": "Andover State Bank",
+            "legal_business_name": "Andover State Bank",
+            "city": "Andover",
+            "sam_city": "Andover",
+            "st": "KS",
+            "sam_state": "KS",
+            "zip5": "67002",
+            "sam_zip5": "67002",
+            "street": "100 North Main Street",
+            "sam_street": "100 N Main St",
+            "street_check": "street_abbreviation",
+            "registration_authority_id": FDIC_GLEIF_RA_ID,
+            "validated_at_id": FDIC_GLEIF_RA_ID,
+            "validated_as": "16410",
+            "corroboration_level": "FULLY_CORROBORATED",
+            "address_role": "headquarters",
+            "is_branch": False,
+            "entity_eft_indicator": None,
+            "lei_status": "ISSUED",
+            "repeated_certificate": False,
+            "one_to_one": True,
+            "complete_observations": 2,
+            "registration_status": "Active",
+            "exclusion_status_flag": "N",
+            "signup": date(2020, 1, 1),
+            "expires": date(2027, 2, 19),
+            "registry_snapshot": date(2026, 12, 4),
+            "created_on": date(1916, 11, 26),
+        },
+        # 2) Missing physical street + live GLEIF RA000744 ISSUED + city/zip5 match -> POSITIVE when opted in!
+        {
+            "lei": "254900ACGDT107SC5E82",
+            "cert": "34052",
+            "uei": "UFYBWGXVK1G8",
+            "bank_name": "Bay Bank",
+            "legal_business_name": "Bay Bank",
+            "city": "Green Bay",
+            "sam_city": "Green Bay",
+            "st": "WI",
+            "sam_state": "WI",
+            "zip5": "54304",
+            "sam_zip5": "54304",
+            "street": "2555 Packerland Dr",
+            "sam_street": "",
+            "street_check": "no_physical_record",
+            "registration_authority_id": FDIC_GLEIF_RA_ID,
+            "validated_at_id": FDIC_GLEIF_RA_ID,
+            "validated_as": "34052",
+            "corroboration_level": "FULLY_CORROBORATED",
+            "address_role": "physical",
+            "is_branch": False,
+            "entity_eft_indicator": None,
+            "lei_status": "ISSUED",
+            "repeated_certificate": False,
+            "one_to_one": True,
+            "complete_observations": 0,
+            "registration_status": "Active",
+            "exclusion_status_flag": "N",
+            "signup": date(2013, 7, 1),
+            "expires": date(2027, 5, 11),
+            "registry_snapshot": date(2026, 12, 4),
+            "created_on": date(1995, 8, 21),
+        },
+        # 3) Planted negative (Kill-List #6 CO RA000598) -> MUST STAY HELD!
+        {
+            "lei": "254900HSFJFPYVPQN082",
+            "cert": "58952",
+            "uei": "CS8CUPER9J41",
+            "bank_name": "Front Range Bank",
+            "legal_business_name": "Front Range Bank",
+            "city": "Denver",
+            "sam_city": "Denver",
+            "st": "CO",
+            "sam_state": "CO",
+            "zip5": "80202",
+            "sam_zip5": "80202",
+            "street": "1700 Lincoln St",
+            "sam_street": "1700 Lincoln Street",
+            "street_check": "street_abbreviation",
+            "registration_authority_id": "RA000598",
+            "validated_at_id": "RA000598",
+            "validated_as": "58952",
+            "corroboration_level": "FULLY_CORROBORATED",
+            "address_role": "headquarters",
+            "is_branch": False,
+            "entity_eft_indicator": None,
+            "lei_status": "ISSUED",
+            "repeated_certificate": False,
+            "one_to_one": True,
+            "complete_observations": 2,
+            "registration_status": "Active",
+            "exclusion_status_flag": "N",
+            "signup": date(2015, 1, 1),
+            "expires": date(2027, 9, 30),
+            "registry_snapshot": date(2026, 12, 4),
+            "created_on": date(2010, 12, 20),
+        },
+        # 4) Planted negative: GLEIF BRANCH entity -> MUST STAY HELD!
+        {
+            "lei": "254900SOAE0WU8JM0177",
+            "cert": "57742",
+            "uei": "XY2MFNJ11V21",
+            "bank_name": "MainStreet Bank",
+            "legal_business_name": "MainStreet Bank",
+            "city": "Fairfax",
+            "sam_city": "Fairfax",
+            "st": "VA",
+            "sam_state": "VA",
+            "zip5": "22030",
+            "sam_zip5": "22030",
+            "street": "10089 Fairfax Blvd",
+            "sam_street": "10089 Fairfax Boulevard",
+            "street_check": "street_abbreviation",
+            "registration_authority_id": FDIC_GLEIF_RA_ID,
+            "validated_at_id": FDIC_GLEIF_RA_ID,
+            "validated_as": "57742",
+            "corroboration_level": "FULLY_CORROBORATED",
+            "address_role": "headquarters",
+            "is_branch": False,
+            "entity_eft_indicator": None,
+            "lei_status": "ISSUED",
+            "repeated_certificate": False,
+            "one_to_one": True,
+            "complete_observations": 1,
+            "registration_status": "Active",
+            "exclusion_status_flag": "N",
+            "signup": date(2010, 7, 6),
+            "expires": date(2027, 12, 16),
+            "registry_snapshot": date(2026, 12, 4),
+            "created_on": date(2004, 5, 26),
+        },
+        # 5) Planted negative: LAPSED LEI in GLEIF -> MUST STAY HELD!
+        {
+            "lei": "5493002B3S2CIVMYKZ51",
+            "cert": "23086",
+            "uei": "N6PCLQFQMZL8",
+            "bank_name": "New OMNI Bank",
+            "legal_business_name": "New OMNI Bank",
+            "city": "Alhambra",
+            "sam_city": "Alhambra",
+            "st": "CA",
+            "sam_state": "CA",
+            "zip5": "91801",
+            "sam_zip5": "91801",
+            "street": "1235 S Garfield Ave",
+            "sam_street": "1235 South Garfield Avenue",
+            "street_check": "street_abbreviation",
+            "registration_authority_id": FDIC_GLEIF_RA_ID,
+            "validated_at_id": FDIC_GLEIF_RA_ID,
+            "validated_as": "23086",
+            "corroboration_level": "FULLY_CORROBORATED",
+            "address_role": "headquarters",
+            "is_branch": False,
+            "entity_eft_indicator": None,
+            "lei_status": "ISSUED",
+            "repeated_certificate": False,
+            "one_to_one": True,
+            "complete_observations": 1,
+            "registration_status": "Active",
+            "exclusion_status_flag": "N",
+            "signup": date(2009, 9, 28),
+            "expires": date(2027, 12, 10),
+            "registry_snapshot": date(2026, 12, 4),
+            "created_on": date(1980, 1, 1),
+        },
+        # 6) Planted negative: street_check='different_street' -> MUST STAY HELD!
+        {
+            "lei": "5493000B61DDZ2PG1515",
+            "cert": "23498",
+            "uei": "CJNCKF7BZ4K5",
+            "bank_name": "TBK Bank SSB",
+            "legal_business_name": "TBK Bank SSB",
+            "city": "Dallas",
+            "sam_city": "Dallas",
+            "st": "TX",
+            "sam_state": "TX",
+            "zip5": "75251",
+            "sam_zip5": "75251",
+            "street": "12700 Park Central Dr",
+            "sam_street": "999 Different Highway",
+            "street_check": "different_street",
+            "registration_authority_id": FDIC_GLEIF_RA_ID,
+            "validated_at_id": FDIC_GLEIF_RA_ID,
+            "validated_as": "23498",
+            "corroboration_level": "FULLY_CORROBORATED",
+            "address_role": "headquarters",
+            "is_branch": False,
+            "entity_eft_indicator": None,
+            "lei_status": "ISSUED",
+            "repeated_certificate": False,
+            "one_to_one": True,
+            "complete_observations": 1,
+            "registration_status": "Active",
+            "exclusion_status_flag": "N",
+            "signup": date(2014, 10, 27),
+            "expires": date(2027, 11, 13),
+            "registry_snapshot": date(2026, 12, 4),
+            "created_on": date(1981, 7, 14),
+        },
+        # 7) Planted negative (P0-3 foreign state leak): GLEIF AU-IL / AU country -> MUST STAY HELD!
+        {
+            "lei": "254900N9T42X4VF8F740",
+            "cert": "34566",
+            "uei": "GJCZRQNJRJP7",
+            "bank_name": "Prairie State Bank",
+            "legal_business_name": "Prairie State Bank",
+            "city": "Springfield",
+            "sam_city": "Springfield",
+            "st": "IL",
+            "sam_state": "IL",
+            "zip5": "62701",
+            "sam_zip5": "62701",
+            "street": "200 Monroe St",
+            "sam_street": "200 Monroe Street",
+            "street_check": "street_abbreviation",
+            "registration_authority_id": FDIC_GLEIF_RA_ID,
+            "validated_at_id": FDIC_GLEIF_RA_ID,
+            "validated_as": "34566",
+            "corroboration_level": "FULLY_CORROBORATED",
+            "address_role": "headquarters",
+            "is_branch": False,
+            "entity_eft_indicator": None,
+            "lei_status": "ISSUED",
+            "repeated_certificate": False,
+            "one_to_one": True,
+            "complete_observations": 2,
+            "registration_status": "Active",
+            "exclusion_status_flag": "N",
+            "signup": date(2015, 1, 1),
+            "expires": date(2027, 1, 13),
+            "registry_snapshot": date(2026, 12, 4),
+            "created_on": date(1997, 10, 23),
+        },
+        # 8) Planted negative: repeated_certificate=True -> MUST STAY HELD!
+        {
+            "lei": "2549000VZA9BKX17VB15",
+            "cert": "20989",
+            "uei": "KZHRMDTDN3W3",
+            "bank_name": "Independence Bank",
+            "legal_business_name": "Independence Bank",
+            "city": "Owensboro",
+            "sam_city": "Owensboro",
+            "st": "KY",
+            "sam_state": "KY",
+            "zip5": "42303",
+            "sam_zip5": "42303",
+            "street": "2425 Frederica St",
+            "sam_street": "2425 Frederica Street",
+            "street_check": "street_abbreviation",
+            "registration_authority_id": FDIC_GLEIF_RA_ID,
+            "validated_at_id": FDIC_GLEIF_RA_ID,
+            "validated_as": "20989",
+            "corroboration_level": "FULLY_CORROBORATED",
+            "address_role": "headquarters",
+            "is_branch": False,
+            "entity_eft_indicator": None,
+            "lei_status": "ISSUED",
+            "repeated_certificate": True,
+            "one_to_one": True,
+            "complete_observations": 2,
+            "registration_status": "Active",
+            "exclusion_status_flag": "N",
+            "signup": date(2015, 1, 1),
+            "expires": date(2027, 4, 9),
+            "registry_snapshot": date(2026, 12, 4),
+            "created_on": date(1973, 3, 12),
+        },
+    ]
+
+    gleif_rows = [
+        {"lei": "2549003IXQM06TTWQV75", "registration_authority_id": "RA000744", "registration_authority_entity_id": "16410", "validation_sources": "FULLY_CORROBORATED", "legal_name": "Andover State Bank", "hq_country": "US", "hq_state": "US-KS", "entity_status": "ACTIVE", "registration_status": "ISSUED", "entity_category": "GENERAL"},
+        {"lei": "254900ACGDT107SC5E82", "registration_authority_id": "RA000744", "registration_authority_entity_id": "34052", "validation_sources": "FULLY_CORROBORATED", "legal_name": "Bay Bank", "hq_country": "US", "hq_state": "US-WI", "entity_status": "ACTIVE", "registration_status": "ISSUED", "entity_category": "GENERAL"},
+        {"lei": "254900HSFJFPYVPQN082", "registration_authority_id": "RA000598", "registration_authority_entity_id": "58952", "validation_sources": "FULLY_CORROBORATED", "legal_name": "Front Range Bank", "hq_country": "US", "hq_state": "US-CO", "entity_status": "ACTIVE", "registration_status": "ISSUED", "entity_category": "GENERAL"},
+        {"lei": "254900SOAE0WU8JM0177", "registration_authority_id": "RA000744", "registration_authority_entity_id": "57742", "validation_sources": "FULLY_CORROBORATED", "legal_name": "MainStreet Bank", "hq_country": "US", "hq_state": "US-VA", "entity_status": "ACTIVE", "registration_status": "ISSUED", "entity_category": "BRANCH"},
+        {"lei": "5493002B3S2CIVMYKZ51", "registration_authority_id": "RA000744", "registration_authority_entity_id": "23086", "validation_sources": "FULLY_CORROBORATED", "legal_name": "New OMNI Bank", "hq_country": "US", "hq_state": "US-CA", "entity_status": "ACTIVE", "registration_status": "LAPSED", "entity_category": "GENERAL"},
+        {"lei": "5493000B61DDZ2PG1515", "registration_authority_id": "RA000744", "registration_authority_entity_id": "23498", "validation_sources": "FULLY_CORROBORATED", "legal_name": "TBK Bank SSB", "hq_country": "US", "hq_state": "US-TX", "entity_status": "ACTIVE", "registration_status": "ISSUED", "entity_category": "GENERAL"},
+        {"lei": "254900N9T42X4VF8F740", "registration_authority_id": "RA000744", "registration_authority_entity_id": "34566", "validation_sources": "FULLY_CORROBORATED", "legal_name": "Prairie State Bank", "hq_country": "AU", "hq_state": "AU-IL", "entity_status": "ACTIVE", "registration_status": "ISSUED", "entity_category": "GENERAL"},
+        {"lei": "2549000VZA9BKX17VB15", "registration_authority_id": "RA000744", "registration_authority_entity_id": "20989", "validation_sources": "FULLY_CORROBORATED", "legal_name": "Independence Bank", "hq_country": "US", "hq_state": "US-KY", "entity_status": "ACTIVE", "registration_status": "ISSUED", "entity_category": "GENERAL"},
+    ]
+    gleif_path = tmp_path / "gleif_lei2.parquet"
+    pq.write_table(pa.Table.from_pylist(gleif_rows), gleif_path)
+    gleif_pin = ConnectorInputPin(
+        system="lei",
+        provenance="catalog",
+        path=gleif_path,
+        sha256=sha256(gleif_path.read_bytes()).hexdigest(),
+        observed_at="2026-12-23T00:00:00Z",
+        scope="test:gleif_lei2",
+    )
+    pair_pin = _write_parquet_pin(tmp_path / "pairs_j08.parquet", pa.Table.from_pylist(pair_rows))
+
+    # A) Default allow_gleif_ra_corroboration=False holds all unaudited pairs for org_precision_gate()
+    #    while tagging the 2 passing pairs with gleif_ra000744_candidate=True!
+    out_default = BankSamBridgeConnector().extract(
+        ConnectorContext(
+            as_of=date(2026, 12, 23),
+            base_tables=base_tables,
+            scratch_dir=tmp_path / "scratch_j08_default",
+            input_pins={"bank_pairs": pair_pin, "gleif_lei2": gleif_pin},
+        )
+    )
+    def_rows = out_default.judgement_or_queue.to_pylist()
+    assert not any(r["record_kind"] == "judgement" for r in def_rows)
+    cand_ueis = {
+        r["right_source_identifier"]
+        for r in def_rows
+        if json.loads(r["locator"].split("#", 1)[1]).get("gleif_ra000744_candidate") is True
+    }
+    assert cand_ueis == {"ZXUXNPZE5X26", "UFYBWGXVK1G8"}
+
+    # B) Opted-in allow_gleif_ra_corroboration=True promotes ONLY the 2 strictly validated pairs!
+    out = BankSamBridgeConnector(allow_gleif_ra_corroboration=True).extract(
+        ConnectorContext(
+            as_of=date(2026, 12, 23),
+            base_tables=base_tables,
+            scratch_dir=tmp_path / "scratch_j08",
+            input_pins={"bank_pairs": pair_pin, "gleif_lei2": gleif_pin},
+        )
+    )
+    rows = out.judgement_or_queue.to_pylist()
+    judgements = [r for r in rows if r["record_kind"] == "judgement"]
+    queues = [r for r in rows if r["record_kind"] == "review_queue"]
+
+    assert {(j["left_source_identifier"], j["right_source_identifier"]) for j in judgements} == {
+        ("16410", "ZXUXNPZE5X26"),
+        ("34052", "UFYBWGXVK1G8"),
+    }
+    assert all(
+        j["verdict_or_proposed"] == "positive"
+        and j["evidence_grade"] == "E3"
+        and j["method_version"] == BANK_GLEIF_RA_METHOD_VERSION
+        for j in judgements
+    )
+    assert {q["right_source_identifier"] for q in queues} == {
+        "CS8CUPER9J41",  # Kill-List #6 RA000598
+        "XY2MFNJ11V21",  # GLEIF BRANCH
+        "N6PCLQFQMZL8",  # LAPSED LEI in GLEIF
+        "CJNCKF7BZ4K5",  # different_street
+        "GJCZRQNJRJP7",  # Foreign AU-IL state code leak blocked!
+        "KZHRMDTDN3W3",  # repeated_certificate=True
+    }

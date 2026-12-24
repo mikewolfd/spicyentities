@@ -903,3 +903,319 @@ def test_p1_5_multi_partition_pins_directory_rejection_and_deterministic_arg_min
                 input_pins={"schedule_r": bad_pin, "irs990_filings": fl_2023},
             )
         )
+
+
+def test_j0_2_schedule_r_bmf_tier2_unlock_and_negative_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """J0-2: Unlock IRS EO BMF 1.99M EIN pool via Tier-2 irs_eo_bmf anchors with strict negative controls."""
+    _apply_stream_3c_fragment(monkeypatch)
+    ext_sys = {**guards.SYSTEM_DEFINITIONS, "irs_eo_bmf": None}
+    ext_kinds = {**guards.SYSTEM_KINDS, "irs_eo_bmf": "organization"}
+    ext_grammars = {**guards.LOCAL_GRAMMARS, "irs_eo_bmf": r"^[0-9]{9}$"}
+    ext_rels = dict(guards.RELATIONSHIP_TYPES)
+    for rt in (
+        "affiliated_exempt_org",
+        "controlled_by_exempt_org",
+        "fiscally_sponsored_by",
+        "related_taxable_org",
+    ):
+        subjs, objs = ext_rels[rt]
+        ext_rels[rt] = ((*subjs, "irs_eo_bmf"), (*objs, "irs_eo_bmf"))
+    for mod in (guards, connector_spec, connector_engine):
+        if hasattr(mod, "SYSTEM_DEFINITIONS"):
+            monkeypatch.setattr(mod, "SYSTEM_DEFINITIONS", ext_sys)
+        if hasattr(mod, "SYSTEM_KINDS"):
+            monkeypatch.setattr(mod, "SYSTEM_KINDS", ext_kinds)
+        if hasattr(mod, "LOCAL_GRAMMARS"):
+            monkeypatch.setattr(mod, "LOCAL_GRAMMARS", ext_grammars)
+        if hasattr(mod, "RELATIONSHIP_TYPES"):
+            monkeypatch.setattr(mod, "RELATIONSHIP_TYPES", ext_rels)
+
+    base_tables = _write_base_orgs(tmp_path / "base")
+    bmf_path = tmp_path / "base/irs-exempt-organizations-ref.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "ein": "311234567",
+                    "organization_name": "RIVER VALLEY CHARITABLE FOUNDATION",
+                    "state": "OH",
+                },
+                {
+                    "ein": "317654321",
+                    "organization_name": "RIVER VALLEY HOUSING CORP",
+                    "state": "OH",
+                },
+                {
+                    # Long-name IRS 35-char truncation test (prefix >= 20 chars)
+                    "ein": "318888888",
+                    "organization_name": "AMERICAN ASSOCIATION FOR THE ADVANC",
+                    "state": "DC",
+                },
+                {
+                    # Planted negative: different org name on bare EIN -> MUST NOT link!
+                    "ein": "319999999",
+                    "organization_name": "GENUINE HERITAGE TRUST",
+                    "state": "OH",
+                },
+                {
+                    # Planted negative: domicile state conflict (NY vs CA) -> MUST NOT link!
+                    "ein": "316666666",
+                    "organization_name": "COASTAL WATERSHED ALLIANCE",
+                    "state": "NY",
+                },
+                {
+                    # Planted negative: synthetic fixture EIN -> MUST NOT mint!
+                    "ein": "999999902",
+                    "organization_name": "EXAMPLE MEDICAL ASSOCIATION",
+                    "state": "IL",
+                },
+                {
+                    # Planted negative: unused BMF nonprofit with 0 Schedule R edges -> NEVER minted!
+                    "ein": "315555555",
+                    "organization_name": "UNUSED NEIGHBORHOOD FUND",
+                    "state": "OH",
+                },
+            ]
+        ),
+        bmf_path,
+    )
+    base_tables["source/irs-exempt-organizations-ref"] = bmf_path
+
+    fl_pin = _pin_parquet(
+        tmp_path / "fl_bmf.parquet",
+        pa.Table.from_pylist(
+            [
+                {
+                    "filing_id": "F-BMF-1",
+                    "ein": "311234567",
+                    "organization_name": "River Valley Charitable Foundation",
+                    "tax_year": "2024",
+                    "tax_period_begin": "2024-01-01",
+                    "tax_period_end": "2024-12-31",
+                    "submission_year": 2025,
+                }
+            ]
+        ),
+    )
+    sr_schema = pa.schema(
+        [
+            pa.field("filing_id", pa.string()),
+            pa.field("ein", pa.string()),
+            pa.field("part", pa.string()),
+            pa.field("source_element", pa.string()),
+            pa.field("organization_name", pa.string()),
+            pa.field("related_ein_raw", pa.string()),
+            pa.field("related_ein_status", pa.string()),
+            pa.field("exempt_code_section_raw", pa.string()),
+            pa.field("controlled_organization", pa.bool_()),
+            pa.field("entry_ordinal", pa.int64()),
+            pa.field("native_entry_json", pa.string()),
+        ]
+    )
+    oh_native = '{"tag":"{http://www.irs.gov/efile}LegalDomicileStateCd","tail":"","text":"OH"}'
+    ca_native = '{"tag":"{http://www.irs.gov/efile}LegalDomicileStateCd","tail":"","text":"CA"}'
+    sr_pin = _pin_parquet(
+        tmp_path / "sr_bmf.parquet",
+        pa.Table.from_pylist(
+            [
+                # 1) Valid BMF -> BMF Part II controlled edge!
+                {
+                    "filing_id": "F-BMF-1",
+                    "ein": "311234567",
+                    "part": "II",
+                    "source_element": "IdRelatedTaxExemptOrgGrp",
+                    "organization_name": "River Valley Housing Corporation",
+                    "related_ein_raw": "317654321",
+                    "related_ein_status": "reported",
+                    "exempt_code_section_raw": "501C3",
+                    "controlled_organization": True,
+                    "entry_ordinal": 1,
+                    "native_entry_json": oh_native,
+                },
+                # 2) Valid BMF -> BMF Part II with IRS 35-char truncated BMF name!
+                {
+                    "filing_id": "F-BMF-1",
+                    "ein": "311234567",
+                    "part": "II",
+                    "source_element": "IdRelatedTaxExemptOrgGrp",
+                    "organization_name": "American Association for the Advancement of Civic Research",
+                    "related_ein_raw": "318888888",
+                    "related_ein_status": "reported",
+                    "exempt_code_section_raw": "501C3",
+                    "controlled_organization": False,
+                    "entry_ordinal": 2,
+                    "native_entry_json": "{}",
+                },
+                # 3) Planted negative: bare EIN with completely unrelated name -> stays org_mention!
+                {
+                    "filing_id": "F-BMF-1",
+                    "ein": "311234567",
+                    "part": "II",
+                    "source_element": "IdRelatedTaxExemptOrgGrp",
+                    "organization_name": "Unrelated Shell Charity Inc",
+                    "related_ein_raw": "319999999",
+                    "related_ein_status": "reported",
+                    "exempt_code_section_raw": "501C3",
+                    "controlled_organization": False,
+                    "entry_ordinal": 3,
+                    "native_entry_json": oh_native,
+                },
+                # 4) Planted negative: domicile state conflict (CA vs BMF NY) -> stays org_mention!
+                {
+                    "filing_id": "F-BMF-1",
+                    "ein": "311234567",
+                    "part": "II",
+                    "source_element": "IdRelatedTaxExemptOrgGrp",
+                    "organization_name": "Coastal Watershed Alliance",
+                    "related_ein_raw": "316666666",
+                    "related_ein_status": "reported",
+                    "exempt_code_section_raw": "501C3",
+                    "controlled_organization": False,
+                    "entry_ordinal": 4,
+                    "native_entry_json": ca_native,
+                },
+                # 5) Planted negative: synthetic fixture EIN 999999902 -> NEVER linked or minted!
+                {
+                    "filing_id": "F-BMF-1",
+                    "ein": "311234567",
+                    "part": "II",
+                    "source_element": "IdRelatedTaxExemptOrgGrp",
+                    "organization_name": "Example Medical Association",
+                    "related_ein_raw": "999999902",
+                    "related_ein_status": "reported",
+                    "exempt_code_section_raw": "501C3",
+                    "controlled_organization": False,
+                    "entry_ordinal": 5,
+                    "native_entry_json": "{}",
+                },
+                # 6) Planted negative: Part V dollar flow -> STRICTLY EXCLUDED!
+                {
+                    "filing_id": "F-BMF-1",
+                    "ein": "311234567",
+                    "part": "V",
+                    "source_element": "TransactionsRelatedOrgGrp",
+                    "organization_name": "River Valley Housing Corp",
+                    "related_ein_raw": "317654321",
+                    "related_ein_status": "reported",
+                    "exempt_code_section_raw": None,
+                    "controlled_organization": False,
+                    "entry_ordinal": 99,
+                    "native_entry_json": oh_native,
+                },
+            ],
+            schema=sr_schema,
+        ),
+    )
+
+    conn = ScheduleRConnector()
+    assert "irs_eo_bmf" in conn.identifier_systems
+    assert validate_connector_registration(conn, allow_tier2_mint=True) == []
+
+    out = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables=base_tables,
+            scratch_dir=tmp_path / "scratch_bmf",
+            allow_tier2_mint=True,
+            input_pins={"schedule_r": sr_pin, "irs990_filings": fl_pin},
+        )
+    )
+    _validate_connector_output_duckdb(
+        conn,
+        out,
+        allowed_source_shas=frozenset({sr_pin.sha256, fl_pin.sha256}),
+        allow_tier2_mint=True,
+    )
+    _assert_zero_open_held_keys_collision(out)
+
+    # Only the 3 corroborated participating BMF nonprofits mint as Tier-2 irs_eo_bmf (NEVER unused 315555555,
+    # NEVER name-mismatch 319999999, NEVER state-conflict 316666666, NEVER synthetic 999999902)!
+    obs = {r["anchor_identifier"]: r for r in out.entity_obs.to_pylist()}
+    assert set(obs) == {"311234567", "317654321", "318888888"}
+    assert all(
+        r["anchor_system"] == "irs_eo_bmf"
+        and r["role_or_kind"] == "irs_exempt_organization"
+        and r["mint_tier"] == "tier2_ref"
+        and r["source_sha256"] == sr_pin.sha256
+        for r in obs.values()
+    )
+
+    # Non-primary EIN id_claims emitted ONLY for minted BMF anchors (ZERO positive merge judgements!).
+    id_claims = out.id_claim.to_pylist()
+    assert {r["source_identifier"] for r in id_claims} == {
+        "311234567",
+        "317654321",
+        "318888888",
+    }
+    assert all(
+        r["source_system"] == "ein" and r["is_primary"] is False for r in id_claims
+    )
+    assert not any(
+        r["record_kind"] == "judgement" for r in out.judgement_or_queue.to_pylist()
+    )
+
+    # Exactly 2 publishable BMF<->BMF edges; negative controls stayed internal org_mention; Part V excluded!
+    rels = out.rel_claim.to_pylist()
+    pub_edges = {
+        (r["relationship_type"], r["subject_system"], r["subject_identifier"], r["object_system"], r["object_identifier"])
+        for r in rels
+        if r["audience"] == "publishable"
+    }
+    assert pub_edges == {
+        ("controlled_by_exempt_org", "irs_eo_bmf", "317654321", "irs_eo_bmf", "311234567"),
+        ("affiliated_exempt_org", "irs_eo_bmf", "311234567", "irs_eo_bmf", "318888888"),
+    }
+    internal_mentions = {
+        r["object_mention_text"] for r in rels if r["audience"] == "internal_evidence_only"
+    }
+    assert internal_mentions == {
+        "Unrelated Shell Charity Inc",
+        "Coastal Watershed Alliance",
+        "Example Medical Association",
+    }
+
+    # P2-1 regression: short BMF name (< 30 raw chars) MUST NOT prefix-match a longer unrelated name!
+    short_bmf = _pin_parquet(
+        tmp_path / "bmf_short.parquet",
+        pa.Table.from_pylist(
+            [
+                {"ein": "311234567", "organization_name": "RIVER VALLEY CHARITABLE FOUNDATION", "state": "OH"},
+                {"ein": "314444444", "organization_name": "FIRST CIVIC TRUST FUND", "state": "OH"},  # 22 chars < 30!
+            ]
+        ),
+    )
+    short_sr = _pin_parquet(
+        tmp_path / "sr_short.parquet",
+        pa.Table.from_pylist(
+            [
+                {
+                    "filing_id": "F-BMF-1",
+                    "ein": "311234567",
+                    "part": "II",
+                    "source_element": "IdRelatedTaxExemptOrgGrp",
+                    "organization_name": "First Civic Trust Fund Foundation",
+                    "related_ein_raw": "314444444",
+                    "related_ein_status": "reported",
+                    "exempt_code_section_raw": "501(c)(3)",
+                    "controlled_organization": False,
+                    "entry_ordinal": 1,
+                    "native_entry_json": oh_native,
+                }
+            ],
+            schema=sr_schema,
+        ),
+    )
+    out_short = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables={**base_tables, "source/irs-exempt-organizations-ref": short_bmf.path},
+            scratch_dir=tmp_path / "scratch_short",
+            allow_tier2_mint=True,
+            input_pins={"schedule_r": short_sr, "irs990_filings": fl_pin},
+        )
+    )
+    assert "314444444" not in {r["anchor_identifier"] for r in out_short.entity_obs.to_pylist()}
+    assert out_short.rel_claim.to_pylist()[0]["object_system"] == "org_mention"
+    assert out_short.rel_claim.to_pylist()[0]["audience"] == "internal_evidence_only"

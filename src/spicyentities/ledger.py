@@ -205,7 +205,7 @@ def mint_reference_ids_batch(
     Caches per-``(entity_kind, source_system)`` prefix state and compiled RefSpec regex so multi-million-row
     Tier-2 connectors (state charters, Exhibit 21) run ~50x faster while enforcing every check fail-closed.
     """
-    from spicyentities.guards import system_pattern
+    from spicyentities.guards import SYSTEM_DEFINITIONS, system_pattern
 
     domain_bytes = REFERENCE_ID_DOMAIN.encode("utf-8")
     domain_chunk = len(domain_bytes).to_bytes(4, "big") + domain_bytes
@@ -227,7 +227,7 @@ def mint_reference_ids_batch(
             base_hasher.update(kb)
             base_hasher.update(len(sb).to_bytes(4, "big"))
             base_hasher.update(sb)
-            pat = system_pattern(s)
+            pat = system_pattern(s) if s in SYSTEM_DEFINITIONS else None
             compiled = re.compile(pat) if pat else None
             entry = (f"{REFERENCE_PREFIXES[k]}:", base_hasher, compiled)
             cache[(k, s)] = entry

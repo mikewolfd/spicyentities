@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -47,6 +46,12 @@ from spicyentities.connector_spec import (
     StatutoryWallAttestation,
     validate_arrow_table_schema,
     verify_input_pin,
+)
+from spicyentities.connectors._federal_agencies import (
+    CURATED_FEDERAL_AGENCY_ALIASES,
+    clean_agency_text,
+    load_federal_agency_index,
+    resolve_federal_agency_anchor,
 )
 from spicyentities.names import normalize_name
 from spicyentities.relationships import mention_identifier
@@ -80,77 +85,10 @@ _ALLOWED_BASE_PERSON_SYSTEMS = (
 )
 
 # Curated federal agency name -> (anchor_system, anchor_identifier) crosswalk (ss-dr3d safe!).
-CURATED_PLUM_AGENCIES: Mapping[str, tuple[str, str]] = {
-    "cybersecurity and infrastructure security agency": (
-        "federal_hierarchy_org",
-        "500044551",
-    ),
-    "cybersecurity infrastructure security agency": (
-        "federal_hierarchy_org",
-        "500044551",
-    ),
-    "cisa": ("federal_hierarchy_org", "500044551"),
-    "department of agriculture": ("federal_agencies", "agriculture-department"),
-    "department of commerce": ("federal_agencies", "commerce-department"),
-    "department of defense": ("federal_agencies", "defense-department"),
-    "department of education": ("federal_agencies", "education-department"),
-    "department of energy": ("federal_agencies", "energy-department"),
-    "department of health and human services": (
-        "federal_agencies",
-        "health-and-human-services-department",
-    ),
-    "department of homeland security": (
-        "federal_agencies",
-        "homeland-security-department",
-    ),
-    "department of housing and urban development": (
-        "federal_agencies",
-        "housing-and-urban-development-department",
-    ),
-    "department of the interior": ("federal_agencies", "interior-department"),
-    "department of justice": ("federal_agencies", "justice-department"),
-    "department of labor": ("federal_agencies", "labor-department"),
-    "department of state": ("federal_agencies", "state-department"),
-    "department of transportation": ("federal_agencies", "transportation-department"),
-    "department of the treasury": ("federal_agencies", "treasury-department"),
-    "department of veterans affairs": (
-        "federal_agencies",
-        "veterans-affairs-department",
-    ),
-    "environmental protection agency": (
-        "federal_agencies",
-        "environmental-protection-agency",
-    ),
-    "federal communications commission": (
-        "federal_agencies",
-        "federal-communications-commission",
-    ),
-    "federal trade commission": ("federal_agencies", "federal-trade-commission"),
-    "general services administration": (
-        "federal_agencies",
-        "general-services-administration",
-    ),
-    "national aeronautics and space administration": (
-        "federal_agencies",
-        "national-aeronautics-and-space-administration",
-    ),
-    "office of personnel management": (
-        "federal_agencies",
-        "personnel-management-office",
-    ),
-    "securities and exchange commission": (
-        "federal_agencies",
-        "securities-and-exchange-commission",
-    ),
-    "small business administration": (
-        "federal_agencies",
-        "small-business-administration",
-    ),
-    "social security administration": (
-        "federal_agencies",
-        "social-security-administration",
-    ),
-}
+# Backed by the shared authoritative federal agency alias map (including 2026 official renamings
+# such as OFFICE OF THE SECRETARY OF WAR -> defense-department, EOP sub-offices, military depts,
+# and independent agencies).
+CURATED_PLUM_AGENCIES: Mapping[str, tuple[str, str]] = CURATED_FEDERAL_AGENCY_ALIASES
 
 
 def _open_duckdb() -> duckdb.DuckDBPyConnection:
@@ -429,6 +367,7 @@ class OpmPlumConnector:
             base_people_by_name,
             person_corroborated_orgs,
         ) = _probe_base_context(ctx.base_tables)
+        fa_index = load_federal_agency_index(ctx.base_tables)
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
 
         con = _open_duckdb()
@@ -492,15 +431,16 @@ class OpmPlumConnector:
             if appt not in POLITICAL_APPOINTMENT_TYPES:
                 continue  # Defense-in-depth exclusion of career CA / unknown codes.
 
-            incumbent = re.sub(r"\s+", " ", str(incumbent_raw or "")).strip()
+            incumbent = clean_agency_text(incumbent_raw)
             if incumbent.lower() in _VACANT_TOKENS or incumbent.lower().startswith(
                 "vacant "
             ):
                 continue  # Defense-in-depth exclusion of vacant seats.
 
-            agency_name = str(agency_raw or "").strip()
-            org_name = str(org_raw or "").strip()
-            title = str(title_raw or "").strip()
+            # Unescape HTML entities (e.g. &#039;, &AMP;) BEFORE any ';' handling or agency lookup!
+            agency_name = clean_agency_text(agency_raw)
+            org_name = clean_agency_text(org_raw)
+            title = clean_agency_text(title_raw)
             if not agency_name or not title:
                 continue
 
@@ -543,18 +483,18 @@ class OpmPlumConnector:
 
             loc = f"spicy-regs:opm_plum_positions@sha256:{pin_sha}#{_compact_json({'position_record_id': str(rec_id), 'appt': appt})}"
 
-            # Resolve agency via curated crosswalk (sub-agency organization checked first so CISA maps to FH 500044551, never DHS!).
-            agency_anchor: tuple[str, str] | None = None
-            for cand in (org_name, agency_name):
-                if not cand:
-                    continue
-                norm_cand = normalize_name(cand)
-                if norm_cand in CURATED_PLUM_AGENCIES:
-                    agency_anchor = CURATED_PLUM_AGENCIES[norm_cand]
-                    break
-            if agency_anchor is None or (
-                has_base and agency_anchor not in base_org_anchors
-            ):
+            # Resolve agency via authoritative federal-agencies.parquet + 2026 official aliases
+            # (sub-agency organization checked first so CISA maps to FH 500044551, never DHS!).
+            agency_anchor = resolve_federal_agency_anchor(
+                [org_name, agency_name],
+                index=fa_index,
+                base_anchors=base_org_anchors,
+                has_base=has_base,
+                allow_oig_parent=True,
+                allow_eop_suboffice_strip=True,
+                allow_legislative_judicial=False,
+            )
+            if agency_anchor is None:
                 handle = mention_identifier(
                     "opm-plum-agency", f"{rec_id}|{agency_name}"
                 )

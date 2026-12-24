@@ -600,3 +600,151 @@ def test_stream_3d_json_sql_guards_datafusion_dialect_targets_and_fail_closed_tr
         assert int(con.execute(sc_sql).fetchone()[0]) == 1
     finally:
         con.close()
+
+
+def test_j0_8_cisa_gov_expanded_federal_agencies_and_negative_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """J0-8: Resolve expanded federal agencies (White House, LOC, NARA, AmeriCorps, USPS, GAO,
+    CIA, CFPB, ODNI, GPO, EOP sub-office) while keeping unmapped boards held & CISA locked."""
+    _patch_stream_3d_registries(monkeypatch)
+    conn = CisaGovConnector()
+
+    base_dir = tmp_path / "base_j08_cisa"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    orgs_p = base_dir / "organizations.parquet"
+    ids_p = base_dir / "entity-identifiers.parquet"
+
+    agencies = [
+        (CISA_CANONICAL_ORG_ID, "Cybersecurity and Infrastructure Security Agency", "federal_hierarchy_org", "500044551"),
+        ("org:dhs0000000000001", "Department of Homeland Security", "federal_agencies", "homeland-security-department"),
+        ("org:who0000000000001", "The White House Office", "federal_agencies", "the-white-house-office"),
+        ("org:eop0000000000001", "Executive Office of the President", "federal_agencies", "executive-office-of-the-president"),
+        ("org:loc0000000000001", "Library of Congress", "federal_agencies", "library-of-congress"),
+        ("org:nar0000000000001", "National Archives and Records Administration", "federal_agencies", "national-archives-and-records-administration"),
+        ("org:cnc0000000000001", "Corporation for National and Community Service", "federal_agencies", "corporation-for-national-and-community-service"),
+        ("org:usp0000000000001", "Postal Service", "federal_agencies", "postal-service"),
+        ("org:gao0000000000001", "Government Accountability Office", "federal_agencies", "government-accountability-office"),
+        ("org:cia0000000000001", "Central Intelligence Agency", "federal_agencies", "central-intelligence-agency"),
+        ("org:cfp0000000000001", "Consumer Financial Protection Bureau", "federal_agencies", "consumer-financial-protection-bureau"),
+        ("org:odn0000000000001", "Office of the Director of National Intelligence", "federal_agencies", "national-intelligence-office-of-the-national-director"),
+        ("org:gpo0000000000001", "Government Publishing Office", "federal_agencies", "government-publishing-office"),
+    ]
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "org_id": oid,
+                    "canonical_name": cname,
+                    "org_kind": "federal_agency",
+                    "parent_org_id": None,
+                    "state": "DC",
+                    "country": "US",
+                    "status": "active",
+                    "audience": "publishable",
+                }
+                for oid, cname, _, _ in agencies
+            ]
+        ),
+        orgs_p,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "entity_kind": "organization",
+                    "source_system": sys_n,
+                    "source_identifier": slug,
+                    "person_id": None,
+                    "org_id": oid,
+                    "is_primary": True,
+                    "valid_from": None,
+                    "valid_through": None,
+                    "audience": "publishable",
+                }
+                for oid, _, sys_n, slug in agencies
+            ]
+        ),
+        ids_p,
+    )
+
+    def _row(domain: str, agency: str, org: str, dtype: str = "Federal - Executive", group: str = "federal_executive") -> dict[str, Any]:
+        return {
+            "domain_name": domain,
+            "domain_status": "exact",
+            "domain_type_raw": dtype,
+            "domain_type_group": group,
+            "agency": agency,
+            "organization_name": org,
+            "city": "Washington",
+            "state": "DC",
+            "has_security_contact_email": True,
+            "observed_at": "2026-12-23T12:00:00Z",
+            "source_locator_json": "{}",
+        }
+
+    pin = _write_pin(
+        tmp_path / "cisa_j08.parquet",
+        pa.Table.from_pylist(
+            [
+                _row("whitehouse.gov", "Executive Office of the President", "White House Office"),
+                _row("doge.gov", "Executive Office of the President", "U.S. DOGE Service"),
+                _row("loc.gov", "Library of Congress", "Library of Congress", "Federal - Legislative", "federal_legislative"),
+                _row("archives.gov", "National Archives and Records Administration", "NARA"),
+                _row("americorps.gov", "AmeriCorps", "AmeriCorps"),
+                _row("usps.gov", "U.S. Postal Service", "USPS"),
+                _row("gao.gov", "Government Accountability Office", "GAO", "Federal - Legislative", "federal_legislative"),
+                _row("cia.gov", "Central Intelligence Agency", "CIA"),
+                _row("consumerfinance.gov", "Consumer Financial Protection Bureau", "CFPB"),
+                _row("dni.gov", "Office of the Director of National Intelligence", "ODNI"),
+                _row("gpo.gov", "U.S. Government Publishing Office", "GPO", "Federal - Legislative", "federal_legislative"),
+                _row("cisa.gov", "Department of Homeland Security", "Cybersecurity and Infrastructure Security Agency"),
+                # Planted negatives: administrative placeholder & unknown commission MUST STAY HELD!
+                _row("dotgov.gov", ".gov Administration", ".gov Administration"),
+                _row("mysterypanel.gov", "Unmapped Commission", "Unmapped Commission"),
+            ]
+        ),
+        "dotgov_domain",
+    )
+
+    out = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables={"linked/organizations": orgs_p, "linked/entity-identifiers": ids_p},
+            scratch_dir=tmp_path / "scratch_j08_cisa",
+            input_pins={"cisa_dotgov_domains": pin},
+        )
+    )
+    connector_engine._validate_connector_output_duckdb(
+        conn,
+        out,
+        allowed_source_shas=frozenset(p.sha256 for p in out.source_pins),
+        allow_tier2_mint=True,
+    )
+    _assert_no_open_held_collision(out)
+
+    claims = {
+        r["source_identifier"]: (r["anchor_system"], r["anchor_identifier"])
+        for r in out.id_claim.to_pylist()
+    }
+    assert claims == {
+        "whitehouse.gov": ("federal_agencies", "the-white-house-office"),
+        "doge.gov": ("federal_agencies", "executive-office-of-the-president"),
+        "loc.gov": ("federal_agencies", "library-of-congress"),
+        "archives.gov": ("federal_agencies", "national-archives-and-records-administration"),
+        "americorps.gov": ("federal_agencies", "corporation-for-national-and-community-service"),
+        "usps.gov": ("federal_agencies", "postal-service"),
+        "gao.gov": ("federal_agencies", "government-accountability-office"),
+        "cia.gov": ("federal_agencies", "central-intelligence-agency"),
+        "consumerfinance.gov": ("federal_agencies", "consumer-financial-protection-bureau"),
+        "dni.gov": ("federal_agencies", "national-intelligence-office-of-the-national-director"),
+        "gpo.gov": ("federal_agencies", "government-publishing-office"),
+        "cisa.gov": ("federal_hierarchy_org", "500044551"),
+    }
+
+    held_domains = {
+        json.loads(r["locator"].split("#", 1)[1])["domain"]
+        for r in out.judgement_or_queue.to_pylist()
+        if r["ruling"] == "cisa-federal-unmapped-held"
+    }
+    assert held_domains == {"dotgov.gov", "mysterypanel.gov"}

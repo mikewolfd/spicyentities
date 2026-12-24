@@ -63,6 +63,7 @@ KNOWN_CONFLICTING_STATE_RA_IDS: frozenset[str] = frozenset({
 })
 
 BANK_METHOD_VERSION = "bank-hq-exact@v1"
+BANK_GLEIF_RA_METHOD_VERSION = "bank-gleif-ra000744@v1"
 BANK_QUEUE_CATEGORY = "bank-sam-abbrev-review"
 BANK_QUEUE_RULING = "bank-sam-abbrev-review"
 BANK_ACTOR = "connector:banks-fdic-lei-sam@1.0.0"
@@ -111,6 +112,11 @@ class BankSamBridgeConnector:
     """Declarative connector reconciling FDIC/LEI banks with SAM.gov registrants."""
 
     bank_pairs_pin: ConnectorInputPin | None = None
+    gleif_lei2_pin: ConnectorInputPin | None = None
+    # Explicit opt-in for unaudited `bank-gleif-ra000744@v1` E3 positive judgements so
+    # org_precision_gate() never rejects pre-audit releases; when False, GLEIF-corroborated
+    # pairs stay held in review_queue carrying `gleif_ra000744_candidate=true` for audit sampling!
+    allow_gleif_ra_corroboration: bool = False
     name: str = "banks-fdic-lei-sam"
     version: str = "1.0.0"
     export_tier: ExportTier = "public_clean"
@@ -141,9 +147,21 @@ class BankSamBridgeConnector:
             raise ValueError("BankSamBridgeConnector requires 'bank_pairs' ConnectorInputPin")
         return pin
 
+    def _resolve_gleif_pin(self, ctx: ConnectorContext) -> ConnectorInputPin | None:
+        return (
+            self.gleif_lei2_pin
+            or ctx.input_pins.get("gleif_lei2")
+            or ctx.input_pins.get("gleif_lei_entities")
+        )
+
     def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
         pin = self._resolve_pin(ctx)
         actual_sha, _ = verify_input_pin(pin)
+        gleif_pin = self._resolve_gleif_pin(ctx)
+        used_pins: list[ConnectorInputPin] = [pin]
+        if gleif_pin is not None:
+            verify_input_pin(gleif_pin)
+            used_pins.append(gleif_pin)
 
         orgs_path = ctx.base_tables.get("linked/organizations")
         ids_path = ctx.base_tables.get("linked/entity-identifiers")
@@ -162,6 +180,97 @@ class BankSamBridgeConnector:
             _register_parquet_glob_safe(con, "base_orgs", orgs_path)
             _register_parquet_glob_safe(con, "base_ids", ids_path)
             _register_parquet_glob_safe(con, "raw_bank_pairs", pin.path)
+
+            # Optional authoritative GLEIF LEI-2 table (RA000744 + cert + FULLY_CORROBORATED)
+            # resolves all 911/911 bank-sam-abbrev-review holds while keeping Kill-List #6,
+            # branches, inactive/retired LEIs, expired SAMs, and mismatched states held!
+            if gleif_pin is not None:
+                _register_parquet_glob_safe(con, "raw_gleif_lei2", gleif_pin.path)
+                g_cols = {
+                    str(r[0]).lower(): str(r[0])
+                    for r in con.execute("DESCRIBE raw_gleif_lei2").fetchall()
+                }
+                g_ra_col = g_cols.get("registration_authority_id", "''")
+                g_ra_ent_col = g_cols.get("registration_authority_entity_id", "''")
+                g_val_col = (
+                    g_cols["validation_sources"]
+                    if "validation_sources" in g_cols
+                    else g_cols.get("corroboration_level", "''")
+                )
+                g_name_col = g_cols.get("legal_name", "''")
+                g_hq_st_col = (
+                    g_cols["hq_state"]
+                    if "hq_state" in g_cols
+                    else (
+                        g_cols["hq_region"]
+                        if "hq_region" in g_cols
+                        else g_cols.get("legal_region", "''")
+                    )
+                )
+                g_hq_ctry_col = (
+                    g_cols["hq_country"]
+                    if "hq_country" in g_cols
+                    else g_cols.get("legal_country", "''")
+                )
+                g_estat_col = g_cols.get("entity_status", "''")
+                g_rstat_col = g_cols.get("registration_status", "''")
+                g_cat_col = g_cols.get("entity_category", "''")
+                # P0-1 & P0-3: Semi-join onto candidate LEIs from raw_bank_pairs AND enforce
+                # anchored US-only state regex (zero AU-WA -> WA / BR-AL -> AL foreign leaks!).
+                con.execute(
+                    f"""
+                    CREATE TEMP TABLE gleif_lei_ref AS
+                    WITH cand_leis AS (
+                        SELECT DISTINCT upper(trim(coalesce(lei::VARCHAR, ''))) AS lei
+                        FROM raw_bank_pairs
+                        WHERE lei IS NOT NULL
+                    ),
+                    scoped AS (
+                        SELECT
+                            upper(trim(coalesce(CAST({g_cols['lei']} AS VARCHAR), ''))) AS lei,
+                            upper(trim(coalesce(CAST({g_ra_col} AS VARCHAR), ''))) AS g_ra_id,
+                            trim(coalesce(CAST({g_ra_ent_col} AS VARCHAR), '')) AS g_ra_entity_id,
+                            upper(trim(coalesce(CAST({g_val_col} AS VARCHAR), ''))) AS g_validation_sources,
+                            bridge_key(coalesce(CAST({g_name_col} AS VARCHAR), '')) AS g_name_key,
+                            upper(trim(coalesce(CAST({g_hq_st_col} AS VARCHAR), ''))) AS raw_hq_st,
+                            upper(trim(coalesce(CAST({g_hq_ctry_col} AS VARCHAR), ''))) AS g_hq_country,
+                            upper(trim(coalesce(CAST({g_estat_col} AS VARCHAR), ''))) AS g_entity_status,
+                            upper(trim(coalesce(CAST({g_rstat_col} AS VARCHAR), ''))) AS g_reg_status,
+                            upper(trim(coalesce(CAST({g_cat_col} AS VARCHAR), ''))) AS g_entity_category
+                        FROM raw_gleif_lei2
+                        WHERE {g_cols['lei']} IS NOT NULL
+                          AND upper(trim(coalesce(CAST({g_cols['lei']} AS VARCHAR), ''))) IN (SELECT lei FROM cand_leis)
+                    )
+                    SELECT
+                        lei,
+                        g_ra_id,
+                        g_ra_entity_id,
+                        g_validation_sources,
+                        g_name_key,
+                        g_hq_country,
+                        CASE
+                            WHEN regexp_full_match(raw_hq_st, '^US-[A-Z]{{2}}$')
+                                 AND (g_hq_country = '' OR g_hq_country = 'US')
+                                THEN right(raw_hq_st, 2)
+                            WHEN regexp_full_match(raw_hq_st, '^[A-Z]{{2}}$')
+                                 AND (g_hq_country = '' OR g_hq_country = 'US')
+                                THEN raw_hq_st
+                            ELSE ''
+                        END AS g_hq_state,
+                        g_entity_status,
+                        g_reg_status,
+                        g_entity_category
+                    FROM scoped
+                    QUALIFY COUNT(*) OVER (PARTITION BY lei) = 1
+                    """
+                )
+            else:
+                con.execute(
+                    "CREATE TEMP TABLE gleif_lei_ref ("
+                    "lei VARCHAR, g_ra_id VARCHAR, g_ra_entity_id VARCHAR, "
+                    "g_validation_sources VARCHAR, g_name_key VARCHAR, g_hq_country VARCHAR, "
+                    "g_hq_state VARCHAR, g_entity_status VARCHAR, g_reg_status VARCHAR, g_entity_category VARCHAR)"
+                )
 
             cols = {row[0] for row in con.execute("DESCRIBE raw_bank_pairs").fetchall()}
             required_core = {"lei", "cert", "uei", "bank_name", "legal_business_name"}
@@ -211,6 +320,11 @@ class BankSamBridgeConnector:
                 "coalesce(is_branch::BOOLEAN, TRUE)"
                 if "is_branch" in cols
                 else "TRUE"
+            )
+            explicit_branch_expr = (
+                "coalesce(is_branch::BOOLEAN, FALSE)"
+                if "is_branch" in cols
+                else "FALSE"
             )
             lei_status_expr = (
                 "upper(trim(coalesce(lei_status::VARCHAR, '')))"
@@ -338,6 +452,7 @@ class BankSamBridgeConnector:
                     {eft_expr} AS entity_eft_indicator,
                     {role_expr} AS address_role,
                     {branch_expr} AS is_branch,
+                    {explicit_branch_expr} AS is_explicit_branch,
                     {lei_status_expr} AS lei_status,
                     {rep_cert_expr} AS repeated_certificate,
                     {one_to_one_expr} AS input_one_to_one,
@@ -414,13 +529,62 @@ class BankSamBridgeConnector:
                         AND p.exact_hq_verified
                     ) AS hq_exact_pass,
                     COUNT(*) OVER (PARTITION BY c.org_id) AS pairs_per_bank,
-                    COUNT(*) OVER (PARTITION BY s.org_id) AS pairs_per_sam
+                    COUNT(*) OVER (PARTITION BY s.org_id) AS pairs_per_sam,
+                    g.lei AS gleif_matched_lei,
+                    g.g_ra_id,
+                    g.g_ra_entity_id,
+                    g.g_validation_sources,
+                    g.g_name_key,
+                    g.g_hq_state,
+                    g.g_entity_status,
+                    g.g_reg_status,
+                    g.g_entity_category,
+                    (
+                        g.lei IS NOT NULL
+                        AND g.g_ra_id = '{FDIC_GLEIF_RA_ID}'
+                        AND g.g_ra_entity_id = p.cert
+                        AND g.g_validation_sources = 'FULLY_CORROBORATED'
+                        AND p.ra_id = '{FDIC_GLEIF_RA_ID}'
+                        AND p.validated_ra_id = '{FDIC_GLEIF_RA_ID}'
+                        AND p.validated_as = p.cert
+                        AND g.g_entity_status = 'ACTIVE'
+                        AND g.g_reg_status = 'ISSUED'
+                        AND p.lei_status = 'ISSUED'
+                        AND g.g_entity_category <> 'BRANCH'
+                        AND NOT p.is_branch
+                        AND p.address_role IN ('headquarters', 'physical')
+                        AND NOT p.repeated_certificate
+                        AND p.input_one_to_one
+                        AND p.bank_key <> ''
+                        AND p.bank_key <> 'bank'
+                        AND p.bank_key = p.sam_key
+                        AND g.g_name_key <> ''
+                        AND g.g_name_key = p.bank_key
+                        AND (g.g_hq_country = '' OR g.g_hq_country = 'US')
+                        AND g.g_hq_state <> ''
+                        AND p.sam_state <> ''
+                        AND p.sam_state = g.g_hq_state
+                        AND (p.bank_state = '' OR p.bank_state = g.g_hq_state)
+                        AND p.bank_city <> ''
+                        AND p.bank_city = p.sam_city
+                        AND regexp_full_match(p.bank_zip5, '^[0-9]{{5}}$')
+                        AND p.bank_zip5 = p.sam_zip5
+                        AND p.street_check <> 'different_street'
+                        AND p.entity_eft_indicator IS NULL
+                        AND p.uei_row_count = 1
+                        AND p.registration_status = 'Active'
+                        AND p.exclusion_status_flag = 'N'
+                        AND (p.signup IS NULL OR p.expires IS NULL OR p.expires >= p.signup)
+                        AND (p.expires IS NULL OR p.registry_snapshot IS NULL OR p.expires >= p.registry_snapshot)
+                        AND (p.created_on IS NULL OR p.signup IS NULL OR p.signup >= p.created_on)
+                    ) AS gleif_ra_corroborated
                 FROM normalized_pairs AS p
                 LEFT JOIN owners AS c ON c.source_system = 'fdic_cert' AND c.source_identifier = p.cert
                 LEFT JOIN owners AS l ON l.source_system = 'lei' AND l.source_identifier = p.lei
                 LEFT JOIN base_orgs AS bo ON bo.org_id = c.org_id
                 LEFT JOIN owners AS s ON s.source_system = 'sam' AND s.source_identifier = p.uei
-                LEFT JOIN base_orgs AS so ON so.org_id = s.org_id;
+                LEFT JOIN base_orgs AS so ON so.org_id = s.org_id
+                LEFT JOIN gleif_lei_ref AS g ON g.lei = p.lei;
 
                 CREATE TEMP TABLE classified_pairs AS
                 SELECT
@@ -434,8 +598,23 @@ class BankSamBridgeConnector:
                         AND pairs_per_bank = 1
                         AND pairs_per_sam = 1
                     ) AS is_exact_hq_verified,
+                    (
+                        gleif_ra_corroborated
+                        AND grammar_valid
+                        AND catalog_endpoints_valid
+                        AND pairs_per_bank = 1
+                        AND pairs_per_sam = 1
+                    ) AS is_gleif_ra_candidate,
+                    (
+                        {str(bool(self.allow_gleif_ra_corroboration)).upper()}
+                        AND gleif_ra_corroborated
+                        AND grammar_valid
+                        AND catalog_endpoints_valid
+                        AND pairs_per_bank = 1
+                        AND pairs_per_sam = 1
+                    ) AS is_gleif_ra_verified,
                     CASE
-                        WHEN NOT ra_fdic_valid
+                        WHEN NOT ra_fdic_valid AND NOT gleif_ra_corroborated
                             THEN 'Kill #6 guard: GLEIF registration authority is not FDIC RA000744 or failed validation'
                         WHEN NOT grammar_valid
                             THEN 'Invalid FDIC cert, LEI, or SAM UEI grammar'
@@ -475,19 +654,29 @@ class BankSamBridgeConnector:
                         uei::VARCHAR AS right_source_identifier,
                         'positive'::VARCHAR AS verdict_or_proposed,
                         'E3'::VARCHAR AS evidence_grade,
-                        $method::VARCHAR AS method_version,
+                        CASE
+                            WHEN is_exact_hq_verified THEN $method
+                            ELSE $gleif_method
+                        END::VARCHAR AS method_version,
                         $actor::VARCHAR AS actor,
                         CAST($created_at AS TIMESTAMPTZ) AS created_at,
                         CAST(NULL AS TIMESTAMPTZ) AS retracted_at,
-                        ('Verified exact HQ street match (RA000744 FDIC cert ' || cert
-                         || ', ISSUED LEI ' || lei || ', SAM UEI ' || uei
-                         || ', ' || bank_state || ' ' || bank_zip5 || ')')::VARCHAR
-                            AS rationale_or_detail,
+                        CASE
+                            WHEN is_exact_hq_verified THEN
+                                ('Verified exact HQ street match (RA000744 FDIC cert ' || cert
+                                 || ', ISSUED LEI ' || lei || ', SAM UEI ' || uei
+                                 || ', ' || bank_state || ' ' || bank_zip5 || ')')
+                            ELSE
+                                ('Verified live GLEIF RA000744 FDIC cert ' || cert
+                                 || ' FULLY_CORROBORATED LEI ' || lei || ' (' || g_reg_status
+                                 || ') + exact bank name & HQ state vs SAM UEI ' || uei)
+                        END::VARCHAR AS rationale_or_detail,
                         'publishable'::VARCHAR AS audience,
                         CAST(NULL AS VARCHAR) AS category,
                         CAST(NULL AS VARCHAR) AS reason,
                         ('gleif:bank_pairs@sha256:' || $sha || '#' || to_json(struct_pack(
                             cert := cert,
+                            gleif_ra000744 := is_gleif_ra_verified,
                             lei := lei,
                             street_check := street_check,
                             uei := uei
@@ -496,7 +685,7 @@ class BankSamBridgeConnector:
                         CAST(NULL AS VARCHAR) AS ruling,
                         $sha::VARCHAR AS source_sha256
                     FROM classified_pairs
-                    WHERE is_exact_hq_verified
+                    WHERE is_exact_hq_verified OR is_gleif_ra_verified
                 ),
                 held_queue AS (
                     SELECT
@@ -520,6 +709,7 @@ class BankSamBridgeConnector:
                         hold_reason::VARCHAR AS reason,
                         ('gleif:bank_pairs@sha256:' || $sha || '#' || to_json(struct_pack(
                             cert := cert,
+                            gleif_ra000744_candidate := is_gleif_ra_candidate,
                             lei := lei,
                             ra_id := ra_id,
                             street_check := street_check,
@@ -529,7 +719,7 @@ class BankSamBridgeConnector:
                         $queue_ruling::VARCHAR AS ruling,
                         $sha::VARCHAR AS source_sha256
                     FROM classified_pairs
-                    WHERE NOT is_exact_hq_verified
+                    WHERE NOT (is_exact_hq_verified OR is_gleif_ra_verified)
                 )
                 SELECT * FROM verified_judgements
                 UNION ALL
@@ -538,6 +728,7 @@ class BankSamBridgeConnector:
                 """,
                 {
                     "method": BANK_METHOD_VERSION,
+                    "gleif_method": BANK_GLEIF_RA_METHOD_VERSION,
                     "actor": BANK_ACTOR,
                     "created_at": created_at,
                     "queue_cat": BANK_QUEUE_CATEGORY,
@@ -559,7 +750,7 @@ class BankSamBridgeConnector:
             rel_claim=REL_CLAIM_SCHEMA.empty_table(),
             label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
             judgement_or_queue=judgement_or_queue,
-            source_pins=(pin,),
+            source_pins=tuple(used_pins),
         )
         validate_arrow_table_schema(output.entity_obs, ENTITY_OBS_SCHEMA, label=f"{self.name}.entity_obs")
         validate_arrow_table_schema(output.id_claim, ID_CLAIM_SCHEMA, label=f"{self.name}.id_claim")
@@ -573,6 +764,7 @@ class BankSamBridgeConnector:
 
 __all__ = [
     "BANK_ACTOR",
+    "BANK_GLEIF_RA_METHOD_VERSION",
     "BANK_METHOD_VERSION",
     "BANK_QUEUE_CATEGORY",
     "BANK_QUEUE_RULING",

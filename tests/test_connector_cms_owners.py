@@ -1550,3 +1550,433 @@ def test_cms_owners_skips_type_o_rows_with_blank_or_null_owner_org_name(
         allow_tier2_mint=True,
     )
     _assert_no_open_held_anchor_collision(out)
+
+
+def test_j0_8_cms_ma_parent_resolution_and_multi_npi_subparts_with_negative_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """J0-8: Resolve MA corporate parents against SEC/SAM/LEI/PUDL + bind/mint MA legal entities
+    and emit multi-NPI hospital subparts when `npi` multiplicity='multiple', while blocking generic
+    names, family offices, multi-PAC CHOW shared NPIs, and `type_owner='I'` individuals."""
+    _apply_stream_3a_fragment_in_memory(monkeypatch)
+
+    # Simulate Lane B2 `guards.py` hooks: cms_ma_plan system, lei/pudl_ex21_sub on cms_ma_parent_of,
+    # and Type-2 org subpart `npi` multiplicity='multiple' (while clinician `nppes` remains once_per_entity).
+    ext_sys_defs = {**connector_engine.SYSTEM_DEFINITIONS, "cms_ma_plan": None}
+    ext_sys_kinds = {**connector_engine.SYSTEM_KINDS, "cms_ma_plan": "organization"}
+    ext_local_grammars = {
+        **guards.LOCAL_GRAMMARS,
+        "cms_ma_plan": r"^cms-ma-entity:[0-9a-f]{16}$",
+    }
+    ext_rels = {
+        **connector_engine.RELATIONSHIP_TYPES,
+        "cms_ma_parent_of": (
+            ("org_mention", "cms_pac_id", "cms_ma_plan"),
+            ("org_mention", "sec", "sam", "lei", "pudl_ex21_sub"),
+        ),
+    }
+    orig_pattern = connector_engine.system_pattern
+    orig_mult = guards.system_multiplicity
+    orig_once = connector_engine.once_per_entity_systems
+
+    def _patched_pattern(sys_name: str) -> str | None:
+        if sys_name == "cms_ma_plan":
+            return r"^cms-ma-entity:[0-9a-f]{16}$"
+        return orig_pattern(sys_name)
+
+    def _patched_mult(sys_name: str) -> str | None:
+        if sys_name == "npi":
+            return "multiple"
+        return orig_mult(sys_name)
+
+    def _patched_once() -> tuple[str, ...]:
+        return tuple(s for s in orig_once() if s != "npi")
+
+    for mod in (guards, connector_spec, connector_engine):
+        if hasattr(mod, "SYSTEM_DEFINITIONS"):
+            monkeypatch.setattr(mod, "SYSTEM_DEFINITIONS", ext_sys_defs)
+        if hasattr(mod, "SYSTEM_KINDS"):
+            monkeypatch.setattr(mod, "SYSTEM_KINDS", ext_sys_kinds)
+        if hasattr(mod, "LOCAL_GRAMMARS"):
+            monkeypatch.setattr(mod, "LOCAL_GRAMMARS", ext_local_grammars)
+        if hasattr(mod, "RELATIONSHIP_TYPES"):
+            monkeypatch.setattr(mod, "RELATIONSHIP_TYPES", ext_rels)
+        if hasattr(mod, "system_pattern"):
+            monkeypatch.setattr(mod, "system_pattern", _patched_pattern)
+        if hasattr(mod, "system_multiplicity"):
+            monkeypatch.setattr(mod, "system_multiplicity", _patched_mult)
+        if hasattr(mod, "once_per_entity_systems"):
+            monkeypatch.setattr(mod, "once_per_entity_systems", _patched_once)
+
+    base_dir = tmp_path / "base_j08_cms"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    orgs_p = base_dir / "organizations.parquet"
+    ids_p = base_dir / "entity-identifiers.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"org_id": "org:sec_cnc000000001", "canonical_name": "CENTENE CORP", "org_kind": "sec_registrant", "status": "active", "audience": "publishable"},
+                {"org_id": "org:sec_unh000000001", "canonical_name": "UNITEDHEALTH GROUP INC", "org_kind": "sec_registrant", "status": "active", "audience": "publishable"},
+                {"org_id": "ref_org:lei_hum000001", "canonical_name": "HUMANA INC", "org_kind": "gleif_legal_entity", "status": "active", "audience": "publishable"},
+                # Planted negative: generic org + family office MUST NOT match!
+                {"org_id": "org:sec_gen000000001", "canonical_name": "National Health Group Inc", "org_kind": "sec_registrant", "status": "active", "audience": "publishable"},
+                {"org_id": "org:sec_fam000000001", "canonical_name": "Mitchell Family Office LLC", "org_kind": "sec_registrant", "status": "active", "audience": "publishable"},
+            ]
+        ),
+        orgs_p,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"entity_kind": "organization", "source_system": "sec", "source_identifier": "0001071739", "org_id": "org:sec_cnc000000001", "is_primary": True, "audience": "publishable"},
+                {"entity_kind": "organization", "source_system": "sec", "source_identifier": "0000731766", "org_id": "org:sec_unh000000001", "is_primary": True, "audience": "publishable"},
+                {"entity_kind": "organization", "source_system": "lei", "source_identifier": "549300HUMANA00000001", "org_id": "ref_org:lei_hum000001", "is_primary": True, "audience": "publishable"},
+                {"entity_kind": "organization", "source_system": "sec", "source_identifier": "0000099101", "org_id": "org:sec_gen000000001", "is_primary": True, "audience": "publishable"},
+                {"entity_kind": "organization", "source_system": "sec", "source_identifier": "0000099102", "org_id": "org:sec_fam000000001", "is_primary": True, "audience": "publishable"},
+            ]
+        ),
+        ids_p,
+    )
+
+    enr_tbl = pa.Table.from_pylist(
+        [
+            # Single hospital PAC with TWO distinct subpart NPIs -> BOTH emit cleanly when multiplicity='multiple'!
+            {
+                "enrollment_id": "O-HOSP-SUB1",
+                "pac_id": "1122334455",
+                "ccn": "050001",
+                "npi": "1111111111",
+                "provider_type": "hospital",
+                "legal_name": "PACIFIC REGIONAL MEDICAL CENTER",
+                "dba_name": None,
+                "city": "SACRAMENTO",
+                "state": "CA",
+                "zip5": "95814",
+                "incorporation_state": "CA",
+                "incorporation_date": None,
+                "proprietary_nonprofit": "N",
+                "release_date": date(2026, 11, 1),
+                "source_locator_json": "{}",
+            },
+            {
+                "enrollment_id": "O-HOSP-SUB2",
+                "pac_id": "1122334455",
+                "ccn": "050001",
+                "npi": "1222222222",
+                "provider_type": "hospital",
+                "legal_name": "PACIFIC REGIONAL MEDICAL CENTER",
+                "dba_name": None,
+                "city": "SACRAMENTO",
+                "state": "CA",
+                "zip5": "95814",
+                "incorporation_state": "CA",
+                "incorporation_date": None,
+                "proprietary_nonprofit": "N",
+                "release_date": date(2026, 11, 1),
+                "source_locator_json": "{}",
+            },
+            # Enrolled PAC matching an MA plan legal entity name -> binds cms_pac_id directly!
+            {
+                "enrollment_id": "O-PLAN-1",
+                "pac_id": "2233445566",
+                "ccn": "050002",
+                "npi": "1333333333",
+                "provider_type": "hospital",
+                "legal_name": "WELLCARE HEALTH PLANS OF CALIFORNIA INC",
+                "dba_name": None,
+                "city": "SACRAMENTO",
+                "state": "CA",
+                "zip5": "95814",
+                "incorporation_state": "CA",
+                "incorporation_date": None,
+                "proprietary_nonprofit": "P",
+                "release_date": date(2026, 11, 1),
+                "source_locator_json": "{}",
+            },
+            # Guard A negative control: TWO distinct PACs sharing ONE CHOW NPI 1999999998 -> STILL HELD!
+            {
+                "enrollment_id": "O-CHOW-1",
+                "pac_id": "3344556677",
+                "ccn": "050003",
+                "npi": "1999999998",
+                "provider_type": "snf",
+                "legal_name": "SUNSET CARE SELLER LLC",
+                "dba_name": None,
+                "city": "FRESNO",
+                "state": "CA",
+                "zip5": "93721",
+                "incorporation_state": "CA",
+                "incorporation_date": None,
+                "proprietary_nonprofit": "P",
+                "release_date": date(2026, 11, 1),
+                "source_locator_json": "{}",
+            },
+            {
+                "enrollment_id": "O-CHOW-2",
+                "pac_id": "4455667788",
+                "ccn": "050004",
+                "npi": "1999999998",
+                "provider_type": "snf",
+                "legal_name": "SUNSET CARE BUYER LLC",
+                "dba_name": None,
+                "city": "FRESNO",
+                "state": "CA",
+                "zip5": "93721",
+                "incorporation_state": "CA",
+                "incorporation_date": None,
+                "proprietary_nonprofit": "P",
+                "release_date": date(2026, 11, 1),
+                "source_locator_json": "{}",
+            },
+        ]
+    )
+
+    ma_tbl = pa.Table.from_pylist(
+        [
+            # 1) Centene (SEC) + enrolled PAC legal entity -> cms_pac_id -> sec (publishable!)
+            {
+                "contract_id": "H1001",
+                "plan_year": 2026,
+                "legal_entity_name": "WELLCARE HEALTH PLANS OF CALIFORNIA, INC.",
+                "parent_organization_name": "Centene Corporation",
+                "organization_type": "Local CCP",
+                "plan_type": "HMO",
+                "release_date": date(2026, 11, 1),
+                "source_locator_json": "{}",
+            },
+            # 2) UnitedHealth (SEC) + unenrolled MA plan -> Tier-2 cms_ma_plan -> sec (publishable!)
+            {
+                "contract_id": "H1002",
+                "plan_year": 2026,
+                "legal_entity_name": "UNITEDHEALTHCARE OF TEXAS, INC.",
+                "parent_organization_name": "UnitedHealth Group, Inc.",
+                "organization_type": "Local CCP",
+                "plan_type": "HMO",
+                "release_date": date(2026, 11, 1),
+                "source_locator_json": "{}",
+            },
+            # 3) Humana (LEI) + unenrolled MA plan -> Tier-2 cms_ma_plan -> lei (publishable!)
+            {
+                "contract_id": "H1003",
+                "plan_year": 2026,
+                "legal_entity_name": "CHA HMO, INC.",
+                "parent_organization_name": "Humana Inc.",
+                "organization_type": "Local CCP",
+                "plan_type": "HMO",
+                "release_date": date(2026, 11, 1),
+                "source_locator_json": "{}",
+            },
+            # 4) Planted negative: generic parent name -> stays org_mention / internal_evidence_only!
+            {
+                "contract_id": "H1004",
+                "plan_year": 2026,
+                "legal_entity_name": "ACME HEALTH PLAN OF OHIO LLC",
+                "parent_organization_name": "National Health Group Inc",
+                "organization_type": "Local CCP",
+                "plan_type": "HMO",
+                "release_date": date(2026, 11, 1),
+                "source_locator_json": "{}",
+            },
+            # 5) Planted negative: family office parent -> stays org_mention / internal_evidence_only!
+            {
+                "contract_id": "H1005",
+                "plan_year": 2026,
+                "legal_entity_name": "DELTA CARE ADVANTAGE LLC",
+                "parent_organization_name": "Mitchell Family Office LLC",
+                "organization_type": "Local CCP",
+                "plan_type": "HMO",
+                "release_date": date(2026, 11, 1),
+                "source_locator_json": "{}",
+            },
+        ]
+    )
+
+    owners_tbl = pa.Table.from_pylist(
+        [
+            # Planted negative: individual owner type_owner='I' -> strictly omitted!
+            {
+                "ownership_record_id": "sha256:" + "9" * 64,
+                "enrollment_id": "O-HOSP-SUB1",
+                "enrollee_pac_id": "1122334455",
+                "owner_pac_id": "9988776655",
+                "type_owner": "I",
+                "owner_org_name": "PRIVATE INDIVIDUAL OWNER",
+                "owner_role_code": "34",
+                "owner_role_text": "DIRECT OWNERSHIP",
+                "association_date": date(2024, 1, 1),
+                "percentage_ownership": 50.0,
+                "owner_state": "CA",
+                "is_private_equity": False,
+                "is_reit": False,
+                "is_holding_company": False,
+                "is_investment_firm": False,
+                "is_management_services_co": False,
+                "is_chain_home_office": False,
+                "release_date": date(2026, 11, 1),
+                "source_locator_json": "{}",
+            }
+        ]
+    )
+
+    conn = CmsOwnersConnector()
+    assert {"cms_ma_plan", "lei"} <= set(conn.identifier_systems)
+    out = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables={"linked/organizations": orgs_p, "linked/entity-identifiers": ids_p},
+            scratch_dir=tmp_path / "scratch_j08_cms",
+            allow_tier2_mint=True,
+            input_pins={
+                "cms_provider_enrollments": _pin_parquet(tmp_path / "enr_j08.parquet", enr_tbl, system="cms_pac_id"),
+                "cms_ma_plan_parents": _pin_parquet(tmp_path / "ma_j08.parquet", ma_tbl, system="cms_pac_id"),
+                "cms_provider_owners": _pin_parquet(tmp_path / "own_j08.parquet", owners_tbl, system="cms_pac_id"),
+            },
+        )
+    )
+    connector_engine._validate_connector_output_duckdb(
+        conn,
+        out,
+        allowed_source_shas=frozenset(p.sha256 for p in out.source_pins),
+        allow_tier2_mint=True,
+    )
+    _assert_no_open_held_anchor_collision(out)
+
+    # Multi-NPI hospital subparts on single PAC 1122334455 BOTH emit cleanly!
+    npi_claims = {
+        (r["anchor_identifier"], r["source_identifier"])
+        for r in out.id_claim.to_pylist()
+        if r["source_system"] == "npi"
+    }
+    assert ("1122334455", "1111111111") in npi_claims
+    assert ("1122334455", "1222222222") in npi_claims
+    assert ("2233445566", "1333333333") in npi_claims
+    # Multi-PAC CHOW shared NPI 1999999998 MUST STILL BE HELD (Guard A intact)!
+    assert all(npi != "1999999998" for _, npi in npi_claims)
+    held_npis = {
+        r["left_source_identifier"]
+        for r in out.judgement_or_queue.to_pylist()
+        if r["ruling"] == CMS_RULING_NPI_MULTI_PAC
+    }
+    assert held_npis == {"1999999998"}
+
+    # MA edges: 3 publishable corporate parents + 2 negative controls held on org_mention/internal!
+    ma_by_cid = {
+        json.loads(r["evidence_locator"].split("#", 1)[1])["contract_id"]: r
+        for r in out.rel_claim.to_pylist()
+        if r["relationship_type"] == "cms_ma_parent_of"
+    }
+    assert ma_by_cid["H1001"]["subject_system"] == "cms_pac_id"
+    assert ma_by_cid["H1001"]["subject_identifier"] == "2233445566"
+    assert ma_by_cid["H1001"]["object_system"] == "sec"
+    assert ma_by_cid["H1001"]["object_identifier"] == "0001071739"
+    assert ma_by_cid["H1001"]["audience"] == "publishable"
+
+    assert ma_by_cid["H1002"]["subject_system"] == "cms_ma_plan"
+    assert ma_by_cid["H1002"]["object_system"] == "sec"
+    assert ma_by_cid["H1002"]["object_identifier"] == "0000731766"
+    assert ma_by_cid["H1002"]["audience"] == "publishable"
+
+    assert ma_by_cid["H1003"]["subject_system"] == "cms_ma_plan"
+    assert ma_by_cid["H1003"]["object_system"] == "lei"
+    assert ma_by_cid["H1003"]["object_identifier"] == "549300HUMANA00000001"
+    assert ma_by_cid["H1003"]["audience"] == "publishable"
+
+    for neg_cid in ("H1004", "H1005"):
+        assert ma_by_cid[neg_cid]["subject_system"] == "org_mention"
+        assert ma_by_cid[neg_cid]["object_system"] == "org_mention"
+        assert ma_by_cid[neg_cid]["audience"] == "internal_evidence_only"
+
+    # Zero type_owner='I' PII anywhere!
+    assert "PRIVATE INDIVIDUAL OWNER" not in json.dumps(out.entity_obs.to_pylist(), default=str)
+    assert "9988776655" not in json.dumps(out.rel_claim.to_pylist(), default=str)
+
+    # P1-2 & P2-3 regression:
+    # - Tier-1 + Tier-2 SAM ambiguity -> stays org_mention (no Tier-1 shadowing)!
+    # - `former` label -> never matches MA parent!
+    # - Pre-held `cms_ma_plan` in linked/review-queue -> falls back to org_mention cleanly!
+    from spicyentities.connectors._federal_agencies import corp_match_key
+    from spicyentities.relationships import mention_identifier
+
+    held_plan_id = mention_identifier("cms-ma-entity", corp_match_key("CHA HMO, INC."))
+    p23_dir = tmp_path / "base_p23"
+    p23_dir.mkdir(parents=True, exist_ok=True)
+    p23_orgs = p23_dir / "organizations.parquet"
+    p23_ids = p23_dir / "entity-identifiers.parquet"
+    p23_lbls = p23_dir / "entity-labels.parquet"
+    p23_rq = p23_dir / "review-queue.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"org_id": "ref_org:lei_hum000001", "canonical_name": "HUMANA INC", "org_kind": "gleif_legal_entity", "status": "active", "audience": "publishable"},
+                {"org_id": "org:sam_amb1", "canonical_name": "Meridian Care Systems LLC", "org_kind": "sam_entity", "status": "active", "audience": "publishable"},
+                {"org_id": "ref_org:sam_amb2", "canonical_name": "Meridian Care Systems LLC", "org_kind": "sam_entity", "status": "active", "audience": "publishable"},
+                {"org_id": "org:sec_frm1", "canonical_name": "Rebranded Insurer Corp", "org_kind": "sec_registrant", "status": "active", "audience": "publishable"},
+            ]
+        ),
+        p23_orgs,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"entity_kind": "organization", "source_system": "lei", "source_identifier": "549300HUMANA00000001", "org_id": "ref_org:lei_hum000001", "is_primary": True, "audience": "publishable"},
+                {"entity_kind": "organization", "source_system": "sam", "source_identifier": "SAM111111111", "org_id": "org:sam_amb1", "is_primary": True, "audience": "publishable"},
+                {"entity_kind": "organization", "source_system": "sam", "source_identifier": "SAM222222222", "org_id": "ref_org:sam_amb2", "is_primary": True, "audience": "publishable"},
+                {"entity_kind": "organization", "source_system": "sec", "source_identifier": "0000999888", "org_id": "org:sec_frm1", "is_primary": True, "audience": "publishable"},
+            ]
+        ),
+        p23_ids,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [{"entity_kind": "organization", "entity_id": "org:sec_frm1", "label_kind": "former", "label": "Old Legacy Insurer Corp"}]
+        ),
+        p23_lbls,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "entity_kind": "organization",
+                    "disposition": "held",
+                    "left_source_system": "cms_ma_plan",
+                    "left_source_identifier": held_plan_id,
+                    "right_source_system": None,
+                    "right_source_identifier": None,
+                }
+            ]
+        ),
+        p23_rq,
+    )
+    ma_p23 = pa.Table.from_pylist(
+        [
+            {"contract_id": "H2001", "plan_year": 2026, "legal_entity_name": "CHA HMO, INC.", "parent_organization_name": "Humana Inc.", "organization_type": "Local CCP", "plan_type": "HMO", "release_date": date(2026, 11, 1), "source_locator_json": "{}"},
+            {"contract_id": "H2002", "plan_year": 2026, "legal_entity_name": "MERIDIAN PLAN TX LLC", "parent_organization_name": "Meridian Care Systems LLC", "organization_type": "Local CCP", "plan_type": "HMO", "release_date": date(2026, 11, 1), "source_locator_json": "{}"},
+            {"contract_id": "H2003", "plan_year": 2026, "legal_entity_name": "LEGACY PLAN OH LLC", "parent_organization_name": "Old Legacy Insurer Corp", "organization_type": "Local CCP", "plan_type": "HMO", "release_date": date(2026, 11, 1), "source_locator_json": "{}"},
+        ]
+    )
+    out_p23 = conn.extract(
+        ConnectorContext(
+            as_of=AS_OF,
+            base_tables={
+                "linked/organizations": p23_orgs,
+                "linked/entity-identifiers": p23_ids,
+                "linked/entity-labels": p23_lbls,
+                "linked/review-queue": p23_rq,
+            },
+            scratch_dir=tmp_path / "scratch_p23",
+            allow_tier2_mint=True,
+            input_pins={"cms_ma_plan_parents": _pin_parquet(tmp_path / "ma_p23.parquet", ma_p23, system="cms_pac_id")},
+        )
+    )
+    p23_rels = {
+        json.loads(r["evidence_locator"].split("#", 1)[1])["contract_id"]: r
+        for r in out_p23.rel_claim.to_pylist()
+    }
+    # H2001 pre-held cms_ma_plan -> falls back cleanly to org_mention without minting!
+    assert p23_rels["H2001"]["subject_system"] == "org_mention"
+    assert p23_rels["H2001"]["object_system"] == "lei"
+    assert out_p23.entity_obs.num_rows == 0
+    # H2002 SAM ambiguity & H2003 former label -> both stay org_mention / internal_evidence_only!
+    for neg_c in ("H2002", "H2003"):
+        assert p23_rels[neg_c]["object_system"] == "org_mention"
+        assert p23_rels[neg_c]["audience"] == "internal_evidence_only"

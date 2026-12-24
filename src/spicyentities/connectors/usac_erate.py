@@ -43,16 +43,49 @@ from spicyentities.connector_spec import (
     validate_arrow_table_schema,
     verify_input_pin,
 )
+from spicyentities.connectors._federal_agencies import (
+    corp_match_key,
+    corp_match_key_sql,
+    is_safe_corporate_match_name,
+)
 from spicyentities.names import normalize_name
 from spicyentities.relationships import mention_identifier
 
 USAC_ERATE_METHOD_VERSION = "usac-erate-connector@1.0"
+USAC_ERATE_1TO1_METHOD_VERSION = "usac-erate-name-state-1to1@1.0"
 USAC_ERATE_ACTOR = "connector:usac-erate"
 USAC_RULING_CORROBORATION = "usac-frn-corroboration-review"
 USAC_RULING_INVALID_FRN = "usac-frn-invalid-held"
 
 FCC_FRN_RE = re.compile(r"^[0-9]{10}$")
 _DIGITS_1_TO_10_RE = re.compile(r"^[0-9]{1,10}$")
+
+# P1-1: Generic school/institutional tokens that collide frequently within a state
+# (e.g. "St. Mary Elementary School", "Central High School", "Trinity Lutheran School")
+# and MUST NEVER auto-merge on bare (name, state) without verified zip5/city corroboration!
+_GENERIC_SCHOOL_BLOCK_TOKENS: frozenset[str] = frozenset(
+    {
+        "catholic",
+        "charter",
+        "elementary",
+        "high",
+        "lutheran",
+        "middle",
+        "parish",
+        "prep",
+        "preparatory",
+        "saint",
+        "st",
+    }
+)
+
+
+def _is_safe_usac_1to1_name(raw: str | None) -> bool:
+    """Reject generic corporate names AND generic school names from address-absent 1:1 merges."""
+    if not is_safe_corporate_match_name(raw):
+        return False
+    tokens = corp_match_key(raw).split()
+    return not any(t in _GENERIC_SCHOOL_BLOCK_TOKENS for t in tokens)
 
 
 def _open_duckdb() -> duckdb.DuckDBPyConnection:
@@ -108,15 +141,19 @@ def _assert_frn_column_is_string(path: Path) -> None:
 
 def _probe_base_orgs(
     base_tables: Mapping[str, Path],
+    *,
+    cand_ckeys: set[str] | None = None,
 ) -> tuple[
     dict[str, str],
     dict[tuple[str, str], list[tuple[str, str, str]]],
     dict[str, tuple[set[str], set[str]]],
 ]:
-    """Return ``(existing_frn_to_org, (norm_name, state) -> [(org_id, anchor_sys, anchor_id)], org_id -> (norm_cities, zip5s))``
-    for redirect-resolved active publishable ``sam`` / ``sec`` / ``ipeds_unitid`` orgs."""
+    """Return ``(existing_frn_to_org, (corp_match_key, state) -> [(org_id, anchor_sys, anchor_id)], org_id -> (norm_cities, zip5s))``
+    for redirect-resolved active publishable ``sam`` / ``sec`` / ``ipeds_unitid`` orgs (including
+    ``base_labels`` canonical/dba/alias entries via bounded SQL SEMI JOIN)."""
     orgs_path = base_tables.get("linked/organizations")
     ids_path = base_tables.get("linked/entity-identifiers")
+    labels_path = base_tables.get("linked/entity-labels")
     redir_path = base_tables.get("linked/entity-redirects")
     if (
         not orgs_path
@@ -148,6 +185,16 @@ def _probe_base_orgs(
         ).fetchall():
             existing_frn_to_org[str(frn_val)] = str(oid)
 
+        o_ckey_sql = corp_match_key_sql("o.canonical_name")
+        if cand_ckeys is not None:
+            con.register(
+                "u_cand_ckeys",
+                pa.table({"k": pa.array(sorted(cand_ckeys), type=pa.string())}),
+            )
+            ckey_filter_orgs = f"AND {o_ckey_sql} IN (SELECT k FROM u_cand_ckeys)"
+        else:
+            ckey_filter_orgs = ""
+
         rows = con.execute(
             f"""
             SELECT o.org_id, o.canonical_name, UPPER(COALESCE(o.state, '')) AS st,
@@ -159,18 +206,58 @@ def _probe_base_orgs(
               AND o.status IN ('active', 'inactive')
               AND o.audience = 'publishable'
               AND i.source_system IN ('sam', 'sec', 'ipeds_unitid')
+              {ckey_filter_orgs}
             """
         ).fetchall()
         by_name_state: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
+        seen_name_state: set[tuple[str, str, str]] = set()
         anchor_to_org: dict[tuple[str, str], str] = {}
         for oid, cname, st, ssys, sid in rows:
-            anchor_to_org[(str(ssys), str(sid))] = str(oid)
-            nname = normalize_name(str(cname or ""))
-            if not nname or not st:
+            oid_s, ssys_s, sid_s, st_s = str(oid), str(ssys), str(sid), str(st)
+            anchor_to_org[(ssys_s, sid_s)] = oid_s
+            nname = corp_match_key(str(cname or ""))
+            if not nname or not st_s:
                 continue
-            by_name_state.setdefault((nname, str(st)), []).append(
-                (str(oid), str(ssys), str(sid))
+            if (nname, st_s, oid_s) not in seen_name_state:
+                seen_name_state.add((nname, st_s, oid_s))
+                by_name_state.setdefault((nname, st_s), []).append(
+                    (oid_s, ssys_s, sid_s)
+                )
+
+        # P1-1: Also check base_labels (canonical/dba/alias) so label collisions block false 1:1 merges!
+        if labels_path and Path(labels_path).is_file():
+            _register_parquet_literal(con, "b_labels", Path(labels_path))
+            l_ckey_sql = corp_match_key_sql("l.label")
+            ckey_filter_lbls = (
+                f"AND {l_ckey_sql} IN (SELECT k FROM u_cand_ckeys)"
+                if cand_ckeys is not None
+                else ""
             )
+            for oid, lbl, st, ssys, sid in con.execute(
+                f"""
+                SELECT o.org_id, l.label, UPPER(COALESCE(o.state, '')) AS st,
+                       i.source_system, i.source_identifier
+                FROM b_labels AS l
+                JOIN b_orgs AS o ON o.org_id = l.entity_id
+                JOIN b_ids AS i ON i.org_id = o.org_id AND i.entity_kind = 'organization' AND i.is_primary = TRUE
+                WHERE l.entity_kind = 'organization'
+                  AND l.label_kind IN ('canonical', 'dba', 'alias')
+                  AND o.status IN ('active', 'inactive')
+                  AND o.audience = 'publishable'
+                  AND i.source_system IN ('sam', 'sec', 'ipeds_unitid')
+                  {ckey_filter_lbls}
+                """
+            ).fetchall():
+                oid_s, ssys_s, sid_s, st_s = str(oid), str(ssys), str(sid), str(st)
+                anchor_to_org[(ssys_s, sid_s)] = oid_s
+                nname = corp_match_key(str(lbl or ""))
+                if not nname or not st_s:
+                    continue
+                if (nname, st_s, oid_s) not in seen_name_state:
+                    seen_name_state.add((nname, st_s, oid_s))
+                    by_name_state.setdefault((nname, st_s), []).append(
+                        (oid_s, ssys_s, sid_s)
+                    )
 
         # Probe verified base source address tables when present (sam-entities-ref / ipeds-institutions-ref).
         org_locations: dict[str, tuple[set[str], set[str]]] = {}
@@ -180,6 +267,11 @@ def _probe_base_orgs(
         ) -> None:
             src_path = base_tables.get(alias_key)
             if not src_path or not Path(src_path).is_file():
+                return
+            wanted_ids = sorted(
+                sid for (s_n, sid) in anchor_to_org if s_n == sys_name
+            )
+            if not wanted_ids:
                 return
             view = f"src_loc_{sys_name}"
             _register_parquet_literal(con, view, Path(src_path))
@@ -206,10 +298,18 @@ def _probe_base_orgs(
             )
             if not id_col or (not city_col and not zip_col):
                 return
+            con.register(
+                f"wanted_{sys_name}",
+                pa.table({"sid": pa.array(wanted_ids, type=pa.string())}),
+            )
             city_expr = f"CAST({city_col} AS VARCHAR)" if city_col else "NULL::VARCHAR"
             zip_expr = f"CAST({zip_col} AS VARCHAR)" if zip_col else "NULL::VARCHAR"
             for src_id, raw_city, raw_zip in con.execute(
-                f"SELECT CAST({id_col} AS VARCHAR), {city_expr}, {zip_expr} FROM {view}"
+                f"""
+                SELECT CAST({id_col} AS VARCHAR), {city_expr}, {zip_expr}
+                FROM {view}
+                WHERE TRIM(CAST({id_col} AS VARCHAR)) IN (SELECT sid FROM wanted_{sys_name})
+                """
             ).fetchall():
                 oid = anchor_to_org.get((sys_name, str(src_id or "").strip()))
                 if not oid:
@@ -261,6 +361,9 @@ def assert_fcc_frn_ten_digit_text(entity_obs: pa.Table, id_claim: pa.Table) -> N
 class UsacErateConnector:
     """Declarative Wave 3D connector for USAC E-Rate 10-digit TEXT FCC FRNs."""
 
+    # P1-1: Keep address-absent 1:1 `(corp_name, state)` E3 promotions gated behind an explicit
+    # opt-in flag until blind audit for `usac-erate-name-state-1to1@1.0` clears org_precision_gate().
+    allow_unverified_name_state_1to1: bool = False
     name: str = "usac_erate"
     version: str = "3d.1.0"
     export_tier: ExportTier = "public_clean"
@@ -320,9 +423,6 @@ class UsacErateConnector:
             _assert_frn_column_is_string(Path(pin.path))
             used_pins.append(pin)
 
-        existing_frn_to_org, base_by_name_state, base_org_locations = _probe_base_orgs(
-            ctx.base_tables
-        )
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
 
         raw_records: list[dict[str, Any]] = []
@@ -405,13 +505,24 @@ class UsacErateConnector:
         finally:
             con.close()
 
+        cand_ckeys = {
+            corp_match_key(rec["name"])
+            for rec in raw_records
+            if rec["name"] and corp_match_key(rec["name"])
+        }
+        existing_frn_to_org, base_by_name_state, base_org_locations = _probe_base_orgs(
+            ctx.base_tables,
+            cand_ckeys=cand_ckeys,
+        )
+
         entity_obs_rows: list[dict[str, Any]] = []
         id_claim_rows: list[dict[str, Any]] = []
         label_claim_rows: list[dict[str, Any]] = []
         jq_rows: list[dict[str, Any]] = []
         seen_frns: set[str] = set()
 
-        # Pre-pass: detect conflicting normalized organization names sharing one 10-digit FRN!
+        # Pre-pass: detect conflicting normalized organization names sharing one 10-digit FRN
+        # AND count distinct non-conflicting FRNs per (corp_match_key, state) to enforce strict 1:1!
         frn_distinct_names: dict[str, set[str]] = {}
         for rec in raw_records:
             name = rec["name"]
@@ -425,6 +536,20 @@ class UsacErateConnector:
         conflicting_frns = {
             fn for fn, names in frn_distinct_names.items() if len(names) > 1
         }
+        # P1-1: Count ALL USAC rows (including blank-FRN rows!) per (corp_match_key, state)
+        # so an entity appearing with multiple distinct SPIN/BEN or FRN records is NEVER treated as 1:1!
+        usac_entities_per_name_state: dict[tuple[str, str], set[str]] = {}
+        for rec in raw_records:
+            name = rec["name"]
+            st_pre = rec["state"]
+            if not name or not st_pre:
+                continue
+            ck = corp_match_key(name)
+            if not ck:
+                continue
+            fn, _, _ = normalize_frn_text(rec["frn"])
+            ent_key = f"frn:{fn}" if fn is not None else f"{rec['kind']}:{rec['native_id']}"
+            usac_entities_per_name_state.setdefault((ck, st_pre), set()).add(ent_key)
         queued_conflicts: set[str] = set()
 
         for rec in raw_records:
@@ -525,30 +650,51 @@ class UsacErateConnector:
             seen_frns.add(frn_norm)
 
             norm_name = normalize_name(name)
+            ckey_name = corp_match_key(name)
             st = rec["state"]
             base_candidates = (
-                base_by_name_state.get((norm_name, st), [])
-                if (norm_name and st)
+                base_by_name_state.get((ckey_name, st), [])
+                if (ckey_name and st)
                 else []
             )
             existing_oid = existing_frn_to_org.get(frn_norm)
 
-            # Verify city/zip5 against ACTUAL base source address data (NEVER auto-merge on unverified name+state!).
-            address_corroborated = False
+            # J0-8 / P1-1 1:1 SAM/IPEDS promotion with fail-closed address contradiction,
+            # generic-school exclusion, and org_precision_gate() opt-in safety:
+            # 1) When base source address metadata exists for the candidate org, require zip5 or city
+            #    agreement (contradicting address ALWAYS holds!).
+            # 2) When base has NO address metadata for the candidate org, promote ONLY when
+            #    allow_unverified_name_state_1to1=True AND strict 1:1 (name, state) SAM/IPEDS match
+            #    passes _is_safe_usac_1to1_name across ALL USAC rows (incl. blank-FRN) + base_labels!
+            corroboration_mode = ""
+            corrob_method = USAC_ERATE_METHOD_VERSION
+            strict_1to1_candidate = False
             if len(base_candidates) == 1:
-                cand_oid, _tsys, _tid = base_candidates[0]
-                if existing_oid is None or existing_oid == cand_oid:
+                cand_oid, cand_sys, _tid = base_candidates[0]
+                is_1to1_usac = (
+                    len(usac_entities_per_name_state.get((ckey_name, st or ""), set())) == 1
+                )
+                if is_1to1_usac and (existing_oid is None or existing_oid == cand_oid):
                     base_cities, base_zips = base_org_locations.get(
                         cand_oid, (set(), set())
                     )
                     norm_city = normalize_name(rec["city"] or "")
                     zip5 = rec["zip5"]
-                    if (zip5 and zip5 in base_zips) or (
-                        norm_city and norm_city in base_cities
+                    if base_cities or base_zips:
+                        if (zip5 and zip5 in base_zips) or (
+                            norm_city and norm_city in base_cities
+                        ):
+                            corroboration_mode = "address_verified"
+                    elif (
+                        cand_sys in {"sam", "ipeds_unitid"}
+                        and _is_safe_usac_1to1_name(name)
                     ):
-                        address_corroborated = True
+                        strict_1to1_candidate = True
+                        if self.allow_unverified_name_state_1to1:
+                            corroboration_mode = "strict_1to1_name_state"
+                            corrob_method = USAC_ERATE_1TO1_METHOD_VERSION
 
-            if len(base_candidates) == 1 and address_corroborated:
+            if len(base_candidates) == 1 and corroboration_mode:
                 cand_oid, tsys, tid = base_candidates[0]
                 if existing_oid is None:
                     id_claim_rows.append(
@@ -563,11 +709,20 @@ class UsacErateConnector:
                             "valid_through": None,
                             "audience": "publishable",
                             "evidence_grade": "E3",
-                            "method_version": USAC_ERATE_METHOD_VERSION,
+                            "method_version": corrob_method,
                             "source_sha256": rec["pin_sha"],
                             "evidence_locator": locator,
                         }
                     )
+                rationale_detail = (
+                    f"USAC {rec['kind']}={rec['native_id']} exact normalized name + state={st} + "
+                    f"base-verified city/zip5 ({rec['city']}/{rec['zip5']}) corroborated against {tsys}:{tid}"
+                    if corroboration_mode == "address_verified"
+                    else (
+                        f"USAC {rec['kind']}={rec['native_id']} strict 1:1 non-generic "
+                        f"(corp_name, state={st}) match corroborated against {tsys}:{tid}"
+                    )
+                )
                 jq_rows.append(
                     {
                         "record_kind": "judgement",
@@ -578,14 +733,11 @@ class UsacErateConnector:
                         "right_source_identifier": tid,
                         "verdict_or_proposed": "positive",
                         "evidence_grade": "E3",
-                        "method_version": USAC_ERATE_METHOD_VERSION,
+                        "method_version": corrob_method,
                         "actor": USAC_ERATE_ACTOR,
                         "created_at": now_utc,
                         "retracted_at": None,
-                        "rationale_or_detail": (
-                            f"USAC {rec['kind']}={rec['native_id']} exact normalized name + state={st} + "
-                            f"base-verified city/zip5 ({rec['city']}/{rec['zip5']}) corroborated against {tsys}:{tid}"
-                        ),
+                        "rationale_or_detail": rationale_detail,
                         "audience": "publishable",
                         "category": None,
                         "reason": None,
@@ -617,7 +769,8 @@ class UsacErateConnector:
                         "created_at": now_utc,
                         "retracted_at": None,
                         "rationale_or_detail": (
-                            f"fcc_frn={frn_norm}; name={name}; state={st}; existing_org={existing_oid}; candidates={cand_desc}"
+                            f"fcc_frn={frn_norm}; name={name}; state={st}; existing_org={existing_oid}; "
+                            f"candidates={cand_desc}; strict_1to1_candidate={str(strict_1to1_candidate).lower()}"
                         ),
                         "audience": "internal_evidence_only",
                         "category": "usac-frn-corroboration",

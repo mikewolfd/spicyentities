@@ -58,6 +58,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.dataset as ds
 
+from spicyentities import guards
 from spicyentities.connector_engine import StatutoryWallViolationError
 from spicyentities.connector_spec import (
     ENTITY_OBS_SCHEMA,
@@ -75,17 +76,23 @@ from spicyentities.connector_spec import (
     validate_arrow_table_schema,
     verify_input_pin,
 )
+from spicyentities.connectors._federal_agencies import (
+    corp_match_key,
+    is_safe_corporate_match_name,
+)
 from spicyentities.connectors.sec_s16 import (
     classify_sec_s16_owner,
     strip_sec_state_suffix,
 )
 from spicyentities.names import normalize_name
 from spicyentities.relationships import RL4_ASSERTER
+from spicyentities.rulings import S8_CONFIRMED_PERSONS
 from spicyentities.sec_owner_kind import (
     INTERNAL,
     KIND_CORP,
     KIND_TRUST,
     PUBLISHABLE,
+    has_trust_or_family_marker,
 )
 
 SEC_ADV_ASSERTER = "sec:foia-adv-schedule-ab"
@@ -105,6 +112,29 @@ _ADV_FILE_RE = re.compile(r"^80[12]-[1-9][0-9]{0,6}$")
 _CIK_RE = re.compile(r"^[0-9]{10}$")
 _LEI_RE = re.compile(r"^[A-Z0-9]{20}$")
 _SERIES_RE = re.compile(r"^S[0-9]{9}$")
+_ADV_OWNER_SYSTEM = "sec_adv_owner"
+_SEC_CAPITAL_BASE_ID_SYSTEMS: tuple[str, ...] = (
+    "sec_crd",
+    "sec_adv_file",
+    "sec",
+    "sec_person",
+    "sec_series",
+    "lei",
+)
+
+
+def _is_valid_iso17442_lei(lei: str) -> bool:
+    """Validate 20-character ISO 17442 LEI syntax and MOD-97-10 check digits."""
+    if not _LEI_RE.fullmatch(lei) or not lei[-2:].isdigit():
+        return False
+    rem = 0
+    for ch in lei:
+        if ch.isdigit():
+            rem = (rem * 10 + int(ch)) % 97
+        else:
+            val = ord(ch) - ord("A") + 10
+            rem = (rem * 100 + val) % 97
+    return rem == 1
 _OTHER_FORMER_RE = re.compile(r"(?i)\b(?:former|retired|resigned|ceased)\b")
 _OTHER_POINTER_RE = re.compile(
     r"(?i)see\s+(?:remark|footnote|explanation|attached|exhibit|note)"
@@ -290,7 +320,6 @@ class SecCapitalConnector:
     name: str = "sec-capital-markets"
     version: str = "1.0.0"
     export_tier: ExportTier = "public_clean"
-    mint_tier: MintTier = "tier1_minted"
     statutory_wall_attestation: StatutoryWallAttestation = field(
         default_factory=lambda: StatutoryWallAttestation(
             excludes_52_usc_30111_a_4=True,
@@ -301,8 +330,8 @@ class SecCapitalConnector:
             notes=(
                 "SEC FOIA ADV Schedule A/B + SEC DERA 3/4/5 (SUBMISSION+REPORTINGOWNER only), "
                 "13F manager hierarchy (INFOTABLE excluded), N-CEN fund advisers, and Form D "
-                "ISSUERS PREVIOUSNAMES only. Keeps ADV DE/FE/I='I', Form D RELATEDPERSONS, and "
-                "Section 16 private 10%-owners/trusts/unknown-tier owners strictly internal_evidence_only."
+                "ISSUERS ONLY. Keeps ADV DE/FE/I='I', Form D RELATEDPERSONS, trusts/family vehicles, "
+                "and Section 16 private 10%-owners/unknown-tier owners strictly internal_evidence_only."
             ),
         )
     )
@@ -310,14 +339,6 @@ class SecCapitalConnector:
         default_factory=lambda: SEC_CAPITAL_VISUAL_REVIEW_REF
     )
     lineage_entry_ref: str = "evaluation/lineage.md#sec-foia-adv-and-dera-bulk"
-    identifier_systems: tuple[str, ...] = (
-        "sec_crd",
-        "sec_adv_file",
-        "sec",
-        "sec_person",
-        "sec_series",
-        "lei",
-    )
     relationship_types: tuple[str, ...] = (
         "sec_adv_direct_owner_of",
         "sec_adv_indirect_owner_of",
@@ -335,6 +356,30 @@ class SecCapitalConnector:
         SEC_DERA_NCEN_ASSERTER,
         SEC_DERA_345_ASSERTER,
     )
+
+    @property
+    def mint_tier(self) -> MintTier:
+        if _ADV_OWNER_SYSTEM in guards.SYSTEM_DEFINITIONS:
+            return "hybrid"
+        return "tier1_minted"
+
+    @property
+    def identifier_systems(self) -> tuple[str, ...]:
+        if _ADV_OWNER_SYSTEM in guards.SYSTEM_DEFINITIONS:
+            return (*_SEC_CAPITAL_BASE_ID_SYSTEMS, _ADV_OWNER_SYSTEM)
+        return _SEC_CAPITAL_BASE_ID_SYSTEMS
+
+    def _adv_owner_tier2_enabled(self, ctx: ConnectorContext) -> bool:
+        if not ctx.allow_tier2_mint or _ADV_OWNER_SYSTEM not in guards.SYSTEM_DEFINITIONS:
+            return False
+        dir_sig = guards.RELATIONSHIP_TYPES.get("sec_adv_direct_owner_of")
+        ind_sig = guards.RELATIONSHIP_TYPES.get("sec_adv_indirect_owner_of")
+        return bool(
+            dir_sig
+            and ind_sig
+            and _ADV_OWNER_SYSTEM in dir_sig[0]
+            and _ADV_OWNER_SYSTEM in ind_sig[0]
+        )
 
     def _resolve_pins(self, ctx: ConnectorContext) -> dict[str, ConnectorInputPin]:
         merged = dict(ctx.input_pins)
@@ -431,6 +476,10 @@ class SecCapitalConnector:
             base_lei_orgs: dict[str, tuple[str, str, str, str, str]] = {}
             base_crd_orgs: dict[str, tuple[str, str, str, str, str]] = {}
             existing_sec_org_ciks: set[str] = set()
+            existing_lei_all: set[str] = set()
+            base_org_ciks: dict[str, set[str]] = defaultdict(set)
+            base_org_leis: dict[str, set[str]] = defaultdict(set)
+            base_org_id_by_anchor: dict[tuple[str, str], str] = {}
             known_trust_org_ciks: set[str] = set()
             known_nonpub_sec_org_ciks: set[str] = set()
             base_existing_labels: dict[str, set[str]] = defaultdict(set)
@@ -464,6 +513,7 @@ class SecCapitalConnector:
                   AND i.source_system IN ('sec', 'lei', 'sec_crd')
                 """
             ).fetchall()
+            scoped_base_org_ids: set[str] = set()
             for (
                 sys_name,
                 ident,
@@ -478,10 +528,14 @@ class SecCapitalConnector:
                 id_aud,
                 is_curr,
             ) in org_rows:
+                scoped_base_org_ids.add(org_id)
+                if anchor_sys and anchor_id:
+                    base_org_id_by_anchor[(anchor_sys, anchor_id)] = org_id
                 norm_c = normalize_name(cname or "")
                 base_existing_labels[org_id].add(norm_c)
                 if sys_name == "sec":
                     existing_sec_org_ciks.add(ident)
+                    base_org_ciks[org_id].add(ident)
                     if org_kind == KIND_TRUST:
                         known_trust_org_ciks.add(ident)
                         known_nonpub_sec_org_ciks.add(ident)
@@ -494,6 +548,9 @@ class SecCapitalConnector:
                     ):
                         known_nonpub_sec_org_ciks.add(ident)
                         continue
+                elif sys_name == "lei":
+                    existing_lei_all.add(ident)
+                    base_org_leis[org_id].add(ident)
                 if (
                     status == "active"
                     and org_aud == PUBLISHABLE
@@ -510,11 +567,24 @@ class SecCapitalConnector:
                     elif sys_name == "sec_crd":
                         base_crd_orgs[ident] = entry
 
-            for org_id, lbl in con.execute(
-                "SELECT entity_id, label FROM base_labels WHERE entity_kind = 'organization'"
-            ).fetchall():
-                if org_id and lbl:
-                    base_existing_labels[org_id].add(normalize_name(lbl))
+            # P0-1: Semi-join base_labels strictly to scoped SEC/LEI/CRD org_ids (zero full-table fetchall!).
+            if scoped_base_org_ids:
+                con.register(
+                    "scoped_sec_org_ids",
+                    pa.table(
+                        {"org_id": pa.array(sorted(scoped_base_org_ids), type=pa.string())}
+                    ),
+                )
+                for org_id, lbl in con.execute(
+                    """
+                    SELECT entity_id, label
+                    FROM base_labels
+                    WHERE entity_kind = 'organization'
+                      AND entity_id IN (SELECT org_id FROM scoped_sec_org_ids)
+                    """
+                ).fetchall():
+                    if org_id and lbl:
+                        base_existing_labels[org_id].add(normalize_name(lbl))
 
             # Redirect-aware base sec_person state mirroring sec_s16._load_base_civic_state!
             existing_sec_person_ciks: set[str] = set()
@@ -708,31 +778,291 @@ class SecCapitalConnector:
                     }
                 )
 
+            # Build exact corporate-name lookup maps across active publishable base SEC / CRD / LEI orgs
+            # for unambiguous corporate resolution (strictly excluding trusts & generic names).
+            pub_org_by_ckey: dict[str, dict[str, list[tuple[str, str]]]] = {
+                "sec": defaultdict(list),
+                "sec_crd": defaultdict(list),
+                "lei": defaultdict(list),
+            }
+            for sys_key, mapping in (
+                ("sec", base_sec_orgs),
+                ("sec_crd", base_crd_orgs),
+                ("lei", base_lei_orgs),
+            ):
+                for ident, (org_id, _asys, _aid, norm_c, _st) in mapping.items():
+                    for lbl_norm in {norm_c, *base_existing_labels.get(org_id, set())}:
+                        ckey = corp_match_key(lbl_norm)
+                        if ckey:
+                            pub_org_by_ckey[sys_key][ckey].append((org_id, ident))
+
+            # P0-1 & P0-4: Collect candidate LEIs from ADV firms + N-CEN + Schedule A/B FIRST (~6K LEIs)
+            # and SEMI JOIN against in_gleif_lei2 / in_gleif_rr in DuckDB SQL BEFORE .fetchall()!
+            cand_leis_set: set[str] = set()
+            for pin_key, col_names in (
+                ("sec_adv_firms", ("lei",)),
+                ("sec_dera_ncen_funds", ("provider_lei",)),
+                ("sec_adv_schedule_a", ("owner_lei",)),
+                ("sec_adv_schedule_b", ("owner_lei",)),
+            ):
+                if pin_key not in pins:
+                    continue
+                vname = f"_lei_scan_{pin_key}"
+                _register_parquet_safe(con, vname, pins[pin_key].path)
+                vcols = {
+                    str(r[0]).lower(): str(r[0])
+                    for r in con.execute(f"DESCRIBE {vname}").fetchall()
+                }
+                for cn in col_names:
+                    if cn in vcols:
+                        for (lv,) in con.execute(
+                            f"SELECT DISTINCT UPPER(TRIM(CAST({vcols[cn]} AS VARCHAR))) "
+                            f"FROM {vname} WHERE {vcols[cn]} IS NOT NULL"
+                        ).fetchall():
+                            s_lv = str(lv or "")
+                            if _is_valid_iso17442_lei(s_lv):
+                                cand_leis_set.add(s_lv)
+
+            con.register(
+                "sec_cand_leis",
+                pa.table({"lei": pa.array(sorted(cand_leis_set), type=pa.string())}),
+            )
+
+            # Optional live GLEIF LEI-2 & RR pins (semi-joined strictly to sec_cand_leis!).
+            # P0-4: Strictly ACTIVE + ISSUED + non-FUND LEIs (exclude LAPSED & entity_category='FUND'!).
+            live_gleif_leis: dict[str, tuple[str, str, str]] = {}  # lei -> (legal_name, country, reg_status)
+            gleif_lei2_sha = ""
+            gleif_lei2_key = next(
+                (k for k in ("gleif_lei2", "gleif_lei_entities") if k in pins),
+                None,
+            )
+            if gleif_lei2_key is not None and cand_leis_set:
+                gleif_lei2_sha = pin_shas[gleif_lei2_key]
+                _register_parquet_safe(con, "in_gleif_lei2", pins[gleif_lei2_key].path)
+                g_cols = {
+                    str(r[0]).lower(): str(r[0])
+                    for r in con.execute("DESCRIBE in_gleif_lei2").fetchall()
+                }
+                if "lei" in g_cols and "legal_name" in g_cols:
+                    ctry_col = (
+                        g_cols["hq_country"]
+                        if "hq_country" in g_cols
+                        else (
+                            g_cols["legal_jurisdiction"]
+                            if "legal_jurisdiction" in g_cols
+                            else "NULL::VARCHAR"
+                        )
+                    )
+                    rstat_col = (
+                        g_cols["registration_status"]
+                        if "registration_status" in g_cols
+                        else "NULL::VARCHAR"
+                    )
+                    estat_col = (
+                        g_cols["entity_status"]
+                        if "entity_status" in g_cols
+                        else "NULL::VARCHAR"
+                    )
+                    ecat_col = (
+                        g_cols["entity_category"]
+                        if "entity_category" in g_cols
+                        else "NULL::VARCHAR"
+                    )
+                    ra_ent_col = (
+                        g_cols["registration_authority_entity_id"]
+                        if "registration_authority_entity_id" in g_cols
+                        else "NULL::VARCHAR"
+                    )
+                    has_rstat = "registration_status" in g_cols
+                    has_estat = "entity_status" in g_cols
+                    for g_lei, g_name, g_ctry, g_rstat, g_estat, g_cat, g_ra_ent in con.execute(
+                        f"""
+                        SELECT
+                            UPPER(TRIM(CAST({g_cols['lei']} AS VARCHAR))),
+                            TRIM(CAST({g_cols['legal_name']} AS VARCHAR)),
+                            UPPER(TRIM(COALESCE(CAST({ctry_col} AS VARCHAR), ''))),
+                            UPPER(TRIM(COALESCE(CAST({rstat_col} AS VARCHAR), ''))),
+                            UPPER(TRIM(COALESCE(CAST({estat_col} AS VARCHAR), ''))),
+                            UPPER(TRIM(COALESCE(CAST({ecat_col} AS VARCHAR), ''))),
+                            TRIM(COALESCE(CAST({ra_ent_col} AS VARCHAR), ''))
+                        FROM in_gleif_lei2
+                        WHERE {g_cols['lei']} IS NOT NULL
+                          AND {g_cols['legal_name']} IS NOT NULL
+                          AND UPPER(TRIM(CAST({g_cols['lei']} AS VARCHAR))) IN (SELECT lei FROM sec_cand_leis)
+                        """
+                    ).fetchall():
+                        clean_g_name = re.sub(
+                            r"\s+",
+                            " ",
+                            re.sub(r"[\x00-\x1f\x7f]+", " ", str(g_name).replace("\xa0", " ")),
+                        ).strip()
+                        if not _is_valid_iso17442_lei(str(g_lei)) or not clean_g_name:
+                            continue
+                        if has_rstat and str(g_rstat) != "ISSUED":
+                            continue
+                        if has_estat and str(g_estat) != "ACTIVE":
+                            continue
+                        if str(g_cat) == "FUND":
+                            continue
+                        if g_ra_ent and re.fullmatch(r"^(?:S[0-9]{9}|805-[0-9]{10})$", str(g_ra_ent)):
+                            continue
+                        ctry = str(g_ctry)[:2] if len(str(g_ctry)) >= 2 else ""
+                        live_gleif_leis[str(g_lei)] = (clean_g_name, ctry, str(g_rstat))
+
+            gleif_rr_leis: set[str] = set()
+            gleif_rr_key = next(
+                (k for k in ("gleif_rr", "gleif_relationships") if k in pins),
+                None,
+            )
+            if gleif_rr_key is not None and cand_leis_set:
+                _register_parquet_safe(con, "in_gleif_rr", pins[gleif_rr_key].path)
+                rr_cols = {
+                    str(r[0]).lower(): str(r[0])
+                    for r in con.execute("DESCRIBE in_gleif_rr").fetchall()
+                }
+                rr_filters: list[str] = []
+                if "relationship_type" in rr_cols:
+                    rr_filters.append(
+                        f"UPPER(TRIM(CAST({rr_cols['relationship_type']} AS VARCHAR))) "
+                        "IN ('IS_DIRECTLY_CONSOLIDATED_BY', 'IS_ULTIMATELY_CONSOLIDATED_BY')"
+                    )
+                if "relationship_status" in rr_cols:
+                    rr_filters.append(
+                        f"UPPER(TRIM(CAST({rr_cols['relationship_status']} AS VARCHAR))) = 'ACTIVE'"
+                    )
+                rr_where_extra = (
+                    (" AND " + " AND ".join(rr_filters)) if rr_filters else ""
+                )
+                for col_key in ("child_lei", "parent_lei", "start_node_lei", "end_node_lei"):
+                    if col_key in rr_cols:
+                        for (rr_l,) in con.execute(
+                            f"SELECT DISTINCT UPPER(TRIM(CAST({rr_cols[col_key]} AS VARCHAR))) "
+                            f"FROM in_gleif_rr "
+                            f"WHERE {rr_cols[col_key]} IS NOT NULL "
+                            f"AND UPPER(TRIM(CAST({rr_cols[col_key]} AS VARCHAR))) IN (SELECT lei FROM sec_cand_leis)"
+                            f"{rr_where_extra}"
+                        ).fetchall():
+                            if _LEI_RE.fullmatch(str(rr_l)):
+                                gleif_rr_leis.add(str(rr_l))
+
+            tier2_mode = ctx.allow_tier2_mint and self.mint_tier == "hybrid"
+            adv_owner_t2_enabled = self._adv_owner_tier2_enabled(ctx)
+            allow_multi_adv_file = (
+                guards.system_multiplicity("sec_adv_file") == "multiple"
+                if "sec_adv_file" in guards.SYSTEM_DEFINITIONS
+                else False
+            )
+
+            # Track net-new CIKs & LEIs claimed/minted within this connector run AND per-entity
+            # once_per_entity guards (P0-4) + person-CIK exclusions (P1-4)!
+            adv_claimed_ciks: dict[str, tuple[str, str, str]] = {}  # cik -> (anchor_sys, anchor_id, crd)
+            adv_claimed_leis: dict[str, tuple[str, str, str]] = {}  # lei -> (anchor_sys, anchor_id, crd)
+            run_org_ciks: dict[tuple[str, str], set[str]] = defaultdict(set)
+            run_org_leis: dict[tuple[str, str], set[str]] = defaultdict(set)
+            run_sec_pub_ciks: set[str] = set(base_sec_orgs)
+            run_sec_all_ciks: set[str] = set(existing_sec_org_ciks)
+            run_lei_pub: set[str] = set(base_lei_orgs)
+            person_excluded_ciks: frozenset[str] = frozenset(
+                existing_sec_person_ciks | set(S8_CONFIRMED_PERSONS)
+            )
+
+            def _resolve_pub_corp_by_name(raw_name: str) -> tuple[str, str] | None:
+                """Resolve an unambiguous corporate org name against active publishable sec -> sec_crd -> lei."""
+                if not is_safe_corporate_match_name(raw_name):
+                    return None
+                ckey = corp_match_key(raw_name)
+                if not ckey:
+                    return None
+                for sys_key in ("sec", "sec_crd", "lei"):
+                    hits = pub_org_by_ckey[sys_key].get(ckey, [])
+                    if not hits:
+                        continue
+                    distinct_orgs = {oid for oid, _ in hits}
+                    distinct_ids = {sid for _, sid in hits}
+                    if len(distinct_orgs) == 1 and len(distinct_ids) == 1:
+                        return sys_key, next(iter(distinct_ids))
+                    # Ambiguous within this authoritative tier -> do NOT fall through!
+                    return None
+                return None
+
             # ==============================================================
             # 1) SEC FOIA ADV Firms + Schedule A & Schedule B
             # ==============================================================
             if "sec_adv_firms" in pins:
                 firms_sha = pin_shas["sec_adv_firms"]
                 _register_parquet_safe(con, "in_adv_firms", pins["sec_adv_firms"].path)
-                for row in (
+                adv_firm_rows = (
                     con.execute("SELECT * FROM in_adv_firms")
                     .to_arrow_table()
                     .to_pylist()
-                ):
+                )
+                # Pre-group rows by CRD to cleanly support multi-valued sec_adv_file (801-/802-)
+                # and verify 1:1 uniqueness of net-new ADV firm CIKs & LEIs before emitting id_claims!
+                firms_by_crd: dict[str, list[dict[str, Any]]] = defaultdict(list)
+                cik_to_crds: dict[str, set[str]] = defaultdict(set)
+                lei_to_crds: dict[str, set[str]] = defaultdict(set)
+                for row in adv_firm_rows:
                     crd = str(row.get("crd_number") or "").strip()
                     if not _CRD_RE.fullmatch(crd):
                         continue
-                    adv_file = str(row.get("adv_file_number") or "").strip()
-                    if adv_file and not _ADV_FILE_RE.fullmatch(adv_file):
-                        adv_file = ""
                     legal_name = str(row.get("legal_name") or "").strip()
                     if not legal_name:
                         continue
+                    firms_by_crd[crd].append(row)
+                    cik_v = str(row.get("cik") or "").strip()
+                    if _CIK_RE.fullmatch(cik_v):
+                        cik_to_crds[cik_v].add(crd)
+                    lei_v = str(row.get("lei") or "").strip().upper()
+                    if _is_valid_iso17442_lei(lei_v):
+                        lei_to_crds[lei_v].add(crd)
+
+                for crd in sorted(firms_by_crd):
+                    crd_rows = firms_by_crd[crd]
+                    # Prefer RIA (801-) row as canonical metadata representative if firm has multiple rows.
+                    crd_rows.sort(
+                        key=lambda r: (
+                            0
+                            if str(r.get("adv_file_number") or "").strip().startswith("801-")
+                            else 1,
+                            str(r.get("adv_file_number") or "").strip(),
+                            str(r.get("legal_name") or "").strip(),
+                        )
+                    )
+                    rep = crd_rows[0]
+                    legal_name = str(rep.get("legal_name") or "").strip()
                     norm_adv = normalize_name(legal_name)
-                    state = str(row.get("state") or "").strip().upper()
-                    country = str(row.get("country") or "").strip().upper() or "US"
-                    cik_val = str(row.get("cik") or "").strip()
-                    lei_val = str(row.get("lei") or "").strip().upper()
+                    adv_ckey = corp_match_key(legal_name)
+                    state = str(rep.get("state") or "").strip().upper()
+                    country = str(rep.get("country") or "").strip().upper() or "US"
+
+                    adv_files = sorted(
+                        {
+                            str(r.get("adv_file_number") or "").strip()
+                            for r in crd_rows
+                            if _ADV_FILE_RE.fullmatch(str(r.get("adv_file_number") or "").strip())
+                        },
+                        key=lambda af: (0 if af.startswith("801-") else 1, af),
+                    )
+                    if adv_files and not allow_multi_adv_file:
+                        adv_files = adv_files[:1]
+
+                    valid_ciks = sorted(
+                        {
+                            str(r.get("cik") or "").strip()
+                            for r in crd_rows
+                            if _CIK_RE.fullmatch(str(r.get("cik") or "").strip())
+                        }
+                    )
+                    valid_leis = sorted(
+                        {
+                            str(r.get("lei") or "").strip().upper()
+                            for r in crd_rows
+                            if _is_valid_iso17442_lei(str(r.get("lei") or "").strip().upper())
+                        }
+                    )
+                    cik_val = valid_ciks[0] if len(valid_ciks) == 1 else ""
+                    lei_val = valid_leis[0] if len(valid_leis) == 1 else ""
+
                     loc = (
                         f"spicy-regs:sec_adv_firms@sha256:{firms_sha}#"
                         + _compact_json({"crd_number": crd})
@@ -803,7 +1133,7 @@ class SecCapitalConnector:
                             source_sha256=firms_sha,
                             evidence_locator=loc,
                         )
-                        if adv_file:
+                        for adv_file in adv_files:
                             _add_id_claim(
                                 entity_kind="organization",
                                 anchor_system=anchor_sys,
@@ -816,6 +1146,7 @@ class SecCapitalConnector:
                                 source_sha256=firms_sha,
                                 evidence_locator=loc,
                             )
+                        target_anchor_sys, target_anchor_id = anchor_sys, anchor_id
                     else:
                         crd_rel_endpoint_map[crd] = ("sec_crd", crd, PUBLISHABLE)
                         if crd not in base_crd_orgs:
@@ -832,7 +1163,11 @@ class SecCapitalConnector:
                                 source_sha256=firms_sha,
                                 evidence_locator=loc,
                             )
-                        if adv_file:
+                            if adv_ckey:
+                                pub_org_by_ckey["sec_crd"][adv_ckey].append(
+                                    (f"run:sec_crd:{crd}", crd)
+                                )
+                        for adv_file in adv_files:
                             _add_id_claim(
                                 entity_kind="organization",
                                 anchor_system="sec_crd",
@@ -845,19 +1180,109 @@ class SecCapitalConnector:
                                 source_sha256=firms_sha,
                                 evidence_locator=loc,
                             )
-                        dba = str(row.get("dba_name") or "").strip()
-                        if dba and normalize_name(dba) != norm_adv:
-                            _add_label(
+                        for r_item in crd_rows:
+                            dba = str(r_item.get("dba_name") or "").strip()
+                            if dba and normalize_name(dba) != norm_adv:
+                                _add_label(
+                                    entity_kind="organization",
+                                    anchor_system="sec_crd",
+                                    anchor_identifier=crd,
+                                    label_kind="dba",
+                                    label=dba,
+                                    tenure=0,
+                                    valid_from=None,
+                                    valid_through=None,
+                                    source_sha256=firms_sha,
+                                )
+                        target_anchor_sys, target_anchor_id = "sec_crd", crd
+
+                    # J0-3 / P0-4 / P1-4: Emit net-new unique ADV firm SEC CIKs & GLEIF-verified LEIs
+                    # as secondary id_claims onto this firm's anchor while enforcing once_per_entity
+                    # non-collision, person-CIK exclusion, and fail-closed gleif_lei2 corroboration!
+                    target_key = (target_anchor_sys, target_anchor_id)
+                    target_base_oid = base_org_id_by_anchor.get(target_key)
+                    existing_target_ciks = (
+                        base_org_ciks.get(target_base_oid, set())
+                        if target_base_oid is not None
+                        else set()
+                    ) | run_org_ciks[target_key]
+                    existing_target_leis = (
+                        base_org_leis.get(target_base_oid, set())
+                        if target_base_oid is not None
+                        else set()
+                    ) | run_org_leis[target_key]
+
+                    if (
+                        cik_val
+                        and len(cik_to_crds.get(cik_val, set())) == 1
+                        and cik_val not in existing_sec_org_ciks
+                        and cik_val not in person_excluded_ciks
+                        and cik_val not in known_nonpub_sec_org_ciks
+                        and cik_val not in known_trust_org_ciks
+                        and not (existing_target_ciks - {cik_val})
+                        and not (
+                            target_anchor_sys == "sec" and target_anchor_id == cik_val
+                        )
+                    ):
+                        _add_id_claim(
+                            entity_kind="organization",
+                            anchor_system=target_anchor_sys,
+                            anchor_identifier=target_anchor_id,
+                            source_system="sec",
+                            source_identifier=cik_val,
+                            is_primary=False,
+                            audience=PUBLISHABLE,
+                            evidence_grade="E2",
+                            source_sha256=firms_sha,
+                            evidence_locator=loc,
+                        )
+                        adv_claimed_ciks[cik_val] = (
+                            target_anchor_sys,
+                            target_anchor_id,
+                            crd,
+                        )
+                        run_org_ciks[target_key].add(cik_val)
+                        run_sec_pub_ciks.add(cik_val)
+                        run_sec_all_ciks.add(cik_val)
+
+                    # P0-4: Fail CLOSED when gleif_lei2 pin is absent; require exact corp_match_key
+                    # against active ISSUED non-FUND GLEIF legal_name + zero once_per_entity conflict!
+                    if (
+                        lei_val
+                        and gleif_lei2_key is not None
+                        and len(lei_to_crds.get(lei_val, set())) == 1
+                        and lei_val not in existing_lei_all
+                        and lei_val not in gleif_rr_leis
+                        and not (existing_target_leis - {lei_val})
+                        and not (
+                            target_anchor_sys == "lei" and target_anchor_id == lei_val
+                        )
+                    ):
+                        g_info = live_gleif_leis.get(lei_val)
+                        if (
+                            g_info is not None
+                            and adv_ckey
+                            and corp_match_key(g_info[0]) == adv_ckey
+                        ):
+                            _add_id_claim(
                                 entity_kind="organization",
-                                anchor_system="sec_crd",
-                                anchor_identifier=crd,
-                                label_kind="dba",
-                                label=dba,
-                                tenure=0,
-                                valid_from=None,
-                                valid_through=None,
+                                anchor_system=target_anchor_sys,
+                                anchor_identifier=target_anchor_id,
+                                source_system="lei",
+                                source_identifier=lei_val,
+                                is_primary=False,
+                                audience=PUBLISHABLE,
+                                evidence_grade="E2",
                                 source_sha256=firms_sha,
+                                evidence_locator=loc,
                             )
+                            adv_claimed_leis[lei_val] = (
+                                target_anchor_sys,
+                                target_anchor_id,
+                                crd,
+                            )
+                            run_org_leis[target_key].add(lei_val)
+                            run_lei_pub.add(lei_val)
 
             adv_raw_rels: list[dict[str, Any]] = []
             for pin_key, sched_letter, rel_type in (
@@ -924,6 +1349,7 @@ class SecCapitalConnector:
                     obj_sys, obj_id, obj_aud = target
 
                     owner_crd = str(row.get("owner_crd_number") or "").strip()
+                    owner_lei = str(row.get("owner_lei") or "").strip().upper()
                     if owner_crd and owner_crd in crd_rel_endpoint_map:
                         subj_sys, subj_id, subj_aud = crd_rel_endpoint_map[owner_crd]
                         subj_mention = None
@@ -933,6 +1359,79 @@ class SecCapitalConnector:
                             if (subj_aud == PUBLISHABLE and obj_aud == PUBLISHABLE)
                             else INTERNAL
                         )
+                    elif owner_lei and owner_lei in run_lei_pub:
+                        subj_sys, subj_id = "lei", owner_lei
+                        subj_mention = None
+                        assertion_basis = "publisher_stated"
+                        edge_aud = PUBLISHABLE if obj_aud == PUBLISHABLE else INTERNAL
+                    elif matched_corp := _resolve_pub_corp_by_name(owner_org_name):
+                        subj_sys, subj_id = matched_corp
+                        subj_mention = None
+                        assertion_basis = "publisher_stated"
+                        edge_aud = PUBLISHABLE if obj_aud == PUBLISHABLE else INTERNAL
+                    elif adv_owner_t2_enabled:
+                        # J0-3 / P0-2: Guard against generic LLC super-nodes!
+                        # - Safe distinctive corporate DE/FE names -> global Tier-2 sec_adv_owner
+                        #   keyed with owner_type (`f"{owner_type}|{owner_key_src}"`, publishable).
+                        # - Trust/family vehicles -> per-adviser Tier-2 sec_adv_owner
+                        #   (`f"{crd}|{owner_type}|{owner_key_src}"`, sec_reporting_trust, internal).
+                        # - Generic corporate names ("GP LLC", "Holdings LLC", "Management LLC") ->
+                        #   per-adviser org_mention (internal_evidence_only; NEVER cross-RIA super-nodes!).
+                        owner_is_trust = has_trust_or_family_marker(owner_org_name)
+                        owner_key_src = (
+                            corp_match_key(owner_org_name)
+                            or normalize_name(owner_org_name)
+                        )
+                        if owner_is_trust:
+                            subj_sys = _ADV_OWNER_SYSTEM
+                            subj_id = _mention(
+                                "sec-adv-owner", f"{crd}|{owner_type}|{owner_key_src}"
+                            )
+                            subj_mention = None
+                            _add_obs(
+                                entity_kind="organization",
+                                anchor_system=_ADV_OWNER_SYSTEM,
+                                anchor_identifier=subj_id,
+                                canonical_name=owner_org_name,
+                                role_or_kind=KIND_TRUST,
+                                state=None,
+                                country="US" if owner_type == "DE" else None,
+                                audience=INTERNAL,
+                                mint_tier="tier2_ref",
+                                source_sha256=sha,
+                                evidence_locator=loc,
+                            )
+                            assertion_basis = "publisher_stated"
+                            edge_aud = INTERNAL
+                        elif is_safe_corporate_match_name(owner_org_name):
+                            subj_sys = _ADV_OWNER_SYSTEM
+                            subj_id = _mention(
+                                "sec-adv-owner", f"{owner_type}|{owner_key_src}"
+                            )
+                            subj_mention = None
+                            _add_obs(
+                                entity_kind="organization",
+                                anchor_system=_ADV_OWNER_SYSTEM,
+                                anchor_identifier=subj_id,
+                                canonical_name=owner_org_name,
+                                role_or_kind="sec_adv_owner",
+                                state=None,
+                                country="US" if owner_type == "DE" else None,
+                                audience=PUBLISHABLE,
+                                mint_tier="tier2_ref",
+                                source_sha256=sha,
+                                evidence_locator=loc,
+                            )
+                            assertion_basis = "publisher_stated"
+                            edge_aud = PUBLISHABLE if obj_aud == PUBLISHABLE else INTERNAL
+                        else:
+                            subj_sys = "org_mention"
+                            subj_id = _mention(
+                                "sec-adv-owner", f"{crd}|{owner_type}|{owner_key_src}"
+                            )
+                            subj_mention = owner_org_name
+                            assertion_basis = "publisher_stated_name_endpoint"
+                            edge_aud = INTERNAL
                     else:
                         subj_sys = "org_mention"
                         subj_id = _mention(
@@ -1100,7 +1599,8 @@ class SecCapitalConnector:
 
                     ent_kind, sys_name, role_kind, aud = owner_tier[owner_cik]
                     if (
-                        sys_name == "sec" and owner_cik not in existing_sec_org_ciks
+                        sys_name == "sec"
+                        and owner_cik not in run_sec_all_ciks
                     ) or (
                         sys_name == "sec_person"
                         and owner_cik not in existing_sec_person_ciks
@@ -1122,6 +1622,10 @@ class SecCapitalConnector:
                             source_sha256=f345_sha,
                             evidence_locator=loc,
                         )
+                        if sys_name == "sec":
+                            run_sec_all_ciks.add(owner_cik)
+                            if aud == PUBLISHABLE:
+                                run_sec_pub_ciks.add(owner_cik)
                     if slash_raw and slash_raw != clean_name:
                         lbl_anchor_sys, lbl_anchor_id = sys_name, owner_cik
                         if sys_name == "sec" and owner_cik in base_sec_orgs:
@@ -1279,13 +1783,44 @@ class SecCapitalConnector:
                         continue
 
                     def _resolve_13f_endpoint(
-                        cik_v: str, crd_v: str, name_v: str
+                        cik_v: str, crd_v: str, name_v: str, row_loc: str
                     ) -> tuple[str, str, str | None, bool]:
-                        if _CIK_RE.fullmatch(cik_v) and cik_v in base_sec_orgs:
+                        if _CIK_RE.fullmatch(cik_v) and cik_v in run_sec_pub_ciks:
                             return "sec", cik_v, None, True
                         if _CRD_RE.fullmatch(crd_v) and crd_v in crd_rel_endpoint_map:
-                            s, i, _a = crd_rel_endpoint_map[crd_v]
-                            return s, i, None, True
+                            s, i, a = crd_rel_endpoint_map[crd_v]
+                            return s, i, None, (a == PUBLISHABLE)
+                        if (
+                            tier2_mode
+                            and _CIK_RE.fullmatch(cik_v)
+                            and cik_v not in run_sec_all_ciks
+                            and cik_v not in person_excluded_ciks
+                            and cik_v not in known_nonpub_sec_org_ciks
+                            and cik_v not in known_trust_org_ciks
+                        ):
+                            mgr_is_trust = has_trust_or_family_marker(name_v)
+                            mgr_aud = INTERNAL if mgr_is_trust else PUBLISHABLE
+                            _add_obs(
+                                entity_kind="organization",
+                                anchor_system="sec",
+                                anchor_identifier=cik_v,
+                                canonical_name=name_v,
+                                role_or_kind=KIND_TRUST
+                                if mgr_is_trust
+                                else "investment_manager",
+                                state=None,
+                                country="US",
+                                audience=mgr_aud,
+                                mint_tier="tier2_ref",
+                                source_sha256=f13_sha,
+                                evidence_locator=row_loc,
+                            )
+                            run_sec_all_ciks.add(cik_v)
+                            if mgr_aud == PUBLISHABLE:
+                                run_sec_pub_ciks.add(cik_v)
+                            return "sec", cik_v, None, (mgr_aud == PUBLISHABLE)
+                        if matched_mgr := _resolve_pub_corp_by_name(name_v):
+                            return matched_mgr[0], matched_mgr[1], None, True
                         return (
                             "org_mention",
                             _mention("sec-13f-mgr", normalize_name(name_v)),
@@ -1293,14 +1828,6 @@ class SecCapitalConnector:
                             False,
                         )
 
-                    s_sys, s_id, s_ment, s_pub = _resolve_13f_endpoint(
-                        fm_cik, fm_crd, fm_name
-                    )
-                    o_sys, o_id, o_ment, o_pub = _resolve_13f_endpoint(
-                        om_cik, om_crd, om_name
-                    )
-                    if s_sys == o_sys and s_id == o_id:
-                        continue
                     acc = str(row.get("accession_number") or "")
                     loc = (
                         f"spicy-regs:sec_dera_13f_managers@sha256:{f13_sha}#"
@@ -1312,6 +1839,14 @@ class SecCapitalConnector:
                             }
                         )
                     )
+                    s_sys, s_id, s_ment, s_pub = _resolve_13f_endpoint(
+                        fm_cik, fm_crd, fm_name, loc
+                    )
+                    o_sys, o_id, o_ment, o_pub = _resolve_13f_endpoint(
+                        om_cik, om_crd, om_name, loc
+                    )
+                    if s_sys == o_sys and s_id == o_id:
+                        continue
                     f13_raw_rels.append(
                         {
                             "relationship_type": "sec_13f_manager_of",
@@ -1364,8 +1899,38 @@ class SecCapitalConnector:
                     con.execute("SELECT * FROM in_ncen").to_arrow_table().to_pylist()
                 ):
                     reg_cik = str(row.get("registrant_cik") or "").strip()
-                    if not (_CIK_RE.fullmatch(reg_cik) and reg_cik in base_sec_orgs):
+                    if not _CIK_RE.fullmatch(reg_cik):
                         continue
+                    if reg_cik not in run_sec_pub_ciks:
+                        reg_name = str(row.get("registrant_name") or "").strip()
+                        if (
+                            tier2_mode
+                            and reg_name
+                            and reg_cik not in run_sec_all_ciks
+                            and reg_cik not in person_excluded_ciks
+                            and reg_cik not in known_nonpub_sec_org_ciks
+                            and reg_cik not in known_trust_org_ciks
+                        ):
+                            _add_obs(
+                                entity_kind="organization",
+                                anchor_system="sec",
+                                anchor_identifier=reg_cik,
+                                canonical_name=reg_name,
+                                role_or_kind="investment_company",
+                                state=None,
+                                country="US",
+                                audience=PUBLISHABLE,
+                                mint_tier="tier2_ref",
+                                source_sha256=ncen_sha,
+                                evidence_locator=(
+                                    f"spicy-regs:sec_dera_ncen_funds@sha256:{ncen_sha}#"
+                                    + _compact_json({"registrant_cik": reg_cik})
+                                ),
+                            )
+                            run_sec_all_ciks.add(reg_cik)
+                            run_sec_pub_ciks.add(reg_cik)
+                        else:
+                            continue
                     role = str(row.get("service_provider_role") or "").strip().lower()
                     if role not in {
                         "adviser",
@@ -1384,12 +1949,47 @@ class SecCapitalConnector:
                     prov_cik = str(row.get("provider_cik") or "").strip()
                     prov_lei = str(row.get("provider_lei") or "").strip().upper()
                     if _CRD_RE.fullmatch(prov_crd) and prov_crd in crd_rel_endpoint_map:
-                        o_sys, o_id, _ = crd_rel_endpoint_map[prov_crd]
-                        o_ment, o_pub = None, True
-                    elif _CIK_RE.fullmatch(prov_cik) and prov_cik in base_sec_orgs:
+                        o_sys, o_id, o_aud = crd_rel_endpoint_map[prov_crd]
+                        o_ment, o_pub = None, (o_aud == PUBLISHABLE)
+                    elif _CIK_RE.fullmatch(prov_cik) and prov_cik in run_sec_pub_ciks:
                         o_sys, o_id, o_ment, o_pub = "sec", prov_cik, None, True
-                    elif _LEI_RE.fullmatch(prov_lei) and prov_lei in base_lei_orgs:
+                    elif _LEI_RE.fullmatch(prov_lei) and prov_lei in run_lei_pub:
                         o_sys, o_id, o_ment, o_pub = "lei", prov_lei, None, True
+                    elif (
+                        _is_valid_iso17442_lei(prov_lei)
+                        and prov_lei in live_gleif_leis
+                        and prov_lei not in existing_lei_all
+                    ):
+                        # J0-3 / P0-4: Emit deterministic gleif_legal_entity Tier-2 obs matching
+                        # gleif_rr.py (canonical_name, audience='publishable', mint_tier='tier2_ref')
+                        # so connector_engine deduplicates cleanly with gleif_rr AND zero endpoints dangle!
+                        if tier2_mode:
+                            g_name, g_ctry, _ = live_gleif_leis[prov_lei]
+                            _add_obs(
+                                entity_kind="organization",
+                                anchor_system="lei",
+                                anchor_identifier=prov_lei,
+                                canonical_name=g_name,
+                                role_or_kind="gleif_legal_entity",
+                                state=None,
+                                country=g_ctry or None,
+                                audience=PUBLISHABLE,
+                                mint_tier="tier2_ref",
+                                source_sha256=gleif_lei2_sha or ncen_sha,
+                                evidence_locator=(
+                                    f"spicy-regs:sec_dera_ncen_funds@sha256:{ncen_sha}#"
+                                    + _compact_json({"provider_lei": prov_lei})
+                                ),
+                            )
+                            run_lei_pub.add(prov_lei)
+                            o_sys, o_id, o_ment, o_pub = "lei", prov_lei, None, True
+                        else:
+                            o_sys = "org_mention"
+                            o_id = _mention("sec-ncen-prov", normalize_name(prov_name))
+                            o_ment, o_pub = prov_name, False
+                    elif matched_prov := _resolve_pub_corp_by_name(prov_name):
+                        o_sys, o_id = matched_prov
+                        o_ment, o_pub = None, True
                     else:
                         o_sys = "org_mention"
                         o_id = _mention("sec-ncen-prov", normalize_name(prov_name))
@@ -1511,14 +2111,88 @@ class SecCapitalConnector:
                     con.execute("SELECT * FROM in_formd").to_arrow_table().to_pylist()
                 ):
                     cik_val = str(row.get("issuer_cik") or "").strip()
-                    if not (_CIK_RE.fullmatch(cik_val) and cik_val in base_sec_orgs):
+                    if not _CIK_RE.fullmatch(cik_val):
                         continue
                     fdate = _parse_date(row.get("filing_date"))
                     if fdate is None:
                         continue
-                    b_org_id, anchor_sys, anchor_id, _b_norm, _b_state = base_sec_orgs[
-                        cik_val
-                    ]
+                    b_org_id: str | None = None
+                    if cik_val in base_sec_orgs:
+                        b_org_id, anchor_sys, anchor_id, _b_norm, _b_state = (
+                            base_sec_orgs[cik_val]
+                        )
+                    elif cik_val in adv_claimed_ciks:
+                        anchor_sys, anchor_id, _ = adv_claimed_ciks[cik_val]
+                        b_org_id = base_org_id_by_anchor.get((anchor_sys, anchor_id))
+                    elif (
+                        tier2_mode
+                        and cik_val not in run_sec_all_ciks
+                        and cik_val not in person_excluded_ciks
+                        and cik_val not in known_nonpub_sec_org_ciks
+                        and cik_val not in known_trust_org_ciks
+                    ):
+                        # J0-3 / P1-4: Mint institutional Form D issuer CIKs as Tier-2 sec orgs
+                        # (excluding individual / sole proprietorship entity types & person CIKs;
+                        # strictly keeping Business Trusts / trusts / family vehicles internal;
+                        # NEVER touching RELATEDPERSONS!).
+                        ent_name = str(row.get("entity_name") or "").strip()
+                        if not ent_name:
+                            continue
+                        ent_type = str(row.get("entity_type") or "").strip()
+                        ent_type_low = ent_type.lower()
+                        if "individual" in ent_type_low or "sole proprietor" in ent_type_low:
+                            continue
+                        fd_is_trust = (
+                            has_trust_or_family_marker(ent_name)
+                            or "trust" in ent_type_low
+                        )
+                        fd_state = (
+                            str(row.get("state_or_country") or row.get("state") or "")
+                            .strip()
+                            .upper()
+                        )
+                        if len(fd_state) != 2 or not fd_state.isalpha():
+                            fd_state = ""
+                        fd_loc = (
+                            f"spicy-regs:sec_dera_formd_issuers@sha256:{fd_sha}#"
+                            + _compact_json(
+                                {
+                                    "accession_number": str(
+                                        row.get("accession_number") or ""
+                                    ),
+                                    "issuer_cik": cik_val,
+                                }
+                            )
+                        )
+                        _add_obs(
+                            entity_kind="organization",
+                            anchor_system="sec",
+                            anchor_identifier=cik_val,
+                            canonical_name=ent_name,
+                            role_or_kind=KIND_TRUST
+                            if fd_is_trust
+                            else "sec_formd_issuer",
+                            state=fd_state or None,
+                            country="US",
+                            audience=INTERNAL if fd_is_trust else PUBLISHABLE,
+                            mint_tier="tier2_ref",
+                            source_sha256=fd_sha,
+                            evidence_locator=fd_loc,
+                        )
+                        run_sec_all_ciks.add(cik_val)
+                        if not fd_is_trust:
+                            run_sec_pub_ciks.add(cik_val)
+                        if fd_is_trust:
+                            continue
+                        anchor_sys, anchor_id = "sec", cik_val
+                    elif (
+                        cik_val in run_sec_pub_ciks
+                        and cik_val not in known_nonpub_sec_org_ciks
+                        and cik_val not in known_trust_org_ciks
+                    ):
+                        anchor_sys, anchor_id = "sec", cik_val
+                    else:
+                        continue
                     prev_raw = row.get("previous_names_json")
                     if not prev_raw:
                         continue
@@ -1530,12 +2204,15 @@ class SecCapitalConnector:
                         )
                     except (ValueError, TypeError):
                         continue
+                    existing_lbls = (
+                        base_existing_labels.get(b_org_id, set())
+                        if b_org_id is not None
+                        else set()
+                    )
                     for prev_name in prev_names:
                         if not isinstance(prev_name, str) or not prev_name.strip():
                             continue
-                        if normalize_name(prev_name) in base_existing_labels.get(
-                            b_org_id, set()
-                        ):
+                        if normalize_name(prev_name) in existing_lbls:
                             continue
                         _add_label(
                             entity_kind="organization",

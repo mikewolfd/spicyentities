@@ -43,6 +43,13 @@ from spicyentities.connector_spec import (
     validate_arrow_table_schema,
     verify_input_pin,
 )
+from spicyentities.connectors._federal_agencies import (
+    CURATED_FEDERAL_AGENCY_ALIASES,
+    LEGISLATIVE_JUDICIAL_ALIASES,
+    clean_agency_text,
+    load_federal_agency_index,
+    resolve_federal_agency_anchor,
+)
 from spicyentities.names import normalize_name
 from spicyentities.relationships import mention_identifier
 
@@ -68,90 +75,8 @@ _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 # Curated federal agency/organization name -> canonical existing anchor (NO fuzzy merges!).
 CURATED_FEDERAL_ANCHORS: Mapping[str, tuple[str, str]] = {
-    "cybersecurity and infrastructure security agency": CISA_FH_ANCHOR,
-    "cybersecurity infrastructure security agency": CISA_FH_ANCHOR,
-    "cisa": CISA_FH_ANCHOR,
-    "department of homeland security": (
-        "federal_agencies",
-        "homeland-security-department",
-    ),
-    "environmental protection agency": (
-        "federal_agencies",
-        "environmental-protection-agency",
-    ),
-    "department of energy": ("federal_agencies", "energy-department"),
-    "department of justice": ("federal_agencies", "justice-department"),
-    "department of defense": ("federal_agencies", "defense-department"),
-    "department of state": ("federal_agencies", "state-department"),
-    "department of the treasury": ("federal_agencies", "treasury-department"),
-    "department of commerce": ("federal_agencies", "commerce-department"),
-    "department of labor": ("federal_agencies", "labor-department"),
-    "department of transportation": ("federal_agencies", "transportation-department"),
-    "department of the interior": ("federal_agencies", "interior-department"),
-    "department of agriculture": ("federal_agencies", "agriculture-department"),
-    "department of health and human services": (
-        "federal_agencies",
-        "health-and-human-services-department",
-    ),
-    "department of housing and urban development": (
-        "federal_agencies",
-        "housing-and-urban-development-department",
-    ),
-    "department of veterans affairs": (
-        "federal_agencies",
-        "veterans-affairs-department",
-    ),
-    "department of education": ("federal_agencies", "education-department"),
-    "general services administration": (
-        "federal_agencies",
-        "general-services-administration",
-    ),
-    "office of personnel management": (
-        "federal_agencies",
-        "personnel-management-office",
-    ),
-    "federal communications commission": (
-        "federal_agencies",
-        "federal-communications-commission",
-    ),
-    "federal trade commission": ("federal_agencies", "federal-trade-commission"),
-    "securities and exchange commission": (
-        "federal_agencies",
-        "securities-and-exchange-commission",
-    ),
-    "social security administration": (
-        "federal_agencies",
-        "social-security-administration",
-    ),
-    "small business administration": (
-        "federal_agencies",
-        "small-business-administration",
-    ),
-    "internal revenue service": ("federal_agencies", "internal-revenue-service"),
-    "federal emergency management agency": (
-        "federal_agencies",
-        "federal-emergency-management-agency",
-    ),
-    "food and drug administration": (
-        "federal_agencies",
-        "food-and-drug-administration",
-    ),
-    "national aeronautics and space administration": (
-        "federal_agencies",
-        "national-aeronautics-and-space-administration",
-    ),
-    "united states senate": ("congressional_institution", "us-senate"),
-    "u s senate": ("congressional_institution", "us-senate"),
-    "united states house of representatives": (
-        "congressional_institution",
-        "us-house-of-representatives",
-    ),
-    "u s house of representatives": (
-        "congressional_institution",
-        "us-house-of-representatives",
-    ),
-    "united states congress": ("congressional_institution", "us-congress"),
-    "supreme court of the united states": ("courtlistener_court", "scotus"),
+    **CURATED_FEDERAL_AGENCY_ALIASES,
+    **LEGISLATIVE_JUDICIAL_ALIASES,
 }
 
 STATE_LOCAL_TRIBAL_GROUPS: frozenset[str] = frozenset(
@@ -375,6 +300,7 @@ class CisaGovConnector:
         pin = ctx.input_pins["cisa_dotgov_domains"]
         pin_sha, _ = verify_input_pin(pin)
         has_base, base_anchors, anchor_to_org = _probe_base_org_anchors(ctx.base_tables)
+        fa_index = load_federal_agency_index(ctx.base_tables)
         now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
 
         con = _open_duckdb()
@@ -424,8 +350,8 @@ class CisaGovConnector:
             domain = str(domain_raw or "").strip().lower()
             if not DOTGOV_DOMAIN_RE.fullmatch(domain):
                 continue
-            agency = str(agency_raw or "").strip()
-            org_name = str(org_raw or "").strip()
+            agency = clean_agency_text(agency_raw)
+            org_name = clean_agency_text(org_raw)
             state = str(state_raw or "").strip().upper() or None
             if state and not re.fullmatch(r"[A-Z]{2}", state):
                 state = None
@@ -461,15 +387,17 @@ class CisaGovConnector:
                 continue
 
             if str(dtype_group or "").startswith("federal_"):
-                target: tuple[str, str] | None = None
-                for cand in (org_name, agency):
-                    if not cand:
-                        continue
-                    norm_cand = normalize_name(cand)
-                    if norm_cand in CURATED_FEDERAL_ANCHORS:
-                        target = CURATED_FEDERAL_ANCHORS[norm_cand]
-                        break
-                if target is not None and (not has_base or target in base_anchors):
+                target = resolve_federal_agency_anchor(
+                    [org_name, agency],
+                    index=fa_index,
+                    base_anchors=base_anchors,
+                    has_base=has_base,
+                    allow_oig_parent=True,
+                    allow_eop_suboffice_strip=True,
+                    allow_legislative_judicial=True,
+                    cisa_anchor=cisa_anchor,
+                )
+                if target is not None:
                     id_claim_rows.append(
                         {
                             "entity_kind": "organization",

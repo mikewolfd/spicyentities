@@ -4428,7 +4428,7 @@ def test_r2_publish_v2_reconcilable_put_error_and_fail_closed_guards(
     assert r2.get("reconciledV2AfterPutError") is True
     assert json.loads(s3.get_object(Bucket=bucket, Key="spicyentities/publication.v2.json")["Body"].read()) == v2_doc2
 
-    # 4. Deterministic 403 on publication.v2.json is NEVER reconciled!
+    # 4. Deterministic 403 on publication.v2.json is NEVER reconciled and preserves partial receipt via PublicationReadbackError!
     def raise_403_on_v2(**kwargs: Any) -> Any:
         if kwargs["Key"] == "spicyentities/publication.v2.json":
             raise ClientError(
@@ -4438,9 +4438,14 @@ def test_r2_publish_v2_reconcilable_put_error_and_fail_closed_guards(
         return orig_put(**kwargs)
 
     s3.put_object = raise_403_on_v2  # type: ignore[method-assign]
-    with pytest.raises(ClientError) as exc_403:
+    with pytest.raises(pp.PublicationReadbackError, match="publication\\.v2\\.json") as exc_403:
         pp.publish_export_to_r2(dir1, client=s3, bucket=bucket, prefix="spicyentities")
-    assert exc_403.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+    assert isinstance(exc_403.value.__cause__, ClientError)
+    assert exc_403.value.__cause__.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+    assert exc_403.value.receipt["selectionVerified"] is True
+    assert exc_403.value.receipt["selectionV2Verified"] is False
+    assert "spicyentities/publication.v1.json" in exc_403.value.receipt["uploaded"]
+    assert "spicyentities/publication.v2.json" not in exc_403.value.receipt["uploaded"]
 
     # 5. Origin readback failure on publication.v2.json raises PublicationReadbackError with accurate receipt!
     s3.put_object = orig_put  # type: ignore[method-assign]
@@ -4687,5 +4692,534 @@ def test_publish_catalog_v2_and_cli_publish_export_dry_run(
     assert any(k.endswith("/graph_topology.parquet") for k in pub_exp_dry["plannedV2Keys"])
     assert any(k.endswith("/derived_ultimate_controllers.parquet") for k in pub_exp_dry["plannedV2Keys"])
     assert any(k.endswith("/power_diff/index.json") for k in pub_exp_dry["plannedV2Keys"])
+
+
+@mock_aws
+def test_r2_pub_v2_round1_finding1_top_level_and_symlink_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding 1: v2 top-level path/url/sha256 parity on tables & searchEntities + symlink blocking."""
+    _, sharded_dir, _, v2_sharded = _export_v1_plus_v2_release(
+        tmp_path / "sharded",
+        release_id="urn:spicyentities:release:seed-v30:111111111111",
+        published_at="2026-12-20T00:00:00Z",
+        shard_max_bytes=1,
+        emit_graph_artifacts=False,
+        emit_derived_tables=False,
+    )
+    _, single_dir, _, v2_single = _export_v1_plus_v2_release(
+        tmp_path / "single",
+        release_id="urn:spicyentities:release:seed-v30:222222222222",
+        published_at="2026-12-20T00:00:00Z",
+        shard_max_bytes=None,
+        emit_graph_artifacts=False,
+        emit_derived_tables=False,
+    )
+    sharded_v2_path = sharded_dir / "publication.v2.json"
+    orig_sharded_bytes = sharded_v2_path.read_bytes()
+    single_v2_path = single_dir / "publication.v2.json"
+    orig_single_bytes = single_v2_path.read_bytes()
+
+    bucket = "spicygov-f1"
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket=bucket)
+    put_calls: list[str] = []
+    orig_put = s3.put_object
+
+    def spy_put(**kwargs: Any) -> Any:
+        put_calls.append(kwargs["Key"])
+        return orig_put(**kwargs)
+
+    s3.put_object = spy_put  # type: ignore[method-assign]
+
+    # 1a. Multi-part searchEntities declaring symlinked top-level `path` MUST be rejected with ZERO R2 uploads!
+    outside_secret = tmp_path / "secret.parquet"
+    outside_secret.write_bytes(b"SECRET-DATA")
+    rel_prefix = v2_sharded["prefix"]
+    sym_target = sharded_dir / rel_prefix / "leaked_search.parquet"
+    os.symlink(outside_secret, sym_target)
+    try:
+        bad_se = json.loads(orig_sharded_bytes)
+        bad_se["searchEntities"]["path"] = f"{rel_prefix}/leaked_search.parquet"
+        bad_se["searchEntities"]["url"] = f"{bad_se['baseUrl']}/{rel_prefix}/leaked_search.parquet"
+        bad_se["searchEntities"]["sha256"] = _sha256_file(outside_secret)
+        sharded_v2_path.write_text(json.dumps(bad_se), encoding="utf-8")
+        with pytest.raises(ValueError, match="top-level path/url/sha256"):
+            pp.verify_export_dir(sharded_dir)
+        with pytest.raises(ValueError, match="top-level path/url/sha256"):
+            pp.publish_export_to_r2(sharded_dir, client=s3, bucket=bucket, prefix="spicyentities")
+        assert put_calls == []
+    finally:
+        sym_target.unlink(missing_ok=True)
+        sharded_v2_path.write_bytes(orig_sharded_bytes)
+
+    # 1b. Multi-part table declaring dangling top-level path/url/sha256 MUST fail closed
+    assert len(v2_sharded["tables"]["projected_relationships"]["parts"]) >= 2
+    for field, val in (
+        ("path", v2_sharded["tables"]["projected_relationships"]["parts"][0]["path"]),
+        ("url", v2_sharded["tables"]["projected_relationships"]["parts"][0]["url"]),
+        ("sha256", v2_sharded["tables"]["projected_relationships"]["parts"][0]["sha256"]),
+    ):
+        mut = json.loads(orig_sharded_bytes)
+        mut["tables"]["projected_relationships"][field] = val
+        sharded_v2_path.write_text(json.dumps(mut), encoding="utf-8")
+        with pytest.raises(ValueError, match="top-level path/url/sha256"):
+            pp.verify_export_dir(sharded_dir)
+    sharded_v2_path.write_bytes(orig_sharded_bytes)
+
+    # 1c. Single-part v2 table & searchEntities: mismatched top-level path/url/sha256 or missing pair MUST fail closed
+    assert len(v2_single["tables"]["people"]["parts"]) == 1
+    assert len(v2_single["searchEntities"]["parts"]) == 1
+
+    # Single-part table: url without path, path without url, wrong path, wrong url, wrong sha256
+    for mutator, pattern in (
+        (lambda m: m["tables"]["people"].pop("path"), "both be present"),
+        (lambda m: m["tables"]["people"].pop("url"), "both be present"),
+        (
+            lambda m: m["tables"]["people"].update(
+                {
+                    "path": m["tables"]["organizations"]["path"],
+                    "url": m["tables"]["organizations"]["url"],
+                }
+            ),
+            "disagrees with parts\\[0\\]\\.path",
+        ),
+        (
+            lambda m: m["tables"]["people"].__setitem__("sha256", "0" * 64),
+            "disagrees with parts\\[0\\]\\.sha256",
+        ),
+        (
+            lambda m: m["searchEntities"].update({"path": m["searchEntities"]["parts"][0]["path"]}),
+            "both be present",
+        ),
+        (
+            lambda m: m["searchEntities"].update(
+                {
+                    "path": m["tables"]["people"]["path"],
+                    "url": m["tables"]["people"]["url"],
+                }
+            ),
+            "disagrees with parts\\[0\\]\\.path",
+        ),
+        (
+            lambda m: m["searchEntities"].update({"sha256": "0" * 64}),
+            "disagrees with parts\\[0\\]\\.sha256",
+        ),
+    ):
+        mut = json.loads(orig_single_bytes)
+        mutator(mut)
+        single_v2_path.write_text(json.dumps(mut), encoding="utf-8")
+        with pytest.raises(ValueError, match=pattern):
+            pp.verify_export_dir(single_dir)
+    single_v2_path.write_bytes(orig_single_bytes)
+
+    # 1d. Defense-in-depth inside _plan_v2_entry(): symlinked part refused even if verify_export_dir is bypassed!
+    real_verify = pp.verify_export_dir
+    part0_rel = v2_sharded["tables"]["projected_relationships"]["parts"][0]["path"]
+    part0_path = sharded_dir / part0_rel
+    orig_part_bytes = part0_path.read_bytes()
+    decoy = tmp_path / "decoy.parquet"
+    decoy.write_bytes(orig_part_bytes)
+    cached_verified = real_verify(sharded_dir)
+    part0_path.unlink()
+    os.symlink(decoy, part0_path)
+    try:
+        monkeypatch.setattr(pp, "verify_export_dir", lambda _p: cached_verified)
+        with pytest.raises(ValueError, match="symlink"):
+            pp.publish_export_to_r2(sharded_dir, client=s3, bucket=bucket, prefix="spicyentities")
+        assert put_calls == []
+    finally:
+        part0_path.unlink(missing_ok=True)
+        part0_path.write_bytes(orig_part_bytes)
+
+
+@mock_aws
+def test_r2_pub_v2_round1_finding2_preflight_stale_cas_prevents_split_brain(tmp_path: Path) -> None:
+    """Finding 2: Stale expected_manifest_v2_etag (or v1 etag) aborts BEFORE any put_object, preventing split-brain."""
+    from botocore.exceptions import ClientError
+
+    _, dir1, _, _ = _export_v1_plus_v2_release(
+        tmp_path / "r1",
+        release_id="urn:spicyentities:release:seed-v30:aaaaaaaaaaaa",
+        published_at="2026-12-20T00:00:00Z",
+        shard_max_bytes=1,
+        emit_graph_artifacts=True,
+        emit_derived_tables=True,
+    )
+    _, dir2, _, v2_r2 = _export_v1_plus_v2_release(
+        tmp_path / "r2",
+        release_id="urn:spicyentities:release:seed-v30:bbbbbbbbbbbb",
+        published_at="2026-12-21T00:00:00Z",
+        prev_dir=dir1,
+        shard_max_bytes=1,
+        emit_graph_artifacts=True,
+        emit_derived_tables=True,
+    )
+
+    # Also test with a mutable top-level power_diff/index.json on dir2!
+    orig_idx = dir2 / v2_r2["powerDiff"]["index"]["path"]
+    idx_bytes_r2 = orig_idx.read_bytes()
+    top_idx = dir2 / "power_diff" / "index.json"
+    top_idx.parent.mkdir(parents=True, exist_ok=True)
+    top_idx.write_bytes(idx_bytes_r2)
+    v2_r2["powerDiff"]["index"] = {
+        "path": "power_diff/index.json",
+        "url": f"{v2_r2['baseUrl']}/power_diff/index.json",
+        "sha256": hashlib.sha256(idx_bytes_r2).hexdigest(),
+        "bytes": len(idx_bytes_r2),
+    }
+    (dir2 / "publication.v2.json").write_text(json.dumps(v2_r2, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    bucket = "spicygov-f2"
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket=bucket)
+
+    # Publish Release 1 live
+    r1 = pp.publish_export_to_r2(dir1, client=s3, bucket=bucket, prefix="spicyentities")
+    assert r1["selectionVerified"] is True and r1["selectionV2Verified"] is True
+    live_v1_r1 = s3.get_object(Bucket=bucket, Key="spicyentities/publication.v1.json")["Body"].read()
+    live_v2_r1 = s3.get_object(Bucket=bucket, Key="spicyentities/publication.v2.json")["Body"].read()
+    keys_before = {obj["Key"] for obj in s3.list_objects_v2(Bucket=bucket).get("Contents", [])}
+
+    put_calls: list[str] = []
+    orig_put = s3.put_object
+
+    def spy_put(**kwargs: Any) -> Any:
+        put_calls.append(kwargs["Key"])
+        return orig_put(**kwargs)
+
+    s3.put_object = spy_put  # type: ignore[method-assign]
+
+    # 1. Publishing DIFFERENT release dir2 with stale expected_manifest_v2_etag -> ZERO put_object calls, ZERO split-brain!
+    with pytest.raises(ClientError) as exc_v2:
+        pp.publish_export_to_r2(
+            dir2,
+            client=s3,
+            bucket=bucket,
+            prefix="spicyentities",
+            expected_manifest_v2_etag='"stale-v2"',
+        )
+    assert exc_v2.value.response["ResponseMetadata"]["HTTPStatusCode"] == 412
+    assert put_calls == [], f"Expected zero put_object calls on stale v2 ETag, got {put_calls}"
+    assert s3.get_object(Bucket=bucket, Key="spicyentities/publication.v1.json")["Body"].read() == live_v1_r1
+    assert s3.get_object(Bucket=bucket, Key="spicyentities/publication.v2.json")["Body"].read() == live_v2_r1
+    assert {obj["Key"] for obj in s3.list_objects_v2(Bucket=bucket).get("Contents", [])} == keys_before
+
+    # 2. Publishing DIFFERENT release dir2 with stale expected_manifest_etag -> ZERO put_object calls (mutable index untouched too!)
+    with pytest.raises(ClientError) as exc_v1:
+        pp.publish_export_to_r2(
+            dir2,
+            client=s3,
+            bucket=bucket,
+            prefix="spicyentities",
+            expected_manifest_etag='"stale-v1"',
+        )
+    assert exc_v1.value.response["ResponseMetadata"]["HTTPStatusCode"] == 412
+    assert put_calls == [], f"Expected zero put_object calls on stale v1 ETag, got {put_calls}"
+    assert s3.get_object(Bucket=bucket, Key="spicyentities/publication.v1.json")["Body"].read() == live_v1_r1
+    assert s3.get_object(Bucket=bucket, Key="spicyentities/publication.v2.json")["Body"].read() == live_v2_r1
+    assert {obj["Key"] for obj in s3.list_objects_v2(Bucket=bucket).get("Contents", [])} == keys_before
+
+
+@mock_aws
+def test_r2_pub_v2_round1_finding3_post_v1_v2_put_failure_preserves_receipt(tmp_path: Path) -> None:
+    """Finding 3: Post-v1 publication.v2.json PUT failure raises PublicationReadbackError with partial receipt & __cause__."""
+    from botocore.exceptions import ClientError
+
+    _, dir1, _, _ = _export_v1_plus_v2_release(
+        tmp_path / "r1",
+        release_id="urn:spicyentities:release:seed-v30:aaaaaaaaaaaa",
+        published_at="2026-12-20T00:00:00Z",
+        shard_max_bytes=None,
+        emit_graph_artifacts=False,
+        emit_derived_tables=False,
+    )
+    _, dir2, _, _ = _export_v1_plus_v2_release(
+        tmp_path / "r2",
+        release_id="urn:spicyentities:release:seed-v30:bbbbbbbbbbbb",
+        published_at="2026-12-21T00:00:00Z",
+        shard_max_bytes=None,
+        emit_graph_artifacts=False,
+        emit_derived_tables=False,
+    )
+
+    bucket = "spicygov-f3"
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket=bucket)
+    orig_put = s3.put_object
+
+    # Seed Release 1
+    pp.publish_export_to_r2(dir1, client=s3, bucket=bucket, prefix="spicyentities")
+
+    # Simulate a genuine concurrent 412 race ONLY on publication.v2.json AFTER publication.v1.json committed!
+    competitor_v2 = b'{"releaseId":"urn:spicyentities:release:seed-v30:cccccccccccc"}'
+
+    def race_v2_only(**kwargs: Any) -> Any:
+        if kwargs["Key"] == "spicyentities/publication.v2.json":
+            orig_put(Bucket=bucket, Key="spicyentities/publication.v2.json", Body=competitor_v2, ContentType="application/json")
+        return orig_put(**kwargs)
+
+    s3.put_object = race_v2_only  # type: ignore[method-assign]
+    with pytest.raises(pp.PublicationReadbackError, match="publication\\.v2\\.json") as exc_race:
+        pp.publish_export_to_r2(dir2, client=s3, bucket=bucket, prefix="spicyentities")
+
+    # Partial receipt preserves that v1 IS live while v2 did NOT commit, and exposes original ClientError 412!
+    assert isinstance(exc_race.value.__cause__, ClientError)
+    assert exc_race.value.__cause__.response["ResponseMetadata"]["HTTPStatusCode"] == 412
+    receipt = exc_race.value.receipt
+    assert receipt["selectionVerified"] is True
+    assert receipt["selectionV2Verified"] is False
+    assert receipt["manifestKey"] == "spicyentities/publication.v1.json"
+    assert receipt["manifestV2Key"] == "spicyentities/publication.v2.json"
+    assert "spicyentities/publication.v1.json" in receipt["uploaded"]
+    assert "spicyentities/publication.v2.json" not in receipt["uploaded"]
+    assert s3.get_object(Bucket=bucket, Key="spicyentities/publication.v2.json")["Body"].read() == competitor_v2
+
+
+def test_r2_pub_v2_round1_finding4_non_bool_int_intradir_symlink_and_non_object_v2(tmp_path: Path) -> None:
+    """Finding 4: bool rows=True on 1-row v2 table, intra-dir symlink in parts[], symlinked v2, and non-object JSON v2."""
+    _, out_dir, _, v2 = _export_v1_plus_v2_release(
+        tmp_path / "f4",
+        release_id="urn:spicyentities:release:seed-v30:111111111111",
+        published_at="2026-12-20T00:00:00Z",
+        shard_max_bytes=1,
+        emit_graph_artifacts=False,
+        emit_derived_tables=False,
+    )
+    v2_path = out_dir / "publication.v2.json"
+    orig_v2_bytes = v2_path.read_bytes()
+
+    # 1. JSON bool `rows: true` on a 1-row table (`entity_redirects` has exactly 1 row, where `1 == True` in Python!)
+    assert v2["tables"]["entity_redirects"]["rows"] == 1
+    assert v2["tables"]["entity_redirects"]["parts"][0]["rows"] == 1
+    for mutator in (
+        lambda m: m["tables"]["entity_redirects"].__setitem__("rows", True),
+        lambda m: m["tables"]["entity_redirects"]["parts"][0].__setitem__("rows", True),
+        lambda m: m["tables"]["entity_redirects"].__setitem__("bytes", True),
+        lambda m: m["tables"]["entity_redirects"]["parts"][0].__setitem__("bytes", True),
+        lambda m: m["searchEntities"].__setitem__("rows", True),
+        lambda m: m["searchEntities"]["parts"][0].__setitem__("rows", True),
+        lambda m: m["searchEntities"]["parts"][0].__setitem__("bytes", True),
+    ):
+        mut = json.loads(orig_v2_bytes)
+        mutator(mut)
+        v2_path.write_text(json.dumps(mut), encoding="utf-8")
+        with pytest.raises(ValueError, match="(?:positive integer|integer >= 0)"):
+            pp.verify_export_dir(out_dir)
+    v2_path.write_bytes(orig_v2_bytes)
+
+    # 2. Intra-release_dir symlink in v2-only tables[*].parts[] and searchEntities.parts[] MUST be rejected!
+    for rel_target in (
+        v2["tables"]["projected_relationships"]["parts"][0]["path"],
+        v2["searchEntities"]["parts"][0]["path"],
+    ):
+        target_path = out_dir / rel_target
+        real_copy = target_path.with_name(target_path.name + ".real")
+        orig_bytes = target_path.read_bytes()
+        real_copy.write_bytes(orig_bytes)
+        target_path.unlink()
+        os.symlink(real_copy, target_path)  # symlink stays INSIDE release_dir!
+        try:
+            with pytest.raises(ValueError, match="symlink"):
+                pp.verify_export_dir(out_dir)
+        finally:
+            target_path.unlink(missing_ok=True)
+            real_copy.unlink(missing_ok=True)
+            target_path.write_bytes(orig_bytes)
+
+    # 3. Symlinked publication.v2.json MUST be rejected!
+    v2_real = tmp_path / "real_v2.json"
+    v2_real.write_bytes(orig_v2_bytes)
+    v2_path.unlink()
+    os.symlink(v2_real, v2_path)
+    try:
+        with pytest.raises(ValueError, match="symlink"):
+            pp.verify_export_dir(out_dir)
+        with pytest.raises(ValueError, match="symlink"):
+            pp.publish_export_to_r2(out_dir, client=None, bucket="spicygov-f4", dry_run=True)
+    finally:
+        v2_path.unlink(missing_ok=True)
+        v2_path.write_bytes(orig_v2_bytes)
+
+    # 4. Non-object JSON publication.v2.json (list / string / int) MUST raise ValueError (not AttributeError)!
+    for bad_json in ("[]", '"hello"', "42", "null"):
+        v2_path.write_text(bad_json, encoding="utf-8")
+        with pytest.raises(ValueError, match="JSON object"):
+            pp.verify_export_dir(out_dir)
+    v2_path.write_bytes(orig_v2_bytes)
+    assert pp.verify_export_dir(out_dir)["audit"]["passed"] is True
+
+
+@mock_aws
+def test_r2_pub_v2_round1_finding5_dm_ledger_mutable_reconcile_collisions_and_cli_fail_fast(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding 5: v2 datasetManifest/coverageLedger errors, mutable reconcilable PUT, key collisions, and CLI fail-fast."""
+    from botocore.exceptions import ClientError
+
+    _, dir1, _, v2_doc1 = _export_v1_plus_v2_release(
+        tmp_path / "r1",
+        release_id="urn:spicyentities:release:seed-v30:aaaaaaaaaaaa",
+        published_at="2026-12-20T00:00:00Z",
+        shard_max_bytes=None,
+        emit_graph_artifacts=False,
+        emit_derived_tables=False,
+    )
+    _, dir2, _, v2_doc2 = _export_v1_plus_v2_release(
+        tmp_path / "r2",
+        release_id="urn:spicyentities:release:seed-v30:bbbbbbbbbbbb",
+        published_at="2026-12-21T00:00:00Z",
+        prev_dir=dir1,
+        shard_max_bytes=None,
+        emit_graph_artifacts=False,
+        emit_derived_tables=False,
+    )
+
+    # Plant a valid release-scoped coverage_ledger.json into dir1/v2 so we test v2.coverageLedger failure paths too!
+    cl_src = dir1 / pp.COVERAGE_LEDGER_FILENAME
+    cl_bytes = cl_src.read_bytes()
+    cl_rel = f"{v2_doc1['prefix']}/{pp.COVERAGE_LEDGER_FILENAME}"
+    cl_dest = dir1 / cl_rel
+    cl_dest.write_bytes(cl_bytes)
+    v2_doc1["coverageLedger"] = {
+        "path": cl_rel,
+        "url": f"{v2_doc1['baseUrl']}/{cl_rel}",
+        "sha256": hashlib.sha256(cl_bytes).hexdigest(),
+        "bytes": len(cl_bytes),
+    }
+    v2_path1 = dir1 / "publication.v2.json"
+    v2_path1.write_text(json.dumps(v2_doc1, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    orig_v2_1 = v2_path1.read_bytes()
+    assert pp.verify_export_dir(dir1)["audit"]["passed"] is True
+
+    # 1. v2.searchEntities.datasetManifest & v2.coverageLedger failure paths in verify_export_dir()
+    for mutator, match in (
+        (lambda m: m["searchEntities"].__setitem__("datasetManifest", "bad"), "must be an object"),
+        (lambda m: m["searchEntities"]["datasetManifest"].__setitem__("url", "https://evil.example/x"), "url"),
+        (lambda m: m["searchEntities"]["datasetManifest"].__setitem__("bytes", True), "positive integer"),
+        (lambda m: m["searchEntities"]["datasetManifest"].__setitem__("sha256", "0" * 64), "sha256 mismatch"),
+        (lambda m: m.__setitem__("coverageLedger", "bad"), "must be an object"),
+        (lambda m: m["coverageLedger"].__setitem__("url", "https://evil.example/x"), "url"),
+        (lambda m: m["coverageLedger"].__setitem__("bytes", True), "positive integer"),
+        (lambda m: m["coverageLedger"].__setitem__("sha256", "0" * 64), "sha256 mismatch"),
+    ):
+        mut = json.loads(orig_v2_1)
+        mutator(mut)
+        v2_path1.write_text(json.dumps(mut), encoding="utf-8")
+        with pytest.raises(ValueError, match=match):
+            pp.verify_export_dir(dir1)
+    v2_path1.write_bytes(orig_v2_1)
+
+    # Symlinked v2 coverageLedger refused
+    cl_real = tmp_path / "cl_real.json"
+    cl_real.write_bytes(cl_bytes)
+    cl_dest.unlink()
+    os.symlink(cl_real, cl_dest)
+    try:
+        with pytest.raises(ValueError, match="symlink"):
+            pp.verify_export_dir(dir1)
+    finally:
+        cl_dest.unlink(missing_ok=True)
+        cl_dest.write_bytes(cl_bytes)
+
+    # 2. _upload_mutable_objects() reconcilable 412 PUT recovery AND non-reconcilable 403 refusal!
+    orig_idx = dir2 / v2_doc2["powerDiff"]["index"]["path"]
+    idx_bytes = orig_idx.read_bytes()
+    top_idx = dir2 / "power_diff" / "index.json"
+    top_idx.parent.mkdir(parents=True, exist_ok=True)
+    top_idx.write_bytes(idx_bytes)
+    v2_doc2["powerDiff"]["index"] = {
+        "path": "power_diff/index.json",
+        "url": f"{v2_doc2['baseUrl']}/power_diff/index.json",
+        "sha256": hashlib.sha256(idx_bytes).hexdigest(),
+        "bytes": len(idx_bytes),
+    }
+    (dir2 / "publication.v2.json").write_text(json.dumps(v2_doc2, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    bucket = "spicygov-f5"
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket=bucket)
+    orig_put = s3.put_object
+    idx_key = "spicyentities/power_diff/index.json"
+
+    # 2a. Reconcilable 412 after committed PUT on mutable top-level power_diff/index.json -> succeeds cleanly!
+    def commit_mutable_then_412(**kwargs: Any) -> Any:
+        if kwargs["Key"] == idx_key:
+            orig_put(**kwargs)
+            raise ClientError(
+                {
+                    "Error": {"Code": "PreconditionFailed", "Message": "Retry saw committed mutable index"},
+                    "ResponseMetadata": {"HTTPStatusCode": 412},
+                },
+                "PutObject",
+            )
+        return orig_put(**kwargs)
+
+    s3.put_object = commit_mutable_then_412  # type: ignore[method-assign]
+    r_rec = pp.publish_export_to_r2(dir2, client=s3, bucket=bucket, prefix="spicyentities")
+    assert r_rec["selectionVerified"] is True and r_rec["selectionV2Verified"] is True
+    assert idx_key in r_rec["uploaded"]
+
+    # 2b. Non-reconcilable 403 on mutable object fails closed and does NOT touch publication pointers!
+    s3.put_object = orig_put  # type: ignore[method-assign]
+    s3.put_object(Bucket=bucket, Key=idx_key, Body=b'{"stale":true}', ContentType="application/json")
+    prev_v2_body = s3.get_object(Bucket=bucket, Key="spicyentities/publication.v2.json")["Body"].read()
+
+    def raise_403_on_mutable(**kwargs: Any) -> Any:
+        if kwargs["Key"] == idx_key:
+            raise ClientError(
+                {"Error": {"Code": "AccessDenied", "Message": "Forbidden"}, "ResponseMetadata": {"HTTPStatusCode": 403}},
+                "PutObject",
+            )
+        return orig_put(**kwargs)
+
+    s3.put_object = raise_403_on_mutable  # type: ignore[method-assign]
+    with pytest.raises(ClientError) as exc_m403:
+        pp.publish_export_to_r2(dir2, client=s3, bucket=bucket, prefix="spicyentities")
+    assert exc_m403.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+    assert s3.get_object(Bucket=bucket, Key="spicyentities/publication.v2.json")["Body"].read() == prev_v2_body
+    s3.put_object = orig_put  # type: ignore[method-assign]
+
+    # 3. Mutable/immutable key collision AND manifest-pointer key collision refused fail-closed!
+    real_verify = pp.verify_export_dir
+
+    def verify_mutable_immutable_collision(path: Path) -> dict[str, Any]:
+        res = real_verify(path)
+        bad_v2 = json.loads(json.dumps(res["manifestV2"]))
+        # Point powerDiff.latest (immutable) and powerDiff.index (mutable) at the exact same top-level key!
+        bad_v2["powerDiff"]["latest"] = dict(bad_v2["powerDiff"]["index"])
+        res["manifestV2"] = bad_v2
+        return res
+
+    monkeypatch.setattr(pp, "verify_export_dir", verify_mutable_immutable_collision)
+    with pytest.raises(ValueError, match="Conflicting mutable/immutable"):
+        pp.publish_export_to_r2(dir2, client=None, bucket=bucket, dry_run=True)
+
+    def verify_manifest_pointer_collision(path: Path) -> dict[str, Any]:
+        res = real_verify(path)
+        bad_v2 = json.loads(json.dumps(res["manifestV2"]))
+        bad_v2["powerDiff"]["index"]["path"] = "publication.v2.json"
+        bad_v2["powerDiff"]["index"]["url"] = f"{bad_v2['baseUrl']}/publication.v2.json"
+        res["manifestV2"] = bad_v2
+        return res
+
+    monkeypatch.setattr(pp, "verify_export_dir", verify_manifest_pointer_collision)
+    with pytest.raises(ValueError, match="collides with manifest pointer key"):
+        pp.publish_export_to_r2(dir2, client=None, bucket=bucket, dry_run=True)
+    monkeypatch.setattr(pp, "verify_export_dir", real_verify)
+
+    # 4. CLI `publish-export --skip-resolver-pack` WITHOUT `--dry-run` fails fast BEFORE checking bucket/endpoint/creds!
+    for env_var in ("R2_BUCKET_NAME", "R2_ENDPOINT", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
+        monkeypatch.delenv(env_var, raising=False)
+
+    def _forbid_client(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("make_r2_client must not be called when --skip-resolver-pack is missing --dry-run")
+
+    monkeypatch.setattr(pp, "make_r2_client", _forbid_client)
+    with pytest.raises(SystemExit) as exc_cli:
+        pp.main(["publish-export", "--export-dir", str(dir2), "--skip-resolver-pack"])
+    assert exc_cli.value.code == 2
+    assert "--skip-resolver-pack requires --dry-run" in capsys.readouterr().err
+
 
 

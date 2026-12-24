@@ -4885,6 +4885,72 @@ def _validate_manifest_rel_path(name: str, raw_path: Any) -> str:
     return raw_path
 
 
+def _require_non_bool_int(val: Any, label: str, *, min_val: int = 0) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < min_val:
+        kind = "positive integer" if min_val == 1 else f"integer >= {min_val}"
+        raise ValueError(f"{label} must be a {kind}, got {val!r}")
+    return val
+
+
+def _resolve_no_symlink_under(root: Path, rel_path: str, *, boundary: Path, label: str) -> Path:
+    cur = root
+    for seg in rel_path.split("/"):
+        cur = cur / seg
+        if cur.is_symlink():
+            raise ValueError(f"{label}.path {rel_path!r} traverses or targets a symlink")
+    resolved = cur.resolve()
+    try:
+        resolved.relative_to(boundary)
+    except ValueError as exc:
+        raise ValueError(f"{label}.path {rel_path!r} escapes {boundary.name}") from exc
+    return resolved
+
+
+def _validate_v2_top_level_single_part_fields(
+    entry: Mapping[str, Any],
+    *,
+    raw_parts: Sequence[Any],
+    v2_base: str,
+    label: str,
+) -> None:
+    """Enforce identical top-level path/url/sha256 invariants on v2 tables and searchEntities."""
+    if not any(k in entry for k in ("path", "url", "sha256")):
+        return
+    if len(raw_parts) != 1:
+        raise ValueError(
+            f"publication.v2.json {label} must not declare top-level path/url/sha256 "
+            f"when parts[] has {len(raw_parts)} items"
+        )
+    part0 = raw_parts[0]
+    if not isinstance(part0, Mapping):
+        raise ValueError(f"publication.v2.json {label}.parts[0] must be an object")
+    if ("path" in entry) != ("url" in entry):
+        raise ValueError(
+            f"publication.v2.json {label} top-level path and url must both be present when either is declared"
+        )
+    if "path" in entry:
+        top_rel = _validate_manifest_rel_path(label, entry.get("path"))
+        expected_url = f"{v2_base}/{top_rel}"
+        if entry.get("url") != expected_url:
+            raise ValueError(
+                f"publication.v2.json {label}.url {entry.get('url')!r} != {expected_url!r}"
+            )
+        if top_rel != part0.get("path"):
+            raise ValueError(
+                f"publication.v2.json {label}.path {top_rel!r} disagrees with parts[0].path"
+            )
+        if entry.get("url") != part0.get("url"):
+            raise ValueError(f"publication.v2.json {label}.url disagrees with parts[0].url")
+    if "sha256" in entry:
+        top_sha = entry.get("sha256")
+        if (
+            not isinstance(top_sha, str)
+            or not _HEX64_RE.fullmatch(top_sha)
+            or top_sha != part0.get("sha256")
+        ):
+            raise ValueError(f"publication.v2.json {label}.sha256 disagrees with parts[0].sha256")
+
+
 def verify_export_dir(export_dir: Path) -> dict[str, Any]:
     """Verify `publication.v1.json`, every file's SHA-256/size/rows, and re-run `audit_export_dir`."""
     root = Path(export_dir).resolve(strict=True)
@@ -5075,6 +5141,8 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
         v2_manifest_bytes = v2_path.read_bytes()
         v2_manifest_sha = sha256(v2_manifest_bytes).hexdigest()
         v2_manifest = json.loads(v2_manifest_bytes)
+        if not isinstance(v2_manifest, Mapping):
+            raise ValueError("publication.v2.json must be a JSON object")
         if v2_manifest.get("schemaVersion") != SCHEMA_VERSION_V2:
             raise ValueError(f"Unsupported v2 schemaVersion {v2_manifest.get('schemaVersion')!r}")
         if v2_manifest.get("releaseId") != manifest["releaseId"] or v2_manifest.get("lockSha256") != manifest["lockSha256"]:
@@ -5089,8 +5157,8 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
                 raise ValueError(
                     f"publication.v2.json prefix {v2_prefix!r} disagrees with publication.v1.json {prefix!r}"
                 )
-        v2_tables = v2_manifest.get("tables") or {}
-        if set(v2_tables) != set(tables):
+        v2_tables = v2_manifest.get("tables")
+        if not isinstance(v2_tables, Mapping) or set(v2_tables) != set(tables):
             raise ValueError("publication.v2.json tables disagree with publication.v1.json")
         for tname, tentry in v2_tables.items():
             if not isinstance(tentry, Mapping) or tentry.get("audience") != "publishable":
@@ -5102,22 +5170,15 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
             raw_parts = tentry.get("parts") or []
             if not isinstance(raw_parts, list) or not raw_parts:
                 raise ValueError(f"publication.v2.json table {tname!r} has empty parts[]")
-            if "path" in tentry or "url" in tentry:
-                t_top_rel = _validate_manifest_rel_path(f"v2.tables.{tname}", tentry.get("path"))
-                expected_turl = f"{v2_base}/{t_top_rel}"
-                if tentry.get("url") != expected_turl:
-                    raise ValueError(
-                        f"publication.v2.json {tname}.url {tentry.get('url')!r} != {expected_turl!r}"
-                    )
-                if len(raw_parts) == 1 and isinstance(raw_parts[0], Mapping):
-                    if t_top_rel != raw_parts[0].get("path"):
-                        raise ValueError(
-                            f"publication.v2.json {tname}.path {t_top_rel!r} disagrees with parts[0].path"
-                        )
-                    if "sha256" in tentry and tentry["sha256"] != raw_parts[0].get("sha256"):
-                        raise ValueError(
-                            f"publication.v2.json {tname}.sha256 disagrees with parts[0].sha256"
-                        )
+            t_expected_rows = _require_non_bool_int(
+                tentry.get("rows"), f"publication.v2.json {tname}.rows", min_val=0
+            )
+            t_expected_bytes = _require_non_bool_int(
+                tentry.get("bytes"), f"publication.v2.json {tname}.bytes", min_val=1
+            )
+            _validate_v2_top_level_single_part_fields(
+                tentry, raw_parts=raw_parts, v2_base=v2_base, label=f"tables.{tname}"
+            )
             seen_pv: set[tuple[tuple[str, str], ...]] = set()
             seen_pid: set[str] = set()
             sum_rows = sum_bytes = 0
@@ -5142,28 +5203,38 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
                 expected_url = f"{v2_base}/{p_rel}"
                 if part.get("url") != expected_url:
                     raise ValueError(f"publication.v2.json {tname}.parts[{idx}].url {part.get('url')!r} != {expected_url!r}")
-                p_path = (root / p_rel).resolve()
-                p_path.relative_to(release_dir)
+                p_path = _resolve_no_symlink_under(
+                    root, p_rel, boundary=release_dir, label=f"publication.v2.json {tname}.parts[{idx}]"
+                )
                 if not p_path.is_file():
                     raise FileNotFoundError(f"publication.v2.json part missing: {p_rel}")
+                p_expected_bytes = _require_non_bool_int(
+                    part.get("bytes"), f"publication.v2.json {tname}.parts[{idx}].bytes", min_val=1
+                )
+                p_expected_rows = _require_non_bool_int(
+                    part.get("rows"), f"publication.v2.json {tname}.parts[{idx}].rows", min_val=0
+                )
+                p_expected_sha = part.get("sha256")
+                if not isinstance(p_expected_sha, str) or not _HEX64_RE.fullmatch(p_expected_sha):
+                    raise ValueError(f"publication.v2.json {tname}.parts[{idx}].sha256 missing or invalid")
                 manifest_paths.add(p_path)
                 p_size = p_path.stat().st_size
-                if p_size != part["bytes"]:
-                    raise ValueError(f"publication.v2.json {tname}.parts[{idx}] size {p_size} != {part['bytes']}")
+                if p_size != p_expected_bytes:
+                    raise ValueError(f"publication.v2.json {tname}.parts[{idx}] size {p_size} != {p_expected_bytes}")
                 p_dig = verified_hashes.get(p_path) or _sha256_file(p_path)
-                if p_dig != part["sha256"]:
+                if p_dig != p_expected_sha:
                     raise ValueError(f"publication.v2.json {tname}.parts[{idx}] sha256 mismatch")
                 verified_hashes[p_path] = p_dig
                 p_rows = pq.ParquetFile(p_path).metadata.num_rows
-                if p_rows != part["rows"]:
-                    raise ValueError(f"publication.v2.json {tname}.parts[{idx}] rows {p_rows} != {part['rows']}")
+                if p_rows != p_expected_rows:
+                    raise ValueError(f"publication.v2.json {tname}.parts[{idx}] rows {p_rows} != {p_expected_rows}")
                 sum_rows += p_rows
                 sum_bytes += p_size
-            if sum_rows != tentry["rows"] or sum_bytes != tentry["bytes"]:
+            if sum_rows != t_expected_rows or sum_bytes != t_expected_bytes:
                 raise ValueError(f"publication.v2.json {tname} part totals disagree with table rows/bytes")
-            if tentry["rows"] != tables[tname]["rows"]:
+            if t_expected_rows != tables[tname]["rows"]:
                 raise ValueError(
-                    f"publication.v2.json {tname} rows {tentry['rows']} != publication.v1.json rows {tables[tname]['rows']}"
+                    f"publication.v2.json {tname} rows {t_expected_rows} != publication.v1.json rows {tables[tname]['rows']}"
                 )
         v2_se = v2_manifest.get("searchEntities")
         if v2_se is not None:
@@ -5176,6 +5247,15 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
             raw_se_parts = v2_se.get("parts")
             if not isinstance(raw_se_parts, list) or not raw_se_parts:
                 raise ValueError("publication.v2.json searchEntities must declare non-empty parts[]")
+            se_expected_rows = _require_non_bool_int(
+                v2_se.get("rows"), "publication.v2.json searchEntities.rows", min_val=0
+            )
+            se_expected_bytes = _require_non_bool_int(
+                v2_se.get("bytes"), "publication.v2.json searchEntities.bytes", min_val=1
+            )
+            _validate_v2_top_level_single_part_fields(
+                v2_se, raw_parts=raw_se_parts, v2_base=v2_base, label="searchEntities"
+            )
             seen_se_pv: set[tuple[tuple[str, str], ...]] = set()
             seen_se_pid: set[str] = set()
             sum_se_rows = sum_se_bytes = 0
@@ -5202,26 +5282,36 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
                     raise ValueError(
                         f"publication.v2.json searchEntities.parts[{idx}].url {part.get('url')!r} != {expected_url!r}"
                     )
-                p_path = (root / p_rel).resolve()
-                p_path.relative_to(release_dir)
+                p_path = _resolve_no_symlink_under(
+                    root, p_rel, boundary=release_dir, label=f"publication.v2.json searchEntities.parts[{idx}]"
+                )
                 if not p_path.is_file():
                     raise FileNotFoundError(f"publication.v2.json search part missing: {p_rel}")
+                p_expected_bytes = _require_non_bool_int(
+                    part.get("bytes"), f"publication.v2.json searchEntities.parts[{idx}].bytes", min_val=1
+                )
+                p_expected_rows = _require_non_bool_int(
+                    part.get("rows"), f"publication.v2.json searchEntities.parts[{idx}].rows", min_val=0
+                )
+                p_expected_sha = part.get("sha256")
+                if not isinstance(p_expected_sha, str) or not _HEX64_RE.fullmatch(p_expected_sha):
+                    raise ValueError(f"publication.v2.json searchEntities.parts[{idx}].sha256 missing or invalid")
                 manifest_paths.add(p_path)
                 p_size = p_path.stat().st_size
                 p_dig = verified_hashes.get(p_path) or _sha256_file(p_path)
-                if p_size != part["bytes"] or p_dig != part["sha256"]:
+                if p_size != p_expected_bytes or p_dig != p_expected_sha:
                     raise ValueError(f"publication.v2.json searchEntities.parts[{idx}] digest/size mismatch")
                 verified_hashes[p_path] = p_dig
                 p_rows = pq.ParquetFile(p_path).metadata.num_rows
-                if p_rows != part["rows"]:
+                if p_rows != p_expected_rows:
                     raise ValueError(f"publication.v2.json searchEntities.parts[{idx}] rows mismatch")
                 sum_se_rows += p_rows
                 sum_se_bytes += p_size
-            if sum_se_rows != v2_se["rows"] or sum_se_bytes != v2_se["bytes"]:
+            if sum_se_rows != se_expected_rows or sum_se_bytes != se_expected_bytes:
                 raise ValueError("publication.v2.json searchEntities part totals disagree")
-            if search_entry is not None and v2_se["rows"] != search_entry["rows"]:
+            if search_entry is not None and se_expected_rows != search_entry["rows"]:
                 raise ValueError(
-                    f"publication.v2.json searchEntities rows {v2_se['rows']} != publication.v1.json rows {search_entry['rows']}"
+                    f"publication.v2.json searchEntities rows {se_expected_rows} != publication.v1.json rows {search_entry['rows']}"
                 )
             v2_dm = v2_se.get("datasetManifest")
             if v2_dm is not None:
@@ -5233,24 +5323,19 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
                     raise ValueError(
                         f"publication.v2.json searchEntities.datasetManifest.url {v2_dm.get('url')!r} != {expected_dm_url!r}"
                     )
-                cur_dm = root
-                for seg in v2_dm_rel.split("/"):
-                    cur_dm = cur_dm / seg
-                    if cur_dm.is_symlink():
-                        raise ValueError(
-                            f"publication.v2.json searchEntities.datasetManifest.path {v2_dm_rel!r} traverses or targets a symlink"
-                        )
-                v2_dm_path = cur_dm.resolve()
-                v2_dm_path.relative_to(release_dir)
+                v2_dm_path = _resolve_no_symlink_under(
+                    root,
+                    v2_dm_rel,
+                    boundary=release_dir,
+                    label="publication.v2.json searchEntities.datasetManifest",
+                )
                 if not v2_dm_path.is_file():
                     raise FileNotFoundError(f"publication.v2.json searchEntities.datasetManifest missing: {v2_dm_rel}")
                 v2_dm_bytes = v2_dm_path.read_bytes()
-                v2_dm_exp_bytes = v2_dm.get("bytes")
-                if (
-                    isinstance(v2_dm_exp_bytes, bool)
-                    or not isinstance(v2_dm_exp_bytes, int)
-                    or len(v2_dm_bytes) != v2_dm_exp_bytes
-                ):
+                v2_dm_exp_bytes = _require_non_bool_int(
+                    v2_dm.get("bytes"), "publication.v2.json searchEntities.datasetManifest.bytes", min_val=1
+                )
+                if len(v2_dm_bytes) != v2_dm_exp_bytes:
                     raise ValueError("publication.v2.json searchEntities.datasetManifest byte size mismatch")
                 if sha256(v2_dm_bytes).hexdigest() != v2_dm.get("sha256"):
                     raise ValueError("publication.v2.json searchEntities.datasetManifest sha256 mismatch")
@@ -5265,24 +5350,19 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
                 raise ValueError(
                     f"publication.v2.json coverageLedger.url {v2_cl.get('url')!r} != {expected_cl_url!r}"
                 )
-            cur_cl = root
-            for seg in v2_cl_rel.split("/"):
-                cur_cl = cur_cl / seg
-                if cur_cl.is_symlink():
-                    raise ValueError(
-                        f"publication.v2.json coverageLedger.path {v2_cl_rel!r} traverses or targets a symlink"
-                    )
-            v2_cl_path = cur_cl.resolve()
-            v2_cl_path.relative_to(release_dir)
+            v2_cl_path = _resolve_no_symlink_under(
+                root,
+                v2_cl_rel,
+                boundary=release_dir,
+                label="publication.v2.json coverageLedger",
+            )
             if not v2_cl_path.is_file():
                 raise FileNotFoundError(f"publication.v2.json coverageLedger missing: {v2_cl_rel}")
             v2_cl_bytes = v2_cl_path.read_bytes()
-            v2_cl_exp_bytes = v2_cl.get("bytes")
-            if (
-                isinstance(v2_cl_exp_bytes, bool)
-                or not isinstance(v2_cl_exp_bytes, int)
-                or len(v2_cl_bytes) != v2_cl_exp_bytes
-            ):
+            v2_cl_exp_bytes = _require_non_bool_int(
+                v2_cl.get("bytes"), "publication.v2.json coverageLedger.bytes", min_val=1
+            )
+            if len(v2_cl_bytes) != v2_cl_exp_bytes:
                 raise ValueError("publication.v2.json coverageLedger byte size mismatch")
             if sha256(v2_cl_bytes).hexdigest() != v2_cl.get("sha256"):
                 raise ValueError("publication.v2.json coverageLedger sha256 mismatch")
@@ -5716,6 +5796,24 @@ def _upload_immutable_objects(
     return uploaded, skipped
 
 
+def _precondition_failed_error(key: str, *, expected_etag: str | None, actual_etag: str) -> Any:
+    from botocore.exceptions import ClientError
+
+    return ClientError(
+        {
+            "Error": {
+                "Code": "PreconditionFailed",
+                "Message": (
+                    f"Pre-cutover CAS ETag mismatch for {key}: "
+                    f"expected {expected_etag!r}, live origin ETag is {actual_etag!r}"
+                ),
+            },
+            "ResponseMetadata": {"HTTPStatusCode": 412},
+        },
+        "PutObject",
+    )
+
+
 def _plan_manifest_cas(
     pre_head: Mapping[str, Any] | None,
     *,
@@ -5927,6 +6025,7 @@ def publish_export_to_r2(
         raise ValueError("An S3/R2 client is required when dry_run=False")
 
     release_prefix = _validate_manifest_rel_path("release", manifest["prefix"])
+    release_dir = _resolve_no_symlink_under(root, release_prefix, boundary=root, label="release")
     manifest_key = f"{clean_prefix}/publication.v1.json"
     manifest_v2_key = f"{clean_prefix}/publication.v2.json" if v2_manifest is not None else None
     reserved_manifest_keys = {k for k in (manifest_key, manifest_v2_key) if k is not None}
@@ -6059,18 +6158,25 @@ def publish_export_to_r2(
             content_type: str,
             *,
             allow_mutable: bool = False,
+            allow_root_scope: bool = False,
         ) -> None:
             rel_path = _validate_manifest_rel_path(label, entry.get("path"))
+            is_release_scoped = rel_path.startswith(f"{release_prefix}/")
+            boundary = release_dir if (is_release_scoped or not allow_root_scope) else root
+            local_path = _resolve_no_symlink_under(root, rel_path, boundary=boundary, label=label)
+            entry_bytes = _require_non_bool_int(entry.get("bytes"), f"{label}.bytes", min_val=1)
+            entry_sha = entry.get("sha256")
+            if not isinstance(entry_sha, str) or not _HEX64_RE.fullmatch(entry_sha):
+                raise ValueError(f"{label}.sha256 missing or invalid")
             url_entries.append((rel_path, entry))
             key = f"{clean_prefix}/{rel_path}"
-            is_release_scoped = rel_path.startswith(f"{release_prefix}/")
             if allow_mutable and not is_release_scoped:
                 added = _plan_mutable(
-                    label, key, root / rel_path, int(entry["bytes"]), str(entry["sha256"]), content_type
+                    label, key, local_path, entry_bytes, entry_sha, content_type
                 )
             else:
                 added = _plan_immutable(
-                    label, key, root / rel_path, int(entry["bytes"]), str(entry["sha256"]), content_type
+                    label, key, local_path, entry_bytes, entry_sha, content_type
                 )
             if added:
                 planned_v2_keys.append(key)
@@ -6078,10 +6184,20 @@ def publish_export_to_r2(
         # 1. Every v2 tables[name]["parts"][*] Parquet shard
         for tname in sorted(v2_manifest["tables"]):
             tentry = v2_manifest["tables"][tname]
-            if "path" in tentry or "url" in tentry:
-                t_rel = _validate_manifest_rel_path(f"v2.tables.{tname}", tentry.get("path"))
-                url_entries.append((t_rel, tentry))
-            for idx, part in enumerate(tentry["parts"]):
+            t_parts = tentry["parts"]
+            if any(k in tentry for k in ("path", "url", "sha256")):
+                if len(t_parts) != 1:
+                    raise ValueError(
+                        f"v2.tables.{tname} must not declare top-level path/url/sha256 when parts[] has {len(t_parts)} items"
+                    )
+                if ("path" in tentry) != ("url" in tentry):
+                    raise ValueError(
+                        f"v2.tables.{tname} top-level path and url must both be present when either is declared"
+                    )
+                if "path" in tentry:
+                    t_rel = _validate_manifest_rel_path(f"v2.tables.{tname}", tentry.get("path"))
+                    url_entries.append((t_rel, tentry))
+            for idx, part in enumerate(t_parts):
                 _plan_v2_entry(
                     f"v2_table_{tname}_part_{idx}",
                     part,
@@ -6091,19 +6207,36 @@ def publish_export_to_r2(
         # 2. v2 searchEntities (+ datasetManifest) + coverageLedger (deduplicated against v1)
         v2_se = v2_manifest.get("searchEntities")
         if isinstance(v2_se, Mapping):
-            for idx, part in enumerate(v2_se["parts"]):
+            se_parts = v2_se["parts"]
+            if any(k in v2_se for k in ("path", "url", "sha256")):
+                if len(se_parts) != 1:
+                    raise ValueError(
+                        f"v2.searchEntities must not declare top-level path/url/sha256 when parts[] has {len(se_parts)} items"
+                    )
+                if ("path" in v2_se) != ("url" in v2_se):
+                    raise ValueError(
+                        "v2.searchEntities top-level path and url must both be present when either is declared"
+                    )
+                if "path" in v2_se:
+                    se_top_rel = _validate_manifest_rel_path("v2.searchEntities", v2_se.get("path"))
+                    url_entries.append((se_top_rel, v2_se))
+            for idx, part in enumerate(se_parts):
                 _plan_v2_entry(
                     f"v2_search_entities_part_{idx}",
                     part,
                     "application/vnd.apache.parquet",
                 )
-            if "path" in v2_se and v2_se["path"] is not None:
-                _plan_v2_entry("v2_search_entities", v2_se, "application/vnd.apache.parquet")
             v2_dm = v2_se.get("datasetManifest")
             if isinstance(v2_dm, Mapping):
                 v2_dm_rel = _validate_manifest_rel_path("v2.searchEntities.datasetManifest", v2_dm.get("path"))
+                v2_dm_local = _resolve_no_symlink_under(
+                    root,
+                    v2_dm_rel,
+                    boundary=release_dir,
+                    label="v2.searchEntities.datasetManifest",
+                )
                 _validate_search_dataset_manifest_doc(
-                    json.loads((root / v2_dm_rel).read_text(encoding="utf-8")),
+                    json.loads(v2_dm_local.read_text(encoding="utf-8")),
                     require_remote_input=True,
                 )
                 _plan_v2_entry("v2_search_entities_dataset_manifest", v2_dm, "application/json")
@@ -6150,21 +6283,37 @@ def publish_export_to_r2(
         v2_pd = v2_manifest.get("powerDiff")
         if isinstance(v2_pd, Mapping):
             if "latest" in v2_pd:
-                _plan_v2_entry("v2_power_diff_latest", v2_pd["latest"], "application/json")
+                _plan_v2_entry(
+                    "v2_power_diff_latest",
+                    v2_pd["latest"],
+                    "application/json",
+                    allow_root_scope=True,
+                )
             if "history" in v2_pd:
                 raw_hist = v2_pd["history"]
                 if isinstance(raw_hist, list):
                     for idx, hitem in enumerate(raw_hist):
-                        _plan_v2_entry(f"v2_power_diff_history_{idx}", hitem, "application/json")
+                        _plan_v2_entry(
+                            f"v2_power_diff_history_{idx}",
+                            hitem,
+                            "application/json",
+                            allow_root_scope=True,
+                        )
                 elif isinstance(raw_hist, Mapping):
                     for hkey in sorted(raw_hist):
-                        _plan_v2_entry(f"v2_power_diff_history_{hkey}", raw_hist[hkey], "application/json")
+                        _plan_v2_entry(
+                            f"v2_power_diff_history_{hkey}",
+                            raw_hist[hkey],
+                            "application/json",
+                            allow_root_scope=True,
+                        )
             if "index" in v2_pd:
                 _plan_v2_entry(
                     "v2_power_diff_index",
                     v2_pd["index"],
                     "application/json",
                     allow_mutable=True,
+                    allow_root_scope=True,
                 )
 
     # DDK resolves public URLs directly to keys under spicyentities/releases/.
@@ -6267,6 +6416,24 @@ def publish_export_to_r2(
             m_cas, m_matched = _plan_manifest_cas(m_pre_head, manifest_key=mkey, expected_etag=None)
             pre_mutable_plans[mkey] = (m_pre_head, m_cas, m_matched)
 
+        # Fail closed BEFORE uploading any immutable/mutable objects or flipping any pointer
+        # whenever an explicit pre-cutover CAS expectation already disagrees with live origin.
+        if not pre_matched_expected:
+            pre_etag_v1 = str(pre_head.get("ETag") or "").strip('"') if pre_head is not None else ""
+            raise _precondition_failed_error(
+                manifest_key,
+                expected_etag=expected_manifest_etag,
+                actual_etag=pre_etag_v1,
+            )
+        if v2_manifest is not None and not pre_matched_expected_v2:
+            assert manifest_v2_key is not None
+            pre_etag_v2 = str(pre_head_v2.get("ETag") or "").strip('"') if pre_head_v2 is not None else ""
+            raise _precondition_failed_error(
+                manifest_v2_key,
+                expected_etag=expected_manifest_v2_etag,
+                actual_etag=pre_etag_v2,
+            )
+
         # 2. Upload and verify ALL immutable v1 + v2 + resolver objects first (then any mutable v2 objects).
         uploaded, skipped = _upload_immutable_objects(client, bucket, str(manifest["releaseId"]), planned_immutable)
         if planned_mutable:
@@ -6348,16 +6515,19 @@ def publish_export_to_r2(
             "publication-v1-sha256": manifest_sha,
         }
         target_etag_v2 = hashlib.md5(v2_manifest_bytes, usedforsecurity=False).hexdigest()
-        reconciled_v2, reconciled_head_v2 = _commit_manifest_pointer(
-            client,
-            bucket,
-            manifest_key=manifest_v2_key,
-            manifest_bytes=v2_manifest_bytes,
-            metadata=metadata_v2,
-            pre_head=pre_head_v2,
-            cas_kwargs=cas_kwargs_v2,
-            pre_matched_expected=pre_matched_expected_v2,
-        )
+        try:
+            reconciled_v2, reconciled_head_v2 = _commit_manifest_pointer(
+                client,
+                bucket,
+                manifest_key=manifest_v2_key,
+                manifest_bytes=v2_manifest_bytes,
+                metadata=metadata_v2,
+                pre_head=pre_head_v2,
+                cas_kwargs=cas_kwargs_v2,
+                pre_matched_expected=pre_matched_expected_v2,
+            )
+        except Exception as exc:
+            raise PublicationReadbackError(receipt, manifest_key=manifest_v2_key) from exc
         uploaded.append(manifest_v2_key)
         if reconciled_v2:
             head_v2: dict[str, Any] | None = reconciled_head_v2
@@ -6547,6 +6717,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(payload, indent=2))
         return 0
 
+    if args.command == "publish-export" and args.skip_resolver_pack and not args.dry_run:
+        parser.error("--skip-resolver-pack requires --dry-run")
     validate_r2_prefix(args.prefix)
     bucket = args.bucket or ("dry-run-bucket" if args.dry_run else None)
     if not bucket:

@@ -2,7 +2,7 @@
   {
     "id": "public-legislators",
     "dataset": "person-crosswalk",
-    "title": "Publishable members of Congress with cross-registry IDs",
+    "title": "Members of Congress and their ID numbers",
     "columns": [
       "person_id",
       "canonical_name",
@@ -32,7 +32,7 @@
   {
     "id": "federal-agencies",
     "dataset": "organization-crosswalk",
-    "title": "Federal agencies with Federal Register and Regulations.gov codes",
+    "title": "Federal agencies and their agency codes",
     "columns": [
       "org_id",
       "canonical_name",
@@ -62,7 +62,7 @@
   {
     "id": "sec-registrants",
     "dataset": "organization-crosswalk",
-    "title": "SEC EDGAR registrants with CIK, UEI, and EIN crosswalks",
+    "title": "Companies that file with the SEC, with their ID numbers",
     "columns": [
       "org_id",
       "canonical_name",
@@ -94,7 +94,7 @@
   {
     "id": "congressional-committees",
     "dataset": "organizations",
-    "title": "Congressional committees in the organization spine",
+    "title": "Congressional committees",
     "columns": [
       "org_id",
       "canonical_name",
@@ -123,7 +123,7 @@
   {
     "id": "current-standing-relationships",
     "dataset": "projected-relationships",
-    "title": "Current standing civic and corporate relationships",
+    "title": "Current connections between people and organizations",
     "columns": [
       "relationship_type",
       "subject_kind",
@@ -156,7 +156,7 @@
   {
     "id": "ratified-witness-decisions",
     "dataset": "witness-appearance-decisions",
-    "title": "Owner-ratified congressional witness appearance links",
+    "title": "Hearing witnesses matched to registered lobbyists",
     "columns": [
       "decision_event_id",
       "witness_key",
@@ -180,7 +180,7 @@
   {
     "id": "entity-redirects-history",
     "dataset": "entity-redirects",
-    "title": "Recent superseded entity ID redirects",
+    "title": "Recently replaced IDs",
     "columns": [
       "superseded_id",
       "entity_kind",
@@ -203,7 +203,7 @@
   {
     "id": "positive-match-judgements",
     "dataset": "entity-judgements",
-    "title": "Publishable positive identity match judgements",
+    "title": "Most recent accepted matches",
     "columns": [
       "judgement_id",
       "entity_kind",

@@ -28,6 +28,14 @@ STATUTORY_BOUNDARIES_DISCLOSURE = (
     "prohibited and excluded."
 )
 
+# The same boundaries in plain words, for readers of each dataset's page.
+PUBLIC_BOUNDARIES = (
+    "Only publishable records are here. Private individuals, hearing witnesses whose identity "
+    "hasn't been approved, rejected or withdrawn matches, and records still being reviewed are left "
+    "out. Campaign contributions (52 U.S.C. 30111(a)(4)) and personal financial disclosures "
+    "(5 U.S.C. 13107) are never included."
+)
+
 _PLACEHOLDER_RE = re.compile(r"\$\{([A-Z0-9_]+)\}")
 _SAFE_SQL_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}\.sql$")
 
@@ -40,9 +48,11 @@ _TABLE_META_REQUIRED_STR_FIELDS: tuple[str, ...] = (
     "origin",
     "title",
     "purpose",
+    "row_meaning",
     "usage",
     "limitations",
     "caution_summary",
+    "technical_notes",
 )
 _TABLE_META_ALLOWED_FIELDS: frozenset[str] = frozenset(
     (*_TABLE_META_REQUIRED_STR_FIELDS, "publisher_name", "hosted_parquet")
@@ -65,9 +75,11 @@ class PublicTableMeta:
     origin: str
     title: str
     purpose: str
+    row_meaning: str
     usage: str
     limitations: str
     caution_summary: str
+    technical_notes: str
     publisher_name: str = DEFAULT_PUBLISHER_NAME
     hosted_parquet: bool = True
 
@@ -93,6 +105,7 @@ class CatalogMeta:
     public_search_source_map: Mapping[str, dict[str, Any]]
     public_read_presets: tuple[dict[str, Any], ...]
     statutory_boundaries_disclosure: str
+    public_boundaries: str
 
 
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -248,9 +261,11 @@ def _parse_table_meta_map(
             origin=str_values["origin"],
             title=str_values["title"],
             purpose=str_values["purpose"],
+            row_meaning=str_values["row_meaning"],
             usage=str_values["usage"],
             limitations=str_values["limitations"],
             caution_summary=str_values["caution_summary"],
+            technical_notes=str_values["technical_notes"],
             publisher_name=publisher_name,
             hosted_parquet=hosted_parquet,
         )
@@ -370,16 +385,19 @@ def load_catalog_meta(
     meta_dir: Path | str | None = None,
     *,
     statutory_boundaries_disclosure: str = STATUTORY_BOUNDARIES_DISCLOSURE,
+    public_boundaries: str = PUBLIC_BOUNDARIES,
 ) -> CatalogMeta:
     """Load and validate all declarative catalog metadata from ``meta_dir``.
 
     Defaults to ``datamap/catalog_meta`` in the repository checkout. Expands
-    ``${STATUTORY_BOUNDARIES_DISCLOSURE}`` (and ``${UPSTREAM_L1_NOT_REHOSTED}``
-    in ``upstream_l1.json``) fail-closed and loads each recipe's verbatim SQL
-    from ``recipes/*.sql``.
+    ``${PUBLIC_BOUNDARIES}`` and ``${STATUTORY_BOUNDARIES_DISCLOSURE}`` (plus
+    ``${UPSTREAM_L1_NOT_REHOSTED}`` in ``upstream_l1.json``) fail-closed and
+    loads each recipe's verbatim SQL from ``recipes/*.sql``.
     """
     if not isinstance(statutory_boundaries_disclosure, str) or not statutory_boundaries_disclosure:
         raise CatalogMetaError("statutory_boundaries_disclosure must be a non-empty string")
+    if not isinstance(public_boundaries, str) or not public_boundaries:
+        raise CatalogMetaError("public_boundaries must be a non-empty string")
 
     root = DEFAULT_CATALOG_META_DIR if meta_dir is None else Path(meta_dir)
     if root.is_symlink():
@@ -390,6 +408,7 @@ def load_catalog_meta(
 
     base_vars = {
         "STATUTORY_BOUNDARIES_DISCLOSURE": statutory_boundaries_disclosure,
+        "PUBLIC_BOUNDARIES": public_boundaries,
     }
 
     tables_raw = _read_json(root / "tables.json", root_resolved=root_resolved)
@@ -546,4 +565,5 @@ def load_catalog_meta(
         public_search_source_map=public_search_source_map,
         public_read_presets=public_read_presets,
         statutory_boundaries_disclosure=statutory_boundaries_disclosure,
+        public_boundaries=public_boundaries,
     )

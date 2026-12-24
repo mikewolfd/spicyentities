@@ -89,12 +89,26 @@ _SENTINEL: Any = object()
 # Declarative catalog metadata externalized under datamap/catalog_meta/.
 _CATALOG_META = _cm.load_catalog_meta()
 STATUTORY_BOUNDARIES_DISCLOSURE: str = _CATALOG_META.statutory_boundaries_disclosure
+PUBLIC_BOUNDARIES: str = _CATALOG_META.public_boundaries
 PUBLIC_TABLE_META: Mapping[str, PublicTableMeta] = _CATALOG_META.public_table_meta
 _UPSTREAM_L1_NOT_REHOSTED: str = _CATALOG_META.upstream_l1_not_rehosted
 PUBLIC_L1_SOURCE_META: Mapping[str, PublicTableMeta] = _CATALOG_META.public_l1_source_meta
 ALLOWED_PUBLIC_L1_TABLE_NAMES: frozenset[str] = _CATALOG_META.allowed_public_l1_table_names
 ALL_PUBLIC_CATALOG_META: Mapping[str, PublicTableMeta] = _CATALOG_META.all_public_catalog_meta
 ALL_PUBLIC_CATALOG_TABLE_NAMES: frozenset[str] = _CATALOG_META.all_public_catalog_table_names
+
+# Tables whose rows only say that one thing goes with another. The viewer shows them
+# inside the connections of the tables they join, not in the list of datasets.
+LINKING_TAG = "kind:linking"
+LINKING_TABLES = frozenset(
+    {
+        "entity_identifiers",
+        "entity_judgements",
+        "entity_redirects",
+        "entity_resolution",
+        "witness_appearance_decisions",
+    }
+)
 _PUBLIC_RELATIONSHIPS: tuple[dict[str, Any], ...] = _CATALOG_META.public_relationships
 _EPISODE_RELATIONSHIPS: tuple[dict[str, Any], ...] = _CATALOG_META.episode_relationships
 _PUBLIC_RECIPE_SPECS: tuple[dict[str, Any], ...] = _CATALOG_META.public_recipe_specs
@@ -1071,7 +1085,13 @@ def load_public_odcs_contracts(*, release_id: str = "", datamap_dir: Path = REPO
         if revision is not None and tname == "projected_relationships" and 54 <= revision <= 68 and not any(p.get("name") == "episode_evidence" for p in raw_props):
             idx = next((i + 1 for i, p in enumerate(raw_props) if p.get("name") == "date_precision"), len(raw_props))
             raw_props.insert(idx, retired_ep_ev)
-        tags = ["ddk-domain:spicyentities", "audience:publishable", f"layer:{meta.layer}", *(() if meta.hosted_parquet else ("custody:upstream-reference",))]
+        tags = [
+            "ddk-domain:spicyentities",
+            "audience:publishable",
+            f"layer:{meta.layer}",
+            *(() if meta.hosted_parquet else ("custody:upstream-reference",)),
+            *((LINKING_TAG,) if tname in LINKING_TABLES else ()),
+        ]
         contracts[tname] = {
             "apiVersion": "v3.2.0", "kind": "DataContract", "id": f"urn:spicyentities:contract:{meta.alias}",
             "version": version, "name": meta.title, "status": "active", "domain": "spicyentities",
@@ -1079,8 +1099,16 @@ def load_public_odcs_contracts(*, release_id: str = "", datamap_dir: Path = REPO
             "tags": tags,
             "schema": [{
                 "id": tname, "name": tname, "businessName": meta.title, "logicalType": "object", "physicalType": "table",
-                "dataGranularityDescription": str(raw_schema.get("dataGranularityDescription") or meta.purpose),
-                "description": meta.purpose, "tags": tags,
+                "dataGranularityDescription": meta.row_meaning,
+                "description": meta.purpose,
+                "customProperties": [
+                    {
+                        "vendor": "spicyentities",
+                        "property": "technicalNotes",
+                        "value": f"{meta.technical_notes} {STATUTORY_BOUNDARIES_DISCLOSURE}",
+                    }
+                ],
+                "tags": tags,
                 "properties": [_convert_property_for_public_odcs(p, defs, table_name=tname) for p in raw_props],
             }],
         }
@@ -1153,28 +1181,72 @@ def _attach_concept_links(contract_doc: dict[str, Any], concept_alias_by_iri: Ma
 
 def _build_public_discovery_extension(*, publication: ValidatedPublication, contracts: Mapping[str, Mapping[str, Any]], contract_sha256_by_table: Mapping[str, str], observed_at: str, version: str) -> dict[str, Any]:
     mname = "publication.v2.json" if publication.schema_version == PUBLICATION_V2_SCHEMA_VERSION else "publication.v1.json"
-    evidence = [{"label": f"SpicyEntities public publication manifest ({publication.release_id})", "url": f"{publication.base_url.rstrip('/')}/{mname}", "sourceVersion": publication.release_id}]
+    evidence = [{"label": f"List of files in this release ({publication.release_id})", "url": f"{publication.base_url.rstrip('/')}/{mname}", "sourceVersion": publication.release_id}]
     coverage = {
-        "population": "Publishable U.S. civic people (legislators, federal judges, owner-ratified congressional witnesses) and organizations (federal agencies, congressional committees, courts, SAM.gov registrants, SEC filers, FEC political committees, lobbying firms, schools, and banks).",
-        "inclusion": f"Strictly audience='publishable' records from certified release {publication.release_id} (lock SHA-256 {publication.lock_sha256[:16]}), audited fail-closed before publication.",
-        "exclusions": STATUTORY_BOUNDARIES_DISCLOSURE,
+        "population": (
+            "U.S. people in public life (members of Congress, federal judges and approved hearing "
+            "witnesses) and organizations (federal agencies, congressional committees, courts, "
+            "contractors and grant recipients registered with SAM.gov, companies that file with the SEC, "
+            "political committees, lobbying firms, schools and banks)."
+        ),
+        "inclusion": (
+            f"Only records cleared for the public in release {publication.release_id}. "
+            "An automatic privacy check runs before each release is published."
+        ),
+        "exclusions": PUBLIC_BOUNDARIES,
     }
     upstream_cov = {
-        "population": "Public U.S. federal bulk registry feeds ingested as upstream L1 inputs into the SpicyEntities entity spine.",
-        "inclusion": f"Metadata and ODCS schema declarations for the 13 non-sensitive public federal registries feeding certified release {publication.release_id}; rows remain hosted by each upstream federal publisher rather than re-hosted as Parquet.",
-        "exclusions": STATUTORY_BOUNDARIES_DISCLOSURE,
+        "population": (
+            "Public lists from U.S. federal agencies that SpicyEntities uses to identify people and "
+            "organizations."
+        ),
+        "inclusion": (
+            f"Descriptions and column lists for the 13 federal lists used in release "
+            f"{publication.release_id}. The rows aren't here. Get them from the agency that publishes each list."
+        ),
+        "exclusions": PUBLIC_BOUNDARIES,
     }
     def _tgt(tn: str) -> dict[str, Any]:
         meta, c = ALL_PUBLIC_CATALOG_META[tn], contracts[tn]
         return {"kind": "dataset", "datasetId": meta.catalog_id, "definition": {"contractId": str(c["id"]), "version": str(c.get("version") or version), "object": tn, "sourceSha256": contract_sha256_by_table[tn]}}
     def _terms(tn: str, meta: PublicTableMeta) -> list[dict[str, str]]:
         if meta.hosted_parquet:
-            return [{"label": "Derived civic entity crosswalk combining U.S. federal public-domain works (17 U.S.C. § 105) and CC0 1.0 registries (ROR, Wikidata, congress-legislators); subject to statutory restrictions in cautions (52 U.S.C. § 30111(a)(4), 5 U.S.C. § 13107)", "scope": "derivedView", "url": "https://creativecommons.org/publicdomain/zero/1.0/"}]
+            return [{
+                "label": (
+                    "Built from U.S. government works in the public domain (17 U.S.C. § 105) and "
+                    "lists released under CC0 1.0 (ROR, Wikidata, congress-legislators). Federal law "
+                    "limits some uses of campaign finance and financial disclosure records "
+                    "(52 U.S.C. § 30111(a)(4), 5 U.S.C. § 13107)."
+                ),
+                "scope": "derivedView",
+                "url": "https://creativecommons.org/publicdomain/zero/1.0/",
+            }]
         if tn == "bioguide_members_ref":
-            return [{"label": "U.S. federal government work (17 U.S.C. § 105) combined with CC0 1.0 community enrichment (unitedstates/congress-legislators)", "scope": "data", "url": "https://creativecommons.org/publicdomain/zero/1.0/"}]
+            return [{
+                "label": (
+                    "U.S. government work in the public domain (17 U.S.C. § 105), with additions from "
+                    "the congress-legislators project, released under CC0 1.0."
+                ),
+                "scope": "data",
+                "url": "https://creativecommons.org/publicdomain/zero/1.0/",
+            }]
         if tn in {"fec_candidates_ref", "fec_committees_ref"}:
-            return [{"label": "U.S. federal government work (17 U.S.C. § 105); subject to statutory restrictions under 52 U.S.C. § 30111(a)(4) (see cautions)", "scope": "data", "url": "https://www.law.cornell.edu/uscode/text/52/30111"}]
-        return [{"label": "U.S. federal government work (public domain under 17 U.S.C. § 105); check statutory restrictions and scope notes in cautions", "scope": "data", "url": "https://www.law.cornell.edu/uscode/text/17/105"}]
+            return [{
+                "label": (
+                    "U.S. government work in the public domain (17 U.S.C. § 105). Federal law limits "
+                    "some uses of these records (52 U.S.C. § 30111(a)(4))."
+                ),
+                "scope": "data",
+                "url": "https://www.law.cornell.edu/uscode/text/52/30111",
+            }]
+        return [{
+            "label": (
+                "U.S. government work in the public domain (17 U.S.C. § 105). Check the cautions "
+                "before you reuse it."
+            ),
+            "scope": "data",
+            "url": "https://www.law.cornell.edu/uscode/text/17/105",
+        }]
 
     records: list[dict[str, Any]] = []
     for tn in [*(s.name for s in pp.publication_tables(publication.release_id)), *PUBLIC_L1_SOURCE_META.keys()]:
@@ -1182,33 +1254,80 @@ def _build_public_discovery_extension(*, publication: ValidatedPublication, cont
         rec: dict[str, Any] = {
             "target": _tgt(tn), "coverage": coverage if meta.hosted_parquet else upstream_cov,
             "dates": [{"kind": "dataUpdated", "value": observed_at}], "publishers": [{"name": meta.publisher_name}],
-            "terms": _terms(tn, meta), "cautions": [{"summary": meta.caution_summary, "details": meta.limitations, "evidence": evidence}],
-            "unknowns": [{"fact": "External registry completeness", "reason": "Records reflect the pinned public release snapshot rather than a live upstream query; unacquired external registries and internal_evidence_only records are absent." if meta.hosted_parquet else "Upstream bulk registry rows are not re-hosted in SpicyEntities; inspect the linked L3/L4 tables for live queryable publishable records."}],
+            "terms": _terms(tn, meta), "cautions": [{"summary": meta.caution_summary, "evidence": evidence}],
+            "unknowns": [{
+                "fact": "Whether the list is complete and up to date",
+                "reason": (
+                    "This shows what the sources said when the release was made, not what they say "
+                    "today. Sources that weren't collected and records that aren't public are missing."
+                    if meta.hosted_parquet
+                    else (
+                        "The rows aren't in this catalog, so they can't be checked here. The people "
+                        "and organizations datasets show what was taken from this list."
+                    )
+                ),
+            }],
         }
         if meta.hosted_parquet:
             rec["citation"] = {"text": f"SpicyEntities civic entity catalog ({meta.title}), release {publication.release_id} (lock SHA-256 {publication.lock_sha256[:16]}).", "originalIdentifier": meta.catalog_id}
         records.append(rec)
 
+    titles = {name: meta.title for name, meta in PUBLIC_TABLE_META.items()}
+
+    def _dataset_link(table_name: str) -> dict[str, Any]:
+        return {
+            "label": titles[table_name],
+            "purpose": PUBLIC_TABLE_META[table_name].purpose,
+            "target": _tgt(table_name),
+        }
+
     guides = [
         {
             "id": "urn:spicyentities:guide:public-crosswalks",
-            "title": "Resolve civic people and organizations across federal registries",
-            "question": "How do I map an external identifier (Bioguide, UEI, SEC CIK, FEC committee, or agency code) to a canonical SpicyEntities entity?",
-            "summary": "Start with person-crosswalk or organization-crosswalk for direct current identifier columns, or query entity-identifiers by (source_system, source_identifier) for full multi-valued and historical coverage. Check entity-resolution and entity-redirects to confirm whether an issued ID is current, redirected, or split.",
+            "title": "Find a person or organization from an ID number",
+            "question": "I have an ID number from a federal source. Which person or organization does it belong to?",
+            "summary": (
+                f"Look up the number in '{titles['entity_identifiers']}', which has old and current numbers. "
+                "Search by the source and the number together, because two sources can use the same number. "
+                f"To see a person's or organization's current numbers side by side, open "
+                f"'{titles['person_crosswalk']}' or '{titles['organization_crosswalk']}'. "
+                f"If you have an older SpicyEntities ID, '{titles['entity_resolution']}' shows whether it was "
+                "replaced or split."
+            ),
             "author": {"name": "SpicyEntities"}, "reviewedOn": observed_at[:10],
-            "reviewTrigger": "Review when public schemas, crosswalk columns, or privacy boundaries change.",
+            "reviewTrigger": "Review when the columns or the privacy rules change.",
             "coverage": coverage, "evidence": evidence,
-            "links": [{"label": lbl, "purpose": PUBLIC_TABLE_META[tn].purpose, "target": _tgt(tn)} for lbl, tn in (("People spine", "people"), ("Organizations spine", "organizations"), ("Person crosswalk", "person_crosswalk"), ("Organization crosswalk", "organization_crosswalk"), ("Entity identifiers index", "entity_identifiers"), ("Entity resolution map", "entity_resolution"), ("Entity redirects", "entity_redirects"))],
+            "links": [
+                _dataset_link("people"),
+                _dataset_link("organizations"),
+                _dataset_link("person_crosswalk"),
+                _dataset_link("organization_crosswalk"),
+                _dataset_link("entity_identifiers"),
+                _dataset_link("entity_resolution"),
+                _dataset_link("entity_redirects"),
+            ],
         },
         {
             "id": "urn:spicyentities:guide:public-relationships-and-evidence",
-            "title": "Trace standing relationships, match judgements, and statutory boundaries",
-            "question": "What standing civic or corporate relationships are published, what evidence backs cross-registry matches, and what is excluded by statute?",
-            "summary": "Use projected-relationships for publishable standing roles, committee memberships, campaign committees, lobbying representation, and SAM corporate parents. Inspect entity-judgements for RefSpec E1–E5 match provenance, entity-lifecycle-events and entity-labels for historical renames and splits, and witness-appearance-decisions for owner-ratified hearing witness links. Contribution and financial-disclosure edges are excluded by statute.",
+            "title": "See how people and organizations are connected, and why records were matched",
+            "question": "Who is connected to whom, how do we know two records are the same, and what is left out?",
+            "summary": (
+                f"'{titles['projected_relationships']}' lists roles, committee seats, campaign committees and "
+                f"parent companies. '{titles['entity_judgements']}' shows how strong the evidence for each match "
+                f"is. '{titles['entity_lifecycle_events']}' and '{titles['entity_labels']}' cover renames and "
+                f"splits. '{titles['witness_appearance_decisions']}' has approved matches only. Campaign "
+                "contributions and personal financial disclosures are left out because of limits in federal law."
+            ),
             "author": {"name": "SpicyEntities"}, "reviewedOn": observed_at[:10],
-            "reviewTrigger": "Review when relationship audience rules or statutory exclusions change.",
+            "reviewTrigger": "Review when the rules for what can be published change.",
             "coverage": coverage, "evidence": evidence,
-            "links": [{"label": lbl, "purpose": PUBLIC_TABLE_META[tn].purpose, "target": _tgt(tn)} for lbl, tn in (("Projected standing relationships", "projected_relationships"), ("Positive match judgements", "entity_judgements"), ("Lifecycle events", "entity_lifecycle_events"), ("Entity names and labels", "entity_labels"), ("Ratified witness decisions", "witness_appearance_decisions"))],
+            "links": [
+                _dataset_link("projected_relationships"),
+                _dataset_link("entity_judgements"),
+                _dataset_link("entity_lifecycle_events"),
+                _dataset_link("entity_labels"),
+                _dataset_link("witness_appearance_decisions"),
+            ],
         },
     ]
     return {"schemaVersion": 1, "records": records, "guides": guides}
@@ -1219,9 +1338,15 @@ def _build_odps_products(*, publication: ValidatedPublication, contracts: Mappin
     public_prod = {
         "apiVersion": "v1.1.0", "kind": "DataProduct", "id": DEFAULT_PRODUCT_ID, "name": "SpicyEntities", "version": version, "status": "active", "domain": "spicyentities",
         "description": {
-            "purpose": "Zero-copy public DDK catalog and Iceberg v2 metadata sidecar over publishable-only SpicyEntities civic people, organizations, cross-registry identifiers, positive match judgements, and standing relationships.",
-            "usage": f"Discover the public tables, ODCS v3.2.0 contracts, lookup keys, starter read presets, and immutable ZSTD Parquet URLs from {publication.public_base_url}/{sidecar_prefix}/current.json.",
-            "limitations": STATUTORY_BOUNDARIES_DISCLOSURE,
+            "purpose": (
+                "People and organizations in U.S. public life, their ID numbers in different federal "
+                "sources, how they are connected, and why records were matched."
+            ),
+            "usage": (
+                "Find every dataset, its column descriptions, ready-made questions and download links "
+                f"from {publication.public_base_url}/{sidecar_prefix}/current.json."
+            ),
+            "limitations": PUBLIC_BOUNDARIES,
         },
         "outputPorts": [{"name": PUBLIC_TABLE_META[s.name].alias, "version": str(contracts[s.name].get("version") or version), "contractId": str(contracts[s.name]["id"])} for s in pp.publication_tables(publication.release_id)],
         "customProperties": [
@@ -1234,9 +1359,15 @@ def _build_odps_products(*, publication: ValidatedPublication, contracts: Mappin
     upstream_prod = {
         "apiVersion": "v1.1.0", "kind": "DataProduct", "id": UPSTREAM_PRODUCT_ID, "name": "Upstream Federal Registries", "version": version, "status": "active", "type": "source-aligned", "domain": "spicyentities",
         "description": {
-            "purpose": "Schema and provenance declarations for the 13 non-sensitive public U.S. federal bulk registries ingested into SpicyEntities L3 entity resolution.",
-            "usage": "Trace upstream authority registries into SpicyEntities people, organizations, entity-identifiers, and entity-judgements. Rows remain hosted by each federal publisher rather than re-hosted as Parquet.",
-            "limitations": f"{_UPSTREAM_L1_NOT_REHOSTED}{STATUTORY_BOUNDARIES_DISCLOSURE}",
+            "purpose": (
+                "Descriptions of the 13 public federal lists that SpicyEntities uses to identify people "
+                "and organizations."
+            ),
+            "usage": (
+                "Use these to see where a person, organization or ID number came from. Get the rows "
+                "from the agency that publishes each list."
+            ),
+            "limitations": f"{_UPSTREAM_L1_NOT_REHOSTED} {PUBLIC_BOUNDARIES}",
         },
         "outputPorts": [{"name": m.alias, "version": str(contracts[tn].get("version") or version), "contractId": str(contracts[tn]["id"])} for tn, m in PUBLIC_L1_SOURCE_META.items()],
         "customProperties": [{"property": "metadataOnlyProvenance", "value": True}, {"property": "sourceReleaseId", "value": publication.release_id}, {"property": "observedAt", "value": observed_at}, {"property": "audienceScope", "value": "publishable"}],

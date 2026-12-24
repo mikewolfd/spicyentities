@@ -47,12 +47,12 @@ def test_catalog_meta_expected_files_and_placeholders_present() -> None:
     assert actual_json == expected_json
 
     tables_raw = json.loads((meta_dir / "tables.json").read_text(encoding="utf-8"))
-    assert "${STATUTORY_BOUNDARIES_DISCLOSURE}" in tables_raw["people"]["limitations"]
-    assert "${STATUTORY_BOUNDARIES_DISCLOSURE}" not in tables_raw["government_units"]["limitations"]
+    assert "${PUBLIC_BOUNDARIES}" in tables_raw["people"]["limitations"]
+    assert "${PUBLIC_BOUNDARIES}" in tables_raw["government_units"]["limitations"]
 
     upstream_raw = json.loads((meta_dir / "upstream_l1.json").read_text(encoding="utf-8"))
     assert "${UPSTREAM_L1_NOT_REHOSTED}" in upstream_raw["sources"]["bioguide_members_ref"]["limitations"]
-    assert "${STATUTORY_BOUNDARIES_DISCLOSURE}" in upstream_raw["sources"]["bioguide_members_ref"]["limitations"]
+    assert "${PUBLIC_BOUNDARIES}" in upstream_raw["sources"]["bioguide_members_ref"]["limitations"]
 
     recipes_raw = json.loads((meta_dir / "recipes.json").read_text(encoding="utf-8"))
     expected_sql_files = {spec["filename"] for spec in ds._PUBLIC_RECIPE_SPECS}
@@ -68,6 +68,8 @@ def test_statutory_boundaries_and_table_meta_exact_parity() -> None:
 
     assert cm.STATUTORY_BOUNDARIES_DISCLOSURE == ds.STATUTORY_BOUNDARIES_DISCLOSURE
     assert loaded.statutory_boundaries_disclosure == ds.STATUTORY_BOUNDARIES_DISCLOSURE
+    assert cm.PUBLIC_BOUNDARIES == ds.PUBLIC_BOUNDARIES
+    assert loaded.public_boundaries == ds.PUBLIC_BOUNDARIES
 
     assert list(loaded.public_table_meta.keys()) == list(ds.PUBLIC_TABLE_META.keys())
     assert {k: asdict(v) for k, v in loaded.public_table_meta.items()} == {
@@ -164,11 +166,11 @@ def test_catalog_meta_does_not_import_ddk_sidecar() -> None:
 
 
 def test_placeholder_override_and_isolation() -> None:
-    custom = "CUSTOM_DISCLOSURE_NOTICE"
-    loaded_a = cm.load_catalog_meta(statutory_boundaries_disclosure=custom)
+    custom = "CUSTOM_PUBLIC_BOUNDARIES_NOTICE"
+    loaded_a = cm.load_catalog_meta(public_boundaries=custom)
     assert loaded_a.public_table_meta["people"].limitations.endswith(custom)
+    assert loaded_a.public_table_meta["government_units"].limitations.endswith(custom)
     assert loaded_a.public_l1_source_meta["bioguide_members_ref"].limitations.endswith(custom)
-    assert custom not in loaded_a.public_table_meta["government_units"].limitations
 
     # Fresh objects per call: mutating nested dict in one load does not pollute another.
     loaded_a.public_relationships[0]["meaning"] = "mutated"

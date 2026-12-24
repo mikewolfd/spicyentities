@@ -395,6 +395,12 @@ def test_build_sidecar_wire_parity_odcs_iceberg_and_discovery(tmp_path: Path) ->
     assert len(cat["representations"]) == 12
     assert {p["name"] for p in cat["products"]} == {"SpicyEntities", "Upstream Federal Registries"}
 
+    # Only the tables that join others are marked as linking tables
+    assert ds.LINKING_TABLES <= ds.PUBLIC_TABLE_META.keys()
+    assert {d["alias"] for d in cat["datasets"] if "kind:linking" in d["contract"]["tags"]} == {
+        ds.PUBLIC_TABLE_META[t].alias for t in ds.LINKING_TABLES & pp.ALLOWED_PUBLIC_TABLE_NAMES
+    }
+
     # Verify plain-English ODCS v3.2.0 purpose/usage/limitations and statutory boundaries
     for d in cat["datasets"]:
         desc = d["contract"]["description"]
@@ -3317,3 +3323,10 @@ def test_v2_fail_closed_audits_manifest_validation_and_bucket_cap(tmp_path: Path
             max_shard_bytes=1,
             written_hashes={},
         )
+
+
+def test_question_and_preset_titles_use_plain_words() -> None:
+    """The site shows these titles as they are, so internal terms must stay out of them."""
+    titles = [spec["title"] for spec in (*ds._PUBLIC_RECIPE_SPECS, *ds._PUBLIC_READ_PRESETS)]
+    internal = ("hop", "ratified", "crosswalk", "superseded", "canonical", "spine", "publishable", "standing", "registry")
+    assert not [title for title in titles if any(word in title.lower() for word in internal)]

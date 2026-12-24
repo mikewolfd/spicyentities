@@ -1189,7 +1189,7 @@
           "name": "episode_count",
           "logicalType": "integer",
           "physicalType": "BIGINT",
-          "description": "Assertion episodes behind the key.",
+          "description": "Separate periods or events the sources report for this relationship. Each source is counted on its own, so one period reported by two sources counts twice.",
           "required": true
         },
         {

@@ -1529,7 +1529,7 @@ def _locate_sibling_spicyengine_src() -> Path | None:
         repo_root.parent / "spicy-stack" / "spicyengine" / "src",
         repo_root.parent / "spicyengine" / "src",
     ]
-    # Worktrees under /private/tmp still point back to the main repo via git-common-dir.
+    # Worktrees under temporary directories still point back to the main repo via git-common-dir.
     try:
         proc = subprocess.run(
             ["git", "-C", str(repo_root), "rev-parse", "--git-common-dir"],

@@ -2,9 +2,9 @@
   {
     "id": "urn:spicyentities:recipe:org-projected-relationships",
     "filename": "org_projected_relationships.sql",
-    "title": "Organization standing relationships",
+    "title": "Which people and organizations is this organization connected to?",
     "notes": [
-      "Returns all publishable standing relationships where the organization is either subject or object."
+      "Lists every published connection on either side, such as a parent agency or a committee member. No payments are included."
     ],
     "dialect": "datafusion",
     "inputs": {
@@ -34,9 +34,9 @@
   {
     "id": "urn:spicyentities:recipe:org-entity-identifiers",
     "filename": "org_entity_identifiers.sql",
-    "title": "Organization cross-registry identifiers",
+    "title": "Which ID numbers does this organization have?",
     "notes": [
-      "Lists all external registry identifiers (SAM UEI, SEC CIK, EIN, agency codes, FEC, LDA) held by an organization."
+      "Lists every recorded ID number, old and current, such as a SAM.gov number (UEI), SEC number (CIK), tax number (EIN), agency code, or Federal Election Commission or lobbying ID."
     ],
     "dialect": "datafusion",
     "inputs": {
@@ -65,9 +65,9 @@
   {
     "id": "urn:spicyentities:recipe:org-entity-labels",
     "filename": "org_entity_labels.sql",
-    "title": "Organization canonical, DBA, former, and alias labels",
+    "title": "What other names has this organization used?",
     "notes": [
-      "Lists all dated canonical, short, DBA, former, and alias labels recorded for an organization."
+      "Lists its main name first, then short names, business names (DBA), former names and other names, with dates where they're recorded."
     ],
     "dialect": "datafusion",
     "inputs": {
@@ -96,9 +96,9 @@
   {
     "id": "urn:spicyentities:recipe:org-crosswalk",
     "filename": "org_crosswalk.sql",
-    "title": "Organization cross-registry identifier crosswalk",
+    "title": "What are this organization's current ID numbers?",
     "notes": [
-      "Returns the projected current-identifier crosswalk row for an organization."
+      "Returns one row with at most one ID number from each source, as of the release date."
     ],
     "dialect": "datafusion",
     "inputs": {
@@ -127,9 +127,9 @@
   {
     "id": "urn:spicyentities:recipe:org-entity-redirects",
     "filename": "org_entity_redirects.sql",
-    "title": "Organization superseded and incoming entity redirects",
+    "title": "Has this organization's ID been replaced?",
     "notes": [
-      "Returns one-hop redirects where the organization is either superseded_id or current_id."
+      "Lists replacements in both directions: the new ID if this one was replaced, and any older IDs that now lead to this one."
     ],
     "dialect": "datafusion",
     "inputs": {
@@ -159,9 +159,9 @@
   {
     "id": "urn:spicyentities:recipe:person-projected-relationships",
     "filename": "person_projected_relationships.sql",
-    "title": "Person standing relationships",
+    "title": "Which organizations and people is this person connected to?",
     "notes": [
-      "Returns all publishable standing relationships (appointments, committee memberships, lobbying, witness representation) where the person is subject or object."
+      "Lists every published connection on either side, such as an appointment or a committee seat. No payments are included."
     ],
     "dialect": "datafusion",
     "inputs": {
@@ -191,9 +191,9 @@
   {
     "id": "urn:spicyentities:recipe:person-entity-identifiers",
     "filename": "person_entity_identifiers.sql",
-    "title": "Person cross-registry identifiers",
+    "title": "Which ID numbers does this person have?",
     "notes": [
-      "Lists all external registry identifiers (Bioguide, FJC, CourtListener, FEC, LDA, witness keys) held by a person."
+      "Lists every recorded ID number, old and current, such as a member of Congress ID (Bioguide), a federal judge ID, or a Federal Election Commission or lobbying ID."
     ],
     "dialect": "datafusion",
     "inputs": {
@@ -222,9 +222,9 @@
   {
     "id": "urn:spicyentities:recipe:person-entity-labels",
     "filename": "person_entity_labels.sql",
-    "title": "Person canonical, former, and alias labels",
+    "title": "What other names has this person used?",
     "notes": [
-      "Lists all dated canonical, short, former, and alias labels recorded for a person."
+      "Lists the main name first, then short names, former names and other names, with dates where they're recorded."
     ],
     "dialect": "datafusion",
     "inputs": {
@@ -253,9 +253,9 @@
   {
     "id": "urn:spicyentities:recipe:person-crosswalk",
     "filename": "person_crosswalk.sql",
-    "title": "Person cross-registry identifier crosswalk",
+    "title": "What are this person's current ID numbers?",
     "notes": [
-      "Returns the projected current-identifier crosswalk row for a person."
+      "Returns one row with at most one ID number from each source, as of the release date."
     ],
     "dialect": "datafusion",
     "inputs": {
@@ -284,9 +284,9 @@
   {
     "id": "urn:spicyentities:recipe:person-entity-redirects",
     "filename": "person_entity_redirects.sql",
-    "title": "Person superseded and incoming entity redirects",
+    "title": "Has this person's ID been replaced?",
     "notes": [
-      "Returns one-hop redirects where the person is either superseded_id or current_id."
+      "Lists replacements in both directions: the new ID if this one was replaced, and any older IDs that now lead to this one."
     ],
     "dialect": "datafusion",
     "inputs": {
@@ -316,9 +316,9 @@
   {
     "id": "urn:spicyentities:recipe:person-witness-appearances",
     "filename": "person_witness_appearances.sql",
-    "title": "Person ratified congressional witness appearances (2-hop)",
+    "title": "At which hearings was this person matched to a registered lobbyist?",
     "notes": [
-      "Traverses 2 hops from people through entity-identifiers (ct_witness_appearance or lda_lobbyist) to owner-ratified witness-appearance-decisions."
+      "Lists hearing appearances where this person, as a witness, was matched to a registered lobbyist. Only approved matches are here, so other appearances may be missing."
     ],
     "dialect": "datafusion",
     "inputs": {

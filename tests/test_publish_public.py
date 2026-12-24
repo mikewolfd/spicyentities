@@ -48,6 +48,7 @@ def _build_synthetic_catalog(
     include_publishable_rel: bool = True,
     forbidden_publishable_predicate: str | None = None,
     include_retracted_pub_judgement: bool = False,
+    use_canonical_rel_keys: bool = False,
 ) -> tuple[Path, Path]:
     """Create a realistic DDK-layout compiled catalog containing both publishable and internal rows."""
     cat_dir = root / "catalog"
@@ -345,12 +346,25 @@ def _build_synthetic_catalog(
 
     rel_rows: list[dict[str, Any]] = []
     if include_publishable_rel:
+        from spicyentities.guards import relationship_key as _canonical_rel_key
+
+        rel_type_2 = forbidden_publishable_predicate or "ultimate_parent"
+        rk_2 = (
+            _canonical_rel_key("lda_registrant", "R-200", rel_type_2, "sec_cik", "0000123456")
+            if use_canonical_rel_keys
+            else "rk:2"
+        )
+        rk_1 = (
+            _canonical_rel_key("lda_lobbyist", "10001", "lobbyist_at", "lda_registrant", "R-100")
+            if use_canonical_rel_keys
+            else "rk:1"
+        )
         rel_rows.extend(
             [
                 {
-                    "relationship_key": "rk:2",
+                    "relationship_key": rk_2,
                     "as_of": date(2026, 12, 6),
-                    "relationship_type": forbidden_publishable_predicate or "ultimate_parent",
+                    "relationship_type": rel_type_2,
                     "subject_kind": "organization",
                     "subject_system": "lda_registrant",
                     "subject_identifier": "R-200",
@@ -370,7 +384,7 @@ def _build_synthetic_catalog(
                     "audience": "publishable",
                 },
                 {
-                    "relationship_key": "rk:1",
+                    "relationship_key": rk_1,
                     "as_of": date(2026, 12, 6),
                     "relationship_type": "lobbyist_at",
                     "subject_kind": "person",
@@ -4080,4 +4094,598 @@ def test_export_public_release_streams_search_entities_via_duckdb(
         "dedupedRows": legacy_stats["dedupedRows"],
     }
     assert pp.verify_export_dir(out_dir)["audit"]["passed"] is True
+
+
+# ---------------------------------------------------------------------------
+# R2-Pub-v2: Atomic publication.v2.json + v2 artifact upload, CAS, and CLI tests
+# ---------------------------------------------------------------------------
+
+
+def _export_v1_plus_v2_release(
+    root: Path,
+    *,
+    release_id: str,
+    published_at: str,
+    prev_dir: Path | None = None,
+    shard_max_bytes: int | None = 1,
+    emit_graph_artifacts: bool = True,
+    emit_derived_tables: bool = True,
+    r2_bucket: str | None = None,
+) -> tuple[Path, Path, dict[str, Any], dict[str, Any]]:
+    cat_dir, _ = _build_synthetic_catalog(
+        root / "compiled",
+        release_id=release_id,
+        use_canonical_rel_keys=True,
+    )
+    out_dir = root / "export"
+    v1 = pp.export_public_release(
+        cat_dir,
+        out_dir,
+        published_at=published_at,
+        r2_bucket=r2_bucket,
+        emit_v2=True,
+        shard_max_bytes=shard_max_bytes,
+        emit_graph_artifacts=emit_graph_artifacts,
+        emit_derived_tables=emit_derived_tables,
+        power_diff_prev_dir=prev_dir,
+    )
+    v2 = json.loads((out_dir / "publication.v2.json").read_text(encoding="utf-8"))
+    return cat_dir, out_dir, v1, v2
+
+
+@mock_aws
+def test_r2_publish_v1_only_backward_compat_omits_v2_fields_and_keys(tmp_path: Path) -> None:
+    """When publication.v2.json is absent, publish_export_to_r2 behaves 100% identically to v1-only."""
+    cat_dir, _ = _build_synthetic_catalog(tmp_path / "compiled")
+    out_dir = tmp_path / "export_v1"
+    pp.export_public_release(cat_dir, out_dir)
+    assert not (out_dir / "publication.v2.json").exists()
+
+    verified = pp.verify_export_dir(out_dir)
+    assert "manifestV2" not in verified
+    assert "publicationV2Sha256" not in verified
+
+    bucket = "spicygov-v1-only"
+    # Passing v2-only pins against a v1-only export must fail closed
+    with pytest.raises(ValueError, match="no publication\\.v2\\.json"):
+        pp.publish_export_to_r2(out_dir, client=None, bucket=bucket, dry_run=True, expected_manifest_v2_sha256="a" * 64)
+    with pytest.raises(ValueError, match="no publication\\.v2\\.json"):
+        pp.publish_export_to_r2(out_dir, client=None, bucket=bucket, dry_run=True, expected_manifest_v2_etag='"e"')
+
+    dry = pp.publish_export_to_r2(out_dir, client=None, bucket=bucket, dry_run=True)
+    assert "plannedV2Keys" not in dry
+    assert "plannedManifestV2Key" not in dry
+
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket=bucket)
+    res = pp.publish_export_to_r2(out_dir, client=s3, bucket=bucket)
+    assert "manifestV2Key" not in res
+    assert "selectionV2Verified" not in res
+    keys = {obj["Key"] for obj in s3.list_objects_v2(Bucket=bucket).get("Contents", [])}
+    assert "spicyentities/publication.v1.json" in keys
+    assert "spicyentities/publication.v2.json" not in keys
+
+
+@mock_aws
+def test_r2_publish_v2_full_artifacts_dedup_ordering_cas_and_upgrade(tmp_path: Path) -> None:
+    """Full v1+v2 R2 publish: shards, graphArtifacts/familyShards, derivedTables, powerDiff, dedup, 404->IfNoneMatch, and IfMatch."""
+    from botocore.exceptions import ClientError
+
+    # Release 1: v1-only (simulates existing live R2 state where publication.v2.json is initially 404!)
+    prev_cat, _ = _build_synthetic_catalog(
+        tmp_path / "prev" / "compiled",
+        release_id="urn:spicyentities:release:seed-v30:111111111111",
+    )
+    prev_dir = tmp_path / "prev" / "export"
+    pp.export_public_release(prev_cat, prev_dir, published_at="2026-12-20T00:00:00Z")
+
+    # Release 2: full v1 + v2 with multi-part shards, CSR + familyShards, derivedTables, and powerDiff!
+    _, curr_dir, v1_curr, v2_curr = _export_v1_plus_v2_release(
+        tmp_path / "curr",
+        release_id="urn:spicyentities:release:seed-v30:222222222222",
+        published_at="2026-12-21T00:00:00Z",
+        prev_dir=prev_dir,
+        shard_max_bytes=1,
+        emit_graph_artifacts=True,
+        emit_derived_tables=True,
+    )
+
+    verified = pp.verify_export_dir(curr_dir)
+    v1_sha = _sha256_file(curr_dir / "publication.v1.json")
+    v2_sha = _sha256_file(curr_dir / "publication.v2.json")
+    assert verified["manifestV2"] == v2_curr
+    assert verified["publicationV2Sha256"] == v2_sha
+
+    # Confirm fixture actually produced multi-part shards + graphArtifacts + familyShards + derivedTables + powerDiff
+    assert len(v2_curr["tables"]["projected_relationships"]["parts"]) >= 2
+    assert len(v2_curr["searchEntities"]["parts"]) >= 2
+    assert "familyShards" in v2_curr["graphArtifacts"] and v2_curr["graphArtifacts"]["familyShards"]
+    assert "ultimate_controllers" in v2_curr["derivedTables"]
+    assert "latest" in v2_curr["powerDiff"] and "index" in v2_curr["powerDiff"] and v2_curr["powerDiff"]["history"]
+
+    # Dry-run checks (both full and include_resolver_pack=False)
+    for inc_pack in (False, True):
+        dry = pp.publish_export_to_r2(
+            curr_dir,
+            client=None,
+            bucket="spicygov-v2",
+            prefix="spicyentities",
+            dry_run=True,
+            expected_manifest_sha256=v1_sha,
+            expected_manifest_v2_sha256=v2_sha,
+            include_resolver_pack=inc_pack,
+        )
+        assert dry["dryRun"] is True
+        assert dry["plannedManifestKey"] == "spicyentities/publication.v1.json"
+        assert dry["plannedManifestV2Key"] == "spicyentities/publication.v2.json"
+        v2_keys = dry["plannedV2Keys"]
+        assert len(v2_keys) == len(set(v2_keys)), "plannedV2Keys must be deduplicated"
+        v1_keys = set(dry["plannedParquetKeys"])
+        if dry["plannedDatasetManifestKey"]:
+            v1_keys.add(dry["plannedDatasetManifestKey"])
+        if dry["plannedCoverageLedgerKey"]:
+            v1_keys.add(dry["plannedCoverageLedgerKey"])
+        assert not (v1_keys & set(v2_keys)), "shared v1/v2 keys must be deduplicated against v1"
+        # Every v2 artifact family must be represented
+        assert any("projected_relationships/relationship_type=" in k for k in v2_keys)
+        assert any("search_entities/source_id=" in k for k in v2_keys)
+        assert any(k.endswith("/graph_topology.parquet") for k in v2_keys)
+        assert any(k.endswith("/graph_nodes.parquet") for k in v2_keys)
+        assert any("/graph/graph_topology_" in k and k.endswith(".parquet") for k in v2_keys)
+        assert any(k.endswith("/derived_ultimate_controllers.parquet") for k in v2_keys)
+        assert any("/power_diff/" in k and k.endswith(".v1.json") for k in v2_keys)
+        assert any(k.endswith("/power_diff/index.json") for k in v2_keys)
+
+    # Wrong expected_manifest_v2_sha256 fails closed
+    with pytest.raises(ValueError, match="Publication v2 changed"):
+        pp.publish_export_to_r2(
+            curr_dir, client=None, bucket="spicygov-v2", dry_run=True, expected_manifest_v2_sha256="0" * 64
+        )
+
+    bucket = "spicygov-v2"
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket=bucket)
+    # Plant sibling spicy-regs root publication.v2.json that MUST stay untouched
+    s3.put_object(Bucket=bucket, Key="publication.v2.json", Body=b'{"product":"spicy-regs"}')
+
+    # Publish Release 1 (v1-only) so spicyentities/publication.v1.json exists and v2 is 404
+    r_prev = pp.publish_export_to_r2(prev_dir, client=s3, bucket=bucket, prefix="spicyentities")
+    assert r_prev["selectionVerified"] is True
+    prev_v1_etag = s3.head_object(Bucket=bucket, Key="spicyentities/publication.v1.json")["ETag"]
+
+    # Spy on ALL put_object calls for Release 2 (v1 + v2 upgrade cutover!)
+    put_calls: list[dict[str, Any]] = []
+    orig_put = s3.put_object
+
+    def spy_put(**kwargs: Any) -> Any:
+        put_calls.append({k: v for k, v in kwargs.items() if k != "Body"})
+        return orig_put(**kwargs)
+
+    s3.put_object = spy_put  # type: ignore[method-assign]
+
+    res_v2 = pp.publish_export_to_r2(curr_dir, client=s3, bucket=bucket, prefix="spicyentities")
+    assert res_v2["dryRun"] is False
+    assert res_v2["selectionVerified"] is True
+    assert res_v2["selectionV2Verified"] is True
+    assert res_v2["manifestKey"] == "spicyentities/publication.v1.json"
+    assert res_v2["manifestV2Key"] == "spicyentities/publication.v2.json"
+    assert res_v2["skipped"] == []
+
+    put_keys = [c["Key"] for c in put_calls]
+    assert len(put_keys) == len(set(put_keys)), "Every key must be uploaded at most once (no duplicate PUTs)"
+    # Strict cutover order: ALL immutable v1 + v2 + resolver objects first, then v1, then v2!
+    assert put_keys[-2] == "spicyentities/publication.v1.json"
+    assert put_keys[-1] == "spicyentities/publication.v2.json"
+
+    v1_put_call = put_calls[-2]
+    v2_put_call = put_calls[-1]
+    assert v1_put_call.get("IfMatch") == prev_v1_etag
+    assert "IfNoneMatch" not in v1_put_call
+    assert v2_put_call.get("IfNoneMatch") == "*"  # initial 404 -> IfNoneMatch='*'!
+    assert "IfMatch" not in v2_put_call
+    assert v2_put_call["CacheControl"] == pp.CACHE_CONTROL_MANIFEST
+    assert v2_put_call["ContentType"] == "application/json"
+
+    # Verify release-scoped power_diff/index.json and all other immutable v2 objects got IMMUTABLE + IfNoneMatch='*'
+    immutable_calls = put_calls[:-2]
+    for call in immutable_calls:
+        assert call.get("IfNoneMatch") == "*"
+        assert call["CacheControl"] == pp.CACHE_CONTROL_IMMUTABLE
+        if call["Key"].endswith(".parquet"):
+            assert call["ContentType"] == "application/vnd.apache.parquet"
+        elif call["Key"].endswith(".json"):
+            assert call["ContentType"] == "application/json"
+
+    # Verify live publication.v2.json HEAD metadata & body
+    v2_head = s3.head_object(Bucket=bucket, Key="spicyentities/publication.v2.json")
+    assert v2_head["CacheControl"] == "no-store"
+    assert v2_head["ContentType"] == "application/json"
+    assert v2_head["Metadata"]["sha256"] == v2_sha
+    assert v2_head["Metadata"]["release-id"] == v1_curr["releaseId"]
+    assert v2_head["Metadata"]["lock-sha256"] == v1_curr["lockSha256"]
+    assert v2_head["Metadata"]["resolver-seal-sha256"] == res_v2["resolver"]["sealSha256"]
+    assert v2_head["Metadata"]["publication-v1-sha256"] == v1_sha
+    assert json.loads(s3.get_object(Bucket=bucket, Key="spicyentities/publication.v2.json")["Body"].read()) == v2_curr
+
+    # Sibling spicy-regs root publication.v2.json is completely untouched!
+    assert s3.get_object(Bucket=bucket, Key="publication.v2.json")["Body"].read() == b'{"product":"spicy-regs"}'
+
+    # Subsequent publish skips ALL immutable v1+v2+resolver objects and uses IfMatch on BOTH v1 and v2!
+    v1_head = s3.head_object(Bucket=bucket, Key="spicyentities/publication.v1.json")
+    put_calls.clear()
+    res_again = pp.publish_export_to_r2(
+        curr_dir,
+        client=s3,
+        bucket=bucket,
+        prefix="spicyentities",
+        expected_manifest_etag=v1_head["ETag"],
+        expected_manifest_v2_etag=v2_head["ETag"],
+    )
+    assert res_again["selectionVerified"] is True
+    assert res_again["selectionV2Verified"] is True
+    assert sorted(res_again["skipped"]) == sorted(c["Key"] for c in immutable_calls)
+    assert res_again["uploaded"] == ["spicyentities/publication.v1.json", "spicyentities/publication.v2.json"]
+    assert [c["Key"] for c in put_calls] == ["spicyentities/publication.v1.json", "spicyentities/publication.v2.json"]
+    assert put_calls[1].get("IfMatch") == v2_head["ETag"]
+    assert "IfNoneMatch" not in put_calls[1]
+
+    # Stale expected_manifest_v2_etag fails 412 and preserves live publication.v2.json!
+    with pytest.raises(ClientError) as exc_stale:
+        pp.publish_export_to_r2(
+            curr_dir,
+            client=s3,
+            bucket=bucket,
+            prefix="spicyentities",
+            expected_manifest_v2_etag='"stale-v2"',
+        )
+    assert exc_stale.value.response["ResponseMetadata"]["HTTPStatusCode"] == 412
+    assert s3.head_object(Bucket=bucket, Key="spicyentities/publication.v2.json")["ETag"] == v2_head["ETag"]
+
+
+@mock_aws
+def test_r2_publish_v2_reconcilable_put_error_and_fail_closed_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reconcilable PUT errors on v2 reconcile cleanly; corrupt/failing v2 artifacts & conflicts refuse cutover."""
+    from botocore.exceptions import ClientError
+
+    _, dir1, _, _ = _export_v1_plus_v2_release(
+        tmp_path / "r1",
+        release_id="urn:spicyentities:release:seed-v30:aaaaaaaaaaaa",
+        published_at="2026-12-20T00:00:00Z",
+        shard_max_bytes=1,
+        emit_graph_artifacts=True,
+        emit_derived_tables=True,
+    )
+    _, dir2, _, v2_doc2 = _export_v1_plus_v2_release(
+        tmp_path / "r2",
+        release_id="urn:spicyentities:release:seed-v30:bbbbbbbbbbbb",
+        published_at="2026-12-21T00:00:00Z",
+        prev_dir=dir1,
+        shard_max_bytes=1,
+        emit_graph_artifacts=True,
+        emit_derived_tables=True,
+    )
+
+    bucket = "spicygov-v2-guards"
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket=bucket)
+    orig_put = s3.put_object
+    orig_head = s3.head_object
+
+    # Seed live Release 1 first
+    r1 = pp.publish_export_to_r2(dir1, client=s3, bucket=bucket, prefix="spicyentities")
+    assert r1["selectionVerified"] is True and r1["selectionV2Verified"] is True
+    live_v1_r1 = s3.get_object(Bucket=bucket, Key="spicyentities/publication.v1.json")["Body"].read()
+    live_v2_r1 = s3.get_object(Bucket=bucket, Key="spicyentities/publication.v2.json")["Body"].read()
+
+    # 1. Failed upload of a v2 familyShard -> REFUSE cutover of both v1 and v2!
+    def fail_on_family_shard(**kwargs: Any) -> Any:
+        if "/graph/graph_topology_" in kwargs["Key"]:
+            raise RuntimeError("planted familyShard upload failure")
+        return orig_put(**kwargs)
+
+    s3.put_object = fail_on_family_shard  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="planted familyShard"):
+        pp.publish_export_to_r2(dir2, client=s3, bucket=bucket, prefix="spicyentities")
+    assert s3.get_object(Bucket=bucket, Key="spicyentities/publication.v1.json")["Body"].read() == live_v1_r1
+    assert s3.get_object(Bucket=bucket, Key="spicyentities/publication.v2.json")["Body"].read() == live_v2_r1
+    s3.put_object = orig_put  # type: ignore[method-assign]
+
+    # 2. Corrupt pre-existing immutable v2 artifact on R2 (derived_ultimate_controllers.parquet) -> REFUSE cutover!
+    duc_entry = v2_doc2["derivedTables"]["ultimate_controllers"]
+    duc_key = f"spicyentities/{duc_entry['path']}"
+    orig_put(
+        Bucket=bucket,
+        Key=duc_key,
+        Body=bytes(duc_entry["bytes"]),  # same size + matching metadata sha256, WRONG bytes/ETag!
+        Metadata={"sha256": duc_entry["sha256"]},
+    )
+    with pytest.raises(RuntimeError, match="immutable"):
+        pp.publish_export_to_r2(dir2, client=s3, bucket=bucket, prefix="spicyentities")
+    # Neither v1 nor v2 pointer was modified!
+    assert s3.get_object(Bucket=bucket, Key="spicyentities/publication.v1.json")["Body"].read() == live_v1_r1
+    assert s3.get_object(Bucket=bucket, Key="spicyentities/publication.v2.json")["Body"].read() == live_v2_r1
+    s3.delete_object(Bucket=bucket, Key=duc_key)
+
+    # 3. Reconcilable 412 after committed PUT on publication.v2.json -> reconciles cleanly!
+    def commit_v2_then_raise_412(**kwargs: Any) -> Any:
+        if kwargs["Key"] == "spicyentities/publication.v2.json":
+            orig_put(**kwargs)
+            raise ClientError(
+                {
+                    "Error": {"Code": "PreconditionFailed", "Message": "Retry saw committed v2 ETag"},
+                    "ResponseMetadata": {"HTTPStatusCode": 412},
+                },
+                "PutObject",
+            )
+        return orig_put(**kwargs)
+
+    s3.put_object = commit_v2_then_raise_412  # type: ignore[method-assign]
+    r2 = pp.publish_export_to_r2(dir2, client=s3, bucket=bucket, prefix="spicyentities")
+    assert r2["selectionVerified"] is True
+    assert r2["selectionV2Verified"] is True
+    assert r2.get("reconciledV2AfterPutError") is True
+    assert json.loads(s3.get_object(Bucket=bucket, Key="spicyentities/publication.v2.json")["Body"].read()) == v2_doc2
+
+    # 4. Deterministic 403 on publication.v2.json is NEVER reconciled!
+    def raise_403_on_v2(**kwargs: Any) -> Any:
+        if kwargs["Key"] == "spicyentities/publication.v2.json":
+            raise ClientError(
+                {"Error": {"Code": "AccessDenied", "Message": "Forbidden"}, "ResponseMetadata": {"HTTPStatusCode": 403}},
+                "PutObject",
+            )
+        return orig_put(**kwargs)
+
+    s3.put_object = raise_403_on_v2  # type: ignore[method-assign]
+    with pytest.raises(ClientError) as exc_403:
+        pp.publish_export_to_r2(dir1, client=s3, bucket=bucket, prefix="spicyentities")
+    assert exc_403.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+
+    # 5. Origin readback failure on publication.v2.json raises PublicationReadbackError with accurate receipt!
+    s3.put_object = orig_put  # type: ignore[method-assign]
+    v2_head_calls = 0
+
+    def fail_v2_readback_head(**kwargs: Any) -> Any:
+        nonlocal v2_head_calls
+        if kwargs["Key"] == "spicyentities/publication.v2.json":
+            v2_head_calls += 1
+            if v2_head_calls == 2:  # 1st call is pre-cutover HEAD, 2nd call is post-PUT readback HEAD
+                raise OSError("transient readback timeout")
+        return orig_head(**kwargs)
+
+    s3.head_object = fail_v2_readback_head  # type: ignore[method-assign]
+    with pytest.raises(pp.PublicationReadbackError, match="publication\\.v2\\.json") as exc_rb:
+        pp.publish_export_to_r2(dir2, client=s3, bucket=bucket, prefix="spicyentities")
+    assert exc_rb.value.receipt["selectionVerified"] is True
+    assert exc_rb.value.receipt["selectionV2Verified"] is False
+    assert exc_rb.value.receipt["manifestV2Key"] == "spicyentities/publication.v2.json"
+    s3.head_object = orig_head  # type: ignore[method-assign]
+
+    # 6. Conflicting duplicate key (same R2 key, different sha256) fails closed before any upload!
+    real_verify = pp.verify_export_dir
+
+    def verify_with_conflict(path: Path) -> dict[str, Any]:
+        res = real_verify(path)
+        bad_v2 = json.loads(json.dumps(res["manifestV2"]))
+        bad_v2["tables"]["people"]["parts"][0]["sha256"] = "f" * 64
+        res["manifestV2"] = bad_v2
+        return res
+
+    monkeypatch.setattr(pp, "verify_export_dir", verify_with_conflict)
+    with pytest.raises(ValueError, match="Conflicting manifest entries"):
+        pp.publish_export_to_r2(dir2, client=None, bucket=bucket, dry_run=True)
+
+    # 7. Mismatched v2 entry URL fails closed before any upload!
+    def verify_with_bad_v2_url(path: Path) -> dict[str, Any]:
+        res = real_verify(path)
+        bad_v2 = json.loads(json.dumps(res["manifestV2"]))
+        bad_v2["derivedTables"]["ultimate_controllers"]["url"] = (
+            bad_v2["derivedTables"]["ultimate_controllers"]["url"].replace("/releases/", "/wrong/releases/")
+        )
+        res["manifestV2"] = bad_v2
+        return res
+
+    monkeypatch.setattr(pp, "verify_export_dir", verify_with_bad_v2_url)
+    with pytest.raises(ValueError, match="public URL"):
+        pp.publish_export_to_r2(dir2, client=None, bucket=bucket, dry_run=True)
+
+
+@mock_aws
+def test_r2_publish_v2_mutable_top_level_power_diff_index(tmp_path: Path) -> None:
+    """Top-level mutable power_diff/index.json uses no-store + CAS updates cleanly across releases (never fails IfNoneMatch='*')."""
+    _, dir1, _, _ = _export_v1_plus_v2_release(
+        tmp_path / "r1",
+        release_id="urn:spicyentities:release:seed-v30:aaaaaaaaaaaa",
+        published_at="2026-12-20T00:00:00Z",
+        shard_max_bytes=None,
+        emit_graph_artifacts=False,
+        emit_derived_tables=False,
+    )
+    _, dir2, _, v2_r2 = _export_v1_plus_v2_release(
+        tmp_path / "r2",
+        release_id="urn:spicyentities:release:seed-v30:bbbbbbbbbbbb",
+        published_at="2026-12-21T00:00:00Z",
+        prev_dir=dir1,
+        shard_max_bytes=None,
+        emit_graph_artifacts=False,
+        emit_derived_tables=False,
+    )
+    _, dir3, _, v2_r3 = _export_v1_plus_v2_release(
+        tmp_path / "r3",
+        release_id="urn:spicyentities:release:seed-v30:cccccccccccc",
+        published_at="2026-12-22T00:00:00Z",
+        prev_dir=dir2,
+        shard_max_bytes=None,
+        emit_graph_artifacts=False,
+        emit_derived_tables=False,
+    )
+
+    # Relocate powerDiff.index to mutable top-level power_diff/index.json in both dir2 and dir3
+    def _repoint_mutable_index(export_dir: Path, v2_doc: dict[str, Any]) -> bytes:
+        orig_idx = export_dir / v2_doc["powerDiff"]["index"]["path"]
+        idx_bytes = orig_idx.read_bytes()
+        top_idx = export_dir / "power_diff" / "index.json"
+        top_idx.parent.mkdir(parents=True, exist_ok=True)
+        top_idx.write_bytes(idx_bytes)
+        v2_doc["powerDiff"]["index"] = {
+            "path": "power_diff/index.json",
+            "url": f"{v2_doc['baseUrl']}/power_diff/index.json",
+            "sha256": hashlib.sha256(idx_bytes).hexdigest(),
+            "bytes": len(idx_bytes),
+        }
+        (export_dir / "publication.v2.json").write_text(
+            json.dumps(v2_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        return idx_bytes
+
+    idx_bytes_r2 = _repoint_mutable_index(dir2, v2_r2)
+    idx_bytes_r3 = _repoint_mutable_index(dir3, v2_r3)
+    assert idx_bytes_r2 != idx_bytes_r3
+
+    bucket = "spicygov-mutable-idx"
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket=bucket)
+    put_calls: list[dict[str, Any]] = []
+    orig_put = s3.put_object
+
+    def spy_put(**kwargs: Any) -> Any:
+        put_calls.append({k: v for k, v in kwargs.items() if k != "Body"})
+        return orig_put(**kwargs)
+
+    s3.put_object = spy_put  # type: ignore[method-assign]
+
+    # Publish Release 2 (initial creation of top-level spicyentities/power_diff/index.json)
+    res2 = pp.publish_export_to_r2(dir2, client=s3, bucket=bucket, prefix="spicyentities")
+    assert res2["selectionVerified"] is True and res2["selectionV2Verified"] is True
+    idx_key = "spicyentities/power_diff/index.json"
+    put_keys_r2 = [c["Key"] for c in put_calls]
+    assert put_keys_r2.index(idx_key) < put_keys_r2.index("spicyentities/publication.v1.json")
+    assert put_keys_r2[-2:] == ["spicyentities/publication.v1.json", "spicyentities/publication.v2.json"]
+    idx_head_r2 = s3.head_object(Bucket=bucket, Key=idx_key)
+    assert idx_head_r2["CacheControl"] == pp.CACHE_CONTROL_MANIFEST
+    assert s3.get_object(Bucket=bucket, Key=idx_key)["Body"].read() == idx_bytes_r2
+
+    # Publish Release 3 (updates existing spicyentities/power_diff/index.json via IfMatch + no-store!)
+    put_calls.clear()
+    res3 = pp.publish_export_to_r2(dir3, client=s3, bucket=bucket, prefix="spicyentities")
+    assert res3["selectionVerified"] is True and res3["selectionV2Verified"] is True
+    idx_put_r3 = next(c for c in put_calls if c["Key"] == idx_key)
+    assert idx_put_r3.get("IfMatch") == idx_head_r2["ETag"]
+    assert "IfNoneMatch" not in idx_put_r3
+    assert idx_put_r3["CacheControl"] == pp.CACHE_CONTROL_MANIFEST
+    assert s3.get_object(Bucket=bucket, Key=idx_key)["Body"].read() == idx_bytes_r3
+
+    # Re-publish Release 3: top-level power_diff/index.json already matches -> skipped cleanly!
+    put_calls.clear()
+    res3_again = pp.publish_export_to_r2(dir3, client=s3, bucket=bucket, prefix="spicyentities")
+    assert idx_key in res3_again["skipped"]
+    assert [c["Key"] for c in put_calls] == ["spicyentities/publication.v1.json", "spicyentities/publication.v2.json"]
+
+
+@mock_aws
+def test_publish_catalog_v2_and_cli_publish_export_dry_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """publish_catalog() passes v2 flags end-to-end; CLI publish & publish-export work cleanly without rebuilding."""
+    prev_cat, _ = _build_synthetic_catalog(
+        tmp_path / "prev" / "compiled",
+        release_id="urn:spicyentities:release:seed-v30:111111111111",
+    )
+    prev_dir = tmp_path / "prev" / "export"
+    pp.export_public_release(prev_cat, prev_dir, published_at="2026-12-20T00:00:00Z")
+
+    curr_cat, _ = _build_synthetic_catalog(
+        tmp_path / "curr" / "compiled",
+        release_id="urn:spicyentities:release:seed-v30:222222222222",
+        use_canonical_rel_keys=True,
+    )
+
+    # 1. publish_catalog() live moto publish with ALL v2 flags enabled
+    bucket = "spicygov-cat-v2"
+    s3 = boto3.client("s3", region_name="us-east-1")
+    s3.create_bucket(Bucket=bucket)
+    stage_dir = tmp_path / "staged_v2"
+    live_res = pp.publish_catalog(
+        curr_cat,
+        staging_dir=stage_dir,
+        client=s3,
+        bucket=bucket,
+        prefix="spicyentities",
+        emit_v2=True,
+        shard_max_bytes=1,
+        emit_graph_artifacts=True,
+        emit_derived_tables=True,
+        power_diff_prev_dir=prev_dir,
+    )
+    assert live_res["selectionVerified"] is True
+    assert live_res["selectionV2Verified"] is True
+    assert live_res["manifestV2Key"] == "spicyentities/publication.v2.json"
+    assert (stage_dir / "publication.v2.json").is_file()
+    assert any(k.endswith("/derived_ultimate_controllers.parquet") for k in live_res["uploaded"])
+    assert any(k.endswith("/graph_topology.parquet") for k in live_res["uploaded"])
+    assert any("/power_diff/" in k for k in live_res["uploaded"])
+
+    # 2. CLI `verify` outputs both publicationSha256 and publicationV2Sha256
+    assert pp.main(["verify", "--export-dir", str(stage_dir)]) == 0
+    ver_out = json.loads(capsys.readouterr().out)
+    assert ver_out["verified"] is True
+    assert ver_out["publicationSha256"] == _sha256_file(stage_dir / "publication.v1.json")
+    assert ver_out["publicationV2Sha256"] == _sha256_file(stage_dir / "publication.v2.json")
+
+    # 3. CLI `publish --emit-v2 ... --dry-run` works end-to-end
+    assert (
+        pp.main(
+            [
+                "publish",
+                "--catalog-dir",
+                str(curr_cat),
+                "--emit-v2",
+                "--shard-max-bytes",
+                "1",
+                "--emit-graph-artifacts",
+                "--emit-derived-tables",
+                "--power-diff-prev-dir",
+                str(prev_dir),
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    pub_dry = json.loads(capsys.readouterr().out)
+    assert pub_dry["dryRun"] is True
+    assert pub_dry["plannedManifestV2Key"] == "spicyentities/publication.v2.json"
+    assert any(k.endswith("/derived_ultimate_controllers.parquet") for k in pub_dry["plannedV2Keys"])
+    assert any("/power_diff/" in k for k in pub_dry["plannedV2Keys"])
+
+    # 4. CLI `publish-export --export-dir ... --dry-run` reuses verified export WITHOUT rebuilding!
+    def _forbid_export(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("publish-export must NOT invoke export_public_release()")
+
+    monkeypatch.setattr(pp, "export_public_release", _forbid_export)
+    assert (
+        pp.main(
+            [
+                "publish-export",
+                "--export-dir",
+                str(stage_dir),
+                "--expected-manifest-sha256",
+                ver_out["publicationSha256"],
+                "--expected-manifest-v2-sha256",
+                ver_out["publicationV2Sha256"],
+                "--dry-run",
+                "--skip-resolver-pack",
+            ]
+        )
+        == 0
+    )
+    pub_exp_dry = json.loads(capsys.readouterr().out)
+    assert pub_exp_dry["dryRun"] is True
+    assert pub_exp_dry["resolver"] is None
+    assert pub_exp_dry["plannedManifestKey"] == "spicyentities/publication.v1.json"
+    assert pub_exp_dry["plannedManifestV2Key"] == "spicyentities/publication.v2.json"
+    assert any(k.endswith("/graph_topology.parquet") for k in pub_exp_dry["plannedV2Keys"])
+    assert any(k.endswith("/derived_ultimate_controllers.parquet") for k in pub_exp_dry["plannedV2Keys"])
+    assert any(k.endswith("/power_diff/index.json") for k in pub_exp_dry["plannedV2Keys"])
+
 

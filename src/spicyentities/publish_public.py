@@ -11,10 +11,11 @@ internal table, or a statutorily prohibited relationship predicate (`52 U.S.C. 3
 `5 U.S.C. 13107`) raises `PrivacyAuditError` and aborts fail-closed.
 
 CLI usage:
-    python -m spicyentities.publish_public export  --catalog-dir <dir> --output-dir <dir>
-    python -m spicyentities.publish_public audit   --export-dir <dir>
-    python -m spicyentities.publish_public verify  --export-dir <dir>
-    python -m spicyentities.publish_public publish --catalog-dir <dir> [--dry-run]
+    python -m spicyentities.publish_public export         --catalog-dir <dir> --output-dir <dir>
+    python -m spicyentities.publish_public audit          --export-dir <dir>
+    python -m spicyentities.publish_public verify         --export-dir <dir>
+    python -m spicyentities.publish_public publish        --catalog-dir <dir> [--emit-v2] [--dry-run]
+    python -m spicyentities.publish_public publish-export --export-dir <dir> [--dry-run]
 """
 
 from __future__ import annotations
@@ -301,9 +302,10 @@ STATUTORY_NOTICE = (
 class PublicationReadbackError(RuntimeError):
     """The store acknowledged the pointer write but its selection could not be verified."""
 
-    def __init__(self, receipt: dict[str, Any]) -> None:
+    def __init__(self, receipt: dict[str, Any], *, manifest_key: str | None = None) -> None:
         self.receipt = receipt
-        super().__init__(f"Public manifest readback failed for {receipt['manifestKey']}")
+        target_key = manifest_key or receipt["manifestKey"]
+        super().__init__(f"Public manifest readback failed for {target_key}")
 
 
 class PrivacyAuditError(ValueError):
@@ -5065,9 +5067,14 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
         )
 
     v2_manifest: dict[str, Any] | None = None
+    v2_manifest_sha: str | None = None
     v2_path = root / "publication.v2.json"
+    if v2_path.is_symlink():
+        raise ValueError("publication.v2.json traverses or targets a symlink")
     if v2_path.is_file():
-        v2_manifest = json.loads(v2_path.read_bytes())
+        v2_manifest_bytes = v2_path.read_bytes()
+        v2_manifest_sha = sha256(v2_manifest_bytes).hexdigest()
+        v2_manifest = json.loads(v2_manifest_bytes)
         if v2_manifest.get("schemaVersion") != SCHEMA_VERSION_V2:
             raise ValueError(f"Unsupported v2 schemaVersion {v2_manifest.get('schemaVersion')!r}")
         if v2_manifest.get("releaseId") != manifest["releaseId"] or v2_manifest.get("lockSha256") != manifest["lockSha256"]:
@@ -5076,6 +5083,12 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
         v2_base = str(v2_manifest.get("baseUrl") or "").rstrip("/")
         if not v2_base or v2_base != v1_base:
             raise ValueError(f"publication.v2.json baseUrl {v2_base!r} disagrees with publication.v1.json {v1_base!r}")
+        if "prefix" in v2_manifest and v2_manifest["prefix"] is not None:
+            v2_prefix = str(v2_manifest["prefix"]).strip("/")
+            if v2_prefix != prefix:
+                raise ValueError(
+                    f"publication.v2.json prefix {v2_prefix!r} disagrees with publication.v1.json {prefix!r}"
+                )
         v2_tables = v2_manifest.get("tables") or {}
         if set(v2_tables) != set(tables):
             raise ValueError("publication.v2.json tables disagree with publication.v1.json")
@@ -5089,6 +5102,22 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
             raw_parts = tentry.get("parts") or []
             if not isinstance(raw_parts, list) or not raw_parts:
                 raise ValueError(f"publication.v2.json table {tname!r} has empty parts[]")
+            if "path" in tentry or "url" in tentry:
+                t_top_rel = _validate_manifest_rel_path(f"v2.tables.{tname}", tentry.get("path"))
+                expected_turl = f"{v2_base}/{t_top_rel}"
+                if tentry.get("url") != expected_turl:
+                    raise ValueError(
+                        f"publication.v2.json {tname}.url {tentry.get('url')!r} != {expected_turl!r}"
+                    )
+                if len(raw_parts) == 1 and isinstance(raw_parts[0], Mapping):
+                    if t_top_rel != raw_parts[0].get("path"):
+                        raise ValueError(
+                            f"publication.v2.json {tname}.path {t_top_rel!r} disagrees with parts[0].path"
+                        )
+                    if "sha256" in tentry and tentry["sha256"] != raw_parts[0].get("sha256"):
+                        raise ValueError(
+                            f"publication.v2.json {tname}.sha256 disagrees with parts[0].sha256"
+                        )
             seen_pv: set[tuple[tuple[str, str], ...]] = set()
             seen_pid: set[str] = set()
             sum_rows = sum_bytes = 0
@@ -5194,6 +5223,76 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
                 raise ValueError(
                     f"publication.v2.json searchEntities rows {v2_se['rows']} != publication.v1.json rows {search_entry['rows']}"
                 )
+            v2_dm = v2_se.get("datasetManifest")
+            if v2_dm is not None:
+                if not isinstance(v2_dm, Mapping):
+                    raise ValueError("publication.v2.json searchEntities.datasetManifest must be an object")
+                v2_dm_rel = _validate_manifest_rel_path("v2.searchEntities.datasetManifest", v2_dm.get("path"))
+                expected_dm_url = f"{v2_base}/{v2_dm_rel}"
+                if v2_dm.get("url") != expected_dm_url:
+                    raise ValueError(
+                        f"publication.v2.json searchEntities.datasetManifest.url {v2_dm.get('url')!r} != {expected_dm_url!r}"
+                    )
+                cur_dm = root
+                for seg in v2_dm_rel.split("/"):
+                    cur_dm = cur_dm / seg
+                    if cur_dm.is_symlink():
+                        raise ValueError(
+                            f"publication.v2.json searchEntities.datasetManifest.path {v2_dm_rel!r} traverses or targets a symlink"
+                        )
+                v2_dm_path = cur_dm.resolve()
+                v2_dm_path.relative_to(release_dir)
+                if not v2_dm_path.is_file():
+                    raise FileNotFoundError(f"publication.v2.json searchEntities.datasetManifest missing: {v2_dm_rel}")
+                v2_dm_bytes = v2_dm_path.read_bytes()
+                v2_dm_exp_bytes = v2_dm.get("bytes")
+                if (
+                    isinstance(v2_dm_exp_bytes, bool)
+                    or not isinstance(v2_dm_exp_bytes, int)
+                    or len(v2_dm_bytes) != v2_dm_exp_bytes
+                ):
+                    raise ValueError("publication.v2.json searchEntities.datasetManifest byte size mismatch")
+                if sha256(v2_dm_bytes).hexdigest() != v2_dm.get("sha256"):
+                    raise ValueError("publication.v2.json searchEntities.datasetManifest sha256 mismatch")
+                _validate_search_dataset_manifest_doc(json.loads(v2_dm_bytes.decode("utf-8")))
+        v2_cl = v2_manifest.get("coverageLedger")
+        if v2_cl is not None:
+            if not isinstance(v2_cl, Mapping):
+                raise ValueError("publication.v2.json coverageLedger must be an object")
+            v2_cl_rel = _validate_manifest_rel_path("v2.coverageLedger", v2_cl.get("path"))
+            expected_cl_url = f"{v2_base}/{v2_cl_rel}"
+            if v2_cl.get("url") != expected_cl_url:
+                raise ValueError(
+                    f"publication.v2.json coverageLedger.url {v2_cl.get('url')!r} != {expected_cl_url!r}"
+                )
+            cur_cl = root
+            for seg in v2_cl_rel.split("/"):
+                cur_cl = cur_cl / seg
+                if cur_cl.is_symlink():
+                    raise ValueError(
+                        f"publication.v2.json coverageLedger.path {v2_cl_rel!r} traverses or targets a symlink"
+                    )
+            v2_cl_path = cur_cl.resolve()
+            v2_cl_path.relative_to(release_dir)
+            if not v2_cl_path.is_file():
+                raise FileNotFoundError(f"publication.v2.json coverageLedger missing: {v2_cl_rel}")
+            v2_cl_bytes = v2_cl_path.read_bytes()
+            v2_cl_exp_bytes = v2_cl.get("bytes")
+            if (
+                isinstance(v2_cl_exp_bytes, bool)
+                or not isinstance(v2_cl_exp_bytes, int)
+                or len(v2_cl_bytes) != v2_cl_exp_bytes
+            ):
+                raise ValueError("publication.v2.json coverageLedger byte size mismatch")
+            if sha256(v2_cl_bytes).hexdigest() != v2_cl.get("sha256"):
+                raise ValueError("publication.v2.json coverageLedger sha256 mismatch")
+            v2_cl_text = v2_cl_bytes.decode("utf-8")
+            _validate_coverage_ledger_doc(
+                json.loads(v2_cl_text),
+                v2_cl_text,
+                expected_release_id=manifest["releaseId"],
+                expected_lock_sha256=manifest["lockSha256"],
+            )
         v2_ga = v2_manifest.get("graphArtifacts")
         if v2_ga is not None:
             if not isinstance(v2_ga, Mapping) or v2_ga.get("audience") != "publishable":
@@ -5510,7 +5609,14 @@ def verify_export_dir(export_dir: Path) -> dict[str, Any]:
         )
     return {
         "manifest": manifest,
-        **({"manifestV2": v2_manifest} if v2_manifest is not None else {}),
+        **(
+            {
+                "manifestV2": v2_manifest,
+                "publicationV2Sha256": v2_manifest_sha,
+            }
+            if v2_manifest is not None
+            else {}
+        ),
         "audit": audit_report,
         "publicationSha256": sha256(manifest_bytes).hexdigest(),
     }
@@ -5610,6 +5716,157 @@ def _upload_immutable_objects(
     return uploaded, skipped
 
 
+def _plan_manifest_cas(
+    pre_head: Mapping[str, Any] | None,
+    *,
+    manifest_key: str,
+    expected_etag: str | None,
+) -> tuple[dict[str, str], bool]:
+    pre_etag = str(pre_head.get("ETag") or "").strip('"') if pre_head is not None else ""
+    if expected_etag is not None:
+        return {"IfMatch": expected_etag}, bool(pre_etag) and pre_etag == expected_etag.strip('"')
+    if pre_head is None:
+        return {"IfNoneMatch": "*"}, True
+    if not pre_etag:
+        raise RuntimeError(f"Live manifest {manifest_key} is missing ETag required for CAS")
+    return {"IfMatch": str(pre_head["ETag"])}, True
+
+
+def _head_matches_manifest_object(
+    head_obj: Mapping[str, Any] | None,
+    *,
+    expected_size: int,
+    expected_etag: str,
+    expected_metadata: Mapping[str, str],
+) -> bool:
+    if head_obj is None:
+        return False
+    cache_control = head_obj.get("CacheControl")
+    if cache_control is not None and cache_control != CACHE_CONTROL_MANIFEST:
+        return False
+    return (
+        head_obj.get("ContentLength") == expected_size
+        and str(head_obj.get("ETag") or "").strip('"') == expected_etag
+        and expected_metadata.items() <= (head_obj.get("Metadata") or {}).items()
+    )
+
+
+def _commit_manifest_pointer(
+    client: Any,
+    bucket: str,
+    *,
+    manifest_key: str,
+    manifest_bytes: bytes,
+    metadata: Mapping[str, str],
+    pre_head: Mapping[str, Any] | None,
+    cas_kwargs: Mapping[str, str],
+    pre_matched_expected: bool,
+) -> tuple[bool, dict[str, Any] | None]:
+    """CAS-PUT a manifest pointer with safe origin-HEAD reconciliation on ambiguous errors."""
+    target_etag = hashlib.md5(manifest_bytes, usedforsecurity=False).hexdigest()
+    try:
+        client.put_object(
+            Bucket=bucket,
+            Key=manifest_key,
+            Body=manifest_bytes,
+            **cas_kwargs,
+            ContentType="application/json",
+            CacheControl=CACHE_CONTROL_MANIFEST,
+            Metadata=dict(metadata),
+        )
+    except Exception as put_exc:
+        if not _is_reconcilable_put_error(put_exc):
+            raise
+        # Reconcile ambiguous / retried conditional-PUT failures via origin HEAD:
+        # only treat as committed when pre-cutover state matched our CAS precondition
+        # and origin transitioned to our exact manifest bytes, metadata, and Cache-Control.
+        try:
+            post_head = _head_object_or_none(client, bucket, manifest_key)
+        except Exception:
+            post_head = None
+        if (
+            pre_matched_expected
+            and not _head_matches_manifest_object(
+                pre_head,
+                expected_size=len(manifest_bytes),
+                expected_etag=target_etag,
+                expected_metadata=metadata,
+            )
+            and _head_matches_manifest_object(
+                post_head,
+                expected_size=len(manifest_bytes),
+                expected_etag=target_etag,
+                expected_metadata=metadata,
+            )
+        ):
+            return True, post_head
+        raise put_exc
+    return False, None
+
+
+def _upload_mutable_objects(
+    client: Any,
+    bucket: str,
+    release_id: str,
+    objects: list[tuple[str, str, Path, int, str, str]],
+    *,
+    pre_plans: Mapping[str, tuple[Mapping[str, Any] | None, Mapping[str, str], bool]],
+) -> tuple[list[str], list[str]]:
+    """Upload mutable release objects (e.g. top-level power_diff/index.json) with no-store & CAS."""
+    uploaded: list[str] = []
+    skipped: list[str] = []
+    for _name, key, local_path, size, digest, content_type in objects:
+        with local_path.open("rb") as fh:
+            etag = _verified_upload_etag(fh, size, digest)
+            pre_head, cas_kwargs, pre_matched_expected = pre_plans[key]
+            meta = {"sha256": digest, "release-id": release_id, "audience": "publishable"}
+            if _head_matches_manifest_object(
+                pre_head,
+                expected_size=size,
+                expected_etag=etag,
+                expected_metadata={"sha256": digest},
+            ):
+                skipped.append(key)
+                continue
+            reconciled_head: dict[str, Any] | None = None
+            try:
+                client.put_object(
+                    Bucket=bucket,
+                    Key=key,
+                    Body=fh,
+                    **cas_kwargs,
+                    ContentType=content_type,
+                    CacheControl=CACHE_CONTROL_MANIFEST,
+                    Metadata=meta,
+                )
+            except Exception as put_exc:
+                if not _is_reconcilable_put_error(put_exc):
+                    raise
+                try:
+                    post_head = _head_object_or_none(client, bucket, key)
+                except Exception:
+                    post_head = None
+                if pre_matched_expected and _head_matches_manifest_object(
+                    post_head,
+                    expected_size=size,
+                    expected_etag=etag,
+                    expected_metadata={"sha256": digest},
+                ):
+                    reconciled_head = post_head
+                else:
+                    raise put_exc
+            head = reconciled_head if reconciled_head is not None else _head_object_or_none(client, bucket, key)
+            if not _head_matches_manifest_object(
+                head,
+                expected_size=size,
+                expected_etag=etag,
+                expected_metadata={"sha256": digest},
+            ):
+                raise RuntimeError(f"Conflicting or unverifiable mutable release object {key}")
+            uploaded.append(key)
+    return uploaded, skipped
+
+
 def publish_export_to_r2(
     export_dir: Path,
     *,
@@ -5619,6 +5876,8 @@ def publish_export_to_r2(
     dry_run: bool = False,
     expected_manifest_etag: str | None = None,
     expected_manifest_sha256: str | None = None,
+    expected_manifest_v2_etag: str | None = None,
+    expected_manifest_v2_sha256: str | None = None,
     include_resolver_pack: bool = True,
 ) -> dict[str, Any]:
     """Check the export and resolver before uploading any objects or selecting the release."""
@@ -5639,71 +5898,274 @@ def publish_export_to_r2(
         expected_manifest_sha256 is not None and manifest_sha != expected_manifest_sha256
     ):
         raise ValueError("Publication changed after verification")
+
+    v2_manifest = verified.get("manifestV2")
+    v2_manifest_path = root / "publication.v2.json"
+    has_v2_file = v2_manifest_path.is_file() or v2_manifest_path.is_symlink()
+    if has_v2_file != (v2_manifest is not None):
+        raise ValueError("Publication v2 changed after verification")
+    if v2_manifest is None and (
+        expected_manifest_v2_etag is not None or expected_manifest_v2_sha256 is not None
+    ):
+        raise ValueError(
+            "expected_manifest_v2_etag/expected_manifest_v2_sha256 supplied, "
+            "but export_dir has no publication.v2.json"
+        )
+    v2_manifest_bytes: bytes | None = None
+    v2_manifest_sha: str | None = None
+    if v2_manifest is not None:
+        if v2_manifest_path.is_symlink():
+            raise ValueError("publication.v2.json traverses or targets a symlink")
+        v2_manifest_bytes = v2_manifest_path.read_bytes()
+        v2_manifest_sha = sha256(v2_manifest_bytes).hexdigest()
+        if verified.get("publicationV2Sha256") != v2_manifest_sha or (
+            expected_manifest_v2_sha256 is not None and v2_manifest_sha != expected_manifest_v2_sha256
+        ):
+            raise ValueError("Publication v2 changed after verification")
+
     if not dry_run and client is None:
         raise ValueError("An S3/R2 client is required when dry_run=False")
 
+    release_prefix = _validate_manifest_rel_path("release", manifest["prefix"])
+    manifest_key = f"{clean_prefix}/publication.v1.json"
+    manifest_v2_key = f"{clean_prefix}/publication.v2.json" if v2_manifest is not None else None
+    reserved_manifest_keys = {k for k in (manifest_key, manifest_v2_key) if k is not None}
+
     planned_immutable: list[tuple[str, str, Path, int, str, str]] = []
+    planned_by_key: dict[str, tuple[str, str, Path, int, str, str]] = {}
+    planned_mutable: list[tuple[str, str, Path, int, str, str]] = []
+    planned_mutable_by_key: dict[str, tuple[str, str, Path, int, str, str]] = {}
+    url_entries: list[tuple[str, Mapping[str, Any]]] = []
+
+    def _plan_immutable(
+        name: str, key: str, local_path: Path, size: int, digest: str, content_type: str
+    ) -> bool:
+        if key in reserved_manifest_keys:
+            raise ValueError(f"Artifact R2 key {key!r} collides with manifest pointer key")
+        if key in planned_mutable_by_key:
+            raise ValueError(f"Conflicting mutable/immutable plan for R2 key {key!r}")
+        existing = planned_by_key.get(key)
+        if existing is not None:
+            ex_name, _ex_key, ex_path, ex_size, ex_digest, ex_ct = existing
+            if (
+                ex_path.resolve() != local_path.resolve()
+                or ex_size != size
+                or ex_digest != digest
+                or ex_ct != content_type
+            ):
+                raise ValueError(
+                    f"Conflicting manifest entries for R2 key {key!r}: "
+                    f"existing ({ex_name}: {ex_size}B, {ex_digest[:12]}, {ex_ct}) != "
+                    f"new ({name}: {size}B, {digest[:12]}, {content_type})"
+                )
+            return False
+        item = (name, key, local_path, size, digest, content_type)
+        planned_by_key[key] = item
+        planned_immutable.append(item)
+        return True
+
+    def _plan_mutable(
+        name: str, key: str, local_path: Path, size: int, digest: str, content_type: str
+    ) -> bool:
+        if key in reserved_manifest_keys:
+            raise ValueError(f"Artifact R2 key {key!r} collides with manifest pointer key")
+        if key in planned_by_key:
+            raise ValueError(f"Conflicting mutable/immutable plan for R2 key {key!r}")
+        existing = planned_mutable_by_key.get(key)
+        if existing is not None:
+            ex_name, _ex_key, ex_path, ex_size, ex_digest, ex_ct = existing
+            if (
+                ex_path.resolve() != local_path.resolve()
+                or ex_size != size
+                or ex_digest != digest
+                or ex_ct != content_type
+            ):
+                raise ValueError(
+                    f"Conflicting manifest entries for R2 key {key!r}: "
+                    f"existing ({ex_name}: {ex_size}B, {ex_digest[:12]}, {ex_ct}) != "
+                    f"new ({name}: {size}B, {digest[:12]}, {content_type})"
+                )
+            return False
+        item = (name, key, local_path, size, digest, content_type)
+        planned_mutable_by_key[key] = item
+        planned_mutable.append(item)
+        return True
+
     planned_parquet_keys: list[str] = []
     for name in sorted(manifest["tables"]):
         entry = manifest["tables"][name]
         clean_rel_path = _validate_manifest_rel_path(name, entry.get("path"))
+        url_entries.append((clean_rel_path, entry))
         key = f"{clean_prefix}/{clean_rel_path}"
         planned_parquet_keys.append(key)
-        planned_immutable.append(
-            (name, key, root / clean_rel_path, int(entry["bytes"]), str(entry["sha256"]), "application/vnd.apache.parquet")
+        _plan_immutable(
+            name, key, root / clean_rel_path, int(entry["bytes"]), str(entry["sha256"]), "application/vnd.apache.parquet"
         )
 
     planned_dataset_manifest_key: str | None = None
     search_entry = manifest.get("searchEntities")
     if isinstance(search_entry, Mapping):
         se_rel_path = _validate_manifest_rel_path("searchEntities", search_entry.get("path"))
+        url_entries.append((se_rel_path, search_entry))
         se_key = f"{clean_prefix}/{se_rel_path}"
         planned_parquet_keys.append(se_key)
-        planned_immutable.append(
-            (
-                "search_entities",
-                se_key,
-                root / se_rel_path,
-                int(search_entry["bytes"]),
-                str(search_entry["sha256"]),
-                "application/vnd.apache.parquet",
-            )
+        _plan_immutable(
+            "search_entities",
+            se_key,
+            root / se_rel_path,
+            int(search_entry["bytes"]),
+            str(search_entry["sha256"]),
+            "application/vnd.apache.parquet",
         )
         dm_entry = search_entry.get("datasetManifest")
         if isinstance(dm_entry, Mapping):
             dm_rel_path = _validate_manifest_rel_path("searchEntities.datasetManifest", dm_entry.get("path"))
+            url_entries.append((dm_rel_path, dm_entry))
             dm_local_path = root / dm_rel_path
             _validate_search_dataset_manifest_doc(
                 json.loads(dm_local_path.read_text(encoding="utf-8")),
                 require_remote_input=True,
             )
             planned_dataset_manifest_key = f"{clean_prefix}/{dm_rel_path}"
-            planned_immutable.append(
-                (
-                    "search_entities_dataset_manifest",
-                    planned_dataset_manifest_key,
-                    dm_local_path,
-                    int(dm_entry["bytes"]),
-                    str(dm_entry["sha256"]),
-                    "application/json",
-                )
+            _plan_immutable(
+                "search_entities_dataset_manifest",
+                planned_dataset_manifest_key,
+                dm_local_path,
+                int(dm_entry["bytes"]),
+                str(dm_entry["sha256"]),
+                "application/json",
             )
 
     planned_coverage_ledger_key: str | None = None
     coverage_entry = manifest.get("coverageLedger")
     if isinstance(coverage_entry, Mapping):
         cl_rel_path = _validate_manifest_rel_path("coverageLedger", coverage_entry.get("path"))
+        url_entries.append((cl_rel_path, coverage_entry))
         planned_coverage_ledger_key = f"{clean_prefix}/{cl_rel_path}"
-        planned_immutable.append(
-            (
-                "coverage_ledger",
-                planned_coverage_ledger_key,
-                root / cl_rel_path,
-                int(coverage_entry["bytes"]),
-                str(coverage_entry["sha256"]),
-                "application/json",
-            )
+        _plan_immutable(
+            "coverage_ledger",
+            planned_coverage_ledger_key,
+            root / cl_rel_path,
+            int(coverage_entry["bytes"]),
+            str(coverage_entry["sha256"]),
+            "application/json",
         )
+
+    planned_v2_keys: list[str] = []
+    if v2_manifest is not None:
+        def _plan_v2_entry(
+            label: str,
+            entry: Mapping[str, Any],
+            content_type: str,
+            *,
+            allow_mutable: bool = False,
+        ) -> None:
+            rel_path = _validate_manifest_rel_path(label, entry.get("path"))
+            url_entries.append((rel_path, entry))
+            key = f"{clean_prefix}/{rel_path}"
+            is_release_scoped = rel_path.startswith(f"{release_prefix}/")
+            if allow_mutable and not is_release_scoped:
+                added = _plan_mutable(
+                    label, key, root / rel_path, int(entry["bytes"]), str(entry["sha256"]), content_type
+                )
+            else:
+                added = _plan_immutable(
+                    label, key, root / rel_path, int(entry["bytes"]), str(entry["sha256"]), content_type
+                )
+            if added:
+                planned_v2_keys.append(key)
+
+        # 1. Every v2 tables[name]["parts"][*] Parquet shard
+        for tname in sorted(v2_manifest["tables"]):
+            tentry = v2_manifest["tables"][tname]
+            if "path" in tentry or "url" in tentry:
+                t_rel = _validate_manifest_rel_path(f"v2.tables.{tname}", tentry.get("path"))
+                url_entries.append((t_rel, tentry))
+            for idx, part in enumerate(tentry["parts"]):
+                _plan_v2_entry(
+                    f"v2_table_{tname}_part_{idx}",
+                    part,
+                    "application/vnd.apache.parquet",
+                )
+
+        # 2. v2 searchEntities (+ datasetManifest) + coverageLedger (deduplicated against v1)
+        v2_se = v2_manifest.get("searchEntities")
+        if isinstance(v2_se, Mapping):
+            for idx, part in enumerate(v2_se["parts"]):
+                _plan_v2_entry(
+                    f"v2_search_entities_part_{idx}",
+                    part,
+                    "application/vnd.apache.parquet",
+                )
+            if "path" in v2_se and v2_se["path"] is not None:
+                _plan_v2_entry("v2_search_entities", v2_se, "application/vnd.apache.parquet")
+            v2_dm = v2_se.get("datasetManifest")
+            if isinstance(v2_dm, Mapping):
+                v2_dm_rel = _validate_manifest_rel_path("v2.searchEntities.datasetManifest", v2_dm.get("path"))
+                _validate_search_dataset_manifest_doc(
+                    json.loads((root / v2_dm_rel).read_text(encoding="utf-8")),
+                    require_remote_input=True,
+                )
+                _plan_v2_entry("v2_search_entities_dataset_manifest", v2_dm, "application/json")
+
+        v2_cl = v2_manifest.get("coverageLedger")
+        if isinstance(v2_cl, Mapping):
+            _plan_v2_entry("v2_coverage_ledger", v2_cl, "application/json")
+
+        # 3. graphArtifacts.{topology, nodes, familyShards[*]}
+        v2_ga = v2_manifest.get("graphArtifacts")
+        if isinstance(v2_ga, Mapping):
+            for gkey in ("topology", "nodes"):
+                gitem = v2_ga.get(gkey)
+                if isinstance(gitem, Mapping):
+                    _plan_v2_entry(
+                        f"v2_graph_{gkey}",
+                        gitem,
+                        "application/vnd.apache.parquet",
+                    )
+            v2_fs = v2_ga.get("familyShards")
+            if isinstance(v2_fs, Mapping):
+                for fam_key in sorted(v2_fs):
+                    _plan_v2_entry(
+                        f"v2_graph_family_{fam_key}",
+                        v2_fs[fam_key],
+                        "application/vnd.apache.parquet",
+                    )
+
+        # 4. derivedTables[*] (e.g. derived_ultimate_controllers.parquet)
+        v2_dt = v2_manifest.get("derivedTables")
+        if isinstance(v2_dt, Mapping):
+            for dkey in sorted(k for k in v2_dt if k != "audience"):
+                ditem = v2_dt[dkey]
+                if isinstance(ditem, Mapping):
+                    _plan_v2_entry(
+                        f"v2_derived_{dkey}",
+                        ditem,
+                        "application/vnd.apache.parquet",
+                    )
+
+        # 5. powerDiff.{latest, history[*], index}
+        # Release-scoped releases/<slug>/power_diff/index.json is immutable;
+        # top-level power_diff/index.json is mutable (no-store + CAS update).
+        v2_pd = v2_manifest.get("powerDiff")
+        if isinstance(v2_pd, Mapping):
+            if "latest" in v2_pd:
+                _plan_v2_entry("v2_power_diff_latest", v2_pd["latest"], "application/json")
+            if "history" in v2_pd:
+                raw_hist = v2_pd["history"]
+                if isinstance(raw_hist, list):
+                    for idx, hitem in enumerate(raw_hist):
+                        _plan_v2_entry(f"v2_power_diff_history_{idx}", hitem, "application/json")
+                elif isinstance(raw_hist, Mapping):
+                    for hkey in sorted(raw_hist):
+                        _plan_v2_entry(f"v2_power_diff_history_{hkey}", raw_hist[hkey], "application/json")
+            if "index" in v2_pd:
+                _plan_v2_entry(
+                    "v2_power_diff_index",
+                    v2_pd["index"],
+                    "application/json",
+                    allow_mutable=True,
+                )
 
     # DDK resolves public URLs directly to keys under spicyentities/releases/.
     # A nested upload can pass every HEAD check and still point at an older release.
@@ -5713,16 +6175,20 @@ def publish_export_to_r2(
             or origin.scheme != "https" or not origin.hostname or origin.username is not None
             or origin.query or origin.fragment):
         raise ValueError("The public URL and R2 target must use the same HTTPS /spicyentities root")
-    entries = list(manifest["tables"].values())
-    if search_entry:
-        entries.extend((search_entry, search_entry["datasetManifest"]))
-    if isinstance(coverage_entry, Mapping):
-        entries.append(coverage_entry)
-    for entry in entries:
-        if entry.get("url") != f"{base}/{entry['path']}":
-            raise ValueError(f"The public URL for {entry['path']} does not match its R2 key")
+    if v2_manifest is not None and v2_manifest.get("baseUrl") != base:
+        raise ValueError("The public URL and R2 target must use the same HTTPS /spicyentities root")
+    for rel_path, entry in url_entries:
+        if entry.get("url") != f"{base}/{rel_path}":
+            raise ValueError(f"The public URL for {rel_path} does not match its R2 key")
 
-    manifest_key = f"{clean_prefix}/publication.v1.json"
+    v2_dry_fields: dict[str, Any] = (
+        {
+            "plannedV2Keys": planned_v2_keys,
+            "plannedManifestV2Key": manifest_v2_key,
+        }
+        if v2_manifest is not None
+        else {}
+    )
 
     if dry_run and not include_resolver_pack:
         return {
@@ -5735,6 +6201,7 @@ def publish_export_to_r2(
             "plannedDatasetManifestKey": planned_dataset_manifest_key,
             "plannedCoverageLedgerKey": planned_coverage_ledger_key,
             "plannedManifestKey": manifest_key,
+            **v2_dry_fields,
             "resolver": None,
             "uploaded": [],
             "skipped": [],
@@ -5742,7 +6209,6 @@ def publish_export_to_r2(
 
     # A seal binds the exact publication bytes. Keep its key in the receipt
     # and object metadata so the publication never has to include its own hash.
-    release_prefix = _validate_manifest_rel_path("release", manifest["prefix"])
     with tempfile.TemporaryDirectory(prefix="spicyentities-lookup-") as tmp:
         lookup = Path(tmp) / "pack"
         pack = resolver_pack.build(root, lookup, publication_sha256=manifest_sha)
@@ -5752,9 +6218,9 @@ def publish_export_to_r2(
             (SEAL, "application/json", pack["sealSha256"]),
         ):
             path = lookup / filename
-            planned_immutable.append((
-                filename, f"{pack['prefix']}/{filename}", path, path.stat().st_size, checksum, content_type,
-            ))
+            _plan_immutable(
+                filename, f"{pack['prefix']}/{filename}", path, path.stat().st_size, checksum, content_type
+            )
 
         if dry_run:
             return {
@@ -5767,29 +6233,54 @@ def publish_export_to_r2(
                 "plannedDatasetManifestKey": planned_dataset_manifest_key,
                 "plannedCoverageLedgerKey": planned_coverage_ledger_key,
                 "plannedManifestKey": manifest_key,
+                **v2_dry_fields,
                 "resolver": pack,
                 "uploaded": [],
                 "skipped": [],
             }
 
-        # Read origin manifest ETag before uploading immutable objects so concurrent
-        # publishes during upload or cutover cannot be silently overwritten.
+        # 1. Read pre-cutover origin HEAD ETags for BOTH publication.v1.json and
+        # publication.v2.json (plus any mutable objects) BEFORE uploading any objects
+        # so concurrent publishes during upload or cutover cannot be silently overwritten.
         pre_head = _head_object_or_none(client, bucket, manifest_key)
-        pre_etag = str(pre_head.get("ETag") or "").strip('"') if pre_head is not None else ""
-        if expected_manifest_etag is not None:
-            cas_kwargs: dict[str, str] = {"IfMatch": expected_manifest_etag}
-            pre_matched_expected = bool(pre_etag) and pre_etag == expected_manifest_etag.strip('"')
-        elif pre_head is None:
-            cas_kwargs = {"IfNoneMatch": "*"}
-            pre_matched_expected = True
-        else:
-            if not pre_etag:
-                raise RuntimeError(f"Live manifest {manifest_key} is missing ETag required for CAS")
-            cas_kwargs = {"IfMatch": str(pre_head["ETag"])}
-            pre_matched_expected = True
+        cas_kwargs, pre_matched_expected = _plan_manifest_cas(
+            pre_head,
+            manifest_key=manifest_key,
+            expected_etag=expected_manifest_etag,
+        )
 
+        pre_head_v2: dict[str, Any] | None = None
+        cas_kwargs_v2: dict[str, str] = {}
+        pre_matched_expected_v2 = True
+        if v2_manifest is not None:
+            assert manifest_v2_key is not None
+            pre_head_v2 = _head_object_or_none(client, bucket, manifest_v2_key)
+            cas_kwargs_v2, pre_matched_expected_v2 = _plan_manifest_cas(
+                pre_head_v2,
+                manifest_key=manifest_v2_key,
+                expected_etag=expected_manifest_v2_etag,
+            )
+
+        pre_mutable_plans: dict[str, tuple[Mapping[str, Any] | None, Mapping[str, str], bool]] = {}
+        for _mname, mkey, _mpath, _msize, _mdig, _mct in planned_mutable:
+            m_pre_head = _head_object_or_none(client, bucket, mkey)
+            m_cas, m_matched = _plan_manifest_cas(m_pre_head, manifest_key=mkey, expected_etag=None)
+            pre_mutable_plans[mkey] = (m_pre_head, m_cas, m_matched)
+
+        # 2. Upload and verify ALL immutable v1 + v2 + resolver objects first (then any mutable v2 objects).
         uploaded, skipped = _upload_immutable_objects(client, bucket, str(manifest["releaseId"]), planned_immutable)
+        if planned_mutable:
+            m_uploaded, m_skipped = _upload_mutable_objects(
+                client,
+                bucket,
+                str(manifest["releaseId"]),
+                planned_mutable,
+                pre_plans=pre_mutable_plans,
+            )
+            uploaded.extend(m_uploaded)
+            skipped.extend(m_skipped)
 
+    # 3. Flip publication.v1.json with CAS + readback verification.
     metadata = {
         "sha256": manifest_sha,
         "release-id": str(manifest["releaseId"]),
@@ -5797,44 +6288,16 @@ def publish_export_to_r2(
         "resolver-seal-sha256": pack["sealSha256"],
     }
     target_etag = hashlib.md5(manifest_bytes, usedforsecurity=False).hexdigest()
-
-    def _head_matches_manifest(head_obj: Mapping[str, Any] | None) -> bool:
-        if head_obj is None:
-            return False
-        cache_control = head_obj.get("CacheControl")
-        if cache_control is not None and cache_control != CACHE_CONTROL_MANIFEST:
-            return False
-        return (
-            head_obj.get("ContentLength") == len(manifest_bytes)
-            and str(head_obj.get("ETag") or "").strip('"') == target_etag
-            and metadata.items() <= (head_obj.get("Metadata") or {}).items()
-        )
-
-    reconciled_head: dict[str, Any] | None = None
-    try:
-        client.put_object(
-            Bucket=bucket,
-            Key=manifest_key,
-            Body=manifest_bytes,
-            **cas_kwargs,
-            ContentType="application/json",
-            CacheControl=CACHE_CONTROL_MANIFEST,
-            Metadata=metadata,
-        )
-    except Exception as put_exc:
-        if not _is_reconcilable_put_error(put_exc):
-            raise
-        # Reconcile ambiguous / retried conditional-PUT failures via origin HEAD:
-        # only treat as committed when pre-cutover state matched our CAS precondition
-        # and origin transitioned to our exact manifest bytes, metadata, and Cache-Control.
-        try:
-            post_head = _head_object_or_none(client, bucket, manifest_key)
-        except Exception:
-            post_head = None
-        if pre_matched_expected and not _head_matches_manifest(pre_head) and _head_matches_manifest(post_head):
-            reconciled_head = post_head
-        else:
-            raise put_exc
+    reconciled_v1, reconciled_head = _commit_manifest_pointer(
+        client,
+        bucket,
+        manifest_key=manifest_key,
+        manifest_bytes=manifest_bytes,
+        metadata=metadata,
+        pre_head=pre_head,
+        cas_kwargs=cas_kwargs,
+        pre_matched_expected=pre_matched_expected,
+    )
 
     uploaded.append(manifest_key)
     receipt: dict[str, Any] = {
@@ -5845,11 +6308,19 @@ def publish_export_to_r2(
         "releaseId": manifest["releaseId"],
         "lockSha256": manifest["lockSha256"],
         "manifestKey": manifest_key,
+        **(
+            {
+                "manifestV2Key": manifest_v2_key,
+                "selectionV2Verified": False,
+            }
+            if v2_manifest is not None
+            else {}
+        ),
         "resolver": pack,
         "uploaded": uploaded,
         "skipped": skipped,
     }
-    if reconciled_head is not None:
+    if reconciled_v1:
         head: dict[str, Any] | None = reconciled_head
         receipt["reconciledAfterPutError"] = True
     else:
@@ -5857,9 +6328,54 @@ def publish_export_to_r2(
             head = _head_object_or_none(client, bucket, manifest_key)
         except Exception as exc:
             raise PublicationReadbackError(receipt) from exc
-    if not _head_matches_manifest(head):
+    if not _head_matches_manifest_object(
+        head,
+        expected_size=len(manifest_bytes),
+        expected_etag=target_etag,
+        expected_metadata=metadata,
+    ):
         raise PublicationReadbackError(receipt)
     receipt["selectionVerified"] = True
+
+    # 4. Flip publication.v2.json with CAS + readback verification when present.
+    if v2_manifest is not None:
+        assert manifest_v2_key is not None and v2_manifest_bytes is not None and v2_manifest_sha is not None
+        metadata_v2 = {
+            "sha256": v2_manifest_sha,
+            "release-id": str(v2_manifest["releaseId"]),
+            "lock-sha256": str(v2_manifest["lockSha256"]),
+            "resolver-seal-sha256": pack["sealSha256"],
+            "publication-v1-sha256": manifest_sha,
+        }
+        target_etag_v2 = hashlib.md5(v2_manifest_bytes, usedforsecurity=False).hexdigest()
+        reconciled_v2, reconciled_head_v2 = _commit_manifest_pointer(
+            client,
+            bucket,
+            manifest_key=manifest_v2_key,
+            manifest_bytes=v2_manifest_bytes,
+            metadata=metadata_v2,
+            pre_head=pre_head_v2,
+            cas_kwargs=cas_kwargs_v2,
+            pre_matched_expected=pre_matched_expected_v2,
+        )
+        uploaded.append(manifest_v2_key)
+        if reconciled_v2:
+            head_v2: dict[str, Any] | None = reconciled_head_v2
+            receipt["reconciledV2AfterPutError"] = True
+        else:
+            try:
+                head_v2 = _head_object_or_none(client, bucket, manifest_v2_key)
+            except Exception as exc:
+                raise PublicationReadbackError(receipt, manifest_key=manifest_v2_key) from exc
+        if not _head_matches_manifest_object(
+            head_v2,
+            expected_size=len(v2_manifest_bytes),
+            expected_etag=target_etag_v2,
+            expected_metadata=metadata_v2,
+        ):
+            raise PublicationReadbackError(receipt, manifest_key=manifest_v2_key)
+        receipt["selectionV2Verified"] = True
+
     return receipt
 
 
@@ -5876,6 +6392,13 @@ def publish_catalog(
     search_input_uri: str | None = None,
     dry_run: bool = False,
     include_resolver_pack: bool = True,
+    emit_v2: bool = False,
+    shard_max_bytes: int | None = None,
+    emit_graph_artifacts: bool = False,
+    emit_derived_tables: bool = False,
+    power_diff_prev_dir: Path | None = None,
+    expected_manifest_etag: str | None = None,
+    expected_manifest_v2_etag: str | None = None,
 ) -> dict[str, Any]:
     """End-to-end export + fail-closed audit + atomic R2 publish under `spicyentities/`.
 
@@ -5887,50 +6410,43 @@ def publish_catalog(
         raise ValueError("include_resolver_pack=False is only supported when dry_run=True")
     clean_prefix = validate_r2_prefix(prefix)
     eff_r2_bucket = bucket.strip() if isinstance(bucket, str) and bucket.strip() else None
-    if staging_dir is not None:
+
+    def _run_stage(stage: Path) -> dict[str, Any]:
         export_public_release(
             catalog_dir,
-            staging_dir,
+            stage,
             data_dir=data_dir,
             base_url=base_url,
             expected_lock_sha256=expected_lock_sha256,
             search_input_uri=search_input_uri,
             r2_bucket=eff_r2_bucket,
             r2_prefix=clean_prefix,
+            emit_v2=emit_v2,
+            shard_max_bytes=shard_max_bytes,
+            emit_graph_artifacts=emit_graph_artifacts,
+            emit_derived_tables=emit_derived_tables,
+            power_diff_prev_dir=power_diff_prev_dir,
         )
         return publish_export_to_r2(
-            staging_dir,
+            stage,
             client=client,
             bucket=bucket,
             prefix=clean_prefix,
             dry_run=dry_run,
+            expected_manifest_etag=expected_manifest_etag,
+            expected_manifest_v2_etag=expected_manifest_v2_etag,
             include_resolver_pack=include_resolver_pack,
         )
 
+    if staging_dir is not None:
+        return _run_stage(staging_dir)
+
     with tempfile.TemporaryDirectory(prefix="spicyentities-public-") as tmp:
-        stage = Path(tmp)
-        export_public_release(
-            catalog_dir,
-            stage,
-            data_dir=data_dir,
-            base_url=base_url,
-            expected_lock_sha256=expected_lock_sha256,
-            search_input_uri=search_input_uri,
-            r2_bucket=eff_r2_bucket,
-            r2_prefix=clean_prefix,
-        )
-        return publish_export_to_r2(
-            stage,
-            client=client,
-            bucket=bucket,
-            prefix=clean_prefix,
-            dry_run=dry_run,
-            include_resolver_pack=include_resolver_pack,
-        )
+        return _run_stage(Path(tmp))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint: `python -m spicyentities.publish_public export|audit|verify|publish`."""
+    """CLI entrypoint: `python -m spicyentities.publish_public export|audit|verify|publish|publish-export`."""
     parser = argparse.ArgumentParser(
         prog="python -m spicyentities.publish_public",
         description="Export, audit, verify, and publish publishable-only SpicyEntities Parquet releases.",
@@ -5953,7 +6469,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     aud = sub.add_parser("audit", help="Run fail-closed privacy & statutory audit on an export directory")
     aud.add_argument("--export-dir", type=Path, required=True, help="Export directory or release subdirectory")
 
-    ver = sub.add_parser("verify", help="Verify publication.v1.json digests, row counts, and privacy audit")
+    ver = sub.add_parser("verify", help="Verify publication.v1.json (and optional publication.v2.json) digests, row counts, and privacy audit")
     ver.add_argument("--export-dir", type=Path, required=True, help="Export directory containing publication.v1.json")
 
     pub = sub.add_parser("publish", help="Export, audit, and publish atomically to Cloudflare R2 under spicyentities/")
@@ -5966,7 +6482,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     pub.add_argument("--base-url", default=os.environ.get("SPICYENTITIES_PUBLIC_URL") or DEFAULT_BASE_URL)
     pub.add_argument("--expected-lock-sha256", help="Optional expected catalog.lock.json SHA-256 pin")
     pub.add_argument("--search-input-uri", help="Optional explicit input.parquet URI for search_entities/dataset.json")
+    pub.add_argument("--emit-v2", action="store_true", help="Also emit and publish multi-part publication.v2.json")
+    pub.add_argument("--shard-max-bytes", type=int, default=None, help="Max compressed shard size in bytes for v2 composite sharding")
+    pub.add_argument("--emit-graph-artifacts", action="store_true", help="Also emit and publish CSR graph_topology.parquet, graph_nodes.parquet, and familyShards in publication.v2.json")
+    pub.add_argument("--emit-derived-tables", action="store_true", help="Also emit and publish isolated derived_ultimate_controllers.parquet (alpha-ICON) in publication.v2.json")
+    pub.add_argument("--power-diff-prev-dir", type=Path, default=None, help="Optional previous public export directory to compute static powerDiff artifacts in publication.v2.json")
+    pub.add_argument("--expected-manifest-etag", default=None, help="Optional expected live ETag for publication.v1.json CAS")
+    pub.add_argument("--expected-manifest-v2-etag", default=None, help="Optional expected live ETag for publication.v2.json CAS")
     pub.add_argument("--dry-run", action="store_true", help="Export and audit locally without uploading to R2")
+
+    pub_exp = sub.add_parser(
+        "publish-export",
+        help="Verify and atomically publish an already-exported public release directory to Cloudflare R2",
+    )
+    pub_exp.add_argument(
+        "--export-dir",
+        type=Path,
+        required=True,
+        help="Existing verified public export directory containing publication.v1.json (and optional publication.v2.json)",
+    )
+    pub_exp.add_argument("--endpoint", default=os.environ.get("R2_ENDPOINT"), help="R2 S3 endpoint URL (or R2_ENDPOINT env)")
+    pub_exp.add_argument("--bucket", default=os.environ.get("R2_BUCKET_NAME"), help="R2 bucket name (or R2_BUCKET_NAME env)")
+    pub_exp.add_argument("--prefix", default=DEFAULT_R2_PREFIX, help="Public R2 key prefix (must be 'spicyentities')")
+    pub_exp.add_argument("--expected-manifest-etag", default=None, help="Optional expected live ETag for publication.v1.json CAS")
+    pub_exp.add_argument("--expected-manifest-sha256", default=None, help="Optional expected SHA-256 pin for local publication.v1.json")
+    pub_exp.add_argument("--expected-manifest-v2-etag", default=None, help="Optional expected live ETag for publication.v2.json CAS")
+    pub_exp.add_argument("--expected-manifest-v2-sha256", default=None, help="Optional expected SHA-256 pin for local publication.v2.json")
+    pub_exp.add_argument("--dry-run", action="store_true", help="Verify and plan R2 upload keys locally without uploading to R2")
+    pub_exp.add_argument("--skip-resolver-pack", action="store_true", help="Skip building resolver pack (only supported with --dry-run)")
 
     args = parser.parse_args(argv)
     if args.command == "export":
@@ -5993,18 +6536,43 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "verify":
         result = verify_export_dir(args.export_dir)
-        print(json.dumps({"verified": True, "releaseId": result["manifest"]["releaseId"], "audit": result["audit"]}, indent=2))
+        payload: dict[str, Any] = {
+            "verified": True,
+            "releaseId": result["manifest"]["releaseId"],
+            "publicationSha256": result["publicationSha256"],
+            "audit": result["audit"],
+        }
+        if "publicationV2Sha256" in result:
+            payload["publicationV2Sha256"] = result["publicationV2Sha256"]
+        print(json.dumps(payload, indent=2))
         return 0
 
     validate_r2_prefix(args.prefix)
     bucket = args.bucket or ("dry-run-bucket" if args.dry_run else None)
     if not bucket:
-        parser.error("publish requires --bucket or R2_BUCKET_NAME")
+        parser.error(f"{args.command} requires --bucket or R2_BUCKET_NAME")
     client = None
     if not args.dry_run:
         if not args.endpoint:
-            parser.error("publish requires --endpoint or R2_ENDPOINT (unless --dry-run)")
+            parser.error(f"{args.command} requires --endpoint or R2_ENDPOINT (unless --dry-run)")
         client = make_r2_client(args.endpoint)
+
+    if args.command == "publish-export":
+        result = publish_export_to_r2(
+            args.export_dir,
+            client=client,
+            bucket=bucket,
+            prefix=args.prefix,
+            dry_run=args.dry_run,
+            expected_manifest_etag=args.expected_manifest_etag,
+            expected_manifest_sha256=args.expected_manifest_sha256,
+            expected_manifest_v2_etag=args.expected_manifest_v2_etag,
+            expected_manifest_v2_sha256=args.expected_manifest_v2_sha256,
+            include_resolver_pack=not args.skip_resolver_pack,
+        )
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0
+
     result = publish_catalog(
         args.catalog_dir,
         data_dir=args.data_dir,
@@ -6016,6 +6584,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         expected_lock_sha256=args.expected_lock_sha256,
         search_input_uri=args.search_input_uri,
         dry_run=args.dry_run,
+        emit_v2=args.emit_v2,
+        shard_max_bytes=args.shard_max_bytes,
+        emit_graph_artifacts=args.emit_graph_artifacts,
+        emit_derived_tables=args.emit_derived_tables,
+        power_diff_prev_dir=args.power_diff_prev_dir,
+        expected_manifest_etag=args.expected_manifest_etag,
+        expected_manifest_v2_etag=args.expected_manifest_v2_etag,
     )
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0

@@ -44,6 +44,7 @@ from typing import Any
 
 import duckdb
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
@@ -666,6 +667,8 @@ class PudlEx21Connector:
 
         ctx.scratch_dir.mkdir(parents=True, exist_ok=True)
         tmp_db = ctx.scratch_dir / "pudl_ex21.duckdb"
+        tmp_db.unlink(missing_ok=True)
+        Path(f"{tmp_db}.wal").unlink(missing_ok=True)
         tmp_spill = ctx.scratch_dir / "duckdb_spill"
         tmp_spill.mkdir(parents=True, exist_ok=True)
         con = duckdb.connect(str(tmp_db))
@@ -993,11 +996,11 @@ class PudlEx21Connector:
                 CREATE TABLE sub_meta AS
                 SELECT
                     child_id,
-                    arg_max(parent_cik, struct_pack(dt := report_dt, f := COALESCE(filename_sec10k, ''), n := sub_name)) AS parent_cik,
-                    arg_max(sub_name, struct_pack(dt := report_dt, f := COALESCE(filename_sec10k, ''), n := sub_name)) AS canonical_name,
-                    arg_max(norm_sub, struct_pack(dt := report_dt, f := COALESCE(filename_sec10k, ''), n := sub_name)) AS normalized_name,
-                    arg_max(sub_loc, struct_pack(dt := report_dt, f := COALESCE(filename_sec10k, ''), n := sub_name)) AS jurisdiction,
-                    arg_max(filename_sec10k, struct_pack(dt := report_dt, f := COALESCE(filename_sec10k, ''), n := sub_name)) AS sample_filing
+                    arg_max(parent_cik, struct_pack(dt := report_dt, f := COALESCE(filename_sec10k, ''), n := sub_name, loc := COALESCE(sub_loc, ''))) AS parent_cik,
+                    arg_max(sub_name, struct_pack(dt := report_dt, f := COALESCE(filename_sec10k, ''), n := sub_name, loc := COALESCE(sub_loc, ''))) AS canonical_name,
+                    arg_max(norm_sub, struct_pack(dt := report_dt, f := COALESCE(filename_sec10k, ''), n := sub_name, loc := COALESCE(sub_loc, ''))) AS normalized_name,
+                    arg_max(sub_loc, struct_pack(dt := report_dt, f := COALESCE(filename_sec10k, ''), n := sub_name, loc := COALESCE(sub_loc, ''))) AS jurisdiction,
+                    arg_max(filename_sec10k, struct_pack(dt := report_dt, f := COALESCE(filename_sec10k, ''), n := sub_name, loc := COALESCE(sub_loc, ''))) AS sample_filing
                 FROM clean_obs
                 WHERE child_system <> 'sec'
                 GROUP BY child_id
@@ -1040,7 +1043,7 @@ class PudlEx21Connector:
                     MIN(c.report_dt) AS first_observed_on,
                     MAX(c.report_dt) AS last_observed_on,
                     CAST(COUNT(*) AS BIGINT) AS observation_count,
-                    arg_max(c.fraction_owned, struct_pack(dt := c.report_dt, f := COALESCE(c.filename_sec10k, '')))
+                    arg_max(c.fraction_owned, struct_pack(dt := c.report_dt, f := COALESCE(c.filename_sec10k, ''), frac := c.fraction_owned))
                         FILTER (WHERE c.fraction_owned IS NOT NULL) AS fraction_owned,
                     MAX(c.filename_sec10k) AS sample_filing,
                     MIN(c.report_year) AS min_yr,
@@ -1168,6 +1171,30 @@ class PudlEx21Connector:
             con.close()
             tmp_db.unlink(missing_ok=True)
             Path(f"{tmp_db}.wal").unlink(missing_ok=True)
+
+        def _ensure_ascii_json_col(tbl: pa.Table, col_name: str, *, after_hash: bool = False) -> pa.Table:
+            """Guarantee bit-exact ensure_ascii=True parity with CSV _compact_json on any non-ASCII strings."""
+            if tbl.num_rows == 0 or col_name not in tbl.column_names:
+                return tbl
+            col = tbl[col_name]
+            non_ascii = pc.invert(pc.fill_null(pc.string_is_ascii(col), True))
+            if not pc.any(non_ascii).as_py():
+                return tbl
+            fixed: list[str | None] = []
+            for v in col.to_pylist():
+                if v is None or v.isascii():
+                    fixed.append(v)
+                elif after_hash and "#" in v:
+                    prefix, frag = v.split("#", 1)
+                    fixed.append(f"{prefix}#{_compact_json(json.loads(frag))}")
+                else:
+                    fixed.append(_compact_json(json.loads(v)))
+            idx = tbl.schema.get_field_index(col_name)
+            return tbl.set_column(idx, col_name, pa.array(fixed, type=pa.string()))
+
+        entity_obs_tbl = _ensure_ascii_json_col(entity_obs_tbl, "evidence_locator", after_hash=True)
+        rel_tbl = _ensure_ascii_json_col(rel_tbl, "role_detail", after_hash=False)
+        rel_tbl = _ensure_ascii_json_col(rel_tbl, "evidence_locator", after_hash=True)
 
         out = ConnectorOutput(
             entity_obs=entity_obs_tbl,

@@ -98,7 +98,6 @@ from spicyentities.ledger import (
     Ledger,
     LedgerIndex,
     lookup_ledger_anchors,
-    mint_reference_id,
     mint_reference_ids_batch,
 )
 from spicyentities.names import NAME_RULE, normalized_sql
@@ -2825,7 +2824,12 @@ def run_connectors(
             con.execute(
                 """
                 CREATE TABLE _lbl_winners AS
-                SELECT MIN(struct_pack(p := _prio, rn := _rn)).rn AS win_rn
+                SELECT MIN(struct_pack(
+                    p := _prio,
+                    vf := COALESCE(valid_from, DATE '9999-12-31'),
+                    vt := COALESCE(valid_through, DATE '9999-12-31'),
+                    rn := _rn
+                )).rn AS win_rn
                 FROM _lbl_combined
                 GROUP BY entity_id, label_kind, label, tenure
                 """
@@ -3334,7 +3338,12 @@ def run_connectors(
             con.execute(
                 """
                 CREATE TABLE _new_l1_winners AS
-                SELECT MIN(_rn) AS win_rn FROM _new_l1_raw GROUP BY claim_id
+                SELECT MIN(struct_pack(
+                    vt := COALESCE(valid_through, DATE '9999-12-31'),
+                    rn := _rn
+                )).rn AS win_rn
+                FROM _new_l1_raw
+                GROUP BY claim_id
                 """
             )
             con.execute(

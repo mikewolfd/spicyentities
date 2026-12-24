@@ -392,7 +392,7 @@ def test_pudl_ex21_duckdb_parquet_fast_path_matches_csv_path(
             "parent_company_cik": "1326801",
             "parent_company_name": "Meta Platforms, Inc.",
             "subsidiary_company_name": "WhatsApp Inc.",
-            "subsidiary_company_location": "",
+            "subsidiary_company_location": "Québec",
             "fraction_owned": "",
             "subsidiary_cik": "",
         },
@@ -414,10 +414,14 @@ def test_pudl_ex21_duckdb_parquet_fast_path_matches_csv_path(
             observed_at="2026-11-22T00:00:00Z",
             scope="test:pudl",
         )
+        sc_dir = tmp_path / f"sc-{path.suffix}"
+        sc_dir.mkdir(parents=True, exist_ok=True)
+        # Plant a stale scratch duckdb file to verify crash-recovery unlinks cleanly before connect.
+        (sc_dir / "pudl_ex21.duckdb").write_bytes(b"not-a-valid-duckdb-file")
         ctx = ConnectorContext(
             as_of=AS_OF,
             base_tables=base_tables,
-            scratch_dir=tmp_path / f"sc-{path.suffix}",
+            scratch_dir=sc_dir,
             allow_tier2_mint=True,
             input_pins={"pudl_ex21": pin},
         )
@@ -428,18 +432,49 @@ def test_pudl_ex21_duckdb_parquet_fast_path_matches_csv_path(
     assert out_pq.entity_obs.num_rows == out_csv.entity_obs.num_rows == 2
     assert out_pq.rel_claim.num_rows == out_csv.rel_claim.num_rows == 2
     assert sorted(
-        (r["anchor_identifier"], r["canonical_name"], r["normalized_name"])
+        (
+            r["anchor_identifier"],
+            r["canonical_name"],
+            r["normalized_name"],
+            r["evidence_locator"].split("#", 1)[1],
+        )
         for r in out_pq.entity_obs.to_pylist()
     ) == sorted(
-        (r["anchor_identifier"], r["canonical_name"], r["normalized_name"])
+        (
+            r["anchor_identifier"],
+            r["canonical_name"],
+            r["normalized_name"],
+            r["evidence_locator"].split("#", 1)[1],
+        )
         for r in out_csv.entity_obs.to_pylist()
     )
     assert sorted(
-        (r["subject_identifier"], r["object_identifier"], r["valid_from"], r["valid_through"])
+        (
+            r["subject_identifier"],
+            r["object_identifier"],
+            r["valid_from"],
+            r["valid_through"],
+            r["role_detail"],
+            r["evidence_locator"].split("#", 1)[1],
+        )
         for r in out_pq.rel_claim.to_pylist()
     ) == sorted(
-        (r["subject_identifier"], r["object_identifier"], r["valid_from"], r["valid_through"])
+        (
+            r["subject_identifier"],
+            r["object_identifier"],
+            r["valid_from"],
+            r["valid_through"],
+            r["role_detail"],
+            r["evidence_locator"].split("#", 1)[1],
+        )
         for r in out_csv.rel_claim.to_pylist()
+    )
+    assert sorted(
+        (r["anchor_identifier"], r["label_kind"], r["label"])
+        for r in out_pq.label_claim.to_pylist()
+    ) == sorted(
+        (r["anchor_identifier"], r["label_kind"], r["label"])
+        for r in out_csv.label_claim.to_pylist()
     )
 
 
@@ -693,3 +728,214 @@ def test_resolver_pack_spilled_build_refuses_orphan_entity_resolution(tmp_path: 
 
     with pytest.raises(ValueError, match="Missing entity row"):
         build_resolver_pack(root, tmp_path / "pack", publication_sha256=digest(pub_json))
+
+
+def test_mint_reference_ids_batch_supports_unregistered_tier2_system() -> None:
+    """mint_reference_ids_batch() must match mint_reference_id() on valid unregistered source-scoped systems."""
+    from spicyentities.ledger import mint_reference_id, mint_reference_ids_batch
+
+    got = mint_reference_ids_batch(
+        ["organization", "organization"],
+        ["irs_eo_bmf", "irs_eo_bmf"],
+        ["123456789", "987654321"],
+    )
+    expected = [
+        mint_reference_id("organization", "irs_eo_bmf", "123456789"),
+        mint_reference_id("organization", "irs_eo_bmf", "987654321"),
+    ]
+    assert got == expected
+
+
+def test_state_charters_allow_tier2_mint_false_quarantines_ambiguous_manager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When allow_tier2_mint=False, two same-named active charters (one admitted, one not) MUST quarantine."""
+    _patch_stream_4a_registries(monkeypatch)
+
+    def _charter(jur: str, num: str, name: str) -> dict[str, Any]:
+        return {
+            "state_charter_id": f"{jur}|{num}",
+            "jurisdiction": jur,
+            "charter_number_raw": num,
+            "legal_name": name,
+            "status_norm": "active",
+            "formation_date": date(2020, 1, 1),
+            "dissolution_date": None,
+            "principal_address_norm": "100 MAIN ST | DENVER | CO",
+            "registered_agent_name_raw": None,
+            "registered_agent_name_norm": None,
+            "registered_agent_address_norm": None,
+            "is_statutory_agent_name": False,
+            "is_statutory_agent_address": False,
+            "release_date": AS_OF,
+            "source_locator_json": "{}",
+        }
+
+    p_co = _write_sc_pin(
+        tmp_path / "co_ambig.parquet",
+        pa.Table.from_pylist(
+            [
+                _charter("US-CO", "20201111111", "MANAGED TARGET LLC"),
+                _charter("US-CO", "20202222222", "DUP MANAGER HOLDINGS INC"),
+                _charter("US-CO", "20203333333", "DUP MANAGER HOLDINGS INC"),
+            ]
+        ),
+        "state_business_charters_us_co",
+    )
+    p_mgr = _write_sc_pin(
+        tmp_path / "mgr_ambig.parquet",
+        pa.Table.from_pylist(
+            [
+                {
+                    "charter_id": "US-CO|20201111111",
+                    "manager_name_raw": "DUP MANAGER HOLDINGS INC",
+                    "manager_role_raw": "Manager",
+                    "manager_charter_id_optional": None,
+                    "source_locator_json": "{}",
+                }
+            ]
+        ),
+        "state_corporate_managers",
+    )
+    stop_path = tmp_path / "stop_ambig.parquet"
+    write_stoplist_parquet(
+        pa.Table.from_pylist(
+            [
+                {
+                    "entry_kind": "agent_name",
+                    "normalized_key": "CT CORPORATION SYSTEM",
+                    "distinct_charter_count": 500,
+                    "jurisdictions": "US-CO",
+                    "source_basis": "seed_known_ra",
+                }
+            ],
+            schema=STOPLIST_SCHEMA,
+        ),
+        stop_path,
+    )
+    p_stop = ConnectorInputPin(
+        system="state_registered_agent_stoplist",
+        provenance="catalog",
+        path=stop_path,
+        sha256=sha256(stop_path.read_bytes()).hexdigest(),
+        observed_at="2026-11-22T00:00:00Z",
+        scope="test:stoplist",
+    )
+    # Only the managed charter and ONE of the two same-named active managers exist in base!
+    base_orgs_pq = tmp_path / "base_orgs.parquet"
+    base_ids_pq = tmp_path / "base_ids.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "org_id": "org:target",
+                    "canonical_name": "MANAGED TARGET LLC",
+                    "status": "active",
+                    "audience": "publishable",
+                },
+                {
+                    "org_id": "org:mgr1",
+                    "canonical_name": "DUP MANAGER HOLDINGS INC",
+                    "status": "active",
+                    "audience": "publishable",
+                },
+            ]
+        ),
+        base_orgs_pq,
+    )
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "org_id": "org:target",
+                    "entity_kind": "organization",
+                    "source_system": "state_charter",
+                    "source_identifier": "US-CO|20201111111",
+                    "is_primary": True,
+                    "audience": "publishable",
+                    "valid_from": date(2020, 1, 1),
+                    "valid_through": None,
+                },
+                {
+                    "org_id": "org:mgr1",
+                    "entity_kind": "organization",
+                    "source_system": "state_charter",
+                    "source_identifier": "US-CO|20202222222",
+                    "is_primary": True,
+                    "audience": "publishable",
+                    "valid_from": date(2020, 1, 1),
+                    "valid_through": None,
+                },
+            ]
+        ),
+        base_ids_pq,
+    )
+    sc_dir = tmp_path / "sc_ambig"
+    sc_dir.mkdir(parents=True, exist_ok=True)
+    # Also plant stale state_charters.duckdb to verify crash recovery unlinks cleanly.
+    (sc_dir / "state_charters.duckdb").write_bytes(b"corrupt")
+    ctx = ConnectorContext(
+        as_of=AS_OF,
+        base_tables={"linked/organizations": base_orgs_pq, "linked/entity-identifiers": base_ids_pq},
+        scratch_dir=sc_dir,
+        allow_tier2_mint=False,
+        input_pins={
+            "state_business_charters:us_co": p_co,
+            "state_corporate_managers": p_mgr,
+            "state_statutory_agent_stoplist": p_stop,
+        },
+    )
+    out = StateChartersConnector().extract(ctx)
+    assert out.rel_claim.num_rows == 0, "Ambiguous manager must NOT falsely resolve when allow_tier2_mint=False"
+    jq_cats = [r["category"] for r in out.judgement_or_queue.to_pylist()]
+    assert "state-charter-manager-ambiguous" in jq_cats
+
+
+def test_state_charters_invariants_fail_closed_on_nulls() -> None:
+    """_assert_charters_privacy_and_tier2_invariants must reject NULL entity_kind or NULL charter IDs."""
+    from spicyentities.connector_spec import (
+        ENTITY_OBS_SCHEMA,
+        ID_CLAIM_SCHEMA,
+        JUDGEMENT_OR_QUEUE_SCHEMA,
+        LABEL_CLAIM_SCHEMA,
+        REL_CLAIM_SCHEMA,
+        ConnectorOutput,
+    )
+    from spicyentities.connectors.state_charters import (
+        _assert_charters_privacy_and_tier2_invariants,
+    )
+
+    bad_obs = pa.Table.from_pylist(
+        [
+            {
+                "obs_key": "k1",
+                "entity_kind": None,
+                "anchor_system": "state_charter",
+                "anchor_identifier": "US-CO|20201111111",
+                "canonical_name": "TEST LLC",
+                "normalized_name": "test llc",
+                "role_or_kind": "state_registered_entity",
+                "parent_anchor_system": None,
+                "parent_anchor_identifier": None,
+                "state": "CO",
+                "country": "US",
+                "birth_year": None,
+                "status": "active",
+                "audience": "publishable",
+                "mint_tier": "tier2_ref",
+                "source_sha256": "a" * 64,
+                "evidence_locator": "spicy-regs:test#{}",
+            }
+        ],
+        schema=ENTITY_OBS_SCHEMA,
+    )
+    out = ConnectorOutput(
+        entity_obs=bad_obs,
+        id_claim=ID_CLAIM_SCHEMA.empty_table(),
+        rel_claim=REL_CLAIM_SCHEMA.empty_table(),
+        label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+        judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+        source_pins=(),
+    )
+    with pytest.raises(ValueError, match="state-charter-no-private-individuals"):
+        _assert_charters_privacy_and_tier2_invariants(out)

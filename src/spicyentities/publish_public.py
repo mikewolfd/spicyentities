@@ -3299,19 +3299,24 @@ def _audit_search_entities_parquet(
         if not any_null_sid and not any_null_mk:
             if not dup_key_found and bad_sort_row is not None:
                 import duckdb
+                import tempfile
 
-                con_dup = duckdb.connect(":memory:", config={"threads": 2})
-                try:
-                    con_dup.execute("SET memory_limit = '512MB'; SET preserve_insertion_order = false;")
-                    has_dup = con_dup.execute(
-                        "SELECT 1 FROM read_parquet(?, hive_partitioning=false) "
-                        "GROUP BY source_id, member_key HAVING COUNT(*) > 1 LIMIT 1",
-                        [str(path)],
-                    ).fetchone()
-                    if has_dup is not None:
-                        dup_key_found = True
-                finally:
-                    con_dup.close()
+                with tempfile.TemporaryDirectory(prefix="spicyentities_dup_audit_") as dup_spill_dir:
+                    con_dup = duckdb.connect(":memory:", config={"threads": 2})
+                    try:
+                        esc_spill = dup_spill_dir.replace("'", "''")
+                        con_dup.execute(
+                            f"SET memory_limit = '512MB'; SET preserve_insertion_order = false; SET temp_directory = '{esc_spill}';"
+                        )
+                        has_dup = con_dup.execute(
+                            "SELECT 1 FROM read_parquet(?, hive_partitioning=false) "
+                            "GROUP BY source_id, member_key HAVING COUNT(*) > 1 LIMIT 1",
+                            [str(path)],
+                        ).fetchone()
+                        if has_dup is not None:
+                            dup_key_found = True
+                    finally:
+                        con_dup.close()
             if dup_key_found:
                 _add_violation(f"{label}: duplicate (source_id, member_key) identity present")
 

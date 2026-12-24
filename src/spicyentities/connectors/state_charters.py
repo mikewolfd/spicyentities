@@ -434,17 +434,19 @@ def _assert_charters_privacy_and_tier2_invariants(output: ConnectorOutput) -> No
     """Fail-closed vectorized self-check enforcing Tier-2-only minting, zero private individuals, and valid charter IDs."""
     obs = output.entity_obs
     if obs.num_rows > 0:
-        if pc.any(pc.not_equal(obs["entity_kind"], "organization")).as_py():
+        if obs["entity_kind"].null_count > 0 or pc.any(pc.not_equal(obs["entity_kind"], "organization")).as_py():
             raise ValueError(
                 "guard:state-charter-no-private-individuals violated in entity_obs"
             )
-        if pc.any(pc.not_equal(obs["mint_tier"], "tier2_ref")).as_py():
+        if obs["mint_tier"].null_count > 0 or pc.any(pc.not_equal(obs["mint_tier"], "tier2_ref")).as_py():
             raise ValueError(
                 "StateChartersConnector MUST emit 100% tier2_ref entity_obs"
             )
         cids = obs["anchor_identifier"]
-        valid_id = pc.match_substring_regex(cids, STATE_CHARTER_ID_RE.pattern)
-        float_id = pc.match_substring_regex(cids, FLOAT_COERCED_CHARTER_RE.pattern)
+        if cids.null_count > 0:
+            raise ValueError("Invalid NULL state_charter_id in entity_obs")
+        valid_id = pc.fill_null(pc.match_substring_regex(cids, STATE_CHARTER_ID_RE.pattern), False)
+        float_id = pc.fill_null(pc.match_substring_regex(cids, FLOAT_COERCED_CHARTER_RE.pattern), True)
         bad_mask = pc.or_kleene(pc.invert(valid_id), float_id)
         if pc.any(bad_mask).as_py():
             bad_val = pc.filter(cids, bad_mask)[0].as_py()
@@ -452,22 +454,28 @@ def _assert_charters_privacy_and_tier2_invariants(output: ConnectorOutput) -> No
 
     rel = output.rel_claim
     if rel.num_rows > 0:
-        if pc.any(pc.not_equal(rel["subject_kind"], "organization")).as_py() or pc.any(
-            pc.not_equal(rel["object_kind"], "organization")
-        ).as_py():
+        if (
+            rel["subject_kind"].null_count > 0
+            or rel["object_kind"].null_count > 0
+            or pc.any(pc.not_equal(rel["subject_kind"], "organization")).as_py()
+            or pc.any(pc.not_equal(rel["object_kind"], "organization")).as_py()
+        ):
             raise ValueError(
                 "guard:state-charter-no-private-individuals violated in rel_claim"
             )
-        if pc.any(pc.not_equal(rel["subject_system"], "state_charter")).as_py() or pc.any(
-            pc.not_equal(rel["object_system"], "state_charter")
-        ).as_py():
+        if (
+            rel["subject_system"].null_count > 0
+            or rel["object_system"].null_count > 0
+            or pc.any(pc.not_equal(rel["subject_system"], "state_charter")).as_py()
+            or pc.any(pc.not_equal(rel["object_system"], "state_charter")).as_py()
+        ):
             raise ValueError(
                 "state_corporate_manager_of MUST connect state_charter -> state_charter"
             )
 
     jq = output.judgement_or_queue
     if jq.num_rows > 0:
-        if pc.any(pc.not_equal(jq["entity_kind"], "organization")).as_py():
+        if jq["entity_kind"].null_count > 0 or pc.any(pc.not_equal(jq["entity_kind"], "organization")).as_py():
             raise ValueError(
                 "guard:state-charter-no-private-individuals violated in judgement_or_queue"
             )
@@ -576,6 +584,8 @@ class StateChartersConnector:
 
         ctx.scratch_dir.mkdir(parents=True, exist_ok=True)
         tmp_db = ctx.scratch_dir / "state_charters.duckdb"
+        tmp_db.unlink(missing_ok=True)
+        Path(f"{tmp_db}.wal").unlink(missing_ok=True)
         tmp_spill = ctx.scratch_dir / "duckdb_spill"
         tmp_spill.mkdir(parents=True, exist_ok=True)
         con = duckdb.connect(str(tmp_db))
@@ -663,11 +673,47 @@ class StateChartersConnector:
                     f"Invalid or float-coerced state_charter_id: {bad_cid_row[0]!r}"
                 )
 
-            # Deduplicate deterministically by state_charter_id and compute exact normalized_sql(legal_name).
+            # Deduplicate deterministically by state_charter_id using spillable MIN(struct_pack(...))
+            # (avoiding DuckDB window-buffer OOM on 10M+ charters) and compute exact normalized_sql(legal_name).
             norm_expr = normalized_sql("legal_name")
             con.execute(
                 f"""
                 CREATE TABLE dedup_charters AS
+                WITH winners AS (
+                    SELECT
+                        state_charter_id,
+                        MIN(struct_pack(
+                            k_name := legal_name,
+                            k_loc := source_locator_json,
+                            k_sha := _pin_sha256,
+                            jurisdiction := jurisdiction,
+                            charter_number_raw := charter_number_raw,
+                            status_norm := status_norm,
+                            formation_date := formation_date,
+                            dissolution_date := dissolution_date,
+                            release_date := release_date,
+                            registered_agent_name_raw := registered_agent_name_raw,
+                            registered_agent_name_norm := registered_agent_name_norm
+                        )) AS w
+                    FROM raw_charters
+                    WHERE state_charter_id <> '' AND legal_name <> ''
+                    GROUP BY state_charter_id
+                ),
+                flat AS (
+                    SELECT
+                        state_charter_id,
+                        w.jurisdiction AS jurisdiction,
+                        w.charter_number_raw AS charter_number_raw,
+                        w.k_name AS legal_name,
+                        w.status_norm AS status_norm,
+                        w.formation_date AS formation_date,
+                        w.dissolution_date AS dissolution_date,
+                        w.release_date AS release_date,
+                        w.registered_agent_name_raw AS registered_agent_name_raw,
+                        w.registered_agent_name_norm AS registered_agent_name_norm,
+                        w.k_sha AS _pin_sha256
+                    FROM winners
+                )
                 SELECT
                     state_charter_id,
                     jurisdiction,
@@ -681,12 +727,7 @@ class StateChartersConnector:
                     registered_agent_name_raw,
                     registered_agent_name_norm,
                     _pin_sha256
-                FROM raw_charters
-                WHERE state_charter_id <> '' AND legal_name <> ''
-                QUALIFY ROW_NUMBER() OVER (
-                    PARTITION BY state_charter_id
-                    ORDER BY legal_name ASC, source_locator_json ASC, _pin_sha256 ASC
-                ) = 1
+                FROM flat
                 """
             )
 
@@ -1060,9 +1101,10 @@ class StateChartersConnector:
                             dc.norm_name,
                             COUNT(*) AS hit_cnt,
                             MIN(dc.state_charter_id) AS single_cid,
+                            BOOL_AND(ac.cid IS NOT NULL) AS single_admitted,
                             LIST(dc.state_charter_id ORDER BY dc.state_charter_id)[:5] AS sample_cids
                         FROM dedup_charters AS dc
-                        JOIN admitted_cids AS ac ON ac.cid = dc.state_charter_id
+                        LEFT JOIN admitted_cids AS ac ON ac.cid = dc.state_charter_id
                         WHERE dc.status_norm = 'active' AND dc.norm_name <> ''
                         GROUP BY dc.jurisdiction, dc.norm_name
                         """
@@ -1082,6 +1124,7 @@ class StateChartersConnector:
                             exp_c.state_charter_id AS exp_resolved_cid,
                             ajn.hit_cnt,
                             ajn.single_cid,
+                            ajn.single_admitted,
                             ajn.sample_cids
                         FROM filt_managers AS m
                         JOIN dedup_charters AS mc ON mc.state_charter_id = m.managed_cid
@@ -1115,6 +1158,7 @@ class StateChartersConnector:
                         exp_resolved_cid,
                         hit_cnt,
                         single_cid,
+                        single_admitted,
                         sample_cids,
                     ) in resolved_rows:
                         mloc = (
@@ -1126,7 +1170,7 @@ class StateChartersConnector:
                             if exp_resolved_cid:
                                 resolved_mgr_cid = str(exp_resolved_cid)
                         else:
-                            if hit_cnt == 1 and single_cid:
+                            if hit_cnt == 1 and single_cid and single_admitted:
                                 resolved_mgr_cid = str(single_cid)
                             elif hit_cnt and hit_cnt > 1:
                                 handle = mention_identifier(

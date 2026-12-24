@@ -162,14 +162,245 @@ def _tarjan_cycle_nodes(edges: list[tuple[str, str]]) -> set[str]:
     return cycle_nodes
 
 
+def _normalize_external_id(scheme: str, raw: object) -> str:
+    val = str(raw or "").strip()
+    if not val:
+        return ""
+    if scheme == "bioguide":
+        return val.upper()
+    if scheme == "wikidata":
+        if "/" in val:
+            val = val.rstrip("/").rsplit("/", 1)[-1]
+        return val.upper()
+    if scheme == "votesmart":
+        digits = re.sub(r"\D+", "", val)
+        return digits
+    if scheme == "ballotpedia":
+        if "ballotpedia.org/" in val.lower():
+            val = val.split("ballotpedia.org/", 1)[-1].strip("/")
+        return val.replace(" ", "_")
+    return val
+
+
+_GENERATIONAL_SUFFIXES: frozenset[str] = frozenset(
+    {"jr", "sr", "ii", "iii", "iv", "v", "vi"}
+)
+_HONORIFIC_PREFIXES: frozenset[str] = frozenset(
+    {"rep", "sen", "gov", "dr", "hon", "mr", "mrs", "ms", "prof", "rev", "del", "asm"}
+)
+_NICKNAME_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset({"william", "will", "bill", "billy", "willie", "liam"}),
+    frozenset({"robert", "rob", "bob", "bobby", "robbie", "bert", "beto"}),
+    frozenset({"james", "jim", "jimmy", "jamie"}),
+    frozenset({"john", "johnny", "jack", "jon"}),
+    frozenset({"jonathan", "jon", "johnny", "nathan"}),
+    frozenset({"michael", "mike", "mikey", "mick"}),
+    frozenset({"richard", "rich", "rick", "ricky", "dick", "richie"}),
+    frozenset({"charles", "charlie", "chuck", "chas"}),
+    frozenset({"edward", "ed", "eddie", "ted", "teddy", "ned"}),
+    frozenset({"theodore", "ted", "teddy", "theo"}),
+    frozenset({"thomas", "tom", "tommy"}),
+    frozenset({"joseph", "joe", "joey"}),
+    frozenset({"daniel", "dan", "danny"}),
+    frozenset({"david", "dave", "davy"}),
+    frozenset({"christopher", "chris"}),
+    frozenset({"matthew", "matt"}),
+    frozenset({"patrick", "pat", "paddy"}),
+    frozenset({"patricia", "pat", "patty", "patti", "trish", "tricia"}),
+    frozenset({"elizabeth", "liz", "lizzy", "beth", "betsy", "betty", "eliza", "libby"}),
+    frozenset({"margaret", "meg", "peggy", "maggie", "marge", "margie", "greta"}),
+    frozenset({"katherine", "catherine", "kathryn", "kate", "katie", "kathy", "cathy", "kit"}),
+    frozenset({"susan", "suzanne", "sue", "susie", "suzy"}),
+    frozenset({"anthony", "tony"}),
+    frozenset({"nicholas", "nick", "nicky"}),
+    frozenset({"stephen", "steven", "steve", "stevie"}),
+    frozenset({"gregory", "greg"}),
+    frozenset({"jeffrey", "geoffrey", "jeff", "geoff"}),
+    frozenset({"kenneth", "ken", "kenny"}),
+    frozenset({"lawrence", "laurence", "larry"}),
+    frozenset({"ronald", "ron", "ronnie"}),
+    frozenset({"donald", "don", "donnie"}),
+    frozenset({"francis", "frank", "frankie"}),
+    frozenset({"albert", "alan", "allan", "alexander", "al"}),
+    frozenset({"alexander", "alexandra", "alex", "sandy", "lex"}),
+    frozenset({"andrew", "andy", "drew"}),
+    frozenset({"samuel", "samantha", "sam", "sammy"}),
+    frozenset({"benjamin", "ben", "benny"}),
+    frozenset({"joshua", "josh"}),
+    frozenset({"nathaniel", "nathan", "nate"}),
+    frozenset({"peter", "pete"}),
+    frozenset({"philip", "phillip", "phil"}),
+    frozenset({"raymond", "ray"}),
+    frozenset({"timothy", "tim", "timmy"}),
+    frozenset({"deborah", "debra", "deb", "debbie", "debby"}),
+    frozenset({"jennifer", "jen", "jenny"}),
+    frozenset({"kimberly", "kim"}),
+    frozenset({"rebecca", "becky", "becca"}),
+    frozenset({"cynthia", "cindy"}),
+    frozenset({"victoria", "vicky", "vicki", "tori"}),
+    frozenset({"sandra", "sandy"}),
+    frozenset({"pamela", "pam"}),
+    frozenset({"barbara", "barb", "barbie", "babs"}),
+    frozenset({"valerie", "val"}),
+    frozenset({"amanda", "mandy"}),
+    frozenset({"abigail", "abby", "gail"}),
+    frozenset({"christine", "christina", "chris", "christy", "tina"}),
+    frozenset({"stephanie", "steph"}),
+    frozenset({"martin", "marty"}),
+    frozenset({"gerald", "jerome", "gerry", "jerry"}),
+    frozenset({"henry", "harry", "hank"}),
+    frozenset({"bernard", "bernie"}),
+    frozenset({"frederick", "fred", "freddie"}),
+    frozenset({"harold", "hal", "harry"}),
+    frozenset({"jacob", "jake"}),
+    frozenset({"leonard", "len", "lenny"}),
+    frozenset({"louis", "lewis", "lou", "louie"}),
+    frozenset({"mitchell", "mitch"}),
+    frozenset({"randall", "randy"}),
+    frozenset({"russell", "russ"}),
+    frozenset({"vincent", "vince"}),
+    frozenset({"walter", "walt"}),
+    frozenset({"wesley", "wes"}),
+    frozenset({"zachary", "zac", "zach"}),
+    frozenset({"douglas", "doug"}),
+    frozenset({"bradley", "brad"}),
+    frozenset({"curtis", "curt"}),
+    frozenset({"dennis", "denny"}),
+    frozenset({"eugene", "gene"}),
+    frozenset({"howard", "howie"}),
+    frozenset({"matthew", "mathew", "matt"}),
+    frozenset({"phillip", "philip", "phil"}),
+    frozenset({"roger", "rodger"}),
+    frozenset({"scott", "scotty"}),
+    frozenset({"terry", "terence", "terrence", "theresa"}),
+    frozenset({"virginia", "ginny"}),
+    frozenset({"judith", "judy"}),
+    frozenset({"dorothy", "dot", "dottie"}),
+    frozenset({"eleanor", "ellie", "nora"}),
+    frozenset({"ann", "anne", "annie", "nancy"}),
+    frozenset({"mary", "molly", "polly"}),
+    frozenset({"rafael", "ralph"}),
+)
+_NICKNAME_MAP: dict[str, set[str]] = {}
+for _grp in _NICKNAME_GROUPS:
+    for _tok in _grp:
+        _NICKNAME_MAP.setdefault(_tok, set()).update(_grp)
+
+
+def _split_name_parts(raw_name: str) -> tuple[list[str], str | None]:
+    """Return ``(core_tokens_without_honorific_or_suffix, generational_suffix_or_none)``."""
+    toks = normalize_name(raw_name).split()
+    while toks and toks[0] in _HONORIFIC_PREFIXES:
+        toks = toks[1:]
+    suffix: str | None = None
+    while toks and toks[-1] in _GENERATIONAL_SUFFIXES:
+        suffix = toks[-1]
+        toks = toks[:-1]
+    return toks, suffix
+
+
+def _given_tokens_match(tok_a: str, tok_b: str) -> bool:
+    if not tok_a or not tok_b:
+        return False
+    if tok_a == tok_b:
+        return True
+    if (len(tok_a) == 1 or len(tok_b) == 1) and tok_a[0] == tok_b[0]:
+        return True
+    if tok_b in _NICKNAME_MAP.get(tok_a, ()):
+        return True
+    # Allow clean prefix match on >= 4-char stems (e.g. "alex" / "alexander", "chris" / "christopher").
+    if len(tok_a) >= 4 and len(tok_b) >= 4 and (
+        tok_a.startswith(tok_b) or tok_b.startswith(tok_a)
+    ):
+        return True
+    return False
+
+
+def _single_name_pair_compatible(name_a: str, name_b: str) -> bool:
+    toks_a, suf_a = _split_name_parts(name_a)
+    toks_b, suf_b = _split_name_parts(name_b)
+    if len(toks_a) < 2 or len(toks_b) < 2:
+        return False
+    if suf_a and suf_b and suf_a != suf_b:
+        return False
+
+    # Surname check: exact final token OR compound/hyphenated surname overlap (last 2 non-first tokens).
+    surnames_a = {toks_a[-1]} | (set(toks_a[1:]) if len(toks_a) >= 3 else set())
+    surnames_b = {toks_b[-1]} | (set(toks_b[1:]) if len(toks_b) >= 3 else set())
+    last_match = toks_a[-1] == toks_b[-1]
+    compound_surname_match = bool(
+        (toks_a[-1] in surnames_b or toks_b[-1] in surnames_a)
+        and (len(toks_a) >= 3 or len(toks_b) >= 3)
+    )
+    if not (last_match or compound_surname_match):
+        return False
+
+    # Given/middle name check: compare given-name pool (all tokens before final surname,
+    # excluding single-char initials unless paired with exact initial match).
+    given_a = toks_a[:-1]
+    given_b = toks_b[:-1]
+    for ga in given_a:
+        for gb in given_b:
+            if _given_tokens_match(ga, gb):
+                return True
+    return False
+
+
+def _person_match_compatible(
+    *,
+    os_name: str,
+    os_aliases: tuple[str, ...],
+    os_birth_year: int | None,
+    base_norm_name: str,
+    base_aliases: tuple[str, ...],
+    base_birth_year: int | None,
+) -> bool:
+    """Hardened person sanity guard for OpenStates external-ID matches.
+
+    Supports generational suffixes, nicknames, middle-name usage, compound surnames, and
+    other_names/entity_labels aliases while blocking father/son birth-year conflicts and
+    mis-assigned external IDs pointing to unrelated people!
+    """
+    if (
+        os_birth_year is not None
+        and base_birth_year is not None
+        and abs(os_birth_year - base_birth_year) > 1
+    ):
+        return False
+
+    # Check conflicting generational suffixes between canonical names when birth years don't confirm same person.
+    _, os_suf = _split_name_parts(os_name)
+    _, base_suf = _split_name_parts(base_norm_name)
+    if (
+        os_suf
+        and base_suf
+        and os_suf != base_suf
+        and not (
+            os_birth_year is not None
+            and base_birth_year is not None
+            and abs(os_birth_year - base_birth_year) <= 1
+        )
+    ):
+        return False
+
+    os_names = (os_name, *os_aliases)
+    base_names = (base_norm_name, *base_aliases)
+    for na in os_names:
+        for nb in base_names:
+            if _single_name_pair_compatible(na, nb):
+                return True
+    return False
+
+
 def _probe_base_external_people(
     base_tables: Mapping[str, Path],
-) -> dict[tuple[str, str], tuple[str, str, str, str, str]]:
-    """Map ``(external_system, external_id) -> (resolved_person_id, normalized_name, primary_role, primary_sys, primary_id)``
-    for redirect-resolved active publishable non-judicial base people (full Daniel Anderl multi-ID exclusion)."""
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Map ``(external_system, normalized_external_id) -> person metadata`` for redirect-resolved
+    active/inactive publishable non-judicial base people (full Daniel Anderl multi-ID exclusion)."""
     people_path = base_tables.get("linked/people")
     ids_path = base_tables.get("linked/entity-identifiers")
     redir_path = base_tables.get("linked/entity-redirects")
+    labels_path = base_tables.get("linked/entity-labels")
     if (
         not people_path
         or not ids_path
@@ -188,6 +419,29 @@ def _probe_base_external_people(
         else:
             redir_join = ""
             resolved_pid = "i.person_id"
+
+        aliases_by_pid: dict[str, list[str]] = {}
+        if labels_path and Path(labels_path).is_file():
+            _register_parquet_literal(con, "b_labels", Path(labels_path))
+            if redir_path and Path(redir_path).is_file():
+                lbl_sql = """
+                    SELECT COALESCE(r.current_id, l.entity_id) AS pid, l.label
+                    FROM b_labels AS l
+                    LEFT JOIN b_redir AS r ON r.superseded_id = l.entity_id
+                    WHERE l.entity_kind = 'person' AND l.label IS NOT NULL
+                """
+            else:
+                lbl_sql = """
+                    SELECT entity_id AS pid, label
+                    FROM b_labels
+                    WHERE entity_kind = 'person' AND label IS NOT NULL
+                """
+            for pid_l, lbl in con.execute(lbl_sql).fetchall():
+                if pid_l and lbl:
+                    aliases_by_pid.setdefault(str(pid_l), []).append(str(lbl))
+
+        p_cols = {str(r[0]).lower() for r in con.execute("DESCRIBE b_people").fetchall()}
+        byear_expr = "p.birth_year" if "birth_year" in p_cols else "NULL::BIGINT AS birth_year"
         rows = con.execute(
             f"""
             WITH resolved_ids AS (
@@ -206,7 +460,8 @@ def _probe_base_external_people(
                 WHERE source_system IN ('fjc', 'courtlistener_person', 'scdb_justice')
             )
             SELECT ri.source_system, ri.source_identifier, p.person_id, p.normalized_name,
-                   p.primary_role, prim.source_system AS prim_sys, prim.source_identifier AS prim_id
+                   p.primary_role, {byear_expr}, prim.source_system AS prim_sys,
+                   prim.source_identifier AS prim_id
             FROM resolved_ids AS ri
             JOIN b_people AS p ON p.person_id = ri.resolved_person_id
             JOIN resolved_ids AS prim
@@ -217,26 +472,29 @@ def _probe_base_external_people(
               AND ri.source_system IN ('bioguide', 'wikidata', 'votesmart', 'ballotpedia')
             """
         ).fetchall()
-        result: dict[tuple[str, str], tuple[str, str, str, str, str]] = {}
-        for sys_name, ident, pid, norm_name, role, prim_sys, prim_id in rows:
-            result[(str(sys_name), str(ident))] = (
-                str(pid),
-                str(norm_name or ""),
-                str(role or ""),
-                str(prim_sys),
-                str(prim_id),
-            )
+        result: dict[tuple[str, str], dict[str, Any]] = {}
+        for sys_name, ident, pid, norm_name, role, byear, prim_sys, prim_id in rows:
+            scheme = str(sys_name)
+            norm_id = _normalize_external_id(scheme, ident)
+            if not norm_id:
+                continue
+            pid_s = str(pid)
+            result[(scheme, norm_id)] = {
+                "person_id": pid_s,
+                "normalized_name": str(norm_name or ""),
+                "primary_role": str(role or ""),
+                "birth_year": int(byear) if byear is not None else None,
+                "primary_system": str(prim_sys),
+                "primary_identifier": str(prim_id),
+                "aliases": tuple(sorted(set(aliases_by_pid.get(pid_s, ())))),
+            }
         return result
     finally:
         con.close()
 
 
 def _surname_compatible(name_a: str, name_b: str) -> bool:
-    toks_a = normalize_name(name_a).split()
-    toks_b = normalize_name(name_b).split()
-    if not toks_a or not toks_b:
-        return False
-    return toks_a[-1] == toks_b[-1] and toks_a[0][0] == toks_b[0][0]
+    return _single_name_pair_compatible(name_a, name_b)
 
 
 @dataclass(frozen=True, slots=True)
@@ -244,10 +502,11 @@ class OpenStatesConnector:
     """Declarative Wave 3D connector for OpenStates CC0-1.0 50-state legislatures."""
 
     name: str = "openstates"
-    version: str = "3d.1.0"
+    version: str = "3d.2.0"
     export_tier: ExportTier = "public_clean"
     mint_tier: MintTier = "tier1_minted"
     defer_unverified_crosslinks: bool = False
+    emit_judgements: bool = True
     statutory_wall_attestation: StatutoryWallAttestation = field(
         default_factory=lambda: StatutoryWallAttestation(
             excludes_52_usc_30111_a_4=True,
@@ -486,27 +745,39 @@ class OpenStatesConnector:
             if not OCD_PERSON_RE.fullmatch(pid) or not name:
                 continue
             ext_map = json.loads(ext_json or "{}")
+            other_names = tuple(
+                str(a).strip() for a in json.loads(other_json or "[]") if str(a or "").strip()
+            )
+            byear_int = int(birth_year_raw) if birth_year_raw is not None else None
             compatible_hits: list[tuple[str, str, str, str, str, str]] = []
             unmatched_ext: list[tuple[str, str]] = []
             for scheme in _EXTERNAL_ID_SYSTEMS:
                 for ext_val in ext_map.get(scheme, ()):
-                    val = str(ext_val).strip()
-                    if not val:
+                    raw_val = str(ext_val).strip()
+                    norm_val = _normalize_external_id(scheme, raw_val)
+                    if not raw_val or not norm_val:
                         continue
-                    base_hit = base_ext_people.get((scheme, val))
-                    if base_hit is not None and _surname_compatible(name, base_hit[1]):
+                    base_hit = base_ext_people.get((scheme, norm_val))
+                    if base_hit is not None and _person_match_compatible(
+                        os_name=name,
+                        os_aliases=other_names,
+                        os_birth_year=byear_int,
+                        base_norm_name=base_hit["normalized_name"],
+                        base_aliases=base_hit["aliases"],
+                        base_birth_year=base_hit["birth_year"],
+                    ):
                         compatible_hits.append(
                             (
                                 scheme,
-                                val,
-                                base_hit[0],
-                                base_hit[1],
-                                base_hit[3],
-                                base_hit[4],
+                                norm_val,
+                                base_hit["person_id"],
+                                base_hit["normalized_name"],
+                                base_hit["primary_system"],
+                                base_hit["primary_identifier"],
                             )
                         )
                     else:
-                        unmatched_ext.append((scheme, val))
+                        unmatched_ext.append((scheme, raw_val))
             distinct_base_pids = {h[2] for h in compatible_hits}
             if len(distinct_base_pids) == 1:
                 base_pid_claimants.setdefault(
@@ -516,9 +787,7 @@ class OpenStatesConnector:
                 {
                     "pid": pid,
                     "name": name,
-                    "birth_year": int(birth_year_raw)
-                    if birth_year_raw is not None
-                    else None,
+                    "birth_year": byear_int,
                     "other_json": other_json,
                     "st_raw": st_raw,
                     "rec_status": rec_status,
@@ -591,32 +860,33 @@ class OpenStatesConnector:
                         "evidence_locator": loc,
                     }
                 )
-                for scheme, val, _bpid, base_norm_name, _ps, _pi in compatible_hits:
-                    ext_loc = f"spicy-regs:openstates_people@sha256:{people_sha}#{_compact_json({'ocd_person_id': pid, 'scheme': scheme, 'id': val})}"
-                    jq_rows.append(
-                        {
-                            "record_kind": "judgement",
-                            "entity_kind": "person",
-                            "left_source_system": "ocd_person",
-                            "left_source_identifier": pid,
-                            "right_source_system": scheme,
-                            "right_source_identifier": val,
-                            "verdict_or_proposed": "positive",
-                            "evidence_grade": "E3",
-                            "method_version": OPENSTATES_METHOD_VERSION,
-                            "actor": OPENSTATES_ACTOR,
-                            "created_at": now_utc,
-                            "retracted_at": None,
-                            "rationale_or_detail": f"OpenStates explicit {scheme}={val} corroborated by compatible name ({name!r} ~ {base_norm_name!r})",
-                            "audience": "publishable",
-                            "category": None,
-                            "reason": None,
-                            "locator": ext_loc,
-                            "disposition": None,
-                            "ruling": None,
-                            "source_sha256": people_sha,
-                        }
-                    )
+                if self.emit_judgements:
+                    for scheme, val, _bpid, base_norm_name, _ps, _pi in compatible_hits:
+                        ext_loc = f"spicy-regs:openstates_people@sha256:{people_sha}#{_compact_json({'ocd_person_id': pid, 'scheme': scheme, 'id': val})}"
+                        jq_rows.append(
+                            {
+                                "record_kind": "judgement",
+                                "entity_kind": "person",
+                                "left_source_system": "ocd_person",
+                                "left_source_identifier": pid,
+                                "right_source_system": scheme,
+                                "right_source_identifier": val,
+                                "verdict_or_proposed": "positive",
+                                "evidence_grade": "E3",
+                                "method_version": OPENSTATES_METHOD_VERSION,
+                                "actor": OPENSTATES_ACTOR,
+                                "created_at": now_utc,
+                                "retracted_at": None,
+                                "rationale_or_detail": f"OpenStates explicit {scheme}={val} corroborated by compatible name ({name!r} ~ {base_norm_name!r})",
+                                "audience": "publishable",
+                                "category": None,
+                                "reason": None,
+                                "locator": ext_loc,
+                                "disposition": None,
+                                "ruling": None,
+                                "source_sha256": people_sha,
+                            }
+                        )
             else:
                 # Mint fresh Tier-1 state_legislator (or executive_official for executive/ bucket) anchored on ocd_person.
                 label_anchor_sys, label_anchor_id = "ocd_person", pid

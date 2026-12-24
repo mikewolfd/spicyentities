@@ -31,9 +31,10 @@ import os
 import shutil
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 from uuid import uuid4
 
@@ -98,7 +99,6 @@ from spicyentities.ledger import (
     Ledger,
     LedgerIndex,
     lookup_ledger_anchors,
-    mint_reference_id,
     mint_reference_ids_batch,
 )
 from spicyentities.names import NAME_RULE, normalized_sql
@@ -173,6 +173,12 @@ _NON_IDENTITY_HOLD_CATEGORIES: frozenset[str] = frozenset({
     "ct-disclosure-unverified-held",
     "schedule-r-ein-hygiene",
     "schedule-r-unsupported-anchor",
+    "cross-connector-name-state",
+    "state-charter-merger-cycle",
+    # Wave C non-identity hold categories (aligned with wavec_registry.WAVEC_NON_IDENTITY_HOLD_CATEGORIES).
+    "irs990-self-grant",
+    "lda-target-agency-unmapped",
+    "reg-comments-agency-unmapped",
 })
 
 # `relationship-source-conflict` (including `[held-same-name]` parent edges) stays
@@ -221,6 +227,9 @@ class EngineOptions:
     include_enclave_sources: bool = False
     allow_tier2_mint: bool = True
     run_precision_gate: bool = True
+    two_phase: bool = True
+    run_phase2_reconciliation: bool = False
+    org_audit_receipts: Any = None
     input_pins: Mapping[str, ConnectorInputPin] | None = None
     connector_input_pins: Mapping[str, Mapping[str, ConnectorInputPin]] | None = None
 
@@ -229,7 +238,13 @@ class EngineOptions:
             raise ConnectorEngineError(
                 f"EngineOptions.as_of must be a datetime.date (not datetime), got {type(self.as_of).__name__}"
             )
-        for flag_name in ("include_enclave_sources", "allow_tier2_mint", "run_precision_gate"):
+        for flag_name in (
+            "include_enclave_sources",
+            "allow_tier2_mint",
+            "run_precision_gate",
+            "two_phase",
+            "run_phase2_reconciliation",
+        ):
             if not isinstance(getattr(self, flag_name), bool):
                 raise ConnectorEngineError(
                     f"EngineOptions.{flag_name} must be a bool, got {type(getattr(self, flag_name)).__name__}"
@@ -1038,6 +1053,90 @@ def _resolve_connector_input_pins(
     return resolved
 
 
+# Two-phase cross-connector orchestration ordering (J0-1):
+# Phase 0 (1A): authoritative spine/ID-minters (sec_edgar_spine, gleif_rr, cms-owners,
+#               sec-capital-markets, irs990-schedule-r, openstates, usac_erate, epa_tri, Wave 2...)
+# Phase 1 (1B): downstream cross-linkers consuming Phase-1A CIKs & GLEIF RA IDs
+#               (pudl_ex21, state_charters, odf_state_charters_enclave)
+# Phase 2:      post-Wave-3/4A full-catalog reconciliation & ER cascade
+#               (cross-connector-reconcile, er-cascade)
+_PHASE1B_CONNECTOR_NAMES: frozenset[str] = frozenset(
+    {"pudl_ex21", "state_charters", "odf_state_charters_enclave"}
+)
+_PHASE2_CONNECTOR_NAMES: frozenset[str] = frozenset(
+    {"cross-connector-reconcile", "er-cascade"}
+)
+
+
+def connector_phase(connector: ConnectorSpec | str) -> int:
+    """Return execution phase ``0`` (1A spine/ID-minter), ``1`` (1B cross-linkers), or ``2`` (reconcile/ER).
+
+    Non-ID-minting judgement/reconciliation connectors (``identifier_systems == ()``) execute in
+    Phase 2 alongside ``er-cascade`` so concurrent ``open_held_keys`` quarantine stays intact
+    while Phase 1A spine/ID-minters always materialize ahead of Phase 1B & Phase 2.
+    """
+    name = connector if isinstance(connector, str) else connector.name
+    if name in _PHASE2_CONNECTOR_NAMES:
+        return 2
+    if name in _PHASE1B_CONNECTOR_NAMES:
+        return 1
+    if not isinstance(connector, str) and not connector.identifier_systems:
+        return 2
+    return 0
+
+
+def _propagate_shared_per_connector_pins(
+    per_connector_pins: Mapping[str, Mapping[str, ConnectorInputPin]],
+) -> dict[str, dict[str, ConnectorInputPin]]:
+    """Propagate shared live GLEIF pins from ``gleif_rr`` to ``sec-capital-markets`` and ``banks-fdic-lei-sam``."""
+    out: dict[str, dict[str, ConnectorInputPin]] = {
+        k: dict(v) for k, v in per_connector_pins.items()
+    }
+    gleif_pins = out.get("gleif_rr")
+    if gleif_pins:
+        for target_conn, shared_keys in (
+            ("sec-capital-markets", ("gleif_lei2", "gleif_rr")),
+            ("banks-fdic-lei-sam", ("gleif_lei2",)),
+        ):
+            for key in shared_keys:
+                if key in gleif_pins and key not in out.get(target_conn, {}):
+                    out.setdefault(target_conn, {})[key] = gleif_pins[key]
+    return out
+
+
+def _make_intermediate_base_snapshot(
+    original_base: VerifiedBaseSnapshot,
+    phase_dir: Path,
+    phase_res: EngineBuildResult,
+) -> VerifiedBaseSnapshot:
+    """Wrap an intermediate phase output as a ``VerifiedBaseSnapshot`` for the next phase.
+
+    Preserves the ORIGINAL ``prior_judgements``, ``prior_review_queue``, and ``seed_manifest``
+    verbatim while exposing the newly materialized ``tables/``, ``l1_holder_index.parquet``,
+    and accumulated ``source_specs``!
+    """
+    next_tables = MappingProxyType(
+        {
+            alias: phase_res.tables_dir / f"{alias}.parquet"
+            for alias in sorted(original_base.tables)
+        }
+    )
+    next_manifest = replace(
+        original_base.manifest,
+        source_specs=tuple(dict(s) for s in phase_res.source_specs),
+    )
+    return VerifiedBaseSnapshot(
+        snapshot_dir=phase_dir,
+        manifest=next_manifest,
+        catalog_dir=original_base.catalog_dir,
+        tables=next_tables,
+        prior_judgements=original_base.prior_judgements,
+        prior_review_queue=original_base.prior_review_queue,
+        l1_holder_index=phase_res.l1_holder_index_path,
+        seed_manifest=original_base.seed_manifest,
+    )
+
+
 def run_connectors(
     base: VerifiedBaseSnapshot,
     connectors: Sequence[ConnectorSpec],
@@ -1050,6 +1149,10 @@ def run_connectors(
 ) -> EngineBuildResult:
     """Execute declarative connectors fail-closed against ``base`` using DuckDB/Arrow.
 
+    - Supports clean multi-phase cross-connector spine orchestration (``options.two_phase=True``):
+      Phase 1A spine/ID-minters materialize into an intermediate snapshot before Phase 1B
+      downstream cross-linkers (``pudl_ex21``, ``state_charters``) and Phase 2 reconcilers
+      (``cross-connector-reconcile``, ``er-cascade``) execute over the FULL catalog.
     - Never mutates ``ledger``; missing Tier-1 anchors raise ``UnissuedAnchorError``.
     - Enforces registration, export-tier, statutory-wall, Daniel Anderl, visual-review,
       and REF-035 no-grade-based multi-target tie-breaking gates fail-closed.
@@ -1065,15 +1168,25 @@ def run_connectors(
             f"EngineOptions.as_of must be a datetime.date (not datetime), got {options.as_of!r}"
         )
 
+    effective_connectors: list[ConnectorSpec] = list(connectors)
+    if options.run_phase2_reconciliation and not any(
+        c.name == "cross-connector-reconcile" for c in effective_connectors
+    ):
+        from spicyentities.er_cascade.runner import CrossConnectorReconciler
+
+        effective_connectors.append(
+            CrossConnectorReconciler(org_audit_receipts=options.org_audit_receipts)
+        )
+
     # Fast-path zero-connector parity: byte-copy L0/L1/L2/L3 + prior/* untouched.
-    if not connectors:
+    if not effective_connectors:
         return _run_zero_connectors(base, output_dir=output_dir)
 
     # ------------------------------------------------------------------
     # Stage 1: Registration & Attestation Gate (fail-closed pre-extract)
     # ------------------------------------------------------------------
     seen_names: set[str] = set()
-    for connector in connectors:
+    for connector in effective_connectors:
         violations = validate_connector_registration(
             connector,
             include_enclave_sources=options.include_enclave_sources,
@@ -1087,6 +1200,72 @@ def run_connectors(
             raise ConnectorRegistrationError(f"Duplicate connector name: {connector.name!r}")
         seen_names.add(connector.name)
 
+    if options.two_phase:
+        buckets: dict[int, list[ConnectorSpec]] = {0: [], 1: [], 2: []}
+        for conn in effective_connectors:
+            buckets[connector_phase(conn)].append(conn)
+        phase_groups = [grp for _, grp in sorted(buckets.items()) if grp]
+    else:
+        phase_groups = [effective_connectors]
+
+    if len(phase_groups) == 1:
+        return _run_connectors_single_phase(
+            base,
+            phase_groups[0],
+            output_dir=output_dir,
+            ledger=ledger,
+            options=options,
+            input_pins=input_pins,
+            connector_input_pins=connector_input_pins,
+        )
+
+    with tempfile.TemporaryDirectory(prefix="spicyentities-phases-") as phase_root_str:
+        phase_root = Path(phase_root_str)
+        cur_base = base
+        all_summaries: list[dict[str, Any]] = []
+        last_res: EngineBuildResult | None = None
+        for idx, group in enumerate(phase_groups):
+            is_last = idx == len(phase_groups) - 1
+            phase_out = output_dir if is_last else (phase_root / f"phase_{idx}")
+            phase_opts = replace(
+                options,
+                run_precision_gate=(options.run_precision_gate if is_last else False),
+                two_phase=False,
+                run_phase2_reconciliation=False,
+            )
+            res = _run_connectors_single_phase(
+                cur_base,
+                group,
+                output_dir=phase_out,
+                ledger=ledger,
+                options=phase_opts,
+                input_pins=input_pins,
+                connector_input_pins=connector_input_pins,
+            )
+            all_summaries.extend(res.connector_summaries)
+            last_res = res
+            if not is_last:
+                cur_base = _make_intermediate_base_snapshot(base, phase_out, res)
+        assert last_res is not None
+        return EngineBuildResult(
+            tables_dir=last_res.tables_dir,
+            source_specs=last_res.source_specs,
+            connector_summaries=tuple(all_summaries),
+            l1_holder_index_path=last_res.l1_holder_index_path,
+        )
+
+
+def _run_connectors_single_phase(
+    base: VerifiedBaseSnapshot,
+    connectors: Sequence[ConnectorSpec],
+    *,
+    output_dir: Path,
+    ledger: Ledger | LedgerIndex | Path,
+    options: EngineOptions,
+    input_pins: Mapping[str, ConnectorInputPin] | None = None,
+    connector_input_pins: Mapping[str, Mapping[str, ConnectorInputPin]] | None = None,
+) -> EngineBuildResult:
+    """Execute one phase of already-validated declarative connectors against ``base``."""
     # ------------------------------------------------------------------
     # Stage 2: Extract + Pin Verification + Schema & Statutory Layer 1/2
     # ------------------------------------------------------------------
@@ -1146,6 +1325,9 @@ def run_connectors(
                         f"connector_input_pins[{cname!r}] must be a Mapping, got {type(cmap).__name__}"
                     )
                 merged_per_connector_pins.setdefault(cname, {}).update(cmap)
+        merged_per_connector_pins = _propagate_shared_per_connector_pins(
+            merged_per_connector_pins
+        )
 
         with tempfile.TemporaryDirectory(prefix="spicyentities-connectors-") as run_scratch:
             run_scratch_path = Path(run_scratch)
@@ -2825,7 +3007,12 @@ def run_connectors(
             con.execute(
                 """
                 CREATE TABLE _lbl_winners AS
-                SELECT MIN(struct_pack(p := _prio, rn := _rn)).rn AS win_rn
+                SELECT MIN(struct_pack(
+                    p := _prio,
+                    vf := COALESCE(CAST(valid_from AS VARCHAR), ''),
+                    vt := COALESCE(CAST(valid_through AS VARCHAR), ''),
+                    rn := _rn
+                )).rn AS win_rn
                 FROM _lbl_combined
                 GROUP BY entity_id, label_kind, label, tenure
                 """
@@ -3334,7 +3521,14 @@ def run_connectors(
             con.execute(
                 """
                 CREATE TABLE _new_l1_winners AS
-                SELECT MIN(_rn) AS win_rn FROM _new_l1_raw GROUP BY claim_id
+                SELECT MIN(struct_pack(
+                    vf := COALESCE(CAST(valid_from AS VARCHAR), ''),
+                    vt := COALESCE(CAST(valid_through AS VARCHAR), ''),
+                    loc := COALESCE(locator, ''),
+                    rn := _rn
+                )).rn AS win_rn
+                FROM _new_l1_raw
+                GROUP BY claim_id
                 """
             )
             con.execute(

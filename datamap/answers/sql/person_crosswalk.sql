@@ -1,10 +1,14 @@
 -- Person crosswalk: each person with the identifiers current at $as_of (both validity bounds) projected from the identifier index.
+-- Publishable people project only publishable identifiers so internal-only witness revision holds or
+-- internal SEC reporting IDs never leak into public person_crosswalk exports.
 WITH current_ids AS (
-  SELECT person_id, source_system, source_identifier, audience
-  FROM entity_identifiers
-  WHERE entity_kind = 'person'
-    AND (valid_from IS NULL OR valid_from <= CAST($as_of AS DATE))
-    AND (valid_through IS NULL OR valid_through >= CAST($as_of AS DATE))
+  SELECT i.person_id, i.source_system, i.source_identifier
+  FROM entity_identifiers AS i
+  JOIN people AS p ON p.person_id = i.person_id
+  WHERE i.entity_kind = 'person'
+    AND (i.valid_from IS NULL OR i.valid_from <= CAST($as_of AS DATE))
+    AND (i.valid_through IS NULL OR i.valid_through >= CAST($as_of AS DATE))
+    AND (p.audience <> 'publishable' OR i.audience = 'publishable')
 ),
 projected AS (
   SELECT
@@ -16,9 +20,30 @@ projected AS (
     MIN(CASE WHEN source_system = 'fec_candidate' THEN source_identifier END) AS fec_candidate_id,
     MIN(CASE WHEN source_system = 'nppes' THEN source_identifier END) AS npi,
     MIN(CASE WHEN source_system = 'icpsr' THEN source_identifier END) AS icpsr_id,
-    COUNT(CASE WHEN audience = 'publishable' THEN source_identifier END) AS pub_identifier_count,
-    COUNT(source_identifier) AS all_identifier_count
+    COUNT(source_identifier) AS identifier_count
   FROM current_ids
+  GROUP BY person_id
+),
+extended_projected AS (
+  SELECT
+    person_id,
+    MIN(CASE WHEN source_system = 'ct_witness_appearance' THEN source_identifier END) AS ct_witness_appearance_key,
+    MIN(CASE WHEN source_system = 'lda_lobbyist' THEN source_identifier END) AS lda_lobbyist_id,
+    MIN(CASE WHEN source_system = 'sec_person' THEN source_identifier END) AS sec_person_cik,
+    MIN(CASE WHEN source_system = 'ocd_person' THEN source_identifier END) AS ocd_person_id,
+    MIN(CASE WHEN source_system = 'wikidata' THEN source_identifier END) AS wikidata_id,
+    MIN(CASE WHEN source_system = 'senate_nomination' THEN source_identifier END) AS senate_nomination_id,
+    MIN(CASE WHEN source_system = 'opm_plum_appointee' THEN source_identifier END) AS opm_plum_appointee_id
+  FROM current_ids
+  WHERE source_system IN (
+    'ct_witness_appearance',
+    'lda_lobbyist',
+    'sec_person',
+    'ocd_person',
+    'wikidata',
+    'senate_nomination',
+    'opm_plum_appointee'
+  )
   GROUP BY person_id
 ),
 fec_multi AS (
@@ -70,20 +95,25 @@ SELECT
   x.scdb_justice_id,
   x.fec_candidate_id,
   x.npi,
-  CASE WHEN p.audience = 'publishable'
-       THEN COALESCE(x.pub_identifier_count, CAST(0 AS BIGINT))
-       ELSE COALESCE(x.all_identifier_count, CAST(0 AS BIGINT))
-  END AS identifier_count,
+  COALESCE(x.identifier_count, CAST(0 AS BIGINT)) AS identifier_count,
   CASE WHEN snapshot.first_day IS NULL OR
             (snapshot.first_day = CAST($as_of AS DATE) AND snapshot.last_day = CAST($as_of AS DATE))
        THEN COALESCE(ac.affiliation_count, CAST(0 AS BIGINT)) END AS affiliation_count,
   x.icpsr_id,
   fm.fec_candidate_ids,
   COALESCE(array_length(fm.fec_candidate_ids) > 1, FALSE) AS has_multiple_fec_candidates,
-  im.icpsr_ids
+  im.icpsr_ids,
+  ex.ct_witness_appearance_key,
+  ex.lda_lobbyist_id,
+  ex.sec_person_cik,
+  ex.ocd_person_id,
+  ex.wikidata_id,
+  ex.senate_nomination_id,
+  ex.opm_plum_appointee_id
 FROM people AS p
 CROSS JOIN snapshot
 LEFT JOIN projected AS x ON x.person_id = p.person_id
+LEFT JOIN extended_projected AS ex ON ex.person_id = p.person_id
 LEFT JOIN fec_multi AS fm ON fm.person_id = p.person_id
 LEFT JOIN icpsr_multi AS im ON im.person_id = p.person_id
 LEFT JOIN affil_counts AS ac ON ac.person_id = p.person_id

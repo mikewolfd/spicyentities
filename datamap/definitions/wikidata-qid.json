@@ -1,0 +1,45 @@
+{
+  "description": "Wikidata item identifier (Q followed by digits) for a person, organization or institution.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^Q[1-9][0-9]*$"
+  },
+  "examples": [
+    "Q359442",
+    "Q170581",
+    "Q13371"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:entity:concept:wikidata-qid"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "once_per_entity"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "Merged items redirect to a surviving QID; follow the redirect before joining."
+    },
+    {
+      "vendor": "refspec",
+      "property": "resolver",
+      "value": "https://www.wikidata.org/wiki/$1"
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://www.wikidata.org/"
+    }
+  ]
+}

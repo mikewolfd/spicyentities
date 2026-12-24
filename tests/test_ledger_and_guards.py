@@ -123,19 +123,26 @@ def test_missing_anchor_points_at_issuance() -> None:
 
 
 def test_once_per_entity_systems_follow_the_refspec_multiplicity() -> None:
-    # E3 sections 6 and 14 (owner contract change 2026-12-05): opeid and regulations_gov_agency are multiple here
+    # E3 sections 6 and 14 (owner contract change 2026-12-05) + J0-3/J0-8 (2026-12-24):
+    # opeid, regulations_gov_agency, sec_adv_file (801-/802- adviser transitions), and npi
+    # (Type-2 org hospital subparts; clinician nppes remains once_per_entity) are multiple here
     # although RefSpec says once_per_entity (guards.MULTIPLICITY_OVERRIDES).
     from spicyentities.guards import MULTIPLICITY_OVERRIDES
 
     assert {s: definition_multiplicity(SYSTEM_DEFINITIONS[s]) for s in MULTIPLICITY_OVERRIDES} == dict.fromkeys(
         MULTIPLICITY_OVERRIDES, "once_per_entity")
-    assert dict(MULTIPLICITY_OVERRIDES) == {"opeid": "multiple", "regulations_gov_agency": "multiple"}
+    assert dict(MULTIPLICITY_OVERRIDES) == {
+        "opeid": "multiple",
+        "regulations_gov_agency": "multiple",
+        "sec_adv_file": "multiple",
+        "npi": "multiple",
+    }
     assert once_per_entity_systems() == (
         "bioguide", "bonica_rid", "cms_pac_id", "congressional_institution", "courtlistener_court",
         "courtlistener_person", "cspan", "fara_reg", "fcc_frn", "fdic_cert", "fec_committee", "fjc",
-        "google_entity_id", "govtrack", "ipeds_unitid", "lei", "lis", "maplight", "npi", "nppes",
+        "google_entity_id", "govtrack", "ipeds_unitid", "lei", "lis", "maplight", "nppes",
         "ocd_organization", "ocd_person", "ofac_uid", "opensecrets", "pacer_pcl_court", "pictorial", "ror",
-        "sam", "scdb_justice", "sec", "sec_adv_file", "sec_crd", "sec_person", "state_charter", "thomas",
+        "sam", "scdb_justice", "sec", "sec_crd", "sec_person", "state_charter", "thomas",
         "thomas_committee",
         "votesmart", "wikidata", "wikidata_org",
     )

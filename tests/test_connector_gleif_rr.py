@@ -639,12 +639,14 @@ def test_gleif_rr_conditions_kill6_crosswalks_cycles_and_duckdb_validator(
     ]
     assert ev_json["document_filing_period"] == ["2026-02-20T00:00:00Z", None]
 
-    # Condition 2: ENTITY_SUPPLIED_ONLY direct->ult stays internal_evidence_only!
-    assert len(int_rels) == 1
-    assert (int_rels[0]["subject_identifier"], int_rels[0]["object_identifier"]) == (
-        "7H6GLXDRUGQFU57RNE97",
-        "KB1H1DSPRFMYMCUFXT09",
-    )
+    # Condition 2: ENTITY_SUPPLIED_ONLY direct->ult AND entity-lapsed lei_lapsed->ult stay internal_evidence_only!
+    assert len(int_rels) == 2
+    assert {
+        (r["subject_identifier"], r["object_identifier"]) for r in int_rels
+    } == {
+        ("7H6GLXDRUGQFU57RNE97", "KB1H1DSPRFMYMCUFXT09"),
+        ("529900T8BM49AURSDO55", "KB1H1DSPRFMYMCUFXT09"),
+    }
 
     # Review queue checks: retired status hold + uncorroborated holds + 4 intra-SCC cycle holds!
     q_rows = out.judgement_or_queue.to_pylist()
@@ -657,7 +659,8 @@ def test_gleif_rr_conditions_kill6_crosswalks_cycles_and_duckdb_validator(
     )  # ENTITY_SUPPLIED_ONLY + LAPSED child
     assert len(q_by_ruling[RULING_PARENT_CYCLE_HELD]) == 4  # A->B, B->A, C->D, D->C
 
-    # Kill #6 & Crosswalks: composite gleif_ra_entity on all 3 non-cycle LEIs; fdic_cert ONLY on RA000744 bank!
+    # Kill #6 & Crosswalks: composite gleif_ra_entity on all 3 non-cycle LEIs + active US RA LEI (lei_lapsed);
+    # fdic_cert ONLY on RA000744 bank!
     id_claims = out.id_claim.to_pylist()
     ra_claims = {
         (c["anchor_identifier"], c["source_identifier"])
@@ -668,6 +671,7 @@ def test_gleif_rr_conditions_kill6_crosswalks_cycles_and_duckdb_validator(
         ("5493001KJTIIGC8Y1R12", "RA000744|US|3511"),
         ("7H6GLXDRUGQFU57RNE97", "RA000599|US-CO|3511"),
         ("KB1H1DSPRFMYMCUFXT09", "RA000665|US|3511"),
+        ("529900T8BM49AURSDO55", "RA000608|US|18839113"),
     }
     fdic_claims = [
         (c["anchor_identifier"], c["source_identifier"])
@@ -676,7 +680,7 @@ def test_gleif_rr_conditions_kill6_crosswalks_cycles_and_duckdb_validator(
     ]
     # ONLY RA000744 bank receives fdic_cert; CO SOS RA000599 and SEC RA000665 with bare "3511" are BLOCKED!
     assert fdic_claims == [("5493001KJTIIGC8Y1R12", "3511")]
-    # BIC & MIC attached; ZERO ISIN or OpenCorporates emitted under public_clean!
+    # BIC & MIC attached publishable; ZERO ISIN emitted by default; OC strictly internal_evidence_only (ODbL wall)!
     assert [
         (c["anchor_identifier"], c["source_identifier"])
         for c in id_claims
@@ -687,9 +691,11 @@ def test_gleif_rr_conditions_kill6_crosswalks_cycles_and_duckdb_validator(
         for c in id_claims
         if c["source_system"] == "mic"
     ] == [("KB1H1DSPRFMYMCUFXT09", "XNYS")]
-    assert all(
-        c["source_system"] not in {"isin", "oc", "opencorporates"} for c in id_claims
-    )
+    assert all(c["source_system"] != "isin" for c in id_claims)
+    oc_claims = [c for c in id_claims if c["source_system"] == "opencorporates_id"]
+    assert len(oc_claims) == 1
+    assert oc_claims[0]["audience"] == "internal_evidence_only"
+    assert oc_claims[0]["source_identifier"] == "us_co/3511"
 
 
 def test_gleif_rr_full_stage_1_to_4_run_connectors(
@@ -735,16 +741,16 @@ def test_gleif_rr_full_stage_1_to_4_run_connectors(
         build_res.tables_dir / "linked/organizations.parquet"
     ).to_pylist()
     gleif_orgs = [o for o in orgs if o["org_kind"] == "gleif_legal_entity"]
-    assert len(gleif_orgs) == 5  # child, direct, ult, cyc_b, cyc_c (all ref_org:*)
+    assert len(gleif_orgs) == 6  # child, direct, ult, cyc_b, cyc_c, active US RA lei_lapsed (all ref_org:*)
     assert all(o["org_id"].startswith("ref_org:") for o in gleif_orgs)
 
     rels = pq.read_table(
         build_res.tables_dir / "linked/entity-relationships.parquet"
     ).to_pylist()
     gleif_rels = [r for r in rels if r["asserted_by"] == "gleif:rr-cdf"]
-    assert len(gleif_rels) == 4
+    assert len(gleif_rels) == 5
     assert sum(1 for r in gleif_rels if r["audience"] == "publishable") == 3
-    assert sum(1 for r in gleif_rels if r["audience"] == "internal_evidence_only") == 1
+    assert sum(1 for r in gleif_rels if r["audience"] == "internal_evidence_only") == 2
 
 
 def test_stream_3b_fragment_manifest_integrity() -> None:

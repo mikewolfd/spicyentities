@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import json
 import re
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -66,7 +67,7 @@ from spicyentities.connector_spec import (
     verify_input_pin,
 )
 from spicyentities.connectors.ror_rels import tarjan_scc_cycle_map
-from spicyentities.names import normalize_name, normalized_sql
+from spicyentities.names import normalize_name, normalized_sql, registered_key
 from spicyentities.relationships import mention_identifier
 from spicyentities.statutory_agent_stoplist import (
     FANOUT_THRESHOLD,
@@ -78,18 +79,24 @@ from spicyentities.statutory_agent_stoplist import (
 STATE_CHARTERS_METHOD_VERSION = "state-charters-connector@1.0"
 STATE_CHARTERS_ACTOR = "connector:state-charters"
 STATE_CHARTERS_ASSERTER = "state-charter:corporate-officers"
+STATE_CHARTERS_MERGERS_ASSERTER = "state-charter:mergers"
 STATE_CHARTERS_ENCLAVE_METHOD_VERSION = "odf-state-charters-enclave@1.0"
 
 RULING_AGENT_COLLISION = "state-charter-agent-collision-held"
 RULING_MANAGER_AMBIGUOUS = "state-charter-manager-ambiguous-held"
 RULING_MANAGER_CYCLE = "state-charter-manager-cycle-held"
+RULING_MERGER_CYCLE = "state-charter-merger-cycle-held"
 
 STATE_CHARTER_ID_RE = re.compile(r"^US-[A-Z]{2}\|[A-Za-z0-9._-]{1,64}$")
 FLOAT_COERCED_CHARTER_RE = re.compile(r"^US-[A-Z]{2}\|[0-9]+\.0+$")
+_BIDI_AND_WS_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff\s]+")
 
 # Official GLEIF Registration Authority codes for covered U.S. State Secretaries of State.
 # Only exact <ra_code>|<jurisdiction>|<charter_number> matches in base entity_identifiers
-# may corroborate a state charter onto an existing Tier-1 spine org (zero bare-number merges!).
+# may corroborate a state charter onto an existing spine org (zero bare-number merges!).
+# Verified against live GLEIF Level-1 lei_entities.parquet:
+#   US-CO=RA000599, US-CT=RA000600, US-DE=RA000602, US-FL=RA000603, US-NY=RA000628,
+#   US-OR=RA000631, US-PA=RA000632, US-TX=RA000637, US-VA=RA000639, US-WA=RA000641.
 GLEIF_STATE_SOS_RA_CODES: Mapping[str, frozenset[str]] = {
     "US-CO": frozenset({"RA000599"}),
     "US-CT": frozenset({"RA000600"}),
@@ -102,9 +109,43 @@ GLEIF_STATE_SOS_RA_CODES: Mapping[str, frozenset[str]] = {
     "US-OR": frozenset({"RA000631"}),
     "US-PA": frozenset({"RA000632"}),
     "US-TX": frozenset({"RA000637"}),
+    "US-VA": frozenset({"RA000639"}),
     "US-WA": frozenset({"RA000641"}),
     "US-WI": frozenset({"RA000642"}),
 }
+
+
+def normalize_charter_number_for_gleif_match(jurisdiction: str, raw_id: object) -> str:
+    """Normalize a state charter number solely for exact GLEIF state-SOS RA matching.
+
+    Preserves raw charter IDs everywhere on output; normalizes Unicode bidi control chars
+    (e.g. ``\\u202d``/``\\u202c`` in TX GLEIF records), Oregon hyphens (``000004-14`` ->
+    ``00000414``), and pure-digit leading zero padding (e.g. TX 41-zero left-padding).
+    """
+    jur = _clean_text(jurisdiction).upper()
+    cleaned = _BIDI_AND_WS_RE.sub("", _clean_text(raw_id)).upper()
+    if not cleaned:
+        return ""
+    if jur == "US-OR":
+        cleaned = cleaned.replace("-", "")
+    if cleaned.isdigit():
+        cleaned = cleaned.lstrip("0") or "0"
+    return cleaned
+
+
+def _sql_normalize_charter_match(jur_expr: str, raw_expr: str) -> str:
+    """Exact DuckDB SQL twin of ``normalize_charter_number_for_gleif_match``."""
+    bidi_chars = "\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff"
+    stripped = (
+        f"UPPER(regexp_replace(COALESCE(CAST({raw_expr} AS VARCHAR), ''), "
+        f"'[{bidi_chars}\\s]+', '', 'g'))"
+    )
+    or_fixed = f"CASE WHEN {jur_expr} = 'US-OR' THEN replace({stripped}, '-', '') ELSE {stripped} END"
+    return (
+        f"CASE WHEN regexp_full_match({or_fixed}, '^[0-9]+$') "
+        f"THEN COALESCE(NULLIF(ltrim({or_fixed}, '0'), ''), '0') "
+        f"ELSE {or_fixed} END"
+    )
 
 # Strict unambiguous legal-entity designators ONLY (never broad commercial nouns that can appear
 # in personal titles/surnames such as "Holdings, John", "Dr. Sarah Services", "Robert Services Jr.").
@@ -357,7 +398,8 @@ def _probe_base_gleif_ra_matches(
                 existing_charters[str(cid)] = str(oid)
                 orgs_with_state_charter.add(str(oid))
 
-        # Resolve primary anchor (lei / sam / sec / ...) for each active publishable Tier-1 org holding a gleif_ra_entity.
+        # Resolve primary anchor (lei / sam / sec / ...) for each active publishable org
+        # (both Tier-1 org:* and Phase-1A Tier-2 ref_org:* GLEIF legal entities, preferring org:*).
         prim_by_org: dict[str, tuple[str, str]] = {}
         for oid, ssys, sid in con.execute(
             f"""
@@ -369,13 +411,16 @@ def _probe_base_gleif_ra_matches(
               AND i.is_primary = TRUE
               AND o.status = 'active'
               AND o.audience = 'publishable'
-              AND o.org_id LIKE 'org:%'
-            ORDER BY resolved_id, i.source_system, i.source_identifier
+            ORDER BY CASE WHEN o.org_id LIKE 'org:%' THEN 0 ELSE 1 END,
+                     resolved_id,
+                     i.source_system,
+                     i.source_identifier
             """
         ).fetchall():
             prim_by_org.setdefault(str(oid), (str(ssys), str(sid)))
 
         gleif_matches: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        seen_org_match: set[tuple[str, str, str]] = set()
         for oid, cname, ra_entity in con.execute(
             f"""
             SELECT {resolved_org} AS resolved_id, o.canonical_name, i.source_identifier
@@ -389,32 +434,40 @@ def _probe_base_gleif_ra_matches(
               AND (i.valid_through IS NULL OR i.valid_through >= ?)
               AND o.status = 'active'
               AND o.audience = 'publishable'
-              AND o.org_id LIKE 'org:%'
-            ORDER BY resolved_id, i.source_identifier
+            ORDER BY CASE WHEN o.org_id LIKE 'org:%' THEN 0 ELSE 1 END,
+                     resolved_id,
+                     i.source_identifier
             """,
             [as_of, as_of],
         ).fetchall():
             parts = str(ra_entity or "").split("|")
             if len(parts) != 3:
                 continue
-            ra_code, jur, native_id = (
-                parts[0].upper(),
-                parts[1].upper(),
-                parts[2].strip(),
-            )
+            ra_code = _clean_text(parts[0]).upper()
+            jur = _clean_text(parts[1]).upper()
+            norm_native_id = normalize_charter_number_for_gleif_match(jur, parts[2])
+            if not norm_native_id:
+                continue
             allowed_ras = GLEIF_STATE_SOS_RA_CODES.get(jur)
             if not allowed_ras or ra_code not in allowed_ras:
                 continue
             prim = prim_by_org.get(str(oid))
             if prim is None:
                 continue
-            gleif_matches.setdefault((jur, native_id), []).append(
+            dedup_key = (jur, norm_native_id, str(oid))
+            if dedup_key in seen_org_match:
+                continue
+            seen_org_match.add(dedup_key)
+            norm_cname = normalize_name(str(cname or ""))
+            gleif_matches.setdefault((jur, norm_native_id), []).append(
                 {
                     "org_id": str(oid),
+                    "is_tier1": str(oid).startswith("org:"),
                     "primary_system": prim[0],
                     "primary_identifier": prim[1],
                     "canonical_name": str(cname or ""),
-                    "norm_name": normalize_name(str(cname or "")),
+                    "norm_name": norm_cname,
+                    "reg_key": registered_key(norm_cname) if norm_cname else "",
                     "gleif_ra_entity": str(ra_entity),
                     "ra_code": ra_code,
                 }
@@ -434,17 +487,21 @@ def _assert_charters_privacy_and_tier2_invariants(output: ConnectorOutput) -> No
     """Fail-closed vectorized self-check enforcing Tier-2-only minting, zero private individuals, and valid charter IDs."""
     obs = output.entity_obs
     if obs.num_rows > 0:
-        if pc.any(pc.not_equal(obs["entity_kind"], "organization")).as_py():
+        ek = obs["entity_kind"]
+        if ek.null_count > 0 or pc.any(pc.fill_null(pc.not_equal(ek, "organization"), True)).as_py():
             raise ValueError(
                 "guard:state-charter-no-private-individuals violated in entity_obs"
             )
-        if pc.any(pc.not_equal(obs["mint_tier"], "tier2_ref")).as_py():
+        mt = obs["mint_tier"]
+        if mt.null_count > 0 or pc.any(pc.fill_null(pc.not_equal(mt, "tier2_ref"), True)).as_py():
             raise ValueError(
                 "StateChartersConnector MUST emit 100% tier2_ref entity_obs"
             )
         cids = obs["anchor_identifier"]
-        valid_id = pc.match_substring_regex(cids, STATE_CHARTER_ID_RE.pattern)
-        float_id = pc.match_substring_regex(cids, FLOAT_COERCED_CHARTER_RE.pattern)
+        if cids.null_count > 0:
+            raise ValueError("Null state_charter_id in entity_obs")
+        valid_id = pc.fill_null(pc.match_substring_regex(cids, STATE_CHARTER_ID_RE.pattern), False)
+        float_id = pc.fill_null(pc.match_substring_regex(cids, FLOAT_COERCED_CHARTER_RE.pattern), True)
         bad_mask = pc.or_kleene(pc.invert(valid_id), float_id)
         if pc.any(bad_mask).as_py():
             bad_val = pc.filter(cids, bad_mask)[0].as_py()
@@ -452,25 +509,51 @@ def _assert_charters_privacy_and_tier2_invariants(output: ConnectorOutput) -> No
 
     rel = output.rel_claim
     if rel.num_rows > 0:
-        if pc.any(pc.not_equal(rel["subject_kind"], "organization")).as_py() or pc.any(
-            pc.not_equal(rel["object_kind"], "organization")
-        ).as_py():
+        sk, ok = rel["subject_kind"], rel["object_kind"]
+        if (
+            sk.null_count > 0
+            or ok.null_count > 0
+            or pc.any(pc.fill_null(pc.not_equal(sk, "organization"), True)).as_py()
+            or pc.any(pc.fill_null(pc.not_equal(ok, "organization"), True)).as_py()
+        ):
             raise ValueError(
                 "guard:state-charter-no-private-individuals violated in rel_claim"
             )
-        if pc.any(pc.not_equal(rel["subject_system"], "state_charter")).as_py() or pc.any(
-            pc.not_equal(rel["object_system"], "state_charter")
-        ).as_py():
+        ss, os_col = rel["subject_system"], rel["object_system"]
+        if (
+            ss.null_count > 0
+            or os_col.null_count > 0
+            or pc.any(pc.fill_null(pc.not_equal(ss, "state_charter"), True)).as_py()
+            or pc.any(pc.fill_null(pc.not_equal(os_col, "state_charter"), True)).as_py()
+        ):
             raise ValueError(
-                "state_corporate_manager_of MUST connect state_charter -> state_charter"
+                "state_charters rel_claim MUST connect state_charter -> state_charter"
             )
 
     jq = output.judgement_or_queue
     if jq.num_rows > 0:
-        if pc.any(pc.not_equal(jq["entity_kind"], "organization")).as_py():
+        jq_ek = jq["entity_kind"]
+        if jq_ek.null_count > 0 or pc.any(pc.fill_null(pc.not_equal(jq_ek, "organization"), True)).as_py():
             raise ValueError(
                 "guard:state-charter-no-private-individuals violated in judgement_or_queue"
             )
+
+
+def _collect_optional_pins(
+    input_pins: Mapping[str, ConnectorInputPin], base_key: str
+) -> list[tuple[ConnectorInputPin, str]]:
+    """Collect and digest-verify optional multi-part pins matching ``base_key`` or ``base_key:*``."""
+    matched_keys = sorted(
+        k
+        for k in input_pins
+        if k == base_key or k.startswith((f"{base_key}:", f"{base_key}/"))
+    )
+    verified: list[tuple[ConnectorInputPin, str]] = []
+    for k in matched_keys:
+        pin = input_pins[k]
+        actual_sha, _ = verify_input_pin(pin)
+        verified.append((pin, actual_sha))
+    return verified
 
 
 def _collect_charter_pins(
@@ -549,18 +632,32 @@ class StateChartersConnector:
     )
     lineage_entry_ref: str = "evaluation/lineage.md#state-business-charters"
     identifier_systems: tuple[str, ...] = ("state_charter", "gleif_ra_entity")
-    relationship_types: tuple[str, ...] = ("state_corporate_manager_of",)
-    asserters: tuple[str, ...] = (STATE_CHARTERS_ASSERTER,)
+    relationship_types: tuple[str, ...] = (
+        "state_corporate_manager_of",
+        "state_charter_merged_into",
+    )
+    asserters: tuple[str, ...] = (
+        STATE_CHARTERS_ASSERTER,
+        STATE_CHARTERS_MERGERS_ASSERTER,
+    )
 
     def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
-        """Extract Tier-2 ``ref_org`` charters, corporate-only manager edges, and GLEIF RA spine corroborations."""
+        """Extract Tier-2 ``ref_org`` charters, corporate-only manager edges, mergers, name history, and GLEIF RA spine corroborations."""
         charter_pins = _collect_charter_pins(ctx.input_pins)
         used_pins: list[ConnectorInputPin] = [p for p, _ in charter_pins]
 
-        managers_pin = ctx.input_pins.get("state_corporate_managers")
-        if managers_pin is not None:
-            verify_input_pin(managers_pin)
-            used_pins.append(managers_pin)
+        manager_pins = _collect_optional_pins(
+            ctx.input_pins, "state_corporate_managers"
+        )
+        used_pins.extend(p for p, _ in manager_pins)
+
+        name_history_pins = _collect_optional_pins(
+            ctx.input_pins, "state_charter_name_history"
+        )
+        used_pins.extend(p for p, _ in name_history_pins)
+
+        merger_pins = _collect_optional_pins(ctx.input_pins, "state_charter_mergers")
+        used_pins.extend(p for p, _ in merger_pins)
 
         stoplist_pin = ctx.input_pins.get(
             "state_statutory_agent_stoplist"
@@ -575,634 +672,692 @@ class StateChartersConnector:
         )
 
         ctx.scratch_dir.mkdir(parents=True, exist_ok=True)
-        tmp_db = ctx.scratch_dir / "state_charters.duckdb"
-        tmp_spill = ctx.scratch_dir / "duckdb_spill"
-        tmp_spill.mkdir(parents=True, exist_ok=True)
-        con = duckdb.connect(str(tmp_db))
         id_claim_rows: list[dict[str, Any]] = []
         jq_rows: list[dict[str, Any]] = []
         rel_claim_rows: list[dict[str, Any]] = []
-        try:
-            con.execute("SET memory_limit = '2GB'")
-            con.execute("SET threads = 3")
-            con.execute("SET preserve_insertion_order = false")
-            con.execute("SET TimeZone = 'UTC'")
-            con.execute(
-                f"SET temp_directory = '{str(tmp_spill).replace(chr(39), chr(39)*2)}'"
-            )
-
-            # Register one or more concrete Parquet charter pins with strict VARCHAR charter_number_raw guard.
-            part_selects: list[str] = []
-            for idx, (cpin, csha) in enumerate(charter_pins):
-                sub_view = f"__in_charters_{idx}"
-                _register_parquet_literal(con, sub_view, Path(cpin.path))
-                desc = con.execute(f"DESCRIBE {sub_view}").fetchall()
-                cols = {str(r[0]).lower(): str(r[0]) for r in desc}
-                col_types = {str(r[0]).lower(): str(r[1]).upper() for r in desc}
-                for req in (
-                    "state_charter_id",
-                    "jurisdiction",
-                    "charter_number_raw",
-                    "legal_name",
-                ):
-                    if req not in cols:
-                        raise ValueError(
-                            f"state_business_charters missing required column {req!r}"
-                        )
-                if col_types.get("charter_number_raw") != "VARCHAR":
-                    raise ValueError(
-                        f"state_business_charters.charter_number_raw MUST be VARCHAR, got {col_types.get('charter_number_raw')}"
-                    )
-
-                def _col_ref(name: str, default_sql: str = "NULL::VARCHAR") -> str:
-                    if name in cols:
-                        q = '"' + cols[name].replace('"', '""') + '"'
-                        return q
-                    return default_sql
-
-                sha_lit = csha.replace("'", "''")
-                part_selects.append(
-                    f"""
-                    SELECT
-                        {_sql_clean_text(_col_ref('state_charter_id'))} AS state_charter_id,
-                        UPPER({_sql_clean_text(_col_ref('jurisdiction'))}) AS jurisdiction,
-                        {_sql_clean_text(_col_ref('charter_number_raw'))} AS charter_number_raw,
-                        {_sql_clean_text(_col_ref('legal_name'))} AS legal_name,
-                        COALESCE(NULLIF(LOWER({_sql_clean_text(_col_ref('status_norm'))}), ''), 'unknown') AS status_norm,
-                        {_sql_safe_date(_col_ref('formation_date', 'NULL::DATE'))} AS formation_date,
-                        {_sql_safe_date(_col_ref('dissolution_date', 'NULL::DATE'))} AS dissolution_date,
-                        {_sql_safe_date(_col_ref('release_date', 'NULL::DATE'))} AS release_date,
-                        NULLIF({_sql_clean_text(_col_ref('registered_agent_name_raw'))}, '') AS registered_agent_name_raw,
-                        NULLIF({_sql_clean_text(_col_ref('registered_agent_name_norm'))}, '') AS registered_agent_name_norm,
-                        COALESCE(NULLIF({_sql_clean_text(_col_ref('source_locator_json'))}, ''), '{{}}') AS source_locator_json,
-                        '{sha_lit}'::VARCHAR AS _pin_sha256
-                    FROM {sub_view}
-                    """
+        label_claim_tbl = LABEL_CLAIM_SCHEMA.empty_table()
+        with tempfile.TemporaryDirectory(
+            dir=ctx.scratch_dir, prefix="state_charters_duck_"
+        ) as duck_dir_str:
+            duck_dir = Path(duck_dir_str)
+            tmp_db = duck_dir / "state_charters.duckdb"
+            tmp_spill = duck_dir / "duckdb_spill"
+            tmp_spill.mkdir(parents=True, exist_ok=True)
+            tmp_db.unlink(missing_ok=True)
+            Path(f"{tmp_db}.wal").unlink(missing_ok=True)
+            con = duckdb.connect(str(tmp_db))
+            try:
+                con.execute("SET memory_limit = '2GB'")
+                con.execute("SET threads = 3")
+                con.execute("SET preserve_insertion_order = false")
+                con.execute("SET TimeZone = 'UTC'")
+                con.execute(
+                    f"SET temp_directory = '{str(tmp_spill).replace(chr(39), chr(39)*2)}'"
                 )
 
-            con.execute(
-                "CREATE TEMP VIEW raw_charters AS " + " UNION ALL ".join(part_selects)
-            )
-
-            # Fail-closed validation of every non-blank charter ID before deduplication.
-            bad_cid_row = con.execute(
-                r"""
-                SELECT state_charter_id
-                FROM raw_charters
-                WHERE state_charter_id <> ''
-                  AND legal_name <> ''
-                  AND (
-                    NOT regexp_full_match(state_charter_id, '^US-[A-Z]{2}\|[A-Za-z0-9._-]{1,64}$')
-                    OR regexp_full_match(state_charter_id, '^US-[A-Z]{2}\|[0-9]+\.0+$')
-                  )
-                LIMIT 1
-                """
-            ).fetchone()
-            if bad_cid_row is not None:
-                raise ValueError(
-                    f"Invalid or float-coerced state_charter_id: {bad_cid_row[0]!r}"
-                )
-
-            # Deduplicate deterministically by state_charter_id and compute exact normalized_sql(legal_name).
-            norm_expr = normalized_sql("legal_name")
-            con.execute(
-                f"""
-                CREATE TABLE dedup_charters AS
-                SELECT
-                    state_charter_id,
-                    jurisdiction,
-                    charter_number_raw,
-                    legal_name,
-                    {norm_expr} AS norm_name,
-                    status_norm,
-                    formation_date,
-                    dissolution_date,
-                    release_date,
-                    registered_agent_name_raw,
-                    registered_agent_name_norm,
-                    _pin_sha256
-                FROM raw_charters
-                WHERE state_charter_id <> '' AND legal_name <> ''
-                QUALIFY ROW_NUMBER() OVER (
-                    PARTITION BY state_charter_id
-                    ORDER BY legal_name ASC, source_locator_json ASC, _pin_sha256 ASC
-                ) = 1
-                """
-            )
-
-            # Build / load combined statutory-agent stoplist without loading 8.62M Python dicts:
-            # aggregate distinct registered_agent_name_raw counts in DuckDB (~1-2s) and merge with pinned stoplist!
-            agent_norm_counts: dict[str, int] = {}
-            for raw_agent, cnt in con.execute(
-                """
-                SELECT COALESCE(registered_agent_name_raw, registered_agent_name_norm) AS raw_agent,
-                       COUNT(*) AS cnt
-                FROM dedup_charters
-                WHERE COALESCE(registered_agent_name_raw, registered_agent_name_norm) IS NOT NULL
-                GROUP BY 1
-                """
-            ).fetchall():
-                anorm = normalize_agent_name(str(raw_agent), strip_legal_suffixes=True)
-                if anorm:
-                    agent_norm_counts[anorm] = agent_norm_counts.get(anorm, 0) + int(cnt)
-            dyn_agent_names = frozenset(
-                k for k, v in agent_norm_counts.items() if v > FANOUT_THRESHOLD
-            )
-            mined_stoplist = StoplistLookup(
-                dynamic_agent_names=dyn_agent_names,
-                dynamic_addresses=frozenset(),
-                entries=(),
-                fanout_threshold=FANOUT_THRESHOLD,
-            )
-            if stoplist_pin is not None:
-                stoplist = load_stoplist_parquet(Path(stoplist_pin.path)).merge_with(
-                    mined_stoplist
-                )
-            else:
-                stoplist = mined_stoplist
-
-            # Register base state tables (existing_charters, orgs_with_state_charter, gleif_matches).
-            con.register(
-                "b_existing_charters",
-                pa.table(
-                    {"cid": pa.array(sorted(existing_charters), type=pa.string())}
-                ),
-            )
-            con.register(
-                "b_orgs_with_sc",
-                pa.table(
-                    {
-                        "org_id": pa.array(
-                            sorted(orgs_with_state_charter), type=pa.string()
-                        )
-                    }
-                ),
-            )
-            gm_rows: list[dict[str, str]] = []
-            for (jur, native_id), cands in gleif_matches.items():
-                for c in cands:
-                    gm_rows.append(
-                        {
-                            "jur": jur,
-                            "native_id": native_id,
-                            "org_id": c["org_id"],
-                            "primary_system": c["primary_system"],
-                            "primary_identifier": c["primary_identifier"],
-                            "norm_name": c["norm_name"],
-                            "gleif_ra_entity": c["gleif_ra_entity"],
-                        }
-                    )
-            gm_schema = pa.schema(
-                [
-                    pa.field("jur", pa.string()),
-                    pa.field("native_id", pa.string()),
-                    pa.field("org_id", pa.string()),
-                    pa.field("primary_system", pa.string()),
-                    pa.field("primary_identifier", pa.string()),
-                    pa.field("norm_name", pa.string()),
-                    pa.field("gleif_ra_entity", pa.string()),
-                ]
-            )
-            con.register(
-                "b_gleif_matches",
-                pa.Table.from_pylist(gm_rows, schema=gm_schema)
-                if gm_rows
-                else gm_schema.empty_table(),
-            )
-
-            # Strict Tier-1 spine corroboration ONLY via exact GLEIF state-SOS RA code + normalized name + active status.
-            con.execute(
-                """
-                CREATE TEMP TABLE gleif_candidate_charters AS
-                SELECT DISTINCT
-                    dc.state_charter_id,
-                    dc.jurisdiction,
-                    dc.charter_number_raw,
-                    dc.legal_name,
-                    dc.norm_name,
-                    dc.status_norm,
-                    dc.formation_date,
-                    dc.dissolution_date,
-                    dc._pin_sha256
-                FROM dedup_charters AS dc
-                JOIN b_gleif_matches AS gm
-                  ON gm.jur = dc.jurisdiction
-                 AND gm.native_id = dc.charter_number_raw
-                WHERE dc.status_norm = 'active'
-                  AND dc.state_charter_id NOT IN (SELECT cid FROM b_existing_charters)
-                """
-            )
-            gleif_cand_rows = con.execute(
-                """
-                SELECT state_charter_id, jurisdiction, charter_number_raw, legal_name,
-                       norm_name, status_norm, formation_date, dissolution_date, _pin_sha256
-                FROM gleif_candidate_charters
-                ORDER BY state_charter_id ASC
-                """
-            ).fetchall()
-
-            # Pre-count unique GLEIF target org hits so two distinct charters never collide on one Tier-1 org.
-            gleif_org_hit_counts: dict[str, int] = {}
-            for row in gleif_cand_rows:
-                jur, raw_num, norm_name = row[1], row[2], row[4]
-                cands = gleif_matches.get((jur, raw_num), [])
-                matched = [c for c in cands if c["norm_name"] and c["norm_name"] == norm_name]
-                if len(matched) == 1:
-                    oid = matched[0]["org_id"]
-                    gleif_org_hit_counts[oid] = gleif_org_hit_counts.get(oid, 0) + 1
-
-            corroborated_cids: set[str] = set()
-            for (
-                cid,
-                jur,
-                raw_num,
-                legal_name,
-                norm_name,
-                status_norm,
-                form_dt,
-                diss_dt,
-                pin_sha,
-            ) in gleif_cand_rows:
-                loc_meta = {
-                    "jurisdiction": jur,
-                    "state_charter_id": cid,
-                    "status_norm": status_norm,
-                }
-                locator = (
-                    f"spicy-regs:state_business_charters@sha256:{pin_sha}"
-                    f"#{_compact_json(loc_meta)}"
-                )
-                candidates = gleif_matches.get((jur, raw_num), [])
-                matching_candidates = [
-                    c for c in candidates if c["norm_name"] and c["norm_name"] == norm_name
-                ]
-                if (
-                    len(matching_candidates) == 1
-                    and matching_candidates[0]["org_id"] not in orgs_with_state_charter
-                    and gleif_org_hit_counts.get(matching_candidates[0]["org_id"], 0) == 1
-                ):
-                    target = matching_candidates[0]
-                    corroborated_cids.add(cid)
-                    claim_valid_from = form_dt
-                    claim_valid_through = diss_dt
-                    if (
-                        claim_valid_from is not None
-                        and claim_valid_through is not None
-                        and claim_valid_through < claim_valid_from
+                # Register one or more concrete Parquet charter pins with strict VARCHAR charter_number_raw guard.
+                part_selects: list[str] = []
+                for idx, (cpin, csha) in enumerate(charter_pins):
+                    sub_view = f"__in_charters_{idx}"
+                    _register_parquet_literal(con, sub_view, Path(cpin.path))
+                    desc = con.execute(f"DESCRIBE {sub_view}").fetchall()
+                    cols = {str(r[0]).lower(): str(r[0]) for r in desc}
+                    col_types = {str(r[0]).lower(): str(r[1]).upper() for r in desc}
+                    for req in (
+                        "state_charter_id",
+                        "jurisdiction",
+                        "charter_number_raw",
+                        "legal_name",
                     ):
-                        claim_valid_through = None
-                    id_claim_rows.append(
-                        {
-                            "entity_kind": "organization",
-                            "anchor_system": target["primary_system"],
-                            "anchor_identifier": target["primary_identifier"],
-                            "source_system": "state_charter",
-                            "source_identifier": cid,
-                            "is_primary": False,
-                            "valid_from": claim_valid_from,
-                            "valid_through": claim_valid_through,
-                            "audience": "publishable",
-                            "evidence_grade": "E2",
-                            "method_version": STATE_CHARTERS_METHOD_VERSION,
-                            "source_sha256": pin_sha,
-                            "evidence_locator": locator,
-                        }
-                    )
-                    jq_rows.append(
-                        {
-                            "record_kind": "judgement",
-                            "entity_kind": "organization",
-                            "left_source_system": "state_charter",
-                            "left_source_identifier": cid,
-                            "right_source_system": target["primary_system"],
-                            "right_source_identifier": target["primary_identifier"],
-                            "verdict_or_proposed": "positive",
-                            "evidence_grade": "E2",
-                            "method_version": STATE_CHARTERS_METHOD_VERSION,
-                            "actor": STATE_CHARTERS_ACTOR,
-                            "created_at": now_utc,
-                            "retracted_at": None,
-                            "rationale_or_detail": (
-                                f"Exact GLEIF state-SOS RA corroboration ({target['gleif_ra_entity']}) + "
-                                f"normalized legal name match + active status; "
-                                f"locators=[{locator},gleif_ra_entity:{target['gleif_ra_entity']}]"
-                            ),
-                            "audience": "publishable",
-                            "category": None,
-                            "reason": None,
-                            "locator": locator,
-                            "disposition": None,
-                            "ruling": None,
-                            "source_sha256": pin_sha,
-                        }
-                    )
-                elif candidates:
-                    handle = mention_identifier("state-charter-gleif-cand", cid)
-                    cand_ids = ",".join(c["gleif_ra_entity"] for c in candidates[:5])
-                    jq_rows.append(
-                        {
-                            "record_kind": "review_queue",
-                            "entity_kind": "organization",
-                            "left_source_system": "org_mention",
-                            "left_source_identifier": handle,
-                            "right_source_system": None,
-                            "right_source_identifier": None,
-                            "verdict_or_proposed": "unsure",
-                            "evidence_grade": None,
-                            "method_version": STATE_CHARTERS_METHOD_VERSION,
-                            "actor": STATE_CHARTERS_ACTOR,
-                            "created_at": now_utc,
-                            "retracted_at": None,
-                            "rationale_or_detail": (
-                                f"state_charter_id={cid}; name={legal_name}; gleif_candidates={cand_ids}"
-                            ),
-                            "audience": "internal_evidence_only",
-                            "category": "state-charter-agent-collision",
-                            "reason": "GLEIF state-SOS RA match lacked unique exact normalized legal name agreement",
-                            "locator": locator,
-                            "disposition": "held",
-                            "ruling": RULING_AGENT_COLLISION,
-                            "source_sha256": pin_sha,
-                        }
-                    )
-
-            con.register(
-                "corroborated_cids",
-                pa.table({"cid": pa.array(sorted(corroborated_cids), type=pa.string())}),
-            )
-
-            # Emit 100% Tier-2 ref_org entity_obs directly via DuckDB -> Arrow (ZERO Python per-row loop!).
-            if ctx.allow_tier2_mint:
-                entity_obs_tbl = (
-                    con.execute(
-                        """
-                        SELECT
-                            concat('state-charter:', dc.state_charter_id) AS obs_key,
-                            'organization'::VARCHAR AS entity_kind,
-                            'state_charter'::VARCHAR AS anchor_system,
-                            dc.state_charter_id AS anchor_identifier,
-                            dc.legal_name AS canonical_name,
-                            COALESCE(NULLIF(dc.norm_name, ''), lower(dc.legal_name)) AS normalized_name,
-                            'state_registered_entity'::VARCHAR AS role_or_kind,
-                            NULL::VARCHAR AS parent_anchor_system,
-                            NULL::VARCHAR AS parent_anchor_identifier,
-                            CASE
-                                WHEN dc.jurisdiction LIKE 'US-%' AND length(dc.jurisdiction) = 5
-                                    THEN substr(dc.jurisdiction, 4, 2)
-                                ELSE NULL::VARCHAR
-                            END AS state,
-                            'US'::VARCHAR AS country,
-                            NULL::BIGINT AS birth_year,
-                            CASE
-                                WHEN dc.status_norm IN ('dissolved', 'forfeited', 'merged', 'withdrawn')
-                                    THEN 'inactive'
-                                ELSE 'active'
-                            END AS status,
-                            'publishable'::VARCHAR AS audience,
-                            'tier2_ref'::VARCHAR AS mint_tier,
-                            dc._pin_sha256 AS source_sha256,
-                            concat(
-                                'spicy-regs:state_business_charters@sha256:',
-                                dc._pin_sha256,
-                                '#',
-                                CAST(json_object(
-                                    'jurisdiction', dc.jurisdiction,
-                                    'state_charter_id', dc.state_charter_id,
-                                    'status_norm', dc.status_norm
-                                ) AS VARCHAR)
-                            ) AS evidence_locator
-                        FROM dedup_charters AS dc
-                        ANTI JOIN b_existing_charters AS ex ON ex.cid = dc.state_charter_id
-                        ANTI JOIN corroborated_cids AS cc ON cc.cid = dc.state_charter_id
-                        ORDER BY dc.state_charter_id ASC
-                        """
-                    )
-                    .to_arrow_table()
-                    .cast(ENTITY_OBS_SCHEMA)
-                )
-                con.execute(
-                    """
-                    CREATE TEMP VIEW admitted_cids AS
-                    SELECT state_charter_id AS cid FROM dedup_charters
-                    UNION
-                    SELECT cid FROM b_existing_charters
-                    """
-                )
-            else:
-                entity_obs_tbl = ENTITY_OBS_SCHEMA.empty_table()
-                con.execute(
-                    """
-                    CREATE TEMP VIEW admitted_cids AS
-                    SELECT cid FROM b_existing_charters
-                    UNION
-                    SELECT cid FROM corroborated_cids
-                    """
-                )
-
-            # Corporate-only managers -> candidate state_corporate_manager_of edges via DuckDB joins + Tarjan SCC.
-            if managers_pin is not None:
-                _register_parquet_literal(con, "in_managers", Path(managers_pin.path))
-                mgr_filtered: list[dict[str, Any]] = []
-                for idx_m, (cid, mname, mrole, mcid, _mloc) in enumerate(
-                    con.execute(
-                        """
-                        SELECT charter_id, manager_name_raw, manager_role_raw,
-                               manager_charter_id_optional, source_locator_json
-                        FROM in_managers
-                        ORDER BY charter_id ASC,
-                                 manager_name_raw ASC,
-                                 manager_role_raw ASC,
-                                 COALESCE(manager_charter_id_optional, '') ASC,
-                                 COALESCE(source_locator_json, '') ASC
-                        """
-                    ).fetchall()
-                ):
-                    mname_clean = _clean_text(mname)
-                    if not mname_clean:
-                        continue
-                    # Wall 1: strict corporate designator allowlist + NOT natural person
-                    if not is_strictly_corporate_manager(mname_clean):
-                        continue
-                    # Wall 2: NOT on statutory-agent stoplist (seed OR dynamic >20 fanout)
-                    if stoplist.is_statutory_agent_name(mname_clean):
-                        continue
-                    mgr_filtered.append(
-                        {
-                            "row_ord": idx_m,
-                            "managed_cid": _clean_text(cid),
-                            "manager_name_raw": mname_clean,
-                            "manager_norm": normalize_name(mname_clean),
-                            "manager_role_raw": _clean_text(mrole) or "MANAGER",
-                            "explicit_mcid": _clean_text(mcid) or None,
-                        }
-                    )
-
-                if mgr_filtered:
-                    mgr_schema = pa.schema(
-                        [
-                            pa.field("row_ord", pa.int64()),
-                            pa.field("managed_cid", pa.string()),
-                            pa.field("manager_name_raw", pa.string()),
-                            pa.field("manager_norm", pa.string()),
-                            pa.field("manager_role_raw", pa.string()),
-                            pa.field("explicit_mcid", pa.string()),
-                        ]
-                    )
-                    con.register(
-                        "filt_managers",
-                        pa.Table.from_pylist(mgr_filtered, schema=mgr_schema),
-                    )
-                    con.execute(
-                        """
-                        CREATE TEMP TABLE active_by_jur_name AS
-                        SELECT
-                            dc.jurisdiction,
-                            dc.norm_name,
-                            COUNT(*) AS hit_cnt,
-                            MIN(dc.state_charter_id) AS single_cid,
-                            LIST(dc.state_charter_id ORDER BY dc.state_charter_id)[:5] AS sample_cids
-                        FROM dedup_charters AS dc
-                        JOIN admitted_cids AS ac ON ac.cid = dc.state_charter_id
-                        WHERE dc.status_norm = 'active' AND dc.norm_name <> ''
-                        GROUP BY dc.jurisdiction, dc.norm_name
-                        """
-                    )
-                    resolved_rows = con.execute(
-                        """
-                        SELECT
-                            m.row_ord,
-                            m.managed_cid,
-                            m.manager_name_raw,
-                            m.manager_norm,
-                            m.manager_role_raw,
-                            m.explicit_mcid,
-                            mc.formation_date,
-                            mc.dissolution_date,
-                            mc.release_date,
-                            exp_c.state_charter_id AS exp_resolved_cid,
-                            ajn.hit_cnt,
-                            ajn.single_cid,
-                            ajn.sample_cids
-                        FROM filt_managers AS m
-                        JOIN dedup_charters AS mc ON mc.state_charter_id = m.managed_cid
-                        JOIN admitted_cids AS mac ON mac.cid = m.managed_cid
-                        LEFT JOIN (
-                            SELECT dc.state_charter_id
-                            FROM dedup_charters AS dc
-                            JOIN admitted_cids AS ac ON ac.cid = dc.state_charter_id
-                            WHERE dc.status_norm = 'active'
-                        ) AS exp_c ON exp_c.state_charter_id = m.explicit_mcid
-                        LEFT JOIN active_by_jur_name AS ajn
-                          ON m.explicit_mcid IS NULL
-                         AND ajn.jurisdiction = mc.jurisdiction
-                         AND ajn.norm_name = m.manager_norm
-                        ORDER BY m.row_ord ASC
-                        """
-                    ).fetchall()
-
-                    candidate_edges: list[dict[str, Any]] = []
-                    seen_edge_pairs: set[tuple[str, str]] = set()
-                    for (
-                        _ord,
-                        managed_cid,
-                        mname,
-                        mnorm,
-                        mrole,
-                        explicit_mcid,
-                        form_dt,
-                        diss_dt,
-                        rel_dt,
-                        exp_resolved_cid,
-                        hit_cnt,
-                        single_cid,
-                        sample_cids,
-                    ) in resolved_rows:
-                        mloc = (
-                            f"spicy-regs:state_corporate_managers@sha256:{managers_pin.sha256}"
-                            f"#{_compact_json({'managed': managed_cid, 'manager': mname, 'role': mrole})}"
+                        if req not in cols:
+                            raise ValueError(
+                                f"state_business_charters missing required column {req!r}"
+                            )
+                    if col_types.get("charter_number_raw") != "VARCHAR":
+                        raise ValueError(
+                            f"state_business_charters.charter_number_raw MUST be VARCHAR, got {col_types.get('charter_number_raw')}"
                         )
-                        resolved_mgr_cid: str | None = None
-                        if explicit_mcid:
-                            if exp_resolved_cid:
-                                resolved_mgr_cid = str(exp_resolved_cid)
-                        else:
-                            if hit_cnt == 1 and single_cid:
-                                resolved_mgr_cid = str(single_cid)
-                            elif hit_cnt and hit_cnt > 1:
-                                handle = mention_identifier(
-                                    "state-mgr-ambig", f"{managed_cid}|{mnorm}"
-                                )
-                                jq_rows.append(
-                                    {
-                                        "record_kind": "review_queue",
-                                        "entity_kind": "organization",
-                                        "left_source_system": "org_mention",
-                                        "left_source_identifier": handle,
-                                        "right_source_system": None,
-                                        "right_source_identifier": None,
-                                        "verdict_or_proposed": "unsure",
-                                        "evidence_grade": None,
-                                        "method_version": STATE_CHARTERS_METHOD_VERSION,
-                                        "actor": STATE_CHARTERS_ACTOR,
-                                        "created_at": now_utc,
-                                        "retracted_at": None,
-                                        "rationale_or_detail": (
-                                            f"managed={managed_cid}; manager_name={mname}; "
-                                            f"ambiguous_matches={','.join(str(x) for x in (sample_cids or ()))}"
-                                        ),
-                                        "audience": "internal_evidence_only",
-                                        "category": "state-charter-manager-ambiguous",
-                                        "reason": "corporate manager matched multiple active charters in jurisdiction",
-                                        "locator": mloc,
-                                        "disposition": "held",
-                                        "ruling": RULING_MANAGER_AMBIGUOUS,
-                                        "source_sha256": managers_pin.sha256,
-                                    }
-                                )
-                                continue
-                            else:
-                                continue
 
-                        if not resolved_mgr_cid or resolved_mgr_cid == managed_cid:
-                            continue
-                        pair = (resolved_mgr_cid, managed_cid)
-                        if pair in seen_edge_pairs:
-                            continue
-                        seen_edge_pairs.add(pair)
+                    def _col_ref(name: str, default_sql: str = "NULL::VARCHAR") -> str:
+                        if name in cols:
+                            q = '"' + cols[name].replace('"', '""') + '"'
+                            return q
+                        return default_sql
 
-                        valid_from = form_dt or rel_dt or ctx.as_of
-                        valid_through = diss_dt
-                        if valid_through is not None and valid_through < valid_from:
-                            valid_from = valid_through
-                        obs_date = rel_dt or ctx.as_of
-                        candidate_edges.append(
+                    sha_lit = csha.replace("'", "''")
+                    part_selects.append(
+                        f"""
+                        SELECT
+                            {_sql_clean_text(_col_ref('state_charter_id'))} AS state_charter_id,
+                            UPPER({_sql_clean_text(_col_ref('jurisdiction'))}) AS jurisdiction,
+                            {_sql_clean_text(_col_ref('charter_number_raw'))} AS charter_number_raw,
+                            {_sql_clean_text(_col_ref('legal_name'))} AS legal_name,
+                            COALESCE(NULLIF(LOWER({_sql_clean_text(_col_ref('status_norm'))}), ''), 'unknown') AS status_norm,
+                            NULLIF({_sql_clean_text(_col_ref('status_raw'))}, '') AS status_raw,
+                            {_sql_safe_date(_col_ref('formation_date', 'NULL::DATE'))} AS formation_date,
+                            {_sql_safe_date(_col_ref('dissolution_date', 'NULL::DATE'))} AS dissolution_date,
+                            {_sql_safe_date(_col_ref('release_date', 'NULL::DATE'))} AS release_date,
+                            NULLIF({_sql_clean_text(_col_ref('registered_agent_name_raw'))}, '') AS registered_agent_name_raw,
+                            NULLIF({_sql_clean_text(_col_ref('registered_agent_name_norm'))}, '') AS registered_agent_name_norm,
+                            COALESCE(NULLIF({_sql_clean_text(_col_ref('source_locator_json'))}, ''), '{{}}') AS source_locator_json,
+                            '{sha_lit}'::VARCHAR AS _pin_sha256
+                        FROM {sub_view}
+                        """
+                    )
+
+                con.execute(
+                    "CREATE TEMP VIEW raw_charters AS " + " UNION ALL ".join(part_selects)
+                )
+
+                # Fail-closed validation of every non-blank charter ID before deduplication.
+                bad_cid_row = con.execute(
+                    r"""
+                    SELECT state_charter_id
+                    FROM raw_charters
+                    WHERE state_charter_id <> ''
+                      AND legal_name <> ''
+                      AND (
+                        NOT regexp_full_match(state_charter_id, '^US-[A-Z]{2}\|[A-Za-z0-9._-]{1,64}$')
+                        OR regexp_full_match(state_charter_id, '^US-[A-Z]{2}\|[0-9]+\.0+$')
+                      )
+                    LIMIT 1
+                    """
+                ).fetchone()
+                if bad_cid_row is not None:
+                    raise ValueError(
+                        f"Invalid or float-coerced state_charter_id: {bad_cid_row[0]!r}"
+                    )
+
+                # Spillable hash-aggregate deduplication via MIN(struct_pack(...)) so 22M+ charters
+                # never OOM on window-sort QUALIFY ROW_NUMBER(). Also treat Oregon's active-only
+                # export rows (jurisdiction='US-OR' AND status_norm='unknown' AND status_raw IS NULL)
+                # as effectively active so 17.4K+ OR corporate managers & OR GLEIF matches recover.
+                norm_expr = normalized_sql("w.legal_name")
+                match_num_expr = _sql_normalize_charter_match(
+                    "w.jurisdiction", "w.charter_number_raw"
+                )
+                con.execute(
+                    f"""
+                    CREATE TABLE dedup_charters AS
+                    WITH winners AS (
+                        SELECT
+                            state_charter_id,
+                            MIN(struct_pack(
+                                legal_name := COALESCE(legal_name, ''),
+                                source_locator_json := COALESCE(source_locator_json, '{{}}'),
+                                _pin_sha256 := COALESCE(_pin_sha256, ''),
+                                jurisdiction := jurisdiction,
+                                charter_number_raw := charter_number_raw,
+                                status_norm := status_norm,
+                                status_raw := status_raw,
+                                formation_date := formation_date,
+                                dissolution_date := dissolution_date,
+                                release_date := release_date,
+                                registered_agent_name_raw := registered_agent_name_raw,
+                                registered_agent_name_norm := registered_agent_name_norm
+                            )) AS w
+                        FROM raw_charters
+                        WHERE state_charter_id <> '' AND legal_name <> ''
+                        GROUP BY state_charter_id
+                    )
+                    SELECT
+                        state_charter_id,
+                        w.jurisdiction AS jurisdiction,
+                        w.charter_number_raw AS charter_number_raw,
+                        {match_num_expr} AS charter_number_match,
+                        w.legal_name AS legal_name,
+                        {norm_expr} AS norm_name,
+                        w.status_norm AS status_norm,
+                        w.status_raw AS status_raw,
+                        (
+                            w.status_norm = 'active'
+                            OR (w.jurisdiction = 'US-OR' AND w.status_norm = 'unknown' AND w.status_raw IS NULL)
+                        ) AS is_effectively_active,
+                        w.formation_date AS formation_date,
+                        w.dissolution_date AS dissolution_date,
+                        w.release_date AS release_date,
+                        w.registered_agent_name_raw AS registered_agent_name_raw,
+                        w.registered_agent_name_norm AS registered_agent_name_norm,
+                        w._pin_sha256 AS _pin_sha256
+                    FROM winners
+                    """
+                )
+
+                # Build / load combined statutory-agent stoplist without loading millions of Python dicts:
+                # aggregate distinct registered_agent_name_raw counts in DuckDB (~1-2s) and merge with pinned stoplist!
+                agent_norm_counts: dict[str, int] = {}
+                for raw_agent, cnt in con.execute(
+                    """
+                    SELECT COALESCE(registered_agent_name_raw, registered_agent_name_norm) AS raw_agent,
+                           COUNT(*) AS cnt
+                    FROM dedup_charters
+                    WHERE COALESCE(registered_agent_name_raw, registered_agent_name_norm) IS NOT NULL
+                    GROUP BY 1
+                    """
+                ).fetchall():
+                    anorm = normalize_agent_name(str(raw_agent), strip_legal_suffixes=True)
+                    if anorm:
+                        agent_norm_counts[anorm] = agent_norm_counts.get(anorm, 0) + int(cnt)
+                dyn_agent_names = frozenset(
+                    k for k, v in agent_norm_counts.items() if v > FANOUT_THRESHOLD
+                )
+                mined_stoplist = StoplistLookup(
+                    dynamic_agent_names=dyn_agent_names,
+                    dynamic_addresses=frozenset(),
+                    entries=(),
+                    fanout_threshold=FANOUT_THRESHOLD,
+                )
+                if stoplist_pin is not None:
+                    stoplist = load_stoplist_parquet(Path(stoplist_pin.path)).merge_with(
+                        mined_stoplist
+                    )
+                else:
+                    stoplist = mined_stoplist
+
+                # Register base state tables (existing_charters, orgs_with_state_charter, gleif_matches).
+                con.register(
+                    "b_existing_charters",
+                    pa.table(
+                        {"cid": pa.array(sorted(existing_charters), type=pa.string())}
+                    ),
+                )
+                con.register(
+                    "b_orgs_with_sc",
+                    pa.table(
+                        {
+                            "org_id": pa.array(
+                                sorted(orgs_with_state_charter), type=pa.string()
+                            )
+                        }
+                    ),
+                )
+                gm_rows: list[dict[str, str]] = []
+                for (jur, norm_native_id), cands in gleif_matches.items():
+                    for c in cands:
+                        gm_rows.append(
                             {
-                                "subject_cid": resolved_mgr_cid,
-                                "object_cid": managed_cid,
-                                "valid_from": valid_from,
-                                "valid_through": valid_through,
-                                "obs_date": obs_date,
-                                "role_detail": mrole,
-                                "locator": mloc,
-                                "source_sha256": managers_pin.sha256,
+                                "jur": jur,
+                                "native_id_match": norm_native_id,
+                                "org_id": c["org_id"],
+                                "primary_system": c["primary_system"],
+                                "primary_identifier": c["primary_identifier"],
+                                "norm_name": c["norm_name"],
+                                "gleif_ra_entity": c["gleif_ra_entity"],
+                            }
+                        )
+                gm_schema = pa.schema(
+                    [
+                        pa.field("jur", pa.string()),
+                        pa.field("native_id_match", pa.string()),
+                        pa.field("org_id", pa.string()),
+                        pa.field("primary_system", pa.string()),
+                        pa.field("primary_identifier", pa.string()),
+                        pa.field("norm_name", pa.string()),
+                        pa.field("gleif_ra_entity", pa.string()),
+                    ]
+                )
+                con.register(
+                    "b_gleif_matches",
+                    pa.Table.from_pylist(gm_rows, schema=gm_schema)
+                    if gm_rows
+                    else gm_schema.empty_table(),
+                )
+
+                # Strict spine corroboration ONLY via exact GLEIF state-SOS RA code + normalized
+                # charter number (bidi/OR-hyphen/TX-leading-zero normalized) + exact legal name + active status.
+                con.execute(
+                    """
+                    CREATE TEMP TABLE gleif_candidate_charters AS
+                    SELECT DISTINCT
+                        dc.state_charter_id,
+                        dc.jurisdiction,
+                        dc.charter_number_raw,
+                        dc.charter_number_match,
+                        dc.legal_name,
+                        dc.norm_name,
+                        dc.status_norm,
+                        dc.formation_date,
+                        dc.dissolution_date,
+                        dc._pin_sha256
+                    FROM dedup_charters AS dc
+                    JOIN b_gleif_matches AS gm
+                      ON gm.jur = dc.jurisdiction
+                     AND gm.native_id_match = dc.charter_number_match
+                    WHERE dc.is_effectively_active
+                      AND dc.state_charter_id NOT IN (SELECT cid FROM b_existing_charters)
+                    """
+                )
+                gleif_cand_rows = con.execute(
+                    """
+                    SELECT state_charter_id, jurisdiction, charter_number_raw, charter_number_match,
+                           legal_name, norm_name, status_norm, formation_date, dissolution_date, _pin_sha256
+                    FROM gleif_candidate_charters
+                    ORDER BY state_charter_id ASC
+                    """
+                ).fetchall()
+
+                def _gleif_name_matches(cand: Mapping[str, Any], norm_name: str, reg_key: str) -> bool:
+                    c_norm = cand["norm_name"]
+                    c_reg = cand["reg_key"]
+                    if not norm_name or not c_norm:
+                        return False
+                    return c_norm == norm_name or (bool(reg_key) and c_reg == reg_key)
+
+                # Pre-count unique GLEIF target org hits so two distinct charters never collide on one spine org.
+                gleif_org_hit_counts: dict[str, int] = {}
+                for row in gleif_cand_rows:
+                    jur, match_num, norm_name = row[1], row[3], row[5]
+                    reg_key = registered_key(norm_name) if norm_name else ""
+                    cands = gleif_matches.get((jur, match_num), [])
+                    matched = [c for c in cands if _gleif_name_matches(c, norm_name, reg_key)]
+                    if len(matched) == 1:
+                        oid = matched[0]["org_id"]
+                        gleif_org_hit_counts[oid] = gleif_org_hit_counts.get(oid, 0) + 1
+
+                corroborated_cids: set[str] = set()
+                for (
+                    cid,
+                    jur,
+                    _raw_num,
+                    match_num,
+                    legal_name,
+                    norm_name,
+                    status_norm,
+                    form_dt,
+                    diss_dt,
+                    pin_sha,
+                ) in gleif_cand_rows:
+                    loc_meta = {
+                        "jurisdiction": jur,
+                        "state_charter_id": cid,
+                        "status_norm": status_norm,
+                    }
+                    locator = (
+                        f"spicy-regs:state_business_charters@sha256:{pin_sha}"
+                        f"#{_compact_json(loc_meta)}"
+                    )
+                    reg_key = registered_key(norm_name) if norm_name else ""
+                    candidates = gleif_matches.get((jur, match_num), [])
+                    matching_candidates = [
+                        c for c in candidates if _gleif_name_matches(c, norm_name, reg_key)
+                    ]
+                    if (
+                        len(matching_candidates) == 1
+                        and matching_candidates[0]["org_id"] not in orgs_with_state_charter
+                        and gleif_org_hit_counts.get(matching_candidates[0]["org_id"], 0) == 1
+                    ):
+                        target = matching_candidates[0]
+                        corroborated_cids.add(cid)
+                        claim_valid_from = form_dt
+                        claim_valid_through = diss_dt
+                        if (
+                            claim_valid_from is not None
+                            and claim_valid_through is not None
+                            and claim_valid_through < claim_valid_from
+                        ):
+                            claim_valid_through = None
+                        id_claim_rows.append(
+                            {
+                                "entity_kind": "organization",
+                                "anchor_system": target["primary_system"],
+                                "anchor_identifier": target["primary_identifier"],
+                                "source_system": "state_charter",
+                                "source_identifier": cid,
+                                "is_primary": False,
+                                "valid_from": claim_valid_from,
+                                "valid_through": claim_valid_through,
+                                "audience": "publishable",
+                                "evidence_grade": "E2",
+                                "method_version": STATE_CHARTERS_METHOD_VERSION,
+                                "source_sha256": pin_sha,
+                                "evidence_locator": locator,
+                            }
+                        )
+                        jq_rows.append(
+                            {
+                                "record_kind": "judgement",
+                                "entity_kind": "organization",
+                                "left_source_system": "state_charter",
+                                "left_source_identifier": cid,
+                                "right_source_system": target["primary_system"],
+                                "right_source_identifier": target["primary_identifier"],
+                                "verdict_or_proposed": "positive",
+                                "evidence_grade": "E2",
+                                "method_version": STATE_CHARTERS_METHOD_VERSION,
+                                "actor": STATE_CHARTERS_ACTOR,
+                                "created_at": now_utc,
+                                "retracted_at": None,
+                                "rationale_or_detail": (
+                                    f"Exact GLEIF state-SOS RA corroboration ({target['gleif_ra_entity']}) + "
+                                    f"normalized legal name match + active status; "
+                                    f"locators=[{locator},gleif_ra_entity:{target['gleif_ra_entity']}]"
+                                ),
+                                "audience": "publishable",
+                                "category": None,
+                                "reason": None,
+                                "locator": locator,
+                                "disposition": None,
+                                "ruling": None,
+                                "source_sha256": pin_sha,
+                            }
+                        )
+                    elif candidates:
+                        handle = mention_identifier("state-charter-gleif-cand", cid)
+                        cand_ids = ",".join(c["gleif_ra_entity"] for c in candidates[:5])
+                        jq_rows.append(
+                            {
+                                "record_kind": "review_queue",
+                                "entity_kind": "organization",
+                                "left_source_system": "org_mention",
+                                "left_source_identifier": handle,
+                                "right_source_system": None,
+                                "right_source_identifier": None,
+                                "verdict_or_proposed": "unsure",
+                                "evidence_grade": None,
+                                "method_version": STATE_CHARTERS_METHOD_VERSION,
+                                "actor": STATE_CHARTERS_ACTOR,
+                                "created_at": now_utc,
+                                "retracted_at": None,
+                                "rationale_or_detail": (
+                                    f"state_charter_id={cid}; name={legal_name}; gleif_candidates={cand_ids}"
+                                ),
+                                "audience": "internal_evidence_only",
+                                "category": "state-charter-agent-collision",
+                                "reason": "GLEIF state-SOS RA match lacked unique exact normalized legal name agreement",
+                                "locator": locator,
+                                "disposition": "held",
+                                "ruling": RULING_AGENT_COLLISION,
+                                "source_sha256": pin_sha,
                             }
                         )
 
-                    # Tarjan SCC cycle protection: quarantine intra-SCC cyclic edges while preserving acyclic inter-SCC bridges!
-                    scc_map = tarjan_scc_cycle_map(
-                        [(e["subject_cid"], e["object_cid"]) for e in candidate_edges]
+                con.register(
+                    "corroborated_cids",
+                    pa.table({"cid": pa.array(sorted(corroborated_cids), type=pa.string())}),
+                )
+
+                # Emit 100% Tier-2 ref_org entity_obs directly via DuckDB -> Arrow (ZERO Python per-row loop!).
+                if ctx.allow_tier2_mint:
+                    entity_obs_tbl = (
+                        con.execute(
+                            """
+                            SELECT
+                                concat('state-charter:', dc.state_charter_id) AS obs_key,
+                                'organization'::VARCHAR AS entity_kind,
+                                'state_charter'::VARCHAR AS anchor_system,
+                                dc.state_charter_id AS anchor_identifier,
+                                dc.legal_name AS canonical_name,
+                                COALESCE(NULLIF(dc.norm_name, ''), lower(dc.legal_name)) AS normalized_name,
+                                'state_registered_entity'::VARCHAR AS role_or_kind,
+                                NULL::VARCHAR AS parent_anchor_system,
+                                NULL::VARCHAR AS parent_anchor_identifier,
+                                CASE
+                                    WHEN dc.jurisdiction LIKE 'US-%' AND length(dc.jurisdiction) = 5
+                                        THEN substr(dc.jurisdiction, 4, 2)
+                                    ELSE NULL::VARCHAR
+                                END AS state,
+                                'US'::VARCHAR AS country,
+                                NULL::BIGINT AS birth_year,
+                                CASE
+                                    WHEN dc.status_norm IN ('dissolved', 'forfeited', 'merged', 'withdrawn')
+                                        THEN 'inactive'
+                                    ELSE 'active'
+                                END AS status,
+                                'publishable'::VARCHAR AS audience,
+                                'tier2_ref'::VARCHAR AS mint_tier,
+                                dc._pin_sha256 AS source_sha256,
+                                concat(
+                                    'spicy-regs:state_business_charters@sha256:',
+                                    dc._pin_sha256,
+                                    '#',
+                                    CAST(json_object(
+                                        'jurisdiction', dc.jurisdiction,
+                                        'state_charter_id', dc.state_charter_id,
+                                        'status_norm', dc.status_norm
+                                    ) AS VARCHAR)
+                                ) AS evidence_locator
+                            FROM dedup_charters AS dc
+                            ANTI JOIN b_existing_charters AS ex ON ex.cid = dc.state_charter_id
+                            ANTI JOIN corroborated_cids AS cc ON cc.cid = dc.state_charter_id
+                            ORDER BY dc.state_charter_id ASC
+                            """
+                        )
+                        .to_arrow_table()
+                        .cast(ENTITY_OBS_SCHEMA)
                     )
-                    for edge in candidate_edges:
-                        subj = edge["subject_cid"]
-                        obj = edge["object_cid"]
+                    con.execute(
+                        """
+                        CREATE TEMP VIEW admitted_cids AS
+                        SELECT state_charter_id AS cid FROM dedup_charters
+                        UNION
+                        SELECT cid FROM b_existing_charters
+                        """
+                    )
+                else:
+                    entity_obs_tbl = ENTITY_OBS_SCHEMA.empty_table()
+                    con.execute(
+                        """
+                        CREATE TEMP VIEW admitted_cids AS
+                        SELECT cid FROM b_existing_charters
+                        UNION
+                        SELECT cid FROM corroborated_cids
+                        """
+                    )
+
+                # Optional state_charter_name_history pins (e.g. NY/PA/FL/VA former/DBA names -> org-only label_claim).
+                if name_history_pins:
+                    nh_selects: list[str] = []
+                    for idx_nh, (nh_pin, nh_sha) in enumerate(name_history_pins):
+                        nh_view = f"__in_name_hist_{idx_nh}"
+                        _register_parquet_literal(con, nh_view, Path(nh_pin.path))
+                        nh_cols = {
+                            str(r[0]).lower(): str(r[0])
+                            for r in con.execute(f"DESCRIBE {nh_view}").fetchall()
+                        }
+
+                        def _nh_col(
+                            candidates: tuple[str, ...],
+                            default_sql: str = "NULL::VARCHAR",
+                        ) -> str:
+                            for cname in candidates:
+                                if cname in nh_cols:
+                                    return '"' + nh_cols[cname].replace('"', '""') + '"'
+                            return default_sql
+
+                        cid_col = _nh_col(("state_charter_id", "charter_id"))
+                        name_col = _nh_col(
+                            (
+                                "historical_name",
+                                "name_raw",
+                                "former_name",
+                                "alias_name",
+                                "name",
+                                "legal_name",
+                            )
+                        )
+                        kind_col = _nh_col(("name_type", "name_kind", "label_kind"))
+                        vf_col = _nh_col(
+                            ("valid_from", "effective_date", "start_date"), "NULL::DATE"
+                        )
+                        vt_col = _nh_col(
+                            ("valid_through", "end_date", "expiry_date"), "NULL::DATE"
+                        )
+                        nh_sha_lit = nh_sha.replace("'", "''")
+                        nh_selects.append(
+                            f"""
+                            SELECT
+                                {_sql_clean_text(cid_col)} AS state_charter_id,
+                                {_sql_clean_text(name_col)} AS label_raw,
+                                CASE
+                                    WHEN LOWER({_sql_clean_text(kind_col)}) IN ('dba', 'assumed', 'fictitious', 'trade') THEN 'dba'
+                                    WHEN LOWER({_sql_clean_text(kind_col)}) IN ('alias', 'alternate') THEN 'alias'
+                                    ELSE 'former'
+                                END AS label_kind,
+                                {_sql_safe_date(vf_col)} AS valid_from,
+                                {_sql_safe_date(vt_col)} AS valid_through,
+                                '{nh_sha_lit}'::VARCHAR AS source_sha256
+                            FROM {nh_view}
+                            """
+                        )
+                    con.execute(
+                        "CREATE TEMP VIEW raw_name_history AS " + " UNION ALL ".join(nh_selects)
+                    )
+                    nh_norm = normalized_sql("nh.label_raw")
+                    label_claim_tbl = (
+                        con.execute(
+                            f"""
+                            WITH filtered AS (
+                                SELECT
+                                    nh.state_charter_id AS anchor_identifier,
+                                    nh.label_kind,
+                                    nh.label_raw AS label,
+                                    {nh_norm} AS norm_lbl,
+                                    nh.valid_from,
+                                    CASE
+                                        WHEN nh.valid_from IS NOT NULL
+                                         AND nh.valid_through IS NOT NULL
+                                         AND nh.valid_through < nh.valid_from
+                                            THEN NULL::DATE
+                                        ELSE nh.valid_through
+                                    END AS valid_through,
+                                    nh.source_sha256
+                                FROM raw_name_history AS nh
+                                JOIN admitted_cids AS ac ON ac.cid = nh.state_charter_id
+                                LEFT JOIN dedup_charters AS dc ON dc.state_charter_id = nh.state_charter_id
+                                WHERE nh.state_charter_id <> ''
+                                  AND nh.label_raw <> ''
+                                  AND {nh_norm} <> ''
+                                  AND (dc.norm_name IS NULL OR {nh_norm} <> dc.norm_name)
+                            ),
+                            deduped AS (
+                                SELECT
+                                    anchor_identifier,
+                                    label_kind,
+                                    norm_lbl,
+                                    MIN(label) AS label,
+                                    MIN(valid_from) AS valid_from,
+                                    MAX(valid_through) AS valid_through,
+                                    MIN(source_sha256) AS source_sha256
+                                FROM filtered
+                                GROUP BY anchor_identifier, label_kind, norm_lbl
+                            )
+                            SELECT
+                                'organization'::VARCHAR AS entity_kind,
+                                'state_charter'::VARCHAR AS anchor_system,
+                                anchor_identifier,
+                                label_kind,
+                                label,
+                                CAST(0 AS BIGINT) AS tenure,
+                                valid_from,
+                                CASE
+                                    WHEN valid_from IS NOT NULL
+                                     AND valid_through IS NOT NULL
+                                     AND valid_through < valid_from
+                                        THEN NULL::DATE
+                                    ELSE valid_through
+                                END AS valid_through,
+                                source_sha256
+                            FROM deduped
+                            ORDER BY anchor_identifier ASC, label_kind ASC, label ASC, tenure ASC
+                            """
+                        )
+                        .to_arrow_table()
+                        .cast(LABEL_CLAIM_SCHEMA)
+                    )
+
+                # Optional state_charter_mergers pins (e.g. VA/PA/NY/FL merger lineage -> state_charter_merged_into).
+                if merger_pins:
+                    mg_selects: list[str] = []
+                    for idx_mg, (mg_pin, mg_sha) in enumerate(merger_pins):
+                        mg_view = f"__in_mergers_{idx_mg}"
+                        _register_parquet_literal(con, mg_view, Path(mg_pin.path))
+                        mg_cols = {
+                            str(r[0]).lower(): str(r[0])
+                            for r in con.execute(f"DESCRIBE {mg_view}").fetchall()
+                        }
+
+                        def _mg_col(
+                            candidates: tuple[str, ...],
+                            default_sql: str = "NULL::VARCHAR",
+                        ) -> str:
+                            for cname in candidates:
+                                if cname in mg_cols:
+                                    return '"' + mg_cols[cname].replace('"', '""') + '"'
+                            return default_sql
+
+                        pred_col = _mg_col(
+                            (
+                                "entity_charter_id",
+                                "merged_charter_id",
+                                "predecessor_charter_id",
+                                "source_charter_id",
+                                "from_charter_id",
+                            )
+                        )
+                        succ_col = _mg_col(
+                            (
+                                "survivor_charter_id",
+                                "successor_charter_id",
+                                "target_charter_id",
+                                "to_charter_id",
+                            )
+                        )
+                        dt_col = _mg_col(
+                            ("merger_date", "effective_date", "filing_date"), "NULL::DATE"
+                        )
+                        kind_col = _mg_col(
+                            ("merger_type", "lineage_type", "role_detail")
+                        )
+                        mg_sha_lit = mg_sha.replace("'", "''")
+                        mg_selects.append(
+                            f"""
+                            SELECT
+                                {_sql_clean_text(pred_col)} AS pred_cid,
+                                {_sql_clean_text(succ_col)} AS succ_cid,
+                                {_sql_safe_date(dt_col)} AS merger_date,
+                                COALESCE(NULLIF({_sql_clean_text(kind_col)}, ''), 'merged_into') AS role_detail,
+                                '{mg_sha_lit}'::VARCHAR AS source_sha256
+                            FROM {mg_view}
+                            """
+                        )
+                    con.execute(
+                        "CREATE TEMP VIEW raw_mergers AS " + " UNION ALL ".join(mg_selects)
+                    )
+                    merger_rows = con.execute(
+                        """
+                        SELECT
+                            rm.pred_cid,
+                            rm.succ_cid,
+                            MIN(rm.merger_date) AS merger_date,
+                            MIN(rm.role_detail) AS role_detail,
+                            MIN(rm.source_sha256) AS source_sha256
+                        FROM raw_mergers AS rm
+                        JOIN admitted_cids AS ac_p ON ac_p.cid = rm.pred_cid
+                        JOIN admitted_cids AS ac_s ON ac_s.cid = rm.succ_cid
+                        WHERE rm.pred_cid <> ''
+                          AND rm.succ_cid <> ''
+                          AND rm.pred_cid <> rm.succ_cid
+                        GROUP BY rm.pred_cid, rm.succ_cid
+                        ORDER BY rm.pred_cid ASC, rm.succ_cid ASC
+                        """
+                    ).fetchall()
+                    merger_scc = tarjan_scc_cycle_map(
+                        [(str(r[0]), str(r[1])) for r in merger_rows]
+                    )
+                    for pred_cid, succ_cid, merger_dt, role_detail, mg_sha in merger_rows:
+                        pred_s, succ_s = str(pred_cid), str(succ_cid)
+                        mg_loc = (
+                            f"spicy-regs:state_charter_mergers@sha256:{mg_sha}"
+                            f"#{_compact_json({'merged': pred_s, 'survivor': succ_s, 'type': str(role_detail)})}"
+                        )
                         in_cycle = (
-                            subj in scc_map
-                            and obj in scc_map
-                            and scc_map[subj] == scc_map[obj]
+                            pred_s in merger_scc
+                            and succ_s in merger_scc
+                            and merger_scc[pred_s] == merger_scc[succ_s]
                         )
                         if in_cycle:
                             handle = mention_identifier(
-                                "state-mgr-cycle", f"{subj}->{obj}"
+                                "state-merger-cycle", f"{pred_s}->{succ_s}"
                             )
                             jq_rows.append(
                                 {
@@ -1219,58 +1374,350 @@ class StateChartersConnector:
                                     "created_at": now_utc,
                                     "retracted_at": None,
                                     "rationale_or_detail": (
-                                        f"Tarjan SCC cycle quarantined: state_corporate_manager_of {subj} -> {obj} "
-                                        f"(scc={scc_map[subj]})"
+                                        f"Tarjan SCC cycle quarantined: state_charter_merged_into {pred_s} -> {succ_s} "
+                                        f"(scc={merger_scc[pred_s]})"
                                     ),
                                     "audience": "internal_evidence_only",
-                                    "category": "state-charter-manager-cycle",
-                                    "reason": "corporate manager edge participates in a directed SCC cycle",
-                                    "locator": edge["locator"],
+                                    "category": "state-charter-merger-cycle",
+                                    "reason": "state charter merger lineage edge participates in a directed SCC cycle",
+                                    "locator": mg_loc,
                                     "disposition": "held",
-                                    "ruling": RULING_MANAGER_CYCLE,
-                                    "source_sha256": edge["source_sha256"],
+                                    "ruling": RULING_MERGER_CYCLE,
+                                    "source_sha256": str(mg_sha),
                                 }
                             )
                             continue
 
+                        obs_dt = merger_dt or ctx.as_of
                         rel_claim_rows.append(
                             {
-                                "relationship_type": "state_corporate_manager_of",
+                                "relationship_type": "state_charter_merged_into",
                                 "subject_kind": "organization",
                                 "subject_system": "state_charter",
-                                "subject_identifier": subj,
+                                "subject_identifier": pred_s,
                                 "subject_mention_text": None,
                                 "object_kind": "organization",
                                 "object_system": "state_charter",
-                                "object_identifier": obj,
+                                "object_identifier": succ_s,
                                 "object_mention_text": None,
-                                "valid_from": edge["valid_from"],
-                                "valid_through": edge["valid_through"],
+                                "valid_from": obs_dt,
+                                "valid_through": None,
                                 "validity_basis": "stated"
-                                if edge["valid_through"] is not None
+                                if merger_dt is not None
                                 else "snapshot",
-                                "first_observed_on": edge["obs_date"],
-                                "last_observed_on": edge["obs_date"],
+                                "first_observed_on": obs_dt,
+                                "last_observed_on": obs_dt,
                                 "observation_count": 1,
-                                "role_detail": edge["role_detail"],
-                                "asserted_by": STATE_CHARTERS_ASSERTER,
+                                "role_detail": str(role_detail),
+                                "asserted_by": STATE_CHARTERS_MERGERS_ASSERTER,
                                 "method_version": STATE_CHARTERS_METHOD_VERSION,
-                                "evidence_locator": edge["locator"],
+                                "evidence_locator": mg_loc,
                                 "assertion_basis": "publisher_stated",
                                 "audience": "publishable",
-                                "source_sha256": edge["source_sha256"],
+                                "source_sha256": str(mg_sha),
                             }
                         )
-        finally:
-            con.close()
-            tmp_db.unlink(missing_ok=True)
-            Path(f"{tmp_db}.wal").unlink(missing_ok=True)
+
+                # Corporate-only managers -> candidate state_corporate_manager_of edges via DuckDB joins + Tarjan SCC.
+                if manager_pins:
+                    mgr_selects: list[str] = []
+                    for idx_mp, (mpin, msha) in enumerate(manager_pins):
+                        mp_view = f"__in_managers_{idx_mp}"
+                        _register_parquet_literal(con, mp_view, Path(mpin.path))
+                        msha_lit = msha.replace("'", "''")
+                        mgr_selects.append(
+                            f"""
+                            SELECT
+                                charter_id,
+                                manager_name_raw,
+                                manager_role_raw,
+                                manager_charter_id_optional,
+                                source_locator_json,
+                                '{msha_lit}'::VARCHAR AS _mgr_pin_sha256
+                            FROM {mp_view}
+                            """
+                        )
+                    con.execute(
+                        "CREATE TEMP VIEW in_managers AS " + " UNION ALL ".join(mgr_selects)
+                    )
+                    mgr_filtered: list[dict[str, Any]] = []
+                    for idx_m, (cid, mname, mrole, mcid, _mloc, msha) in enumerate(
+                        con.execute(
+                            """
+                            SELECT charter_id, manager_name_raw, manager_role_raw,
+                                   manager_charter_id_optional, source_locator_json,
+                                   _mgr_pin_sha256
+                            FROM in_managers
+                            ORDER BY charter_id ASC,
+                                     manager_name_raw ASC,
+                                     manager_role_raw ASC,
+                                     COALESCE(manager_charter_id_optional, '') ASC,
+                                     COALESCE(source_locator_json, '') ASC,
+                                     _mgr_pin_sha256 ASC
+                            """
+                        ).fetchall()
+                    ):
+                        mname_clean = _clean_text(mname)
+                        if not mname_clean:
+                            continue
+                        # Wall 1: strict corporate designator allowlist + NOT natural person
+                        if not is_strictly_corporate_manager(mname_clean):
+                            continue
+                        # Wall 2: NOT on statutory-agent stoplist (seed OR dynamic >20 fanout)
+                        if stoplist.is_statutory_agent_name(mname_clean):
+                            continue
+                        mgr_filtered.append(
+                            {
+                                "row_ord": idx_m,
+                                "managed_cid": _clean_text(cid),
+                                "manager_name_raw": mname_clean,
+                                "manager_norm": normalize_name(mname_clean),
+                                "manager_role_raw": _clean_text(mrole) or "MANAGER",
+                                "explicit_mcid": _clean_text(mcid) or None,
+                                "mgr_pin_sha256": str(msha),
+                            }
+                        )
+
+                    if mgr_filtered:
+                        mgr_schema = pa.schema(
+                            [
+                                pa.field("row_ord", pa.int64()),
+                                pa.field("managed_cid", pa.string()),
+                                pa.field("manager_name_raw", pa.string()),
+                                pa.field("manager_norm", pa.string()),
+                                pa.field("manager_role_raw", pa.string()),
+                                pa.field("explicit_mcid", pa.string()),
+                                pa.field("mgr_pin_sha256", pa.string()),
+                            ]
+                        )
+                        con.register(
+                            "filt_managers",
+                            pa.Table.from_pylist(mgr_filtered, schema=mgr_schema),
+                        )
+                        # LEFT JOIN admitted_cids so hit_cnt > 1 ambiguity quarantine STILL fires
+                        # when allow_tier2_mint=False (blind-review fix #1).
+                        con.execute(
+                            """
+                            CREATE TEMP TABLE active_by_jur_name AS
+                            SELECT
+                                dc.jurisdiction,
+                                dc.norm_name,
+                                COUNT(*) AS hit_cnt,
+                                MIN(dc.state_charter_id) AS single_cid,
+                                BOOL_AND(ac.cid IS NOT NULL) AS single_admitted,
+                                LIST(dc.state_charter_id ORDER BY dc.state_charter_id)[:5] AS sample_cids
+                            FROM dedup_charters AS dc
+                            LEFT JOIN admitted_cids AS ac ON ac.cid = dc.state_charter_id
+                            WHERE dc.is_effectively_active AND dc.norm_name <> ''
+                            GROUP BY dc.jurisdiction, dc.norm_name
+                            """
+                        )
+                        resolved_rows = con.execute(
+                            """
+                            SELECT
+                                m.row_ord,
+                                m.managed_cid,
+                                m.manager_name_raw,
+                                m.manager_norm,
+                                m.manager_role_raw,
+                                m.explicit_mcid,
+                                m.mgr_pin_sha256,
+                                mc.formation_date,
+                                mc.dissolution_date,
+                                mc.release_date,
+                                exp_c.state_charter_id AS exp_resolved_cid,
+                                ajn.hit_cnt,
+                                ajn.single_cid,
+                                ajn.single_admitted,
+                                ajn.sample_cids
+                            FROM filt_managers AS m
+                            JOIN dedup_charters AS mc ON mc.state_charter_id = m.managed_cid
+                            JOIN admitted_cids AS mac ON mac.cid = m.managed_cid
+                            LEFT JOIN (
+                                SELECT dc.state_charter_id
+                                FROM dedup_charters AS dc
+                                JOIN admitted_cids AS ac ON ac.cid = dc.state_charter_id
+                                WHERE dc.is_effectively_active
+                            ) AS exp_c ON exp_c.state_charter_id = m.explicit_mcid
+                            LEFT JOIN active_by_jur_name AS ajn
+                              ON m.explicit_mcid IS NULL
+                             AND ajn.jurisdiction = mc.jurisdiction
+                             AND ajn.norm_name = m.manager_norm
+                            ORDER BY m.row_ord ASC
+                            """
+                        ).fetchall()
+
+                        candidate_edges: list[dict[str, Any]] = []
+                        seen_edge_pairs: set[tuple[str, str]] = set()
+                        for (
+                            _ord,
+                            managed_cid,
+                            mname,
+                            mnorm,
+                            mrole,
+                            explicit_mcid,
+                            mgr_pin_sha,
+                            form_dt,
+                            diss_dt,
+                            rel_dt,
+                            exp_resolved_cid,
+                            hit_cnt,
+                            single_cid,
+                            single_admitted,
+                            sample_cids,
+                        ) in resolved_rows:
+                            mloc = (
+                                f"spicy-regs:state_corporate_managers@sha256:{mgr_pin_sha}"
+                                f"#{_compact_json({'managed': managed_cid, 'manager': mname, 'role': mrole})}"
+                            )
+                            resolved_mgr_cid: str | None = None
+                            if explicit_mcid:
+                                if exp_resolved_cid:
+                                    resolved_mgr_cid = str(exp_resolved_cid)
+                            else:
+                                if hit_cnt == 1 and single_cid and single_admitted:
+                                    resolved_mgr_cid = str(single_cid)
+                                elif hit_cnt and hit_cnt > 1:
+                                    handle = mention_identifier(
+                                        "state-mgr-ambig", f"{managed_cid}|{mnorm}"
+                                    )
+                                    jq_rows.append(
+                                        {
+                                            "record_kind": "review_queue",
+                                            "entity_kind": "organization",
+                                            "left_source_system": "org_mention",
+                                            "left_source_identifier": handle,
+                                            "right_source_system": None,
+                                            "right_source_identifier": None,
+                                            "verdict_or_proposed": "unsure",
+                                            "evidence_grade": None,
+                                            "method_version": STATE_CHARTERS_METHOD_VERSION,
+                                            "actor": STATE_CHARTERS_ACTOR,
+                                            "created_at": now_utc,
+                                            "retracted_at": None,
+                                            "rationale_or_detail": (
+                                                f"managed={managed_cid}; manager_name={mname}; "
+                                                f"ambiguous_matches={','.join(str(x) for x in (sample_cids or ()))}"
+                                            ),
+                                            "audience": "internal_evidence_only",
+                                            "category": "state-charter-manager-ambiguous",
+                                            "reason": "corporate manager matched multiple active charters in jurisdiction",
+                                            "locator": mloc,
+                                            "disposition": "held",
+                                            "ruling": RULING_MANAGER_AMBIGUOUS,
+                                            "source_sha256": str(mgr_pin_sha),
+                                        }
+                                    )
+                                    continue
+                                else:
+                                    continue
+
+                            if not resolved_mgr_cid or resolved_mgr_cid == managed_cid:
+                                continue
+                            pair = (resolved_mgr_cid, managed_cid)
+                            if pair in seen_edge_pairs:
+                                continue
+                            seen_edge_pairs.add(pair)
+
+                            valid_from = form_dt or rel_dt or ctx.as_of
+                            valid_through = diss_dt
+                            if valid_through is not None and valid_through < valid_from:
+                                valid_from = valid_through
+                            obs_date = rel_dt or ctx.as_of
+                            candidate_edges.append(
+                                {
+                                    "subject_cid": resolved_mgr_cid,
+                                    "object_cid": managed_cid,
+                                    "valid_from": valid_from,
+                                    "valid_through": valid_through,
+                                    "obs_date": obs_date,
+                                    "role_detail": mrole,
+                                    "locator": mloc,
+                                    "source_sha256": str(mgr_pin_sha),
+                                }
+                            )
+
+                        # Tarjan SCC cycle protection: quarantine intra-SCC cyclic edges while preserving acyclic inter-SCC bridges!
+                        scc_map = tarjan_scc_cycle_map(
+                            [(e["subject_cid"], e["object_cid"]) for e in candidate_edges]
+                        )
+                        for edge in candidate_edges:
+                            subj = edge["subject_cid"]
+                            obj = edge["object_cid"]
+                            in_cycle = (
+                                subj in scc_map
+                                and obj in scc_map
+                                and scc_map[subj] == scc_map[obj]
+                            )
+                            if in_cycle:
+                                handle = mention_identifier(
+                                    "state-mgr-cycle", f"{subj}->{obj}"
+                                )
+                                jq_rows.append(
+                                    {
+                                        "record_kind": "review_queue",
+                                        "entity_kind": "organization",
+                                        "left_source_system": "org_mention",
+                                        "left_source_identifier": handle,
+                                        "right_source_system": None,
+                                        "right_source_identifier": None,
+                                        "verdict_or_proposed": "unsure",
+                                        "evidence_grade": None,
+                                        "method_version": STATE_CHARTERS_METHOD_VERSION,
+                                        "actor": STATE_CHARTERS_ACTOR,
+                                        "created_at": now_utc,
+                                        "retracted_at": None,
+                                        "rationale_or_detail": (
+                                            f"Tarjan SCC cycle quarantined: state_corporate_manager_of {subj} -> {obj} "
+                                            f"(scc={scc_map[subj]})"
+                                        ),
+                                        "audience": "internal_evidence_only",
+                                        "category": "state-charter-manager-cycle",
+                                        "reason": "corporate manager edge participates in a directed SCC cycle",
+                                        "locator": edge["locator"],
+                                        "disposition": "held",
+                                        "ruling": RULING_MANAGER_CYCLE,
+                                        "source_sha256": edge["source_sha256"],
+                                    }
+                                )
+                                continue
+
+                            rel_claim_rows.append(
+                                {
+                                    "relationship_type": "state_corporate_manager_of",
+                                    "subject_kind": "organization",
+                                    "subject_system": "state_charter",
+                                    "subject_identifier": subj,
+                                    "subject_mention_text": None,
+                                    "object_kind": "organization",
+                                    "object_system": "state_charter",
+                                    "object_identifier": obj,
+                                    "object_mention_text": None,
+                                    "valid_from": edge["valid_from"],
+                                    "valid_through": edge["valid_through"],
+                                    "validity_basis": "stated"
+                                    if edge["valid_through"] is not None
+                                    else "snapshot",
+                                    "first_observed_on": edge["obs_date"],
+                                    "last_observed_on": edge["obs_date"],
+                                    "observation_count": 1,
+                                    "role_detail": edge["role_detail"],
+                                    "asserted_by": STATE_CHARTERS_ASSERTER,
+                                    "method_version": STATE_CHARTERS_METHOD_VERSION,
+                                    "evidence_locator": edge["locator"],
+                                    "assertion_basis": "publisher_stated",
+                                    "audience": "publishable",
+                                    "source_sha256": edge["source_sha256"],
+                                }
+                            )
+            finally:
+                con.close()
 
         output = ConnectorOutput(
             entity_obs=entity_obs_tbl,
             id_claim=_table_from_rows(id_claim_rows, ID_CLAIM_SCHEMA),
             rel_claim=_table_from_rows(rel_claim_rows, REL_CLAIM_SCHEMA),
-            label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+            label_claim=label_claim_tbl,
             judgement_or_queue=_table_from_rows(jq_rows, JUDGEMENT_OR_QUEUE_SCHEMA),
             source_pins=tuple(used_pins),
         )
@@ -1441,12 +1888,15 @@ __all__ = [
     "RULING_AGENT_COLLISION",
     "RULING_MANAGER_AMBIGUOUS",
     "RULING_MANAGER_CYCLE",
+    "RULING_MERGER_CYCLE",
     "STATE_CHARTERS_ACTOR",
     "STATE_CHARTERS_ASSERTER",
     "STATE_CHARTERS_ENCLAVE_METHOD_VERSION",
+    "STATE_CHARTERS_MERGERS_ASSERTER",
     "STATE_CHARTERS_METHOD_VERSION",
     "STATE_CHARTER_ID_RE",
     "OpenDataFoundationEnclaveConnector",
     "StateChartersConnector",
     "is_strictly_corporate_manager",
+    "normalize_charter_number_for_gleif_match",
 ]

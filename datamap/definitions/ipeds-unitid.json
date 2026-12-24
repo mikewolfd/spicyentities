@@ -1,0 +1,40 @@
+{
+  "description": "IPEDS UnitID, the six-digit NCES identifier for a postsecondary institution.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^[1-9][0-9]{5}$"
+  },
+  "examples": [
+    "166027",
+    "166683",
+    "118888"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:education:concept:ipeds-unitid"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "once_per_entity"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "UnitIDs are re-issued (e.g. 118888 Mills College became Northeastern University Oakland); identify together with a date range."
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://nces.ed.gov/ipeds/"
+    }
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "description": "Office of Postsecondary Education ID: 8 digits, the first 6 (OPEID6) for the institution, the last 2 a branch or location suffix.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^[0-9]{8}$"
+  },
+  "examples": [
+    "00215500",
+    "00217800",
+    "00123800"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:education:concept:opeid"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "once_per_entity"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "Branch campuses share the OPEID6 prefix and differ in the 2-digit suffix; one OPEID can cover many UnitIDs."
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://collegescorecard.ed.gov/data/"
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "description": "ISO 10383 Market Identifier Code (4-character uppercase alphanumeric operating or segment MIC) from the official GLEIF MIC-to-LEI relationship file.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^[A-Z0-9]{4}$"
+  },
+  "examples": [
+    "XNYS",
+    "XNAS",
+    "ARCX",
+    "IEXG"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:corporate:concept:iso-mic"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "multiple"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "Secondary market-venue identifier attached to LEI-anchored operating entities from the GLEIF MIC-to-LEI crosswalk. One exchange operator may run multiple operating and segment MICs; never use as a standalone merge key."
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://www.gleif.org/en/lei-data/lei-mapping/download-mic-to-lei-relationship-files"
+    }
+  ]
+}

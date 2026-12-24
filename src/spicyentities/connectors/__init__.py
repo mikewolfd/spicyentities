@@ -36,6 +36,7 @@ from spicyentities.connectors.sam_excl import SamExclConnector
 from spicyentities.connectors.schedule_r import ScheduleRConnector
 from spicyentities.connectors.schedule_r_canary import ScheduleRCanaryConnector
 from spicyentities.connectors.sec_capital import SecCapitalConnector
+from spicyentities.connectors.sec_edgar_spine import SecEdgarSpineConnector
 from spicyentities.connectors.sec_s16 import SecSection16Connector
 from spicyentities.connectors.state_charters import (
     OpenDataFoundationEnclaveConnector,
@@ -43,7 +44,10 @@ from spicyentities.connectors.state_charters import (
 )
 from spicyentities.connectors.usac_erate import UsacErateConnector
 from spicyentities.connectors.usaspending_raw import UsaspendingRawConnector
-from spicyentities.er_cascade.runner import ErCascadeConnector
+from spicyentities.er_cascade.runner import (
+    CrossConnectorReconciler,
+    ErCascadeConnector,
+)
 
 # Readable aliases aligned with Wave 2 integration specs.
 OfacSanctionsConnector = OfacConnector
@@ -115,6 +119,13 @@ ALL_CONNECTOR_CLASSES: tuple[type[ConnectorSpec], ...] = (
     *WAVE4_CONNECTOR_CLASSES,
 )
 
+# Tier-0 Juice spine & Phase-2 reconciliation connectors (kept separate from WAVE2/3/4 tuples
+# to preserve backward compatibility with Wave 3/4 contract tests).
+JUICE_TIER0_CONNECTOR_CLASSES: tuple[type[ConnectorSpec], ...] = (
+    SecEdgarSpineConnector,
+    CrossConnectorReconciler,
+)
+
 
 def get_wave2_connectors() -> tuple[ConnectorSpec, ...]:
     """Return all 19 Wave 2 ``ConnectorSpec`` instances in deterministic 2A -> 2B -> 2C -> 2D order."""
@@ -136,6 +147,20 @@ def get_all_connectors() -> tuple[ConnectorSpec, ...]:
     return tuple(cls() for cls in ALL_CONNECTOR_CLASSES)
 
 
+def get_juice_tier0_connectors() -> tuple[ConnectorSpec, ...]:
+    """Return Tier-0 Juice spine & Phase-2 reconciler connectors."""
+    return tuple(cls() for cls in JUICE_TIER0_CONNECTOR_CLASSES)
+
+
+def get_full_stack_connectors() -> tuple[ConnectorSpec, ...]:
+    """Return the full two-phase stack (SecEdgarSpine + Wave 2/3/4 + CrossConnectorReconciler)."""
+    return (
+        SecEdgarSpineConnector(),
+        *get_all_connectors(),
+        CrossConnectorReconciler(),
+    )
+
+
 WAVE2_CONNECTORS: tuple[ConnectorSpec, ...] = get_wave2_connectors()
 WAVE3_CONNECTORS: tuple[ConnectorSpec, ...] = get_wave3_connectors()
 WAVE4_CONNECTORS: tuple[ConnectorSpec, ...] = get_wave4_connectors()
@@ -144,6 +169,7 @@ ALL_CONNECTORS: tuple[ConnectorSpec, ...] = (*WAVE2_CONNECTORS, *WAVE3_CONNECTOR
 __all__ = [
     "ALL_CONNECTORS",
     "ALL_CONNECTOR_CLASSES",
+    "JUICE_TIER0_CONNECTOR_CLASSES",
     "WAVE2_CONNECTORS",
     "WAVE2_CONNECTOR_CLASSES",
     "WAVE3_CONNECTORS",
@@ -155,6 +181,7 @@ __all__ = [
     "CisaGovConnector",
     "CmsOwnersConnector",
     "CongressAnchorsConnector",
+    "CrossConnectorReconciler",
     "CtWitnessDisclosuresConnector",
     "EpaTriConnector",
     "ErCascadeConnector",
@@ -185,12 +212,15 @@ __all__ = [
     "ScheduleRCanaryConnector",
     "ScheduleRConnector",
     "SecCapitalConnector",
+    "SecEdgarSpineConnector",
     "SecSection16Connector",
     "StateChartersConnector",
     "UsacErateConnector",
     "UsaspendingRawConnector",
     "UsaspendingRawParentsConnector",
     "get_all_connectors",
+    "get_full_stack_connectors",
+    "get_juice_tier0_connectors",
     "get_wave2_connectors",
     "get_wave3_connectors",
     "get_wave4_connectors",

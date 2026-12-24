@@ -447,6 +447,39 @@ RULINGS: Mapping[str, Ruling] = {
         "Corporate manager edge participates in a directed Tarjan SCC cycle: quarantined from public manager "
         "edges while preserving acyclic bridges",
     ),
+    "state-charter-merger-cycle-held": Ruling(
+        0,
+        "held",
+        "State charter merger lineage edge participates in a directed Tarjan SCC cycle: quarantined from public "
+        "merger lineage edges while preserving acyclic bridges",
+    ),
+    "cross-connector-name-state-held": Ruling(
+        0,
+        "held",
+        "Phase-2 cross-connector exact (normalized legal name, state) candidate awaiting blind audit clearing "
+        ">= 0.99 95% LB via org_precision_gate() before promotion",
+    ),
+    # Wave C Dark-R2 institutional holds (aligned 1:1 with connectors/wavec_registry.py)
+    "irs990-self-grant-held": Ruling(
+        0,
+        "held",
+        "IRS 990 grant row where recipient_ein equals filer ein: held out of granted_to.",
+    ),
+    "lda-target-agency-unmapped-held": Ruling(
+        0,
+        "held",
+        "LDA government_entities label outside curated federal_agencies/congressional crosswalk: held without fuzzy guessing.",
+    ),
+    "reg-comments-agency-unmapped-held": Ruling(
+        0,
+        "held",
+        "Regulations.gov agency_code outside curated federal_agencies crosswalk: held without fuzzy guessing.",
+    ),
+    "state-dual-employment-ambiguous-held": Ruling(
+        0,
+        "held",
+        "State lobbying dual-employment official matched multiple OpenStates candidates: held without bare-name merge.",
+    ),
     # Wave 4B: 5-Stage Context-Grounded AI ER Cascade
     "er-cascade-residual-held": Ruling(
         0,
@@ -754,6 +787,15 @@ CATEGORY_RULINGS: Mapping[str, str] = {
     "state-charter-manager-ambiguous-held": "state-charter-manager-ambiguous-held",
     "state-charter-manager-cycle": "state-charter-manager-cycle-held",
     "state-charter-manager-cycle-held": "state-charter-manager-cycle-held",
+    "state-charter-merger-cycle": "state-charter-merger-cycle-held",
+    "state-charter-merger-cycle-held": "state-charter-merger-cycle-held",
+    "cross-connector-reconcile": "cross-connector-name-state-held",
+    "cross-connector-name-state-held": "cross-connector-name-state-held",
+    # Wave C
+    "irs990-self-grant-held": "irs990-self-grant-held",
+    "lda-target-agency-unmapped-held": "lda-target-agency-unmapped-held",
+    "reg-comments-agency-unmapped-held": "reg-comments-agency-unmapped-held",
+    "state-dual-employment-ambiguous-held": "state-dual-employment-ambiguous-held",
     # Wave 4B
     "er-cascade-residual-held": "er-cascade-residual-held",
     "er-cascade-budget-deferred-held": "er-cascade-budget-deferred-held",

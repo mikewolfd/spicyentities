@@ -36,11 +36,13 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+import duckdb
 import pyarrow as pa
+import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 from spicyentities.connector_spec import (
@@ -82,6 +84,9 @@ from spicyentities.er_cascade.evilink_abstain import (
     verify_partition_invariants,
 )
 from spicyentities.er_cascade.features import (
+    GENERIC_SINGLE_TOKENS,
+    OWNERSHIP_SUBSIDIARY_PREDICATES,
+    _LEGAL_SUFFIX_TOKENS,
     BlockingConfig,
     BlockingResult,
     CliqueContractionResult,
@@ -95,6 +100,7 @@ from spicyentities.er_cascade.features import (
     load_parent_subsidiary_pairs_from_parquet,
     load_prior_negatives_from_parquet,
     run_stage1_blocking,
+    strip_legal_suffixes,
 )
 from spicyentities.er_cascade.llm_residual import (
     LLMClient,
@@ -108,11 +114,14 @@ from spicyentities.er_cascade.llm_residual import (
 from spicyentities.guards import (
     DISPUTED_HEARING_UEIS,
     MENTION_SYSTEMS,
+    NON_MERGE_KEY_SYSTEMS,
     WITNESS_REVISION_HOLDS,
     once_per_entity_systems,
 )
 from spicyentities.hearing_representation import HELD as REPRESENTATION_HOLDS
+from spicyentities.names import normalize_name, normalized_sql, registered_key, registered_sql
 from spicyentities.precision import ALPHA, THRESHOLD, beta_ppf
+from spicyentities.relationships import mention_identifier
 
 EmitMode = Literal["review_queue", "judgement"]
 BoundMethod = Literal[
@@ -1698,6 +1707,884 @@ def run_er_cascade(
 
 
 # ---------------------------------------------------------------------------
+# Post-Wave-3/4A Auto-Loading of EntityCards from Full Phase-1+Base Catalog
+# ---------------------------------------------------------------------------
+
+
+def _register_parquet_duck(
+    con: duckdb.DuckDBPyConnection, view_name: str, parquet_path: Path
+) -> None:
+    raw = str(parquet_path)
+    if any(ch in raw for ch in "*?[]"):
+        con.register(view_name, ds.dataset(parquet_path, format="parquet"))
+    else:
+        con.register(view_name, con.read_parquet(raw))
+
+
+def load_entity_cards_from_tables(
+    base_tables: Mapping[str, Path],
+    *,
+    as_of: date | None = None,
+    include_tier2: bool = True,
+    max_cards: int = 250_000,
+) -> tuple[EntityCard, ...]:
+    """Load publishable active organization ``EntityCard``s from a full Phase-1+base catalog.
+
+    Scales cleanly to 10M+ state-charter catalogs by pre-filtering ``state_charter`` Tier-2
+    rows in DuckDB strictly to charters sharing a non-empty ``(normalized_name, state)`` with
+    at least one other distinct active publishable organization!
+    """
+    orgs_path = base_tables.get("linked/organizations")
+    ids_path = base_tables.get("linked/entity-identifiers")
+    if (
+        orgs_path is None
+        or ids_path is None
+        or not Path(orgs_path).is_file()
+        or not Path(ids_path).is_file()
+    ):
+        return ()
+
+    redir_path = base_tables.get("linked/entity-redirects")
+    labels_path = base_tables.get("linked/entity-labels")
+    rels_path = base_tables.get("linked/entity-relationships")
+    once_sys = set(once_per_entity_systems())
+    non_merge_in = ", ".join(f"'{s}'" for s in sorted(NON_MERGE_KEY_SYSTEMS))
+    tier_filter = "" if include_tier2 else "AND o.org_id LIKE 'org:%'"
+    as_of_clause = (
+        f"AND (i.valid_from IS NULL OR i.valid_from <= DATE '{as_of.isoformat()}') "
+        f"AND (i.valid_through IS NULL OR i.valid_through >= DATE '{as_of.isoformat()}')"
+        if as_of is not None
+        else ""
+    )
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("SET memory_limit = '2GB'")
+        con.execute("SET threads = 3")
+        con.execute("SET preserve_insertion_order = false")
+        con.execute("SET TimeZone = 'UTC'")
+        _register_parquet_duck(con, "c_orgs", Path(orgs_path))
+        _register_parquet_duck(con, "c_ids", Path(ids_path))
+        if redir_path is not None and Path(redir_path).is_file():
+            _register_parquet_duck(con, "c_redir", Path(redir_path))
+            redir_join = "LEFT JOIN c_redir AS r ON r.superseded_id = i.org_id"
+            resolved_oid = "COALESCE(r.current_id, i.org_id)"
+        else:
+            redir_join = ""
+            resolved_oid = "i.org_id"
+
+        o_cols = {str(r[0]).lower() for r in con.execute("DESCRIBE c_orgs").fetchall()}
+        norm_expr = (
+            f"COALESCE(NULLIF(TRIM(o.normalized_name), ''), {normalized_sql('o.canonical_name')})"
+            if "normalized_name" in o_cols
+            else normalized_sql("o.canonical_name")
+        )
+        reg_expr = registered_sql(norm_expr)
+        # Active publishable non-trust orgs with a non-merge-key primary anchor.
+        con.execute(
+            f"""
+            CREATE TEMP TABLE _cand_base AS
+            WITH resolved_ids AS (
+                SELECT {resolved_oid} AS org_id,
+                       i.source_system,
+                       i.source_identifier,
+                       i.is_primary
+                FROM c_ids AS i
+                {redir_join}
+                WHERE i.entity_kind = 'organization'
+                  AND i.org_id IS NOT NULL
+                  AND i.audience = 'publishable'
+                  {as_of_clause}
+            ),
+            prim_id AS (
+                SELECT
+                    org_id,
+                    MIN(struct_pack(
+                        prio := CASE WHEN is_primary THEN 0 ELSE 1 END,
+                        sys := source_system,
+                        ident := source_identifier
+                    )) AS w
+                FROM resolved_ids
+                WHERE source_system NOT IN ({non_merge_in})
+                GROUP BY org_id
+            ),
+            active_orgs AS (
+                SELECT
+                    o.org_id,
+                    o.canonical_name,
+                    {norm_expr} AS norm_name,
+                    {reg_expr} AS reg_key,
+                    o.org_kind,
+                    UPPER(TRIM(COALESCE(o.state, ''))) AS state_2,
+                    p.w.sys AS source_system,
+                    p.w.ident AS source_identifier
+                FROM c_orgs AS o
+                JOIN prim_id AS p ON p.org_id = o.org_id
+                WHERE o.status = 'active'
+                  AND o.audience = 'publishable'
+                  AND COALESCE(o.org_kind, '') <> 'sec_reporting_trust'
+                  AND o.canonical_name IS NOT NULL
+                  AND TRIM(o.canonical_name) <> ''
+                  {tier_filter}
+            ),
+            shared_name_state AS (
+                SELECT reg_key, state_2
+                FROM active_orgs
+                WHERE reg_key <> '' AND length(state_2) = 2
+                GROUP BY reg_key, state_2
+                HAVING COUNT(DISTINCT org_id) >= 2
+            )
+            SELECT ao.*
+            FROM active_orgs AS ao
+            LEFT JOIN shared_name_state AS s
+              ON s.reg_key = ao.reg_key AND s.state_2 = ao.state_2
+            WHERE ao.org_id LIKE 'org:%'
+               OR ao.source_system <> 'state_charter'
+               OR s.reg_key IS NOT NULL
+            ORDER BY CASE WHEN ao.org_id LIKE 'org:%' THEN 0 ELSE 1 END,
+                     ao.org_id ASC
+            LIMIT {int(max_cards)}
+            """
+        )
+
+        selected_rows = con.execute(
+            """
+            SELECT org_id, canonical_name, norm_name, org_kind, state_2,
+                   source_system, source_identifier
+            FROM _cand_base
+            ORDER BY org_id ASC
+            """
+        ).fetchall()
+        if not selected_rows:
+            return ()
+
+        # Collect non-sensitive once_per_entity anchors for selected orgs.
+        anchors_by_oid: dict[str, dict[str, set[str]]] = defaultdict(
+            lambda: defaultdict(set)
+        )
+        for oid, ssys, sid in con.execute(
+            f"""
+            SELECT {resolved_oid} AS org_id, i.source_system, i.source_identifier
+            FROM c_ids AS i
+            {redir_join}
+            SEMI JOIN _cand_base AS cb ON cb.org_id = {resolved_oid}
+            WHERE i.entity_kind = 'organization'
+              AND i.audience = 'publishable'
+              {as_of_clause}
+            """
+        ).fetchall():
+            if str(ssys) in once_sys:
+                anchors_by_oid[str(oid)][str(ssys)].add(str(sid))
+
+        aliases_by_oid: dict[str, list[str]] = defaultdict(list)
+        if labels_path is not None and Path(labels_path).is_file():
+            _register_parquet_duck(con, "c_lbl", Path(labels_path))
+            for oid, lbl in con.execute(
+                """
+                SELECT l.entity_id, l.label
+                FROM c_lbl AS l
+                SEMI JOIN _cand_base AS cb ON cb.org_id = l.entity_id
+                WHERE l.entity_kind = 'organization'
+                  AND l.label_kind IN ('former', 'dba', 'alias', 'short')
+                  AND l.label IS NOT NULL
+                """
+            ).fetchall():
+                aliases_by_oid[str(oid)].append(str(lbl))
+
+        parents_by_oid: dict[str, set[str]] = defaultdict(set)
+        if rels_path is not None and Path(rels_path).is_file():
+            _register_parquet_duck(con, "c_rels", Path(rels_path))
+            own_in = ", ".join(
+                f"'{p}'" for p in sorted(OWNERSHIP_SUBSIDIARY_PREDICATES)
+            )
+            for child_oid, parent_oid in con.execute(
+                f"""
+                SELECT cb_s.org_id, cb_o.org_id
+                FROM c_rels AS r
+                JOIN _cand_base AS cb_s
+                  ON cb_s.source_system = r.subject_system
+                 AND cb_s.source_identifier = r.subject_identifier
+                JOIN _cand_base AS cb_o
+                  ON cb_o.source_system = r.object_system
+                 AND cb_o.source_identifier = r.object_identifier
+                WHERE r.audience = 'publishable'
+                  AND r.relationship_type IN ({own_in})
+                """
+            ).fetchall():
+                if child_oid and parent_oid and child_oid != parent_oid:
+                    parents_by_oid[str(child_oid)].add(str(parent_oid))
+
+        cards: list[EntityCard] = []
+        for oid, cname, nname, okind, st2, ssys, sid in selected_rows:
+            oid_s = str(oid)
+            norm_s = normalize_name(str(cname)) or str(nname)
+            ns_anchors = {
+                sys_k: frozenset(vals)
+                for sys_k, vals in anchors_by_oid.get(oid_s, {}).items()
+            }
+            cards.append(
+                EntityCard(
+                    card_id=f"{ssys}:{sid}",
+                    entity_kind="organization",
+                    source_system=str(ssys),
+                    source_identifier=str(sid),
+                    canonical_name=str(cname),
+                    normalized_name=norm_s,
+                    entity_id=oid_s,
+                    state=str(st2) if len(str(st2 or "")) == 2 else None,
+                    primary_role_or_kind=str(okind or ""),
+                    audience="publishable",
+                    source_table="linked/organizations",
+                    non_sensitive_anchors=ns_anchors,
+                    alias_names=tuple(sorted(set(aliases_by_oid.get(oid_s, ())))[:10]),
+                    publishable_parents=frozenset(parents_by_oid.get(oid_s, ())),
+                    evidence_locator=f"catalog:linked/organizations#{oid_s}",
+                )
+            )
+        return tuple(cards)
+    finally:
+        con.close()
+
+
+# ---------------------------------------------------------------------------
+# Phase-2 Cross-Connector Spine Reconciler (J0-1) + org_precision_gate()
+# ---------------------------------------------------------------------------
+
+CROSS_RECONCILE_METHOD_VERSION = "cross-connector-reconcile@1.0"
+CROSS_RECONCILE_ACTOR = "connector:cross-connector-reconcile"
+RULING_CROSS_NAME_STATE_HELD = "cross-connector-name-state-held"
+
+_CROSS_EXPLICIT_DESIGNATORS: frozenset[str] = frozenset(
+    {
+        "llc",
+        "pllc",
+        "inc",
+        "incorporated",
+        "corp",
+        "corporation",
+        "lp",
+        "llp",
+        "lllp",
+        "ltd",
+        "limited",
+        "plc",
+        "bancorp",
+        "na",
+        "fsb",
+        "pc",
+        "pa",
+    }
+)
+_CROSS_GENERIC_BARE_STEMS: frozenset[str] = (
+    GENERIC_SINGLE_TOKENS
+    | _LEGAL_SUFFIX_TOKENS
+    | frozenset(
+        {
+            "holdings",
+            "holding",
+            "ventures",
+            "properties",
+            "enterprises",
+            "investments",
+            "investment",
+            "management",
+            "partners",
+            "partnership",
+            "services",
+            "solutions",
+            "group",
+            "capital",
+            "fund",
+            "funds",
+            "realty",
+            "trust",
+            "associates",
+            "consulting",
+            "industries",
+            "development",
+            "financial",
+            "advisors",
+            "advisers",
+            "equity",
+            "assets",
+            "global",
+            "national",
+            "international",
+            "american",
+            "united",
+            "first",
+        }
+    )
+)
+_SPINE_RECONCILE_SYSTEMS: frozenset[str] = frozenset(
+    {"sam", "sec", "sec_crd", "cms_pac_id", "lei", "fdic_cert"}
+)
+_US_STATES_2: frozenset[str] = frozenset(
+    {
+        "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "FL", "GA",
+        "HI", "ID", "IL", "IN", "IA", "KS", "KY", "LA", "ME", "MD",
+        "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ",
+        "NM", "NY", "NC", "ND", "OH", "OK", "OR", "PA", "RI", "SC",
+        "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY",
+        "DC", "PR", "VI", "GU", "AS", "MP",
+    }
+)
+
+
+def is_distinctive_legal_org_name(
+    raw_name: str, *, stoplist: StoplistProvider | None = None
+) -> bool:
+    """Strict deterministic corporate-name guard for same-state cross-connector reconciliation.
+
+    Requires an unambiguous legal-entity designator, rejects statutory agents/registered-agent
+    stoplist names, and rejects bare generic stems (e.g., ``Holdings LLC``, ``Capital Partners LLC``).
+    """
+    norm = registered_key(normalize_name(raw_name))
+    if not norm:
+        return False
+    stop = stoplist or SeedStoplistProvider()
+    if stop.is_statutory_agent_name(norm):
+        return False
+    tokens = norm.split()
+    if len(tokens) < 2:
+        return False
+    if not (set(tokens) & _CROSS_EXPLICIT_DESIGNATORS):
+        return False
+    stem = strip_legal_suffixes(norm)
+    stem_tokens = [t for t in stem.split() if len(t) >= 2]
+    if not stem_tokens:
+        return False
+    # Require at least one truly distinctive non-generic stem token of length >= 3.
+    distinctive = [
+        t for t in stem_tokens if t not in _CROSS_GENERIC_BARE_STEMS and len(t) >= 3
+    ]
+    return len(distinctive) >= 1
+
+
+def org_precision_gate(
+    receipts: BlindAuditReceipt
+    | Mapping[str, BlindAuditReceipt]
+    | Sequence[BlindAuditReceipt]
+    | None,
+    *,
+    stratum: str,
+    emitted_positive_count: int,
+    threshold: float = THRESHOLD,
+) -> BlindAuditVerification | None:
+    """Verify whether a digest-pinned ``BlindAuditReceipt`` clears ``>= 0.99`` 95% LB for ``stratum``.
+
+    Returns ``BlindAuditVerification`` if verified; returns ``None`` if no receipt is supplied
+    (signaling fail-closed ``review_queue`` routing); raises ``CascadeGateError`` if a supplied
+    receipt for ``stratum`` is malformed or fails ``>= 0.99``.
+    """
+    if receipts is None:
+        return None
+    if isinstance(receipts, BlindAuditReceipt):
+        receipt_map: dict[str, BlindAuditReceipt] = {receipts.stratum: receipts}
+    elif isinstance(receipts, Mapping):
+        receipt_map = {str(k): v for k, v in receipts.items()}
+    else:
+        receipt_map = {r.stratum: r for r in receipts}
+    receipt = receipt_map.get(stratum)
+    if receipt is None:
+        return None
+    return verify_blind_audit_receipt(
+        receipt,
+        emitted_positive_count=emitted_positive_count,
+        expected_stratum=stratum,
+        threshold=threshold,
+    )
+
+
+@dataclass
+class CrossConnectorReconciler:
+    """Phase-2 declarative ``ConnectorSpec`` reconciling full Phase-1+base organizations.
+
+    Runs over the materialized Phase-1+base catalog (NEVER stale pre-Wave-3 snapshots!) and
+    discovers:
+    1. Any remaining unlinked exact deterministic ``gleif_ra_entity <-> state_charter`` pairs
+       (with official state-SOS RA code + bidi/OR-hyphen/TX-zero normalization + exact legal name).
+    2. Deterministic ``SAM`` / ``ADV`` / ``CMS`` / ``SEC`` / ``LEI`` <-> ``state_charter`` and
+       Tier-1 same-state exact ``registered_key`` legal-name pairs guarded by
+       ``is_distinctive_legal_org_name()``, strict 1:1 uniqueness on BOTH sides, zero
+       ``once_per_entity`` / negative / open-hold / CorpFam conflicts, and fail-closed
+       ``org_precision_gate()`` (routes to ``review_queue`` with ``cross-connector-name-state-held``
+       unless a verified digest-pinned ``BlindAuditReceipt`` clears ``>= 0.99`` 95% LB!).
+    """
+
+    org_audit_receipts: (
+        BlindAuditReceipt
+        | Mapping[str, BlindAuditReceipt]
+        | Sequence[BlindAuditReceipt]
+        | None
+    ) = None
+    stoplist: StoplistProvider | None = None
+    source_pins: tuple[ConnectorInputPin, ...] = ()
+    last_stats: dict[str, int] = field(default_factory=dict, init=False, repr=False)
+
+    name: str = "cross-connector-reconcile"
+    version: str = "1.0.0"
+    export_tier: ExportTier = "public_clean"
+    mint_tier: MintTier = "tier1_minted"
+    statutory_wall_attestation: StatutoryWallAttestation = field(
+        default_factory=lambda: StatutoryWallAttestation(
+            excludes_52_usc_30111_a_4=True,
+            excludes_5_usc_13107=True,
+            excludes_daniel_anderl_pii=True,
+            ein_never_merge_key=True,
+            private_individuals_internal=True,
+            notes=(
+                "Read-only Phase-2 cross-connector reconciler over full Phase-1+base publishable "
+                "organizations; enforces strict 1:1 uniqueness, corporate-designator + non-generic + "
+                "stoplist walls, zero once_per_entity/CorpFam collisions, and fail-closed org_precision_gate()."
+            ),
+        )
+    )
+    raw_visual_review_ref: RawVisualReviewRef = field(
+        default_factory=lambda: _DEFAULT_VISUAL_REVIEW_REF
+    )
+    lineage_entry_ref: str = "evaluation/lineage.md#er-cascade-wave4b"
+    identifier_systems: tuple[str, ...] = ()
+    relationship_types: tuple[str, ...] = ()
+    asserters: tuple[str, ...] = ()
+
+    def extract(self, ctx: ConnectorContext) -> ConnectorOutput:
+        orgs_path = ctx.base_tables.get("linked/organizations")
+        ids_path = ctx.base_tables.get("linked/entity-identifiers")
+        if (
+            orgs_path is None
+            or ids_path is None
+            or not Path(orgs_path).is_file()
+            or not Path(ids_path).is_file()
+        ):
+            self.last_stats = {
+                "gleif_ra_proposals": 0,
+                "name_state_proposals": 0,
+                "judgements_emitted": 0,
+                "queue_rows_emitted": 0,
+            }
+            return ConnectorOutput(
+                entity_obs=ENTITY_OBS_SCHEMA.empty_table(),
+                id_claim=ID_CLAIM_SCHEMA.empty_table(),
+                rel_claim=REL_CLAIM_SCHEMA.empty_table(),
+                label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+                judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
+                source_pins=self.source_pins,
+            )
+
+        from spicyentities.connectors.state_charters import (
+            GLEIF_STATE_SOS_RA_CODES,
+            normalize_charter_number_for_gleif_match,
+        )
+
+        active_pins = list(self.source_pins)
+        stop = self.stoplist
+        if stop is None:
+            stoplist_pin = ctx.input_pins.get(
+                "statutory_agent_stoplist"
+            ) or ctx.input_pins.get("state_statutory_agent_stoplist")
+            if stoplist_pin is not None:
+                verify_input_pin(stoplist_pin)
+                stop = SeedStoplistProvider.from_parquet(stoplist_pin.path)
+                if stoplist_pin not in active_pins:
+                    active_pins.append(stoplist_pin)
+            else:
+                stop = SeedStoplistProvider()
+
+        redir_path = ctx.base_tables.get("linked/entity-redirects")
+        judg_path = ctx.base_tables.get("linked/entity-judgements")
+        rq_path = ctx.base_tables.get("linked/review-queue")
+        rels_path = ctx.base_tables.get("linked/entity-relationships")
+        orig_path = ctx.base_tables.get("original/originals")
+
+        fallback_sha = active_pins[0].sha256 if active_pins else ""
+        if not fallback_sha and orig_path is not None and Path(orig_path).is_file():
+            con_sha = duckdb.connect(":memory:")
+            try:
+                _register_parquet_duck(con_sha, "orig", Path(orig_path))
+                row_sha = con_sha.execute(
+                    "SELECT sha256 FROM orig WHERE sha256 IS NOT NULL ORDER BY sha256 ASC LIMIT 1"
+                ).fetchone()
+                if row_sha and row_sha[0]:
+                    fallback_sha = str(row_sha[0])
+            finally:
+                con_sha.close()
+
+        prior_negatives: set[tuple[str, str, str, str, str]] = set()
+        if judg_path is not None and Path(judg_path).is_file():
+            prior_negatives = set(load_prior_negatives_from_parquet(Path(judg_path)))
+        parent_subs: set[tuple[str, str]] = set()
+        if rels_path is not None and Path(rels_path).is_file():
+            parent_subs = set(
+                load_parent_subsidiary_pairs_from_parquet(
+                    Path(rels_path), entity_identifiers_path=Path(ids_path)
+                )
+            )
+
+        once_sys = set(once_per_entity_systems())
+        as_of_sql = f"DATE '{ctx.as_of.isoformat()}'"
+        now_utc = datetime(ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, tzinfo=UTC)
+
+        con = duckdb.connect(":memory:")
+        try:
+            con.execute("SET memory_limit = '2GB'")
+            con.execute("SET threads = 3")
+            con.execute("SET preserve_insertion_order = false")
+            con.execute("SET TimeZone = 'UTC'")
+            _register_parquet_duck(con, "b_orgs", Path(orgs_path))
+            _register_parquet_duck(con, "b_ids", Path(ids_path))
+            if redir_path is not None and Path(redir_path).is_file():
+                _register_parquet_duck(con, "b_redir", Path(redir_path))
+                redir_join = "LEFT JOIN b_redir AS r ON r.superseded_id = i.org_id"
+                resolved_oid = "COALESCE(r.current_id, i.org_id)"
+            else:
+                redir_join = ""
+                resolved_oid = "i.org_id"
+
+            held_anchors: set[tuple[str, str]] = set()
+            if rq_path is not None and Path(rq_path).is_file():
+                _register_parquet_duck(con, "b_rq", Path(rq_path))
+                for ls, li, rs, ri in con.execute(
+                    """
+                    SELECT left_source_system, left_source_identifier,
+                           right_source_system, right_source_identifier
+                    FROM b_rq
+                    WHERE entity_kind = 'organization' AND disposition = 'held'
+                    """
+                ).fetchall():
+                    if ls and li:
+                        held_anchors.add((str(ls), str(li)))
+                    if rs and ri:
+                        held_anchors.add((str(rs), str(ri)))
+
+            # Load primary anchor, all once_per_entity systems, gleif_ra_entity, and state_charter per org.
+            org_meta: dict[str, dict[str, Any]] = {}
+            for oid, cname, okind, st_raw in con.execute(
+                """
+                SELECT org_id, canonical_name, org_kind, UPPER(TRIM(COALESCE(state, '')))
+                FROM b_orgs
+                WHERE status = 'active'
+                  AND audience = 'publishable'
+                  AND COALESCE(org_kind, '') <> 'sec_reporting_trust'
+                  AND canonical_name IS NOT NULL
+                  AND TRIM(canonical_name) <> ''
+                """
+            ).fetchall():
+                cname_s = str(cname)
+                norm = normalize_name(cname_s)
+                if not norm:
+                    continue
+                oid_s = str(oid)
+                st_s = str(st_raw) if str(st_raw) in _US_STATES_2 else ""
+                org_meta[oid_s] = {
+                    "org_id": oid_s,
+                    "canonical_name": cname_s,
+                    "norm_name": norm,
+                    "reg_key": registered_key(norm),
+                    "org_kind": str(okind or ""),
+                    "state": st_s,
+                    "primary": None,
+                    "systems": defaultdict(set),
+                }
+
+            gleif_ra_index: dict[tuple[str, str], list[str]] = defaultdict(list)
+            charter_index: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
+            for oid, ssys, sid, is_prim in con.execute(
+                f"""
+                SELECT {resolved_oid} AS org_id, i.source_system, i.source_identifier, i.is_primary
+                FROM b_ids AS i
+                {redir_join}
+                WHERE i.entity_kind = 'organization'
+                  AND i.org_id IS NOT NULL
+                  AND i.audience = 'publishable'
+                  AND (i.valid_from IS NULL OR i.valid_from <= {as_of_sql})
+                  AND (i.valid_through IS NULL OR i.valid_through >= {as_of_sql})
+                ORDER BY org_id, CASE WHEN i.is_primary THEN 0 ELSE 1 END,
+                         i.source_system, i.source_identifier
+                """
+            ).fetchall():
+                oid_s = str(oid)
+                meta = org_meta.get(oid_s)
+                if meta is None:
+                    continue
+                sys_s, sid_s = str(ssys), str(sid)
+                meta["systems"][sys_s].add(sid_s)
+                if (
+                    meta["primary"] is None
+                    and sys_s not in NON_MERGE_KEY_SYSTEMS
+                ):
+                    meta["primary"] = (sys_s, sid_s)
+                elif (
+                    is_prim
+                    and sys_s not in NON_MERGE_KEY_SYSTEMS
+                    and meta["primary"] is not None
+                    and meta["primary"][0] not in _SPINE_RECONCILE_SYSTEMS
+                    and sys_s in _SPINE_RECONCILE_SYSTEMS
+                ):
+                    meta["primary"] = (sys_s, sid_s)
+
+                if sys_s == "gleif_ra_entity":
+                    parts = sid_s.split("|")
+                    if len(parts) == 3:
+                        ra_code, jur, raw_nid = (
+                            parts[0].upper(),
+                            parts[1].upper(),
+                            parts[2],
+                        )
+                        if ra_code in GLEIF_STATE_SOS_RA_CODES.get(jur, ()):
+                            norm_nid = normalize_charter_number_for_gleif_match(
+                                jur, raw_nid
+                            )
+                            if norm_nid and oid_s not in gleif_ra_index[(jur, norm_nid)]:
+                                gleif_ra_index[(jur, norm_nid)].append(oid_s)
+                elif sys_s == "state_charter":
+                    parts = sid_s.split("|", 1)
+                    if len(parts) == 2:
+                        jur, raw_nid = parts[0].upper(), parts[1]
+                        norm_nid = normalize_charter_number_for_gleif_match(
+                            jur, raw_nid
+                        )
+                        if norm_nid:
+                            charter_index[(jur, norm_nid)].append((oid_s, sid_s))
+        finally:
+            con.close()
+
+        def _has_pair_conflict(oid_a: str, oid_b: str) -> bool:
+            if oid_a == oid_b:
+                return True
+            ma, mb = org_meta[oid_a], org_meta[oid_b]
+            pa_anc, pb_anc = ma["primary"], mb["primary"]
+            if pa_anc is None or pb_anc is None:
+                return True
+            if pa_anc in held_anchors or pb_anc in held_anchors:
+                return True
+            if (oid_a, oid_b) in parent_subs or (oid_b, oid_a) in parent_subs:
+                return True
+            # Check once_per_entity collisions across ALL systems held by either org.
+            for sys_k in once_sys:
+                va = ma["systems"].get(sys_k)
+                vb = mb["systems"].get(sys_k)
+                if va and vb and va != vb:
+                    return True
+            # Check prior negative judgements on primary anchors.
+            l_key = (pa_anc[0], pa_anc[1])
+            r_key = (pb_anc[0], pb_anc[1])
+            (ls, li), (rs, ri) = sorted((l_key, r_key))
+            if ("organization", ls, li, rs, ri) in prior_negatives:
+                return True
+            return False
+
+        proposed_pairs: list[dict[str, Any]] = []
+        seen_org_pairs: set[tuple[str, str]] = set()
+
+        # Pass A: Exact remaining GLEIF state-SOS RA <-> state_charter links across full catalog.
+        for key in sorted(gleif_ra_index):
+            ra_oids = gleif_ra_index[key]
+            ch_entries = charter_index.get(key)
+            if not ch_entries or len(ra_oids) != 1 or len(ch_entries) != 1:
+                continue
+            oid_a = ra_oids[0]
+            oid_b, _cid_b = ch_entries[0]
+            if _has_pair_conflict(oid_a, oid_b):
+                continue
+            ma, mb = org_meta[oid_a], org_meta[oid_b]
+            if not (
+                ma["norm_name"] == mb["norm_name"]
+                or (ma["reg_key"] and ma["reg_key"] == mb["reg_key"])
+            ):
+                continue
+            pair_ord = tuple(sorted((oid_a, oid_b)))
+            if pair_ord in seen_org_pairs:
+                continue
+            seen_org_pairs.add(pair_ord)
+            proposed_pairs.append(
+                {
+                    "rule": "gleif_ra_exact",
+                    "left_oid": oid_a,
+                    "right_oid": oid_b,
+                    "grade": "E2",
+                    "detail_key": f"{key[0]}|{key[1]}",
+                }
+            )
+
+        # Pass B: Same-state exact registered_key legal-name reconciliation (SAM/ADV/CMS/SEC/LEI
+        # <-> state_charter & cross-spine Tier-1/Tier-2 pairs) with strict 1:1 uniqueness + guard!
+        buckets: dict[tuple[str, str], list[str]] = defaultdict(list)
+        for oid_s, meta in org_meta.items():
+            if not meta["state"] or not meta["reg_key"] or meta["primary"] is None:
+                continue
+            if not is_distinctive_legal_org_name(meta["canonical_name"], stoplist=stop):
+                continue
+            buckets[(meta["state"], meta["reg_key"])].append(oid_s)
+
+        for (st_2, reg_k), oids in sorted(buckets.items()):
+            if len(oids) < 2:
+                continue
+            # Partition into spine orgs (SAM/SEC/ADV/CMS/LEI/FDIC) vs state_charter orgs;
+            # enforce strict 1:1 uniqueness within each side!
+            by_prim_sys: dict[str, list[str]] = defaultdict(list)
+            for oid_s in oids:
+                by_prim_sys[org_meta[oid_s]["primary"][0]].append(oid_s)
+            # Every participating primary system must be 1:1 unique in this (state, reg_key) bucket!
+            unique_sys_oids = {
+                sys_k: sys_oids[0]
+                for sys_k, sys_oids in by_prim_sys.items()
+                if len(sys_oids) == 1
+                and (sys_k in _SPINE_RECONCILE_SYSTEMS or sys_k == "state_charter")
+            }
+            if len(unique_sys_oids) < 2:
+                continue
+            # Require at least one federal/authoritative spine system (never bare charter <-> charter!).
+            spine_present = sorted(
+                s for s in unique_sys_oids if s in _SPINE_RECONCILE_SYSTEMS
+            )
+            if not spine_present:
+                continue
+            anchor_sys = spine_present[0]
+            anchor_oid = unique_sys_oids[anchor_sys]
+            for other_sys in sorted(unique_sys_oids):
+                if other_sys == anchor_sys:
+                    continue
+                other_oid = unique_sys_oids[other_sys]
+                pair_ord = tuple(sorted((anchor_oid, other_oid)))
+                if pair_ord in seen_org_pairs or _has_pair_conflict(anchor_oid, other_oid):
+                    continue
+                seen_org_pairs.add(pair_ord)
+                proposed_pairs.append(
+                    {
+                        "rule": "same_state_exact_legal_name",
+                        "left_oid": anchor_oid,
+                        "right_oid": other_oid,
+                        "grade": "E3",
+                        "detail_key": f"{st_2}|{reg_k}",
+                    }
+                )
+
+        # Group by stratum to evaluate org_precision_gate() cleanly.
+        by_stratum_counts: Counter[str] = Counter()
+        for prop in proposed_pairs:
+            ls = org_meta[prop["left_oid"]]["primary"][0]
+            rs = org_meta[prop["right_oid"]]["primary"][0]
+            skey = stratum_key_for_pair(
+                "organization", ls, rs, CROSS_RECONCILE_METHOD_VERSION
+            )
+            prop["stratum"] = skey
+            by_stratum_counts[skey] += 1
+
+        verified_strata: set[str] = set()
+        for skey, cnt in sorted(by_stratum_counts.items()):
+            ver = org_precision_gate(
+                self.org_audit_receipts,
+                stratum=skey,
+                emitted_positive_count=cnt,
+            )
+            if ver is not None:
+                verified_strata.add(skey)
+
+        jq_rows: list[dict[str, Any]] = []
+        judgements_emitted = 0
+        queue_rows_emitted = 0
+        gleif_ra_proposals = 0
+        name_state_proposals = 0
+
+        for prop in proposed_pairs:
+            ma = org_meta[prop["left_oid"]]
+            mb = org_meta[prop["right_oid"]]
+            la_sys, la_id = ma["primary"]
+            rb_sys, rb_id = mb["primary"]
+            if prop["rule"] == "gleif_ra_exact":
+                gleif_ra_proposals += 1
+            else:
+                name_state_proposals += 1
+            loc = (
+                f"seed:organizations#{ma['org_id']}|{mb['org_id']}"
+                if fallback_sha
+                else f"seed:organizations#{ma['org_id']}"
+            )
+            detail = (
+                f"rule={prop['rule']};left_org={ma['org_id']};right_org={mb['org_id']};"
+                f"left={la_sys}:{la_id};right={rb_sys}:{rb_id};key={prop['detail_key']}"
+            )
+            if prop["stratum"] in verified_strata:
+                judgements_emitted += 1
+                jq_rows.append(
+                    {
+                        "record_kind": "judgement",
+                        "entity_kind": "organization",
+                        "left_source_system": la_sys,
+                        "left_source_identifier": la_id,
+                        "right_source_system": rb_sys,
+                        "right_source_identifier": rb_id,
+                        "verdict_or_proposed": "positive",
+                        "evidence_grade": prop["grade"],
+                        "method_version": CROSS_RECONCILE_METHOD_VERSION,
+                        "actor": CROSS_RECONCILE_ACTOR,
+                        "created_at": now_utc,
+                        "retracted_at": None,
+                        "rationale_or_detail": detail,
+                        "audience": "publishable",
+                        "category": None,
+                        "reason": None,
+                        "locator": loc,
+                        "disposition": None,
+                        "ruling": None,
+                        "source_sha256": fallback_sha,
+                    }
+                )
+            else:
+                queue_rows_emitted += 1
+                handle = mention_identifier(
+                    "cross-reconcile", f"{ma['org_id']}|{mb['org_id']}"
+                )
+                jq_rows.append(
+                    {
+                        "record_kind": "review_queue",
+                        "entity_kind": "organization",
+                        "left_source_system": "org_mention",
+                        "left_source_identifier": handle,
+                        "right_source_system": None,
+                        "right_source_identifier": None,
+                        "verdict_or_proposed": "positive",
+                        "evidence_grade": prop["grade"],
+                        "method_version": CROSS_RECONCILE_METHOD_VERSION,
+                        "actor": CROSS_RECONCILE_ACTOR,
+                        "created_at": now_utc,
+                        "retracted_at": None,
+                        "rationale_or_detail": detail,
+                        "audience": "internal_evidence_only",
+                        "category": "cross-connector-name-state",
+                        "reason": (
+                            f"{prop['rule']} cross-connector candidate held pending org_precision_gate() blind audit"
+                        ),
+                        "locator": loc,
+                        "disposition": "held",
+                        "ruling": RULING_CROSS_NAME_STATE_HELD,
+                        "source_sha256": fallback_sha,
+                    }
+                )
+
+        self.last_stats = {
+            "gleif_ra_proposals": gleif_ra_proposals,
+            "name_state_proposals": name_state_proposals,
+            "judgements_emitted": judgements_emitted,
+            "queue_rows_emitted": queue_rows_emitted,
+        }
+        jq_tbl = (
+            pa.Table.from_pylist(jq_rows, schema=JUDGEMENT_OR_QUEUE_SCHEMA)
+            if jq_rows
+            else JUDGEMENT_OR_QUEUE_SCHEMA.empty_table()
+        )
+        return ConnectorOutput(
+            entity_obs=ENTITY_OBS_SCHEMA.empty_table(),
+            id_claim=ID_CLAIM_SCHEMA.empty_table(),
+            rel_claim=REL_CLAIM_SCHEMA.empty_table(),
+            label_claim=LABEL_CLAIM_SCHEMA.empty_table(),
+            judgement_or_queue=jq_tbl,
+            source_pins=tuple(active_pins),
+        )
+
+
+# ---------------------------------------------------------------------------
 # Declarative ConnectorSpec Implementation (Zero Direct Spine Mutations!)
 # ---------------------------------------------------------------------------
 
@@ -1708,7 +2595,8 @@ class ErCascadeConnector:
 
     Emits STRICTLY ``judgement_or_queue`` (all other 4 Arrow tables are guaranteed empty).
     Binds Stream 4A's mined ``state_statutory_agent_stoplist.parquet`` automatically when
-    provided via ``ctx.input_pins["statutory_agent_stoplist"]``.
+    provided via ``ctx.input_pins["statutory_agent_stoplist"]``, and auto-loads active
+    publishable Tier-1/Tier-2 ``EntityCard``s from ``ctx.base_tables`` when ``cards`` is empty.
     """
 
     cards: Sequence[EntityCard] = ()
@@ -1726,6 +2614,9 @@ class ErCascadeConnector:
         | None
     ) = None
     source_pins: tuple[ConnectorInputPin, ...] = ()
+    auto_load_cards: bool = True
+    auto_load_include_tier2: bool = True
+    auto_load_max_cards: int = 250_000
     last_result: CascadeResult | None = field(default=None, init=False, repr=False)
 
     # ConnectorSpec declarative attributes:
@@ -1801,12 +2692,34 @@ class ErCascadeConnector:
                 )
 
         fallback_sha = active_pins[0].sha256 if active_pins else ""
+        if not fallback_sha:
+            orig_path = ctx.base_tables.get("original/originals")
+            if orig_path is not None and Path(orig_path).is_file():
+                con_sha = duckdb.connect(":memory:")
+                try:
+                    _register_parquet_duck(con_sha, "orig", Path(orig_path))
+                    row_sha = con_sha.execute(
+                        "SELECT sha256 FROM orig WHERE sha256 IS NOT NULL ORDER BY sha256 ASC LIMIT 1"
+                    ).fetchone()
+                    if row_sha and row_sha[0]:
+                        fallback_sha = str(row_sha[0])
+                finally:
+                    con_sha.close()
         created_dt = datetime(
             ctx.as_of.year, ctx.as_of.month, ctx.as_of.day, 0, 0, tzinfo=UTC
         )
 
+        active_cards: Sequence[EntityCard] = self.cards
+        if not active_cards and self.auto_load_cards:
+            active_cards = load_entity_cards_from_tables(
+                ctx.base_tables,
+                as_of=ctx.as_of,
+                include_tier2=self.auto_load_include_tier2,
+                max_cards=self.auto_load_max_cards,
+            )
+
         result = run_er_cascade(
-            self.cards,
+            active_cards,
             calibration_artifact=self.calibration_artifact,
             config=self.config,
             stoplist=stop,
@@ -1837,8 +2750,11 @@ __all__ = [
     "CASCADE_STAGE4_METHOD_VERSION",
     "CASCADE_STAGE5_METHOD_VERSION",
     "CHALLENGE_JSONL_SHA256",
+    "CROSS_RECONCILE_ACTOR",
+    "CROSS_RECONCILE_METHOD_VERSION",
     "MIN_AUDIT_SAMPLE_FLOOR",
     "RULING_BUDGET_DEFERRED_HELD",
+    "RULING_CROSS_NAME_STATE_HELD",
     "RULING_RESIDUAL_HELD",
     "STRUCTURED_POSITIVE_RATIONALE_PATTERN",
     "STRUCTURED_POSITIVE_RATIONALE_RE",
@@ -1851,11 +2767,15 @@ __all__ = [
     "CascadeGateError",
     "CascadeResult",
     "ChallengeRegressionReport",
+    "CrossConnectorReconciler",
     "CrossEntityMergeProposal",
     "EmitMode",
     "ErCascadeConnector",
     "clopper_pearson_one_sided_95_lb",
+    "is_distinctive_legal_org_name",
+    "load_entity_cards_from_tables",
     "load_entity_identifier_index",
+    "org_precision_gate",
     "run_er_cascade",
     "stratum_key_for_pair",
     "verify_blind_audit_receipt",

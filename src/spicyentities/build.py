@@ -466,24 +466,48 @@ FIXTURE_DOCSPEC_LIMITS: dict[str, int] = {**DEFAULT_DOCSPEC_LIMITS, "compute_thr
 # grammar there) and are not copied, since no column of this catalog cites them.
 CATALOG_USED_DEFINITIONS: tuple[str, ...] = (
     "bioguide-id",
-    "icpsr-id",
+    "cms-ccn",
+    "cms-pac-id",
     "courtlistener-court-id",
     "courtlistener-person-id",
     "ct-witness-appearance-key",
+    "dotgov-domain",
     "ein",
+    "epa-frs-id",
+    "epa-tri-facility-id",
+    "fara-reg-id",
+    "fcc-frn",
+    "fdic-cert",
     "fec-candidate-id",
     "fec-committee-id",
     "fjc-nid",
+    "gleif-ra-entity-id",
+    "icpsr-id",
+    "ipeds-unitid",
+    "iso-bic",
+    "iso-mic",
     "lda-client-id",
+    "lda-lobbyist-id",
     "lda-registrant-id",
+    "lei",
     "npi",
+    "ocd-organization-id",
+    "ocd-person-id",
+    "ofac-uid",
+    "opeid",
     "org-id",
     "person-id",
     "publisher-date-text",
     "regulations-gov-agency-code",
+    "ror-id",
     "scdb-justice-id",
+    "sec-adv-file-number",
     "sec-cik",
+    "sec-crd-number",
+    "senate-nomination-id",
+    "state-charter-id",
     "uei",
+    "wikidata-qid",
 )
 
 
@@ -1311,6 +1335,8 @@ def build_seed_release(
     promote_sec_section16: bool = False,
     include_enclave_sources: bool = False,
     ledger_path: Path | str | None = None,
+    two_phase: bool = True,
+    run_phase2_reconciliation: bool = False,
 ) -> SeedReleaseResult:
     """Build and validate an illustrative release before selecting its generation.
 
@@ -1434,6 +1460,8 @@ def build_seed_release(
                     include_enclave_sources=include_enclave_sources,
                     ledger_path=ledger_path,
                     first_release=first_release,
+                    two_phase=two_phase,
+                    run_phase2_reconciliation=run_phase2_reconciliation,
                 )
             else:
                 materialized = _materialize_seed(
@@ -1803,6 +1831,27 @@ def _execute_docspec_batches(
     return batches, runs
 
 
+def _propagate_shared_connector_pins(
+    connector_input_pins: Mapping[str, Mapping[str, Any]] | None,
+) -> dict[str, dict[str, Any]] | None:
+    """Propagate live GLEIF pins to ``sec-capital-markets`` (gleif_lei2/gleif_rr) & ``banks-fdic-lei-sam`` (gleif_lei2)."""
+    if connector_input_pins is None:
+        return None
+    out: dict[str, dict[str, Any]] = {
+        cname: dict(cmap) for cname, cmap in connector_input_pins.items()
+    }
+    gleif_pins = out.get("gleif_rr")
+    if gleif_pins:
+        for target_conn, shared_keys in (
+            ("sec-capital-markets", ("gleif_lei2", "gleif_rr")),
+            ("banks-fdic-lei-sam", ("gleif_lei2",)),
+        ):
+            for key in shared_keys:
+                if key in gleif_pins and key not in out.get(target_conn, {}):
+                    out.setdefault(target_conn, {})[key] = gleif_pins[key]
+    return out
+
+
 def _materialize_from_base_snapshot(
     backing_dir: Path,
     base_snapshot_dir: Path,
@@ -1817,6 +1866,8 @@ def _materialize_from_base_snapshot(
     include_enclave_sources: bool = False,
     ledger_path: Path | str | None = None,
     first_release: bool = False,
+    two_phase: bool = True,
+    run_phase2_reconciliation: bool = False,
 ) -> tuple[_MaterializedSeed, bool]:
     """Assemble L0/L1/L2/L3 from a frozen base snapshot + declarative connectors, then materialize L4 via DocSpec."""
     import duckdb
@@ -1855,6 +1906,7 @@ def _materialize_from_base_snapshot(
     evidence_dir = backing_dir / "evidence"
     evidence_dir.mkdir(parents=True)
 
+    effective_connector_pins = _propagate_shared_connector_pins(connector_input_pins)
     engine_dir = backing_dir / "engine"
     engine_res = run_connectors(
         base,
@@ -1865,7 +1917,9 @@ def _materialize_from_base_snapshot(
             as_of=as_of_date,
             include_enclave_sources=include_enclave_sources,
             run_precision_gate=not is_fixture_snapshot,
-            connector_input_pins=connector_input_pins,
+            two_phase=two_phase,
+            run_phase2_reconciliation=run_phase2_reconciliation,
+            connector_input_pins=effective_connector_pins,
         ),
     )
 

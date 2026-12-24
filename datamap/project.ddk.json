@@ -24,6 +24,14 @@
       "kind": "definition",
       "path": "definitions/bioguide-id.json"
     },
+    "cms-ccn": {
+      "kind": "definition",
+      "path": "definitions/cms-ccn.json"
+    },
+    "cms-pac-id": {
+      "kind": "definition",
+      "path": "definitions/cms-pac-id.json"
+    },
     "courtlistener-court-id": {
       "kind": "definition",
       "path": "definitions/courtlistener-court-id.json"
@@ -36,9 +44,33 @@
       "kind": "definition",
       "path": "definitions/ct-witness-appearance-key.json"
     },
+    "dotgov-domain": {
+      "kind": "definition",
+      "path": "definitions/dotgov-domain.json"
+    },
     "ein": {
       "kind": "definition",
       "path": "definitions/ein.json"
+    },
+    "epa-frs-id": {
+      "kind": "definition",
+      "path": "definitions/epa-frs-id.json"
+    },
+    "epa-tri-facility-id": {
+      "kind": "definition",
+      "path": "definitions/epa-tri-facility-id.json"
+    },
+    "fara-reg-id": {
+      "kind": "definition",
+      "path": "definitions/fara-reg-id.json"
+    },
+    "fcc-frn": {
+      "kind": "definition",
+      "path": "definitions/fcc-frn.json"
+    },
+    "fdic-cert": {
+      "kind": "definition",
+      "path": "definitions/fdic-cert.json"
     },
     "fec-candidate-id": {
       "kind": "definition",
@@ -52,21 +84,61 @@
       "kind": "definition",
       "path": "definitions/fjc-nid.json"
     },
+    "gleif-ra-entity-id": {
+      "kind": "definition",
+      "path": "definitions/gleif-ra-entity-id.json"
+    },
     "icpsr-id": {
       "kind": "definition",
       "path": "definitions/icpsr-id.json"
+    },
+    "ipeds-unitid": {
+      "kind": "definition",
+      "path": "definitions/ipeds-unitid.json"
+    },
+    "iso-bic": {
+      "kind": "definition",
+      "path": "definitions/iso-bic.json"
+    },
+    "iso-mic": {
+      "kind": "definition",
+      "path": "definitions/iso-mic.json"
     },
     "lda-client-id": {
       "kind": "definition",
       "path": "definitions/lda-client-id.json"
     },
+    "lda-lobbyist-id": {
+      "kind": "definition",
+      "path": "definitions/lda-lobbyist-id.json"
+    },
     "lda-registrant-id": {
       "kind": "definition",
       "path": "definitions/lda-registrant-id.json"
     },
+    "lei": {
+      "kind": "definition",
+      "path": "definitions/lei.json"
+    },
     "npi": {
       "kind": "definition",
       "path": "definitions/npi.json"
+    },
+    "ocd-organization-id": {
+      "kind": "definition",
+      "path": "definitions/ocd-organization-id.json"
+    },
+    "ocd-person-id": {
+      "kind": "definition",
+      "path": "definitions/ocd-person-id.json"
+    },
+    "ofac-uid": {
+      "kind": "definition",
+      "path": "definitions/ofac-uid.json"
+    },
+    "opeid": {
+      "kind": "definition",
+      "path": "definitions/opeid.json"
     },
     "org-id": {
       "kind": "definition",
@@ -84,17 +156,41 @@
       "kind": "definition",
       "path": "definitions/regulations-gov-agency-code.json"
     },
+    "ror-id": {
+      "kind": "definition",
+      "path": "definitions/ror-id.json"
+    },
     "scdb-justice-id": {
       "kind": "definition",
       "path": "definitions/scdb-justice-id.json"
+    },
+    "sec-adv-file-number": {
+      "kind": "definition",
+      "path": "definitions/sec-adv-file-number.json"
     },
     "sec-cik": {
       "kind": "definition",
       "path": "definitions/sec-cik.json"
     },
+    "sec-crd-number": {
+      "kind": "definition",
+      "path": "definitions/sec-crd-number.json"
+    },
+    "senate-nomination-id": {
+      "kind": "definition",
+      "path": "definitions/senate-nomination-id.json"
+    },
+    "state-charter-id": {
+      "kind": "definition",
+      "path": "definitions/state-charter-id.json"
+    },
     "uei": {
       "kind": "definition",
       "path": "definitions/uei.json"
+    },
+    "wikidata-qid": {
+      "kind": "definition",
+      "path": "definitions/wikidata-qid.json"
     }
   },
   "imports": {

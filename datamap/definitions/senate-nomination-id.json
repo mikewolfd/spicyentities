@@ -1,0 +1,40 @@
+{
+  "description": "U.S. Senate presidential nomination event key formatted as {congress}-pn-{number} or {congress}-pn-{number}-{part} when partitioned (nominations.nomination_id), e.g. 117-pn-1783, 119-pn-730-68.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^[1-9][0-9]*-pn-[1-9][0-9]*(?:-[1-9][0-9]*)?$"
+  },
+  "examples": [
+    "108-pn-1",
+    "117-pn-1783",
+    "119-pn-730-68"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:legislative:concept:nomination-id"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "multiple"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "Event-key for a Senate presidential nomination, never a person identity anchor. One nominee can hold multiple nominations across Congresses (e.g. Ketanji Brown Jackson spans 111-pn-802, 112-pn-1960, 113-pn-18, 117-pn-391, and 117-pn-1783), and military or civilian bulk lists hold multiple unnamed nominees under one key. Zero or absent part_number is omitted rather than suffixed (-0/-00). nominations.parquet retains duplicate snapshot rows (504 IDs, 616 extra rows) requiring latest update_date deduplication before resolution."
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://www.congress.gov/nominations"
+    }
+  ]
+}

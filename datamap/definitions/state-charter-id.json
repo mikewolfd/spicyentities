@@ -1,0 +1,42 @@
+{
+  "description": "Composite jurisdiction-scoped U.S. state or D.C. corporate charter/filing identifier: US-<STATE>|<charter_number>. Preserves the state-issued filing number verbatim as text (including leading zeros) so charter numbers from different secretaries of state never collide.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^US-[A-Z]{2}\\|[A-Za-z0-9._-]{1,64}$"
+  },
+  "examples": [
+    "US-CT|0001234",
+    "US-NY|0000145821",
+    "US-CO|19871004512",
+    "US-FL|L24000012345",
+    "US-TX|0801234567"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:corporate:concept:state-charter-id"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "once_per_entity"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "Strictly composite US-<2-letter-postal-code>|<raw_charter_id>. Store charter_id strictly as text to preserve leading zeros (over 3M active filings start with '0') and reject float-coerced values such as 'US-CT|1234.0' in ingest parsers. Uncorroborated state charters reside in SpicyEntities Tier-2 reference identity (ref_org:<16-hex>) and never auto-merge on shared registered agent or commercial mail-drop address."
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://data.ct.gov/Business/Business-Registry/n7gp-d28j"
+    }
+  ]
+}

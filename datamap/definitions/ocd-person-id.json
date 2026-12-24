@@ -1,0 +1,43 @@
+{
+  "description": "Open Civic Data / OpenStates canonical UUIDv4 person identifier (CC0-1.0) for U.S. state legislators across all 50 states, DC, and Puerto Rico.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^ocd-person/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+  },
+  "examples": [
+    "ocd-person/00018a08-3a14-4d62-9214-2d845f5080f1",
+    "ocd-person/a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:legislative:concept:ocd-person-id"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "once_per_entity"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "Canonical OpenStates / Open Civic Data person identifier (CC0-1.0). Multiplicity is once_per_entity on person. External IDs (bioguide, wikidata, votesmart) cross-link only through corroborated judgements or review_queue; never merge on bare name."
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://github.com/openstates/people"
+    },
+    {
+      "type": "canonicalUrl",
+      "url": "https://openstates.org/"
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "description": "Open Civic Data / OpenStates canonical UUIDv4 organization identifier (CC0-1.0) for U.S. state legislatures, chambers, and legislative committees.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^ocd-organization/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+  },
+  "examples": [
+    "ocd-organization/11112222-3333-4444-8555-666677778888",
+    "ocd-organization/f47ac10b-58cc-4372-a567-0e02b2c3d479"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:legislative:concept:ocd-organization-id"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "once_per_entity"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "Canonical OpenStates / Open Civic Data organization identifier (CC0-1.0) for state legislatures, legislative chambers, and state legislative committees. Multiplicity is once_per_entity on organization."
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://github.com/openstates/people"
+    },
+    {
+      "type": "canonicalUrl",
+      "url": "https://openstates.org/"
+    }
+  ]
+}

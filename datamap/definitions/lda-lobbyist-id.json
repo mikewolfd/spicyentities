@@ -1,0 +1,40 @@
+{
+  "description": "Senate Lobbying Disclosure Act numeric lobbyist identifier reported to the Office of Public Records (lobbying_activity_lobbyists.lobbyist_id), e.g. 15922, 156021.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^[1-9][0-9]*$"
+  },
+  "examples": [
+    "1",
+    "15922",
+    "156021"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:lobbying:concept:lda-lobbyist-id"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "multiple"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "Standalone public federal lobbyist registration record, never 1:1 with a person: LDA issues separate lobbyist_ids per registrant or filing entry, so 15,815 distinct lowercased non-empty (first_name, last_name) pairs span multiple IDs (up to 27 per name across 88,530 distinct IDs). Never assume one lobbyist_id names a unique individual or merge people on lobbyist_id alone."
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://lda.gov/"
+    }
+  ]
+}

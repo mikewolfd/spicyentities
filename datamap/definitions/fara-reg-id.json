@@ -1,0 +1,40 @@
+{
+  "description": "Department of Justice Foreign Agents Registration Act (FARA) numeric registrant identifier (fara_registrants.registration_number), e.g. 1, 991, 7812.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^[0-9]{1,6}$"
+  },
+  "examples": [
+    "1",
+    "991",
+    "7812"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:lobbying:concept:fara-reg-id"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "once_per_entity"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "DOJ FARA registration number assigned to a foreign agent registrant. Preserve leading zeros if present; solo-individual registrants are held out of corporate organization anchoring."
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://efile.fara.gov/"
+    }
+  ]
+}

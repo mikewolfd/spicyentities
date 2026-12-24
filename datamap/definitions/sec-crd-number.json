@@ -1,0 +1,46 @@
+{
+  "description": "SEC Investment Adviser Public Disclosure (IAPD) / FINRA Central Registration Depository (CRD) firm identifier on Form ADV Part 1.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^[1-9][0-9]{0,7}$"
+  },
+  "examples": [
+    "104518",
+    "107105",
+    "149777",
+    "288378"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:corporate:concept:sec-crd-number"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "once_per_entity"
+    },
+    {
+      "vendor": "refspec",
+      "property": "resolver",
+      "value": "https://adviserinfo.sec.gov/firm/summary/$1"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "Organization CRD number identifying an SEC Registered Investment Adviser (RIA) or Exempt Reporting Adviser (ERA) on Form ADV Part 1. Keys organizations only; natural-person Schedule A/B owners (DE/FE/I = 'I') stay strictly internal_evidence_only and never mint into publishable people."
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://adviserinfo.sec.gov/"
+    }
+  ]
+}

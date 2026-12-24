@@ -44,8 +44,10 @@ def _log(case_id: str, layer: str, message: str) -> None:
 
 
 @pytest.mark.parametrize("table", ["fec_receipts", "fec_contribution_rows", "fec_intercommittee_transactions",
-                                   "itcont", "fec_inaugural_donations", "org_committee_links", "comments",
-                                   "house_financial_disclosures", "senate_ptr_transactions", "oge_278"])
+                                   "fec_bundled_contributions", "itcont", "fec_inaugural_donations",
+                                   "irs527_contributions", "org_committee_links",
+                                   "house_financial_disclosures", "senate_ptr_transactions", "oge_278",
+                                   "court_financial_disclosures"])
 def test_layer1_refuses_contribution_and_disclosure_tables(table) -> None:
     with pytest.raises(ValueError, match="Statutory wall") as refused:
         require_allowed(table)
@@ -55,6 +57,9 @@ def test_layer1_refuses_contribution_and_disclosure_tables(table) -> None:
 def test_layer1_refuses_unlisted_tables_and_planted_receipts(tmp_path) -> None:
     with pytest.raises(ValueError, match="not an allowlisted"):
         require_allowed("fec_committees")
+    # Org-only rulemaking comments are routed through Wave C's dedicated connector, not legacy relationships.py.
+    with pytest.raises(ValueError, match="not an allowlisted"):
+        require_allowed("comments")
     planted = [{"file": "fec_committee_history.parquet", "family": "fec-committee-history"},
                {"file": "fec_receipts.parquet", "family": "fec-receipts"}]
     with pytest.raises(ValueError, match="Statutory wall") as refused:

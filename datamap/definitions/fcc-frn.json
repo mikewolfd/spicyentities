@@ -1,0 +1,43 @@
+{
+  "description": "FCC Registration Number (FRN) preserved strictly as a 10-digit leading-zero-preserving TEXT string, e.g. 0001234567.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^[0-9]{10}$"
+  },
+  "examples": [
+    "0001234567",
+    "0018432109"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:telecom:concept:fcc-frn"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "once_per_entity"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "10-digit FCC Registration Number sourced from USAC E-Rate Open Data (Socrata). MUST be stored and validated strictly as leading-zero-preserving TEXT (never int64); reject the all-zero sentinel 0000000000. Multiplicity is once_per_entity on organization."
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://opendata.usac.org/"
+    },
+    {
+      "type": "canonicalUrl",
+      "url": "https://www.fcc.gov/wireless/support/knowledgebase/fcc-registration-number-frn"
+    }
+  ]
+}

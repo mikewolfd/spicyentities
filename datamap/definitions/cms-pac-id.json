@@ -1,0 +1,40 @@
+{
+  "description": "CMS 10-digit zero-padded PECOS Associate Control (PAC) ID identifying a Medicare-enrolled provider organization or corporate owner/manager across Hospital, SNF, HHA, Hospice, and CHOW releases.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^[0-9]{10}$"
+  },
+  "examples": [
+    "0840777934",
+    "1254236839",
+    "0143493197"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:healthcare:concept:cms-pac-id"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "once_per_entity"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "Must be stored as a 10-digit zero-padded string (left-pad numeric PECOS CSV values whose leading zeros were stripped, e.g. 42198374 -> 0042198374). Reject all-zero 0000000000 or >10-digit values. Applies strictly to organizations (enrolled providers and TYPE - OWNER = 'O' corporate owners); individual owner PAC IDs (TYPE - OWNER = 'I') remain internal_evidence_only."
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://data.cms.gov/provider-characteristics/hospitals-and-other-facilities/hospital-all-owners"
+    }
+  ]
+}

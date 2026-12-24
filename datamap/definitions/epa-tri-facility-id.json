@@ -1,0 +1,41 @@
+{
+  "description": "EPA Toxics Release Inventory (TRI) 15-character facility identifier (4 digits, a 5th digit or uppercase letter such as post-2009 TRI-MEweb 'W', plus 10 uppercase alphanumerics), e.g. 77536DXNLL2401S or 0096WMLNSDCALLE.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^[0-9]{4}[0-9A-Z][A-Z0-9]{10}$"
+  },
+  "examples": [
+    "77536DXNLL2401S",
+    "48640THDWCEASTH",
+    "0096WMLNSDCALLE",
+    "3131WLDCST881HD"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:environment:concept:epa-tri-facility-id"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "multiple"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "EPA Toxics Release Inventory 15-character facility identifier from annual TRI Basic Data Files. Multiplicity is multiple and registered in NON_MERGE_KEY_SYSTEMS; never mint facilities as Tier-1 organizations or merge corporate parents on facility IDs."
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://www.epa.gov/toxics-release-inventory-tri-program"
+    }
+  ]
+}

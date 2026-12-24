@@ -319,6 +319,25 @@ SYSTEM_DEFINITIONS: Mapping[str, str | None] = {
     # so guard:merge-gives-two-once-per-entity-values, StateChartersConnector, and er_cascade
     # stay 100% consistent and cross-state charters never auto-merge without an owner ruling.
     "state_charter": "state-charter-id",
+    # Juice Tier-0 GLEIF crosswalk identifiers & Lane B1 Tier-2 org systems (multiple/secondary).
+    "opencorporates_id": None,
+    "gem_entity_id": None,
+    "isin": None,
+    "irs_eo_bmf": None,
+    "sec_adv_owner": None,
+    "cms_ma_plan": None,
+    # Wave C Dark-R2 institutional registries (aligned 1:1 with merged connectors/wavec_registry.py).
+    "irs990_grant_org": None,
+    "irs527_org": None,
+    "cms_open_payments_entity": None,
+    "cms_open_payments_hospital": None,
+    "courtlistener_school": None,
+    "scorecard_publisher": None,
+    "election_vendor_org": None,
+    "election_jurisdiction": None,
+    "state_lobbying_firm": None,
+    "state_lobbying_client": None,
+    "state_lobbyist": None,
 }
 # Grammars for registered systems with no RefSpec definition; the landing,
 # the relationship extraction and guard:relationship-endpoint-registered read them with the definitions'.
@@ -331,6 +350,24 @@ LOCAL_GRAMMARS: Mapping[str, str] = {
     "cisa_dotgov_org": r"^dotgov:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.gov$",
     "epa_tri_org": r"^tri-fac:[0-9]{4}[0-9A-Z][A-Z0-9]{10}$",
     "opm_plum_appointee": r"^plum:[0-9]{4}:[0-9a-f]{16}$",
+    "opencorporates_id": r"^[a-z0-9_-]+/[^ \t\n\r\f\v\|]{1,128}$",
+    "gem_entity_id": r"^E[0-9]{10,16}$",
+    "isin": r"^[A-Z]{2}[A-Z0-9]{9}[0-9]$",
+    "irs_eo_bmf": r"^[0-9]{9}$",
+    "sec_adv_owner": r"^sec-adv-owner:[0-9a-f]{16}$",
+    "cms_ma_plan": r"^cms-ma-entity:[0-9a-f]{16}$",
+    # Wave C institutional & state-lobbying grammars (mirrors merged wavec_registry.py; hash-keyed Tier-2, zero bare EIN/CCN).
+    "irs990_grant_org": r"^irs990-org:[0-9a-f]{16}$",
+    "irs527_org": r"^irs527-org:[0-9a-f]{16}$",
+    "cms_open_payments_entity": r"^cms-amgpo:[A-Za-z0-9_-]{1,32}$",
+    "cms_open_payments_hospital": r"^cms-hosp-op:[0-9a-f]{16}$",
+    "courtlistener_school": r"^cl-school:[1-9][0-9]{0,11}$",
+    "scorecard_publisher": r"^scorecard-pub:[a-z0-9][a-z0-9_-]{0,62}$",
+    "election_vendor_org": r"^elec-vendor:[a-z0-9][a-z0-9_-]{0,62}$",
+    "election_jurisdiction": r"^elec-gov:[A-Z]{2}:[0-9]{2,10}$",
+    "state_lobbying_firm": r"^slob-firm:[a-z]{2}:[a-z0-9_.-]{1,48}$",
+    "state_lobbying_client": r"^slob-client:[a-z]{2}:[a-z0-9_.-]{1,48}$",
+    "state_lobbyist": r"^slob-person:[a-z]{2}:[a-z0-9_.-]{1,48}$",
 }
 # The entity kind each system keys (guard:system-single-kind holds the index to one kind).
 PERSON_SYSTEMS = (
@@ -338,6 +375,7 @@ PERSON_SYSTEMS = (
     "google_entity_id", "govtrack", "house_history", "icpsr", "lis", "maplight", "opensecrets", "pictorial",
     "thomas", "votesmart", "wikidata", "wikipedia", "lda_lobbyist", "sec_person", "ct_witness_appearance",
     "courtlistener_person", "scdb_justice", "senate_nomination", "ocd_person", "opm_plum_appointee",
+    "state_lobbyist",
 )
 # Name-only relationship endpoints (plans/relationships.md "mention keys"): `<family>:<sha16 of the
 # normalized text>`. Never anchors, never merge keys, never in the identifier index; a mention resolves
@@ -414,12 +452,21 @@ def _grade_rank_sql(alias: str) -> str:
 NON_MERGE_KEY_SYSTEMS = ("ein", "cms_ccn", "dotgov_domain", "epa_frs", "epa_tri_facility")
 
 
-# Owner contract changes (E3, queue-pass/SHEETS.md sections 6 and 14, approved 2026-12-05): systems this catalog
-# treats as `multiple` although their RefSpec definition says once_per_entity. OPEID names a federal student-aid
-# participation agreement a main campus shares with its branches; regulations.gov publishes two codes for some
-# agencies. A `multiple` system is never a merge key, nor an anchor-recovery key unless the owner named its values
-# one entity each (RECOVERY_OVERRIDES, anchor_recovery_systems).
-MULTIPLICITY_OVERRIDES: Mapping[str, str] = {"opeid": "multiple", "regulations_gov_agency": "multiple"}
+# Owner contract changes (E3, queue-pass/SHEETS.md sections 6 and 14, approved 2026-12-05;
+# Juice J0-8 cardinality relaxation for SEC Form ADV 801-/802- transitions and multi-NPI hospital
+# subparts): systems this catalog treats as `multiple` although their RefSpec definition says
+# once_per_entity. OPEID names a federal student-aid participation agreement a main campus shares
+# with its branches; regulations.gov publishes two codes for some agencies; SEC advisers transition
+# between 801- (registered) and 802- (exempt reporting) file numbers on the same CRD entity; and
+# hospital PECOS PAC entities routinely hold multiple Type-2 subpart NPIs (nppes clinician Type-1
+# NPIs remain strictly once_per_entity). A `multiple` system is never a merge key, nor an
+# anchor-recovery key unless named in RECOVERY_OVERRIDES.
+MULTIPLICITY_OVERRIDES: Mapping[str, str] = {
+    "opeid": "multiple",
+    "regulations_gov_agency": "multiple",
+    "sec_adv_file": "multiple",
+    "npi": "multiple",
+}
 
 
 def system_multiplicity(system: str) -> str | None:
@@ -1951,6 +1998,7 @@ WHERE v.value IN (SELECT person_key FROM ct_witness_appearances WHERE person_key
 
 def crosswalk_agreement_rules(id_column: str, projections: Mapping[str, str], count_column: str) -> list[dict[str, Any]]:
     """Each crosswalk identifier column equals a current index value of its system, and is filled when one exists."""
+    aud_guard = " AND (x.audience <> 'publishable' OR i.audience = 'publishable')"
     rules = []
     for column, system in projections.items():
         rules.append(_rule(
@@ -1960,11 +2008,11 @@ def crosswalk_agreement_rules(id_column: str, projections: Mapping[str, str], co
 SELECT
   (SELECT COUNT(*) FROM ${{object}} AS x
    LEFT JOIN entity_identifiers AS i ON i.{id_column} = x.{id_column} AND i.source_system = '{system}'
-     AND i.source_identifier = x.{column} AND {_valid_at("i", "x.as_of")}
+     AND i.source_identifier = x.{column} AND {_valid_at("i", "x.as_of")}{aud_guard}
    WHERE x.{column} IS NOT NULL AND i.source_identifier IS NULL)
   + (SELECT COUNT(*) FROM ${{object}} AS x
      JOIN entity_identifiers AS i ON i.{id_column} = x.{id_column} AND i.source_system = '{system}'
-       AND {_valid_at("i", "x.as_of")}
+       AND {_valid_at("i", "x.as_of")}{aud_guard}
      WHERE x.{column} IS NULL)
   AS violations
 """,
@@ -1995,7 +2043,7 @@ _PUB_BOARD_PEOPLE = (
     "bioguide", "lda_lobbyist", "ct_witness_appearance", "fec_candidate", "senate_nomination", "sec_person",
 )
 _PUB_ORG_ANCHORS = (
-    "sam", "sec", "ipeds_unitid", "ipeds_system", "fdic_cert", "ror", "fec_committee", "federal_agencies",
+    "sam", "sec", "ipeds_unitid", "ipeds_system", "fdic_cert", "ror", "fec_committee", "federal_agencies", "irs_eo_bmf",
 )
 _HEARING_ORGS = (
     "federal_agencies",
@@ -2010,7 +2058,18 @@ _HEARING_ORGS = (
     "ror",
     "fec_committee",
 )
-_SCHEDULE_R_ORGS = ("sam", "sec", "ipeds_unitid", "ipeds_system", "ror", "fec_committee")
+_SCHEDULE_R_ORGS = ("sam", "sec", "ipeds_unitid", "ipeds_system", "ror", "fec_committee", "irs_eo_bmf")
+_WAVEC_CORP_SPINE = (
+    "sam",
+    "sec",
+    "ipeds_unitid",
+    "ror",
+    "fec_committee",
+    "lda_client",
+    "lda_registrant",
+    "federal_agencies",
+    "org_mention",
+)
 RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     # FEC-declared candidate/committee links (cn CAND_PCC; cm CMTE_DSGN; ccl), candidate -> committee.
     "principal_campaign_committee": (_CAND, _CMTE),  # CAND_PCC; designation P
@@ -2098,22 +2157,130 @@ RELATIONSHIP_TYPES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "cms_indirect_owner_of": (("cms_pac_id",), ("cms_pac_id",)),
     "cms_managing_control_of": (("cms_pac_id",), ("cms_pac_id",)),
     "cms_chow_successor_of": (("cms_pac_id",), ("cms_pac_id",)),
-    "cms_ma_parent_of": (("org_mention", "cms_pac_id"), ("org_mention", "sec", "sam")),
-    # Wave 3B: GLEIF Golden Copy RR-CDF accounting parents (distinct from SAM ultimate_parent) & PUDL SEC Ex-21.
+    "cms_ma_parent_of": (("org_mention", "cms_pac_id", "cms_ma_plan"), ("org_mention", "sec", "sam", "lei", "pudl_ex21_sub")),
+    # Wave 3B: GLEIF Golden Copy RR-CDF accounting parents (distinct from SAM ultimate_parent), fund edges & PUDL SEC Ex-21.
     "gleif_direct_parent": (("lei",), ("lei",)),
     "gleif_ultimate_parent": (("lei",), ("lei",)),
+    "gleif_fund_managed_by": (("lei",), ("lei",)),
+    "gleif_subfund_of": (("lei",), ("lei",)),
     "pudl_ex21_subsidiary_of": (("sec", "pudl_ex21_sub", "org_mention"), ("sec",)),
     # Wave 3C: SEC FOIA Form ADV Schedule A/B corporate owners & SEC DERA 13F / N-CEN linkages.
-    "sec_adv_direct_owner_of": (("sec_crd", "sec", "lei", "org_mention"), ("sec_crd", "sec", "lei")),
-    "sec_adv_indirect_owner_of": (("sec_crd", "sec", "lei", "org_mention"), ("sec_crd", "sec", "lei")),
+    "sec_adv_direct_owner_of": (("sec_crd", "sec", "lei", "sec_adv_owner", "org_mention"), ("sec_crd", "sec", "lei")),
+    "sec_adv_indirect_owner_of": (("sec_crd", "sec", "lei", "sec_adv_owner", "org_mention"), ("sec_crd", "sec", "lei")),
     "sec_13f_manager_of": (("sec", "sec_crd", "lei", "org_mention"), ("sec", "sec_crd", "lei", "org_mention")),
     "sec_ncen_adviser_of": (("sec",), ("sec_crd", "sec", "lei", "org_mention")),
     # Wave 3D: OpenStates CC0 50-state legislatures & EPA TRI parent-facility links.
     "state_legislator_in": (("ocd_person",), ("ocd_organization",)),
     "state_chamber_of": (("ocd_organization",), ("ocd_organization",)),
-    "epa_tri_parent_of": (("epa_tri_org",), ("sam", "sec")),
-    # Wave 4A: U.S. state business charter corporate-only manager edges (zero natural persons).
+    "epa_tri_parent_of": (("epa_tri_org",), ("sam", "sec", "lei", "pudl_ex21_sub", "federal_agencies")),
+    # Wave 4A: U.S. state business charter corporate-only manager edges & merger lineage (zero natural persons).
     "state_corporate_manager_of": (("state_charter",), ("state_charter",)),
+    "state_charter_merged_into": (("state_charter",), ("state_charter",)),
+    # Wave C Dark-R2 institutional predicates (26 predicates, aligned 1:1 with connectors/wavec_registry.py).
+    "granted_to": (
+        ("irs990_grant_org", "sam", "sec", "ipeds_unitid", "ror"),
+        ("irs990_grant_org", "sam", "sec", "ipeds_unitid", "ror"),
+    ),
+    "lobbied_agency": (
+        ("lda_client", "lda_registrant"),
+        ("federal_agencies", "congressional_institution"),
+    ),
+    "lobbyist_conviction_recorded": (
+        ("lda_lobbyist",),
+        ("congressional_institution",),
+    ),
+    "commented_on_agency": (
+        _WAVEC_CORP_SPINE,
+        ("federal_agencies",),
+    ),
+    "represented_commenter": (
+        _WAVEC_CORP_SPINE,
+        _WAVEC_CORP_SPINE,
+    ),
+    "pharma_payment_to_hospital": (
+        ("cms_open_payments_entity", "sam", "sec", "org_mention"),
+        ("cms_open_payments_hospital", "cms_pac_id"),
+    ),
+    "manufactures_covered_drug": (
+        ("cms_open_payments_entity", "sam", "sec", "org_mention"),
+        ("federal_agencies",),
+    ),
+    "supports_candidate": (
+        ("fec_committee", "sam", "sec", "org_mention"),
+        ("fec_candidate",),
+    ),
+    "opposes_candidate": (
+        ("fec_committee", "sam", "sec", "org_mention"),
+        ("fec_candidate",),
+    ),
+    "electioneering_about_candidate": (
+        ("fec_committee", "sam", "sec", "org_mention"),
+        ("fec_candidate",),
+    ),
+    "fec_enforcement_respondent": (
+        ("fec_committee", "fec_candidate", "sam", "sec", "org_mention"),
+        ("federal_agencies",),
+    ),
+    "lobbyist_connected_pac": (
+        ("fec_committee",),
+        ("federal_agencies",),
+    ),
+    "paid_vendor": (
+        ("fec_committee", "congressional_institution", "irs527_org", "sam", "sec"),
+        ("sam", "sec", "ipeds_unitid", "ror", "org_mention"),
+    ),
+    "educated_at": (
+        ("courtlistener_person",),
+        ("ipeds_unitid", "ror", "courtlistener_school"),
+    ),
+    "panel_colleague_of": (
+        ("courtlistener_person",),
+        ("courtlistener_person",),
+    ),
+    "litigated_in_court": (
+        ("sam", "sec", "ipeds_unitid", "ror", "org_mention"),
+        ("courtlistener_court",),
+    ),
+    "law_firm_appeared_in_court": (
+        ("sam", "sec", "org_mention"),
+        ("courtlistener_court",),
+    ),
+    "filed_at_fcc": (
+        ("sam", "sec", "ipeds_unitid", "ror", "org_mention"),
+        ("federal_agencies",),
+    ),
+    "represented_before_fcc": (
+        ("sam", "sec", "org_mention"),
+        ("sam", "sec", "ipeds_unitid", "ror", "org_mention"),
+    ),
+    "protested_procurement_at": (
+        ("sam", "sec", "org_mention"),
+        ("federal_agencies",),
+    ),
+    "election_vendor_paid_by": (
+        ("election_vendor_org", "sam", "sec"),
+        ("election_jurisdiction",),
+    ),
+    "state_lobbies_for": (
+        ("state_lobbying_firm", "state_charter", "sam", "sec"),
+        ("state_lobbying_client", "state_charter", "sam", "sec"),
+    ),
+    "state_lobbyist_at": (
+        ("state_lobbyist",),
+        ("state_lobbying_firm", "state_lobbying_client", "state_charter", "sam", "sec"),
+    ),
+    "state_lobbied_bill": (
+        ("state_lobbying_client", "state_lobbying_firm", "state_charter", "sam", "sec"),
+        ("ocd_organization", "org_mention"),
+    ),
+    "state_official_dual_employment": (
+        ("ocd_person",),
+        ("state_lobbying_firm", "state_lobbying_client", "state_charter", "sam", "sec"),
+    ),
+    "sponsored_official_travel": (
+        ("sam", "sec", "ipeds_unitid", "ror", "org_mention"),
+        ("bioguide", "congressional_institution"),
+    ),
 }
 # Owner audience-rule records (ss-abet): relationship_type -> the owner decision that lets edges of that
 # type be publishable when both endpoints resolve to publishable entities at as_of (guard:relationship-audience).
@@ -2175,9 +2342,11 @@ RELATIONSHIP_AUDIENCE_RULES: Mapping[str, str] = {
     "cms_managing_control_of": PUBLIC_FEDERAL_RECORDS,
     "cms_chow_successor_of": PUBLIC_FEDERAL_RECORDS,
     "cms_ma_parent_of": PUBLIC_FEDERAL_RECORDS,
-    # Wave 3B: GLEIF RR-CDF accounting parents & PUDL SEC Exhibit 21 subsidiaries
+    # Wave 3B: GLEIF RR-CDF accounting parents, fund relationships & PUDL SEC Exhibit 21 subsidiaries
     "gleif_direct_parent": PUBLIC_FEDERAL_RECORDS,
     "gleif_ultimate_parent": PUBLIC_FEDERAL_RECORDS,
+    "gleif_fund_managed_by": PUBLIC_FEDERAL_RECORDS,
+    "gleif_subfund_of": PUBLIC_FEDERAL_RECORDS,
     "pudl_ex21_subsidiary_of": PUBLIC_FEDERAL_RECORDS,
     # Wave 3C: SEC FOIA ADV Schedule A/B corporate owners & DERA 13F/N-CEN
     "sec_adv_direct_owner_of": PUBLIC_FEDERAL_RECORDS,
@@ -2188,8 +2357,36 @@ RELATIONSHIP_AUDIENCE_RULES: Mapping[str, str] = {
     "state_legislator_in": PUBLIC_FEDERAL_RECORDS,
     "state_chamber_of": PUBLIC_FEDERAL_RECORDS,
     "epa_tri_parent_of": PUBLIC_FEDERAL_RECORDS,
-    # Wave 4A: U.S. state business charter corporate-only manager edges
+    # Wave 4A: U.S. state business charter corporate-only manager edges & merger lineage
     "state_corporate_manager_of": PUBLIC_FEDERAL_RECORDS,
+    "state_charter_merged_into": PUBLIC_FEDERAL_RECORDS,
+    # Wave C Dark-R2 institutional predicates (26 predicates, all publishable institutional records)
+    "granted_to": PUBLIC_FEDERAL_RECORDS,
+    "lobbied_agency": PUBLIC_FEDERAL_RECORDS,
+    "lobbyist_conviction_recorded": PUBLIC_FEDERAL_RECORDS,
+    "commented_on_agency": PUBLIC_FEDERAL_RECORDS,
+    "represented_commenter": PUBLIC_FEDERAL_RECORDS,
+    "pharma_payment_to_hospital": PUBLIC_FEDERAL_RECORDS,
+    "manufactures_covered_drug": PUBLIC_FEDERAL_RECORDS,
+    "supports_candidate": PUBLIC_FEDERAL_RECORDS,
+    "opposes_candidate": PUBLIC_FEDERAL_RECORDS,
+    "electioneering_about_candidate": PUBLIC_FEDERAL_RECORDS,
+    "fec_enforcement_respondent": PUBLIC_FEDERAL_RECORDS,
+    "lobbyist_connected_pac": PUBLIC_FEDERAL_RECORDS,
+    "paid_vendor": PUBLIC_FEDERAL_RECORDS,
+    "educated_at": PUBLIC_FEDERAL_RECORDS,
+    "panel_colleague_of": PUBLIC_FEDERAL_RECORDS,
+    "litigated_in_court": PUBLIC_FEDERAL_RECORDS,
+    "law_firm_appeared_in_court": PUBLIC_FEDERAL_RECORDS,
+    "filed_at_fcc": PUBLIC_FEDERAL_RECORDS,
+    "represented_before_fcc": PUBLIC_FEDERAL_RECORDS,
+    "protested_procurement_at": PUBLIC_FEDERAL_RECORDS,
+    "election_vendor_paid_by": PUBLIC_FEDERAL_RECORDS,
+    "state_lobbies_for": PUBLIC_FEDERAL_RECORDS,
+    "state_lobbyist_at": PUBLIC_FEDERAL_RECORDS,
+    "state_lobbied_bill": PUBLIC_FEDERAL_RECORDS,
+    "state_official_dual_employment": PUBLIC_FEDERAL_RECORDS,
+    "sponsored_official_travel": PUBLIC_FEDERAL_RECORDS,
 }
 VALIDITY_BASES = ("stated", "observed_span", "cycle", "congress", "filing_period", "tax_year", "snapshot")
 EPISODE_END_KINDS = ("exact", "open_as_of", "unknown", "point_event", "assumed_open_rule")
@@ -2252,8 +2449,35 @@ RELATIONSHIP_ASSERTERS: Mapping[str, str | None] = {
     "openstates:organizations": "openstates_organizations",
     "epa:tri-basic": "epa_tri_facilities",
     "opm:plum-book": "opm_plum_positions",
-    # Wave 4A: U.S. state business charter corporate-only managers
+    # Wave 4A: U.S. state business charter corporate-only managers & merger lineage
     "state-charter:corporate-officers": "state_corporate_managers",
+    "state-charter:mergers": "state_charter_mergers",
+    # Wave C Dark-R2 institutional asserters (aligned 1:1 with connectors/wavec_registry.py)
+    "irs990:schedule-i-grants": "irs990_grants",
+    "irs990:pf-grants": "irs990_pf_grants",
+    "lda:lobbying-targets": "lobbying_activities",
+    "lda:conviction-records": "lobbying_conviction_disclosures",
+    "regulations-gov:org-comments": "comments",
+    "cms:open-payments-hospitals": "cms_open_payments_summaries",
+    "cms:open-payments-hospital-payments": "cms_open_payments_hospital_payments",
+    "cms:part-b-manufacturers": "cms_part_b_manufacturer_associations",
+    "fec:independent-expenditures": "fec_independent_expenditures",
+    "fec:communication-costs": "fec_communication_costs",
+    "fec:electioneering-communications": "fec_electioneering_communications",
+    "fec:legal-enforcement": "fec_legal_parties",
+    "fec:lobbyist-pacs": "fec_lobbyist_registrations",
+    "fec:corporate-disbursements": "fec_disbursements",
+    "courtlistener:educations": "court_people_educations",
+    "courtlistener:panels": "court_opinion_cluster_panels",
+    "courtlistener:dockets": "court_dockets",
+    "fcc:ecfs-filings": "fcc_filings",
+    "gao:bid-protests": "gao_decisions",
+    "house:vendor-disbursements": "house_disbursements",
+    "senate:vendor-disbursements": "senate_disbursements",
+    "irs527:vendor-expenditures": "irs527_expenditures",
+    "eavs-clc:election-vendor-checkbooks": "election_vendor_checkbooks",
+    "state-lobbying:filings": "state_lobbying",
+    "senate:gift-rule-travel": "senate_travel",
     "seed:constructed": None,  # the constructed fixtures; locator `seed:<dataset>#<key>`
 }
 # Owner rule E5 (R12): asserters whose standing roles carry no stated end, and the years past the last-seen filing
@@ -2273,6 +2497,7 @@ LOCATOR_NAMESPACES: Mapping[str, str] = {
     "congressional-tech:witness-career-claims": "congressional-tech",
     "ror:relationships": "ror",
     "gleif:rr-cdf": "gleif",
+    "eavs-clc:election-vendor-checkbooks": "eavs-clc",
 }
 DEFAULT_LOCATOR_NAMESPACE = "spicy-regs"
 
@@ -2293,14 +2518,22 @@ def evidence_locator_description() -> str:
 # (5 U.S.C. 13107) are never relationship sources: the source allowlist refuses these tables, the
 # extraction filter drops individual-contributor rows, and the guards below refuse any edge that
 # names them. SQL LIKE patterns over spicy-regs table names.
+# Wave C scoping: institutional Schedule E (fec_independent_expenditures, PAC -> candidate only),
+# strictly org-only rulemaking comments (comments, zero individuals), and corporate Schedule B
+# vendor expenditures (irs527_expenditures) are admitted via Wave C's dedicated institutional
+# connectors while keeping fec_receipts, fec_inaugural_donations, irs527_contributions,
+# fec_intercommittee_transactions, fec_bundled_contributions, itcont, dime, and ALL personal
+# financial disclosure tables (court_financial_disclosure*, house/senate/executive_disclosures)
+# 100% permanently forbidden.
 CONTRIBUTION_TABLE_PATTERNS = (
     "fec_receipts%", "fec_contribution%", "fec_individual%", "fec_intercommittee_transactions%",
-    "fec_inaugural_donations%", "fec_independent_expenditure%", "itcont%", "indiv%", "org_committee_links%",
-    "comments%", "dime%",
-    "irs527_contribution%", "irs527_form8872%", "irs527_expenditure%", "%8872%",
+    "fec_inaugural_donations%", "fec_bundled_contribution%", "itcont%", "indiv%", "org_committee_links%",
+    "dime%",
+    "irs527_contribution%", "irs527_form8872%", "%8872%",
 )
 DISCLOSURE_TABLE_PATTERNS = (
-    "%financial_disclosure%", "%ptr%", "oge%", "house_disclosure%", "senate_disclosure%",
+    "%financial_disclosure%", "%ptr%", "oge%",
+    "house_disclosure%", "senate_disclosure%", "executive_disclosure%", "court_financial_disclosure%",
 )
 RELATIONSHIP_ID_PATTERN = r"^rel-[0-9a-f]{16}$"
 # The seed-form locator, anchored (ss-zu29): a constructed edge names its fixture dataset in the extraction's own

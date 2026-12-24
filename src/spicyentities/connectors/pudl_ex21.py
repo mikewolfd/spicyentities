@@ -34,6 +34,7 @@ import csv
 import json
 import math
 import re
+import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -63,6 +64,7 @@ from spicyentities.connector_spec import (
     verify_input_pin,
 )
 from spicyentities.names import normalize_name
+from spicyentities.rulings import S8_CONFIRMED_PERSONS
 
 PUDL_EX21_METHOD_VERSION = "pudl-ex21-connector@1.0"
 PUDL_EX21_SUB_SYSTEM = "pudl_ex21_sub"
@@ -448,17 +450,35 @@ def _register_parquet_literal(
         con.register(view_name, con.read_parquet(raw))
 
 
-def _load_base_sec_ciks(
+def _load_base_sec_context(
     base_tables: Mapping[str, Path], *, as_of: date
-) -> set[str] | None:
-    """Return active, publishable, in-period base SEC CIKs, or None when base_tables lacks identifiers."""
+) -> tuple[set[str] | None, set[str], set[str]]:
+    """Return ``(active_pub_sec_or_none, all_sec_ciks, all_sec_person_ciks)`` from ``base_tables``."""
     ids_path = base_tables.get("linked/entity-identifiers")
     if ids_path is None or not Path(ids_path).is_file():
-        return None
+        return None, set(), set(S8_CONFIRMED_PERSONS)
     orgs_path = base_tables.get("linked/organizations")
     con = _open_duckdb()
     try:
         _register_parquet_literal(con, "base_ids", Path(ids_path))
+        all_sec: set[str] = set()
+        all_sec_person: set[str] = set(S8_CONFIRMED_PERSONS)
+        for sys_name, raw_id in con.execute(
+            """
+            SELECT DISTINCT source_system, TRIM(source_identifier)
+            FROM base_ids
+            WHERE source_system IN ('sec', 'sec_person')
+              AND source_identifier IS NOT NULL
+            """
+        ).fetchall():
+            cik = normalize_sec_cik(raw_id)
+            if cik is None:
+                continue
+            if sys_name == "sec":
+                all_sec.add(cik)
+            elif sys_name == "sec_person":
+                all_sec_person.add(cik)
+
         if orgs_path is not None and Path(orgs_path).is_file():
             _register_parquet_literal(con, "base_orgs", Path(orgs_path))
             rows = con.execute(
@@ -491,7 +511,16 @@ def _load_base_sec_ciks(
             ).fetchall()
     finally:
         con.close()
-    return {cik for (raw,) in rows if (cik := normalize_sec_cik(raw)) is not None}
+    active_pub = {cik for (raw,) in rows if (cik := normalize_sec_cik(raw)) is not None}
+    return active_pub, all_sec, all_sec_person
+
+
+def _load_base_sec_ciks(
+    base_tables: Mapping[str, Path], *, as_of: date
+) -> set[str] | None:
+    """Return active, publishable, in-period base SEC CIKs, or None when base_tables lacks identifiers."""
+    active_pub, _, _ = _load_base_sec_context(base_tables, as_of=as_of)
+    return active_pub
 
 
 def _iter_allowlisted_rows(path: Path) -> tuple[Iterable[dict[str, Any]], list[str]]:
@@ -648,6 +677,8 @@ class PudlEx21Connector:
         pin: Any,
         pin_sha: str,
         base_sec_ciks: set[str] | None,
+        all_base_sec_ciks: set[str],
+        all_base_sec_person_ciks: set[str],
     ) -> ConnectorOutput:
         """Bounded-memory DuckDB + Arrow path for multi-million-row PUDL Exhibit 21 Parquet files."""
         path = Path(pin.path)
@@ -665,513 +696,634 @@ class PudlEx21Connector:
         assert not any(is_forbidden_eia_ferc_column(c) for c in projected)
 
         ctx.scratch_dir.mkdir(parents=True, exist_ok=True)
-        tmp_db = ctx.scratch_dir / "pudl_ex21.duckdb"
-        tmp_spill = ctx.scratch_dir / "duckdb_spill"
-        tmp_spill.mkdir(parents=True, exist_ok=True)
-        con = duckdb.connect(str(tmp_db))
-        try:
-            con.execute("SET memory_limit = '2GB'")
-            con.execute("SET threads = 3")
-            con.execute("SET preserve_insertion_order = false")
-            con.execute("SET TimeZone = 'UTC'")
-            con.execute(
-                f"SET temp_directory = '{str(tmp_spill).replace(chr(39), chr(39)*2)}'"
-            )
-            _register_parquet_literal(con, "raw_pq", path)
+        with tempfile.TemporaryDirectory(
+            dir=ctx.scratch_dir, prefix="pudl_ex21_duck_"
+        ) as duck_dir_str:
+            duck_dir = Path(duck_dir_str)
+            tmp_db = duck_dir / "pudl_ex21.duckdb"
+            tmp_spill = duck_dir / "duckdb_spill"
+            tmp_spill.mkdir(parents=True, exist_ok=True)
+            tmp_db.unlink(missing_ok=True)
+            Path(f"{tmp_db}.wal").unlink(missing_ok=True)
+            con = duckdb.connect(str(tmp_db))
+            try:
+                con.execute("SET memory_limit = '2GB'")
+                con.execute("SET threads = 3")
+                con.execute("SET preserve_insertion_order = false")
+                con.execute("SET TimeZone = 'UTC'")
+                con.execute(
+                    f"SET temp_directory = '{str(tmp_spill).replace(chr(39), chr(39)*2)}'"
+                )
+                _register_parquet_literal(con, "raw_pq", path)
 
-            def _col_or_null(can: str) -> str:
-                src = canonical_to_source.get(can)
-                if src is None:
-                    return f'NULL::VARCHAR AS "{can}"'
-                qsrc = '"' + src.replace('"', '""') + '"'
-                return f'{qsrc} AS "{can}"'
+                def _col_or_null(can: str) -> str:
+                    src = canonical_to_source.get(can)
+                    if src is None:
+                        return f'NULL::VARCHAR AS "{can}"'
+                    qsrc = '"' + src.replace('"', '""') + '"'
+                    return f'{qsrc} AS "{can}"'
 
-            proj_sql = ", ".join(_col_or_null(c) for c in ALLOWED_EX21_COLUMNS)
-            con.execute(f"CREATE TEMP VIEW proj_pq AS SELECT {proj_sql} FROM raw_pq")
+                proj_sql = ", ".join(_col_or_null(c) for c in ALLOWED_EX21_COLUMNS)
+                con.execute(f"CREATE TEMP VIEW proj_pq AS SELECT {proj_sql} FROM raw_pq")
 
-            total_rows = int(con.execute("SELECT COUNT(*) FROM proj_pq").fetchone()[0])
+                total_rows = int(con.execute("SELECT COUNT(*) FROM proj_pq").fetchone()[0])
 
-            # 1. Normalize distinct parent_company_cik values using exact Python normalize_sec_cik.
-            raw_pciks = [
-                r[0]
-                for r in con.execute(
-                    "SELECT DISTINCT CAST(parent_company_cik AS VARCHAR) FROM proj_pq WHERE parent_company_cik IS NOT NULL"
-                ).fetchall()
-            ]
-            pcik_keys: list[str] = []
-            pcik_vals: list[str] = []
-            for rv in raw_pciks:
-                norm = normalize_sec_cik(rv)
-                if norm is not None:
-                    pcik_keys.append(rv)
-                    pcik_vals.append(norm)
-            con.register(
-                "map_pcik",
-                pa.table(
-                    {
-                        "raw_val": pa.array(pcik_keys, type=pa.string()),
-                        "norm_cik": pa.array(pcik_vals, type=pa.string()),
-                    }
-                ),
-            )
-            if base_sec_ciks is not None:
+                # 1. Normalize distinct parent_company_cik values using exact Python normalize_sec_cik.
+                raw_pciks = [
+                    r[0]
+                    for r in con.execute(
+                        "SELECT DISTINCT CAST(parent_company_cik AS VARCHAR) FROM proj_pq WHERE parent_company_cik IS NOT NULL"
+                    ).fetchall()
+                ]
+                pcik_keys: list[str] = []
+                pcik_vals: list[str] = []
+                for rv in raw_pciks:
+                    norm = normalize_sec_cik(rv)
+                    if norm is not None:
+                        pcik_keys.append(rv)
+                        pcik_vals.append(norm)
                 con.register(
-                    "base_ciks",
+                    "map_pcik",
                     pa.table(
-                        {"cik": pa.array(sorted(base_sec_ciks), type=pa.string())}
+                        {
+                            "raw_val": pa.array(pcik_keys, type=pa.string()),
+                            "norm_cik": pa.array(pcik_vals, type=pa.string()),
+                        }
                     ),
                 )
-                base_filter_sql = "m.norm_cik IN (SELECT cik FROM base_ciks)"
-            else:
-                base_filter_sql = "TRUE"
-
-            # 2. Normalize distinct report_date values using exact Python _parse_date.
-            raw_dates = [
-                r[0]
-                for r in con.execute(
-                    "SELECT DISTINCT CAST(report_date AS VARCHAR) FROM proj_pq WHERE report_date IS NOT NULL"
-                ).fetchall()
-            ]
-            dt_keys: list[str] = []
-            dt_vals: list[date] = []
-            for rv in raw_dates:
-                pd_val = _parse_date(rv)
-                if pd_val is not None:
-                    dt_keys.append(rv)
-                    dt_vals.append(pd_val)
-            con.register(
-                "map_dates",
-                pa.table(
-                    {
-                        "raw_val": pa.array(dt_keys, type=pa.string()),
-                        "report_dt": pa.array(dt_vals, type=pa.date32()),
-                    }
-                ),
-            )
-
-            # 3. Stage parent/date-valid rows (cuts 3.62M -> ~1.92M before name classification).
-            con.execute(
-                f"""
-                CREATE TABLE stage_base AS
-                SELECT
-                    m.norm_cik AS parent_cik,
-                    ({base_filter_sql}) AS parent_in_base,
-                    md.report_dt AS report_dt,
-                    CAST(p.subsidiary_company_name AS VARCHAR) AS raw_sub_name,
-                    CAST(p.subsidiary_company_location AS VARCHAR) AS raw_sub_loc,
-                    CAST(p.fraction_owned AS VARCHAR) AS raw_frac,
-                    CAST(p.filename_sec10k AS VARCHAR) AS raw_filing,
-                    CAST(p.subsidiary_cik AS VARCHAR) AS raw_sub_cik
-                FROM proj_pq AS p
-                LEFT JOIN map_pcik AS m ON CAST(p.parent_company_cik AS VARCHAR) = m.raw_val
-                LEFT JOIN map_dates AS md ON CAST(p.report_date AS VARCHAR) = md.raw_val
-                """
-            )
-
-            # 4. Classify distinct subsidiary_company_name values matching base parents with exact Python rules.
-            raw_snames = [
-                r[0]
-                for r in con.execute(
-                    """
-                    SELECT DISTINCT raw_sub_name
-                    FROM stage_base
-                    WHERE parent_cik IS NOT NULL AND parent_in_base AND report_dt IS NOT NULL
-                      AND raw_sub_name IS NOT NULL
-                    """
-                ).fetchall()
-            ]
-            sn_raw: list[str] = []
-            sn_ok: list[bool] = []
-            sn_reason: list[str | None] = []
-            sn_clean: list[str | None] = []
-            sn_norm: list[str | None] = []
-            for rv in raw_snames:
-                ok, reason = classify_ex21_subsidiary_name(rv)
-                if not ok:
-                    sn_raw.append(rv)
-                    sn_ok.append(False)
-                    sn_reason.append(reason or "invalid_subsidiary_name")
-                    sn_clean.append(None)
-                    sn_norm.append(None)
+                if base_sec_ciks is not None:
+                    con.register(
+                        "base_ciks",
+                        pa.table(
+                            {"cik": pa.array(sorted(base_sec_ciks), type=pa.string())}
+                        ),
+                    )
+                    base_filter_sql = "m.norm_cik IN (SELECT cik FROM base_ciks)"
                 else:
-                    clean_s = _clean_text(rv)
-                    norm_s = normalize_name(clean_s)
-                    if not norm_s:
+                    base_filter_sql = "TRUE"
+                con.register(
+                    "blocked_sub_ciks",
+                    pa.table(
+                        {
+                            "cik": pa.array(
+                                sorted(all_base_sec_ciks | all_base_sec_person_ciks),
+                                type=pa.string(),
+                            )
+                        }
+                    ),
+                )
+
+                # 2. Normalize distinct report_date values using exact Python _parse_date.
+                raw_dates = [
+                    r[0]
+                    for r in con.execute(
+                        "SELECT DISTINCT CAST(report_date AS VARCHAR) FROM proj_pq WHERE report_date IS NOT NULL"
+                    ).fetchall()
+                ]
+                dt_keys: list[str] = []
+                dt_vals: list[date] = []
+                for rv in raw_dates:
+                    pd_val = _parse_date(rv)
+                    if pd_val is not None:
+                        dt_keys.append(rv)
+                        dt_vals.append(pd_val)
+                con.register(
+                    "map_dates",
+                    pa.table(
+                        {
+                            "raw_val": pa.array(dt_keys, type=pa.string()),
+                            "report_dt": pa.array(dt_vals, type=pa.date32()),
+                        }
+                    ),
+                )
+
+                # 3. Stage parent/date-valid rows (cuts 3.62M -> ~1.92M before name classification).
+                con.execute(
+                    f"""
+                    CREATE TABLE stage_base AS
+                    SELECT
+                        m.norm_cik AS parent_cik,
+                        ({base_filter_sql}) AS parent_in_base,
+                        md.report_dt AS report_dt,
+                        CAST(p.subsidiary_company_name AS VARCHAR) AS raw_sub_name,
+                        CAST(p.subsidiary_company_location AS VARCHAR) AS raw_sub_loc,
+                        CAST(p.fraction_owned AS VARCHAR) AS raw_frac,
+                        CAST(p.filename_sec10k AS VARCHAR) AS raw_filing,
+                        CAST(p.subsidiary_cik AS VARCHAR) AS raw_sub_cik
+                    FROM proj_pq AS p
+                    LEFT JOIN map_pcik AS m ON CAST(p.parent_company_cik AS VARCHAR) = m.raw_val
+                    LEFT JOIN map_dates AS md ON CAST(p.report_date AS VARCHAR) = md.raw_val
+                    """
+                )
+
+                # 4. Classify distinct subsidiary_company_name values matching base parents with exact Python rules.
+                raw_snames = [
+                    r[0]
+                    for r in con.execute(
+                        """
+                        SELECT DISTINCT raw_sub_name
+                        FROM stage_base
+                        WHERE parent_cik IS NOT NULL AND parent_in_base AND report_dt IS NOT NULL
+                          AND raw_sub_name IS NOT NULL
+                        """
+                    ).fetchall()
+                ]
+                sn_raw: list[str] = []
+                sn_ok: list[bool] = []
+                sn_reason: list[str | None] = []
+                sn_clean: list[str | None] = []
+                sn_norm: list[str | None] = []
+                for rv in raw_snames:
+                    ok, reason = classify_ex21_subsidiary_name(rv)
+                    if not ok:
                         sn_raw.append(rv)
                         sn_ok.append(False)
-                        sn_reason.append("empty_normalized_name")
+                        sn_reason.append(reason or "invalid_subsidiary_name")
                         sn_clean.append(None)
                         sn_norm.append(None)
                     else:
-                        sn_raw.append(rv)
-                        sn_ok.append(True)
-                        sn_reason.append(None)
-                        sn_clean.append(clean_s)
-                        sn_norm.append(norm_s)
-            con.register(
-                "map_sub_name",
-                pa.table(
-                    {
-                        "raw_val": pa.array(sn_raw, type=pa.string()),
-                        "is_clean": pa.array(sn_ok, type=pa.bool_()),
-                        "reject_reason": pa.array(sn_reason, type=pa.string()),
-                        "sub_name": pa.array(sn_clean, type=pa.string()),
-                        "norm_sub": pa.array(sn_norm, type=pa.string()),
-                    }
-                ),
-            )
+                        clean_s = _clean_text(rv)
+                        norm_s = normalize_name(clean_s)
+                        if not norm_s:
+                            sn_raw.append(rv)
+                            sn_ok.append(False)
+                            sn_reason.append("empty_normalized_name")
+                            sn_clean.append(None)
+                            sn_norm.append(None)
+                        else:
+                            sn_raw.append(rv)
+                            sn_ok.append(True)
+                            sn_reason.append(None)
+                            sn_clean.append(clean_s)
+                            sn_norm.append(norm_s)
+                con.register(
+                    "map_sub_name",
+                    pa.table(
+                        {
+                            "raw_val": pa.array(sn_raw, type=pa.string()),
+                            "is_clean": pa.array(sn_ok, type=pa.bool_()),
+                            "reject_reason": pa.array(sn_reason, type=pa.string()),
+                            "sub_name": pa.array(sn_clean, type=pa.string()),
+                            "norm_sub": pa.array(sn_norm, type=pa.string()),
+                        }
+                    ),
+                )
 
-            # 5. Normalize distinct locations, fractions, and subsidiary CIKs.
-            raw_locs = [
-                r[0]
-                for r in con.execute(
+                # 5. Normalize distinct locations, fractions, and subsidiary CIKs.
+                raw_locs = [
+                    r[0]
+                    for r in con.execute(
+                        """
+                        SELECT DISTINCT raw_sub_loc FROM stage_base
+                        WHERE parent_cik IS NOT NULL AND parent_in_base AND report_dt IS NOT NULL
+                          AND raw_sub_loc IS NOT NULL
+                        """
+                    ).fetchall()
+                ]
+                loc_raw: list[str] = []
+                loc_clean: list[str | None] = []
+                loc_norm: list[str] = []
+                for rv in raw_locs:
+                    cl = _clean_text(rv)
+                    loc_raw.append(rv)
+                    loc_clean.append(cl or None)
+                    loc_norm.append(normalize_name(cl) if cl else "")
+                con.register(
+                    "map_loc",
+                    pa.table(
+                        {
+                            "raw_val": pa.array(loc_raw, type=pa.string()),
+                            "sub_loc": pa.array(loc_clean, type=pa.string()),
+                            "norm_jur": pa.array(loc_norm, type=pa.string()),
+                        }
+                    ),
+                )
+
+                raw_fracs = [
+                    r[0]
+                    for r in con.execute(
+                        """
+                        SELECT DISTINCT raw_frac FROM stage_base
+                        WHERE parent_cik IS NOT NULL AND parent_in_base AND report_dt IS NOT NULL
+                          AND raw_frac IS NOT NULL
+                        """
+                    ).fetchall()
+                ]
+                fr_raw: list[str] = []
+                fr_vals: list[float | None] = []
+                for rv in raw_fracs:
+                    fr_raw.append(rv)
+                    fr_vals.append(_parse_fraction(rv))
+                con.register(
+                    "map_frac",
+                    pa.table(
+                        {
+                            "raw_val": pa.array(fr_raw, type=pa.string()),
+                            "frac": pa.array(fr_vals, type=pa.float64()),
+                        }
+                    ),
+                )
+
+                raw_sciks = [
+                    r[0]
+                    for r in con.execute(
+                        """
+                        SELECT DISTINCT raw_sub_cik FROM stage_base
+                        WHERE parent_cik IS NOT NULL AND parent_in_base AND report_dt IS NOT NULL
+                          AND raw_sub_cik IS NOT NULL
+                        """
+                    ).fetchall()
+                ]
+                sc_raw: list[str] = []
+                sc_vals: list[str] = []
+                for rv in raw_sciks:
+                    nc = normalize_sec_cik(rv)
+                    if nc is not None:
+                        sc_raw.append(rv)
+                        sc_vals.append(nc)
+                con.register(
+                    "map_scik",
+                    pa.table(
+                        {
+                            "raw_val": pa.array(sc_raw, type=pa.string()),
+                            "sub_cik": pa.array(sc_vals, type=pa.string()),
+                        }
+                    ),
+                )
+
+                # 6. Compute exact sequential rejection counts matching original Python cascade!
+                rejection_counts: dict[str, int] = {}
+                for reason_key, cnt in con.execute(
                     """
-                    SELECT DISTINCT raw_sub_loc FROM stage_base
-                    WHERE parent_cik IS NOT NULL AND parent_in_base AND report_dt IS NOT NULL
-                      AND raw_sub_loc IS NOT NULL
-                    """
-                ).fetchall()
-            ]
-            loc_raw: list[str] = []
-            loc_clean: list[str | None] = []
-            loc_norm: list[str] = []
-            for rv in raw_locs:
-                cl = _clean_text(rv)
-                loc_raw.append(rv)
-                loc_clean.append(cl or None)
-                loc_norm.append(normalize_name(cl) if cl else "")
-            con.register(
-                "map_loc",
-                pa.table(
-                    {
-                        "raw_val": pa.array(loc_raw, type=pa.string()),
-                        "sub_loc": pa.array(loc_clean, type=pa.string()),
-                        "norm_jur": pa.array(loc_norm, type=pa.string()),
-                    }
-                ),
-            )
-
-            raw_fracs = [
-                r[0]
-                for r in con.execute(
-                    """
-                    SELECT DISTINCT raw_frac FROM stage_base
-                    WHERE parent_cik IS NOT NULL AND parent_in_base AND report_dt IS NOT NULL
-                      AND raw_frac IS NOT NULL
-                    """
-                ).fetchall()
-            ]
-            fr_raw: list[str] = []
-            fr_vals: list[float | None] = []
-            for rv in raw_fracs:
-                fr_raw.append(rv)
-                fr_vals.append(_parse_fraction(rv))
-            con.register(
-                "map_frac",
-                pa.table(
-                    {
-                        "raw_val": pa.array(fr_raw, type=pa.string()),
-                        "frac": pa.array(fr_vals, type=pa.float64()),
-                    }
-                ),
-            )
-
-            raw_sciks = [
-                r[0]
-                for r in con.execute(
-                    """
-                    SELECT DISTINCT raw_sub_cik FROM stage_base
-                    WHERE parent_cik IS NOT NULL AND parent_in_base AND report_dt IS NOT NULL
-                      AND raw_sub_cik IS NOT NULL
-                    """
-                ).fetchall()
-            ]
-            sc_raw: list[str] = []
-            sc_vals: list[str] = []
-            for rv in raw_sciks:
-                nc = normalize_sec_cik(rv)
-                if nc is not None:
-                    sc_raw.append(rv)
-                    sc_vals.append(nc)
-            con.register(
-                "map_scik",
-                pa.table(
-                    {
-                        "raw_val": pa.array(sc_raw, type=pa.string()),
-                        "sub_cik": pa.array(sc_vals, type=pa.string()),
-                    }
-                ),
-            )
-
-            # 6. Compute exact sequential rejection counts matching original Python cascade!
-            rejection_counts: dict[str, int] = {}
-            for reason_key, cnt in con.execute(
-                """
-                SELECT
-                    CASE
-                        WHEN s.parent_cik IS NULL THEN 'invalid_parent_cik'
-                        WHEN NOT s.parent_in_base THEN 'parent_cik_not_in_base'
-                        WHEN s.report_dt IS NULL THEN 'invalid_report_date'
-                        WHEN s.raw_sub_name IS NULL THEN 'empty_or_blank'
-                        WHEN NOT COALESCE(sn.is_clean, FALSE) THEN COALESCE(sn.reject_reason, 'empty_or_blank')
-                        WHEN sc.sub_cik IS NOT NULL AND sc.sub_cik = s.parent_cik THEN 'self_cik_link'
-                        ELSE NULL
-                    END AS rej_reason,
-                    COUNT(*) AS cnt
-                FROM stage_base AS s
-                LEFT JOIN map_sub_name AS sn ON s.raw_sub_name = sn.raw_val
-                LEFT JOIN map_scik AS sc ON s.raw_sub_cik = sc.raw_val
-                GROUP BY 1
-                """
-            ).fetchall():
-                if reason_key is not None:
-                    rejection_counts[str(reason_key)] = int(cnt)
-
-            # 7. Materialize clean observations with Case A vs Case B child_system / child_id.
-            sub_sys_lit = PUDL_EX21_SUB_SYSTEM if ctx.allow_tier2_mint else "org_mention"
-            case_a_sql = (
-                "sc.sub_cik IS NOT NULL AND sc.sub_cik IN (SELECT cik FROM base_ciks)"
-                if base_sec_ciks is not None
-                else "sc.sub_cik IS NOT NULL"
-            )
-            con.execute(
-                f"""
-                CREATE TABLE clean_obs AS
-                SELECT
-                    s.parent_cik,
-                    s.report_dt,
-                    CAST(EXTRACT(YEAR FROM s.report_dt) AS INTEGER) AS report_year,
-                    sn.sub_name,
-                    sn.norm_sub,
-                    ml.sub_loc,
-                    COALESCE(ml.norm_jur, '') AS norm_jur,
-                    mf.frac AS fraction_owned,
-                    NULLIF(
-                        TRIM(regexp_replace(
-                            regexp_replace(replace(COALESCE(s.raw_filing, ''), chr(160), ' '), '[[:cntrl:]]+', ' ', 'g'),
-                            '\\s+', ' ', 'g'
-                        )),
-                        ''
-                    ) AS filename_sec10k,
-                    CASE WHEN {case_a_sql} THEN 'sec' ELSE '{sub_sys_lit}' END AS child_system,
-                    CASE WHEN {case_a_sql} THEN sc.sub_cik
-                         ELSE concat('pudl-ex21-sub:', substr(sha256(concat(s.parent_cik, '|', sn.norm_sub, '|', COALESCE(ml.norm_jur, ''))), 1, 16))
-                    END AS child_id,
-                    CASE WHEN {case_a_sql} THEN 'publisher_stated' ELSE 'publisher_stated_name_endpoint' END AS assertion_basis
-                FROM stage_base AS s
-                JOIN map_sub_name AS sn ON s.raw_sub_name = sn.raw_val AND sn.is_clean
-                LEFT JOIN map_loc AS ml ON s.raw_sub_loc = ml.raw_val
-                LEFT JOIN map_frac AS mf ON s.raw_frac = mf.raw_val
-                LEFT JOIN map_scik AS sc ON s.raw_sub_cik = sc.raw_val
-                WHERE s.parent_cik IS NOT NULL
-                  AND s.parent_in_base
-                  AND s.report_dt IS NOT NULL
-                  AND NOT (sc.sub_cik IS NOT NULL AND sc.sub_cik = s.parent_cik)
-                """
-            )
-            con.execute("DROP TABLE stage_base")
-
-            clean_rows, distinct_pairs = con.execute(
-                "SELECT COUNT(*), COUNT(DISTINCT (parent_cik, child_system, child_id)) FROM clean_obs"
-            ).fetchone()
-            stats_payload = {
-                "total_rows_read": total_rows,
-                "clean_rows_emitted": int(clean_rows),
-                "rejected_rows": sum(rejection_counts.values()),
-                "rejected_by_reason": dict(sorted(rejection_counts.items())),
-                "quarantined_columns": quarantined_cols,
-                "distinct_parent_child_pairs": int(distinct_pairs),
-            }
-            (ctx.scratch_dir / "pudl_ex21_filter_stats.json").write_text(
-                json.dumps(stats_payload, indent=2, sort_keys=True) + "\n",
-                encoding="utf-8",
-            )
-
-            # 8. Subsidiary metadata (latest report_date, deterministic tie-breaker).
-            con.execute(
-                """
-                CREATE TABLE sub_meta AS
-                SELECT
-                    child_id,
-                    arg_max(parent_cik, struct_pack(dt := report_dt, f := COALESCE(filename_sec10k, ''), n := sub_name)) AS parent_cik,
-                    arg_max(sub_name, struct_pack(dt := report_dt, f := COALESCE(filename_sec10k, ''), n := sub_name)) AS canonical_name,
-                    arg_max(norm_sub, struct_pack(dt := report_dt, f := COALESCE(filename_sec10k, ''), n := sub_name)) AS normalized_name,
-                    arg_max(sub_loc, struct_pack(dt := report_dt, f := COALESCE(filename_sec10k, ''), n := sub_name)) AS jurisdiction,
-                    arg_max(filename_sec10k, struct_pack(dt := report_dt, f := COALESCE(filename_sec10k, ''), n := sub_name)) AS sample_filing
-                FROM clean_obs
-                WHERE child_system <> 'sec'
-                GROUP BY child_id
-                """
-            )
-
-            # 9. Gaps-and-islands collapse in DuckDB SQL (gap <= 1 calendar year -> contiguous island).
-            con.execute(
-                """
-                CREATE TABLE episodes AS
-                WITH distinct_years AS (
-                    SELECT DISTINCT parent_cik, child_system, child_id, report_year
-                    FROM clean_obs
-                ),
-                year_islands AS (
                     SELECT
-                        parent_cik,
-                        child_system,
+                        CASE
+                            WHEN s.parent_cik IS NULL THEN 'invalid_parent_cik'
+                            WHEN NOT s.parent_in_base THEN 'parent_cik_not_in_base'
+                            WHEN s.report_dt IS NULL THEN 'invalid_report_date'
+                            WHEN s.raw_sub_name IS NULL THEN 'empty_or_blank'
+                            WHEN NOT COALESCE(sn.is_clean, FALSE) THEN COALESCE(sn.reject_reason, 'empty_or_blank')
+                            WHEN sc.sub_cik IS NOT NULL AND sc.sub_cik = s.parent_cik THEN 'self_cik_link'
+                            ELSE NULL
+                        END AS rej_reason,
+                        COUNT(*) AS cnt
+                    FROM stage_base AS s
+                    LEFT JOIN map_sub_name AS sn ON s.raw_sub_name = sn.raw_val
+                    LEFT JOIN map_scik AS sc ON s.raw_sub_cik = sc.raw_val
+                    GROUP BY 1
+                    """
+                ).fetchall():
+                    if reason_key is not None:
+                        rejection_counts[str(reason_key)] = int(cnt)
+
+                # 7. Materialize clean observations with Case A vs Case B child_system / child_id
+                # plus parent-scoped raw_sub_key and raw subsidiary_cik for subsidiary_cik id_claims.
+                sub_sys_lit = PUDL_EX21_SUB_SYSTEM if ctx.allow_tier2_mint else "org_mention"
+                case_a_sql = (
+                    "sc.sub_cik IS NOT NULL AND sc.sub_cik IN (SELECT cik FROM base_ciks)"
+                    if base_sec_ciks is not None
+                    else "sc.sub_cik IS NOT NULL"
+                )
+                con.execute(
+                    f"""
+                    CREATE TABLE clean_obs AS
+                    SELECT
+                        s.parent_cik,
+                        s.report_dt,
+                        CAST(EXTRACT(YEAR FROM s.report_dt) AS INTEGER) AS report_year,
+                        sn.sub_name,
+                        sn.norm_sub,
+                        ml.sub_loc,
+                        COALESCE(ml.norm_jur, '') AS norm_jur,
+                        mf.frac AS fraction_owned,
+                        NULLIF(
+                            TRIM(regexp_replace(
+                                regexp_replace(replace(COALESCE(s.raw_filing, ''), chr(160), ' '), '[[:cntrl:]]+', ' ', 'g'),
+                                '\\s+', ' ', 'g'
+                            )),
+                            ''
+                        ) AS filename_sec10k,
+                        sc.sub_cik AS sub_cik,
+                        concat('pudl-ex21-sub:', substr(sha256(concat(s.parent_cik, '|', sn.norm_sub, '|', COALESCE(ml.norm_jur, ''))), 1, 16)) AS raw_sub_key,
+                        CASE WHEN {case_a_sql} THEN 'sec' ELSE '{sub_sys_lit}' END AS child_system,
+                        CASE WHEN {case_a_sql} THEN sc.sub_cik
+                             ELSE concat('pudl-ex21-sub:', substr(sha256(concat(s.parent_cik, '|', sn.norm_sub, '|', COALESCE(ml.norm_jur, ''))), 1, 16))
+                        END AS child_id,
+                        CASE WHEN {case_a_sql} THEN 'publisher_stated' ELSE 'publisher_stated_name_endpoint' END AS assertion_basis
+                    FROM stage_base AS s
+                    JOIN map_sub_name AS sn ON s.raw_sub_name = sn.raw_val AND sn.is_clean
+                    LEFT JOIN map_loc AS ml ON s.raw_sub_loc = ml.raw_val
+                    LEFT JOIN map_frac AS mf ON s.raw_frac = mf.raw_val
+                    LEFT JOIN map_scik AS sc ON s.raw_sub_cik = sc.raw_val
+                    WHERE s.parent_cik IS NOT NULL
+                      AND s.parent_in_base
+                      AND s.report_dt IS NOT NULL
+                      AND NOT (sc.sub_cik IS NOT NULL AND sc.sub_cik = s.parent_cik)
+                    """
+                )
+                con.execute("DROP TABLE stage_base")
+
+                # 8. Subsidiary metadata (latest report_date, deterministic tie-breaker including sub_loc).
+                con.execute(
+                    """
+                    CREATE TABLE sub_meta AS
+                    SELECT
                         child_id,
-                        report_year,
-                        SUM(CASE WHEN prev_yr IS NULL OR report_year - prev_yr > 1 THEN 1 ELSE 0 END)
-                            OVER (PARTITION BY parent_cik, child_system, child_id ORDER BY report_year) AS island_id
-                    FROM (
+                        arg_max(parent_cik, struct_pack(dt := report_dt, f := COALESCE(filename_sec10k, ''), n := sub_name, loc := COALESCE(sub_loc, ''))) AS parent_cik,
+                        arg_max(sub_name, struct_pack(dt := report_dt, f := COALESCE(filename_sec10k, ''), n := sub_name, loc := COALESCE(sub_loc, ''))) AS canonical_name,
+                        arg_max(norm_sub, struct_pack(dt := report_dt, f := COALESCE(filename_sec10k, ''), n := sub_name, loc := COALESCE(sub_loc, ''))) AS normalized_name,
+                        arg_max(sub_loc, struct_pack(dt := report_dt, f := COALESCE(filename_sec10k, ''), n := sub_name, loc := COALESCE(sub_loc, ''))) AS jurisdiction,
+                        arg_max(filename_sec10k, struct_pack(dt := report_dt, f := COALESCE(filename_sec10k, ''), n := sub_name, loc := COALESCE(sub_loc, ''))) AS sample_filing
+                    FROM clean_obs
+                    WHERE child_system <> 'sec'
+                    GROUP BY child_id
+                    """
+                )
+
+                # 9. Gaps-and-islands collapse in DuckDB SQL (gap <= 1 calendar year -> contiguous island).
+                con.execute(
+                    """
+                    CREATE TABLE episodes AS
+                    WITH distinct_years AS (
+                        SELECT DISTINCT parent_cik, child_system, child_id, report_year
+                        FROM clean_obs
+                    ),
+                    year_islands AS (
                         SELECT
                             parent_cik,
                             child_system,
                             child_id,
                             report_year,
-                            LAG(report_year) OVER (PARTITION BY parent_cik, child_system, child_id ORDER BY report_year) AS prev_yr
-                        FROM distinct_years
+                            SUM(CASE WHEN prev_yr IS NULL OR report_year - prev_yr > 1 THEN 1 ELSE 0 END)
+                                OVER (PARTITION BY parent_cik, child_system, child_id ORDER BY report_year) AS island_id
+                        FROM (
+                            SELECT
+                                parent_cik,
+                                child_system,
+                                child_id,
+                                report_year,
+                                LAG(report_year) OVER (PARTITION BY parent_cik, child_system, child_id ORDER BY report_year) AS prev_yr
+                            FROM distinct_years
+                        )
                     )
-                )
-                SELECT
-                    c.parent_cik,
-                    c.child_system,
-                    c.child_id,
-                    MIN(c.assertion_basis) AS assertion_basis,
-                    MAKE_DATE(MIN(c.report_year), 1, 1) AS valid_from,
-                    MAX(c.report_dt) AS valid_through,
-                    MIN(c.report_dt) AS first_observed_on,
-                    MAX(c.report_dt) AS last_observed_on,
-                    CAST(COUNT(*) AS BIGINT) AS observation_count,
-                    arg_max(c.fraction_owned, struct_pack(dt := c.report_dt, f := COALESCE(c.filename_sec10k, '')))
-                        FILTER (WHERE c.fraction_owned IS NOT NULL) AS fraction_owned,
-                    MAX(c.filename_sec10k) AS sample_filing,
-                    MIN(c.report_year) AS min_yr,
-                    MAX(c.report_year) AS max_yr
-                FROM clean_obs AS c
-                JOIN year_islands AS yi
-                  ON yi.parent_cik = c.parent_cik
-                 AND yi.child_system = c.child_system
-                 AND yi.child_id = c.child_id
-                 AND yi.report_year = c.report_year
-                GROUP BY c.parent_cik, c.child_system, c.child_id, yi.island_id
-                """
-            )
-
-            sha_lit = pin_sha.replace("'", "''")
-            method_lit = PUDL_EX21_METHOD_VERSION.replace("'", "''")
-
-            if ctx.allow_tier2_mint:
-                entity_obs_tbl = (
-                    con.execute(
-                        f"""
-                        SELECT
-                            concat('pudl_ex21:sub:', child_id) AS obs_key,
-                            'organization'::VARCHAR AS entity_kind,
-                            '{PUDL_EX21_SUB_SYSTEM}'::VARCHAR AS anchor_system,
-                            child_id AS anchor_identifier,
-                            canonical_name,
-                            normalized_name,
-                            'sec_exhibit21_subsidiary'::VARCHAR AS role_or_kind,
-                            NULL::VARCHAR AS parent_anchor_system,
-                            NULL::VARCHAR AS parent_anchor_identifier,
-                            NULL::VARCHAR AS state,
-                            NULL::VARCHAR AS country,
-                            NULL::BIGINT AS birth_year,
-                            'active'::VARCHAR AS status,
-                            'publishable'::VARCHAR AS audience,
-                            'tier2_ref'::VARCHAR AS mint_tier,
-                            '{sha_lit}'::VARCHAR AS source_sha256,
-                            concat(
-                                'spicy-regs:pudl_ex21_subsidiaries@sha256:{sha_lit}#',
-                                CAST(json_object('filing', sample_filing, 'parent_cik', parent_cik, 'sub_key', child_id) AS VARCHAR)
-                            ) AS evidence_locator
-                        FROM sub_meta
-                        ORDER BY obs_key ASC
-                        """
-                    )
-                    .to_arrow_table()
-                    .cast(ENTITY_OBS_SCHEMA)
-                )
-                label_tbl = (
-                    con.execute(
-                        f"""
-                        SELECT
-                            'organization'::VARCHAR AS entity_kind,
-                            '{PUDL_EX21_SUB_SYSTEM}'::VARCHAR AS anchor_system,
-                            child_id AS anchor_identifier,
-                            'canonical'::VARCHAR AS label_kind,
-                            canonical_name AS label,
-                            CAST(0 AS BIGINT) AS tenure,
-                            NULL::DATE AS valid_from,
-                            NULL::DATE AS valid_through,
-                            '{sha_lit}'::VARCHAR AS source_sha256
-                        FROM sub_meta
-                        ORDER BY anchor_identifier ASC, label_kind ASC, label ASC, tenure ASC
-                        """
-                    )
-                    .to_arrow_table()
-                    .cast(LABEL_CLAIM_SCHEMA)
-                )
-            else:
-                entity_obs_tbl = ENTITY_OBS_SCHEMA.empty_table()
-                label_tbl = LABEL_CLAIM_SCHEMA.empty_table()
-
-            rel_tbl = (
-                con.execute(
-                    f"""
                     SELECT
-                        'pudl_ex21_subsidiary_of'::VARCHAR AS relationship_type,
-                        'organization'::VARCHAR AS subject_kind,
-                        e.child_system AS subject_system,
-                        e.child_id AS subject_identifier,
-                        CASE WHEN e.child_system = 'org_mention' THEN sm.canonical_name ELSE NULL::VARCHAR END AS subject_mention_text,
-                        'organization'::VARCHAR AS object_kind,
-                        'sec'::VARCHAR AS object_system,
-                        e.parent_cik AS object_identifier,
-                        NULL::VARCHAR AS object_mention_text,
-                        e.valid_from,
-                        e.valid_through,
-                        'filing_period'::VARCHAR AS validity_basis,
-                        e.first_observed_on,
-                        e.last_observed_on,
-                        e.observation_count,
-                        CASE
-                            WHEN e.fraction_owned IS NOT NULL AND sm.jurisdiction IS NOT NULL
-                                THEN CAST(json_object('fraction_owned', e.fraction_owned, 'jurisdiction', sm.jurisdiction) AS VARCHAR)
-                            WHEN e.fraction_owned IS NOT NULL
-                                THEN CAST(json_object('fraction_owned', e.fraction_owned) AS VARCHAR)
-                            WHEN sm.jurisdiction IS NOT NULL
-                                THEN CAST(json_object('jurisdiction', sm.jurisdiction) AS VARCHAR)
-                            ELSE NULL::VARCHAR
-                        END AS role_detail,
-                        'sec:pudl-exhibit21'::VARCHAR AS asserted_by,
-                        '{method_lit}'::VARCHAR AS method_version,
-                        concat(
-                            'spicy-regs:pudl_ex21_subsidiaries@sha256:{sha_lit}#',
-                            CAST(json_object(
-                                'child', e.child_id,
-                                'filing', e.sample_filing,
-                                'parent_cik', e.parent_cik,
-                                'years', json_array(e.min_yr, e.max_yr)
-                            ) AS VARCHAR)
-                        ) AS evidence_locator,
-                        e.assertion_basis,
-                        CASE WHEN e.child_system = 'org_mention' THEN 'internal_evidence_only' ELSE 'publishable' END AS audience,
-                        '{sha_lit}'::VARCHAR AS source_sha256
-                    FROM episodes AS e
-                    LEFT JOIN sub_meta AS sm ON sm.child_id = e.child_id
-                    ORDER BY e.child_system ASC, e.child_id ASC, e.parent_cik ASC, e.valid_from ASC
+                        c.parent_cik,
+                        c.child_system,
+                        c.child_id,
+                        MIN(c.assertion_basis) AS assertion_basis,
+                        MAKE_DATE(MIN(c.report_year), 1, 1) AS valid_from,
+                        MAX(c.report_dt) AS valid_through,
+                        MIN(c.report_dt) AS first_observed_on,
+                        MAX(c.report_dt) AS last_observed_on,
+                        CAST(COUNT(*) AS BIGINT) AS observation_count,
+                        arg_max(c.fraction_owned, struct_pack(dt := c.report_dt, f := COALESCE(c.filename_sec10k, ''), frac := c.fraction_owned))
+                            FILTER (WHERE c.fraction_owned IS NOT NULL) AS fraction_owned,
+                        MAX(c.filename_sec10k) AS sample_filing,
+                        MIN(c.report_year) AS min_yr,
+                        MAX(c.report_year) AS max_yr
+                    FROM clean_obs AS c
+                    JOIN year_islands AS yi
+                      ON yi.parent_cik = c.parent_cik
+                     AND yi.child_system = c.child_system
+                     AND yi.child_id = c.child_id
+                     AND yi.report_year = c.report_year
+                    GROUP BY c.parent_cik, c.child_system, c.child_id, yi.island_id
                     """
                 )
-                .to_arrow_table()
-                .cast(REL_CLAIM_SCHEMA)
-            )
-        finally:
-            con.close()
-            tmp_db.unlink(missing_ok=True)
-            Path(f"{tmp_db}.wal").unlink(missing_ok=True)
+
+                sha_lit = pin_sha.replace("'", "''")
+                method_lit = PUDL_EX21_METHOD_VERSION.replace("'", "''")
+
+                # 10. Emit subsidiary_cik id_claims cleanly (zero once_per_entity collisions):
+                # - Case A1: sub_cik already resolved to active sec -> attach unique pudl_ex21_sub key
+                #   onto sec org (only when raw_sub_key is not separately minted in sub_meta).
+                # - Case A2: valid non-self sub_cik not in base sec/sec_person -> attach 1:1 unique
+                #   sec CIK onto the newly minted Tier-2 pudl_ex21_sub org.
+                if ctx.allow_tier2_mint:
+                    id_claim_tbl = (
+                        con.execute(
+                            f"""
+                            WITH case_a1_pairs AS (
+                                SELECT
+                                    raw_sub_key,
+                                    MIN(child_id) AS sec_cik,
+                                    MIN(parent_cik) AS parent_cik,
+                                    MAX(filename_sec10k) AS sample_filing
+                                FROM clean_obs
+                                WHERE child_system = 'sec'
+                                  AND raw_sub_key NOT IN (SELECT child_id FROM sub_meta)
+                                GROUP BY raw_sub_key
+                                HAVING COUNT(DISTINCT child_id) = 1
+                            ),
+                            case_a2_raw AS (
+                                SELECT
+                                    child_id AS sub_key,
+                                    sub_cik,
+                                    parent_cik,
+                                    filename_sec10k
+                                FROM clean_obs
+                                WHERE child_system = '{PUDL_EX21_SUB_SYSTEM}'
+                                  AND sub_cik IS NOT NULL
+                                  AND sub_cik NOT IN (SELECT cik FROM blocked_sub_ciks)
+                            ),
+                            case_a2_by_key AS (
+                                SELECT
+                                    sub_key,
+                                    MIN(sub_cik) AS sub_cik,
+                                    MIN(parent_cik) AS parent_cik,
+                                    MAX(filename_sec10k) AS sample_filing
+                                FROM case_a2_raw
+                                GROUP BY sub_key
+                                HAVING COUNT(DISTINCT sub_cik) = 1
+                            ),
+                            case_a2_unique_cik AS (
+                                SELECT sub_cik
+                                FROM case_a2_by_key
+                                GROUP BY sub_cik
+                                HAVING COUNT(*) = 1
+                            ),
+                            case_a2_pairs AS (
+                                SELECT k.sub_key, k.sub_cik, k.parent_cik, k.sample_filing
+                                FROM case_a2_by_key AS k
+                                JOIN case_a2_unique_cik AS u ON u.sub_cik = k.sub_cik
+                            ),
+                            combined AS (
+                                SELECT
+                                    'organization'::VARCHAR AS entity_kind,
+                                    'sec'::VARCHAR AS anchor_system,
+                                    sec_cik AS anchor_identifier,
+                                    '{PUDL_EX21_SUB_SYSTEM}'::VARCHAR AS source_system,
+                                    raw_sub_key AS source_identifier,
+                                    FALSE AS is_primary,
+                                    NULL::DATE AS valid_from,
+                                    NULL::DATE AS valid_through,
+                                    'publishable'::VARCHAR AS audience,
+                                    'E2'::VARCHAR AS evidence_grade,
+                                    '{method_lit}'::VARCHAR AS method_version,
+                                    '{sha_lit}'::VARCHAR AS source_sha256,
+                                    concat(
+                                        'spicy-regs:pudl_ex21_subsidiaries@sha256:{sha_lit}#',
+                                        CAST(json_object('filing', sample_filing, 'parent_cik', parent_cik, 'sub_key', raw_sub_key, 'subsidiary_cik', sec_cik) AS VARCHAR)
+                                    ) AS evidence_locator
+                                FROM case_a1_pairs
+                                UNION ALL
+                                SELECT
+                                    'organization'::VARCHAR AS entity_kind,
+                                    '{PUDL_EX21_SUB_SYSTEM}'::VARCHAR AS anchor_system,
+                                    sub_key AS anchor_identifier,
+                                    'sec'::VARCHAR AS source_system,
+                                    sub_cik AS source_identifier,
+                                    FALSE AS is_primary,
+                                    NULL::DATE AS valid_from,
+                                    NULL::DATE AS valid_through,
+                                    'publishable'::VARCHAR AS audience,
+                                    'E2'::VARCHAR AS evidence_grade,
+                                    '{method_lit}'::VARCHAR AS method_version,
+                                    '{sha_lit}'::VARCHAR AS source_sha256,
+                                    concat(
+                                        'spicy-regs:pudl_ex21_subsidiaries@sha256:{sha_lit}#',
+                                        CAST(json_object('filing', sample_filing, 'parent_cik', parent_cik, 'sub_key', sub_key, 'subsidiary_cik', sub_cik) AS VARCHAR)
+                                    ) AS evidence_locator
+                                FROM case_a2_pairs
+                            )
+                            SELECT * FROM combined
+                            ORDER BY anchor_system ASC, anchor_identifier ASC, source_system ASC, source_identifier ASC
+                            """
+                        )
+                        .to_arrow_table()
+                        .cast(ID_CLAIM_SCHEMA)
+                    )
+                else:
+                    id_claim_tbl = ID_CLAIM_SCHEMA.empty_table()
+
+                clean_rows, distinct_pairs = con.execute(
+                    "SELECT COUNT(*), COUNT(DISTINCT (parent_cik, child_system, child_id)) FROM clean_obs"
+                ).fetchone()
+                stats_payload = {
+                    "total_rows_read": total_rows,
+                    "clean_rows_emitted": int(clean_rows),
+                    "rejected_rows": sum(rejection_counts.values()),
+                    "rejected_by_reason": dict(sorted(rejection_counts.items())),
+                    "quarantined_columns": quarantined_cols,
+                    "distinct_parent_child_pairs": int(distinct_pairs),
+                    "subsidiary_cik_id_claims_emitted": int(id_claim_tbl.num_rows),
+                }
+                (ctx.scratch_dir / "pudl_ex21_filter_stats.json").write_text(
+                    json.dumps(stats_payload, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
+
+                if ctx.allow_tier2_mint:
+                    entity_obs_tbl = (
+                        con.execute(
+                            f"""
+                            SELECT
+                                concat('pudl_ex21:sub:', child_id) AS obs_key,
+                                'organization'::VARCHAR AS entity_kind,
+                                '{PUDL_EX21_SUB_SYSTEM}'::VARCHAR AS anchor_system,
+                                child_id AS anchor_identifier,
+                                canonical_name,
+                                normalized_name,
+                                'sec_exhibit21_subsidiary'::VARCHAR AS role_or_kind,
+                                NULL::VARCHAR AS parent_anchor_system,
+                                NULL::VARCHAR AS parent_anchor_identifier,
+                                NULL::VARCHAR AS state,
+                                NULL::VARCHAR AS country,
+                                NULL::BIGINT AS birth_year,
+                                'active'::VARCHAR AS status,
+                                'publishable'::VARCHAR AS audience,
+                                'tier2_ref'::VARCHAR AS mint_tier,
+                                '{sha_lit}'::VARCHAR AS source_sha256,
+                                concat(
+                                    'spicy-regs:pudl_ex21_subsidiaries@sha256:{sha_lit}#',
+                                    CAST(json_object('filing', sample_filing, 'parent_cik', parent_cik, 'sub_key', child_id) AS VARCHAR)
+                                ) AS evidence_locator
+                            FROM sub_meta
+                            ORDER BY obs_key ASC
+                            """
+                        )
+                        .to_arrow_table()
+                        .cast(ENTITY_OBS_SCHEMA)
+                    )
+                    label_tbl = (
+                        con.execute(
+                            f"""
+                            SELECT
+                                'organization'::VARCHAR AS entity_kind,
+                                '{PUDL_EX21_SUB_SYSTEM}'::VARCHAR AS anchor_system,
+                                child_id AS anchor_identifier,
+                                'canonical'::VARCHAR AS label_kind,
+                                canonical_name AS label,
+                                CAST(0 AS BIGINT) AS tenure,
+                                NULL::DATE AS valid_from,
+                                NULL::DATE AS valid_through,
+                                '{sha_lit}'::VARCHAR AS source_sha256
+                            FROM sub_meta
+                            ORDER BY anchor_identifier ASC, label_kind ASC, label ASC, tenure ASC
+                            """
+                        )
+                        .to_arrow_table()
+                        .cast(LABEL_CLAIM_SCHEMA)
+                    )
+                else:
+                    entity_obs_tbl = ENTITY_OBS_SCHEMA.empty_table()
+                    label_tbl = LABEL_CLAIM_SCHEMA.empty_table()
+
+                rel_tbl = (
+                    con.execute(
+                        f"""
+                        SELECT
+                            'pudl_ex21_subsidiary_of'::VARCHAR AS relationship_type,
+                            'organization'::VARCHAR AS subject_kind,
+                            e.child_system AS subject_system,
+                            e.child_id AS subject_identifier,
+                            CASE WHEN e.child_system = 'org_mention' THEN sm.canonical_name ELSE NULL::VARCHAR END AS subject_mention_text,
+                            'organization'::VARCHAR AS object_kind,
+                            'sec'::VARCHAR AS object_system,
+                            e.parent_cik AS object_identifier,
+                            NULL::VARCHAR AS object_mention_text,
+                            e.valid_from,
+                            e.valid_through,
+                            'filing_period'::VARCHAR AS validity_basis,
+                            e.first_observed_on,
+                            e.last_observed_on,
+                            e.observation_count,
+                            CASE
+                                WHEN e.fraction_owned IS NOT NULL AND sm.jurisdiction IS NOT NULL
+                                    THEN CAST(json_object('fraction_owned', e.fraction_owned, 'jurisdiction', sm.jurisdiction) AS VARCHAR)
+                                WHEN e.fraction_owned IS NOT NULL
+                                    THEN CAST(json_object('fraction_owned', e.fraction_owned) AS VARCHAR)
+                                WHEN sm.jurisdiction IS NOT NULL
+                                    THEN CAST(json_object('jurisdiction', sm.jurisdiction) AS VARCHAR)
+                                ELSE NULL::VARCHAR
+                            END AS role_detail,
+                            'sec:pudl-exhibit21'::VARCHAR AS asserted_by,
+                            '{method_lit}'::VARCHAR AS method_version,
+                            concat(
+                                'spicy-regs:pudl_ex21_subsidiaries@sha256:{sha_lit}#',
+                                CAST(json_object(
+                                    'child', e.child_id,
+                                    'filing', e.sample_filing,
+                                    'parent_cik', e.parent_cik,
+                                    'years', json_array(e.min_yr, e.max_yr)
+                                ) AS VARCHAR)
+                            ) AS evidence_locator,
+                            e.assertion_basis,
+                            CASE WHEN e.child_system = 'org_mention' THEN 'internal_evidence_only' ELSE 'publishable' END AS audience,
+                            '{sha_lit}'::VARCHAR AS source_sha256
+                        FROM episodes AS e
+                        LEFT JOIN sub_meta AS sm ON sm.child_id = e.child_id
+                        ORDER BY e.child_system ASC, e.child_id ASC, e.parent_cik ASC, e.valid_from ASC
+                        """
+                    )
+                    .to_arrow_table()
+                    .cast(REL_CLAIM_SCHEMA)
+                )
+            finally:
+                con.close()
 
         out = ConnectorOutput(
             entity_obs=entity_obs_tbl,
-            id_claim=ID_CLAIM_SCHEMA.empty_table(),
+            id_claim=id_claim_tbl,
             rel_claim=rel_tbl,
             label_claim=label_tbl,
             judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),
@@ -1205,10 +1357,19 @@ class PudlEx21Connector:
 
         pin = ctx.input_pins["pudl_ex21"]
         pin_sha, _ = verify_input_pin(pin)
-        base_sec_ciks = _load_base_sec_ciks(ctx.base_tables, as_of=ctx.as_of)
+        base_sec_ciks, all_base_sec_ciks, all_base_sec_person_ciks = (
+            _load_base_sec_context(ctx.base_tables, as_of=ctx.as_of)
+        )
 
         if Path(pin.path).suffix.lower() == ".parquet":
-            return self._extract_parquet_duckdb(ctx, pin, pin_sha, base_sec_ciks)
+            return self._extract_parquet_duckdb(
+                ctx,
+                pin,
+                pin_sha,
+                base_sec_ciks,
+                all_base_sec_ciks,
+                all_base_sec_person_ciks,
+            )
 
         row_iter, quarantined_cols = _iter_allowlisted_rows(Path(pin.path))
         rejection_counts: Counter[str] = Counter()
@@ -1221,6 +1382,12 @@ class PudlEx21Connector:
         )
         # Track canonical display name & jurisdiction for Tier-2 ref_org / org_mention endpoints
         sub_meta: dict[str, dict[str, Any]] = {}
+        # Track Case A1 (raw_sub_key -> set of sec_cik) and Case A2 (sub_key -> set of sub_cik)
+        case_a1_ciks: dict[str, set[str]] = defaultdict(set)
+        case_a1_meta: dict[str, tuple[str, str | None]] = {}
+        case_a2_ciks: dict[str, set[str]] = defaultdict(set)
+        case_a2_meta: dict[str, tuple[str, str | None]] = {}
+        blocked_sub_ciks = all_base_sec_ciks | all_base_sec_person_ciks
 
         for raw in row_iter:
             total_rows += 1
@@ -1260,6 +1427,7 @@ class PudlEx21Connector:
                 rejection_counts["self_cik_link"] += 1
                 continue
 
+            raw_sub_key = make_parent_scoped_sub_key(parent_cik, norm_sub, norm_jur)
             # Case A: verified non-self subsidiary_cik resolving to active base SEC org (or standalone).
             case_a_ok = sub_cik is not None and (
                 base_sec_ciks is None or sub_cik in base_sec_ciks
@@ -1269,18 +1437,28 @@ class PudlEx21Connector:
                 child_id = sub_cik
                 mention_text = None
                 assertion_basis = "publisher_stated"
+                case_a1_ciks[raw_sub_key].add(sub_cik)
+                prev_m = case_a1_meta.get(raw_sub_key)
+                if prev_m is None or (filename_sec10k or "") > (prev_m[1] or ""):
+                    case_a1_meta[raw_sub_key] = (parent_cik, filename_sec10k)
             else:
                 # Case B: parent-CIK-scoped deterministic key preventing cross-parent name collisions!
-                child_id = make_parent_scoped_sub_key(parent_cik, norm_sub, norm_jur)
+                child_id = raw_sub_key
                 if ctx.allow_tier2_mint:
                     child_system = PUDL_EX21_SUB_SYSTEM
                     mention_text = None
+                    if sub_cik is not None and sub_cik not in blocked_sub_ciks:
+                        case_a2_ciks[child_id].add(sub_cik)
+                        prev_m = case_a2_meta.get(child_id)
+                        if prev_m is None or (filename_sec10k or "") > (prev_m[1] or ""):
+                            case_a2_meta[child_id] = (parent_cik, filename_sec10k)
                 else:
                     child_system = "org_mention"
                     mention_text = sub_name
                 assertion_basis = "publisher_stated_name_endpoint"
                 existing = sub_meta.get(child_id)
-                if existing is None or report_dt > existing["latest_report_date"]:
+                curr_rank = (report_dt, filename_sec10k or "", sub_name, sub_loc)
+                if existing is None or curr_rank > existing["rank"]:
                     sub_meta[child_id] = {
                         "canonical_name": sub_name,
                         "normalized_name": norm_sub,
@@ -1288,6 +1466,7 @@ class PudlEx21Connector:
                         "parent_cik": parent_cik,
                         "latest_report_date": report_dt,
                         "sample_filing": filename_sec10k,
+                        "rank": curr_rank,
                     }
 
             clean_rows += 1
@@ -1302,6 +1481,72 @@ class PudlEx21Connector:
                 }
             )
 
+        id_claim_rows: list[dict[str, Any]] = []
+        if ctx.allow_tier2_mint:
+            for raw_sub_key, ciks in sorted(case_a1_ciks.items()):
+                if len(ciks) != 1 or raw_sub_key in sub_meta:
+                    continue
+                sec_cik = next(iter(ciks))
+                p_cik, s_filing = case_a1_meta[raw_sub_key]
+                id_claim_rows.append(
+                    {
+                        "entity_kind": "organization",
+                        "anchor_system": "sec",
+                        "anchor_identifier": sec_cik,
+                        "source_system": PUDL_EX21_SUB_SYSTEM,
+                        "source_identifier": raw_sub_key,
+                        "is_primary": False,
+                        "valid_from": None,
+                        "valid_through": None,
+                        "audience": "publishable",
+                        "evidence_grade": "E2",
+                        "method_version": PUDL_EX21_METHOD_VERSION,
+                        "source_sha256": pin_sha,
+                        "evidence_locator": (
+                            f"spicy-regs:pudl_ex21_subsidiaries@sha256:{pin_sha}"
+                            f"#{_compact_json({'filing': s_filing, 'parent_cik': p_cik, 'sub_key': raw_sub_key, 'subsidiary_cik': sec_cik})}"
+                        ),
+                    }
+                )
+            single_a2 = {
+                sub_key: next(iter(ciks))
+                for sub_key, ciks in case_a2_ciks.items()
+                if len(ciks) == 1
+            }
+            a2_cik_counts = Counter(single_a2.values())
+            for sub_key, sub_cik in sorted(single_a2.items()):
+                if a2_cik_counts[sub_cik] != 1:
+                    continue
+                p_cik, s_filing = case_a2_meta[sub_key]
+                id_claim_rows.append(
+                    {
+                        "entity_kind": "organization",
+                        "anchor_system": PUDL_EX21_SUB_SYSTEM,
+                        "anchor_identifier": sub_key,
+                        "source_system": "sec",
+                        "source_identifier": sub_cik,
+                        "is_primary": False,
+                        "valid_from": None,
+                        "valid_through": None,
+                        "audience": "publishable",
+                        "evidence_grade": "E2",
+                        "method_version": PUDL_EX21_METHOD_VERSION,
+                        "source_sha256": pin_sha,
+                        "evidence_locator": (
+                            f"spicy-regs:pudl_ex21_subsidiaries@sha256:{pin_sha}"
+                            f"#{_compact_json({'filing': s_filing, 'parent_cik': p_cik, 'sub_key': sub_key, 'subsidiary_cik': sub_cik})}"
+                        ),
+                    }
+                )
+            id_claim_rows.sort(
+                key=lambda r: (
+                    r["anchor_system"],
+                    r["anchor_identifier"],
+                    r["source_system"],
+                    r["source_identifier"],
+                )
+            )
+
         # Write auditable filter stats receipt into ctx.scratch_dir.
         ctx.scratch_dir.mkdir(parents=True, exist_ok=True)
         stats_payload = {
@@ -1311,6 +1556,7 @@ class PudlEx21Connector:
             "rejected_by_reason": dict(sorted(rejection_counts.items())),
             "quarantined_columns": quarantined_cols,
             "distinct_parent_child_pairs": len(grouped_obs),
+            "subsidiary_cik_id_claims_emitted": len(id_claim_rows),
         }
         (ctx.scratch_dir / "pudl_ex21_filter_stats.json").write_text(
             json.dumps(stats_payload, indent=2, sort_keys=True) + "\n",
@@ -1444,7 +1690,7 @@ class PudlEx21Connector:
 
         out = ConnectorOutput(
             entity_obs=_table_from_rows(entity_obs_rows, ENTITY_OBS_SCHEMA),
-            id_claim=ID_CLAIM_SCHEMA.empty_table(),
+            id_claim=_table_from_rows(id_claim_rows, ID_CLAIM_SCHEMA),
             rel_claim=_table_from_rows(rel_rows, REL_CLAIM_SCHEMA),
             label_claim=_table_from_rows(label_rows, LABEL_CLAIM_SCHEMA),
             judgement_or_queue=JUDGEMENT_OR_QUEUE_SCHEMA.empty_table(),

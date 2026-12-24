@@ -1,0 +1,42 @@
+{
+  "description": "Composite GLEIF Level 1 Registration Authority entity identifier formatted as '<ra_code>|<jurisdiction>|<native_id>' to prevent bare numeric charter collisions across registries.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^RA[0-9]{6}\\|[A-Z]{2}(?:-[A-Z0-9]{1,3})?\\|[^ \\t\\n\\r\\f\\v\\|]{1,64}$"
+  },
+  "examples": [
+    "RA000744|US|35444",
+    "RA000744|US-IL|15565",
+    "RA000599|US-CO|20031326986",
+    "RA000608|US-IL|18839113",
+    "RA000665|US|0001052118"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:corporate:concept:gleif-ra-entity-id"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "multiple"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "Mandatory composite tuple '<ra_code>|<jurisdiction>|<native_id>' (never emit bare RegistrationAuthorityEntityID into fdic_cert, sec, or ein; state charter IDs such as Colorado RA000599, Illinois RA000608, Delaware RA000602, NCUA RA000745, and SEC EDGAR RA000665 collide numerically with FDIC RA000744 certificates if stored bare). Crosswalk to fdic_cert only when ra_code == 'RA000744' and FDIC issuer name, HQ state, and active charter cross-checks pass; exclude sentinel codes RA888888 and RA999999."
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://www.gleif.org/en/about-lei/code-lists/gleif-registration-authorities-list"
+    }
+  ]
+}

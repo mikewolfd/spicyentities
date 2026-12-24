@@ -1,0 +1,41 @@
+{
+  "description": "SEC Form ADV file number identifying Registered Investment Advisers (801-*) and Exempt Reporting Advisers (802-*).",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^80[12]-[1-9][0-9]{0,6}$"
+  },
+  "examples": [
+    "801-48408",
+    "801-56972",
+    "802-74518",
+    "802-119824"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:corporate:concept:sec-adv-file-number"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "once_per_entity"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "Covers both SEC Registered Investment Advisers (801-*) and Private Equity / Venture Capital Exempt Reporting Advisers (802-*). Preserves the hyphenated SEC file number without zero-padding the numeric suffix."
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://www.sec.gov/foia/docs/invafoia.htm"
+    }
+  ]
+}

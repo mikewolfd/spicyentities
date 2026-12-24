@@ -1,0 +1,39 @@
+{
+  "description": "EPA Facility Registry Service (FRS) 12-digit facility identifier starting with 1100, e.g. 110000350174.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^1100[0-9]{8}$"
+  },
+  "examples": [
+    "110000350174",
+    "110070492183"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:environment:concept:epa-frs-id"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "multiple"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "EPA Facility Registry Service 12-digit identifier. Multiplicity is multiple and registered in NON_MERGE_KEY_SYSTEMS because a single corporate parent operates many regulated facilities; never use as a standalone merge key or Tier-1 organization anchor."
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://www.epa.gov/frs"
+    }
+  ]
+}

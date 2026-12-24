@@ -186,6 +186,34 @@ PARQUET_NO_DICTIONARY_COLUMNS: frozenset[str] = frozenset(
         "regulations_gov_agency_codes",
         "meeting_event_id",
         "house_event_id",
+        # J1-4 expanded person_crosswalk & organization_crosswalk high-cardinality IDs
+        "ct_witness_appearance_key",
+        "sec_person_cik",
+        "ocd_person_id",
+        "wikidata_id",
+        "senate_nomination_id",
+        "opm_plum_appointee_id",
+        "state_charter_id",
+        "fcc_frn",
+        "lei",
+        "cms_pac_id",
+        "gleif_ra_entity",
+        "cms_ccn",
+        "sec_crd",
+        "sec_adv_file",
+        "org_npi",
+        "bic",
+        "dotgov_domain",
+        "ofac_uid",
+        "ipeds_unitid",
+        "opeid",
+        "fara_reg",
+        "ror_id",
+        "fdic_cert",
+        "ocd_organization_id",
+        "epa_tri_facility_id",
+        "epa_frs_id",
+        "mic",
     }
 )
 _NO_DICTIONARY_SUFFIXES: tuple[str, ...] = (
@@ -2027,6 +2055,42 @@ def _count_system_identifier_rows(table: pa.Table, system: str, identifier: str)
     return int(pc.sum(mask).as_py() or 0)
 
 
+def _aggregate_pending_review_counts(data_dir: Path) -> dict[str, Any] | None:
+    """Read ONLY ``category`` and ``disposition`` from ``linked/review-queue`` and return safe aggregate held counts.
+
+    Never reads private row IDs, locators, identifiers, or detail text.
+    """
+    candidates = (
+        data_dir / "tables" / "linked" / "review-queue.parquet",
+        data_dir / "tables" / "linked" / "review_queue.parquet",
+        data_dir / "data" / "review_queue.parquet",
+        data_dir / "data" / "review-queue.parquet",
+        data_dir / "review_queue.parquet",
+        data_dir / "review-queue.parquet",
+    )
+    rq_path = next((p for p in candidates if p.is_file()), None)
+    if rq_path is None:
+        return None
+    pf = pq.ParquetFile(rq_path)
+    cols = set(pf.schema_arrow.names)
+    if not {"category", "disposition"} <= cols:
+        return None
+    by_category: dict[str, int] = {}
+    for batch in pf.iter_batches(batch_size=65_536, columns=["category", "disposition"]):
+        cats = batch.column("category").to_pylist()
+        disps = batch.column("disposition").to_pylist()
+        for cat, disp in zip(cats, disps, strict=True):
+            if disp != "held":
+                continue
+            cat_str = str(cat or "uncategorized").strip() or "uncategorized"
+            by_category[cat_str] = by_category.get(cat_str, 0) + 1
+    sorted_by_cat = dict(sorted(by_category.items()))
+    return {
+        "total": sum(sorted_by_cat.values()),
+        "byCategory": sorted_by_cat,
+    }
+
+
 def _build_coverage_ledger(
     *,
     release_id: str,
@@ -2049,6 +2113,7 @@ def _build_coverage_ledger(
     synthetic_internal_rows: int,
     ein_total: int,
     ein_publishable: int,
+    pending_review_counts: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble the strictly aggregate, zero-PII ``coverage_ledger.json`` sidecar document."""
     relationships_section: dict[str, Any] = {
@@ -2059,7 +2124,7 @@ def _build_coverage_ledger(
     }
     if episodes_counts is not None:
         relationships_section["episodes"] = dict(episodes_counts)
-    return {
+    doc: dict[str, Any] = {
         "schemaVersion": COVERAGE_LEDGER_SCHEMA_VERSION,
         "releaseId": release_id,
         "lockSha256": lock_sha256,
@@ -2110,6 +2175,14 @@ def _build_coverage_ledger(
             "publicRows": 0,
         },
     }
+    if pending_review_counts is not None:
+        by_cat_raw = pending_review_counts.get("byCategory") or {}
+        by_cat = {str(k): int(v) for k, v in sorted(by_cat_raw.items())}
+        doc["pending_review_counts"] = {
+            "total": int(pending_review_counts.get("total", sum(by_cat.values()))),
+            "byCategory": by_cat,
+        }
+    return doc
 
 
 def _validate_coverage_ledger_doc(
@@ -2206,7 +2279,34 @@ def _validate_coverage_ledger_doc(
             "syntheticSeedNotes",
         }
     )
-    _check_keys(doc, required=top_keys, allowed=top_keys, label="top-level")
+    _check_keys(
+        doc,
+        required=top_keys,
+        allowed=top_keys | frozenset({"pending_review_counts"}),
+        label="top-level",
+    )
+    if "pending_review_counts" in doc:
+        prc = _check_keys(
+            doc.get("pending_review_counts"),
+            required=frozenset({"total", "byCategory"}),
+            allowed=frozenset({"total", "byCategory"}),
+            label="pending_review_counts",
+        )
+        prc_total = _check_nonneg_int(prc.get("total"), "pending_review_counts.total")
+        by_cat = prc.get("byCategory")
+        if not isinstance(by_cat, Mapping):
+            raise ValueError("coverage_ledger.json pending_review_counts.byCategory must be an object")
+        cat_sum = 0
+        for cname, cval in by_cat.items():
+            if not isinstance(cname, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,80}", cname):
+                raise ValueError(
+                    f"coverage_ledger.json pending_review_counts.byCategory has invalid category {cname!r}"
+                )
+            cat_sum += _check_nonneg_int(cval, f"pending_review_counts.byCategory[{cname!r}]")
+        if cat_sum != prc_total:
+            raise ValueError(
+                f"coverage_ledger.json pending_review_counts.total ({prc_total}) != sum(byCategory) ({cat_sum})"
+            )
 
     entities = _check_keys(
         doc.get("entities"),
@@ -3300,18 +3400,22 @@ def _audit_search_entities_parquet(
             if not dup_key_found and bad_sort_row is not None:
                 import duckdb
 
-                con_dup = duckdb.connect(":memory:", config={"threads": 2})
-                try:
-                    con_dup.execute("SET memory_limit = '512MB'; SET preserve_insertion_order = false;")
-                    has_dup = con_dup.execute(
-                        "SELECT 1 FROM read_parquet(?, hive_partitioning=false) "
-                        "GROUP BY source_id, member_key HAVING COUNT(*) > 1 LIMIT 1",
-                        [str(path)],
-                    ).fetchone()
-                    if has_dup is not None:
-                        dup_key_found = True
-                finally:
-                    con_dup.close()
+                with tempfile.TemporaryDirectory(prefix="spicyentities-dup-spill-") as dup_spill_dir:
+                    con_dup = duckdb.connect(":memory:", config={"threads": 2})
+                    try:
+                        con_dup.execute(
+                            "SET memory_limit = '512MB'; SET preserve_insertion_order = false; "
+                            f"SET temp_directory = '{dup_spill_dir.replace(chr(39), chr(39) * 2)}';"
+                        )
+                        has_dup = con_dup.execute(
+                            "SELECT 1 FROM read_parquet(?, hive_partitioning=false) "
+                            "GROUP BY source_id, member_key HAVING COUNT(*) > 1 LIMIT 1",
+                            [str(path)],
+                        ).fetchone()
+                        if has_dup is not None:
+                            dup_key_found = True
+                    finally:
+                        con_dup.close()
             if dup_key_found:
                 _add_violation(f"{label}: duplicate (source_id, member_key) identity present")
 
@@ -5053,6 +5157,7 @@ def export_public_release(
             require_search_entities=True,
         )
 
+    pending_review_counts = _aggregate_pending_review_counts(verified.data_dir)
     coverage_ledger_doc = _build_coverage_ledger(
         release_id=verified.release_id,
         lock_sha256=verified.lock_sha256,
@@ -5074,6 +5179,7 @@ def export_public_release(
         synthetic_internal_rows=synthetic_internal_rows,
         ein_total=ein_total,
         ein_publishable=ein_publishable,
+        pending_review_counts=pending_review_counts,
     )
     coverage_ledger_text = json.dumps(coverage_ledger_doc, indent=2, sort_keys=True) + "\n"
     _validate_coverage_ledger_doc(

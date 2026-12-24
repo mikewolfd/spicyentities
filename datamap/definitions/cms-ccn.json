@@ -1,0 +1,41 @@
+{
+  "description": "CMS 6-character Certification Number (CCN / Medicare Provider Number) identifying a Medicare-certified facility slot across Hospital, SNF, HHA, Hospice, and CHOW releases.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^[0-9A-Z]{6}$"
+  },
+  "examples": [
+    "077229",
+    "230142",
+    "295066",
+    "05A123"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:healthcare:concept:cms-ccn"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "multiple"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "HARD NON-MERGE KEY (NON_MERGE_KEY_SYSTEMS). Identifies a Medicare-certified facility slot, not a legal operator: ~90% of SNF changes of ownership transfer an identical CCN (e.g. 295066) from seller to buyer while legal entity, PAC ID, and NPI change. Preserve leading zeros; attach strictly as a CHOW-date-bounded secondary attribute (valid_from..valid_through) and never merge organizations on shared cms_ccn."
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://data.cms.gov/provider-characteristics/hospitals-and-other-facilities/hospital-enrollments"
+    }
+  ]
+}

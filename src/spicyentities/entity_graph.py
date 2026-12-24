@@ -71,6 +71,18 @@ _FAMILY_PREDICATES: Mapping[str, frozenset[str]] = {
             "fara_registered_for",
             "represents_foreign_principal",
             "oira_meeting_with",
+            # Wave C lobbying_fara predicates
+            "lobbied_agency",
+            "lobbyist_conviction_recorded",
+            "commented_on_agency",
+            "represented_commenter",
+            "filed_at_fcc",
+            "represented_before_fcc",
+            "lobbyist_connected_pac",
+            "state_lobbies_for",
+            "state_lobbyist_at",
+            "state_lobbied_bill",
+            "sponsored_official_travel",
         }
     ),
     "boards_leadership": frozenset(
@@ -99,6 +111,10 @@ _FAMILY_PREDICATES: Mapping[str, frozenset[str]] = {
             "linked_candidate_committee",
             "connected_organization",
             "affiliated_committee",
+            # Wave C boards_leadership predicates
+            "supports_candidate",
+            "opposes_candidate",
+            "electioneering_about_candidate",
         }
     ),
     "ownership_control": frozenset(
@@ -106,6 +122,8 @@ _FAMILY_PREDICATES: Mapping[str, frozenset[str]] = {
             "ultimate_parent",
             "gleif_direct_parent",
             "gleif_ultimate_parent",
+            "gleif_fund_managed_by",
+            "gleif_subfund_of",
             "pudl_ex21_subsidiary_of",
             "ror_parent_of",
             "ror_successor_of",
@@ -126,6 +144,13 @@ _FAMILY_PREDICATES: Mapping[str, frozenset[str]] = {
             "sec_adv_direct_owner_of",
             "sec_adv_indirect_owner_of",
             "epa_tri_parent_of",
+            "state_charter_merged_into",
+            # Wave C ownership_control predicates
+            "granted_to",
+            "pharma_payment_to_hospital",
+            "manufactures_covered_drug",
+            "paid_vendor",
+            "election_vendor_paid_by",
         }
     ),
     "sanctions_exclusions": frozenset(
@@ -139,6 +164,9 @@ _FAMILY_PREDICATES: Mapping[str, frozenset[str]] = {
             "sam_exclusion",
             "blocked_by",
             "designated_by",
+            # Wave C sanctions_exclusions predicates
+            "fec_enforcement_respondent",
+            "protested_procurement_at",
         }
     ),
     "revolving_door_hearings": frozenset(
@@ -153,6 +181,12 @@ _FAMILY_PREDICATES: Mapping[str, frozenset[str]] = {
             "state_legislator_in",
             "state_chamber_of",
             "leases_facility_from",
+            # Wave C revolving_door_hearings predicates
+            "educated_at",
+            "panel_colleague_of",
+            "litigated_in_court",
+            "law_firm_appeared_in_court",
+            "state_official_dual_employment",
         }
     ),
 }

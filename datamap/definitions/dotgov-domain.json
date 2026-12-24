@@ -1,0 +1,45 @@
+{
+  "description": "Lowercase ASCII canonical .gov domain registered in CISA GetGov (dotgov-data), e.g. cisa.gov or austintexas.gov.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\\.gov$"
+  },
+  "examples": [
+    "cisa.gov",
+    "epa.gov",
+    "austintexas.gov",
+    "a.gov"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:gov-infra:concept:dotgov-domain"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "multiple"
+    },
+    {
+      "vendor": "refspec",
+      "property": "usageNote",
+      "value": "Canonical lowercase ASCII .gov domain from CISA GetGov. Multiplicity is multiple and registered in NON_MERGE_KEY_SYSTEMS because one agency or municipality may hold multiple .gov domains; never use as a standalone merge key. cisa.gov attaches strictly to CISA (federal_hierarchy_org 500044551 / org:fed4a8fb97e99821), never DHS Federal Register agency ID 227."
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://get.gov/"
+    },
+    {
+      "type": "canonicalUrl",
+      "url": "https://github.com/cisagov/dotgov-data"
+    }
+  ]
+}

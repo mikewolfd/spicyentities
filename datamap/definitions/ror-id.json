@@ -1,0 +1,35 @@
+{
+  "description": "Research Organization Registry identifier in its canonical full-URL form.",
+  "logicalType": "string",
+  "logicalTypeOptions": {
+    "pattern": "^https://ror\\.org/0[a-hj-km-np-tv-z0-9]{6}[0-9]{2}$"
+  },
+  "examples": [
+    "https://ror.org/03vek6s52",
+    "https://ror.org/042nb2s44",
+    "https://ror.org/01ynb8e46"
+  ],
+  "customProperties": [
+    {
+      "vendor": "ddk",
+      "property": "concept",
+      "value": "urn:ddk:education:concept:ror-id"
+    },
+    {
+      "vendor": "ddk",
+      "property": "conceptKind",
+      "value": "identifier"
+    },
+    {
+      "vendor": "refspec",
+      "property": "multiplicity",
+      "value": "once_per_entity"
+    }
+  ],
+  "authoritativeDefinitions": [
+    {
+      "type": "canonicalUrl",
+      "url": "https://ror.org/"
+    }
+  ]
+}
